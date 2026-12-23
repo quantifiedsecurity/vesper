@@ -29,6 +29,35 @@ fn latest[T: mod copy](a: T, b: T) -&gt; T where T: Ord {
     }
 }
 </code></pre>
+<p>When a signature names an associated type of a concrete conformance or disambiguates a trait method explicitly without a dot receiver, write the qualified projection <a href="#projections-example"><code>[Cursor as StreamSource]::Item</code></a> and invoke the trait operation with unified function-call syntax (<a href="#projections-example"><code>StreamSource::pull(inout c)</code></a>):</p>
+<pre data-file="trait_projections.ves" id="projections-example"><code>struct Cursor {
+    remaining: i64,
+}
+
+trait StreamSource {
+    type Item: mod copy;
+    fn pull(inout self) -&gt; Option[Self::Item];
+}
+
+impl StreamSource for Cursor {
+    type Item = i64;
+    fn pull(inout self) -&gt; Option[i64] {
+        if self.remaining == 0 {
+            Option::None
+        } else {
+            self.remaining = wrapping_sub(self.remaining, 1);
+            Option::Some(self.remaining)
+        }
+    }
+}
+
+fn first_or_zero(inout c: Cursor) -&gt; [Cursor as StreamSource]::Item {
+    match StreamSource::pull(inout c) {
+        Option::Some(v) =&gt; v,
+        Option::None =&gt; 0,
+    }
+}
+</code></pre>
 
 <h2 id="models">Named models and scoped coherence</h2>
 <p>Most trait systems force an uncomfortable trade-off: enforce strict global coherence (forcing wrapper newtypes whenever you need reverse sorting or big-endian serialization) or allow overlapping instances that silently corrupt ordered collections. Vesper’s <strong>Pact</strong> system gives you both safety and flexibility through named <code>model</code> declarations:</p>
@@ -146,6 +175,118 @@ fn main() -&gt; i64 {
     frame_budget!(payload_bytes, header_bytes)
 }
 </code></pre>
+
+<h2 id="kleene-fragments">Kleene repetitions, typed fragments, and typestate rebinding</h2>
+<p>Pattern holes inside <code>sugar</code> rules parse structured syntax categories—including <code>$x:ident</code>, <code>$x:expr</code>, <code>$x:block</code>, <code>$x:pat</code>, <code>$x:ty</code>, <code>$x:place</code>, and variadic argument tails <code>$..args:args</code>—and expand zero-or-more (<code>$(...),*</code>) or one-or-more (<code>$(...),+</code>) repetitions lockstep across templates. Here a repeated <code>pack16</code> bitfield tag constructs a header word and a <code>transition</code> statement rule consumes and rebinds a <code>linear</code> frame under a new typestate:</p>
+<pre data-file="sugar_bitfields_and_typestate.ves" id="sugar-kleene-example" data-output="42"><code>sugar pack16: tag {
+    rule (pack16{ $($field:ident: $shift:expr = $val:expr),* }) =&gt; {
+        {
+            let mut word: u64 = 0;
+            $(word = word | (($val) &lt;&lt; $shift);)* word
+        }
+    }
+}
+
+sugar transition: stmt {
+    rule (transition sink $name:ident $body:block $..rest:stmts) =&gt; {
+        {
+            let $name = $body;
+            $..rest
+        }
+    }
+}
+
+linear struct UnsealedFrame {
+    bits: u64,
+}
+
+linear struct SealedFrame {
+    bits: u64,
+}
+
+fn attach_mac(sink f: UnsealedFrame, mac: u64) -&gt; SealedFrame {
+    let UnsealedFrame { bits } = f;
+    SealedFrame { bits: bits +% mac }
+}
+
+fn main() -&gt; u64 {
+    let header = pack16{ version: 4 = 2, flags: 0 = 2 };
+    let frame = UnsealedFrame { bits: header };
+    transition sink frame {
+        attach_mac(sink frame, 8)
+    }
+    let SealedFrame { bits } = frame;
+    bits
+}
+</code></pre>
+
+<h2 id="expr-sugar">Block-structured expression DSLs</h2>
+<p>Beyond infix operators, <code>tag</code> literals, and <code>call</code> macros, declaring <code>sugar name: expr</code> introduces structured control keywords that take leading expressions and trailing brace blocks—letting libraries define scoped budget guards, retry loops, and transaction blocks that read like built-in statements:</p>
+<pre data-file="sugar_block_dsl.ves" id="sugar-expr-example" data-output="42"><code>sugar with_budget: expr {
+    rule (with_budget $limit:expr $work:block) =&gt; {
+        {
+            let cap = $limit;
+            let used = $work;
+            if used &gt; cap {
+                cap
+            } else {
+                used
+            }
+        }
+    }
+}
+
+fn main() -&gt; i64 {
+    let fast = with_budget 50 {
+        18 +% 14
+    };
+    let clamped = with_budget 10 {
+        99
+    };
+    fast +% clamped
+}
+</code></pre>
+
+<h2 id="stmt-sugar">Statement-continuation sugar and declared effect emissions</h2>
+<p>How do library-defined shortcuts like <code>defer</code>, <code>errdefer</code>, <code>ensure</code>, and <code>guard</code> wrap the rest of an enclosing block without built-in compiler magic? A <code>sugar name: stmt</code> rule can capture the remaining statements in the current block with <code>$..rest:stmts</code> (or <code>$..rest:scope</code> for exit-intercepting <code>defer</code>) and declare any effect it introduces with <code>emits eff [Fail]</code> so effect honesty is verified at the definition site:</p>
+<pre data-file="sugar_stmt_continuations.ves" id="sugar-stmt-example" data-output="42"><code>sugar ensure_ok: stmt emits eff [Fail] {
+    rule (ensure_ok $cond:expr else $code:expr; $..rest:stmts) =&gt; {
+        if $cond {
+            $..rest
+        } else {
+            Fail::raise($code)
+        }
+    }
+}
+
+sugar when_some: stmt {
+    rule (when_some $name:ident = $opt:expr $body:block) =&gt; {
+        match $opt {
+            Option::Some($name) =&gt; $body,
+            Option::None =&gt; {},
+        }
+    }
+}
+
+fn validate_packet(len: i64, bonus: Option[i64]) -&gt; i64 eff [Fail[i64]] {
+    ensure_ok len &gt;= 16 else -10;
+    let mut score = len;
+    when_some extra = bonus {
+        score = score +% extra;
+    }
+    score
+}
+
+fn main() -&gt; i64 {
+    handle Fail[i64] in {
+        validate_packet(30, Option::Some(12))
+    } with {
+        return ok =&gt; ok,
+        raise(err, _) =&gt; err,
+    }
+}
+</code></pre>
+<p>Standard verification and pipeline sugars also use <code>@lean_notation</code> to preserve high-level structure during Lean 4 proof extraction, <code>$expr_syntax</code> holes to re-evaluate loop invariants on every iteration, and <code>_</code> argument placeholders (<a href="#stmt-sugar"><code>x |&gt; clamp(0, _, 100)</code></a>) to route piped values into arbitrary parameter positions.</p>
 
 <h2 id="hygiene">Macro hygiene and call-site honesty</h2>
 <p>Forge enforces strict lexical <em>hygiene</em>: temporary bindings introduced inside a <code>sugar</code> rule receive fresh syntax marks so they can never shadow or corrupt identically named variables in caller expressions passed into the template:</p>

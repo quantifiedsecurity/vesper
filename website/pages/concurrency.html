@@ -95,3 +95,55 @@ fn main() -&gt; u64 {
     if ok { 1 } else { 0 }
 }
 </code></pre>
+
+<h2 id="strong-updates">Strong updates and proof boundaries</h2>
+<p>When an <code>inout</code> helper transitions a place from one refined state to another—such as arming an uninitialized doorbell register or advancing a non-empty cursor—a <strong>strong-update contract</strong> written with <code>~&gt;</code> specifies both the required pre-state predicate and the guaranteed post-state predicate (<a href="docs/chapter-04.html#rule-T-StrongUpdate"><code>[T-StrongUpdate]</code></a>):</p>
+<pre data-file="strong_update_latch.ves" id="strong-update-example"><code>fn arm_doorbell(
+    inout bell: {
+        v: u64 | v == 0
+    } ~&gt; {
+        v: u64 | v == 42
+    }
+) {
+    bell = 42;
+}
+
+fn reset_and_arm() -&gt; u64 {
+    let mut reg: u64 = 0;
+    arm_doorbell(inout reg);
+    reg
+}
+</code></pre>
+<p>Any earlier facts the caller held about <a href="#strong-update-example"><code>reg</code></a> before the call are replaced by the post-state refinement (and volatile facts shared across contended workers are stripped under <a href="docs/chapter-04.html#rule-M-ContendStrip"><code>[M-ContendStrip]</code></a>). Private ghost proof witnesses marked <code>@proof</code> erase completely after verification, while any external axiom marked <code>@trusted</code> is recorded by content digest and surfaced explicitly whenever you run <code>vesper proof-audit</code>. For quantitative fuel, constant-time, and IEEE-754 determinism checks, see <a href="grades.html">Budgets, quotients, and clocks</a>.</p>
+
+<h2 id="verify-attributes">Proof comments, @must_inspect, @realtime, and scoped lint controls</h2>
+<p>In core and self-hosted packages that stay dependency-free while carrying machine-checked specifications, standalone <code>// @verify</code> comments attach <code>requires</code>, <code>ensures</code>, <code>try_ensures</code>, <code>invariant</code>, and <code>decreases</code> clauses directly above functions and loops (supporting multi-line hanging continuations via <a href="#verify-lints-example"><code>// @verify     </code></a>), and <code>assert cond because lemma;</code> binds a named proof witness in <a href="library.html#sugar-catalog"><code>@vesper-std/verify</code></a> (alongside unbounded mathematical <a href="#verify-attributes"><code>Int</code></a>, <a href="#verify-attributes"><code>Seq</code></a>, <a href="#verify-attributes"><code>Map</code></a>, and <a href="#verify-attributes"><code>Set</code></a> models).</p>
+<p>Pair verification clauses with three zero-overhead declaration and block attributes:</p>
+<ul>
+  <li><code>@must_inspect</code> on a function, <code>struct</code>, or <code>enum</code> makes discarding a returned status or digest a static lint failure—catching ignored checks even on <code>copy</code> types.</li>
+  <li><code>@realtime</code> marks hard-realtime entry points audited against dynamic allocation, blocking synchronization, and unbounded recursion.</li>
+  <li><code>@allow(...)</code>, <code>@warn(...)</code>, and <code>@deny(...)</code> adjust static lint severity either on an item or on a single lexical brace block:</li>
+</ul>
+<pre data-file="verify_comments_and_lints.ves" id="verify-lints-example" data-output="42"><code>// @verify requires sample &lt;= 1000
+// @verify ensures result &gt;= sample
+@must_inspect
+@realtime fn calibrate_sensor(sample: u64) -&gt; u64 {
+    @allow(unused_variables) {
+        let diagnostic_tap: u64 = 0;
+        sample +% 12
+    }
+}
+
+fn main() -&gt; u64 {
+    let reading = calibrate_sensor(30);
+    reading
+}
+</code></pre>
+
+<h2 id="shared-handoff">AtomicBox handoff, Shared handles, Capsules, and slot atomics</h2>
+<p>When scalar atomics are too narrow and full mutexes are too heavy, Vesper provides three structured ownership primitives for concurrent memory transfer:</p>
+<ul>
+  <li><strong>Single-owner atomic pointer exchange (<code>AtomicBox[T]</code>):</strong> Holds at most one owned <code>Box[T]</code> (where <code>T</code> is <code>affine + portable + unordered</code>) and transfers unique ownership across threads in a single lock-free word exchange via <code>AtomicBox::new</code>, <code>AtomicBox::empty</code>, <code>take</code>, and <code>swap</code>—with zero reference-counting traffic.</li>
+  <li><strong>Reference-counted immutable sharing (<code>Shared[A]</code>) and isolated subgraphs (<code>Capsule[T]</code>):</strong> <code>Shared[A]</code> (<code>Shared::new</code>, <code>clone</code>, <code>strong_count</code>, <code>ptr_eq</code>) shares read-only configuration across workers, while <code>Capsule[T]</code> seals an interior mutable object graph so ownership transfers between workers cleanly without aliasing external pointers.</li>
+  <li><strong>Per-element sequence atomics:</strong> Shared buffer views expose bounds-checked atomic slot operations (<code>try_atomic_load</code> and <code>try_atomic_store</code>) with explicit <code>MemoryOrder</code> arguments so lock-free rings and striped counters never require unsafe pointer arithmetic.</li>
+</ul>

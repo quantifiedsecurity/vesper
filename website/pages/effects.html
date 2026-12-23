@@ -160,5 +160,160 @@ fn sum_stream() -&gt; u64 {
 <ul>
   <li><strong>No mutable borrows across <code>yield</code>:</strong> Holding an active <code>inout</code> loan across a suspension point is rejected with <code>E0320</code> so caller and generator can never alias mutable storage between steps.</li>
   <li><strong>Linear streams and borrowed loops:</strong> If a generator captures a linear resource across <code>yield</code>, it becomes a <code>linear gen fn</code>. An owned <code>for</code> loop must drain a linear stream to completion, whereas a borrowed loop (<code>for item in inout stream</code>) may break early and leave remaining items with the owner (<a href="docs/chapter-05.html#ch-5-generators">Chapter 5.6</a>).</li>
-  <li><strong>Escrow and continuation fission (<a href="docs/chapter-06.html">Chapter 6</a>):</strong> For asynchronous DMA and kernel I/O where hardware retains a buffer past a caller timeout, an <code>escrow</code> loan pairs memory with a linear ticket whose <code>reap</code> clause hands unfinished cleanup to a background reaper when cancelled.</li>
 </ul>
+
+<h2 id="row-polymorphism">Effect-row aliases and row polymorphism</h2>
+<p>As subsystems grow, repeating multi-capability rows across helpers adds visual noise, while higher-order combinators need to forward whatever effects their callback performs. Vesper addresses both cleanly:</p>
+<ul>
+  <li><code>effect alias Name = [EffA, EffB];</code> names a closed module-local effect row that expands wherever <code>eff [Name]</code> appears (rejecting cyclic aliases at compile time).</li>
+  <li><code>[e: eff]</code> abstracts over an arbitrary effect row so generic middleware and collection adapters forward their callback’s exact <code>eff [e]</code> contract—instantiated explicitly with <code>f[eff [...]](...)</code> or inferred from arguments:</li>
+</ul>
+<pre data-file="row_polymorphism.ves" id="row-poly-example" data-output="42"><code>linear effect Meter {
+    fn tick(cost: i64) -&gt; i64;
+}
+
+effect alias Metered = [Meter];
+
+fn run_twice[e: eff](seed: i64, step: fn(i64) -&gt; i64 eff [e]) -&gt; i64 eff [e] {
+    let mid = step(seed);
+    step(mid)
+}
+
+fn charge_step(x: i64) -&gt; i64 eff [Metered] {
+    Meter::tick(x +% 9)
+}
+
+fn main() -&gt; i64 {
+    handle Meter in {
+        run_twice[eff [Meter]](24, |v| charge_step(v))
+    } with {
+        return final_v =&gt; final_v,
+        tick(v, resume) =&gt; resume(v),
+    }
+}
+</code></pre>
+
+<h2 id="fission">Escrow loans and continuation fission</h2>
+<p>When a thread submits an asynchronous NVMe or <a href="#fission"><code>io_uring</code></a> read into a memory buffer and then hits a caller timeout, simply dropping the suspended stack frame would cause a catastrophic use-after-free while the DMA controller is still writing to the page. Vesper solves asynchronous cancellation safety through <strong>continuation fission</strong> (<a href="docs/chapter-06.html">Chapter 6</a>):</p>
+<pre data-file="continuation_fission_demo.ves" id="fission-example"><code>effect IoPoll {
+    fn await_cqe() -&gt; u64;
+}
+
+linear struct DmaTicket {
+    slot: u64,
+    reap(sink self, escrow page: u64) eff [IoReap @&lt;= 1] {
+        let DmaTicket { slot: _ } = self;
+    }
+}
+
+fn submit_read(escrow page: u64) -&gt; DmaTicket {
+    DmaTicket { slot: 7 }
+}
+
+fn claim_read(sink ticket: DmaTicket, escrow page: u64) -&gt; u64 {
+    let DmaTicket { slot } = ticket;
+    slot
+}
+
+fn read_or_cancel(timed_out: bool) -&gt; u64 eff [IoReap @&lt;= 1, EscrowMem @&lt;= 8] {
+    handle IoPoll in {
+        let dma_page = 0_u64;
+        let ticket = submit_read(escrow dma_page);
+        let bytes = IoPoll::await_cqe();
+        claim_read(sink ticket, escrow dma_page) +% bytes
+    } with {
+        return completed =&gt; completed,
+        await_cqe(k) =&gt; if timed_out {
+            k.reap();
+            0_u64
+        } else {
+            k.resume(35_u64)
+        },
+    }
+}
+</code></pre>
+<p>Lending <a href="#fission-example"><code>escrow dma_page</code></a> locks the buffer until the matching linear <a href="#fission-example"><code>DmaTicket</code></a> settles. At suspension, the handler chooses one of two mutually exclusive fates for the continuation <a href="#fission-example"><code>k</code></a>: <a href="#fission-example"><code>k.resume(35_u64)</code></a> completes normally and reclaims the buffer, whereas <a href="#fission-example"><code>k.reap()</code></a> splits off the ticket’s <code>reap</code> cleanup task under bounded <code>IoReap</code> and <code>EscrowMem</code> quarantine grades so the caller stops waiting immediately without freeing in-flight DMA memory.</p>
+
+<h2 id="grouped-tracing">Grouped handlers, linear Trace spans, and privacy-safe Telemetrable models</h2>
+<p>Instead of nesting separate <code>handle</code> blocks rightward when discharging two or more capabilities together, list comma-separated heads in a single grouped handler (<code>handle Trace, AuditCounter in { ... }</code>)—the compiler routes each operation clause to its owning head automatically.</p>
+<p>Vesper’s built-in structured tracing effect (<code>Trace</code>) combines linear typestates with Pact models to prevent both leaked spans and accidental PII leaks: <code>Trace::start_span</code> and <code>Trace::start_child</code> (linked by <code>SpanContext</code>) return a <code>linear</code> <code>ActiveSpan</code> that must be consumed by <code>Trace::emit_ok</code>, <code>Trace::emit_err</code>, or <code>Trace::emit_attr</code>, while <code>Telemetrable</code> restricts exported values to <code>TelemetryAttr</code> summaries—requiring an explicit redacting <code>model</code> before wrapped secrets can cross a span boundary:</p>
+<pre data-file="linear_trace_spans.ves" id="trace-spans-example"><code>copy struct Secret[T] {
+    raw: T,
+}
+
+copy struct AuthEvent {
+    tenant_id: u64,
+    api_key: Secret[u64],
+}
+
+impl Telemetrable for AuthEvent {
+    fn telemetry_attr(in self) -&gt; TelemetryAttr {
+        TelemetryAttr::Count(self.tenant_id)
+    }
+}
+
+model RedactedKey: Telemetrable for Secret[u64] {
+    fn telemetry_attr(in self) -&gt; TelemetryAttr {
+        TelemetryAttr::Redacted
+    }
+}
+
+linear effect AuditCounter {
+    fn bump(delta: u64) -&gt; u64;
+}
+
+fn verify_request(ev: AuthEvent) -&gt; u64 eff [Trace, AuditCounter] {
+    let root = Trace::start_span(10_u32, "auth.verify");
+    let parent_ctx = root.ctx;
+    Trace::emit_attr(sink root, ev.telemetry_attr());
+
+    let child = Trace::start_child(parent_ctx, 11_u32, "auth.secret");
+    let key_attr = {
+        use model RedactedKey;
+        ev.api_key.telemetry_attr()
+    };
+    Trace::emit_attr(sink child, key_attr);
+    AuditCounter::bump(ev.tenant_id)
+}
+
+fn run_traced() -&gt; u64 {
+    handle Trace,
+    AuditCounter in {
+        verify_request(AuthEvent { tenant_id: 41, api_key: Secret { raw: 999999 } })
+    } with {
+        return total =&gt; total,
+        current_ctx(resume) =&gt;
+            resume(SpanContext { trace_id_hi: 0, trace_id_lo: 7, span_id: 1, flags: 1 }),
+        start_span(schema, _name, resume) =&gt; resume(ActiveSpan {
+            ctx: SpanContext { trace_id_hi: 0, trace_id_lo: 7, span_id: 2, flags: 1 },
+            parent_span_id: 1,
+            start_mono_ns: 0,
+            schema_id: schema,
+        }),
+        start_child(parent, schema, _name, resume) =&gt; resume(ActiveSpan {
+            ctx: SpanContext {
+                trace_id_hi: parent.trace_id_hi,
+                trace_id_lo: parent.trace_id_lo,
+                span_id: parent.span_id +% 1,
+                flags: parent.flags,
+            },
+            parent_span_id: parent.span_id,
+            start_mono_ns: 0,
+            schema_id: schema,
+        }),
+        emit_ok(span, _n, resume) =&gt; {
+            let ActiveSpan { ctx: _, parent_span_id: _, start_mono_ns: _, schema_id: _ } = span;
+            resume(())
+        },
+        emit_err(span, _code, _msg, resume) =&gt; {
+            let ActiveSpan { ctx: _, parent_span_id: _, start_mono_ns: _, schema_id: _ } = span;
+            resume(())
+        },
+        emit_attr(span, _attr, resume) =&gt; {
+            let ActiveSpan { ctx: _, parent_span_id: _, start_mono_ns: _, schema_id: _ } = span;
+            resume(())
+        },
+        bump(d, resume) =&gt; resume(d +% 1),
+    }
+}
+</code></pre>

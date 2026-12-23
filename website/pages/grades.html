@@ -1,0 +1,164 @@
+<h1>Budgets, quotients, and clocks</h1>
+<p class="lead">Vesper’s type and effect checker verifies quantitative resource equations, enforces representation independence across quotient abstractions, prevents unguarded feedback cycles with logical clocks, and audits hardware timing and IEEE-754 floating-point determinism.</p>
+
+<h2 id="grades">Quantitative resource grades in effect rows</h2>
+<p>Ordinary effect rows tell you <em>whether</em> a function allocates in a region, emits items, or runs in constant time. Attaching a <strong>resource grade</strong> with <code>@ &lt;=</code> (an upper bound) or <code>@ ==</code> (an exact cost equation) turns the effect row into a machine-checked budget (<a href="docs/chapter-05.html#ch-5-3">Chapter 5.3</a>):</p>
+<ul>
+  <li><strong>Additive meters (<code>Fuel</code>, <code>Region</code>, <code>Emit[T]</code>, <code>IoReap</code>):</strong> Sequential steps add their costs, branches take the maximum across arms, and recursive functions solve closed-form linear equations over their parameters (such as <code>eff [Fuel @ == 3 * steps + 1]</code>).</li>
+  <li><strong>Peak high-watermark meters (<code>Stack</code>, <code>EscrowMem</code>):</strong> Sequential calls reuse frame space after returning, so sequential composition takes the <em>maximum</em> of the two callees while nested calls sum their active frames.</li>
+  <li><strong>Exact constant-time balance (<code>ConstTime @ == N</code>):</strong> Requires every branch of an <code>if</code> or <code>match</code> to execute the exact same primitive operation count so branch selection cannot leak through step counts.</li>
+</ul>
+<p>When a function’s inferred cost exceeds its bound or disagrees across branches of an exact meter, compilation fails with <code>E1594</code>. You can run and perturb all three meters right here:</p>
+<pre data-file="fuel_and_ct_grades.ves" id="grades-example" data-output="42"><code>linear effect Emit[T] {
+    fn emit(item: T);
+}
+
+fn select_secret(flag: bool, a: u64, b: u64) -&gt; u64 eff [ConstTime @== 1] {
+    if flag { a +% 6 } else { b -% 6 }
+}
+
+fn step_budget(steps: u32) -&gt; u64 eff [Fuel @== 3 * steps + 1] {
+    if steps == 0 {
+        10
+    } else {
+        step_budget(steps -% 1) +% 0
+    }
+}
+
+fn publish_pair(a: u64, b: u64) eff [Emit[u64] @== 2] {
+    Emit::emit(a);
+    Emit::emit(b);
+}
+
+fn main() -&gt; u64 {
+    let first = select_secret(true, 26, 90);
+    let second = step_budget(4);
+    handle Emit[u64] state acc = 0_u64 in {
+        publish_pair(first, second)
+    } with {
+        return (_, total) =&gt; total,
+        emit(v, cur, resume) =&gt; resume((), cur +% v),
+    }
+}
+</code></pre>
+<p>Try replacing <a href="#grades-example"><code>b -% 6</code></a> with <a href="#grades-example"><code>b</code></a> in the <a href="playground.html">playground</a>: the two branches of <a href="#grades-example"><code>select_secret</code></a> now perform 1 and 0 primitive operations, and the checker immediately reports <code>E1594</code>.</p>
+
+<h2 id="quotients">Quotient types and representation independence</h2>
+<p>Systems data structures routinely maintain hidden bookkeeping—spare buffer capacity, hash-table slack slots, or unnormalized ring offsets—that must never alter observable behavior. A <code>quotient</code> declaration pairs a private representation type (<code>repr</code>) with a pure equivalence relation (<code>modulo</code>) and checks every <code>@respects</code> operation for congruence (<a href="docs/chapter-05.html#ch-5-4">Chapter 5.4</a>):</p>
+<ul>
+  <li>Outside the <code>quotient</code> block, direct access to the internal <code>repr</code> field or raw construction is rejected with <code>E1598</code>.</li>
+  <li>Every <code>@respects</code> observer must return equal answers for any two representatives deemed equal by the relation, and every <code>@respects</code> mutator must map equivalent inputs to equivalent updated states.</li>
+</ul>
+<pre data-file="quotient_ring_set.ves" id="quotient-example" data-output="42"><code>copy struct BufferRepr {
+    count: u64,
+    checksum: u64,
+    capacity: u64,
+}
+
+fn same_logical_view(in a: BufferRepr, in b: BufferRepr) -&gt; bool {
+    a.count == b.count &amp;&amp; a.checksum == b.checksum
+}
+
+copy quotient LogicalBuffer = repr BufferRepr modulo same_logical_view {
+    @respects pub fn with_capacity(cap: u64) -&gt; LogicalBuffer {
+        LogicalBuffer { repr: BufferRepr { count: 0, checksum: 0, capacity: cap } }
+    }
+
+    @respects pub fn record(inout self, item: u64) {
+        self.repr.count = self.repr.count +% 1;
+        self.repr.checksum = self.repr.checksum +% item;
+    }
+
+    @respects pub fn rebalance_storage(inout self) {
+        self.repr.capacity = self.repr.capacity *% 4;
+    }
+
+    @respects pub fn digest(in self) -&gt; u64 {
+        self.repr.checksum +% self.repr.count
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut compact = LogicalBuffer::with_capacity(2);
+    let mut roomy = LogicalBuffer::with_capacity(128);
+    compact.record(19);
+    roomy.record(19);
+    roomy.rebalance_storage();
+    if compact.digest() == roomy.digest() {
+        compact.digest() +% 22
+    } else {
+        0
+    }
+}
+</code></pre>
+<p>If you add a method inside <a href="#quotient-example"><code>LogicalBuffer</code></a> that returns <a href="#quotient-example"><code>self.repr.capacity</code></a>, the congruence checker rejects it with <code>E1598</code> because two equivalent buffers with capacities <code>2</code> and <code>512</code> would produce different answers.</p>
+
+<h2 id="clocks">Guarded recursion and logical clocks</h2>
+<p>Feedback controllers, digital signal filters, and coinductive streams define each state in terms of the <em>previous</em> tick’s state. Writing an unguarded self-referential equation creates an instantaneous cycle that never produces its first sample. Vesper separates causal delays from instantaneous loops with <strong>logical clock</strong> parameters (<code>[k: clock]</code>) and the modality <code>Later[k, T]</code>:</p>
+<ul>
+  <li><a href="#clock-example"><code>delay[k](value)</code></a> shifts a value one logical tick into the future as <code>Later[k, T]</code>, and <a href="#clock-example"><code>force_tick[k](prev)</code></a> opens the previous tick’s value inside a causal step.</li>
+  <li><a href="#clock-example"><code>guarded_fix[k](seed, ticks, step)</code></a> iterates a closed, effect-free <code>copy</code> step function across <a href="#clock-example"><code>ticks</code></a> logical steps—guaranteeing productivity at compile time.</li>
+  <li>Because a consumer may stop polling before a delayed tick is forced, <code>Later[k, T]</code> accepts <code>copy</code> and <code>affine</code> payloads while rejecting <code>linear</code> obligations with <code>E1598</code>.</li>
+  <li>In ghost proofs, <code>@proof</code> helper functions may force a delayed proof witness only over a universally quantified fresh clock, preventing LoeB-style soundness paradoxes on ambient clocks.</li>
+</ul>
+<pre data-file="clock_iir_filter.ves" id="clock-example" data-output="42"><code>copy struct TapState {
+    level: u64,
+    delta: u64,
+}
+
+fn run_feedback[k: clock](ticks: u64) -&gt; u64 {
+    let seed = TapState { level: 6, delta: 9 };
+    let settled = guarded_fix[k](
+        seed,
+        ticks,
+        |prev: Later[k, TapState]| {
+            let s = force_tick[k](prev);
+            TapState { level: s.level +% s.delta, delta: s.delta }
+        },
+    );
+    settled.level
+}
+
+fn step_once(s: TapState) -&gt; TapState {
+    TapState { level: s.level +% s.delta, delta: s.delta }
+}
+
+fn main() -&gt; u64 {
+    let mut state = TapState { level: 6, delta: 9 };
+    for _ in 0..4 {
+        state = step_once(state);
+    }
+    state.level
+}
+</code></pre>
+
+<h2 id="hardware-caps">Timing, realtime, and IEEE-754 float determinism</h2>
+<p>Beyond memory safety, low-level cryptographic, audio/control, and simulation kernels rely on four built-in compiler-audited hardware capabilities:</p>
+<ul>
+  <li><strong><code>eff [ConstTime]</code>:</strong> Audits control flow, memory indexing, and instruction selection against secret-dependent timing variations (paired with interprocedural secret-taint analysis and native machine-code verification).</li>
+  <li><strong><code>eff [Realtime]</code> (and <code>RtBus</code>):</strong> Prohibits unbounded recursion, blocking locks, and dynamic heap growth on hard-realtime audio, motor-control, or interrupt paths.</li>
+  <li><strong><code>eff [DetFloat]</code>:</strong> Guarantees bit-identical IEEE-754 floating-point results across x86-64, AArch64, RISC-V, and WebAssembly by canonicalizing NaN payloads, forbidding target-dependent single-round fused multiply-add unless explicitly invoked, and rejecting non-deterministic host <code>libm</code> calls.</li>
+  <li><strong><code>eff [ConstDenorm]</code>:</strong> Flushes floating-point subnormals to zero so tiny filter tails cannot trigger microcode slowdowns on DSP paths. Because flushing subnormals alters strict IEEE-754 rounding, the checker forbids combining <code>DetFloat</code> and <code>ConstDenorm</code> on the same function.</li>
+</ul>
+<pre data-file="detfloat_consttime.ves" id="detfloat-example" data-output="42"><code>const FULL_MASK: u64 = 0xffff_ffff_ffff_ffff_u64;
+
+fn ct_mux(bit: u64, on_true: u64, on_false: u64) -&gt; u64 eff [ConstTime, Realtime] {
+    let mask = 0 -% (bit &amp; 1);
+    (on_true &amp; mask) | (on_false &amp; (mask ^ FULL_MASK))
+}
+
+fn det_lerp(lo: f64, hi: f64, ratio: f64) -&gt; f64 eff [DetFloat] {
+    lo + (hi - lo) * ratio
+}
+
+fn audio_gain(sample: f64, gain: f64) -&gt; f64 eff [ConstDenorm] {
+    sample * gain
+}
+
+fn main() -&gt; u64 {
+    let midpoint = det_lerp(10.0, 30.0, 0.5);
+    let boosted = audio_gain(midpoint, 2.0);
+    let valid = boosted &gt; 39.5 &amp;&amp; boosted &lt; 40.5;
+    ct_mux(if valid { 1 } else { 0 }, 42, 0)
+}
+</code></pre>

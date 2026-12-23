@@ -66,6 +66,26 @@ fn main() -&gt; i64 {
 }
 </code></pre>
 
+<h2 id="loop-break">Value-producing loops and compound assignments</h2>
+<p>An unconditional <code>loop</code> isn’t limited to returning <code>Unit</code>: passing an expression to <code>break</code> turns the entire <code>loop</code> into a value-producing expression, eliminating dummy mutable option variables around search and convergence loops. Pair loops with compound assignment operators (<code>+=</code>, <code>-=</code>, <code>&lt;&lt;=</code>, <code>&gt;&gt;=</code>, <code>&amp;=</code>, <code>|=</code>, and <code>^=</code>; arithmetic compound assignments perform the same checked overflow verification as <code>+</code> and <code>-</code>):</p>
+<pre data-file="loop_break_value.ves" id="loop-break-example" data-output="42"><code>const TARGET_WEIGHT: u64 = 24;
+
+fn main() -&gt; u64 {
+    let mut flags: u64 = 0b0011;
+    flags &lt;&lt;= 2;
+    flags |= 0b0010;
+
+    let mut acc: u64 = 0;
+    let settled = loop {
+        acc = acc +% 9;
+        if acc &gt;= TARGET_WEIGHT {
+            break acc +% 1;
+        }
+    };
+    flags +% settled
+}
+</code></pre>
+
 <h2 id="matching">Exhaustive match, or-patterns, and guards</h2>
 <p>A <code>match</code> expression tests arms top to bottom and requires exhaustive coverage of every variant or scalar domain. Combine alternatives that share the same bindings with an <a href="glossary.html#or-pattern">or-pattern</a> (<code>|</code>), and refine arms with an <code>if</code> <a href="glossary.html#match-guard">match guard</a>—knowing that if a guard evaluates to <code>false</code>, matching falls through cleanly to subsequent arms:</p>
 <pre data-file="vm_match.ves" id="vm-match-example" data-output="42"><code>const MAX_FAST_DELTA: i64 = 20;
@@ -97,7 +117,37 @@ fn main() -&gt; i64 {
     reg
 }
 </code></pre>
-<p>Follow the four steps: <a href="#vm-match-example"><code>Inc(50)</code></a> misses the $\le 20$ guard and clamps to $+20$ (giving <code>30</code>), <a href="#vm-match-example"><code>Dec(9)</code></a> subtracts to <code>21</code>, <a href="#vm-match-example"><code>Scale(2)</code></a> doubles to <code>42</code>, and <a href="#vm-match-example"><code>Halt</code></a> matches the shared <a href="#vm-match-example"><code>Scale(0) | Halt</code></a> arm unchanged.</p>
+<p>Follow the four steps: <a href="#vm-match-example"><code>Inc(50)</code></a> misses the $\le 20$ guard and clamps to $+20$ (giving <code>30</code>), <a href="#vm-match-example"><code>Dec(9)</code></a> subtracts to <code>21</code>, <a href="#vm-match-example"><code>Scale(2)</code></a> doubles to <code>42</code>, and <a href="#vm-match-example"><code>Halt</code></a> matches the shared <a href="#vm-match-example"><code>Scale(0) | Halt</code></a> arm unchanged. Scalar <code>match</code> arms also accept half-open and inclusive integer range patterns (such as <a href="#matching"><code>48_u8..=57_u8</code></a> for ASCII digits).</p>
+
+<h2 id="match-inout">In-place mutable pattern matching with match inout</h2>
+<p>Ordinarily, matching an enum extracts its fields by value or shared read, forcing you to reconstruct and reassign the whole variant just to increment one counter inside it. Writing <code>match inout place { ... }</code> lends the scrutinee’s interior storage mutably to the matching arm so pattern variables write directly through to the underlying enum or struct in place (<a href="docs/chapter-04.html#ch-4-3">Chapter 4.3</a>):</p>
+<pre data-file="match_inout_fsm.ves" id="match-inout-example" data-output="42"><code>enum ChannelState {
+    Connecting,
+    Streaming {
+        acked: i64,
+        inflight: i64,
+    },
+}
+
+fn record_ack(inout state: ChannelState, newly_acked: i64) {
+    match inout state {
+        ChannelState::Connecting =&gt; {},
+        ChannelState::Streaming { acked, inflight } =&gt; {
+            acked = acked +% newly_acked;
+            inflight = inflight -% newly_acked;
+        },
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut ch = ChannelState::Streaming { acked: 25, inflight: 29 };
+    record_ack(inout ch, 12);
+    match ch {
+        ChannelState::Connecting =&gt; 0,
+        ChannelState::Streaming { acked, inflight } =&gt; acked +% (inflight -% 12),
+    }
+}
+</code></pre>
 
 <h2 id="fallbacks">Checked lookups, fallbacks, and error propagation</h2>
 <p>Rather than panicking or returning sentinel integers that collide with valid data, Vesper gives <code>Option</code> and <code>Result</code> concise control-flow operators:</p>
@@ -143,3 +193,38 @@ fn main() -&gt; i64 {
 }
 </code></pre>
 <p>Try replacing <a href="#parse-hex-example"><code>97_u8</code></a> with <a href="#parse-hex-example"><code>122_u8</code></a> (<a href="#parse-hex-example"><code>'z'</code></a>): the second <code>?</code> short-circuits into the <code>raise</code> arm and returns <code>-1</code>. If a function holds an unconsumed <a href="ownership.html"><code>linear</code></a> value across <code>?</code>, the compiler rejects the early exit with <code>E0402</code> until you close or handle the resource first.</p>
+
+<h2 id="let-else">Refutable let ... else guards and tuple patterns</h2>
+<p>When a function expects a specific variant to keep going on its main path, nested <code>match</code> blocks indent every subsequent step. A refutable <code>let Pat = expr else { ... };</code> statement binds pattern variables directly in the enclosing scope and runs the <code>else</code> block—which must diverge via <code>return</code>, <code>break</code>, <code>continue</code>, or <code>Fail::raise</code>—whenever the pattern does not match. Pair it with multi-column tuple matching and shared-binding or-patterns:</p>
+<pre data-file="let_else_guard.ves" id="let-else-example" data-output="42"><code>copy enum HeaderCell {
+    Missing,
+    Present(i64),
+}
+
+fn decode_frame(version: Option[i64], pair: (HeaderCell, HeaderCell)) -&gt; i64 {
+    let Option::Some(ver) = version else {
+        return -1;
+    };
+    let payload = match pair {
+        (HeaderCell::Present(a), HeaderCell::Present(b)) if a == b =&gt; a +% b,
+        (HeaderCell::Present(only), HeaderCell::Missing)
+        | (HeaderCell::Missing, HeaderCell::Present(only)) =&gt; only,
+        _ =&gt; return -2,
+    };
+    ver +% payload
+}
+
+fn main() -&gt; i64 {
+    decode_frame(Option::Some(2), (HeaderCell::Present(20), HeaderCell::Present(20)))
+}
+</code></pre>
+
+<h2 id="option-try">Effect-free ? propagation on Option</h2>
+<p>When a lookup chain returns <code>Option[T]</code> rather than <code>Result[T, E]</code>, postfix <code>?</code> unwraps each <code>Option::Some(v)</code> and returns <code>Option::None</code> immediately on the first missing step—keeping the signature completely free of <code>Fail</code> effects while still enforcing Vesper’s borrow-safety rules (rejecting <code>?</code> across an active <code>inout</code> loan):</p>
+<pre data-file="option_question_chain.ves" id="option-try-example"><code>fn sum_header_and_tail(in frame: Slice[u64]) -&gt; Option[u64] {
+    let tail_index = frame.try_get(0)?;
+    let head = frame.try_get(1)?;
+    let tail = frame.try_get(tail_index)?;
+    Option::Some(head +% tail)
+}
+</code></pre>

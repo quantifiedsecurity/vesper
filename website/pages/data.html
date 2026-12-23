@@ -20,6 +20,42 @@ fn main() -&gt; i64 {
 </code></pre>
 <p>When a local variable shares a field’s name, such as <a href="data.html#structs"><code>x</code></a> above, field-init shorthand writes <a href="#structs"><code>Point { x, y: 4 }</code></a> directly.</p>
 
+<h2 id="updates-derives">Struct update syntax, rest patterns, @derive, and typed value enums</h2>
+<p>Copyable configuration records frequently override one or two knobs from a shared baseline. Functional struct update syntax (<a href="#struct-update-example"><code>..defaults</code></a>) copies remaining fields from an existing record, while typed scalar value enums (<a href="#struct-update-example"><code>enum PriorityTier: u8</code></a>) bind fixed-width integer discriminants directly:</p>
+<pre data-file="struct_update_only.ves" id="struct-update-example" data-output="42"><code>copy struct PoolConfig {
+    shards: u64,
+    batch_kb: u64,
+    retries: u64,
+}
+
+enum PriorityTier: u8 {
+    Background = 2_u8,
+    Interactive = 10_u8,
+}
+
+fn main() -&gt; u64 {
+    let defaults = PoolConfig { shards: 4, batch_kb: 24, retries: 2 };
+    let high_throughput = PoolConfig { retries: 8, ..defaults };
+    let boost = PriorityTier::Interactive :&gt; u64;
+    high_throughput.batch_kb +% high_throughput.retries +% boost
+}
+</code></pre>
+<p>Annotate structs with <code>@derive(Eq, Ord, Hash, Arbitrary)</code> (and enums with <code>@derive(Arbitrary)</code> for property-test generation) to synthesize structural equality, lexicographic ordering, deterministic FNV hashing, and fuzz generators automatically—and use trailing <code>..</code> rest patterns to ignore uninspected fields when destructuring:</p>
+<pre data-file="derive_and_rest_checked.ves" id="derive-example"><code>@derive(Eq, Ord, Hash)
+copy struct EndpointKey {
+    region_id: u64,
+    port: u64,
+    flags: u64,
+}
+
+fn same_port_prefix(a: EndpointKey, b: EndpointKey) -&gt; bool {
+    let EndpointKey { port: pa, .. } = a;
+    let EndpointKey { port: pb, .. } = b;
+    a != b &amp;&amp; pa == pb
+}
+</code></pre>
+<p>For low-level tagged representations, Vesper also supports closed representation enums (<a href="#derive-example"><code>enum Name: repr u64</code></a>) with explicit <a href="#derive-example"><code>@sentinel(value)</code></a> niche variants.</p>
+
 <h2 id="enums">Algebraic enums: unit, tuple, and struct variants</h2>
 <p>An <code>enum</code> unites distinct states under one type, where each variant carries only the data valid in that state—unit variants carry nothing, tuple variants carry positional payloads, and brace variants carry named fields:</p>
 <pre data-file="reading.ves" id="reading-example" data-output="27"><code>copy enum Reading {
@@ -44,7 +80,15 @@ fn main() -&gt; i64 {
     decode(s1)
 }
 </code></pre>
-<p>Whether an enum or generic container is copyable, affine, or linear follows rule <a href="docs/chapter-03.html#rule-K-Adt"><code>[K-Adt]</code></a>: the container inherits the strictest restriction across all of its fields and variants. <code>Option[u64]</code> is <code>copy</code>, <code>Option[ChunkSeq[u8]]</code> is <code>affine</code>, and <code>Option[WriteTxn]</code> is <code>linear</code>.</p>
+<p>Whether an enum or generic container is copyable, affine, or linear follows rule <a href="docs/chapter-03.html#rule-K-Adt"><code>[K-Adt]</code></a>: the container inherits the strictest restriction across all of its fields and variants. <code>Option[u64]</code> is <code>copy</code>, <code>Option[ChunkSeq[u8]]</code> is <code>affine</code>, and <code>Option[WriteTxn]</code> is <code>linear</code>. For C-ABI and wire discriminants without variant payloads, Vesper also supports <a href="interop.html#wire-primitives">scalar value enums</a> (<code>enum WireKind: _</code>) and <a href="interop.html#vsys">zero-padding <code>wire struct</code> records</a>.</p>
+
+<h2 id="sentinel-packed">Zero-overhead niche packing with @sentinel_packed</h2>
+<p>In index-heavy compilers, B-trees, and entity tables, wrapping a 64-bit row ID in <code>Option[u64]</code> normally doubles storage to two words to hold the discriminant tag. Annotating a refined integer type alias with <code>@sentinel_packed</code> instructs the layout engine to store <code>None</code> inside an excluded integer witness—keeping <a href="#sentinel-packed"><code>Option[MemoRow]</code></a> a single 64-bit word with full pattern-matching safety:</p>
+<pre><code><a class="symbol" href="glossary.html#sentinel-packed">@sentinel_packed</a>
+<a class="symbol" href="glossary.html#type">type</a> MemoRow = {
+    v: <a class="symbol" href="glossary.html#integer">u64</a> | v != u64::MAX
+};</code></pre>
+<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>.</p>
 
 <h2 id="methods">Inherent methods and receiver modes</h2>
 <p>Attach methods to a struct or enum inside an <code>impl</code> block. Just like free parameters, the method receiver states its exact access contract: <code>in self</code> reads, <code>inout self</code> mutates in place, and <code>sink self</code> consumes ownership.</p>
@@ -166,4 +210,40 @@ fn scan_first_block(s: String) -&gt; u64 {
     }
 }
 </code></pre>
-<p>Pass SIMD and tiled modules to <a href="cli.html#check"><code>vesper check</code></a> or compile them to native AVX2 / NEON machine code with <a href="cli.html#run"><code>vesper build</code></a>.</p>
+<p>Pass SIMD and tiled modules to <a href="cli.html#check"><code>vesper check</code></a> or compile them to native AVX2 / NEON machine code with <a href="cli.html#run"><code>vesper build</code></a>. Collections of tiled records stored in <code>TiledSeq[T]</code> expose direct field-column operations via value-indexed method arguments—reading or writing one field lane with <code>col_get</code> and <code>col_set</code> (such as <a href="#layouts"><code>tiles.col_get[@weight](i)</code></a>) or loading a contiguous SIMD vector straight from a hot tile column with <code>load_tile_vec</code> across fixed and scalable vector profiles (<code>Baseline128</code>, <code>Avx2</code>, <code>Avx512</code>, <code>Sve2</code>, and <code>Rvv1</code>).</p>
+
+<h2 id="shaped-tensors">Shaped tensors and linear paged KV-cache sessions</h2>
+<p>For machine-learning inference and numerical kernels, <code>Tensor[F32, [QH, D]]</code> and <code>Tensor[Bf16, [KV, D]]</code> encode element precision and symbolic dimension expressions directly in types. Paired with <code>KvCachePool</code>, each active attention sequence is represented by a <code>linear</code> handle (<code>ActiveKvSeq</code>, alongside page-level <code>KvPageLease</code> tokens and <code>KvOomError</code> outcomes) so paged device memory is guaranteed to be released on every normal and error path:</p>
+<pre data-file="shaped_gqa_attention.ves" id="shaped-tensor-example"><code>fn decode_step[QH: dim, KV: dim, D: dim](
+    inout seq: ActiveKvSeq[KV, D],
+    k: Tensor[F32, [KV, D]],
+    v: Tensor[F32, [KV, D]],
+    q: Tensor[F32, [QH, D]],
+) -&gt; Result[Tensor[F32, [QH, D]], KvOomError] eff [Tensor, KvCachePool[KV, D]] {
+    match KvCachePool::append_kv_step(inout seq, Tensor::to_bf16(k), Tensor::to_bf16(v)) {
+        Ok(_) =&gt; Ok(KvCachePool::attend(seq, Tensor::rope(q, KvCachePool::tokens(seq)))),
+        Err(e) =&gt; Err(e),
+    }
+}
+
+fn generate(
+    q: Tensor[F32, [4, 8]],
+    k0: Tensor[F32, [2, 8]],
+    v0: Tensor[F32, [2, 8]],
+    k1: Tensor[F32, [2, 8]],
+    v1: Tensor[F32, [2, 8]],
+) -&gt; Result[Tensor[F32, [4, 8]], KvOomError] eff [Tensor, KvCachePool[2, 8]] {
+    match KvCachePool::begin_sequence(7) {
+        Ok(seq) =&gt; {
+            let first = decode_step(inout seq, k0, v0, q);
+            let second = decode_step(inout seq, k1, v1, q);
+            KvCachePool::release_sequence(sink seq);
+            match first {
+                Ok(_) =&gt; second,
+                Err(e) =&gt; Err(e),
+            }
+        },
+        Err(e) =&gt; Err(e),
+    }
+}
+</code></pre>

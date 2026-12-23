@@ -53,8 +53,88 @@ fn main() -&gt; u64 {
 <ul>
   <li><strong>Cleanup and transactions:</strong> <code>defer</code> runs cleanup on normal returns, loop exits, and unlabeled <code>Fail</code>; <code>errdefer</code> runs rollback only on failure paths (satisfying linear exhaustion checks!); <code>holding</code> scopes automatic resource release; and <code>transact</code> snapshots <code>copy</code> state and restores it if the block raises <code>Fail</code>.</li>
   <li><strong>Pipelines, SIMD, and protocols:</strong> <code>ensure</code> and <code>guard</code> flatten precondition checks; <code>|&gt;</code> and <a href="#sugar-catalog"><code>|?&gt;</code></a> chain value and fallible pipelines; <code>send</code>, <code>recv</code>, and <a href="#sugar-catalog"><code>close</code></a> advance linear Chorus channels by rebinding the local endpoint name; <code>ct_if</code> selects branchlessly; and <code>emplace</code> initializes <code>out</code> structs field by field.</li>
+  <li><strong>Hardware registers, sub-borrows, FIP morphing, and comprehensions:</strong> <code>modify_reg</code> coalesces multiple bit updates on an MMIO register into a single <code>read_for_update</code> and <code>write</code>; <code>focus</code> lends disjoint <code>inout</code> and <code>in</code> struct fields to a helper in one call; <code>morph</code> rewrites a <code>Box</code> node in place under <code>@fip</code>; and stream comprehension tags (<code>count</code>, <code>collect</code>, <code>any</code>, <code>all</code>, <code>sum</code>) fold ranges or <code>inout</code> streams without intermediate heap allocations.</li>
   <li><strong>Proofs:</strong> <code>ghost calc</code> chains checked mathematical equalities and inequalities, while <code>while_verified</code> checks loop invariants and decreasing termination measures.</li>
 </ul>
+<p>This self-contained driver snippet demonstrates how <code>modify_reg</code> coalesces two register bit-mask changes into a single hardware write while <code>focus</code> lends disjoint TX/RX counters mutably alongside a read-only baud divisor:</p>
+<pre data-file="mmio_and_focus_catalog.ves" id="mmio-focus-example" data-output="42"><code>sugar focus: tag {
+    rule (
+        focus{
+            inout $root:ident.{$w1:ident, $w2:ident},
+            in.{$r1:ident} =&gt; $fn_name:ident($arg:expr)
+        }
+    ) =&gt; {
+        $fn_name(inout $root.$w1, inout $root.$w2, in $root.$r1, $arg)
+    }
+}
+
+sugar modify_reg: stmt {
+    rule (
+        modify_reg inout $reg:ident {
+            $(.$method:ident = $val:expr),+
+        };
+    ) =&gt; {
+        {
+            let mut w = $reg.read_for_update();
+            $(w = w.$method($val);)+ $reg.write(w);
+        }
+    }
+}
+
+copy struct RegWord {
+    bits: u64,
+}
+
+impl RegWord {
+    fn set_mask(self, m: u64) -&gt; RegWord {
+        RegWord { bits: self.bits | m }
+    }
+
+    fn clear_mask(self, m: u64) -&gt; RegWord {
+        RegWord { bits: self.bits &amp; (0xffff_ffff_ffff_ffff ^ m) }
+    }
+}
+
+struct Uart {
+    word: RegWord,
+    writes: u64,
+    tx_count: u64,
+    rx_count: u64,
+    baud_div: u64,
+}
+
+impl Uart {
+    fn read_for_update(inout self) -&gt; RegWord {
+        self.word
+    }
+
+    fn write(inout self, w: RegWord) {
+        self.word = w;
+        self.writes = self.writes +% 1;
+    }
+}
+
+fn transfer_step(inout tx: u64, inout rx: u64, in div: u64, frames: u64) {
+    tx = tx +% (frames *% div);
+    rx = rx +% frames;
+}
+
+fn main() -&gt; u64 {
+    let mut uart = Uart {
+        word: RegWord { bits: 0b0001 },
+        writes: 0,
+        tx_count: 0,
+        rx_count: 0,
+        baud_div: 3,
+    };
+    modify_reg inout uart {
+        .set_mask = 0b1010,
+        .clear_mask = 0b0001
+    };
+    focus{ inout uart.{tx_count, rx_count}, in.{baud_div} =&gt; transfer_step(7) };
+    uart.word.bits +% uart.writes +% uart.tx_count +% uart.rx_count +% 3
+}
+</code></pre>
 
 <h2 id="systems">Operating-system, sync, and hardware packages</h2>
 <p>Packages that interact with the host machine gate every call behind an explicit <code>eff [Ffi[...]]</code> capability:</p>

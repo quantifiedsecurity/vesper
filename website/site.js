@@ -40,6 +40,8 @@ const paths = {
   puzzle: 'M12 3a2.5 2.5 0 0 1 2.5 2.5V7H19a2 2 0 0 1 2 2v4.5h-1.5a2.5 2.5 0 0 0 0 5H21V20a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4.5V5.5A2.5 2.5 0 0 1 12 3Z',
   cpu: 'M7 7h10v10H7ZM9 3v4m6-4v4M9 17v4m6-4v4M3 9h4m-4 6h4m10-6h4m-4 6h4',
   compass: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.2 5.8-2.4 6-6 2.4 2.4-6Z',
+  gauge: 'M12 14l4-4M4.9 19.1a10 10 0 1 1 14.2 0M12 4v2M6 8l1.5 1.5M18 8l-1.5 1.5',
+  link: 'M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11.2 4.7M14 11a5 5 0 0 0-7.1 0L4.1 13.8a5 5 0 0 0 7.1 7.1l1.6-1.6',
 };
 
 function icon(name) {
@@ -249,12 +251,13 @@ function button(name, label, text) {
   return btn;
 }
 
-const tokenPattern = /(?<comment>\/\/.*)|(?<string>b?"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|gen|let|mut|const|if|else|match|for|while|loop|break|continue|in|inout|out|sink|uninit|return|yield|from|impl|trait|model|dyn|where|type|struct|enum|region|sugar|rule|macro|quote|use|eff|effect|handle|state|with|mod|linear|affine|copy|ghost|requires|ensures|escrow|reap|tiled|hot|cold|true|false|test)\b)|(?<type>\b(?:[ui]\d+|f32|f64|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?)(?:_?(?:[ui]\d+|f32|f64))?\b)|(?<name>\b[a-z_]\w*\b)/g;
-const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait'], ['model', 'model'], ['const', 'constant'], ['sugar', 'sugar'], ['macro', 'macro']]);
+const tokenPattern = /(?<comment>\/\/.*)|(?<string>r#+"[\s\S]*?"#+|r"(?:[^"\\])*"|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\])')|(?<name>r#[A-Za-z_]\w*)|(?<keyword>\b(?:pub|fn|gen|let|mut|const|if|else|match|for|while|loop|break|continue|in|inout|out|sink|uninit|return|yield|from|impl|trait|model|dyn|where|type|struct|enum|quotient|repr|modulo|clock|alias|capability|measure|emits|wire|extern|sys|nocapture|region|sugar|rule|macro|quote|use|eff|effect|handle|state|with|mod|linear|affine|copy|ghost|requires|ensures|escrow|reap|tiled|hot|cold|true|false|test)\b)|(?<type>\b(?:[ui]\d+|usize|isize|f32|f64|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?)(?:_?(?:[ui]\d+|f32|f64))?\b)|(?<name2>\b[a-z_]\w*\b)/g;
+const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['quotient', 'quotient'], ['effect', 'effect'], ['trait', 'trait'], ['model', 'model'], ['const', 'constant'], ['sugar', 'sugar'], ['macro', 'macro']]);
 function appendTokens(parent, text, link) {
   let cursor = 0;
   for (const token of text.matchAll(tokenPattern)) {
-    const kind = Object.keys(token.groups).find(key => token.groups[key]);
+    const rawKind = Object.keys(token.groups).find(key => token.groups[key]);
+    const kind = rawKind === 'name2' ? 'name' : rawKind;
     const span = element('span', kind, token[0]);
     link?.(span, token, kind);
     parent.append(text.slice(cursor, token.index), span);

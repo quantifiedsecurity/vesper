@@ -1,0 +1,112 @@
+<h1>FFI, wire layouts, and Chorus</h1>
+<p class="lead">Vesper replaces ad-hoc build scripts and ambient C calls with declarative <code>.vsys</code> foreign capability contracts, padding-checked <code>wire struct</code> layouts, multi-target library exports, and Chorus multiparty session protocols.</p>
+
+<h2 id="wire-primitives">Value enums, const arrays, byte strings, and raw identifiers</h2>
+<p>Low-level wire codecs and foreign bindings frequently map exact integer discriminants, fixed-lane headers, raw ASCII tags, and external field names that collide with Vesper keywords:</p>
+<ul>
+  <li><strong>Discriminant value enums (<code>enum Name: _</code>):</strong> Bind named integer discriminants directly without wrapping payloads or runtime conversion helpers.</li>
+  <li><strong>Const-sized array types (<code>[T; N]</code>):</strong> Expand fixed-length homogeneous arrays (including nested matrices <code>[[T; COLS]; ROWS]</code>) from compile-time <code>const</code> bounds.</li>
+  <li><strong>Byte-string literals (<code>b"..."</code>):</strong> Represent fixed ASCII / raw byte sequences directly in source text.</li>
+  <li><strong>Raw identifiers (<code>r#ident</code>):</strong> Let record fields, parameters, and variables match external schema names such as <code>r#type</code> or <code>r#match</code> verbatim.</li>
+</ul>
+<pre data-file="wire_opcode_table.ves" id="wire-primitives-example" data-output="42"><code>const HEADER_LANES: u64 = 3;
+
+enum WireKind: _ {
+    Ping = 4,
+    Data = 18,
+    Close = 20,
+}
+
+fn fold_lanes(r#type: u64, r#match: [u64; HEADER_LANES]) -&gt; u64 {
+    let (a, b, c) = r#match;
+    r#type +% a +% b +% c
+}
+
+fn main() -&gt; u64 {
+    let magic = b"VESP";
+    let tag_len = magic.len();
+    fold_lanes(WireKind::Data, (tag_len, 8, 12))
+}
+</code></pre>
+
+<h2 id="vsys">Declarative .vsys contracts and wire struct layouts</h2>
+<p>In Vesper, calling into C or operating-system libraries never executes arbitrary build scripts or grants hidden ambient authority. Instead, a package includes a pure declarative <code>.vsys</code> descriptor validated by the compiler:</p>
+<pre data-file="codec.vsys" id="vsys-example"><code>sys library Codec (
+    target = "x86_64-unknown-linux-gnu",
+    abi = "sysv64",
+    link = "static",
+    name = "codec",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+    header = "codec/codec.h"
+) {
+    enum Status: u32 { Ok = 0, Full = 7 }
+
+    wire struct FrameHeader {
+        base_offset: i64be,
+        crc: u32be,
+        records: i32be,
+        reserved: ZeroPad[4],
+    }
+
+    linear extern type DecoderHandle;
+
+    fn open_decoder(flags: u32) -&gt; ForeignVal[Option[DecoderHandle]];
+    fn decode_block(
+        in h: DecoderHandle,
+        nocapture in src: CSlice[u8],
+        nocapture out hdr: FrameHeader,
+    ) -&gt; ForeignVal[Status];
+    fn close_decoder(sink h: DecoderHandle) -&gt; ForeignVal[Unit];
+}
+</code></pre>
+<p>Every element of a <code>.vsys</code> contract enforces an explicit boundary invariant:</p>
+<ul>
+  <li><strong>Pinned target ABIs and artifacts:</strong> Each descriptor names an exact target/convention pair (<code>sysv64</code>, <code>aapcs64</code>, <code>darwin64</code>, or <code>win64</code>) and a 64-digit <code>blake3:</code> artifact digest, and surfaces all calls in Vesper under <a href="#vsys-example"><code>eff [Ffi[Codec]]</code></a>—bounded by the package’s <a href="packages.html#manifest"><code>capability_ceiling</code></a>.</li>
+  <li><strong>Zero-implicit-padding <code>wire struct</code>:</strong> Wire records permit fixed-width native scalars, explicit-endian fields (<code>u16be</code>, <code>u32le</code>, <code>i64be</code>), <code>ByteArray[N]</code>, <code>ZeroPad[N]</code>, and nested wire structs. Implicit compiler padding, <code>bool</code> pointees, and recursive layouts are rejected at compile time, and C11 layout probes verify <a href="#vsys"><code>sizeof</code></a>, <a href="#vsys"><code>_Alignof</code></a>, and <a href="#vsys"><code>offsetof</code></a> against the C header.</li>
+  <li><strong>Non-capturing borrows and linear handles:</strong> Slice and pointer borrows require <code>nocapture</code> paired with <code>in</code>, <code>inout</code>, or <code>out</code> (where <code>CSlice[T]</code> lowers to a pointer plus element count, and nullable single pointers use <code>Option[T]</code>). Opaque foreign resources declared as <code>linear extern type</code> must provide a consuming <code>sink</code> finalizer so handles can never leak or suffer double-free bugs.</li>
+</ul>
+
+<h2 id="targets">Library exports, WebAssembly WIT, freestanding, and eBPF</h2>
+<p>Vesper compiles checked modules across host, embedded, kernel, and sandboxed component boundaries:</p>
+<ul>
+  <li><strong>Typed library ABI exports (<a href="cli.html#run"><code>vesper build --lib</code></a>):</strong> Public functions and <code>@export</code> directives generate a stable C/native library ABI alongside machine-readable interface descriptors (<a href="#targets"><code>--interface</code></a>) and safe wrapper bindings (<a href="#targets"><code>--rust-binding</code></a>).</li>
+  <li><strong>WebAssembly and WIT components:</strong> Compiles bare core WebAssembly modules (such as the zero-import browser compiler powering this site!) as well as canonical-ABI WebAssembly Component Model worlds with typed WIT interfaces and WASI sandboxing.</li>
+  <li><strong>Freestanding, <code>.vasm</code>, and verified eBPF:</strong> Emits freestanding bare-metal ELF images (such as <a href="#targets"><code>riscv64imac-unknown-none-elf</code></a> and <a href="#targets"><code>aarch64-unknown-none</code></a>), checks low-level <code>.vasm</code> assembly blocks, and compiles verified eBPF packet/tracing programs with acyclic BTF and CO-RE relocation checks.</li>
+  <li><strong>Checked GPU shaders and work graphs:</strong> Top-level <code>@hlsl_sm69(...)</code> and <code>@work_graph_pso(...)</code> declarations validate compute shader entry points, root-record layouts, and pipeline state bindings alongside dimension-checked <code>Tensor</code> host code.</li>
+  <li><strong>Deterministic wire grammars:</strong> The toolchain’s canonical grammar engine (<a href="cli.html#verify"><code>vesper-grammar</code></a>) validates and encodes bounded ULEB128 frames, disjoint-FIRST choices, explicit-presence Protobuf, DER, Cap’n Proto, and Arrow IPC column buffers without allocation hazards or backtracking blowups.</li>
+</ul>
+
+<h2 id="chorus">Chorus choreographies and linear session projection</h2>
+<p>Distributed protocols fail when two endpoints drift out of lockstep—one side awaits an acknowledgment while its peer sends a second payload or closes early. Vesper’s <strong>Chorus</strong> subsystem specifies multi-role interactions as a single global choreography (messages <a href="#chorus"><code>Leader -&gt; Follower: Propose(Batch);</code></a>, guarded choices, and recursive loops <a href="#chorus"><code>rec Loop { ... }</code></a>), checks asynchronous FIFO freedom from deadlocks and orphan messages, and projects each participant’s local endpoint into a <code>linear</code> session typestate chain (<a href="#chorus"><code>Send</code></a>, <a href="#chorus"><code>Recv</code></a>, <a href="#chorus"><code>Select</code></a>, <a href="#chorus"><code>Offer</code></a>, and <a href="#chorus"><code>End</code></a>).</p>
+<p>Because every protocol step consumes the current <code>linear</code> endpoint handle with <code>sink</code> and returns the next state in the projection, out-of-order sends, skipped quorum waits, and unclosed sessions are compile-time type errors. Run this projected two-phase quorum session directly in the browser:</p>
+<pre data-file="linear_session_duality.ves" id="chorus-session-example" data-output="42"><code>linear struct SendProposal {
+    term: u64,
+}
+
+linear struct AwaitQuorum {
+    term: u64,
+    digest: u64,
+}
+
+copy struct SessionClosed {
+    committed_digest: u64,
+}
+
+fn send_propose(sink ch: SendProposal, payload: u64) -&gt; AwaitQuorum {
+    let SendProposal { term } = ch;
+    AwaitQuorum { term, digest: term +% payload }
+}
+
+fn recv_quorum_ack(sink ch: AwaitQuorum, votes: u64) -&gt; SessionClosed {
+    let AwaitQuorum { term: _, digest } = ch;
+    SessionClosed { committed_digest: digest +% votes }
+}
+
+fn main() -&gt; u64 {
+    let leader_ep = SendProposal { term: 7 };
+    let pending = send_propose(sink leader_ep, 32);
+    let done = recv_quorum_ack(sink pending, 3);
+    done.committed_digest
+}
+</code></pre>
+<p>Alongside linear session endpoints, Chorus models linear RDMA memory-registration leases (where source buffers remain immutable until completion confirmation) and SimPulse deterministic network simulation across packet loss, reordering, duplication, and crash-recovery schedules.</p>

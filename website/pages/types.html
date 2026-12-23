@@ -130,3 +130,91 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 <p>The string <a href="#utf8-example"><code>"Vesper "</code></a> contributes seven 1-byte ASCII characters and <a href="#utf8-example"><code>U+2728</code></a> contributes one 3-byte UTF-8 sequence: 8 Unicode scalars across 10 bytes, encoding <code>810</code>.</p>
+
+<h2 id="raw-strings">Raw string literals and byte strings</h2>
+<p>When embedding regular expressions, TOML/JSON test fixtures, file paths, or GPU shader text, prefix a string with <code>r#"..."#</code> (or <code>r"..."</code>) so backslashes and inner quotes are preserved verbatim without escape sequences. For fixed ASCII wire tags and magic headers, prefix a literal with <code>b"..."</code> to construct a raw byte sequence:</p>
+<pre data-file="raw_and_byte_strings.ves" id="raw-strings-example" data-output="42"><code>const HEADER_MAGIC_LEN: u64 = 4;
+
+fn main() -&gt; u64 {
+    let route_regex = r#"^/api/v[0-9]+/"items"$"#;
+    let wire_tag = b"VESP";
+    if wire_tag.len() == HEADER_MAGIC_LEN {
+        route_regex.len() +% 20
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="wide-and-chars">128-bit integers, character and byte literals, and wrapping updates</h2>
+<p>For cryptographic digests, UUIDs, high-resolution timestamps, and cent-accurate ledgers that exceed 64 bits, <code>u128</code> and <code>i128</code> support full 128-bit literals, 128-bit constant and literal <code>match</code> arms, and lossless promotion via <code>widen_u128</code> and <code>widen_i128</code>. Single-quoted character literals (such as <code>'*'</code>) produce Unicode scalar values (<code>u32</code>), while <code>b'0'</code> produces a single ASCII byte (<code>u8</code>). Pair them with wrapping shifts (<code>&lt;&lt;%</code>, <code>&gt;&gt;%</code>) and wrapping compound assignments (<code>+%=</code>, <code>-%=</code>, <code>*%=</code>) for allocation-free state accumulators:</p>
+<pre data-file="wide_and_char_ops.ves" id="wide-chars-example" data-output="42"><code>const TWO_POW_64: u128 = 0x0000_0000_0000_0001_0000_0000_0000_0000;
+const NIBBLE_SHIFT: u32 = 4;
+
+fn hex_value(ch: u8) -&gt; u64 {
+    if ch &gt;= b'0' &amp;&amp; ch &lt;= b'9' {
+        (ch -% b'0') :&gt; u64
+    } else if ch &gt;= b'a' &amp;&amp; ch &lt;= b'f' {
+        ((ch -% b'a') :&gt; u64) +% 10
+    } else {
+        0
+    }
+}
+
+fn classify_epoch(ticks: u128) -&gt; u64 {
+    match ticks {
+        0 =&gt; 0,
+        18446744073709551616 =&gt; 40,
+        _ =&gt; 2,
+    }
+}
+
+fn main() -&gt; u64 {
+    let star_code: u32 = '*';
+    let mut byte_acc: u64 = 0;
+    byte_acc +%= (hex_value(b'2') &lt;&lt;% NIBBLE_SHIFT);
+    byte_acc +%= hex_value(b'a');
+
+    let crossed = widen_u128(18446744073709551615_u64) +% 1;
+    if (star_code :&gt; u64) == byte_acc &amp;&amp; crossed == TWO_POW_64 {
+        classify_epoch(crossed) +% classify_epoch(1)
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="floats">IEEE-754 floating-point math, exact conversions, and bit casts</h2>
+<p><code>f32</code> (binary32, 24-bit significand) and <code>f64</code> (binary64, 53-bit significand) follow deterministic IEEE-754 round-to-nearest-even semantics across the evaluator, native JIT, and Lean 4 proof extractor. At $2^{24} = 16\,777\,216$, adjacent <code>f32</code> numbers are spaced by $2.0$ so adding $1.0$ rounds back to the start, whereas <code>f64</code> resolves unit increments cleanly up to $2^{53}$:</p>
+<pre data-file="ieee754_precision.ves" id="ieee754-example" data-output="42"><code>fn absorbs_unit_f32(x: f32) -&gt; bool {
+    x + 1.0f32 == x
+}
+
+fn absorbs_unit_f64(x: f64) -&gt; bool {
+    x + 1.0 == x
+}
+
+fn main() -&gt; i64 {
+    let boundary_32: f32 = 16777216.0f32;
+    let boundary_64: f64 = 16777216.0;
+    let scaled: f64 = (2.5 * 16.0) + 2.0;
+    if absorbs_unit_f32(boundary_32) &amp;&amp; !absorbs_unit_f64(boundary_64) &amp;&amp; scaled == 42.0 {
+        42
+    } else {
+        0
+    }
+}
+</code></pre>
+<p>Because an arbitrary 64-bit integer cannot fit losslessly inside a 53-bit significand, Vesper separates exact float widening from rounding, clamping, and raw bit reinterpretation:</p>
+<ul>
+  <li><strong>Exact vs. rounding conversions:</strong> <code>widen_f32</code> accepts integers up to 16/24 bits and <code>widen_f64</code> accepts <code>f32</code> or integers up to 32/53 bits—rejecting <code>i64</code> or <code>u64</code> at compile time unless you explicitly choose ties-to-even rounding with <code>nearest_f32</code> or <code>nearest_f64</code>.</li>
+  <li><strong>Math, clamping, and IEEE bit patterns:</strong> Built-in intrinsics provide <code>sqrt</code>, <code>abs</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>, <code>trunc</code>, and fused multiply-add <code>fma(a, b, c)</code>; <code>saturating_i64</code> and <code>saturating_u64</code> clamp float-to-integer conversions safely; and <code>to_bits_f32</code> / <code>to_bits_f64</code> (or <code>.to_bits()</code>) pair with <code>f32::from_bits</code> / <code>f64::from_bits</code> for bit-level inspection:</li>
+</ul>
+<pre data-file="float_intrinsics_checked.ves" id="float-intrinsics-example"><code>fn quantize_signal(gain_i32: i32) -&gt; i64 {
+    let exact_gain: f64 = widen_f64(gain_i32);
+    let fused: f64 = fma(2.5, exact_gain, sqrt(4.0));
+    let raw_word: u64 = to_bits_f64(fused);
+    let restored: f64 = f64::from_bits(raw_word);
+    saturating_i64(restored)
+}
+</code></pre>

@@ -409,3 +409,351 @@ fn main() -&gt; u64 {
     }
 }
 </code></pre>
+
+<h2 id="compactor">6. Two-generation arena compactor: multi-region polymorphism + grades + match inout</h2>
+<p>Garbage-free compilers, message brokers, and query engines often allocate bursty scratch structures in a young arena, update live records in place without copying, discard dead scratch allocations via LIFO checkpoints, and evacuate only surviving records into a long-lived generation under a strict allocation cap.</p>
+<p>Here we synthesize <strong><code>match inout</code> in-place enum mutation</strong>, <strong>LIFO <code>region</code> checkpoints</strong>, <strong>multi-region polymorphism</strong> (<a href="#compactor-synthesis-example"><code>[nursery: Region, tenured: Region]</code></a>), and a <strong>quantitative region grade</strong> (<a href="#compactor-synthesis-example"><code>tenured: Region @ &lt;= 1</code></a>) that proves evacuation performs at most one tenured allocation:</p>
+<pre data-file="arena_compactor.ves" id="compactor-synthesis-example" data-output="42"><code>enum SlotEntry {
+    Tombstone,
+    Live {
+        key: u64,
+        score: u64,
+    },
+}
+
+copy struct TenuredRecord {
+    key: u64,
+    score: u64,
+}
+
+fn age_entry(inout entry: SlotEntry, bonus: u64) {
+    match inout entry {
+        SlotEntry::Tombstone =&gt; {},
+        SlotEntry::Live { key: _, score } =&gt; {
+            score = score +% bonus;
+        },
+    }
+}
+
+fn evacuate[nursery: Region, tenured: Region](
+    src_box: RegionBox[nursery, TenuredRecord],
+) -&gt; RegionBox[tenured, TenuredRecord] eff [nursery: Region, tenured: Region @&lt;= 1] {
+    let rec = nursery.get(src_box);
+    tenured.box(rec)
+}
+
+fn main() -&gt; u64 {
+    let mut slot = SlotEntry::Live { key: 10, score: 24 };
+    age_entry(inout slot, 8);
+
+    region old_gen(256) {
+        let survivor = region young_gen(128) {
+            let mark = young_gen.checkpoint();
+            let _dead = young_gen.box(TenuredRecord { key: 99, score: 999 });
+            young_gen.rewind(sink mark);
+
+            let live_rec = match slot {
+                SlotEntry::Tombstone =&gt; TenuredRecord { key: 0, score: 0 },
+                SlotEntry::Live { key, score } =&gt; TenuredRecord { key, score },
+            };
+            let staged = young_gen.box(live_rec);
+            evacuate[young_gen: Region, old_gen: Region](staged)
+        };
+        let promoted = old_gen.get(survivor);
+        promoted.key +% promoted.score
+    }
+}
+</code></pre>
+
+<h2 id="meter-bus">7. Representation-independent metered event bus: quotients + row polymorphism + ConstTime</h2>
+<p>Our seventh architecture synthesizes five verification and abstraction mechanisms into one telemetry pipeline: a <strong><code>copy quotient</code> rollup</strong> whose <code>@respects</code> proofs guarantee internal shard resharding can never alter reported totals, an <strong><code>effect alias</code></strong>, a <strong>row-polymorphic <code>[e: eff]</code> batch forwarder</strong>, an exact <strong><code>ConstTime @ == 1</code> branch-balanced saturator</strong>, and a <strong>stateful <code>Emit[u64]</code> push-stream handler</strong>:</p>
+<pre data-file="verified_meter_bus.ves" id="meter-bus-synthesis-example" data-output="42"><code>linear effect Emit[T] {
+    fn emit(sample: T);
+}
+
+effect alias BusRow = [Emit[u64]];
+
+copy struct ShardRepr {
+    total: u64,
+    shard_slots: u64,
+}
+
+fn same_total(in a: ShardRepr, in b: ShardRepr) -&gt; bool {
+    a.total == b.total
+}
+
+copy quotient MeterRollup = repr ShardRepr modulo same_total {
+    @respects pub fn new(slots: u64) -&gt; MeterRollup {
+        MeterRollup { repr: ShardRepr { total: 0, shard_slots: slots } }
+    }
+
+    @respects pub fn absorb(inout self, delta: u64) {
+        self.repr.total = self.repr.total +% delta;
+    }
+
+    @respects pub fn reshard(inout self) {
+        self.repr.shard_slots = self.repr.shard_slots *% 2;
+    }
+
+    @respects pub fn read_total(in self) -&gt; u64 {
+        self.repr.total
+    }
+}
+
+fn ct_cap(over: bool, raw: u64, ceiling: u64) -&gt; u64 eff [ConstTime @== 1] {
+    if over { ceiling +% 0 } else { raw +% 0 }
+}
+
+fn forward_batch[e: eff](a: u64, b: u64, sink_fn: fn(u64) eff [e]) eff [e] {
+    sink_fn(a);
+    sink_fn(b);
+}
+
+fn emit_one(v: u64) eff [BusRow] {
+    Emit::emit(v);
+}
+
+fn main() -&gt; u64 {
+    let mut rollup = handle Emit[u64] state m = MeterRollup::new(4) in {
+        let s1 = ct_cap(false, 17, 25);
+        let s2 = ct_cap(true, 99, 25);
+        forward_batch[eff [Emit[u64]]](s1, s2, |x| emit_one(x))
+    } with {
+        return (_, final_m) =&gt; final_m,
+        emit(v, cur, resume) =&gt; {
+            let mut next = cur;
+            next.absorb(v);
+            resume((), next)
+        },
+    };
+    rollup.reshard();
+    rollup.read_total()
+}
+</code></pre>
+
+<h2 id="policy-gate">8. Verified realtime command gate: let ... else + struct updates + ghost witnesses + @must_inspect</h2>
+<p>Our eighth architecture brings together six ergonomic and safety features for a hard-realtime control gate: <strong>functional struct update syntax</strong> (<a href="#policy-gate-example"><code>..defaults</code></a>), a <strong>typed <code>u8</code> value enum</strong>, <strong>refutable <code>let ... else</code> header extraction</strong>, a <strong><code>// @verify requires</code> contract</strong>, <strong>zero-byte <code>ghost fn</code> / <code>let ghost</code> proof witnesses</strong>, and <strong><code>@must_inspect</code> + <code>@realtime</code></strong> function auditing:</p>
+<pre data-file="verified_policy_gate.ves" id="policy-gate-example" data-output="42"><code>copy struct Policy {
+    min_cmd: i64,
+    quota: i64,
+}
+
+enum Tier: u8 {
+    Standard = 2_u8,
+    Elevated = 20_u8,
+}
+
+ghost fn witness_delta(cmd: i64, floor: i64) -&gt; i64 {
+    cmd -% floor
+}
+
+// @verify requires policy.min_cmd &lt;= policy.quota
+@must_inspect
+@realtime fn evaluate_gate(header: Option[i64], policy: Policy) -&gt; Result[i64, i64] {
+    let Option::Some(cmd) = header else {
+        return Result::Err(-1);
+    };
+    if cmd &lt; policy.min_cmd || cmd &gt; policy.quota {
+        return Result::Err(-2);
+    }
+    let ghost _margin = witness_delta(cmd, policy.min_cmd);
+    Result::Ok(cmd +% (Tier::Elevated :&gt; i64) +% 2)
+}
+
+fn main() -&gt; i64 {
+    let defaults = Policy { min_cmd: 5, quota: 10 };
+    let tuned = Policy { quota: 25, ..defaults };
+    let bad = match evaluate_gate(Option::Some(99), tuned) {
+        Result::Ok(_) =&gt; 0,
+        Result::Err(e) =&gt; e,
+    };
+    let good = match evaluate_gate(Option::Some(22), tuned) {
+        Result::Ok(v) =&gt; v,
+        Result::Err(_) =&gt; 0,
+    };
+    good +% bad
+}
+</code></pre>
+
+<h2 id="batch-settlement">9. Abort-safe linear ticket ledger: linear ChunkSeq + E0402 total indexing + byte literals + u128</h2>
+<p>Our ninth architecture synthesizes six ownership and numeric mechanisms into a financial batch-settlement engine: a <strong><code>linear</code> <code>ChunkSeq[SettlementTicket]</code> queue</strong> drained via <code>pop</code> and closed via <code>ChunkSeq::finish</code>, <strong><code>E0402</code>-safe total indexing</strong> (<code>accounts[? idx] ?? 0</code> + <code>try_set</code> so no abortable failure edge can ever cross the live linear queue!), <strong>ASCII byte-literal hex decoding</strong> (<code>b'0'</code>, <code>b'a'</code>) with <strong>wrapping shift and compound updates</strong> (<code>&lt;&lt;%</code>, <code>+%=</code>), a <strong>128-bit <code>u128</code> audit total</strong> (<code>widen_u128</code>), and <strong>post-drain in-place element borrowing</strong> (<code>inout accounts[0]</code>):</p>
+<pre data-file="linear_batch_settlement.ves" id="batch-settlement-example" data-output="42"><code>const HEX_SHIFT: u32 = 4;
+
+linear struct SettlementTicket {
+    acct: u64,
+    hi_hex: u8,
+    lo_hex: u8,
+}
+
+fn hex_digit(b: u8) -&gt; u64 {
+    if b &gt;= b'0' &amp;&amp; b &lt;= b'9' {
+        (b -% b'0') :&gt; u64
+    } else if b &gt;= b'a' &amp;&amp; b &lt;= b'f' {
+        ((b -% b'a') :&gt; u64) +% 10
+    } else if b &gt;= b'A' &amp;&amp; b &lt;= b'F' {
+        ((b -% b'A') :&gt; u64) +% 10
+    } else {
+        0
+    }
+}
+
+fn decode_ticket(sink t: SettlementTicket) -&gt; (u64, u64) {
+    let SettlementTicket { acct, hi_hex, lo_hex } = t;
+    let mut cents: u64 = 0;
+    cents +%= (hex_digit(hi_hex) &lt;&lt;% HEX_SHIFT);
+    cents +%= hex_digit(lo_hex);
+    (acct, cents)
+}
+
+fn credit_total(inout accounts: ChunkSeq[u64], idx: u64, delta: u64) {
+    let prev = accounts[? idx] ?? 0;
+    let _ = accounts.try_set(idx, prev +% delta);
+}
+
+fn drain_settlement(
+    sink batch: ChunkSeq[SettlementTicket],
+    inout accounts: ChunkSeq[u64],
+    audit_sum: u128,
+) -&gt; u128 eff [Fail[RuntimeError]] {
+    let mut queue = batch;
+    match queue.pop() {
+        Option::Some(ticket) =&gt; {
+            let (idx, cents) = decode_ticket(sink ticket);
+            credit_total(inout accounts, idx, cents);
+            drain_settlement(sink queue, inout accounts, audit_sum +% widen_u128(cents))
+        },
+        Option::None =&gt; {
+            ChunkSeq::finish(sink queue);
+            audit_sum
+        },
+    }
+}
+
+fn apply_rebate(inout slot: u64, bonus: u64) {
+    slot +%= bonus;
+}
+
+fn main() -&gt; u64 {
+    handle Fail[RuntimeError] in {
+        let mut accounts = ChunkSeq::new[u64]();
+        accounts.push(0);
+        accounts.push(0);
+
+        let mut batch = ChunkSeq::new[SettlementTicket]();
+        batch.push(SettlementTicket { acct: 0, hi_hex: b'1', lo_hex: b'0' });
+        batch.push(SettlementTicket { acct: 1, hi_hex: b'1', lo_hex: b'8' });
+
+        let total_128 = drain_settlement(sink batch, inout accounts, 0);
+        apply_rebate(inout accounts[0], 2);
+        if total_128 == 40 {
+            accounts[0] +% accounts[1]
+        } else {
+            0
+        }
+    } with {
+        return ok =&gt; ok,
+        raise(_, _) =&gt; 0,
+    }
+}
+</code></pre>
+
+<h2 id="hygienic-driver">10. Zero-allocation NIC peripheral driver: tag + stmt + expr sugar + Kleene repetitions + @fip</h2>
+<p>Our tenth architecture unites all three hygienic <code>sugar</code> syntactic categories with compile-time allocation proofs in one hardware-driver pipeline: a <strong><code>tag</code> bitfield packer</strong> using zero-or-more Kleene repetition (<code>$(...),*</code>), a <strong><code>stmt</code> register modifier</strong> (<code>modify_reg</code>) coalescing multiple bit updates into one MMIO bus write via <code>$(...),+</code>, and an <strong><code>expr</code> box transformer</strong> (<code>morph</code>) capturing a <code>$box_place:place</code> hole so <strong><code>@fip</code></strong> proves zero heap allocations when stamping DMA ring descriptors:</p>
+<pre data-file="hygienic_hardware_driver.ves" id="hygienic-driver-example" data-output="42"><code>sugar pack_reg: tag {
+    rule (pack_reg{ $($field:ident: $shift:expr = $val:expr),* }) =&gt; {
+        {
+            let mut acc: u64 = 0;
+            $(acc = acc | (($val) &lt;&lt; $shift);)* acc
+        }
+    }
+}
+
+sugar modify_reg: stmt {
+    rule (
+        modify_reg inout $dev:ident {
+            $(.$op:ident = $mask:expr),+
+        };
+    ) =&gt; {
+        {
+            let mut cur = $dev.read_for_update();
+            $(cur = cur.$op($mask);)+ $dev.write(cur);
+        }
+    }
+}
+
+sugar morph: expr {
+    rule (
+        morph sink $box_place:place {
+            $($pat:pat =&gt; $rhs:expr),+
+        }
+    ) =&gt; {
+        {
+            let Box(v) = $box_place;
+            Box::new(
+                match v {
+                    $($pat =&gt; $rhs),+
+                }
+            )
+        }
+    }
+}
+
+copy struct CtrlWord {
+    bits: u64,
+}
+
+impl CtrlWord {
+    fn enable(self, mask: u64) -&gt; CtrlWord {
+        CtrlWord { bits: self.bits | mask }
+    }
+
+    fn clear(self, mask: u64) -&gt; CtrlWord {
+        CtrlWord { bits: self.bits &amp; (0xffff_ffff_ffff_ffff ^ mask) }
+    }
+}
+
+struct NicRegs {
+    ctrl: CtrlWord,
+    mmio_writes: u64,
+}
+
+impl NicRegs {
+    fn read_for_update(inout self) -&gt; CtrlWord {
+        self.ctrl
+    }
+
+    fn write(inout self, next: CtrlWord) {
+        self.ctrl = next;
+        self.mmio_writes = self.mmio_writes +% 1;
+    }
+}
+
+enum Descriptor {
+    Queued(u64),
+    Dispatched(u64),
+}
+
+@fip
+fn stamp_descriptor(sink desc: Box[Descriptor], ctrl_bits: u64) -&gt; Box[Descriptor] {
+    morph sink desc {
+        Descriptor::Queued(len) =&gt; Descriptor::Dispatched(len +% ctrl_bits),
+        Descriptor::Dispatched(v) =&gt; Descriptor::Dispatched(v)
+    }
+}
+
+fn main() -&gt; u64 {
+    let boot = pack_reg{ rx_en: 1 = 1, irq_en: 0 = 1 };
+    let mut nic = NicRegs { ctrl: CtrlWord { bits: boot }, mmio_writes: 0 };
+    modify_reg inout nic {
+        .enable = 8,
+        .clear = 1
+    };
+    let rx_ring = Box::new(Descriptor::Queued(31));
+    let Box(finished) = stamp_descriptor(sink rx_ring, nic.ctrl.bits);
+    let payload = match finished {
+        Descriptor::Queued(n) =&gt; n,
+        Descriptor::Dispatched(n) =&gt; n,
+    };
+    payload +% nic.mmio_writes
+}
+</code></pre>

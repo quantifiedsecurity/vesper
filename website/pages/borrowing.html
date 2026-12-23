@@ -131,3 +131,63 @@ fn main() -&gt; u64 {
     decode_length(in frame.as_slice())
 }
 </code></pre>
+
+<h2 id="element-borrows">In-place element borrows and slice-interval kernels</h2>
+<p>Just as field projections lend a single struct field, indexing an owned sequence at a call site with <code>inout seq[i]</code> lends that individual slot mutably in place while locking the surrounding container against reallocation for the duration of the call:</p>
+<pre data-file="inout_seq_element.ves" id="element-inout-example" data-output="42"><code>fn apply_delta(inout slot: u64, delta: u64) {
+    slot +%= delta;
+}
+
+fn update_first_bucket() -&gt; u64 eff [Fail[RuntimeError]] {
+    let mut buckets = ChunkSeq::new[u64]();
+    buckets.push(10);
+    buckets.push(20);
+    apply_delta(inout buckets[0], 12);
+    buckets[0] +% buckets[1]
+}
+
+fn main() -&gt; u64 {
+    handle Fail[RuntimeError] in {
+        update_first_bucket()
+    } with {
+        return total =&gt; total,
+        raise(_, _) =&gt; 0,
+    }
+}
+</code></pre>
+<p>Byte sequences and slice intervals (<code>buf[lo..hi]</code>) also provide allocation-free bulk and protocol primitives—including <code>find_byte</code>, <code>eq_ignore_ascii_case</code>, <code>copy_within</code>, <code>fill_range</code>, and 16-bit big-endian checksum folding (<code>sum_be16</code>)—without copying sub-slices into temporary buffers.</p>
+
+<h2 id="linear-sequences">Linear element containers and checked teardown</h2>
+<p>When you push a <code>linear</code> value such as an open ticket or hardware lease into <code>ChunkSeq[T]</code>, the sequence itself becomes <code>linear</code>: letting a non-empty container go out of scope would silently abandon every unredeemed element inside it. Drain elements one by one with <code>pop</code>, consume each item, and retire the empty container explicitly with <code>ChunkSeq::finish</code>:</p>
+<pre data-file="linear_chunkseq_drain.ves" id="linear-seq-example" data-output="42"><code>linear struct Ticket {
+    credits: u64,
+}
+
+fn redeem(sink t: Ticket) -&gt; u64 {
+    let Ticket { credits } = t;
+    credits
+}
+
+fn drain_all(sink s: ChunkSeq[Ticket], acc: u64) -&gt; u64 eff [Fail[RuntimeError]] {
+    let mut pending = s;
+    match pending.pop() {
+        Option::Some(t) =&gt; drain_all(sink pending, acc +% redeem(sink t)),
+        Option::None =&gt; {
+            ChunkSeq::finish(sink pending);
+            acc
+        },
+    }
+}
+
+fn main() -&gt; u64 {
+    handle Fail[RuntimeError] in {
+        let mut batch = ChunkSeq::new[Ticket]();
+        batch.push(Ticket { credits: 19 });
+        batch.push(Ticket { credits: 23 });
+        drain_all(sink batch, 0)
+    } with {
+        return settled =&gt; settled,
+        raise(_, _) =&gt; 0,
+    }
+}
+</code></pre>
