@@ -776,8 +776,12 @@ def regionHandles := ["RegionBox", "RegionRef", "RegionSlice", "RegionSeq", "Slo
 def scalarTypes := ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
   "i128", "u128", "f32", "f64", "bool", "Unit", "Never"]
 
+-- The built-in handles that never leave their thread: the region handles and
+-- the append buffer.
+def pinnedHandles := regionHandles ++ ["AppendBuffer"]
+
 def builtin (name : String) : UInt64 :=
-  if regionHandles.contains name then layout.external ||| layout.pinned
+  if pinnedHandles.contains name then layout.external ||| layout.pinned
   else if (scalarTypes ++ ["Option", "Result"]).contains name then 0
   else if ["String", "ChunkSeq", "Box"].contains name then layout.owned
   else layout.external

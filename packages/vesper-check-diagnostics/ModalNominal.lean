@@ -59,7 +59,7 @@ theorem nominal_value
   cases built : indexed adts aliases graph <;> cases hit <;>
     simp [built, row] at selected <;>
     simp [Vesper.nominal, absent, owned, built, selected, Id.run, pure, row,
-      emittedIndex, apply_name, graph_word, builtin, region_class, scalar_class]
+      emittedIndex, apply_name, graph_word, builtin, pinnedHandles, region_class, scalar_class]
   repeat' first | rfl | split
   all_goals grind
 
