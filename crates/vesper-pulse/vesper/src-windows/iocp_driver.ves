@@ -18,11 +18,13 @@
 //
 // A request's buffer and kernel structures are one heap block the driver owns
 // until its packet is dequeued. Packets are matched against the driver's own
-// blocks, so a stray packet is an error and is never dereferenced. A handle
-// can be bound to one port for life: a value some driver of this process
-// bound before is rebound with `FileReplaceCompletionInformation`, and a
-// handle that another port owns and no driver bound is refused.
+// blocks, so a stray packet is an error and is never dereferenced, and one the
+// request at that block does not wait for is dropped (`iocp_packet`). A handle
+// can be bound to one port for life: a value some driver of this process bound
+// before is rebound with `FileReplaceCompletionInformation`, and a handle that
+// another port owns and no driver bound is refused.
 use self::{Operation, RequestId};
+use self::iocp_packet::{KEY_KERNEL, iocp_packet_matches, iocp_posted_key};
 use self::iocp_policy::{
     BIND_ASSOCIATED,
     BIND_ASSUME_OWNED,
@@ -131,12 +133,13 @@ const INVALID_HANDLE: u64 = 0 -% 1;
 const INFINITE: u32 = 4294967295;
 const BATCH: u32 = 64;
 const ENTRY_BYTES: u64 = 32;
+const ENTRY_KEY: u64 = 0;
 const ENTRY_OVERLAPPED: u64 = 8;
+// The `Internal` word of an `OVERLAPPED` while its operation is in flight.
+const STATUS_PENDING: u64 = 259;
 const WORD_BYTES: u64 = 8;
 // The largest transfer one `ReadFile` or `WriteFile` can ask for.
 const DWORD_MAX: u64 = 4294967295;
-const KEY_KERNEL: u64 = 1;
-const KEY_POSTED: u64 = 2;
 
 // A request's block: its `OVERLAPPED`, its `AFD_POLL_INFO` with one handle,
 // then its buffer.
@@ -244,7 +247,8 @@ const JOB_PORT: u64 = 88;
 const JOB_EVENT: u64 = 96;
 const JOB_OK: u64 = 104;
 const JOB_VALUE: u64 = 112;
-const JOB_BYTES: u64 = 120;
+const JOB_KEY: u64 = 120;
+const JOB_BYTES: u64 = 128;
 
 // A finished request and where its buffer lies in the poll's data.
 pub copy struct IoCompletion {
@@ -1195,7 +1199,8 @@ fn offload_entry(job: u64) -> u32 eff [Ffi[PulseSys]] {
         // The result is written before its packet, so a poll always finds it.
         write_word(job +% JOB_OK, if outcome.ok { 1 } else { 0 });
         write_word(job +% JOB_VALUE, outcome.value);
-        let _ = PulseSys::PostQueuedCompletionStatus(port, 0, KEY_POSTED, overlapped);
+        let key = read_word(job +% JOB_KEY);
+        let _ = PulseSys::PostQueuedCompletionStatus(port, 0, key, overlapped);
     }
     0
 }
@@ -1252,6 +1257,7 @@ fn offload(inout d: IocpDriver, r: IocpRequest) -> Result[u64, u32] eff [Ffi[Pul
     write_word(o.job +% JOB_READ, if reading(r.op) { 1 } else { 0 });
     write_word(o.job +% JOB_OFFSET, r.offset);
     write_word(o.job +% JOB_OVERLAPPED, r.block);
+    write_word(o.job +% JOB_KEY, iocp_posted_key(r.id.bits));
     let _ = PulseSys::SetEvent(read_word(o.job +% JOB_EVENT));
     Result::Ok(index)
 }
@@ -1266,8 +1272,9 @@ fn let_go(in d: IocpDriver, r: IocpRequest) eff [Ffi[PulseSys]] {
     }
 }
 
-fn post(in d: IocpDriver, block: u64) -> u32 eff [Ffi[PulseSys]] {
-    let (rc, error) = PulseSys::PostQueuedCompletionStatus(d.port, 0, KEY_POSTED, block);
+fn post(in d: IocpDriver, id: RequestId, block: u64) -> u32 eff [Ffi[PulseSys]] {
+    let key = iocp_posted_key(id.bits);
+    let (rc, error) = PulseSys::PostQueuedCompletionStatus(d.port, 0, key, block);
     if rc == 0 { error } else { 0 }
 }
 
@@ -1425,7 +1432,7 @@ pub fn iocp_driver_submit(
     }
     d.requests.push(next);
     if next.state == STATE_POSTED {
-        let error = post(in d, block);
+        let error = post(in d, id, block);
         if error != 0 {
             // No packet is queued and the operation already finished.
             let _popped = d.requests.pop();
@@ -1530,6 +1537,7 @@ fn socket_ready(inout d: IocpDriver, r: IocpRequest) -> Option[Outcome] eff [Ffi
 // Turn the packet for `block` into a completion: 0, or the driver error.
 fn complete(
     inout d: IocpDriver,
+    key: u64,
     block: u64,
     inout completions: ChunkSeq[IoCompletion],
     inout data: ChunkSeq[u8],
@@ -1539,6 +1547,14 @@ fn complete(
         return io_error_foreign_packet();
     }
     let r = request_at(in d, i);
+    // A packet the request does not wait for is dropped. Windows queues one for
+    // a read that fails at once with `ERROR_MORE_DATA`, a result the driver
+    // also posts itself.
+    let expects_kernel = r.state == STATE_KERNEL || r.state == STATE_SOCKET;
+    let still_pending = r.state == STATE_KERNEL && read_word(r.block) == STATUS_PENDING;
+    if !iocp_packet_matches(key, expects_kernel, r.id.bits, still_pending) {
+        return 0;
+    }
     if r.state == STATE_SOCKET {
         match socket_ready(inout d, r) {
             Option::Some(outcome) => finish(inout d, i, outcome, inout completions, inout data),
@@ -1710,14 +1726,17 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
             error = port_error;
             break;
         }
-        let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Each packet's completion key, then its block.
+        let mut packets: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for i in 0..widen_u64(count) {
-            blocks.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_OVERLAPPED));
+            packets.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_KEY));
+            packets.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_OVERLAPPED));
         }
-        for i in 0..blocks.len() {
+        for i in 0..widen_u64(count) {
             let failure = complete(
                 inout d,
-                blocks.try_get(i).unwrap_or(0),
+                packets.try_get(i *% 2).unwrap_or(0),
+                packets.try_get(i *% 2 +% 1).unwrap_or(0),
                 inout completions,
                 inout data,
             );

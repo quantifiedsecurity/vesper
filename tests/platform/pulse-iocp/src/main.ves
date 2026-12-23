@@ -30,6 +30,7 @@ use @vesper/pulse::iocp_driver::{
     iocp_pipe_write,
     iocp_wake_pipe,
 };
+use @vesper/pulse::iocp_packet::{KEY_KERNEL, iocp_packet_matches, iocp_posted_key};
 use @vesper/pulse::iocp_registry::{block_alloc, block_free, read_word, write_word};
 use @vesper/pulse::select::io_error_text;
 
@@ -60,6 +61,16 @@ const CREATE_ALWAYS: u32 = 2;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 128;
 const FILE_FLAG_OVERLAPPED: u32 = 1073741824;
+const PIPE_ACCESS_INBOUND: u32 = 1;
+// `PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE`.
+const PIPE_MESSAGES: u32 = 6;
+const PIPE_BYTES: u32 = 4096;
+const ERROR_MORE_DATA: u32 = 234;
+// The message pipe's name as words: `\\.\pipe`, then `\iocp-m`.
+const PIPE_PREFIX: u64 = 7309458126526110812;
+const PIPE_SUFFIX: u64 = 30730733189294428;
+// Any request id, for the packet key checks.
+const SOME_ID: u64 = 9;
 
 // The little-endian words of the short texts written by hand.
 const WORD_REUSE: u64 = 435728770418;
@@ -638,6 +649,53 @@ fn check_overlapped_pipe() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
     }
 }
 
+fn check_packet_keys() eff [Ffi[PulseIocpFixture]] {
+    let posted = iocp_posted_key(SOME_ID);
+    require(posted != KEY_KERNEL && posted != iocp_posted_key(SOME_ID +% 1), 230);
+    require(iocp_packet_matches(KEY_KERNEL, true, SOME_ID, false), 231);
+    require(iocp_packet_matches(posted, false, SOME_ID, false), 232);
+    require(!iocp_packet_matches(KEY_KERNEL, true, SOME_ID, true), 233);
+    require(!iocp_packet_matches(KEY_KERNEL, false, SOME_ID, false), 234);
+    require(!iocp_packet_matches(posted, true, SOME_ID, false), 235);
+    require(!iocp_packet_matches(iocp_posted_key(SOME_ID +% 1), false, SOME_ID, false), 236);
+}
+
+// A read shorter than the message fails at once with `ERROR_MORE_DATA` and
+// finishes its request once: the next read gets the rest of the message.
+fn check_message_pipe() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let path = block_alloc(24);
+    write_word(path, PIPE_PREFIX);
+    write_word(path +% WORD_BYTES, PIPE_SUFFIX);
+    let (reader, _) = PulseIocpFixture::CreateNamedPipeA(
+        path,
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+        PIPE_MESSAGES,
+        1,
+        PIPE_BYTES,
+        PIPE_BYTES,
+        0,
+        0,
+    );
+    require(reader != INVALID_HANDLE, 237);
+    let (writer, _) = PulseIocpFixture::CreateFileA(path, GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0);
+    require(writer != INVALID_HANDLE, 238);
+    block_free(path);
+    let mut d = driver(DRIVER_ENTRIES, 239);
+    write_text(writer, WORD_REUSE, 5, 240);
+    let short = read(inout d, reader, 2, 0, 241);
+    let done = wait(inout d, 1, 242);
+    let got = find(in done, short, 243);
+    require(!got.ok && got.errno == ERROR_MORE_DATA, 244);
+    let rest = read(inout d, reader, 3, 1, 245);
+    let done = wait(inout d, 1, 246);
+    let got = find(in done, rest, 247);
+    require(data_is(in done, got, in "use".as_bytes()), 248);
+    require(iocp_driver_pending(in d) == 0, 249);
+    close(sink d, 0, 250);
+    let _ = PulseIocpFixture::CloseHandle(reader);
+    let _ = PulseIocpFixture::CloseHandle(writer);
+}
+
 fn check_error_text(errno: u32, in expected: Slice[u8], code: u32)
     eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
     let text = io_error_text(errno);
@@ -740,6 +798,8 @@ pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
     check_handle_reuse();
     check_wake_pipe();
     check_overlapped_pipe();
+    check_packet_keys();
+    check_message_pipe();
     // A failure the driver finds itself reads as the Rust driver words it.
     check_error_text(io_error_queue_full(), in "I/O submission queue is full".as_bytes(), 220);
     check_error_text(
