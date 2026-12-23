@@ -294,8 +294,9 @@ model's compatibility rule for known byte ranges.
 symbol and caller-placement assumptions. Proof that the scheduler and drivers
 supply those frames, leases and completions on every target is open.
 `RuntimeFrames` models frame admission and completion leases.
-`DecisionCorrespondence` covers the fiber runtime's stack plan and the timer
-wheel's handle generations; no I/O driver's completion matching is covered.
+`DecisionCorrespondence` covers the fiber runtime's stack plan, without the
+larger Windows guard, and the timer wheel's handle generations; no I/O driver's
+completion matching is covered.
 
 **Systems requirements.** DMA cancellation and stack lifetime handling, region
 escape and rewind safety, native-code isolation, snapshot transport teardown,

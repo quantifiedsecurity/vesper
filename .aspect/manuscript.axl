@@ -937,8 +937,8 @@ _FIELD_TESTS = """test {
         let mut aliases = ChunkSeq::new[TypeAliasNode]();
         let mut graph = ChunkSeq::new[u64]();
         adts.push(AdtNode { name: 10, mode: 0, generics: 0, variants: 0, is_enum: false, tiled: false, tile_width: 0, wire: false, start: 0, end: 0 });
-        aliases.push(TypeAliasNode { name: 10, params: 0, ty: 0, start: 0, end: 0 });
-        aliases.push(TypeAliasNode { name: 11, params: 0, ty: 0, start: 0, end: 0 });
+        aliases.push(TypeAliasNode { name: 10, params: 0, ty: 0, start: 0, end: 0, niche: 0, witness: 0 });
+        aliases.push(TypeAliasNode { name: 11, params: 0, ty: 0, start: 0, end: 0, niche: 0, witness: 0 });
         if populated {
             graph.push(MODE_LIFO_BIT);
             graph.push(MODE_PINNED_BIT);
@@ -1634,9 +1634,7 @@ def _decode_input(ctx, root, ast):
         wrap = _arena_bind(wrap, "symbol(in a, " + symbol + ")", name)
     parts.append(wrap)
     base = _checker_piece(axes, "pub fn base_type(", "pub fn annotation(")
-    marks = "pub fn annotation("
-    _require(axes.count(marks) == 1, "Unexpected annotation query")
-    annotation = marks + axes.partition(marks)[2]
+    annotation = _checker_piece(axes, "pub fn annotation(", "test {")
     common = "in types: ChunkSeq[TypeNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32, " + symbols + ","
     args = "in types, in lists, in pool, missing, " + ", ".join(names) + ","
     for body, name, extra, values in [
@@ -5407,12 +5405,16 @@ _LOWER_NODES = [
     "ConfNode", "ItemNode", "ModelUseNode", "BoundNode", "UseNode", "UseNameNode", "TypeAliasNode", "ConstantDecl",
 ]
 
-def _lower_parts(ast, lower, generators, util, lex, check_util):
+_LAZY_NODES = ["LazyEnum", "LazyRow"]
+_LAZY_SOURCE = "packages/vesper-ast/src/lazy.ves"
+
+def _lower_parts(ast, lazy, lower, generators, util, lex, check_util):
     _require(_cursor_function(lower, "pub fn inc(") == _cursor_function(util, "pub fn inc("),
              "AST and lexer increments differ")
     # Preserve the complete lowering state and every field. Only the four
     # names that also occur on the CST side need distinct local bindings.
     parts = [_cursor_function(ast, "pub copy struct " + name + " {") for name in _LOWER_NODES]
+    parts.extend([_cursor_function(lazy, "pub copy struct " + name + " {") for name in _LAZY_NODES])
     parts.extend([
         _cursor_function(lex, "pub fn hard_tokens("),
         _cursor_function(lex, "pub fn max_tokens("),
@@ -5674,7 +5676,7 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     ]:
         error, _ = catch(_lex_entries, lex.replace(before, after), diag)
         _require(error != None, "Accepted altered lexer binding " + after)
-    parts.extend(_lower_parts(ast, lower, generators, util, lex, check_util))
+    parts.extend(_lower_parts(ast, ctx.std.fs.read_to_string(root + "/" + _LAZY_SOURCE), lower, generators, util, lex, check_util))
     parts.extend(_binary_parts(lower, ast, parse, kinds))
     for name, restriction in _BINARY_L_BORROWS.items():
         error, _ = catch(_function_import, lower.replace(restriction, "l"), name)
@@ -6808,8 +6810,30 @@ def _loom_input(ctx, root, artifacts, source):
     _require(code.count(dense_projection) == 1, "Changed Loom dense projection")
     code = code.replace(mark, "marks: ChunkSeq[bool]").replace("l.mk,", "l.marks,")
     code = code.replace(dense_projection, dense_projection.replace(" mk,", " marks,"))
-    ctx.std.fs.write(artifacts + "/" + unit, code)
+    ctx.std.fs.write(artifacts + "/" + unit, _expand_return_guards(code))
     return unit
+
+# The opening of the one sugar form the extracted Loom sources use.
+_RETURN_GUARD = "guard let Option::Some("
+
+def _expand_return_guards(code):
+    # `emit` reads a lone extraction unit, which has no package to take
+    # @vesper-std/sugar's `guard` from. Expand `guard let Option::Some(x) = e
+    # else { return r; };` as the sugar's first rule does.
+    pieces = code.split(_RETURN_GUARD)
+    out = pieces[0]
+    for piece in pieces[1:]:
+        name, bound, rest = piece.partition(") = ")
+        value, opened, rest = rest.partition(" else {")
+        body, closed, tail = rest.partition("};")
+        body = body.strip()
+        _require(bound and opened and closed and body.startswith("return ") and body.count(";") == 1 and body.endswith(";"),
+                 "Unexpected guard form: " + _RETURN_GUARD + name)
+        result = body.removeprefix("return ").removesuffix(";")
+        out += ("let " + name + " = match " + value + " {\n    Option::Some(payload) => payload,\n" +
+                "    Option::None => return " + result + ",\n};" + tail)
+    _require("guard let " not in out, "Unexpanded guard in an extraction unit")
+    return out
 
 def _loom_equations(executable):
     return _open_string_blocks(executable, _LOOM_LOOPS, _LOOM_REGIONS, _loom_label, "Vesper.LoomBlocks")
@@ -12575,7 +12599,7 @@ _BRACKET_KINDS = [
     "k_lower", "k_upper", "k_l_bracket", "k_fn", "k_at", "k_eff",
     "k_copy", "k_affine", "k_linear", "k_self_kw", "k_colon", "k_colon_colon",
 ]
-_BRACKET_WORDS = ["w_dyn", "w_super", "w_from_bits", "w_mod"]
+_BRACKET_WORDS = ["w_dyn", "w_super", "w_from_bits", "w_mod", "w_sys"]
 _BRACKET_WORD_SOURCE = _TOKEN_BASE + "words.ves"
 _BRACKET_INPUTS = [_TOKEN_BASE + "kinds.ves", _BRACKET_WORD_SOURCE]
 _BRACKET_TOTAL = _BRACKET_KINDS + _BRACKET_WORDS + [
@@ -12620,9 +12644,10 @@ _DECISION_DECLARATIONS = [
     ("packages/vesper-cranelift-native/src/ssa.ves", ["copy struct Phi {", "fn no_phi(", "fn phi_join("]),
     ("packages/vesper-fiber-abi/src/fibers.ves", [
         "pub const DEFAULT_STACK_BYTES: u64 = ", "const MIN_STACK_PAGES: u64 = ", "const MAX_BYTES: u64 = ",
-        "pub const ERROR_TOO_BIG: u64 = ", "pub const ERROR_STACK_TOO_SMALL: u64 = ",
+        "pub const ERROR_TOO_BIG: u64 = ", "pub const ERROR_STACK_TOO_SMALL: u64 = ", "const CONTEXT_BYTES: u64 = ",
         "copy struct Stack {", "fn stack_plan(",
     ]),
+    ("packages/vesper-fiber-stack/src/lib.ves", ["pub fn guard_bytes("]),
     ("packages/vesper-warp-wheel/src/types.ves", ["copy enum HandleError {"]),
     ("packages/vesper-warp-wheel/src/util.ves", ["fn nil(", "fn at("]),
     ("packages/vesper-warp-wheel/src/wheel.ves", ["fn ix(", "struct WheelCore {"]),

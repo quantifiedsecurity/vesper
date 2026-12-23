@@ -494,6 +494,9 @@ private theorem round_down_toNat (x page : UInt64) (k : Nat) (hk : k < 64)
   apply Nat.mod_eq_of_lt
   exact Nat.lt_of_le_of_lt (Nat.div_mul_le_self _ _) bound
 
+private theorem two_pages_last (page len : UInt64) : page + page + len = len + page + page := by
+  ac_rfl
+
 /-- What an accepted plan records: the rounded request and two more pages. -/
 private theorem stack_plan_ok (bytes page : UInt64) (s : «Vesper».«Stack»)
     (h : «Vesper».«stack_plan» bytes page = .ok s) :
@@ -503,7 +506,14 @@ private theorem stack_plan_ok (bytes page : UInt64) (s : «Vesper».«Stack»)
       ¬((request + page - 1) &&& -page) < 4 * page ∧
       s.«len» = (request + page - 1) &&& -page ∧
       s.«map_len» = s.«len» + page + page := by
-  simp [«Vesper».«stack_plan»] at h
+  by_cases small : page < 192
+  · simp [«Vesper».«stack_plan», small, Id.run, pure] at h
+  by_cases huge : 281474976710656 < page
+  · simp [«Vesper».«stack_plan», small, huge, Id.run, pure] at h
+  by_cases power : page &&& page - 1 = 0
+  case neg =>
+    simp [«Vesper».«stack_plan», small, huge, power, Id.run, pure] at h
+  simp [«Vesper».«stack_plan», «Vesper».«guard_bytes», small, huge, power] at h
   by_cases default : bytes = 0
   · refine ⟨262144, by simp [default], by decide, ?_⟩
     simp only [default, ↓reduceIte] at h
@@ -511,7 +521,7 @@ private theorem stack_plan_ok (bytes page : UInt64) (s : «Vesper».«Stack»)
     · cases h
     · rename_i large
       cases h
-      exact ⟨large, rfl, rfl⟩
+      exact ⟨large, rfl, two_pages_last _ _⟩
   · refine ⟨bytes, by simp [default], ?_⟩
     simp only [default, ↓reduceIte] at h
     split at h
@@ -521,11 +531,11 @@ private theorem stack_plan_ok (bytes page : UInt64) (s : «Vesper».«Stack»)
       · cases h
       · rename_i large
         cases h
-        exact ⟨UInt64.not_lt.mp fits, large, rfl, rfl⟩
+        exact ⟨UInt64.not_lt.mp fits, large, rfl, two_pages_last _ _⟩
 
 /-- The stack reservation for a page of `2 ^ k` bytes: a whole number of
 pages, at least four, no smaller than the request, with two more pages below
-it. -/
+it: the context page and the one-page guard that Linux and macOS use. -/
 theorem stack_plan_layout (bytes page : UInt64) (k : Nat) (hk : 12 ≤ k) (hk' : k ≤ 32)
     (hPage : page.toNat = 2 ^ k) (s : «Vesper».«Stack»)
     (h : «Vesper».«stack_plan» bytes page = .ok s) :
