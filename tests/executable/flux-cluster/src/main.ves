@@ -1,0 +1,607 @@
+// Cluster runs give each recorded case of circuits, epochs, configurations
+// and faults its recorded answer: the same reports, step and message counts,
+// manifests and store objects.
+
+use @vesper-std/fs::{IoError, create_dir_all, exists, kind_dir, process_id, remove_dir_all};
+use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, list_dir_path};
+use @vesper/cas-store::{is_ok, store_open};
+use @vesper/flux::{ClErr, FrErr};
+use @vesper/flux-cluster::{
+    ALIGNED,
+    ClusterConfig,
+    ClusterError,
+    ClusterResult,
+    ClusterRun,
+    Fault,
+    LiveRescale,
+    MemorySink,
+    RescaleRequest,
+    UNALIGNED,
+    Violation,
+    cluster_config,
+    memory_sink,
+    run_cluster,
+    sink_output_count,
+    source_of_epochs,
+};
+use @vesper/flux-codec-text::{digest, next_line, put_word, same};
+use @vesper/flux-engine::{
+    AT_LEAST,
+    Circuit,
+    CircuitBuilder,
+    CircuitNode,
+    EQUAL,
+    FluxError,
+    ZSet,
+    ZSets,
+    circuit_builder,
+    default_checkpoint_limits,
+    default_limits,
+    equijoin,
+    filter,
+    finish,
+    input,
+    map,
+    union,
+    zset_len,
+    zsets_new,
+    zsets_push,
+};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+// Bytes from 128 up are negative weights.
+const NEGATIVE_BYTES: u64 = 128;
+const MAX_STATUS: u64 = 255;
+const DECIMAL: u64 = 10;
+// The operator kinds of a case.
+const FILTER: u8 = 0;
+const MAP: u8 = 1;
+const UNION: u8 = 2;
+const INPUTS: u64 = 2;
+// The builder's origin.
+const ORIGIN: u64 = 1;
+// The answer's tags.
+const RAN: u64 = 0;
+const REFUSED: u64 = 1;
+// A refusal the recorded answers have no code for.
+const UNLISTED: u64 = 100;
+// An object file's name is its digest in hex.
+const HEX_DIGEST_BYTES: u64 = 64;
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+// A replay that could not set up its store.
+const BROKEN: u64 = 254;
+
+// The bytes of a case, read in order.
+struct Reader {
+    at: u64,
+}
+
+fn byte(in case: Slice[u8], inout r: Reader) -> u64 {
+    let value = case.try_get(r.at).unwrap_or(0);
+    r.at = r.at +% 1;
+    widen_u64(value)
+}
+
+fn word(in case: Slice[u8], inout r: Reader) -> u64 {
+    let mut value: u64 = 0;
+    for _ in 0..WORD_BYTES {
+        value = value *% BYTE_VALUES +% byte(in case, inout r);
+    }
+    value
+}
+
+// Add the case's two inputs and operators to `b`.
+fn build(in case: Slice[u8], inout r: Reader, inout b: CircuitBuilder, inout widths: ChunkSeq[u64])
+    eff [Fail[FluxError]] {
+    for _ in 0..INPUTS {
+        let width = byte(in case, inout r);
+        input(inout b, width);
+        widths.push(width);
+    }
+    let count = byte(in case, inout r);
+    for _ in 0..count {
+        let kind = wrapping_u8(byte(in case, inout r));
+        let x = byte(in case, inout r);
+        let wx = widths.as_slice().try_get(x).unwrap_or(0);
+        let first = CircuitNode { origin: ORIGIN, index: x };
+        let width = if kind == FILTER {
+            let at_least = byte(in case, inout r);
+            let column = byte(in case, inout r);
+            let value = wrapping_i64(byte(in case, inout r));
+            let predicate = if at_least == 1 { AT_LEAST } else { EQUAL };
+            filter(inout b, first, predicate, column, value);
+            wx
+        } else if kind == MAP {
+            let fields = byte(in case, inout r);
+            let mut cells = ChunkSeq::new[i64]();
+            for _ in 0..(fields +% fields) {
+                cells.push(wrapping_i64(byte(in case, inout r)));
+            }
+            map(inout b, first, in cells.as_slice());
+            fields
+        } else if kind == UNION {
+            let y = byte(in case, inout r);
+            union(inout b, first, CircuitNode { origin: ORIGIN, index: y });
+            wx
+        } else {
+            let y = byte(in case, inout r);
+            let ka = byte(in case, inout r);
+            let kb = byte(in case, inout r);
+            equijoin(inout b, first, CircuitNode { origin: ORIGIN, index: y }, ka, kb);
+            wx +% widths.as_slice().try_get(y).unwrap_or(0)
+        };
+        widths.push(width);
+    }
+}
+
+fn circuit(in case: Slice[u8], inout r: Reader, inout widths: ChunkSeq[u64]) -> Circuit
+    eff [Fail[FluxError]] {
+    let mut b = circuit_builder(ORIGIN, default_limits());
+    build(in case, inout r, inout b, inout widths);
+    let output = byte(in case, inout r);
+    finish(in b, CircuitNode { origin: ORIGIN, index: output })
+}
+
+fn read_set(in case: Slice[u8], inout r: Reader, width: u64) -> ZSet {
+    let rows = byte(in case, inout r);
+    let mut cells = ChunkSeq::new[i64]();
+    for _ in 0..rows {
+        for _ in 0..width {
+            cells.push(wrapping_i64(byte(in case, inout r)));
+        }
+        let weight = byte(in case, inout r);
+        if weight >= NEGATIVE_BYTES {
+            cells.push(wrapping_i64(weight) -% wrapping_i64(BYTE_VALUES));
+        } else {
+            cells.push(wrapping_i64(weight));
+        }
+    }
+    ZSet { width, cells }
+}
+
+// The first `count` epochs at `at`, and the reader past every epoch.
+fn read_epochs(
+    in case: Slice[u8],
+    inout r: Reader,
+    in widths: Slice[u64],
+    count: u64,
+) -> ChunkSeq[ZSets] {
+    let epochs = byte(in case, inout r);
+    let mut held = ChunkSeq::new[ZSets]();
+    for epoch in 0..epochs {
+        let mut deltas = zsets_new();
+        for slot in 0..INPUTS {
+            let set = read_set(in case, inout r, widths.try_get(slot).unwrap_or(0));
+            zsets_push(inout deltas, in set);
+        }
+        if epoch < count {
+            held.push(sink deltas);
+        }
+    }
+    held
+}
+
+// One run's configuration and faults.
+struct Settings {
+    epochs: u64,
+    cfg: ClusterConfig,
+    faults: ChunkSeq[Fault],
+}
+
+fn read_settings(in case: Slice[u8], inout r: Reader) -> Settings {
+    let epochs = byte(in case, inout r);
+    let workers = byte(in case, inout r);
+    let mut columns = ChunkSeq::new[u64]();
+    for _ in 0..INPUTS {
+        columns.push(byte(in case, inout r));
+    }
+    let mut cfg = cluster_config(workers, in columns.as_slice(), default_checkpoint_limits());
+    cfg.checkpoint_interval = byte(in case, inout r);
+    cfg.seed = word(in case, inout r);
+    cfg.max_link_delay_ns = word(in case, inout r);
+    cfg.max_steps = word(in case, inout r);
+    cfg.mode = if byte(in case, inout r) == 1 {
+        UNALIGNED
+    } else {
+        ALIGNED
+    };
+    cfg.collect_garbage = byte(in case, inout r) == 1;
+    let live = byte(in case, inout r);
+    for _ in 0..live {
+        let after_epoch = byte(in case, inout r);
+        let m = byte(in case, inout r);
+        cfg.live_rescales.push(LiveRescale { after_epoch, workers: m });
+    }
+    cfg.migration_bins_per_step = byte(in case, inout r);
+    let requests = byte(in case, inout r);
+    for _ in 0..requests {
+        let at_step = byte(in case, inout r);
+        let m = byte(in case, inout r);
+        cfg.rescale_requests.push(RescaleRequest { at_step, workers: m });
+    }
+    let count = byte(in case, inout r);
+    let mut faults = ChunkSeq::new[Fault]();
+    for _ in 0..count {
+        let step = word(in case, inout r);
+        let kind = byte(in case, inout r);
+        let worker = byte(in case, inout r);
+        faults.push(Fault { step, kind, worker });
+    }
+    Settings { epochs, cfg, faults }
+}
+
+fn code(error: ClusterError) -> u64 {
+    match error {
+        ClusterError::ClusterWorkers => 1,
+        ClusterError::ClusterKernel(kernel) => match kernel {
+            ClErr::Workers => 1,
+            ClErr::RescaleSchedule => 3,
+            _ => UNLISTED,
+        },
+        ClusterError::ClusterConfiguration => 2,
+        ClusterError::ClusterRescaleSchedule => 3,
+        ClusterError::ClusterOverflow => 4,
+        ClusterError::ClusterStepLimit => 5,
+        ClusterError::ClusterPlan(_) => 6,
+        ClusterError::ClusterSinkForeign => 7,
+        ClusterError::ClusterSinkAhead => 8,
+        ClusterError::ClusterFaultWorker => 9,
+        ClusterError::ClusterFrontier(frontier) => match frontier {
+            FrErr::Regression => 11,
+            _ => UNLISTED,
+        },
+        ClusterError::ClusterManifestLayout => 12,
+        ClusterError::ClusterProtocol(violation) => match violation {
+            Violation::ViewMismatch => 13,
+            _ => UNLISTED,
+        },
+        _ => UNLISTED,
+    }
+}
+
+fn put_set(inout r#out: ChunkSeq[u8], in set: ZSet) {
+    put_word(inout r#out, set.width);
+    put_word(inout r#out, zset_len(in set));
+    for i in 0..set.cells.len() {
+        put_word(inout r#out, wrapping_u64(set.cells.as_slice().try_get(i).unwrap_or(0)));
+    }
+}
+
+fn put_report(inout r#out: ChunkSeq[u8], in run: ClusterRun) {
+    put_word(inout r#out, run.start_epoch);
+    put_word(inout r#out, run.outputs.len());
+    for i in 0..run.outputs.len() {
+        match run.outputs.try_get(i) {
+            Option::Some(set) => put_set(inout r#out, in set),
+            Option::None => {},
+        }
+    }
+    put_set(inout r#out, in run.materialized);
+    put_word(inout r#out, run.steps);
+    put_word(inout r#out, run.messages);
+    put_word(inout r#out, run.recoveries.len());
+    for i in 0..run.recoveries.len() {
+        match run.recoveries.try_get(i) {
+            Option::Some(x) => {
+                put_word(inout r#out, x.step);
+                put_word(inout r#out, x.kind);
+                put_word(inout r#out, x.worker);
+                put_word(inout r#out, x.restored.len());
+                match x.restored.try_get(0) {
+                    Option::Some(c) => {
+                        put_word(inout r#out, c.after_epoch);
+                        r#out.extend(in c.manifest.as_slice());
+                        put_word(inout r#out, c.step);
+                    },
+                    Option::None => {},
+                }
+                put_word(inout r#out, x.phase);
+                put_word(inout r#out, if x.in_reconfiguration { 1 } else { 0 });
+            },
+            Option::None => {},
+        }
+    }
+    put_word(inout r#out, run.committed.len());
+    for i in 0..run.committed.len() {
+        match run.committed.try_get(i) {
+            Option::Some(c) => {
+                put_word(inout r#out, c.after_epoch);
+                r#out.extend(in c.manifest.as_slice());
+                put_word(inout r#out, c.step);
+            },
+            Option::None => {},
+        }
+    }
+    put_word(inout r#out, run.rescale.len());
+    match run.rescale.try_get(0) {
+        Option::Some(x) => {
+            put_word(inout r#out, x.from_workers);
+            put_word(inout r#out, x.to_workers);
+            put_word(inout r#out, x.from_columns.len());
+            for i in 0..x.from_columns.len() {
+                put_word(inout r#out, x.from_columns.try_get(i).unwrap_or(0));
+            }
+            put_word(inout r#out, x.after_epoch);
+            r#out.extend(in x.manifest.as_slice());
+        },
+        Option::None => {},
+    }
+    put_word(inout r#out, run.migrations.len());
+    for i in 0..run.migrations.len() {
+        match run.migrations.try_get(i) {
+            Option::Some(m) => {
+                put_word(inout r#out, m.after_epoch);
+                put_word(inout r#out, m.from_workers);
+                put_word(inout r#out, m.to_workers);
+                put_word(inout r#out, m.rescale);
+                put_word(inout r#out, m.step);
+                put_word(inout r#out, m.steps_total);
+                put_word(inout r#out, m.bins_moved);
+                put_word(inout r#out, m.untouched);
+                put_word(inout r#out, m.rows_moved);
+                put_word(inout r#out, m.rows_total);
+                r#out.extend(in m.manifest.as_slice());
+                put_word(inout r#out, m.steps);
+            },
+            Option::None => {},
+        }
+    }
+    put_word(inout r#out, run.decided_rescales.len());
+    for i in 0..run.decided_rescales.len() {
+        match run.decided_rescales.try_get(i) {
+            Option::Some(d) => {
+                put_word(inout r#out, d.after_epoch);
+                put_word(inout r#out, d.workers);
+            },
+            Option::None => {},
+        }
+    }
+    put_word(inout r#out, run.dropped_requests);
+    put_word(inout r#out, run.recovery_rescales);
+    put_word(inout r#out, run.exchanges);
+    put_word(inout r#out, run.arrangements_written);
+    put_word(inout r#out, run.arrangements_reused);
+    put_word(inout r#out, run.batches_merged);
+    put_word(inout r#out, run.rows_written);
+    put_word(inout r#out, run.channel_blobs);
+    put_word(inout r#out, run.resent);
+    put_word(inout r#out, run.duplicates);
+    put_word(inout r#out, run.gc_superseded);
+    put_word(inout r#out, run.gc_swept);
+    put_word(inout r#out, run.gc_bytes);
+    put_word(inout r#out, run.watermark);
+}
+
+// The count of the store's object files and the sum of their names' digests.
+struct Objects {
+    count: u64,
+    sum: u64,
+}
+
+fn count_objects(in root: Slice[u8]) -> Objects eff [Ffi[StdFs], Fail[IoError]] {
+    let mut found = Objects { count: 0, sum: 0 };
+    let mut pending = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut first = ChunkSeq::new[u8]();
+    first.extend(in root);
+    pending.push(sink first);
+    loop {
+        let dir = match pending.pop() {
+            Option::Some(d) => d,
+            Option::None => break,
+        };
+        let entries = list_dir_path(in dir.as_slice());
+        for i in 0..entry_count(in entries) {
+            let path = entry_join(in dir.as_slice(), in entries, i);
+            if entry_kind(in entries, i) == kind_dir() {
+                pending.push(sink path);
+            } else {
+                let start = dir.len() +% 1;
+                count_name(inout found, in path.as_slice()[start..path.len()]);
+            }
+        }
+    }
+    found
+}
+
+fn count_name(inout found: Objects, in name: Slice[u8]) {
+    if name.len() != HEX_DIGEST_BYTES {
+        return;
+    }
+    let mut hash = FNV_OFFSET;
+    for i in 0..name.len() {
+        hash = (hash ^ widen_u64(name.try_get(i).unwrap_or(0))) *% FNV_PRIME;
+    }
+    found.count = found.count +% 1;
+    found.sum = found.sum +% hash;
+}
+
+fn put_objects(inout r#out: ChunkSeq[u8], in root: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let found = count_objects(in root);
+        put_word(inout r#out, found.count);
+        put_word(inout r#out, found.sum);
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    }
+}
+
+struct Attempt {
+    code: u64,
+    result: ChunkSeq[ClusterResult],
+}
+
+fn attempt(
+    in built: Circuit,
+    sink epochs: ChunkSeq[ZSets],
+    sink outbox: MemorySink,
+    in root: Slice[u8],
+    in settings: Settings,
+) -> Attempt eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    handle Fail[ClusterError] in {
+        let source = source_of_epochs(sink epochs);
+        let done = run_cluster(
+            in built,
+            sink source,
+            sink outbox,
+            in root,
+            false,
+            in settings.cfg,
+            in settings.faults.as_slice(),
+        );
+        let mut result = ChunkSeq::new[ClusterResult]();
+        result.push(sink done);
+        Attempt { code: 0, result }
+    } with {
+        return value => value,
+        raise(error, _) => Attempt { code: code(error), result: ChunkSeq::new[ClusterResult]() },
+    }
+}
+
+// Everything that happens to one case, with its store at `root`.
+fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[FluxError]] {
+    let mut r = Reader { at: 0 };
+    let mut widths = ChunkSeq::new[u64]();
+    let built = circuit(in case, inout r, inout widths);
+    let epochs_at = r.at;
+    let _skipped = read_epochs(in case, inout r, in widths.as_slice(), 0);
+    let runs = byte(in case, inout r);
+    let mut sinks = ChunkSeq::new[MemorySink]();
+    sinks.push(memory_sink());
+    let mut trace = ChunkSeq::new[u8]();
+    for _ in 0..runs {
+        let settings = read_settings(in case, inout r);
+        let mut again = Reader { at: epochs_at };
+        let epochs = read_epochs(in case, inout again, in widths.as_slice(), settings.epochs);
+        let outbox = match sinks.pop() {
+            Option::Some(s) => s,
+            Option::None => break,
+        };
+        let mut tried = attempt(in built, sink epochs, sink outbox, in root, in settings);
+        if tried.code != 0 {
+            put_word(inout trace, REFUSED);
+            put_word(inout trace, tried.code);
+            break;
+        }
+        match tried.result.pop() {
+            Option::Some(done) => {
+                let ClusterResult { run, outbox: kept, .. } = done;
+                put_word(inout trace, RAN);
+                put_report(inout trace, in run);
+                put_objects(inout trace, in root);
+                put_word(inout trace, sink_output_count(in kept));
+                sinks.push(sink kept);
+            },
+            Option::None => {},
+        }
+    }
+    trace
+}
+
+fn answer(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    handle Fail[FluxError] in {
+        let trace = trace_of(in case, in root);
+        digest(in trace.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// An empty store at `path`, and its canonical root.
+fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[IoError]] {
+    if exists(path) {
+        remove_dir_all(path);
+    }
+    create_dir_all(path);
+    let reply = store_open(in path.as_bytes(), false);
+    let mut root = ChunkSeq::new[u8]();
+    if is_ok(in reply.as_slice()) {
+        root.extend(in reply.as_slice()[0..(reply.len() -% 1)]);
+    }
+    root
+}
+
+fn prepared(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    handle Fail[IoError] in {
+        fresh_store(path)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn discard(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(path)
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    }
+}
+
+// The number of the first case answered differently, or zero.
+fn replay(in path: Str, in text: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    let mut at: u64 = 0;
+    let mut case_number: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        case_number = case_number +% 1;
+        let case = next_line(in text, inout at);
+        let expected = next_line(in text, inout at);
+        let root = prepared(path);
+        if root.is_empty() {
+            return BROKEN;
+        }
+        let got = answer(in case.as_slice(), in root.as_slice());
+        if !same(in got.as_slice(), in expected.as_slice()) {
+            return case_number;
+        }
+    }
+    discard(path);
+    0
+}
+
+fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        digits.push(b'0' +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        bytes.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// The exit status of the first mismatch: its case number, capped so that it
+// never wraps to a passing zero. The store is a directory of this process.
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "/tmp/flux-cluster-replay-".as_bytes());
+    push_decimal(inout name, widen_u64(process_id()));
+    let failed = match String::from_utf8(in name.as_slice()) {
+        Option::Some(path) => {
+            let recorded = include_str("data/cluster.golden").as_bytes();
+            replay(path.as_str(), in recorded)
+        },
+        Option::None => BROKEN,
+    };
+    if failed > MAX_STATUS {
+        MAX_STATUS
+    } else {
+        failed
+    }
+}

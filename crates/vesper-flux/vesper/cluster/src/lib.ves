@@ -1,0 +1,5575 @@
+// @vesper/flux-cluster: a circuit run on several workers and a checkpoint
+// coordinator under the SimPulse scheduler, with durable checkpoints in a
+// content store, exactly-once output to a commit sink, partial recovery,
+// coordinator failover, aligned and unaligned checkpoints, rescaling and
+// checkpoint garbage collection.
+//
+// In every epoch each worker reads its split of the input (entries at
+// positions `i % workers == worker`), routes every row by its input's
+// partition column and sends one data message to each worker. The circuit is
+// planned for those columns, so a worker scatters an exchange's local delta
+// to the owners of each key and waits for every part. The summed worker
+// outputs equal one executor's outputs at every epoch.
+//
+// Barrier epochs are every `checkpoint_interval` epochs and the last one. An
+// aligned worker snapshots once every peer's barrier arrived and it has
+// processed exactly the barrier epoch. An unaligned worker snapshots at the
+// first barrier and records the messages still to come as channel state. The
+// coordinator writes the global manifest, then commits the covered outputs
+// with the source offset to the sink, then tells every worker and collects
+// the objects only the superseded checkpoint named.
+//
+// Keys hash into bins that rendezvous hashing assigns to workers. A commit
+// made under another layout is rescaled offline before the run; a live or
+// requested rescale moves the bins between running workers after a barrier.
+// Faults lose the whole cluster, one worker or the coordinator, and recovery
+// replays from the sink's last commit.
+//
+// This is a protocol model on one host: the scheduler orders task steps and a
+// seeded generator picks link delays. Garbage collection deletes object files
+// directly and assumes one cluster per circuit writes a store.
+
+use @vesper-std/fs::{
+    IoError,
+    kind_dir,
+    kind_file,
+    not_found,
+    read_path,
+    remove_file,
+    set_permissions,
+    symlink_metadata_path,
+};
+use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, list_dir_path};
+use @vesper/cas-store::{is_ok, store_put_blob};
+use @vesper/cas-store::store::{ID_BYTES, object_path};
+use @vesper/flux::{
+    ClErr,
+    FrErr,
+    SinkErr,
+    cl_bin_of,
+    cl_decode_global,
+    cl_decode_set,
+    cl_encode_global,
+    cl_encode_set,
+    cl_layout_uniform,
+    cl_schedule_push,
+    frontier_acquire,
+    frontier_advance,
+    frontier_live_holds,
+    frontier_retire,
+    sk_check_commit,
+};
+use @vesper/flux-durable::{
+    DurableCheckpointer,
+    DurableError,
+    durable_batches,
+    durable_checkpoint,
+    durable_checkpointer,
+    durable_read_blob,
+    durable_restore,
+};
+use @vesper/flux-engine::{
+    CheckpointLimits,
+    Circuit,
+    Executor,
+    FluxError,
+    Limits,
+    PlanError,
+    Staged,
+    ZSet,
+    ZSets,
+    apply_node,
+    checkpoint_budget,
+    circuit_budget,
+    circuit_copy,
+    circuit_identity,
+    exchange_node,
+    exchange_positions,
+    executor,
+    executor_from_state,
+    finish_stage,
+    input_slot,
+    input_widths,
+    integrals,
+    limits_of,
+    materialized,
+    node_count,
+    output_node,
+    plan,
+    provide,
+    run_stage,
+    stage,
+    stage_exchange,
+    stage_position,
+    stage_value,
+    ticks,
+    width_of_node,
+    zset_empty,
+    zset_len,
+    zset_plus,
+    zsets_count,
+    zsets_get,
+    zsets_new,
+    zsets_push,
+};
+use @vesper/flux-input-log::{InputLog, LogError, log_len, log_read};
+use @vesper/simpulse::{
+    Kernel,
+    kernel_finish,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_yield_task,
+};
+
+// Key bins: the unit of keyed-state ownership and migration.
+pub const BINS: u64 = 256;
+const MAX_WORKERS: u64 = 64;
+// Runtime rescale decisions one global manifest may record.
+const MAX_DECISIONS: u64 = 4096;
+// Checkpoint intervals a worker's read lease spans.
+const LEASE_INTERVALS: u64 = 2;
+const DEFAULT_INTERVAL: u64 = 2;
+const DEFAULT_DELAY_NS: u64 = 5000;
+const DEFAULT_MAX_STEPS: u64 = 1000000;
+const MAX_U64: u64 = 18446744073709551615;
+const MAX_I64_EPOCH: u64 = 9223372036854775807;
+// Salt of the link-delay generator ("fluxnet").
+const NET_SALT: u64 = 7380403049462068224;
+// Links are numbered `from * LINK_STRIDE + to` over every endpoint.
+const LINK_STRIDE: u64 = 65;
+// SplitMix64's increment, multipliers and shifts.
+const MIX_GAMMA: u64 = 11400714819323198485;
+const MIX_MUL_1: u64 = 13787848793156543929;
+const MIX_MUL_2: u64 = 10723151780598845931;
+const MIX_SHIFT_1: u64 = 30;
+const MIX_SHIFT_2: u64 = 27;
+const MIX_SHIFT_3: u64 = 31;
+const WORD_BITS: u64 = 64;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const U32_BYTES: u64 = 4;
+const U16_BYTES: u64 = 2;
+const U64_BYTES: u64 = 8;
+
+// The checkpoint modes.
+pub const ALIGNED: u64 = 0;
+pub const UNALIGNED: u64 = 1;
+// The fault kinds.
+pub const FAULT_CLUSTER: u64 = 0;
+pub const FAULT_WORKER: u64 = 1;
+pub const FAULT_COORDINATOR: u64 = 2;
+// What the checkpoint was doing when a fault struck.
+pub const PHASE_IDLE: u64 = 0;
+pub const PHASE_INJECTED: u64 = 1;
+pub const PHASE_SNAPSHOTTING: u64 = 2;
+pub const PHASE_ACKNOWLEDGED: u64 = 3;
+pub const PHASE_MANIFEST_WRITTEN: u64 = 4;
+pub const PHASE_COMMITTED: u64 = 5;
+
+// Object ids: the artifact domain and blob kind tags, then the digest.
+const DOMAIN_ARTIFACT: u8 = 3;
+const KIND_BLOB: u8 = 1;
+const DIGEST_AT: u64 = 2;
+const DIGEST_BYTES: u64 = 32;
+// A channel blob starts with its magic, version and reserved word, the
+// circuit's fingerprint, then the writer and its layout's workers.
+const MAGIC_BYTES: u64 = 8;
+const BLOB_VERSION: u64 = 1;
+const BLOB_RESERVED: u64 = 0;
+// Every Flux blob holds its circuit's fingerprint after the magic, version
+// and reserved word; the garbage collector reads this head.
+const BLOB_FINGERPRINT_AT: u64 = 12;
+const BLOB_HEAD_BYTES: u64 = 44;
+// A channel entry's kind: an input data part or an exchange shuffle.
+const PART_DATA: u8 = 0;
+const PART_SHUFFLE: u8 = 1;
+// An object file's name is its digest in hex.
+const HEX_DIGEST_BYTES: u64 = 64;
+const NIBBLE_BITS: u64 = 4;
+const NOT_HEX: u64 = 16;
+// Permission bits that let a stored object be deleted on Windows.
+const WRITABLE_MODE: u32 = 420;
+// The words `cl_decode_global` returns ahead of its columns.
+const GLOBAL_PLAN_AT: u64 = 0;
+const GLOBAL_WORKERS: u64 = 1;
+const GLOBAL_COLS: u64 = 2;
+const GLOBAL_AFTER: u64 = 3;
+const GLOBAL_OWNER_AT: u64 = 4;
+const GLOBAL_CHANNEL_WORKERS: u64 = 5;
+const GLOBAL_DECISIONS: u64 = 6;
+const GLOBAL_HEAD_WORDS: u64 = 7;
+const GLOBAL_ENTRY_WORDS: u64 = 3;
+// A scheduled rescale step as `cl_schedule_push` encodes it: the barrier,
+// the workers, then every bin's owner.
+const STEP_META_BYTES: u64 = 16;
+// The words `cl_decode_set` returns ahead of the cells.
+const SET_HEAD_WORDS: u64 = 2;
+
+// Message kinds.
+const MSG_DATA: u64 = 0;
+const MSG_SHUFFLE: u64 = 1;
+const MSG_BARRIER: u64 = 2;
+const MSG_ACK: u64 = 3;
+const MSG_COMMITTED: u64 = 4;
+const MSG_RESYNC: u64 = 5;
+const MSG_RECONFIGURE: u64 = 6;
+const MSG_MIGRATE: u64 = 7;
+const MSG_MIGRATED: u64 = 8;
+// What the coordinator has under way.
+const PENDING_IDLE: u64 = 0;
+const PENDING_WRITTEN: u64 = 1;
+const PENDING_COMMITTED: u64 = 2;
+// What a worker already holds where a part arrives.
+const HELD_NOTHING: u64 = 0;
+const HELD_SAME: u64 = 1;
+const HELD_DIFFERENT: u64 = 2;
+
+// Invariants of the protocol that a correct run keeps.
+pub copy enum Violation {
+    MalformedData,
+    MalformedShuffle,
+    MalformedBarrier,
+    MalformedMigration,
+    MalformedAcknowledgement,
+    MisroutedAcknowledgement,
+    MisroutedMessage,
+    NondeterministicReplay,
+    NondeterministicMigration,
+    NondeterministicOutput,
+    NondeterministicCheckpoint,
+    MissingAcknowledgement,
+    MissingCapture,
+    MissingTicket,
+    MissingStagedOutput,
+    BarrierOvertaken,
+    CommitNoticeAheadOfSink,
+    CheckpointAheadOfFrontier,
+    MigrationState,
+    RescaleState,
+    ViewMismatch,
+    LeakedHold,
+    QuiescentEarly,
+}
+
+pub copy enum ClusterError {
+    ClusterFlux(FluxError),
+    ClusterDurable(DurableError),
+    ClusterPlan(PlanError),
+    ClusterKernel(ClErr),
+    ClusterFrontier(FrErr),
+    ClusterSink(SinkErr),
+    ClusterLog(LogError),
+    ClusterProtocol(Violation),
+    ClusterWorkers,
+    ClusterConfiguration,
+    ClusterRescaleSchedule,
+    ClusterOverflow,
+    ClusterSimulator,
+    ClusterStepLimit,
+    ClusterFaultWorker,
+    ClusterInputCount,
+    ClusterSchema,
+    ClusterSinkForeign,
+    ClusterSinkAhead,
+    ClusterManifestLayout,
+    ClusterChannelVersion,
+    ClusterChannelIdentity,
+    ClusterChannelHeader,
+    ClusterChannelRange,
+    ClusterChannelEntry,
+    ClusterChannelDuplicate,
+    ClusterChannelExchange,
+    ClusterChannelKind,
+    ClusterChannelTrailing,
+    ClusterChannelIncomplete,
+    ClusterChannelBytes,
+    ClusterWorkerEpoch,
+    ClusterWrongWorkerRows,
+    ClusterStorageIo,
+    ClusterStorageKind,
+    ClusterStorageFailed,
+}
+
+// Change the number of workers after a barrier epoch without stopping.
+pub copy struct LiveRescale {
+    pub after_epoch: u64,
+    pub workers: u64,
+}
+
+// A rescale an operator asks for at a scheduler step.
+pub copy struct RescaleRequest {
+    pub at_step: u64,
+    pub workers: u64,
+}
+
+pub copy struct Fault {
+    pub step: u64,
+    pub kind: u64,
+    // The worker of a `FAULT_WORKER` fault.
+    pub worker: u64,
+}
+
+pub struct ClusterConfig {
+    pub workers: u64,
+    // Partition key column of each circuit input, in declaration order.
+    pub partition_columns: ChunkSeq[u64],
+    pub checkpoint_interval: u64,
+    pub seed: u64,
+    pub max_link_delay_ns: u64,
+    pub max_steps: u64,
+    pub checkpoint_limits: CheckpointLimits,
+    pub mode: u64,
+    pub collect_garbage: bool,
+    // In increasing epoch order.
+    pub live_rescales: ChunkSeq[LiveRescale],
+    // Key bins one reconfiguration step moves; zero moves all at once.
+    pub migration_bins_per_step: u64,
+    pub rescale_requests: ChunkSeq[RescaleRequest],
+}
+
+pub fn cluster_config(
+    workers: u64,
+    in partition_columns: Slice[u64],
+    limits: CheckpointLimits,
+) -> ClusterConfig {
+    let mut columns = ChunkSeq::new[u64]();
+    columns.extend(in partition_columns);
+    ClusterConfig {
+        workers,
+        partition_columns: columns,
+        checkpoint_interval: DEFAULT_INTERVAL,
+        seed: 0,
+        max_link_delay_ns: DEFAULT_DELAY_NS,
+        max_steps: DEFAULT_MAX_STEPS,
+        checkpoint_limits: limits,
+        mode: ALIGNED,
+        collect_garbage: true,
+        live_rescales: ChunkSeq::new[LiveRescale](),
+        migration_bins_per_step: 0,
+        rescale_requests: ChunkSeq::new[RescaleRequest](),
+    }
+}
+
+// Where the epochs come from: a list of one delta per input, or an input log.
+pub struct EpochSource {
+    epochs: ChunkSeq[ZSets],
+    log: ChunkSeq[InputLog],
+    logged: bool,
+}
+
+pub fn source_of_epochs(sink epochs: ChunkSeq[ZSets]) -> EpochSource {
+    EpochSource { epochs, log: ChunkSeq::new[InputLog](), logged: false }
+}
+
+pub fn source_of_log(sink log: InputLog) -> EpochSource {
+    let mut held = ChunkSeq::new[InputLog]();
+    held.push(sink log);
+    EpochSource { epochs: ChunkSeq::new[ZSets](), log: held, logged: true }
+}
+
+// The input log a source was built from, to close it.
+pub fn source_log(inout source: EpochSource) -> Option[InputLog] {
+    source.log.pop()
+}
+
+// The sink's last durable commit: which circuit, up to which epoch, how many
+// workers checkpointed and the global manifest.
+pub struct SinkRecord {
+    pub fingerprint: ChunkSeq[u8],
+    pub after_epoch: u64,
+    pub workers: u64,
+    pub global: ChunkSeq[u8],
+}
+
+// An in-memory sink: the last commit and every committed output.
+pub struct MemorySink {
+    record: ChunkSeq[SinkRecord],
+    epochs: ChunkSeq[u64],
+    outputs: ChunkSeq[ZSet],
+}
+
+pub fn memory_sink() -> MemorySink {
+    MemorySink {
+        record: ChunkSeq::new[SinkRecord](),
+        epochs: ChunkSeq::new[u64](),
+        outputs: ChunkSeq::new[ZSet](),
+    }
+}
+
+pub fn sink_output_count(in outbox: MemorySink) -> u64 {
+    outbox.outputs.len()
+}
+
+pub fn sink_output_epoch(in outbox: MemorySink, index: u64) -> u64 {
+    outbox.epochs.try_get(index).unwrap_or(0)
+}
+
+pub fn sink_output(in outbox: MemorySink, index: u64) -> ZSet {
+    set_of(in outbox.outputs, index)
+}
+
+// The last commit, if any.
+pub fn sink_last(in outbox: MemorySink) -> Option[SinkRecord] {
+    match outbox.record.try_get(0) {
+        Option::Some(r) => Option::Some(record_copy(in r)),
+        Option::None => Option::None,
+    }
+}
+
+fn record_copy(in r: SinkRecord) -> SinkRecord {
+    SinkRecord {
+        fingerprint: bytes_copy(in r.fingerprint.as_slice()),
+        after_epoch: r.after_epoch,
+        workers: r.workers,
+        global: bytes_copy(in r.global.as_slice()),
+    }
+}
+
+fn sink_commit(
+    inout outbox: MemorySink,
+    in record: SinkRecord,
+    in epochs: Slice[u64],
+    in outputs: ChunkSeq[ZSet],
+) eff [Fail[ClusterError]] {
+    let mut previous = ChunkSeq::new[u8]();
+    let mut has_previous = false;
+    let mut previous_after: u64 = 0;
+    match outbox.record.try_get(0) {
+        Option::Some(r) => {
+            has_previous = true;
+            previous.extend(in r.fingerprint.as_slice());
+            previous_after = r.after_epoch;
+        },
+        Option::None => {},
+    }
+    handle Fail[SinkErr] in {
+        sk_check_commit(
+            has_previous,
+            in previous.as_slice(),
+            previous_after,
+            in record.fingerprint.as_slice(),
+            record.after_epoch,
+            in epochs,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterSink(error)),
+    };
+    for i in 0..epochs.len() {
+        outbox.epochs.push(epochs.try_get(i).unwrap_or(0));
+        outbox.outputs.push(set_of(in outputs, i));
+    }
+    outbox.record.clear();
+    outbox.record.push(record_copy(in record));
+}
+
+// ---------------------------------------------------------------------
+// Reports
+
+pub struct CommittedCheckpoint {
+    pub after_epoch: u64,
+    pub manifest: ChunkSeq[u8],
+    pub step: u64,
+}
+
+pub struct Recovery {
+    pub step: u64,
+    pub kind: u64,
+    pub worker: u64,
+    // The checkpoint recovery restored, if any.
+    pub restored: ChunkSeq[CommittedCheckpoint],
+    pub phase: u64,
+    pub in_reconfiguration: bool,
+}
+
+pub struct LiveMigration {
+    pub after_epoch: u64,
+    pub from_workers: u64,
+    pub to_workers: u64,
+    pub rescale: u64,
+    pub step: u64,
+    pub steps_total: u64,
+    pub bins_moved: u64,
+    pub untouched: u64,
+    pub rows_moved: u64,
+    pub rows_total: u64,
+    pub manifest: ChunkSeq[u8],
+    pub steps: u64,
+}
+
+pub struct Rescale {
+    pub from_workers: u64,
+    pub to_workers: u64,
+    pub from_columns: ChunkSeq[u64],
+    pub after_epoch: u64,
+    pub manifest: ChunkSeq[u8],
+}
+
+pub struct ClusterRun {
+    pub start_epoch: u64,
+    pub outputs: ChunkSeq[ZSet],
+    pub materialized: ZSet,
+    pub steps: u64,
+    pub messages: u64,
+    pub recoveries: ChunkSeq[Recovery],
+    pub committed: ChunkSeq[CommittedCheckpoint],
+    // The offline rescale of this run, if there was one.
+    pub rescale: ChunkSeq[Rescale],
+    pub migrations: ChunkSeq[LiveMigration],
+    pub decided_rescales: ChunkSeq[LiveRescale],
+    pub dropped_requests: u64,
+    pub recovery_rescales: u64,
+    pub exchanges: u64,
+    pub arrangements_written: u64,
+    pub arrangements_reused: u64,
+    pub batches_merged: u64,
+    pub rows_written: u64,
+    pub channel_blobs: u64,
+    pub resent: u64,
+    pub duplicates: u64,
+    pub gc_superseded: u64,
+    pub gc_swept: u64,
+    pub gc_bytes: u64,
+    // First epoch not processed by every worker.
+    pub watermark: u64,
+}
+
+// ---------------------------------------------------------------------
+// Small helpers
+
+fn word(in words: Slice[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+fn byte_of(in bytes: Slice[u8], index: u64) -> u8 {
+    bytes.try_get(index).unwrap_or(0)
+}
+
+fn bytes_copy(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes.len());
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn words_copy(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](words.len());
+    r#out.extend(in words);
+    r#out
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_of(in a, i) != byte_of(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if word(in a, i) != word(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains(in values: Slice[u64], value: u64) -> bool {
+    for i in 0..values.len() {
+        if word(in values, i) == value {
+            return true;
+        }
+    }
+    false
+}
+
+fn insert_sorted(inout values: ChunkSeq[u64], value: u64) {
+    if contains(in values.as_slice(), value) {
+        return;
+    }
+    values.push(value);
+    let mut i = values.len() -% 1;
+    while i > 0 {
+        let a = values.try_get(i -% 1).unwrap_or(0);
+        let b = values.try_get(i).unwrap_or(0);
+        if a <= b {
+            break;
+        }
+        values.try_set(i -% 1, b);
+        values.try_set(i, a);
+        i = i -% 1;
+    }
+}
+
+fn keep_values_from(inout values: ChunkSeq[u64], bound: u64) {
+    let mut kept = ChunkSeq::new[u64]();
+    for i in 0..values.len() {
+        let v = values.try_get(i).unwrap_or(0);
+        if v >= bound {
+            kept.push(v);
+        }
+    }
+    swap(inout values, inout kept);
+}
+
+fn without(inout values: ChunkSeq[u64], value: u64) {
+    let mut kept = ChunkSeq::new[u64]();
+    for i in 0..values.len() {
+        let v = values.try_get(i).unwrap_or(0);
+        if v != value {
+            kept.push(v);
+        }
+    }
+    swap(inout values, inout kept);
+}
+
+fn drop_first(inout values: ChunkSeq[u64]) {
+    let mut kept = ChunkSeq::new[u64]();
+    for i in 1..values.len() {
+        kept.push(values.try_get(i).unwrap_or(0));
+    }
+    swap(inout values, inout kept);
+}
+
+// `value` modulo `modulus`, by long division.
+fn remainder(value: u64, modulus: u64) -> u64 {
+    let mut rest: u64 = 0;
+    let mut k = WORD_BITS;
+    while k > 0 {
+        k = k -% 1;
+        let carried = rest >= (wrapping_shr_u64(MAX_U64, 1) +% 1);
+        rest = wrapping_shl_u64(rest, 1) | (wrapping_shr_u64(value, k) & 1);
+        if carried || rest >= modulus {
+            rest = rest -% modulus;
+        }
+    }
+    rest
+}
+
+// One SplitMix64 step.
+fn mix(seed: u64) -> u64 {
+    let mut z = seed +% MIX_GAMMA;
+    z = (z ^ wrapping_shr_u64(z, MIX_SHIFT_1)) *% MIX_MUL_1;
+    z = (z ^ wrapping_shr_u64(z, MIX_SHIFT_2)) *% MIX_MUL_2;
+    z ^ wrapping_shr_u64(z, MIX_SHIFT_3)
+}
+
+fn checked_add(a: u64, b: u64) -> u64 eff [Fail[ClusterError]] {
+    if a > MAX_U64 -% b {
+        Fail::raise(ClusterError::ClusterOverflow);
+    }
+    a +% b
+}
+
+fn saturating(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 -% b { MAX_U64 } else { a +% b }
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn larger(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn refused(violation: Violation) eff [Fail[ClusterError]] {
+    Fail::raise(ClusterError::ClusterProtocol(violation));
+}
+
+fn set_copy(in set: ZSet) -> ZSet {
+    let mut cells = ChunkSeq::with_capacity[i64](set.cells.len());
+    cells.extend(in set.cells.as_slice());
+    ZSet { width: set.width, cells }
+}
+
+fn no_set() -> ZSet {
+    ZSet { width: 0, cells: ChunkSeq::new[i64]() }
+}
+
+fn set_of(in sets: ChunkSeq[ZSet], index: u64) -> ZSet {
+    match sets.try_get(index) {
+        Option::Some(set) => set_copy(in set),
+        Option::None => no_set(),
+    }
+}
+
+fn sets_copy(in sets: ChunkSeq[ZSet]) -> ChunkSeq[ZSet] {
+    let mut r#out = ChunkSeq::new[ZSet]();
+    for i in 0..sets.len() {
+        r#out.push(set_of(in sets, i));
+    }
+    r#out
+}
+
+fn same_set(in a: ZSet, in b: ZSet) -> bool {
+    if a.width != b.width || a.cells.len() != b.cells.len() {
+        return false;
+    }
+    let x = a.cells.as_slice();
+    let y = b.cells.as_slice();
+    for i in 0..x.len() {
+        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_sets(in a: ChunkSeq[ZSet], in b: ChunkSeq[ZSet]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let x = set_of(in a, i);
+        let y = set_of(in b, i);
+        if !same_set(in x, in y) {
+            return false;
+        }
+    }
+    true
+}
+
+fn plus(in a: ZSet, in b: ZSet, limits: Limits) -> ZSet eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        zset_plus(in a, in b, limits)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+fn empty_set(width: u64, limits: Limits) -> ZSet eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        zset_empty(width, limits)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+// An object id over a digest.
+fn blob_id(in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(DOMAIN_ARTIFACT);
+    id.push(KIND_BLOB);
+    id.extend(in digest);
+    id
+}
+
+fn digest_of(in id: Slice[u8]) -> ChunkSeq[u8] {
+    let from = DIGEST_AT;
+    bytes_copy(in id[from..(from +% DIGEST_BYTES)])
+}
+
+fn read_le(in bytes: Slice[u8], at: u64, width: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..width {
+        value = value | wrapping_shl_u64(widen_u64(byte_of(in bytes, at +% k)), k *% BYTE_BITS);
+    }
+    value
+}
+
+fn put_le(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
+    for k in 0..width {
+        r#out.push(wrapping_u8(wrapping_shr_u64(value, k *% BYTE_BITS) & BYTE_MASK));
+    }
+}
+
+fn channel_magic() -> Str { "VFLUXCH1" }
+
+fn global_magic() -> Str { "VFLUXGM3" }
+
+fn manifest_magic() -> Str { "VFLUXDM2" }
+
+fn batch_magic() -> Str { "VFLUXSB1" }
+
+// ---------------------------------------------------------------------
+// Layouts and schedules
+
+// A bin-to-worker assignment and the number of workers that take part.
+struct Layout {
+    workers: u64,
+    owner: ChunkSeq[u8],
+}
+
+fn layout_copy(in l: Layout) -> Layout {
+    Layout { workers: l.workers, owner: bytes_copy(in l.owner.as_slice()) }
+}
+
+fn uniform_layout(workers: u64) -> Layout {
+    Layout { workers, owner: cl_layout_uniform(workers) }
+}
+
+fn same_layout(in a: Layout, in b: Layout) -> bool {
+    a.workers == b.workers && same_bytes(in a.owner.as_slice(), in b.owner.as_slice())
+}
+
+fn owner_of(in l: Layout, bin: u64) -> u64 {
+    widen_u64(byte_of(in l.owner.as_slice(), bin))
+}
+
+fn route(in l: Layout, key: i64) -> u64 {
+    owner_of(in l, cl_bin_of(key))
+}
+
+struct Step {
+    at: u64,
+    layout: Layout,
+}
+
+// The layout generations of a run: generation `g + 1` starts after the
+// barrier of step `g`.
+struct Schedule {
+    initial: Layout,
+    steps: ChunkSeq[Step],
+    // Per rescale, the index of its first step and its step count.
+    rescales: ChunkSeq[u64],
+}
+
+fn schedule_new(workers: u64) -> Schedule {
+    Schedule {
+        initial: uniform_layout(workers),
+        steps: ChunkSeq::new[Step](),
+        rescales: ChunkSeq::new[u64](),
+    }
+}
+
+fn step_at(in s: Schedule, g: u64) -> u64 {
+    match s.steps.try_get(g) {
+        Option::Some(step) => step.at,
+        Option::None => MAX_U64,
+    }
+}
+
+fn gen_at(in s: Schedule, epoch: u64) -> u64 {
+    let mut g: u64 = 0;
+    while g < s.steps.len() && step_at(in s, g) < epoch {
+        g = g +% 1;
+    }
+    g
+}
+
+fn layout_of(in s: Schedule, generation: u64) -> Layout {
+    if generation == 0 {
+        return layout_copy(in s.initial);
+    }
+    match s.steps.try_get(generation -% 1) {
+        Option::Some(step) => layout_copy(in step.layout),
+        Option::None => layout_copy(in s.initial),
+    }
+}
+
+fn layout_at(in s: Schedule, epoch: u64) -> Layout {
+    layout_of(in s, gen_at(in s, epoch))
+}
+
+fn workers_of(in s: Schedule, generation: u64) -> u64 {
+    if generation == 0 {
+        return s.initial.workers;
+    }
+    match s.steps.try_get(generation -% 1) {
+        Option::Some(step) => step.layout.workers,
+        Option::None => s.initial.workers,
+    }
+}
+
+fn n_at(in s: Schedule, epoch: u64) -> u64 {
+    workers_of(in s, gen_at(in s, epoch))
+}
+
+fn most_workers(in s: Schedule) -> u64 {
+    let mut most = s.initial.workers;
+    for g in 0..s.steps.len() {
+        most = larger(most, workers_of(in s, g +% 1));
+    }
+    most
+}
+
+// The first epoch from `from` that worker `w` takes part in.
+fn activation(in s: Schedule, w: u64, from: u64) -> Option[u64] {
+    if w < n_at(in s, from) {
+        return Option::Some(from);
+    }
+    for g in 0..s.steps.len() {
+        let barrier = step_at(in s, g);
+        if barrier >= from && w < workers_of(in s, g +% 1) {
+            return Option::Some(barrier +% 1);
+        }
+    }
+    Option::None
+}
+
+// The rescale a step belongs to, its place in it and the step count.
+fn step_of(in s: Schedule, step: u64) -> (u64, u64, u64) {
+    let words = s.rescales.as_slice();
+    let mut i: u64 = 0;
+    while i *% 2 < words.len() {
+        let first = word(in words, i *% 2);
+        let count = word(in words, i *% 2 +% 1);
+        if step >= first && step < first +% count {
+            return (i, step -% first, count);
+        }
+        i = i +% 1;
+    }
+    (0, 0, 1)
+}
+
+// Append a rescale to `m` workers after barrier `after`, split into steps of
+// at most `per_step` bins at barriers `interval` apart.
+fn schedule_push(inout s: Schedule, after: u64, m: u64, per_step: u64, interval: u64)
+    eff [Fail[ClusterError]] {
+    let from = layout_of(in s, s.steps.len());
+    let has_last = s.steps.len() > 0;
+    let last_barrier = if has_last {
+        step_at(in s, s.steps.len() -% 1)
+    } else {
+        0
+    };
+    let bytes = handle Fail[ClErr] in {
+        cl_schedule_push(
+            from.workers,
+            in from.owner.as_slice(),
+            has_last,
+            last_barrier,
+            after,
+            m,
+            per_step,
+            interval,
+            MAX_WORKERS,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterKernel(error)),
+    };
+    let first = s.steps.len();
+    let mut at: u64 = 0;
+    let mut count: u64 = 0;
+    while at +% STEP_META_BYTES +% BINS <= bytes.len() {
+        let barrier = read_le(in bytes.as_slice(), at, U64_BYTES);
+        let workers = read_le(in bytes.as_slice(), at +% U64_BYTES, U64_BYTES);
+        let owners = at +% STEP_META_BYTES;
+        let owner = bytes_copy(in bytes.as_slice()[owners..(owners +% BINS)]);
+        s.steps.push(Step { at: barrier, layout: Layout { workers, owner } });
+        at = at +% STEP_META_BYTES +% BINS;
+        count = count +% 1;
+    }
+    s.rescales.push(first);
+    s.rescales.push(count);
+}
+
+// The configured rescales, then the decided ones.
+fn schedule_of(in cfg: ClusterConfig, in decided: ChunkSeq[LiveRescale]) -> Schedule
+    eff [Fail[ClusterError]] {
+    let mut s = schedule_new(cfg.workers);
+    for i in 0..cfg.live_rescales.len() {
+        let r = match cfg.live_rescales.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => LiveRescale { after_epoch: 0, workers: 0 },
+        };
+        if r.workers == 0 || r.workers > MAX_WORKERS {
+            Fail::raise(ClusterError::ClusterWorkers);
+        }
+        if remainder(checked_add(r.after_epoch, 1), cfg.checkpoint_interval) != 0 {
+            Fail::raise(ClusterError::ClusterRescaleSchedule);
+        }
+        schedule_push(
+            inout s,
+            r.after_epoch,
+            r.workers,
+            cfg.migration_bins_per_step,
+            cfg.checkpoint_interval,
+        );
+    }
+    for i in 0..decided.len() {
+        match decided.try_get(i) {
+            Option::Some(d) => schedule_push(
+                inout s,
+                d.after_epoch,
+                d.workers,
+                cfg.migration_bins_per_step,
+                cfg.checkpoint_interval,
+            ),
+            Option::None => {},
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------
+// Messages
+
+struct Msg {
+    kind: u64,
+    epoch: u64,
+    from: u64,
+    exchange: u64,
+    // A resync with a committed epoch.
+    flag: bool,
+    manifest: ChunkSeq[u8],
+    channel: ChunkSeq[u8],
+    // The epochs of an acknowledgement's outputs.
+    epochs: ChunkSeq[u64],
+    sets: ChunkSeq[ZSet],
+}
+
+fn message(kind: u64, epoch: u64, from: u64) -> Msg {
+    Msg {
+        kind,
+        epoch,
+        from,
+        exchange: 0,
+        flag: false,
+        manifest: ChunkSeq::new[u8](),
+        channel: ChunkSeq::new[u8](),
+        epochs: ChunkSeq::new[u64](),
+        sets: ChunkSeq::new[ZSet](),
+    }
+}
+
+fn message_copy(in m: Msg) -> Msg {
+    Msg {
+        kind: m.kind,
+        epoch: m.epoch,
+        from: m.from,
+        exchange: m.exchange,
+        flag: m.flag,
+        manifest: bytes_copy(in m.manifest.as_slice()),
+        channel: bytes_copy(in m.channel.as_slice()),
+        epochs: words_copy(in m.epochs.as_slice()),
+        sets: sets_copy(in m.sets),
+    }
+}
+
+// The epoch an upstream-buffered message belongs to.
+fn message_epoch(in m: Msg) -> u64 {
+    if m.kind == MSG_DATA || m.kind == MSG_SHUFFLE || m.kind == MSG_BARRIER {
+        m.epoch
+    } else if m.kind == MSG_MIGRATE {
+        saturating(m.epoch, 1)
+    } else {
+        MAX_U64
+    }
+}
+
+struct Envelope {
+    to: u64,
+    at: u64,
+    seq: u64,
+    msg: Msg,
+}
+
+fn envelope_copy(in e: Envelope) -> Envelope {
+    Envelope { to: e.to, at: e.at, seq: e.seq, msg: message_copy(in e.msg) }
+}
+
+// FIFO links with seeded delays: a link's delivery times never decrease and
+// equal times keep send order.
+struct Net {
+    queue: ChunkSeq[Envelope],
+    // The last delivery time of each (from, to) link.
+    clocks: ChunkSeq[u64],
+    rng: u64,
+    seq: u64,
+    max_delay: u64,
+    sent: u64,
+}
+
+fn link_clocks() -> ChunkSeq[u64] {
+    let mut clocks = ChunkSeq::new[u64]();
+    for _ in 0..(LINK_STRIDE *% LINK_STRIDE) {
+        clocks.push(0);
+    }
+    clocks
+}
+
+fn net_new(seed: u64, max_delay: u64) -> Net {
+    Net {
+        queue: ChunkSeq::new[Envelope](),
+        clocks: link_clocks(),
+        rng: mix(seed ^ NET_SALT),
+        seq: 0,
+        max_delay,
+        sent: 0,
+    }
+}
+
+fn net_send(inout net: Net, now: u64, from: u64, to: u64, sink msg: Msg) eff [Fail[ClusterError]] {
+    net.rng = net.rng +% 1;
+    let delay = 1 +% remainder(mix(net.rng), net.max_delay);
+    let earliest = checked_add(now, delay);
+    let link = from *% LINK_STRIDE +% to;
+    let at = larger(earliest, net.clocks.try_get(link).unwrap_or(0));
+    net.clocks.try_set(link, at);
+    net.seq = checked_add(net.seq, 1);
+    net.sent = checked_add(net.sent, 1);
+    net.queue.push(Envelope { to, at, seq: net.seq, msg });
+}
+
+// Remove the envelope at `index`, filling its place with the last one.
+fn net_remove(inout net: Net, index: u64) -> Option[Envelope] {
+    match net.queue.pop() {
+        Option::Some(last) => {
+            let mut held = last;
+            if index < net.queue.len() {
+                match net.queue.try_get_mut(index) {
+                    Option::Some(slot) => swap(inout slot, inout held),
+                    Option::None => {},
+                }
+            }
+            Option::Some(held)
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Every message due for `to`, in delivery order.
+fn net_receive(inout net: Net, to: u64, now: u64) -> ChunkSeq[Msg] {
+    let mut due = ChunkSeq::new[Msg]();
+    loop {
+        let mut found = false;
+        let mut best: u64 = 0;
+        let mut best_at: u64 = 0;
+        let mut best_seq: u64 = 0;
+        for i in 0..net.queue.len() {
+            match net.queue.try_get(i) {
+                Option::Some(e) => {
+                    if e.to == to
+                        && e.at <= now
+                        && (!found || e.at < best_at || (e.at == best_at && e.seq < best_seq))
+                    {
+                        found = true;
+                        best = i;
+                        best_at = e.at;
+                        best_seq = e.seq;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if !found {
+            break;
+        }
+        match net_remove(inout net, best) {
+            Option::Some(e) => due.push(message_copy(in e.msg)),
+            Option::None => {},
+        }
+    }
+    due
+}
+
+fn net_next_delivery(in net: Net, to: u64) -> Option[u64] {
+    let mut found = false;
+    let mut next: u64 = MAX_U64;
+    for i in 0..net.queue.len() {
+        match net.queue.try_get(i) {
+            Option::Some(e) => {
+                if e.to == to {
+                    found = true;
+                    next = smaller(next, e.at);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if found {
+        Option::Some(next)
+    } else {
+        Option::None
+    }
+}
+
+// Lose every message addressed to `to`.
+fn net_drop_to(inout net: Net, to: u64) {
+    let mut i: u64 = 0;
+    while i < net.queue.len() {
+        let mut lost = false;
+        match net.queue.try_get(i) {
+            Option::Some(e) => {
+                lost = e.to == to;
+            },
+            Option::None => {},
+        }
+        if lost {
+            let _gone = net_remove(inout net, i);
+        } else {
+            i = i +% 1;
+        }
+    }
+}
+
+fn net_clear(inout net: Net) {
+    net.queue.clear();
+    net.clocks = link_clocks();
+}
+
+// Whether a message of `kind`, for an epoch past `after`, is in flight.
+fn net_holds_kind(in net: Net, kind: u64, after: Option[u64]) -> bool {
+    for i in 0..net.queue.len() {
+        match net.queue.try_get(i) {
+            Option::Some(e) => {
+                if e.msg.kind == kind {
+                    let past = match after {
+                        Option::Some(c) => e.msg.epoch > c,
+                        Option::None => true,
+                    };
+                    if past {
+                        return true;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------
+// Workers
+
+// The sets one peer sent for an epoch; `x` is an exchange's position.
+struct Part {
+    x: u64,
+    from: u64,
+    sets: ChunkSeq[ZSet],
+}
+
+// What arrived for one epoch: data parts in sender order and shuffles in
+// (exchange, sender) order.
+struct Inbox {
+    epoch: u64,
+    data: ChunkSeq[Part],
+    shuffles: ChunkSeq[Part],
+}
+
+fn inbox_new(epoch: u64) -> Inbox {
+    Inbox { epoch, data: ChunkSeq::new[Part](), shuffles: ChunkSeq::new[Part]() }
+}
+
+fn part_position(in parts: ChunkSeq[Part], x: u64, from: u64) -> (bool, u64) {
+    let mut at: u64 = 0;
+    while at < parts.len() {
+        match parts.try_get(at) {
+            Option::Some(p) => {
+                if p.x == x && p.from == from {
+                    return (true, at);
+                }
+                if p.x > x || (p.x == x && p.from > from) {
+                    return (false, at);
+                }
+            },
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    (false, at)
+}
+
+// Add a part in (x, from) order; false when one is already there.
+fn add_part(inout parts: ChunkSeq[Part], x: u64, from: u64, sink sets: ChunkSeq[ZSet]) -> bool {
+    let (found, at) = part_position(in parts, x, from);
+    if found {
+        return false;
+    }
+    let mut after = ChunkSeq::new[Part]();
+    while parts.len() > at {
+        match parts.pop() {
+            Option::Some(p) => after.push(sink p),
+            Option::None => {},
+        }
+    }
+    parts.push(Part { x, from, sets });
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(p) => parts.push(sink p),
+            Option::None => {},
+        }
+    }
+    true
+}
+
+struct Barriers {
+    epoch: u64,
+    seen: ChunkSeq[u8],
+}
+
+struct CapPart {
+    epoch: u64,
+    from: u64,
+    shuffle: bool,
+    x: u64,
+    sets: ChunkSeq[ZSet],
+}
+
+struct Capture {
+    barrier: u64,
+    // First epoch not in the snapshot.
+    start: u64,
+    manifest: ChunkSeq[u8],
+    parts: ChunkSeq[CapPart],
+}
+
+// A manifest and channel blob under a key: a barrier or a worker.
+struct Entry {
+    key: u64,
+    manifest: ChunkSeq[u8],
+    channel: ChunkSeq[u8],
+}
+
+struct Output {
+    epoch: u64,
+    worker: u64,
+    set: ZSet,
+}
+
+struct Incoming {
+    barrier: u64,
+    from: u64,
+    sets: ChunkSeq[ZSet],
+}
+
+struct Worker {
+    exec: Executor,
+    ckpt: DurableCheckpointer,
+    next_epoch: u64,
+    next_source: u64,
+    // In epoch order.
+    inbox: ChunkSeq[Inbox],
+    // The tick of `next_epoch`, paused at an exchange already scattered.
+    staged: ChunkSeq[Staged],
+    // In epoch order.
+    barriers: ChunkSeq[Barriers],
+    last_snapshot: Option[u64],
+    // In barrier order, as `acked` is.
+    captures: ChunkSeq[Capture],
+    acked: ChunkSeq[Entry],
+    // In epoch order.
+    outputs: ChunkSeq[Output],
+    // Upstream backup: messages sent since the last commit it knows of.
+    sent: ChunkSeq[Envelope],
+    known: Option[u64],
+    resend: ChunkSeq[u64],
+    // Its frontier hold.
+    held: bool,
+    slot: u64,
+    turn: u64,
+    hold_at: u64,
+    // Live rescale steps applied to `exec`'s layout.
+    generation: u64,
+    // Barriers whose reconfiguration notice arrived or is implied.
+    reconfigure: ChunkSeq[u64],
+    // The checkpoint reported for the new layout at a barrier.
+    migrated: Option[u64],
+    migrated_manifest: ChunkSeq[u8],
+    // The barrier whose keyed state this worker already sent out.
+    migrated_out: Option[u64],
+    migration_in: ChunkSeq[Incoming],
+}
+
+fn at_least(value: Option[u64], bound: u64) -> bool {
+    match value {
+        Option::Some(v) => v >= bound,
+        Option::None => false,
+    }
+}
+
+fn is_value(value: Option[u64], wanted: u64) -> bool {
+    match value {
+        Option::Some(v) => v == wanted,
+        Option::None => false,
+    }
+}
+
+fn next_epoch_of(known: Option[u64]) -> u64 eff [Fail[ClusterError]] {
+    match known {
+        Option::Some(e) => checked_add(e, 1),
+        Option::None => 0,
+    }
+}
+
+// Acknowledgements of one barrier, one entry per worker.
+struct Acks {
+    barrier: u64,
+    entries: ChunkSeq[Entry],
+    present: ChunkSeq[u8],
+}
+
+struct Coordinator {
+    // In barrier order.
+    ack_barriers: ChunkSeq[Acks],
+    staged: ChunkSeq[Output],
+    pending: u64,
+    after: u64,
+    global: ChunkSeq[u8],
+    pending_workers: u64,
+    has_decision: bool,
+    decision: LiveRescale,
+    previous: ChunkSeq[u8],
+    has_commit: bool,
+    committed_after: u64,
+    committed_workers: u64,
+    committed_global: ChunkSeq[u8],
+    resync: bool,
+    // Checkpoints of the new layout's changed workers during a rescale.
+    migrated: ChunkSeq[Entry],
+    reconfiguring: bool,
+    reconfiguring_step: u64,
+}
+
+fn coordinator_new(in outbox: MemorySink, resync: bool) -> Coordinator {
+    let mut has_commit = false;
+    let mut committed_after: u64 = 0;
+    let mut committed_workers: u64 = 0;
+    let mut committed_global = ChunkSeq::new[u8]();
+    match outbox.record.try_get(0) {
+        Option::Some(r) => {
+            has_commit = true;
+            committed_after = r.after_epoch;
+            committed_workers = r.workers;
+            committed_global.extend(in r.global.as_slice());
+        },
+        Option::None => {},
+    }
+    Coordinator {
+        ack_barriers: ChunkSeq::new[Acks](),
+        staged: ChunkSeq::new[Output](),
+        pending: PENDING_IDLE,
+        after: 0,
+        global: ChunkSeq::new[u8](),
+        pending_workers: 0,
+        has_decision: false,
+        decision: LiveRescale { after_epoch: 0, workers: 0 },
+        previous: ChunkSeq::new[u8](),
+        has_commit,
+        committed_after,
+        committed_workers,
+        committed_global,
+        resync,
+        migrated: ChunkSeq::new[Entry](),
+        reconfiguring: false,
+        reconfiguring_step: 0,
+    }
+}
+
+fn committed_epoch(in c: Coordinator) -> Option[u64] {
+    if c.has_commit {
+        Option::Some(c.committed_after)
+    } else {
+        Option::None
+    }
+}
+
+// A parsed global manifest.
+struct Global {
+    plan_fingerprint: ChunkSeq[u8],
+    workers: u64,
+    columns: ChunkSeq[u64],
+    after_epoch: u64,
+    entries: ChunkSeq[Entry],
+    layout: Layout,
+    channel_workers: u64,
+    decisions: ChunkSeq[LiveRescale],
+}
+
+// One planned layout: the planned circuit, its fingerprint and node keys.
+struct Plan {
+    circuit: Circuit,
+    fingerprint: ChunkSeq[u8],
+    // Per node, its key column plus one, or zero.
+    keys: ChunkSeq[u64],
+    columns: ChunkSeq[u64],
+}
+
+fn make_plan(in base: Circuit, in columns: Slice[u64], limits: CheckpointLimits) -> Plan
+    eff [Ffi[Blake3], Fail[ClusterError]] {
+    let planned = handle Fail[PlanError] in {
+        plan(in base, in columns)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterPlan(error)),
+    };
+    let mut budget = circuit_budget(in planned.circuit, limits);
+    let fingerprint = handle Fail[FluxError] in {
+        circuit_identity(in planned.circuit, limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    };
+    Plan {
+        circuit: circuit_copy(in planned.circuit),
+        fingerprint,
+        keys: words_copy(in planned.keys.as_slice()),
+        columns: words_copy(in columns),
+    }
+}
+
+// What a run keeps fixed.
+struct Env {
+    base: Circuit,
+    base_fingerprint: ChunkSeq[u8],
+    plan: Plan,
+    cfg: ClusterConfig,
+    root: ChunkSeq[u8],
+    durable: bool,
+}
+
+struct Slot {
+    body: ChunkSeq[Worker],
+}
+
+struct Cached {
+    id: ChunkSeq[u8],
+    layout: Layout,
+}
+
+struct Moving {
+    barrier: u64,
+    worker: u64,
+    moved: u64,
+    total: u64,
+}
+
+struct State {
+    source: EpochSource,
+    outbox: MemorySink,
+    sched: Schedule,
+    // Runtime rescale decisions committed so far.
+    decided: ChunkSeq[LiveRescale],
+    // Requested worker counts awaiting a decision.
+    requests: ChunkSeq[u64],
+    dropped_requests: u64,
+    // The layout of every global manifest written or read.
+    layouts: ChunkSeq[Cached],
+    epochs: u64,
+    slots: ChunkSeq[Slot],
+    net: Net,
+    gens: ChunkSeq[u64],
+    holds: ChunkSeq[i64],
+    live: ChunkSeq[u8],
+    watermark: i64,
+    capacity: u64,
+    coord: Coordinator,
+    done: bool,
+    visible: ChunkSeq[ZSet],
+    recoveries: ChunkSeq[Recovery],
+    history: ChunkSeq[CommittedCheckpoint],
+    // Plan fingerprints whose objects the final sweep may collect.
+    sweep_fingerprints: ChunkSeq[u8],
+    written: u64,
+    reused: u64,
+    merged: u64,
+    rows_written: u64,
+    channels: u64,
+    resent: u64,
+    duplicates: u64,
+    gc_superseded: u64,
+    gc_swept: u64,
+    gc_bytes: u64,
+    // One past the largest worker index: the coordinator's endpoint.
+    coord_id: u64,
+    migrations: ChunkSeq[LiveMigration],
+    recovery_rescales: u64,
+    // Keyed rows moved and in total per barrier and old worker.
+    moving: ChunkSeq[Moving],
+}
+
+// Take worker `w` out of its slot to run it.
+fn take_worker(inout s: State, w: u64) -> Worker eff [Fail[ClusterError]] {
+    let mut body = ChunkSeq::new[Worker]();
+    match s.slots.try_get_mut(w) {
+        Option::Some(slot) => swap(inout slot.body, inout body),
+        Option::None => {},
+    }
+    match body.pop() {
+        Option::Some(worker) => worker,
+        Option::None => Fail::raise(ClusterError::ClusterProtocol(Violation::RescaleState)),
+    }
+}
+
+fn put_worker(inout s: State, w: u64, sink worker: Worker) {
+    match s.slots.try_get_mut(w) {
+        Option::Some(slot) => {
+            slot.body.clear();
+            slot.body.push(sink worker);
+        },
+        Option::None => {},
+    }
+}
+
+fn lease(in env: Env, known: Option[u64]) -> u64 {
+    let interval = env.cfg.checkpoint_interval;
+    let span = if interval > wrapping_shr_u64(MAX_U64, 1) {
+        MAX_U64
+    } else {
+        interval *% LEASE_INTERVALS
+    };
+    match known {
+        Option::Some(c) => saturating(c, span),
+        Option::None => span -% 1,
+    }
+}
+
+fn last_epoch(in s: State) -> u64 {
+    s.epochs -% 1
+}
+
+fn rescales_after(in s: State, barrier: u64) -> bool {
+    barrier < last_epoch(in s) && gen_at(in s.sched, barrier +% 1) > gen_at(in s.sched, barrier)
+}
+
+// The barrier of the commit, when the layout change after it is still open.
+fn in_reconfiguration(
+    in s: State,
+    has: bool,
+    after: u64,
+    workers: u64,
+    in global: Slice[u8],
+) -> Option[u64] {
+    if !has || !rescales_after(in s, after) {
+        return Option::None;
+    }
+    let mut old = workers == n_at(in s.sched, after);
+    for i in 0..s.layouts.len() {
+        match s.layouts.try_get(i) {
+            Option::Some(c) => {
+                if same_bytes(in c.id.as_slice(), in global) {
+                    let at = layout_at(in s.sched, after);
+                    old = same_layout(in c.layout, in at);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if old {
+        Option::Some(after)
+    } else {
+        Option::None
+    }
+}
+
+fn coordinator_window(in s: State) -> Option[u64] {
+    in_reconfiguration(
+        in s,
+        s.coord.has_commit,
+        s.coord.committed_after,
+        s.coord.committed_workers,
+        in s.coord.committed_global.as_slice(),
+    )
+}
+
+fn sink_window(in s: State) -> Option[u64] {
+    match s.outbox.record.try_get(0) {
+        Option::Some(r) =>
+            in_reconfiguration(in s, true, r.after_epoch, r.workers, in r.global.as_slice()),
+        Option::None => Option::None,
+    }
+}
+
+fn runs(in s: State, in worker: Worker, w: u64, epoch: u64) -> bool {
+    w < n_at(in s.sched, epoch) && worker.generation == gen_at(in s.sched, epoch)
+}
+
+fn is_barrier(in env: Env, in s: State, epoch: u64) -> bool eff [Fail[ClusterError]] {
+    remainder(checked_add(epoch, 1), env.cfg.checkpoint_interval) == 0 || epoch == last_epoch(in s)
+}
+
+fn timestamp(epoch: u64) -> i64 eff [Fail[ClusterError]] {
+    if epoch > MAX_I64_EPOCH {
+        Fail::raise(ClusterError::ClusterOverflow);
+    }
+    wrapping_i64(epoch)
+}
+
+fn acquire(inout s: State, inout worker: Worker, epoch: u64) eff [Fail[ClusterError]] {
+    let at = timestamp(epoch);
+    let slot = handle Fail[FrErr] in {
+        frontier_acquire(
+            inout s.gens,
+            inout s.holds,
+            inout s.live,
+            s.capacity,
+            inout s.watermark,
+            at,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFrontier(error)),
+    };
+    worker.held = true;
+    worker.slot = slot;
+    worker.turn = s.gens.try_get(slot).unwrap_or(0);
+    worker.hold_at = epoch;
+}
+
+fn advance_hold(inout s: State, inout worker: Worker, epoch: u64) eff [Fail[ClusterError]] {
+    let at = timestamp(worker.hold_at);
+    let next = timestamp(epoch);
+    let turn = handle Fail[FrErr] in {
+        frontier_advance(
+            inout s.gens,
+            inout s.holds,
+            in s.live,
+            inout s.watermark,
+            worker.slot,
+            worker.turn,
+            at,
+            next,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFrontier(error)),
+    };
+    worker.turn = turn;
+    worker.hold_at = epoch;
+}
+
+fn retire_hold(inout s: State, inout worker: Worker) eff [Fail[ClusterError]] {
+    if !worker.held {
+        return;
+    }
+    worker.held = false;
+    let at = timestamp(worker.hold_at);
+    handle Fail[FrErr] in {
+        frontier_retire(
+            in s.gens,
+            in s.holds,
+            inout s.live,
+            inout s.watermark,
+            worker.slot,
+            worker.turn,
+            at,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFrontier(error)),
+    };
+}
+
+fn retire_all(inout s: State) eff [Fail[ClusterError]] {
+    for w in 0..s.slots.len() {
+        let mut worker = take_worker(inout s, w);
+        retire_hold(inout s, inout worker);
+        put_worker(inout s, w, sink worker);
+    }
+}
+
+// Move a worker's hold to its replacement.
+fn pass_hold(inout from: Worker, inout to: Worker) {
+    to.held = from.held;
+    to.slot = from.slot;
+    to.turn = from.turn;
+    to.hold_at = from.hold_at;
+    from.held = false;
+}
+
+// ---------------------------------------------------------------------
+// Objects, global manifests and channel blobs
+
+fn put_object(in env: Env, in bytes: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let reply = store_put_blob(in env.root.as_slice(), env.durable, DOMAIN_ARTIFACT, in bytes);
+    if !is_ok(in reply.as_slice()) {
+        Fail::raise(ClusterError::ClusterStorageFailed);
+    }
+    bytes_copy(in reply.as_slice()[0..ID_BYTES])
+}
+
+fn get_object(in env: Env, in id: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    handle Fail[DurableError] in {
+        durable_read_blob(in env.root.as_slice(), in id, env.cfg.checkpoint_limits.max_bytes)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterDurable(error)),
+    }
+}
+
+fn remember_layout(inout s: State, in id: Slice[u8], in layout: Layout) {
+    for i in 0..s.layouts.len() {
+        match s.layouts.try_get_mut(i) {
+            Option::Some(c) => {
+                if same_bytes(in c.id.as_slice(), in id) {
+                    c.layout = layout_copy(in layout);
+                    return;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    s.layouts.push(Cached { id: bytes_copy(in id), layout: layout_copy(in layout) });
+}
+
+fn write_global(
+    in env: Env,
+    in plan: Plan,
+    inout s: State,
+    in layout: Layout,
+    after_epoch: u64,
+    in entries: ChunkSeq[Entry],
+    channel_workers: u64,
+    has_decision: bool,
+    decision: LiveRescale,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let mut decisions = ChunkSeq::new[u64]();
+    for i in 0..s.decided.len() {
+        match s.decided.try_get(i) {
+            Option::Some(d) => {
+                decisions.push(d.after_epoch);
+                decisions.push(d.workers);
+            },
+            Option::None => {},
+        }
+    }
+    if has_decision {
+        decisions.push(decision.after_epoch);
+        decisions.push(decision.workers);
+    }
+    let mut manifests = ChunkSeq::new[u8]();
+    let mut has_channel = ChunkSeq::new[u8]();
+    let mut channels = ChunkSeq::new[u8]();
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(e) => {
+                let digest = digest_of(in e.manifest.as_slice());
+                manifests.extend(in digest.as_slice());
+                if e.channel.len() == 0 {
+                    has_channel.push(0);
+                    for _ in 0..DIGEST_BYTES {
+                        channels.push(0);
+                    }
+                } else {
+                    has_channel.push(1);
+                    let channel = digest_of(in e.channel.as_slice());
+                    channels.extend(in channel.as_slice());
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let bytes = handle Fail[ClErr] in {
+        cl_encode_global(
+            in env.base_fingerprint.as_slice(),
+            in plan.fingerprint.as_slice(),
+            layout.workers,
+            in plan.columns.as_slice(),
+            after_epoch,
+            in manifests.as_slice(),
+            in has_channel.as_slice(),
+            in channels.as_slice(),
+            in layout.owner.as_slice(),
+            channel_workers,
+            in decisions.as_slice(),
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterKernel(error)),
+    };
+    let id = put_object(in env, in bytes.as_slice());
+    remember_layout(inout s, in id.as_slice(), in layout);
+    id
+}
+
+fn read_global(in env: Env, inout s: State, in id: Slice[u8]) -> Global
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let bytes = get_object(in env, in id);
+    let inputs = input_widths(in env.plan.circuit);
+    let decoded = handle Fail[ClErr] in {
+        cl_decode_global(
+            in bytes.as_slice(),
+            in env.base_fingerprint.as_slice(),
+            inputs.len(),
+            MAX_WORKERS,
+            MAX_DECISIONS,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterKernel(error)),
+    };
+    let words = decoded.as_slice();
+    let plan_at = word(in words, GLOBAL_PLAN_AT);
+    let workers = word(in words, GLOBAL_WORKERS);
+    let cols = word(in words, GLOBAL_COLS);
+    let owner_at = word(in words, GLOBAL_OWNER_AT);
+    let dec_count = word(in words, GLOBAL_DECISIONS);
+    let head = GLOBAL_HEAD_WORDS;
+    let columns = words_copy(in words[head..(head +% cols)]);
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut at = GLOBAL_HEAD_WORDS +% cols;
+    for w in 0..workers {
+        let m_at = word(in words, at);
+        let manifest = blob_id(in bytes.as_slice()[m_at..(m_at +% DIGEST_BYTES)]);
+        let mut channel = ChunkSeq::new[u8]();
+        if word(in words, at +% 1) != 0 {
+            let ch_at = word(in words, at +% 2);
+            channel = blob_id(in bytes.as_slice()[ch_at..(ch_at +% DIGEST_BYTES)]);
+        }
+        entries.push(Entry { key: w, manifest, channel });
+        at = at +% GLOBAL_ENTRY_WORDS;
+    }
+    let mut decisions = ChunkSeq::new[LiveRescale]();
+    for i in 0..dec_count {
+        let pair = at +% i *% 2;
+        decisions.push(LiveRescale {
+            after_epoch: word(in words, pair),
+            workers: word(in words, pair +% 1),
+        });
+    }
+    let layout = Layout {
+        workers,
+        owner: bytes_copy(in bytes.as_slice()[owner_at..(owner_at +% BINS)]),
+    };
+    remember_layout(inout s, in id, in layout);
+    Global {
+        plan_fingerprint: bytes_copy(in bytes.as_slice()[plan_at..(plan_at +% DIGEST_BYTES)]),
+        workers,
+        columns,
+        after_epoch: word(in words, GLOBAL_AFTER),
+        entries,
+        layout,
+        channel_workers: word(in words, GLOBAL_CHANNEL_WORKERS),
+        decisions,
+    }
+}
+
+fn put_set(inout r#out: ChunkSeq[u8], in set: ZSet) eff [Fail[ClusterError]] {
+    let bytes = handle Fail[ClErr] in {
+        cl_encode_set(set.width, in set.cells.as_slice(), zset_len(in set))
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterKernel(error)),
+    };
+    r#out.extend(in bytes.as_slice());
+}
+
+fn write_channel(in env: Env, in s: State, w: u64, in cap: Capture) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in channel_magic().as_bytes());
+    put_le(inout r#out, BLOB_VERSION, U16_BYTES);
+    put_le(inout r#out, BLOB_RESERVED, U16_BYTES);
+    r#out.extend(in env.plan.fingerprint.as_slice());
+    put_le(inout r#out, w, U32_BYTES);
+    put_le(inout r#out, n_at(in s.sched, cap.barrier), U32_BYTES);
+    put_le(inout r#out, cap.start, U64_BYTES);
+    put_le(inout r#out, cap.barrier, U64_BYTES);
+    put_le(inout r#out, cap.parts.len(), U32_BYTES);
+    for i in 0..cap.parts.len() {
+        match cap.parts.try_get(i) {
+            Option::Some(p) => {
+                r#out.push(if p.shuffle { PART_SHUFFLE } else { PART_DATA });
+                put_le(inout r#out, p.epoch, U64_BYTES);
+                put_le(inout r#out, p.from, U32_BYTES);
+                put_le(inout r#out, p.x, U32_BYTES);
+                put_le(inout r#out, p.sets.len(), U32_BYTES);
+                for k in 0..p.sets.len() {
+                    let set = set_of(in p.sets, k);
+                    put_set(inout r#out, in set);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if r#out.len() > env.cfg.checkpoint_limits.max_bytes {
+        Fail::raise(ClusterError::ClusterChannelBytes);
+    }
+    put_object(in env, in r#out.as_slice())
+}
+
+// A read position in a channel blob and the rows it may still hold.
+struct Cursor {
+    at: u64,
+    rows_left: u64,
+}
+
+fn take(in bytes: Slice[u8], inout c: Cursor, width: u64) -> u64 eff [Fail[ClusterError]] {
+    if width > bytes.len() || c.at > bytes.len() -% width {
+        Fail::raise(ClusterError::ClusterKernel(ClErr::Truncated));
+    }
+    let value = read_le(in bytes, c.at, width);
+    c.at = c.at +% width;
+    value
+}
+
+fn read_set(in bytes: Slice[u8], inout c: Cursor, width: u64) -> ZSet eff [Fail[ClusterError]] {
+    let at = c.at;
+    let rows_left = c.rows_left;
+    let words = handle Fail[ClErr] in {
+        cl_decode_set(in bytes, at, width, rows_left)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterKernel(error)),
+    };
+    c.at = wrapping_u64(words.as_slice().try_get(0).unwrap_or(0));
+    c.rows_left = wrapping_u64(words.as_slice().try_get(1).unwrap_or(0));
+    let mut cells = ChunkSeq::new[i64]();
+    let cells_at = SET_HEAD_WORDS;
+    cells.extend(in words.as_slice()[cells_at..words.len()]);
+    ZSet { width, cells }
+}
+
+// The exchange width at position `x`, plus one, or zero.
+fn exchange_width(in exchanges: Slice[u64], x: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < exchanges.len() {
+        if word(in exchanges, i) == x {
+            return word(in exchanges, i +% 1) +% 1;
+        }
+        i = i +% 2;
+    }
+    0
+}
+
+fn inbox_position(in inboxes: ChunkSeq[Inbox], epoch: u64) -> (bool, u64) {
+    let mut at: u64 = 0;
+    while at < inboxes.len() {
+        match inboxes.try_get(at) {
+            Option::Some(b) => {
+                if b.epoch == epoch {
+                    return (true, at);
+                }
+                if b.epoch > epoch {
+                    return (false, at);
+                }
+            },
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    (false, at)
+}
+
+// The position of `epoch`'s inbox, adding an empty one where it belongs.
+fn inbox_of(inout inboxes: ChunkSeq[Inbox], epoch: u64) -> u64 {
+    let (found, at) = inbox_position(in inboxes, epoch);
+    if found {
+        return at;
+    }
+    let mut after = ChunkSeq::new[Inbox]();
+    while inboxes.len() > at {
+        match inboxes.pop() {
+            Option::Some(b) => after.push(sink b),
+            Option::None => {},
+        }
+    }
+    inboxes.push(inbox_new(epoch));
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(b) => inboxes.push(sink b),
+            Option::None => {},
+        }
+    }
+    at
+}
+
+// Keep the inboxes of epochs past `barrier`.
+fn keep_inboxes_past(inout inboxes: ChunkSeq[Inbox], barrier: u64) {
+    let mut kept = ChunkSeq::new[Inbox]();
+    while inboxes.len() > 0 {
+        match inboxes.pop() {
+            Option::Some(b) => {
+                if b.epoch > barrier {
+                    kept.push(sink b);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    while kept.len() > 0 {
+        match kept.pop() {
+            Option::Some(b) => inboxes.push(sink b),
+            Option::None => {},
+        }
+    }
+}
+
+fn read_channel(
+    in plan: Plan,
+    in env: Env,
+    workers: u64,
+    in id: Slice[u8],
+    w: u64,
+    start: u64,
+    barrier: u64,
+) -> ChunkSeq[Inbox] eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let bytes = get_object(in env, in id);
+    let data = bytes.as_slice();
+    let mut c = Cursor { at: 0, rows_left: env.cfg.checkpoint_limits.max_total_rows };
+    let magic = channel_magic().as_bytes();
+    if data.len() < MAGIC_BYTES || !same_bytes(in data[0..MAGIC_BYTES], in magic) {
+        Fail::raise(ClusterError::ClusterChannelVersion);
+    }
+    c.at = MAGIC_BYTES;
+    let version = take(in data, inout c, U16_BYTES);
+    let reserved = take(in data, inout c, U16_BYTES);
+    if version != BLOB_VERSION || reserved != BLOB_RESERVED {
+        Fail::raise(ClusterError::ClusterChannelVersion);
+    }
+    let fingerprint_at = c.at;
+    if fingerprint_at +% DIGEST_BYTES > data.len()
+        || !same_bytes(
+            in data[fingerprint_at..(fingerprint_at +% DIGEST_BYTES)],
+            in plan.fingerprint.as_slice(),
+        )
+    {
+        Fail::raise(ClusterError::ClusterChannelIdentity);
+    }
+    c.at = fingerprint_at +% DIGEST_BYTES;
+    let writer = take(in data, inout c, U32_BYTES);
+    let written_workers = take(in data, inout c, U32_BYTES);
+    let written_start = take(in data, inout c, U64_BYTES);
+    let written_barrier = take(in data, inout c, U64_BYTES);
+    if writer != w
+        || written_workers != workers
+        || written_start != start
+        || written_barrier != barrier
+    {
+        Fail::raise(ClusterError::ClusterChannelHeader);
+    }
+    if start > barrier {
+        Fail::raise(ClusterError::ClusterChannelRange);
+    }
+    let count = take(in data, inout c, U32_BYTES);
+    let inputs = input_widths(in plan.circuit);
+    let exchanges = exchange_positions(in plan.circuit);
+    let exchange_total = wrapping_shr_u64(exchanges.len(), 1);
+    let mut inboxes = ChunkSeq::new[Inbox]();
+    for _ in 0..count {
+        let kind = take(in data, inout c, 1);
+        let epoch = take(in data, inout c, U64_BYTES);
+        let from = take(in data, inout c, U32_BYTES);
+        let x = take(in data, inout c, U32_BYTES);
+        let sets = take(in data, inout c, U32_BYTES);
+        if epoch < start || epoch > barrier || from >= workers {
+            Fail::raise(ClusterError::ClusterChannelEntry);
+        }
+        let at = inbox_of(inout inboxes, epoch);
+        let mut read = ChunkSeq::new[ZSet]();
+        let mut shuffle = false;
+        if kind == widen_u64(PART_DATA) {
+            if x != 0 || sets != inputs.len() {
+                Fail::raise(ClusterError::ClusterChannelEntry);
+            }
+            for slot in 0..inputs.len() {
+                read.push(read_set(in data, inout c, word(in inputs.as_slice(), slot)));
+            }
+        } else if kind == widen_u64(PART_SHUFFLE) {
+            let width = exchange_width(in exchanges.as_slice(), x);
+            if width == 0 {
+                Fail::raise(ClusterError::ClusterChannelExchange);
+            }
+            if sets != 1 {
+                Fail::raise(ClusterError::ClusterChannelEntry);
+            }
+            read.push(read_set(in data, inout c, width -% 1));
+            shuffle = true;
+        } else {
+            Fail::raise(ClusterError::ClusterChannelKind);
+        }
+        let mut added = false;
+        match inboxes.try_get_mut(at) {
+            Option::Some(b) => {
+                added = if shuffle {
+                    add_part(inout b.shuffles, x, from, sets_copy(in read))
+                } else {
+                    add_part(inout b.data, 0, from, sets_copy(in read))
+                };
+            },
+            Option::None => {},
+        }
+        if !added {
+            Fail::raise(ClusterError::ClusterChannelDuplicate);
+        }
+    }
+    if c.at != data.len() {
+        Fail::raise(ClusterError::ClusterChannelTrailing);
+    }
+    let mut epoch = start;
+    while epoch <= barrier {
+        let (found, at) = inbox_position(in inboxes, epoch);
+        let mut complete = false;
+        if found {
+            match inboxes.try_get(at) {
+                Option::Some(b) => {
+                    complete = b.data.len() == workers
+                        && b.shuffles.len() == exchange_total *% workers;
+                },
+                Option::None => {},
+            }
+        }
+        if !complete {
+            Fail::raise(ClusterError::ClusterChannelIncomplete);
+        }
+        epoch = epoch +% 1;
+    }
+    inboxes
+}
+
+// ---------------------------------------------------------------------
+// Executor steps
+
+// Sum the parts' set `slot` over every sender.
+fn summed(in parts: ChunkSeq[Part], slot: u64, width: u64, limits: Limits) -> ZSet
+    eff [Fail[ClusterError]] {
+    let mut sum = empty_set(width, limits);
+    for i in 0..parts.len() {
+        let mut set = no_set();
+        match parts.try_get(i) {
+            Option::Some(p) => {
+                set = set_of(in p.sets, slot);
+            },
+            Option::None => {},
+        }
+        sum = plus(in sum, in set, limits);
+    }
+    sum
+}
+
+// Count the shuffles of the exchange at position `x`.
+fn shuffle_count(in parts: ChunkSeq[Part], x: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..parts.len() {
+        match parts.try_get(i) {
+            Option::Some(p) => {
+                if p.x == x {
+                    count = count +% 1;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    count
+}
+
+// Sum every shuffle of the exchange at position `x`.
+fn shuffled(in parts: ChunkSeq[Part], x: u64, limits: Limits) -> ZSet eff [Fail[ClusterError]] {
+    let mut count: u64 = 0;
+    let mut sum = no_set();
+    for i in 0..parts.len() {
+        let mut matched = false;
+        let mut set = no_set();
+        match parts.try_get(i) {
+            Option::Some(p) => {
+                if p.x == x {
+                    matched = true;
+                    set = set_of(in p.sets, 0);
+                }
+            },
+            Option::None => {},
+        }
+        if matched {
+            if count == 0 {
+                sum = set;
+            } else {
+                sum = plus(in sum, in set, limits);
+            }
+            count = count +% 1;
+        }
+    }
+    sum
+}
+
+fn sets_of_parts(in plan: Plan, in data: ChunkSeq[Part]) -> ZSets eff [Fail[ClusterError]] {
+    let limits = limits_of(in plan.circuit);
+    let inputs = input_widths(in plan.circuit);
+    let mut deltas = zsets_new();
+    for slot in 0..inputs.len() {
+        let sum = summed(in data, slot, word(in inputs.as_slice(), slot), limits);
+        zsets_push(inout deltas, in sum);
+    }
+    deltas
+}
+
+fn start_stage(in exec: Executor, in deltas: ZSets) -> Staged eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        stage(in exec, in deltas)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+fn step_stage(in exec: Executor, inout st: Staged) -> bool eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        run_stage(in exec, inout st)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+fn supply(in exec: Executor, inout st: Staged, in gathered: ZSet) eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        provide(in exec, inout st, in gathered)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    };
+}
+
+fn commit_stage(inout exec: Executor, in st: Staged) -> ZSet eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        finish_stage(inout exec, in st)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+fn from_state(
+    in circuit: Circuit,
+    in prior: ZSets,
+    ticked: u64,
+    limits: CheckpointLimits,
+) -> Executor eff [Fail[ClusterError]] {
+    let copy = circuit_copy(in circuit);
+    handle Fail[FluxError] in {
+        executor_from_state(sink copy, in prior, ticked, limits)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+fn applied(
+    in circuit: Circuit,
+    node: u64,
+    in values: ZSets,
+    limits: Limits,
+    inout budget: u64,
+) -> ZSet eff [Fail[ClusterError]] {
+    handle Fail[FluxError] in {
+        apply_node(in circuit, node, in values, limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    }
+}
+
+// Replay one recorded epoch of channel state on a restored executor.
+fn replay_epoch(in plan: Plan, inout exec: Executor, in inbox: Inbox) eff [Fail[ClusterError]] {
+    let limits = limits_of(in plan.circuit);
+    let deltas = sets_of_parts(in plan, in inbox.data);
+    let mut st = start_stage(in exec, in deltas);
+    while step_stage(in exec, inout st) {
+        let x = stage_position(in st);
+        if shuffle_count(in inbox.shuffles, x) == 0 {
+            Fail::raise(ClusterError::ClusterChannelExchange);
+        }
+        let sum = shuffled(in inbox.shuffles, x, limits);
+        supply(in exec, inout st, in sum);
+    }
+    let _change = commit_stage(inout exec, in st);
+}
+
+// ---------------------------------------------------------------------
+// Restore and rescale
+
+struct Restored {
+    exec: Executor,
+    ckpt: DurableCheckpointer,
+}
+
+fn entry_copy(in e: Entry) -> Entry {
+    Entry {
+        key: e.key,
+        manifest: bytes_copy(in e.manifest.as_slice()),
+        channel: bytes_copy(in e.channel.as_slice()),
+    }
+}
+
+fn entry_of(in entries: ChunkSeq[Entry], index: u64) -> Entry eff [Fail[ClusterError]] {
+    match entries.try_get(index) {
+        Option::Some(e) => entry_copy(in e),
+        Option::None => Fail::raise(ClusterError::ClusterProtocol(Violation::RescaleState)),
+    }
+}
+
+fn restore_executor(in env: Env, in plan: Plan, in global: Global, w: u64) -> Restored
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let limits = env.cfg.checkpoint_limits;
+    let entry = entry_of(in global.entries, w);
+    let mut exec = executor(circuit_copy(in plan.circuit));
+    let mut ckpt = durable_checkpointer();
+    let restored = handle Fail[DurableError] in {
+        durable_restore(
+            inout ckpt,
+            inout exec,
+            in env.root.as_slice(),
+            in entry.manifest.as_slice(),
+            limits,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterDurable(error)),
+    };
+    let target = checked_add(global.after_epoch, 1);
+    if entry.channel.len() == 0 {
+        if restored.ticks != target {
+            Fail::raise(ClusterError::ClusterWorkerEpoch);
+        }
+    } else {
+        if restored.ticks >= target {
+            Fail::raise(ClusterError::ClusterWorkerEpoch);
+        }
+        // Channel state holds messages of epochs up to the barrier, sent
+        // under the barrier's layout.
+        let inboxes = read_channel(
+            in plan,
+            in env,
+            global.channel_workers,
+            in entry.channel.as_slice(),
+            w,
+            restored.ticks,
+            global.after_epoch,
+        );
+        for i in 0..inboxes.len() {
+            match inboxes.try_get(i) {
+                Option::Some(b) => replay_epoch(in plan, inout exec, in b),
+                Option::None => {},
+            }
+        }
+    }
+    if ticks(in exec) != target {
+        Fail::raise(ClusterError::ClusterWorkerEpoch);
+    }
+    // Received integrals must hold exactly the rows this worker owns.
+    let sets = integrals(in exec);
+    for node in 0..node_count(in plan.circuit) {
+        let key = word(in plan.keys.as_slice(), node);
+        let slot = input_slot(in plan.circuit, node);
+        let (_, exchange_key) = exchange_node(in plan.circuit, node);
+        if key != 0 && (slot != 0 || exchange_key != 0) {
+            let set = zsets_get(in sets, node);
+            let stride = set.width +% 1;
+            let mut at = key -% 1;
+            while at < set.cells.len() {
+                if route(in global.layout, set.cells.as_slice().try_get(at).unwrap_or(0)) != w {
+                    Fail::raise(ClusterError::ClusterWrongWorkerRows);
+                }
+                at = at +% stride;
+            }
+        }
+    }
+    Restored { exec, ckpt }
+}
+
+fn fresh_worker(
+    in s: State,
+    sink exec: Executor,
+    sink ckpt: DurableCheckpointer,
+    known: Option[u64],
+) -> Worker eff [Fail[ClusterError]] {
+    let start = next_epoch_of(known);
+    Worker {
+        exec,
+        ckpt,
+        next_epoch: start,
+        next_source: start,
+        inbox: ChunkSeq::new[Inbox](),
+        staged: ChunkSeq::new[Staged](),
+        barriers: ChunkSeq::new[Barriers](),
+        last_snapshot: known,
+        captures: ChunkSeq::new[Capture](),
+        acked: ChunkSeq::new[Entry](),
+        outputs: ChunkSeq::new[Output](),
+        sent: ChunkSeq::new[Envelope](),
+        known,
+        resend: ChunkSeq::new[u64](),
+        held: false,
+        slot: 0,
+        turn: 0,
+        hold_at: 0,
+        generation: gen_at(in s.sched, start),
+        reconfigure: ChunkSeq::new[u64](),
+        migrated: Option::None,
+        migrated_manifest: ChunkSeq::new[u8](),
+        migrated_out: Option::None,
+        migration_in: ChunkSeq::new[Incoming](),
+    }
+}
+
+// Set the epoch an idle worker starts at. Its state arrives by migration at
+// the barrier before that epoch.
+fn activate(in s: State, inout worker: Worker, w: u64, from: u64) {
+    match activation(in s.sched, w, from) {
+        Option::Some(at) => {
+            worker.next_epoch = at;
+            worker.next_source = at;
+            let g = gen_at(in s.sched, at);
+            worker.generation = if g == 0 { 0 } else { g -% 1 };
+        },
+        Option::None => {
+            worker.next_epoch = MAX_U64;
+            worker.next_source = MAX_U64;
+        },
+    }
+}
+
+fn idle_worker(in env: Env, in s: State, w: u64, known: Option[u64]) -> Worker
+    eff [Fail[ClusterError]] {
+    let exec = executor(circuit_copy(in env.plan.circuit));
+    let mut worker = fresh_worker(in s, sink exec, durable_checkpointer(), known);
+    activate(in s, inout worker, w, next_epoch_of(known));
+    worker
+}
+
+fn sink_known(in s: State) -> Option[u64] {
+    match s.outbox.record.try_get(0) {
+        Option::Some(r) => Option::Some(r.after_epoch),
+        Option::None => Option::None,
+    }
+}
+
+fn sink_record(in s: State) -> SinkRecord eff [Fail[ClusterError]] {
+    match s.outbox.record.try_get(0) {
+        Option::Some(r) => record_copy(in r),
+        Option::None => Fail::raise(ClusterError::ClusterProtocol(Violation::RescaleState)),
+    }
+}
+
+// A worker resuming from the sink's last commit.
+fn restored_worker(in env: Env, inout s: State, w: u64) -> Worker
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let known = sink_known(in s);
+    let start = next_epoch_of(known);
+    // Inside a live reconfiguration the commit still has the old layout:
+    // restore it, and the worker then takes part in the migration.
+    let window = sink_window(in s);
+    let layout = match window {
+        Option::Some(b) => layout_at(in s.sched, b),
+        Option::None => layout_at(in s.sched, start),
+    };
+    let mut worker = if w >= layout.workers {
+        idle_worker(in env, in s, w, known)
+    } else if s.outbox.record.len() == 0 {
+        let exec = executor(circuit_copy(in env.plan.circuit));
+        fresh_worker(in s, sink exec, durable_checkpointer(), Option::None)
+    } else {
+        let record = sink_record(in s);
+        let global = read_global(in env, inout s, in record.global.as_slice());
+        if !same_bytes(in global.plan_fingerprint.as_slice(), in env.plan.fingerprint.as_slice())
+            || !same_layout(in global.layout, in layout)
+            || global.after_epoch != record.after_epoch
+        {
+            Fail::raise(ClusterError::ClusterManifestLayout);
+        }
+        let Restored { exec, ckpt } = restore_executor(in env, in env.plan, in global, w);
+        let mut restored = fresh_worker(
+            in s,
+            sink exec,
+            sink ckpt,
+            Option::Some(record.after_epoch),
+        );
+        match window {
+            Option::Some(b) => {
+                restored.generation = gen_at(in s.sched, b);
+            },
+            Option::None => {},
+        }
+        restored
+    };
+    // The commit at the barrier is durable, so the reconfiguration notice is
+    // implied: the replacement rejoins the migration.
+    match window {
+        Option::Some(b) => insert_sorted(inout worker.reconfigure, b),
+        Option::None => {},
+    }
+    worker
+}
+
+fn restored_checkpoint(in s: State) -> ChunkSeq[CommittedCheckpoint] {
+    let mut found = ChunkSeq::new[CommittedCheckpoint]();
+    match s.outbox.record.try_get(0) {
+        Option::Some(r) => {
+            let mut step: u64 = 0;
+            let mut after = r.after_epoch;
+            for i in 0..s.history.len() {
+                match s.history.try_get(i) {
+                    Option::Some(c) => {
+                        if same_bytes(in c.manifest.as_slice(), in r.global.as_slice()) {
+                            step = c.step;
+                            after = c.after_epoch;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            found.push(CommittedCheckpoint {
+                after_epoch: after,
+                manifest: bytes_copy(in r.global.as_slice()),
+                step,
+            });
+        },
+        Option::None => {},
+    }
+    found
+}
+
+fn checkpoint_worker(
+    in env: Env,
+    inout s: State,
+    inout ckpt: DurableCheckpointer,
+    inout exec: Executor,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let report = handle Fail[DurableError] in {
+        durable_checkpoint(
+            inout ckpt,
+            inout exec,
+            in env.root.as_slice(),
+            env.durable,
+            env.cfg.checkpoint_limits,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterDurable(error)),
+    };
+    s.written = s.written +% report.written;
+    s.reused = s.reused +% report.reused;
+    s.merged = s.merged +% report.merged;
+    s.rows_written = s.rows_written +% report.rows_written;
+    bytes_copy(in report.manifest.as_slice())
+}
+
+struct Moved {
+    workers: ChunkSeq[Restored],
+    manifest: ChunkSeq[u8],
+}
+
+fn put_set_at(inout sets: ChunkSeq[ZSet], index: u64, sink set: ZSet) {
+    match sets.try_get_mut(index) {
+        Option::Some(slot) => {
+            slot = set;
+        },
+        Option::None => {},
+    }
+}
+
+fn push_local(inout locals: ChunkSeq[ZSets], worker: u64, in set: ZSet) {
+    match locals.try_get_mut(worker) {
+        Option::Some(sets) => zsets_push(inout sets, in set),
+        Option::None => {},
+    }
+}
+
+fn local_of(in locals: ChunkSeq[ZSets], worker: u64, node: u64) -> ZSet {
+    match locals.try_get(worker) {
+        Option::Some(sets) => zsets_get(in sets, node),
+        Option::None => no_set(),
+    }
+}
+
+fn copy_of_sets(in sets: ZSets) -> ZSets {
+    let mut r#out = zsets_new();
+    for node in 0..zsets_count(in sets) {
+        let set = zsets_get(in sets, node);
+        zsets_push(inout r#out, in set);
+    }
+    r#out
+}
+
+fn locals_of(in locals: ChunkSeq[ZSets], worker: u64) -> ZSets {
+    match locals.try_get(worker) {
+        Option::Some(sets) => copy_of_sets(in sets),
+        Option::None => zsets_new(),
+    }
+}
+
+// A canonical set divided by the owner of `row[column]`.
+fn split(in set: ZSet, column: u64, in layout: Layout) -> ChunkSeq[ZSet] {
+    let mut parts = ChunkSeq::new[ZSet]();
+    for _ in 0..layout.workers {
+        parts.push(ZSet { width: set.width, cells: ChunkSeq::new[i64]() });
+    }
+    let stride = set.width +% 1;
+    let cells = set.cells.as_slice();
+    let mut at: u64 = 0;
+    while at +% stride <= cells.len() {
+        let owner = route(in layout, cells.try_get(at +% column).unwrap_or(0));
+        add_row(inout parts, owner, in cells[at..(at +% stride)]);
+        at = at +% stride;
+    }
+    parts
+}
+
+fn add_row(inout parts: ChunkSeq[ZSet], index: u64, in row: Slice[i64]) {
+    match parts.try_get_mut(index) {
+        Option::Some(set) => set.cells.extend(in row),
+        Option::None => {},
+    }
+}
+
+fn add_fingerprint(inout all: ChunkSeq[u8], in fingerprint: Slice[u8]) {
+    let mut at: u64 = 0;
+    while at +% DIGEST_BYTES <= all.len() {
+        if same_bytes(in all.as_slice()[at..(at +% DIGEST_BYTES)], in fingerprint) {
+            return;
+        }
+        at = at +% DIGEST_BYTES;
+    }
+    all.extend(in fingerprint);
+}
+
+// Restore every worker of `global`, redistribute their state over the layout
+// `to` under the configured columns, checkpoint the new workers and commit
+// the rescaled manifest with no outputs.
+fn rescale_from(in env: Env, inout s: State, in global: Global, in to: Layout) -> Moved
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let limits = env.cfg.checkpoint_limits;
+    let record = sink_record(in s);
+    let old_plan = make_plan(in env.base, in global.columns.as_slice(), limits);
+    if !same_bytes(in old_plan.fingerprint.as_slice(), in global.plan_fingerprint.as_slice())
+        || global.after_epoch != record.after_epoch
+    {
+        Fail::raise(ClusterError::ClusterManifestLayout);
+    }
+    add_fingerprint(inout s.sweep_fingerprints, in old_plan.fingerprint.as_slice());
+    let lim = limits_of(in env.base);
+    // Gathered sets are bounded by the whole checkpoint's row budget, not one
+    // worker's; `executor_from_state` enforces the per-worker limits again.
+    let eval = Limits {
+        max_columns: lim.max_columns,
+        max_input_entries: larger(lim.max_input_entries, limits.max_total_rows),
+        max_rows: larger(lim.max_rows, limits.max_total_rows),
+        max_nodes: lim.max_nodes,
+        max_depth: lim.max_depth,
+        max_work: lim.max_work,
+        max_product: lim.max_product,
+        max_output: lim.max_output,
+    };
+    // The input integrals: the disjoint union of every old worker's.
+    let widths = input_widths(in env.base);
+    let mut inputs = ChunkSeq::new[ZSet]();
+    for slot in 0..widths.len() {
+        inputs.push(empty_set(word(in widths.as_slice(), slot), eval));
+    }
+    for w in 0..global.workers {
+        let restored = restore_executor(in env, in old_plan, in global, w);
+        let sets = integrals(in restored.exec);
+        for node in 0..node_count(in old_plan.circuit) {
+            let slot = input_slot(in old_plan.circuit, node);
+            if slot != 0 {
+                let set = zsets_get(in sets, node);
+                let old = set_of(in inputs, slot -% 1);
+                let sum = plus(in old, in set, eval);
+                put_set_at(inout inputs, slot -% 1, sink sum);
+            }
+        }
+    }
+    let n = to.workers;
+    let circuit = circuit_copy(in env.plan.circuit);
+    let mut budget = circuit_budget(in circuit, limits);
+    // Per new worker, the integrals in node order.
+    let mut locals = ChunkSeq::new[ZSets]();
+    for _ in 0..n {
+        locals.push(zsets_new());
+    }
+    for node in 0..node_count(in circuit) {
+        let slot = input_slot(in circuit, node);
+        let (operand, exchange_key) = exchange_node(in circuit, node);
+        if slot != 0 {
+            let whole = set_of(in inputs, slot -% 1);
+            let column = word(in env.plan.columns.as_slice(), slot -% 1);
+            let parts = split(in whole, column, in to);
+            for j in 0..n {
+                let part = set_of(in parts, j);
+                push_local(inout locals, j, in part);
+            }
+        } else if exchange_key != 0 {
+            let mut whole = empty_set(width_of_node(in circuit, node), eval);
+            for j in 0..n {
+                let part = local_of(in locals, j, operand);
+                whole = plus(in whole, in part, eval);
+            }
+            let parts = split(in whole, exchange_key -% 1, in to);
+            for j in 0..n {
+                let part = set_of(in parts, j);
+                push_local(inout locals, j, in part);
+            }
+        } else {
+            for j in 0..n {
+                let values = locals_of(in locals, j);
+                let value = applied(in circuit, node, in values, eval, inout budget);
+                push_local(inout locals, j, in value);
+            }
+        }
+    }
+    let after = checked_add(record.after_epoch, 1);
+    let mut moved = ChunkSeq::new[Restored]();
+    let mut entries = ChunkSeq::new[Entry]();
+    for j in 0..n {
+        let prior = locals_of(in locals, j);
+        let mut exec = from_state(in circuit, in prior, after, limits);
+        let mut ckpt = durable_checkpointer();
+        let manifest = checkpoint_worker(in env, inout s, inout ckpt, inout exec);
+        entries.push(Entry { key: j, manifest, channel: ChunkSeq::new[u8]() });
+        moved.push(Restored { exec, ckpt });
+    }
+    let manifest = write_global(
+        in env,
+        in env.plan,
+        inout s,
+        in to,
+        record.after_epoch,
+        in entries,
+        n,
+        false,
+        LiveRescale { after_epoch: 0, workers: 0 },
+    );
+    let rescaled = SinkRecord {
+        fingerprint: bytes_copy(in env.base_fingerprint.as_slice()),
+        after_epoch: record.after_epoch,
+        workers: n,
+        global: bytes_copy(in manifest.as_slice()),
+    };
+    let none = ChunkSeq::new[u64]();
+    let empty = ChunkSeq::new[ZSet]();
+    sink_commit(inout s.outbox, in rescaled, in none.as_slice(), in empty);
+    if env.cfg.collect_garbage {
+        // The old layout's objects are named by nothing now.
+        let keep = refs(in env, inout s, in manifest.as_slice());
+        let old = refs_with(in env, in old_plan, inout s, in record.global.as_slice());
+        remove_except(in env, inout s, in old.as_slice(), in keep.as_slice());
+    }
+    Moved { workers: moved, manifest }
+}
+
+// ---------------------------------------------------------------------
+// Garbage collection
+
+fn holds_id(in ids: Slice[u8], in id: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at +% ID_BYTES <= ids.len() {
+        if same_bytes(in ids[at..(at +% ID_BYTES)], in id) {
+            return true;
+        }
+        at = at +% ID_BYTES;
+    }
+    false
+}
+
+fn add_id(inout ids: ChunkSeq[u8], in id: Slice[u8]) {
+    if !holds_id(in ids.as_slice(), in id) {
+        ids.extend(in id);
+    }
+}
+
+// Every object a global manifest made under `plan` names.
+fn refs_with(in env: Env, in plan: Plan, inout s: State, in id: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let limits = env.cfg.checkpoint_limits;
+    let global = read_global(in env, inout s, in id);
+    let mut ids = ChunkSeq::new[u8]();
+    add_id(inout ids, in id);
+    let probe = executor(circuit_copy(in plan.circuit));
+    let mut budget = circuit_budget(in plan.circuit, limits);
+    for i in 0..global.entries.len() {
+        let entry = entry_of(in global.entries, i);
+        add_id(inout ids, in entry.manifest.as_slice());
+        if entry.channel.len() != 0 {
+            add_id(inout ids, in entry.channel.as_slice());
+        }
+        let batches = handle Fail[DurableError] in {
+            durable_batches(
+                in probe,
+                in env.root.as_slice(),
+                in entry.manifest.as_slice(),
+                limits,
+                inout budget,
+            )
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(ClusterError::ClusterDurable(error)),
+        };
+        let mut at: u64 = 0;
+        while at < batches.len() {
+            add_id(inout ids, in batches.as_slice()[at..(at +% ID_BYTES)]);
+            at = at +% ID_BYTES;
+        }
+    }
+    ids
+}
+
+fn refs(in env: Env, inout s: State, in id: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let global = read_global(in env, inout s, in id);
+    if same_bytes(in global.plan_fingerprint.as_slice(), in env.plan.fingerprint.as_slice()) {
+        return refs_with(in env, in env.plan, inout s, in id);
+    }
+    let other = make_plan(in env.base, in global.columns.as_slice(), env.cfg.checkpoint_limits);
+    refs_with(in env, in other, inout s, in id)
+}
+
+// What the file system answered about an object file.
+struct Found {
+    bytes: u64,
+    kind: u64,
+    failed: bool,
+}
+
+// Delete an object file; an absent one frees nothing.
+fn remove_object(in env: Env, in id: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[ClusterError]] {
+    let path = object_path(in env.root.as_slice(), in id);
+    let found = handle Fail[IoError] in {
+        let meta = symlink_metadata_path(in path.as_slice());
+        Found { bytes: meta.size, kind: widen_u64(meta.kind), failed: false }
+    } with {
+        return value => value,
+        raise(error, _) => Found { bytes: 0, kind: 0, failed: error.kind != not_found() },
+    };
+    if found.failed {
+        Fail::raise(ClusterError::ClusterStorageIo);
+    }
+    if found.kind == 0 {
+        return 0;
+    }
+    if found.kind != widen_u64(kind_file()) {
+        Fail::raise(ClusterError::ClusterStorageKind);
+    }
+    let text = match String::from_utf8(in path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => String::new(),
+    };
+    // Objects are read-only; Windows refuses to delete read-only files.
+    handle Fail[IoError] in {
+        set_permissions(text.as_str(), WRITABLE_MODE)
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    };
+    let removed = handle Fail[IoError] in {
+        remove_file(text.as_str());
+        Found { bytes: found.bytes, kind: 0, failed: false }
+    } with {
+        return value => value,
+        raise(error, _) => Found { bytes: 0, kind: 0, failed: error.kind != not_found() },
+    };
+    if removed.failed {
+        Fail::raise(ClusterError::ClusterStorageIo);
+    }
+    removed.bytes
+}
+
+// Delete the objects of `previous` that `current` does not name.
+fn collect_between(in env: Env, inout s: State, in previous: Slice[u8], in current: Slice[u8])
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    if !env.cfg.collect_garbage || same_bytes(in previous, in current) {
+        return;
+    }
+    let keep = refs(in env, inout s, in current);
+    let old = refs(in env, inout s, in previous);
+    remove_except(in env, inout s, in old.as_slice(), in keep.as_slice());
+}
+
+fn remove_except(in env: Env, inout s: State, in old: Slice[u8], in keep: Slice[u8])
+    eff [Ffi[StdFs], Fail[ClusterError]] {
+    let mut at: u64 = 0;
+    while at +% ID_BYTES <= old.len() {
+        let end = at +% ID_BYTES;
+        if !holds_id(in keep, in old[at..end]) {
+            let bytes = remove_object(in env, in old[at..end]);
+            if bytes > 0 {
+                s.gc_superseded = s.gc_superseded +% 1;
+                s.gc_bytes = s.gc_bytes +% bytes;
+            }
+        }
+        at = end;
+    }
+}
+
+fn nibble(c: u8) -> u64 {
+    if c >= b'0' && c <= b'9' {
+        widen_u64(c -% b'0')
+    } else if c >= b'a' && c <= b'f' {
+        widen_u64(c -% b'a') +% 10
+    } else {
+        NOT_HEX
+    }
+}
+
+// The digest a file name spells, or nothing.
+fn digest_of_name(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut digest = ChunkSeq::new[u8]();
+    if name.len() != HEX_DIGEST_BYTES {
+        return digest;
+    }
+    for i in 0..DIGEST_BYTES {
+        let high = nibble(byte_of(in name, i *% 2));
+        let low = nibble(byte_of(in name, i *% 2 +% 1));
+        if high == NOT_HEX || low == NOT_HEX {
+            digest.clear();
+            return digest;
+        }
+        digest.push(wrapping_u8(wrapping_shl_u64(high, NIBBLE_BITS) | low));
+    }
+    digest
+}
+
+// Whether the object file at `path` is a Flux blob of this run.
+fn is_ours(in env: Env, in s: State, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let head = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if head.len() < BLOB_HEAD_BYTES {
+        return false;
+    }
+    let fingerprint_at = BLOB_FINGERPRINT_AT;
+    let magic = head.as_slice()[0..MAGIC_BYTES];
+    let fingerprint = head.as_slice()[fingerprint_at..BLOB_HEAD_BYTES];
+    if same_bytes(in magic, in global_magic().as_bytes()) {
+        return same_bytes(in fingerprint, in env.base_fingerprint.as_slice());
+    }
+    if !same_bytes(in magic, in manifest_magic().as_bytes())
+        && !same_bytes(in magic, in batch_magic().as_bytes())
+        && !same_bytes(in magic, in channel_magic().as_bytes())
+    {
+        return false;
+    }
+    let ours = s.sweep_fingerprints.as_slice();
+    let mut at: u64 = 0;
+    while at +% DIGEST_BYTES <= ours.len() {
+        if same_bytes(in ours[at..(at +% DIGEST_BYTES)], in fingerprint) {
+            return true;
+        }
+        at = at +% DIGEST_BYTES;
+    }
+    false
+}
+
+// The directory of the store's object directories.
+fn objects_base(in env: Env) -> ChunkSeq[u8] {
+    let mut zero = ChunkSeq::new[u8]();
+    for _ in 0..DIGEST_BYTES {
+        zero.push(0);
+    }
+    let id = blob_id(in zero.as_slice());
+    let path = object_path(in env.root.as_slice(), in id.as_slice());
+    let mut end = path.len();
+    let mut slashes: u64 = 0;
+    while end > 0 && slashes < 2 {
+        end = end -% 1;
+        if byte_of(in path.as_slice(), end) == b'/' {
+            slashes = slashes +% 1;
+        }
+    }
+    bytes_copy(in path.as_slice()[0..end])
+}
+
+// Delete every blob of this run that the last commit does not name.
+fn sweep(in env: Env, inout s: State) eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    if !env.cfg.collect_garbage {
+        return;
+    }
+    let keep = if s.coord.has_commit {
+        let current = bytes_copy(in s.coord.committed_global.as_slice());
+        refs(in env, inout s, in current.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let base = objects_base(in env);
+    let mut victims = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        let dirs = list_dir_path(in base.as_slice());
+        for d in 0..entry_count(in dirs) {
+            if entry_kind(in dirs, d) == kind_dir() {
+                let dir = entry_join(in base.as_slice(), in dirs, d);
+                let files = list_dir_path(in dir.as_slice());
+                for f in 0..entry_count(in files) {
+                    let path = entry_join(in dir.as_slice(), in files, f);
+                    let start = dir.len() +% 1;
+                    let digest = digest_of_name(in path.as_slice()[start..path.len()]);
+                    if digest.len() != 0 {
+                        let id = blob_id(in digest.as_slice());
+                        if !holds_id(in keep.as_slice(), in id.as_slice())
+                            && is_ours(in env, in s, in path.as_slice())
+                        {
+                            victims.extend(in id.as_slice());
+                        }
+                    }
+                }
+            }
+        }
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    };
+    let mut at: u64 = 0;
+    while at +% ID_BYTES <= victims.len() {
+        let bytes = remove_object(in env, in victims.as_slice()[at..(at +% ID_BYTES)]);
+        if bytes > 0 {
+            s.gc_swept = s.gc_swept +% 1;
+            s.gc_bytes = s.gc_bytes +% bytes;
+        }
+        at = at +% ID_BYTES;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Faults
+
+fn all_present(in present: Slice[u8]) -> bool {
+    for i in 0..present.len() {
+        if byte_of(in present, i) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn any_acked_past(in entries: ChunkSeq[Entry], committed: Option[u64]) -> bool {
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(e) => {
+                let past = match committed {
+                    Option::Some(c) => e.key > c,
+                    Option::None => true,
+                };
+                if past {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+fn phase_of(inout s: State) -> u64 eff [Fail[ClusterError]] {
+    if s.coord.pending == PENDING_WRITTEN {
+        return PHASE_MANIFEST_WRITTEN;
+    }
+    if s.coord.pending == PENDING_COMMITTED {
+        return PHASE_COMMITTED;
+    }
+    let committed = committed_epoch(in s.coord);
+    for i in 0..s.coord.ack_barriers.len() {
+        match s.coord.ack_barriers.try_get(i) {
+            Option::Some(a) => {
+                if all_present(in a.present.as_slice()) {
+                    return PHASE_ACKNOWLEDGED;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut snapshotting = s.coord.ack_barriers.len() > 0;
+    let mut barriers = false;
+    for w in 0..s.slots.len() {
+        let worker = take_worker(inout s, w);
+        if worker.captures.len() > 0 || any_acked_past(in worker.acked, committed) {
+            snapshotting = true;
+        }
+        if worker.barriers.len() > 0 {
+            barriers = true;
+        }
+        put_worker(inout s, w, sink worker);
+    }
+    if snapshotting || net_holds_kind(in s.net, MSG_ACK, Option::None) {
+        return PHASE_SNAPSHOTTING;
+    }
+    if barriers || net_holds_kind(in s.net, MSG_BARRIER, committed) {
+        return PHASE_INJECTED;
+    }
+    PHASE_IDLE
+}
+
+fn fault(in env: Env, inout s: State, f: Fault)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let phase = phase_of(inout s);
+    if f.kind == FAULT_WORKER && f.worker >= s.coord_id {
+        Fail::raise(ClusterError::ClusterFaultWorker);
+    }
+    let open = match sink_window(in s) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    if f.kind == FAULT_CLUSTER {
+        recover_cluster(in env, inout s);
+    } else if f.kind == FAULT_WORKER {
+        net_drop_to(inout s.net, f.worker);
+        let mut replacement = restored_worker(in env, inout s, f.worker);
+        // The failed incarnation's hold stays until the replacement passes it
+        // again, so the watermark never regresses.
+        let mut failed = take_worker(inout s, f.worker);
+        pass_hold(inout failed, inout replacement);
+        put_worker(inout s, f.worker, sink replacement);
+        for p in 0..s.slots.len() {
+            if p != f.worker {
+                let mut peer = take_worker(inout s, p);
+                peer.resend.push(f.worker);
+                put_worker(inout s, p, sink peer);
+            }
+        }
+    } else {
+        net_drop_to(inout s.net, s.coord_id);
+        s.coord = coordinator_new(in s.outbox, true);
+    }
+    let restored = restored_checkpoint(in s);
+    s.recoveries.push(Recovery {
+        step: f.step,
+        kind: f.kind,
+        worker: f.worker,
+        restored,
+        phase,
+        in_reconfiguration: open,
+    });
+}
+
+fn clear_frontier(inout s: State, start: u64) eff [Fail[ClusterError]] {
+    s.gens = ChunkSeq::new[u64]();
+    s.holds = ChunkSeq::new[i64]();
+    s.live = ChunkSeq::new[u8]();
+    s.watermark = timestamp(start);
+    s.capacity = s.coord_id;
+}
+
+fn recover_cluster(in env: Env, inout s: State)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    net_clear(inout s.net);
+    // Recovery reclaims the failed incarnation's holds before replacing it.
+    retire_all(inout s);
+    let start = next_epoch_of(sink_known(in s));
+    let mut moved = ChunkSeq::new[Restored]();
+    let mut rescaled = false;
+    if s.outbox.record.len() > 0 {
+        let record = sink_record(in s);
+        let global = read_global(in env, inout s, in record.global.as_slice());
+        let target = layout_at(in s.sched, start);
+        if !same_layout(in global.layout, in target) {
+            let Moved { workers, manifest } = rescale_from(in env, inout s, in global, in target);
+            moved = workers;
+            rescaled = true;
+            s.recovery_rescales = s.recovery_rescales +% 1;
+        }
+    }
+    s.coord = coordinator_new(in s.outbox, false);
+    clear_frontier(inout s, start);
+    start_workers(in env, inout s, sink moved, rescaled);
+}
+
+fn start_workers(in env: Env, inout s: State, sink moved: ChunkSeq[Restored], rescaled: bool)
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    let known = sink_known(in s);
+    let start = next_epoch_of(known);
+    let mut rest = moved;
+    // Taken from the end, so put the first worker's state last.
+    let mut reversed = ChunkSeq::new[Restored]();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Option::Some(r) => reversed.push(sink r),
+            Option::None => {},
+        }
+    }
+    let mut slots = ChunkSeq::new[Slot]();
+    for w in 0..s.coord_id {
+        let active = w < n_at(in s.sched, start);
+        let mut worker = if rescaled && active {
+            match reversed.pop() {
+                Option::Some(r) => {
+                    let Restored { exec, ckpt } = r;
+                    fresh_worker(in s, sink exec, sink ckpt, known)
+                },
+                Option::None => Fail::raise(ClusterError::ClusterProtocol(Violation::RescaleState)),
+            }
+        } else {
+            restored_worker(in env, inout s, w)
+        };
+        if active {
+            acquire(inout s, inout worker, start);
+        }
+        let mut body = ChunkSeq::new[Worker]();
+        body.push(sink worker);
+        slots.push(Slot { body });
+    }
+    s.slots = slots;
+}
+
+// ---------------------------------------------------------------------
+// Workers
+
+// Send `msg`, keeping data, shuffles, barriers and migrations for replay.
+fn send(inout s: State, inout worker: Worker, now: u64, w: u64, to: u64, sink msg: Msg)
+    eff [Fail[ClusterError]] {
+    if msg.kind == MSG_DATA
+        || msg.kind == MSG_SHUFFLE
+        || msg.kind == MSG_BARRIER
+        || msg.kind == MSG_MIGRATE
+    {
+        worker.sent.push(Envelope { to, at: 0, seq: 0, msg: message_copy(in msg) });
+    }
+    net_send(inout s.net, now, w, to, sink msg);
+}
+
+fn acked_position(in entries: ChunkSeq[Entry], key: u64) -> (bool, u64) {
+    let mut at: u64 = 0;
+    while at < entries.len() {
+        match entries.try_get(at) {
+            Option::Some(e) => {
+                if e.key == key {
+                    return (true, at);
+                }
+                if e.key > key {
+                    return (false, at);
+                }
+            },
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    (false, at)
+}
+
+fn add_acked(
+    inout entries: ChunkSeq[Entry],
+    key: u64,
+    in manifest: Slice[u8],
+    in channel: Slice[u8],
+) {
+    let entry = Entry { key, manifest: bytes_copy(in manifest), channel: bytes_copy(in channel) };
+    let (found, at) = acked_position(in entries, key);
+    if found {
+        match entries.try_get_mut(at) {
+            Option::Some(slot) => {
+                slot = entry;
+            },
+            Option::None => {},
+        }
+        return;
+    }
+    let mut after = ChunkSeq::new[Entry]();
+    while entries.len() > at {
+        match entries.pop() {
+            Option::Some(e) => after.push(sink e),
+            Option::None => {},
+        }
+    }
+    entries.push(sink entry);
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(e) => entries.push(sink e),
+            Option::None => {},
+        }
+    }
+}
+
+// Acknowledge barrier `after` with the outputs of the epochs up to it that
+// the coordinator may not have.
+fn acknowledge(inout s: State, inout worker: Worker, now: u64, w: u64, after: u64)
+    eff [Fail[ClusterError]] {
+    let (found, at) = acked_position(in worker.acked, after);
+    if !found {
+        refused(Violation::MissingAcknowledgement);
+    }
+    let entry = entry_of(in worker.acked, at);
+    let from = next_epoch_of(worker.known);
+    let mut msg = message(MSG_ACK, after, w);
+    msg.manifest = bytes_copy(in entry.manifest.as_slice());
+    msg.channel = bytes_copy(in entry.channel.as_slice());
+    for i in 0..worker.outputs.len() {
+        match worker.outputs.try_get(i) {
+            Option::Some(o) => {
+                if o.epoch >= from && o.epoch <= after {
+                    msg.epochs.push(o.epoch);
+                    msg.sets.push(set_copy(in o.set));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    net_send(inout s.net, now, w, s.coord_id, sink msg);
+}
+
+fn keep_sent_past(inout sent: ChunkSeq[Envelope], epoch: u64) {
+    let mut kept = ChunkSeq::new[Envelope]();
+    for i in 0..sent.len() {
+        match sent.try_get(i) {
+            Option::Some(e) => {
+                if message_epoch(in e.msg) > epoch {
+                    kept.push(envelope_copy(in e));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    swap(inout sent, inout kept);
+}
+
+fn keep_outputs_past(inout outputs: ChunkSeq[Output], epoch: u64) {
+    let mut kept = ChunkSeq::new[Output]();
+    for i in 0..outputs.len() {
+        match outputs.try_get(i) {
+            Option::Some(o) => {
+                if o.epoch > epoch {
+                    kept.push(Output { epoch: o.epoch, worker: o.worker, set: set_copy(in o.set) });
+                }
+            },
+            Option::None => {},
+        }
+    }
+    swap(inout outputs, inout kept);
+}
+
+fn keep_entries_past(inout entries: ChunkSeq[Entry], epoch: u64) {
+    let mut kept = ChunkSeq::new[Entry]();
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(e) => {
+                if e.key > epoch {
+                    kept.push(entry_copy(in e));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    swap(inout entries, inout kept);
+}
+
+fn cap_part_copy(in p: CapPart) -> CapPart {
+    CapPart { epoch: p.epoch, from: p.from, shuffle: p.shuffle, x: p.x, sets: sets_copy(in p.sets) }
+}
+
+fn capture_copy(in c: Capture) -> Capture {
+    let mut parts = ChunkSeq::new[CapPart]();
+    for i in 0..c.parts.len() {
+        match c.parts.try_get(i) {
+            Option::Some(p) => parts.push(cap_part_copy(in p)),
+            Option::None => {},
+        }
+    }
+    Capture {
+        barrier: c.barrier,
+        start: c.start,
+        manifest: bytes_copy(in c.manifest.as_slice()),
+        parts,
+    }
+}
+
+fn keep_captures_past(inout captures: ChunkSeq[Capture], epoch: u64) {
+    let mut kept = ChunkSeq::new[Capture]();
+    for i in 0..captures.len() {
+        match captures.try_get(i) {
+            Option::Some(c) => {
+                if c.barrier > epoch {
+                    kept.push(capture_copy(in c));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    swap(inout captures, inout kept);
+}
+
+fn keep_barriers_past(inout barriers: ChunkSeq[Barriers], epoch: u64) {
+    let mut kept = ChunkSeq::new[Barriers]();
+    for i in 0..barriers.len() {
+        match barriers.try_get(i) {
+            Option::Some(b) => {
+                if b.epoch > epoch {
+                    kept.push(Barriers { epoch: b.epoch, seen: bytes_copy(in b.seen.as_slice()) });
+                }
+            },
+            Option::None => {},
+        }
+    }
+    swap(inout barriers, inout kept);
+}
+
+// Forget what a commit up to `committed` covers.
+fn trim(inout worker: Worker, committed: u64) {
+    if at_least(worker.known, committed) {
+        return;
+    }
+    worker.known = Option::Some(committed);
+    keep_sent_past(inout worker.sent, committed);
+    keep_outputs_past(inout worker.outputs, committed);
+    keep_entries_past(inout worker.acked, committed);
+    keep_captures_past(inout worker.captures, committed);
+    keep_barriers_past(inout worker.barriers, committed);
+}
+
+// Record a received part in every open capture that covers its epoch.
+fn capture(
+    inout worker: Worker,
+    epoch: u64,
+    from: u64,
+    shuffle: bool,
+    x: u64,
+    in sets: ChunkSeq[ZSet],
+) {
+    for i in 0..worker.captures.len() {
+        match worker.captures.try_get_mut(i) {
+            Option::Some(c) => {
+                if c.start <= epoch && epoch <= c.barrier {
+                    c.parts.push(CapPart { epoch, from, shuffle, x, sets: sets_copy(in sets) });
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// What `parts` holds from `from`, compared with `sets`.
+fn compare_part(in parts: ChunkSeq[Part], x: u64, from: u64, in sets: ChunkSeq[ZSet]) -> u64 {
+    let (found, at) = part_position(in parts, x, from);
+    if !found {
+        return HELD_NOTHING;
+    }
+    match parts.try_get(at) {
+        Option::Some(p) => if same_sets(in p.sets, in sets) {
+            HELD_SAME
+        } else {
+            HELD_DIFFERENT
+        },
+        Option::None => HELD_NOTHING,
+    }
+}
+
+// Buffer a data part or shuffle for its epoch.
+fn receive_part(inout s: State, inout worker: Worker, in msg: Msg) eff [Fail[ClusterError]] {
+    let shuffle = msg.kind == MSG_SHUFFLE;
+    if msg.epoch < worker.next_epoch {
+        s.duplicates = s.duplicates +% 1;
+        return;
+    }
+    let x = if shuffle { msg.exchange } else { 0 };
+    let at = inbox_of(inout worker.inbox, msg.epoch);
+    let mut state: u64 = HELD_NOTHING;
+    match worker.inbox.try_get_mut(at) {
+        Option::Some(b) => {
+            if shuffle {
+                state = compare_part(in b.shuffles, x, msg.from, in msg.sets);
+                if state == HELD_NOTHING {
+                    let _added = add_part(inout b.shuffles, x, msg.from, sets_copy(in msg.sets));
+                }
+            } else {
+                state = compare_part(in b.data, x, msg.from, in msg.sets);
+                if state == HELD_NOTHING {
+                    let _added = add_part(inout b.data, x, msg.from, sets_copy(in msg.sets));
+                }
+            }
+        },
+        Option::None => {},
+    }
+    if state == HELD_SAME {
+        s.duplicates = s.duplicates +% 1;
+    } else if state == HELD_DIFFERENT {
+        refused(Violation::NondeterministicReplay);
+    } else {
+        capture(inout worker, msg.epoch, msg.from, shuffle, x, in msg.sets);
+    }
+}
+
+fn barrier_position(in barriers: ChunkSeq[Barriers], epoch: u64) -> (bool, u64) {
+    let mut at: u64 = 0;
+    while at < barriers.len() {
+        match barriers.try_get(at) {
+            Option::Some(b) => {
+                if b.epoch == epoch {
+                    return (true, at);
+                }
+                if b.epoch > epoch {
+                    return (false, at);
+                }
+            },
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    (false, at)
+}
+
+fn receive_barrier(inout s: State, inout worker: Worker, in msg: Msg, workers: u64) {
+    if at_least(worker.last_snapshot, msg.epoch) {
+        s.duplicates = s.duplicates +% 1;
+        return;
+    }
+    let (found, at) = barrier_position(in worker.barriers, msg.epoch);
+    if !found {
+        let mut after = ChunkSeq::new[Barriers]();
+        while worker.barriers.len() > at {
+            match worker.barriers.pop() {
+                Option::Some(b) => after.push(sink b),
+                Option::None => {},
+            }
+        }
+        let mut seen = ChunkSeq::new[u8]();
+        for _ in 0..workers {
+            seen.push(0);
+        }
+        worker.barriers.push(Barriers { epoch: msg.epoch, seen });
+        while after.len() > 0 {
+            match after.pop() {
+                Option::Some(b) => worker.barriers.push(sink b),
+                Option::None => {},
+            }
+        }
+    }
+    match worker.barriers.try_get_mut(at) {
+        Option::Some(b) => {
+            if b.seen.try_get(msg.from).unwrap_or(0) != 0 {
+                s.duplicates = s.duplicates +% 1;
+            }
+            b.seen.try_set(msg.from, 1);
+        },
+        Option::None => {},
+    }
+}
+
+fn incoming_position(in incoming: ChunkSeq[Incoming], barrier: u64, from: u64) -> (bool, u64) {
+    let mut at: u64 = 0;
+    while at < incoming.len() {
+        match incoming.try_get(at) {
+            Option::Some(i) => {
+                if i.barrier == barrier && i.from == from {
+                    return (true, at);
+                }
+                if i.barrier > barrier || (i.barrier == barrier && i.from > from) {
+                    return (false, at);
+                }
+            },
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    (false, at)
+}
+
+fn receive_migration(inout s: State, inout worker: Worker, in msg: Msg) eff [Fail[ClusterError]] {
+    let (found, at) = incoming_position(in worker.migration_in, msg.epoch, msg.from);
+    if found {
+        let mut equal = false;
+        match worker.migration_in.try_get(at) {
+            Option::Some(i) => {
+                equal = same_sets(in i.sets, in msg.sets);
+            },
+            Option::None => {},
+        }
+        // Resent from upstream backup after a fault.
+        if !equal {
+            refused(Violation::NondeterministicMigration);
+        }
+        s.duplicates = s.duplicates +% 1;
+        return;
+    }
+    let mut after = ChunkSeq::new[Incoming]();
+    while worker.migration_in.len() > at {
+        match worker.migration_in.pop() {
+            Option::Some(i) => after.push(sink i),
+            Option::None => {},
+        }
+    }
+    worker.migration_in
+        .push(Incoming { barrier: msg.epoch, from: msg.from, sets: sets_copy(in msg.sets) });
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(i) => worker.migration_in.push(sink i),
+            Option::None => {},
+        }
+    }
+}
+
+// Deliver one message; true when the worker acted on it at once.
+fn deliver(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64, in msg: Msg) -> bool
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    if msg.kind == MSG_DATA {
+        let inputs = input_widths(in env.plan.circuit);
+        if msg.from >= n_at(in s.sched, msg.epoch)
+            || w >= n_at(in s.sched, msg.epoch)
+            || msg.sets.len() != inputs.len()
+        {
+            refused(Violation::MalformedData);
+        }
+        receive_part(inout s, inout worker, in msg);
+        false
+    } else if msg.kind == MSG_SHUFFLE {
+        if msg.from >= n_at(in s.sched, msg.epoch) || w >= n_at(in s.sched, msg.epoch) {
+            refused(Violation::MalformedShuffle);
+        }
+        receive_part(inout s, inout worker, in msg);
+        false
+    } else if msg.kind == MSG_BARRIER {
+        let n = n_at(in s.sched, msg.epoch);
+        if msg.from >= n || w >= n {
+            refused(Violation::MalformedBarrier);
+        }
+        receive_barrier(inout s, inout worker, in msg, n);
+        false
+    } else if msg.kind == MSG_COMMITTED {
+        trim(inout worker, msg.epoch);
+        fast_forward(in env, inout s, inout worker, w, msg.epoch)
+    } else if msg.kind == MSG_RESYNC {
+        if msg.flag {
+            trim(inout worker, msg.epoch);
+            if fast_forward(in env, inout s, inout worker, w, msg.epoch) {
+                return true;
+            }
+        }
+        let mut pending = ChunkSeq::new[u64]();
+        for i in 0..worker.acked.len() {
+            match worker.acked.try_get(i) {
+                Option::Some(e) => pending.push(e.key),
+                Option::None => {},
+            }
+        }
+        for i in 0..pending.len() {
+            acknowledge(inout s, inout worker, now, w, word(in pending.as_slice(), i));
+        }
+        true
+    } else if msg.kind == MSG_RECONFIGURE {
+        let next = checked_add(msg.epoch, 1);
+        if worker.generation >= gen_at(in s.sched, next) {
+            // Already migrated: a recovered coordinator lost the report, so
+            // send it again.
+            if is_value(worker.migrated, msg.epoch) {
+                let mut report = message(MSG_MIGRATED, msg.epoch, w);
+                report.manifest = bytes_copy(in worker.migrated_manifest.as_slice());
+                net_send(inout s.net, now, w, s.coord_id, sink report);
+                return true;
+            }
+            return false;
+        }
+        insert_sorted(inout worker.reconfigure, msg.epoch);
+        false
+    } else if msg.kind == MSG_MIGRATE {
+        let next = checked_add(msg.epoch, 1);
+        if msg.from >= n_at(in s.sched, msg.epoch) || w >= n_at(in s.sched, next) {
+            refused(Violation::MalformedMigration);
+        }
+        if worker.generation >= gen_at(in s.sched, next) {
+            s.duplicates = s.duplicates +% 1;
+            return false;
+        }
+        receive_migration(inout s, inout worker, in msg);
+        false
+    } else {
+        Fail::raise(ClusterError::ClusterProtocol(Violation::MisroutedAcknowledgement))
+    }
+}
+
+// Replace a worker the sink's commit has passed, keeping its hold.
+fn fast_forward(in env: Env, inout s: State, inout worker: Worker, w: u64, committed: u64) -> bool
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
+    if worker.next_epoch > committed {
+        return false;
+    }
+    let behind = match sink_known(in s) {
+        Option::Some(after) => after < committed,
+        Option::None => true,
+    };
+    if behind {
+        refused(Violation::CommitNoticeAheadOfSink);
+    }
+    let mut replacement = restored_worker(in env, inout s, w);
+    pass_hold(inout worker, inout replacement);
+    worker = replacement;
+    for p in 0..s.slots.len() {
+        if p != w {
+            let mut peer = take_worker(inout s, p);
+            if !contains(in peer.resend.as_slice(), w) {
+                peer.resend.push(w);
+            }
+            put_worker(inout s, p, sink peer);
+        }
+    }
+    true
+}
+
+// One action of worker `w`; false when it has nothing to do.
+fn worker_step(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+    // Resend buffered messages to a recovering peer first.
+    match worker.resend.pop() {
+        Option::Some(peer) => {
+            for i in 0..worker.sent.len() {
+                let mut matched = false;
+                let mut msg = message(MSG_DATA, 0, w);
+                match worker.sent.try_get(i) {
+                    Option::Some(e) => {
+                        if e.to == peer {
+                            matched = true;
+                            msg = message_copy(in e.msg);
+                        }
+                    },
+                    Option::None => {},
+                }
+                if matched {
+                    s.resent = s.resent +% 1;
+                    net_send(inout s.net, now, w, peer, sink msg);
+                }
+            }
+            return true;
+        },
+        Option::None => {},
+    }
+    let messages = net_receive(inout s.net, w, now);
+    let mut acted = false;
+    for i in 0..messages.len() {
+        let mut msg = message(MSG_DATA, 0, 0);
+        match messages.try_get(i) {
+            Option::Some(m) => {
+                msg = message_copy(in m);
+            },
+            Option::None => {},
+        }
+        if deliver(in env, inout s, inout worker, w, now, in msg) {
+            acted = true;
+        }
+    }
+    if acted {
+        return true;
+    }
+    if try_migrate(in env, inout s, inout worker, w, now) {
+        return true;
+    }
+    if try_snapshot(in env, inout s, inout worker, w, now) {
+        return true;
+    }
+    if try_capture_ack(in env, inout s, inout worker, w, now) {
+        return true;
+    }
+    if try_process(in env, inout s, inout worker, w, now) {
+        return true;
+    }
+    try_read(in env, inout s, inout worker, w, now)
+}
+
+// The source's delta for `epoch`, one set per input.
+fn read_epoch(in source: EpochSource, epoch: u64) -> ZSets
+    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[ClusterError]] {
+    if source.logged {
+        match source.log.try_get(0) {
+            Option::Some(log) => read_logged(in log, epoch),
+            Option::None => Fail::raise(ClusterError::ClusterInputCount),
+        }
+    } else {
+        match source.epochs.try_get(epoch) {
+            Option::Some(sets) => copy_of_sets(in sets),
+            Option::None => Fail::raise(ClusterError::ClusterInputCount),
+        }
+    }
+}
+
+fn read_logged(in log: InputLog, epoch: u64) -> ZSets
+    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[ClusterError]] {
+    handle Fail[LogError] in {
+        log_read(in log, epoch)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterLog(error)),
+    }
+}
+
+fn add_message_row(inout parts: ChunkSeq[Msg], dest: u64, slot: u64, in row: Slice[i64]) {
+    match parts.try_get_mut(dest) {
+        Option::Some(m) => add_row(inout m.sets, slot, in row),
+        Option::None => {},
+    }
+}
+
+fn message_of(in parts: ChunkSeq[Msg], index: u64) -> Msg {
+    match parts.try_get(index) {
+        Option::Some(m) => message_copy(in m),
+        Option::None => message(MSG_DATA, 0, 0),
+    }
+}
+
+// Read and scatter the next source epoch, at most one epoch ahead.
+fn try_read(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
+    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[ClusterError]] {
+    let epoch = worker.next_source;
+    let ahead = saturating(worker.next_epoch, 1);
+    if epoch >= s.epochs
+        || epoch > ahead
+        || epoch > lease(in env, worker.known)
+        || w >= n_at(in s.sched, epoch)
+    {
+        return false;
+    }
+    let layout = layout_at(in s.sched, epoch);
+    let n = layout.workers;
+    let input = read_epoch(in s.source, epoch);
+    let widths = input_widths(in env.plan.circuit);
+    if zsets_count(in input) != widths.len() {
+        Fail::raise(ClusterError::ClusterInputCount);
+    }
+    let limits = limits_of(in env.plan.circuit);
+    // Per destination, one set per input.
+    let mut parts = ChunkSeq::new[Msg]();
+    for _ in 0..n {
+        let mut msg = message(MSG_DATA, epoch, w);
+        for slot in 0..widths.len() {
+            msg.sets.push(empty_set(word(in widths.as_slice(), slot), limits));
+        }
+        parts.push(sink msg);
+    }
+    for slot in 0..widths.len() {
+        let delta = zsets_get(in input, slot);
+        if delta.width != word(in widths.as_slice(), slot)
+            || zset_len(in delta) > limits.max_input_entries
+        {
+            Fail::raise(ClusterError::ClusterSchema);
+        }
+        let column = word(in env.plan.columns.as_slice(), slot);
+        let stride = delta.width +% 1;
+        let cells = delta.cells.as_slice();
+        let mut at: u64 = 0;
+        let mut turn: u64 = 0;
+        while at +% stride <= cells.len() {
+            if turn == w {
+                let dest = route(in layout, cells.try_get(at +% column).unwrap_or(0));
+                add_message_row(inout parts, dest, slot, in cells[at..(at +% stride)]);
+            }
+            turn = turn +% 1;
+            if turn == n {
+                turn = 0;
+            }
+            at = at +% stride;
+        }
+    }
+    for dest in 0..n {
+        let msg = message_of(in parts, dest);
+        send(inout s, inout worker, now, w, dest, sink msg);
+    }
+    if is_barrier(in env, in s, epoch) {
+        for dest in 0..n {
+            send(inout s, inout worker, now, w, dest, message(MSG_BARRIER, epoch, w));
+        }
+    }
+    // A worker the next layout does not include stops reading until a later
+    // rescale activates it again.
+    worker.next_source = match activation(in s.sched, w, epoch +% 1) {
+        Option::Some(at) => at,
+        Option::None => MAX_U64,
+    };
+    true
+}
+
+// ---------------------------------------------------------------------
+// Migration, snapshots and processing
+
+// Whether step `g` of the schedule changes what worker `w` owns.
+fn touched(in s: State, g: u64, w: u64) -> bool {
+    let old = layout_of(in s.sched, g);
+    let new = layout_of(in s.sched, g +% 1);
+    if w >= old.workers || w >= new.workers {
+        return true;
+    }
+    for bin in 0..BINS {
+        if (owner_of(in old, bin) == w) != (owner_of(in new, bin) == w) {
+            return true;
+        }
+    }
+    false
+}
+
+fn set_moving(inout s: State, barrier: u64, worker: u64, moved: u64, total: u64) {
+    for i in 0..s.moving.len() {
+        match s.moving.try_get_mut(i) {
+            Option::Some(m) => {
+                if m.barrier == barrier && m.worker == worker {
+                    m.moved = moved;
+                    m.total = total;
+                    return;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    s.moving.push(Moving { barrier, worker, moved, total });
+}
+
+// The keyed nodes (inputs and exchanges) and their key columns, in pairs.
+fn keyed_nodes(in env: Env) -> ChunkSeq[u64] {
+    let mut keyed = ChunkSeq::new[u64]();
+    for node in 0..node_count(in env.plan.circuit) {
+        let slot = input_slot(in env.plan.circuit, node);
+        let (_, exchange_key) = exchange_node(in env.plan.circuit, node);
+        if slot != 0 {
+            keyed.push(node);
+            keyed.push(word(in env.plan.columns.as_slice(), slot -% 1));
+        } else if exchange_key != 0 {
+            keyed.push(node);
+            keyed.push(exchange_key -% 1);
+        }
+    }
+    keyed
+}
+
+fn try_migrate(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let g = worker.generation;
+    if g >= s.sched.steps.len() {
+        return false;
+    }
+    let b = step_at(in s.sched, g);
+    if b >= last_epoch(in s) {
+        return false;
+    }
+    let after = checked_add(b, 1);
+    let old = layout_of(in s.sched, g);
+    let new = layout_of(in s.sched, g +% 1);
+    let holds = w < old.workers;
+    if !holds && w >= new.workers {
+        return false;
+    }
+    keep_values_from(inout worker.reconfigure, b);
+    // An old worker takes part once it processed and snapshotted `b`.
+    let ready = !holds
+        || (worker.next_epoch == after
+            && worker.staged.len() == 0
+            && at_least(worker.last_snapshot, b));
+    if !ready {
+        return false;
+    }
+    let keyed = keyed_nodes(in env);
+    let pairs = wrapping_shr_u64(keyed.len(), 1);
+    let sets = integrals(in worker.exec);
+    if !touched(in s, g, w) {
+        let mut total: u64 = 0;
+        for k in 0..pairs {
+            let set = zsets_get(in sets, word(in keyed.as_slice(), k *% 2));
+            total = total +% zset_len(in set);
+        }
+        set_moving(inout s, b, w, 0, total);
+        worker.generation = g +% 1;
+        return true;
+    }
+    if !contains(in worker.reconfigure.as_slice(), b) {
+        return false;
+    }
+    if holds && !is_value(worker.migrated_out, b) {
+        send_bins(inout s, inout worker, in sets, in keyed.as_slice(), in old, in new, b, w, now);
+        worker.migrated_out = Option::Some(b);
+        if w >= new.workers {
+            retire_worker(in env, inout s, inout worker, w, b);
+        }
+        return true;
+    }
+    if w >= new.workers {
+        return false;
+    }
+    receive_bins(
+        in env,
+        inout s,
+        inout worker,
+        in sets,
+        in keyed.as_slice(),
+        in old,
+        in new,
+        b,
+        w,
+        now,
+    )
+}
+
+fn add_message_set(inout parts: ChunkSeq[Msg], dest: u64, width: u64) {
+    match parts.try_get_mut(dest) {
+        Option::Some(m) => m.sets.push(ZSet { width, cells: ChunkSeq::new[i64]() }),
+        Option::None => {},
+    }
+}
+
+// Send the bins this worker loses, one message per new owner.
+fn send_bins(
+    inout s: State,
+    inout worker: Worker,
+    in sets: ZSets,
+    in keyed: Slice[u64],
+    in old: Layout,
+    in new: Layout,
+    b: u64,
+    w: u64,
+    now: u64,
+) eff [Fail[ClusterError]] {
+    let pairs = wrapping_shr_u64(keyed.len(), 1);
+    let mut parts = ChunkSeq::new[Msg]();
+    for _ in 0..new.workers {
+        parts.push(message(MSG_MIGRATE, b, w));
+    }
+    let mut moved: u64 = 0;
+    let mut total: u64 = 0;
+    for k in 0..pairs {
+        let set = zsets_get(in sets, word(in keyed, k *% 2));
+        let key = word(in keyed, k *% 2 +% 1);
+        total = total +% zset_len(in set);
+        for dest in 0..new.workers {
+            add_message_set(inout parts, dest, set.width);
+        }
+        let stride = set.width +% 1;
+        let cells = set.cells.as_slice();
+        let mut at: u64 = 0;
+        while at +% stride <= cells.len() {
+            let dest = route(in new, cells.try_get(at +% key).unwrap_or(0));
+            if dest != w {
+                moved = moved +% 1;
+                add_message_row(inout parts, dest, k, in cells[at..(at +% stride)]);
+            }
+            at = at +% stride;
+        }
+    }
+    set_moving(inout s, b, w, moved, total);
+    for dest in 0..new.workers {
+        let mut gains = false;
+        for bin in 0..BINS {
+            if owner_of(in old, bin) == w && owner_of(in new, bin) == dest {
+                gains = true;
+            }
+        }
+        if dest != w && gains {
+            let msg = message_of(in parts, dest);
+            send(inout s, inout worker, now, w, dest, sink msg);
+        }
+    }
+}
+
+fn incoming_copy(in i: Incoming) -> Incoming {
+    Incoming { barrier: i.barrier, from: i.from, sets: sets_copy(in i.sets) }
+}
+
+fn keep_incoming_past(inout incoming: ChunkSeq[Incoming], barrier: u64) {
+    let mut kept = ChunkSeq::new[Incoming]();
+    for i in 0..incoming.len() {
+        match incoming.try_get(i) {
+            Option::Some(part) => {
+                if part.barrier > barrier {
+                    kept.push(incoming_copy(in part));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    swap(inout incoming, inout kept);
+}
+
+// Everything this worker computed is in the commit at `b`. Keep what peers
+// already sent for a later activation, and the parts for receivers replaced
+// inside the window.
+fn retire_worker(in env: Env, inout s: State, inout worker: Worker, w: u64, b: u64)
+    eff [Fail[ClusterError]] {
+    let mut idle = idle_worker(in env, in s, w, Option::Some(b));
+    swap(inout idle.reconfigure, inout worker.reconfigure);
+    without(inout idle.reconfigure, b);
+    swap(inout idle.inbox, inout worker.inbox);
+    keep_inboxes_past(inout idle.inbox, b);
+    swap(inout idle.barriers, inout worker.barriers);
+    keep_barriers_past(inout idle.barriers, b);
+    swap(inout idle.migration_in, inout worker.migration_in);
+    keep_incoming_past(inout idle.migration_in, b);
+    swap(inout idle.sent, inout worker.sent);
+    keep_sent_past(inout idle.sent, b);
+    swap(inout idle.resend, inout worker.resend);
+    retire_hold(inout s, inout worker);
+    worker = idle;
+}
+
+// Whether every row of `rows` belongs to a bin moving from `from` to `to`.
+fn rows_move(in rows: ZSet, key: u64, from: u64, to: u64, in old: Layout, in new: Layout) -> bool {
+    let stride = rows.width +% 1;
+    let cells = rows.cells.as_slice();
+    let mut at: u64 = 0;
+    while at +% stride <= cells.len() {
+        let bin = cl_bin_of(cells.try_get(at +% key).unwrap_or(0));
+        if owner_of(in old, bin) != from || owner_of(in new, bin) != to {
+            return false;
+        }
+        at = at +% stride;
+    }
+    true
+}
+
+// Once every old owner of a gained bin has sent, add their rows to the rows
+// kept, rebuild the derived integrals, checkpoint and report.
+fn receive_bins(
+    in env: Env,
+    inout s: State,
+    inout worker: Worker,
+    in sets: ZSets,
+    in keyed: Slice[u64],
+    in old: Layout,
+    in new: Layout,
+    b: u64,
+    w: u64,
+    now: u64,
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let pairs = wrapping_shr_u64(keyed.len(), 1);
+    let mut senders = ChunkSeq::new[u64]();
+    for bin in 0..BINS {
+        if owner_of(in new, bin) == w && owner_of(in old, bin) != w {
+            insert_sorted(inout senders, owner_of(in old, bin));
+        }
+    }
+    for i in 0..senders.len() {
+        let sender = word(in senders.as_slice(), i);
+        let (found, _) = incoming_position(in worker.migration_in, b, sender);
+        if !found {
+            return false;
+        }
+    }
+    let mut got = ChunkSeq::new[Incoming]();
+    let mut rest = ChunkSeq::new[Incoming]();
+    for i in 0..worker.migration_in.len() {
+        match worker.migration_in.try_get(i) {
+            Option::Some(part) => {
+                if part.barrier == b {
+                    got.push(incoming_copy(in part));
+                } else {
+                    rest.push(incoming_copy(in part));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    worker.migration_in = rest;
+    for i in 0..got.len() {
+        let mut valid = false;
+        match got.try_get(i) {
+            Option::Some(part) => {
+                valid = part.sets.len() == pairs && contains(in senders.as_slice(), part.from);
+            },
+            Option::None => {},
+        }
+        if !valid {
+            refused(Violation::MalformedMigration);
+        }
+    }
+    let limits = env.cfg.checkpoint_limits;
+    let lim = limits_of(in env.plan.circuit);
+    let holds = w < old.workers;
+    let own = holds && worker.generation == gen_at(in s.sched, b);
+    let circuit = circuit_copy(in env.plan.circuit);
+    let mut budget = circuit_budget(in circuit, limits);
+    let mut sums = ChunkSeq::new[ZSet]();
+    for k in 0..pairs {
+        let node = word(in keyed, k *% 2);
+        let key = word(in keyed, k *% 2 +% 1);
+        let mut sum = ZSet { width: width_of_node(in circuit, node), cells: ChunkSeq::new[i64]() };
+        if own {
+            let set = zsets_get(in sets, node);
+            let stride = set.width +% 1;
+            let cells = set.cells.as_slice();
+            let mut at: u64 = 0;
+            while at +% stride <= cells.len() {
+                if route(in new, cells.try_get(at +% key).unwrap_or(0)) == w {
+                    sum.cells.extend(in cells[at..(at +% stride)]);
+                }
+                at = at +% stride;
+            }
+        }
+        for i in 0..got.len() {
+            let mut rows = no_set();
+            let mut sender: u64 = 0;
+            match got.try_get(i) {
+                Option::Some(part) => {
+                    rows = set_of(in part.sets, k);
+                    sender = part.from;
+                },
+                Option::None => {},
+            }
+            if rows.width != sum.width || !rows_move(in rows, key, sender, w, in old, in new) {
+                refused(Violation::MalformedMigration);
+            }
+            sum = plus(in sum, in rows, lim);
+        }
+        sums.push(sink sum);
+    }
+    let mut prior = zsets_new();
+    let mut taken: u64 = 0;
+    for node in 0..node_count(in circuit) {
+        let slot = input_slot(in circuit, node);
+        let (_, exchange_key) = exchange_node(in circuit, node);
+        if slot != 0 || exchange_key != 0 {
+            if taken >= sums.len() {
+                refused(Violation::MigrationState);
+            }
+            let set = set_of(in sums, taken);
+            taken = taken +% 1;
+            zsets_push(inout prior, in set);
+        } else {
+            let value = applied(in circuit, node, in prior, lim, inout budget);
+            zsets_push(inout prior, in value);
+        }
+    }
+    let after = checked_add(b, 1);
+    let mut exec = from_state(in circuit, in prior, after, limits);
+    let mut ckpt = durable_checkpointer();
+    let manifest = checkpoint_worker(in env, inout s, inout ckpt, inout exec);
+    if !worker.held {
+        acquire(inout s, inout worker, after);
+    }
+    if !holds {
+        // An idle slot, possibly activated by a runtime decision.
+        worker.next_epoch = after;
+        worker.next_source = after;
+    }
+    worker.exec = exec;
+    worker.ckpt = ckpt;
+    worker.generation = worker.generation +% 1;
+    without(inout worker.reconfigure, b);
+    worker.last_snapshot = Option::Some(b);
+    worker.migrated = Option::Some(b);
+    worker.migrated_manifest = bytes_copy(in manifest.as_slice());
+    trim(inout worker, b);
+    let mut report = message(MSG_MIGRATED, b, w);
+    report.manifest = manifest;
+    net_send(inout s.net, now, w, s.coord_id, sink report);
+    true
+}
+
+fn record_parts(
+    inout r#out: ChunkSeq[CapPart],
+    in parts: ChunkSeq[Part],
+    epoch: u64,
+    shuffle: bool,
+) {
+    for i in 0..parts.len() {
+        match parts.try_get(i) {
+            Option::Some(p) => r#out.push(CapPart {
+                epoch,
+                from: p.from,
+                shuffle,
+                x: p.x,
+                sets: sets_copy(in p.sets),
+            }),
+            Option::None => {},
+        }
+    }
+}
+
+fn try_snapshot(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let mut b: u64 = 0;
+    let mut all = false;
+    let mut any = false;
+    match worker.barriers.try_get(0) {
+        Option::Some(first) => {
+            any = true;
+            b = first.epoch;
+            all = all_present(in first.seen.as_slice());
+        },
+        Option::None => {},
+    }
+    // A worker waiting for migrated state has nothing to snapshot yet.
+    if !any || worker.generation != gen_at(in s.sched, b) {
+        return false;
+    }
+    if env.cfg.mode == ALIGNED {
+        if !(all && worker.next_epoch == b +% 1 && worker.staged.len() == 0) {
+            return false;
+        }
+        let manifest = checkpoint_worker(in env, inout s, inout worker.ckpt, inout worker.exec);
+        keep_barriers_past(inout worker.barriers, b);
+        worker.last_snapshot = Option::Some(b);
+        let none = ChunkSeq::new[u8]();
+        add_acked(inout worker.acked, b, in manifest.as_slice(), in none.as_slice());
+        acknowledge(inout s, inout worker, now, w, b);
+        true
+    } else {
+        if worker.next_epoch > b +% 1 {
+            refused(Violation::BarrierOvertaken);
+        }
+        let manifest = checkpoint_worker(in env, inout s, inout worker.ckpt, inout worker.exec);
+        let start = worker.next_epoch;
+        let mut parts = ChunkSeq::new[CapPart]();
+        for i in 0..worker.inbox.len() {
+            match worker.inbox.try_get(i) {
+                Option::Some(inbox) => {
+                    if inbox.epoch >= start && inbox.epoch <= b {
+                        record_parts(inout parts, in inbox.data, inbox.epoch, false);
+                        record_parts(inout parts, in inbox.shuffles, inbox.epoch, true);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        // Captures open in barrier order.
+        worker.captures.push(Capture { barrier: b, start, manifest, parts });
+        keep_barriers_past(inout worker.barriers, b);
+        worker.last_snapshot = Option::Some(b);
+        true
+    }
+}
+
+fn try_capture_ack(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let mut b: u64 = 0;
+    let mut start: u64 = 0;
+    let mut any = false;
+    let mut manifest = ChunkSeq::new[u8]();
+    match worker.captures.try_get(0) {
+        Option::Some(cap) => {
+            any = true;
+            b = cap.barrier;
+            start = cap.start;
+            manifest.extend(in cap.manifest.as_slice());
+        },
+        Option::None => {},
+    }
+    if !any || worker.next_epoch <= b {
+        return false;
+    }
+    let mut channel = ChunkSeq::new[u8]();
+    if start <= b {
+        s.channels = s.channels +% 1;
+        let cap = match worker.captures.try_get(0) {
+            Option::Some(c) => capture_copy(in c),
+            Option::None => Fail::raise(ClusterError::ClusterProtocol(Violation::MissingCapture)),
+        };
+        channel = write_channel(in env, in s, w, in cap);
+    }
+    keep_captures_past(inout worker.captures, b);
+    add_acked(inout worker.acked, b, in manifest.as_slice(), in channel.as_slice());
+    acknowledge(inout s, inout worker, now, w, b);
+    true
+}
+
+fn drop_inbox(inout inboxes: ChunkSeq[Inbox], epoch: u64) {
+    let mut after = ChunkSeq::new[Inbox]();
+    while inboxes.len() > 0 {
+        match inboxes.pop() {
+            Option::Some(b) => {
+                if b.epoch != epoch {
+                    after.push(sink b);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(b) => inboxes.push(sink b),
+            Option::None => {},
+        }
+    }
+}
+
+fn try_process(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
+    eff [Fail[ClusterError]] {
+    let epoch = worker.next_epoch;
+    if !runs(in s, in worker, w, epoch) {
+        return false;
+    }
+    let layout = layout_at(in s.sched, epoch);
+    let n = layout.workers;
+    let limits = limits_of(in env.plan.circuit);
+    if env.cfg.mode == ALIGNED {
+        let mut behind = false;
+        match worker.barriers.try_get(0) {
+            Option::Some(first) => {
+                behind = first.epoch < epoch;
+            },
+            Option::None => {},
+        }
+        if behind {
+            return false;
+        }
+    }
+    let (found, at) = inbox_position(in worker.inbox, epoch);
+    if !found {
+        return false;
+    }
+    let mut waiting = ChunkSeq::new[Staged]();
+    swap(inout waiting, inout worker.staged);
+    let mut st = match waiting.pop() {
+        Option::Some(paused) => {
+            let mut held = paused;
+            let mut count: u64 = 0;
+            let mut sum = no_set();
+            let position = stage_position(in held);
+            match worker.inbox.try_get(at) {
+                Option::Some(inbox) => {
+                    count = shuffle_count(in inbox.shuffles, position);
+                    if count == n {
+                        sum = shuffled(in inbox.shuffles, position, limits);
+                    }
+                },
+                Option::None => {},
+            }
+            if count != n {
+                worker.staged.push(sink held);
+                return false;
+            }
+            supply(in worker.exec, inout held, in sum);
+            held
+        },
+        Option::None => {
+            let mut complete = false;
+            let mut deltas = zsets_new();
+            match worker.inbox.try_get(at) {
+                Option::Some(inbox) => {
+                    if inbox.data.len() == n {
+                        complete = true;
+                        deltas = sets_of_parts(in env.plan, in inbox.data);
+                    }
+                },
+                Option::None => {},
+            }
+            if !complete {
+                return false;
+            }
+            start_stage(in worker.exec, in deltas)
+        },
+    };
+    if step_stage(in worker.exec, inout st) {
+        let x = stage_position(in st);
+        let (operand, key) = stage_exchange(in worker.exec, in st);
+        let local = stage_value(in st, operand);
+        let pieces = split(in local, key, in layout);
+        worker.staged.push(sink st);
+        for dest in 0..n {
+            let mut msg = message(MSG_SHUFFLE, epoch, w);
+            msg.exchange = x;
+            msg.sets.push(set_of(in pieces, dest));
+            send(inout s, inout worker, now, w, dest, sink msg);
+        }
+    } else {
+        let change = commit_stage(inout worker.exec, in st);
+        let next = checked_add(epoch, 1);
+        let fresh = match worker.known {
+            Option::Some(k) => epoch > k,
+            Option::None => true,
+        };
+        if fresh {
+            worker.outputs.push(Output { epoch, worker: w, set: change });
+        }
+        drop_inbox(inout worker.inbox, epoch);
+        worker.next_epoch = next;
+        if !worker.held {
+            refused(Violation::MissingTicket);
+        }
+        if next > worker.hold_at {
+            advance_hold(inout s, inout worker, next);
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------
+// Coordinator
+
+fn staged_position(in staged: ChunkSeq[Output], epoch: u64, worker: u64) -> (bool, u64) {
+    for i in 0..staged.len() {
+        match staged.try_get(i) {
+            Option::Some(o) => {
+                if o.epoch == epoch && o.worker == worker {
+                    return (true, i);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    (false, staged.len())
+}
+
+fn ack_position(in acks: ChunkSeq[Acks], barrier: u64) -> (bool, u64) {
+    let mut at: u64 = 0;
+    while at < acks.len() {
+        match acks.try_get(at) {
+            Option::Some(a) => {
+                if a.barrier == barrier {
+                    return (true, at);
+                }
+                if a.barrier > barrier {
+                    return (false, at);
+                }
+            },
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    (false, at)
+}
+
+fn new_acks(barrier: u64, n: u64) -> Acks {
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut present = ChunkSeq::new[u8]();
+    for w in 0..n {
+        entries.push(Entry {
+            key: w,
+            manifest: ChunkSeq::new[u8](),
+            channel: ChunkSeq::new[u8](),
+        });
+        present.push(0);
+    }
+    Acks { barrier, entries, present }
+}
+
+fn add_acks(inout acks: ChunkSeq[Acks], barrier: u64, n: u64) -> u64 {
+    let (found, at) = ack_position(in acks, barrier);
+    if found {
+        return at;
+    }
+    let mut after = ChunkSeq::new[Acks]();
+    while acks.len() > at {
+        match acks.pop() {
+            Option::Some(a) => after.push(sink a),
+            Option::None => {},
+        }
+    }
+    acks.push(new_acks(barrier, n));
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(a) => acks.push(sink a),
+            Option::None => {},
+        }
+    }
+    at
+}
+
+// Put an acknowledgement in its worker's place, and say what was there.
+fn record_ack(inout acks: Acks, worker: u64, in msg: Msg) -> u64 {
+    let present = acks.present.try_get(worker).unwrap_or(0) != 0;
+    let mut state: u64 = HELD_NOTHING;
+    match acks.entries.try_get_mut(worker) {
+        Option::Some(e) => {
+            if present {
+                state = if same_bytes(in e.manifest.as_slice(), in msg.manifest.as_slice())
+                    && same_bytes(in e.channel.as_slice(), in msg.channel.as_slice())
+                {
+                    HELD_SAME
+                } else {
+                    HELD_DIFFERENT
+                };
+            } else {
+                e.manifest = bytes_copy(in msg.manifest.as_slice());
+                e.channel = bytes_copy(in msg.channel.as_slice());
+            }
+        },
+        Option::None => {},
+    }
+    acks.present.try_set(worker, 1);
+    state
+}
+
+fn receive_acknowledgement(in env: Env, inout s: State, in msg: Msg) eff [Fail[ClusterError]] {
+    let n = n_at(in s.sched, msg.epoch);
+    let worker = msg.from;
+    if worker >= n {
+        refused(Violation::MalformedAcknowledgement);
+    }
+    let committed = committed_epoch(in s.coord);
+    for i in 0..msg.epochs.len() {
+        let epoch = word(in msg.epochs.as_slice(), i);
+        if !at_least(committed, epoch) {
+            let (found, at) = staged_position(in s.coord.staged, epoch, worker);
+            let held = set_of(in msg.sets, i);
+            if found {
+                let mut equal = false;
+                match s.coord.staged.try_get(at) {
+                    Option::Some(o) => {
+                        equal = same_set(in o.set, in held);
+                    },
+                    Option::None => {},
+                }
+                if !equal {
+                    refused(Violation::NondeterministicOutput);
+                }
+            } else {
+                s.coord.staged.push(Output { epoch, worker, set: held });
+            }
+        }
+    }
+    if at_least(committed, msg.epoch) {
+        s.duplicates = s.duplicates +% 1;
+        return;
+    }
+    let at = add_acks(inout s.coord.ack_barriers, msg.epoch, n);
+    let mut state: u64 = HELD_NOTHING;
+    match s.coord.ack_barriers.try_get_mut(at) {
+        Option::Some(a) => {
+            state = record_ack(inout a, worker, in msg);
+        },
+        Option::None => {},
+    }
+    // An unaligned snapshot point depends on timing, so a replaced worker may
+    // acknowledge a different, equally valid checkpoint. The first wins.
+    if state == HELD_SAME || (state == HELD_DIFFERENT && env.cfg.mode == UNALIGNED) {
+        s.duplicates = s.duplicates +% 1;
+    } else if state == HELD_DIFFERENT {
+        refused(Violation::NondeterministicCheckpoint);
+    }
+}
+
+fn migrated_position(in migrated: ChunkSeq[Entry], worker: u64) -> (bool, u64) {
+    for i in 0..migrated.len() {
+        match migrated.try_get(i) {
+            Option::Some(e) => {
+                if e.key == worker {
+                    return (true, i);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    (false, migrated.len())
+}
+
+fn receive_migrated(inout s: State, in msg: Msg) eff [Fail[ClusterError]] {
+    if !is_value(coordinator_window(in s), msg.epoch) {
+        s.duplicates = s.duplicates +% 1;
+        return;
+    }
+    let g = gen_at(in s.sched, msg.epoch);
+    if msg.from >= n_at(in s.sched, msg.epoch +% 1) || !touched(in s, g, msg.from) {
+        refused(Violation::MalformedAcknowledgement);
+    }
+    // A worker replaced inside the window may report a second checkpoint of
+    // the same state; the first wins.
+    let (found, _) = migrated_position(in s.coord.migrated, msg.from);
+    if found {
+        s.duplicates = s.duplicates +% 1;
+    } else {
+        s.coord.migrated.push(Entry {
+            key: msg.from,
+            manifest: bytes_copy(in msg.manifest.as_slice()),
+            channel: ChunkSeq::new[u8](),
+        });
+    }
+}
+
+// Turn the next request into a rescale after a barrier no worker may have
+// read past, dropping requests that cannot be met.
+fn decide(in env: Env, inout s: State, after: u64) -> Option[u64] {
+    loop {
+        if s.requests.len() == 0 {
+            return Option::None;
+        }
+        let m = s.requests.try_get(0).unwrap_or(0);
+        let interval = env.cfg.checkpoint_interval;
+        let mut b = larger(lease(in env, committed_epoch(in s.coord)), after);
+        if s.sched.steps.len() > 0 {
+            let last = step_at(in s.sched, s.sched.steps.len() -% 1);
+            b = larger(b, saturating(last, interval));
+        }
+        // A manifest records at most `MAX_DECISIONS` decisions.
+        if m != workers_of(in s.sched, s.sched.steps.len())
+            && b < last_epoch(in s)
+            && s.decided.len() < MAX_DECISIONS
+        {
+            return Option::Some(b);
+        }
+        drop_first(inout s.requests);
+        s.dropped_requests = s.dropped_requests +% 1;
+    }
+    Option::None
+}
+
+fn reconfigure(inout s: State, now: u64, b: u64, step: u64) eff [Fail[ClusterError]] {
+    let me = s.coord_id;
+    for dest in 0..me {
+        net_send(inout s.net, now, me, dest, message(MSG_RECONFIGURE, b, me));
+    }
+    s.coord.reconfiguring = true;
+    s.coord.reconfiguring_step = step;
+}
+
+fn keep_acks_past(inout acks: ChunkSeq[Acks], barrier: u64) {
+    let mut kept = ChunkSeq::new[Acks]();
+    while acks.len() > 0 {
+        match acks.pop() {
+            Option::Some(a) => {
+                if a.barrier > barrier {
+                    kept.push(sink a);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    while kept.len() > 0 {
+        match kept.pop() {
+            Option::Some(a) => acks.push(sink a),
+            Option::None => {},
+        }
+    }
+}
+
+// The decision is durable now; later leases cover it, and idle slots it
+// activates start waiting for it.
+fn adopt_decision(in env: Env, inout s: State, after: u64) eff [Fail[ClusterError]] {
+    let d = s.coord.decision;
+    schedule_push(
+        inout s.sched,
+        d.after_epoch,
+        d.workers,
+        env.cfg.migration_bins_per_step,
+        env.cfg.checkpoint_interval,
+    );
+    s.decided.push(d);
+    drop_first(inout s.requests);
+    let next = checked_add(after, 1);
+    for w in 0..s.slots.len() {
+        let mut worker = take_worker(inout s, w);
+        if worker.next_epoch == MAX_U64 {
+            activate(in s, inout worker, w, next);
+        }
+        put_worker(inout s, w, sink worker);
+    }
+}
+
+fn record_migration(inout s: State, after: u64, workers: u64, in global: Slice[u8], step: u64) {
+    let started = if s.coord.reconfiguring {
+        s.coord.reconfiguring_step
+    } else {
+        step
+    };
+    let g = gen_at(in s.sched, after);
+    let old = layout_of(in s.sched, g);
+    let new = layout_of(in s.sched, g +% 1);
+    let mut bins_moved: u64 = 0;
+    for bin in 0..BINS {
+        if owner_of(in old, bin) != owner_of(in new, bin) {
+            bins_moved = bins_moved +% 1;
+        }
+    }
+    let mut untouched: u64 = 0;
+    for w in 0..workers {
+        if !touched(in s, g, w) {
+            untouched = untouched +% 1;
+        }
+    }
+    let (rescale, part, parts) = step_of(in s.sched, g);
+    let mut moved: u64 = 0;
+    let mut total: u64 = 0;
+    let mut kept = ChunkSeq::new[Moving]();
+    for i in 0..s.moving.len() {
+        match s.moving.try_get(i) {
+            Option::Some(m) => {
+                if m.barrier == after {
+                    moved = moved +% m.moved;
+                    total = total +% m.total;
+                }
+                if m.barrier > after {
+                    kept.push(Moving {
+                        barrier: m.barrier,
+                        worker: m.worker,
+                        moved: m.moved,
+                        total: m.total,
+                    });
+                }
+            },
+            Option::None => {},
+        }
+    }
+    s.moving = kept;
+    s.migrations.push(LiveMigration {
+        after_epoch: after,
+        from_workers: n_at(in s.sched, after),
+        to_workers: workers,
+        rescale,
+        step: part,
+        steps_total: parts,
+        bins_moved,
+        untouched,
+        rows_moved: moved,
+        rows_total: total,
+        manifest: bytes_copy(in global),
+        steps: if step > started { step -% started } else { 0 },
+    });
+    s.coord.migrated.clear();
+    s.coord.reconfiguring = false;
+}
+
+fn commit_pending(in env: Env, inout s: State, step: u64) eff [Fail[ClusterError]] {
+    let after = s.coord.after;
+    let global = bytes_copy(in s.coord.global.as_slice());
+    let workers = s.coord.pending_workers;
+    if s.watermark <= timestamp(after) {
+        refused(Violation::CheckpointAheadOfFrontier);
+    }
+    let width = width_of_node(in env.plan.circuit, output_node(in env.plan.circuit));
+    let limits = limits_of(in env.plan.circuit);
+    let mut epochs = ChunkSeq::new[u64]();
+    let mut outputs = ChunkSeq::new[ZSet]();
+    let mut epoch = next_epoch_of(committed_epoch(in s.coord));
+    while epoch <= after {
+        let mut sum = empty_set(width, limits);
+        for w in 0..n_at(in s.sched, epoch) {
+            let (found, at) = staged_position(in s.coord.staged, epoch, w);
+            if !found {
+                refused(Violation::MissingStagedOutput);
+            }
+            let mut part = no_set();
+            match s.coord.staged.try_get(at) {
+                Option::Some(o) => {
+                    part = set_copy(in o.set);
+                },
+                Option::None => {},
+            }
+            sum = plus(in sum, in part, limits);
+        }
+        epochs.push(epoch);
+        outputs.push(sink sum);
+        epoch = epoch +% 1;
+    }
+    let record = SinkRecord {
+        fingerprint: bytes_copy(in env.base_fingerprint.as_slice()),
+        after_epoch: after,
+        workers,
+        global: bytes_copy(in global.as_slice()),
+    };
+    let migration = is_value(coordinator_window(in s), after);
+    sink_commit(inout s.outbox, in record, in epochs.as_slice(), in outputs);
+    // The commit point: nothing fallible follows until the next step.
+    let had_previous = s.coord.has_commit;
+    let previous = bytes_copy(in s.coord.committed_global.as_slice());
+    s.coord.has_commit = true;
+    s.coord.committed_after = after;
+    s.coord.committed_workers = workers;
+    s.coord.committed_global = bytes_copy(in global.as_slice());
+    keep_outputs_past(inout s.coord.staged, after);
+    keep_acks_past(inout s.coord.ack_barriers, after);
+    for i in 0..outputs.len() {
+        s.visible.push(set_of(in outputs, i));
+    }
+    s.history.push(CommittedCheckpoint {
+        after_epoch: after,
+        manifest: bytes_copy(in global.as_slice()),
+        step,
+    });
+    if s.coord.has_decision {
+        adopt_decision(in env, inout s, after);
+    }
+    if migration {
+        record_migration(inout s, after, workers, in global.as_slice(), step);
+    }
+    s.coord.pending = PENDING_COMMITTED;
+    s.coord.previous = if had_previous {
+        previous
+    } else {
+        ChunkSeq::new[u8]()
+    };
+}
+
+// Commit the new layout once every changed worker reported.
+fn commit_reconfiguration(in env: Env, inout s: State, now: u64, step: u64, b: u64) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    if !s.coord.reconfiguring {
+        reconfigure(inout s, now, b, step);
+        return true;
+    }
+    let g = gen_at(in s.sched, b);
+    let layout = layout_of(in s.sched, g +% 1);
+    for w in 0..layout.workers {
+        if touched(in s, g, w) {
+            let (found, _) = migrated_position(in s.coord.migrated, w);
+            if !found {
+                return false;
+            }
+        }
+    }
+    // Untouched workers keep their checkpoint at `b`.
+    if !s.coord.has_commit {
+        refused(Violation::MigrationState);
+    }
+    let id = bytes_copy(in s.coord.committed_global.as_slice());
+    let old = read_global(in env, inout s, in id.as_slice());
+    let mut entries = ChunkSeq::new[Entry]();
+    for w in 0..layout.workers {
+        let (found, at) = migrated_position(in s.coord.migrated, w);
+        if found {
+            entries.push(entry_of(in s.coord.migrated, at));
+        } else {
+            if w >= old.entries.len() {
+                refused(Violation::MigrationState);
+            }
+            entries.push(entry_of(in old.entries, w));
+        }
+    }
+    let channel_workers = workers_of(in s.sched, g);
+    let global = write_global(
+        in env,
+        in env.plan,
+        inout s,
+        in layout,
+        b,
+        in entries,
+        channel_workers,
+        false,
+        LiveRescale { after_epoch: 0, workers: 0 },
+    );
+    s.coord.pending = PENDING_WRITTEN;
+    s.coord.after = b;
+    s.coord.global = global;
+    s.coord.pending_workers = layout.workers;
+    s.coord.has_decision = false;
+    true
+}
+
+fn write_pending(in env: Env, inout s: State) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let mut ready = false;
+    let mut after: u64 = 0;
+    let mut n: u64 = 0;
+    let mut entries = ChunkSeq::new[Entry]();
+    match s.coord.ack_barriers.try_get(0) {
+        Option::Some(a) => {
+            if all_present(in a.present.as_slice()) {
+                ready = true;
+                after = a.barrier;
+                n = a.entries.len();
+                for i in 0..a.entries.len() {
+                    match a.entries.try_get(i) {
+                        Option::Some(e) => entries.push(entry_copy(in e)),
+                        Option::None => {},
+                    }
+                }
+            }
+        },
+        Option::None => {},
+    }
+    if !ready {
+        return false;
+    }
+    let mut has_decision = false;
+    let mut decision = LiveRescale { after_epoch: 0, workers: 0 };
+    match decide(in env, inout s, after) {
+        Option::Some(b) => {
+            has_decision = true;
+            decision = LiveRescale { after_epoch: b, workers: s.requests.try_get(0).unwrap_or(0) };
+        },
+        Option::None => {},
+    }
+    let layout = layout_at(in s.sched, after);
+    let global = write_global(
+        in env,
+        in env.plan,
+        inout s,
+        in layout,
+        after,
+        in entries,
+        layout.workers,
+        has_decision,
+        decision,
+    );
+    s.coord.pending = PENDING_WRITTEN;
+    s.coord.after = after;
+    s.coord.global = global;
+    s.coord.pending_workers = n;
+    s.coord.has_decision = has_decision;
+    s.coord.decision = decision;
+    true
+}
+
+fn coordinator_step(in env: Env, inout s: State, now: u64, step: u64) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[ClusterError]] {
+    let me = s.coord_id;
+    let received = net_receive(inout s.net, me, now);
+    for i in 0..received.len() {
+        let msg = message_of(in received, i);
+        if msg.kind == MSG_ACK {
+            receive_acknowledgement(in env, inout s, in msg);
+        } else if msg.kind == MSG_MIGRATED {
+            receive_migrated(inout s, in msg);
+        } else {
+            refused(Violation::MisroutedMessage);
+        }
+    }
+    if received.len() > 0 {
+        return true;
+    }
+    if s.coord.resync {
+        s.coord.resync = false;
+        for dest in 0..me {
+            let mut msg = message(MSG_RESYNC, 0, me);
+            match committed_epoch(in s.coord) {
+                Option::Some(c) => {
+                    msg.epoch = c;
+                    msg.flag = true;
+                },
+                Option::None => {},
+            }
+            net_send(inout s.net, now, me, dest, sink msg);
+        }
+        if is_value(committed_epoch(in s.coord), last_epoch(in s)) {
+            s.done = true;
+        }
+        return true;
+    }
+    let pending = s.coord.pending;
+    s.coord.pending = PENDING_IDLE;
+    if pending == PENDING_COMMITTED {
+        let after = s.coord.after;
+        for dest in 0..me {
+            net_send(inout s.net, now, me, dest, message(MSG_COMMITTED, after, me));
+        }
+        if s.coord.previous.len() != 0 && s.coord.has_commit {
+            let previous = bytes_copy(in s.coord.previous.as_slice());
+            let current = bytes_copy(in s.coord.committed_global.as_slice());
+            collect_between(in env, inout s, in previous.as_slice(), in current.as_slice());
+        }
+        if is_value(coordinator_window(in s), after) {
+            reconfigure(inout s, now, after, step);
+        }
+        if after == last_epoch(in s) {
+            s.done = true;
+        }
+        true
+    } else if pending == PENDING_WRITTEN {
+        commit_pending(in env, inout s, step);
+        true
+    } else {
+        if is_value(committed_epoch(in s.coord), last_epoch(in s)) {
+            // A recovered coordinator finds everything committed.
+            s.done = true;
+            return true;
+        }
+        match coordinator_window(in s) {
+            // The new layout commits before any later checkpoint.
+            Option::Some(b) => commit_reconfiguration(in env, inout s, now, step, b),
+            Option::None => write_pending(in env, inout s),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The run
+
+fn check_config(in cfg: ClusterConfig, in circuit: Circuit) eff [Fail[ClusterError]] {
+    if cfg.workers == 0 || cfg.workers > MAX_WORKERS {
+        Fail::raise(ClusterError::ClusterWorkers);
+    }
+    if cfg.checkpoint_interval == 0 || cfg.max_link_delay_ns == 0 || cfg.max_steps == 0 {
+        Fail::raise(ClusterError::ClusterConfiguration);
+    }
+    for i in 0..cfg.rescale_requests.len() {
+        let mut bad = false;
+        match cfg.rescale_requests.try_get(i) {
+            Option::Some(r) => {
+                bad = r.workers == 0 || r.workers > MAX_WORKERS;
+            },
+            Option::None => {},
+        }
+        if bad {
+            Fail::raise(ClusterError::ClusterWorkers);
+        }
+    }
+    let none = ChunkSeq::new[LiveRescale]();
+    let _schedule = schedule_of(in cfg, in none);
+    let _planned = handle Fail[PlanError] in {
+        plan(in circuit, in cfg.partition_columns.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterPlan(error)),
+    };
+}
+
+fn config_copy(in cfg: ClusterConfig) -> ClusterConfig {
+    let mut live = ChunkSeq::new[LiveRescale]();
+    live.extend(in cfg.live_rescales.as_slice());
+    let mut requests = ChunkSeq::new[RescaleRequest]();
+    requests.extend(in cfg.rescale_requests.as_slice());
+    ClusterConfig {
+        workers: cfg.workers,
+        partition_columns: words_copy(in cfg.partition_columns.as_slice()),
+        checkpoint_interval: cfg.checkpoint_interval,
+        seed: cfg.seed,
+        max_link_delay_ns: cfg.max_link_delay_ns,
+        max_steps: cfg.max_steps,
+        checkpoint_limits: cfg.checkpoint_limits,
+        mode: cfg.mode,
+        collect_garbage: cfg.collect_garbage,
+        live_rescales: live,
+        migration_bins_per_step: cfg.migration_bins_per_step,
+        rescale_requests: requests,
+    }
+}
+
+// The most workers the configured rescales and requests may reach.
+fn most_of(in cfg: ClusterConfig) -> u64 eff [Fail[ClusterError]] {
+    let none = ChunkSeq::new[LiveRescale]();
+    let s = schedule_of(in cfg, in none);
+    let mut most = most_workers(in s);
+    for i in 0..cfg.rescale_requests.len() {
+        match cfg.rescale_requests.try_get(i) {
+            Option::Some(r) => {
+                most = larger(most, r.workers);
+            },
+            Option::None => {},
+        }
+    }
+    most
+}
+
+fn visible_sum(in env: Env, in s: State, width: u64) -> ZSet eff [Fail[ClusterError]] {
+    let limits = limits_of(in env.base);
+    let mut sum = empty_set(width, limits);
+    for i in 0..s.outbox.outputs.len() {
+        let held = set_of(in s.outbox.outputs, i);
+        sum = plus(in sum, in held, limits);
+    }
+    sum
+}
+
+pub struct ClusterResult {
+    pub run: ClusterRun,
+    pub source: EpochSource,
+    pub outbox: MemorySink,
+}
+
+fn empty_run(
+    sink view: ZSet,
+    start: u64,
+    exchanges: u64,
+    sink rescale: ChunkSeq[Rescale],
+) -> ClusterRun {
+    ClusterRun {
+        start_epoch: start,
+        outputs: ChunkSeq::new[ZSet](),
+        materialized: view,
+        steps: 0,
+        messages: 0,
+        recoveries: ChunkSeq::new[Recovery](),
+        committed: ChunkSeq::new[CommittedCheckpoint](),
+        rescale,
+        migrations: ChunkSeq::new[LiveMigration](),
+        decided_rescales: ChunkSeq::new[LiveRescale](),
+        dropped_requests: 0,
+        recovery_rescales: 0,
+        exchanges,
+        arrangements_written: 0,
+        arrangements_reused: 0,
+        batches_merged: 0,
+        rows_written: 0,
+        channel_blobs: 0,
+        resent: 0,
+        duplicates: 0,
+        gc_superseded: 0,
+        gc_swept: 0,
+        gc_bytes: 0,
+        watermark: start,
+    }
+}
+
+// Schedule the workers and the coordinator until the run is done, and give
+// the number of dispatched steps.
+fn drive(in env: Env, inout s: State, in faults: Slice[Fault]) -> u64
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+    let mut kernel = kernel_new(env.cfg.seed);
+    for _ in 0..(s.coord_id +% 1) {
+        let spawned = kernel_spawn(inout kernel);
+        if spawned.code != 0 {
+            Fail::raise(ClusterError::ClusterSimulator);
+        }
+    }
+    let mut steps: u64 = 0;
+    loop {
+        let next = kernel_next_task(inout kernel);
+        if next.code != 0 {
+            Fail::raise(ClusterError::ClusterSimulator);
+        }
+        let task = next.task;
+        if task == 0 {
+            break;
+        }
+        if s.done {
+            let finished = kernel_finish(inout kernel, task, true);
+            if finished.code != 0 {
+                Fail::raise(ClusterError::ClusterSimulator);
+            }
+        } else {
+            steps = checked_add(steps, 1);
+            if steps > env.cfg.max_steps {
+                Fail::raise(ClusterError::ClusterStepLimit);
+            }
+            let now = kernel_now_ns(in kernel);
+            // Task `t` runs worker `t - 1`; the last task the coordinator.
+            let index = task -% 1;
+            for i in 0..env.cfg.rescale_requests.len() {
+                match env.cfg.rescale_requests.try_get(i) {
+                    Option::Some(r) => {
+                        if r.at_step == steps {
+                            s.requests.push(r.workers);
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            let mut faulted = false;
+            for i in 0..faults.len() {
+                match faults.try_get(i) {
+                    Option::Some(f) => {
+                        if f.step == steps {
+                            fault(in env, inout s, f);
+                            faulted = true;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            let mut acted = faulted;
+            if !faulted {
+                if index < s.coord_id {
+                    let mut worker = take_worker(inout s, index);
+                    acted = worker_step(in env, inout s, inout worker, index, now);
+                    put_worker(inout s, index, sink worker);
+                } else {
+                    acted = coordinator_step(in env, inout s, now, steps);
+                }
+            }
+            let mut code: u64 = 0;
+            if acted {
+                let yielded = kernel_yield_task(inout kernel, task, true);
+                code = widen_u64(yielded.code);
+            } else {
+                let mut wait = env.cfg.max_link_delay_ns;
+                match net_next_delivery(in s.net, index) {
+                    Option::Some(at) => {
+                        wait = if at > now { at -% now } else { 1 };
+                    },
+                    Option::None => {},
+                }
+                let slept = kernel_sleep(inout kernel, task, true, wait);
+                code = widen_u64(slept.code);
+            }
+            if code != 0 {
+                Fail::raise(ClusterError::ClusterSimulator);
+            }
+        }
+    }
+    if !s.done {
+        refused(Violation::QuiescentEarly);
+    }
+    steps
+}
+
+// Run every epoch of `source` the sink has not committed, with the given
+// faults. Deterministic for a fixed configuration, input, sink state and
+// fault schedule. `root` is a store as `store_open` answers it.
+pub fn run_cluster(
+    in circuit: Circuit,
+    sink source: EpochSource,
+    sink sink_state: MemorySink,
+    in root: Slice[u8],
+    durable: bool,
+    in cfg: ClusterConfig,
+    in faults: Slice[Fault],
+) -> ClusterResult eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+    check_config(in cfg, in circuit);
+    let limits = cfg.checkpoint_limits;
+    let probe = executor(circuit_copy(in circuit));
+    let mut budget = handle Fail[FluxError] in {
+        checkpoint_budget(in probe, limits)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    };
+    let base_fingerprint = handle Fail[FluxError] in {
+        circuit_identity(in circuit, limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ClusterError::ClusterFlux(error)),
+    };
+    let planned = make_plan(in circuit, in cfg.partition_columns.as_slice(), limits);
+    let env = Env {
+        base: circuit_copy(in circuit),
+        base_fingerprint,
+        plan: planned,
+        cfg: config_copy(in cfg),
+        root: bytes_copy(in root),
+        durable,
+    };
+    let width = width_of_node(in circuit, output_node(in circuit));
+    let mut epochs = source.epochs.len();
+    if source.logged {
+        match source.log.try_get(0) {
+            Option::Some(log) => {
+                epochs = log_len(in log);
+            },
+            Option::None => {},
+        }
+    }
+    let mut has_record = false;
+    let mut record_after: u64 = 0;
+    match sink_state.record.try_get(0) {
+        Option::Some(r) => {
+            has_record = true;
+            record_after = r.after_epoch;
+            if !same_bytes(in r.fingerprint.as_slice(), in env.base_fingerprint.as_slice()) {
+                Fail::raise(ClusterError::ClusterSinkForeign);
+            }
+        },
+        Option::None => {},
+    }
+    let exchanges = wrapping_shr_u64(exchange_positions(in env.plan.circuit).len(), 1);
+    let most = most_of(in cfg);
+    let none = ChunkSeq::new[LiveRescale]();
+    let coordinator = coordinator_new(in sink_state, false);
+    let mut s = State {
+        source,
+        outbox: sink_state,
+        sched: schedule_of(in cfg, in none),
+        decided: ChunkSeq::new[LiveRescale](),
+        requests: ChunkSeq::new[u64](),
+        dropped_requests: 0,
+        layouts: ChunkSeq::new[Cached](),
+        epochs,
+        slots: ChunkSeq::new[Slot](),
+        net: net_new(cfg.seed, cfg.max_link_delay_ns),
+        gens: ChunkSeq::new[u64](),
+        holds: ChunkSeq::new[i64](),
+        live: ChunkSeq::new[u8](),
+        watermark: 0,
+        capacity: most,
+        coord: coordinator,
+        done: false,
+        visible: ChunkSeq::new[ZSet](),
+        recoveries: ChunkSeq::new[Recovery](),
+        history: ChunkSeq::new[CommittedCheckpoint](),
+        sweep_fingerprints: bytes_copy(in env.plan.fingerprint.as_slice()),
+        written: 0,
+        reused: 0,
+        merged: 0,
+        rows_written: 0,
+        channels: 0,
+        resent: 0,
+        duplicates: 0,
+        gc_superseded: 0,
+        gc_swept: 0,
+        gc_bytes: 0,
+        coord_id: most,
+        migrations: ChunkSeq::new[LiveMigration](),
+        recovery_rescales: 0,
+        moving: ChunkSeq::new[Moving](),
+    };
+    let start = if has_record {
+        checked_add(record_after, 1)
+    } else {
+        0
+    };
+    if has_record && record_after >= epochs {
+        Fail::raise(ClusterError::ClusterSinkAhead);
+    }
+    // Rescale when the committed layout differs from the configured one.
+    let mut rescale = ChunkSeq::new[Rescale]();
+    let mut prepared = ChunkSeq::new[Restored]();
+    let mut rescaled = false;
+    if has_record {
+        let record = sink_record(in s);
+        let global = read_global(in env, inout s, in record.global.as_slice());
+        // Runtime rescales an earlier run decided are part of the schedule.
+        s.sched = schedule_of(in cfg, in global.decisions);
+        s.decided.extend(in global.decisions.as_slice());
+        s.coord_id = larger(s.coord_id, most_workers(in s.sched));
+        let to = layout_at(in s.sched, start);
+        if !same_layout(in global.layout, in to)
+            || !same_words(in global.columns.as_slice(), in cfg.partition_columns.as_slice())
+        {
+            let Moved { workers, manifest } = rescale_from(in env, inout s, in global, in to);
+            rescale.push(Rescale {
+                from_workers: global.workers,
+                to_workers: to.workers,
+                from_columns: words_copy(in global.columns.as_slice()),
+                after_epoch: record_after,
+                manifest,
+            });
+            prepared = workers;
+            rescaled = true;
+        }
+    }
+    if start >= epochs {
+        // Nothing left to run: the view is what the sink already committed.
+        let view = visible_sum(in env, in s, width);
+        let mut run = empty_run(sink view, start, exchanges, sink rescale);
+        run.arrangements_written = s.written;
+        run.arrangements_reused = s.reused;
+        run.batches_merged = s.merged;
+        run.rows_written = s.rows_written;
+        run.gc_superseded = s.gc_superseded;
+        run.gc_swept = s.gc_swept;
+        run.gc_bytes = s.gc_bytes;
+        let State { source, outbox, .. } = s;
+        return ClusterResult { run, source, outbox };
+    }
+    clear_frontier(inout s, start);
+    s.coord = coordinator_new(in s.outbox, false);
+    start_workers(in env, inout s, sink prepared, rescaled);
+    let steps = drive(in env, inout s, in faults);
+    // A worker replaced after acknowledging the final checkpoint may still be
+    // replaying: deliver the final commit notice, which fast-forwards it.
+    let last = last_epoch(in s);
+    for w in 0..s.coord_id {
+        let mut worker = take_worker(inout s, w);
+        let _forwarded = fast_forward(in env, inout s, inout worker, w, last);
+        put_worker(inout s, w, sink worker);
+    }
+    let watermark = wrapping_u64(s.watermark);
+    // The sink's outputs integrate to the workers' summed views.
+    let lim = limits_of(in env.base);
+    let mut view = empty_set(width, lim);
+    for w in 0..n_at(in s.sched, last) {
+        let worker = take_worker(inout s, w);
+        let part = materialized(in worker.exec);
+        view = plus(in view, in part, lim);
+        put_worker(inout s, w, sink worker);
+    }
+    let committed_total = visible_sum(in env, in s, width);
+    if !same_set(in committed_total, in view) {
+        refused(Violation::ViewMismatch);
+    }
+    retire_all(inout s);
+    if frontier_live_holds(in s.live) != 0 {
+        refused(Violation::LeakedHold);
+    }
+    sweep(in env, inout s);
+    let messages = s.net.sent;
+    let dropped = s.dropped_requests +% s.requests.len();
+    let State {
+        source,
+        outbox,
+        visible,
+        recoveries,
+        history,
+        migrations,
+        decided,
+        written,
+        reused,
+        merged,
+        rows_written,
+        channels,
+        resent,
+        duplicates,
+        gc_superseded,
+        gc_swept,
+        gc_bytes,
+        recovery_rescales,
+        ..,
+    } = s;
+    let run = ClusterRun {
+        start_epoch: start,
+        outputs: visible,
+        materialized: view,
+        steps,
+        messages,
+        recoveries,
+        committed: history,
+        rescale,
+        migrations,
+        decided_rescales: decided,
+        dropped_requests: dropped,
+        recovery_rescales,
+        exchanges,
+        arrangements_written: written,
+        arrangements_reused: reused,
+        batches_merged: merged,
+        rows_written,
+        channel_blobs: channels,
+        resent,
+        duplicates,
+        gc_superseded,
+        gc_swept,
+        gc_bytes,
+        watermark,
+    };
+    ClusterResult { run, source, outbox }
+}

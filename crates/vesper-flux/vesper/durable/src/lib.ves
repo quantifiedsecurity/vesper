@@ -272,7 +272,7 @@ fn store_error(in reply: Slice[u8]) -> DurableError {
 }
 
 // The object id of an artifact blob of these digest words.
-fn blob_id(in words: Slice[u64]) -> ChunkSeq[u8] {
+fn id_of_words(in words: Slice[u64]) -> ChunkSeq[u8] {
     let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
     id.push(DOMAIN_ARTIFACT);
     id.push(KIND_BLOB);
@@ -324,7 +324,7 @@ fn object_size(in root: Slice[u8], in id: Slice[u8]) -> u64 eff [Ffi[StdFs], Fai
 }
 
 // An artifact blob, hash checked by the store, of at most `max_bytes`.
-fn read_blob(in root: Slice[u8], in id: Slice[u8], max_bytes: u64) -> ChunkSeq[u8]
+pub fn durable_read_blob(in root: Slice[u8], in id: Slice[u8], max_bytes: u64) -> ChunkSeq[u8]
     eff [Ffi[StdFs], Ffi[Blake3], Fail[DurableError]] {
     if object_size(in root, in id) > max_bytes {
         Fail::raise(DurableError::DurableBlobByteLimit);
@@ -428,8 +428,8 @@ fn read_batch(
     max_bytes: u64,
     inout budget: u64,
 ) -> ChunkSeq[i64] eff [Ffi[StdFs], Ffi[Blake3], Fail[DurableError]] {
-    let id = blob_id(in words);
-    let blob = read_blob(in root, in id.as_slice(), max_bytes);
+    let id = id_of_words(in words);
+    let blob = durable_read_blob(in root, in id.as_slice(), max_bytes);
     handle Fail[CpErr] in {
         dur_batch_read(
             in blob.as_slice(),
@@ -512,7 +512,7 @@ fn spine_present(in root: Slice[u8], in spine: Slice[u64]) -> bool
     eff [Ffi[StdFs], Fail[DurableError]] {
     let mut at: u64 = 0;
     while at < spine.len() {
-        let id = blob_id(in spine[at..(at +% BATCH_WORDS)]);
+        let id = id_of_words(in spine[at..(at +% BATCH_WORDS)]);
         if !present(in root, in id.as_slice()) {
             return false;
         }
@@ -904,7 +904,7 @@ pub fn durable_restore(
     {
         Fail::raise(DurableError::DurableWrongObjectKind);
     }
-    let image = read_blob(in root, in manifest, limits.max_bytes);
+    let image = durable_read_blob(in root, in manifest, limits.max_bytes);
     let head = handle Fail[CpErr] in {
         dur_head(in image.as_slice(), in fingerprint.as_slice(), limits.max_sources, inout budget)
     } with {
@@ -1004,7 +1004,7 @@ pub fn durable_restore(
     let mut parent = ChunkSeq::new[u8]();
     if item(in words.as_slice(), at) == PARENT_PRESENT {
         let from = at +% 1;
-        parent = blob_id(in words.as_slice()[from..(from +% DIGEST_WORDS)]);
+        parent = id_of_words(in words.as_slice()[from..(from +% DIGEST_WORDS)]);
     }
     handle Fail[FluxError] in {
         install_state(inout e, in prior, now, in source.as_slice(), limits, inout budget)
@@ -1021,4 +1021,61 @@ pub fn durable_restore(
     c.base = integrals(in e);
     c.manifest = bytes_of(in manifest);
     DurableRestore { manifest: bytes_of(in manifest), ticks: now, parent, spines: digests }
+}
+
+// The object ids of the batches a manifest of `e`'s circuit names, one after
+// another, without reading them.
+pub fn durable_batches(
+    in e: Executor,
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    limits: CheckpointLimits,
+    inout budget: u64,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3], Fail[DurableError]] {
+    let fingerprint = handle Fail[FluxError] in {
+        checkpoint_identity(in e, limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    let image = durable_read_blob(in root, in manifest, limits.max_bytes);
+    let head = handle Fail[CpErr] in {
+        dur_head(in image.as_slice(), in fingerprint.as_slice(), limits.max_sources, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    };
+    let widths = node_widths(in e);
+    let limits_of = circuit_limits(in e);
+    let key = hash(in image.as_slice());
+    let words = handle Fail[CpErr] in {
+        dur_nodes(
+            in image.as_slice(),
+            item(in head.as_slice(), HEAD_CURSOR),
+            in widths.as_slice(),
+            item(in head.as_slice(), HEAD_TICKS),
+            limits_of.max_rows,
+            limits.max_nodes,
+            limits.max_total_rows,
+            limits.max_total_cells,
+            key.w0,
+            key.w1,
+            inout budget,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    };
+    let mut ids = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    for _ in 0..widths.len() {
+        let batches = item(in words.as_slice(), at +% NODE_BATCHES);
+        at = at +% NODE_WORDS;
+        for _ in 0..batches {
+            let id = id_of_words(in words.as_slice()[at..(at +% DIGEST_WORDS)]);
+            ids.extend(in id.as_slice());
+            at = at +% BATCH_WORDS;
+        }
+    }
+    ids
 }
