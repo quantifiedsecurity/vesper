@@ -1,0 +1,983 @@
+// Approval of a fragment over a real typed quotation: the same fresh import,
+// whole-body resolution and authority gate run after a miss and after a hit.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/forge::authority::{
+    AuthorityGraph,
+    authority_graph,
+    authority_node,
+};
+use @vesper/forge::error::{ForgeError};
+use @vesper/forge::gate::{PolicySet, Violation, policy_set};
+use @vesper/forge::host::{HygieneHost, InvocationSite, TokenList, host_new};
+use @vesper/forge::identity::{ExpansionId, Resolution};
+use @vesper/forge::token::{Origin};
+use @vesper/forge::typed_budget::{TypedBudget, default_typed_limits, typed_budget};
+use @vesper/forge::typed_quote::{ExprInput, expr_input};
+use @vesper/forge::typed_source::{ExprSource, SourceRange, import_expr_source};
+use @vesper/forge-runner::bytes::{copy_bytes, equal, text};
+use @vesper/forge-runner::error::{RequestReason, RunnerError};
+use @vesper/forge-runner::quote_key::{QUOTE_PROFILE};
+use @vesper/forge-runner::quote_runner::{
+    QuoteRunner,
+    execute_quote,
+    open_quote_runner,
+    prepare_quote,
+};
+use @vesper/forge-runner::quote_session::{
+    ComponentBinding,
+    FragmentOutcome,
+    QuoteCall,
+    QuoteRejection,
+    QuoteSessionError,
+    QuoteVerdict,
+    add_ancestor,
+    component_binding,
+    expand_fragment,
+};
+use @vesper/forge-runner::request::{MacroRequest, RunKind, add_input, new_request};
+use @vesper/forge-runner::runner::{CacheStatus, default_exec_options};
+use @vesper/loom-transport::flat::{TokenKind};
+use @vesper/loom-transport::quote::{
+    Category,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    QuoteInvocation,
+    default_quote_limits,
+};
+use self::world::{
+    APP,
+    DERIVE,
+    Tally,
+    World,
+    app_ceiling,
+    broken,
+    connect,
+    derive_macro,
+    expect,
+    macro_policy,
+    net,
+    net_grant,
+    new_world,
+    no_grants_given,
+    package,
+    path,
+    records,
+    registry,
+    remove_world,
+};
+
+const QUOTATION_FIXTURE: Str = "crates/vesper-loom-sandbox/fixtures/quotation/bin/quotation.component.wasm";
+const GRAPH_LABEL: Str = "same-user-label";
+// The versions the policies of these scenarios carry.
+const QUOTE_POLICY_VERSION: u64 = 1;
+const PROTOCOL: u32 = 1;
+const FIRST_BODY: Str = "fn main(){let x=1;keep!(x)}";
+const SECOND_BODY: Str = "fn main(){let x=2;keep!(x)}";
+const INVOCATION_TEXT: Str = "keep!(x)";
+// Text of the bodies that lies before their braces.
+const OUTSIDE_TEXT: Str = "fn";
+// Bytes that are not the component under test.
+const OTHER_COMPONENT: Str = "another component";
+
+// What asking the session answered.
+enum Tried {
+    QuoteAnswered(FragmentOutcome),
+    QuoteRefused(QuoteSessionError)
+}
+
+fn host_of(session: u64) -> HygieneHost {
+    let mut h = host_new(session, registry(false));
+    declare(inout h, APP, "print", @vesper/forge::registry::def_id(APP, 0));
+    declare(inout h, APP, "connect", connect());
+    declare(inout h, DERIVE, "connect", connect());
+    h
+}
+
+fn declare(
+    inout h: HygieneHost,
+    owner: u64,
+    in name: Str,
+    def: @vesper/forge::registry::DefId,
+) {
+    let _ = h.declare_global(package(owner), in name, def);
+}
+
+fn policies(allow: bool) -> PolicySet {
+    let mut p = policy_set();
+    let emits = if allow {
+        net_grant()
+    } else {
+        no_grants_given()
+    };
+    p.set_macro_policy(macro_policy(derive_macro(), QUOTE_POLICY_VERSION, sink emits));
+    p.set_ceiling(app_ceiling(QUOTE_POLICY_VERSION, sink net_grant()));
+    p
+}
+
+fn graph_of(effectful: bool) -> AuthorityGraph {
+    let mut g = authority_graph(in GRAPH_LABEL);
+    let mut node = authority_node(connect());
+    if effectful {
+        node.add_direct(net());
+    }
+    let _ = g.add_node(sink node);
+    g
+}
+
+fn find(in all: Str, in part: Str) -> u64 {
+    let text_bytes = all.as_bytes();
+    let sought = part.as_bytes();
+    let mut at: u64 = 0;
+    while at +% sought.len() <= text_bytes.len() {
+        let mut same = true;
+        for i in 0..sought.len() {
+            if text_bytes.try_get(at +% i).unwrap_or(0) != sought.try_get(i).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return at;
+        }
+        at = at +% 1;
+    }
+    all.len()
+}
+
+fn span_of(in all: Str, in part: Str) -> SourceRange {
+    let start = find(in all, in part);
+    SourceRange { start, end: start +% part.len() }
+}
+
+fn body_of(in all: Str) -> SourceRange {
+    SourceRange { start: find(in all, in "{"), end: all.len() }
+}
+
+fn argument_of(in all: Str) -> SourceRange {
+    let start = find(in all, in "x)");
+    SourceRange { start, end: start +% 1 }
+}
+
+fn component(in world: World) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let file = path(in world.repository.as_slice(), in QUOTATION_FIXTURE);
+    read_path(in file.as_slice())
+}
+
+fn request(in code: Slice[u8], in entry: Str) -> MacroRequest {
+    new_request(in code, RunKind::RunProc, in entry)
+}
+
+fn open(
+    in world: World,
+) -> QuoteRunner eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    open_quote_runner(
+        in world.shim.as_slice(),
+        in world.store.as_slice(),
+        in world.scratch.as_slice(),
+    )
+}
+
+// The single source of `text`, or none.
+fn imported(
+    inout host: HygieneHost,
+    in source_text: Str,
+    inout budget: TypedBudget,
+) -> ChunkSeq[ExprSource] {
+    let mut r = ChunkSeq::new[ExprSource]();
+    match import_expr_source(inout host, package(APP), in source_text, inout budget) {
+        Result::Ok(source) => r.push(sink source),
+        Result::Err(_) => {},
+    }
+    r
+}
+
+fn argument(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    range: SourceRange,
+    inout budget: TypedBudget,
+) -> ChunkSeq[ExprInput] {
+    let mut r = ChunkSeq::new[ExprInput]();
+    match expr_input(inout host, in source, range, inout budget) {
+        Result::Ok(input) => r.push(sink input),
+        Result::Err(_) => {},
+    }
+    r
+}
+
+fn call(
+    inout runner: QuoteRunner,
+    inout host: HygieneHost,
+    in binding: ComponentBinding,
+    in req: MacroRequest,
+    in source: ExprSource,
+    site: InvocationSite,
+    body: SourceRange,
+    invocation: SourceRange,
+    sink inputs: ChunkSeq[ExprInput],
+    effectful: bool,
+    allow: bool,
+    inout budget: TypedBudget,
+) -> Tried eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    let graph = graph_of(effectful);
+    let allowed = policies(allow);
+    let asked = QuoteCall {
+        site,
+        body,
+        invocation,
+        inputs,
+        limits: default_quote_limits(),
+    };
+    handle Fail[QuoteSessionError] in {
+        Tried::QuoteAnswered(
+            expand_fragment(
+                inout runner,
+                inout host,
+                in binding,
+                in req,
+                in source,
+                sink asked,
+                in graph,
+                in allowed,
+                inout budget,
+                default_exec_options(),
+            ),
+        )
+    } with {
+        return v => v,
+        raise(e, _k) => Tried::QuoteRefused(e),
+    }
+}
+
+// Expands `keep!(x)` of `source_text` in `host` under a binding made from
+// `bound`, running `req`.
+fn expand_with(
+    inout runner: QuoteRunner,
+    inout host: HygieneHost,
+    in bound: MacroRequest,
+    in req: MacroRequest,
+    in source_text: Str,
+    allow: bool,
+    effectful: bool,
+    inout tally: Tally,
+) -> ChunkSeq[Tried] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    let mut r = ChunkSeq::new[Tried]();
+    let made = handle Fail[QuoteSessionError] in {
+        Made::BindingMade(component_binding(derive_macro(), in bound))
+    } with {
+        return v => v,
+        raise(e, _k) => Made::BindingFailed(e),
+    };
+    let binding = match made {
+        Made::BindingMade(found) => found,
+        Made::BindingFailed(_) => {
+            expect(inout tally, false, in "the binding is made");
+            return r;
+        },
+    };
+    let mut budget = match typed_budget(default_typed_limits()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            expect(inout tally, false, in "the budget is made");
+            return r;
+        },
+    };
+    let mut sources = imported(inout host, in source_text, inout budget);
+    match sources.pop() {
+        Option::Some(source) => {
+            let inputs = argument(inout host, in source, argument_of(in source_text), inout budget);
+            r.push(
+                sink call(
+                    inout runner,
+                    inout host,
+                    in binding,
+                    in req,
+                    in source,
+                    InvocationSite::InSource(package(APP)),
+                    body_of(in source_text),
+                    span_of(in source_text, in INVOCATION_TEXT),
+                    sink inputs,
+                    effectful,
+                    allow,
+                    inout budget,
+                ),
+            );
+        },
+        Option::None => expect(inout tally, false, in "the source is imported"),
+    }
+    r
+}
+
+// What making a binding answered.
+enum Made {
+    BindingMade(ComponentBinding),
+    BindingFailed(QuoteSessionError)
+}
+
+fn expand(
+    inout runner: QuoteRunner,
+    inout host: HygieneHost,
+    in req: MacroRequest,
+    in source_text: Str,
+    allow: bool,
+    effectful: bool,
+    inout tally: Tally,
+) -> ChunkSeq[Tried] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    expand_with(
+        inout runner,
+        inout host,
+        in req,
+        in req,
+        in source_text,
+        allow,
+        effectful,
+        inout tally,
+    )
+}
+
+const ACCEPTED: u64 = 0;
+const REFUSED_TYPED: u64 = 1;
+const REFUSED_BODY: u64 = 2;
+const REFUSED_AUTHORITY: u64 = 3;
+const RAISED: u64 = 4;
+const UNANSWERED: u64 = 5;
+
+fn verdict_of(in tried: ChunkSeq[Tried]) -> u64 {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteAnswered(o) => match o.verdict {
+                QuoteVerdict::QuoteAccepted(_) => ACCEPTED,
+                QuoteVerdict::QuoteRejected(r) => match r {
+                    QuoteRejection::QrejTyped(_) => REFUSED_TYPED,
+                    QuoteRejection::QrejBody(_) => REFUSED_BODY,
+                    QuoteRejection::QrejAuthority(_) => REFUSED_AUTHORITY,
+                },
+            },
+            Tried::QuoteRefused(_) => RAISED,
+        },
+        Option::None => UNANSWERED,
+    }
+}
+
+const HIT: u64 = 0;
+const MISS: u64 = 1;
+const OTHER_STATUS: u64 = 2;
+
+fn status_of(in tried: ChunkSeq[Tried]) -> u64 {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteAnswered(o) => match o.execution.status {
+                CacheStatus::StatusHit => HIT,
+                CacheStatus::StatusMiss => MISS,
+                _ => OTHER_STATUS,
+            },
+            Tried::QuoteRefused(_) => OTHER_STATUS,
+        },
+        Option::None => OTHER_STATUS,
+    }
+}
+
+fn executed(in tried: ChunkSeq[Tried]) -> bool {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteAnswered(o) => o.execution.executed,
+            Tried::QuoteRefused(_) => false,
+        },
+        Option::None => false,
+    }
+}
+
+// The request is refused because an input is outside the chain's grants.
+fn refused_mount(in tried: ChunkSeq[Tried]) -> bool {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteRefused(e) => match e {
+                QuoteSessionError::QsRunner(found) => match found.reason {
+                    RequestReason::ReqMount => true,
+                    _ => false,
+                },
+                _ => false,
+            },
+            Tried::QuoteAnswered(_) => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn refused_source(in tried: Tried) -> bool {
+    match tried {
+        Tried::QuoteRefused(e) => match e {
+            QuoteSessionError::QsInputSource => true,
+            _ => false,
+        },
+        Tried::QuoteAnswered(_) => false,
+    }
+}
+
+fn refused_binding(in tried: ChunkSeq[Tried]) -> bool {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteRefused(e) => match e {
+                QuoteSessionError::QsBinding => true,
+                _ => false,
+            },
+            Tried::QuoteAnswered(_) => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn captured_invocation(in req: MacroRequest) -> QuoteInvocation {
+    let mut tokens = ChunkSeq::new[InputToken]();
+    tokens.push(InputToken {
+        kind: TokenKind::TokIdent,
+        text: text(in "x"),
+        reported_span: Option::None
+    });
+    let mut slots = ChunkSeq::new[InputSlot]();
+    slots.push(InputSlot { category: Category::CatExpr, tokens });
+    QuoteInvocation {
+        protocol_version: PROTOCOL,
+        kind: MacroKind::QuoteProc,
+        entry: copy_bytes(in req.entry.as_slice()),
+        args: ChunkSeq::new[ChunkSeq[u8]](),
+        slots,
+    }
+}
+
+// The reason the runner refused a prepared quotation under `fuel_cap`.
+fn over_cap(
+    inout runner: QuoteRunner,
+    in req: MacroRequest,
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let inv = captured_invocation(in req);
+    let prepared = prepare_quote(in runner, in req, in inv, default_quote_limits());
+    let caps = runner.base.caps;
+    let mut tight = caps;
+    tight.max_fuel = req.limits.fuel -% 1;
+    runner.base.caps = tight;
+    let refused = handle Fail[RunnerError] in {
+        let _ = execute_quote(inout runner, in prepared, default_exec_options());
+        false
+    } with {
+        return v => v,
+        raise(e, _k) => match e.reason {
+            RequestReason::ReqAboveCap => equal(in e.field.as_slice(), in "fuel".as_bytes()),
+            _ => false,
+        },
+    };
+    runner.base.caps = caps;
+    refused
+}
+
+// Bindings and runtime caps limit cached and fresh runs.
+fn bindings_and_caps(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let base = request(in code, in "capture");
+    let inputs = path(in world.base.as_slice(), in "inputs");
+    @vesper-std/fs::create_dir_all_path(in inputs.as_slice());
+    let mut req = request(in code, in "capture");
+    add_input(inout req, in inputs.as_slice(), in "/input");
+    let mut first = host_of(1);
+    let accepted = expand(
+        inout runner,
+        inout first,
+        in req,
+        in FIRST_BODY,
+        false,
+        false,
+        inout tally
+    );
+    expect(inout tally, verdict_of(in accepted) == ACCEPTED, in "the granted input is accepted");
+    let mut current = host_of(2);
+    let refused = expand_with(
+        inout runner,
+        inout current,
+        in base,
+        in req,
+        in FIRST_BODY,
+        false,
+        false,
+        inout tally,
+    );
+    expect(inout tally, refused_mount(in refused), in "an input the binding never granted");
+    let tight = over_cap(inout runner, in req);
+    expect(inout tally, tight, in "a tighter cap refuses the prepared run");
+    expect(inout tally, runner.base.executions == 1, in "one execution");
+    let other = request(in OTHER_COMPONENT.as_bytes(), in "capture");
+    let mut third = host_of(3);
+    let mismatched = expand_with(
+        inout runner,
+        inout third,
+        in other,
+        in base,
+        in FIRST_BODY,
+        false,
+        false,
+        inout tally,
+    );
+    expect(inout tally, refused_binding(in mismatched), in "a binding of another component");
+    let binding = handle Fail[QuoteSessionError] in {
+        Made::BindingMade(component_binding(derive_macro(), in base))
+    } with {
+        return v => v,
+        raise(e, _k) => Made::BindingFailed(e),
+    };
+    match binding {
+        Made::BindingMade(found) => {
+            expect(
+                inout tally,
+                equal(in found.profile.as_bytes(), in QUOTE_PROFILE.as_bytes()),
+                in "the structured profile",
+            );
+            expect(inout tally, found.macro_def.package.index == DERIVE, in "the macro");
+        },
+        Made::BindingFailed(_) => expect(inout tally, false, in "the binding is made"),
+    }
+}
+
+// Whether the accepted fragment's caller reference resolves to the first
+// binder and the spliced literal is `digit`.
+fn rebinds(in host: HygieneHost, in tried: ChunkSeq[Tried], in digit: Str) -> bool {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteAnswered(o) => match o.verdict {
+                QuoteVerdict::QuoteAccepted(a) => {
+                    let mut literal = false;
+                    for token in a.fragment.tokens.as_slice() {
+                        let spelled = host.text(token.text);
+                        if equal(in spelled.as_bytes(), in digit.as_bytes()) {
+                            literal = true;
+                        }
+                    }
+                    let mut bound = false;
+                    for r in a.fragment.references.as_slice() {
+                        let from_source = match r.origin {
+                            Origin::Source(_) => true,
+                            Origin::Expansion(_) => false,
+                        };
+                        if !from_source {
+                            continue;
+                        }
+                        let id = match r.resolution {
+                            Resolution::Local(found) => found,
+                            Resolution::Global(_) => return false,
+                        };
+                        let binder = match a.fragment.binder_position(id) {
+                            Option::Some(at) => match a.fragment.binders.try_get(at) {
+                                Option::Some(b) => b.token,
+                                Option::None => return false,
+                            },
+                            Option::None => return false,
+                        };
+                        match a.fragment.binders.try_get(0) {
+                            Option::Some(b) => bound = binder == b.token,
+                            Option::None => return false,
+                        }
+                        break;
+                    }
+                    literal && bound
+                },
+                QuoteVerdict::QuoteRejected(_) => false,
+            },
+            Tried::QuoteRefused(_) => false,
+        },
+        Option::None => false,
+    }
+}
+
+// A raw hit rebinds the current caller's locals and source.
+fn miss_then_hit(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let req = request(in code, in "capture");
+    let mut first = host_of(1);
+    let a = expand(inout runner, inout first, in req, in FIRST_BODY, false, false, inout tally);
+    expect(inout tally, status_of(in a) == MISS, in "a miss");
+    expect(inout tally, verdict_of(in a) == ACCEPTED, in "the miss is accepted");
+    let mut second = host_of(2);
+    let b = expand(inout runner, inout second, in req, in SECOND_BODY, false, false, inout tally);
+    expect(inout tally, status_of(in b) == HIT, in "a hit");
+    expect(inout tally, !executed(in b), in "the hit executes nothing");
+    expect(inout tally, rebinds(in second, in b, in "2"), in "the current caller's local");
+    expect(inout tally, runner.base.executions == 1, in "one execution");
+}
+
+// A cache hit is checked against the current policy and graph.
+fn changed_policy(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let req = request(in code, in "call-connect");
+    let mut h1 = host_of(1);
+    let denied = expand(inout runner, inout h1, in req, in FIRST_BODY, false, true, inout tally);
+    expect(inout tally, status_of(in denied) == MISS, in "a miss");
+    expect(inout tally, verdict_of(in denied) == REFUSED_AUTHORITY, in "emits are needed");
+    let mut h2 = host_of(2);
+    let allowed = expand(inout runner, inout h2, in req, in FIRST_BODY, true, true, inout tally);
+    expect(inout tally, status_of(in allowed) == HIT, in "a hit");
+    expect(inout tally, verdict_of(in allowed) == ACCEPTED, in "emits accept");
+    let mut h3 = host_of(3);
+    let pure = expand(inout runner, inout h3, in req, in FIRST_BODY, false, false, inout tally);
+    expect(inout tally, verdict_of(in pure) == ACCEPTED, in "a pure graph needs nothing");
+    let mut h4 = host_of(4);
+    let changed = expand(inout runner, inout h4, in req, in FIRST_BODY, false, true, inout tally);
+    expect(inout tally, status_of(in changed) == HIT, in "still a hit");
+    expect(inout tally, verdict_of(in changed) == REFUSED_AUTHORITY, in "the graph is current");
+    expect(inout tally, runner.base.executions == 1, in "one execution");
+}
+
+// The expansion the first violation of a refused outcome names.
+fn denied_expansion(in tried: ChunkSeq[Tried]) -> Option[ExpansionId] {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteAnswered(o) => match o.verdict {
+                QuoteVerdict::QuoteRejected(r) => match r {
+                    QuoteRejection::QrejAuthority(rejection) => {
+                        let first = rejection.order.try_get(0).unwrap_or(0);
+                        match rejection.violations.try_get(first) {
+                            Option::Some(v) => match v {
+                                Violation::ViolationExceeds(x) => Option::Some(x.expansion),
+                                _ => Option::None,
+                            },
+                            Option::None => Option::None,
+                        }
+                    },
+                    _ => Option::None,
+                },
+                QuoteVerdict::QuoteAccepted(_) => Option::None,
+            },
+            Tried::QuoteRefused(_) => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn approved_expansion(in tried: ChunkSeq[Tried]) -> Option[ExpansionId] {
+    match tried.try_get(0) {
+        Option::Some(t) => match t {
+            Tried::QuoteAnswered(o) => match o.verdict {
+                QuoteVerdict::QuoteAccepted(a) => match a.audit.policies.try_get(0) {
+                    Option::Some(stamp) => Option::Some(stamp.expansion),
+                    Option::None => Option::None,
+                },
+                QuoteVerdict::QuoteRejected(_) => Option::None,
+            },
+            Tried::QuoteRefused(_) => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Only an approved quotation can parent a nested call.
+fn parents(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let req = request(in code, in "call-connect");
+    let mut h = host_of(1);
+    for round in 0..2 {
+        let denied = expand(inout runner, inout h, in req, in FIRST_BODY, false, true, inout tally);
+        let status = if round == 0 { MISS } else { HIT };
+        expect(inout tally, status_of(in denied) == status, in "miss then hit");
+        match denied_expansion(in denied) {
+            Option::Some(id) => {
+                let args = ChunkSeq::new[TokenList]();
+                let child = h.begin_expansion(
+                    derive_macro(),
+                    InvocationSite::InExpansion(id),
+                    in args
+                );
+                let unfinished = match child {
+                    Result::Err(e) => match e {
+                        ForgeError::ExpansionNotFinished(x) => x.index == id.index,
+                        _ => false,
+                    },
+                    Result::Ok(_) => false,
+                };
+                expect(inout tally, unfinished, in "a denied quotation parents nothing");
+            },
+            Option::None => expect(inout tally, false, in "an exceeded authority"),
+        }
+    }
+    let approved = expand(inout runner, inout h, in req, in FIRST_BODY, true, true, inout tally);
+    expect(inout tally, status_of(in approved) == HIT, in "a hit");
+    match approved_expansion(in approved) {
+        Option::Some(parent) => {
+            let args = ChunkSeq::new[TokenList]();
+            let child = h.begin_expansion(
+                derive_macro(),
+                InvocationSite::InExpansion(parent),
+                in args,
+            );
+            match child {
+                Result::Ok(found) => {
+                    let _ = h.abandon(found.id);
+                    expect(inout tally, true, in "an approved quotation can parent");
+                },
+                Result::Err(_) => expect(inout tally, false, in "an approved quotation can parent"),
+            }
+        },
+        Option::None => expect(inout tally, false, in "an approved expansion"),
+    }
+    expect(inout tally, runner.base.executions == 1, in "one execution");
+}
+
+fn made(
+    in bound: MacroRequest,
+) -> Made eff [Ffi[StdFs], Ffi[Blake3]] {
+    handle Fail[QuoteSessionError] in {
+        Made::BindingMade(component_binding(derive_macro(), in bound))
+    } with {
+        return v => v,
+        raise(e, _k) => Made::BindingFailed(e),
+    }
+}
+
+// Expands `keep!(x)` as a call made by the output of `parent`.
+fn nested_call(
+    inout runner: QuoteRunner,
+    inout host: HygieneHost,
+    in binding: ComponentBinding,
+    in req: MacroRequest,
+    parent: ExpansionId,
+    inout tally: Tally,
+) -> ChunkSeq[Tried] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    let mut r = ChunkSeq::new[Tried]();
+    let mut budget = match typed_budget(default_typed_limits()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            expect(inout tally, false, in "the budget is made");
+            return r;
+        },
+    };
+    let mut sources = imported(inout host, in FIRST_BODY, inout budget);
+    match sources.pop() {
+        Option::Some(source) => {
+            let inputs = argument(inout host, in source, argument_of(in FIRST_BODY), inout budget);
+            r.push(
+                sink call(
+                    inout runner,
+                    inout host,
+                    in binding,
+                    in req,
+                    in source,
+                    InvocationSite::InExpansion(parent),
+                    body_of(in FIRST_BODY),
+                    span_of(in FIRST_BODY, in INVOCATION_TEXT),
+                    sink inputs,
+                    false,
+                    false,
+                    inout budget,
+                ),
+            );
+        },
+        Option::None => expect(inout tally, false, in "the source is imported"),
+    }
+    r
+}
+
+// A nested call that mounts inputs needs the binding of each enclosing macro,
+// and every one of them bounds the mounts.
+fn nested_inputs(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let base = request(in code, in "capture");
+    let inputs = path(in world.base.as_slice(), in "inputs");
+    @vesper-std/fs::create_dir_all_path(in inputs.as_slice());
+    let mut req = request(in code, in "capture");
+    add_input(inout req, in inputs.as_slice(), in "/input");
+    let mut h = host_of(1);
+    let top = expand(inout runner, inout h, in req, in FIRST_BODY, false, false, inout tally);
+    let parent = match approved_expansion(in top) {
+        Option::Some(found) => found,
+        Option::None => {
+            expect(inout tally, false, in "an approved parent");
+            return;
+        },
+    };
+    let mut binding = match made(in req) {
+        Made::BindingMade(found) => found,
+        Made::BindingFailed(_) => {
+            expect(inout tally, false, in "the binding is made");
+            return;
+        },
+    };
+    let alone = nested_call(inout runner, inout h, in binding, in req, parent, inout tally);
+    expect(inout tally, refused_binding(in alone), in "a parent without a binding");
+    match made(in base) {
+        Made::BindingMade(ungranted) => add_ancestor(inout binding, in ungranted),
+        Made::BindingFailed(_) => expect(inout tally, false, in "the parent binding is made"),
+    }
+    let narrowed = nested_call(inout runner, inout h, in binding, in req, parent, inout tally);
+    expect(inout tally, refused_mount(in narrowed), in "a parent that grants nothing");
+    match made(in req) {
+        Made::BindingMade(granted) => add_ancestor(inout binding, in granted),
+        Made::BindingFailed(_) => expect(inout tally, false, in "the parent binding is made"),
+    }
+    let granted = nested_call(inout runner, inout h, in binding, in req, parent, inout tally);
+    expect(inout tally, verdict_of(in granted) == ACCEPTED, in "a parent that grants the input");
+    expect(inout tally, runner.base.executions == 1, in "one execution");
+}
+
+// The caller and the exact source are checked before anything runs.
+fn exact_source(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let req = request(in code, in "capture");
+    let made = handle Fail[QuoteSessionError] in {
+        Made::BindingMade(component_binding(derive_macro(), in req))
+    } with {
+        return v => v,
+        raise(e, _k) => Made::BindingFailed(e),
+    };
+    let binding = match made {
+        Made::BindingMade(found) => found,
+        Made::BindingFailed(_) => {
+            expect(inout tally, false, in "the binding is made");
+            return;
+        },
+    };
+    let mut h = host_of(1);
+    let mut budget = match typed_budget(default_typed_limits()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            expect(inout tally, false, in "the budget is made");
+            return;
+        },
+    };
+    let mut sources = imported(inout h, in FIRST_BODY, inout budget);
+    let mut duplicates = imported(inout h, in FIRST_BODY, inout budget);
+    match sources.pop() {
+        Option::Some(source) => match duplicates.pop() {
+            Option::Some(duplicate) => {
+                let body = body_of(in FIRST_BODY);
+                let invocation = span_of(in FIRST_BODY, in INVOCATION_TEXT);
+                let wrong_caller = call(
+                    inout runner,
+                    inout h,
+                    in binding,
+                    in req,
+                    in source,
+                    InvocationSite::InSource(package(DERIVE)),
+                    body,
+                    invocation,
+                    sink ChunkSeq::new[ExprInput](),
+                    false,
+                    false,
+                    inout budget,
+                );
+                expect(inout tally, refused_source(in wrong_caller), in "another caller");
+                let inputs = argument(
+                    inout h,
+                    in duplicate,
+                    argument_of(in FIRST_BODY),
+                    inout budget
+                );
+                let wrong_source = call(
+                    inout runner,
+                    inout h,
+                    in binding,
+                    in req,
+                    in source,
+                    InvocationSite::InSource(package(APP)),
+                    body,
+                    invocation,
+                    sink inputs,
+                    false,
+                    false,
+                    inout budget,
+                );
+                expect(inout tally, refused_source(in wrong_source), in "another source's input");
+                let outside = call(
+                    inout runner,
+                    inout h,
+                    in binding,
+                    in req,
+                    in source,
+                    InvocationSite::InSource(package(APP)),
+                    body,
+                    span_of(in FIRST_BODY, in OUTSIDE_TEXT),
+                    sink ChunkSeq::new[ExprInput](),
+                    false,
+                    false,
+                    inout budget,
+                );
+                expect(inout tally, refused_source(in outside), in "a call outside its body");
+            },
+            Option::None => expect(inout tally, false, in "the duplicate is imported"),
+        },
+        Option::None => expect(inout tally, false, in "the source is imported"),
+    }
+    expect(inout tally, runner.base.executions == 0, in "nothing ran");
+}
+
+fn scenario(
+    inout tally: Tally,
+    in name: Str,
+    which: u64,
+) eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    let world = new_world(in name);
+    let code = component(in world);
+    let bytes = code.as_slice();
+    if which == 0 {
+        bindings_and_caps(inout tally, in world, in bytes);
+    } else if which == 1 {
+        miss_then_hit(inout tally, in world, in bytes);
+    } else if which == 2 {
+        changed_policy(inout tally, in world, in bytes);
+    } else if which == 3 {
+        parents(inout tally, in world, in bytes);
+    } else if which == 4 {
+        nested_inputs(inout tally, in world, in bytes);
+    } else {
+        exact_source(inout tally, in world, in bytes);
+    }
+    remove_world(in world);
+}
+
+// Runs every quotation session scenario, each in its own world.
+pub fn quote_session_scenarios(
+    inout tally: Tally,
+) eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    scenario(inout tally, in "quote-bindings", 0);
+    scenario(inout tally, in "quote-hit", 1);
+    scenario(inout tally, in "quote-policy", 2);
+    scenario(inout tally, in "quote-parents", 3);
+    scenario(inout tally, in "quote-nested", 4);
+    scenario(inout tally, in "quote-source", 5);
+}

@@ -1,0 +1,189 @@
+// Helpers the checks share: hosts, expansions, resolution and the check record.
+use @vesper/forge::error::{error_message};
+use @vesper/forge::host::{HygieneHost, InvocationSite, TokenList};
+use @vesper/forge::identity::{Resolution, SpliceHandle};
+use @vesper/forge::registry::{DefId};
+use @vesper/forge::resolution::{ResolvedFragment, resolve};
+use @vesper/forge::text::{same_str};
+use @vesper/forge::token::{HostToken, Quotation, copy_host_token, quotation_new};
+use self::world::{APP, derive_macro, package};
+
+// The position of a token that no reference starts at.
+pub const NOWHERE: u64 = 18446744073709551615;
+
+// The number of the first check that failed, or zero.
+pub struct Checks {
+    pub failed: u64,
+}
+
+pub fn check(inout c: Checks, id: u64, ok: bool) {
+    if !ok && c.failed == 0 {
+        c.failed = id;
+    }
+}
+
+pub fn says(inout c: Checks, id: u64, in message: String, in expected: Str) {
+    check(inout c, id, same_str(in message.as_str(), in expected));
+}
+
+pub fn tokens_of(inout h: HygieneHost, owner: u64, in src: Str) -> ChunkSeq[HostToken] {
+    match h.lex_source(package(owner), in src) {
+        Result::Ok(tokens) => tokens,
+        Result::Err(_) => ChunkSeq::new[HostToken](),
+    }
+}
+
+pub fn append(inout into: ChunkSeq[HostToken], in from: ChunkSeq[HostToken]) {
+    for t in from.as_slice() {
+        into.push(copy_host_token(in t));
+    }
+}
+
+pub fn copy_token(in tokens: ChunkSeq[HostToken], at: u64) -> ChunkSeq[HostToken] {
+    let mut r#out = ChunkSeq::new[HostToken]();
+    match tokens.try_get(at) {
+        Option::Some(t) => r#out.push(copy_host_token(in t)),
+        Option::None => {},
+    }
+    r#out
+}
+
+// An expansion of the derive macro at the app's source with at most one caller argument.
+pub struct Begun {
+    pub ok: bool,
+    pub index: u64,
+    pub session: u64,
+    pub splice: SpliceHandle,
+    pub message: String,
+}
+
+pub fn no_handle() -> SpliceHandle {
+    SpliceHandle { session: 0, expansion: none_expansion(), nonce: 0 }
+}
+
+pub fn none_expansion() -> @vesper/forge::identity::ExpansionId {
+    @vesper/forge::identity::ExpansionId { session: 0, index: NOWHERE }
+}
+
+pub fn begin(
+    inout h: HygieneHost,
+    macro_def: DefId,
+    site: InvocationSite,
+    in args: ChunkSeq[TokenList],
+) -> Begun {
+    match h.begin_expansion(macro_def, site, in args) {
+        Result::Ok(begun) => {
+            let splice = begun.splices.try_get(0).unwrap_or(no_handle());
+            Begun {
+                ok: true,
+                index: begun.id.index,
+                session: begun.id.session,
+                splice,
+                message: String::new(),
+            }
+        },
+        Result::Err(e) => Begun {
+            ok: false,
+            index: NOWHERE,
+            session: 0,
+            splice: no_handle(),
+            message: error_message(in e),
+        },
+    }
+}
+
+pub fn expansion_of(in x: Begun) -> @vesper/forge::identity::ExpansionId {
+    @vesper/forge::identity::ExpansionId { session: x.session, index: x.index }
+}
+
+pub fn no_args() -> ChunkSeq[TokenList] {
+    ChunkSeq::new[TokenList]()
+}
+
+pub fn one_arg(sink tokens: ChunkSeq[HostToken]) -> ChunkSeq[TokenList] {
+    let mut r#out = ChunkSeq::new[TokenList]();
+    r#out.push(TokenList { tokens });
+    r#out
+}
+
+pub fn begin_app(inout h: HygieneHost, in args: ChunkSeq[TokenList]) -> Begun {
+    begin(inout h, derive_macro(), InvocationSite::InSource(package(APP)), in args)
+}
+
+// Finishes `x` with `q`, appending the expansion to `program`; the error's text, or nothing.
+pub fn finish(
+    inout h: HygieneHost,
+    in x: Begun,
+    in q: Quotation,
+    inout program: ChunkSeq[HostToken],
+) -> String {
+    match h.finish_quotation(expansion_of(in x), in q) {
+        Result::Ok(tokens) => {
+            append(inout program, in tokens);
+            String::new()
+        },
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+pub fn text_quotation(in src: Str) -> Quotation {
+    let mut q = quotation_new();
+    q.push_text(in src);
+    q
+}
+
+// `src` expanded by the derive macro after the app's `prefix`, without caller arguments.
+pub fn expand(inout h: HygieneHost, in prefix: Str, in q: Quotation) -> ChunkSeq[HostToken] {
+    let mut program = tokens_of(inout h, APP, in prefix);
+    let x = begin_app(inout h, in no_args());
+    let _ = finish(inout h, in x, in q, inout program);
+    program
+}
+
+// What resolution of one program answered.
+pub struct Answer {
+    pub message: String,
+    pub fragment: Option[ResolvedFragment],
+}
+
+pub fn answer(inout h: HygieneHost, sink program: ChunkSeq[HostToken]) -> Answer {
+    match resolve(inout h, sink program) {
+        Result::Ok(fragment) => Answer { message: String::new(), fragment: Option::Some(fragment) },
+        Result::Err(e) => Answer { message: error_message(in e), fragment: Option::None },
+    }
+}
+
+pub fn refusal(inout h: HygieneHost, sink program: ChunkSeq[HostToken]) -> String {
+    match resolve(inout h, sink program) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+// The token of the local binder that the reference at token `at` resolves to.
+pub fn local_token(in f: ResolvedFragment, at: u64) -> u64 {
+    let id = match f.resolution_at(at) {
+        Option::Some(found) => match found {
+            Resolution::Local(b) => b,
+            _ => return NOWHERE,
+        },
+        Option::None => return NOWHERE,
+    };
+    match f.binder_position(id) {
+        Option::Some(position) => match f.binders.try_get(position) {
+            Option::Some(binder) => binder.token,
+            Option::None => NOWHERE,
+        },
+        Option::None => NOWHERE,
+    }
+}
+
+pub fn is_global(in f: ResolvedFragment, at: u64, def: DefId) -> bool {
+    match f.resolution_at(at) {
+        Option::Some(found) => match found {
+            Resolution::Global(d) => d.package.index == def.package.index && d.item == def.item,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}

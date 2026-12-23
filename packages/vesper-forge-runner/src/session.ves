@@ -1,0 +1,1007 @@
+// The approval layer: trusted approval context, per-session hygiene host and
+// the fresh import, resolution and authority gate run on every use of a raw
+// execution, hit or miss.
+use @vesper-std/fs::{IoError, canonicalize_path};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper/forge::authority::{AuthorityGraph, copy_graph};
+use @vesper/forge::error::{ForgeError};
+use @vesper/forge::flat_transport::{finish_flat_outcome, invocation_for};
+use @vesper/forge::gate::{
+    AcceptedExpansion,
+    AuthorityRejection,
+    CallerCeiling,
+    MacroPolicy,
+    PolicySet,
+    check_authority,
+    copy_ceiling,
+    copy_macro_policy,
+    policy_set,
+};
+use @vesper/forge::host::{HygieneHost, InvocationSite, TokenList, host_with_limits};
+use @vesper/forge::identity::{ExpansionId, IdentityLimits, ScopeId, default_identity_limits};
+use @vesper/forge::registry::{DefId, DefinitionRegistry, PackageId, copy_registry, def_key};
+use @vesper/forge::resolution::{resolve};
+use @vesper/forge::text::{copy_string};
+use @vesper/forge::token::{
+    HostToken,
+    QuoteLimits,
+    copy_host_token,
+    copy_host_tokens,
+    default_quote_limits,
+};
+use @vesper/forge::wire::{
+    put_ceiling,
+    put_def,
+    put_graph,
+    put_identity_limits,
+    put_macro_policy,
+    put_quote_limits,
+    put_registry,
+    put_text,
+};
+use @vesper/json-doc::json::{put, put_u64};
+use @vesper/loom-transport::flat::{Diagnostic};
+use self::bytes::{append, copy_bytes, equal, less, text};
+use self::cas::{blob_id, id_text};
+use self::error::{RunnerError};
+use self::key::{DOMAIN_ARTIFACT};
+use self::request::{
+    InputMount,
+    MacroRequest,
+    MountGrants,
+    RunKind,
+    add_grant,
+    no_grants,
+    preflight,
+    run_kind_name,
+};
+use self::runner::{
+    CacheStatus,
+    ExecOptions,
+    MacroRunner,
+    PreparedExecution,
+    RawExecution,
+    execute,
+    prepare_with_grants,
+    step_of,
+};
+
+// Version of the canonical approval-context encoding.
+pub const APPROVAL_CONTEXT_SCHEMA_VERSION: u64 = 2;
+
+// BLAKE3 derive-key context of an approval context id.
+const APPROVAL_CONTEXT_ID_CONTEXT: Str = "vesper-forge-runner 2026-11 approval-context";
+
+// A name brought into a package's top-level environment.
+pub struct GlobalDecl {
+    pub package: PackageId,
+    pub name: String,
+    pub def: DefId,
+}
+
+// Trusted statement that `macro_def` is implemented by exactly this
+// component, kind and entry. Without a matching binding the runner never
+// executes or approves a component under that macro's policy.
+pub struct MacroBinding {
+    pub macro_def: DefId,
+    // CAS identity (Artifact blob) of the component bytes, as text.
+    pub component: ChunkSeq[u8],
+    pub kind: RunKind,
+    pub entry: ChunkSeq[u8],
+    // The directories the component may mount.
+    pub inputs: MountGrants,
+}
+
+// The CAS identity text of component bytes.
+pub fn component_identity(in component: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let id = blob_id(DOMAIN_ARTIFACT, in component);
+    id_text(in id.as_slice())
+}
+
+// A binding with no read-only input mounts.
+pub fn binding_for_component(
+    macro_def: DefId,
+    in component: Slice[u8],
+    kind: RunKind,
+    in entry: Str,
+) -> MacroBinding eff [Ffi[Blake3]] {
+    MacroBinding {
+        macro_def,
+        component: component_identity(in component),
+        kind,
+        entry: text(in entry),
+        inputs: no_grants(),
+    }
+}
+
+// The grants that permit exactly the canonical directories of `inputs` at
+// their guest paths. The host supplies these trusted declarations
+// independently of the call being checked.
+pub fn capture_grants(
+    in inputs: ChunkSeq[InputMount],
+) -> MountGrants eff [Ffi[StdFs], Fail[IoError]] {
+    let mut grants = no_grants();
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(input) => {
+                let host = canonicalize_path(in input.host_path.as_slice());
+                add_grant(inout grants, in input.guest_path.as_slice(), in host.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    grants
+}
+
+pub fn copy_grant_set(in grants: MountGrants) -> MountGrants {
+    let mut r = no_grants();
+    for i in 0..grants.entries.len() {
+        match grants.entries.try_get(i) {
+            Option::Some(g) => add_grant(inout r, in g.guest.as_slice(), in g.host.as_slice()),
+            Option::None => {},
+        }
+    }
+    r
+}
+
+fn copy_binding(in b: MacroBinding) -> MacroBinding {
+    MacroBinding {
+        macro_def: b.macro_def,
+        component: copy_bytes(in b.component.as_slice()),
+        kind: b.kind,
+        entry: copy_bytes(in b.entry.as_slice()),
+        inputs: copy_grant_set(in b.inputs),
+    }
+}
+
+// Every trusted input that resolution and the authority gate depend on. Its
+// identity is a digest of its complete canonical content, so changing any
+// definition, environment, graph edge, policy, ceiling or binding changes it
+// even when every version label stays the same.
+pub struct ApprovalContext {
+    pub registry: DefinitionRegistry,
+    pub globals: ChunkSeq[GlobalDecl],
+    pub graph: AuthorityGraph,
+    pub macro_policies: ChunkSeq[MacroPolicy],
+    pub ceilings: ChunkSeq[CallerCeiling],
+    pub bindings: ChunkSeq[MacroBinding],
+    pub identity_limits: IdentityLimits,
+    pub quote_limits: QuoteLimits,
+}
+
+pub fn approval_context(
+    sink registry: DefinitionRegistry,
+    sink graph: AuthorityGraph,
+) -> ApprovalContext {
+    ApprovalContext {
+        registry,
+        globals: ChunkSeq::new[GlobalDecl](),
+        graph,
+        macro_policies: ChunkSeq::new[MacroPolicy](),
+        ceilings: ChunkSeq::new[CallerCeiling](),
+        bindings: ChunkSeq::new[MacroBinding](),
+        identity_limits: default_identity_limits(),
+        quote_limits: default_quote_limits(),
+    }
+}
+
+// An approval context that cannot be used.
+pub enum ContextError {
+    CeDuplicateMacroPolicy(DefId),
+    CeDuplicateCeiling(PackageId),
+    CeDuplicateBinding(DefId),
+    // A global declaration the hygiene host refused.
+    CeGlobal(GlobalDecl, ForgeError)
+}
+
+// The first key that repeats an earlier one.
+fn repeated(in keys: ChunkSeq[u64]) -> Option[u64] {
+    for i in 0..keys.len() {
+        let key = keys.try_get(i).unwrap_or(0);
+        for j in 0..i {
+            if keys.try_get(j).unwrap_or(0) == key {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn policy_keys(in context: ApprovalContext) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u64]();
+    for p in context.macro_policies.as_slice() {
+        keys.push(def_key(p.macro_def));
+    }
+    keys
+}
+
+fn ceiling_keys(in context: ApprovalContext) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u64]();
+    for c in context.ceilings.as_slice() {
+        keys.push(c.package.index);
+    }
+    keys
+}
+
+fn binding_keys(in context: ApprovalContext) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u64]();
+    for b in context.bindings.as_slice() {
+        keys.push(def_key(b.macro_def));
+    }
+    keys
+}
+
+fn binding_def(in context: ApprovalContext, at: u64) -> DefId {
+    match context.bindings.try_get(at) {
+        Option::Some(b) => b.macro_def,
+        Option::None => DefId { package: PackageId { index: 0 }, item: 0 },
+    }
+}
+
+// A map would silently collapse a duplicated policy, ceiling or binding, so
+// each is refused.
+fn check_unique(in context: ApprovalContext) -> Result[(), ContextError] {
+    let policies = policy_keys(in context);
+    if let Option::Some(at) = repeated(in policies) {
+        match context.macro_policies.try_get(at) {
+            Option::Some(p) =>
+                return Result::Err(ContextError::CeDuplicateMacroPolicy(p.macro_def)),
+            Option::None => {},
+        }
+    }
+    let ceilings = ceiling_keys(in context);
+    if let Option::Some(at) = repeated(in ceilings) {
+        match context.ceilings.try_get(at) {
+            Option::Some(c) => return Result::Err(ContextError::CeDuplicateCeiling(c.package)),
+            Option::None => {},
+        }
+    }
+    let bindings = binding_keys(in context);
+    if let Option::Some(at) = repeated(in bindings) {
+        return Result::Err(ContextError::CeDuplicateBinding(binding_def(in context, at)));
+    }
+    Result::Ok(())
+}
+
+// The positions of `keys` in ascending order of key, ties in arrival order.
+fn ascending(in keys: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..keys.len() {
+        let key = keys.try_get(i).unwrap_or(0);
+        let mut at = order.len();
+        order.push(i);
+        while at > 0 {
+            let before = order.try_get(at -% 1).unwrap_or(0);
+            if keys.try_get(before).unwrap_or(0) <= key {
+                break;
+            }
+            order.try_set(at, before);
+            at = at -% 1;
+        }
+        order.try_set(at, i);
+    }
+    order
+}
+
+// Whether declaration `a` comes before `b`: package, then name, then
+// definition.
+fn declared_before(in a: GlobalDecl, in b: GlobalDecl) -> bool {
+    if a.package.index != b.package.index {
+        return a.package.index < b.package.index;
+    }
+    let left = a.name.as_bytes();
+    let right = b.name.as_bytes();
+    if !equal(in left, in right) {
+        return less(in left, in right);
+    }
+    def_key(a.def) < def_key(b.def)
+}
+
+fn global_before(in globals: ChunkSeq[GlobalDecl], a: u64, b: u64) -> bool {
+    match globals.try_get(a) {
+        Option::Some(left) => match globals.try_get(b) {
+            Option::Some(right) => declared_before(in left, in right),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn global_order(in globals: ChunkSeq[GlobalDecl]) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..globals.len() {
+        let mut at = order.len();
+        order.push(i);
+        while at > 0 {
+            let before = order.try_get(at -% 1).unwrap_or(0);
+            if !global_before(in globals, i, before) {
+                break;
+            }
+            order.try_set(at, before);
+            at = at -% 1;
+        }
+        order.try_set(at, i);
+    }
+    order
+}
+
+// The position after the separating comma of element `i` of a list.
+fn comma(inout w: ChunkSeq[u8], i: u64) {
+    if i > 0 {
+        put(inout w, ",");
+    }
+}
+
+fn put_globals(inout w: ChunkSeq[u8], in globals: ChunkSeq[GlobalDecl]) {
+    let order = global_order(in globals);
+    for i in 0..order.len() {
+        match globals.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(g) => {
+                comma(inout w, i);
+                put(inout w, "{\"package\":");
+                put_u64(inout w, g.package.index);
+                put(inout w, ",\"name\":");
+                put_text(inout w, in g.name);
+                put(inout w, ",\"def\":");
+                put_def(inout w, g.def);
+                put(inout w, "}");
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn put_byte_list(inout w: ChunkSeq[u8], in bytes: Slice[u8]) {
+    put(inout w, "[");
+    for i in 0..bytes.len() {
+        comma(inout w, i);
+        put_u64(inout w, widen_u64(bytes.try_get(i).unwrap_or(0)));
+    }
+    put(inout w, "]");
+}
+
+fn grant_before(in grants: MountGrants, a: u64, b: u64) -> bool {
+    match grants.entries.try_get(a) {
+        Option::Some(left) => match grants.entries.try_get(b) {
+            Option::Some(right) => {
+                if !equal(in left.guest.as_slice(), in right.guest.as_slice()) {
+                    return less(in left.guest.as_slice(), in right.guest.as_slice());
+                }
+                less(in left.host.as_slice(), in right.host.as_slice())
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn utf8_text(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(found) => found,
+        Option::None => String::new(),
+    }
+}
+
+// The grants as `{"guest":[host, ...]}`, both levels ascending and unique,
+// hosts as byte lists so that any path encodes.
+fn put_grants_map(inout w: ChunkSeq[u8], in grants: MountGrants) {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..grants.entries.len() {
+        let mut at = order.len();
+        order.push(i);
+        while at > 0 {
+            let before = order.try_get(at -% 1).unwrap_or(0);
+            if !grant_before(in grants, i, before) {
+                break;
+            }
+            order.try_set(at, before);
+            at = at -% 1;
+        }
+        order.try_set(at, i);
+    }
+    put(inout w, "{");
+    let mut guest = ChunkSeq::new[u8]();
+    let mut host = ChunkSeq::new[u8]();
+    let mut written: u64 = 0;
+    for i in 0..order.len() {
+        match grants.entries.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(g) => {
+                let same_guest = written > 0 && equal(in guest.as_slice(), in g.guest.as_slice());
+                if same_guest && equal(in host.as_slice(), in g.host.as_slice()) {
+                    continue;
+                }
+                if same_guest {
+                    put(inout w, ",");
+                } else {
+                    if written > 0 {
+                        put(inout w, "],");
+                    }
+                    let name = utf8_text(in g.guest.as_slice());
+                    put_text(inout w, in name);
+                    put(inout w, ":[");
+                }
+                put_byte_list(inout w, in g.host.as_slice());
+                guest = copy_bytes(in g.guest.as_slice());
+                host = copy_bytes(in g.host.as_slice());
+                written = written +% 1;
+            },
+            Option::None => {},
+        }
+    }
+    if written > 0 {
+        put(inout w, "]");
+    }
+    put(inout w, "}");
+}
+
+fn put_binding(inout w: ChunkSeq[u8], in b: MacroBinding) {
+    put(inout w, "{\"macro_def\":");
+    put_def(inout w, b.macro_def);
+    put(inout w, ",\"component\":");
+    let component = utf8_text(in b.component.as_slice());
+    put_text(inout w, in component);
+    put(inout w, ",\"kind\":\"");
+    put(inout w, run_kind_name(b.kind));
+    put(inout w, "\",\"entry\":");
+    let entry = utf8_text(in b.entry.as_slice());
+    put_text(inout w, in entry);
+    put(inout w, ",\"inputs\":");
+    put_grants_map(inout w, in b.inputs);
+    put(inout w, "}");
+}
+
+fn put_policies(inout w: ChunkSeq[u8], in context: ApprovalContext) {
+    let keys = policy_keys(in context);
+    let order = ascending(in keys);
+    for i in 0..order.len() {
+        match context.macro_policies.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(p) => {
+                comma(inout w, i);
+                put_macro_policy(inout w, in p);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn put_ceilings(inout w: ChunkSeq[u8], in context: ApprovalContext) {
+    let keys = ceiling_keys(in context);
+    let order = ascending(in keys);
+    for i in 0..order.len() {
+        match context.ceilings.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(c) => {
+                comma(inout w, i);
+                put_ceiling(inout w, in c);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn put_bindings(inout w: ChunkSeq[u8], in context: ApprovalContext) {
+    let keys = binding_keys(in context);
+    let order = ascending(in keys);
+    for i in 0..order.len() {
+        match context.bindings.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(b) => {
+                comma(inout w, i);
+                put_binding(inout w, in b);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Canonical encoding: schema-versioned JSON with every collection in a
+// defined order.
+pub fn canonical_context_bytes(
+    in context: ApprovalContext,
+) -> Result[ChunkSeq[u8], ContextError] {
+    check_unique(in context)?;
+    let mut w = ChunkSeq::new[u8]();
+    put(inout w, "{\"schema_version\":");
+    put_u64(inout w, APPROVAL_CONTEXT_SCHEMA_VERSION);
+    put(inout w, ",\"registry\":");
+    put_registry(inout w, in context.registry);
+    put(inout w, ",\"globals\":[");
+    put_globals(inout w, in context.globals);
+    put(inout w, "],\"graph\":");
+    put_graph(inout w, in context.graph);
+    put(inout w, ",\"macro_policies\":[");
+    put_policies(inout w, in context);
+    put(inout w, "],\"ceilings\":[");
+    put_ceilings(inout w, in context);
+    put(inout w, "],\"bindings\":[");
+    put_bindings(inout w, in context);
+    put(inout w, "],\"identity_limits\":");
+    put_identity_limits(inout w, context.identity_limits);
+    put(inout w, ",\"quote_limits\":");
+    put_quote_limits(inout w, context.quote_limits);
+    put(inout w, "}");
+    Result::Ok(w)
+}
+
+// The 32-byte digest of the canonical encoding.
+pub fn context_id(
+    in context: ApprovalContext,
+) -> Result[ChunkSeq[u8], ContextError] eff [Ffi[Blake3]] {
+    let bytes = canonical_context_bytes(in context)?;
+    let mut id = ChunkSeq::new[u8]();
+    let digest = blake3_derive_key(in APPROVAL_CONTEXT_ID_CONTEXT, in bytes.as_slice());
+    digest_bytes(digest, inout id);
+    Result::Ok(id)
+}
+
+fn declare_globals(
+    inout host: HygieneHost,
+    in globals: ChunkSeq[GlobalDecl],
+) -> Result[(), ContextError] {
+    let order = global_order(in globals);
+    for i in 0..order.len() {
+        match globals.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(g) => {
+                match host.declare_global(g.package, in g.name.as_str(), g.def) {
+                    Result::Ok(_) => {},
+                    Result::Err(error) => {
+                        let decl = GlobalDecl {
+                            package: g.package,
+                            name: copy_string(in g.name),
+                            def: g.def,
+                        };
+                        return Result::Err(ContextError::CeGlobal(decl, error));
+                    },
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(())
+}
+
+// A hygiene session bound to one approval context. Its host must be changed
+// only through the session, so that the environment cannot drift from the
+// context the session was opened with.
+pub struct ForgeSession {
+    pub host: HygieneHost,
+    // The expansions that passed both resolution and the authority gate;
+    // only a macro of one of them may delegate.
+    pub approved: ChunkSeq[u64],
+    pub graph: AuthorityGraph,
+    pub policies: PolicySet,
+    pub bindings: ChunkSeq[MacroBinding],
+    pub context_id: ChunkSeq[u8],
+}
+
+// Starts a fresh hygiene session over a private copy of the context. Every
+// scope, expansion and symbol identity is minted by it; none is read from a
+// cache.
+pub fn open_session(
+    in context: ApprovalContext,
+    session: u64,
+) -> Result[ForgeSession, ContextError] eff [Ffi[Blake3]] {
+    let id = context_id(in context)?;
+    let mut host = host_with_limits(
+        session,
+        copy_registry(in context.registry),
+        context.identity_limits,
+        context.quote_limits,
+    );
+    declare_globals(inout host, in context.globals)?;
+    let mut policies = policy_set();
+    for p in context.macro_policies.as_slice() {
+        policies.set_macro_policy(copy_macro_policy(in p));
+    }
+    for c in context.ceilings.as_slice() {
+        policies.set_ceiling(copy_ceiling(in c));
+    }
+    let mut bindings = ChunkSeq::new[MacroBinding]();
+    for i in 0..context.bindings.len() {
+        match context.bindings.try_get(i) {
+            Option::Some(b) => bindings.push(sink copy_binding(in b)),
+            Option::None => {},
+        }
+    }
+    Result::Ok(
+        ForgeSession {
+            host,
+            approved: ChunkSeq::new[u64](),
+            graph: copy_graph(in context.graph),
+            policies,
+            bindings,
+            context_id: id,
+        },
+    )
+}
+
+// One macro invocation to expand in a session.
+pub struct MacroCall {
+    pub macro_def: DefId,
+    pub site: InvocationSite,
+    // The caller's input syntax (host tokens of this session). It is sent to
+    // the guest as text, kinds and display spans only.
+    pub input: ChunkSeq[HostToken],
+    // Surrounding host tokens the expansion is resolved within.
+    pub before: ChunkSeq[HostToken],
+    pub after: ChunkSeq[HostToken],
+}
+
+// The execution half of an outcome.
+pub struct ExecutionSummary {
+    pub status: CacheStatus,
+    pub executed: bool,
+    pub newly_recorded: bool,
+    pub key: ChunkSeq[u8],
+    // CAS identity of the raw, untrusted record.
+    pub raw_output: ChunkSeq[u8],
+    pub fuel_consumed: u64,
+    pub peak_memory_bytes: u64,
+    // Guest notes and warnings (untrusted display text).
+    pub diagnostics: ChunkSeq[Diagnostic],
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+}
+
+// An approval computed in this session from the current context. It is never
+// stored and is not a reusable authorization: it is conditional on the
+// context named by the outcome and on the truthfulness of that context's
+// trusted graph and registry.
+pub struct FreshApproval {
+    // Expansion output tokens (all macro-originated).
+    pub tokens: ChunkSeq[HostToken],
+    pub accepted: AcceptedExpansion,
+}
+
+// Why an expansion was not accepted.
+pub enum SessionRejection {
+    // The context binds no (or a different) component to the macro.
+    RejUnboundComponent(DefId, ChunkSeq[u8]),
+    // Begin, import or resolution failure, including forged input tokens,
+    // invalid claims and unbound or ambiguous names.
+    RejHygiene(ForgeError),
+    RejAuthority(AuthorityRejection)
+}
+
+pub enum SessionVerdict {
+    VerdictAccepted(FreshApproval),
+    VerdictRejected(SessionRejection)
+}
+
+pub struct MacroOutcome {
+    pub session: u64,
+    pub approval_context: ChunkSeq[u8],
+    // The expansion minted for this call (closed whatever the verdict).
+    pub expansion: Option[ExpansionId],
+    // Absent when the call was rejected before execution.
+    pub execution: Option[ExecutionSummary],
+    pub verdict: SessionVerdict,
+}
+
+fn outcome(
+    in session: ForgeSession,
+    expansion: Option[ExpansionId],
+    sink execution: Option[ExecutionSummary],
+    sink verdict: SessionVerdict,
+) -> MacroOutcome {
+    MacroOutcome {
+        session: session.host.session,
+        approval_context: copy_bytes(in session.context_id.as_slice()),
+        expansion,
+        execution,
+        verdict,
+    }
+}
+
+fn rejected(sink rejection: SessionRejection) -> SessionVerdict {
+    SessionVerdict::VerdictRejected(rejection)
+}
+
+impl ForgeSession {
+    // Lexes trusted source text of `package` into this session's tokens.
+    pub fn lex_source(
+        inout self,
+        package: PackageId,
+        in src: Str,
+    ) -> Result[ChunkSeq[HostToken], ForgeError] {
+        self.host.lex_source(package, in src)
+    }
+
+    pub fn module_scope(inout self, package: PackageId) -> Result[ScopeId, ForgeError] {
+        self.host.module_scope(package)
+    }
+}
+
+fn binding_position(in bindings: ChunkSeq[MacroBinding], def: DefId) -> Option[u64] {
+    for i in 0..bindings.len() {
+        match bindings.try_get(i) {
+            Option::Some(b) => {
+                if def_key(b.macro_def) == def_key(def) {
+                    return Option::Some(i);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn binding_grants(in bindings: ChunkSeq[MacroBinding], def: DefId) -> MountGrants {
+    match binding_position(in bindings, def) {
+        Option::Some(at) => match bindings.try_get(at) {
+            Option::Some(b) => copy_grant_set(in b.inputs),
+            Option::None => no_grants(),
+        },
+        Option::None => no_grants(),
+    }
+}
+
+fn push_described(
+    inout line: ChunkSeq[u8],
+    in component: Slice[u8],
+    kind: RunKind,
+    in entry: Slice[u8],
+) {
+    line.extend(in component);
+    append(inout line, in " ");
+    append(inout line, in run_kind_name(kind));
+    append(inout line, in " `");
+    line.extend(in entry);
+    append(inout line, in "`");
+}
+
+// Why the context does not bind the request to `def`, or nothing when it
+// does.
+fn unbound_reason(
+    in bindings: ChunkSeq[MacroBinding],
+    def: DefId,
+    in component: Slice[u8],
+    in request: MacroRequest,
+) -> Option[ChunkSeq[u8]] {
+    let found = match binding_position(in bindings, def) {
+        Option::Some(at) => at,
+        Option::None => return Option::Some(text(in "no component is bound to this macro")),
+    };
+    match bindings.try_get(found) {
+        Option::Some(b) => {
+            let same_kind = equal(
+                in run_kind_name(b.kind).as_bytes(),
+                in run_kind_name(request.kind).as_bytes(),
+            );
+            if equal(in b.component.as_slice(), in component)
+                && same_kind
+                && equal(in b.entry.as_slice(), in request.entry.as_slice())
+            {
+                return Option::None;
+            }
+            let mut reason = text(in "bound to ");
+            push_described(inout reason, in b.component.as_slice(), b.kind, in b.entry.as_slice());
+            append(inout reason, in ", request is ");
+            push_described(inout reason, in component, request.kind, in request.entry.as_slice());
+            Option::Some(reason)
+        },
+        Option::None => Option::Some(text(in "no component is bound to this macro")),
+    }
+}
+
+fn is_approved(in approved: ChunkSeq[u64], x: ExpansionId) -> bool {
+    for index in approved.as_slice() {
+        if index == x.index {
+            return true;
+        }
+    }
+    false
+}
+
+// The grants of the binding and of every enclosing expansion's binding,
+// walking only host-minted parent records: a narrower grant anywhere along
+// the chain bounds every mount, even on a cache hit.
+fn grant_chain(
+    in session: ForgeSession,
+    def: DefId,
+    site: InvocationSite,
+) -> Result[ChunkSeq[MountGrants], ForgeError] {
+    let mut grants = ChunkSeq::new[MountGrants]();
+    grants.push(sink binding_grants(in session.bindings, def));
+    let mut at = site;
+    loop {
+        match at {
+            InvocationSite::InExpansion(parent) => {
+                let record = session.host.expansion(parent)?;
+                grants.push(sink binding_grants(in session.bindings, record.macro_def));
+                at = record.site;
+            },
+            InvocationSite::InSource(_) => break,
+        }
+    }
+    Result::Ok(grants)
+}
+
+fn copy_diagnostics(in from: ChunkSeq[Diagnostic]) -> ChunkSeq[Diagnostic] {
+    let mut r = ChunkSeq::new[Diagnostic]();
+    for i in 0..from.len() {
+        match from.try_get(i) {
+            Option::Some(d) => r.push(
+                Diagnostic {
+                    severity: d.severity,
+                    message: copy_bytes(in d.message.as_slice()),
+                    span: d.span,
+                },
+            ),
+            Option::None => {},
+        }
+    }
+    r
+}
+
+fn summary_of(in raw: RawExecution) -> ExecutionSummary {
+    ExecutionSummary {
+        status: raw.status,
+        executed: raw.executed,
+        newly_recorded: raw.newly_recorded,
+        key: copy_bytes(in raw.key.as_slice()),
+        raw_output: copy_bytes(in raw.record_id.as_slice()),
+        fuel_consumed: raw.record.fuel_consumed,
+        peak_memory_bytes: raw.record.peak_memory_bytes,
+        diagnostics: copy_diagnostics(in raw.record.outcome.diagnostics),
+        stdout: copy_bytes(in raw.record.stdout.as_slice()),
+        stderr: copy_bytes(in raw.record.stderr.as_slice()),
+    }
+}
+
+// The raw execution of the request for the expansion's input tokens.
+fn run_guest(
+    in session: ForgeSession,
+    inout runner: MacroRunner,
+    in request: MacroRequest,
+    in input: ChunkSeq[HostToken],
+    in grants: ChunkSeq[MountGrants],
+    options: ExecOptions,
+) -> RawExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let entry = utf8_text(in request.entry.as_slice());
+    let invocation = invocation_for(
+        in session.host,
+        step_of(request.kind),
+        in entry.as_str(),
+        in input,
+    );
+    let mut tokens = invocation.tokens;
+    let prepared = prepare_with_grants(in runner, in request, sink tokens, in grants);
+    execute(inout runner, in prepared, options)
+}
+
+fn push_copies(inout into: ChunkSeq[HostToken], in from: ChunkSeq[HostToken]) {
+    for t in from.as_slice() {
+        into.push(copy_host_token(in t));
+    }
+}
+
+// The verdict on a finished expansion's tokens, resolved with the surrounding
+// tokens against the current registry and environments and checked against
+// the current graph, policies and ceilings.
+fn judge(
+    inout session: ForgeSession,
+    id: ExpansionId,
+    sink tokens: ChunkSeq[HostToken],
+    in before: ChunkSeq[HostToken],
+    in after: ChunkSeq[HostToken],
+) -> SessionVerdict {
+    let mut program = copy_host_tokens(in before);
+    push_copies(inout program, in tokens);
+    push_copies(inout program, in after);
+    let fragment = match resolve(inout session.host, sink program) {
+        Result::Ok(found) => found,
+        Result::Err(e) => return rejected(SessionRejection::RejHygiene(e)),
+    };
+    let number = session.host.session;
+    match check_authority(number, sink fragment, in session.graph, in session.policies) {
+        Result::Ok(accepted) => {
+            session.approved.push(id.index);
+            SessionVerdict::VerdictAccepted(FreshApproval { tokens, accepted })
+        },
+        Result::Err(r) => rejected(SessionRejection::RejAuthority(r)),
+    }
+}
+
+// What asking the runner answered.
+enum GuestRun {
+    Ran(RawExecution),
+    Failed(RunnerError)
+}
+
+// The outcome of a call refused before an expansion was minted.
+fn refused_before(in session: ForgeSession, sink rejection: SessionRejection) -> MacroOutcome {
+    let none: Option[ExpansionId] = Option::None;
+    let nothing: Option[ExecutionSummary] = Option::None;
+    outcome(in session, none, sink nothing, rejected(sink rejection))
+}
+
+// Expands one macro call:
+//
+// 1. the context must bind exactly this component, kind and entry to the
+//    macro (checked before anything executes);
+// 2. a fresh expansion (introduction scope, splice arena) is minted; the
+//    input tokens must be valid tokens of this session;
+// 3. the raw execution is obtained from the runner (verified hit or
+//    sandboxed run); its output is untrusted;
+// 4. the flat output is imported as macro-originated tokens, resolved and
+//    checked against the current context.
+//
+// Infrastructure failures (sandbox, guest failure, corrupt cache) are raised;
+// hygiene and authority outcomes are a verdict. In every case but acceptance
+// the minted expansion is closed as failed.
+pub fn expand_macro(
+    inout session: ForgeSession,
+    inout runner: MacroRunner,
+    sink call: MacroCall,
+    in request: MacroRequest,
+    options: ExecOptions,
+) -> MacroOutcome eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    preflight(runner.caps, in request);
+    let component = component_identity(in request.component.as_slice());
+    let unbound = unbound_reason(
+        in session.bindings,
+        call.macro_def,
+        in component.as_slice(),
+        in request,
+    );
+    if let Option::Some(reason) = unbound {
+        let rejection = SessionRejection::RejUnboundComponent(call.macro_def, reason);
+        return refused_before(in session, sink rejection);
+    }
+    let MacroCall { macro_def, site, input, before, after } = call;
+    if let InvocationSite::InExpansion(parent) = site {
+        if !is_approved(in session.approved, parent) {
+            let error = match session.host.expansion(parent) {
+                Result::Ok(_) => ForgeError::ExpansionNotFinished(parent),
+                Result::Err(e) => e,
+            };
+            let rejection = SessionRejection::RejHygiene(error);
+            return refused_before(in session, sink rejection);
+        }
+    }
+    let mut args = ChunkSeq::new[TokenList]();
+    args.push(TokenList { tokens: copy_host_tokens(in input) });
+    let id = match session.host.begin_expansion(macro_def, site, in args) {
+        Result::Ok(expansion) => expansion.id,
+        Result::Err(e) => {
+            let rejection = SessionRejection::RejHygiene(e);
+            return refused_before(in session, sink rejection);
+        },
+    };
+    let grants = match grant_chain(in session, macro_def, site) {
+        Result::Ok(found) => found,
+        Result::Err(e) => {
+            let _ = session.host.abandon(id);
+            let rejection = SessionRejection::RejHygiene(e);
+            return outcome(in session, Option::Some(id), Option::None, rejected(sink rejection));
+        },
+    };
+    let ran = handle Fail[RunnerError] in {
+        GuestRun::Ran(run_guest(in session, inout runner, in request, in input, in grants, options))
+    } with {
+        return v => v,
+        raise(e, _k) => GuestRun::Failed(e),
+    };
+    let raw = match ran {
+        GuestRun::Ran(found) => found,
+        GuestRun::Failed(e) => {
+            let _ = session.host.abandon(id);
+            Fail::raise(sink e)
+        },
+    };
+    let summary = summary_of(in raw);
+    let limits = request.limits.transport;
+    let tokens = match finish_flat_outcome(inout session.host, id, in raw.record.outcome, limits) {
+        Result::Ok(found) => found,
+        Result::Err(e) => {
+            let rejection = SessionRejection::RejHygiene(e);
+            return outcome(
+                in session,
+                Option::Some(id),
+                Option::Some(sink summary),
+                rejected(sink rejection),
+            );
+        },
+    };
+    let verdict = judge(inout session, id, sink tokens, in before, in after);
+    outcome(in session, Option::Some(id), Option::Some(sink summary), sink verdict)
+}

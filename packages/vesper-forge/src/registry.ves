@@ -1,0 +1,348 @@
+// The trusted definition registry: a definition's identity is separate from
+// its printed name.
+//
+// A `DefId` is the resolved identity of a global definition. The printed path
+// and any span are display data only. Untrusted macro output may claim a
+// `DefId`; `validate_claim` checks the claim against this host-supplied
+// registry, so a guest cannot invent a definition, claim that a definition
+// belongs to a package, or reach one its package cannot see.
+use @vesper-std/fmt::text::push_u64;
+use self::error::ForgeError;
+use self::index::{SortedIndex, copy_index, index_new};
+use self::text::{copy_string, owned, same_str};
+
+// Version of the serialized registry.
+pub const REGISTRY_SCHEMA_VERSION: u64 = 1;
+
+// Package and item numbers are below this.
+pub const ID_LIMIT: u64 = 4294967296;
+
+const KEY_SHIFT: u64 = 32;
+
+pub const WHAT_PACKAGE: Str = "package";
+pub const WHAT_DEFINITION: Str = "definition";
+
+pub copy struct PackageId {
+    pub index: u64,
+}
+
+pub fn push_package_id(inout s: String, id: PackageId) {
+    s.push_str(in "pkg");
+    push_u64(inout s, id.index);
+}
+
+// Package-qualified global definition identity.
+pub copy struct DefId {
+    pub package: PackageId,
+    pub item: u64,
+}
+
+pub fn def_id(package: u64, item: u64) -> DefId {
+    DefId { package: PackageId { index: package }, item }
+}
+
+pub fn def_key(id: DefId) -> u64 {
+    (id.package.index << KEY_SHIFT) | id.item
+}
+
+pub fn def_eq(a: DefId, b: DefId) -> bool {
+    a.package.index == b.package.index && a.item == b.item
+}
+
+// `pkg1#2`.
+pub fn push_def_id(inout s: String, id: DefId) {
+    push_package_id(inout s, id.package);
+    s.push_str(in "#");
+    push_u64(inout s, id.item);
+}
+
+pub copy enum Visibility {
+    Exported,
+    PackageOnly
+}
+
+// An effect declares handlers; an effect operation needs the effect's
+// authority; a macro's package is the macro package.
+pub copy enum DefKind {
+    Function,
+    Effect,
+    EffectOp,
+    Handler,
+    Macro
+}
+
+pub fn def_kind_eq(a: DefKind, b: DefKind) -> bool {
+    match (a, b) {
+        (DefKind::Function, DefKind::Function) => true,
+        (DefKind::Effect, DefKind::Effect) => true,
+        (DefKind::EffectOp, DefKind::EffectOp) => true,
+        (DefKind::Handler, DefKind::Handler) => true,
+        (DefKind::Macro, DefKind::Macro) => true,
+        _ => false,
+    }
+}
+
+pub fn push_def_kind(inout s: String, kind: DefKind) {
+    match kind {
+        DefKind::Function => s.push_str(in "Function"),
+        DefKind::Effect => s.push_str(in "Effect"),
+        DefKind::EffectOp => s.push_str(in "EffectOp"),
+        DefKind::Handler => s.push_str(in "Handler"),
+        DefKind::Macro => s.push_str(in "Macro"),
+    }
+}
+
+pub struct PackageInfo {
+    pub id: PackageId,
+    pub name: String,
+    // Direct dependencies whose public definitions this package may name,
+    // ascending and unique.
+    pub dependencies: ChunkSeq[PackageId],
+}
+
+pub fn package_info(id: PackageId, in name: Str) -> PackageInfo {
+    PackageInfo { id, name: owned(in name), dependencies: ChunkSeq::new[PackageId]() }
+}
+
+// Adds `dep` to the dependencies, keeping them ascending and unique.
+pub fn add_dependency(inout info: PackageInfo, dep: PackageId) {
+    let mut next = ChunkSeq::with_capacity[PackageId](info.dependencies.len() +% 1);
+    let mut placed = false;
+    for d in info.dependencies.as_slice() {
+        if d.index == dep.index {
+            placed = true;
+        }
+        if !placed && dep.index < d.index {
+            next.push(dep);
+            placed = true;
+        }
+        next.push(d);
+    }
+    if !placed {
+        next.push(dep);
+    }
+    info.dependencies = next;
+}
+
+fn depends_on(in info: PackageInfo, dep: PackageId) -> bool {
+    for d in info.dependencies.as_slice() {
+        if d.index == dep.index {
+            return true;
+        }
+    }
+    false
+}
+
+pub struct DefInfo {
+    pub id: DefId,
+    // Printed path, e.g. `@vesper-wire/hash::WireHash::hash_into`.
+    pub path: String,
+    pub kind: DefKind,
+    pub visibility: Visibility,
+}
+
+pub fn def_info(id: DefId, in path: Str, kind: DefKind, visibility: Visibility) -> DefInfo {
+    DefInfo { id, path: owned(in path), kind, visibility }
+}
+
+// Host-trusted packages and definitions. The indexes map an id to its
+// position in the arrival-ordered sequences.
+pub struct DefinitionRegistry {
+    pub package_index: SortedIndex,
+    pub package_list: ChunkSeq[PackageInfo],
+    pub def_index: SortedIndex,
+    pub def_list: ChunkSeq[DefInfo],
+}
+
+pub fn registry_new() -> DefinitionRegistry {
+    DefinitionRegistry {
+        package_index: index_new(),
+        package_list: ChunkSeq::new[PackageInfo](),
+        def_index: index_new(),
+        def_list: ChunkSeq::new[DefInfo](),
+    }
+}
+
+pub fn copy_registry(in registry: DefinitionRegistry) -> DefinitionRegistry {
+    let mut package_list = ChunkSeq::with_capacity[PackageInfo](registry.package_list.len());
+    for info in registry.package_list.as_slice() {
+        let mut dependencies = ChunkSeq::with_capacity[PackageId](info.dependencies.len());
+        for d in info.dependencies.as_slice() {
+            dependencies.push(d);
+        }
+        package_list.push(
+            PackageInfo { id: info.id, name: copy_string(in info.name), dependencies },
+        );
+    }
+    let mut def_list = ChunkSeq::with_capacity[DefInfo](registry.def_list.len());
+    for info in registry.def_list.as_slice() {
+        def_list.push(
+            DefInfo {
+                id: info.id,
+                path: copy_string(in info.path),
+                kind: info.kind,
+                visibility: info.visibility,
+            },
+        );
+    }
+    DefinitionRegistry {
+        package_index: copy_index(in registry.package_index),
+        package_list,
+        def_index: copy_index(in registry.def_index),
+        def_list,
+    }
+}
+
+fn duplicate(in what: Str, sink id: String) -> ForgeError {
+    ForgeError::DuplicateEntry(owned(in what), id)
+}
+
+impl DefinitionRegistry {
+    pub fn package_count(in self) -> u64 {
+        self.package_list.len()
+    }
+
+    pub fn definition_count(in self) -> u64 {
+        self.def_list.len()
+    }
+
+    // The position of package `id` in `package_list`.
+    pub fn package_position(in self, id: PackageId) -> Option[u64] {
+        self.package_index.get(id.index)
+    }
+
+    // The position of definition `id` in `def_list`.
+    pub fn definition_position(in self, id: DefId) -> Option[u64] {
+        if id.package.index >= ID_LIMIT || id.item >= ID_LIMIT {
+            return Option::None;
+        }
+        self.def_index.get(def_key(id))
+    }
+
+    // The position of the `i`th package in id order.
+    pub fn package_at(in self, i: u64) -> Option[u64] {
+        self.package_index.at_rank(i)
+    }
+
+    // The position of the `i`th definition in id order.
+    pub fn definition_at(in self, i: u64) -> Option[u64] {
+        self.def_index.at_rank(i)
+    }
+
+    pub fn has_package(in self, id: PackageId) -> bool {
+        match self.package_position(id) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    pub fn has_definition(in self, id: DefId) -> bool {
+        match self.definition_position(id) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    // The registered path of `id`, or "" when it is unknown.
+    pub fn path_of(in self, id: DefId) -> String {
+        match self.definition_position(id) {
+            Option::Some(at) => match self.def_list.try_get(at) {
+                Option::Some(info) => copy_string(in info.path),
+                Option::None => String::new(),
+            },
+            Option::None => String::new(),
+        }
+    }
+
+    pub fn kind_of(in self, id: DefId) -> Option[DefKind] {
+        match self.definition_position(id) {
+            Option::Some(at) => match self.def_list.try_get(at) {
+                Option::Some(info) => Option::Some(info.kind),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    fn visibility_of(in self, id: DefId) -> Visibility {
+        match self.definition_position(id) {
+            Option::Some(at) => match self.def_list.try_get(at) {
+                Option::Some(info) => info.visibility,
+                Option::None => Visibility::PackageOnly,
+            },
+            Option::None => Visibility::PackageOnly,
+        }
+    }
+
+    pub fn add_package(inout self, sink info: PackageInfo) -> Result[(), ForgeError] {
+        if info.id.index >= ID_LIMIT || self.has_package(info.id) {
+            let mut id = String::new();
+            push_package_id(inout id, info.id);
+            return Result::Err(duplicate(in WHAT_PACKAGE, sink id));
+        }
+        let key = info.id.index;
+        self.package_index.insert(key, self.package_list.len());
+        self.package_list.push(sink info);
+        Result::Ok(())
+    }
+
+    pub fn add_definition(inout self, sink info: DefInfo) -> Result[(), ForgeError] {
+        if !self.has_package(info.id.package) {
+            return Result::Err(ForgeError::UnknownPackage(info.id.package));
+        }
+        if info.id.item >= ID_LIMIT || self.has_definition(info.id) {
+            let mut id = String::new();
+            push_def_id(inout id, info.id);
+            return Result::Err(duplicate(in WHAT_DEFINITION, sink id));
+        }
+        let key = def_key(info.id);
+        self.def_index.insert(key, self.def_list.len());
+        self.def_list.push(sink info);
+        Result::Ok(())
+    }
+
+    // Whether code written in `from` may name `def`.
+    pub fn visible_from(in self, from: PackageId, def: DefId) -> Result[(), ForgeError] {
+        if !self.has_definition(def) {
+            return Result::Err(ForgeError::UnknownDefinition(def));
+        }
+        if def.package.index == from.index {
+            return Result::Ok(());
+        }
+        let is_dep = match self.package_position(from) {
+            Option::Some(at) => match self.package_list.try_get(at) {
+                Option::Some(info) => depends_on(in info, def.package),
+                Option::None => false,
+            },
+            Option::None => return Result::Err(ForgeError::UnknownPackage(from)),
+        };
+        if !is_dep {
+            return Result::Err(ForgeError::NotADependency(from, def));
+        }
+        match self.visibility_of(def) {
+            Visibility::Exported => Result::Ok(()),
+            Visibility::PackageOnly => Result::Err(ForgeError::PrivateDefinition(from, def)),
+        }
+    }
+
+    // Validates an untrusted pre-resolved claim on a token written by code in
+    // package `from`, whose printed text is `printed`. The claim must name an
+    // existing definition visible from `from`, and the printed text must be
+    // the registry's path for it, so a diagnostic cannot show one name while
+    // the identity is another.
+    pub fn validate_claim(
+        in self,
+        from: PackageId,
+        in printed: Str,
+        def: DefId,
+    ) -> Result[(), ForgeError] {
+        self.visible_from(from, def)?;
+        let registered = self.path_of(def);
+        if !same_str(in registered.as_str(), in printed) {
+            return Result::Err(
+                ForgeError::PrintedNameMismatch(def, owned(in printed), registered),
+            );
+        }
+        Result::Ok(())
+    }
+}

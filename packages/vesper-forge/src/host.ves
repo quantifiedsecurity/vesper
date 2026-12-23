@@ -1,0 +1,815 @@
+// The hygiene host: the owner of every scope, expansion, splice and symbol.
+use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
+use @vesper/forge-kernels::fg_host_check_begin_expansion;
+use self::error::{ForgeError, SpliceFault};
+use self::identity::{
+    BinderId,
+    Counter,
+    ExpansionId,
+    IdentityKind,
+    IdentityLimits,
+    ScopeId,
+    ScopeSet,
+    SpliceHandle,
+    Sym,
+    counter_minted,
+    copy_scope_set,
+    counter_new,
+    default_identity_limits,
+    expansion_eq,
+    mint,
+    scope_set_single,
+};
+use self::index::{SortedIndex, index_new};
+use self::lex::lex_generated;
+use self::registry::{DefId, DefKind, DefinitionRegistry, PackageId, def_kind_eq};
+use self::text::owned;
+use self::token::{
+    Delim,
+    GeneratedToken,
+    HostToken,
+    Origin,
+    QuoteItem,
+    QuoteLimits,
+    Quotation,
+    TokenKind,
+    append_host_tokens,
+    copy_generated_token,
+    copy_host_token,
+    default_quote_limits,
+    delim_code,
+};
+
+pub const WHAT_QUOTE_ITEMS: Str = "quotation items";
+pub const WHAT_SPLICES: Str = "splices";
+pub const WHAT_OUTPUT_TOKENS: Str = "output tokens";
+pub const WHAT_TEXT_BYTES: Str = "text bytes";
+pub const WHAT_NESTING_DEPTH: Str = "nesting depth";
+
+// The text of a symbol the host never interned.
+pub const UNKNOWN_SYMBOL_TEXT: Str = "<?sym>";
+
+// Where a macro was invoked: directly in host-lexed source of a package, or
+// inside the finished output of another expansion.
+pub copy enum InvocationSite {
+    InSource(PackageId),
+    InExpansion(ExpansionId)
+}
+
+// The host record of one expansion, carried into resolution and audit output.
+pub copy struct ExpansionRecord {
+    pub id: ExpansionId,
+    pub macro_def: DefId,
+    pub macro_package: PackageId,
+    pub site: InvocationSite,
+    // The package whose source contains the outermost invocation; its
+    // capability ceiling bounds the whole expansion chain.
+    pub root_caller: PackageId,
+    // The fresh introduction scope of the tokens this expansion generates.
+    pub intro_scope: ScopeId,
+}
+
+// What `fg_host_check_begin_expansion` takes and answers.
+const EXP_STATUS_MISSING: u64 = 0;
+const EXP_STATUS_OPEN: u64 = 1;
+const EXP_STATUS_FINISHED: u64 = 2;
+const EXP_STATUS_FAILED: u64 = 3;
+const HOST_OK: u64 = 0;
+const BEGIN_UNKNOWN_DEFINITION: u64 = 1;
+const BEGIN_NOT_A_MACRO: u64 = 2;
+const BEGIN_UNKNOWN_PACKAGE: u64 = 3;
+const BEGIN_FOREIGN_EXPANSION: u64 = 4;
+const BEGIN_UNKNOWN_EXPANSION: u64 = 5;
+
+pub copy enum ExpansionStatus {
+    StateOpen,
+    StateFinished,
+    StateFailed
+}
+
+fn is_finished(status: ExpansionStatus) -> bool {
+    match status {
+        ExpansionStatus::StateFinished => true,
+        _ => false,
+    }
+}
+
+fn is_open(status: ExpansionStatus) -> bool {
+    match status {
+        ExpansionStatus::StateOpen => true,
+        _ => false,
+    }
+}
+
+// One caller argument of an expansion.
+pub struct TokenList {
+    pub tokens: ChunkSeq[HostToken],
+}
+
+pub struct SpliceArg {
+    pub nonce: u64,
+    pub tokens: ChunkSeq[HostToken],
+}
+
+pub struct ExpansionState {
+    pub record: ExpansionRecord,
+    pub status: ExpansionStatus,
+    // Whether a typed quotation holds this expansion.
+    pub typed: bool,
+    // The caller syntax each splice handle stands for; emptied on close.
+    pub arena: ChunkSeq[SpliceArg],
+}
+
+// What a caller of `begin_expansion` receives: one handle per argument.
+pub struct BegunExpansion {
+    pub id: ExpansionId,
+    pub splices: ChunkSeq[SpliceHandle],
+}
+
+pub struct GlobalBinding {
+    pub symbol: Sym,
+    pub scopes: ScopeSet,
+    pub def: DefId,
+}
+
+// The owner of all hygiene identities of one compilation session. Two hosts
+// of one session would mint the same identity with different meanings, so
+// every host of a program has its own session.
+pub struct HygieneHost {
+    pub session: u64,
+    pub registry: DefinitionRegistry,
+    pub quote_limits: QuoteLimits,
+    pub scopes: Counter,
+    pub expansions: Counter,
+    pub splices: Counter,
+    pub binders: Counter,
+    pub symbol_limit: u64,
+    pub symbols: Interner,
+    // Package id to the index of its module scope.
+    pub module_scopes: SortedIndex,
+    pub globals: ChunkSeq[GlobalBinding],
+    // Expansion index to its position in `states`.
+    pub state_index: SortedIndex,
+    pub states: ChunkSeq[ExpansionState],
+    // The typed sources imported so far, which numbers each one.
+    pub sources: u64,
+}
+
+pub fn host_new(session: u64, sink registry: DefinitionRegistry) -> HygieneHost {
+    host_with_limits(session, sink registry, default_identity_limits(), default_quote_limits())
+}
+
+pub fn host_with_limits(
+    session: u64,
+    sink registry: DefinitionRegistry,
+    ids: IdentityLimits,
+    quote_limits: QuoteLimits,
+) -> HygieneHost {
+    HygieneHost {
+        session,
+        registry,
+        quote_limits,
+        scopes: counter_new(IdentityKind::ScopeIds, ids.max_scopes),
+        expansions: counter_new(IdentityKind::ExpansionIds, ids.max_expansions),
+        splices: counter_new(IdentityKind::SpliceIds, ids.max_splices),
+        binders: counter_new(IdentityKind::BinderIds, ids.max_binders),
+        symbol_limit: ids.max_symbols,
+        symbols: interner_new(),
+        module_scopes: index_new(),
+        globals: ChunkSeq::new[GlobalBinding](),
+        state_index: index_new(),
+        states: ChunkSeq::new[ExpansionState](),
+        sources: 0,
+    }
+}
+
+fn quote_limit(in what: Str, limit: u64) -> ForgeError {
+    ForgeError::QuoteLimit(owned(in what), limit)
+}
+
+fn check_quote_bounds(
+    items: u64,
+    splices: u64,
+    tokens: u64,
+    text_bytes: u64,
+    limits: QuoteLimits,
+) -> Result[(), ForgeError] {
+    if items > limits.max_items {
+        return Result::Err(quote_limit(in WHAT_QUOTE_ITEMS, limits.max_items));
+    }
+    if splices > limits.max_splices {
+        return Result::Err(quote_limit(in WHAT_SPLICES, limits.max_splices));
+    }
+    if tokens > limits.max_output_tokens {
+        return Result::Err(quote_limit(in WHAT_OUTPUT_TOKENS, limits.max_output_tokens));
+    }
+    if text_bytes > limits.max_text_bytes {
+        return Result::Err(quote_limit(in WHAT_TEXT_BYTES, limits.max_text_bytes));
+    }
+    Result::Ok(())
+}
+
+// Checks that every delimiter is closed by its own kind and that nesting
+// stays within `max_depth`.
+pub fn check_delimiters(in tokens: ChunkSeq[HostToken], max_depth: u64) -> Result[(), ForgeError] {
+    let mut stack = ChunkSeq::new[u64]();
+    let mut depth: u64 = 0;
+    let mut at: u64 = 0;
+    for t in tokens.as_slice() {
+        match t.kind {
+            TokenKind::Open(d) => {
+                if depth < stack.len() {
+                    stack.try_set(depth, delim_code(d));
+                } else {
+                    stack.push(delim_code(d));
+                }
+                depth = depth +% 1;
+                if depth > max_depth {
+                    return Result::Err(quote_limit(in WHAT_NESTING_DEPTH, max_depth));
+                }
+            },
+            TokenKind::Close(d) => {
+                if depth == 0 {
+                    return Result::Err(ForgeError::UnbalancedDelimiters(at));
+                }
+                depth = depth -% 1;
+                if stack.try_get(depth).unwrap_or(0) != delim_code(d) {
+                    return Result::Err(ForgeError::UnbalancedDelimiters(at));
+                }
+            },
+            _ => {},
+        }
+        at = at +% 1;
+    }
+    if depth != 0 {
+        return Result::Err(ForgeError::UnbalancedDelimiters(tokens.len()));
+    }
+    Result::Ok(())
+}
+
+impl HygieneHost {
+    // ----- identities ---------------------------------------------------
+
+    // A scope that has never been returned before.
+    pub fn fresh_scope(inout self) -> Result[ScopeId, ForgeError] {
+        let mut counter = self.scopes;
+        let index = mint(inout counter)?;
+        self.scopes = counter;
+        Result::Ok(ScopeId { session: self.session, index })
+    }
+
+    pub fn fresh_binder(inout self) -> Result[BinderId, ForgeError] {
+        let mut counter = self.binders;
+        let index = mint(inout counter)?;
+        self.binders = counter;
+        Result::Ok(BinderId { index })
+    }
+
+    pub fn intern(inout self, in text: Str) -> Result[Sym, ForgeError] {
+        if let Option::Some(found) = self.symbols.lookup(in text) {
+            return Result::Ok(Sym { index: found.index() });
+        }
+        let index = self.symbols.len();
+        if index >= self.symbol_limit {
+            return Result::Err(
+                ForgeError::IdentityExhausted(IdentityKind::SymbolIds, self.symbol_limit),
+            );
+        }
+        let added = self.symbols.intern(in text);
+        Result::Ok(Sym { index: added.index() })
+    }
+
+    // The text of an interned symbol; `validate_token` rejects the others
+    // before resolution.
+    pub fn text(in self, s: Sym) -> String {
+        let mut r#out = String::new();
+        self.push_text(inout r#out, s);
+        r#out
+    }
+
+    pub fn push_text(in self, inout r#out: String, s: Sym) {
+        if s.index >= self.symbols.len() {
+            r#out.push_str(in UNKNOWN_SYMBOL_TEXT);
+        } else {
+            let found = self.symbols
+                .resolve_into(symbol_from_id(wrapping_u32(s.index)), inout r#out);
+        }
+    }
+
+    pub fn text_len(in self, s: Sym) -> u64 {
+        if s.index >= self.symbols.len() {
+            UNKNOWN_SYMBOL_TEXT.len()
+        } else {
+            self.symbols.symbol_len(symbol_from_id(wrapping_u32(s.index)))
+        }
+    }
+
+    // The definition-site scope of `package`'s top-level environment.
+    pub fn module_scope(inout self, package: PackageId) -> Result[ScopeId, ForgeError] {
+        if !self.registry.has_package(package) {
+            return Result::Err(ForgeError::UnknownPackage(package));
+        }
+        if let Option::Some(index) = self.module_scopes.get(package.index) {
+            return Result::Ok(ScopeId { session: self.session, index });
+        }
+        let scope = self.fresh_scope()?;
+        self.module_scopes.insert(package.index, scope.index);
+        Result::Ok(scope)
+    }
+
+    // Checks that a scope was minted by this host.
+    pub fn validate_scope(in self, s: ScopeId) -> Result[(), ForgeError] {
+        if s.session != self.session {
+            return Result::Err(ForgeError::ForeignScope(s));
+        }
+        if !counter_minted(self.scopes, s.index) {
+            return Result::Err(ForgeError::ForgedScope(s));
+        }
+        Result::Ok(())
+    }
+
+    // Checks every host-owned identity a token carries.
+    pub fn validate_token(in self, in t: HostToken) -> Result[(), ForgeError] {
+        for s in t.scopes.scopes.as_slice() {
+            self.validate_scope(s)?;
+        }
+        if t.text.index >= self.symbols.len() {
+            return Result::Err(ForgeError::ForgedSymbol(t.text.index));
+        }
+        match t.origin {
+            Origin::Source(package) => {
+                if !self.registry.has_package(package) {
+                    return Result::Err(ForgeError::UnknownPackage(package));
+                }
+            },
+            Origin::Expansion(x) => {
+                let status = self.status_of(x)?;
+                if !is_finished(status) {
+                    return Result::Err(ForgeError::ExpansionNotFinished(x));
+                }
+            },
+        }
+        Result::Ok(())
+    }
+
+    pub fn validate_tokens(
+        in self,
+        in tokens: ChunkSeq[HostToken],
+    ) -> Result[(), ForgeError] {
+        for t in tokens.as_slice() {
+            self.validate_token(in t)?;
+        }
+        Result::Ok(())
+    }
+
+    // The position in `states` of expansion `x`, which must be this
+    // session's and begun.
+    pub fn state_position(in self, x: ExpansionId) -> Result[u64, ForgeError] {
+        if x.session != self.session {
+            return Result::Err(ForgeError::ForeignExpansion(x));
+        }
+        match self.state_index.get(x.index) {
+            Option::Some(at) => Result::Ok(at),
+            Option::None => Result::Err(ForgeError::UnknownExpansion(x)),
+        }
+    }
+
+    fn status_of(in self, x: ExpansionId) -> Result[ExpansionStatus, ForgeError] {
+        let at = self.state_position(x)?;
+        match self.states.try_get(at) {
+            Option::Some(state) => Result::Ok(state.status),
+            Option::None => Result::Err(ForgeError::UnknownExpansion(x)),
+        }
+    }
+
+    pub fn expansion(in self, x: ExpansionId) -> Result[ExpansionRecord, ForgeError] {
+        let at = self.state_position(x)?;
+        match self.states.try_get(at) {
+            Option::Some(state) => Result::Ok(state.record),
+            Option::None => Result::Err(ForgeError::UnknownExpansion(x)),
+        }
+    }
+
+    // The package that emitted tokens of origin `o`: the source package, or
+    // the macro package for generated tokens.
+    pub fn emitting_package(in self, o: Origin) -> Result[PackageId, ForgeError] {
+        match o {
+            Origin::Source(package) => Result::Ok(package),
+            Origin::Expansion(x) => {
+                let record = self.expansion(x)?;
+                Result::Ok(record.macro_package)
+            },
+        }
+    }
+
+    // ----- environments ---------------------------------------------------
+
+    // Brings `def` into `package`'s top-level environment as `name`. The
+    // definition must be visible from `package`.
+    pub fn declare_global(
+        inout self,
+        package: PackageId,
+        in name: Str,
+        def: DefId,
+    ) -> Result[(), ForgeError] {
+        self.registry.visible_from(package, def)?;
+        let symbol = self.intern(in name)?;
+        let scope = self.module_scope(package)?;
+        self.globals.push(GlobalBinding { symbol, scopes: scope_set_single(scope), def });
+        Result::Ok(())
+    }
+
+    // Lexes trusted source text of `package`. Never use this for guest
+    // output: the tokens receive source origin.
+    pub fn lex_source(
+        inout self,
+        package: PackageId,
+        in src: Str,
+    ) -> Result[ChunkSeq[HostToken], ForgeError] {
+        let scope = self.module_scope(package)?;
+        let generated = lex_generated(in src);
+        let mut r#out = ChunkSeq::with_capacity[HostToken](generated.len());
+        for g in generated.as_slice() {
+            let text = self.intern(in g.text.as_str())?;
+            r#out.push(
+                HostToken {
+                    kind: g.kind,
+                    text,
+                    scopes: scope_set_single(scope),
+                    origin: Origin::Source(package),
+                    claimed_def: Option::None,
+                    reported_span: Option::None,
+                },
+            );
+        }
+        Result::Ok(r#out)
+    }
+
+    // Adds a minted scope to every token (add-scope, as for a
+    // compiler-chosen use-site scope).
+    pub fn add_scope(
+        in self,
+        inout tokens: ChunkSeq[HostToken],
+        scope: ScopeId,
+    ) -> Result[(), ForgeError] {
+        self.validate_scope(scope)?;
+        for i in 0..tokens.len() {
+            let mut next = match tokens.try_get(i) {
+                Option::Some(found) => copy_host_token(in found),
+                Option::None => break,
+            };
+            next.scopes.insert(scope);
+            tokens.try_set(i, sink next);
+        }
+        Result::Ok(())
+    }
+
+    // ----- expansions -----------------------------------------------------
+
+    // Whether an expansion of `macro_def` may begin at `site`, as
+    // `fg_host_check_begin_expansion` decides, with the root caller and the
+    // invoking package of the new expansion.
+    fn check_begin(
+        in self,
+        macro_def: DefId,
+        site: InvocationSite,
+    ) -> Result[(PackageId, PackageId), ForgeError] {
+        let mut def_known = false;
+        let mut def_is_macro = false;
+        if let Option::Some(kind) = self.registry.kind_of(macro_def) {
+            def_known = true;
+            def_is_macro = def_kind_eq(kind, DefKind::Macro);
+        }
+        let mut site_is_exp = false;
+        let mut pkg = PackageId { index: 0 };
+        let mut pkg_known = false;
+        let mut parent = ExpansionId { session: 0, index: 0 };
+        let mut parent_status = EXP_STATUS_MISSING;
+        match site {
+            InvocationSite::InSource(p) => {
+                pkg = p;
+                pkg_known = self.registry.has_package(p);
+            },
+            InvocationSite::InExpansion(x) => {
+                site_is_exp = true;
+                parent = x;
+                parent_status = self.status_code(x.index);
+            },
+        }
+        let code = fg_host_check_begin_expansion(
+            def_known,
+            def_is_macro,
+            site_is_exp,
+            pkg_known,
+            parent.session,
+            self.session,
+            parent_status,
+        );
+        if code == HOST_OK {
+            if !site_is_exp {
+                return Result::Ok((pkg, pkg));
+            }
+            let record = self.expansion(parent)?;
+            return Result::Ok((record.root_caller, record.macro_package));
+        }
+        if code == BEGIN_UNKNOWN_DEFINITION {
+            return Result::Err(ForgeError::UnknownDefinition(macro_def));
+        }
+        if code == BEGIN_NOT_A_MACRO {
+            return Result::Err(ForgeError::NotAMacro(macro_def));
+        }
+        if code == BEGIN_UNKNOWN_PACKAGE {
+            return Result::Err(ForgeError::UnknownPackage(pkg));
+        }
+        if code == BEGIN_FOREIGN_EXPANSION {
+            return Result::Err(ForgeError::ForeignExpansion(parent));
+        }
+        if code == BEGIN_UNKNOWN_EXPANSION {
+            return Result::Err(ForgeError::UnknownExpansion(parent));
+        }
+        Result::Err(ForgeError::ExpansionNotFinished(parent))
+    }
+
+    // The status of the expansion numbered `index`, as the check takes it.
+    fn status_code(in self, index: u64) -> u64 {
+        match self.state_index.get(index) {
+            Option::Some(at) => match self.states.try_get(at) {
+                Option::Some(state) => match state.status {
+                    ExpansionStatus::StateOpen => EXP_STATUS_OPEN,
+                    ExpansionStatus::StateFinished => EXP_STATUS_FINISHED,
+                    ExpansionStatus::StateFailed => EXP_STATUS_FAILED,
+                },
+                Option::None => EXP_STATUS_MISSING,
+            },
+            Option::None => EXP_STATUS_MISSING,
+        }
+    }
+
+    // Starts expanding macro `macro_def` at `site`. Each caller argument is
+    // stored in a host arena, and a fresh splice handle stands for it.
+    pub fn begin_expansion(
+        inout self,
+        macro_def: DefId,
+        site: InvocationSite,
+        in caller_args: ChunkSeq[TokenList],
+    ) -> Result[BegunExpansion, ForgeError] {
+        let (root_caller, invoking_package) = self.check_begin(macro_def, site)?;
+        // The invoking code must be able to name the macro.
+        self.registry.visible_from(invoking_package, macro_def)?;
+        for arg in caller_args.as_slice() {
+            self.validate_tokens(in arg.tokens)?;
+        }
+        let macro_package = macro_def.package;
+        self.module_scope(macro_package)?;
+        let mut expansions = self.expansions;
+        let index = mint(inout expansions)?;
+        self.expansions = expansions;
+        let id = ExpansionId { session: self.session, index };
+        let intro_scope = self.fresh_scope()?;
+        let mut arena = ChunkSeq::new[SpliceArg]();
+        let mut handles = ChunkSeq::new[SpliceHandle]();
+        for arg in caller_args.as_slice() {
+            let mut splices = self.splices;
+            let nonce = mint(inout splices)?;
+            self.splices = splices;
+            let mut tokens = ChunkSeq::with_capacity[HostToken](arg.tokens.len());
+            append_host_tokens(inout tokens, in arg.tokens);
+            arena.push(SpliceArg { nonce, tokens });
+            handles.push(SpliceHandle { session: self.session, expansion: id, nonce });
+        }
+        let record = ExpansionRecord {
+            id,
+            macro_def,
+            macro_package,
+            site,
+            root_caller,
+            intro_scope,
+        };
+        self.state_index.insert(id.index, self.states.len());
+        self.states.push(
+            ExpansionState { record, status: ExpansionStatus::StateOpen, typed: false, arena },
+        );
+        Result::Ok(BegunExpansion { id, splices: handles })
+    }
+
+    // Finishes an expansion from a structured quotation. Generated tokens
+    // receive the macro's definition-site scope, the fresh introduction scope
+    // and the macro origin; antiquotes are replaced by the host's stored
+    // caller syntax, which keeps its own origin and scopes.
+    //
+    // The expansion is closed whether or not this succeeds.
+    pub fn finish_quotation(
+        inout self,
+        id: ExpansionId,
+        in q: Quotation,
+    ) -> Result[ChunkSeq[HostToken], ForgeError] {
+        self.check_open(id)?;
+        let result = self.expand_items(id, in q);
+        match result {
+            Result::Ok(tokens) => {
+                self.close(id, ExpansionStatus::StateFinished);
+                Result::Ok(tokens)
+            },
+            Result::Err(e) => {
+                self.close(id, ExpansionStatus::StateFailed);
+                Result::Err(e)
+            },
+        }
+    }
+
+    // Finishes an expansion whose macro produced flat generated tokens with
+    // no splice evidence: every token is attributed to the macro.
+    pub fn finish_generated(
+        inout self,
+        id: ExpansionId,
+        in tokens: ChunkSeq[GeneratedToken],
+    ) -> Result[ChunkSeq[HostToken], ForgeError] {
+        let mut items = ChunkSeq::with_capacity[QuoteItem](tokens.len());
+        for t in tokens.as_slice() {
+            items.push(QuoteItem::Generated(copy_generated_token(in t)));
+        }
+        let quotation = Quotation { items };
+        self.finish_quotation(id, in quotation)
+    }
+
+    // Closes an open expansion as failed (the guest reported errors, say).
+    pub fn abandon(inout self, id: ExpansionId) -> Result[(), ForgeError] {
+        self.check_open(id)?;
+        self.close(id, ExpansionStatus::StateFailed);
+        Result::Ok(())
+    }
+
+    // Retires a typed quotation after a failed check. Parsing and resolution
+    // can fail after syntax construction closed the splice arena, so this
+    // also retires finished expansions and does nothing new to failed ones.
+    pub fn reject_expr(inout self, id: ExpansionId) -> Result[(), ForgeError] {
+        let at = self.state_position(id)?;
+        let typed = match self.states.try_get(at) {
+            Option::Some(state) => state.typed,
+            Option::None => false,
+        };
+        if !typed {
+            return Result::Err(ForgeError::ExpansionNotFinished(id));
+        }
+        self.close(id, ExpansionStatus::StateFailed);
+        Result::Ok(())
+    }
+
+    // Marks the open expansion `id` as held by a typed quotation.
+    pub fn typed_bind(inout self, id: ExpansionId) -> Result[(), ForgeError] {
+        self.check_open(id)?;
+        let at = self.state_position(id)?;
+        let mut arena = ChunkSeq::new[SpliceArg]();
+        let mut record = self.expansion(id)?;
+        if let Option::Some(state) = self.states.try_get(at) {
+            for arg in state.arena.as_slice() {
+                let mut tokens = ChunkSeq::with_capacity[HostToken](arg.tokens.len());
+                append_host_tokens(inout tokens, in arg.tokens);
+                arena.push(SpliceArg { nonce: arg.nonce, tokens });
+            }
+        }
+        self.states.try_set(
+            at,
+            ExpansionState { record, status: ExpansionStatus::StateOpen, typed: true, arena },
+        );
+        Result::Ok(())
+    }
+
+    // The number of expansions ever begun.
+    pub fn state_count(in self) -> u64 {
+        self.states.len()
+    }
+
+    // Fails unless expansion `id` is of this host and still open.
+    pub fn check_open(in self, id: ExpansionId) -> Result[(), ForgeError] {
+        let status = self.status_of(id)?;
+        if !is_open(status) {
+            return Result::Err(ForgeError::ExpansionClosed(id));
+        }
+        Result::Ok(())
+    }
+
+    fn close(inout self, id: ExpansionId, status: ExpansionStatus) {
+        if let Option::Some(at) = self.state_index.get(id.index) {
+            let typed = match self.states.try_get(at) {
+                Option::Some(state) => state.typed,
+                Option::None => false,
+            };
+            if let Result::Ok(record) = self.expansion(id) {
+                let arena = ChunkSeq::new[SpliceArg]();
+                self.states.try_set(at, ExpansionState { record, status, typed, arena });
+            }
+        }
+    }
+
+    // Appends the caller syntax `handle` stands for in expansion `id`, and
+    // returns its text bytes.
+    fn splice_into(
+        in self,
+        id: ExpansionId,
+        handle: SpliceHandle,
+        inout r#out: ChunkSeq[HostToken],
+    ) -> Result[u64, ForgeError] {
+        if handle.session != self.session || handle.expansion.session != self.session {
+            return Result::Err(ForgeError::Splice(SpliceFault::Foreign, handle));
+        }
+        if !expansion_eq(handle.expansion, id) {
+            let fault = match self.state_index.get(handle.expansion.index) {
+                Option::Some(_) => SpliceFault::Stale,
+                Option::None => SpliceFault::Forged,
+            };
+            return Result::Err(ForgeError::Splice(fault, handle));
+        }
+        let at = self.state_position(id)?;
+        if let Option::Some(state) = self.states.try_get(at) {
+            for arg in state.arena.as_slice() {
+                if arg.nonce == handle.nonce {
+                    return Result::Ok(self.append_counted(in arg.tokens, inout r#out));
+                }
+            }
+        }
+        Result::Err(ForgeError::Splice(SpliceFault::Forged, handle))
+    }
+
+    // Appends copies of `tokens` and returns their text bytes.
+    fn append_counted(
+        in self,
+        in tokens: ChunkSeq[HostToken],
+        inout r#out: ChunkSeq[HostToken],
+    ) -> u64 {
+        let mut bytes: u64 = 0;
+        for t in tokens.as_slice() {
+            bytes = bytes +% self.text_len(t.text);
+            r#out.push(copy_host_token(in t));
+        }
+        bytes
+    }
+
+    // Appends the tokens of one quotation item.
+    fn expand_item(
+        inout self,
+        in item: QuoteItem,
+        id: ExpansionId,
+        in generated_scopes: ScopeSet,
+        item_count: u64,
+        inout r#out: ChunkSeq[HostToken],
+        inout text_bytes: u64,
+        inout splices: u64,
+    ) -> Result[(), ForgeError] {
+        match item {
+            QuoteItem::Generated(g) => {
+                text_bytes = text_bytes +% g.text.len();
+                let text = self.intern(in g.text.as_str())?;
+                r#out.push(
+                    HostToken {
+                        kind: g.kind,
+                        text,
+                        scopes: copy_scope_set(in generated_scopes),
+                        origin: Origin::Expansion(id),
+                        claimed_def: g.claimed_def,
+                        reported_span: g.reported_span,
+                    },
+                );
+            },
+            QuoteItem::Antiquote(handle) => {
+                splices = splices +% 1;
+                let limits = self.quote_limits;
+                check_quote_bounds(item_count, splices, r#out.len(), text_bytes, limits)?;
+                let bytes = self.splice_into(id, handle, inout r#out)?;
+                text_bytes = text_bytes +% bytes;
+            },
+        }
+        Result::Ok(())
+    }
+
+    fn expand_items(
+        inout self,
+        id: ExpansionId,
+        in q: Quotation,
+    ) -> Result[ChunkSeq[HostToken], ForgeError] {
+        let limits = self.quote_limits;
+        let item_count = q.items.len();
+        check_quote_bounds(item_count, 0, 0, 0, limits)?;
+        let record = self.expansion(id)?;
+        let definition_scope = self.module_scope(record.macro_package)?;
+        let mut generated_scopes = scope_set_single(definition_scope);
+        generated_scopes.insert(record.intro_scope);
+        let mut r#out = ChunkSeq::new[HostToken]();
+        let mut text_bytes: u64 = 0;
+        let mut splices: u64 = 0;
+        for item in q.items.as_slice() {
+            self.expand_item(
+                in item,
+                id,
+                in generated_scopes,
+                item_count,
+                inout r#out,
+                inout text_bytes,
+                inout splices,
+            )?;
+            check_quote_bounds(item_count, splices, r#out.len(), text_bytes, limits)?;
+        }
+        check_delimiters(in r#out, limits.max_depth)?;
+        Result::Ok(r#out)
+    }
+}

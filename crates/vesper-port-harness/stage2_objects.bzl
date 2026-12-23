@@ -21,7 +21,6 @@ STAGE2_OBJECTS = [
     "bench",
     "flux",
     "fnptrs",
-    "forge",
     "hybrid_native_backend",
     "kit",
     "pilot",

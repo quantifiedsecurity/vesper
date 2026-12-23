@@ -1,0 +1,79 @@
+// The typed Expr lexer: the outcome, and for a clean stream the number of
+// tokens and a digest of every token's class and span.
+use @vesper/forge::typed_lex::{typed_lex};
+use self::table::{NEWLINE, Piece, byte, field, is_digit, numbers, split, word};
+
+const CASES: Str = include_str("data/lex.golden");
+const CASE_COUNT: u64 = 188;
+const CLEAN: u64 = 0;
+const HEX_BASE: u8 = 16;
+const HEX_LETTER: u8 = 87;
+const DIGIT_ZERO: u8 = 48;
+// 64-bit FNV-1a over the words of the rows.
+const DIGEST_BASIS: u64 = 14695981039346656037;
+const DIGEST_PRIME: u64 = 1099511628211;
+const ROW_WORDS: u64 = 3;
+// The words of a case's head.
+const MAX_SOURCE: u64 = 0;
+const MAX_TOKENS: u64 = 1;
+const MAX_DIAGNOSTICS: u64 = 2;
+const STATUS: u64 = 3;
+const TOKENS: u64 = 4;
+const DIGEST: u64 = 5;
+
+fn nibble(b: u8) -> u8 {
+    if is_digit(b) {
+        b -% DIGIT_ZERO
+    } else {
+        b -% HEX_LETTER
+    }
+}
+
+fn unhex(in text: Slice[u8], piece: Piece) -> ChunkSeq[u8] {
+    let mut source = ChunkSeq::new[u8]();
+    let mut at = piece.start;
+    while at < piece.end {
+        source.push(nibble(byte(in text, at)) *% HEX_BASE +% nibble(byte(in text, at +% 1)));
+        at = at +% 2;
+    }
+    source
+}
+
+fn lex_case(in text: Slice[u8], line: Piece) -> bool {
+    let head = numbers(in text, field(in text, line, 0));
+    let source = unhex(in text, field(in text, line, 1));
+    let rows = typed_lex(
+        in source.as_slice(),
+        word(in head, MAX_SOURCE),
+        word(in head, MAX_TOKENS),
+        word(in head, MAX_DIAGNOSTICS),
+    );
+    let status = word(in rows, 0);
+    if status != word(in head, STATUS) {
+        return false;
+    }
+    if status != CLEAN {
+        return rows.len() == 1;
+    }
+    let mut digest = DIGEST_BASIS;
+    for at in 1..rows.len() {
+        digest = (digest ^ word(in rows, at)) *% DIGEST_PRIME;
+    }
+    (rows.len() -% 1) / ROW_WORDS == word(in head, TOKENS) && digest == word(in head, DIGEST)
+}
+
+pub fn lex_cases() -> bool {
+    let text = CASES.as_bytes();
+    let lines = split(in text, Piece { start: 0, end: text.len() }, NEWLINE);
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(line) => {
+                if !lex_case(in text, line) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    lines.len() == CASE_COUNT
+}

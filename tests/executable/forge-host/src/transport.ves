@@ -1,0 +1,617 @@
+// Checks 160-239: the guest boundaries. A flat transport outcome carries no identity the host
+// trusts, and a typed quotation is exported and answered only for its open expansion.
+use @vesper/forge::error::{error_message};
+use @vesper/forge::flat_transport::{
+    finish_flat_outcome,
+    generated_from_transport,
+    invocation_for,
+    wire_kind,
+};
+use @vesper/forge::gate::{check_authority, rejection_message};
+use @vesper/forge::host::{HygieneHost, InvocationSite};
+use @vesper/forge::identity::{ExpansionId};
+use @vesper/forge::lex::{lex_generated};
+use @vesper/forge::quote_transport::{
+    expr_transport_message,
+    finish_expr_outcome,
+    invocation_for_expr,
+};
+use @vesper/forge::resolution::{resolve};
+use @vesper/forge::token::{HostToken, Origin, origin_eq};
+use @vesper/forge::typed_budget::{
+    TypedBudget,
+    TypedLimits,
+    default_typed_limits,
+    typed_budget,
+};
+use @vesper/forge::typed_quote::{ExprExpansion, begin_expr_expansion, expr_input};
+use @vesper/forge::typed_source::{SourceRange, import_expr_source};
+use @vesper/loom-transport::flat::{
+    DefId as WireDef,
+    Delimiter,
+    Diagnostic,
+    Outcome,
+    Severity,
+    Span,
+    StepKind,
+    Token,
+    TokenKind as QuoteKind,
+    TransportLimits,
+    default_transport_limits,
+};
+use @vesper/loom-transport::quote::{
+    GeneratedToken as WireGenerated,
+    MacroKind,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    PROTOCOL_VERSION,
+    default_quote_limits,
+};
+use self::gates::{graph, no_grants, policies};
+use self::harness::{
+    Checks,
+    append,
+    begin_app,
+    check,
+    expansion_of,
+    no_args,
+    refusal,
+    says,
+    tokens_of,
+};
+use self::world::{APP, OTHER_SESSION, SESSION, derive_macro, host, host_session, package};
+
+const CALLER_FILE: u32 = 1;
+const CALLER_START: u32 = 10;
+const CALLER_END: u32 = 11;
+// A byte no UTF-8 text holds.
+const INVALID_BYTE: u8 = 255;
+// One argument more than an invocation may carry.
+const TOO_MANY_ARGUMENTS: u64 = 65;
+
+fn caller_span() -> Span {
+    Span { file: CALLER_FILE, start: CALLER_START, end: CALLER_END }
+}
+
+fn bytes_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    r.extend(in text.as_bytes());
+    r
+}
+
+fn starts(in message: String, in prefix: Str) -> bool {
+    let all = message.as_bytes();
+    let sought = prefix.as_bytes();
+    if sought.len() > all.len() {
+        return false;
+    }
+    for i in 0..sought.len() {
+        if all.try_get(i).unwrap_or(0) != sought.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains(in message: String, in part: Str) -> bool {
+    let all = message.as_bytes();
+    let sought = part.as_bytes();
+    let mut at: u64 = 0;
+    while at +% sought.len() <= all.len() {
+        let mut same = true;
+        for i in 0..sought.len() {
+            if all.try_get(at +% i).unwrap_or(0) != sought.try_get(i).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// Untrusted guest tokens spelled as `src`, each claiming `scope` and the caller's span.
+fn guest(in src: Str, scope: u32) -> ChunkSeq[Token] {
+    let lexed = lex_generated(in src);
+    let mut r = ChunkSeq::new[Token]();
+    for g in lexed.as_slice() {
+        let mut scopes = ChunkSeq::new[u32]();
+        scopes.push(scope);
+        r.push(
+            Token {
+                kind: wire_kind(g.kind),
+                text: bytes_of(in g.text.as_str()),
+                span: caller_span(),
+                scopes,
+                pre_resolved: Option::None,
+            },
+        );
+    }
+    r
+}
+
+// The tokens without their scopes, the first one claiming `def`.
+fn claimed(in tokens: ChunkSeq[Token], def: WireDef) -> ChunkSeq[Token] {
+    let mut r = ChunkSeq::new[Token]();
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => {
+                let mut text = ChunkSeq::new[u8]();
+                text.extend(in t.text.as_slice());
+                let pre_resolved = if i == 0 {
+                    Option::Some(def)
+                } else {
+                    Option::None
+                };
+                r.push(
+                    Token {
+                        kind: t.kind,
+                        text,
+                        span: t.span,
+                        scopes: ChunkSeq::new[u32](),
+                        pre_resolved,
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+    r
+}
+
+fn outcome_of(sink tokens: ChunkSeq[Token]) -> Outcome {
+    Outcome { tokens, diagnostics: ChunkSeq::new[Diagnostic]() }
+}
+
+fn failure(in message: Str) -> ChunkSeq[Diagnostic] {
+    let mut r = ChunkSeq::new[Diagnostic]();
+    r.push(
+        Diagnostic {
+            severity: Severity::SevError,
+            message: bytes_of(in message),
+            span: Option::None,
+        },
+    );
+    r
+}
+
+// What one flat outcome answered: the tokens, or the refusal.
+struct Flat {
+    message: String,
+    tokens: ChunkSeq[HostToken],
+}
+
+fn flat(inout h: HygieneHost, id: ExpansionId, in outcome: Outcome) -> Flat {
+    match finish_flat_outcome(inout h, id, in outcome, default_transport_limits()) {
+        Result::Ok(tokens) => Flat { message: String::new(), tokens },
+        Result::Err(e) => Flat { message: error_message(in e), tokens: ChunkSeq::new[HostToken]() },
+    }
+}
+
+fn invocation_checks(inout c: Checks) {
+    let mut h = host();
+    let tokens = tokens_of(inout h, APP, in "connect(1)");
+    let invocation = invocation_for(in h, StepKind::StepProcMacro, in "m", in tokens);
+    check(inout c, 160, invocation.tokens.len() == 4);
+    let mut bare = true;
+    for t in invocation.tokens.as_slice() {
+        let claimed = match t.pre_resolved {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        if t.scopes.len() != 0 || claimed {
+            bare = false;
+        }
+    }
+    check(inout c, 161, bare);
+    check(inout c, 162, invocation.entry.len() == 1 && invocation.args.len() == 0);
+}
+
+// A guest that names the caller's scope captures nothing.
+fn forged_scope_checks(inout c: Checks) {
+    let mut h = host();
+    let scope = match h.module_scope(package(APP)) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            check(inout c, 163, false);
+            return;
+        },
+    };
+    let mut program = tokens_of(inout h, APP, in "let x = 1;");
+    let x = begin_app(inout h, in no_args());
+    let answer = flat(
+        inout h,
+        expansion_of(in x),
+        in outcome_of(guest(in "x", wrapping_u32(scope.index)))
+    );
+    says(inout c, 164, in answer.message, "");
+    match answer.tokens.try_get(0) {
+        Option::Some(t) => {
+            check(inout c, 165, origin_eq(t.origin, Origin::Expansion(expansion_of(in x))));
+            let spanned = match t.reported_span {
+                Option::Some(span) => span.file == 1 && span.start == 10 && span.end == 11,
+                Option::None => false,
+            };
+            check(inout c, 166, spanned);
+            check(inout c, 167, !t.scopes.contains(scope));
+        },
+        Option::None => check(inout c, 165, false),
+    }
+    append(inout program, in answer.tokens);
+    let message = refusal(inout h, sink program);
+    says(inout c, 168, in message, "FORGE-B001 token 5: `x` is unbound");
+
+    // A forged caller-looking privileged call is still gated.
+    let mut h = host();
+    let x = begin_app(inout h, in no_args());
+    let unclaimed = guest(in "@std/net::connect()", 0);
+    let tokens = claimed(in unclaimed, WireDef { package: 3, item: 0 });
+    let answer = flat(inout h, expansion_of(in x), in outcome_of(sink tokens));
+    says(inout c, 169, in answer.message, "");
+    let program = answer.tokens;
+    match resolve(inout h, sink program) {
+        Result::Ok(fragment) => {
+            let g = graph();
+            let p = policies(no_grants());
+            match check_authority(SESSION, sink fragment, in g, in p) {
+                Result::Ok(_) => check(inout c, 170, false),
+                Result::Err(rejection) => {
+                    let found = rejection_message(in rejection);
+                    check(inout c, 171, starts(in found, in "FORGE-A001 token 0: "));
+                    check(inout c, 172, contains(in found, in "requires pkg3::Net"));
+                },
+            }
+        },
+        Result::Err(_) => check(inout c, 170, false),
+    }
+}
+
+fn refused_outcome_checks(inout c: Checks) {
+    let mut h = host();
+    let x = begin_app(inout h, in no_args());
+    let failed = Outcome {
+        tokens: ChunkSeq::new[Token](),
+        diagnostics: failure(in "WireHash requires shared `in self`"),
+    };
+    let answer = flat(inout h, expansion_of(in x), in failed);
+    says(
+        inout c,
+        173,
+        in answer.message,
+        "FORGE-M001 macro reported: WireHash requires shared `in self`",
+    );
+    let again = flat(inout h, expansion_of(in x), in outcome_of(ChunkSeq::new[Token]()));
+    says(inout c, 174, in again.message, "FORGE-H007 expansion x0 is already closed");
+
+    let x = begin_app(inout h, in no_args());
+    let answer = flat(inout h, expansion_of(in x), in outcome_of(guest(in "f(", 0)));
+    says(
+        inout c,
+        175,
+        in answer.message,
+        "FORGE-M002 transport violation: UnbalancedDelimiters { token: 2 }",
+    );
+    let closed = flat(inout h, expansion_of(in x), in outcome_of(ChunkSeq::new[Token]()));
+    check(inout c, 176, starts(in closed.message, in "FORGE-H007 "));
+
+    let mut invalid = ChunkSeq::new[u8]();
+    invalid.push(INVALID_BYTE);
+    let token = Token {
+        kind: wire_kind(lexed_ident()),
+        text: invalid,
+        span: caller_span(),
+        scopes: ChunkSeq::new[u32](),
+        pre_resolved: Option::None,
+    };
+    let message = match generated_from_transport(in token, 0) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    };
+    says(
+        inout c,
+        177,
+        in message,
+        "FORGE-M002 transport violation: InvalidUtf8 { table: TokenText, index: 0 }",
+    );
+
+    // A claimed definition is validated like any other.
+    let x = begin_app(inout h, in no_args());
+    let unclaimed = guest(in "other::f()", 0);
+    let tokens = claimed(in unclaimed, WireDef { package: 6, item: 0 });
+    let answer = flat(inout h, expansion_of(in x), in outcome_of(sink tokens));
+    says(inout c, 178, in answer.message, "");
+    let program = answer.tokens;
+    let message = refusal(inout h, sink program);
+    says(
+        inout c,
+        179,
+        in message,
+        "FORGE-R004 pkg2 cannot name pkg6#0: its package is not a dependency",
+    );
+}
+
+fn lexed_ident() -> @vesper/forge::token::TokenKind {
+    @vesper/forge::token::TokenKind::Ident
+}
+
+// The open expansion of the derive macro over the app's source `x`, if it could be made.
+fn typed_expansion(inout h: HygieneHost, inout b: TypedBudget) -> ChunkSeq[ExprExpansion] {
+    let mut r = ChunkSeq::new[ExprExpansion]();
+    match import_expr_source(inout h, package(APP), in "x", inout b) {
+        Result::Ok(source) => {
+            let span = SourceRange { start: 0, end: 1 };
+            match expr_input(inout h, in source, span, inout b) {
+                Result::Ok(input) => {
+                    let mut inputs = ChunkSeq::new[@vesper/forge::typed_quote::ExprInput]();
+                    inputs.push(sink input);
+                    match begin_expr_expansion(
+                        inout h,
+                        derive_macro(),
+                        InvocationSite::InSource(package(APP)),
+                        sink inputs,
+                        inout b,
+                    ) {
+                        Result::Ok(expansion) => r.push(sink expansion),
+                        Result::Err(_) => {},
+                    }
+                },
+                Result::Err(_) => {},
+            }
+        },
+        Result::Err(_) => {},
+    }
+    r
+}
+
+fn exported(
+    in h: HygieneHost,
+    in expansion: ExprExpansion,
+    in entry: Str,
+    arguments: u64,
+    inout b: TypedBudget,
+) -> String {
+    let mut args = ChunkSeq::new[String]();
+    for _ in 0..arguments {
+        args.push(String::new());
+    }
+    let limits = default_quote_limits();
+    match invocation_for_expr(
+        in h,
+        in expansion,
+        MacroKind::QuoteProc,
+        in entry,
+        in args,
+        limits,
+        inout b,
+    ) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => expr_transport_message(e),
+    }
+}
+
+// What finishing with `items` answered, and how many tokens came out.
+struct Finished {
+    message: String,
+    tokens: u64,
+}
+
+fn finished(
+    inout h: HygieneHost,
+    sink expansion: ExprExpansion,
+    in outcome: QuoteOutcome,
+    limits: QuoteLimits,
+    inout b: TypedBudget,
+) -> Finished {
+    match finish_expr_outcome(inout h, sink expansion, in outcome, limits, inout b) {
+        Result::Ok(expanded) => Finished {
+            message: String::new(),
+            tokens: expanded.tokens.len(),
+        },
+        Result::Err(e) => Finished { message: expr_transport_message(e), tokens: 0 },
+    }
+}
+
+fn slots(count: u64, slot: u32) -> QuoteOutcome {
+    let mut items = ChunkSeq::new[QuoteItem]();
+    for _ in 0..count {
+        items.push(QuoteItem::ItemInputSlot(slot));
+    }
+    QuoteOutcome { items, diagnostics: ChunkSeq::new[Diagnostic]() }
+}
+
+fn generated(kind: QuoteKind, in text: Str) -> QuoteItem {
+    QuoteItem::ItemGenerated(
+        WireGenerated {
+            kind,
+            text: bytes_of(in text),
+            reported_span: Option::None,
+            claimed_def: Option::None,
+        },
+    )
+}
+
+fn typed_export_checks(inout c: Checks) {
+    let mut h = host();
+    let mut b = match typed_budget(default_typed_limits()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            check(inout c, 200, false);
+            return;
+        },
+    };
+    let mut made = typed_expansion(inout h, inout b);
+    let expansion = match made.pop() {
+        Option::Some(found) => found,
+        Option::None => {
+            check(inout c, 200, false);
+            return;
+        },
+    };
+    let mut args = ChunkSeq::new[String]();
+    let mut argument = String::new();
+    argument.push_str(in "a");
+    args.push(sink argument);
+    match invocation_for_expr(
+        in h,
+        in expansion,
+        MacroKind::QuoteProc,
+        in "identity",
+        in args,
+        default_quote_limits(),
+        inout b,
+    ) {
+        Result::Ok(invocation) => {
+            check(inout c, 201, invocation.protocol_version == PROTOCOL_VERSION);
+            check(inout c, 202, invocation.args.len() == 1 && invocation.slots.len() == 1);
+            match invocation.slots.try_get(0) {
+                Option::Some(slot) => {
+                    check(inout c, 203, slot.tokens.len() == 1);
+                    match slot.tokens.try_get(0) {
+                        Option::Some(t) => check(inout c, 204, t.text.len() == 1),
+                        Option::None => check(inout c, 204, false),
+                    }
+                },
+                Option::None => check(inout c, 203, false),
+            }
+        },
+        Result::Err(_) => check(inout c, 201, false),
+    }
+    let found = exported(in h, in expansion, in "", 0, inout b);
+    says(inout c, 205, in found, "structured Expr import Transport(Entry)");
+    let found = exported(in h, in expansion, in "identity", TOO_MANY_ARGUMENTS, inout b);
+    says(inout c, 206, in found, "structured Expr import Transport(Budget(Arguments))");
+
+    // A host of another session exports and finishes nothing.
+    let mut foreign = host_session(OTHER_SESSION);
+    let found = exported(in foreign, in expansion, in "identity", 0, inout b);
+    says(inout c, 207, in found, "structured Expr import Typed(Foreign)");
+    let done = finished(
+        inout foreign,
+        sink expansion,
+        in slots(1, 0),
+        default_quote_limits(),
+        inout b
+    );
+    says(inout c, 208, in done.message, "structured Expr import Typed(Foreign)");
+
+    // An abandoned expansion exports nothing.
+    let mut made = typed_expansion(inout h, inout b);
+    let expansion = match made.pop() {
+        Option::Some(found) => found,
+        Option::None => {
+            check(inout c, 209, false);
+            return;
+        },
+    };
+    let id = expansion.id;
+    let abandoned = match h.abandon(id) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    check(inout c, 209, abandoned);
+    let found = exported(in h, in expansion, in "identity", 0, inout b);
+    check(inout c, 210, starts(in found, in "structured Expr import Typed(Forge(FORGE-H007 "));
+}
+
+fn typed_import_checks(inout c: Checks) {
+    let mut h = host();
+    let mut b = match typed_budget(default_typed_limits()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            check(inout c, 211, false);
+            return;
+        },
+    };
+    let mut made = typed_expansion(inout h, inout b);
+    let expansion = match made.pop() {
+        Option::Some(found) => found,
+        Option::None => {
+            check(inout c, 211, false);
+            return;
+        },
+    };
+    // The slot is spliced as a group among the guest's own tokens.
+    let mut items = ChunkSeq::new[QuoteItem]();
+    items.push(generated(QuoteKind::TokOpen(Delimiter::DParen), in "("));
+    items.push(QuoteItem::ItemInputSlot(0));
+    items.push(generated(QuoteKind::TokPunct, in ","));
+    items.push(generated(QuoteKind::TokInt, in "1"));
+    items.push(generated(QuoteKind::TokClose(Delimiter::DParen), in ")"));
+    let outcome = QuoteOutcome { items, diagnostics: ChunkSeq::new[Diagnostic]() };
+    let done = finished(inout h, sink expansion, in outcome, default_quote_limits(), inout b);
+    says(inout c, 212, in done.message, "");
+    check(inout c, 213, done.tokens == 7);
+
+    let mut made = typed_expansion(inout h, inout b);
+    let expansion = match made.pop() {
+        Option::Some(found) => found,
+        Option::None => {
+            check(inout c, 214, false);
+            return;
+        },
+    };
+    let id = expansion.id;
+    let done = finished(inout h, sink expansion, in slots(1, 1), default_quote_limits(), inout b);
+    says(inout c, 215, in done.message, "structured Expr import Transport(Slot)");
+    let open = match h.check_open(id) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    check(inout c, 216, !open);
+
+    let mut made = typed_expansion(inout h, inout b);
+    let expansion = match made.pop() {
+        Option::Some(found) => found,
+        Option::None => {
+            check(inout c, 217, false);
+            return;
+        },
+    };
+    let reported = QuoteOutcome {
+        items: ChunkSeq::new[QuoteItem](),
+        diagnostics: failure(in "no"),
+    };
+    let done = finished(inout h, sink expansion, in reported, default_quote_limits(), inout b);
+    says(inout c, 218, in done.message, "structured Expr import GuestDiagnostic");
+
+    let mut made = typed_expansion(inout h, inout b);
+    let expansion = match made.pop() {
+        Option::Some(found) => found,
+        Option::None => {
+            check(inout c, 219, false);
+            return;
+        },
+    };
+    let defaults = default_typed_limits();
+    let tight = TypedLimits { max_metadata_bytes: 1, ..defaults };
+    match typed_budget(tight) {
+        Result::Ok(found) => {
+            let mut small = found;
+            let refused = exported(in h, in expansion, in "identity", 0, inout small);
+            check(inout c, 220, starts(in refused, in "structured Expr import Typed(Budget("));
+        },
+        Result::Err(_) => check(inout c, 220, false),
+    }
+    let id = expansion.id;
+    let limits = default_quote_limits();
+    let one = QuoteLimits { max_expanded_tokens: 1, ..limits };
+    let done = finished(inout h, sink expansion, in slots(2, 0), one, inout b);
+    says(inout c, 221, in done.message, "structured Expr import Transport(Budget(Tokens))");
+    let open = match h.check_open(id) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    check(inout c, 222, !open);
+}
+
+pub fn transport_checks(inout c: Checks) {
+    invocation_checks(inout c);
+    forged_scope_checks(inout c);
+    refused_outcome_checks(inout c);
+    typed_export_checks(inout c);
+    typed_import_checks(inout c);
+}

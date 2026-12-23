@@ -1,0 +1,897 @@
+// Bounded Expr quotations: inputs taken from source ranges, templates that
+// name them as `$name`, and an expansion through the hygiene host whose
+// output must mean what the template says. Expr is a grammar category, not a
+// type proof.
+use self::error::ForgeError;
+use self::host::{HygieneHost, InvocationSite, TokenList};
+use self::identity::{ExpansionId, ScopeId, SpliceHandle};
+use self::registry::{DefId, DefKind, PackageId, def_eq, def_kind_eq};
+use self::text::{copy_string, same_str};
+use self::token::{
+    Delim,
+    GeneratedToken,
+    HostToken,
+    Quotation,
+    TokenKind,
+    append_host_tokens,
+    copy_generated_token,
+    generated_token,
+    quotation_new,
+};
+use self::typed_budget::{
+    TypedBudget,
+    TypedError,
+    WHAT_DEPTH,
+    WHAT_METADATA,
+    WHAT_WORK,
+    add,
+    cap,
+    over_budget,
+    times,
+};
+use self::typed_parse::{Kind, Status, typed_parse};
+use self::typed_shape::{
+    ShapeKind,
+    ShapeTree,
+    Stream,
+    canonical_stream,
+    same_stream,
+    shape_from_rows,
+};
+use self::typed_source::{
+    ExprSource,
+    SourceRange,
+    SourceTokens,
+    TokenProvenance,
+    WHAT_INPUT_BYTES,
+    WHAT_INPUT_TOKENS,
+    WHAT_OUTPUT_BYTES,
+    check_cost,
+    forge_fault,
+    in_source,
+    lexical,
+    mapped,
+    module_scope_of,
+    piece,
+    source_range,
+    source_tokens,
+    token_at,
+    token_cost,
+};
+
+const WHAT_SLOTS: Str = "slots";
+const WHAT_QUOTATION_ITEMS: Str = "quotation items";
+const WHAT_SLOT_OCCURRENCES: Str = "slot occurrences";
+
+// Bytes the parser reserves from the metadata budget per tuple element, and
+// the bytes of work charged per value moved when a tuple's vector grows.
+const TUPLE_ELEMENT_BYTES: u64 = 288;
+const TUPLE_NODE_BYTES: u64 = 56;
+// The parser kind of a token it cannot start or continue an expression with.
+const PARSE_KIND_OTHER: u64 = 9;
+// Bytes reserved from the metadata budget per source token, selected token
+// and quotation item.
+const SOURCE_TOKEN_BYTES: u64 = 32;
+const ITEM_BYTES: u64 = 256;
+// Work charged per byte of quotation text.
+const TEXT_WORK: u64 = 4;
+// The antiquote sigil.
+const SIGIL: Str = "$";
+const PATH_SEPARATOR: Str = "::";
+const OPEN_GROUP: Str = "(";
+const CLOSE_GROUP: Str = ")";
+// Scope entries a generated token may carry, and what grouping a spliced
+// input adds to its tokens, bytes and scope entries.
+const GENERATED_SCOPES: u64 = 2;
+const GROUP_TOKENS: u64 = 2;
+const GROUP_BYTES: u64 = 2;
+const GROUP_SCOPES: u64 = 4;
+
+// Caller syntax of one expression.
+pub struct ExprInput {
+    pub session: u64,
+    // The serial of the source the syntax was taken from.
+    pub source_serial: u64,
+    pub source: String,
+    pub tokens: ChunkSeq[HostToken],
+    pub provenance: ChunkSeq[TokenProvenance],
+    pub shape: ShapeTree,
+}
+
+pub enum ExprQuoteItem {
+    ExprGenerated(GeneratedToken),
+    ExprInputSlot(u64)
+}
+
+pub struct ExprQuotation {
+    pub items: ChunkSeq[ExprQuoteItem],
+}
+
+// An open typed expansion: one splice handle stands for each input.
+pub struct ExprExpansion {
+    pub session: u64,
+    pub id: ExpansionId,
+    pub splices: ChunkSeq[SpliceHandle],
+    pub inputs: ChunkSeq[ExprInput],
+    pub source_serial: Option[u64],
+}
+
+// The checked output of a typed expansion.
+pub struct ExpandedExpr {
+    pub session: u64,
+    pub source_serial: Option[u64],
+    pub tokens: ChunkSeq[HostToken],
+    pub provenance: ChunkSeq[TokenProvenance],
+    pub shape: ShapeTree,
+}
+
+pub fn expr_generated(kind: TokenKind, in text: Str) -> ExprQuoteItem {
+    ExprQuoteItem::ExprGenerated(generated_token(kind, in text))
+}
+
+// Parser input: one row [kind, slot, start, len] per token over `text`.
+struct ParseInput {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+}
+
+fn parse_input() -> ParseInput {
+    ParseInput { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() }
+}
+
+impl ParseInput {
+    fn push(inout self, kind: u64, slot: u64, in text: Str) {
+        let bytes = text.as_bytes();
+        self.words.push(kind);
+        self.words.push(slot);
+        self.words.push(self.text.len());
+        self.words.push(bytes.len());
+        self.text.extend(in bytes);
+    }
+}
+
+fn parse_kind(kind: TokenKind) -> u64 {
+    match kind {
+        TokenKind::Ident => Kind::Ident,
+        TokenKind::Int => Kind::Int,
+        TokenKind::StrLit => Kind::Str,
+        TokenKind::Punct => Kind::Punct,
+        TokenKind::Open(d) => match d {
+            Delim::Paren => Kind::OpenParen,
+            Delim::Brace => Kind::OpenBrace,
+            Delim::Bracket => PARSE_KIND_OTHER,
+        },
+        TokenKind::Close(d) => match d {
+            Delim::Paren => Kind::CloseParen,
+            Delim::Brace => Kind::CloseBrace,
+            Delim::Bracket => PARSE_KIND_OTHER,
+        },
+    }
+}
+
+// Parses against the budget; the parser charges as it reserves.
+fn parse(in input: ParseInput, inout budget: TypedBudget) -> Result[ShapeTree, TypedError] {
+    budget.parse_charge(input.words.len() / 4)?;
+    let answer = typed_parse(
+        in input.words.as_slice(),
+        in input.text.as_slice(),
+        budget.limits.max_depth,
+        budget.remaining,
+        budget.metadata_used,
+        budget.limits.max_metadata_bytes,
+        TUPLE_ELEMENT_BYTES,
+        TUPLE_NODE_BYTES,
+    );
+    let status = answer.try_get(0).unwrap_or(Status::Category);
+    budget.remaining = answer.try_get(1).unwrap_or(0);
+    budget.metadata_used = answer.try_get(2).unwrap_or(0);
+    if status == Status::Ok {
+        shape_from_rows(in answer.as_slice(), 3)
+    } else if status == Status::Depth {
+        Result::Err(over_budget(WHAT_DEPTH))
+    } else if status == Status::Metadata {
+        Result::Err(over_budget(WHAT_METADATA))
+    } else if status == Status::Work {
+        Result::Err(over_budget(WHAT_WORK))
+    } else {
+        Result::Err(TypedError::TypedCategory)
+    }
+}
+
+pub fn parse_tokens(
+    in host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+    inout budget: TypedBudget,
+) -> Result[ShapeTree, TypedError] {
+    let mut input = parse_input();
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => {
+                let text = host.text(t.text);
+                input.push(parse_kind(t.kind), 0, in text.as_str());
+            },
+            Option::None => {},
+        }
+    }
+    parse(in input, inout budget)
+}
+
+// The spelling of each of `tokens`.
+pub fn token_texts(in host: HygieneHost, in tokens: ChunkSeq[HostToken]) -> ChunkSeq[String] {
+    let mut texts = ChunkSeq::new[String]();
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => texts.push(host.text(t.text)),
+            Option::None => {},
+        }
+    }
+    texts
+}
+
+fn shape_stream(
+    in host: HygieneHost,
+    in tree: ShapeTree,
+    in tokens: ChunkSeq[HostToken],
+) -> Result[Stream, TypedError] {
+    let texts = token_texts(in host, in tokens);
+    let slots = ChunkSeq::new[Stream]();
+    canonical_stream(in tree, in texts, in slots)
+}
+
+// The stream a quotation must expand to: its own tokens, with each slot
+// replaced by the stream of the input it names.
+fn template_stream(
+    in host: HygieneHost,
+    in tree: ShapeTree,
+    in items: ChunkSeq[ExprQuoteItem],
+    in inputs: ChunkSeq[ExprInput],
+) -> Result[Stream, TypedError] {
+    let mut texts = ChunkSeq::new[String]();
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => match item {
+                ExprQuoteItem::ExprGenerated(g) => texts.push(copy_string(in g.text)),
+                ExprQuoteItem::ExprInputSlot(_) => texts.push(String::new()),
+            },
+            Option::None => {},
+        }
+    }
+    let mut slots = ChunkSeq::new[Stream]();
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(input) => {
+                let stream = shape_stream(in host, in input.shape, in input.tokens)?;
+                slots.push(sink stream);
+            },
+            Option::None => {},
+        }
+    }
+    canonical_stream(in tree, in texts, in slots)
+}
+
+// One expression of `source`, as caller syntax for a macro.
+pub fn expr_input(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    span: SourceRange,
+    inout budget: TypedBudget,
+) -> Result[ExprInput, TypedError] {
+    let taken = source_tokens(inout host, in source, span, inout budget)?;
+    let shape = parse_tokens(in host, in taken.tokens, inout budget)?;
+    if shape.has_slot() {
+        return Result::Err(TypedError::TypedSlot);
+    }
+    let SourceTokens { tokens, provenance } = taken;
+    Result::Ok(
+        ExprInput {
+            session: host.session,
+            source_serial: source.serial,
+            source: copy_string(in source.source),
+            tokens,
+            provenance,
+            shape,
+        },
+    )
+}
+
+// Checks a quotation's items and parses them, a slot standing for one value.
+fn template(
+    in items: ChunkSeq[ExprQuoteItem],
+    slots: u64,
+    inout budget: TypedBudget,
+) -> Result[ShapeTree, TypedError] {
+    cap(items.len(), budget.limits.max_output_tokens, in WHAT_QUOTATION_ITEMS)?;
+    let reserved = times(items.len(), ITEM_BYTES, in WHAT_METADATA)?;
+    budget.metadata(reserved)?;
+    let mut bytes: u64 = 0;
+    let mut input = parse_input();
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => match item {
+                ExprQuoteItem::ExprGenerated(g) => {
+                    bytes = add(bytes, g.text.len())?;
+                    cap(bytes, budget.limits.max_output_bytes, in WHAT_OUTPUT_BYTES)?;
+                    let amount = times(g.text.len(), TEXT_WORK, in WHAT_WORK)?;
+                    budget.charge_work(amount)?;
+                    lexical(g.kind, in g.text.as_str())?;
+                    input.push(parse_kind(g.kind), 0, in g.text.as_str());
+                },
+                ExprQuoteItem::ExprInputSlot(slot) => {
+                    if slot >= slots {
+                        return Result::Err(TypedError::TypedSlot);
+                    }
+                    input.push(Kind::Slot, slot, in "");
+                },
+            },
+            Option::None => {},
+        }
+    }
+    parse(in input, inout budget)
+}
+
+// The names bound by the blocks around a template reference.
+struct Locals {
+    names: ChunkSeq[String],
+    count: u64,
+}
+
+impl Locals {
+    fn push(inout self, sink name: String) {
+        if self.count < self.names.len() {
+            self.names.try_set(self.count, sink name);
+        } else {
+            self.names.push(sink name);
+        }
+        self.count = self.count +% 1;
+    }
+
+    fn contains(in self, in name: Str) -> bool {
+        for i in 0..self.count {
+            match self.names.try_get(i) {
+                Option::Some(found) => {
+                    if same_str(in found.as_str(), in name) {
+                        return true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        false
+    }
+}
+
+fn item_text(in items: ChunkSeq[ExprQuoteItem], at: u64) -> Result[String, TypedError] {
+    match items.try_get(at) {
+        Option::Some(item) => match item {
+            ExprQuoteItem::ExprGenerated(g) => Result::Ok(copy_string(in g.text)),
+            ExprQuoteItem::ExprInputSlot(_) => Result::Err(TypedError::TypedSlot),
+        },
+        Option::None => Result::Err(TypedError::TypedSlot),
+    }
+}
+
+// Who a template's global references are looked up for.
+copy struct Definer {
+    module: ScopeId,
+    package: PackageId,
+}
+
+// The one global `name` means in the macro's module, claimed on its first
+// path token.
+fn claim_global(
+    in host: HygieneHost,
+    definer: Definer,
+    in name: Str,
+    inout budget: TypedBudget,
+) -> Result[DefId, TypedError] {
+    budget.charge_work(host.globals.len())?;
+    let mut found: Option[DefId] = Option::None;
+    for i in 0..host.globals.len() {
+        match host.globals.try_get(i) {
+            Option::Some(g) => {
+                let symbol_text = host.text(g.symbol);
+                if g.scopes.contains(definer.module) && same_str(in symbol_text.as_str(), in name) {
+                    if let Option::Some(earlier) = found {
+                        if !def_eq(earlier, g.def) {
+                            return Result::Err(TypedError::TypedCategory);
+                        }
+                    }
+                    match host.registry.validate_claim(definer.package, in name, g.def) {
+                        Result::Ok(_) => {},
+                        Result::Err(e) => return Result::Err(forge_fault(sink e)),
+                    }
+                    found = Option::Some(g.def);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    match found {
+        Option::Some(def) => Result::Ok(def),
+        Option::None => Result::Err(TypedError::TypedCategory),
+    }
+}
+
+fn set_claim(inout items: ChunkSeq[ExprQuoteItem], at: u64, def: DefId) {
+    let mut claimed: Option[GeneratedToken] = Option::None;
+    match items.try_get(at) {
+        Option::Some(item) => match item {
+            ExprQuoteItem::ExprGenerated(g) => {
+                claimed = Option::Some(copy_generated_token(in g));
+            },
+            ExprQuoteItem::ExprInputSlot(_) => {},
+        },
+        Option::None => {},
+    }
+    match claimed {
+        Option::Some(token) => {
+            let mut next = token;
+            next.claimed_def = Option::Some(def);
+            items.try_set(at, ExprQuoteItem::ExprGenerated(next));
+        },
+        Option::None => {},
+    }
+}
+
+// Resolves the globals a template names, in the macro's own module, so that
+// an expansion means what its definer wrote wherever it is used.
+fn walk(
+    in host: HygieneHost,
+    definer: Definer,
+    in tree: ShapeTree,
+    at: u64,
+    inout items: ChunkSeq[ExprQuoteItem],
+    inout locals: Locals,
+    inout budget: TypedBudget,
+) -> Result[(), TypedError] {
+    budget.charge_work(1)?;
+    let node = tree.node(at);
+    match node.kind {
+        ShapeKind::ShapeRef => {
+            let mut name = String::new();
+            for i in 0..node.count {
+                if i != 0 {
+                    name.push_str(in PATH_SEPARATOR);
+                }
+                let part = item_text(in items, tree.link(node, i))?;
+                name.push_str(in part.as_str());
+            }
+            if node.count == 1 && locals.contains(in name.as_str()) {
+                return Result::Ok(());
+            }
+            let def = claim_global(in host, definer, in name.as_str(), inout budget)?;
+            set_claim(inout items, tree.link(node, 0), def);
+        },
+        ShapeKind::ShapeCall => {
+            for i in 0..node.count {
+                walk(
+                    in host,
+                    definer,
+                    in tree,
+                    tree.link(node, i),
+                    inout items,
+                    inout locals,
+                    inout budget
+                )?;
+            }
+        },
+        ShapeKind::ShapeTuple => {
+            for i in 0..node.count {
+                walk(
+                    in host,
+                    definer,
+                    in tree,
+                    tree.link(node, i),
+                    inout items,
+                    inout locals,
+                    inout budget
+                )?;
+            }
+        },
+        ShapeKind::ShapeBlock => {
+            let outer = locals.count;
+            for i in 0..node.count {
+                let statement = tree.node(tree.link(node, i));
+                walk(
+                    in host,
+                    definer,
+                    in tree,
+                    tree.link(statement, 0),
+                    inout items,
+                    inout locals,
+                    inout budget
+                )?;
+                match statement.kind {
+                    ShapeKind::ShapeLet => {
+                        let binder = item_text(in items, statement.token)?;
+                        locals.push(sink binder);
+                    },
+                    _ => {},
+                }
+            }
+            if node.has_tail {
+                walk(
+                    in host,
+                    definer,
+                    in tree,
+                    tree.link(node, node.count),
+                    inout items,
+                    inout locals,
+                    inout budget
+                )?;
+            }
+            locals.count = outer;
+        },
+        _ => {},
+    }
+    Result::Ok(())
+}
+
+fn pre_resolve(
+    inout host: HygieneHost,
+    macro_def: DefId,
+    in tree: ShapeTree,
+    inout items: ChunkSeq[ExprQuoteItem],
+    inout budget: TypedBudget,
+) -> Result[(), TypedError] {
+    match host.registry.kind_of(macro_def) {
+        Option::None => {
+            return Result::Err(TypedError::TypedForge(ForgeError::UnknownDefinition(macro_def)));
+        },
+        Option::Some(kind) => {
+            if !def_kind_eq(kind, DefKind::Macro) {
+                return Result::Err(TypedError::TypedForge(ForgeError::NotAMacro(macro_def)));
+            }
+        },
+    }
+    let package = macro_def.package;
+    let module = module_scope_of(inout host, package)?;
+    let mut locals = Locals { names: ChunkSeq::new[String](), count: 0 };
+    walk(
+        in host,
+        Definer { module, package },
+        in tree,
+        tree.root,
+        inout items,
+        inout locals,
+        inout budget
+    )
+}
+
+fn name_position(in names: ChunkSeq[String], in name: Str) -> Option[u64] {
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(found) => {
+                if same_str(in found.as_str(), in name) {
+                    return Option::Some(i);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+// Compiles the quotation at `span` of a macro's source. `parameters` are the
+// ranges of the macro's parameter names; `$name` in the quotation stands for
+// the input in that position.
+pub fn expr_quotation(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    macro_def: DefId,
+    span: SourceRange,
+    in parameters: ChunkSeq[SourceRange],
+    inout budget: TypedBudget,
+) -> Result[ExprQuotation, TypedError] {
+    if source.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    let reserved = times(source.tokens.len(), SOURCE_TOKEN_BYTES, in WHAT_METADATA)?;
+    budget.metadata(reserved)?;
+    cap(parameters.len(), budget.limits.max_slots, in WHAT_SLOTS)?;
+    budget.metadata(reserved)?;
+    let selected = source_range(in source, span)?;
+    let amount = times(selected.len(), ITEM_BYTES, in WHAT_METADATA)?;
+    budget.metadata(amount)?;
+    let mut names = ChunkSeq::new[String]();
+    for i in 0..parameters.len() {
+        let p = parameters.try_get(i).unwrap_or(span);
+        if !in_source(in source.source, p) {
+            return Result::Err(TypedError::TypedInvalidSpan);
+        }
+        let name = piece(in source.source, p);
+        lexical(TokenKind::Ident, in name.as_str())?;
+        if let Option::Some(_) = name_position(in names, in name.as_str()) {
+            return Result::Err(TypedError::TypedSlot);
+        }
+        names.push(sink name);
+    }
+    let mut items = ChunkSeq::new[ExprQuoteItem]();
+    let mut i: u64 = 0;
+    while i < selected.len() {
+        let t = token_at(in selected, i);
+        let text = piece(in source.source, SourceRange { start: t.start, end: t.end });
+        if same_str(in text.as_str(), in SIGIL) {
+            i = i +% 1;
+            if i >= selected.len() {
+                return Result::Err(TypedError::TypedSlot);
+            }
+            let next = token_at(in selected, i);
+            let name = piece(in source.source, SourceRange { start: next.start, end: next.end });
+            match name_position(in names, in name.as_str()) {
+                Option::Some(slot) => items.push(ExprQuoteItem::ExprInputSlot(slot)),
+                Option::None => return Result::Err(TypedError::TypedSlot),
+            }
+        } else {
+            let kind = mapped(t.class)?;
+            lexical(kind, in text.as_str())?;
+            items.push(expr_generated(kind, in text.as_str()));
+        }
+        i = i +% 1;
+    }
+    let tree = template(in items, parameters.len(), inout budget)?;
+    pre_resolve(inout host, macro_def, in tree, inout items, inout budget)?;
+    Result::Ok(ExprQuotation { items })
+}
+
+// Checks, before a component is dispatched, that the inputs come from
+// `source` and that `source` is the package whose ceiling applies at `site`.
+pub fn validate_invocation(
+    in source: ExprSource,
+    in host: HygieneHost,
+    site: InvocationSite,
+    in inputs: ChunkSeq[ExprInput],
+) -> Result[(), TypedError] {
+    if source.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    let caller = match site {
+        InvocationSite::InSource(package) => package,
+        InvocationSite::InExpansion(parent) => match host.expansion(parent) {
+            Result::Ok(record) => record.root_caller,
+            Result::Err(e) => return Result::Err(forge_fault(sink e)),
+        },
+    };
+    let mut same = source.package.index == caller.index;
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(input) => {
+                if input.source_serial != source.serial || input.session != source.session {
+                    same = false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if !same {
+        return Result::Err(TypedError::TypedSourceMismatch);
+    }
+    Result::Ok(())
+}
+
+pub fn begin_expr_expansion(
+    inout host: HygieneHost,
+    macro_def: DefId,
+    site: InvocationSite,
+    sink inputs: ChunkSeq[ExprInput],
+    inout budget: TypedBudget,
+) -> Result[ExprExpansion, TypedError] {
+    cap(inputs.len(), budget.limits.max_slots, in WHAT_SLOTS)?;
+    let mut count: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut scopes: u64 = 0;
+    let mut serial: Option[u64] = Option::None;
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(input) => {
+                if input.session != host.session {
+                    return Result::Err(TypedError::TypedForeign);
+                }
+                match serial {
+                    Option::Some(first) => {
+                        if first != input.source_serial {
+                            return Result::Err(TypedError::TypedSourceMismatch);
+                        }
+                    },
+                    Option::None => {
+                        serial = Option::Some(input.source_serial);
+                    },
+                }
+                count = add(count, input.tokens.len())?;
+                let found = token_cost(in host, in input.tokens)?;
+                bytes = add(bytes, found.bytes)?;
+                scopes = add(scopes, found.scopes)?;
+            },
+            Option::None => {},
+        }
+    }
+    cap(count, budget.limits.max_input_tokens, in WHAT_INPUT_TOKENS)?;
+    cap(bytes, budget.limits.max_input_bytes, in WHAT_INPUT_BYTES)?;
+    check_cost(count, bytes, scopes, inout budget)?;
+    budget.charge_work(host.state_count())?;
+    let mut args = ChunkSeq::new[TokenList]();
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(input) => {
+                let mut tokens = ChunkSeq::new[HostToken]();
+                append_host_tokens(inout tokens, in input.tokens);
+                args.push(TokenList { tokens });
+            },
+            Option::None => {},
+        }
+    }
+    let begun = match host.begin_expansion(macro_def, site, in args) {
+        Result::Ok(found) => found,
+        Result::Err(e) => return Result::Err(forge_fault(sink e)),
+    };
+    let id = begun.id;
+    match host.typed_bind(id) {
+        Result::Ok(_) => {},
+        Result::Err(e) => return Result::Err(forge_fault(sink e)),
+    }
+    let mut splices = ChunkSeq::new[SpliceHandle]();
+    splices.extend(in begun.splices.as_slice());
+    Result::Ok(
+        ExprExpansion { session: host.session, id, splices, inputs, source_serial: serial },
+    )
+}
+
+pub fn abandon_expr(
+    inout host: HygieneHost,
+    sink expansion: ExprExpansion,
+) -> Result[(), TypedError] {
+    if expansion.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    match host.abandon(expansion.id) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(forge_fault(sink e)),
+    }
+}
+
+// The size a quotation expands to, each splice grouped in parentheses.
+fn expansion_size(
+    in host: HygieneHost,
+    in expansion: ExprExpansion,
+    in items: ChunkSeq[ExprQuoteItem],
+    inout budget: TypedBudget,
+) -> Result[(), TypedError] {
+    let mut n: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut scopes: u64 = 0;
+    let mut occurrences: u64 = 0;
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => match item {
+                ExprQuoteItem::ExprGenerated(g) => {
+                    n = add(n, 1)?;
+                    bytes = add(bytes, g.text.len())?;
+                    scopes = add(scopes, GENERATED_SCOPES)?;
+                },
+                ExprQuoteItem::ExprInputSlot(slot) => {
+                    occurrences = add(occurrences, 1)?;
+                    cap(occurrences, budget.limits.max_slot_occurrences, in WHAT_SLOT_OCCURRENCES)?;
+                    match expansion.inputs.try_get(slot) {
+                        Option::Some(input) => {
+                            let found = token_cost(in host, in input.tokens)?;
+                            let grouped = add(input.tokens.len(), GROUP_TOKENS)?;
+                            n = add(n, grouped)?;
+                            let grouped_bytes = add(found.bytes, GROUP_BYTES)?;
+                            bytes = add(bytes, grouped_bytes)?;
+                            let grouped_scopes = add(found.scopes, GROUP_SCOPES)?;
+                            scopes = add(scopes, grouped_scopes)?;
+                        },
+                        Option::None => return Result::Err(TypedError::TypedSlot),
+                    }
+                },
+            },
+            Option::None => {},
+        }
+    }
+    check_cost(n, bytes, scopes, inout budget)
+}
+
+// A quotation and the provenance of every token it expands to.
+struct Assembly {
+    quotation: Quotation,
+    provenance: ChunkSeq[TokenProvenance],
+}
+
+impl Assembly {
+    fn group(inout self, id: ExpansionId, kind: TokenKind, in text: Str) {
+        self.quotation.push_token(generated_token(kind, in text));
+        self.provenance.push(TokenProvenance::GeneratedBy(id, Option::None));
+    }
+}
+
+fn assemble(
+    in expansion: ExprExpansion,
+    in items: ChunkSeq[ExprQuoteItem],
+) -> Result[Assembly, TypedError] {
+    let mut r = Assembly {
+        quotation: quotation_new(),
+        provenance: ChunkSeq::new[TokenProvenance](),
+    };
+    let id = expansion.id;
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => match item {
+                ExprQuoteItem::ExprGenerated(g) => {
+                    r.quotation.push_token(copy_generated_token(in g));
+                    r.provenance.push(TokenProvenance::GeneratedBy(id, g.reported_span));
+                },
+                ExprQuoteItem::ExprInputSlot(slot) => {
+                    let handle = match expansion.splices.try_get(slot) {
+                        Option::Some(found) => found,
+                        Option::None => return Result::Err(TypedError::TypedSlot),
+                    };
+                    r.group(id, TokenKind::Open(Delim::Paren), in OPEN_GROUP);
+                    r.quotation.push_splice(handle);
+                    match expansion.inputs.try_get(slot) {
+                        Option::Some(input) => r.provenance.extend(in input.provenance.as_slice()),
+                        Option::None => return Result::Err(TypedError::TypedSlot),
+                    }
+                    r.group(id, TokenKind::Close(Delim::Paren), in CLOSE_GROUP);
+                },
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(r)
+}
+
+fn finish_inner(
+    inout host: HygieneHost,
+    in expansion: ExprExpansion,
+    in items: ChunkSeq[ExprQuoteItem],
+    inout budget: TypedBudget,
+) -> Result[ExpandedExpr, TypedError] {
+    let tree = template(in items, expansion.inputs.len(), inout budget)?;
+    expansion_size(in host, in expansion, in items, inout budget)?;
+    let expected = template_stream(in host, in tree, in items, in expansion.inputs)?;
+    let Assembly { quotation, provenance } = assemble(in expansion, in items)?;
+    let tokens = match host.finish_quotation(expansion.id, in quotation) {
+        Result::Ok(found) => found,
+        Result::Err(e) => return Result::Err(forge_fault(sink e)),
+    };
+    let shape = parse_tokens(in host, in tokens, inout budget)?;
+    if shape.has_slot() {
+        return Result::Err(TypedError::TypedSlot);
+    }
+    let actual = shape_stream(in host, in shape, in tokens)?;
+    if !same_stream(in actual, in expected) {
+        return Result::Err(TypedError::TypedStructural);
+    }
+    Result::Ok(
+        ExpandedExpr {
+            session: host.session,
+            source_serial: expansion.source_serial,
+            tokens,
+            provenance,
+            shape,
+        },
+    )
+}
+
+// Expands an open typed expansion with `items`. The expansion is retired if
+// the output fails any check.
+pub fn finish_expr(
+    inout host: HygieneHost,
+    sink expansion: ExprExpansion,
+    in items: ChunkSeq[ExprQuoteItem],
+    inout budget: TypedBudget,
+) -> Result[ExpandedExpr, TypedError] {
+    if expansion.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    let id = expansion.id;
+    match finish_inner(inout host, in expansion, in items, inout budget) {
+        Result::Ok(expanded) => Result::Ok(expanded),
+        Result::Err(e) => {
+            match host.reject_expr(id) {
+                Result::Ok(_) => Result::Err(e),
+                Result::Err(fault) => Result::Err(forge_fault(sink fault)),
+            }
+        },
+    }
+}

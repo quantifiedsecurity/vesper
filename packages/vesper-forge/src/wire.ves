@@ -1,0 +1,1068 @@
+// The versioned JSON forms of the trusted inputs and of the audit: the definition
+// registry, the authority graph, macro policies, caller ceilings and authority
+// audits. Fields are written in a fixed order, and every collection that has no
+// meaningful order is written ascending, so equal values have equal bytes.
+// Reading refuses unknown, missing and repeated fields.
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    failed,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    u64_value,
+    unique_field,
+};
+use self::authority::{
+    AUTHORITY_SCHEMA_VERSION,
+    Authority,
+    AuthorityArg,
+    AuthorityGraph,
+    AuthorityNode,
+    AuthoritySet,
+    EffectId,
+    GraphEdge,
+    HandlerRule,
+    authority,
+    authority_graph,
+    authority_node,
+    authority_set,
+    effect_id,
+};
+use self::error::ForgeError;
+use self::gate::{
+    AuthorityAudit,
+    AuthorityGrant,
+    CallerCeiling,
+    MacroPolicy,
+    OperationAudit,
+    PolicyStamp,
+};
+use self::identity::{ExpansionId, IdentityLimits};
+use self::registry::{
+    DefId,
+    DefInfo,
+    DefKind,
+    DefinitionRegistry,
+    PackageId,
+    PackageInfo,
+    REGISTRY_SCHEMA_VERSION,
+    Visibility,
+    add_dependency,
+    def_id,
+    def_info,
+    package_info,
+    registry_new,
+};
+use self::resolution::OperationKind;
+use self::text::{owned, same_str};
+use self::token::QuoteLimits;
+
+const WHAT_REGISTRY: Str = "definition registry";
+const WHAT_GRAPH: Str = "authority graph";
+const WHAT_POLICY: Str = "macro policy";
+const WHAT_CEILING: Str = "caller ceiling";
+const WHAT_AUDIT: Str = "authority audit";
+// The largest value of a field that holds 32 bits.
+const LIMIT_32: u64 = 4294967295;
+
+// ----- writing ----------------------------------------------------------------
+
+fn separate(inout w: ChunkSeq[u8], i: u64) {
+    if i > 0 {
+        put(inout w, ",");
+    }
+}
+
+pub fn put_text(inout w: ChunkSeq[u8], in s: String) {
+    put_string(inout w, in s.as_bytes());
+}
+
+fn text_of(in bytes: ChunkSeq[u8]) -> String {
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+pub fn put_def(inout w: ChunkSeq[u8], d: DefId) {
+    put(inout w, "{\"package\":");
+    put_u64(inout w, d.package.index);
+    put(inout w, ",\"item\":");
+    put_u64(inout w, d.item);
+    put(inout w, "}");
+}
+
+fn put_expansion(inout w: ChunkSeq[u8], x: ExpansionId) {
+    put(inout w, "{\"session\":");
+    put_u64(inout w, x.session);
+    put(inout w, ",\"index\":");
+    put_u64(inout w, x.index);
+    put(inout w, "}");
+}
+
+fn put_visibility(inout w: ChunkSeq[u8], v: Visibility) {
+    match v {
+        Visibility::Exported => put(inout w, "\"Public\""),
+        Visibility::PackageOnly => put(inout w, "\"Package\""),
+    }
+}
+
+fn put_def_kind(inout w: ChunkSeq[u8], k: DefKind) {
+    match k {
+        DefKind::Function => put(inout w, "\"Function\""),
+        DefKind::Effect => put(inout w, "\"Effect\""),
+        DefKind::EffectOp => put(inout w, "\"EffectOp\""),
+        DefKind::Handler => put(inout w, "\"Handler\""),
+        DefKind::Macro => put(inout w, "\"Macro\""),
+    }
+}
+
+fn put_package(inout w: ChunkSeq[u8], in info: PackageInfo) {
+    put(inout w, "{\"id\":");
+    put_u64(inout w, info.id.index);
+    put(inout w, ",\"name\":");
+    put_text(inout w, in info.name);
+    put(inout w, ",\"dependencies\":[");
+    let mut i: u64 = 0;
+    for dep in info.dependencies.as_slice() {
+        separate(inout w, i);
+        put_u64(inout w, dep.index);
+        i = i +% 1;
+    }
+    put(inout w, "]}");
+}
+
+fn put_definition(inout w: ChunkSeq[u8], in info: DefInfo) {
+    put(inout w, "{\"id\":");
+    put_def(inout w, info.id);
+    put(inout w, ",\"path\":");
+    put_text(inout w, in info.path);
+    put(inout w, ",\"kind\":");
+    put_def_kind(inout w, info.kind);
+    put(inout w, ",\"visibility\":");
+    put_visibility(inout w, info.visibility);
+    put(inout w, "}");
+}
+
+pub fn put_registry(inout w: ChunkSeq[u8], in r: DefinitionRegistry) {
+    put(inout w, "{\"schema_version\":");
+    put_u64(inout w, REGISTRY_SCHEMA_VERSION);
+    put(inout w, ",\"packages\":[");
+    for i in 0..r.package_count() {
+        separate(inout w, i);
+        match r.package_at(i) {
+            Option::Some(at) => match r.package_list.try_get(at) {
+                Option::Some(info) => put_package(inout w, in info),
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    put(inout w, "],\"definitions\":[");
+    for i in 0..r.definition_count() {
+        separate(inout w, i);
+        match r.definition_at(i) {
+            Option::Some(at) => match r.def_list.try_get(at) {
+                Option::Some(info) => put_definition(inout w, in info),
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    put(inout w, "]}");
+}
+
+fn put_effect(inout w: ChunkSeq[u8], in e: EffectId) {
+    put(inout w, "{\"package\":");
+    put_u64(inout w, e.package.index);
+    put(inout w, ",\"name\":");
+    put_text(inout w, in e.name);
+    put(inout w, "}");
+}
+
+fn put_arg(inout w: ChunkSeq[u8], in a: AuthorityArg) {
+    match a {
+        AuthorityArg::ArgDef(d) => {
+            put(inout w, "{\"Def\":");
+            put_def(inout w, d);
+            put(inout w, "}");
+        },
+        AuthorityArg::ArgText(s) => {
+            put(inout w, "{\"Text\":");
+            put_text(inout w, in s);
+            put(inout w, "}");
+        },
+        AuthorityArg::ArgInt(n) => {
+            put(inout w, "{\"Int\":");
+            put_u64(inout w, n);
+            put(inout w, "}");
+        },
+    }
+}
+
+pub fn put_authority(inout w: ChunkSeq[u8], in a: Authority) {
+    put(inout w, "{\"effect\":");
+    put_effect(inout w, in a.id);
+    put(inout w, ",\"args\":[");
+    let mut i: u64 = 0;
+    for arg in a.args.as_slice() {
+        separate(inout w, i);
+        put_arg(inout w, in arg);
+        i = i +% 1;
+    }
+    put(inout w, "]}");
+}
+
+fn put_authority_set(inout w: ChunkSeq[u8], in set: AuthoritySet) {
+    put(inout w, "[");
+    for i in 0..set.len() {
+        separate(inout w, i);
+        match set.items.try_get(set.at(i)) {
+            Option::Some(a) => put_authority(inout w, in a),
+            Option::None => {},
+        }
+    }
+    put(inout w, "]");
+}
+
+fn put_edge(inout w: ChunkSeq[u8], in e: GraphEdge) {
+    match e {
+        GraphEdge::EdgeCall(d) => {
+            put(inout w, "{\"Call\":");
+            put_def(inout w, d);
+            put(inout w, "}");
+        },
+        GraphEdge::EdgeHandler(on, handler) => {
+            put(inout w, "{\"Handler\":{\"effect\":");
+            put_def(inout w, on);
+            put(inout w, ",\"handler\":");
+            put_def(inout w, handler);
+            put(inout w, "}}");
+        },
+        GraphEdge::EdgeUnresolved(note) => {
+            put(inout w, "{\"Unresolved\":{\"note\":");
+            put_text(inout w, in note);
+            put(inout w, "}}");
+        },
+    }
+}
+
+fn put_node(inout w: ChunkSeq[u8], in n: AuthorityNode) {
+    put(inout w, "{\"def\":");
+    put_def(inout w, n.def);
+    put(inout w, ",\"direct\":");
+    put_authority_set(inout w, in n.direct);
+    put(inout w, ",\"residual_row\":[");
+    for i in 0..n.residual_order.len() {
+        separate(inout w, i);
+        match n.residual_row.try_get(n.residual_order.try_get(i).unwrap_or(0)) {
+            Option::Some(e) => put_effect(inout w, in e),
+            Option::None => {},
+        }
+    }
+    put(inout w, "],\"edges\":[");
+    let mut i: u64 = 0;
+    for e in n.edges.as_slice() {
+        separate(inout w, i);
+        put_edge(inout w, in e);
+        i = i +% 1;
+    }
+    put(inout w, "]}");
+}
+
+fn put_rule(inout w: ChunkSeq[u8], in r: HandlerRule) {
+    put(inout w, "{\"effect\":");
+    put_def(inout w, r.on);
+    put(inout w, ",\"requires\":");
+    put_authority_set(inout w, in r.needs);
+    put(inout w, "}");
+}
+
+pub fn put_graph(inout w: ChunkSeq[u8], in g: AuthorityGraph) {
+    put(inout w, "{\"schema_version\":");
+    put_u64(inout w, AUTHORITY_SCHEMA_VERSION);
+    put(inout w, ",\"graph_version\":");
+    put_text(inout w, in g.graph_version);
+    put(inout w, ",\"nodes\":[");
+    for i in 0..g.node_index.len() {
+        separate(inout w, i);
+        match g.node_index.at_rank(i) {
+            Option::Some(at) => match g.nodes.try_get(at) {
+                Option::Some(n) => put_node(inout w, in n),
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    put(inout w, "],\"handler_rules\":[");
+    for i in 0..g.rule_index.len() {
+        separate(inout w, i);
+        match g.rule_index.at_rank(i) {
+            Option::Some(at) => match g.rules.try_get(at) {
+                Option::Some(r) => put_rule(inout w, in r),
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    put(inout w, "]}");
+}
+
+fn put_grants(inout w: ChunkSeq[u8], in grants: ChunkSeq[AuthorityGrant]) {
+    put(inout w, "[");
+    for i in 0..grants.len() {
+        separate(inout w, i);
+        match grants.try_get(i) {
+            Option::Some(g) => put_grant(inout w, in g),
+            Option::None => {},
+        }
+    }
+    put(inout w, "]");
+}
+
+fn put_grant(inout w: ChunkSeq[u8], in g: AuthorityGrant) {
+    match g {
+        AuthorityGrant::GrantExact(a) => {
+            put(inout w, "{\"Exact\":");
+            put_authority(inout w, in a);
+            put(inout w, "}");
+        },
+        AuthorityGrant::GrantAnyArguments(e) => {
+            put(inout w, "{\"AnyArguments\":");
+            put_effect(inout w, in e);
+            put(inout w, "}");
+        },
+    }
+}
+
+pub fn put_macro_policy(inout w: ChunkSeq[u8], in p: MacroPolicy) {
+    put(inout w, "{\"schema_version\":");
+    put_u64(inout w, AUTHORITY_SCHEMA_VERSION);
+    put(inout w, ",\"macro_def\":");
+    put_def(inout w, p.macro_def);
+    put(inout w, ",\"version\":");
+    put_u64(inout w, p.version);
+    put(inout w, ",\"emits\":");
+    put_grants(inout w, in p.emits);
+    put(inout w, "}");
+}
+
+pub fn put_ceiling(inout w: ChunkSeq[u8], in c: CallerCeiling) {
+    put(inout w, "{\"schema_version\":");
+    put_u64(inout w, AUTHORITY_SCHEMA_VERSION);
+    put(inout w, ",\"package\":");
+    put_u64(inout w, c.package.index);
+    put(inout w, ",\"version\":");
+    put_u64(inout w, c.version);
+    put(inout w, ",\"grants\":");
+    put_grants(inout w, in c.grants);
+    put(inout w, "}");
+}
+
+pub fn put_identity_limits(inout w: ChunkSeq[u8], limits: IdentityLimits) {
+    put(inout w, "{\"max_scopes\":");
+    put_u64(inout w, limits.max_scopes);
+    put(inout w, ",\"max_expansions\":");
+    put_u64(inout w, limits.max_expansions);
+    put(inout w, ",\"max_splices\":");
+    put_u64(inout w, limits.max_splices);
+    put(inout w, ",\"max_binders\":");
+    put_u64(inout w, limits.max_binders);
+    put(inout w, ",\"max_symbols\":");
+    put_u64(inout w, limits.max_symbols);
+    put(inout w, "}");
+}
+
+pub fn put_quote_limits(inout w: ChunkSeq[u8], limits: QuoteLimits) {
+    put(inout w, "{\"max_items\":");
+    put_u64(inout w, limits.max_items);
+    put(inout w, ",\"max_output_tokens\":");
+    put_u64(inout w, limits.max_output_tokens);
+    put(inout w, ",\"max_text_bytes\":");
+    put_u64(inout w, limits.max_text_bytes);
+    put(inout w, ",\"max_splices\":");
+    put_u64(inout w, limits.max_splices);
+    put(inout w, ",\"max_depth\":");
+    put_u64(inout w, limits.max_depth);
+    put(inout w, "}");
+}
+
+fn put_operation(inout w: ChunkSeq[u8], op: OperationKind) {
+    match op {
+        OperationKind::UseDef(d) => {
+            put(inout w, "{\"Use\":{\"def\":");
+            put_def(inout w, d);
+            put(inout w, "}}");
+        },
+        OperationKind::HandleWith(on, handler) => {
+            put(inout w, "{\"Handler\":{\"effect\":");
+            put_def(inout w, on);
+            put(inout w, ",\"handler\":");
+            put_def(inout w, handler);
+            put(inout w, "}}");
+        },
+        OperationKind::IndirectCall => put(inout w, "\"IndirectCall\""),
+    }
+}
+
+fn put_stamp(inout w: ChunkSeq[u8], s: PolicyStamp) {
+    put(inout w, "{\"expansion\":");
+    put_expansion(inout w, s.expansion);
+    put(inout w, ",\"macro_def\":");
+    put_def(inout w, s.macro_def);
+    put(inout w, ",\"macro_policy_version\":");
+    put_u64(inout w, s.macro_policy_version);
+    put(inout w, ",\"caller\":");
+    put_u64(inout w, s.caller.index);
+    put(inout w, ",\"caller_ceiling_version\":");
+    put_u64(inout w, s.caller_ceiling_version);
+    put(inout w, "}");
+}
+
+fn put_operation_audit(inout w: ChunkSeq[u8], in a: OperationAudit) {
+    put(inout w, "{\"token\":");
+    put_u64(inout w, a.token);
+    put(inout w, ",\"operation\":");
+    put_operation(inout w, a.operation);
+    put(inout w, ",\"expansions\":[");
+    let mut i: u64 = 0;
+    for x in a.expansions.as_slice() {
+        separate(inout w, i);
+        put_expansion(inout w, x);
+        i = i +% 1;
+    }
+    put(inout w, "],\"requirements\":[");
+    for k in 0..a.requirements.len() {
+        separate(inout w, k);
+        match a.requirements.try_get(k) {
+            Option::Some(r) => put_authority(inout w, in r),
+            Option::None => {},
+        }
+    }
+    put(inout w, "]}");
+}
+
+// The canonical JSON of an audit.
+pub fn audit_to_json(in a: AuthorityAudit) -> String {
+    let mut w = ChunkSeq::new[u8]();
+    put(inout w, "{\"schema_version\":");
+    put_u64(inout w, a.schema_version);
+    put(inout w, ",\"session\":");
+    put_u64(inout w, a.session);
+    put(inout w, ",\"graph_version\":");
+    put_text(inout w, in a.graph_version);
+    put(inout w, ",\"policies\":[");
+    let mut i: u64 = 0;
+    for s in a.policies.as_slice() {
+        separate(inout w, i);
+        put_stamp(inout w, s);
+        i = i +% 1;
+    }
+    put(inout w, "],\"operations\":[");
+    for k in 0..a.operations.len() {
+        separate(inout w, k);
+        match a.operations.try_get(k) {
+            Option::Some(o) => put_operation_audit(inout w, in o),
+            Option::None => {},
+        }
+    }
+    put(inout w, "],\"source_operations\":[");
+    let mut j: u64 = 0;
+    for op in a.source_operations.as_slice() {
+        separate(inout w, j);
+        put_operation(inout w, op);
+        j = j +% 1;
+    }
+    put(inout w, "]}");
+    text_of(in w)
+}
+
+pub fn registry_to_json(in r: DefinitionRegistry) -> String {
+    let mut w = ChunkSeq::new[u8]();
+    put_registry(inout w, in r);
+    text_of(in w)
+}
+
+pub fn graph_to_json(in g: AuthorityGraph) -> String {
+    let mut w = ChunkSeq::new[u8]();
+    put_graph(inout w, in g);
+    text_of(in w)
+}
+
+pub fn macro_policy_to_json(in p: MacroPolicy) -> String {
+    let mut w = ChunkSeq::new[u8]();
+    put_macro_policy(inout w, in p);
+    text_of(in w)
+}
+
+pub fn ceiling_to_json(in c: CallerCeiling) -> String {
+    let mut w = ChunkSeq::new[u8]();
+    put_ceiling(inout w, in c);
+    text_of(in w)
+}
+
+// ----- reading ----------------------------------------------------------------
+
+// A parsed document and the first thing wrong with it.
+struct Reader {
+    doc: Doc,
+    problem: String,
+}
+
+fn reader(in json: String) -> Reader {
+    let doc = parse(in json.as_bytes());
+    let mut r = Reader { doc, problem: String::new() };
+    if failed(in r.doc) {
+        r.problem.push_str(in "malformed JSON");
+    }
+    r
+}
+
+impl Reader {
+    fn fail(inout self, in why: Str) {
+        if self.problem.len() == 0 {
+            self.problem.push_str(in why);
+        }
+    }
+
+    fn ok(in self) -> bool {
+        self.problem.len() == 0
+    }
+
+    // Requires `node` to be an object with exactly `count` members.
+    fn object(inout self, node: u64, count: u64) {
+        if kind(in self.doc, node) != OBJECT || entries(in self.doc, node) != count {
+            self.fail("unexpected object shape");
+        }
+    }
+
+    // The member `name` of the object `node`, which must occur once.
+    fn member(inout self, node: u64, in name: Str) -> u64 {
+        let found = unique_field(in self.doc, node, in name);
+        if found == NONE {
+            self.fail("missing or repeated field");
+        }
+        found
+    }
+
+    fn number(inout self, node: u64) -> u64 {
+        match u64_value(in self.doc, node) {
+            Option::Some(n) => n,
+            Option::None => {
+                self.fail("expected an unsigned integer");
+                0
+            },
+        }
+    }
+
+    fn small(inout self, node: u64) -> u64 {
+        let n = self.number(node);
+        if n > LIMIT_32 {
+            self.fail("integer out of range");
+            return 0;
+        }
+        n
+    }
+
+    fn string(inout self, node: u64) -> String {
+        if kind(in self.doc, node) != STRING {
+            self.fail("expected a string");
+            return String::new();
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        put_str_of(inout bytes, in self.doc, node);
+        text_of(in bytes)
+    }
+
+    fn is_string(in self, node: u64, in expected: Str) -> bool {
+        if kind(in self.doc, node) != STRING {
+            return false;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        put_str_of(inout bytes, in self.doc, node);
+        let text = text_of(in bytes);
+        same_str(in text.as_str(), in expected)
+    }
+
+    // The number of items of the array `node`.
+    fn array(inout self, node: u64) -> u64 {
+        if kind(in self.doc, node) != ARRAY {
+            self.fail("expected an array");
+            return 0;
+        }
+        items(in self.doc, node)
+    }
+
+    fn element(in self, node: u64, i: u64) -> u64 {
+        item(in self.doc, node, i)
+    }
+
+    fn def(inout self, node: u64) -> DefId {
+        self.object(node, 2);
+        let package = self.member(node, "package");
+        let item_node = self.member(node, "item");
+        let p = self.small(package);
+        let t = self.small(item_node);
+        def_id(p, t)
+    }
+
+    fn expansion(inout self, node: u64) -> ExpansionId {
+        self.object(node, 2);
+        let session = self.member(node, "session");
+        let index = self.member(node, "index");
+        let s = self.number(session);
+        let i = self.small(index);
+        ExpansionId { session: s, index: i }
+    }
+
+    fn effect(inout self, node: u64) -> EffectId {
+        self.object(node, 2);
+        let package = self.member(node, "package");
+        let name = self.member(node, "name");
+        let p = self.small(package);
+        let text = self.string(name);
+        effect_id(PackageId { index: p }, in text.as_str())
+    }
+
+    // The single variant of the externally tagged enum `node`: whether it is
+    // `name`, and its value.
+    fn variant(in self, node: u64, in name: Str) -> u64 {
+        if kind(in self.doc, node) != OBJECT || entries(in self.doc, node) != 1 {
+            return NONE;
+        }
+        unique_field(in self.doc, node, in name)
+    }
+
+    fn argument(inout self, node: u64) -> AuthorityArg {
+        let as_def = self.variant(node, "Def");
+        if as_def != NONE {
+            return AuthorityArg::ArgDef(self.def(as_def));
+        }
+        let as_text = self.variant(node, "Text");
+        if as_text != NONE {
+            return AuthorityArg::ArgText(self.string(as_text));
+        }
+        let as_int = self.variant(node, "Int");
+        if as_int != NONE {
+            return AuthorityArg::ArgInt(self.number(as_int));
+        }
+        self.fail("unknown authority argument");
+        AuthorityArg::ArgInt(0)
+    }
+
+    fn authority_value(inout self, node: u64) -> Authority {
+        self.object(node, 2);
+        let effect_node = self.member(node, "effect");
+        let args = self.member(node, "args");
+        let mut r = authority(self.effect(effect_node));
+        for i in 0..self.array(args) {
+            let element = self.element(args, i);
+            let arg = self.argument(element);
+            r.args.push(sink arg);
+        }
+        r
+    }
+
+    fn authorities(inout self, node: u64) -> AuthoritySet {
+        let mut set = authority_set();
+        for i in 0..self.array(node) {
+            let element = self.element(node, i);
+            let a = self.authority_value(element);
+            set.insert(sink a);
+        }
+        set
+    }
+
+    fn operation(inout self, node: u64) -> OperationKind {
+        if self.is_string(node, "IndirectCall") {
+            return OperationKind::IndirectCall;
+        }
+        let used = self.variant(node, "Use");
+        if used != NONE {
+            self.object(used, 1);
+            let target = self.member(used, "def");
+            return OperationKind::UseDef(self.def(target));
+        }
+        let handled = self.variant(node, "Handler");
+        if handled != NONE {
+            self.object(handled, 2);
+            let on = self.member(handled, "effect");
+            let handler = self.member(handled, "handler");
+            let first = self.def(on);
+            let second = self.def(handler);
+            return OperationKind::HandleWith(first, second);
+        }
+        self.fail("unknown operation");
+        OperationKind::IndirectCall
+    }
+
+    fn package(inout self, node: u64) -> PackageInfo {
+        self.object(node, 3);
+        let id = self.member(node, "id");
+        let name = self.member(node, "name");
+        let dependencies = self.member(node, "dependencies");
+        let index = self.small(id);
+        let text = self.string(name);
+        let mut info = package_info(PackageId { index }, in text.as_str());
+        for i in 0..self.array(dependencies) {
+            let element = self.element(dependencies, i);
+            let dep = self.small(element);
+            add_dependency(inout info, PackageId { index: dep });
+        }
+        info
+    }
+
+    fn visibility(inout self, node: u64) -> Visibility {
+        if self.is_string(node, "Public") {
+            return Visibility::Exported;
+        }
+        if !self.is_string(node, "Package") {
+            self.fail("unknown visibility");
+        }
+        Visibility::PackageOnly
+    }
+
+    fn def_kind(inout self, node: u64) -> DefKind {
+        if self.is_string(node, "Function") {
+            return DefKind::Function;
+        }
+        if self.is_string(node, "Effect") {
+            return DefKind::Effect;
+        }
+        if self.is_string(node, "EffectOp") {
+            return DefKind::EffectOp;
+        }
+        if self.is_string(node, "Handler") {
+            return DefKind::Handler;
+        }
+        if !self.is_string(node, "Macro") {
+            self.fail("unknown definition kind");
+        }
+        DefKind::Macro
+    }
+
+    fn definition(inout self, node: u64) -> DefInfo {
+        self.object(node, 4);
+        let id = self.member(node, "id");
+        let path = self.member(node, "path");
+        let kind_node = self.member(node, "kind");
+        let visibility_node = self.member(node, "visibility");
+        let target = self.def(id);
+        let text = self.string(path);
+        let def_kind = self.def_kind(kind_node);
+        let visibility = self.visibility(visibility_node);
+        def_info(target, in text.as_str(), def_kind, visibility)
+    }
+
+    fn edge(inout self, node: u64) -> GraphEdge {
+        let call = self.variant(node, "Call");
+        if call != NONE {
+            return GraphEdge::EdgeCall(self.def(call));
+        }
+        let handled = self.variant(node, "Handler");
+        if handled != NONE {
+            self.object(handled, 2);
+            let on = self.member(handled, "effect");
+            let handler = self.member(handled, "handler");
+            let first = self.def(on);
+            let second = self.def(handler);
+            return GraphEdge::EdgeHandler(first, second);
+        }
+        let unresolved = self.variant(node, "Unresolved");
+        if unresolved != NONE {
+            self.object(unresolved, 1);
+            let note = self.member(unresolved, "note");
+            return GraphEdge::EdgeUnresolved(self.string(note));
+        }
+        self.fail("unknown graph edge");
+        GraphEdge::EdgeUnresolved(String::new())
+    }
+
+    fn graph_node(inout self, node: u64) -> AuthorityNode {
+        self.object(node, 4);
+        let id = self.member(node, "def");
+        let direct = self.member(node, "direct");
+        let residual = self.member(node, "residual_row");
+        let edges = self.member(node, "edges");
+        let mut r = authority_node(self.def(id));
+        r.direct = self.authorities(direct);
+        for i in 0..self.array(residual) {
+            let element = self.element(residual, i);
+            let e = self.effect(element);
+            r.add_residual(sink e);
+        }
+        for i in 0..self.array(edges) {
+            let element = self.element(edges, i);
+            let edge = self.edge(element);
+            r.add_edge(sink edge);
+        }
+        r
+    }
+
+    fn rule(inout self, node: u64) -> HandlerRule {
+        self.object(node, 2);
+        let on = self.member(node, "effect");
+        let needs = self.member(node, "requires");
+        let target = self.def(on);
+        HandlerRule { on: target, needs: self.authorities(needs) }
+    }
+
+    fn grant(inout self, node: u64) -> AuthorityGrant {
+        let exact = self.variant(node, "Exact");
+        if exact != NONE {
+            return AuthorityGrant::GrantExact(self.authority_value(exact));
+        }
+        let any = self.variant(node, "AnyArguments");
+        if any == NONE {
+            self.fail("unknown authority grant");
+        }
+        AuthorityGrant::GrantAnyArguments(self.effect(any))
+    }
+
+    fn grants(inout self, node: u64) -> ChunkSeq[AuthorityGrant] {
+        let mut r = ChunkSeq::new[AuthorityGrant]();
+        for i in 0..self.array(node) {
+            let element = self.element(node, i);
+            let g = self.grant(element);
+            r.push(sink g);
+        }
+        r
+    }
+
+    fn stamp(inout self, node: u64) -> PolicyStamp {
+        self.object(node, 5);
+        let expansion_node = self.member(node, "expansion");
+        let macro_def = self.member(node, "macro_def");
+        let macro_version = self.member(node, "macro_policy_version");
+        let caller = self.member(node, "caller");
+        let ceiling_version = self.member(node, "caller_ceiling_version");
+        let x = self.expansion(expansion_node);
+        let target = self.def(macro_def);
+        let m = self.number(macro_version);
+        let p = self.small(caller);
+        let c = self.number(ceiling_version);
+        PolicyStamp {
+            expansion: x,
+            macro_def: target,
+            macro_policy_version: m,
+            caller: PackageId { index: p },
+            caller_ceiling_version: c,
+        }
+    }
+
+    fn operation_audit(inout self, node: u64) -> OperationAudit {
+        self.object(node, 4);
+        let token = self.member(node, "token");
+        let operation_node = self.member(node, "operation");
+        let expansions_node = self.member(node, "expansions");
+        let requirements_node = self.member(node, "requirements");
+        let at = self.number(token);
+        let operation = self.operation(operation_node);
+        let mut expansions = ChunkSeq::new[ExpansionId]();
+        for i in 0..self.array(expansions_node) {
+            let element = self.element(expansions_node, i);
+            expansions.push(self.expansion(element));
+        }
+        let mut requirements = ChunkSeq::new[Authority]();
+        for i in 0..self.array(requirements_node) {
+            let element = self.element(requirements_node, i);
+            let a = self.authority_value(element);
+            requirements.push(sink a);
+        }
+        OperationAudit { token: at, operation, expansions, requirements }
+    }
+
+    // Refuses a schema other than `expected`, once the shape is known good.
+    fn schema(inout self, in what: Str, found: u64, expected: u64) -> Result[(), ForgeError] {
+        if !self.ok() {
+            return Result::Err(self.decode_error());
+        }
+        if found != expected {
+            return Result::Err(ForgeError::Schema(owned(in what), found, expected));
+        }
+        Result::Ok(())
+    }
+
+    fn decode_error(in self) -> ForgeError {
+        ForgeError::Decode(owned(in self.problem.as_str()))
+    }
+}
+
+pub fn registry_from_json(in json: String) -> Result[DefinitionRegistry, ForgeError] {
+    let mut r = reader(in json);
+    let top = root(in r.doc);
+    r.object(top, 3);
+    let version = r.member(top, "schema_version");
+    let packages = r.member(top, "packages");
+    let definitions = r.member(top, "definitions");
+    let found = r.small(version);
+    let mut package_list = ChunkSeq::new[PackageInfo]();
+    for i in 0..r.array(packages) {
+        let element = r.element(packages, i);
+        let info = r.package(element);
+        package_list.push(sink info);
+    }
+    let mut definition_list = ChunkSeq::new[DefInfo]();
+    for i in 0..r.array(definitions) {
+        let element = r.element(definitions, i);
+        let info = r.definition(element);
+        definition_list.push(sink info);
+    }
+    r.schema(WHAT_REGISTRY, found, REGISTRY_SCHEMA_VERSION)?;
+    let mut registry = registry_new();
+    for i in 0..package_list.len() {
+        match package_list.try_get(i) {
+            Option::Some(info) => registry.add_package(copy_package(in info))?,
+            Option::None => {},
+        }
+    }
+    for i in 0..definition_list.len() {
+        match definition_list.try_get(i) {
+            Option::Some(info) => registry.add_definition(copy_definition(in info))?,
+            Option::None => {},
+        }
+    }
+    Result::Ok(registry)
+}
+
+fn copy_package(in info: PackageInfo) -> PackageInfo {
+    let mut r = package_info(info.id, in info.name.as_str());
+    for dep in info.dependencies.as_slice() {
+        add_dependency(inout r, dep);
+    }
+    r
+}
+
+fn copy_definition(in info: DefInfo) -> DefInfo {
+    def_info(info.id, in info.path.as_str(), info.kind, info.visibility)
+}
+
+pub fn graph_from_json(in json: String) -> Result[AuthorityGraph, ForgeError] {
+    let mut r = reader(in json);
+    let top = root(in r.doc);
+    r.object(top, 4);
+    let version = r.member(top, "schema_version");
+    let graph_version = r.member(top, "graph_version");
+    let nodes = r.member(top, "nodes");
+    let rules = r.member(top, "handler_rules");
+    let found = r.small(version);
+    let text = r.string(graph_version);
+    let mut graph = authority_graph(in text.as_str());
+    // Duplicates are reported after the schema, so the first one is kept here.
+    let mut refused: Option[ForgeError] = Option::None;
+    for i in 0..r.array(nodes) {
+        let element = r.element(nodes, i);
+        let n = r.graph_node(element);
+        if let Result::Err(e) = graph.add_node(sink n) {
+            keep_first(inout refused, sink e);
+        }
+    }
+    for i in 0..r.array(rules) {
+        let element = r.element(rules, i);
+        let rule = r.rule(element);
+        if let Result::Err(e) = graph.add_handler_rule(sink rule) {
+            keep_first(inout refused, sink e);
+        }
+    }
+    r.schema(WHAT_GRAPH, found, AUTHORITY_SCHEMA_VERSION)?;
+    match refused {
+        Option::Some(e) => Result::Err(e),
+        Option::None => Result::Ok(graph),
+    }
+}
+
+fn keep_first(inout refused: Option[ForgeError], sink e: ForgeError) {
+    let empty = match refused {
+        Option::None => true,
+        Option::Some(_) => false,
+    };
+    if empty {
+        refused = Option::Some(e);
+    }
+}
+
+pub fn macro_policy_from_json(in json: String) -> Result[MacroPolicy, ForgeError] {
+    let mut r = reader(in json);
+    let top = root(in r.doc);
+    r.object(top, 4);
+    let version = r.member(top, "schema_version");
+    let macro_def = r.member(top, "macro_def");
+    let policy_version = r.member(top, "version");
+    let emits = r.member(top, "emits");
+    let found = r.small(version);
+    let target = r.def(macro_def);
+    let number = r.number(policy_version);
+    let grants = r.grants(emits);
+    r.schema(WHAT_POLICY, found, AUTHORITY_SCHEMA_VERSION)?;
+    Result::Ok(MacroPolicy { macro_def: target, version: number, emits: grants })
+}
+
+pub fn ceiling_from_json(in json: String) -> Result[CallerCeiling, ForgeError] {
+    let mut r = reader(in json);
+    let top = root(in r.doc);
+    r.object(top, 4);
+    let version = r.member(top, "schema_version");
+    let package_node = r.member(top, "package");
+    let ceiling_version = r.member(top, "version");
+    let grants_node = r.member(top, "grants");
+    let found = r.small(version);
+    let index = r.small(package_node);
+    let number = r.number(ceiling_version);
+    let grants = r.grants(grants_node);
+    r.schema(WHAT_CEILING, found, AUTHORITY_SCHEMA_VERSION)?;
+    Result::Ok(CallerCeiling { package: PackageId { index }, version: number, grants })
+}
+
+pub fn audit_from_json(in json: String) -> Result[AuthorityAudit, ForgeError] {
+    let mut r = reader(in json);
+    let top = root(in r.doc);
+    r.object(top, 6);
+    let version = r.member(top, "schema_version");
+    let session = r.member(top, "session");
+    let graph_version = r.member(top, "graph_version");
+    let policies_node = r.member(top, "policies");
+    let operations_node = r.member(top, "operations");
+    let source_node = r.member(top, "source_operations");
+    let found = r.small(version);
+    let id = r.number(session);
+    let text = r.string(graph_version);
+    let mut policies = ChunkSeq::new[PolicyStamp]();
+    for i in 0..r.array(policies_node) {
+        let element = r.element(policies_node, i);
+        policies.push(r.stamp(element));
+    }
+    let mut operations = ChunkSeq::new[OperationAudit]();
+    for i in 0..r.array(operations_node) {
+        let element = r.element(operations_node, i);
+        let audit = r.operation_audit(element);
+        operations.push(sink audit);
+    }
+    let mut source_operations = ChunkSeq::new[OperationKind]();
+    for i in 0..r.array(source_node) {
+        let element = r.element(source_node, i);
+        source_operations.push(r.operation(element));
+    }
+    r.schema(WHAT_AUDIT, found, AUTHORITY_SCHEMA_VERSION)?;
+    Result::Ok(
+        AuthorityAudit {
+            schema_version: found,
+            session: id,
+            graph_version: text,
+            policies,
+            operations,
+            source_operations,
+        },
+    )
+}

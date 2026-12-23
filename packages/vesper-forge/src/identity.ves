@@ -1,0 +1,269 @@
+// Host-minted, versioned hygiene identities.
+//
+// Every identity is minted by a `HygieneHost` from a checked, bounded
+// counter and is qualified by the host's session. A counter never wraps:
+// when a configured limit is reached minting fails with
+// `ForgeError::IdentityExhausted` and keeps failing. An identity read back
+// from outside is only a claim: the host checks its session and index
+// before using it.
+use @vesper-std/fmt::text::push_u64;
+use @vesper/forge-kernels::fg_counter_mint;
+use self::error::ForgeError;
+use self::registry::{DefId, push_def_id};
+
+// Version of the identity and scope encoding.
+pub const IDENTITY_SCHEMA_VERSION: u64 = 1;
+
+// The largest index any identity counter mints below.
+pub const IDENTITY_LIMIT_MAX: u64 = 4294967295;
+
+pub copy enum IdentityKind {
+    ScopeIds,
+    ExpansionIds,
+    SpliceIds,
+    BinderIds,
+    SymbolIds
+}
+
+pub fn push_identity_kind(inout s: String, kind: IdentityKind) {
+    match kind {
+        IdentityKind::ScopeIds => s.push_str(in "Scope"),
+        IdentityKind::ExpansionIds => s.push_str(in "Expansion"),
+        IdentityKind::SpliceIds => s.push_str(in "Splice"),
+        IdentityKind::BinderIds => s.push_str(in "Binder"),
+        IdentityKind::SymbolIds => s.push_str(in "Symbol"),
+    }
+}
+
+// A host-minted scope (a set-of-scopes mark).
+pub copy struct ScopeId {
+    pub session: u64,
+    pub index: u64,
+}
+
+pub fn scope_eq(a: ScopeId, b: ScopeId) -> bool {
+    a.session == b.session && a.index == b.index
+}
+
+pub fn scope_less(a: ScopeId, b: ScopeId) -> bool {
+    a.session < b.session || (a.session == b.session && a.index < b.index)
+}
+
+pub fn push_scope_id(inout s: String, id: ScopeId) {
+    s.push_str(in "s");
+    push_u64(inout s, id.index);
+}
+
+// A host-minted macro expansion identity.
+pub copy struct ExpansionId {
+    pub session: u64,
+    pub index: u64,
+}
+
+pub fn expansion_eq(a: ExpansionId, b: ExpansionId) -> bool {
+    a.session == b.session && a.index == b.index
+}
+
+pub fn push_expansion_id(inout s: String, id: ExpansionId) {
+    s.push_str(in "x");
+    push_u64(inout s, id.index);
+}
+
+// Host-minted evidence that an antiquote refers to caller syntax the host
+// stored when the expansion began. Splicing it substitutes the host's stored
+// tokens, never data supplied with the handle.
+pub copy struct SpliceHandle {
+    pub session: u64,
+    pub expansion: ExpansionId,
+    pub nonce: u64,
+}
+
+// Resolver-local binder identity, unique within one host session.
+pub copy struct BinderId {
+    pub index: u64,
+}
+
+pub fn push_binder_id(inout s: String, id: BinderId) {
+    s.push_str(in "b");
+    push_u64(inout s, id.index);
+}
+
+// Interned identifier or token text.
+pub copy struct Sym {
+    pub index: u64,
+}
+
+pub copy enum Resolution {
+    Local(BinderId),
+    Global(DefId)
+}
+
+pub fn resolution_eq(a: Resolution, b: Resolution) -> bool {
+    match (a, b) {
+        (Resolution::Local(x), Resolution::Local(y)) => x.index == y.index,
+        (Resolution::Global(x), Resolution::Global(y)) => {
+            x.package.index == y.package.index && x.item == y.item
+        },
+        _ => false,
+    }
+}
+
+// The debug form: `Local(BinderId(3))` or
+// `Global(DefId { package: PackageId(1), item: 2 })`.
+pub fn push_resolution(inout s: String, r: Resolution) {
+    match r {
+        Resolution::Local(b) => {
+            s.push_str(in "Local(BinderId(");
+            push_u64(inout s, b.index);
+            s.push_str(in "))");
+        },
+        Resolution::Global(d) => {
+            s.push_str(in "Global(DefId { package: PackageId(");
+            push_u64(inout s, d.package.index);
+            s.push_str(in "), item: ");
+            push_u64(inout s, d.item);
+            s.push_str(in " })");
+        },
+    }
+}
+
+// A finite set of scopes, ascending by session and index.
+pub struct ScopeSet {
+    pub scopes: ChunkSeq[ScopeId],
+}
+
+pub fn scope_set_new() -> ScopeSet {
+    ScopeSet { scopes: ChunkSeq::new[ScopeId]() }
+}
+
+pub fn scope_set_single(scope: ScopeId) -> ScopeSet {
+    let mut r = scope_set_new();
+    r.scopes.push(scope);
+    r
+}
+
+impl ScopeSet {
+    pub fn len(in self) -> u64 {
+        self.scopes.len()
+    }
+
+    pub fn is_empty(in self) -> bool {
+        self.scopes.len() == 0
+    }
+
+    pub fn contains(in self, scope: ScopeId) -> bool {
+        for s in self.scopes.as_slice() {
+            if scope_eq(s, scope) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn insert(inout self, scope: ScopeId) {
+        if self.contains(scope) {
+            return;
+        }
+        let mut next = ChunkSeq::with_capacity[ScopeId](self.scopes.len() +% 1);
+        let mut placed = false;
+        for s in self.scopes.as_slice() {
+            if !placed && scope_less(scope, s) {
+                next.push(scope);
+                placed = true;
+            }
+            next.push(s);
+        }
+        if !placed {
+            next.push(scope);
+        }
+        self.scopes = next;
+    }
+
+    pub fn is_subset(in self, in other: ScopeSet) -> bool {
+        for s in self.scopes.as_slice() {
+            if !other.contains(s) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn union(in self, in other: ScopeSet) -> ScopeSet {
+        let mut r = copy_scope_set(in self);
+        for s in other.scopes.as_slice() {
+            r.insert(s);
+        }
+        r
+    }
+}
+
+pub fn copy_scope_set(in set: ScopeSet) -> ScopeSet {
+    let mut scopes = ChunkSeq::with_capacity[ScopeId](set.scopes.len());
+    scopes.extend(in set.scopes.as_slice());
+    ScopeSet { scopes }
+}
+
+pub fn scope_set_eq(in a: ScopeSet, in b: ScopeSet) -> bool {
+    a.len() == b.len() && a.is_subset(in b)
+}
+
+// `{s0,s1}`.
+pub fn push_scope_set(inout s: String, in set: ScopeSet) {
+    s.push_str(in "{");
+    let mut first = true;
+    for id in set.scopes.as_slice() {
+        if !first {
+            s.push_str(in ",");
+        }
+        first = false;
+        push_scope_id(inout s, id);
+    }
+    s.push_str(in "}");
+}
+
+// Upper bounds of every identity counter. Reaching one is an explicit error,
+// never wraparound or reuse.
+pub copy struct IdentityLimits {
+    pub max_scopes: u64,
+    pub max_expansions: u64,
+    pub max_splices: u64,
+    pub max_binders: u64,
+    pub max_symbols: u64,
+}
+
+pub fn default_identity_limits() -> IdentityLimits {
+    IdentityLimits {
+        max_scopes: IDENTITY_LIMIT_MAX,
+        max_expansions: IDENTITY_LIMIT_MAX,
+        max_splices: IDENTITY_LIMIT_MAX,
+        max_binders: IDENTITY_LIMIT_MAX,
+        max_symbols: IDENTITY_LIMIT_MAX,
+    }
+}
+
+// A checked monotonic counter.
+pub copy struct Counter {
+    pub next: u64,
+    pub limit: u64,
+    pub kind: IdentityKind,
+}
+
+pub fn counter_new(kind: IdentityKind, limit: u64) -> Counter {
+    Counter { next: 0, limit, kind }
+}
+
+pub fn counter_minted(c: Counter, index: u64) -> bool {
+    index < c.next
+}
+
+// What `fg_counter_mint` answers for a counter at its limit.
+const COUNTER_EXHAUSTED: u64 = 4294967296;
+
+pub fn mint(inout c: Counter) -> Result[u64, ForgeError] {
+    let id = fg_counter_mint(c.next, c.limit);
+    if id >= COUNTER_EXHAUSTED {
+        return Result::Err(ForgeError::IdentityExhausted(c.kind, c.limit));
+    }
+    c.next = id +% 1;
+    Result::Ok(id)
+}

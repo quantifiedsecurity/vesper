@@ -1,0 +1,118 @@
+// A small lexer for the fragment's surface text, used by host-side source
+// fixtures and by quotation builders. It is not the Vesper lexer.
+//
+// Identifiers start with a letter, `_` or `@` and continue with letters,
+// digits, `_`, `-` or `/` (so `@vesper-wire/hash` is one segment). `::` is
+// one punctuation token; every other non-space character is a single-char
+// punctuation or delimiter token. Strings are `"..."` without escapes.
+use @vesper-std/unicode::props::{is_alphabetic, is_alphanumeric, is_white_space};
+use @vesper-std/unicode::utf8::decode_at;
+use self::token::{Delim, GeneratedToken, TokenKind, generated_token};
+
+const DECODE_LEN_SHIFT: u64 = 32;
+const DECODE_CP_MASK: u64 = 4294967295;
+
+const CH_DQUOTE: u64 = 34;
+const CH_LPAREN: u64 = 40;
+const CH_RPAREN: u64 = 41;
+const CH_MINUS: u64 = 45;
+const CH_SLASH: u64 = 47;
+const CH_ZERO: u64 = 48;
+const CH_NINE: u64 = 57;
+const CH_COLON: u64 = 58;
+const CH_AT: u64 = 64;
+const CH_LBRACKET: u64 = 91;
+const CH_RBRACKET: u64 = 93;
+const CH_UNDER: u64 = 95;
+const CH_LBRACE: u64 = 123;
+const CH_RBRACE: u64 = 125;
+const PATH_SEPARATOR_BYTES: u64 = 2;
+
+// The code point at byte `i`, or 0 past the end (no text holds NUL tokens
+// that any rule reads ahead for).
+fn char_at(in b: Slice[u8], i: u64) -> u64 {
+    if i < b.len() {
+        decode_at(in b, i) & DECODE_CP_MASK
+    } else {
+        0
+    }
+}
+
+fn width_at(in b: Slice[u8], i: u64) -> u64 {
+    decode_at(in b, i) >> DECODE_LEN_SHIFT
+}
+
+fn is_digit(c: u64) -> bool {
+    c >= CH_ZERO && c <= CH_NINE
+}
+
+fn is_ident_start(c: u64) -> bool {
+    is_alphabetic(c) || c == CH_UNDER || c == CH_AT
+}
+
+fn is_ident_continue(c: u64) -> bool {
+    is_alphanumeric(c) || c == CH_UNDER || c == CH_MINUS || c == CH_SLASH
+}
+
+fn punct_kind(c: u64) -> TokenKind {
+    if c == CH_LPAREN {
+        TokenKind::Open(Delim::Paren)
+    } else if c == CH_RPAREN {
+        TokenKind::Close(Delim::Paren)
+    } else if c == CH_LBRACKET {
+        TokenKind::Open(Delim::Bracket)
+    } else if c == CH_RBRACKET {
+        TokenKind::Close(Delim::Bracket)
+    } else if c == CH_LBRACE {
+        TokenKind::Open(Delim::Brace)
+    } else if c == CH_RBRACE {
+        TokenKind::Close(Delim::Brace)
+    } else {
+        TokenKind::Punct
+    }
+}
+
+// Lexes `src` into generated tokens (no scopes or origin).
+pub fn lex_generated(in src: Str) -> ChunkSeq[GeneratedToken] {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut r#out = ChunkSeq::new[GeneratedToken]();
+    let mut i: u64 = 0;
+    while i < n {
+        let c = char_at(in b, i);
+        if is_white_space(c) {
+            i = i +% width_at(in b, i);
+            continue;
+        }
+        let start = i;
+        let mut kind = TokenKind::Punct;
+        if is_ident_start(c) {
+            i = i +% width_at(in b, i);
+            while i < n && is_ident_continue(char_at(in b, i)) {
+                i = i +% width_at(in b, i);
+            }
+            kind = TokenKind::Ident;
+        } else if is_digit(c) {
+            while i < n && is_digit(char_at(in b, i)) {
+                i = i +% 1;
+            }
+            kind = TokenKind::Int;
+        } else if c == CH_DQUOTE {
+            i = i +% 1;
+            while i < n && char_at(in b, i) != CH_DQUOTE {
+                i = i +% width_at(in b, i);
+            }
+            if i < n {
+                i = i +% 1;
+            }
+            kind = TokenKind::StrLit;
+        } else if c == CH_COLON && char_at(in b, i +% 1) == CH_COLON {
+            i = i +% PATH_SEPARATOR_BYTES;
+        } else {
+            i = i +% width_at(in b, i);
+            kind = punct_kind(c);
+        }
+        r#out.push(generated_token(kind, in src[start..i]));
+    }
+    r#out
+}

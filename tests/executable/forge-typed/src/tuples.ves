@@ -1,0 +1,280 @@
+// Checks 100-154: unit, grouping and tuples, and the exact budgets they cost.
+use @vesper/forge::host::{HygieneHost};
+use @vesper/forge::resolution::{resolve};
+use @vesper/forge::token::{copy_host_tokens, quotation_new};
+use @vesper/forge::typed_budget::{default_typed_limits};
+use @vesper/forge::typed_quote::{ExpandedExpr, ExprQuoteItem, expr_input};
+use @vesper/forge::typed_shape::{ShapeKind, ShapeNode, ShapeTree};
+use @vesper/forge::typed_source::{SourceRange, TokenProvenance};
+use self::harness::{Checks, NOWHERE, check, says};
+use self::typed_world::{
+    Expansion,
+    begin_typed,
+    budget,
+    budget_of,
+    expand_typed,
+    fault,
+    finish_typed,
+    import,
+    input_of,
+    items_of,
+    no_inputs,
+    push_items,
+    push_slot,
+    slot_only,
+    take_input,
+    typed_host,
+    whole,
+};
+
+// The arity of a tuple, or `NOWHERE` when the root is not one.
+fn arity(in tree: ShapeTree, at: u64) -> u64 {
+    let node = tree.node(at);
+    match node.kind {
+        ShapeKind::ShapeTuple => node.count,
+        _ => NOWHERE,
+    }
+}
+
+fn is_literal(in tree: ShapeTree) -> bool {
+    let node = tree.node(tree.root);
+    match node.kind {
+        ShapeKind::ShapeLiteral => true,
+        _ => false,
+    }
+}
+
+// All of `text` expanded through a lone slot.
+fn identity(inout h: HygieneHost, in text: Str) -> Expansion {
+    let mut b = budget();
+    let inputs = input_of(inout h, in text, inout b);
+    let items = slot_only();
+    expand_typed(inout h, sink inputs, in items, inout b)
+}
+
+fn tuple_of(inout c: Checks, id: u64, in text: Str, expected: u64) {
+    let mut h = typed_host();
+    let done = identity(inout h, in text);
+    let ok = match done.outputs.try_get(0) {
+        Option::Some(made) => arity(in made.shape, made.shape.root) == expected,
+        Option::None => false,
+    };
+    check(inout c, id, ok);
+}
+
+fn shapes(inout c: Checks) {
+    tuple_of(inout c, 100, "()", 0);
+    tuple_of(inout c, 101, "(42,)", 1);
+    tuple_of(inout c, 102, "(1,2)", 2);
+    tuple_of(inout c, 103, "(1,2,)", 2);
+    tuple_of(inout c, 104, "((),(1,),(2,3))", 3);
+    let mut h = typed_host();
+    let grouped = identity(inout h, "(42)");
+    let literal = match grouped.outputs.try_get(0) {
+        Option::Some(made) => is_literal(in made.shape),
+        Option::None => false,
+    };
+    check(inout c, 105, literal);
+    let empty = identity(inout h, "{}");
+    let block = match empty.outputs.try_get(0) {
+        Option::Some(made) => made.shape.is_block(),
+        Option::None => false,
+    };
+    check(inout c, 106, block);
+}
+
+// The token positions whose provenance is the source range `start..end`.
+fn taken_from(in made: ExpandedExpr, start: u64, end: u64) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    for i in 0..made.provenance.len() {
+        match made.provenance.try_get(i) {
+            Option::Some(provenance) => match provenance {
+                TokenProvenance::SourceText(span) => {
+                    if span.start == start && span.end == end {
+                        found.push(i);
+                    }
+                },
+                _ => {},
+            },
+            Option::None => {},
+        }
+    }
+    found
+}
+
+fn spelling(in h: HygieneHost, in made: ExpandedExpr, at: u64) -> String {
+    match made.tokens.try_get(at) {
+        Option::Some(t) => h.text(t.text),
+        Option::None => String::new(),
+    }
+}
+
+fn two_tuples(in tree: ShapeTree) -> bool {
+    let root = tree.node(tree.root);
+    match root.kind {
+        ShapeKind::ShapeCall => {
+            root.count == 3
+                && arity(in tree, tree.link(root, 1)) == 2
+                && arity(in tree, tree.link(root, 2)) == 2
+        },
+        _ => false,
+    }
+}
+
+// A tuple slot is one argument, and each occurrence keeps its provenance.
+fn tuple_slot(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let inputs = input_of(inout h, "(1,2)", inout b);
+    let mut items = items_of("helper(");
+    push_slot(inout items, 0);
+    push_items(inout items, ",");
+    push_slot(inout items, 0);
+    push_items(inout items, ")");
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, 110, in done.message, "");
+    match done.outputs.try_get(0) {
+        Option::Some(made) => {
+            check(inout c, 111, two_tuples(in made.shape));
+            let ones = taken_from(in made, 1, 2);
+            let first = ones.try_get(0).unwrap_or(NOWHERE);
+            let second = ones.try_get(1).unwrap_or(NOWHERE);
+            check(inout c, 112, ones.len() == 2 && first != second);
+            let text = spelling(in h, in made, second);
+            says(inout c, 113, in text, "1");
+        },
+        Option::None => check(inout c, 111, false),
+    }
+}
+
+// Commas inside strings and comments separate nothing, and arity is not
+// bounded by the slot limit.
+fn commas(inout c: Checks) {
+    let mut h = typed_host();
+    let done = identity(inout h, "(\"(,🦀)\", /* , ) */ (42,), ())");
+    match done.outputs.try_get(0) {
+        Option::Some(made) => {
+            check(inout c, 120, arity(in made.shape, made.shape.root) == 3);
+            let root = made.shape.node(made.shape.root);
+            let first = made.shape.node(made.shape.link(root, 0));
+            let text = spelling(in h, in made, first.token);
+            says(inout c, 121, in text, "\"(,🦀)\"");
+        },
+        Option::None => check(inout c, 120, false),
+    }
+    let mut long = String::new();
+    long.push_str(in "(1");
+    for i in 1..40u64 {
+        long.push_str(in ",1");
+    }
+    long.push_str(in ")");
+    let mut limits = default_typed_limits();
+    limits.max_slots = 1;
+    let mut b = budget_of(limits);
+    let inputs = input_of(inout h, in long.as_str(), inout b);
+    let items = slot_only();
+    let wide = expand_typed(inout h, sink inputs, in items, inout b);
+    let ok = match wide.outputs.try_get(0) {
+        Option::Some(made) => arity(in made.shape, made.shape.root) == 40,
+        Option::None => false,
+    };
+    check(inout c, 122, ok);
+}
+
+fn not_an_expr(inout c: Checks, id: u64, in text: Str) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let sources = import(inout h, in text, inout b);
+    let mut inputs = no_inputs();
+    let answer = take_input(inout h, in sources, whole(in text), inout inputs, inout b);
+    check(inout c, id, sources.len() == 1 && answer.len() != 0);
+}
+
+fn malformed(inout c: Checks) {
+    not_an_expr(inout c, 130, "(,)");
+    not_an_expr(inout c, 131, "(1,,)");
+    not_an_expr(inout c, 132, "(1 2)");
+    not_an_expr(inout c, 133, "(1,");
+    not_an_expr(inout c, 134, "(1,2]");
+    not_an_expr(inout c, 135, "helper(1,)");
+    not_an_expr(inout c, 136, "helper((1,),)");
+}
+
+// The refusal of all of `text` under a budget with `limits`.
+fn refusal_under(inout h: HygieneHost, in text: Str, metadata: u64, depth: u64) -> String {
+    let mut roomy = budget();
+    let sources = import(inout h, in text, inout roomy);
+    let mut limits = default_typed_limits();
+    limits.max_metadata_bytes = metadata;
+    limits.max_depth = depth;
+    let mut tight = budget_of(limits);
+    let mut inputs = no_inputs();
+    take_input(inout h, in sources, whole(in text), inout inputs, inout tight)
+}
+
+// Tuple vectors, depth and repeated slots are bounded before anything is
+// published.
+fn bounded(inout c: Checks) {
+    let defaults = default_typed_limits();
+    let mut h = typed_host();
+    let metadata = refusal_under(inout h, "(1,)", 1400, defaults.max_depth);
+    says(inout c, 140, in metadata, "typed Expr quotation: Budget(\"metadata\")");
+    let depth = refusal_under(inout h, "((((1,),),),)", defaults.max_metadata_bytes, 3);
+    says(inout c, 141, in depth, "typed Expr quotation: Budget(\"depth\")");
+    let mut shared = budget();
+    let inputs = input_of(inout h, "(1,2)", inout shared);
+    let mut limits = default_typed_limits();
+    limits.max_slot_occurrences = 1;
+    let mut tight = budget_of(limits);
+    match begin_typed(inout h, sink inputs, inout shared) {
+        Result::Ok(expansion) => {
+            let mut items = items_of("(");
+            push_slot(inout items, 0);
+            push_items(inout items, ",");
+            push_slot(inout items, 0);
+            push_items(inout items, ")");
+            let done = finish_typed(inout h, sink expansion, in items, inout tight);
+            says(
+                inout c,
+                142,
+                in done.message,
+                "typed Expr quotation: Budget(\"slot occurrences\")",
+            );
+            let q = quotation_new();
+            let id = @vesper/forge::identity::ExpansionId { session: h.session, index: done.index };
+            let shut = match h.finish_quotation(id, in q) {
+                Result::Ok(_) => false,
+                Result::Err(_) => true,
+            };
+            check(inout c, 143, shut);
+        },
+        Result::Err(_) => check(inout c, 142, false),
+    }
+}
+
+// A typed tuple is not part of the flat lexical grammar.
+fn flat_parser(inout c: Checks) {
+    let mut h = typed_host();
+    let done = identity(inout h, "(1,)");
+    match done.outputs.try_get(0) {
+        Option::Some(made) => {
+            check(inout c, 150, arity(in made.shape, made.shape.root) == 1);
+            let tokens = copy_host_tokens(in made.tokens);
+            let refused = match resolve(inout h, sink tokens) {
+                Result::Ok(_) => false,
+                Result::Err(_) => true,
+            };
+            check(inout c, 151, refused);
+        },
+        Option::None => check(inout c, 150, false),
+    }
+}
+
+pub fn tuple_checks(inout c: Checks) {
+    shapes(inout c);
+    tuple_slot(inout c);
+    commas(inout c);
+    malformed(inout c);
+    bounded(inout c);
+    flat_parser(inout c);
+}

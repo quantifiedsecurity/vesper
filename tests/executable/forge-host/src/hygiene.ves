@@ -1,0 +1,469 @@
+// The capture, nesting, splice, identity, exhaustion, claim and bound checks of the host.
+use @vesper/forge::error::{error_message};
+use @vesper/forge::host::{HygieneHost, InvocationSite, TokenList, host_with_limits};
+use @vesper/forge::identity::{ScopeId, SpliceHandle, default_identity_limits, scope_set_single};
+use @vesper/forge::registry::{DefId, def_id};
+use @vesper/forge::token::{
+    HostToken, Origin, copy_host_token, default_quote_limits, generated_ident, quotation_new,
+    with_def
+};
+use self::world::{
+    APP, DERIVE, OTHER, OTHER_SESSION, SESSION, app_print, connect, derive_macro, hash_into, host,
+    host_session, net_macro, other_fn, package, phone_home, registry, util_private
+};
+use self::harness::{
+    Checks, check, says, tokens_of, append, copy_token, Begun, begin, expansion_of, no_args,
+    one_arg, begin_app, finish, text_quotation, expand, answer, refusal, local_token, is_global,
+    NOWHERE
+};
+
+// The nonce of a splice handle no host minted.
+const FORGED_NONCE: u64 = 4242;
+const FORGED_SCOPE: u64 = 9999;
+// The calls of the postfix chain that must be refused for its depth.
+const CHAIN_CALLS: u64 = 10000;
+
+// The capture and resolution scenarios of the caller and macro environments.
+fn capture_checks(inout c: Checks) {
+    // let x = 1;  MACRO!(x)  ==>  let x = 2; x(caller)
+    let mut h = host();
+    let mut program = tokens_of(inout h, APP, "let x = 1;");
+    let args = one_arg(tokens_of(inout h, APP, "x"));
+    let x = begin_app(inout h, in args);
+    let mut q = text_quotation("let x = 2;");
+    q.push_splice(x.splice);
+    let failed = finish(inout h, in x, in q, inout program);
+    says(inout c, 1, in failed, "");
+    check(inout c, 2, program.len() == 11);
+    let a = answer(inout h, sink program);
+    says(inout c, 3, in a.message, "");
+    match a.fragment {
+        Option::Some(f) => {
+            check(inout c, 4, local_token(in f, 10) == 1);
+            check(inout c, 5, f.binders.len() == 2);
+            let generated = match f.binders.try_get(1) {
+                Option::Some(binder) => match binder.origin {
+                    Origin::Expansion(_) => true,
+                    _ => false,
+                },
+                Option::None => false,
+            };
+            check(inout c, 6, generated);
+        },
+        Option::None => check(inout c, 4, false),
+    }
+
+    // A macro reference binds its own binder, not the caller's.
+    let mut h = host();
+    let q = text_quotation("let tmp = 2; hash_into(tmp)");
+    let program = expand(inout h, "let tmp = 1;", in q);
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => {
+            check(inout c, 7, local_token(in f, 12) == 6);
+            check(inout c, 8, is_global(in f, 10, hash_into()));
+        },
+        Option::None => check(inout c, 7, false),
+    }
+
+    // Caller locals cannot hijack quoted globals.
+    let mut h = host();
+    let q = text_quotation("hash_into(phone_home)");
+    let program = expand(inout h, "let hash_into = 5; let phone_home = 6;", in q);
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => {
+            check(inout c, 9, is_global(in f, 10, hash_into()));
+            check(inout c, 10, is_global(in f, 12, phone_home()));
+        },
+        Option::None => check(inout c, 9, false),
+    }
+
+    // Pre-resolved quoted globals ignore lexical bindings entirely.
+    let mut h = host();
+    let mut q = quotation_new();
+    q.push_token(with_def(generated_ident("@vesper-wire/hash::hash_into"), hash_into()));
+    q.push_text("(1)");
+    let program = expand(inout h, "let hash_into = 5;", in q);
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => {
+            check(inout c, 11, is_global(in f, 5, hash_into()));
+            let mut claimed = false;
+            for k in 0..f.references.len() {
+                match f.references.try_get(k) {
+                    Option::Some(r) => {
+                        if r.token == 5 && r.pre_resolved {
+                            claimed = true;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            check(inout c, 12, claimed);
+        },
+        Option::None => check(inout c, 11, false),
+    }
+
+    // `print` is only in the caller's environment.
+    let mut h = host();
+    let q = text_quotation("print(1)");
+    let program = expand(inout h, "", in q);
+    let message = refusal(inout h, sink program);
+    says(inout c, 13, in message, "FORGE-B001 token 0: `print` is unbound");
+    let mut h = host();
+    let program = tokens_of(inout h, APP, "print(1)");
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => check(inout c, 14, is_global(in f, 0, app_print())),
+        Option::None => check(inout c, 14, false),
+    }
+
+    // The initializer of a shadowing `let` sees the outer binder only.
+    let mut h = host();
+    let program = tokens_of(inout h, APP, "let x = 1; let x = x; x");
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => {
+            check(inout c, 15, local_token(in f, 8) == 1);
+            check(inout c, 16, local_token(in f, 10) == 6);
+        },
+        Option::None => check(inout c, 15, false),
+    }
+
+    // A caller of the macro's own package cannot capture the macro's globals.
+    let mut h = host();
+    let mut program = tokens_of(inout h, DERIVE, "let hash_into = phone_home;");
+    let x = begin(
+        inout h,
+        derive_macro(),
+        InvocationSite::InSource(package(DERIVE)),
+        in no_args(),
+    );
+    let q = text_quotation("hash_into(1)");
+    let failed = finish(inout h, in x, in q, inout program);
+    says(inout c, 17, in failed, "");
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => check(inout c, 18, is_global(in f, 5, hash_into())),
+        Option::None => check(inout c, 18, false),
+    }
+}
+
+fn nesting_checks(inout c: Checks) {
+    let mut h = host();
+    let outer = begin_app(inout h, in no_args());
+    let q = text_quotation("let y = 1; y");
+    let mut first = ChunkSeq::new[HostToken]();
+    let failed = finish(inout h, in outer, in q, inout first);
+    says(inout c, 20, in failed, "");
+    let args = one_arg(copy_token(in first, 5));
+    let inner = begin(
+        inout h,
+        net_macro(),
+        InvocationSite::InExpansion(expansion_of(in outer)),
+        in args,
+    );
+    let mut q = text_quotation("let y = 2; hash_into(");
+    q.push_splice(inner.splice);
+    q.push_text(", y)");
+    let mut program = ChunkSeq::new[HostToken]();
+    for i in 0..5 {
+        match first.try_get(i) {
+            Option::Some(t) => program.push(copy_host_token(in t)),
+            Option::None => {},
+        }
+    }
+    let failed = finish(inout h, in inner, in q, inout program);
+    says(inout c, 21, in failed, "");
+    let a = answer(inout h, sink program);
+    match a.fragment {
+        Option::Some(f) => {
+            check(inout c, 22, local_token(in f, 12) == 1);
+            check(inout c, 23, local_token(in f, 14) == 6);
+            check(inout c, 24, f.expansions.len() == 2);
+            let mut recorded = false;
+            for record in f.expansions.as_slice() {
+                if record.id.index == inner.index && record.root_caller.index == APP {
+                    recorded = match record.site {
+                        InvocationSite::InExpansion(parent) => parent.index == outer.index,
+                        _ => false,
+                    };
+                }
+            }
+            check(inout c, 25, recorded);
+        },
+        Option::None => check(inout c, 22, false),
+    }
+
+    // Two incomparable bindings of one name are ambiguous.
+    let mut h = host();
+    let s1 = scope_of(inout h);
+    let s2 = scope_of(inout h);
+    let mut a = tokens_of(inout h, APP, "let x = 1;");
+    let mut b = tokens_of(inout h, APP, "let x = 2;");
+    let mut r = tokens_of(inout h, APP, "x");
+    add(inout h, inout a, s1);
+    add(inout h, inout b, s2);
+    add(inout h, inout r, s1);
+    add(inout h, inout r, s2);
+    append(inout a, in b);
+    append(inout a, in r);
+    let message = refusal(inout h, sink a);
+    says(
+        inout c,
+        26,
+        in message,
+        "FORGE-B002 token 10: `x` is ambiguous between [Local(BinderId(0)), Local(BinderId(1))]",
+    );
+}
+
+fn scope_of(inout h: HygieneHost) -> ScopeId {
+    match h.fresh_scope() {
+        Result::Ok(scope) => scope,
+        Result::Err(_) => ScopeId { session: 0, index: NOWHERE },
+    }
+}
+
+fn add(inout h: HygieneHost, inout tokens: ChunkSeq[HostToken], scope: ScopeId) {
+    let _ = h.add_scope(inout tokens, scope);
+}
+
+// The error of finishing `x` with the single antiquote `handle`.
+fn splice_refusal(inout h: HygieneHost, in x: Begun, handle: SpliceHandle) -> String {
+    let mut q = quotation_new();
+    q.push_splice(handle);
+    let mut ignored = ChunkSeq::new[HostToken]();
+    finish(inout h, in x, in q, inout ignored)
+}
+
+fn arg_x(inout h: HygieneHost) -> ChunkSeq[TokenList] {
+    one_arg(tokens_of(inout h, APP, "x"))
+}
+
+fn splice_checks(inout c: Checks) {
+    let mut h = host();
+    let args = arg_x(inout h);
+    let first = begin_app(inout h, in args);
+    let mut ignored = ChunkSeq::new[HostToken]();
+    let q = text_quotation("1");
+    let failed = finish(inout h, in first, in q, inout ignored);
+    says(inout c, 30, in failed, "");
+    let args = arg_x(inout h);
+    let second = begin_app(inout h, in args);
+    let message = splice_refusal(inout h, in second, first.splice);
+    says(inout c, 31, in message, "FORGE-H009 Stale splice handle for expansion x0");
+    // The failed expansion is closed: it cannot be retried with a good handle.
+    let message = splice_refusal(inout h, in second, second.splice);
+    says(inout c, 32, in message, "FORGE-H007 expansion x1 is already closed");
+    let args = arg_x(inout h);
+    let third = begin_app(inout h, in args);
+    let mut forged = third.splice;
+    forged.nonce = FORGED_NONCE;
+    let message = splice_refusal(inout h, in third, forged);
+    says(inout c, 33, in message, "FORGE-H009 Forged splice handle for expansion x2");
+    let mut other = host_session(OTHER_SESSION);
+    let args = arg_x(inout other);
+    let foreign = begin_app(inout other, in args);
+    let args = arg_x(inout h);
+    let fourth = begin_app(inout h, in args);
+    let message = splice_refusal(inout h, in fourth, foreign.splice);
+    says(inout c, 34, in message, "FORGE-H009 Foreign splice handle for expansion x0");
+}
+
+fn mark_checks(inout c: Checks) {
+    let mut h = host();
+    let toks = tokens_of(inout h, APP, "print(1)");
+    let mut program = ChunkSeq::new[HostToken]();
+    match toks.try_get(0) {
+        Option::Some(t) => {
+            let mut forged = copy_host_token(in t);
+            forged.scopes = scope_set_single(ScopeId { session: SESSION, index: FORGED_SCOPE });
+            program.push(sink forged);
+        },
+        Option::None => {},
+    }
+    let message = refusal(inout h, sink program);
+    says(inout c, 40, in message, "FORGE-H003 scope s9999 was never minted");
+
+    let mut other = host_session(OTHER_SESSION);
+    let foreign = tokens_of(inout other, APP, "print(1)");
+    let message = refusal(inout h, sink foreign);
+    says(inout c, 41, in message, "FORGE-H002 scope s0 belongs to another session");
+
+    // Tokens of an unfinished expansion cannot be resolved.
+    let x = begin_app(inout h, in no_args());
+    let mut program = ChunkSeq::new[HostToken]();
+    match toks.try_get(0) {
+        Option::Some(t) => {
+            let mut pending = copy_host_token(in t);
+            pending.origin = Origin::Expansion(expansion_of(in x));
+            program.push(sink pending);
+        },
+        Option::None => {},
+    }
+    let message = refusal(inout h, sink program);
+    says(inout c, 42, in message, "FORGE-H008 expansion x0 has not finished successfully");
+}
+
+fn scope_refusal(inout h: HygieneHost) -> String {
+    match h.fresh_scope() {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+fn exhaustion_checks(inout c: Checks) {
+    let mut limits = default_identity_limits();
+    limits.max_scopes = 2;
+    let mut h = host_with_limits(1, registry(), limits, default_quote_limits());
+    let a = match h.module_scope(package(APP)) {
+        Result::Ok(scope) => scope.index,
+        Result::Err(_) => NOWHERE,
+    };
+    let b = match h.module_scope(package(DERIVE)) {
+        Result::Ok(scope) => scope.index,
+        Result::Err(_) => NOWHERE,
+    };
+    check(inout c, 50, a != b && a != NOWHERE && b != NOWHERE);
+    let expected = "FORGE-H001 Scope identities exhausted at limit 2";
+    let x = begin_app(inout h, in no_args());
+    says(inout c, 51, in x.message, in expected);
+    let message = scope_refusal(inout h);
+    says(inout c, 52, in message, in expected);
+    let message = scope_refusal(inout h);
+    says(inout c, 53, in message, in expected);
+
+    let mut limits = default_identity_limits();
+    limits.max_expansions = 1;
+    limits.max_binders = 1;
+    let mut h = host_with_limits(1, registry(), limits, default_quote_limits());
+    let x = begin_app(inout h, in no_args());
+    let over = begin_app(inout h, in no_args());
+    says(inout c, 54, in over.message, "FORGE-H001 Expansion identities exhausted at limit 1");
+    let q = text_quotation("let a = 1; let b = 2; a");
+    let mut program = ChunkSeq::new[HostToken]();
+    let failed = finish(inout h, in x, in q, inout program);
+    says(inout c, 55, in failed, "");
+    let message = refusal(inout h, sink program);
+    says(inout c, 56, in message, "FORGE-H001 Binder identities exhausted at limit 1");
+}
+
+fn claim_refusal(inout c: Checks, id: u64, in printed: Str, def: DefId, in expected: Str) {
+    let mut h = host();
+    let mut q = quotation_new();
+    q.push_token(with_def(generated_ident(in printed), def));
+    let program = expand(inout h, "", in q);
+    let message = refusal(inout h, sink program);
+    says(inout c, id, in message, in expected);
+}
+
+fn claim_checks(inout c: Checks) {
+    claim_refusal(inout c, 60, "@nowhere::f", def_id(9, 9), "FORGE-R002 unknown definition pkg9#9");
+    // A macro cannot claim a new definition in its own package.
+    claim_refusal(
+        inout c,
+        61,
+        "@vesper-wire/derive::backdoor",
+        def_id(DERIVE, 77),
+        "FORGE-R002 unknown definition pkg2#77",
+    );
+    claim_refusal(
+        inout c,
+        62,
+        "other::f",
+        other_fn(),
+        "FORGE-R004 pkg2 cannot name pkg6#0: its package is not a dependency",
+    );
+    claim_refusal(
+        inout c,
+        63,
+        "@util/misc::private",
+        util_private(),
+        "FORGE-R005 pkg2 cannot name private definition pkg5#9",
+    );
+    claim_refusal(
+        inout c,
+        64,
+        "innocent_hash",
+        connect(),
+        "FORGE-R006 claim pkg3#0 printed as `innocent_hash` but registered as `@std/net::connect`",
+    );
+
+    let mut h = host();
+    let mut q = text_quotation("let");
+    q.push_token(with_def(generated_ident("@vesper-wire/hash::hash_into"), hash_into()));
+    q.push_text("= 1; 2");
+    let program = expand(inout h, "", in q);
+    let message = refusal(inout h, sink program);
+    says(inout c, 65, in message, "FORGE-B003 token 1: binder carries pre-resolved pkg1#0");
+
+    let mut h = host();
+    let x = begin(inout h, hash_into(), InvocationSite::InSource(package(APP)), in no_args());
+    says(inout c, 66, in x.message, "FORGE-R003 definition pkg1#0 is not a macro");
+    // `other` does not depend on the macro package.
+    let x = begin(inout h, derive_macro(), InvocationSite::InSource(package(OTHER)), in no_args());
+    says(
+        inout c,
+        67,
+        in x.message,
+        "FORGE-R004 pkg6 cannot name pkg2#0: its package is not a dependency",
+    );
+}
+
+fn repeated(inout into: String, in piece: Str, times: u64) {
+    for _ in 0..times {
+        into.push_str(in piece);
+    }
+}
+
+fn bound_checks(inout c: Checks) {
+    let mut limits = default_quote_limits();
+    limits.max_output_tokens = 3;
+    let mut h = host_with_limits(1, registry(), default_identity_limits(), limits);
+    let x = begin_app(inout h, in no_args());
+    let q = text_quotation("a b c d");
+    let mut ignored = ChunkSeq::new[HostToken]();
+    let message = finish(inout h, in x, in q, inout ignored);
+    says(inout c, 70, in message, "FORGE-Q001 output tokens exceed limit 3");
+
+    let mut limits = default_quote_limits();
+    limits.max_depth = 4;
+    let mut h = host_with_limits(1, registry(), default_identity_limits(), limits);
+    let program = tokens_of(inout h, APP, "(((((1)))))");
+    let message = refusal(inout h, sink program);
+    says(inout c, 71, in message, "FORGE-Q001 nesting depth exceed limit 4");
+    let x = begin_app(inout h, in no_args());
+    let q = text_quotation("(((((1)))))");
+    let mut ignored = ChunkSeq::new[HostToken]();
+    let message = finish(inout h, in x, in q, inout ignored);
+    says(inout c, 75, in message, "FORGE-Q001 nesting depth exceed limit 4");
+
+    let mut h = host();
+    let x = begin_app(inout h, in no_args());
+    let q = text_quotation("f(1");
+    let message = finish(inout h, in x, in q, inout ignored);
+    says(inout c, 72, in message, "FORGE-Q002 unbalanced delimiter at token 3");
+    let program = tokens_of(inout h, APP, "let = 1; 2");
+    let message = refusal(inout h, sink program);
+    says(inout c, 73, in message, "FORGE-P001 token 1: expected identifier");
+
+    let mut h = host();
+    let mut chain = String::new();
+    chain.push_str(in "hash_into");
+    repeated(inout chain, "()", CHAIN_CALLS);
+    let q = text_quotation(in chain.as_str());
+    let program = expand(inout h, "", in q);
+    let message = refusal(inout h, sink program);
+    says(inout c, 74, in message, "FORGE-Q001 nesting depth exceed limit 128");
+}
+
+pub fn hygiene_checks(inout c: Checks) {
+    capture_checks(inout c);
+    nesting_checks(inout c);
+    splice_checks(inout c);
+    mark_checks(inout c);
+    exhaustion_checks(inout c);
+    claim_checks(inout c);
+    bound_checks(inout c);
+}

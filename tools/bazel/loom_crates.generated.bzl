@@ -177,16 +177,6 @@ LOOM_CRATES = {
             directory = "vesper/wire",
         ),
     ],
-    "crates/vesper-forge": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-ast:package",
-                "//packages/vesper-front:package",
-            ],
-        ),
-    ],
     "crates/vesper-ignis-shader": [
         struct(
             name = "port_package",

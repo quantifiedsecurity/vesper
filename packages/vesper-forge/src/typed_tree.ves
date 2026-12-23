@@ -1,0 +1,151 @@
+// Facts of a typed Expr shape: the height of its term and its repeated
+// binders. The shape arrives in the
+// post-order rows `typed_parse.ves` answers with, without slots; `symbols`
+// holds the interned text of every source token, so two tokens spell the
+// same name exactly when their symbols are equal.
+//
+// The answer is `[status, height, local_duplicates]`: `Status::Ok`, the
+// height of the lowered term, and the most `let` binders spelling one name.
+use self::typed_parse::{
+    ATOM_WORDS,
+    BLOCK_COUNT,
+    BLOCK_TAIL,
+    BLOCK_WORDS,
+    LIST_COUNT,
+    LIST_WORDS,
+    REF_HEAD,
+    Row,
+    TAG_WORDS,
+};
+use @vesper/forge-kernels::util::wd;
+
+pub enum Facts: _ {
+    Ok = 0,
+    Malformed = 1,
+}
+
+// A literal or a path has height 1; a block without a tail is height 1.
+const LEAF_HEIGHT: u64 = 1;
+
+fn sq(in s: Slice[u64], i: u64) -> u64 {
+    (s.try_get(i)).unwrap_or(0)
+}
+
+fn max_of(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// Pops `n` heights and returns the greatest (0 for none); false when the
+// stack ran short.
+fn pop_max(inout stack: ChunkSeq[u64], n: u64, inout best: u64) -> bool {
+    best = 0;
+    for i in 0..n {
+        match stack.pop() {
+            Option::Some(h) => {
+                best = max_of(best, h);
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+struct TreeFacts {
+    heights: ChunkSeq[u64],
+    statements: ChunkSeq[u64],
+    binders: ChunkSeq[u64],
+}
+
+pub fn typed_tree_facts(in rows: Slice[u64], in symbols: Slice[u64]) -> ChunkSeq[u64] {
+    let mut facts = TreeFacts {
+        heights: ChunkSeq::new[u64](),
+        statements: ChunkSeq::new[u64](),
+        binders: ChunkSeq::new[u64](),
+    };
+    let mut ok = true;
+    let mut at: u64 = 0;
+    let end = rows.len();
+    while ok && at < end {
+        let tag = wd(in rows, at);
+        at = at +% TAG_WORDS;
+        if tag == Row::Ref {
+            let count = wd(in rows, at);
+            at = at +% (REF_HEAD +% count);
+            facts.heights.push(LEAF_HEIGHT);
+        } else if tag == Row::Lit {
+            at = at +% ATOM_WORDS;
+            facts.heights.push(LEAF_HEIGHT);
+        } else if tag == Row::Tuple {
+            let count = wd(in rows, at +% LIST_COUNT);
+            at = at +% LIST_WORDS;
+            let mut best: u64 = 0;
+            ok = pop_max(inout facts.heights, count, inout best);
+            facts.heights.push(best +% 1);
+        } else if tag == Row::Call {
+            let count = wd(in rows, at +% LIST_COUNT);
+            at = at +% LIST_WORDS;
+            let mut best: u64 = 0;
+            ok = pop_max(inout facts.heights, count +% 1, inout best);
+            facts.heights.push(best +% 1);
+        } else if tag == Row::Let {
+            facts.binders.push(wd(in rows, at));
+            at = at +% ATOM_WORDS;
+            match facts.heights.pop() {
+                Option::Some(h) => facts.statements.push(h),
+                Option::None => ok = false,
+            }
+        } else if tag == Row::Expr {
+            match facts.heights.pop() {
+                Option::Some(h) => facts.statements.push(h),
+                Option::None => ok = false,
+            }
+        } else if tag == Row::Block {
+            let count = wd(in rows, at +% BLOCK_COUNT);
+            let has_tail = wd(in rows, at +% BLOCK_TAIL);
+            at = at +% BLOCK_WORDS;
+            let mut h = LEAF_HEIGHT;
+            if has_tail != 0 {
+                match facts.heights.pop() {
+                    Option::Some(t) => {
+                        h = t;
+                    },
+                    Option::None => ok = false,
+                }
+            }
+            // The statements fold from the last to the first.
+            for i in 0..count {
+                match facts.statements.pop() {
+                    Option::Some(v) => {
+                        h = max_of(h, v) +% 1;
+                    },
+                    Option::None => ok = false,
+                }
+            }
+            facts.heights.push(h +% 1);
+        } else {
+            ok = false;
+        }
+    }
+    let mut answer = ChunkSeq::new[u64]();
+    if !ok || facts.heights.len() != 1 || !facts.statements.is_empty() {
+        answer.push(Facts::Malformed);
+        answer.push(0);
+        answer.push(0);
+        return answer;
+    }
+    let mut duplicates: u64 = 0;
+    for i in 0..facts.binders.len() {
+        let name = wd(in symbols, sq(in facts.binders.as_slice(), i));
+        let mut same: u64 = 0;
+        for j in 0..facts.binders.len() {
+            if wd(in symbols, sq(in facts.binders.as_slice(), j)) == name {
+                same = same +% 1;
+            }
+        }
+        duplicates = max_of(duplicates, same);
+    }
+    answer.push(Facts::Ok);
+    answer.push(sq(in facts.heights.as_slice(), 0));
+    answer.push(duplicates);
+    answer
+}

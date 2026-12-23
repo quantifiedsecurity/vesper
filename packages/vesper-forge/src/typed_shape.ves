@@ -1,0 +1,523 @@
+// The syntax tree of a typed Expr, rebuilt from the post-order rows of
+// typed_parse, and the canonical streams that compare a quotation with what it
+// expanded to.
+use self::typed_parse::Row;
+use self::typed_budget::TypedError;
+
+pub copy enum ShapeKind {
+    ShapeRef,
+    ShapeLiteral,
+    ShapeSlot,
+    ShapeTuple,
+    ShapeCall,
+    ShapeBlock,
+    ShapeLet,
+    ShapeStatement
+}
+
+// One node. `token` is a literal's token, a slot's index or a `let`'s binder;
+// `open` and `close` are delimiter tokens. `links[first..first + count]` are a
+// reference's path tokens, a tuple's values, a call's callee and arguments, a
+// block's statements (with `has_tail`, the tail after them) or a statement's
+// value.
+pub copy struct ShapeNode {
+    pub kind: ShapeKind,
+    pub token: u64,
+    pub open: u64,
+    pub close: u64,
+    pub first: u64,
+    pub count: u64,
+    pub has_tail: bool,
+}
+
+pub struct ShapeTree {
+    pub nodes: ChunkSeq[ShapeNode],
+    pub links: ChunkSeq[u64],
+    pub root: u64,
+}
+
+fn blank(kind: ShapeKind) -> ShapeNode {
+    ShapeNode { kind, token: 0, open: 0, close: 0, first: 0, count: 0, has_tail: false }
+}
+
+fn word(in words: Slice[u64], at: u64) -> u64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+impl ShapeTree {
+    pub fn node(in self, at: u64) -> ShapeNode {
+        self.nodes.try_get(at).unwrap_or(blank(ShapeKind::ShapeSlot))
+    }
+
+    pub fn link(in self, node: ShapeNode, i: u64) -> u64 {
+        self.links.try_get(node.first +% i).unwrap_or(0)
+    }
+
+    // Whether any node is an unfilled slot.
+    pub fn has_slot(in self) -> bool {
+        for node in self.nodes.as_slice() {
+            match node.kind {
+                ShapeKind::ShapeSlot => return true,
+                _ => {},
+            }
+        }
+        false
+    }
+
+    pub fn is_block(in self) -> bool {
+        let root = self.node(self.root);
+        match root.kind {
+            ShapeKind::ShapeBlock => true,
+            _ => false,
+        }
+    }
+}
+
+pub fn copy_shape(in tree: ShapeTree) -> ShapeTree {
+    let mut nodes = ChunkSeq::with_capacity[ShapeNode](tree.nodes.len());
+    nodes.extend(in tree.nodes.as_slice());
+    let mut links = ChunkSeq::with_capacity[u64](tree.links.len());
+    links.extend(in tree.links.as_slice());
+    ShapeTree { nodes, links, root: tree.root }
+}
+
+// A stack of node ids that remembers its depth.
+struct Stack {
+    items: ChunkSeq[u64],
+    depth: u64,
+}
+
+fn stack_new() -> Stack {
+    Stack { items: ChunkSeq::new[u64](), depth: 0 }
+}
+
+impl Stack {
+    fn push(inout self, value: u64) {
+        if self.depth < self.items.len() {
+            self.items.try_set(self.depth, value);
+        } else {
+            self.items.push(value);
+        }
+        self.depth = self.depth +% 1;
+    }
+
+    // Removes the top `n` items and returns the depth they started at, or
+    // none when the stack is shorter.
+    fn drop_top(inout self, n: u64) -> Option[u64] {
+        if n > self.depth {
+            return Option::None;
+        }
+        self.depth = self.depth -% n;
+        Option::Some(self.depth)
+    }
+
+    fn pop(inout self) -> Option[u64] {
+        match self.drop_top(1) {
+            Option::Some(at) => self.items.try_get(at),
+            Option::None => Option::None,
+        }
+    }
+
+    fn at(in self, i: u64) -> u64 {
+        self.items.try_get(i).unwrap_or(0)
+    }
+}
+
+struct Builder {
+    tree: ShapeTree,
+    nodes: Stack,
+    statements: Stack,
+}
+
+impl Builder {
+    fn add(inout self, node: ShapeNode) -> u64 {
+        let at = self.tree.nodes.len();
+        self.tree.nodes.push(node);
+        at
+    }
+
+    // Moves the top `n` nodes, bottom first, into the links.
+    fn link_nodes(inout self, n: u64) -> Result[(), TypedError] {
+        match self.nodes.drop_top(n) {
+            Option::Some(base) => {
+                for i in 0..n {
+                    let id = self.nodes.at(base +% i);
+                    self.tree.links.push(id);
+                }
+                Result::Ok(())
+            },
+            Option::None => Result::Err(TypedError::TypedStructural),
+        }
+    }
+
+    fn take(inout self) -> Result[u64, TypedError] {
+        match self.nodes.pop() {
+            Option::Some(id) => Result::Ok(id),
+            Option::None => Result::Err(TypedError::TypedStructural),
+        }
+    }
+
+    // A list row: a tuple, or a call with its callee below the arguments.
+    fn list(
+        inout self,
+        kind: ShapeKind,
+        open: u64,
+        close: u64,
+        count: u64,
+    ) -> Result[(), TypedError] {
+        let mut node = blank(kind);
+        node.open = open;
+        node.close = close;
+        node.first = self.tree.links.len();
+        node.count = count;
+        self.link_nodes(count)?;
+        let id = self.add(node);
+        self.nodes.push(id);
+        Result::Ok(())
+    }
+
+    fn statement(inout self, kind: ShapeKind, binder: u64) -> Result[(), TypedError] {
+        let mut node = blank(kind);
+        node.token = binder;
+        node.first = self.tree.links.len();
+        node.count = 1;
+        let value = self.take()?;
+        self.tree.links.push(value);
+        let id = self.add(node);
+        self.statements.push(id);
+        Result::Ok(())
+    }
+
+    fn block(
+        inout self,
+        open: u64,
+        close: u64,
+        count: u64,
+        has_tail: bool,
+    ) -> Result[(), TypedError] {
+        let mut tail: u64 = 0;
+        if has_tail {
+            tail = self.take()?;
+        }
+        let mut node = blank(ShapeKind::ShapeBlock);
+        node.open = open;
+        node.close = close;
+        node.first = self.tree.links.len();
+        node.count = count;
+        node.has_tail = has_tail;
+        let base = match self.statements.drop_top(count) {
+            Option::Some(found) => found,
+            Option::None => return Result::Err(TypedError::TypedStructural),
+        };
+        for i in 0..count {
+            let id = self.statements.at(base +% i);
+            self.tree.links.push(id);
+        }
+        if has_tail {
+            self.tree.links.push(tail);
+        }
+        let id = self.add(node);
+        self.nodes.push(id);
+        Result::Ok(())
+    }
+
+    // Applies the row starting at `at` and returns where the next one starts.
+    fn row(inout self, in rows: Slice[u64], at: u64) -> Result[u64, TypedError] {
+        let tag = word(in rows, at);
+        let first = at +% 1;
+        if tag == Row::Ref {
+            let count = word(in rows, first);
+            if count > rows.len() {
+                return Result::Err(TypedError::TypedStructural);
+            }
+            let mut node = blank(ShapeKind::ShapeRef);
+            node.first = self.tree.links.len();
+            node.count = count;
+            for i in 0..count {
+                self.tree.links.push(word(in rows, (first +% 1) +% i));
+            }
+            let id = self.add(node);
+            self.nodes.push(id);
+            Result::Ok((first +% 1) +% count)
+        } else if tag == Row::Lit || tag == Row::Slot {
+            let mut node = blank(
+                if tag == Row::Lit {
+                    ShapeKind::ShapeLiteral
+                } else {
+                    ShapeKind::ShapeSlot
+                },
+            );
+            node.token = word(in rows, first);
+            let id = self.add(node);
+            self.nodes.push(id);
+            Result::Ok(first +% 1)
+        } else if tag == Row::Tuple {
+            let open = word(in rows, first);
+            let close = word(in rows, first +% 1);
+            let count = word(in rows, first +% 2);
+            self.list(ShapeKind::ShapeTuple, open, close, count)?;
+            Result::Ok(first +% 3)
+        } else if tag == Row::Call {
+            let open = word(in rows, first);
+            let close = word(in rows, first +% 1);
+            let count = word(in rows, first +% 2);
+            self.list(ShapeKind::ShapeCall, open, close, add_one(count))?;
+            Result::Ok(first +% 3)
+        } else if tag == Row::Let {
+            self.statement(ShapeKind::ShapeLet, word(in rows, first))?;
+            Result::Ok(first +% 1)
+        } else if tag == Row::Expr {
+            self.statement(ShapeKind::ShapeStatement, 0)?;
+            Result::Ok(first)
+        } else if tag == Row::Block {
+            let open = word(in rows, first);
+            let close = word(in rows, first +% 1);
+            let count = word(in rows, first +% 2);
+            let has_tail = word(in rows, first +% 3) != 0;
+            self.block(open, close, count, has_tail)?;
+            Result::Ok(first +% 4)
+        } else {
+            Result::Err(TypedError::TypedStructural)
+        }
+    }
+}
+
+fn add_one(n: u64) -> u64 {
+    n +% 1
+}
+
+// Rebuilds the tree from the parser's post-order rows, which start at
+// `from`.
+pub fn shape_from_rows(in rows: Slice[u64], from: u64) -> Result[ShapeTree, TypedError] {
+    let mut builder = Builder {
+        tree: ShapeTree { nodes: ChunkSeq::new[ShapeNode](), links: ChunkSeq::new[u64](), root: 0 },
+        nodes: stack_new(),
+        statements: stack_new(),
+    };
+    let mut at = from;
+    while at < rows.len() {
+        at = builder.row(in rows, at)?;
+    }
+    if builder.nodes.depth != 1 || builder.statements.depth != 0 {
+        return Result::Err(TypedError::TypedStructural);
+    }
+    let root = builder.take()?;
+    let Builder { tree, nodes, statements } = builder;
+    let mut r = tree;
+    r.root = root;
+    Result::Ok(r)
+}
+
+fn encode_node(in tree: ShapeTree, at: u64, inout rows: ChunkSeq[u64]) {
+    let node = tree.node(at);
+    match node.kind {
+        ShapeKind::ShapeRef => {
+            rows.push(Row::Ref);
+            rows.push(node.count);
+            for i in 0..node.count {
+                rows.push(tree.link(node, i));
+            }
+        },
+        ShapeKind::ShapeLiteral => {
+            rows.push(Row::Lit);
+            rows.push(node.token);
+        },
+        ShapeKind::ShapeSlot => {
+            rows.push(Row::Slot);
+            rows.push(node.token);
+        },
+        ShapeKind::ShapeTuple => {
+            encode_links(in tree, node, inout rows);
+            rows.push(Row::Tuple);
+            rows.push(node.open);
+            rows.push(node.close);
+            rows.push(node.count);
+        },
+        ShapeKind::ShapeCall => {
+            encode_links(in tree, node, inout rows);
+            rows.push(Row::Call);
+            rows.push(node.open);
+            rows.push(node.close);
+            rows.push(node.count -% 1);
+        },
+        ShapeKind::ShapeLet => {
+            encode_links(in tree, node, inout rows);
+            rows.push(Row::Let);
+            rows.push(node.token);
+        },
+        ShapeKind::ShapeStatement => {
+            encode_links(in tree, node, inout rows);
+            rows.push(Row::Expr);
+        },
+        ShapeKind::ShapeBlock => {
+            encode_links(in tree, node, inout rows);
+            if node.has_tail {
+                encode_node(in tree, tree.link(node, node.count), inout rows);
+            }
+            rows.push(Row::Block);
+            rows.push(node.open);
+            rows.push(node.close);
+            rows.push(node.count);
+            rows.push(if node.has_tail { 1 } else { 0 });
+        },
+    }
+}
+
+fn encode_links(in tree: ShapeTree, node: ShapeNode, inout rows: ChunkSeq[u64]) {
+    for i in 0..node.count {
+        encode_node(in tree, tree.link(node, i), inout rows);
+    }
+}
+
+// The post-order rows of a tree, in the layout typed_parse answers with.
+pub fn shape_rows(in tree: ShapeTree) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    encode_node(in tree, tree.root, inout rows);
+    rows
+}
+
+// A canonical stream is the meaning of a shape without its token positions:
+// tags for the structure and the spelling of every name and literal. A
+// quotation expanded as written when the stream of its template, with each
+// slot replaced by the input's stream, equals the stream of the output.
+const SEM_TEXT: u64 = 0;
+const SEM_REF: u64 = 1;
+const SEM_REF_END: u64 = 2;
+const SEM_LITERAL: u64 = 3;
+const SEM_CALL: u64 = 4;
+const SEM_ARG: u64 = 5;
+const SEM_CALL_END: u64 = 6;
+const SEM_BLOCK: u64 = 7;
+const SEM_LET: u64 = 8;
+const SEM_STATEMENT: u64 = 9;
+const SEM_TAIL: u64 = 10;
+const SEM_NO_TAIL: u64 = 11;
+const SEM_BLOCK_END: u64 = 12;
+const SEM_TUPLE: u64 = 13;
+const SEM_VALUE: u64 = 14;
+const SEM_TUPLE_END: u64 = 15;
+
+pub struct Stream {
+    pub words: ChunkSeq[u64],
+}
+
+pub fn same_stream(in a: Stream, in b: Stream) -> bool {
+    if a.words.len() != b.words.len() {
+        return false;
+    }
+    for i in 0..a.words.len() {
+        if word(in a.words.as_slice(), i) != word(in b.words.as_slice(), i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_bytes(in bytes: Slice[u8], inout r#out: ChunkSeq[u64]) -> bool {
+    if bytes.len() == 0 {
+        return false;
+    }
+    r#out.push(SEM_TEXT);
+    r#out.push(bytes.len());
+    for i in 0..bytes.len() {
+        r#out.push(widen_u64(bytes.try_get(i).unwrap_or(0u8)));
+    }
+    true
+}
+
+// Appends the spelling of token `at`; false when the token has none, as a
+// slot of a quotation has.
+fn emit_text(in texts: ChunkSeq[String], at: u64, inout r#out: ChunkSeq[u64]) -> bool {
+    match texts.try_get(at) {
+        Option::Some(text) => emit_bytes(in text.as_bytes(), inout r#out),
+        Option::None => false,
+    }
+}
+
+// Appends the stream of the node `at`: `texts` spells the tokens the tree
+// refers to, and `slots` holds the stream that stands for each slot.
+fn emit(
+    in tree: ShapeTree,
+    at: u64,
+    in texts: ChunkSeq[String],
+    in slots: ChunkSeq[Stream],
+    inout r#out: ChunkSeq[u64],
+) -> Result[(), TypedError] {
+    let node = tree.node(at);
+    match node.kind {
+        ShapeKind::ShapeRef => {
+            r#out.push(SEM_REF);
+            for i in 0..node.count {
+                if !emit_text(in texts, tree.link(node, i), inout r#out) {
+                    return Result::Err(TypedError::TypedSlot);
+                }
+            }
+            r#out.push(SEM_REF_END);
+        },
+        ShapeKind::ShapeLiteral => {
+            r#out.push(SEM_LITERAL);
+            if !emit_text(in texts, node.token, inout r#out) {
+                return Result::Err(TypedError::TypedSlot);
+            }
+        },
+        ShapeKind::ShapeSlot => {
+            match slots.try_get(node.token) {
+                Option::Some(stream) => r#out.extend(in stream.words.as_slice()),
+                Option::None => return Result::Err(TypedError::TypedSlot),
+            }
+        },
+        ShapeKind::ShapeTuple => {
+            r#out.push(SEM_TUPLE);
+            for i in 0..node.count {
+                r#out.push(SEM_VALUE);
+                emit(in tree, tree.link(node, i), in texts, in slots, inout r#out)?;
+            }
+            r#out.push(SEM_TUPLE_END);
+        },
+        ShapeKind::ShapeCall => {
+            r#out.push(SEM_CALL);
+            for i in 0..node.count {
+                if i != 0 {
+                    r#out.push(SEM_ARG);
+                }
+                emit(in tree, tree.link(node, i), in texts, in slots, inout r#out)?;
+            }
+            r#out.push(SEM_CALL_END);
+        },
+        ShapeKind::ShapeBlock => {
+            r#out.push(SEM_BLOCK);
+            for i in 0..node.count {
+                emit(in tree, tree.link(node, i), in texts, in slots, inout r#out)?;
+            }
+            if node.has_tail {
+                r#out.push(SEM_TAIL);
+                emit(in tree, tree.link(node, node.count), in texts, in slots, inout r#out)?;
+            } else {
+                r#out.push(SEM_NO_TAIL);
+            }
+            r#out.push(SEM_BLOCK_END);
+        },
+        ShapeKind::ShapeLet => {
+            r#out.push(SEM_LET);
+            if !emit_text(in texts, node.token, inout r#out) {
+                return Result::Err(TypedError::TypedSlot);
+            }
+            emit(in tree, tree.link(node, 0), in texts, in slots, inout r#out)?;
+        },
+        ShapeKind::ShapeStatement => {
+            r#out.push(SEM_STATEMENT);
+            emit(in tree, tree.link(node, 0), in texts, in slots, inout r#out)?;
+        },
+    }
+    Result::Ok(())
+}
+
+pub fn canonical_stream(
+    in tree: ShapeTree,
+    in texts: ChunkSeq[String],
+    in slots: ChunkSeq[Stream],
+) -> Result[Stream, TypedError] {
+    let mut words = ChunkSeq::new[u64]();
+    emit(in tree, tree.root, in texts, in slots, inout words)?;
+    Result::Ok(Stream { words })
+}

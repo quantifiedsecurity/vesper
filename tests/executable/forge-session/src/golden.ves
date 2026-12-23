@@ -1,0 +1,216 @@
+// The canonical approval-context encoding and its identity: fixed bytes,
+// independent of declaration order, and covering every part of the context.
+use @vesper/forge-runner::bytes::{equal, text};
+use @vesper/forge-runner::request::{MountGrants, RunKind, add_grant, no_grants};
+use @vesper/forge-runner::session::{
+    ApprovalContext,
+    ContextError,
+    GlobalDecl,
+    MacroBinding,
+    approval_context,
+    binding_for_component,
+    canonical_context_bytes,
+    context_id,
+};
+use @vesper/forge::registry::{DefId};
+use self::world::{
+    APP,
+    CEILING_VERSION,
+    DERIVE,
+    EMITS_VERSION,
+    Tally,
+    app_ceiling,
+    app_print,
+    connect,
+    derive_macro,
+    expect,
+    graph,
+    hash_into,
+    macro_policy,
+    net_effect,
+    net_grant,
+    no_grants_given,
+    other_macro,
+    package,
+    phone_home,
+    quiet,
+    registry,
+    tcp_handler,
+};
+
+const EXPECTED_JSON: Str = include_str("data/context.json");
+const EXPECTED_ID: Str = include_str("data/context.id");
+const COMPONENT_BYTES: Str = "component";
+const ENTRY: Str = "template";
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE: u8 = 4;
+const LOW_NIBBLE: u8 = 15;
+const NEWLINE: u8 = 10;
+
+fn declare(inout r: ChunkSeq[GlobalDecl], owner: u64, in name: Str, def: DefId) {
+    let mut spelled = String::new();
+    spelled.push_str(in name);
+    r.push(GlobalDecl { package: package(owner), name: spelled, def });
+}
+
+// The declarations, in the order a host would state them.
+fn declarations() -> ChunkSeq[GlobalDecl] {
+    let mut r = ChunkSeq::new[GlobalDecl]();
+    declare(inout r, APP, "print", app_print());
+    declare(inout r, APP, "hash_into", hash_into());
+    declare(inout r, APP, "connect", connect());
+    declare(inout r, DERIVE, "hash_into", hash_into());
+    declare(inout r, DERIVE, "phone_home", phone_home());
+    declare(inout r, DERIVE, "connect", connect());
+    declare(inout r, DERIVE, "quiet", quiet());
+    declare(inout r, DERIVE, "Net", net_effect());
+    declare(inout r, DERIVE, "tcp_handler", tcp_handler());
+    r
+}
+
+// The same declarations, last first.
+fn reversed_declarations() -> ChunkSeq[GlobalDecl] {
+    let mut all = declarations();
+    let mut r = ChunkSeq::new[GlobalDecl]();
+    loop {
+        match all.pop() {
+            Option::Some(g) => r.push(sink g),
+            Option::None => break,
+        }
+    }
+    r
+}
+
+fn allow(inout grants: MountGrants, in guest: Str, in host: Str) {
+    add_grant(inout grants, in guest.as_bytes(), in host.as_bytes());
+}
+
+// Grants added out of order, one of them twice.
+fn mounted() -> MountGrants {
+    let mut grants = no_grants();
+    allow(inout grants, "/b", "/usr/share");
+    allow(inout grants, "/a", "/usr/lib");
+    allow(inout grants, "/a", "/usr/bin");
+    allow(inout grants, "/a", "/usr/lib");
+    grants
+}
+
+fn binding(def: DefId, in entry: Str) -> MacroBinding eff [Ffi[Blake3]] {
+    let mut r = binding_for_component(
+        def,
+        in COMPONENT_BYTES.as_bytes(),
+        RunKind::RunProc,
+        in entry
+    );
+    r.inputs = mounted();
+    r
+}
+
+// The fixture context: two bindings and two policies, stated out of order.
+fn fixture(sink globals: ChunkSeq[GlobalDecl]) -> ApprovalContext eff [Ffi[Blake3]] {
+    let mut r = approval_context(registry(false), graph());
+    r.globals = globals;
+    r.macro_policies.push(macro_policy(other_macro(), EMITS_VERSION, sink no_grants_given()));
+    r.macro_policies.push(macro_policy(derive_macro(), EMITS_VERSION, sink net_grant()));
+    r.ceilings.push(app_ceiling(CEILING_VERSION, sink net_grant()));
+    r.bindings.push(sink binding(other_macro(), in ENTRY));
+    r.bindings.push(sink binding(derive_macro(), in ENTRY));
+    r
+}
+
+fn id_of(in ctx: ApprovalContext) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    match context_id(in ctx) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+fn hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let digits = HEX_DIGITS.as_bytes();
+    let mut r = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        r.push(digits.try_get(widen_u64(byte >> NIBBLE)).unwrap_or(0));
+        r.push(digits.try_get(widen_u64(byte & LOW_NIBBLE)).unwrap_or(0));
+    }
+    r
+}
+
+// `expected` without its final line break.
+fn line(in expected: Str) -> ChunkSeq[u8] {
+    let bytes = expected.as_bytes();
+    let mut r = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        if byte != NEWLINE {
+            r.push(byte);
+        }
+    }
+    r
+}
+
+pub fn context_scenarios(inout tally: Tally) eff [Ffi[StdFs], Ffi[Blake3]] {
+    let ctx = fixture(sink declarations());
+    let encoded = match canonical_context_bytes(in ctx) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    };
+    let expected = line(in EXPECTED_JSON);
+    expect(inout tally, equal(in encoded.as_slice(), in expected.as_slice()), in "the encoding");
+    let id = id_of(in ctx);
+    let written = hex(in id.as_slice());
+    let want = line(in EXPECTED_ID);
+    expect(inout tally, equal(in written.as_slice(), in want.as_slice()), in "the identity");
+
+    let reordered = fixture(sink reversed_declarations());
+    let other = id_of(in reordered);
+    expect(inout tally, equal(in id.as_slice(), in other.as_slice()), in "canonical order");
+
+    let mut fewer = fixture(sink declarations());
+    let _ = fewer.globals.pop();
+    let other = id_of(in fewer);
+    expect(inout tally, !equal(in id.as_slice(), in other.as_slice()), in "a global counts");
+
+    let mut shallow = fixture(sink declarations());
+    shallow.quote_limits.max_depth = shallow.quote_limits.max_depth -% 1;
+    let other = id_of(in shallow);
+    expect(inout tally, !equal(in id.as_slice(), in other.as_slice()), in "a limit counts");
+
+    let mut entry = fixture(sink declarations());
+    entry.bindings.try_set(0, sink binding(other_macro(), in "echo"));
+    let other = id_of(in entry);
+    expect(inout tally, !equal(in id.as_slice(), in other.as_slice()), in "an entry counts");
+
+    let mut twice = fixture(sink declarations());
+    twice.macro_policies.push(macro_policy(derive_macro(), EMITS_VERSION, sink net_grant()));
+    let refused = match context_id(in twice) {
+        Result::Err(e) => match e {
+            ContextError::CeDuplicateMacroPolicy(def) => def.item == derive_macro().item,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    };
+    expect(inout tally, refused, in "a duplicated policy");
+
+    let mut twice = fixture(sink declarations());
+    twice.ceilings.push(app_ceiling(CEILING_VERSION, sink net_grant()));
+    let refused = match context_id(in twice) {
+        Result::Err(e) => match e {
+            ContextError::CeDuplicateCeiling(p) => p.index == APP,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    };
+    expect(inout tally, refused, in "a duplicated ceiling");
+
+    let mut twice = fixture(sink declarations());
+    twice.bindings.push(sink binding(other_macro(), in ENTRY));
+    let refused = match context_id(in twice) {
+        Result::Err(e) => match e {
+            ContextError::CeDuplicateBinding(def) => def.item == other_macro().item,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    };
+    expect(inout tally, refused, in "a duplicated binding");
+}

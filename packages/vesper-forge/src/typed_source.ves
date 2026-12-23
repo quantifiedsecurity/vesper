@@ -1,0 +1,495 @@
+// An imported typed Expr source: its bytes, the class and span of every
+// token, and the host tokens of a range of it. A source is named by its
+// session and a serial the host never reuses, so syntax taken from one source
+// cannot be assembled with another.
+use self::error::ForgeError;
+use self::host::HygieneHost;
+use self::identity::{ExpansionId, ScopeId, scope_set_single};
+use self::registry::PackageId;
+use self::token::{Delim, HostToken, Origin, ReportedSpan, TokenKind, kind_eq};
+use self::typed_budget::{
+    TypedBudget,
+    TypedError,
+    WHAT_METADATA,
+    add,
+    cap,
+    hard_typed_limits,
+    over_budget,
+    times,
+};
+use self::typed_lex::{
+    CLASS_EOF,
+    CLASS_INT,
+    CLASS_LBRACE,
+    CLASS_LOWER,
+    CLASS_LPAREN,
+    CLASS_PUNCT,
+    CLASS_RBRACE,
+    CLASS_RPAREN,
+    CLASS_SELF,
+    CLASS_STRING,
+    CLASS_TRIVIA,
+    CLASS_WORD,
+    LEX_CLEAN,
+    LEX_LIMITED,
+    TYPED_LEX_HEAD,
+    TYPED_LEX_ROW,
+    typed_lex,
+    typed_string_ok,
+};
+
+pub const WHAT_INPUT_BYTES: Str = "input bytes";
+pub const WHAT_INPUT_TOKENS: Str = "input tokens";
+pub const WHAT_OUTPUT_TOKENS: Str = "output tokens";
+pub const WHAT_OUTPUT_BYTES: Str = "output bytes";
+pub const WHAT_SCOPE_ENTRIES: Str = "scope entries";
+
+// Diagnostics the lexer may report for an imported source before it stops.
+const IMPORT_MAX_DIAGNOSTICS: u64 = 128;
+// What one lexical check of a single token may produce: the token and the
+// end of input, and a diagnostic.
+const LEXICAL_MAX_TOKENS: u64 = 4;
+const LEXICAL_MAX_DIAGNOSTICS: u64 = 2;
+// Bytes reserved from the metadata budget for each source token.
+const SOURCE_TOKEN_BYTES: u64 = 32;
+// Bytes reserved for each output token and for each of its scopes.
+const OUTPUT_TOKEN_BYTES: u64 = 256;
+const SCOPE_ENTRY_BYTES: u64 = 32;
+// A UTF-8 continuation byte is `10xxxxxx`.
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_TAG: u8 = 128;
+const HEX_RADIX: u64 = 16;
+const DECIMAL_RADIX: u64 = 10;
+const LARGEST_INT: u64 = 18446744073709551615;
+
+// A byte range of a source.
+pub copy struct SourceRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn source_span(start: u64, end: u64) -> SourceRange {
+    SourceRange { start, end }
+}
+
+// One token of a source: its class (typed_lex.ves) and byte range.
+pub copy struct SourceToken {
+    pub class: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct ExprSource {
+    pub session: u64,
+    pub serial: u64,
+    // The package whose source this is.
+    pub package: PackageId,
+    pub source: String,
+    pub tokens: ChunkSeq[SourceToken],
+}
+
+// Where a token of typed syntax came from.
+pub copy enum TokenProvenance {
+    SourceText(SourceRange),
+    GeneratedBy(ExpansionId, Option[ReportedSpan])
+}
+
+// Host tokens with the provenance of each.
+pub struct SourceTokens {
+    pub tokens: ChunkSeq[HostToken],
+    pub provenance: ChunkSeq[TokenProvenance],
+}
+
+pub copy struct Cost {
+    pub bytes: u64,
+    pub scopes: u64,
+}
+
+fn none_of(at: u64) -> SourceToken {
+    SourceToken { class: CLASS_EOF, start: at, end: at }
+}
+
+pub fn token_at(in tokens: ChunkSeq[SourceToken], i: u64) -> SourceToken {
+    tokens.try_get(i).unwrap_or(none_of(0))
+}
+
+pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0u8)
+}
+
+fn copy_bytes(in bytes: Slice[u8], span: SourceRange, inout r#out: ChunkSeq[u8]) {
+    for i in span.start..span.end {
+        r#out.push(byte_at(in bytes, i));
+    }
+}
+
+// `source[span]`, which the caller has checked lies on character boundaries.
+pub fn piece(in source: String, span: SourceRange) -> String {
+    let mut copied = ChunkSeq::new[u8]();
+    copy_bytes(in source.as_bytes(), span, inout copied);
+    match String::from_utf8(in copied.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+fn is_boundary(in bytes: Slice[u8], at: u64) -> bool {
+    if at == 0 || at == bytes.len() {
+        return true;
+    }
+    at < bytes.len() && (byte_at(in bytes, at) & CONTINUATION_MASK) != CONTINUATION_TAG
+}
+
+fn bounds(in bytes: Slice[u8], span: SourceRange) -> bool {
+    span.start <= span.end
+        && span.end <= bytes.len()
+        && is_boundary(in bytes, span.start)
+        && is_boundary(in bytes, span.end)
+}
+
+// Whether `source[span]` is a string.
+pub fn in_source(in source: String, span: SourceRange) -> bool {
+    bounds(in source.as_bytes(), span)
+}
+
+// The number of tokens that start before `at`.
+pub fn tokens_before(in source: ExprSource, at: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = source.tokens.len();
+    while low < high {
+        let middle = low +% ((high -% low) / 2);
+        if token_at(in source.tokens, middle).start < at {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+// The number of tokens, the end of input aside, that end at or before `at`.
+fn tokens_through(in source: ExprSource, at: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = source.tokens.len();
+    while low < high {
+        let middle = low +% ((high -% low) / 2);
+        let t = token_at(in source.tokens, middle);
+        if t.class != CLASS_EOF && t.end <= at {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+// The tokens of `span`, trivia aside; the range must start and end on
+// tokens.
+pub fn source_range(
+    in source: ExprSource,
+    span: SourceRange,
+) -> Result[ChunkSeq[SourceToken], TypedError] {
+    if !in_source(in source.source, span) {
+        return Result::Err(TypedError::TypedInvalidSpan);
+    }
+    let start = tokens_before(in source, span.start);
+    let end = tokens_through(in source, span.end);
+    if start >= end
+        || token_at(in source.tokens, start).start != span.start
+        || token_at(in source.tokens, end -% 1).end != span.end
+    {
+        return Result::Err(TypedError::TypedInvalidSpan);
+    }
+    let mut selected = ChunkSeq::new[SourceToken]();
+    for i in start..end {
+        let t = token_at(in source.tokens, i);
+        if t.class != CLASS_TRIVIA {
+            selected.push(t);
+        }
+    }
+    Result::Ok(selected)
+}
+
+// The host kind of a token class a typed Expr supports.
+pub fn mapped(class: u64) -> Result[TokenKind, TypedError] {
+    if class == CLASS_LOWER || class == CLASS_SELF || class == CLASS_WORD {
+        Result::Ok(TokenKind::Ident)
+    } else if class == CLASS_INT {
+        Result::Ok(TokenKind::Int)
+    } else if class == CLASS_STRING {
+        Result::Ok(TokenKind::StrLit)
+    } else if class == CLASS_LPAREN {
+        Result::Ok(TokenKind::Open(Delim::Paren))
+    } else if class == CLASS_RPAREN {
+        Result::Ok(TokenKind::Close(Delim::Paren))
+    } else if class == CLASS_LBRACE {
+        Result::Ok(TokenKind::Open(Delim::Brace))
+    } else if class == CLASS_RBRACE {
+        Result::Ok(TokenKind::Close(Delim::Brace))
+    } else if class == CLASS_PUNCT {
+        Result::Ok(TokenKind::Punct)
+    } else {
+        Result::Err(TypedError::TypedUnsupported)
+    }
+}
+
+fn digit_value(byte: u8) -> u64 {
+    if byte >= b'0' && byte <= b'9' {
+        widen_u64(byte -% b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        widen_u64(byte -% b'a') +% DECIMAL_RADIX
+    } else if byte >= b'A' && byte <= b'F' {
+        widen_u64(byte -% b'A') +% DECIMAL_RADIX
+    } else {
+        HEX_RADIX
+    }
+}
+
+// Whether an integer literal, decimal or hexadecimal with `_` separators,
+// fits 64 bits.
+fn integer_fits(in text: Slice[u8]) -> bool {
+    let mut digits = ChunkSeq::new[u8]();
+    for i in 0..text.len() {
+        let byte = byte_at(in text, i);
+        if byte != b'_' {
+            digits.push(byte);
+        }
+    }
+    let kept = digits.as_slice();
+    let prefix = byte_at(in kept, 1);
+    let hex = byte_at(in kept, 0) == b'0' && (prefix == b'x' || prefix == b'X');
+    let radix = if hex { HEX_RADIX } else { DECIMAL_RADIX };
+    let from: u64 = if hex { 2 } else { 0 };
+    if kept.len() <= from {
+        return false;
+    }
+    let mut value: u64 = 0;
+    for i in from..kept.len() {
+        let digit = digit_value(byte_at(in kept, i));
+        if digit >= radix {
+            return false;
+        }
+        let room = LARGEST_INT -% digit;
+        let most = if hex {
+            room / HEX_RADIX
+        } else {
+            room / DECIMAL_RADIX
+        };
+        if value > most {
+            return false;
+        }
+        value = value *% radix +% digit;
+    }
+    true
+}
+
+// Checks that `text` is exactly one token of `kind`.
+pub fn lexical(kind: TokenKind, in text: Str) -> Result[(), TypedError] {
+    let bytes = text.as_bytes();
+    let rows = typed_lex(
+        in bytes,
+        hard_typed_limits().max_input_bytes,
+        LEXICAL_MAX_TOKENS,
+        LEXICAL_MAX_DIAGNOSTICS,
+    );
+    let words = rows.as_slice();
+    let expected_words = TYPED_LEX_HEAD +% (2 *% TYPED_LEX_ROW);
+    if words.len() != expected_words || rows.try_get(0).unwrap_or(LEX_LIMITED) != LEX_CLEAN {
+        return Result::Err(TypedError::TypedLexical);
+    }
+    let class = rows.try_get(TYPED_LEX_HEAD).unwrap_or(CLASS_EOF);
+    let start = rows.try_get(TYPED_LEX_HEAD +% 1).unwrap_or(1);
+    let end = rows.try_get(TYPED_LEX_HEAD +% 2).unwrap_or(0);
+    let same = match mapped(class) {
+        Result::Ok(found) => kind_eq(found, kind),
+        Result::Err(_) => false,
+    };
+    if start != 0 || end != bytes.len() || !same {
+        return Result::Err(TypedError::TypedLexical);
+    }
+    match kind {
+        TokenKind::Int => {
+            if !integer_fits(in bytes) {
+                return Result::Err(TypedError::TypedLexical);
+            }
+        },
+        TokenKind::StrLit => {
+            if !typed_string_ok(in bytes) {
+                return Result::Err(TypedError::TypedLexical);
+            }
+        },
+        _ => {},
+    }
+    Result::Ok(())
+}
+
+pub fn forge_fault(sink e: ForgeError) -> TypedError {
+    TypedError::TypedForge(sink e)
+}
+
+pub fn module_scope_of(
+    inout host: HygieneHost,
+    package: PackageId,
+) -> Result[ScopeId, TypedError] {
+    match host.module_scope(package) {
+        Result::Ok(scope) => Result::Ok(scope),
+        Result::Err(e) => Result::Err(forge_fault(sink e)),
+    }
+}
+
+// The text bytes and scope entries of `tokens`.
+pub fn token_cost(
+    in host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+) -> Result[Cost, TypedError] {
+    let mut bytes: u64 = 0;
+    let mut scopes: u64 = 0;
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => {
+                bytes = add(bytes, host.text_len(t.text))?;
+                scopes = add(scopes, t.scopes.len())?;
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(Cost { bytes, scopes })
+}
+
+// Admits `n` output tokens of `bytes` text and `scopes` scope entries, and
+// reserves their metadata.
+pub fn check_cost(
+    n: u64,
+    bytes: u64,
+    scopes: u64,
+    inout budget: TypedBudget,
+) -> Result[(), TypedError] {
+    cap(n, budget.limits.max_output_tokens, in WHAT_OUTPUT_TOKENS)?;
+    cap(bytes, budget.limits.max_output_bytes, in WHAT_OUTPUT_BYTES)?;
+    let scope_total = add(budget.scopes_used, scopes)?;
+    cap(scope_total, budget.limits.max_scope_entries, in WHAT_SCOPE_ENTRIES)?;
+    budget.scopes_used = scope_total;
+    let nodes = times(n, OUTPUT_TOKEN_BYTES, in WHAT_METADATA)?;
+    let scope_bytes = times(scopes, SCOPE_ENTRY_BYTES, in WHAT_METADATA)?;
+    let rest = add(bytes, scope_bytes)?;
+    let amount = add(nodes, rest)?;
+    budget.metadata(amount)
+}
+
+// Imports UTF-8 bytes with the Vesper lexer.
+pub fn import_expr_source(
+    inout host: HygieneHost,
+    package: PackageId,
+    in source: Str,
+    inout budget: TypedBudget,
+) -> Result[ExprSource, TypedError] {
+    let bytes = source.as_bytes();
+    let length = bytes.len();
+    cap(length, budget.limits.max_input_bytes, in WHAT_INPUT_BYTES)?;
+    budget.charge_work(length)?;
+    let most = budget.limits.max_input_tokens +% 1;
+    let lexer_bound = if length +% 1 < most {
+        length +% 1
+    } else {
+        most
+    };
+    let reserved = times(lexer_bound, SOURCE_TOKEN_BYTES, in WHAT_METADATA)?;
+    let amount = add(length, reserved)?;
+    budget.metadata(amount)?;
+    let rows = typed_lex(
+        in bytes,
+        budget.limits.max_input_bytes,
+        budget.limits.max_input_tokens,
+        IMPORT_MAX_DIAGNOSTICS,
+    );
+    let outcome = rows.try_get(0).unwrap_or(LEX_LIMITED);
+    if outcome == LEX_LIMITED {
+        return Result::Err(over_budget(WHAT_INPUT_TOKENS));
+    }
+    if outcome != LEX_CLEAN {
+        return Result::Err(TypedError::TypedLexical);
+    }
+    let scope = module_scope_of(inout host, package)?;
+    let mut tokens = ChunkSeq::new[SourceToken]();
+    let mut at = TYPED_LEX_HEAD;
+    while at < rows.len() {
+        tokens.push(
+            SourceToken {
+                class: rows.try_get(at).unwrap_or(CLASS_EOF),
+                start: rows.try_get(at +% 1).unwrap_or(0),
+                end: rows.try_get(at +% 2).unwrap_or(0),
+            },
+        );
+        at = at +% TYPED_LEX_ROW;
+    }
+    let serial = host.sources;
+    host.sources = serial +% 1;
+    let mut owned_source = String::new();
+    owned_source.push_str(in source);
+    Result::Ok(
+        ExprSource { session: host.session, serial, package, source: owned_source, tokens },
+    )
+}
+
+// Appends the host tokens of `selected`, scoped to the source's package.
+pub fn push_source_tokens(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    in selected: ChunkSeq[SourceToken],
+    scope: ScopeId,
+    inout r#out: SourceTokens,
+) -> Result[(), TypedError] {
+    for i in 0..selected.len() {
+        let t = token_at(in selected, i);
+        let span = SourceRange { start: t.start, end: t.end };
+        let text = piece(in source.source, span);
+        let kind = mapped(t.class)?;
+        lexical(kind, in text.as_str())?;
+        let symbol = match host.intern(in text.as_str()) {
+            Result::Ok(found) => found,
+            Result::Err(e) => return Result::Err(forge_fault(sink e)),
+        };
+        r#out.tokens.push(
+            HostToken {
+                kind,
+                text: symbol,
+                scopes: scope_set_single(scope),
+                origin: Origin::Source(source.package),
+                claimed_def: Option::None,
+                reported_span: Option::None,
+            },
+        );
+        r#out.provenance.push(TokenProvenance::SourceText(span));
+    }
+    Result::Ok(())
+}
+
+// The host tokens of one range of an imported source.
+pub fn source_tokens(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    span: SourceRange,
+    inout budget: TypedBudget,
+) -> Result[SourceTokens, TypedError] {
+    if source.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    let reserved = times(source.tokens.len(), SOURCE_TOKEN_BYTES, in WHAT_METADATA)?;
+    budget.metadata(reserved)?;
+    let selected = source_range(in source, span)?;
+    cap(selected.len(), budget.limits.max_input_tokens, in WHAT_INPUT_TOKENS)?;
+    let mut bytes: u64 = 0;
+    for i in 0..selected.len() {
+        let t = token_at(in selected, i);
+        mapped(t.class)?;
+        bytes = add(bytes, t.end -% t.start)?;
+    }
+    check_cost(selected.len(), bytes, selected.len(), inout budget)?;
+    let scope = module_scope_of(inout host, source.package)?;
+    let mut r#out = SourceTokens {
+        tokens: ChunkSeq::new[HostToken](),
+        provenance: ChunkSeq::new[TokenProvenance](),
+    };
+    push_source_tokens(inout host, in source, in selected, scope, inout r#out)?;
+    Result::Ok(r#out)
+}

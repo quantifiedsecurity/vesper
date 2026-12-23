@@ -1,0 +1,373 @@
+// The fixture of the typed quotation checks: one package with a macro and a
+// function, and what a caller does with a source: import it, take inputs and
+// quotations from its ranges, expand them and resolve a body.
+use @vesper/forge::host::{HygieneHost, InvocationSite, host_new};
+use @vesper/forge::lex::{lex_generated};
+use @vesper/forge::registry::{
+    DefId,
+    DefKind,
+    DefinitionRegistry,
+    PackageId,
+    Visibility,
+    def_id,
+    def_info,
+    package_info,
+    registry_new,
+};
+use @vesper/forge::text::{same_str};
+use @vesper/forge::token::{copy_generated_token};
+use @vesper/forge::typed_budget::{
+    TypedBudget,
+    TypedError,
+    TypedLimits,
+    default_typed_limits,
+    typed_budget,
+    typed_error_message,
+};
+use @vesper/forge::typed_quote::{
+    ExpandedExpr,
+    ExprExpansion,
+    ExprInput,
+    ExprQuoteItem,
+    begin_expr_expansion,
+    expr_input,
+    expr_quotation,
+    finish_expr,
+};
+use @vesper/forge::typed_body::{FunctionSyntax, ParameterSyntax, Replacement};
+use @vesper/forge::typed_source::{ExprSource, SourceRange, import_expr_source};
+
+// The package and definitions of the fixture.
+pub const PKG: u64 = 1;
+pub const TYPED_SESSION: u64 = 9;
+// A position no text holds.
+pub const NOT_FOUND: u64 = 18446744073709551615;
+
+pub fn pkg_id() -> PackageId {
+    PackageId { index: PKG }
+}
+
+pub fn keep_macro() -> DefId {
+    def_id(PKG, 0)
+}
+
+pub fn helper_function() -> DefId {
+    def_id(PKG, 1)
+}
+
+fn define(inout r: DefinitionRegistry, id: DefId, in name: Str, kind: DefKind) {
+    let _ = r.add_definition(def_info(id, in name, kind, Visibility::Exported));
+}
+
+pub fn typed_host_of(session: u64) -> HygieneHost {
+    let mut r = registry_new();
+    let _ = r.add_package(package_info(pkg_id(), in "app"));
+    define(inout r, keep_macro(), in "keep", DefKind::Macro);
+    define(inout r, helper_function(), in "helper", DefKind::Function);
+    let mut h = host_new(session, sink r);
+    let _ = h.declare_global(pkg_id(), in "helper", helper_function());
+    h
+}
+
+pub fn typed_host() -> HygieneHost {
+    typed_host_of(TYPED_SESSION)
+}
+
+pub fn budget_of(limits: TypedLimits) -> TypedBudget {
+    match typed_budget(limits) {
+        Result::Ok(b) => b,
+        Result::Err(_) => TypedBudget {
+            limits,
+            remaining: 0,
+            metadata_used: 0,
+            scopes_used: 0,
+        },
+    }
+}
+
+pub fn budget() -> TypedBudget {
+    budget_of(default_typed_limits())
+}
+
+// The first place `part` occurs in `text` at or after `from`.
+pub fn find_from(in text: Str, in part: Str, from: u64) -> u64 {
+    let all = text.as_bytes();
+    let sought = part.as_bytes();
+    let mut at = from;
+    while at +% sought.len() <= all.len() {
+        let mut same = true;
+        for i in 0..sought.len() {
+            if all.try_get(at +% i).unwrap_or(0) != sought.try_get(i).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return at;
+        }
+        at = at +% 1;
+    }
+    NOT_FOUND
+}
+
+pub fn part_of(in text: Str, in part: Str) -> SourceRange {
+    let at = find_from(in text, in part, 0);
+    SourceRange { start: at, end: at +% part.len() }
+}
+
+pub fn whole(in text: Str) -> SourceRange {
+    SourceRange { start: 0, end: text.len() }
+}
+
+pub fn range_at(start: u64, len: u64) -> SourceRange {
+    SourceRange { start, end: start +% len }
+}
+
+// The error's message, or nothing.
+pub fn fault(sink e: TypedError) -> String {
+    typed_error_message(in e)
+}
+
+pub fn import(inout h: HygieneHost, in text: Str, inout b: TypedBudget) -> ChunkSeq[ExprSource] {
+    let mut r = ChunkSeq::new[ExprSource]();
+    match import_expr_source(inout h, pkg_id(), in text, inout b) {
+        Result::Ok(source) => r.push(sink source),
+        Result::Err(_) => {},
+    }
+    r
+}
+
+// Appends the input at `span` of the source, or returns the refusal.
+pub fn take_input(
+    inout h: HygieneHost,
+    in sources: ChunkSeq[ExprSource],
+    span: SourceRange,
+    inout inputs: ChunkSeq[ExprInput],
+    inout b: TypedBudget,
+) -> String {
+    match sources.try_get(0) {
+        Option::Some(source) => match expr_input(inout h, in source, span, inout b) {
+            Result::Ok(input) => {
+                inputs.push(sink input);
+                String::new()
+            },
+            Result::Err(e) => fault(sink e),
+        },
+        Option::None => message_of(in "no source"),
+    }
+}
+
+pub fn message_of(in text: Str) -> String {
+    let mut s = String::new();
+    s.push_str(in text);
+    s
+}
+
+pub fn no_inputs() -> ChunkSeq[ExprInput] {
+    ChunkSeq::new[ExprInput]()
+}
+
+// The input that is all of `text`.
+pub fn input_of(inout h: HygieneHost, in text: Str, inout b: TypedBudget) -> ChunkSeq[ExprInput] {
+    let sources = import(inout h, in text, inout b);
+    let mut inputs = no_inputs();
+    let _ = take_input(inout h, in sources, whole(in text), inout inputs, inout b);
+    inputs
+}
+
+pub fn no_items() -> ChunkSeq[ExprQuoteItem] {
+    ChunkSeq::new[ExprQuoteItem]()
+}
+
+pub fn push_items(inout items: ChunkSeq[ExprQuoteItem], in text: Str) {
+    let tokens = lex_generated(in text);
+    for t in tokens.as_slice() {
+        items.push(ExprQuoteItem::ExprGenerated(copy_generated_token(in t)));
+    }
+}
+
+pub fn items_of(in text: Str) -> ChunkSeq[ExprQuoteItem] {
+    let mut items = no_items();
+    push_items(inout items, in text);
+    items
+}
+
+pub fn push_slot(inout items: ChunkSeq[ExprQuoteItem], slot: u64) {
+    items.push(ExprQuoteItem::ExprInputSlot(slot));
+}
+
+pub fn slot_only() -> ChunkSeq[ExprQuoteItem] {
+    let mut items = no_items();
+    push_slot(inout items, 0);
+    items
+}
+
+// `head`, the first slot, then `tail`.
+pub fn around_slot(in head: Str, in tail: Str) -> ChunkSeq[ExprQuoteItem] {
+    let mut items = items_of(in head);
+    push_slot(inout items, 0);
+    push_items(inout items, in tail);
+    items
+}
+
+// What one expansion answered: the output, or the refusal and the id of the
+// expansion it left behind.
+pub struct Expansion {
+    pub message: String,
+    pub index: u64,
+    pub outputs: ChunkSeq[ExpandedExpr],
+}
+
+pub fn begin_typed(
+    inout h: HygieneHost,
+    sink inputs: ChunkSeq[ExprInput],
+    inout b: TypedBudget,
+) -> Result[ExprExpansion, TypedError] {
+    begin_expr_expansion(
+        inout h,
+        keep_macro(),
+        InvocationSite::InSource(pkg_id()),
+        sink inputs,
+        inout b,
+    )
+}
+
+pub fn finish_typed(
+    inout h: HygieneHost,
+    sink expansion: ExprExpansion,
+    in items: ChunkSeq[ExprQuoteItem],
+    inout b: TypedBudget,
+) -> Expansion {
+    let index = expansion.id.index;
+    let mut outputs = ChunkSeq::new[ExpandedExpr]();
+    let message = match finish_expr(inout h, sink expansion, in items, inout b) {
+        Result::Ok(expanded) => {
+            outputs.push(sink expanded);
+            String::new()
+        },
+        Result::Err(e) => fault(sink e),
+    };
+    Expansion { message, index, outputs }
+}
+
+pub fn expand_typed(
+    inout h: HygieneHost,
+    sink inputs: ChunkSeq[ExprInput],
+    in items: ChunkSeq[ExprQuoteItem],
+    inout b: TypedBudget,
+) -> Expansion {
+    match begin_typed(inout h, sink inputs, inout b) {
+        Result::Ok(expansion) => finish_typed(inout h, sink expansion, in items, inout b),
+        Result::Err(e) => Expansion {
+            message: fault(sink e),
+            index: NOT_FOUND,
+            outputs: ChunkSeq::new[ExpandedExpr](),
+        },
+    }
+}
+
+// Expands the macro definition `quote` over the invocation `call` and adds
+// the output as its replacement. `names` are the macro's parameters and
+// `arguments` the invocation's arguments, each as the text they are part of.
+pub fn replace_call(
+    inout h: HygieneHost,
+    in sources: ChunkSeq[ExprSource],
+    in text: Str,
+    in quote: Str,
+    in name: Str,
+    in call: Str,
+    in argument: Str,
+    inout replacements: ChunkSeq[Replacement],
+    inout b: TypedBudget,
+) -> String {
+    let mut names = ChunkSeq::new[SourceRange]();
+    if name.len() != 0 {
+        names.push(part_of(in text, in name));
+    }
+    let quote_span = part_of(in text, in quote);
+    let call_span = part_of(in text, in call);
+    let mut items = no_items();
+    match sources.try_get(0) {
+        Option::Some(source) => {
+            match expr_quotation(
+                inout h,
+                in source,
+                keep_macro(),
+                quote_span,
+                in names,
+                inout b,
+            ) {
+                Result::Ok(found) => {
+                    let made = found.items;
+                    items = made;
+                },
+                Result::Err(e) => return fault(sink e),
+            }
+        },
+        Option::None => return message_of(in "no source"),
+    }
+    let mut inputs = no_inputs();
+    if argument.len() != 0 {
+        let at = find_from(in text, in argument, call_span.start +% "keep!(".len());
+        let refused = take_input(
+            inout h,
+            in sources,
+            range_at(at, argument.len()),
+            inout inputs,
+            inout b,
+        );
+        if refused.len() != 0 {
+            return refused;
+        }
+    }
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    let Expansion { message, index, outputs } = done;
+    let mut produced = outputs;
+    match produced.pop() {
+        Option::Some(expanded) => replacements.push(
+            Replacement { span: call_span, expanded },
+        ),
+        Option::None => {},
+    }
+    message
+}
+
+pub fn function_syntax(in text: Str, in body: Str) -> FunctionSyntax {
+    let start = find_from(in text, in "fn target", 0);
+    let body_at = find_from(in text, in body, start);
+    FunctionSyntax {
+        source: message_of(in text),
+        function: 0,
+        header_span: SourceRange { start, end: body_at },
+        body_span: range_at(body_at, body.len()),
+        generic: false,
+        parameters: ChunkSeq::new[ParameterSyntax](),
+    }
+}
+
+// Adds the parameter written `param`, whose name is `name`, found after the
+// `ordinal` earlier ones.
+pub fn add_parameter(inout syntax: FunctionSyntax, in text: Str, in param: Str, in name: Str) {
+    let mut from = syntax.header_span.start;
+    let count = syntax.parameters.len();
+    if count != 0 {
+        match syntax.parameters.try_get(count -% 1) {
+            Option::Some(last) => from = last.span.end,
+            Option::None => {},
+        }
+    }
+    let at = find_from(in text, in param, from);
+    let name_at = find_from(in text, in name, at);
+    syntax.parameters.push(
+        ParameterSyntax {
+            name: message_of(in name),
+            span: range_at(at, param.len()),
+            name_span: range_at(name_at, name.len()),
+            projected: false,
+        },
+    );
+}
+
+pub fn same_message(in message: String, in expected: Str) -> bool {
+    same_str(in message.as_str(), in expected)
+}

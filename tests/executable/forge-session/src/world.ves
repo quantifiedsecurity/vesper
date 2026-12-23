@@ -1,0 +1,377 @@
+// A tally of failed expectations, a temporary store with its inputs, and the
+// trusted registry, graph and policies the sessions approve against.
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all_path,
+    process_id,
+    write_path,
+    write_stderr,
+};
+use @vesper-std/fs::walk::{entry_count, entry_kind, walk_path};
+use @vesper-std/process::monotonic_nanos;
+use @vesper/forge::authority::{
+    Authority,
+    AuthorityGraph,
+    GraphEdge,
+    HandlerRule,
+    authority,
+    authority_graph,
+    authority_node,
+    authority_set,
+    effect_id,
+};
+use @vesper/forge::gate::{AuthorityGrant, CallerCeiling, MacroPolicy};
+use @vesper/forge::registry::{
+    DefId,
+    DefKind,
+    DefinitionRegistry,
+    PackageId,
+    PackageInfo,
+    Visibility,
+    add_dependency,
+    def_id,
+    def_info,
+    package_info,
+    registry_new,
+};
+use @vesper/forge::text::{owned};
+use @vesper/forge-runner::bytes::{append, copy_bytes, push_decimal, text};
+use @vesper/forge-runner::scratch::{child, remove_run};
+
+// The shim under test and the repository the fixtures are read from.
+const SHIM_VARIABLE: Str = "VESPER_LOOM_STEP";
+const REPOSITORY_VARIABLE: Str = "VESPER_REPO";
+const TEMPORARY_VARIABLE: Str = "TMPDIR";
+const DEFAULT_TEMPORARY: Str = "/tmp";
+const WORLD_PREFIX: Str = "/vesper-forge-session-";
+const DIRECTORY_KIND: u64 = 2;
+
+pub const APP: u64 = 0;
+pub const HASH: u64 = 1;
+pub const DERIVE: u64 = 2;
+pub const NET: u64 = 3;
+pub const UTIL: u64 = 5;
+pub const OTHER: u64 = 6;
+
+// The versions the macro policies and the app's ceiling carry.
+pub const EMITS_VERSION: u64 = 3;
+pub const CEILING_VERSION: u64 = 11;
+
+pub struct Tally {
+    pub failures: u64,
+    pub checks: u64,
+}
+
+pub fn new_tally() -> Tally {
+    Tally { failures: 0, checks: 0 }
+}
+
+fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut r#out = copy_bytes(in line);
+    append(inout r#out, in "\n");
+    handle Fail[IoError] in {
+        write_stderr(in r#out.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Records one expectation, naming it when it does not hold.
+pub fn expect(inout tally: Tally, holds: bool, in label: Str) eff [Ffi[StdFs]] {
+    tally.checks +%= 1;
+    if !holds {
+        tally.failures +%= 1;
+        let mut line = text(in "failed: ");
+        append(inout line, in label);
+        say(in line.as_slice());
+    }
+}
+
+// An unrecoverable problem in the replay itself.
+pub fn broken(inout tally: Tally, in what: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
+    tally.failures +%= 1;
+    let mut line = text(in "broken: ");
+    append(inout line, in what);
+    append(inout line, in ": ");
+    line.extend(in detail);
+    say(in line.as_slice());
+}
+
+pub fn finish(in tally: Tally) -> i64 eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout line, tally.checks);
+    append(inout line, in " expectations, ");
+    push_decimal(inout line, tally.failures);
+    append(inout line, in " failed");
+    say(in line.as_slice());
+    if tally.failures == 0 { 0 } else { 1 }
+}
+
+pub struct World {
+    pub shim: ChunkSeq[u8],
+    pub repository: ChunkSeq[u8],
+    pub base: ChunkSeq[u8],
+    pub store: ChunkSeq[u8],
+    pub scratch: ChunkSeq[u8],
+}
+
+fn environment(in name: Str, in fallback: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var_bytes(in name) {
+        Option::Some(value) => value,
+        Option::None => text(in fallback),
+    }
+}
+
+pub fn path(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    child(in dir, in name.as_bytes())
+}
+
+// A fresh world named `name`.
+pub fn new_world(
+    in name: Str,
+) -> World eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let shim = environment(in SHIM_VARIABLE, in "vesper-loom-step");
+    let repository = environment(in REPOSITORY_VARIABLE, in ".");
+    let mut base = environment(in TEMPORARY_VARIABLE, in DEFAULT_TEMPORARY);
+    append(inout base, in WORLD_PREFIX);
+    push_decimal(inout base, widen_u64(process_id()));
+    append(inout base, in "-");
+    push_decimal(inout base, monotonic_nanos().unwrap_or(0));
+    append(inout base, in "-");
+    append(inout base, in name);
+    create_dir_all_path(in base.as_slice());
+    let store = path(in base.as_slice(), in "store");
+    let scratch = path(in base.as_slice(), in "scratch");
+    World { shim, repository, base, store, scratch }
+}
+
+pub fn remove_world(in world: World) eff [Ffi[StdFs]] {
+    remove_run(in world.base.as_slice());
+}
+
+// Writes `contents` as `inputs/<name>/t.vsp` and answers the directory.
+pub fn template_dir(
+    in world: World,
+    in name: Str,
+    in contents: Str,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let inputs = path(in world.base.as_slice(), in "inputs");
+    let dir = path(in inputs.as_slice(), in name);
+    create_dir_all_path(in dir.as_slice());
+    let target = path(in dir.as_slice(), in "t.vsp");
+    write_path(in target.as_slice(), in contents.as_bytes());
+    dir
+}
+
+// The number of files under `dir`, or zero when it does not exist.
+pub fn file_count(in dir: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let entries = walk_path(in dir);
+        let mut n: u64 = 0;
+        for i in 0..entry_count(in entries) {
+            if widen_u64(entry_kind(in entries, i)) != DIRECTORY_KIND {
+                n +%= 1;
+            }
+        }
+        n
+    } with {
+        return v => v,
+        raise(_, _) => 0,
+    }
+}
+
+// Published execution records.
+pub fn records(in world: World) -> u64 eff [Ffi[StdFs]] {
+    let dir = path(in world.store.as_slice(), in "derivations");
+    file_count(in dir.as_slice())
+}
+
+pub fn package(index: u64) -> PackageId {
+    PackageId { index }
+}
+
+pub fn app_print() -> DefId {
+    def_id(APP, 0)
+}
+
+pub fn hash_into() -> DefId {
+    def_id(HASH, 0)
+}
+
+pub fn derive_macro() -> DefId {
+    def_id(DERIVE, 0)
+}
+
+pub fn phone_home() -> DefId {
+    def_id(DERIVE, 1)
+}
+
+pub fn other_macro() -> DefId {
+    def_id(DERIVE, 2)
+}
+
+pub fn connect() -> DefId {
+    def_id(NET, 0)
+}
+
+pub fn net_effect() -> DefId {
+    def_id(NET, 1)
+}
+
+pub fn tcp_handler() -> DefId {
+    def_id(NET, 2)
+}
+
+pub fn quiet() -> DefId {
+    def_id(UTIL, 3)
+}
+
+pub fn util_private() -> DefId {
+    def_id(UTIL, 9)
+}
+
+pub fn other_fn() -> DefId {
+    def_id(OTHER, 0)
+}
+
+pub fn net() -> Authority {
+    authority(effect_id(package(NET), "Net"))
+}
+
+pub fn no_grants_given() -> ChunkSeq[AuthorityGrant] {
+    ChunkSeq::new[AuthorityGrant]()
+}
+
+pub fn net_grant() -> ChunkSeq[AuthorityGrant] {
+    let mut r = no_grants_given();
+    r.push(AuthorityGrant::GrantExact(net()));
+    r
+}
+
+pub fn macro_policy(
+    macro_def: DefId,
+    version: u64,
+    sink emits: ChunkSeq[AuthorityGrant]
+) -> MacroPolicy {
+    MacroPolicy { macro_def, version, emits }
+}
+
+pub fn app_ceiling(version: u64, sink grants: ChunkSeq[AuthorityGrant]) -> CallerCeiling {
+    CallerCeiling { package: package(APP), version, grants }
+}
+
+fn add_package(inout r: DefinitionRegistry, sink info: PackageInfo) {
+    let _ = r.add_package(sink info);
+}
+
+fn named(id: u64, in name: Str) -> PackageInfo {
+    package_info(package(id), in name)
+}
+
+fn depend(inout info: PackageInfo, id: u64) {
+    add_dependency(inout info, package(id));
+}
+
+fn define(inout r: DefinitionRegistry, id: DefId, in path: Str, kind: DefKind) {
+    let _ = r.add_definition(def_info(id, in path, kind, Visibility::Exported));
+}
+
+// The registry, with `hash_into` visible to its own package only when
+// `hidden_hash`.
+pub fn registry(hidden_hash: bool) -> DefinitionRegistry {
+    let mut r = registry_new();
+    let mut app = named(APP, "app");
+    depend(inout app, DERIVE);
+    depend(inout app, NET);
+    depend(inout app, HASH);
+    add_package(inout r, sink app);
+    add_package(inout r, named(HASH, "@vesper-wire/hash"));
+    let mut derive = named(DERIVE, "@vesper-wire/derive");
+    depend(inout derive, HASH);
+    depend(inout derive, NET);
+    depend(inout derive, UTIL);
+    add_package(inout r, sink derive);
+    add_package(inout r, named(NET, "@std/net"));
+    let mut util = named(UTIL, "@util/misc");
+    depend(inout util, NET);
+    add_package(inout r, sink util);
+    add_package(inout r, named(OTHER, "other"));
+    define(inout r, app_print(), "app::print", DefKind::Function);
+    let visibility = if hidden_hash {
+        Visibility::PackageOnly
+    } else {
+        Visibility::Exported
+    };
+    let _ = r.add_definition(
+        def_info(hash_into(), in "@vesper-wire/hash::hash_into", DefKind::Function, visibility),
+    );
+    define(inout r, derive_macro(), "@vesper-wire/derive::derive_wire", DefKind::Macro);
+    define(inout r, phone_home(), "@vesper-wire/derive::phone_home", DefKind::Function);
+    define(inout r, other_macro(), "@vesper-wire/derive::other_macro", DefKind::Macro);
+    define(inout r, connect(), "@std/net::connect", DefKind::EffectOp);
+    define(inout r, net_effect(), "@std/net::Net", DefKind::Effect);
+    define(inout r, tcp_handler(), "@std/net::tcp_handler", DefKind::Handler);
+    define(inout r, quiet(), "@util/misc::quiet", DefKind::Function);
+    define(inout r, other_fn(), "other::f", DefKind::Function);
+    let _ = r.add_definition(
+        def_info(
+            util_private(),
+            in "@util/misc::private",
+            DefKind::Function,
+            Visibility::PackageOnly,
+        ),
+    );
+    r
+}
+
+fn needs_net() -> @vesper/forge::authority::AuthoritySet {
+    let mut needs = authority_set();
+    needs.insert(net());
+    needs
+}
+
+pub fn graph() -> AuthorityGraph {
+    let mut g = authority_graph("graph-v1");
+    let _ = g.add_node(authority_node(app_print()));
+    let _ = g.add_node(authority_node(hash_into()));
+    let mut home = authority_node(phone_home());
+    home.add_call(connect());
+    let _ = g.add_node(sink home);
+    let mut call = authority_node(connect());
+    call.add_direct(net());
+    let _ = g.add_node(sink call);
+    let mut handler = authority_node(tcp_handler());
+    handler.add_direct(net());
+    let _ = g.add_node(sink handler);
+    let _ = g.add_node(authority_node(other_fn()));
+    // Net is handled locally: the residual row is empty.
+    let mut local = authority_node(quiet());
+    local.add_direct(net());
+    local.add_edge(GraphEdge::EdgeHandler(net_effect(), tcp_handler()));
+    let _ = g.add_node(sink local);
+    let _ = g.add_handler_rule(HandlerRule { on: net_effect(), needs: needs_net() });
+    g
+}
+
+// The graph in which `hash_into` reaches `connect`.
+pub fn connecting_graph() -> AuthorityGraph {
+    let mut g = authority_graph("graph-v1");
+    let mut hashing = authority_node(hash_into());
+    hashing.add_call(connect());
+    let _ = g.add_node(sink hashing);
+    let mut call = authority_node(connect());
+    call.add_direct(net());
+    let _ = g.add_node(sink call);
+    g
+}
+
+// The graph in which `hash_into` uses `Net` itself.
+pub fn privileged_graph() -> AuthorityGraph {
+    let mut g = authority_graph("graph-v1");
+    let mut hashing = authority_node(hash_into());
+    hashing.add_direct(net());
+    let _ = g.add_node(sink hashing);
+    g
+}

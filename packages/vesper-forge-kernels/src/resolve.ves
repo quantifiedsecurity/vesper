@@ -1,0 +1,1170 @@
+// Module resolve of @vesper/forge: scope-set resolution of a parsed
+// fragment and the registry's visibility and claim checks.
+//
+// A binding is a candidate for a reference when they have the same symbol
+// and the binding's scopes are a subset of the reference's; the candidate
+// with the largest scope set wins, and maximal candidates that disagree
+// are ambiguous. Each `let` (and each source parameter) mints a binding
+// scope that covers its body for tokens not newer than the binder (the
+// context ranks).
+//
+// The input `w` (built by resolution.ves) is one word table:
+//   0 max_depth (unused here: the caller checks delimiters)
+//   1 next scope index, 2 scope limit, 3 next binder index, 4 binder limit
+//   5 tokens, 6 their base: rows of 10 words: kind, symbol, origin,
+//     has claim, claim package, claim item, scopes first, scopes len,
+//     text start, text len
+//   7 origins, 8 their base: rows of 2 words: rank, emitting package
+//     (origins are numbered in `Origin` order)
+//   9, 10 unused
+//   11 definitions claimed by tokens but not in `g`, 12 their base: rows
+//     of 6 words, sorted by id: package, item, kind, visibility, path
+//     start, path len (in `text`)
+//   13, 14 unused
+//   15 parameters, 16 their base: token indices
+//   17 the term's base
+// Scope sets are sorted runs of `w` (absolute offsets). Texts are ranges
+// of `text`.
+//
+// The host's table `g` (with the definition paths in `gt`), built once per
+// set of globals by resolution.ves:
+//   0 globals, 1 their base: rows of 5 words: symbol, scopes first,
+//     scopes len, def package, def item
+//   2 the globals' definitions, 3 their base: rows as above (paths in `gt`)
+//   4 packages, 5 their base: rows of 3 words, sorted by id: id,
+//     dependencies first, dependencies len (a sorted run)
+//
+// The term is in pre-order, a path being [n, token.., symbol]:
+//   [1, path] Ref, [2, token] Lit, [3, binder, value, body] Let,
+//   [4, open, close, nargs, callee, args..] Call,
+//   [5, keyword, epath path, handler path, body] Handle,
+//   [6, n, items..] Block.
+use self::util::{Code, Node, Out, Tk, Token, W, byte, same_set, set_insert, sq, subset, wd};
+
+// The rows of `w` and `g` (see above).
+enum Origin: _ {
+    Rank = 0,
+    Package = 1,
+    Words = 2,
+}
+
+enum Def: _ {
+    Package = 0,
+    Item = 1,
+    Kind = 2,
+    Visibility = 3,
+    PathStart = 4,
+    PathLen = 5,
+    Words = 6,
+}
+
+// `DefKind` and `Visibility` codes.
+enum DefKind: _ {
+    Effect = 1,
+    Handler = 3,
+}
+
+enum Vis: _ {
+    Public = 0,
+}
+
+enum G: _ {
+    Globals = 0,
+    GlobalBase = 1,
+    Defs = 2,
+    DefBase = 3,
+    Packages = 4,
+    PackageBase = 5,
+}
+
+enum Global: _ {
+    Symbol = 0,
+    First = 1,
+    Len = 2,
+    Package = 3,
+    Item = 4,
+    Words = 5,
+}
+
+enum Package: _ {
+    Id = 0,
+    Deps = 1,
+    DepsLen = 2,
+    Words = 3,
+}
+
+// The `Call` node: [tag, open, close, nargs, callee, args..].
+enum Call: _ {
+    Open = 1,
+    Close = 2,
+    Nargs = 3,
+    Callee = 4,
+}
+
+// The records of the result (see `resolve_words`), and an operation's kind.
+enum Rec: _ {
+    Binder = 1,
+    Reference = 2,
+    Operation = 3,
+}
+
+enum Op: _ {
+    Use = 1,
+    Handler = 2,
+    IndirectCall = 3,
+}
+
+// What `Code::Exhausted` ran out of in `e1`: 0 is scopes
+// and anything else as binders.
+enum Identity: _ {
+    Scope = 0,
+    Binder = 3,
+}
+
+// The resolver's own rows: a local binding, a context pair, an alias, a
+// lookup candidate and a resolution triple (`Res`).
+enum Local: _ {
+    Symbol = 0,
+    First = 1,
+    Len = 2,
+    Binder = 3,
+    Words = 4,
+}
+
+enum Ctx: _ {
+    Scope = 0,
+    Rank = 1,
+    Words = 2,
+}
+
+enum Alias: _ {
+    Has = 0,
+    Package = 1,
+    Item = 2,
+    First = 3,
+    Len = 4,
+    Words = 5,
+}
+
+enum Cand: _ {
+    InGlobals = 0,
+    First = 1,
+    Len = 2,
+    Tag = 3,
+    A = 4,
+    B = 5,
+    Words = 6,
+}
+
+enum Triple: _ {
+    Tag = 0,
+    A = 1,
+    B = 2,
+    Words = 3,
+}
+
+// A resolution's tag.
+enum Tag: _ {
+    Local = 0,
+    Global = 1,
+}
+
+// No row, token or label.
+const NONE: u64 = 18446744073709551615;
+// Marks a definition row of the host's table `g` (else of the call's `w`):
+// bit 62.
+const IN_HOST: u64 = 4611686018427387904;
+// The `::` between a path's parts.
+const COLON: u64 = 58;
+const SEPARATOR_LEN: u64 = 2;
+
+// A resolution: tag 0 Local (a = binder), 1 Global (a = package,
+// b = item); `Resolution`'s order is the order of (tag, a, b).
+pub copy struct Res {
+    tag: u64,
+    a: u64,
+    b: u64,
+}
+
+pub struct R {
+    next_scope: u64,
+    scope_limit: u64,
+    first_binder: u64,
+    next_binder: u64,
+    binder_limit: u64,
+    err: u64,
+    e1: u64,
+    e2: u64,
+    e3: u64,
+    e4: u64,
+    // Variable-length error data (the ambiguous candidates).
+    ext: ChunkSeq[u64],
+    // The result: an 8-word header, then the records.
+    r#out: ChunkSeq[u64],
+    // Local bindings: symbol, scopes first, scopes len (in `sp`), binder.
+    locals: ChunkSeq[u64],
+    sp: ChunkSeq[u64],
+    // The enclosing binding scopes: (scope, rank) pairs; a context is a
+    // prefix of this stack.
+    ctx: ChunkSeq[u64],
+    // The scope set of the reference being looked up.
+    tmp: ChunkSeq[u64],
+    // Aliases by binder (index binder - first_binder): has, package, item,
+    // origins first, origins len (in `apool`).
+    alias: ChunkSeq[u64],
+    apool: ChunkSeq[u64],
+    // The last reference's resolution (`references.last()`).
+    has_last: bool,
+    last: Res,
+    // Lookup candidates: in globals (0 local, 1 global), scopes first,
+    // scopes len, tag, a, b.
+    cands: ChunkSeq[u64],
+}
+
+fn header(capacity: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](capacity);
+    r#out.resize(Out::Words, 0);
+    r#out
+}
+
+pub fn resolver_new(in w: Slice[u64]) -> R {
+    R {
+        next_scope: wd(in w, W::NextScope),
+        scope_limit: wd(in w, W::ScopeLimit),
+        first_binder: wd(in w, W::NextBinder),
+        next_binder: wd(in w, W::NextBinder),
+        binder_limit: wd(in w, W::BinderLimit),
+        err: 0,
+        e1: 0,
+        e2: 0,
+        e3: 0,
+        e4: 0,
+        ext: ChunkSeq::new[u64](),
+        r#out: header((wd(in w, W::Tokens) +% 4) *% 4),
+        locals: ChunkSeq::new[u64](),
+        sp: ChunkSeq::new[u64](),
+        ctx: ChunkSeq::new[u64](),
+        tmp: ChunkSeq::new[u64](),
+        alias: ChunkSeq::new[u64](),
+        apool: ChunkSeq::new[u64](),
+        has_last: false,
+        last: Res { tag: 0, a: 0, b: 0 },
+        cands: ChunkSeq::new[u64](),
+    }
+}
+
+fn tok(in w: Slice[u64], i: u64, field: u64) -> u64 {
+    wd(in w, (wd(in w, W::TokenBase) +% (i *% Token::Words)) +% field)
+}
+
+fn origin_rank(in w: Slice[u64], o: u64) -> u64 {
+    wd(in w, wd(in w, W::OriginBase) +% (o *% Origin::Words))
+}
+
+fn origin_package(in w: Slice[u64], o: u64) -> u64 {
+    wd(in w, wd(in w, W::OriginBase) +% ((o *% Origin::Words) +% Origin::Package))
+}
+
+fn fresh_scope(inout r.{e1, e2, err, next_scope, scope_limit}: R) -> u64 {
+    if r.next_scope >= r.scope_limit {
+        if r.err == 0 {
+            r.err = Code::Exhausted;
+            r.e1 = Identity::Scope;
+            r.e2 = r.scope_limit;
+        }
+        return 0;
+    }
+    r.next_scope = r.next_scope +% 1;
+    r.next_scope -% 1
+}
+
+fn fresh_binder(inout r.{alias, e1, e2, err, next_binder, binder_limit}: R) -> u64 {
+    if r.next_binder >= r.binder_limit {
+        if r.err == 0 {
+            r.err = Code::Exhausted;
+            r.e1 = Identity::Binder;
+            r.e2 = r.binder_limit;
+        }
+        return 0;
+    }
+    r.next_binder = r.next_binder +% 1;
+    alias_none(inout r);
+    r.next_binder -% 1
+}
+
+fn alias_none(inout r.{alias}: R) {
+    r.alias.push(0);
+    r.alias.push(0);
+    r.alias.push(0);
+    r.alias.push(0);
+    r.alias.push(0);
+}
+
+fn raise(inout r.{e1, e2, e3, e4, err}: R, code: u64, a: u64, b: u64, c: u64, d: u64) {
+    if r.err == 0 {
+        r.err = code;
+        r.e1 = a;
+        r.e2 = b;
+        r.e3 = c;
+        r.e4 = d;
+    }
+}
+
+// Pushes onto `out` the sorted union of the token's scopes w[f..f + n]
+// and the context scopes (the first `ctx_len` pairs) that cover a token of
+// rank `rank` (`Ctx::for_origin`).
+fn scopes_for(
+    in w: Slice[u64],
+    f: u64,
+    n: u64,
+    in ctx: ChunkSeq[u64],
+    ctx_len: u64,
+    rank: u64,
+    inout r#out: ChunkSeq[u64],
+) {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    loop {
+        // The next covering context scope (context scopes ascend).
+        loop {
+            if j >= ctx_len {
+                break;
+            }
+            if rank <= sq(in ctx, (j *% Ctx::Words) +% Ctx::Rank) {
+                break;
+            }
+            j = j +% 1;
+        }
+        let hi = i < n;
+        let hj = j < ctx_len;
+        if !hi && !hj {
+            break;
+        }
+        let x = wd(in w, f +% i);
+        let y = sq(in ctx, j *% Ctx::Words);
+        if hi && (!hj || x < y) {
+            r#out.push(x);
+            i = i +% 1;
+        } else if hj && (!hi || y < x) {
+            r#out.push(y);
+            j = j +% 1;
+        } else {
+            r#out.push(x);
+            i = i +% 1;
+            j = j +% 1;
+        }
+    }
+}
+
+// Pushes a binding for token `t`: its scopes extended by the first
+// `ctx_len` context pairs, as a local and an output binder.
+fn bind(in w: Slice[u64], inout r.{locals, r#out, sp, ctx}: R, t: u64, ctx_len: u64, binder: u64) {
+    let first = r.sp.len();
+    scopes_for(
+        in w,
+        tok(in w, t, Token::ScopesFirst),
+        tok(in w, t, Token::ScopesLen),
+        in r.ctx,
+        ctx_len,
+        origin_rank(in w, tok(in w, t, Token::Origin)),
+        inout r.sp,
+    );
+    let len = r.sp.len() -% first;
+    r.locals.push(tok(in w, t, Token::Symbol));
+    r.locals.push(first);
+    r.locals.push(len);
+    r.locals.push(binder);
+    push_binder(inout r, binder, t, first, len);
+}
+
+fn push_binder(inout r.{r#out, sp}: R, binder: u64, t: u64, first: u64, len: u64) {
+    r.r#out.push(Rec::Binder);
+    r.r#out.push(binder);
+    r.r#out.push(t);
+    r.r#out.push(len);
+    for k in 0..len {
+        r.r#out.push(sq(in r.sp, first +% k));
+    }
+}
+
+// Pushes a context pair (scope, rank) after the first `ctx_len`.
+fn ctx_with(inout r.{ctx}: R, ctx_len: u64, scope: u64, rank: u64) {
+    r.ctx.truncate(ctx_len *% Ctx::Words);
+    r.ctx.push(scope);
+    r.ctx.push(rank);
+}
+
+// `Resolver::parameters`: returns the context length.
+pub fn parameters(
+    in w: Slice[u64],
+    inout r.{
+        alias,
+        binder_limit,
+        ctx,
+        e1,
+        e2,
+        e3,
+        e4,
+        err,
+        locals,
+        next_binder,
+        next_scope,
+        r#out,
+        scope_limit,
+        sp
+    }: R,
+) -> u64 {
+    let n = wd(in w, W::Params);
+    let base = wd(in w, W::ParamBase);
+    let ntok = wd(in w, W::Tokens);
+    let mut ctx_len: u64 = 0;
+    for p in 0..n {
+        let index = wd(in w, base +% p);
+        if index >= ntok {
+            raise(inout r, Code::Parameter, index, 0, 0, 0);
+            return ctx_len;
+        }
+        let mut distinct = true;
+        let sym = tok(in w, index, Token::Symbol);
+        for l in 0..(r.locals.len() / Local::Words) {
+            if sq(in r.locals, l *% Local::Words) == sym {
+                distinct = false;
+            }
+        }
+        // Only source tokens (rank 0) without a claim.
+        if tok(in w, index, Token::Kind) != Tk::Ident
+            || origin_rank(in w, tok(in w, index, Token::Origin)) != 0
+            || tok(in w, index, Token::HasClaim) != 0
+            || !distinct
+        {
+            raise(inout r, Code::Parameter, index, 1, 0, 0);
+            return ctx_len;
+        }
+        let scope = fresh_scope(inout r);
+        if r.err != 0 {
+            return ctx_len;
+        }
+        ctx_with(inout r, ctx_len, scope, 0);
+        ctx_len = ctx_len +% 1;
+        let binder = fresh_binder(inout r);
+        if r.err != 0 {
+            return ctx_len;
+        }
+        bind(in w, inout r, index, ctx_len, binder);
+    }
+    ctx_len
+}
+
+// The row at of (package, item) in a table of `n` `Def` rows from `base`
+// sorted by id, or `none`.
+fn find_row(in t: Slice[u64], base: u64, n: u64, pkg: u64, item: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = n;
+    loop {
+        if lo >= hi {
+            return NONE;
+        }
+        let mid = lo +% ((hi -% lo) >> 1);
+        let at = base +% (mid *% Def::Words);
+        let p = wd(in t, at);
+        let i = wd(in t, at +% Def::Item);
+        if p == pkg && i == item {
+            return at;
+        }
+        if p < pkg || (p == pkg && i < item) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+// The definition of (package, item): its row in the host's table (the
+// globals' definitions, marked with `IN_HOST`) or in the call's (the
+// other claimed definitions), or `none`.
+fn def_row(in w: Slice[u64], in g: Slice[u64], pkg: u64, item: u64) -> u64 {
+    let at = find_row(in g, wd(in g, G::DefBase), wd(in g, G::Defs), pkg, item);
+    if at != NONE {
+        return (at +% IN_HOST);
+    }
+    find_row(in w, wd(in w, W::DefBase), wd(in w, W::Defs), pkg, item)
+}
+
+// Word k of the definition row `d`.
+fn def_word(in w: Slice[u64], in g: Slice[u64], d: u64, k: u64) -> u64 {
+    if d >= IN_HOST {
+        wd(in g, (d -% IN_HOST) +% k)
+    } else {
+        wd(in w, d +% k)
+    }
+}
+
+// The package row of `id` in the host's table, or `none`.
+fn package_row(in g: Slice[u64], id: u64) -> u64 {
+    let base = wd(in g, G::PackageBase);
+    let mut lo: u64 = 0;
+    let mut hi = wd(in g, G::Packages);
+    loop {
+        if lo >= hi {
+            return NONE;
+        }
+        let mid = lo +% ((hi -% lo) >> 1);
+        let at = base +% (mid *% Package::Words);
+        let p = wd(in g, at);
+        if p == id {
+            return at;
+        }
+        if p < id {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+// `DefinitionRegistry::visible_from`; raises and returns false on failure.
+fn visible_from(
+    in w: Slice[u64],
+    in g: Slice[u64],
+    inout r.{e1, e2, e3, e4, err}: R,
+    from: u64,
+    pkg: u64,
+    item: u64,
+) -> bool {
+    let d = def_row(in w, in g, pkg, item);
+    if d == NONE {
+        raise(inout r, Code::UnknownDefinition, pkg, item, 0, 0);
+        return false;
+    }
+    if pkg == from {
+        return true;
+    }
+    let p = package_row(in g, from);
+    if p == NONE {
+        raise(inout r, Code::UnknownPackage, from, 0, 0, 0);
+        return false;
+    }
+    let deps = wd(in g, p +% Package::Deps);
+    let ndeps = wd(in g, p +% Package::DepsLen);
+    let mut found = false;
+    for k in 0..ndeps {
+        if wd(in g, deps +% k) == pkg {
+            found = true;
+        }
+    }
+    if !found {
+        raise(inout r, Code::NotADependency, from, pkg, item, 0);
+        return false;
+    }
+    if def_word(in w, in g, d, Def::Visibility) != Vis::Public {
+        raise(inout r, Code::Private, from, pkg, item, 0);
+        return false;
+    }
+    true
+}
+
+// Whether the path's tokens joined by `::` spell text[start..start + len].
+// `names` holds the definition paths: the host's text or the call's.
+fn path_spells(
+    in w: Slice[u64],
+    in text: Slice[u8],
+    in names: Slice[u8],
+    at: u64,
+    start: u64,
+    len: u64,
+) -> bool {
+    let n = wd(in w, at);
+    let mut k: u64 = 0;
+    for i in 0..n {
+        if i > 0 {
+            if (k +% SEPARATOR_LEN) > len
+                || byte(in names, start +% k) != COLON
+                || byte(in names, start +% (k +% 1)) != COLON
+            {
+                return false;
+            }
+            k = k +% SEPARATOR_LEN;
+        }
+        let t = wd(in w, at +% (i +% 1));
+        let ts = tok(in w, t, Token::TextStart);
+        let tl = tok(in w, t, Token::TextLen);
+        if (k +% tl) > len {
+            return false;
+        }
+        for b in 0..tl {
+            if byte(in text, ts +% b) != byte(in names, start +% (k +% b)) {
+                return false;
+            }
+        }
+        k = k +% tl;
+    }
+    k == len
+}
+
+// Inserts the origins of the path at `at` into the sorted run r.apool[from..].
+fn path_origins(in w: Slice[u64], inout r.{apool}: R, at: u64, from: u64) {
+    let n = wd(in w, at);
+    for i in 0..n {
+        let t = wd(in w, at +% (i +% 1));
+        set_insert(inout r.apool, from, tok(in w, t, Token::Origin));
+    }
+}
+
+fn path_end(in w: Slice[u64], at: u64) -> u64 {
+    at +% (wd(in w, at) +% 2)
+}
+
+// `Resolver::lookup` for `symbol` against the scope set in `r.tmp`.
+fn lookup(in w: Slice[u64], in g: Slice[u64], inout r: R, symbol: u64, token: u64) -> Res {
+    r.cands.clear();
+    let nl = r.locals.len() / Local::Words;
+    let tn = r.tmp.len();
+    for l in 0..nl {
+        let at = l *% Local::Words;
+        if sq(in r.locals, at) == symbol {
+            let f = sq(in r.locals, at +% Local::First);
+            let n = sq(in r.locals, at +% Local::Len);
+            if subset(in r.sp.as_slice(), f, n, in r.tmp.as_slice(), 0, tn) {
+                r.cands.push(0);
+                r.cands.push(f);
+                r.cands.push(n);
+                r.cands.push(Tag::Local);
+                r.cands.push(sq(in r.locals, at +% Local::Binder));
+                r.cands.push(0);
+            }
+        }
+    }
+    let ng = wd(in g, G::Globals);
+    let gb = wd(in g, G::GlobalBase);
+    for k in 0..ng {
+        let at = gb +% (k *% Global::Words);
+        if wd(in g, at) == symbol {
+            let f = wd(in g, at +% Global::First);
+            let n = wd(in g, at +% Global::Len);
+            if subset(in g, f, n, in r.tmp.as_slice(), 0, tn) {
+                r.cands.push(1);
+                r.cands.push(f);
+                r.cands.push(n);
+                r.cands.push(Tag::Global);
+                r.cands.push(wd(in g, at +% Global::Package));
+                r.cands.push(wd(in g, at +% Global::Item));
+            }
+        }
+    }
+    let nc = r.cands.len() / Cand::Words;
+    let none = Res { tag: 0, a: 0, b: 0 };
+    if nc == 0 {
+        raise(inout r, Code::Unbound, token, symbol, 0, 0);
+        return none;
+    }
+    // The maximal candidates' resolutions, sorted and distinct, as triples
+    // in `ext`.
+    r.ext.clear();
+    for c in 0..nc {
+        let ca = c *% Cand::Words;
+        let cn = sq(in r.cands, ca +% Cand::Len);
+        let mut maximal = true;
+        for o in 0..nc {
+            let oa = o *% Cand::Words;
+            let on = sq(in r.cands, oa +% Cand::Len);
+            if cn < on && cand_subset(in g, in r, ca, oa) {
+                maximal = false;
+                break;
+            }
+        }
+        if maximal {
+            res_insert(
+                inout r.ext,
+                sq(in r.cands, ca +% Cand::Tag),
+                sq(in r.cands, ca +% Cand::A),
+                sq(in r.cands, ca +% Cand::B),
+            );
+        }
+    }
+    if r.ext.len() == Triple::Words {
+        let res = Res {
+            tag: sq(in r.ext, Triple::Tag),
+            a: sq(in r.ext, Triple::A),
+            b: sq(in r.ext, Triple::B),
+        };
+        r.ext.clear();
+        return res;
+    }
+    raise(inout r, Code::Ambiguous, token, symbol, 0, 0);
+    none
+}
+
+// Whether candidate a's scopes are a subset of candidate b's.
+fn cand_subset(in g: Slice[u64], in r: R, ca: u64, cb: u64) -> bool {
+    let af = sq(in r.cands, ca +% Cand::First);
+    let an = sq(in r.cands, ca +% Cand::Len);
+    let bf = sq(in r.cands, cb +% Cand::First);
+    let bn = sq(in r.cands, cb +% Cand::Len);
+    let ag = sq(in r.cands, ca) == 1;
+    let bg = sq(in r.cands, cb) == 1;
+    if ag && bg {
+        subset(in g, af, an, in g, bf, bn)
+    } else if ag {
+        subset(in g, af, an, in r.sp.as_slice(), bf, bn)
+    } else if bg {
+        subset(in r.sp.as_slice(), af, an, in g, bf, bn)
+    } else {
+        subset(in r.sp.as_slice(), af, an, in r.sp.as_slice(), bf, bn)
+    }
+}
+
+// Inserts the triple (t, a, b) into the sorted, distinct triples of `s`.
+fn res_insert(inout s: ChunkSeq[u64], t: u64, a: u64, b: u64) {
+    let n = s.len() / Triple::Words;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let at = i *% Triple::Words;
+        let x = sq(in s, at);
+        let y = sq(in s, at +% Triple::A);
+        let z = sq(in s, at +% Triple::B);
+        if x == t && y == a && z == b {
+            return;
+        }
+        if x > t || (x == t && (y > a || (y == a && z > b))) {
+            break;
+        }
+        i = i +% 1;
+    }
+    s.push(0);
+    s.push(0);
+    s.push(0);
+    let mut k = n;
+    loop {
+        if k <= i {
+            break;
+        }
+        let from = (k -% 1) *% Triple::Words;
+        let to = k *% Triple::Words;
+        let _ = s.try_set(to, sq(in s, from));
+        let _ = s.try_set(to +% Triple::A, sq(in s, from +% Triple::A));
+        let _ = s.try_set(to +% Triple::B, sq(in s, from +% Triple::B));
+        k = k -% 1;
+    }
+    let at = i *% Triple::Words;
+    let _ = s.try_set(at, t);
+    let _ = s.try_set(at +% Triple::A, a);
+    let _ = s.try_set(at +% Triple::B, b);
+}
+
+// `Resolver::path`: resolves the path at `at` and records the reference.
+fn path(
+    in w: Slice[u64],
+    in text: Slice[u8],
+    in g: Slice[u64],
+    in gt: Slice[u8],
+    inout r: R,
+    at: u64,
+    ctx_len: u64,
+) -> Res {
+    let none = Res { tag: 0, a: 0, b: 0 };
+    let n = wd(in w, at);
+    let first = wd(in w, at +% 1);
+    let symbol = wd(in w, at +% (n +% 1));
+    let ff = tok(in w, first, Token::ScopesFirst);
+    let fl = tok(in w, first, Token::ScopesLen);
+    let fo = tok(in w, first, Token::Origin);
+    let mut nclaims: u64 = 0;
+    let mut cp: u64 = 0;
+    let mut ci: u64 = 0;
+    for i in 0..n {
+        let t = wd(in w, at +% (i +% 1));
+        if !same_set(
+            in w,
+            tok(in w, t, Token::ScopesFirst),
+            tok(in w, t, Token::ScopesLen),
+            in w,
+            ff,
+            fl,
+        )
+            || tok(in w, t, Token::Origin) != fo
+        {
+            raise(inout r, Code::MixedPath, t, 0, 0, 0);
+            return none;
+        }
+        if tok(in w, t, Token::HasClaim) != 0 {
+            let p = tok(in w, t, Token::ClaimPackage);
+            let it = tok(in w, t, Token::ClaimItem);
+            if nclaims == 0 {
+                nclaims = 1;
+                cp = p;
+                ci = it;
+            } else if p != cp || it != ci {
+                nclaims = 2;
+            }
+        }
+    }
+    if nclaims > 1 {
+        raise(inout r, Code::MixedPath, first, 0, 0, 0);
+        return none;
+    }
+    let mut res = none;
+    let mut pre: u64 = 0;
+    if nclaims == 1 {
+        let from = origin_package(in w, fo);
+        if !visible_from(in w, in g, inout r, from, cp, ci) {
+            return none;
+        }
+        let d = def_row(in w, in g, cp, ci);
+        let start = def_word(in w, in g, d, Def::PathStart);
+        let len = def_word(in w, in g, d, Def::PathLen);
+        let spelled = if d >= IN_HOST {
+            path_spells(in w, in text, in gt, at, start, len)
+        } else {
+            path_spells(in w, in text, in text, at, start, len)
+        };
+        if !spelled {
+            raise(inout r, Code::PrintedMismatch, cp, ci, symbol, 0);
+            return none;
+        }
+        res = Res { tag: Tag::Global, a: cp, b: ci };
+        pre = 1;
+    } else {
+        r.tmp.clear();
+        scopes_for(in w, ff, fl, in r.ctx, ctx_len, origin_rank(in w, fo), inout r.tmp);
+        res = lookup(in w, in g, inout r, symbol, first);
+        if r.err != 0 {
+            return none;
+        }
+    }
+    push_reference(inout r, first, symbol, res, pre);
+    r.has_last = true;
+    r.last = res;
+    res
+}
+
+fn push_reference(inout r.{r#out}: R, first: u64, symbol: u64, res: Res, pre: u64) {
+    r.r#out.push(Rec::Reference);
+    r.r#out.push(first);
+    r.r#out.push(symbol);
+    r.r#out.push(res.tag);
+    r.r#out.push(res.a);
+    r.r#out.push(res.b);
+    r.r#out.push(pre);
+}
+
+// Records an operation whose origins are r.apool[from..], then drops them.
+fn push_op(
+    inout r.{apool, r#out}: R,
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    token: u64,
+    from: u64,
+) {
+    r.r#out.push(Rec::Operation);
+    r.r#out.push(kind);
+    r.r#out.push(a);
+    r.r#out.push(b);
+    r.r#out.push(c);
+    r.r#out.push(d);
+    r.r#out.push(token);
+    let n = r.apool.len() -% from;
+    r.r#out.push(n);
+    for k in 0..n {
+        r.r#out.push(sq(in r.apool, from +% k));
+    }
+    r.apool.truncate(from);
+}
+
+// `first_token` of the term at `at`, or `none`.
+fn first_token(in w: Slice[u64], at: u64) -> u64 {
+    let k = wd(in w, at);
+    if k == Node::Ref {
+        wd(in w, at +% 2)
+    } else if k == Node::Lit || k == Node::Let || k == Node::Handle {
+        wd(in w, at +% 1)
+    } else if k == Node::Call {
+        let f = first_token(in w, at +% Call::Callee);
+        if f == NONE { wd(in w, at +% 1) } else { f }
+    } else if wd(in w, at +% 1) == 0 {
+        NONE
+    } else {
+        first_token(in w, at +% 2)
+    }
+}
+
+// `collect_origins` of the term at `at` into r.apool[from..]; returns the
+// term's end.
+fn collect_origins(in w: Slice[u64], inout r: R, at: u64, from: u64) -> u64 {
+    let k = wd(in w, at);
+    if k == Node::Ref {
+        path_origins(in w, inout r, at +% 1, from);
+        path_end(in w, at +% 1)
+    } else if k == Node::Lit {
+        set_insert(inout r.apool, from, tok(in w, wd(in w, at +% 1), Token::Origin));
+        at +% 2
+    } else if k == Node::Let {
+        set_insert(inout r.apool, from, tok(in w, wd(in w, at +% 1), Token::Origin));
+        let body = collect_origins(in w, inout r, at +% 2, from);
+        collect_origins(in w, inout r, body, from)
+    } else if k == Node::Call {
+        set_insert(inout r.apool, from, tok(in w, wd(in w, at +% Call::Open), Token::Origin));
+        set_insert(inout r.apool, from, tok(in w, wd(in w, at +% Call::Close), Token::Origin));
+        let nargs = wd(in w, at +% Call::Nargs);
+        let mut next = collect_origins(in w, inout r, at +% Call::Callee, from);
+        for i in 0..nargs {
+            next = collect_origins(in w, inout r, next, from);
+        }
+        next
+    } else if k == Node::Handle {
+        set_insert(inout r.apool, from, tok(in w, wd(in w, at +% 1), Token::Origin));
+        let epath = at +% 2;
+        path_origins(in w, inout r, epath, from);
+        let handler = path_end(in w, epath);
+        path_origins(in w, inout r, handler, from);
+        collect_origins(in w, inout r, path_end(in w, handler), from)
+    } else {
+        let n = wd(in w, at +% 1);
+        let mut next = at +% 2;
+        for i in 0..n {
+            next = collect_origins(in w, inout r, next, from);
+        }
+        next
+    }
+}
+
+// `Resolver::global_of_kind`.
+fn global_of_kind(
+    in w: Slice[u64],
+    in text: Slice[u8],
+    in g: Slice[u64],
+    in gt: Slice[u8],
+    inout r: R,
+    at: u64,
+    ctx_len: u64,
+    kind: u64,
+) -> Res {
+    let res = path(in w, in text, in g, in gt, inout r, at, ctx_len);
+    if r.err != 0 {
+        return res;
+    }
+    let first = wd(in w, at +% 1);
+    if res.tag == Tag::Global {
+        let d = def_row(in w, in g, res.a, res.b);
+        if d == NONE || def_word(in w, in g, d, Def::Kind) != kind {
+            raise(inout r, Code::WrongKind, first, res.a, res.b, kind);
+        }
+    } else {
+        raise(inout r, Code::ExpectedGlobal, first, 0, 0, 0);
+    }
+    res
+}
+
+// `Resolver::term` on the term at `at` in the context of the first
+// `ctx_len` pairs; returns the term's end.
+pub fn term(
+    in w: Slice[u64],
+    in text: Slice[u8],
+    in g: Slice[u64],
+    in gt: Slice[u8],
+    inout r: R,
+    at: u64,
+    ctx_len: u64,
+) -> u64 {
+    let k = wd(in w, at);
+    if k == Node::Lit {
+        return (at +% 2);
+    }
+    if k == Node::Ref {
+        let p = at +% 1;
+        let res = path(in w, in text, in g, in gt, inout r, p, ctx_len);
+        if r.err != 0 {
+            return 0;
+        }
+        if res.tag == Tag::Global {
+            let from = r.apool.len();
+            path_origins(in w, inout r, p, from);
+            push_op(inout r, Op::Use, res.a, res.b, 0, 0, wd(in w, p +% 1), from);
+        }
+        return path_end(in w, p);
+    }
+    if k == Node::Let {
+        let binder = wd(in w, at +% 1);
+        let value = at +% 2;
+        let body = term(in w, in text, in g, in gt, inout r, value, ctx_len);
+        if r.err != 0 {
+            return 0;
+        }
+        // `let b = <path>` makes `b` an alias of the path's target.
+        let mut has_alias = false;
+        let mut ap: u64 = 0;
+        let mut ai: u64 = 0;
+        let afrom = r.apool.len();
+        if wd(in w, value) == Node::Ref && r.has_last {
+            let last = r.last;
+            if last.tag == Tag::Global {
+                has_alias = true;
+                ap = last.a;
+                ai = last.b;
+                path_origins(in w, inout r, value +% 1, afrom);
+            } else {
+                let row = (last.a -% r.first_binder) *% Alias::Words;
+                if sq(in r.alias, row) == 1 {
+                    has_alias = true;
+                    ap = sq(in r.alias, row +% Alias::Package);
+                    ai = sq(in r.alias, row +% Alias::Item);
+                    let of = sq(in r.alias, row +% Alias::First);
+                    let on = sq(in r.alias, row +% Alias::Len);
+                    for q in 0..on {
+                        set_insert(inout r.apool, afrom, sq(in r.apool, of +% q));
+                    }
+                    path_origins(in w, inout r, value +% 1, afrom);
+                }
+            }
+        }
+        if tok(in w, binder, Token::HasClaim) != 0 {
+            raise(
+                inout r,
+                Code::PreresolvedBinder,
+                binder,
+                tok(in w, binder, Token::ClaimPackage),
+                tok(in w, binder, Token::ClaimItem),
+                0,
+            );
+            return 0;
+        }
+        let scope = fresh_scope(inout r);
+        if r.err != 0 {
+            return 0;
+        }
+        ctx_with(inout r, ctx_len, scope, origin_rank(in w, tok(in w, binder, Token::Origin)));
+        let inner = ctx_len +% 1;
+        let id = fresh_binder(inout r);
+        if r.err != 0 {
+            return 0;
+        }
+        if has_alias {
+            // The alias's origins stay in `apool` (below every later
+            // operation's run).
+            let row = (id -% r.first_binder) *% Alias::Words;
+            let _ = r.alias.try_set(row, 1);
+            let _ = r.alias.try_set(row +% Alias::Package, ap);
+            let _ = r.alias.try_set(row +% Alias::Item, ai);
+            let _ = r.alias.try_set(row +% Alias::First, afrom);
+            let _ = r.alias.try_set(row +% Alias::Len, r.apool.len() -% afrom);
+        }
+        bind(in w, inout r, binder, inner, id);
+        return term(in w, in text, in g, in gt, inout r, body, inner);
+    }
+    if k == Node::Call {
+        let open = wd(in w, at +% Call::Open);
+        let close = wd(in w, at +% Call::Close);
+        let nargs = wd(in w, at +% Call::Nargs);
+        let callee = at +% Call::Callee;
+        let mut first = first_token(in w, callee);
+        if first == NONE {
+            first = open;
+        }
+        let mut next: u64 = 0;
+        if wd(in w, callee) == Node::Ref {
+            // The call syntax contributes provenance too: generated
+            // parentheses around spliced caller syntax are a generated call.
+            let from = r.apool.len();
+            set_insert(inout r.apool, from, tok(in w, open, Token::Origin));
+            set_insert(inout r.apool, from, tok(in w, close, Token::Origin));
+            let p = callee +% 1;
+            path_origins(in w, inout r, p, from);
+            let res = path(in w, in text, in g, in gt, inout r, p, ctx_len);
+            if r.err != 0 {
+                return 0;
+            }
+            let mut kind: u64 = Op::IndirectCall;
+            let mut da: u64 = 0;
+            let mut db: u64 = 0;
+            if res.tag == Tag::Global {
+                kind = Op::Use;
+                da = res.a;
+                db = res.b;
+            } else {
+                let row = (res.a -% r.first_binder) *% Alias::Words;
+                if sq(in r.alias, row) == 1 {
+                    kind = Op::Use;
+                    da = sq(in r.alias, row +% Alias::Package);
+                    db = sq(in r.alias, row +% Alias::Item);
+                    let of = sq(in r.alias, row +% Alias::First);
+                    let on = sq(in r.alias, row +% Alias::Len);
+                    for q in 0..on {
+                        set_insert(inout r.apool, from, sq(in r.apool, of +% q));
+                    }
+                }
+            }
+            push_op(inout r, kind, da, db, 0, 0, first, from);
+            next = path_end(in w, p);
+        } else {
+            // The callee's own operations come first.
+            next = term(in w, in text, in g, in gt, inout r, callee, ctx_len);
+            if r.err != 0 {
+                return 0;
+            }
+            let from = r.apool.len();
+            set_insert(inout r.apool, from, tok(in w, open, Token::Origin));
+            set_insert(inout r.apool, from, tok(in w, close, Token::Origin));
+            let end = collect_origins(in w, inout r, callee, from);
+            push_op(inout r, Op::IndirectCall, 0, 0, 0, 0, first, from);
+        }
+        for a in 0..nargs {
+            next = term(in w, in text, in g, in gt, inout r, next, ctx_len);
+            if r.err != 0 {
+                return 0;
+            }
+        }
+        return next;
+    }
+    if k == Node::Handle {
+        let keyword = wd(in w, at +% 1);
+        let epath = at +% 2;
+        let handler = path_end(in w, epath);
+        let body = path_end(in w, handler);
+        let e = global_of_kind(
+            in w,
+            in text,
+            in g,
+            in gt,
+            inout r,
+            epath,
+            ctx_len,
+            DefKind::Effect,
+        );
+        if r.err != 0 {
+            return 0;
+        }
+        let h = global_of_kind(
+            in w,
+            in text,
+            in g,
+            in gt,
+            inout r,
+            handler,
+            ctx_len,
+            DefKind::Handler,
+        );
+        if r.err != 0 {
+            return 0;
+        }
+        let from = r.apool.len();
+        path_origins(in w, inout r, epath, from);
+        path_origins(in w, inout r, handler, from);
+        set_insert(inout r.apool, from, tok(in w, keyword, Token::Origin));
+        push_op(inout r, Op::Handler, e.a, e.b, h.a, h.b, keyword, from);
+        return term(in w, in text, in g, in gt, inout r, body, ctx_len);
+    }
+    let n = wd(in w, at +% 1);
+    let mut next = at +% 2;
+    for i in 0..n {
+        next = term(in w, in text, in g, in gt, inout r, next, ctx_len);
+        if r.err != 0 {
+            return 0;
+        }
+    }
+    next
+}

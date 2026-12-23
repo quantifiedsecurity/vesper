@@ -1,0 +1,542 @@
+// Typed quotations across the `vesper:forge-quote` boundary: the invocation a
+// current typed expansion exports, and the import of the raw claims a guest
+// answers with. No guest output carries host identity authority; a slot
+// ordinal resolves only against the current expansion.
+use @vesper/loom-sandbox::{quote_check_entry};
+use @vesper/loom-transport::flat::{Diagnostic, Severity};
+use @vesper/loom-transport::quote::{
+    Category,
+    GeneratedToken as WireGenerated,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    PROTOCOL_VERSION,
+    QuoteError,
+    QuoteInvocation,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    Resource,
+    check_quote_invocation,
+    check_quote_outcome,
+    validate_quote_limits,
+};
+use self::flat_transport::{host_def, host_kind, host_span, wire_kind, wire_span};
+use self::host::HygieneHost;
+use self::text::owned;
+use self::token::{GeneratedToken, HostToken};
+use self::typed_budget::{TypedBudget, TypedError, push_typed_error};
+use self::typed_quote::{
+    ExpandedExpr,
+    ExprExpansion,
+    ExprInput,
+    ExprQuoteItem,
+    abandon_expr,
+    finish_expr,
+};
+
+pub enum ExprTransportError {
+    XtTransport(QuoteError),
+    XtTyped(TypedError),
+    // The guest reported an error diagnostic.
+    XtGuestDiagnostic
+}
+
+// The most arguments of one invocation.
+const MAX_ARGUMENTS: u64 = 64;
+// The encoded bytes of an invocation besides its entry, and of each argument,
+// input slot and input token besides their text.
+const INVOCATION_HEAD_BYTES: u64 = 21;
+const ARGUMENT_HEAD_BYTES: u64 = 4;
+const SLOT_HEAD_BYTES: u64 = 5;
+const TOKEN_HEAD_BYTES: u64 = 19;
+// Work per encoded invocation byte, per expanded token and per byte of
+// outcome or expanded text.
+const BYTE_WORK: u64 = 4;
+const EXPANDED_TOKEN_WORK: u64 = 128;
+// Bytes reserved from the metadata budget per exported token, slot and
+// argument and per imported quotation item.
+const INPUT_TOKEN_BYTES: u64 = 48;
+const INPUT_SLOT_BYTES: u64 = 24;
+const ARGUMENT_BYTES: u64 = 24;
+const ITEM_BYTES: u64 = 56;
+// Scope entries a generated token may carry, and what grouping a spliced
+// input adds to its tokens, bytes and scope entries.
+const GENERATED_SCOPES: u64 = 2;
+const GROUP_TOKENS: u64 = 2;
+const GROUP_BYTES: u64 = 2;
+const GROUP_SCOPES: u64 = 4;
+const LARGEST: u64 = 18446744073709551615;
+
+fn push_resource(inout s: String, resource: Resource) {
+    match resource {
+        Resource::ResSlots => s.push_str(in "Slots"),
+        Resource::ResArguments => s.push_str(in "Arguments"),
+        Resource::ResTokens => s.push_str(in "Tokens"),
+        Resource::ResScopes => s.push_str(in "Scopes"),
+        Resource::ResText => s.push_str(in "Text"),
+        Resource::ResItems => s.push_str(in "Items"),
+        Resource::ResReferences => s.push_str(in "References"),
+        Resource::ResDiagnostics => s.push_str(in "Diagnostics"),
+        Resource::ResDiagnosticText => s.push_str(in "DiagnosticText"),
+        Resource::ResDepth => s.push_str(in "Depth"),
+        Resource::ResRecord => s.push_str(in "Record"),
+        Resource::ResInvocation => s.push_str(in "Invocation"),
+        Resource::ResWork => s.push_str(in "Work"),
+    }
+}
+
+fn push_quote_error(inout s: String, error: QuoteError) {
+    match error {
+        QuoteError::QeInvalidLimits => s.push_str(in "InvalidLimits"),
+        QuoteError::QeBudget(resource) => {
+            s.push_str(in "Budget(");
+            push_resource(inout s, resource);
+            s.push_str(in ")");
+        },
+        QuoteError::QeProtocol => s.push_str(in "Protocol"),
+        QuoteError::QeEntry => s.push_str(in "Entry"),
+        QuoteError::QeSlot => s.push_str(in "Slot"),
+        QuoteError::QeSlice => s.push_str(in "Slice"),
+        QuoteError::QeUtf8 => s.push_str(in "Utf8"),
+        QuoteError::QeToken => s.push_str(in "Token"),
+        QuoteError::QeDelimiters => s.push_str(in "Delimiters"),
+        QuoteError::QeItemsInFailure => s.push_str(in "ItemsInFailure"),
+    }
+}
+
+pub fn expr_transport_message(in error: ExprTransportError) -> String {
+    let mut s = owned(in "structured Expr import ");
+    match error {
+        ExprTransportError::XtTransport(found) => {
+            s.push_str(in "Transport(");
+            push_quote_error(inout s, found);
+            s.push_str(in ")");
+        },
+        ExprTransportError::XtTyped(found) => {
+            s.push_str(in "Typed(");
+            push_typed_error(inout s, in found);
+            s.push_str(in ")");
+        },
+        ExprTransportError::XtGuestDiagnostic => s.push_str(in "GuestDiagnostic"),
+    }
+    s
+}
+
+fn exhausted(resource: Resource) -> ExprTransportError {
+    ExprTransportError::XtTransport(QuoteError::QeBudget(resource))
+}
+
+fn typed(sink error: TypedError) -> ExprTransportError {
+    ExprTransportError::XtTyped(sink error)
+}
+
+fn bound(n: u64, max: u64, resource: Resource) -> Result[(), ExprTransportError] {
+    if n > max {
+        return Result::Err(exhausted(resource));
+    }
+    Result::Ok(())
+}
+
+fn add(a: u64, b: u64) -> Result[u64, ExprTransportError] {
+    if b > LARGEST -% a {
+        return Result::Err(exhausted(Resource::ResWork));
+    }
+    Result::Ok(a +% b)
+}
+
+fn times(a: u64, b: u64) -> Result[u64, ExprTransportError] {
+    let product = @vesper/front::util::saturating_mul_u64(a, b);
+    if product == LARGEST {
+        return Result::Err(exhausted(Resource::ResWork));
+    }
+    Result::Ok(product)
+}
+
+fn work(inout budget: TypedBudget, n: u64) -> Result[(), ExprTransportError] {
+    match budget.charge_work(n) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(typed(sink e)),
+    }
+}
+
+fn metadata(inout budget: TypedBudget, n: u64) -> Result[(), ExprTransportError] {
+    match budget.metadata(n) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(typed(sink e)),
+    }
+}
+
+// The expansion belongs to this host and is still known to it.
+fn current(
+    in host: HygieneHost,
+    in expansion: ExprExpansion,
+) -> Result[(), ExprTransportError] {
+    if expansion.session != host.session {
+        return Result::Err(typed(TypedError::TypedForeign));
+    }
+    match host.check_open(expansion.id) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(typed(TypedError::TypedForge(e))),
+    }
+}
+
+// What exporting the inputs costs.
+struct Exported {
+    tokens: u64,
+    text: u64,
+    scopes: u64,
+    encoded: u64,
+}
+
+impl Exported {
+    fn token(
+        inout self,
+        in host: HygieneHost,
+        in token: HostToken,
+        limits: QuoteLimits,
+        inout budget: TypedBudget,
+    ) -> Result[(), ExprTransportError] {
+        let entries = add(token.scopes.len(), 1)?;
+        work(inout budget, entries)?;
+        match host.validate_token(in token) {
+            Result::Ok(_) => {},
+            Result::Err(e) => return Result::Err(typed(TypedError::TypedForge(e))),
+        }
+        let length = host.text_len(token.text);
+        self.text = add(self.text, length)?;
+        bound(self.text, limits.max_input_text_bytes, Resource::ResText)?;
+        let held = add(TOKEN_HEAD_BYTES, length)?;
+        self.encoded = add(self.encoded, held)?;
+        self.scopes = add(self.scopes, token.scopes.len())?;
+        Result::Ok(())
+    }
+
+    fn input(
+        inout self,
+        in host: HygieneHost,
+        in input: ExprInput,
+        limits: QuoteLimits,
+        inout budget: TypedBudget,
+    ) -> Result[(), ExprTransportError] {
+        work(inout budget, 1)?;
+        self.tokens = add(self.tokens, input.tokens.len())?;
+        bound(self.tokens, limits.max_input_tokens, Resource::ResTokens)?;
+        self.encoded = add(self.encoded, SLOT_HEAD_BYTES)?;
+        for i in 0..input.tokens.len() {
+            match input.tokens.try_get(i) {
+                Option::Some(t) => self.token(in host, in t, limits, inout budget)?,
+                Option::None => {},
+            }
+        }
+        Result::Ok(())
+    }
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    r.extend(in bytes);
+    r
+}
+
+fn export_slot(in host: HygieneHost, in input: ExprInput) -> InputSlot {
+    let mut tokens = ChunkSeq::new[InputToken]();
+    for i in 0..input.tokens.len() {
+        match input.tokens.try_get(i) {
+            Option::Some(t) => {
+                let spelled = host.text(t.text);
+                let text = copy_bytes(in spelled.as_bytes());
+                let reported_span = match t.reported_span {
+                    Option::Some(span) => Option::Some(wire_span(span)),
+                    Option::None => Option::None,
+                };
+                tokens.push(InputToken { kind: wire_kind(t.kind), text, reported_span });
+            },
+            Option::None => {},
+        }
+    }
+    InputSlot { category: Category::CatExpr, tokens }
+}
+
+// The invocation of an open typed expansion. It exports no scopes, nonces,
+// symbols or definition ids, and every bound is checked before anything is
+// copied.
+pub fn invocation_for_expr(
+    in host: HygieneHost,
+    in expansion: ExprExpansion,
+    kind: MacroKind,
+    in entry: Str,
+    in args: ChunkSeq[String],
+    limits: QuoteLimits,
+    inout budget: TypedBudget,
+) -> Result[QuoteInvocation, ExprTransportError] {
+    if let Option::Some(error) = validate_quote_limits(limits) {
+        return Result::Err(ExprTransportError::XtTransport(error));
+    }
+    current(in host, in expansion)?;
+    if !quote_check_entry(in entry) {
+        return Result::Err(ExprTransportError::XtTransport(QuoteError::QeEntry));
+    }
+    bound(args.len(), MAX_ARGUMENTS, Resource::ResArguments)?;
+    bound(expansion.inputs.len(), limits.max_slots, Resource::ResSlots)?;
+    let head = add(INVOCATION_HEAD_BYTES, entry.len())?;
+    let mut sent = Exported { tokens: 0, text: entry.len(), scopes: 0, encoded: head };
+    for i in 0..args.len() {
+        let length = match args.try_get(i) {
+            Option::Some(arg) => arg.len(),
+            Option::None => 0,
+        };
+        sent.text = add(sent.text, length)?;
+        let held = add(ARGUMENT_HEAD_BYTES, length)?;
+        sent.encoded = add(sent.encoded, held)?;
+    }
+    for i in 0..expansion.inputs.len() {
+        match expansion.inputs.try_get(i) {
+            Option::Some(input) => sent.input(in host, in input, limits, inout budget)?,
+            Option::None => {},
+        }
+    }
+    bound(sent.text, limits.max_input_text_bytes, Resource::ResText)?;
+    bound(sent.encoded, limits.max_invocation_bytes, Resource::ResInvocation)?;
+    let encoded_work = times(sent.encoded, BYTE_WORK)?;
+    let total_work = add(encoded_work, sent.scopes)?;
+    work(inout budget, total_work)?;
+    let token_bytes = times(sent.tokens, INPUT_TOKEN_BYTES)?;
+    let slot_bytes = times(expansion.inputs.len(), INPUT_SLOT_BYTES)?;
+    let argument_bytes = times(args.len(), ARGUMENT_BYTES)?;
+    let with_slots = add(token_bytes, slot_bytes)?;
+    let with_args = add(with_slots, argument_bytes)?;
+    let reserved = add(with_args, sent.encoded)?;
+    metadata(inout budget, reserved)?;
+    if budget.limits.max_depth > limits.max_depth {
+        return Result::Err(exhausted(Resource::ResDepth));
+    }
+    let mut slots = ChunkSeq::new[InputSlot]();
+    for i in 0..expansion.inputs.len() {
+        match expansion.inputs.try_get(i) {
+            Option::Some(input) => slots.push(export_slot(in host, in input)),
+            Option::None => {},
+        }
+    }
+    let mut owned_args = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..args.len() {
+        match args.try_get(i) {
+            Option::Some(arg) => owned_args.push(copy_bytes(in arg.as_bytes())),
+            Option::None => {},
+        }
+    }
+    let invocation = QuoteInvocation {
+        protocol_version: PROTOCOL_VERSION,
+        kind,
+        entry: copy_bytes(in entry.as_bytes()),
+        args: owned_args,
+        slots,
+    };
+    if let Option::Some(error) = check_quote_invocation(limits, in invocation) {
+        return Result::Err(ExprTransportError::XtTransport(error));
+    }
+    Result::Ok(invocation)
+}
+
+// The work of reading a raw outcome.
+fn outcome_charge(in outcome: QuoteOutcome) -> Result[u64, ExprTransportError] {
+    let mut charge = outcome.items.len();
+    for i in 0..outcome.items.len() {
+        match outcome.items.try_get(i) {
+            Option::Some(item) => match item {
+                QuoteItem::ItemGenerated(t) => {
+                    let text = times(t.text.len(), BYTE_WORK)?;
+                    charge = add(charge, text)?;
+                },
+                QuoteItem::ItemInputSlot(_) => {},
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..outcome.diagnostics.len() {
+        match outcome.diagnostics.try_get(i) {
+            Option::Some(d) => {
+                let message = add(d.message.len(), 1)?;
+                charge = add(charge, message)?;
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(charge)
+}
+
+fn reports_error(in diagnostics: ChunkSeq[Diagnostic]) -> bool {
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => {
+                match d.severity {
+                    Severity::SevError => return true,
+                    _ => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// The tokens, text bytes and scope entries an outcome expands to.
+struct Expanded {
+    tokens: u64,
+    text: u64,
+    scopes: u64,
+}
+
+impl Expanded {
+    fn within(inout self, limits: QuoteLimits) -> Result[(), ExprTransportError] {
+        bound(self.tokens, limits.max_expanded_tokens, Resource::ResTokens)?;
+        bound(self.text, limits.max_expanded_text_bytes, Resource::ResText)?;
+        bound(self.scopes, limits.max_expanded_scopes, Resource::ResScopes)?;
+        Result::Ok(())
+    }
+
+    fn splice(
+        inout self,
+        in host: HygieneHost,
+        in input: ExprInput,
+        limits: QuoteLimits,
+    ) -> Result[(), ExprTransportError] {
+        let grouped = add(input.tokens.len(), GROUP_TOKENS)?;
+        self.tokens = add(self.tokens, grouped)?;
+        bound(self.tokens, limits.max_expanded_tokens, Resource::ResTokens)?;
+        self.text = add(self.text, GROUP_BYTES)?;
+        self.scopes = add(self.scopes, GROUP_SCOPES)?;
+        for i in 0..input.tokens.len() {
+            match input.tokens.try_get(i) {
+                Option::Some(t) => {
+                    self.text = add(self.text, host.text_len(t.text))?;
+                    self.scopes = add(self.scopes, t.scopes.len())?;
+                    bound(self.text, limits.max_expanded_text_bytes, Resource::ResText)?;
+                    bound(self.scopes, limits.max_expanded_scopes, Resource::ResScopes)?;
+                },
+                Option::None => {},
+            }
+        }
+        Result::Ok(())
+    }
+}
+
+fn expanded_size(
+    in host: HygieneHost,
+    in expansion: ExprExpansion,
+    in outcome: QuoteOutcome,
+    limits: QuoteLimits,
+) -> Result[Expanded, ExprTransportError] {
+    let mut r = Expanded { tokens: 0, text: 0, scopes: 0 };
+    for i in 0..outcome.items.len() {
+        match outcome.items.try_get(i) {
+            Option::Some(item) => match item {
+                QuoteItem::ItemGenerated(t) => {
+                    r.tokens = add(r.tokens, 1)?;
+                    r.text = add(r.text, t.text.len())?;
+                    r.scopes = add(r.scopes, GENERATED_SCOPES)?;
+                },
+                QuoteItem::ItemInputSlot(slot) => {
+                    match expansion.inputs.try_get(widen_u64(slot)) {
+                        Option::Some(input) => r.splice(in host, in input, limits)?,
+                        Option::None => {
+                            return Result::Err(
+                                ExprTransportError::XtTransport(QuoteError::QeSlot),
+                            );
+                        },
+                    }
+                },
+            },
+            Option::None => {},
+        }
+        r.within(limits)?;
+    }
+    Result::Ok(r)
+}
+
+fn import_token(in token: WireGenerated) -> Result[GeneratedToken, ExprTransportError] {
+    let text = match String::from_utf8(in token.text.as_slice()) {
+        Option::Some(found) => found,
+        Option::None => {
+            return Result::Err(ExprTransportError::XtTransport(QuoteError::QeUtf8));
+        },
+    };
+    let claimed_def = match token.claimed_def {
+        Option::Some(def) => Option::Some(host_def(def)),
+        Option::None => Option::None,
+    };
+    let reported_span = match token.reported_span {
+        Option::Some(span) => Option::Some(host_span(span)),
+        Option::None => Option::None,
+    };
+    Result::Ok(GeneratedToken { kind: host_kind(token.kind), text, claimed_def, reported_span })
+}
+
+// The quotation items of a raw outcome, once every bound holds.
+fn checked_items(
+    in host: HygieneHost,
+    in expansion: ExprExpansion,
+    in outcome: QuoteOutcome,
+    limits: QuoteLimits,
+    inout budget: TypedBudget,
+) -> Result[ChunkSeq[ExprQuoteItem], ExprTransportError] {
+    current(in host, in expansion)?;
+    let charge = outcome_charge(in outcome)?;
+    work(inout budget, charge)?;
+    let slots = expansion.inputs.len();
+    if let Option::Some(error) = check_quote_outcome(limits, in outcome, slots, false) {
+        return Result::Err(ExprTransportError::XtTransport(error));
+    }
+    if reports_error(in outcome.diagnostics) {
+        return Result::Err(ExprTransportError::XtGuestDiagnostic);
+    }
+    if budget.limits.max_depth > limits.max_depth {
+        return Result::Err(exhausted(Resource::ResDepth));
+    }
+    let size = expanded_size(in host, in expansion, in outcome, limits)?;
+    let token_work = times(size.tokens, EXPANDED_TOKEN_WORK)?;
+    let text_work = times(size.text, BYTE_WORK)?;
+    let with_text = add(token_work, text_work)?;
+    let total_work = add(with_text, size.scopes)?;
+    work(inout budget, total_work)?;
+    let item_bytes = times(outcome.items.len(), ITEM_BYTES)?;
+    let reserved = add(item_bytes, size.text)?;
+    metadata(inout budget, reserved)?;
+    let mut items = ChunkSeq::new[ExprQuoteItem]();
+    for i in 0..outcome.items.len() {
+        match outcome.items.try_get(i) {
+            Option::Some(item) => match item {
+                QuoteItem::ItemInputSlot(slot) => {
+                    items.push(ExprQuoteItem::ExprInputSlot(widen_u64(slot)));
+                },
+                QuoteItem::ItemGenerated(t) => {
+                    let token = import_token(in t)?;
+                    items.push(ExprQuoteItem::ExprGenerated(token));
+                },
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(items)
+}
+
+// Finishes the typed expansion with a guest's raw outcome. The expansion is
+// closed whatever the answer.
+pub fn finish_expr_outcome(
+    inout host: HygieneHost,
+    sink expansion: ExprExpansion,
+    in outcome: QuoteOutcome,
+    limits: QuoteLimits,
+    inout budget: TypedBudget,
+) -> Result[ExpandedExpr, ExprTransportError] {
+    match checked_items(in host, in expansion, in outcome, limits, inout budget) {
+        Result::Ok(items) => match finish_expr(inout host, sink expansion, in items, inout budget) {
+            Result::Ok(expanded) => Result::Ok(expanded),
+            Result::Err(e) => Result::Err(typed(sink e)),
+        },
+        Result::Err(error) => {
+            let _ = abandon_expr(inout host, sink expansion);
+            Result::Err(error)
+        },
+    }
+}

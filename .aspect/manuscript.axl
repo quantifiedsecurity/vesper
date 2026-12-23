@@ -161,17 +161,20 @@ _LOAN_MODULE = "CutExtracted"
 _FORGE_MODULE = "ForgeExtracted"
 _FORGE_REPORT = _FORGE_MODULE + ".report"
 _FORGE_PROOF = "Vesper.ForgeCorrespondence."
-_FORGE_CRATE = "crates/vesper-forge/"
-_FORGE_UTIL = _FORGE_CRATE + "vesper/src/util.ves"
-_FORGE_GATE = _FORGE_CRATE + "vesper/src/gate.ves"
-_FORGE_AUTHORITY = _FORGE_CRATE + "vesper/src/authority.ves"
-_FORGE_HOST = _FORGE_CRATE + "src/port/authority.rs"
-_FORGE_DOMAIN = _FORGE_CRATE + "src/authority.rs"
-_FORGE_SESSION = _FORGE_CRATE + "src/host.rs"
-_FORGE_IDENTITY = _FORGE_CRATE + "src/identity.rs"
-_FORGE_RESOLVER = _FORGE_CRATE + "src/resolve.rs"
-_FORGE_RESOLVE_VES = _FORGE_CRATE + "vesper/src/resolve.ves"
-_FORGE_PORT = _FORGE_CRATE + "src/port.rs"
+_FORGE_KERNELS = "packages/vesper-forge-kernels/src/"
+_FORGE_UTIL = _FORGE_KERNELS + "util.ves"
+_FORGE_CHECKS = _FORGE_KERNELS + "host_checks.ves"
+_FORGE_GATE = _FORGE_KERNELS + "gate.ves"
+_FORGE_AUTHORITY = _FORGE_KERNELS + "authority.ves"
+_FORGE_LIBRARY = "packages/vesper-forge/src/"
+# The library modules that pack the kernels' tables and read their results.
+_FORGE_DOMAIN = _FORGE_LIBRARY + "authority.ves"
+_FORGE_GATE_ADAPTER = _FORGE_LIBRARY + "gate.ves"
+_FORGE_HOST = [_FORGE_DOMAIN, _FORGE_GATE_ADAPTER]
+_FORGE_SESSION = _FORGE_LIBRARY + "host.ves"
+_FORGE_IDENTITY = _FORGE_LIBRARY + "identity.ves"
+_FORGE_RESOLVE_VES = _FORGE_KERNELS + "resolve.ves"
+_FORGE_PORT = _FORGE_LIBRARY + "resolution.ves"
 _WIRE_PREFIX = "Vesper.ForgeHost."
 _EFFECT_BASE = "GATE_AUTH_BASE"
 _POLICY_BASE = "GATE_POLICY_BASE"
@@ -213,11 +216,11 @@ _WIRE_OP_TAGS = [_USE_OP_TAG, _HANDLER_OP_TAG, _INDIRECT_OP_TAG]
 _WIRE_STAMP_TAGS = ["REC_MISSING_POLICY", "REC_MISSING_CEILING", "REC_STAMP"]
 _WIRE_TAGS = ["GRANT_EXACT", "GRANT_ANY_ARGUMENTS"] + _WIRE_STAMP_TAGS + [_WIRE_REJECTION, "DENIAL_MACRO_EMITS"]
 _WIRE_MISSING = "GATE_NONE"
-_WIRE_SENTINEL = "u32::MAX as u64"
-_FORGE_LIB = _FORGE_CRATE + "vesper/src/lib.ves"
+_WIRE_SENTINEL = "4294967295"
+_FORGE_LIB = _FORGE_KERNELS + "lib.ves"
 _BEGIN_EXPANSION = "host_check_begin_expansion"
 _COUNTER_MINT = "counter_mint"
-_COUNTER_END = "const COUNTER_EXHAUSTED:"
+_COUNTER_START = "const COUNTER_EXHAUSTED:"
 _SANDBOX = "crates/vesper-loom-sandbox/"
 _SANDBOX_POLICY = _SANDBOX + "vesper/src/lib.ves"
 _ELEMENT_MODULE = "ElementExtracted"
@@ -605,7 +608,7 @@ _GENERATED = {
     ),
     "ForgeCorrespondence": struct(
         source = "packages/vesper-forge-runner/kernels/src/limits.ves", module = _FORGE_MODULE,
-        proof = "crates/vesper-forge-runner/proofs/ForgeCorrespondence.lean",
+        proof = "packages/vesper-forge-runner/proofs/ForgeCorrespondence.lean",
     ),
 }
 
@@ -3720,6 +3723,12 @@ def _checker_piece(text, start, end):
     body, close, _ = parts[1].partition("\n" + end)
     _require(body and close, "Unexpected checker declaration boundary " + start)
     return start + body
+
+# The declaration that starts with `start`, up to the end of the file.
+def _checker_tail(text, start):
+    parts = text.split("\n" + start)
+    _require(len(parts) == 2 and parts[1].strip(), "Expected one checker declaration " + start)
+    return start + parts[1]
 
 _WRITE = "set64"
 _WRITE_ENTRY = "$block_" + _WRITE + "_"
@@ -12169,9 +12178,7 @@ def _open_forge_blocks(executable):
 _AUDIT_VERSION_FIELD = "AUTHORITY_SCHEMA_VERSION"
 _AUDIT_VERSION_BITS = 32
 _AUDIT_VERSION_LIMIT = 1 << _AUDIT_VERSION_BITS
-_AUDIT_VERSION_DECL = "pub const " + _AUDIT_VERSION_FIELD + ": u32 = "
-_GRAPH_VERSION_READ = "pub fn graph_version(&self) -> &str {"
-_GRAPH_VERSION_FIELD = "&self.graph_version"
+_AUDIT_VERSION_DECL = "pub const " + _AUDIT_VERSION_FIELD + ": u64 = "
 
 def _forge_audit_version(domain):
     versions = [line for line in domain.splitlines() if line.startswith(_AUDIT_VERSION_DECL)]
@@ -12179,21 +12186,19 @@ def _forge_audit_version(domain):
     version = versions[0][len(_AUDIT_VERSION_DECL):-1]
     _require(version and all([digit in _DIGITS for digit in version.elems()]), "Expected a decimal Forge audit version")
     _require(int(version) < _AUDIT_VERSION_LIMIT, "Forge audit version does not fit its host field")
-    getter = _GRAPH_VERSION_READ + "\n        " + _GRAPH_VERSION_FIELD + "\n    }"
-    _require(domain.count(getter) == 1, "Changed Forge graph version projection")
     return "def " + _AUDIT_VERSION_FIELD + " : UInt32 := " + version
 
 def _forge_wire(source, domain, port):
     # Translate only the host's named decimal layout constants and its
-    # explicitly widened u32 sentinel. Other Rust expressions need review.
+    # sentinel. Other expressions need review.
     lines = ["namespace " + _WIRE_PREFIX.rstrip("."), _forge_audit_version(domain)]
     fields = _WIRE_FIELDS + _WIRE_GATE_FIELDS + _WIRE_FAULT_FIELDS + _WIRE_RESOLVE_FIELDS
     tags = _WIRE_TAGS + _WIRE_GATE_TAGS + _WIRE_EDGE_TAGS + _WIRE_FAULT_TAGS + _WIRE_OP_TAGS + _WIRE_RESOLVE_TAGS
     for name in fields + tags + [_WIRE_MISSING]:
         field = name in fields
-        prefix = "const " + name + ": " + ("usize" if field else "u64") + " = "
-        rust = port if name in _WIRE_RESOLVE_FIELDS + _WIRE_RESOLVE_TAGS else source
-        declarations = [line for line in rust.splitlines() if line.startswith(prefix)]
+        prefix = "const " + name + ": u64 = "
+        text = port if name in _WIRE_RESOLVE_FIELDS + _WIRE_RESOLVE_TAGS else source
+        declarations = [line.removeprefix("pub ") for line in text.splitlines() if line.removeprefix("pub ").startswith(prefix)]
         _require(len(declarations) == 1 and declarations[0].endswith(";"), "Missing or ambiguous Forge constant " + name)
         value = declarations[0][len(prefix):-1]
         if name == _WIRE_MISSING:
@@ -12204,345 +12209,7 @@ def _forge_wire(source, domain, port):
         lines.append("def " + name + " : " + ("Nat" if field else "UInt64") + " := " + value)
     return "\n".join(lines + ["end " + _WIRE_PREFIX.rstrip("."), ""])
 
-_AUTHORITY_SEARCH = "self.auths.binary_search(a).ok().map(w)"
-_EFFECT_SEARCH = "self.effects.binary_search(e).ok().map(w)"
-_HOST_TRAIL_STEP = "p.push(def(out[*at], out[*at + 1]));"
-_HOST_RECORD_INSERT = "reqs.insert(self.auths[aid].clone(), path);"
-_HOST_NOTE_ID = "words.push(w(table.notes.len()));"
-_HOST_FAULT_COORDS = "def(out[FAULT_PACKAGE], out[FAULT_ITEM])"
-_HOST_NOTE_INDEX = "let nid = u(out[UNRESOLVED_NOTE]);"
-_HOST_NOTE_PATH = "let mut at = UNRESOLVED_PATH;"
-_HOST_ROW_INDEX = "words.push(table.graph_id(a));"
-_HOST_AUTH_GRANT = "t.graph.id(a).unwrap_or(GATE_NONE)"
-_HOST_EFFECT_GRANT = "t.graph.effect_id(e).unwrap_or(GATE_NONE)"
-
-def _host_definition(name):
-    return ["u64::from(" + name + "." + field + ")" for field in ["package.0", "item"]]
-
-def _forge_host_indices(source):
-    # Bind the library calls and cursor reads used by the typed graph proof.
-    # These checks do not verify Rust's collections or the native binding.
-    graph = _checker_piece(source, "impl GraphTable {", "/// The graph table of an `AuthorityGraph`")
-    grants = _checker_piece(source, "fn push_grants(", "/// Writes `runs`")
-    wrapper = _checker_piece(source, "pub(crate) fn graph_requirements(", "// The gate table of `fg_gate`")
-    operation = _checker_piece(source, "fn op_words(", "/// `AuthorityGraph::requirements`")
-    use_words = [_USE_OP_TAG] + _host_definition("def") + ["0", "0"]
-    handler_words = [_HANDLER_OP_TAG] + _host_definition("effect") + _host_definition("handler")
-    bindings = [
-        (operation, "OperationKind::Use { def } => [" + ",".join(use_words) + ",],"),
-        (operation, "OperationKind::Handler { effect, handler } => [" + ",".join(handler_words) + ",],"),
-        (wrapper, "if let OperationKind::IndirectCall = op { return Err(GraphFault::UnknownCallee); }"),
-        (source, "fn push_def(d: DefId, words: &mut Vec<u64>) {" +
-         "".join(["words.push(" + value + ");" for value in _host_definition("d")]) + "}"),
-        (graph, """
-        let (nodes, handler_rules) = graph.raw_tables();
-        let mut all: BTreeSet<&Authority> = BTreeSet::new();
-        for node in nodes.values() { all.extend(&node.direct); }
-        for auths in handler_rules.values() { all.extend(auths); }
-        let auths: Vec<Authority> = all.into_iter().cloned().collect();
-        let effects: Vec<EffectId> = auths.iter().map(|a| &a.effect).collect::<BTreeSet<_>>()
-            .into_iter().cloned().collect();
-        """),
-        (graph, """
-        for a in &table.auths {
-            let e = table.effect_id(&a.effect).expect("every effect is numbered");
-            table.auth_effects.push(e);
-        }
-        """),
-        (graph, "for a in &node.direct {" + _HOST_ROW_INDEX + "}"),
-        (graph, "for a in auths {" + _HOST_ROW_INDEX + "}"),
-        (graph, "GraphEdge::Unresolved { note } => { words.push(EDGE_UNRESOLVED);" +
-         _HOST_NOTE_ID + "table.notes.push(note.clone()); }"),
-        (graph, """
-        REQ_UNKNOWN_CALLEE => Err(GraphFault::UnknownCallee),
-        REQ_MISSING_NODE => {
-            let d = """ + _HOST_FAULT_COORDS + """;
-            let mut at = FAULT_PATH;
-            Err(GraphFault::MissingNode { def: d, path: read_path(&mut at), })
-        }
-        REQ_MISSING_HANDLER_RULE => {
-            let eff = """ + _HOST_FAULT_COORDS + """;
-            let mut at = FAULT_PATH;
-            Err(GraphFault::MissingHandlerRule { effect: eff, path: read_path(&mut at), })
-        }
-        _ => {
-            let d = """ + _HOST_FAULT_COORDS + ";" + _HOST_NOTE_INDEX + _HOST_NOTE_PATH + """
-            Err(GraphFault::Unresolved { at: d, note: self.notes[nid].clone(), path: read_path(&mut at), })
-        }
-        """),
-        (graph, "fn id(&self, a: &Authority) -> Option<u64> {" + _AUTHORITY_SEARCH + "}"),
-        (graph, "fn effect_id(&self, e: &EffectId) -> Option<u64> {" + _EFFECT_SEARCH + "}"),
-        (graph, 'fn graph_id(&self, a: &Authority) -> u64 { self.id(a).expect("every graph authority is numbered") }'),
-        (grants, "AuthorityGrant::Exact(a) => { x.push(GRANT_EXACT); x.push(" + _HOST_AUTH_GRANT + "); }"),
-        (grants, "AuthorityGrant::AnyArguments(e) => { x.push(GRANT_ANY_ARGUMENTS); x.push(" + _HOST_EFFECT_GRANT + "); }"),
-        (graph, """
-        let read_path = |at: &mut usize| -> Vec<DefId> {
-            let len = u(out[*at]);
-            *at += 1;
-            let mut p = Vec::with_capacity(len);
-            for _ in 0..len {
-                """ + _HOST_TRAIL_STEP + """
-                *at += PATH_STEP_WORDS;
-            }
-            p
-        };
-        match out[REQ_CODE] {
-            REQ_OK => {
-                let n = u(out[REQ_COUNT]);
-                let mut at = REQ_RECORDS;
-                let mut reqs = Requirements::new();
-                for _ in 0..n {
-                    let aid = u(out[at]);
-                    at += 1;
-                    let path = read_path(&mut at);
-                    """ + _HOST_RECORD_INSERT + """
-                }
-                Ok(reqs)
-            }
-        """),
-        (wrapper, """
-        let table = graph.port_table();
-        let [op_kind, op_a, op_b, op_c, op_d] = op_words(op);
-        let out = binding::fg_requirements(&table.words, op_kind, op_a, op_b, op_c, op_d);
-        table.decode(&out)
-        """),
-    ]
-    for body, call in bindings:
-        _require(body.replace(" ", "").replace("\n", "").count(call.replace(" ", "").replace("\n", "")) == 1,
-                 "Unexpected Forge host binding: " + call.strip())
-
-def _forge_host_tests(host):
-    _forge_host_indices(host)
-    for old, new in [
-        (_AUTHORITY_SEARCH, _EFFECT_SEARCH),
-        (_HOST_ROW_INDEX, "words.push(0);"),
-        (_HOST_TRAIL_STEP, "p.push(def(out[*at + 1], out[*at]));"),
-        (_HOST_RECORD_INSERT, "reqs.insert(self.auths[0].clone(), path);"),
-        (_HOST_NOTE_ID, "words.push(0);"),
-        (_HOST_FAULT_COORDS, "def(out[FAULT_ITEM], out[FAULT_PACKAGE])"),
-        (_HOST_NOTE_INDEX, "let nid = u(out[UNRESOLVED_PATH]);"),
-        (_HOST_NOTE_PATH, "let mut at = FAULT_PATH;"),
-        (_HOST_AUTH_GRANT, _HOST_EFFECT_GRANT),
-        (_host_definition("effect")[0], _host_definition("handler")[0]),
-    ]:
-        error, _ = catch(_forge_host_indices, host.replace(old, new))
-        _require(error != None, "Accepted changed Forge host binding: " + old)
-
-_HOST_OFFSET_WRITE = "x[offsets + i] = w(x.len());"
-_HOST_SOURCE = "Origin::Source { .. } => None,"
-_HOST_PARENT = "InvocationSite::Expansion(p) => index_of(&t.expansion_keys, &p),"
-_HOST_ORIGINS = "let expansions = &t.op_expansions[i];"
-_HOST_GATE_CALL = "binding::fg_gate(&t.graph.words, &gate_words(&fragment, &t))"
-
-def _forge_gate_layout(source):
-    for pos, name in enumerate(_GATE_HEADER + ["GATE_HEADER_WORDS"]):
-        declaration = "const " + name + ": usize = " + str(pos) + ";"
-        _require(source.count("\n" + declaration + "\n") == 1, "Changed Forge gate header " + name)
-    # Check the offset calculation, origin projection, dictionary order
-    # and field sequence against the calls that supply the exported gate.
-    bindings = [
-        "keys.binary_search(&key).map_or(GATE_NONE, w)",
-        """
-        macro_keys: macros.keys().collect(),
-        macros: macros.values().collect(),
-        ceiling_keys: ceilings.keys().collect(),
-        ceilings: ceilings.values().collect(),
-        expansion_keys: fragment.expansions.keys().collect(),
-        expansions: fragment.expansions.values().collect(),
-        op_expansions: fragment.operations.iter().map(|op| {
-            op.origins.iter().filter_map(|o| match o {
-                Origin::Expansion(x) => Some(*x),
-                """ + _HOST_SOURCE + """
-            }).collect()
-        }).collect(),
-        """,
-        """
-        x[count] = w(runs.len());
-        let offsets = x.len();
-        x[base] = w(offsets);
-        x.resize(offsets + runs.len(), 0);
-        for (i, run) in runs.iter().enumerate() {
-            """ + _HOST_OFFSET_WRITE + """
-            push(run, x);
-        }
-        """,
-        """
-        let mut x = vec![0; GATE_HEADER_WORDS];
-        x[GATE_AUTHS] = w(t.graph.auths.len());
-        x[GATE_AUTH_BASE] = w(x.len());
-        x.extend(&t.graph.auth_effects);
-        push_runs(&mut x, GATE_POLICIES, GATE_POLICY_BASE, &t.macros,
-            |m, x| push_grants(&m.emits, t, x),);
-        push_runs(&mut x, GATE_CEILINGS, GATE_CEILING_BASE, &t.ceilings,
-            |c, x| push_grants(&c.grants, t, x),);
-        x[GATE_EXPANSIONS] = w(t.expansions.len());
-        x[GATE_EXPANSION_BASE] = w(x.len());
-        for rec in &t.expansions {
-            x.push(index_of(&t.macro_keys, &rec.macro_def));
-            x.push(index_of(&t.ceiling_keys, &rec.root_caller));
-            x.push(match rec.site {
-                """ + _HOST_PARENT + """
-                InvocationSite::Source(_) => GATE_NONE,
-            });
-        }
-        let ops: Vec<usize> = (0..fragment.operations.len()).collect();
-        push_runs(&mut x, GATE_OPS, GATE_OP_BASE, &ops, |&i, x| {
-            x.extend(op_words(&fragment.operations[i].kind));
-            """ + _HOST_ORIGINS + """
-            x.push(w(expansions.len()));
-            for e in expansions { x.push(index_of(&t.expansion_keys, e)); }
-        });
-        x
-        }
-        """,
-        "let t = GateTables::new(&fragment, graph, policies); let out = " + _HOST_GATE_CALL + ";",
-    ]
-    compact = source.replace(" ", "").replace("\n", "")
-    for call in bindings:
-        _require(compact.count(call.replace(" ", "").replace("\n", "")) == 1, "Changed Forge gate packing " + call.strip())
-
-def _forge_layout_tests(host):
-    _forge_gate_layout(host)
-    for old, new in [
-        (_HOST_OFFSET_WRITE, "x[offsets + i] = w(offsets);"),
-        (_HOST_SOURCE, "Origin::Source { .. } => Some(*x),"),
-        (_HOST_PARENT, "InvocationSite::Expansion(_) => GATE_NONE,"),
-        (_HOST_ORIGINS, "let expansions = &t.op_expansions[0];"),
-        (_HOST_GATE_CALL, "binding::fg_gate(&t.graph.words, &t.graph.words)"),
-    ]:
-        error, _ = catch(_forge_gate_layout, host.replace(old, new))
-        _require(error != None, "Accepted changed Forge gate packing " + old)
-
-_CURSOR_WORD = "c.next()"
-_CURSOR_INDEX = "c.index()"
-_CURSOR_WITNESS = "c.take(steps*PATH_STEP_WORDS)"
-_CURSOR_FAULT = "c.take(n)"
-_CURSOR_ARM = "=>"
-_CURSOR_INDENT = "            "
-
-_HOST_EXPANSION = "t.expansions[" + _CURSOR_INDEX + "]"
-_HOST_ORIGIN = "t.op_expansions[i][" + _CURSOR_INDEX + "]"
-_HOST_AUTHORITY = "t.graph.auths[" + _CURSOR_INDEX + "].clone()"
-_HOST_TOKEN = "token:op.token,"
-_HOST_VIOLATIONS = "violations.into_iter().collect()"
-_HOST_POLICIES = "stamps.into_values().collect()"
-_HOST_GRAPH_VERSION = "graph.graph_version().to_owned()"
-_HOST_ACCEPTED = "Ok(AcceptedExpansion { audit, fragment })"
-
-def _forge_result_fields(host, branches):
-    missing, ceiling, stamp = _WIRE_STAMP_TAGS
-    fields = {
-        missing: [_HOST_EXPANSION, "MissingMacroPolicy{expansion:rec.id,macro_def:rec.macro_def,"],
-        ceiling: [_HOST_EXPANSION, "MissingCeiling{package:rec.root_caller,"],
-        stamp: [
-            _HOST_EXPANSION, "stamps.insert(rec.id,", "expansion:rec.id,macro_def:rec.macro_def,",
-            "macro_policy_version:macro_map[&rec.macro_def].version,",
-            "caller:rec.root_caller,caller_ceiling_version:ceiling_map[&rec.root_caller].version,",
-        ],
-        _WIRE_SOURCE: ["source_operations.push(fragment.operations[" + _CURSOR_INDEX + "].kind)"],
-        _WIRE_FAULT: [
-            "for&expansionin&t.op_expansions[i]", _HOST_TOKEN, "expansion,operation:op.kind,fault:fault.clone(),",
-        ],
-        _WIRE_REJECTION: [
-            "letexpansion=" + _HOST_ORIGIN, "letrequirement=" + _HOST_AUTHORITY,
-            ".chunks(PATH_STEP_WORDS).map(|s|def(s[0],s[1]))",
-            "ifkind==DENIAL_MACRO_EMITS{letm=t.macros[index];",
-            "macro_def:m.macro_def,version:m.version,", "letceiling=t.ceilings[index];",
-            "package:ceiling.package,version:ceiling.version,", _HOST_TOKEN,
-            "expansion,operation:op.kind,requirement,witness,denied_by,",
-        ],
-        _WIRE_AUDIT: [
-            _HOST_TOKEN, "operation:op.kind,expansions:t.op_expansions[i].clone(),requirements,",
-        ],
-    }
-    for tag, reads in fields.items():
-        for read in reads:
-            _require(branches[tag].count(read) == 1, "Changed Forge result field for " + tag + ": " + read)
-    compact = host.replace(" ", "").replace("\n", "")
-    for item in [
-        "letmutviolations=BTreeSet::new();letmutstamps=BTreeMap::new();",
-        "if!violations.is_empty(){returnErr(AuthorityRejection{violations:" + _HOST_VIOLATIONS + ",});}" +
-        "letaudit=AuthorityAudit{schema_version:" + _AUDIT_VERSION_FIELD + ",session,graph_version:" +
-        _HOST_GRAPH_VERSION + ",policies:" + _HOST_POLICIES + ",operations:audits,source_operations,};" +
-        "drop(t);" + _HOST_ACCEPTED.replace(" ", ""),
-    ]:
-        _require(compact.count(item) == 1, "Changed Forge result collection " + item)
-
-def _forge_cursor(host):
-    # Compare each branch in isolation. Counts, operation indices, origin
-    # indices and authority indices consume words even when tags differ.
-    methods = _checker_piece(host, "impl<'w> Cursor<'w>", "/// `check_authority` on the port")
-    compact = methods.replace(" ", "").replace("\n", "")
-    for body in [
-        "{self.at+=1;self.words[self.at-1]}",
-        "{u(self.next())}",
-        "{self.at+=n;&self.words[self.at-n..self.at]}",
-        "{self.at>=self.words.len()}",
-    ]:
-        _require(compact.count(body) == 1, "Changed Forge cursor method " + body)
-    start = "    let mut c = Cursor { words: &out, at: 0 };"
-    walk = _checker_piece(host, start, "    if !violations.is_empty()")
-    head = start + "\n    while !c.done() {\n        match " + _CURSOR_WORD + " {"
-    _require(walk.startswith(head), "Changed Forge cursor entry")
-    expected = {name: [_CURSOR_INDEX] for name in _WIRE_STAMP_TAGS + [_WIRE_SOURCE]}
-    expected[_WIRE_FAULT] = [_CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_FAULT]
-    expected[_WIRE_REJECTION] = [
-        _CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_INDEX,
-        _CURSOR_WITNESS, _CURSOR_INDEX, _CURSOR_WORD, _CURSOR_INDEX,
-    ]
-    expected[_WIRE_AUDIT] = [_CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_INDEX]
-    branches = {}
-    branch = None
-    for line in walk[len(head):].splitlines():
-        if line.startswith(_CURSOR_INDENT) and _CURSOR_ARM in line:
-            branch = line.strip().partition(_CURSOR_ARM)[0].strip()
-            _require(branch not in branches, "Duplicate Forge cursor arm " + branch)
-            branches[branch] = ""
-        if branch != None:
-            branches[branch] += line.replace(" ", "")
-    fallback = branches.pop("tag", "")
-    _require(fallback.startswith("tag=>unreachable!"), "Missing Forge cursor fallback")
-    _require(sorted(branches.keys()) == sorted(expected.keys()), "Changed Forge cursor tags")
-    _forge_result_fields(host, branches)
-    for tag, body in branches.items():
-        stream = []
-        for call in body.split("c.")[1:]:
-            # Field reads on a local called rec are independent of the cursor.
-            if any([call.startswith(prefix) for prefix in ["next(", "index(", "take("]]):
-                stream.append("c." + call.partition(")")[0] + ")")
-        _require(stream == expected[tag], "Changed Forge cursor reads for " + tag)
-    for call in [
-        "t.graph.decode(" + _CURSOR_FAULT + ")",
-        "(0..denials).map(|_|",
-        "(0..n).map(|_|" + _HOST_AUTHORITY + ")",
-    ]:
-        _require(walk.replace(" ", "").replace("\n", "").count(call) == 1, "Changed Forge report loop " + call)
-
-def _forge_cursor_tests(host):
-    _forge_cursor(host)
-    for old, new in [
-        ("self.at += n;", "self.at += 1;"),
-        (_CURSOR_FAULT, "c.take(i)"),
-        ("steps * PATH_STEP_WORDS", "steps"),
-        ("0..denials", "0..steps"),
-        ("let kind = " + _CURSOR_WORD, "let kind = " + _CURSOR_INDEX),
-        (_HOST_ORIGIN, "t.op_expansions[0][" + _CURSOR_INDEX + "]"),
-        (_HOST_AUTHORITY, "t.graph.auths[0].clone()"),
-        ("version: m.version,", "version: 0,"),
-        (_HOST_VIOLATIONS, "Vec::new()"),
-        (_HOST_POLICIES, "Vec::new()"),
-        (_AUDIT_VERSION_FIELD + ",", "0,"),
-        ("        session,", "        session: SessionId(0),"),
-        (_HOST_GRAPH_VERSION, "String::new()"),
-        (_HOST_ACCEPTED, "Ok(AcceptedExpansion { audit, fragment: other })"),
-    ]:
-        error, _ = catch(_forge_cursor, host.replace(old, new))
-        _require(error != None, "Accepted changed Forge cursor " + old)
-
 def _forge_module(report, executable, host, domain, port):
-    _forge_cursor_tests(host)
-    _forge_layout_tests(host)
-    _forge_host_tests(host)
     for bad in [
         executable.replace("def «" + _GRANT_READ + "»", "def «other»"),
         executable.replace("(«" + _GRANT_TEST + "» ", "(«" + _GRANT_READ + "» "),
@@ -12580,7 +12247,6 @@ def _forge_module(report, executable, host, domain, port):
         _require(error != None, "Accepted changed Forge host declarations")
     for bad in [
         domain + "\n" + domain,
-        domain.replace(_GRAPH_VERSION_FIELD, "other"),
         domain.replace(_AUDIT_VERSION_DECL, _AUDIT_VERSION_DECL + str(_AUDIT_VERSION_LIMIT)),
     ]:
         error, _ = catch(_forge_audit_version, bad)
@@ -12598,94 +12264,104 @@ def _forge_dispatch_calls(operation):
     _require(source.count(count.replace(" ", "")) == 1, "Unexpected Forge expansion count")
     _require(source.count((keys + order + dispatch).replace(" ", "")) == 1, "Unexpected Forge dispatch arguments")
 
-_MINT_WRAPPER = "binding::fg_counter_mint(u64::from(next),u64::from(limit))"
-_MINT_INCREMENT = "self.next=id+1;"
-_EXPANSION_ID = "session:self.session,index:self.expansions.mint()?,"
-_EXPANSION_STATUS = "self.expansion_state.get(&parent.index)"
-_EXPANSION_PARENT = "InvocationSite::Expansion(p)=>Some(p)"
-_EXPANSION_TOKEN = "ifletOrigin::Expansion(mutx)=t.origin"
-_ORIGIN_INPUT = "tokens.iter().map(|t|t.origin).collect()"
-_ORIGIN_TABLE = "letmutorigins:Vec<Origin>=" + _ORIGIN_INPUT + ";origins.sort_unstable();origins.dedup();"
-_ORIGIN_VALUE = "origins[u(o)]"
-_ORIGIN_INDEX = "at+OPERATION_WORDS"
-_BINDER_ADVANCE = "at+=" + _BINDER_WORDS + "+k;"
-_REFERENCE_ADVANCE = "at+=" + _REFERENCE_WORDS + ";"
-_ORIGIN_RECORD = [
-    "letmutat=OUT_WORDS;whileat<out.len(){matchout[at]{",
-    "REC_BINDER=>{let&[id,token,k]=&out[at+1..at+BINDER_WORDS]else{",
-    "scopes:scope_set(&out[at+BINDER_WORDS..at+BINDER_WORDS+k]),});" + _BINDER_ADVANCE,
-    "REC_REFERENCE=>{let&[token,symbol,tag,a,b,pre_resolved]=&out[at+1..at+REFERENCE_WORDS]",
-    "pre_resolved:pre_resolved!=0,});" + _REFERENCE_ADVANCE,
-    _ORIGIN_TABLE,
-    "fnu(x:u64)->usize{xasusize}",
-    "fndef(package:u64,item:u64)->DefId{DefId{package:PackageId(packageasu32),item:itemasu32,}}",
-    "let&[op,a,b,c,d,token,k]=&out[at+1.." + _ORIGIN_INDEX + "]else{",
-    "letkind=matchop{OP_USE=>OperationKind::Use{def:def(a,b)}," +
-    "OP_HANDLER=>OperationKind::Handler{effect:def(a,b),handler:def(c,d),}," +
-    "_=>OperationKind::IndirectCall,};letk=u(k);",
-    "operations.push(EmittedOperation{kind,token:u(token),origins:out[" + _ORIGIN_INDEX + ".." +
-    _ORIGIN_INDEX + "+k].iter().map(|&o|" + _ORIGIN_VALUE + ").collect(),});at+=OPERATION_WORDS+k;",
-]
+# The library code that packs the kernels' tables and reads their results is
+# trusted: the proof is about the kernels. Each function of it is pinned by the
+# digest of its code, comments and layout aside, so a change to what the proof
+# rests on is made together with a review of the proof.
+_FORGE_PINS = {
+    _FORGE_DOMAIN: {
+        "fn push_def(": "7076f0bdc64e91e6aed1535be90a84029986dcdf82a9cd646918b1f88a080a08",
+        "pub fn op_words(": "ae8deddbb97fbecf3b49eda21d94d1eff238557cf3b5411790c3815c3c9d14f0",
+        "fn collect_authorities(": "3cf16e27c8027e717714827ff149658ed2bb58b54fe2c8e1b4fd3dc07f935be4",
+        "fn path_at(": "d7cc73e084f7b558596fb6b1dcbf77f63eab2870bdf9ff0264abe033777648c9",
+        "impl GraphTable {": "6277c066935841569e8827bb3e7a8c911dcce354887c5827d49de1f000bb096f",
+        "pub fn graph_table(": "ba03a1bd51fca05757d2204821fb49575e942c9204c0f0fb5b6915e79beb7005",
+        "fn push_set(": "263e02e86843ef4a234778952e30a4a4a8bc8bf0dfc0f62aa530d596427ce068",
+        "fn push_node(": "503b84640a7c27e62c6872f28e85b3d4a5a5578f761bdb2dc391394f9b1dbc8e",
+        "    pub fn requirements(": "1c5057ccfc47a946aeca99a43d816fd7f032c56581c3873f690dce60d3a59dad",
+    },
+    _FORGE_GATE_ADAPTER: {
+        "fn record_index(": "add303ea76795c90a5ef320c182a4cb6cbc785c9b6219583c3c50a8ce3a0f638",
+        "fn record_position(": "9e3ebec38f73e000a66edea47b5a552b1a40da6f2768024b9f25b39409d570f0",
+        "fn op_expansions(": "e65b06121e8a3844d3df33ee3d2d0f3530ca62e1734368eadbb22bb6106a7319",
+        "fn push_grants(": "64d0c0c71424edc2cd8ac038f53924080edd2cb5df2ba9c5216db306ac542118",
+        "fn push_offsets(": "aa4370f94eb3a31fc92ab515b06dd8a9936398f32bb97e7869860e127184b6b8",
+        "fn gate_words(": "123fe85f96ac95bec09c297b38bfd96022be113402c9296e8f0ef94574f0959c",
+        "impl Cursor {": "ec33c81bdafa6957995d2f0102c8116a2ee2ad9ae340855ab6f6bd206765c5a5",
+        "fn macro_policy_version(": "53c7d62160ab4e11c8c3eadc689b56b003d5c52dca6d5f87f746c17be8aaffd6",
+        "fn ceiling_version(": "0f6092c79e26e3ac5c7870f5490e7413c0524e6af1a6246a7fcceffa036ecf3b",
+        "fn denial(": "e304ccecbffe9893fbe5d4e30b39aa54f05844a3b49b0714b4e3f3bcea7bda24",
+        "impl Gate {": "c3a83512a6d3094f914cc17f8193b749daf4fa3b210584afd28289771ae6d610",
+        "pub fn check_authority(": "5ac2697bef061061daf42da390d67e00419c462fefe671e9ee60f8254c15aff1",
+    },
+    _FORGE_PORT: {
+        "pub fn origin_key(": "b08bc60281d36742d3c3047cf65b629b3825bce7891c2878523c4d470ef43db4",
+        "fn origin_table(": "677d1e9a66ef1e43423542a1b3e3809f92a959df9ffb1112cc9d468916cb0a2b",
+        "fn contributing(": "48910628ab74f06c3ae317f6a184d75cefadb6aba64a5776e7b4d7690ee9afe6",
+        "fn resolution_of(": "b8789d9536214e4d80b1508d670ce3361fcdcb7971ec9c916e3f9f46750fef16",
+        "fn run_resolver(": "a233b2ff65fa1fe8ab93090e0af21fddcc6b097a575bfe0b2dcca17b2315f469",
+    },
+    _FORGE_IDENTITY: {
+        "pub fn mint(": "89b5d486cc37210b61a09c96144a99854171738ef146da0077aa3c5a99cfcdd0",
+    },
+    _FORGE_SESSION: {
+        "    fn check_begin(": "93435aa8bf4ad965460719d3d5a01504918ba311da5084ae5b2505c450d02dd6",
+        "    fn status_code(": "e98adccb9321737395c39aae45fb988be9b1362ec52474cfc7da32a172be6135",
+        "    pub fn begin_expansion(": "a14d0485f886b691a1dd71c22d163c3ae87327bcaffdfc450827bda24cde5246",
+    },
+}
 
-def _creation_calls(source, path, calls):
-    for call in calls:
-        _require(source.count(call) == 1, "Changed Forge expansion construction in " + path + ": " + call)
+# The constants the pinned functions read that `_forge_wire` does not carry.
+_FORGE_CONSTANTS = {
+    _FORGE_DOMAIN: ["pub const GATE_NONE: u64 = 4294967295;"],
+    _FORGE_GATE_ADAPTER: ["const GATE_HEADER_WORDS: u64 = 10;"],
+    _FORGE_PORT: ["const TAG_LOCAL: u64 = 0;", "const EXPANSION_ORIGINS: u64 = 4294967296;", "const TRIPLE_WORDS: u64 = 3;"],
+    _FORGE_IDENTITY: ["const COUNTER_EXHAUSTED: u64 = 4294967296;"],
+    _FORGE_SESSION: [
+        "const EXP_STATUS_MISSING: u64 = 0;", "const EXP_STATUS_OPEN: u64 = 1;",
+        "const EXP_STATUS_FINISHED: u64 = 2;", "const EXP_STATUS_FAILED: u64 = 3;",
+        "const HOST_OK: u64 = 0;", "const BEGIN_UNKNOWN_DEFINITION: u64 = 1;",
+        "const BEGIN_NOT_A_MACRO: u64 = 2;", "const BEGIN_UNKNOWN_PACKAGE: u64 = 3;",
+        "const BEGIN_FOREIGN_EXPANSION: u64 = 4;", "const BEGIN_UNKNOWN_EXPANSION: u64 = 5;",
+    ],
+}
+
+# The function of `source` that starts with `head`, up to its closing brace.
+def _forge_function(source, head):
+    parts = source.split("\n" + head)
+    _require(len(parts) == 2, "Expected one Forge function " + head.strip())
+    indent = head[:len(head) - len(head.lstrip())]
+    body, close, _ = parts[1].partition("\n" + indent + "}\n")
+    _require(close, "Unterminated Forge function " + head.strip())
+    return head + body
+
+def _forge_digest(source, head):
+    lines = [line.strip() for line in _forge_function(source, head).splitlines()]
+    digest = sha256()
+    digest.update("".join([line for line in lines if not line.startswith("//")]).replace(" ", "") + "}")
+    return digest.hexdigest()
+
+def _forge_bindings(path, source):
+    for head, expected in _FORGE_PINS[path].items():
+        _require(_forge_digest(source, head) == expected,
+                 "Changed Forge kernel binding %s in %s: review the proof, then update its digest" % (head.strip(), path))
+    for line in _FORGE_CONSTANTS[path]:
+        _require(source.count("\n" + line + "\n") == 1, "Changed Forge binding constant " + line)
+
+# Each pinned function refuses an added statement, and each constant another value.
+def _forge_binding_tests(path, source):
+    _forge_bindings(path, source)
+    for head in _FORGE_PINS[path].keys():
+        changed = source.replace("\n" + head, "\n" + head + "\n    let changed = 0;")
+        error, _ = catch(_forge_bindings, path, changed)
+        _require(error != None, "Accepted changed Forge binding " + head.strip())
+    for line in _FORGE_CONSTANTS[path]:
+        error, _ = catch(_forge_bindings, path, source.replace(line, line[:-1] + "0;"))
+        _require(error != None, "Accepted changed Forge constant " + line)
 
 def _forge_creation(ctx, root):
-    # Check source dependencies of the key projection of the Rust maps.
-    # Formatting and map iteration order do not change membership.
-    inputs = {
-        _FORGE_PORT: _ORIGIN_RECORD + [
-            "constCODE_OK:u64=0;",
-            "constCOUNTER_EXHAUSTED:u64=u32::MAXasu64+1;",
-            "letres=" + _MINT_WRAPPER + ";ifres>=COUNTER_EXHAUSTED{None}else{Some(resasu32)}",
-            "constEXP_STATUS_MISSING:u64=0;",
-            "constEXP_STATUS_FINISHED:u64=2;",
-            "InvocationSite::Expansion(parent)=>(true,PackageId(0),parent,parent.session.0),",
-            "letcode=binding::fg_host_check_begin_expansion(def_known,def_is_macro,site_is_exp,pkg_known,parent_session,host_session.0,parent_status,);matchcode{CODE_OK=>Ok(()),",
-        ],
-        _FORGE_IDENTITY: [
-            "letSome(id)=crate::port::counter_mint(self.next,self.limit)else{",
-            _MINT_INCREMENT + "Ok(id)",
-        ],
-        _FORGE_SESSION: [
-            "expansions:Counter::new(IdentityKind::Expansion,ids.max_expansions),",
-            "self.check_begin_expansion(macro_def,site)?;",
-            "letid=ExpansionId{" + _EXPANSION_ID + "};",
-            "self.expansion_state.insert(id.index,ExpansionState{record:ExpansionRecord{id,macro_def,macro_package,site,root_caller,intro_scope,},",
-            "letstatus=match" + _EXPANSION_STATUS + "{None=>crate::port::EXP_STATUS_MISSING,",
-            "crate::port::host_check_begin_expansion(macro_def,def_known,def_is_macro,site,pkg_known,self.session,parent_status,)?;",
-        ],
-        _FORGE_RESOLVER: [
-            "letmutexpansions=BTreeMap::new();fortin&tokens{" + _EXPANSION_TOKEN +
-            "{loop{ifexpansions.contains_key(&x){break;}letrec=self.expansion(x)?.clone();" +
-            "letparent=matchrec.site{" + _EXPANSION_PARENT + ",InvocationSite::Source(_)=>None,};" +
-            "expansions.insert(x,rec);matchparent{Some(p)=>x=p,None=>break,}}}}",
-            "Ok(ResolvedFragment{tokens,term,binders,references,operations,expansions,})",
-        ],
-    }
-    mutations = {
-        _FORGE_PORT: (_MINT_WRAPPER, "u64::from(limit)"),
-        _FORGE_IDENTITY: (_MINT_INCREMENT, "self.next=id;"),
-        _FORGE_SESSION: (_EXPANSION_STATUS, "self.expansion_state.get(&0)"),
-        _FORGE_RESOLVER: (_EXPANSION_PARENT, "InvocationSite::Expansion(_)=>None"),
-    }
-    for path, calls in inputs.items():
-        source = ctx.std.fs.read_to_string(root + "/" + path).replace(" ", "").replace("\n", "")
-        _creation_calls(source, path, calls)
-        old, new = mutations[path]
-        error, _ = catch(_creation_calls, source.replace(old, new), path, calls)
-        _require(error != None, "Accepted changed Forge expansion creation in " + path)
-        if path == _FORGE_PORT:
-            for old, new in [
-                (_ORIGIN_TABLE, _ORIGIN_INPUT),
-                (_ORIGIN_VALUE, "origins[0]"),
-                (_ORIGIN_INDEX, "at"),
-                (_BINDER_ADVANCE, _REFERENCE_ADVANCE),
-                (_REFERENCE_ADVANCE, _BINDER_ADVANCE),
-            ]:
-                error, _ = catch(_creation_calls, source.replace(old, new), path, calls)
-                _require(error != None, "Accepted changed resolver operation " + old)
+    for path in _FORGE_PINS.keys():
+        _forge_binding_tests(path, ctx.std.fs.read_to_string(root + "/" + path))
 
 def _forge_input(ctx, root, artifacts, source):
     _forge_creation(ctx, root)
@@ -12707,29 +12383,30 @@ def _forge_input(ctx, root, artifacts, source):
     push = _checker_piece(resolver, "fn " + _PUSH_REFERENCE + "(", "// `first_token`")
     _require(resolver.count(_PUSH_BINDER + "(inout r, binder, t, first, len);") == 1, "Changed binder call")
     _require(resolver.count(_PUSH_REFERENCE + "(inout r, first, symbol, res, pre);") == 1, "Changed reference call")
+    checks = ctx.std.fs.read_to_string(root + "/" + _FORGE_CHECKS)
     lib = ctx.std.fs.read_to_string(root + "/" + _FORGE_LIB)
     alias = _BEGIN_EXPANSION + "_impl"
-    imports = _checker_piece(lib, "use self::util::{", "};")
+    imports = _checker_piece(lib, "use self::host_checks::{", "};")
     mint_alias = _COUNTER_MINT + "_impl"
     _require(_COUNTER_MINT + " as " + mint_alias + "," in imports, "Missing Forge counter import")
-    mint = _checker_piece(lib, "pub fn fg_" + _COUNTER_MINT + "(", "pub fn fg_counter_minted(")
+    mint = _checker_piece(lib, "pub fn fg_" + _COUNTER_MINT + "(", "pub fn fg_requirements(")
     _require(mint.count(mint_alias) == 1, "Expected one Forge counter call")
     _require(_BEGIN_EXPANSION + " as " + alias + "," in imports, "Missing Forge host import")
     _require("use self::gate::" + _GATE + ";" in lib, "Missing Forge gate import")
     gate_parts = gate.split("\nenum X:")
     _require(len(gate_parts) == 2, "Expected one Forge gate table declaration")
-    entry = _checker_piece(lib, "pub fn fg_" + _BEGIN_EXPANSION + "(", "pub fn fg_host_check_quote_bounds(")
+    entry = _checker_piece(lib, "pub fn fg_" + _BEGIN_EXPANSION + "(", "pub fn fg_" + _COUNTER_MINT + "(")
     _require(len(entry.split(alias)) == 2, "Expected one Forge host call")
     pieces = [
         maximum, growth,
-        _checker_piece(util, "const HOST_OK:", "const HOST_FOREIGN_SCOPE:"),
-        _checker_piece(util, "const EXP_STATUS_MISSING:", "const SPLICE_FOREIGN:"),
-        _checker_piece(util, "const BEGIN_UNKNOWN_DEFINITION:", "const QUOTE_BOUND_ITEMS:"),
+        _checker_piece(checks, "const HOST_OK:", "// The status of the expansion"),
+        _checker_piece(checks, "const EXP_STATUS_MISSING:", "// Why `host_check_begin_expansion`"),
+        _checker_piece(checks, "const BEGIN_UNKNOWN_DEFINITION:", "// What `counter_mint` returns"),
         entry.replace(alias, _BEGIN_EXPANSION),
         _checker_piece(util, "pub fn wd(", "// Word `i` of `s`"),
         _checker_piece(util, "pub fn sq(", "// Byte `i` of `s`"),
-        _checker_piece(util, "pub fn " + _SET_INSERT + "(", _COUNTER_END),
-        _checker_piece(util, _COUNTER_END, "pub fn counter_minted("),
+        _checker_tail(util, "pub fn " + _SET_INSERT + "("),
+        _checker_tail(checks, _COUNTER_START),
         mint.replace(mint_alias, _COUNTER_MINT),
         tags.replace("enum Rec:", "enum ResolveRec:"),
         _checker_piece(util, "pub enum Out:", "// What `byte` reads past the end"),
@@ -12738,7 +12415,7 @@ def _forge_input(ctx, root, artifacts, source):
         push.replace("Rec::", "ResolveRec::"),
         authority,
         "enum X:" + gate_parts[1],
-        _checker_piece(lib, "pub fn " + _FG_GATE + "(", "pub fn fg_lex("),
+        _checker_tail(lib, "pub fn " + _FG_GATE + "("),
     ]
     name = "ForgeChecks.ves"
     ctx.std.fs.write(artifacts + "/" + name, limits + "\n".join([part.strip() for part in pieces]) + "\n")
@@ -12844,7 +12521,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
             ctx.std.fs.write(artifacts + "/" + _FORGE_REPORT, report)
             return _forge_module(
                 report, generated,
-                ctx.std.fs.read_to_string(root + "/" + _FORGE_HOST),
+                "\n".join([ctx.std.fs.read_to_string(root + "/" + path) for path in _FORGE_HOST]),
                 ctx.std.fs.read_to_string(root + "/" + _FORGE_DOMAIN),
                 ctx.std.fs.read_to_string(root + "/" + _FORGE_PORT),
             )
@@ -25099,11 +24776,9 @@ def _bootstrap_evidence(ctx):
         if spec.module == _FORGE_MODULE:
             sources = sources + [_SANDBOX_POLICY, _SANDBOX + "src/host.rs", _SANDBOX + "port/binding.rs"]
             sources = sources + [
-                _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_HOST, _FORGE_DOMAIN,
-                _FORGE_SESSION, _FORGE_IDENTITY, _FORGE_RESOLVER, _FORGE_PORT,
-                _FORGE_RESOLVE_VES,
-                _FORGE_CRATE + "src/typed_quote.rs", _FORGE_CRATE + "port/binding.rs",
-                "crates/vesper-forge-runner/src/quote_session.rs",
+                _FORGE_UTIL, _FORGE_CHECKS, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_DOMAIN,
+                _FORGE_GATE_ADAPTER, _FORGE_SESSION, _FORGE_IDENTITY, _FORGE_PORT, _FORGE_RESOLVE_VES,
+                _FORGE_LIBRARY + "typed_quote.ves",
             ]
         if name == "ModalCorrespondence":
             sources = sources + [

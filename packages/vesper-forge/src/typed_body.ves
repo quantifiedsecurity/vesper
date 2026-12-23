@@ -1,0 +1,689 @@
+// Resolution of a whole body: the source ranges of the body with expanded
+// expressions in place of the invocations, parsed and resolved as one, under
+// the parameters of the function header when there is one.
+use self::host::HygieneHost;
+use self::identity::{BinderId, ScopeId};
+use self::resolution::{OperationKind, ResolvedFragment, resolve_preparsed};
+use self::term::{Path, Term, term_new};
+use self::text::{copy_string, same_str};
+use self::token::{HostToken, append_host_tokens};
+use self::typed_budget::{
+    TypedBudget,
+    TypedError,
+    WHAT_DEPTH,
+    WHAT_METADATA,
+    WHAT_WORK,
+    add,
+    cap,
+    over_budget,
+    times,
+};
+use self::typed_quote::{ExpandedExpr, parse_tokens};
+use self::typed_shape::{ShapeKind, ShapeTree, shape_rows};
+use self::typed_source::{
+    ExprSource,
+    SourceRange,
+    SourceTokens,
+    TokenProvenance,
+    WHAT_INPUT_BYTES,
+    WHAT_INPUT_TOKENS,
+    WHAT_SCOPE_ENTRIES,
+    check_cost,
+    forge_fault,
+    in_source,
+    mapped,
+    module_scope_of,
+    piece,
+    push_source_tokens,
+    source_range,
+    token_at,
+    token_cost,
+    tokens_before,
+};
+use self::typed_lex::{CLASS_LOWER, CLASS_SELF};
+use self::typed_tree::{Facts, typed_tree_facts};
+
+// The most parameters a function header may have for body resolution.
+pub const MAX_FUNCTION_PARAMETERS: u64 = 32;
+
+const WHAT_PARAMETERS: Str = "parameters";
+const WHAT_REPLACEMENTS: Str = "replacements";
+const WHAT_GLOBAL_BINDINGS: Str = "global bindings";
+const PATH_SEPARATOR: Str = "::";
+// Bytes reserved from the metadata budget per parameter record, per source
+// token, per parameter scope entry and per resolution work word.
+const PARAMETER_RECORD_BYTES: u64 = 48;
+const BODY_TOKEN_BYTES: u64 = 256;
+const SCOPE_ENTRY_BYTES: u64 = 32;
+const WORD_BYTES: u64 = 8;
+// Scopes a token may gain beyond the nesting depth and one per parameter:
+// its module scope and its introduction scope.
+const BASE_SCOPES: u64 = 2;
+
+// One parameter of a parsed function header.
+pub struct ParameterSyntax {
+    // The parameter name as written.
+    pub name: String,
+    // The whole parameter, from its pass keyword to its type.
+    pub span: SourceRange,
+    // The range of the name inside the parameter.
+    pub name_span: SourceRange,
+    // Whether the parameter is projected (`inout a.b`); unsupported here.
+    pub projected: bool,
+}
+
+// What body resolution needs of a parsed function.
+pub struct FunctionSyntax {
+    // The exact source text the ranges index.
+    pub source: String,
+    // The function this describes, as the caller numbers them.
+    pub function: u64,
+    // The header, up to the body's opening brace.
+    pub header_span: SourceRange,
+    // The body, braces included.
+    pub body_span: SourceRange,
+    // Whether the header declares generics; unsupported here.
+    pub generic: bool,
+    pub parameters: ChunkSeq[ParameterSyntax],
+}
+
+// An expanded expression and the range of the invocation it replaces.
+pub struct Replacement {
+    pub span: SourceRange,
+    pub expanded: ExpandedExpr,
+}
+
+// The header binding of one resolved parameter.
+pub copy struct ResolvedParameter {
+    pub ordinal: u64,
+    pub name_span: SourceRange,
+    pub token: u64,
+    pub binder: BinderId,
+}
+
+pub struct ResolvedBody {
+    pub session: u64,
+    pub source: String,
+    pub fragment: ResolvedFragment,
+    pub shape: ShapeTree,
+    pub provenance: ChunkSeq[TokenProvenance],
+    pub function: Option[u64],
+    pub parameters: ChunkSeq[ResolvedParameter],
+}
+
+fn replaced_span(in replacements: ChunkSeq[Replacement], i: u64, body: SourceRange) -> SourceRange {
+    match replacements.try_get(i) {
+        Option::Some(r) => r.span,
+        Option::None => body,
+    }
+}
+
+fn append_source(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    start: u64,
+    end: u64,
+    scope: ScopeId,
+    inout r#out: SourceTokens,
+) -> Result[(), TypedError] {
+    if start >= end {
+        return Result::Ok(());
+    }
+    let selected = source_range(in source, SourceRange { start, end })?;
+    push_source_tokens(inout host, in source, in selected, scope, inout r#out)
+}
+
+// The tokens, bytes and scope entries the assembled body holds.
+struct Size {
+    n: u64,
+    bytes: u64,
+    scopes: u64,
+}
+
+impl Size {
+    // Counts the source tokens of `start..end`, which stay as written.
+    fn untouched(
+        inout self,
+        in source: ExprSource,
+        start: u64,
+        end: u64,
+    ) -> Result[(), TypedError] {
+        if start >= end {
+            return Result::Ok(());
+        }
+        let selected = source_range(in source, SourceRange { start, end })?;
+        for i in 0..selected.len() {
+            let t = token_at(in selected, i);
+            mapped(t.class)?;
+            self.one(t.end -% t.start)?;
+        }
+        Result::Ok(())
+    }
+
+    fn one(inout self, bytes: u64) -> Result[(), TypedError] {
+        self.n = add(self.n, 1)?;
+        self.bytes = add(self.bytes, bytes)?;
+        self.scopes = add(self.scopes, 1)?;
+        Result::Ok(())
+    }
+}
+
+// Checks the replacements against the body and counts what the assembled body
+// holds, before any of it is built.
+fn preflight(
+    in host: HygieneHost,
+    in source: ExprSource,
+    body: SourceRange,
+    in replacements: ChunkSeq[Replacement],
+    in parameters: ChunkSeq[SourceRange],
+) -> Result[Size, TypedError] {
+    let mut size = Size { n: 0, bytes: 0, scopes: 0 };
+    let mut last = body.start;
+    for i in 0..replacements.len() {
+        match replacements.try_get(i) {
+            Option::Some(r) => {
+                if r.expanded.session != host.session {
+                    return Result::Err(TypedError::TypedForeign);
+                }
+                if r.span.start < last || r.span.end < r.span.start || r.span.end > body.end {
+                    return Result::Err(TypedError::TypedInvalidSpan);
+                }
+                if let Option::Some(serial) = r.expanded.source_serial {
+                    if serial != source.serial {
+                        return Result::Err(TypedError::TypedSourceMismatch);
+                    }
+                }
+                source_range(in source, r.span)?;
+                let found = token_cost(in host, in r.expanded.tokens)?;
+                size.n = add(size.n, r.expanded.tokens.len())?;
+                size.bytes = add(size.bytes, found.bytes)?;
+                size.scopes = add(size.scopes, found.scopes)?;
+                last = r.span.end;
+            },
+            Option::None => {},
+        }
+    }
+    source_range(in source, body)?;
+    let mut cursor = body.start;
+    for i in 0..replacements.len() {
+        let span = replaced_span(in replacements, i, body);
+        size.untouched(in source, cursor, span.start)?;
+        cursor = span.end;
+    }
+    size.untouched(in source, cursor, body.end)?;
+    for i in 0..parameters.len() {
+        let span = parameters.try_get(i).unwrap_or(body);
+        size.one(span.end -% span.start)?;
+    }
+    Result::Ok(size)
+}
+
+fn assemble(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    body: SourceRange,
+    in replacements: ChunkSeq[Replacement],
+    scope: ScopeId,
+) -> Result[SourceTokens, TypedError] {
+    let mut r = SourceTokens {
+        tokens: ChunkSeq::new[HostToken](),
+        provenance: ChunkSeq::new[TokenProvenance](),
+    };
+    let mut cursor = body.start;
+    for i in 0..replacements.len() {
+        match replacements.try_get(i) {
+            Option::Some(found) => {
+                append_source(inout host, in source, cursor, found.span.start, scope, inout r)?;
+                append_host_tokens(inout r.tokens, in found.expanded.tokens);
+                r.provenance.extend(in found.expanded.provenance.as_slice());
+                cursor = found.span.end;
+            },
+            Option::None => {},
+        }
+    }
+    append_source(inout host, in source, cursor, body.end, scope, inout r)?;
+    Result::Ok(r)
+}
+
+fn token_symbols(in tokens: ChunkSeq[HostToken]) -> ChunkSeq[u64] {
+    let mut symbols = ChunkSeq::new[u64]();
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => symbols.push(t.text.index),
+            Option::None => {},
+        }
+    }
+    symbols
+}
+
+// The height of the term a shape lowers to, and the most `let` binders of
+// the shape that spell one name.
+copy struct ShapeFacts {
+    height: u64,
+    local_duplicates: u64,
+}
+
+fn shape_facts(
+    in shape: ShapeTree,
+    in tokens: ChunkSeq[HostToken],
+) -> Result[ShapeFacts, TypedError] {
+    let rows = shape_rows(in shape);
+    let symbols = token_symbols(in tokens);
+    let answer = typed_tree_facts(in rows.as_slice(), in symbols.as_slice());
+    if answer.try_get(0).unwrap_or(Facts::Malformed) != Facts::Ok {
+        return Result::Err(TypedError::TypedStructural);
+    }
+    Result::Ok(
+        ShapeFacts {
+            height: answer.try_get(1).unwrap_or(0),
+            local_duplicates: answer.try_get(2).unwrap_or(0),
+        },
+    )
+}
+
+// The most global bindings that share one name.
+fn global_duplicates(in host: HygieneHost) -> u64 {
+    let mut most: u64 = 0;
+    for i in 0..host.globals.len() {
+        let mut same: u64 = 0;
+        match host.globals.try_get(i) {
+            Option::Some(g) => {
+                for j in 0..host.globals.len() {
+                    match host.globals.try_get(j) {
+                        Option::Some(h) => {
+                            if h.symbol.index == g.symbol.index {
+                                same = same +% 1;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        if same > most {
+            most = same;
+        }
+    }
+    most
+}
+
+// Pays for resolution before it runs: every pair of global bindings, a word
+// per token, and for each token a scan of the bindings that may share a name
+// under every scope it may carry.
+fn resolution_work(
+    in host: HygieneHost,
+    in shape: ShapeTree,
+    in tokens: ChunkSeq[HostToken],
+    parameters: u64,
+    inout budget: TypedBudget,
+) -> Result[(), TypedError] {
+    let globals = host.globals.len();
+    let count = tokens.len();
+    cap(globals, budget.limits.max_input_tokens, in WHAT_GLOBAL_BINDINGS)?;
+    let amount = times(globals, globals, in WHAT_WORK)?;
+    budget.charge_work(amount)?;
+    let meta = times(count, WORD_BYTES, in WHAT_METADATA)?;
+    budget.metadata(meta)?;
+    let shared = global_duplicates(in host);
+    let facts = shape_facts(in shape, in tokens)?;
+    let amount = times(count, parameters, in WHAT_WORK)?;
+    budget.charge_work(amount)?;
+    let named = add(shared, facts.local_duplicates)?;
+    let with_parameter: u64 = if parameters != 0 { 1 } else { 0 };
+    let mut candidates = add(named, with_parameter)?;
+    if candidates == 0 {
+        candidates = 1;
+    }
+    let depth = add(budget.limits.max_depth, parameters)?;
+    let scopes = add(depth, BASE_SCOPES)?;
+    let once = times(count, candidates, in WHAT_WORK)?;
+    let squared = times(once, candidates, in WHAT_WORK)?;
+    let amount = times(squared, scopes, in WHAT_WORK)?;
+    budget.charge_work(amount)
+}
+
+// The `::`-joined spelling of a reference.
+fn path_name(
+    in tree: ShapeTree,
+    at: u64,
+    in host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+    inout path: ChunkSeq[u64],
+) -> String {
+    let node = tree.node(at);
+    let mut name = String::new();
+    for i in 0..node.count {
+        let token = tree.link(node, i);
+        path.push(token);
+        if i != 0 {
+            name.push_str(in PATH_SEPARATOR);
+        }
+        match tokens.try_get(token) {
+            Option::Some(t) => host.push_text(inout name, t.text),
+            Option::None => {},
+        }
+    }
+    name
+}
+
+// Lowers the node `at` into `term` and returns its term node. A block folds
+// its statements from the last to the first around its tail.
+fn lower(
+    in tree: ShapeTree,
+    at: u64,
+    inout host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+    inout term: Term,
+) -> Result[u64, TypedError] {
+    let node = tree.node(at);
+    match node.kind {
+        ShapeKind::ShapeRef => {
+            let mut path = ChunkSeq::new[u64]();
+            let name = path_name(in tree, at, in host, in tokens, inout path);
+            let symbol = match host.intern(in name.as_str()) {
+                Result::Ok(found) => found,
+                Result::Err(e) => return Result::Err(forge_fault(sink e)),
+            };
+            let id = term.add_path(Path { tokens: path, symbol });
+            Result::Ok(term.add_ref(id))
+        },
+        ShapeKind::ShapeLiteral => Result::Ok(term.add_lit(node.token)),
+        ShapeKind::ShapeTuple => {
+            let mut values = ChunkSeq::new[u64]();
+            for i in 0..node.count {
+                values.push(lower(in tree, tree.link(node, i), inout host, in tokens, inout term)?);
+            }
+            Result::Ok(term.add_block(in values))
+        },
+        ShapeKind::ShapeCall => {
+            let callee = lower(in tree, tree.link(node, 0), inout host, in tokens, inout term)?;
+            let mut args = ChunkSeq::new[u64]();
+            for i in 1..node.count {
+                args.push(lower(in tree, tree.link(node, i), inout host, in tokens, inout term)?);
+            }
+            Result::Ok(term.add_call(node.open, node.close, callee, in args))
+        },
+        ShapeKind::ShapeBlock => {
+            let mut body: u64 = 0;
+            if node.has_tail {
+                body = lower(
+                    in tree,
+                    tree.link(node, node.count),
+                    inout host,
+                    in tokens,
+                    inout term
+                )?;
+            } else {
+                let none = ChunkSeq::new[u64]();
+                body = term.add_block(in none);
+            }
+            for i in 0..node.count {
+                let statement = tree.node(tree.link(node, (node.count -% 1) -% i));
+                let value = lower(
+                    in tree,
+                    tree.link(statement, 0),
+                    inout host,
+                    in tokens,
+                    inout term
+                )?;
+                match statement.kind {
+                    ShapeKind::ShapeLet => {
+                        body = term.add_let(statement.token, value, body);
+                    },
+                    _ => {
+                        let mut items = ChunkSeq::new[u64]();
+                        items.push(value);
+                        items.push(body);
+                        body = term.add_block(in items);
+                    },
+                }
+            }
+            let mut whole = ChunkSeq::new[u64]();
+            whole.push(body);
+            Result::Ok(term.add_block(in whole))
+        },
+        _ => Result::Err(TypedError::TypedStructural),
+    }
+}
+
+fn has_indirect_call(in fragment: ResolvedFragment) -> bool {
+    for i in 0..fragment.operations.len() {
+        match fragment.operations.try_get(i) {
+            Option::Some(operation) => {
+                match operation.kind {
+                    OperationKind::IndirectCall => return true,
+                    _ => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// The record of each seeded parameter; they are the resolver's first binders.
+fn resolved_parameters(
+    in fragment: ResolvedFragment,
+    in parameters: ChunkSeq[SourceRange],
+    in parameter_tokens: ChunkSeq[u64],
+) -> Result[ChunkSeq[ResolvedParameter], TypedError] {
+    let mut r = ChunkSeq::new[ResolvedParameter]();
+    for ordinal in 0..parameters.len() {
+        let token = parameter_tokens.try_get(ordinal).unwrap_or(0);
+        let name_span = parameters.try_get(ordinal).unwrap_or(SourceRange { start: 0, end: 0 });
+        match fragment.binders.try_get(ordinal) {
+            Option::Some(binder) => {
+                if binder.token != token {
+                    return Result::Err(TypedError::TypedStructural);
+                }
+                r.push(ResolvedParameter { ordinal, name_span, token, binder: binder.id });
+            },
+            Option::None => return Result::Err(TypedError::TypedStructural),
+        }
+    }
+    Result::Ok(r)
+}
+
+fn resolve_body(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    body: SourceRange,
+    sink replacements: ChunkSeq[Replacement],
+    in parameters: ChunkSeq[SourceRange],
+    function: Option[u64],
+    inout budget: TypedBudget,
+) -> Result[ResolvedBody, TypedError] {
+    if source.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    let count = parameters.len();
+    let records = times(count, PARAMETER_RECORD_BYTES, in WHAT_METADATA)?;
+    budget.metadata(records)?;
+    let amount = times(source.tokens.len(), BODY_TOKEN_BYTES, in WHAT_METADATA)?;
+    budget.metadata(amount)?;
+    cap(replacements.len(), budget.limits.max_slot_occurrences, in WHAT_REPLACEMENTS)?;
+    let size = preflight(in host, in source, body, in replacements, in parameters)?;
+    check_cost(size.n, size.bytes, size.scopes, inout budget)?;
+    let scope = module_scope_of(inout host, source.package)?;
+    let mut assembled = assemble(inout host, in source, body, in replacements, scope)?;
+    let shape = parse_tokens(in host, in assembled.tokens, inout budget)?;
+    if shape.has_slot() {
+        return Result::Err(TypedError::TypedSlot);
+    }
+    if !shape.is_block() {
+        return Result::Err(TypedError::TypedCategory);
+    }
+    budget.parse_charge(assembled.tokens.len())?;
+    let facts = shape_facts(in shape, in assembled.tokens)?;
+    cap(facts.height, budget.limits.max_depth, in WHAT_DEPTH)?;
+    let mut parameter_tokens = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let span = parameters.try_get(i).unwrap_or(body);
+        parameter_tokens.push(assembled.tokens.len());
+        append_source(inout host, in source, span.start, span.end, scope, inout assembled)?;
+    }
+    // The initial scopes and the parameter binding sets are paid before the
+    // resolver allocates any of them.
+    let each = add(assembled.tokens.len(), count)?;
+    let entries = times(count, each, in WHAT_SCOPE_ENTRIES)?;
+    let amount = times(entries, SCOPE_ENTRY_BYTES, in WHAT_METADATA)?;
+    budget.metadata(amount)?;
+    resolution_work(in host, in shape, in assembled.tokens, count, inout budget)?;
+    let mut term = term_new();
+    lower(in shape, shape.root, inout host, in assembled.tokens, inout term)?;
+    let depth = add(budget.limits.max_depth, count)?;
+    let per_token = add(depth, BASE_SCOPES)?;
+    let bound = times(assembled.tokens.len(), per_token, in WHAT_SCOPE_ENTRIES)?;
+    let scope_total = add(budget.scopes_used, bound)?;
+    cap(scope_total, budget.limits.max_scope_entries, in WHAT_SCOPE_ENTRIES)?;
+    budget.scopes_used = scope_total;
+    let SourceTokens { tokens, provenance } = assembled;
+    let found = resolve_preparsed(inout host, sink tokens, sink term, in parameter_tokens);
+    let fragment = match found {
+        Result::Ok(r) => r,
+        Result::Err(e) => return Result::Err(forge_fault(sink e)),
+    };
+    if has_indirect_call(in fragment) {
+        return Result::Err(TypedError::TypedUnsupported);
+    }
+    let records_found = resolved_parameters(in fragment, in parameters, in parameter_tokens)?;
+    Result::Ok(
+        ResolvedBody {
+            session: host.session,
+            source: copy_string(in source.source),
+            fragment,
+            shape,
+            provenance,
+            function,
+            parameters: records_found,
+        },
+    )
+}
+
+// Resolves the body at `body`, with expanded expressions in place of their
+// invocations. The replacements are in source order.
+pub fn resolve_expr_body(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    body: SourceRange,
+    sink replacements: ChunkSeq[Replacement],
+    inout budget: TypedBudget,
+) -> Result[ResolvedBody, TypedError] {
+    let parameters = ChunkSeq::new[SourceRange]();
+    resolve_body(
+        inout host,
+        in source,
+        body,
+        sink replacements,
+        in parameters,
+        Option::None,
+        inout budget,
+    )
+}
+
+// Whether `parameter`, the `ordinal`th of `syntax`, names one identifier of
+// the header that no earlier parameter spells.
+fn parameter_named(
+    in source: ExprSource,
+    in syntax: FunctionSyntax,
+    in parameter: ParameterSyntax,
+    ordinal: u64,
+) -> bool {
+    let span = parameter.name_span;
+    let header = syntax.header_span;
+    if span.start < parameter.span.start
+        || span.end > parameter.span.end
+        || span.start < header.start
+        || span.end > header.end
+        || !in_source(in source.source, span)
+    {
+        return false;
+    }
+    let written = piece(in source.source, span);
+    if !same_str(in written.as_str(), in parameter.name.as_str()) {
+        return false;
+    }
+    let at = tokens_before(in source, span.start);
+    if at >= source.tokens.len() {
+        return false;
+    }
+    let t = token_at(in source.tokens, at);
+    if (t.class != CLASS_LOWER && t.class != CLASS_SELF)
+        || t.start != span.start
+        || t.end != span.end
+    {
+        return false;
+    }
+    for i in 0..ordinal {
+        match syntax.parameters.try_get(i) {
+            Option::Some(earlier) => {
+                if same_str(in earlier.name.as_str(), in parameter.name.as_str()) {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+// Resolves a function body under the parameters of its parsed header.
+pub fn resolve_expr_function_body(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    in syntax: FunctionSyntax,
+    sink replacements: ChunkSeq[Replacement],
+    inout budget: TypedBudget,
+) -> Result[ResolvedBody, TypedError] {
+    if source.session != host.session {
+        return Result::Err(TypedError::TypedForeign);
+    }
+    let length = source.source.len();
+    cap(length, budget.limits.max_input_bytes, in WHAT_INPUT_BYTES)?;
+    budget.charge_work(length)?;
+    if !same_str(in syntax.source.as_str(), in source.source.as_str()) {
+        return Result::Err(TypedError::TypedSourceMismatch);
+    }
+    let count = syntax.parameters.len();
+    if syntax.generic || count > MAX_FUNCTION_PARAMETERS {
+        return Result::Err(TypedError::TypedUnsupported);
+    }
+    cap(count, budget.limits.max_slots, in WHAT_PARAMETERS)?;
+    // Name comparisons, duplicate scans and token lookups are paid before any
+    // header payload is read.
+    let scans = add(count, 1)?;
+    let amount = times(length, scans, in WHAT_WORK)?;
+    budget.charge_work(amount)?;
+    let mut spans = ChunkSeq::new[SourceRange]();
+    for i in 0..count {
+        match syntax.parameters.try_get(i) {
+            Option::Some(p) => {
+                if p.projected {
+                    return Result::Err(TypedError::TypedUnsupported);
+                }
+                spans.push(p.name_span);
+            },
+            Option::None => {},
+        }
+    }
+    for ordinal in 0..count {
+        match syntax.parameters.try_get(ordinal) {
+            Option::Some(p) => {
+                if !parameter_named(in source, in syntax, in p, ordinal) {
+                    return Result::Err(TypedError::TypedStructural);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    resolve_body(
+        inout host,
+        in source,
+        syntax.body_span,
+        sink replacements,
+        in spans,
+        Option::Some(syntax.function),
+        inout budget,
+    )
+}

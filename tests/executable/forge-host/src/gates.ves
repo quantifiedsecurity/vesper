@@ -1,0 +1,652 @@
+// The checks of the authority graph, the emitted-code gate, its diagnostics and the JSON forms
+// of the trusted inputs and audits.
+use @vesper/forge::authority::{
+    Authority,
+    AuthorityGraph,
+    AuthorityNode,
+    GraphEdge,
+    HandlerRule,
+    authority,
+    authority_eq,
+    authority_graph,
+    authority_node,
+    authority_set,
+    effect_id,
+    push_graph_fault,
+    with_arg,
+};
+use @vesper/forge::authority::{AuthorityArg};
+use @vesper/forge::error::{error_message};
+use @vesper/forge::gate::{
+    AcceptedExpansion,
+    AuthorityGrant,
+    CallerCeiling,
+    MacroPolicy,
+    PolicySet,
+    check_authority,
+    policy_set,
+    rejection_message,
+};
+use @vesper/forge::host::{HygieneHost, InvocationSite};
+use @vesper/forge::registry::{DefId, def_id};
+use @vesper/forge::resolution::{OperationKind, resolve};
+use @vesper/forge::text::{owned, same_str};
+use @vesper/forge::token::{HostToken, Quotation, generated_ident, quotation_new, with_def};
+use @vesper/forge::wire::{
+    audit_from_json,
+    audit_to_json,
+    ceiling_from_json,
+    ceiling_to_json,
+    graph_from_json,
+    graph_to_json,
+    macro_policy_from_json,
+    macro_policy_to_json,
+    registry_from_json,
+    registry_to_json,
+};
+use self::harness::{
+    Checks,
+    NOWHERE,
+    append,
+    begin,
+    begin_app,
+    check,
+    expand,
+    expansion_of,
+    finish,
+    no_args,
+    one_arg,
+    says,
+    text_quotation,
+    tokens_of,
+};
+use self::world::{
+    APP,
+    DERIVE,
+    FFI,
+    NET,
+    SESSION,
+    UTIL,
+    connect,
+    derive_macro,
+    hash_into,
+    host,
+    net_macro,
+    package,
+    phone_home,
+    registry,
+};
+
+const MACRO_VERSION: u64 = 3;
+const CEILING_VERSION: u64 = 11;
+const LARGEST_ID: u64 = 4294967295;
+const LARGEST_NUMBER: u64 = 18446744073709551615;
+
+fn net() -> Authority {
+    authority(effect_id(package(NET), "Net"))
+}
+
+fn ffi(lib: u64) -> Authority {
+    with_arg(authority(effect_id(package(FFI), "Ffi")), AuthorityArg::ArgDef(def_id(FFI, lib)))
+}
+
+const LIB_A: u64 = 10;
+const LIB_B: u64 = 11;
+
+fn net_effect() -> DefId {
+    def_id(NET, 1)
+}
+
+fn tcp_handler() -> DefId {
+    def_id(NET, 2)
+}
+
+fn sneaky() -> DefId {
+    def_id(UTIL, 0)
+}
+
+fn add(inout g: AuthorityGraph, sink n: AuthorityNode) {
+    let _ = g.add_node(sink n);
+}
+
+fn leaf(def: DefId) -> AuthorityNode {
+    authority_node(def)
+}
+
+fn using(def: DefId, sink a: Authority) -> AuthorityNode {
+    let mut n = authority_node(def);
+    n.add_direct(sink a);
+    n
+}
+
+fn calling(def: DefId, callee: DefId) -> AuthorityNode {
+    let mut n = authority_node(def);
+    n.add_call(callee);
+    n
+}
+
+pub fn graph() -> AuthorityGraph {
+    let mut g = authority_graph("graph-v1");
+    add(inout g, leaf(def_id(APP, 0)));
+    add(inout g, leaf(hash_into()));
+    add(inout g, calling(phone_home(), connect()));
+    add(inout g, using(connect(), net()));
+    add(inout g, using(tcp_handler(), net()));
+    add(inout g, using(def_id(FFI, 0), ffi(LIB_A)));
+    add(inout g, using(def_id(FFI, 1), ffi(LIB_B)));
+    add(inout g, calling(sneaky(), def_id(UTIL, 1)));
+    add(inout g, calling(def_id(UTIL, 1), def_id(UTIL, 2)));
+    let mut cycle = calling(def_id(UTIL, 2), def_id(UTIL, 1));
+    cycle.add_call(connect());
+    add(inout g, sink cycle);
+    // Net is handled locally: the residual row is empty.
+    let mut quiet = using(def_id(UTIL, 3), net());
+    quiet.add_edge(GraphEdge::EdgeHandler(net_effect(), tcp_handler()));
+    add(inout g, sink quiet);
+    let mut late = authority_node(def_id(UTIL, 4));
+    late.add_edge(GraphEdge::EdgeUnresolved(owned("late-bound method `send`")));
+    add(inout g, sink late);
+    let mut needs = authority_set();
+    needs.insert(net());
+    let _ = g.add_handler_rule(HandlerRule { on: net_effect(), needs });
+    g
+}
+
+pub fn no_grants() -> ChunkSeq[AuthorityGrant] {
+    ChunkSeq::new[AuthorityGrant]()
+}
+
+fn only(sink a: Authority) -> ChunkSeq[AuthorityGrant] {
+    let mut r = no_grants();
+    r.push(AuthorityGrant::GrantExact(sink a));
+    r
+}
+
+fn emits(macro_def: DefId, sink grants: ChunkSeq[AuthorityGrant]) -> MacroPolicy {
+    MacroPolicy { macro_def, version: MACRO_VERSION, emits: grants }
+}
+
+fn ceiling(of: u64, sink grants: ChunkSeq[AuthorityGrant]) -> CallerCeiling {
+    CallerCeiling { package: package(of), version: CEILING_VERSION, grants }
+}
+
+// The app holds Net and any Ffi.
+fn app_ceiling() -> CallerCeiling {
+    let mut grants = only(net());
+    grants.push(AuthorityGrant::GrantAnyArguments(effect_id(package(FFI), "Ffi")));
+    ceiling(APP, sink grants)
+}
+
+// A privileged caller and a macro with the given emits.
+pub fn policies(sink macro_emits: ChunkSeq[AuthorityGrant]) -> PolicySet {
+    let mut p = policy_set();
+    p.set_macro_policy(emits(derive_macro(), sink macro_emits));
+    p.set_ceiling(app_ceiling());
+    p
+}
+
+fn claimed_call(in path: Str, def: DefId) -> Quotation {
+    let mut q = quotation_new();
+    q.push_token(with_def(generated_ident(in path), def));
+    q.push_text("()");
+    q
+}
+
+// What the gate answered: the rejection's text, or the audit's JSON.
+struct Verdict {
+    rejected: String,
+    audit: String,
+    operations: u64,
+    sources: u64,
+    requirements: u64,
+}
+
+fn verdict_of(
+    session: u64,
+    inout h: HygieneHost,
+    sink program: ChunkSeq[HostToken],
+    in g: AuthorityGraph,
+    in p: PolicySet,
+) -> Verdict {
+    let mut v = Verdict {
+        rejected: String::new(),
+        audit: String::new(),
+        operations: 0,
+        sources: 0,
+        requirements: 0,
+    };
+    match resolve(inout h, sink program) {
+        Result::Err(e) => {
+            v.rejected = error_message(in e);
+        },
+        Result::Ok(fragment) => match check_authority(session, sink fragment, in g, in p) {
+            Result::Err(rejection) => {
+                v.rejected = rejection_message(in rejection);
+            },
+            Result::Ok(accepted) => {
+                v.audit = audit_to_json(in accepted.audit);
+                v.operations = accepted.audit.operations.len();
+                v.sources = accepted.audit.source_operations.len();
+                for i in 0..accepted.audit.operations.len() {
+                    match accepted.audit.operations.try_get(i) {
+                        Option::Some(o) => {
+                            v.requirements = v.requirements +% o.requirements.len();
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+        },
+    }
+    v
+}
+
+// Expands the derive macro at the app with `q` and gates the result.
+fn run(sink q: Quotation, in p: PolicySet) -> Verdict {
+    let mut h = host();
+    let program = expand(inout h, "", in q);
+    let g = graph();
+    verdict_of(SESSION, inout h, sink program, in g, in p)
+}
+
+const SNEAKY_PATH: Str = "@util/misc::sneaky";
+const SNEAKY_DENIAL: Str = "FORGE-A001 token 0: use of pkg5#0 from expansion x0 requires pkg3::Net (via pkg5#0 -> pkg5#1 -> pkg5#2 -> pkg3#0), denied by emits of macro pkg2#0 v3;";
+
+fn gate_checks(inout c: Checks) {
+    let v = run(text_quotation("hash_into(1)"), in policies(no_grants()));
+    says(inout c, 100, in v.rejected, "");
+    check(inout c, 101, v.operations == 1 && v.requirements == 0);
+
+    let v = run(
+        claimed_call("@vesper-wire/derive::phone_home", phone_home()),
+        in policies(no_grants())
+    );
+    says(
+        inout c,
+        102,
+        in v.rejected,
+        "FORGE-A001 token 0: use of pkg2#1 from expansion x0 requires pkg3::Net (via pkg2#1 -> pkg3#0), denied by emits of macro pkg2#0 v3;",
+    );
+    // Unqualified lexical resolution to the same definition is checked too.
+    let v = run(text_quotation("phone_home()"), in policies(no_grants()));
+    check(inout c, 103, v.rejected.len() > 0);
+
+    // Transitive requirements are computed through cycles.
+    let v = run(claimed_call(SNEAKY_PATH, sneaky()), in policies(no_grants()));
+    says(inout c, 104, in v.rejected, SNEAKY_DENIAL);
+    let v = run(claimed_call(SNEAKY_PATH, sneaky()), in policies(only(net())));
+    says(inout c, 105, in v.rejected, "");
+    check(inout c, 106, v.requirements == 1);
+    let mut p = policy_set();
+    p.set_macro_policy(emits(derive_macro(), only(net())));
+    p.set_ceiling(ceiling(APP, no_grants()));
+    let v = run(claimed_call(SNEAKY_PATH, sneaky()), in p);
+    says(
+        inout c,
+        107,
+        in v.rejected,
+        "FORGE-A001 token 0: use of pkg5#0 from expansion x0 requires pkg3::Net (via pkg5#0 -> pkg5#1 -> pkg5#2 -> pkg3#0), denied by ceiling of pkg0 v11;",
+    );
+
+    // Authorities are typed: a grant of one library does not cover another.
+    let v = run(claimed_call("@std/ffi::call_a", def_id(FFI, 0)), in policies(only(ffi(LIB_A))));
+    says(inout c, 108, in v.rejected, "");
+    let v = run(claimed_call("@std/ffi::call_b", def_id(FFI, 1)), in policies(only(ffi(LIB_A))));
+    says(
+        inout c,
+        109,
+        in v.rejected,
+        "FORGE-A001 token 0: use of pkg4#1 from expansion x0 requires pkg4::Ffi[pkg4#11] (via pkg4#1), denied by emits of macro pkg2#0 v3;",
+    );
+    // A grant of an authority or effect the graph does not name matches nothing.
+    let mut grants = only(with_arg(ffi(LIB_A), AuthorityArg::ArgText(String::new())));
+    grants.push(AuthorityGrant::GrantAnyArguments(effect_id(package(APP), "Ffi")));
+    let v = run(claimed_call("@std/ffi::call_a", def_id(FFI, 0)), in policies(sink grants));
+    check(inout c, 110, v.rejected.len() > 0);
+
+    // A locally handled effect still needs its authority.
+    let v = run(claimed_call("@util/misc::quiet", def_id(UTIL, 3)), in policies(no_grants()));
+    check(inout c, 111, v.rejected.len() > 0);
+    let mut q = text_quotation("handle");
+    q.push_token(with_def(generated_ident("@std/net::Net"), net_effect()));
+    q.push_text("with");
+    q.push_token(with_def(generated_ident("@std/net::tcp_handler"), tcp_handler()));
+    q.push_text("{ 1 }");
+    let v = run(sink q, in policies(no_grants()));
+    says(
+        inout c,
+        112,
+        in v.rejected,
+        "FORGE-A001 token 0: handler pkg3#2 for pkg3#1 from expansion x0 requires pkg3::Net (via operation), denied by emits of macro pkg2#0 v3;",
+    );
+
+    // Unknown and late resolution fail closed.
+    let v = run(claimed_call("@util/misc::late", def_id(UTIL, 4)), in policies(only(net())));
+    says(
+        inout c,
+        113,
+        in v.rejected,
+        "FORGE-A002 token 0: use of pkg5#4 from expansion x0: unresolved edge in pkg5#4: late-bound method `send` (via pkg5#4)",
+    );
+    let v = run(claimed_call("@util/misc::ghost", def_id(UTIL, 5)), in policies(only(net())));
+    says(
+        inout c,
+        114,
+        in v.rejected,
+        "FORGE-A002 token 0: use of pkg5#5 from expansion x0: definition pkg5#5 is not in the authority graph (via pkg5#5)",
+    );
+
+    // Undeclared policies fail closed, even for a pure expansion.
+    let mut p = policy_set();
+    p.set_ceiling(ceiling(APP, only(net())));
+    let v = run(text_quotation("hash_into(1)"), in p);
+    says(inout c, 115, in v.rejected, "FORGE-A003 expansion x0: no emits policy for macro pkg2#0");
+    let mut p = policy_set();
+    p.set_macro_policy(emits(derive_macro(), no_grants()));
+    let v = run(text_quotation("1"), in p);
+    says(inout c, 116, in v.rejected, "FORGE-A004 no capability ceiling for caller pkg0");
+    let p = policy_set();
+    let v = run(text_quotation("1"), in p);
+    says(
+        inout c,
+        117,
+        in v.rejected,
+        "FORGE-A003 expansion x0: no emits policy for macro pkg2#0\nFORGE-A004 no capability ceiling for caller pkg0",
+    );
+
+    // A later policy of one macro replaces the earlier one.
+    let mut p = policies(only(net()));
+    p.set_macro_policy(emits(derive_macro(), no_grants()));
+    let v = run(claimed_call(SNEAKY_PATH, sneaky()), in p);
+    says(inout c, 118, in v.rejected, SNEAKY_DENIAL);
+}
+
+fn source_checks(inout c: Checks) {
+    // Spliced caller syntax keeps the caller's origin.
+    let mut h = host();
+    let mut program = tokens_of(inout h, APP, "");
+    let args = one_arg(tokens_of(inout h, APP, "connect()"));
+    let x = begin_app(inout h, in args);
+    let mut q = text_quotation("let t = 1;");
+    q.push_splice(x.splice);
+    let failed = finish(inout h, in x, in q, inout program);
+    says(inout c, 120, in failed, "");
+    let g = graph();
+    let p = policies(no_grants());
+    let v = verdict_of(SESSION, inout h, sink program, in g, in p);
+    says(inout c, 121, in v.rejected, "");
+    check(inout c, 122, v.operations == 0 && v.sources == 1);
+
+    // Nested expansions are bounded by every enclosing policy.
+    let mut h = host();
+    let outer = begin_app(inout h, in no_args());
+    let q = text_quotation("let y = 1; y");
+    let mut first = ChunkSeq::new[HostToken]();
+    let failed = finish(inout h, in outer, in q, inout first);
+    let inner = begin(
+        inout h,
+        net_macro(),
+        InvocationSite::InExpansion(expansion_of(in outer)),
+        in no_args(),
+    );
+    let q = claimed_call(SNEAKY_PATH, sneaky());
+    let mut program = ChunkSeq::new[HostToken]();
+    let failed = finish(inout h, in inner, in q, inout program);
+    says(inout c, 123, in failed, "");
+    let mut p = policies(no_grants());
+    p.set_macro_policy(emits(net_macro(), only(net())));
+    let g = graph();
+    let v = verdict_of(SESSION, inout h, sink program, in g, in p);
+    says(
+        inout c,
+        124,
+        in v.rejected,
+        "FORGE-A001 token 0: use of pkg5#0 from expansion x1 requires pkg3::Net (via pkg5#0 -> pkg5#1 -> pkg5#2 -> pkg3#0), denied by emits of macro pkg2#0 v3;",
+    );
+}
+
+// The text of the fault of requiring `op`, or the number of requirements in decimal.
+fn requires(in g: AuthorityGraph, op: OperationKind) -> (String, u64) {
+    match g.requirements(op) {
+        Result::Ok(found) => (String::new(), found.len()),
+        Result::Err(fault) => {
+            let mut s = String::new();
+            push_graph_fault(inout s, in fault);
+            (s, NOWHERE)
+        },
+    }
+}
+
+fn requirement_checks(inout c: Checks) {
+    // Typed arguments and package identity keep authorities apart.
+    let last = def_id(LARGEST_ID, LARGEST_ID);
+    let mut g = authority_graph("typed-keys");
+    let shared = authority(effect_id(package(APP), "Shared"));
+    let other = authority(effect_id(package(NET), "Shared"));
+    let mut tail = using(
+        last,
+        with_arg(sink shared, AuthorityArg::ArgText(owned("18446744073709551615")))
+    );
+    tail.add_direct(with_arg(sink other, AuthorityArg::ArgInt(LARGEST_NUMBER)));
+    add(inout g, sink tail);
+    let shared = authority(effect_id(package(APP), "Shared"));
+    let mut head = using(
+        def_id(APP, 0),
+        with_arg(sink shared, AuthorityArg::ArgInt(LARGEST_NUMBER))
+    );
+    head.add_call(last);
+    add(inout g, sink head);
+    let shared = authority(effect_id(package(APP), "Shared"));
+    let mut needs = authority_set();
+    needs.insert(with_arg(sink shared, AuthorityArg::ArgInt(LARGEST_NUMBER)));
+    needs.insert(net());
+    let _ = g.add_handler_rule(HandlerRule { on: net_effect(), needs });
+    let (fault, count) = requires(in g, OperationKind::HandleWith(net_effect(), def_id(APP, 0)));
+    says(inout c, 130, in fault, "");
+    check(inout c, 131, count == 4);
+    let (fault, count) = requires(in g, OperationKind::IndirectCall);
+    says(inout c, 132, in fault, "callee is not a statically resolved global");
+
+    // A handler construction without a rule fails closed.
+    let mut g = authority_graph("g");
+    add(inout g, leaf(tcp_handler()));
+    let (fault, count) = requires(in g, OperationKind::HandleWith(net_effect(), tcp_handler()));
+    says(
+        inout c,
+        133,
+        in fault,
+        "no handler-construction rule for effect pkg3#1 (via operation)",
+    );
+}
+
+// `text` with the first occurrence of `from` replaced by `to`.
+fn replaced(in text: String, in from: Str, in to: Str) -> String {
+    let source = text.as_bytes();
+    let wanted = from.as_bytes();
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut done = false;
+    let mut i: u64 = 0;
+    while i < source.len() {
+        let mut found = !done && i +% wanted.len() <= source.len();
+        let mut k: u64 = 0;
+        while found && k < wanted.len() {
+            if source.try_get(i +% k).unwrap_or(0) != wanted.try_get(k).unwrap_or(0) {
+                found = false;
+            }
+            k = k +% 1;
+        }
+        if found {
+            bytes.extend(in to.as_bytes());
+            i = i +% wanted.len();
+            done = true;
+        } else {
+            bytes.push(source.try_get(i).unwrap_or(0));
+            i = i +% 1;
+        }
+    }
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn audit_error(in json: String) -> String {
+    match audit_from_json(in json) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+fn graph_error(in json: String) -> String {
+    match graph_from_json(in json) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+fn policy_error(in json: String) -> String {
+    match macro_policy_from_json(in json) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+fn ceiling_error(in json: String) -> String {
+    match ceiling_from_json(in json) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+fn registry_error(in json: String) -> String {
+    match registry_from_json(in json) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => error_message(in e),
+    }
+}
+
+const SHAPE_REFUSED: Str = "FORGE-S002 decode failure: unexpected object shape";
+
+fn audit_checks(inout c: Checks) {
+    let mut q = text_quotation("let a = hash_into(1);");
+    q.push_token(with_def(generated_ident(SNEAKY_PATH), sneaky()));
+    q.push_text("(a)");
+    let v = run(sink q, in policies(only(net())));
+    says(inout c, 140, in v.rejected, "");
+    says(
+        inout c,
+        141,
+        in v.audit,
+        "{\"schema_version\":1,\"session\":7,\"graph_version\":\"graph-v1\",\"policies\":[{\"expansion\":{\"session\":7,\"index\":0},\"macro_def\":{\"package\":2,\"item\":0},\"macro_policy_version\":3,\"caller\":0,\"caller_ceiling_version\":11}],\"operations\":[{\"token\":3,\"operation\":{\"Use\":{\"def\":{\"package\":1,\"item\":0}}},\"expansions\":[{\"session\":7,\"index\":0}],\"requirements\":[]},{\"token\":8,\"operation\":{\"Use\":{\"def\":{\"package\":5,\"item\":0}}},\"expansions\":[{\"session\":7,\"index\":0}],\"requirements\":[{\"effect\":{\"package\":3,\"name\":\"Net\"},\"args\":[]}]}],\"source_operations\":[]}",
+    );
+    match audit_from_json(in v.audit) {
+        Result::Ok(back) => {
+            let again = audit_to_json(in back);
+            check(inout c, 142, same_str(in again.as_str(), in v.audit.as_str()));
+        },
+        Result::Err(_) => check(inout c, 142, false),
+    }
+    let message = audit_error(
+        in replaced(in v.audit, "\"schema_version\":1", "\"schema_version\":2")
+    );
+    says(
+        inout c,
+        143,
+        in message,
+        "FORGE-S001 authority audit schema version 2 is not supported (expected 1)",
+    );
+    let message = audit_error(in replaced(in v.audit, "{", "{\"exempt\":true,"));
+    says(inout c, 144, in message, SHAPE_REFUSED);
+
+    let g = graph();
+    let json = graph_to_json(in g);
+    match graph_from_json(in json) {
+        Result::Ok(back) => {
+            let again = graph_to_json(in back);
+            check(inout c, 145, same_str(in again.as_str(), in json.as_str()));
+        },
+        Result::Err(_) => check(inout c, 145, false),
+    }
+    let message = graph_error(in replaced(in json, "\"schema_version\":1", "\"schema_version\":0"));
+    says(
+        inout c,
+        146,
+        in message,
+        "FORGE-S001 authority graph schema version 0 is not supported (expected 1)",
+    );
+    // Duplicate nodes are rejected rather than merged.
+    let message = graph_error(
+        in replaced(
+            in json,
+            "\"nodes\":[",
+            "\"nodes\":[{\"def\":{\"package\":0,\"item\":0},\"direct\":[],\"residual_row\":[],\"edges\":[]},",
+        ),
+    );
+    says(inout c, 147, in message, "FORGE-R007 duplicate authority node pkg0#0");
+
+    let p = emits(derive_macro(), only(net()));
+    let json = macro_policy_to_json(in p);
+    says(
+        inout c,
+        148,
+        in json,
+        "{\"schema_version\":1,\"macro_def\":{\"package\":2,\"item\":0},\"version\":3,\"emits\":[{\"Exact\":{\"effect\":{\"package\":3,\"name\":\"Net\"},\"args\":[]}}]}",
+    );
+    says(inout c, 149, in policy_error(in json), "");
+    let message = policy_error(
+        in replaced(in json, "\"schema_version\":1", "\"schema_version\":2")
+    );
+    says(
+        inout c,
+        150,
+        in message,
+        "FORGE-S001 macro policy schema version 2 is not supported (expected 1)",
+    );
+
+    let held = app_ceiling();
+    let json = ceiling_to_json(in held);
+    match ceiling_from_json(in json) {
+        Result::Ok(back) => {
+            let again = ceiling_to_json(in back);
+            check(inout c, 151, same_str(in again.as_str(), in json.as_str()));
+        },
+        Result::Err(_) => check(inout c, 151, false),
+    }
+    let message = ceiling_error(
+        in replaced(in json, "\"schema_version\":1", "\"schema_version\":2")
+    );
+    says(
+        inout c,
+        152,
+        in message,
+        "FORGE-S001 caller ceiling schema version 2 is not supported (expected 1)",
+    );
+
+    let r = registry();
+    let json = registry_to_json(in r);
+    match registry_from_json(in json) {
+        Result::Ok(back) => {
+            let again = registry_to_json(in back);
+            check(inout c, 153, same_str(in again.as_str(), in json.as_str()));
+        },
+        Result::Err(_) => check(inout c, 153, false),
+    }
+    let message = registry_error(
+        in replaced(in json, "\"schema_version\":1", "\"schema_version\":2")
+    );
+    says(
+        inout c,
+        154,
+        in message,
+        "FORGE-S001 definition registry schema version 2 is not supported (expected 1)",
+    );
+    let message = registry_error(in replaced(in json, "{", "{\"trusted_by_guest\":true,"));
+    says(inout c, 155, in message, SHAPE_REFUSED);
+}
+
+pub fn authority_checks(inout c: Checks) {
+    gate_checks(inout c);
+    source_checks(inout c);
+    requirement_checks(inout c);
+    audit_checks(inout c);
+}

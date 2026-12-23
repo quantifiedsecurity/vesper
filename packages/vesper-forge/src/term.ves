@@ -1,0 +1,215 @@
+// The parsed form of the Forge lexical fragment v1:
+//
+//   expr    := 'let' IDENT '=' expr ';' expr
+//            | 'handle' path 'with' path block
+//            | postfix
+//   postfix := primary ( '(' [ expr { ',' expr } ] ')' )*
+//   primary := path | INT | STRING | '(' expr ')' | block
+//   block   := '{' [ expr { ';' expr } [';'] ] '}'
+//   path    := IDENT { '::' IDENT }
+//
+// `let`, `handle` and `with` are reserved. A `let` scopes its binder over the
+// following expression only, not over its own initializer.
+use self::identity::Sym;
+use @vesper/forge-kernels::util::Node;
+
+// A path: one or more identifier tokens; its symbol is the `::`-joined text.
+pub struct Path {
+    // The indices of the identifier tokens (`::` separators are implied).
+    pub tokens: ChunkSeq[u64],
+    pub symbol: Sym,
+}
+
+pub copy enum TermKind {
+    RefTerm,
+    LitTerm,
+    LetTerm,
+    CallTerm,
+    HandleTerm,
+    BlockTerm
+}
+
+// One node. `token` is a literal's token, a `let`'s binder, a call's `(` or
+// a handle's keyword; `close` a call's `)`; `path` a reference's path or a
+// handle's effect, `handler` a handle's handler (indices into `paths`). The
+// children are `children[first..first + count]`: a `let`'s value and body, a
+// call's callee and arguments, a handle's body and a block's items.
+pub copy struct TermNode {
+    pub kind: TermKind,
+    pub token: u64,
+    pub close: u64,
+    pub path: u64,
+    pub handler: u64,
+    pub first: u64,
+    pub count: u64,
+}
+
+pub struct Term {
+    pub nodes: ChunkSeq[TermNode],
+    pub children: ChunkSeq[u64],
+    pub paths: ChunkSeq[Path],
+    pub root: u64,
+}
+
+pub fn term_new() -> Term {
+    Term {
+        nodes: ChunkSeq::new[TermNode](),
+        children: ChunkSeq::new[u64](),
+        paths: ChunkSeq::new[Path](),
+        root: 0,
+    }
+}
+
+fn blank(kind: TermKind) -> TermNode {
+    TermNode { kind, token: 0, close: 0, path: 0, handler: 0, first: 0, count: 0 }
+}
+
+impl Term {
+    fn push_node(inout self, node: TermNode) -> u64 {
+        let at = self.nodes.len();
+        self.nodes.push(node);
+        self.root = at;
+        at
+    }
+
+    pub fn add_path(inout self, sink path: Path) -> u64 {
+        let at = self.paths.len();
+        self.paths.push(sink path);
+        at
+    }
+
+    pub fn add_ref(inout self, path: u64) -> u64 {
+        let mut node = blank(TermKind::RefTerm);
+        node.path = path;
+        self.push_node(node)
+    }
+
+    pub fn add_lit(inout self, token: u64) -> u64 {
+        let mut node = blank(TermKind::LitTerm);
+        node.token = token;
+        self.push_node(node)
+    }
+
+    pub fn add_let(inout self, binder: u64, value: u64, body: u64) -> u64 {
+        let mut node = blank(TermKind::LetTerm);
+        node.token = binder;
+        node.first = self.children.len();
+        node.count = 2;
+        self.children.push(value);
+        self.children.push(body);
+        self.push_node(node)
+    }
+
+    pub fn add_call(
+        inout self,
+        open: u64,
+        close: u64,
+        callee: u64,
+        in args: ChunkSeq[u64],
+    ) -> u64 {
+        let mut node = blank(TermKind::CallTerm);
+        node.token = open;
+        node.close = close;
+        node.first = self.children.len();
+        node.count = args.len() +% 1;
+        self.children.push(callee);
+        for a in args.as_slice() {
+            self.children.push(a);
+        }
+        self.push_node(node)
+    }
+
+    pub fn add_handle(
+        inout self,
+        keyword: u64,
+        effect: u64,
+        handler: u64,
+        body: u64,
+    ) -> u64 {
+        let mut node = blank(TermKind::HandleTerm);
+        node.token = keyword;
+        node.path = effect;
+        node.handler = handler;
+        node.first = self.children.len();
+        node.count = 1;
+        self.children.push(body);
+        self.push_node(node)
+    }
+
+    pub fn add_block(inout self, in items: ChunkSeq[u64]) -> u64 {
+        let mut node = blank(TermKind::BlockTerm);
+        node.first = self.children.len();
+        node.count = items.len();
+        for i in items.as_slice() {
+            self.children.push(i);
+        }
+        self.push_node(node)
+    }
+
+    pub fn node(in self, at: u64) -> TermNode {
+        self.nodes.try_get(at).unwrap_or(blank(TermKind::BlockTerm))
+    }
+
+    pub fn child(in self, node: TermNode, i: u64) -> u64 {
+        self.children.try_get(node.first +% i).unwrap_or(0)
+    }
+
+    fn encode_path(in self, at: u64, inout r#out: ChunkSeq[u64]) {
+        if let Option::Some(path) = self.paths.try_get(at) {
+            r#out.push(path.tokens.len());
+            r#out.extend(in path.tokens.as_slice());
+            r#out.push(path.symbol.index);
+        }
+    }
+
+    fn encode_node(in self, at: u64, inout r#out: ChunkSeq[u64]) {
+        let node = self.node(at);
+        match node.kind {
+            TermKind::RefTerm => {
+                r#out.push(Node::Ref);
+                self.encode_path(node.path, inout r#out);
+            },
+            TermKind::LitTerm => {
+                r#out.push(Node::Lit);
+                r#out.push(node.token);
+            },
+            TermKind::LetTerm => {
+                r#out.push(Node::Let);
+                r#out.push(node.token);
+                self.encode_children(node, inout r#out);
+            },
+            TermKind::CallTerm => {
+                r#out.push(Node::Call);
+                r#out.push(node.token);
+                r#out.push(node.close);
+                r#out.push(node.count -% 1);
+                self.encode_children(node, inout r#out);
+            },
+            TermKind::HandleTerm => {
+                r#out.push(Node::Handle);
+                r#out.push(node.token);
+                self.encode_path(node.path, inout r#out);
+                self.encode_path(node.handler, inout r#out);
+                self.encode_children(node, inout r#out);
+            },
+            TermKind::BlockTerm => {
+                r#out.push(Node::Block);
+                r#out.push(node.count);
+                self.encode_children(node, inout r#out);
+            },
+        }
+    }
+
+    fn encode_children(in self, node: TermNode, inout r#out: ChunkSeq[u64]) {
+        for i in 0..node.count {
+            self.encode_node(self.child(node, i), inout r#out);
+        }
+    }
+
+    // Appends the pre-order words of the term, as the resolver reads them.
+    pub fn encode(in self, inout r#out: ChunkSeq[u64]) {
+        if self.nodes.len() > 0 {
+            self.encode_node(self.root, inout r#out);
+        }
+    }
+}

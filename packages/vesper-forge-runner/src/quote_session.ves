@@ -1,0 +1,450 @@
+// Conditional approval of a fragment over a real raw quotation execution.
+// This is not a source compiler. The supplied registry, graph and policies are
+// trusted host context, checked afresh on every use.
+use @vesper-std/fs::{IoError, error_text};
+use @vesper/forge::authority::{AuthorityGraph};
+use @vesper/forge::error::{ForgeError};
+use @vesper/forge::gate::{AcceptedExpansion, AuthorityRejection, PolicySet, check_authority};
+use @vesper/forge::host::{HygieneHost, InvocationSite};
+use @vesper/forge::identity::{ExpansionId};
+use @vesper/forge::quote_transport::{
+    ExprTransportError,
+    finish_expr_outcome,
+    invocation_for_expr,
+};
+use @vesper/forge::registry::{DefId, def_key};
+use @vesper/forge::typed_body::{Replacement, ResolvedBody, resolve_expr_body};
+use @vesper/forge::typed_budget::{TypedBudget, TypedError};
+use @vesper/forge::typed_quote::{
+    ExpandedExpr,
+    ExprExpansion,
+    ExprInput,
+    abandon_expr,
+    begin_expr_expansion,
+    validate_invocation,
+};
+use @vesper/forge::typed_source::{ExprSource, SourceRange};
+use @vesper/loom-transport::quote::{MacroKind, QuoteInvocation, QuoteLimits};
+use self::bytes::{copy_bytes, equal};
+use self::error::{RunnerError};
+use self::quote_key::{QUOTE_PROFILE};
+use self::quote_runner::{
+    QuoteRunner,
+    RawQuoteExecution,
+    execute_quote,
+    prepare_quote_with_grants,
+};
+use self::request::{
+    MacroRequest,
+    MountGrants,
+    RunKind,
+    preflight,
+    run_kind_name,
+    validate_metadata,
+};
+use self::runner::{ExecOptions};
+use self::session::{capture_grants, component_identity, copy_grant_set};
+
+// The mount grants of one enclosing macro.
+pub struct AncestorGrants {
+    pub macro_def: DefId,
+    pub mounts: MountGrants,
+}
+
+// A trusted host binding, not a guest-provided attestation. It is separate
+// from flat bindings and permanently bound to the structured profile.
+pub struct ComponentBinding {
+    pub macro_def: DefId,
+    pub component: ChunkSeq[u8],
+    pub kind: RunKind,
+    pub entry: ChunkSeq[u8],
+    pub profile: Str,
+    pub mounts: MountGrants,
+    pub ancestors: ChunkSeq[AncestorGrants],
+}
+
+pub enum QuoteSessionError {
+    QsBinding,
+    QsRunner(RunnerError),
+    QsExport(ExprTransportError),
+    QsInputSource,
+    QsTyped(TypedError)
+}
+
+pub fn component_binding(
+    macro_def: DefId,
+    in request: MacroRequest,
+) -> ComponentBinding eff [Ffi[StdFs], Ffi[Blake3], Fail[QuoteSessionError]] {
+    handle Fail[RunnerError] in {
+        validate_metadata(in request);
+    } with {
+        return v => v,
+        raise(_, _) => Fail::raise(QuoteSessionError::QsBinding),
+    }
+    let mounts = handle Fail[IoError] in {
+        capture_grants(in request.inputs)
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let _ = error_text(e);
+            Fail::raise(QuoteSessionError::QsBinding)
+        },
+    };
+    ComponentBinding {
+        macro_def,
+        component: component_identity(in request.component.as_slice()),
+        kind: request.kind,
+        entry: copy_bytes(in request.entry.as_slice()),
+        profile: QUOTE_PROFILE,
+        mounts,
+        ancestors: ChunkSeq::new[AncestorGrants](),
+    }
+}
+
+// A nested call requesting inputs needs the host binding of each enclosing
+// macro. The hygiene host determines which ancestors apply.
+pub fn add_ancestor(inout binding: ComponentBinding, in ancestor: ComponentBinding) {
+    let entry = AncestorGrants {
+        macro_def: ancestor.macro_def,
+        mounts: copy_grant_set(in ancestor.mounts),
+    };
+    let key = def_key(ancestor.macro_def);
+    for i in 0..binding.ancestors.len() {
+        let found = match binding.ancestors.try_get(i) {
+            Option::Some(held) => def_key(held.macro_def) == key,
+            Option::None => false,
+        };
+        if found {
+            binding.ancestors.try_set(i, sink entry);
+            return;
+        }
+    }
+    binding.ancestors.push(sink entry);
+}
+
+fn check_binding(
+    in binding: ComponentBinding,
+    in request: MacroRequest,
+) eff [Ffi[Blake3], Fail[QuoteSessionError]] {
+    let component = component_identity(in request.component.as_slice());
+    if !equal(in binding.profile.as_bytes(), in QUOTE_PROFILE.as_bytes())
+        || !equal(
+            in run_kind_name(binding.kind).as_bytes(),
+            in run_kind_name(request.kind).as_bytes()
+        )
+        || !equal(in binding.entry.as_slice(), in request.entry.as_slice())
+        || !equal(in binding.component.as_slice(), in component.as_slice())
+    {
+        Fail::raise(QuoteSessionError::QsBinding);
+    }
+}
+
+fn ancestor_mounts(in binding: ComponentBinding, def: DefId) -> Option[MountGrants] {
+    for held in binding.ancestors.as_slice() {
+        if def_key(held.macro_def) == def_key(def) {
+            return Option::Some(copy_grant_set(in held.mounts));
+        }
+    }
+    Option::None
+}
+
+// The grants every level of the expansion chain gives. A request with no
+// inputs mounts nothing, so its ancestors need no binding.
+fn grant_chain(
+    in host: HygieneHost,
+    in binding: ComponentBinding,
+    in request: MacroRequest,
+    site: InvocationSite,
+) -> ChunkSeq[MountGrants] eff [Fail[QuoteSessionError]] {
+    let mut grants = ChunkSeq::new[MountGrants]();
+    grants.push(sink copy_grant_set(in binding.mounts));
+    if request.inputs.len() == 0 {
+        return grants;
+    }
+    let mut at = site;
+    loop {
+        match at {
+            InvocationSite::InExpansion(parent) => {
+                let record = match host.expansion(parent) {
+                    Result::Ok(found) => found,
+                    Result::Err(_) => Fail::raise(QuoteSessionError::QsBinding),
+                };
+                match ancestor_mounts(in binding, record.macro_def) {
+                    Option::Some(mounts) => grants.push(sink mounts),
+                    Option::None => Fail::raise(QuoteSessionError::QsBinding),
+                }
+                at = record.site;
+            },
+            InvocationSite::InSource(_) => break,
+        }
+    }
+    grants
+}
+
+// Why a fragment was not accepted.
+pub enum QuoteRejection {
+    QrejTyped(ExprTransportError),
+    QrejBody(TypedError),
+    QrejAuthority(AuthorityRejection)
+}
+
+pub enum QuoteVerdict {
+    QuoteAccepted(AcceptedExpansion),
+    QuoteRejected(QuoteRejection)
+}
+
+pub struct FragmentOutcome {
+    pub execution: RawQuoteExecution,
+    pub verdict: QuoteVerdict,
+}
+
+// One typed macro call: the invocation at `invocation` within the body at
+// `body` of `source`, with its caller inputs.
+pub struct QuoteCall {
+    pub site: InvocationSite,
+    pub body: SourceRange,
+    pub invocation: SourceRange,
+    pub inputs: ChunkSeq[ExprInput],
+    pub limits: QuoteLimits,
+}
+
+const UTF8_CONTINUATION_MASK: u8 = 192;
+const UTF8_CONTINUATION: u8 = 128;
+
+fn boundary(in bytes: Slice[u8], at: u64) -> bool {
+    if at == bytes.len() {
+        return true;
+    }
+    match bytes.try_get(at) {
+        Option::Some(byte) => (byte & UTF8_CONTINUATION_MASK) != UTF8_CONTINUATION,
+        Option::None => false,
+    }
+}
+
+// Whether `range` cuts `text` at character boundaries.
+fn within_text(in text: Str, range: SourceRange) -> bool {
+    let bytes = text.as_bytes();
+    range.start <= range.end && boundary(in bytes, range.start) && boundary(in bytes, range.end)
+}
+
+fn guest_kind(kind: RunKind) -> MacroKind {
+    match kind {
+        RunKind::RunProc => MacroKind::QuoteProc,
+        RunKind::RunDerive => MacroKind::QuoteDerive,
+    }
+}
+
+fn argument_strings(in args: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[String] {
+    let mut r = ChunkSeq::new[String]();
+    for arg in args.as_slice() {
+        match String::from_utf8(in arg.as_slice()) {
+            Option::Some(found) => r.push(sink found),
+            Option::None => r.push(sink String::new()),
+        }
+    }
+    r
+}
+
+// The raw execution of the exported invocation.
+fn run_quote(
+    inout runner: QuoteRunner,
+    in request: MacroRequest,
+    in invocation: QuoteInvocation,
+    limits: QuoteLimits,
+    in grants: ChunkSeq[MountGrants],
+    options: ExecOptions,
+) -> RawQuoteExecution eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Fail[RunnerError]
+] {
+    let prepared = prepare_quote_with_grants(
+        in runner,
+        in request,
+        in invocation,
+        limits,
+        in grants
+    );
+    execute_quote(inout runner, in prepared, options)
+}
+
+// Retires a finished expansion whose body or authority was refused.
+fn retire(inout host: HygieneHost, id: ExpansionId) eff [Fail[QuoteSessionError]] {
+    match host.reject_expr(id) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(QuoteSessionError::QsTyped(TypedError::TypedForge(e))),
+    }
+}
+
+// Resolves the body with the expansion in place of its invocation and checks
+// its authority.
+fn judge_fragment(
+    inout host: HygieneHost,
+    in source: ExprSource,
+    id: ExpansionId,
+    body: SourceRange,
+    invocation: SourceRange,
+    sink expanded: ExpandedExpr,
+    in graph: AuthorityGraph,
+    in policies: PolicySet,
+    inout budget: TypedBudget,
+) -> QuoteVerdict eff [Fail[QuoteSessionError]] {
+    let mut replacements = ChunkSeq::new[Replacement]();
+    replacements.push(Replacement { span: invocation, expanded });
+    let resolved = resolve_expr_body(
+        inout host,
+        in source,
+        body,
+        sink replacements,
+        inout budget,
+    );
+    let found = match resolved {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            retire(inout host, id);
+            return QuoteVerdict::QuoteRejected(QuoteRejection::QrejBody(error));
+        },
+    };
+    let ResolvedBody {
+        session: _,
+        source: _,
+        fragment,
+        shape: _,
+        provenance: _,
+        function: _,
+        parameters: _,
+    } = found;
+    let number = host.session;
+    match check_authority(number, sink fragment, in graph, in policies) {
+        Result::Ok(accepted) => QuoteVerdict::QuoteAccepted(accepted),
+        Result::Err(rejection) => {
+            retire(inout host, id);
+            QuoteVerdict::QuoteRejected(QuoteRejection::QrejAuthority(rejection))
+        },
+    }
+}
+
+// What asking the quote runner answered.
+enum QuoteRun {
+    QuoteRan(RawQuoteExecution),
+    QuoteFailed(RunnerError)
+}
+
+// The same fresh import, whole-body resolution and authority gate run after a
+// miss or a hit. Only the raw execution is cached; no resolved fragment is
+// reused. The expansion is closed whatever the answer.
+pub fn expand_fragment(
+    inout runner: QuoteRunner,
+    inout host: HygieneHost,
+    in binding: ComponentBinding,
+    in request: MacroRequest,
+    in source: ExprSource,
+    sink call: QuoteCall,
+    in graph: AuthorityGraph,
+    in policies: PolicySet,
+    inout budget: TypedBudget,
+    options: ExecOptions,
+) -> FragmentOutcome eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Fail[QuoteSessionError]
+] {
+    let caps = runner.base.caps;
+    handle Fail[RunnerError] in {
+        preflight(caps, in request);
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(QuoteSessionError::QsRunner(e)),
+    }
+    check_binding(in binding, in request);
+    let QuoteCall { site, body, invocation, inputs, limits } = call;
+    let grants = grant_chain(in host, in binding, in request, site);
+    let inside = within_text(in source.source.as_str(), body)
+        && body.start <= invocation.start
+        && invocation.end <= body.end
+        && within_text(in source.source.as_str(), invocation);
+    if !inside {
+        Fail::raise(QuoteSessionError::QsInputSource);
+    }
+    match budget.charge_work(inputs.len()) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(QuoteSessionError::QsTyped(e)),
+    }
+    match validate_invocation(in source, in host, site, in inputs) {
+        Result::Ok(_) => {},
+        Result::Err(_) => Fail::raise(QuoteSessionError::QsInputSource),
+    }
+    let expansion = match begin_expr_expansion(
+        inout host,
+        binding.macro_def,
+        site,
+        sink inputs,
+        inout budget,
+    ) {
+        Result::Ok(found) => found,
+        Result::Err(e) => Fail::raise(QuoteSessionError::QsTyped(e)),
+    };
+    let args = argument_strings(in request.args);
+    let entry = match String::from_utf8(in request.entry.as_slice()) {
+        Option::Some(found) => found,
+        Option::None => String::new(),
+    };
+    let exported = invocation_for_expr(
+        in host,
+        in expansion,
+        guest_kind(request.kind),
+        in entry.as_str(),
+        in args,
+        limits,
+        inout budget,
+    );
+    let sent = match exported {
+        Result::Ok(found) => found,
+        Result::Err(error) => {
+            let _ = abandon_expr(inout host, sink expansion);
+            Fail::raise(QuoteSessionError::QsExport(error))
+        },
+    };
+    let ran = handle Fail[RunnerError] in {
+        QuoteRun::QuoteRan(
+            run_quote(inout runner, in request, in sent, limits, in grants, options),
+        )
+    } with {
+        return v => v,
+        raise(e, _k) => QuoteRun::QuoteFailed(e),
+    };
+    let execution = match ran {
+        QuoteRun::QuoteRan(found) => found,
+        QuoteRun::QuoteFailed(error) => {
+            let _ = abandon_expr(inout host, sink expansion);
+            Fail::raise(QuoteSessionError::QsRunner(sink error))
+        },
+    };
+    let id = expansion.id;
+    let finished = finish_expr_outcome(
+        inout host,
+        sink expansion,
+        in execution.record.outcome,
+        limits,
+        inout budget,
+    );
+    let verdict = match finished {
+        Result::Ok(expanded) => judge_fragment(
+            inout host,
+            in source,
+            id,
+            body,
+            invocation,
+            sink expanded,
+            in graph,
+            in policies,
+            inout budget,
+        ),
+        Result::Err(error) => QuoteVerdict::QuoteRejected(QuoteRejection::QrejTyped(error)),
+    };
+    FragmentOutcome { execution, verdict }
+}

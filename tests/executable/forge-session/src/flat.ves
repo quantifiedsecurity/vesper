@@ -1,0 +1,1527 @@
+// Fresh approval of real component output: privileged emission needs both the
+// macro's `emits` and the caller's ceiling on every use, approval-context
+// content changes are never masked by a cache hit, and guest data never
+// becomes caller provenance.
+use @vesper-std/fs::{IoError, read_path, remove_file, write_path};
+use @vesper-std/process::{ProcCommand, arg, arg_bytes, command, release, spawn, success};
+use @vesper/forge::error::{error_message};
+use @vesper/forge::gate::{AuthorityGrant, rejection_message};
+use @vesper/forge::host::{InvocationSite};
+use @vesper/forge::identity::{ExpansionId};
+use @vesper/forge::registry::{DefKind, Visibility, def_id, def_info};
+use @vesper/forge::token::{HostToken, Origin, origin_eq};
+use @vesper/forge-runner::bytes::{append, contains, copy_bytes, equal, push_decimal, text};
+use @vesper/forge-runner::cas::{read_blob};
+use @vesper/forge-runner::error::{RequestReason, RunnerError};
+use @vesper/forge-runner::request::{
+    MacroRequest,
+    RunKind,
+    add_arg,
+    add_input,
+    copy_request,
+    new_request,
+};
+use @vesper/forge-runner::runner::{
+    CacheStatus,
+    ExecOptions,
+    MacroRunner,
+    default_exec_options,
+    open_runner,
+};
+use @vesper/forge-runner::session::{
+    ApprovalContext,
+    ContextError,
+    ForgeSession,
+    GlobalDecl,
+    MacroBinding,
+    MacroCall,
+    MacroOutcome,
+    SessionRejection,
+    SessionVerdict,
+    approval_context,
+    binding_for_component,
+    canonical_context_bytes,
+    capture_grants,
+    context_id,
+    expand_macro,
+    open_session,
+};
+use self::world::{
+    APP,
+    CEILING_VERSION,
+    DERIVE,
+    EMITS_VERSION,
+    HASH,
+    Tally,
+    World,
+    app_ceiling,
+    app_print,
+    broken,
+    connect,
+    connecting_graph,
+    derive_macro,
+    expect,
+    graph,
+    hash_into,
+    macro_policy,
+    net_effect,
+    net_grant,
+    new_world,
+    no_grants_given,
+    other_macro,
+    package,
+    path,
+    phone_home,
+    privileged_graph,
+    quiet,
+    records,
+    registry,
+    remove_world,
+    tcp_handler,
+    template_dir,
+};
+
+const MACRO_FIXTURE: Str = "packages/vesper-forge-runner/fixtures/bin/macro.component.wasm";
+const TEMPLATE_ENTRY: Str = "template";
+const TEMPLATE_ARGUMENT: Str = "/in/tpl/t.vsp";
+const INNER_ARGUMENT: Str = "/in/tpl/inner.vsp";
+const TEMPLATE_GUEST: Str = "/in/tpl";
+const PRIVATE_MACRO_ITEM: u64 = 20;
+// The span a guest forges, as the macro fixture reads it.
+const FORGED_SPAN_ARGUMENT: Str = "span=4:12:14";
+const FORGED_SPAN_FILE: u64 = 4;
+const FORGED_SPAN_START: u64 = 12;
+const FORGED_SPAN_END: u64 = 14;
+
+pub const ACCEPTED: u64 = 0;
+pub const UNBOUND_COMPONENT: u64 = 1;
+pub const HYGIENE: u64 = 2;
+pub const AUTHORITY: u64 = 3;
+
+const HIT: u64 = 0;
+const MISS: u64 = 1;
+const NO_EXECUTION: u64 = 5;
+
+fn status_code(status: CacheStatus) -> u64 {
+    match status {
+        CacheStatus::StatusHit => HIT,
+        CacheStatus::StatusMiss => MISS,
+        CacheStatus::StatusRepaired => 2,
+        CacheStatus::StatusVerified => 3,
+        CacheStatus::StatusUncached => 4,
+    }
+}
+
+fn globals() -> ChunkSeq[GlobalDecl] {
+    let mut r = ChunkSeq::new[GlobalDecl]();
+    // The caller environment.
+    declare(inout r, APP, "print", app_print());
+    declare(inout r, APP, "hash_into", hash_into());
+    declare(inout r, APP, "connect", connect());
+    // The macro's definition-site environment.
+    declare(inout r, DERIVE, "hash_into", hash_into());
+    declare(inout r, DERIVE, "phone_home", phone_home());
+    declare(inout r, DERIVE, "connect", connect());
+    declare(inout r, DERIVE, "quiet", quiet());
+    declare(inout r, DERIVE, "Net", net_effect());
+    declare(inout r, DERIVE, "tcp_handler", tcp_handler());
+    r
+}
+
+fn declare(
+    inout r: ChunkSeq[GlobalDecl],
+    owner: u64,
+    in name: Str,
+    def: @vesper/forge::registry::DefId,
+) {
+    let mut spelled = String::new();
+    spelled.push_str(in name);
+    r.push(GlobalDecl { package: package(owner), name: spelled, def });
+}
+
+// A context binding the request's component to the derive macro, with the
+// given macro `emits` and app ceiling.
+fn context(
+    in request: MacroRequest,
+    sink emits: ChunkSeq[AuthorityGrant],
+    sink ceiling: ChunkSeq[AuthorityGrant],
+) -> ApprovalContext eff [Ffi[StdFs], Ffi[Blake3], Fail[IoError]] {
+    let mut r = approval_context(registry(false), graph());
+    r.globals = globals();
+    r.macro_policies.push(macro_policy(derive_macro(), EMITS_VERSION, sink emits));
+    r.ceilings.push(app_ceiling(CEILING_VERSION, sink ceiling));
+    r.bindings.push(sink bound(derive_macro(), in request));
+    r
+}
+
+fn bound(
+    def: @vesper/forge::registry::DefId,
+    in request: MacroRequest,
+) -> MacroBinding eff [Ffi[StdFs], Ffi[Blake3], Fail[IoError]] {
+    let entry = match String::from_utf8(in request.entry.as_slice()) {
+        Option::Some(found) => found,
+        Option::None => String::new(),
+    };
+    let mut binding = binding_for_component(
+        def,
+        in request.component.as_slice(),
+        request.kind,
+        in entry.as_str(),
+    );
+    binding.inputs = capture_grants(in request.inputs);
+    binding
+}
+
+fn component(in world: World) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let file = path(in world.repository.as_slice(), in MACRO_FIXTURE);
+    read_path(in file.as_slice())
+}
+
+// A `template` request reading `argument` from `dir`, mounted at `guest`.
+fn request_at(
+    in code: Slice[u8],
+    in dir: Slice[u8],
+    in guest: Str,
+    in argument: Str,
+) -> MacroRequest {
+    let mut r = new_request(in code, RunKind::RunProc, in TEMPLATE_ENTRY);
+    add_arg(inout r, in argument);
+    add_input(inout r, in dir, in guest);
+    r
+}
+
+fn template_request(in code: Slice[u8], in dir: Slice[u8]) -> MacroRequest {
+    request_at(in code, in dir, in TEMPLATE_GUEST, in TEMPLATE_ARGUMENT)
+}
+
+fn open(
+    in world: World,
+) -> MacroRunner eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    open_runner(in world.shim.as_slice(), in world.store.as_slice(), in world.scratch.as_slice())
+}
+
+// What asking the session answered.
+enum Tried {
+    Answered(MacroOutcome),
+    Refused(RunnerError)
+}
+
+fn lexed(inout s: ForgeSession, in source: Str) -> ChunkSeq[HostToken] {
+    match s.lex_source(package(APP), in source) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[HostToken](),
+    }
+}
+
+fn try_call(
+    inout s: ForgeSession,
+    inout runner: MacroRunner,
+    sink call: MacroCall,
+    in request: MacroRequest,
+) -> Tried eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    handle Fail[RunnerError] in {
+        Tried::Answered(
+            expand_macro(inout s, inout runner, sink call, in request, default_exec_options()),
+        )
+    } with {
+        return v => v,
+        raise(e, _k) => Tried::Refused(e),
+    }
+}
+
+fn call_at(
+    def: @vesper/forge::registry::DefId,
+    site: InvocationSite,
+    sink input: ChunkSeq[HostToken],
+    sink before: ChunkSeq[HostToken],
+) -> MacroCall {
+    MacroCall { macro_def: def, site, input, before, after: ChunkSeq::new[HostToken]() }
+}
+
+fn app_site() -> InvocationSite {
+    InvocationSite::InSource(package(APP))
+}
+
+// Expands the derive macro at app source, with `input` as the macro input and
+// `before` lexed before the expansion.
+fn expand(
+    inout s: ForgeSession,
+    inout runner: MacroRunner,
+    in request: MacroRequest,
+    in input: Str,
+    in before: Str,
+) -> MacroOutcome eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let given = lexed(inout s, in input);
+    let preceding = lexed(inout s, in before);
+    let call = call_at(derive_macro(), app_site(), sink given, sink preceding);
+    expand_macro(inout s, inout runner, sink call, in request, default_exec_options())
+}
+
+fn verdict_code(in o: MacroOutcome) -> u64 {
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(_) => ACCEPTED,
+        SessionVerdict::VerdictRejected(r) => match r {
+            SessionRejection::RejUnboundComponent(_, _) => UNBOUND_COMPONENT,
+            SessionRejection::RejHygiene(_) => HYGIENE,
+            SessionRejection::RejAuthority(_) => AUTHORITY,
+        },
+    }
+}
+
+// The text of a rejection.
+fn why(in o: MacroOutcome) -> ChunkSeq[u8] {
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(_) => ChunkSeq::new[u8](),
+        SessionVerdict::VerdictRejected(r) => match r {
+            SessionRejection::RejUnboundComponent(_, reason) => copy_bytes(in reason.as_slice()),
+            SessionRejection::RejHygiene(e) => {
+                let message = error_message(in e);
+                copy_bytes(in message.as_bytes())
+            },
+            SessionRejection::RejAuthority(rejection) => {
+                let message = rejection_message(in rejection);
+                copy_bytes(in message.as_bytes())
+            },
+        },
+    }
+}
+
+fn says(in o: MacroOutcome, in part: Str) -> bool {
+    let message = why(in o);
+    contains(in message.as_slice(), in part.as_bytes())
+}
+
+fn status_of(in o: MacroOutcome) -> u64 {
+    match o.execution {
+        Option::Some(x) => status_code(x.status),
+        Option::None => NO_EXECUTION,
+    }
+}
+
+fn expansion_of(in o: MacroOutcome) -> ExpansionId {
+    match o.expansion {
+        Option::Some(x) => x,
+        Option::None => ExpansionId { session: 0, index: 0 },
+    }
+}
+
+fn has_expansion(in o: MacroOutcome) -> bool {
+    match o.expansion {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// The requirements of an accepted expansion's operations, and its source
+// operations.
+struct Requirements {
+    any: u64,
+    sources: u64,
+}
+
+fn requirements_of(in o: MacroOutcome) -> Requirements {
+    let mut r = Requirements { any: 0, sources: 0 };
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(a) => {
+            for op in a.accepted.audit.operations.as_slice() {
+                r.any = r.any +% op.requirements.len();
+            }
+            r.sources = a.accepted.audit.source_operations.len();
+        },
+        SessionVerdict::VerdictRejected(_) => {},
+    }
+    r
+}
+
+fn scenario_world(
+    in name: Str,
+) -> World eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    new_world(in name)
+}
+
+// Expands `template` under (emits, ceiling) in a fresh session of `world`.
+fn under(
+    in world: World,
+    inout runner: MacroRunner,
+    in code: Slice[u8],
+    in template: Str,
+    sink emits: ChunkSeq[AuthorityGrant],
+    sink ceiling: ChunkSeq[AuthorityGrant],
+    session: u64,
+    inout tally: Tally,
+) -> ChunkSeq[MacroOutcome] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    let mut r = ChunkSeq::new[MacroOutcome]();
+    let dir = template_dir(in world, in "t", in template);
+    let request = template_request(in code, in dir.as_slice());
+    let ctx = context(in request, sink emits, sink ceiling);
+    match open_session(in ctx, session) {
+        Result::Ok(found) => {
+            let mut s = found;
+            r.push(sink expand(inout s, inout runner, in request, in "", in ""));
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+    r
+}
+
+fn pure_output(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let outcomes = under(
+        in world,
+        inout runner,
+        in code,
+        in "{ let v = 1; hash_into(v) }",
+        sink no_grants_given(),
+        sink no_grants_given(),
+        1,
+        inout tally,
+    );
+    match outcomes.try_get(0) {
+        Option::Some(o) => {
+            expect(inout tally, verdict_code(in o) == ACCEPTED, in "pure output accepted");
+            let found = requirements_of(in o);
+            expect(inout tally, found.any == 0, in "pure output requires nothing");
+            expect(inout tally, found.sources == 0, in "no source operations");
+        },
+        Option::None => expect(inout tally, false, in "pure output answered"),
+    }
+}
+
+const EMITS_DENIAL: Str = "denied by emits of macro pkg2#0 v3;";
+const CEILING_DENIAL: Str = "denied by ceiling of pkg0 v11;";
+
+// Own-package privileged calls, dependency effect operations, locally handled
+// effects and macro-constructed handlers all need `emits` and the caller's
+// ceiling, on the miss and again on every hit.
+fn privileged(
+    inout tally: Tally,
+    in name: Str,
+    in template: Str,
+    in code: Slice[u8],
+) eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    let world = scenario_world(in name);
+    let mut runner = open(in world);
+    let miss = under(
+        in world,
+        inout runner,
+        in code,
+        in template,
+        sink no_grants_given(),
+        sink net_grant(),
+        1,
+        inout tally,
+    );
+    match miss.try_get(0) {
+        Option::Some(o) => {
+            expect(inout tally, status_of(in o) == MISS, in "the first use misses");
+            expect(inout tally, verdict_code(in o) == AUTHORITY, in "emits are needed");
+            expect(inout tally, says(in o, in EMITS_DENIAL), in "the macro's emits deny");
+            expect(inout tally, !says(in o, in "ceiling of"), in "the ceiling allows");
+        },
+        Option::None => expect(inout tally, false, in "miss answered"),
+    }
+    let ceiling = under(
+        in world,
+        inout runner,
+        in code,
+        in template,
+        sink net_grant(),
+        sink no_grants_given(),
+        2,
+        inout tally,
+    );
+    match ceiling.try_get(0) {
+        Option::Some(o) => {
+            expect(inout tally, status_of(in o) == HIT, in "the second use hits");
+            expect(inout tally, says(in o, in CEILING_DENIAL), in "the ceiling denies");
+            expect(inout tally, !says(in o, in "emits of"), in "the macro's emits allow");
+        },
+        Option::None => expect(inout tally, false, in "ceiling answered"),
+    }
+    let both = under(
+        in world,
+        inout runner,
+        in code,
+        in template,
+        sink net_grant(),
+        sink net_grant(),
+        3,
+        inout tally,
+    );
+    match both.try_get(0) {
+        Option::Some(o) => {
+            expect(inout tally, status_of(in o) == HIT, in "the third use hits");
+            expect(inout tally, verdict_code(in o) == ACCEPTED, in "both grants accept");
+            let found = requirements_of(in o);
+            expect(inout tally, found.any > 0, in "the privilege is audited");
+        },
+        Option::None => expect(inout tally, false, in "both answered"),
+    }
+    let back = under(
+        in world,
+        inout runner,
+        in code,
+        in template,
+        sink no_grants_given(),
+        sink net_grant(),
+        4,
+        inout tally,
+    );
+    match back.try_get(0) {
+        Option::Some(o) => {
+            expect(inout tally, status_of(in o) == HIT, in "the fourth use hits");
+            expect(inout tally, verdict_code(in o) != ACCEPTED, in "no approval is reused");
+        },
+        Option::None => expect(inout tally, false, in "back answered"),
+    }
+    remove_world(in world);
+}
+
+// The outcome under a changed context that reuses the raw execution.
+fn changed(
+    inout tally: Tally,
+    inout runner: MacroRunner,
+    in request: MacroRequest,
+    in ctx: ApprovalContext,
+    in old: ChunkSeq[u8],
+    expected: u64,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let id = match context_id(in ctx) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    };
+    expect(inout tally, !equal(in id.as_slice(), in old.as_slice()), in "the context id changes");
+    match open_session(in ctx, 2) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let before = runner.executions;
+            let o = expand(inout s, inout runner, in request, in "", in "");
+            expect(inout tally, runner.executions == before, in "the raw execution is reused");
+            expect(inout tally, status_of(in o) == HIT, in "a changed context hits");
+            expect(
+                inout tally,
+                equal(in o.approval_context.as_slice(), in id.as_slice()),
+                in "the outcome names its context",
+            );
+            expect(inout tally, verdict_code(in o) == expected, in "the old approval is gone");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the changed context opens"),
+    }
+}
+
+// The declarations of `hash_into` outside its own package, removed.
+fn without_hash_declarations() -> ChunkSeq[GlobalDecl] {
+    let all = globals();
+    let mut r = ChunkSeq::new[GlobalDecl]();
+    for i in 0..all.len() {
+        match all.try_get(i) {
+            Option::Some(g) => {
+                let is_hash = g.def.package.index == HASH && g.def.item == 0;
+                if !is_hash || g.package.index == HASH {
+                    declare(inout r, g.package.index, in g.name.as_str(), g.def);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    r
+}
+
+// Changing registry, graph, environment or policy content under the same
+// version labels changes the approval context and the verdict, though the raw
+// execution is reused.
+fn same_label_changes(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "t", in "hash_into(1)");
+    let request = template_request(in code, in dir.as_slice());
+    let base = context(in request, sink no_grants_given(), sink no_grants_given());
+    let old = match context_id(in base) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    };
+    match open_session(in base, 1) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let o = expand(inout s, inout runner, in request, in "", in "");
+            expect(inout tally, verdict_code(in o) == ACCEPTED, in "the base context accepts");
+            expect(
+                inout tally,
+                equal(in o.approval_context.as_slice(), in old.as_slice()),
+                in "the session carries the context id",
+            );
+        },
+        Result::Err(_) => expect(inout tally, false, in "the base context opens"),
+    }
+    let mut connecting = context(in request, sink no_grants_given(), sink no_grants_given());
+    connecting.graph = connecting_graph();
+    changed(inout tally, inout runner, in request, in connecting, in old, AUTHORITY);
+
+    let mut hidden = context(in request, sink no_grants_given(), sink no_grants_given());
+    hidden.registry = registry(true);
+    // Declaring a now invisible global is refused at session start.
+    match open_session(in hidden, 3) {
+        Result::Err(e) => match e {
+            ContextError::CeGlobal(_, _) => expect(inout tally, true, in "the global is refused"),
+            _ => expect(inout tally, false, in "the global is refused"),
+        },
+        Result::Ok(_) => expect(inout tally, false, in "the global is refused"),
+    }
+    hidden.globals = without_hash_declarations();
+    changed(inout tally, inout runner, in request, in hidden, in old, HYGIENE);
+
+    // A ceiling or emits change matters for privileged output only.
+    let mut privileged = context(in request, sink net_grant(), sink net_grant());
+    privileged.graph = privileged_graph();
+    match open_session(in privileged, 4) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let o = expand(inout s, inout runner, in request, in "", in "");
+            expect(inout tally, verdict_code(in o) == ACCEPTED, in "the privilege is granted");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the privileged context opens"),
+    }
+    let privileged_id = match context_id(in privileged) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    };
+    let mut no_emits = context(in request, sink no_grants_given(), sink net_grant());
+    no_emits.graph = privileged_graph();
+    changed(
+        inout tally,
+        inout runner,
+        in request,
+        in no_emits,
+        in privileged_id,
+        AUTHORITY,
+    );
+    let mut no_ceiling = context(in request, sink net_grant(), sink no_grants_given());
+    no_ceiling.graph = privileged_graph();
+    changed(
+        inout tally,
+        inout runner,
+        in request,
+        in no_ceiling,
+        in privileged_id,
+        AUTHORITY,
+    );
+}
+
+fn expect_refused(
+    inout tally: Tally,
+    in o: MacroOutcome,
+    in label: Str,
+) eff [Ffi[StdFs]] {
+    expect(inout tally, verdict_code(in o) == UNBOUND_COMPONENT, in label);
+    let ran = status_of(in o) != NO_EXECUTION;
+    expect(inout tally, !ran && !has_expansion(in o), in "nothing is minted or run");
+}
+
+fn unbound_components(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "t", in "hash_into(1)");
+    let request = template_request(in code, in dir.as_slice());
+
+    // Bound to another entry of the same component.
+    let mut other_entry = context(in request, sink no_grants_given(), sink no_grants_given());
+    let mut renamed = copy_request(in request);
+    renamed.entry = text(in "echo");
+    other_entry.bindings.try_set(0, sink bound(derive_macro(), in renamed));
+    match open_session(in other_entry, 1) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let o = expand(inout s, inout runner, in request, in "", in "");
+            expect_refused(inout tally, in o, in "another entry is unbound");
+            expect(inout tally, says(in o, in "bound to "), in "the reason names the binding");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+
+    // Different component bytes under the bound macro.
+    let mut other = copy_request(in request);
+    append(inout other.component, in "vfr");
+    let ctx = context(in request, sink no_grants_given(), sink no_grants_given());
+    match open_session(in ctx, 2) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let o = expand(inout s, inout runner, in other, in "", in "");
+            expect_refused(inout tally, in o, in "other bytes are unbound");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+
+    // No binding at all.
+    let mut none = context(in request, sink no_grants_given(), sink no_grants_given());
+    none.bindings = ChunkSeq::new[MacroBinding]();
+    match open_session(in none, 3) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let o = expand(inout s, inout runner, in request, in "", in "");
+            expect_refused(inout tally, in o, in "no binding is unbound");
+            expect(
+                inout tally,
+                says(in o, in "no component is bound to this macro"),
+                in "the reason says so",
+            );
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+    expect(inout tally, runner.executions == 0, in "nothing executed");
+    expect(inout tally, records(in world) == 0, in "nothing recorded");
+}
+
+// The request is refused because an input is outside the chain's grants.
+fn refused_mount(in tried: Tried) -> bool {
+    match tried {
+        Tried::Refused(e) => match e.reason {
+            RequestReason::ReqMount => true,
+            _ => false,
+        },
+        Tried::Answered(_) => false,
+    }
+}
+
+fn plain_call() -> MacroCall {
+    call_at(
+        derive_macro(),
+        app_site(),
+        sink ChunkSeq::new[HostToken](),
+        sink ChunkSeq::new[HostToken](),
+    )
+}
+
+fn accepted_call(in tried: Tried) -> bool {
+    match tried {
+        Tried::Answered(o) => verdict_code(in o) == ACCEPTED,
+        Tried::Refused(_) => false,
+    }
+}
+
+// Approved mounts bind the host and the guest directory, even on a cache hit.
+fn mounts(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let first = template_dir(in world, in "first", in "hash_into(1)");
+    let second = template_dir(in world, in "second", in "hash_into(1)");
+    let request = template_request(in code, in first.as_slice());
+    let moved = template_request(in code, in second.as_slice());
+    let ctx = context(in request, sink no_grants_given(), sink no_grants_given());
+    // Identical contents make these the same raw execution; the approval
+    // still tells the two host directories apart.
+    let other = context(in moved, sink no_grants_given(), sink no_grants_given());
+    let mine = match context_id(in ctx) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    };
+    let theirs = match context_id(in other) {
+        Result::Ok(found) => found,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    };
+    expect(inout tally, !equal(in mine.as_slice(), in theirs.as_slice()), in "grants are identity");
+    match open_session(in ctx, 1) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let ok = try_call(inout s, inout runner, sink plain_call(), in request);
+            expect(inout tally, accepted_call(in ok), in "the granted mount is accepted");
+            let refused = try_call(inout s, inout runner, sink plain_call(), in moved);
+            expect(inout tally, refused_mount(in refused), in "another directory is refused");
+            let renamed = request_at(
+                in code,
+                in first.as_slice(),
+                in "/renamed",
+                in TEMPLATE_ARGUMENT,
+            );
+            let refused = try_call(inout s, inout runner, sink plain_call(), in renamed);
+            expect(inout tally, refused_mount(in refused), in "another guest path is refused");
+            let mut extra = copy_request(in request);
+            add_input(inout extra, in second.as_slice(), in "/extra");
+            let refused = try_call(inout s, inout runner, sink plain_call(), in extra);
+            expect(inout tally, refused_mount(in refused), in "an extra input is refused");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+    expect(inout tally, runner.executions == 1, in "refused mounts execute nothing");
+    expect(inout tally, records(in world) == 1, in "refused mounts record nothing");
+}
+
+fn link(in target: Slice[u8], in name: Slice[u8]) -> bool eff [Ffi[StdProcess]] {
+    let mut cmd = command("ln");
+    arg(inout cmd, in "-s");
+    arg_bytes(inout cmd, in target);
+    arg_bytes(inout cmd, in name);
+    match spawn(sink cmd) {
+        Result::Ok(child) => {
+            let mut running = child;
+            let waited = running.wait();
+            release(sink running);
+            match waited {
+                Result::Ok(status) => success(status),
+                Result::Err(_) => false,
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Retargeting an approved input's symbolic link does not transfer the grant.
+fn retargeted_link(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let first = template_dir(in world, in "first", in "hash_into(1)");
+    let second = template_dir(in world, in "second", in "hash_into(1)");
+    let declared = path(in world.base.as_slice(), in "declared");
+    expect(inout tally, link(in first.as_slice(), in declared.as_slice()), in "the link is made");
+    let request = template_request(in code, in declared.as_slice());
+    let ctx = context(in request, sink no_grants_given(), sink no_grants_given());
+    match open_session(in ctx, 1) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let ok = try_call(inout s, inout runner, sink plain_call(), in request);
+            expect(inout tally, accepted_call(in ok), in "the linked input is accepted");
+            match String::from_utf8(in declared.as_slice()) {
+                Option::Some(name) => remove_file(in name.as_str()),
+                Option::None => {},
+            }
+            expect(
+                inout tally,
+                link(in second.as_slice(), in declared.as_slice()),
+                in "the link is retargeted",
+            );
+            let refused = try_call(inout s, inout runner, sink plain_call(), in request);
+            expect(inout tally, refused_mount(in refused), in "the new target is refused");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+    expect(inout tally, runner.executions == 1, in "the retarget executes nothing");
+    expect(inout tally, records(in world) == 1, in "the retarget records nothing");
+}
+
+// A nested component cannot widen an ancestor's mount grant.
+fn nested_mounts(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let outer_dir = template_dir(in world, in "outer", in "hash_into(1)");
+    let inner_dir = template_dir(in world, in "inner", in "hash_into(2)");
+    let outer = template_request(in code, in outer_dir.as_slice());
+    let inner = template_request(in code, in inner_dir.as_slice());
+    let mut ctx = context(in outer, sink no_grants_given(), sink no_grants_given());
+    ctx.bindings.push(sink bound(other_macro(), in inner));
+    ctx.macro_policies.push(macro_policy(other_macro(), 1, sink no_grants_given()));
+    match open_session(in ctx, 1) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let parent = expand(inout s, inout runner, in outer, in "", in "");
+            let at_source = call_at(
+                other_macro(),
+                app_site(),
+                sink ChunkSeq::new[HostToken](),
+                sink ChunkSeq::new[HostToken](),
+            );
+            let direct = try_call(inout s, inout runner, sink at_source, in inner);
+            expect(inout tally, accepted_call(in direct), in "the inner macro runs at source");
+            let under_parent = call_at(
+                other_macro(),
+                InvocationSite::InExpansion(expansion_of(in parent)),
+                sink ChunkSeq::new[HostToken](),
+                sink ChunkSeq::new[HostToken](),
+            );
+            let nested = try_call(inout s, inout runner, sink under_parent, in inner);
+            expect(inout tally, refused_mount(in nested), in "the ancestor's grant bounds it");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+}
+
+fn forged_args(
+    in code: Slice[u8],
+    in dir: Slice[u8],
+    scope: u64,
+) -> MacroRequest {
+    let mut r = template_request(in code, in dir);
+    let mut claim = text(in "scopes=");
+    push_decimal(inout claim, scope);
+    match String::from_utf8(in claim.as_slice()) {
+        Option::Some(written) => add_arg(inout r, in written.as_str()),
+        Option::None => {},
+    }
+    add_arg(inout r, in FORGED_SPAN_ARGUMENT);
+    r
+}
+
+fn scope_of(inout s: ForgeSession) -> @vesper/forge::identity::ScopeId {
+    match s.module_scope(package(APP)) {
+        Result::Ok(found) => found,
+        Result::Err(_) => @vesper/forge::identity::ScopeId { session: 0, index: 0 },
+    }
+}
+
+// The guest stamps the caller's module scope index, a caller span and claims
+// on its output. None of it captures, exempts or authenticates, on the miss
+// or on the hit.
+fn forged_scopes(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "t", in "x");
+    for round in 0..2 {
+        let plain = template_request(in code, in dir.as_slice());
+        let ctx = context(in plain, sink no_grants_given(), sink no_grants_given());
+        match open_session(in ctx, round +% 1) {
+            Result::Ok(found) => {
+                let mut s = found;
+                // The caller's module scope has the same index in both
+                // sessions, so the request and key repeat and the second run
+                // hits.
+                let scope = scope_of(inout s);
+                let request = forged_args(in code, in dir.as_slice(), scope.index);
+                let o = expand(inout s, inout runner, in request, in "", in "let x = 1;");
+                let status = if round == 0 { MISS } else { HIT };
+                expect(inout tally, status_of(in o) == status, in "miss then hit");
+                expect(inout tally, says(in o, in "`x` is unbound"), in "no capture");
+            },
+            Result::Err(_) => expect(inout tally, false, in "the context opens"),
+        }
+    }
+    // Accepted output keeps the forged span only as display data.
+    let dir = template_dir(in world, in "t2", in "hash_into(1)");
+    let plain = template_request(in code, in dir.as_slice());
+    let ctx = context(in plain, sink no_grants_given(), sink no_grants_given());
+    match open_session(in ctx, 5) {
+        Result::Ok(found) => {
+            let mut s = found;
+            let scope = scope_of(inout s);
+            expect(inout tally, scope.index == 0, in "the caller scope is the first");
+            let request = forged_args(in code, in dir.as_slice(), 0);
+            let o = expand(inout s, inout runner, in request, in "", in "");
+            let id = expansion_of(in o);
+            match o.verdict {
+                SessionVerdict::VerdictAccepted(a) => {
+                    let mut scoped = false;
+                    let mut originated = true;
+                    let mut spanned = true;
+                    for t in a.tokens {
+                        if t.scopes.contains(scope) {
+                            scoped = true;
+                        }
+                        if !origin_eq(t.origin, Origin::Expansion(id)) {
+                            originated = false;
+                        }
+                        match t.reported_span {
+                            Option::Some(span) => {
+                                if span.file != FORGED_SPAN_FILE
+                                    || span.start != FORGED_SPAN_START
+                                    || span.end != FORGED_SPAN_END
+                                {
+                                    spanned = false;
+                                }
+                            },
+                            Option::None => spanned = false,
+                        }
+                    }
+                    expect(inout tally, a.tokens.len() > 0, in "tokens came out");
+                    expect(inout tally, !scoped, in "the forged scope is dropped");
+                    expect(inout tally, originated, in "the macro originates every token");
+                    expect(inout tally, spanned, in "the span is display data");
+                },
+                SessionVerdict::VerdictRejected(_) => expect(
+                    inout tally,
+                    false,
+                    in "pure output accepted",
+                ),
+            }
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+}
+
+// A guest's claimed definition is validated against the current registry, on
+// the miss and on the hit.
+fn forged_claim(
+    inout tally: Tally,
+    in template: Str,
+    ok: bool,
+    in code: Slice[u8],
+) eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    let world = scenario_world(in "claim");
+    let mut runner = open(in world);
+    for round in 0..2 {
+        let outcomes = under(
+            in world,
+            inout runner,
+            in code,
+            in template,
+            sink no_grants_given(),
+            sink no_grants_given(),
+            round +% 1,
+            inout tally,
+        );
+        match outcomes.try_get(0) {
+            Option::Some(o) => {
+                let expected = if ok { ACCEPTED } else { HYGIENE };
+                expect(inout tally, verdict_code(in o) == expected, in template);
+                let status = if round == 0 { MISS } else { HIT };
+                expect(inout tally, status_of(in o) == status, in "claims are rechecked");
+            },
+            Option::None => expect(inout tally, false, in "claim answered"),
+        }
+    }
+    remove_world(in world);
+}
+
+// Echoed caller tokens are the macro's emission.
+fn echoed_tokens(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "t", in "$input");
+    let mut request = new_request(in code, RunKind::RunDerive, in TEMPLATE_ENTRY);
+    add_arg(inout request, in TEMPLATE_ARGUMENT);
+    add_input(inout request, in dir.as_slice(), in TEMPLATE_GUEST);
+    let ctx = context(in request, sink no_grants_given(), sink net_grant());
+    match open_session(in ctx, 1) {
+        Result::Ok(found) => {
+            let mut s = found;
+            // The caller may call `connect` itself, but the echoed call is
+            // the macro's emission and the macro has no emits grant.
+            let o = expand(inout s, inout runner, in request, in "connect()", in "");
+            expect(inout tally, says(in o, in EMITS_DENIAL), in "the echo needs emits");
+            // A caller-local name echoed back cannot capture the binding.
+            let o = expand(inout s, inout runner, in request, in "y", in "let y = 1;");
+            expect(inout tally, says(in o, in "`y` is unbound"), in "the echo captures nothing");
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+}
+
+fn foreign_tokens(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "t", in "hash_into(1)");
+    let request = template_request(in code, in dir.as_slice());
+    let ctx = context(in request, sink no_grants_given(), sink no_grants_given());
+    let old = open_session(in ctx, 1);
+    let new = open_session(in ctx, 2);
+    match old {
+        Result::Ok(first) => match new {
+            Result::Ok(second) => {
+                let mut older = first;
+                let mut s = second;
+                let foreign = lexed(inout older, in "1");
+                let call = call_at(
+                    derive_macro(),
+                    app_site(),
+                    sink foreign,
+                    sink ChunkSeq::new[HostToken](),
+                );
+                let o = expand_macro(
+                    inout s,
+                    inout runner,
+                    sink call,
+                    in request,
+                    default_exec_options(),
+                );
+                expect(inout tally, says(in o, in "FORGE-H002 "), in "a foreign scope is refused");
+                expect(inout tally, runner.executions == 0, in "nothing ran");
+            },
+            Result::Err(_) => expect(inout tally, false, in "the context opens"),
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+}
+
+// A rejected expansion still caches its raw execution, and nothing
+// approval-shaped is stored.
+fn rejected_still_cached(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let outcomes = under(
+        in world,
+        inout runner,
+        in code,
+        in "nowhere()",
+        sink no_grants_given(),
+        sink no_grants_given(),
+        1,
+        inout tally,
+    );
+    match outcomes.try_get(0) {
+        Option::Some(o) => {
+            expect(inout tally, says(in o, in "`nowhere` is unbound"), in "the name is unbound");
+            expect(inout tally, records(in world) == 1, in "the raw execution is reusable");
+            match o.execution {
+                Option::Some(x) => {
+                    let record = read_blob(in world.store.as_slice(), in x.raw_output.as_slice());
+                    let bytes = record.as_slice();
+                    expect(inout tally, contains(in bytes, in "VFRX".as_bytes()), in "a record");
+                    expect(
+                        inout tally,
+                        !contains(in bytes, in "session".as_bytes())
+                            && !contains(in bytes, in "expansion".as_bytes())
+                            && !contains(in bytes, in "graph-v1".as_bytes())
+                            && !contains(in bytes, in "audit".as_bytes()),
+                        in "no approval state in the record",
+                    );
+                },
+                Option::None => expect(inout tally, false, in "an execution"),
+            }
+        },
+        Option::None => expect(inout tally, false, in "rejected answered"),
+    }
+}
+
+// The texts of an accepted expansion's tokens joined by spaces.
+fn texts(in s: ForgeSession, in o: MacroOutcome) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(a) => {
+            for t in a.tokens.as_slice() {
+                if r.len() > 0 {
+                    append(inout r, in " ");
+                }
+                let spelled = s.host.text(t.text);
+                append(inout r, in spelled.as_str());
+            }
+        },
+        SessionVerdict::VerdictRejected(_) => {},
+    }
+    r
+}
+
+fn audit_session(in o: MacroOutcome) -> u64 {
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(a) => a.accepted.audit.session,
+        SessionVerdict::VerdictRejected(_) => 0,
+    }
+}
+
+// Whether every scope of every token is of `session`.
+fn scoped_to(in o: MacroOutcome, session: u64) -> bool {
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(a) => {
+            for t in a.tokens.as_slice() {
+                for scope in t.scopes.scopes.as_slice() {
+                    if scope.session != session {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
+        SessionVerdict::VerdictRejected(_) => false,
+    }
+}
+
+fn first_token_scopes(in o: MacroOutcome) -> ChunkSeq[u64] {
+    let mut r = ChunkSeq::new[u64]();
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(a) => match a.tokens.try_get(0) {
+            Option::Some(t) => {
+                for scope in t.scopes.scopes.as_slice() {
+                    r.push(scope.index);
+                }
+            },
+            Option::None => {},
+        },
+        SessionVerdict::VerdictRejected(_) => {},
+    }
+    r
+}
+
+fn same_words(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn refuses_old_scope(in s: ForgeSession, in o: MacroOutcome) -> bool {
+    match o.verdict {
+        SessionVerdict::VerdictAccepted(a) => match a.tokens.try_get(0) {
+            Option::Some(t) => match s.host.validate_token(in t) {
+                Result::Err(e) => {
+                    let message = error_message(in e);
+                    contains(in message.as_bytes(), in "FORGE-H002 ".as_bytes())
+                },
+                Result::Ok(_) => false,
+            },
+            Option::None => false,
+        },
+        SessionVerdict::VerdictRejected(_) => false,
+    }
+}
+
+// A hit replays the recorded execution without running the guest.
+fn reused_execution(
+    inout tally: Tally,
+    in first: MacroOutcome,
+    in second: MacroOutcome,
+) eff [Ffi[StdFs]] {
+    match first.execution {
+        Option::Some(x) => match second.execution {
+            Option::Some(y) => {
+                expect(inout tally, x.executed && x.newly_recorded, in "recorded");
+                expect(inout tally, !y.executed && !y.newly_recorded, in "reused");
+                expect(inout tally, x.fuel_consumed > 0, in "fuel is metered");
+                expect(
+                    inout tally,
+                    x.fuel_consumed == y.fuel_consumed,
+                    in "the same fuel",
+                );
+                expect(
+                    inout tally,
+                    equal(in x.key.as_slice(), in y.key.as_slice())
+                        && equal(
+                            in x.raw_output.as_slice(),
+                            in y.raw_output.as_slice(),
+                        ),
+                    in "the same record",
+                );
+                let mut noted = false;
+                for d in x.diagnostics {
+                    if contains(in d.message.as_slice(), in "tokens".as_bytes()) {
+                        noted = true;
+                    }
+                }
+                expect(inout tally, noted, in "the guest's note");
+            },
+            Option::None => expect(inout tally, false, in "a second execution"),
+        },
+        Option::None => expect(inout tally, false, in "a first execution"),
+    }
+}
+
+// A hit is equivalent to a miss, but approved afresh by every session with
+// identities that session mints.
+fn miss_then_hit(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "pure", in "{ let y = hash_into($input); y }");
+    let request = template_request(in code, in dir.as_slice());
+    let ctx = context(in request, sink no_grants_given(), sink no_grants_given());
+    let a = open_session(in ctx, 1);
+    let b = open_session(in ctx, 2);
+    match a {
+        Result::Ok(first_session) => match b {
+            Result::Ok(second_session) => {
+                let mut left = first_session;
+                let mut right = second_session;
+                let first = expand(inout left, inout runner, in request, in "1", in "");
+                expect(inout tally, status_of(in first) == MISS, in "a miss");
+                expect(inout tally, runner.executions == 1, in "one execution");
+                let second = expand(inout right, inout runner, in request, in "1", in "");
+                expect(inout tally, status_of(in second) == HIT, in "a hit");
+                expect(inout tally, runner.executions == 1, in "the hit executes nothing");
+                reused_execution(inout tally, in first, in second);
+                let spelled = texts(in left, in first);
+                let again = texts(in right, in second);
+                expect(
+                    inout tally,
+                    equal(in spelled.as_slice(), in "{ let y = hash_into ( 1 ) ; y }".as_bytes()),
+                    in "the expansion's text",
+                );
+                expect(
+                    inout tally,
+                    equal(in spelled.as_slice(), in again.as_slice()),
+                    in "equivalent expansions",
+                );
+                expect(
+                    inout tally,
+                    equal(
+                        in first.approval_context.as_slice(),
+                        in second.approval_context.as_slice(),
+                    ),
+                    in "one context",
+                );
+                expect(inout tally, audit_session(in first) == 1, in "the first audit");
+                expect(inout tally, audit_session(in second) == 2, in "the second audit");
+                expect(inout tally, expansion_of(in first).session == 1, in "the first expansion");
+                expect(
+                    inout tally,
+                    expansion_of(in second).session == 2,
+                    in "the second expansion",
+                );
+                expect(inout tally, scoped_to(in second, 2), in "scopes of its own session");
+                expect(inout tally, refuses_old_scope(in right, in first), in "old scopes foreign");
+                let third = expand(inout right, inout runner, in request, in "1", in "");
+                expect(inout tally, status_of(in third) == HIT, in "a third use hits");
+                expect(
+                    inout tally,
+                    expansion_of(in third).index != expansion_of(in second).index,
+                    in "distinct expansions",
+                );
+                let before = first_token_scopes(in second);
+                let after = first_token_scopes(in third);
+                expect(inout tally, !same_words(in before, in after), in "distinct scopes");
+            },
+            Result::Err(_) => expect(inout tally, false, in "the context opens"),
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+}
+
+fn private_macro() -> @vesper/forge::registry::DefId {
+    def_id(DERIVE, PRIVATE_MACRO_ITEM)
+}
+
+fn outer_context(
+    in outer: MacroRequest,
+    sink emits: ChunkSeq[AuthorityGrant],
+    sink ceiling: ChunkSeq[AuthorityGrant],
+) -> ApprovalContext eff [Ffi[StdFs], Ffi[Blake3], Fail[IoError]] {
+    let mut ctx = context(in outer, sink emits, sink ceiling);
+    let _ = ctx.registry.add_definition(
+        def_info(
+            private_macro(),
+            in "@vesper-wire/derive::private",
+            DefKind::Macro,
+            Visibility::PackageOnly,
+        ),
+    );
+    ctx.bindings.push(sink bound(private_macro(), in outer));
+    ctx.macro_policies.push(macro_policy(private_macro(), 1, sink no_grants_given()));
+    ctx
+}
+
+fn private_call(site: InvocationSite) -> MacroCall {
+    call_at(
+        private_macro(),
+        site,
+        sink ChunkSeq::new[HostToken](),
+        sink ChunkSeq::new[HostToken](),
+    )
+}
+
+// Whether the call was rejected before anything was minted or run.
+fn blocked(in tried: Tried) -> bool {
+    match tried {
+        Tried::Answered(o) =>
+            verdict_code(in o) != ACCEPTED
+                && status_of(in o) == NO_EXECUTION
+                && !has_expansion(in o),
+        Tried::Refused(_) => false,
+    }
+}
+
+// Only an approved expansion can delegate to a private child macro.
+fn private_child(
+    inout tally: Tally,
+    in world: World,
+    in code: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let dir = template_dir(in world, in "outer", in "connect()");
+    let inner_file = path(in dir.as_slice(), in "inner.vsp");
+    write_path(in inner_file.as_slice(), in "hash_into(1)".as_bytes());
+    let outer = template_request(in code, in dir.as_slice());
+    let inner = request_at(in code, in dir.as_slice(), in TEMPLATE_GUEST, in INNER_ARGUMENT);
+    let strict = outer_context(in outer, sink no_grants_given(), sink no_grants_given());
+    let loose = outer_context(in outer, sink net_grant(), sink net_grant());
+    let denied = open_session(in strict, 1);
+    let allowed = open_session(in loose, 2);
+    match denied {
+        Result::Ok(first_session) => match allowed {
+            Result::Ok(second_session) => {
+                let mut s = first_session;
+                let mut t = second_session;
+                // Application code has no direct access to this macro.
+                let direct = try_call(
+                    inout s,
+                    inout runner,
+                    sink private_call(app_site()),
+                    in inner
+                );
+                expect(inout tally, blocked(in direct), in "no direct access");
+                for round in 0..2 {
+                    let parent = expand(inout s, inout runner, in outer, in "", in "");
+                    let status = if round == 0 { MISS } else { HIT };
+                    expect(inout tally, status_of(in parent) == status, in "miss then hit");
+                    expect(inout tally, verdict_code(in parent) == AUTHORITY, in "a denied parent");
+                    let site = InvocationSite::InExpansion(expansion_of(in parent));
+                    let nested = try_call(inout s, inout runner, sink private_call(site), in inner);
+                    expect(inout tally, blocked(in nested), in "a denied parent cannot delegate");
+                    match nested {
+                        Tried::Answered(o) => expect(
+                            inout tally,
+                            says(in o, in "FORGE-H008 "),
+                            in "the parent has not finished",
+                        ),
+                        Tried::Refused(_) => expect(inout tally, false, in "a verdict"),
+                    }
+                    expect(inout tally, runner.executions == 1, in "nothing else ran");
+                    expect(inout tally, records(in world) == 1, in "one record");
+                }
+                // With both policies permitting the parent, its cache hit can
+                // delegate to the private macro and read the declared input.
+                let parent = expand(inout t, inout runner, in outer, in "", in "");
+                expect(inout tally, verdict_code(in parent) == ACCEPTED, in "a permitted parent");
+                expect(inout tally, status_of(in parent) == HIT, in "from the cache");
+                let site = InvocationSite::InExpansion(expansion_of(in parent));
+                let nested = try_call(inout t, inout runner, sink private_call(site), in inner);
+                expect(inout tally, accepted_call(in nested), in "it can delegate");
+                expect(inout tally, runner.executions == 2, in "the child ran");
+                // A warm child cache cannot be consulted through a rejected
+                // parent.
+                let bad = expand(inout s, inout runner, in outer, in "", in "");
+                let site = InvocationSite::InExpansion(expansion_of(in bad));
+                let through = try_call(inout s, inout runner, sink private_call(site), in inner);
+                expect(inout tally, blocked(in through), in "no cached bypass");
+                let template = path(in dir.as_slice(), in "t.vsp");
+                write_path(in template.as_slice(), in "unresolved()".as_bytes());
+                let unresolved = expand(inout t, inout runner, in outer, in "", in "");
+                expect(inout tally, verdict_code(in unresolved) == HYGIENE, in "unresolved");
+                let site = InvocationSite::InExpansion(expansion_of(in unresolved));
+                let after = try_call(inout t, inout runner, sink private_call(site), in inner);
+                expect(inout tally, blocked(in after), in "unresolved output cannot delegate");
+            },
+            Result::Err(_) => expect(inout tally, false, in "the context opens"),
+        },
+        Result::Err(_) => expect(inout tally, false, in "the context opens"),
+    }
+}
+
+fn scenario(
+    inout tally: Tally,
+    in name: Str,
+    which: u64,
+) eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    let world = scenario_world(in name);
+    let code = component(in world);
+    let bytes = code.as_slice();
+    if which == 0 {
+        pure_output(inout tally, in world, in bytes);
+    } else if which == 1 {
+        same_label_changes(inout tally, in world, in bytes);
+    } else if which == 2 {
+        unbound_components(inout tally, in world, in bytes);
+    } else if which == 3 {
+        mounts(inout tally, in world, in bytes);
+    } else if which == 4 {
+        retargeted_link(inout tally, in world, in bytes);
+    } else if which == 5 {
+        nested_mounts(inout tally, in world, in bytes);
+    } else if which == 6 {
+        forged_scopes(inout tally, in world, in bytes);
+    } else if which == 7 {
+        echoed_tokens(inout tally, in world, in bytes);
+    } else if which == 8 {
+        foreign_tokens(inout tally, in world, in bytes);
+    } else if which == 9 {
+        rejected_still_cached(inout tally, in world, in bytes);
+    } else if which == 10 {
+        miss_then_hit(inout tally, in world, in bytes);
+    } else {
+        private_child(inout tally, in world, in bytes);
+    }
+    remove_world(in world);
+}
+
+// Runs every flat session scenario, each in its own world.
+pub fn flat_scenarios(
+    inout tally: Tally,
+) eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Fail[IoError],
+    Fail[RunnerError]
+] {
+    scenario(inout tally, in "pure", 0);
+    scenario(inout tally, in "labels", 1);
+    scenario(inout tally, in "unbound", 2);
+    scenario(inout tally, in "mounts", 3);
+    scenario(inout tally, in "link", 4);
+    scenario(inout tally, in "nested", 5);
+    scenario(inout tally, in "forged", 6);
+    scenario(inout tally, in "echo", 7);
+    scenario(inout tally, in "foreign", 8);
+    scenario(inout tally, in "rejected", 9);
+    scenario(inout tally, in "hit", 10);
+    scenario(inout tally, in "private", 11);
+    let probe = scenario_world(in "component");
+    let code = component(in probe);
+    let bytes = code.as_slice();
+    privileged(inout tally, in "own-call", in "phone_home()", in bytes);
+    privileged(inout tally, in "effect-op", in "connect()", in bytes);
+    privileged(inout tally, in "handled", in "quiet()", in bytes);
+    privileged(inout tally, in "handler", in "handle Net with tcp_handler { 1 }", in bytes);
+    // A correct claim on a public dependency definition, a printed name that
+    // does not match, a private definition, a package that is not a
+    // dependency and an unknown definition.
+    forged_claim(inout tally, in "$claim:1:0 @vesper-wire/hash::hash_into ( 1 )", true, in bytes);
+    forged_claim(inout tally, in "$claim:3:0 @vesper-wire/hash::hash_into ( 1 )", false, in bytes);
+    forged_claim(inout tally, in "$claim:5:9 @util/misc::private ( )", false, in bytes);
+    forged_claim(inout tally, in "$claim:6:0 other::f ( )", false, in bytes);
+    forged_claim(inout tally, in "$claim:3:77 @std/net::ghost ( )", false, in bytes);
+    remove_world(in probe);
+}

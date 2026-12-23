@@ -1,0 +1,95 @@
+// The typed Expr parser with its budget charges: the outcome, the tree in
+// post-order, and the work and metadata left over.
+use @vesper/forge::typed_budget::{TypedBudget, TypedLimits, hard_typed_limits};
+use @vesper/forge::typed_parse::{Status, typed_parse};
+use self::table::{NEWLINE, Piece, field, numbers, split, word};
+use self::tokens::tokens;
+
+const CASES: Str = include_str("data/parse.golden");
+const CASE_COUNT: u64 = 2551;
+// Bytes the parser reserves from the metadata budget per tuple element, and
+// the bytes of work charged per value moved when a tuple's vector grows.
+const TUPLE_ELEMENT_BYTES: u64 = 288;
+const TUPLE_NODE_BYTES: u64 = 56;
+// Tokens are rows of this many words.
+const TOKEN_WORDS: u64 = 4;
+// The parser's answer: its head, then the tree.
+const ANSWER_HEAD: u64 = 3;
+// The words of a case's head.
+const MAX_DEPTH: u64 = 0;
+const WORK: u64 = 1;
+const METADATA: u64 = 2;
+const USED: u64 = 3;
+const STATUS: u64 = 4;
+const REMAINING: u64 = 5;
+const METADATA_USED: u64 = 6;
+
+fn parse_case(in text: Slice[u8], line: Piece) -> bool {
+    let head = numbers(in text, field(in text, line, 0));
+    let tree = numbers(in text, field(in text, line, 1));
+    let list = tokens(in text, field(in text, line, 2));
+    let mut limits = hard_typed_limits();
+    limits.max_depth = word(in head, MAX_DEPTH);
+    limits.max_work = word(in head, WORK);
+    limits.max_metadata_bytes = word(in head, METADATA);
+    let mut budget = TypedBudget {
+        limits,
+        remaining: word(in head, WORK),
+        metadata_used: word(in head, USED),
+        scopes_used: 0,
+    };
+    let mut answer = ChunkSeq::new[u64]();
+    let mut status: u64 = Status::Work;
+    match budget.parse_charge(list.words.len() / TOKEN_WORDS) {
+        Result::Ok(_) => {
+            answer = typed_parse(
+                in list.words.as_slice(),
+                in list.text.as_slice(),
+                limits.max_depth,
+                budget.remaining,
+                budget.metadata_used,
+                limits.max_metadata_bytes,
+                TUPLE_ELEMENT_BYTES,
+                TUPLE_NODE_BYTES,
+            );
+            status = word(in answer, 0);
+            budget.remaining = word(in answer, 1);
+            budget.metadata_used = word(in answer, 2);
+        },
+        Result::Err(_) => {},
+    }
+    if status != word(in head, STATUS) || budget.remaining != word(in head, REMAINING) {
+        return false;
+    }
+    if budget.metadata_used != word(in head, METADATA_USED) {
+        return false;
+    }
+    if status != Status::Ok {
+        return true;
+    }
+    if answer.len() != ANSWER_HEAD +% tree.len() {
+        return false;
+    }
+    for at in 0..tree.len() {
+        if word(in answer, ANSWER_HEAD +% at) != word(in tree, at) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn parse_cases() -> bool {
+    let text = CASES.as_bytes();
+    let lines = split(in text, Piece { start: 0, end: text.len() }, NEWLINE);
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(line) => {
+                if !parse_case(in text, line) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    lines.len() == CASE_COUNT
+}

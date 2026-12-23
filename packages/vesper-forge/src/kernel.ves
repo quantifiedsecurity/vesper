@@ -1,0 +1,105 @@
+// The entry points of the parser and resolver kernels over flat word
+// tables (parse.ves, resolve.ves).
+use self::parse::{Parser, delimiters, expr, parser_new};
+use @vesper/forge-kernels::resolve::{parameters, resolver_new, term};
+use @vesper/forge-kernels::util::{Code, Out, Row, Token, W, Want};
+
+// The header of `parse_words`'s result: error, e1, e2, paths, path words.
+pub const PARSE_HEADER: u64 = 5;
+
+// Checks the delimiters of, then parses, `n` tokens given as rows of
+// (kind, text start, text len) over `text`. The result is
+//   [error, e1, e2, paths, path words, paths.., term..]
+// where error is 0, 1 (nesting depth), 2 (unbalanced at e1) or 3 (parse
+// error at token e1 expecting e2). The paths are every finished path in
+// creation order, as [n, token..]; on success the term follows in
+// post-order: [1, path] Ref, [2, token] Lit, [3, binder] Let (after its
+// value and body), [4, open, close, nargs] Call (after its callee and
+// arguments), [5, keyword, effect path, handler path] Handle (after its
+// body), [6, n] Block (after its items).
+pub fn parse_words(in toks: Slice[u64], in text: Slice[u8], max_depth: u64) -> ChunkSeq[u64] {
+    let n = toks.len() / Row::Words;
+    let mut p = parser_new(n, max_depth);
+    let mut at: u64 = 0;
+    let e = delimiters(in toks, 0, n, Row::Words, max_depth, inout at, inout p.term);
+    if e != 0 {
+        let mut r#out = ChunkSeq::with_capacity[u64](PARSE_HEADER);
+        r#out.push(e);
+        r#out.push(at);
+        r#out.push(0);
+        r#out.push(0);
+        r#out.push(0);
+        return r#out;
+    }
+    expr(in toks, in text, inout p);
+    if p.err == 0 && p.pos != n {
+        p.err = Code::Parse;
+        p.e1 = p.pos;
+        p.e2 = Want::End;
+    }
+    let mut r#out = ChunkSeq::with_capacity[u64]((p.paths.len() +% p.term.len()) +% PARSE_HEADER);
+    r#out.push(p.err);
+    r#out.push(p.e1);
+    r#out.push(p.e2);
+    r#out.push(p.npaths);
+    r#out.push(p.paths.len());
+    r#out.extend(in p.paths.as_slice());
+    if p.err == 0 {
+        r#out.extend(in p.term.as_slice());
+    }
+    r#out
+}
+
+// Checks the delimiters of, then resolves, the fragment in `w` against the
+// host's table `g` (layouts in resolve.ves). The result is
+//   [error, scopes minted, binders minted, e1, e2, e3, e4, n, records..,
+//    extra..]
+// where the records (only meaningful on success) are, in creation order,
+//   [1, id, token, n, scope..] a binder,
+//   [2, token, symbol, tag, a, b, pre-resolved] a reference,
+//   [3, kind, a, b, c, d, token, n, origin..] an operation,
+// and `extra`, the last n words, holds the ambiguous candidates as
+// (tag, a, b) triples.
+pub fn resolve_words(
+    in w: Slice[u64],
+    in text: Slice[u8],
+    in g: Slice[u64],
+    in gt: Slice[u8],
+) -> ChunkSeq[u64] {
+    let mut r = resolver_new(in w);
+    let mut at: u64 = 0;
+    let e = delimiters(
+        in w,
+        (w.try_get(W::TokenBase)).unwrap_or(0),
+        (w.try_get(W::Tokens)).unwrap_or(0),
+        Token::Words,
+        (w.try_get(W::MaxDepth)).unwrap_or(0),
+        inout at,
+        inout r.tmp,
+    );
+    if e != 0 {
+        r.err = e;
+        r.e1 = at;
+    } else {
+        let scope0 = r.next_scope;
+        let ctx_len = parameters(in w, inout r);
+        if r.err == 0 {
+            let root = (w.try_get(W::Term)).unwrap_or(0);
+            let end = term(in w, in text, in g, in gt, inout r, root, ctx_len);
+        }
+        r.r#out.try_set(Out::Scopes, r.next_scope -% scope0);
+        r.r#out.try_set(Out::Binders, r.next_binder -% r.first_binder);
+    }
+    r.r#out.try_set(Out::Error, r.err);
+    r.r#out.try_set(Out::E1, r.e1);
+    r.r#out.try_set(Out::E2, r.e2);
+    r.r#out.try_set(Out::E3, r.e3);
+    r.r#out.try_set(Out::E4, r.e4);
+    if r.err != 0 {
+        r.r#out.try_set(Out::Extra, r.ext.len());
+        r.r#out.extend(in r.ext.as_slice());
+    }
+    let mut r#out = ChunkSeq::new[u64]();
+    swap(inout r#out, inout r.r#out);
+    r#out
+}

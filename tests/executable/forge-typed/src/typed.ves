@@ -1,0 +1,690 @@
+// Checks 1-99: typed quotations. Inputs from source ranges, templates,
+// expansion, refusals and body resolution.
+use @vesper/forge::host::{HygieneHost, ExpansionStatus, InvocationSite};
+use @vesper/forge::identity::{ExpansionId, Resolution};
+use @vesper/forge::resolution::{ResolvedFragment};
+use @vesper/forge::token::{Origin, TokenKind, generated_ident, quotation_new, with_def};
+use @vesper/forge::typed_budget::{TypedLimits, default_typed_limits, limits_valid};
+use @vesper/forge::typed_body::{Replacement, ResolvedBody, resolve_expr_body};
+use @vesper/forge::typed_quote::{
+    ExpandedExpr,
+    ExprInput,
+    ExprQuoteItem,
+    abandon_expr,
+    expr_quotation,
+};
+use @vesper/forge::typed_shape::{ShapeKind, ShapeNode, ShapeTree};
+use @vesper/forge::typed_source::{ExprSource, SourceRange, TokenProvenance};
+use self::harness::{Checks, NOWHERE, check, is_global, local_token, says};
+use self::typed_world::{
+    Expansion,
+    NOT_FOUND,
+    around_slot,
+    begin_typed,
+    budget,
+    budget_of,
+    expand_typed,
+    fault,
+    finish_typed,
+    import,
+    input_of,
+    items_of,
+    keep_macro,
+    helper_function,
+    message_of,
+    no_inputs,
+    no_items,
+    part_of,
+    pkg_id,
+    push_items,
+    push_slot,
+    range_at,
+    slot_only,
+    take_input,
+    typed_host,
+    typed_host_of,
+    whole,
+};
+
+const OTHER_TYPED_SESSION: u64 = 10;
+
+fn closed(inout h: HygieneHost, index: u64, session: u64) -> bool {
+    let q = quotation_new();
+    let id = ExpansionId { session, index };
+    match h.finish_quotation(id, in q) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+fn first_output(sink e: Expansion) -> ChunkSeq[ExpandedExpr] {
+    let Expansion { message, index, outputs } = e;
+    outputs
+}
+
+// The resolved body of all of `source`, or the refusal.
+struct Body {
+    message: String,
+    bodies: ChunkSeq[ResolvedBody],
+}
+
+fn body_of(
+    inout h: HygieneHost,
+    in sources: ChunkSeq[ExprSource],
+    span: SourceRange,
+    sink replacements: ChunkSeq[Replacement],
+) -> Body {
+    let mut bodies = ChunkSeq::new[ResolvedBody]();
+    let mut b = budget();
+    let message = match sources.try_get(0) {
+        Option::Some(source) =>
+            match resolve_expr_body(
+                inout h,
+                in source,
+                span,
+                sink replacements,
+                inout b,
+            )
+        {
+            Result::Ok(found) => {
+                bodies.push(sink found);
+                String::new()
+            },
+            Result::Err(e) => fault(sink e),
+        },
+        Option::None => message_of(in "no source"),
+    };
+    Body { message, bodies }
+}
+
+fn no_replacements() -> ChunkSeq[Replacement] {
+    ChunkSeq::new[Replacement]()
+}
+
+fn replacing(span: SourceRange, sink outputs: ChunkSeq[ExpandedExpr]) -> ChunkSeq[Replacement] {
+    let mut r = no_replacements();
+    let mut produced = outputs;
+    match produced.pop() {
+        Option::Some(expanded) => r.push(Replacement { span, expanded }),
+        Option::None => {},
+    }
+    r
+}
+
+fn is_source(origin: Origin) -> bool {
+    match origin {
+        Origin::Source(_) => true,
+        Origin::Expansion(_) => false,
+    }
+}
+
+// The reference of `f` at position `at` in the fragment's reference list
+// resolves to the binder at position `binder`.
+fn refers(in f: ResolvedFragment, at: u64, binder: u64) -> bool {
+    let id = match f.binders.try_get(binder) {
+        Option::Some(found) => found.id.index,
+        Option::None => return false,
+    };
+    match f.references.try_get(at) {
+        Option::Some(reference) => match reference.resolution {
+            Resolution::Local(found) => found.index == id,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+// A caller's local reaches its own binder through a generated binder of the
+// same name.
+fn whole_body(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let text = "// 🦀\r\nfn main()->u64{let x=42;keep!(x)}";
+    let sources = import(inout h, in text, inout b);
+    check(inout c, 1, sources.len() == 1);
+    let argument = part_of(in text, "x)").start;
+    let mut inputs = no_inputs();
+    let refused = take_input(inout h, in sources, range_at(argument, 1), inout inputs, inout b);
+    says(inout c, 2, in refused, "");
+    let taken = match inputs.try_get(0) {
+        Option::Some(input) => match input.provenance.try_get(0) {
+            Option::Some(found) => match found {
+                TokenProvenance::SourceText(span) =>
+                    span.start == argument && span.end == argument +% 1,
+                _ => false,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    };
+    check(inout c, 3, taken);
+    let mut items = items_of("{let x=1;");
+    push_slot(inout items, 0);
+    push_items(inout items, "}");
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, 4, in done.message, "");
+    let outputs = first_output(sink done);
+    let body = part_of(in text, "{let x=42;keep!(x)}");
+    let replacements = replacing(part_of(in text, "keep!(x)"), sink outputs);
+    let found = body_of(inout h, in sources, body, sink replacements);
+    says(inout c, 5, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(resolved) => {
+            check(inout c, 6, resolved.fragment.binders.len() == 2);
+            let mut reached = false;
+            for reference in resolved.fragment.references.as_slice() {
+                if is_source(reference.origin) {
+                    let first = match resolved.fragment.binders.try_get(0) {
+                        Option::Some(binder) => binder.token,
+                        Option::None => NOWHERE,
+                    };
+                    reached = local_token(in resolved.fragment, reference.token) == first;
+                }
+            }
+            check(inout c, 7, reached);
+            let generated = match resolved.fragment.binders.try_get(1) {
+                Option::Some(binder) => !is_source(binder.origin),
+                Option::None => false,
+            };
+            check(inout c, 8, generated);
+        },
+        Option::None => check(inout c, 6, false),
+    }
+    // A source of another session is foreign.
+    let mut other = typed_host_of(OTHER_TYPED_SESSION);
+    let mut other_budget = budget();
+    let foreign = import(inout other, "1", inout other_budget);
+    let mut none = no_inputs();
+    let answer = take_input(inout h, in foreign, range_at(0, 1), inout none, inout b);
+    says(inout c, 9, in answer, "typed Expr quotation: Foreign");
+}
+
+fn root_kind(in tree: ShapeTree) -> ShapeNode {
+    tree.node(tree.root)
+}
+
+fn is_call_of_block(in tree: ShapeTree) -> bool {
+    let root = root_kind(in tree);
+    match root.kind {
+        ShapeKind::ShapeCall => {
+            let callee = tree.node(tree.link(root, 0));
+            match callee.kind {
+                ShapeKind::ShapeBlock => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn block_tail(inout c: Checks, id: u64, inout h: HygieneHost, in text: Str, tail: bool) {
+    let mut b = budget();
+    let sources = import(inout h, in text, inout b);
+    let none = no_replacements();
+    let found = body_of(inout h, in sources, whole(in text), sink none);
+    let ok = match found.bodies.try_get(0) {
+        Option::Some(resolved) => {
+            let root = root_kind(in resolved.shape);
+            resolved.shape.is_block() && root.has_tail == tail
+        },
+        Option::None => false,
+    };
+    check(inout c, id, ok);
+}
+
+// A slot is grouped, so it cannot change where a call's callee ends.
+fn atom_grouping(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let inputs = input_of(inout h, "{let a=1;a}", inout b);
+    let mut items = slot_only();
+    push_items(inout items, "(2)");
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, 11, in done.message, "");
+    let called = match done.outputs.try_get(0) {
+        Option::Some(made) => is_call_of_block(in made.shape),
+        Option::None => false,
+    };
+    check(inout c, 12, called);
+    block_tail(inout c, 13, inout h, "{1}", true);
+    block_tail(inout c, 14, inout h, "{1;}", false);
+    block_tail(inout c, 15, inout h, "{let x=1;}", false);
+    block_tail(inout c, 16, inout h, "{}", false);
+}
+
+fn claims_only_helper(in items: ChunkSeq[ExprQuoteItem]) -> bool {
+    let mut claims: u64 = 0;
+    let mut helper = true;
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => match item {
+                ExprQuoteItem::ExprGenerated(g) => {
+                    if let Option::Some(def) = g.claimed_def {
+                        claims = claims +% 1;
+                        helper = helper && def.item == helper_function().item;
+                    }
+                },
+                _ => {},
+            },
+            Option::None => {},
+        }
+    }
+    claims == 1 && helper
+}
+
+// A template's globals are resolved where the macro is defined; a binder of
+// the template does not cover its own initializer.
+fn definition_site(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let text = "macro keep($value:expr)->expr{quote{{let helper=helper;helper($value)}}} fn main()->i64{let helper=9;keep!(42)}";
+    let sources = import(inout h, in text, inout b);
+    let mut names = ChunkSeq::new[SourceRange]();
+    names.push(part_of(in text, "value"));
+    let quote = part_of(in text, "{let helper=helper;helper($value)}");
+    let mut items = no_items();
+    match sources.try_get(0) {
+        Option::Some(source) =>
+            match expr_quotation(
+                inout h,
+                in source,
+                keep_macro(),
+                quote,
+                in names,
+                inout b,
+            )
+        {
+            Result::Ok(found) => {
+                let made = found.items;
+                items = made;
+            },
+            Result::Err(e) => {
+                let message = fault(sink e);
+                says(inout c, 21, in message, "");
+            },
+        },
+        Option::None => check(inout c, 21, false),
+    }
+    check(inout c, 22, claims_only_helper(in items));
+    let mut inputs = no_inputs();
+    let refused = take_input(inout h, in sources, part_of(in text, "42"), inout inputs, inout b);
+    says(inout c, 23, in refused, "");
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, 24, in done.message, "");
+    let outputs = first_output(sink done);
+    let replacements = replacing(part_of(in text, "keep!(42)"), sink outputs);
+    let body = part_of(in text, "{let helper=9;keep!(42)}");
+    let found = body_of(inout h, in sources, body, sink replacements);
+    says(inout c, 25, in found.message, "");
+    let claimed = match found.bodies.try_get(0) {
+        Option::Some(resolved) => {
+            let mut hit = false;
+            for reference in resolved.fragment.references.as_slice() {
+                if reference.pre_resolved
+                    && is_global(in resolved.fragment, reference.token, helper_function())
+                {
+                    hit = true;
+                }
+            }
+            hit
+        },
+        Option::None => false,
+    };
+    check(inout c, 26, claimed);
+}
+
+// A refused output closes its expansion.
+fn refused(inout c: Checks, id: u64, in items: ChunkSeq[ExprQuoteItem], in expected: Str) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let inputs = input_of(inout h, "1", inout b);
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, id, in done.message, in expected);
+    check(inout c, id +% 1, closed(inout h, done.index, h.session));
+}
+
+fn rejected_items(inout c: Checks) {
+    let mut wrong_slot = no_items();
+    push_slot(inout wrong_slot, 1);
+    refused(inout c, 31, in wrong_slot, "typed Expr quotation: Slot");
+    let mut two_names = no_items();
+    two_names.push(ExprQuoteItem::ExprGenerated(generated_ident("x y")));
+    refused(inout c, 33, in two_names, "typed Expr quotation: Lexical");
+    let mut huge = no_items();
+    huge.push(
+        ExprQuoteItem::ExprGenerated(
+            @vesper/forge::token::generated_token(TokenKind::Int, in "99999999999999999999999"),
+        ),
+    );
+    refused(inout c, 35, in huge, "typed Expr quotation: Lexical");
+    let binder_slot = around_slot("{let ", "=1;1}");
+    refused(inout c, 37, in binder_slot, "typed Expr quotation: Category");
+    let mut path_slot = items_of("helper::");
+    push_slot(inout path_slot, 0);
+    refused(inout c, 39, in path_slot, "typed Expr quotation: Category");
+}
+
+fn repeated_slots(in head: Str) -> ChunkSeq[ExprQuoteItem] {
+    let mut items = items_of(in head);
+    push_slot(inout items, 0);
+    push_items(inout items, ",");
+    push_slot(inout items, 0);
+    push_items(inout items, ")");
+    items
+}
+
+// Repetition is charged before anything is built.
+fn charged(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let inputs = input_of(inout h, "12345", inout b);
+    let mut limits = default_typed_limits();
+    limits.max_output_tokens = 5;
+    let mut tight = budget_of(limits);
+    match begin_typed(inout h, sink inputs, inout b) {
+        Result::Ok(expansion) => {
+            let items = repeated_slots("helper(");
+            let done = finish_typed(inout h, sink expansion, in items, inout tight);
+            says(inout c, 41, in done.message, "typed Expr quotation: Budget(\"quotation items\")");
+            check(inout c, 42, closed(inout h, done.index, h.session));
+        },
+        Result::Err(_) => check(inout c, 41, false),
+    }
+    let mut spent = budget();
+    let over = match spent.charge_work(NOT_FOUND) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    check(inout c, 43, over && spent.remaining == 0);
+}
+
+fn integer_text(in h: HygieneHost, in made: ExpandedExpr) -> String {
+    for i in 0..made.tokens.len() {
+        match made.tokens.try_get(i) {
+            Option::Some(t) => match t.kind {
+                TokenKind::Int => return h.text(t.text),
+                _ => {},
+            },
+            Option::None => {},
+        }
+    }
+    String::new()
+}
+
+// An expansion belongs to its host, and a slot binds the inputs of the
+// expansion it is finished in.
+fn identities(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let sources = import(inout h, "1 2", inout b);
+    let mut one = no_inputs();
+    let _ = take_input(inout h, in sources, range_at(0, 1), inout one, inout b);
+    match begin_typed(inout h, sink one, inout b) {
+        Result::Ok(expansion) => {
+            let mut other = typed_host_of(OTHER_TYPED_SESSION);
+            let mut other_budget = budget();
+            let items = slot_only();
+            let done = finish_typed(inout other, sink expansion, in items, inout other_budget);
+            says(inout c, 51, in done.message, "typed Expr quotation: Foreign");
+        },
+        Result::Err(_) => check(inout c, 51, false),
+    }
+    let mut first = no_inputs();
+    let _ = take_input(inout h, in sources, range_at(0, 1), inout first, inout b);
+    let first_items = slot_only();
+    let done = expand_typed(inout h, sink first, in first_items, inout b);
+    let first_text = match done.outputs.try_get(0) {
+        Option::Some(made) => integer_text(in h, in made),
+        Option::None => String::new(),
+    };
+    says(inout c, 52, in first_text, "1");
+    let mut second = no_inputs();
+    let _ = take_input(inout h, in sources, range_at(2, 1), inout second, inout b);
+    let second_items = slot_only();
+    let again = expand_typed(inout h, sink second, in second_items, inout b);
+    let second_text = match again.outputs.try_get(0) {
+        Option::Some(made) => integer_text(in h, in made),
+        Option::None => String::new(),
+    };
+    says(inout c, 53, in second_text, "2");
+    let mut third = no_inputs();
+    let _ = take_input(inout h, in sources, range_at(2, 1), inout third, inout b);
+    match begin_typed(inout h, sink third, inout b) {
+        Result::Ok(expansion) => {
+            let index = expansion.id.index;
+            let left = match abandon_expr(inout h, sink expansion) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            };
+            check(inout c, 54, left && closed(inout h, index, h.session));
+        },
+        Result::Err(_) => check(inout c, 54, false),
+    }
+}
+
+// A caller's initializer and a generated reference of the same name reach
+// different binders.
+fn distinct_binders(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let text = "{let x=1;let x=x;keep!(x)}";
+    let sources = import(inout h, in text, inout b);
+    let argument = part_of(in text, "x)}").start;
+    let mut inputs = no_inputs();
+    let _ = take_input(inout h, in sources, range_at(argument, 1), inout inputs, inout b);
+    let mut items = items_of("{let x=7;helper(x,");
+    push_slot(inout items, 0);
+    push_items(inout items, ")}");
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, 61, in done.message, "");
+    let outputs = first_output(sink done);
+    let replacements = replacing(part_of(in text, "keep!(x)"), sink outputs);
+    let found = body_of(inout h, in sources, whole(in text), sink replacements);
+    says(inout c, 62, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(resolved) => {
+            check(inout c, 63, resolved.fragment.binders.len() == 3);
+            // The initializer, the generated reference and the spliced one.
+            check(inout c, 64, refers(in resolved.fragment, 0, 0));
+            let mut generated = false;
+            let mut spliced_to: u64 = NOWHERE;
+            for i in 0..resolved.fragment.references.len() {
+                match resolved.fragment.references.try_get(i) {
+                    Option::Some(reference) => {
+                        if same_name(in reference.name, "x") {
+                            if !is_source(reference.origin) {
+                                generated = refers(in resolved.fragment, i, 2);
+                            } else {
+                                spliced_to = i;
+                            }
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            check(inout c, 65, generated);
+            check(inout c, 66, refers(in resolved.fragment, spliced_to, 1));
+        },
+        Option::None => check(inout c, 63, false),
+    }
+}
+
+fn same_name(in name: String, in expected: Str) -> bool {
+    @vesper/forge::text::same_str(in name.as_str(), in expected)
+}
+
+// The literal tokens of a two-argument call.
+fn call_literals(in tree: ShapeTree) -> bool {
+    let root = root_kind(in tree);
+    match root.kind {
+        ShapeKind::ShapeCall => {
+            if root.count != 3 {
+                return false;
+            }
+            let first = tree.node(tree.link(root, 1));
+            let second = tree.node(tree.link(root, 2));
+            match first.kind {
+                ShapeKind::ShapeLiteral => match second.kind {
+                    ShapeKind::ShapeLiteral => first.token != second.token,
+                    _ => false,
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn spans_of(in made: ExpandedExpr, span: SourceRange) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..made.provenance.len() {
+        match made.provenance.try_get(i) {
+            Option::Some(found) => match found {
+                TokenProvenance::SourceText(at) => {
+                    if at.start == span.start && at.end == span.end {
+                        count = count +% 1;
+                    }
+                },
+                _ => {},
+            },
+            Option::None => {},
+        }
+    }
+    count
+}
+
+// A repeated input keeps its one source span on distinct tokens.
+fn repeated_inputs(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let text = "fn main(){keep!(42)}";
+    let sources = import(inout h, in text, inout b);
+    let argument = part_of(in text, "42");
+    let mut inputs = no_inputs();
+    let _ = take_input(inout h, in sources, argument, inout inputs, inout b);
+    let items = repeated_slots("helper(");
+    let done = expand_typed(inout h, sink inputs, in items, inout b);
+    says(inout c, 71, in done.message, "");
+    match done.outputs.try_get(0) {
+        Option::Some(made) => {
+            check(inout c, 72, spans_of(in made, argument) == 2);
+            check(inout c, 73, call_literals(in made.shape));
+        },
+        Option::None => check(inout c, 72, false),
+    }
+}
+
+fn not_an_input(inout c: Checks, id: u64, inout h: HygieneHost, in text: Str) {
+    let mut b = budget();
+    let sources = import(inout h, in text, inout b);
+    let mut inputs = no_inputs();
+    let answer = take_input(inout h, in sources, whole(in text), inout inputs, inout b);
+    check(inout c, id, sources.len() == 1 && answer.len() != 0 && inputs.is_empty());
+}
+
+fn unsupported(inout c: Checks) {
+    let mut slots = default_typed_limits();
+    slots.max_slots = 0;
+    check(inout c, 81, !limits_valid(slots));
+    let mut work = default_typed_limits();
+    work.max_work = NOT_FOUND;
+    check(inout c, 82, !limits_valid(work));
+    let mut depth = default_typed_limits();
+    depth.max_depth = 129;
+    check(inout c, 83, !limits_valid(depth));
+    let mut h = typed_host();
+    not_an_input(inout c, 84, inout h, "1.0");
+    not_an_input(inout c, 85, inout h, "-1");
+    not_an_input(inout c, 86, inout h, "{handle x with h{}}");
+    not_an_input(inout c, 87, inout h, "{let x=1;x+2}");
+    let mut b = budget();
+    let text = "\"🦀\"";
+    let sources = import(inout h, in text, inout b);
+    let mut inputs = no_inputs();
+    let inside = take_input(inout h, in sources, range_at(2, 2), inout inputs, inout b);
+    says(inout c, 88, in inside, "typed Expr quotation: InvalidSpan");
+    let all = take_input(inout h, in sources, whole(in text), inout inputs, inout b);
+    let spelled = match inputs.try_get(0) {
+        Option::Some(input) => match input.tokens.try_get(0) {
+            Option::Some(t) => h.text(t.text),
+            Option::None => String::new(),
+        },
+        Option::None => String::new(),
+    };
+    says(inout c, 89, in spelled, "\"🦀\"");
+    let mut one_byte = default_typed_limits();
+    one_byte.max_metadata_bytes = 1;
+    let mut tiny = budget_of(one_byte);
+    let refused_import = match @vesper/forge::typed_source::import_expr_source(
+        inout h,
+        pkg_id(),
+        in "1",
+        inout tiny,
+    ) {
+        Result::Ok(_) => String::new(),
+        Result::Err(e) => fault(sink e),
+    };
+    says(inout c, 90, in refused_import, "typed Expr quotation: Budget(\"metadata\")");
+}
+
+// Scope copies are charged, and a claim on the wrong definition never reaches
+// a resolved body.
+fn scopes_and_claims(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let text = "{keep!(1)}";
+    let sources = import(inout h, in text, inout b);
+    let mut inputs = no_inputs();
+    let _ = take_input(inout h, in sources, part_of(in text, "1"), inout inputs, inout b);
+    let mut two = default_typed_limits();
+    two.max_scope_entries = 2;
+    let mut tiny = budget_of(two);
+    match begin_typed(inout h, sink inputs, inout b) {
+        Result::Ok(expansion) => {
+            let items = slot_only();
+            let done = finish_typed(inout h, sink expansion, in items, inout tiny);
+            says(inout c, 91, in done.message, "typed Expr quotation: Budget(\"scope entries\")");
+            check(inout c, 92, closed(inout h, done.index, h.session));
+        },
+        Result::Err(_) => check(inout c, 91, false),
+    }
+    let mut lie = no_items();
+    lie.push(ExprQuoteItem::ExprGenerated(with_def(generated_ident("helper"), keep_macro())));
+    let none = no_inputs();
+    let done = expand_typed(inout h, sink none, in lie, inout b);
+    says(inout c, 93, in done.message, "");
+    let outputs = first_output(sink done);
+    let replacements = replacing(part_of(in text, "keep!(1)"), sink outputs);
+    let found = body_of(inout h, in sources, whole(in text), sink replacements);
+    let prefix = "typed Expr quotation: Forge(FORGE-";
+    check(inout c, 94, found.message.len() > prefix.len() && found.bodies.is_empty());
+}
+
+// Syntax of one source is not assembled into the body of another.
+fn other_source(inout c: Checks) {
+    let mut h = typed_host();
+    let mut b = budget();
+    let text = "{keep!(1)}";
+    let sources = import(inout h, in text, inout b);
+    let elsewhere = input_of(inout h, "2", inout b);
+    let items = slot_only();
+    let done = expand_typed(inout h, sink elsewhere, in items, inout b);
+    let outputs = first_output(sink done);
+    let replacements = replacing(part_of(in text, "keep!(1)"), sink outputs);
+    let found = body_of(inout h, in sources, whole(in text), sink replacements);
+    says(inout c, 95, in found.message, "typed Expr quotation: SourceMismatch");
+}
+
+pub fn typed_checks(inout c: Checks) {
+    whole_body(inout c);
+    atom_grouping(inout c);
+    definition_site(inout c);
+    rejected_items(inout c);
+    charged(inout c);
+    identities(inout c);
+    distinct_binders(inout c);
+    repeated_inputs(inout c);
+    unsupported(inout c);
+    scopes_and_claims(inout c);
+    other_source(inout c);
+}

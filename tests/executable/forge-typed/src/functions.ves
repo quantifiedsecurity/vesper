@@ -1,0 +1,597 @@
+// Checks 155-254: whole function bodies resolved under the parameters of
+// their parsed headers.
+use @vesper/forge::host::{HygieneHost};
+use @vesper/forge::identity::{BinderId, Resolution};
+use @vesper/forge::resolution::{OperationKind, ResolvedFragment};
+use @vesper/forge::token::{Origin};
+use @vesper/forge::typed_budget::{TypedLimits, default_typed_limits};
+use @vesper/forge::typed_body::{
+    FunctionSyntax,
+    Replacement,
+    ResolvedBody,
+    resolve_expr_body,
+    resolve_expr_function_body,
+};
+use @vesper/forge::typed_quote::{expr_quotation};
+use @vesper/forge::typed_source::{ExprSource, SourceRange, TokenProvenance};
+use self::harness::{Checks, NOWHERE, check, is_global, says};
+use self::typed_world::{
+    add_parameter,
+    budget,
+    budget_of,
+    fault,
+    function_syntax,
+    helper_function,
+    import,
+    keep_macro,
+    message_of,
+    part_of,
+    replace_call,
+    typed_host,
+    typed_host_of,
+};
+
+const OTHER_TYPED_SESSION: u64 = 11;
+
+// A function, the host and source it was imported into and the outputs that
+// replace its invocations.
+struct Prepared {
+    host: HygieneHost,
+    sources: ChunkSeq[ExprSource],
+    syntax: FunctionSyntax,
+    replacements: ChunkSeq[Replacement],
+}
+
+fn prepare(in text: Str, in body: Str) -> Prepared {
+    let mut host = typed_host();
+    let mut b = budget();
+    let sources = import(inout host, in text, inout b);
+    let syntax = function_syntax(in text, in body);
+    Prepared { host, sources, syntax, replacements: ChunkSeq::new[Replacement]() }
+}
+
+// What resolution answered: the body, or the refusal.
+struct Answered {
+    message: String,
+    bodies: ChunkSeq[ResolvedBody],
+}
+
+fn answered(sink found: Result[ResolvedBody, @vesper/forge::typed_budget::TypedError]) -> Answered {
+    let mut bodies = ChunkSeq::new[ResolvedBody]();
+    let message = match found {
+        Result::Ok(body) => {
+            bodies.push(sink body);
+            String::new()
+        },
+        Result::Err(e) => fault(sink e),
+    };
+    Answered { message, bodies }
+}
+
+fn resolve_in(inout p: Prepared, limits: TypedLimits) -> Answered {
+    let mut b = budget_of(limits);
+    let replacements = take_replacements(inout p);
+    match p.sources.try_get(0) {
+        Option::Some(source) => answered(
+            resolve_expr_function_body(
+                inout p.host,
+                in source,
+                in p.syntax,
+                sink replacements,
+                inout b,
+            ),
+        ),
+        Option::None => Answered {
+            message: message_of(in "no source"),
+            bodies: ChunkSeq::new[ResolvedBody](),
+        },
+    }
+}
+
+fn take_replacements(inout p: Prepared) -> ChunkSeq[Replacement] {
+    let mut taken = ChunkSeq::new[Replacement]();
+    loop {
+        match p.replacements.pop() {
+            Option::Some(r) => taken.push(sink r),
+            Option::None => break,
+        }
+    }
+    taken
+}
+
+fn resolve_all(inout p: Prepared) -> Answered {
+    resolve_in(inout p, default_typed_limits())
+}
+
+fn call(
+    inout p: Prepared,
+    in text: Str,
+    in quote: Str,
+    in name: Str,
+    in invocation: Str,
+    in argument: Str,
+) -> String {
+    let mut b = budget();
+    replace_call(
+        inout p.host,
+        in p.sources,
+        in text,
+        in quote,
+        in name,
+        in invocation,
+        in argument,
+        inout p.replacements,
+        inout b,
+    )
+}
+
+fn binder_id(in f: ResolvedFragment, at: u64) -> u64 {
+    match f.binders.try_get(at) {
+        Option::Some(b) => b.id.index,
+        Option::None => NOWHERE,
+    }
+}
+
+// The binder the `at`th reference resolves to, or `NOWHERE`.
+fn reached(in f: ResolvedFragment, at: u64) -> u64 {
+    match f.references.try_get(at) {
+        Option::Some(r) => match r.resolution {
+            Resolution::Local(id) => id.index,
+            _ => NOWHERE,
+        },
+        Option::None => NOWHERE,
+    }
+}
+
+fn parameter_binder(in body: ResolvedBody, at: u64) -> u64 {
+    match body.parameters.try_get(at) {
+        Option::Some(p) => p.binder.index,
+        Option::None => NOWHERE,
+    }
+}
+
+fn generated_at(in f: ResolvedFragment, at: u64) -> bool {
+    match f.binders.try_get(at) {
+        Option::Some(b) => match b.origin {
+            Origin::Expansion(_) => true,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn header_parameter(inout c: Checks, id: u64, in text: Str, in body: ResolvedBody, ordinal: u64) {
+    let tokens = body.fragment.tokens.len();
+    let ok = match body.parameters.try_get(ordinal) {
+        Option::Some(parameter) => {
+            let close = body.shape.node(body.shape.root).close;
+            let span = parameter.name_span;
+            let recorded = match body.provenance.try_get(parameter.token) {
+                Option::Some(found) => match found {
+                    TokenProvenance::SourceText(at) => at.start == span.start && at.end == span.end,
+                    _ => false,
+                },
+                Option::None => false,
+            };
+            let bound = match body.fragment.binders.try_get(ordinal) {
+                Option::Some(binder) =>
+                    binder.token == parameter.token && binder.id.index == parameter.binder.index,
+                Option::None => false,
+            };
+            parameter.ordinal == ordinal
+                && parameter.token == (tokens -% 3) +% ordinal
+                && close < parameter.token
+                && recorded
+                && bound
+        },
+        Option::None => false,
+    };
+    check(inout c, id, ok);
+}
+
+// The header's names are bound after the body's tokens, whatever they are
+// passed as.
+fn header(inout c: Checks) {
+    let text = "// 🦀\r\nfn target(in first:i64,inout second:i64,sink self:i64)->i64{first}";
+    let mut p = prepare(in text, "{first}");
+    add_parameter(inout p.syntax, in text, "in first:i64", "first");
+    add_parameter(inout p.syntax, in text, "inout second:i64", "second");
+    add_parameter(inout p.syntax, in text, "sink self:i64", "self");
+    let found = resolve_all(inout p);
+    says(inout c, 155, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            check(inout c, 156, body.parameters.len() == 3 && body.function.is_some());
+            header_parameter(inout c, 157, in text, in body, 0);
+            header_parameter(inout c, 158, in text, in body, 1);
+            header_parameter(inout c, 159, in text, in body, 2);
+            check(inout c, 160, reached(in body.fragment, 0) == parameter_binder(in body, 0));
+        },
+        Option::None => check(inout c, 156, false),
+    }
+}
+
+fn no_capture(inout c: Checks) {
+    let text = "macro keep($x:expr)->expr{quote{{let value=0;$x;value}}} fn target(in value:i64)->i64{keep!(value)}";
+    let mut p = prepare(in text, "{keep!(value)}");
+    add_parameter(inout p.syntax, in text, "in value:i64", "value");
+    let refused = call(inout p, in text, "{let value=0;$x;value}", "x", "keep!(value)", "value");
+    says(inout c, 165, in refused, "");
+    let found = resolve_all(inout p);
+    says(inout c, 166, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            let parameter = parameter_binder(in body, 0);
+            let generated = binder_id(in body.fragment, 1);
+            check(inout c, 167, generated_at(in body.fragment, 1) && parameter != generated);
+            check(inout c, 168, reached(in body.fragment, 0) == parameter);
+            check(inout c, 169, reached(in body.fragment, 1) == generated);
+        },
+        Option::None => check(inout c, 167, false),
+    }
+}
+
+fn uses_of_helper(in f: ResolvedFragment) -> u64 {
+    let mut count: u64 = 0;
+    for operation in f.operations.as_slice() {
+        match operation.kind {
+            OperationKind::UseDef(def) => {
+                if def.item == helper_function().item {
+                    count = count +% 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    count
+}
+
+fn definition_claim(inout c: Checks) {
+    let text = "macro keep()->expr{quote{helper()}} fn target(in helper:i64)->i64{keep!()} fn helper()->i64{42}";
+    let mut p = prepare(in text, "{keep!()}");
+    add_parameter(inout p.syntax, in text, "in helper:i64", "helper");
+    let refused = call(inout p, in text, "helper()", "", "keep!()", "");
+    says(inout c, 175, in refused, "");
+    let found = resolve_all(inout p);
+    says(inout c, 176, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            check(inout c, 177, body.fragment.references.len() == 1);
+            let claimed = match body.fragment.references.try_get(0) {
+                Option::Some(r) =>
+                    r.pre_resolved && is_global(in body.fragment, r.token, helper_function()),
+                Option::None => false,
+            };
+            check(inout c, 178, claimed);
+            check(inout c, 179, uses_of_helper(in body.fragment) != 0);
+        },
+        Option::None => check(inout c, 177, false),
+    }
+}
+
+fn initializer(inout c: Checks) {
+    let text = "macro keep($x:expr)->expr{quote{$x}} fn target(in value:i64)->i64{let value=keep!(value);value}";
+    let mut p = prepare(in text, "{let value=keep!(value);value}");
+    add_parameter(inout p.syntax, in text, "in value:i64", "value");
+    let refused = call(inout p, in text, "$x", "x", "keep!(value)", "value");
+    says(inout c, 185, in refused, "");
+    let found = resolve_all(inout p);
+    says(inout c, 186, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            check(inout c, 187, body.fragment.binders.len() == 2);
+            check(inout c, 188, reached(in body.fragment, 0) == parameter_binder(in body, 0));
+            check(inout c, 189, reached(in body.fragment, 1) == binder_id(in body.fragment, 1));
+        },
+        Option::None => check(inout c, 187, false),
+    }
+}
+
+// Another host, another text and a forged name are refused before anything is
+// resolved.
+fn identities(inout c: Checks) {
+    let text = "fn target(in value:i64)->i64{value}";
+    let mut p = prepare(in text, "{value}");
+    add_parameter(inout p.syntax, in text, "in value:i64", "value");
+    let mut foreign = typed_host_of(OTHER_TYPED_SESSION);
+    let mut foreign_budget = budget();
+    let foreign_sources = import(inout foreign, in text, inout foreign_budget);
+    let mut b = budget();
+    let none = ChunkSeq::new[Replacement]();
+    match foreign_sources.try_get(0) {
+        Option::Some(source) => {
+            let found = answered(
+                resolve_expr_function_body(
+                    inout p.host,
+                    in source,
+                    in p.syntax,
+                    sink none,
+                    inout b,
+                ),
+            );
+            says(inout c, 195, in found.message, "typed Expr quotation: Foreign");
+        },
+        Option::None => check(inout c, 195, false),
+    }
+    let other = "fn target(in other:i64)->i64{other}";
+    let mut changed = function_syntax(in other, "{other}");
+    add_parameter(inout changed, in other, "in other:i64", "other");
+    p.syntax = changed;
+    let found = resolve_all(inout p);
+    says(inout c, 196, in found.message, "typed Expr quotation: SourceMismatch");
+    let mut forged = function_syntax(in text, "{value}");
+    add_forged(inout forged, in text);
+    p.syntax = forged;
+    let refused = resolve_all(inout p);
+    says(inout c, 197, in refused.message, "typed Expr quotation: Structural");
+    let mut kept = function_syntax(in text, "{value}");
+    add_parameter(inout kept, in text, "in value:i64", "value");
+    p.syntax = kept;
+    let resolved = resolve_all(inout p);
+    says(inout c, 198, in resolved.message, "");
+}
+
+// A parameter whose name is not the one written at its range.
+fn add_forged(inout syntax: FunctionSyntax, in text: Str) {
+    add_parameter(inout syntax, in text, "in value:i64", "value");
+    match syntax.parameters.pop() {
+        Option::Some(found) => {
+            let mut parameter = found;
+            parameter.name = message_of(in "forge");
+            syntax.parameters.push(sink parameter);
+        },
+        Option::None => {},
+    }
+}
+
+fn without_parameters(inout c: Checks) {
+    let text = "fn target()->i64{42}";
+    let mut p = prepare(in text, "{42}");
+    let mut b = budget();
+    let none = ChunkSeq::new[Replacement]();
+    let body_span = p.syntax.body_span;
+    let plain = match p.sources.try_get(0) {
+        Option::Some(source) => answered(
+            resolve_expr_body(inout p.host, in source, body_span, sink none, inout b),
+        ),
+        Option::None => return,
+    };
+    let function = resolve_all(inout p);
+    let ok = match plain.bodies.try_get(0) {
+        Option::Some(first) => match function.bodies.try_get(0) {
+            Option::Some(second) =>
+                first.function.is_none()
+                    && second.function.is_some()
+                    && second.parameters.is_empty()
+                    && first.parameters.is_empty()
+                    && first.fragment.tokens.len() == second.fragment.tokens.len(),
+            Option::None => false,
+        },
+        Option::None => false,
+    };
+    check(inout c, 205, ok);
+}
+
+fn refused_with(inout c: Checks, id: u64, inout p: Prepared, limits: TypedLimits) {
+    let found = resolve_in(inout p, limits);
+    let prefix = "typed Expr quotation: Budget(";
+    check(inout c, id, found.message.len() > prefix.len() && found.bodies.is_empty());
+}
+
+// The scopes each parameter adds are charged before any binder is made.
+fn parameter_scopes(inout c: Checks) {
+    let text = "fn target(in a:i64,in b:i64,in c:i64,in d:i64,in e:i64,in f:i64,in g:i64,in h:i64)->i64{a}";
+    let mut p = prepare(in text, "{a}");
+    add_parameter(inout p.syntax, in text, "in a:i64", "a");
+    add_parameter(inout p.syntax, in text, "in b:i64", "b");
+    add_parameter(inout p.syntax, in text, "in c:i64", "c");
+    add_parameter(inout p.syntax, in text, "in d:i64", "d");
+    add_parameter(inout p.syntax, in text, "in e:i64", "e");
+    add_parameter(inout p.syntax, in text, "in f:i64", "f");
+    add_parameter(inout p.syntax, in text, "in g:i64", "g");
+    add_parameter(inout p.syntax, in text, "in h:i64", "h");
+    // The body is `{a}`: three tokens and one per parameter.
+    let tokens = p.syntax.parameters.len() +% 3;
+    let mut limits = default_typed_limits();
+    limits.max_scope_entries = (tokens *% (limits.max_depth +% 2)) +% tokens;
+    let before = match p.host.fresh_scope() {
+        Result::Ok(scope) => scope.index,
+        Result::Err(_) => 0,
+    };
+    let found = resolve_in(inout p, limits);
+    says(inout c, 215, in found.message, "typed Expr quotation: Budget(\"scope entries\")");
+    let after = match p.host.fresh_scope() {
+        Result::Ok(scope) => scope.index,
+        Result::Err(_) => 0,
+    };
+    check(inout c, 216, after == before +% 1);
+    let mut work = default_typed_limits();
+    work.max_work = 1;
+    refused_with(inout c, 217, inout p, work);
+    let mut metadata = default_typed_limits();
+    metadata.max_metadata_bytes = 1;
+    refused_with(inout c, 218, inout p, metadata);
+    let mut slots = default_typed_limits();
+    slots.max_slots = 1;
+    refused_with(inout c, 219, inout p, slots);
+}
+
+fn unsupported_body(inout c: Checks, id: u64, inout p: Prepared, in expected: Str) {
+    let found = resolve_all(inout p);
+    says(inout c, id, in found.message, in expected);
+}
+
+fn unsupported_headers(inout c: Checks) {
+    let generic = "fn target[T](in value:T)->T{value}";
+    let mut p = prepare(in generic, "{value}");
+    add_parameter(inout p.syntax, in generic, "in value:T", "value");
+    p.syntax.generic = true;
+    unsupported_body(inout c, 225, inout p, "typed Expr quotation: Unsupported");
+    let projected = "copy struct Pair{x:i64,y:i64} fn target(in value.{x}:Pair)->i64{42}";
+    let mut q = prepare(in projected, "{42}");
+    add_parameter(inout q.syntax, in projected, "in value.{x}:Pair", "value");
+    match q.syntax.parameters.pop() {
+        Option::Some(found) => {
+            let mut parameter = found;
+            parameter.projected = true;
+            q.syntax.parameters.push(sink parameter);
+        },
+        Option::None => {},
+    }
+    unsupported_body(inout c, 226, inout q, "typed Expr quotation: Unsupported");
+    let indirect = "fn target(in callback:fn(in i64)->i64)->i64{callback(42)}";
+    let mut r = prepare(in indirect, "{callback(42)}");
+    add_parameter(inout r.syntax, in indirect, "in callback:fn(in i64)->i64", "callback");
+    unsupported_body(inout c, 227, inout r, "typed Expr quotation: Unsupported");
+    let twice = "fn target(in value:i64,in value:i64)->i64{value}";
+    let mut s = prepare(in twice, "{value}");
+    add_parameter(inout s.syntax, in twice, "in value:i64", "value");
+    add_parameter(inout s.syntax, in twice, "in value:i64", "value");
+    unsupported_body(inout c, 228, inout s, "typed Expr quotation: Structural");
+}
+
+fn all_generated(in f: ResolvedFragment, at: u64) -> bool {
+    match f.operations.try_get(at) {
+        Option::Some(operation) => {
+            for origin in operation.origins.as_slice() {
+                match origin {
+                    Origin::Expansion(_) => {},
+                    _ => return false,
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn from_source_only(in f: ResolvedFragment, at: u64) -> bool {
+    match f.operations.try_get(at) {
+        Option::Some(operation) => {
+            if operation.origins.len() != 1 {
+                return false;
+            }
+            match operation.origins.try_get(0) {
+                Option::Some(origin) => match origin {
+                    Origin::Source(_) => true,
+                    _ => false,
+                },
+                Option::None => false,
+            }
+        },
+        Option::None => false,
+    }
+}
+
+fn pre_resolved_count(in f: ResolvedFragment) -> u64 {
+    let mut count: u64 = 0;
+    for r in f.references.as_slice() {
+        if r.pre_resolved {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// A call the template writes and a call the caller passes in keep their own
+// origins.
+fn nested_origins(inout c: Checks) {
+    let text = "macro keep($x:expr)->expr{quote{(helper(),($x,helper()))}} fn target()->(i64,(i64,i64)){keep!(helper())} fn helper()->i64{42}";
+    let mut p = prepare(in text, "{keep!(helper())}");
+    let refused = call(
+        inout p,
+        in text,
+        "(helper(),($x,helper()))",
+        "x",
+        "keep!(helper())",
+        "helper()",
+    );
+    says(inout c, 235, in refused, "");
+    let found = resolve_all(inout p);
+    says(inout c, 236, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            check(inout c, 237, uses_of_helper(in body.fragment) == 3);
+            check(inout c, 238, all_generated(in body.fragment, 0));
+            check(inout c, 239, from_source_only(in body.fragment, 1));
+            check(inout c, 240, all_generated(in body.fragment, 2));
+            check(inout c, 241, pre_resolved_count(in body.fragment) == 2);
+        },
+        Option::None => check(inout c, 237, false),
+    }
+}
+
+fn tuple_blocks(inout c: Checks) {
+    let text = "macro keep($x:expr)->expr{quote{({let value=0;$x},{let value=1;value})}} fn target(in value:i64)->(i64,i64){keep!(value)}";
+    let mut p = prepare(in text, "{keep!(value)}");
+    add_parameter(inout p.syntax, in text, "in value:i64", "value");
+    let refused = call(
+        inout p,
+        in text,
+        "({let value=0;$x},{let value=1;value})",
+        "x",
+        "keep!(value)",
+        "value",
+    );
+    says(inout c, 245, in refused, "");
+    let found = resolve_all(inout p);
+    says(inout c, 246, in found.message, "");
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            let parameter = parameter_binder(in body, 0);
+            check(inout c, 247, body.fragment.binders.len() == 3);
+            check(inout c, 248, body.fragment.references.len() == 2);
+            check(inout c, 249, reached(in body.fragment, 0) == parameter);
+            check(inout c, 250, reached(in body.fragment, 1) == binder_id(in body.fragment, 2));
+        },
+        Option::None => check(inout c, 247, false),
+    }
+}
+
+// A sibling block's local does not reach a template's reference, and a name
+// only such a local has is unknown where the macro is defined.
+fn sibling_locals(inout c: Checks) {
+    let text = "macro keep()->expr{quote{({let helper=0;helper},helper())}} fn target(in helper:i64)->(i64,i64){keep!()} fn helper()->i64{42}";
+    let mut p = prepare(in text, "{keep!()}");
+    add_parameter(inout p.syntax, in text, "in helper:i64", "helper");
+    let refused = call(
+        inout p,
+        in text,
+        "({let helper=0;helper},helper())",
+        "",
+        "keep!()",
+        "",
+    );
+    says(inout c, 251, in refused, "");
+    let found = resolve_all(inout p);
+    match found.bodies.try_get(0) {
+        Option::Some(body) => {
+            check(inout c, 252, reached(in body.fragment, 0) == binder_id(in body.fragment, 1));
+            let global = match body.fragment.references.try_get(1) {
+                Option::Some(r) =>
+                    r.pre_resolved && is_global(in body.fragment, r.token, helper_function()),
+                Option::None => false,
+            };
+            check(inout c, 253, global);
+        },
+        Option::None => check(inout c, 252, false),
+    }
+    let bad = "macro keep()->expr{quote{({let hidden=0;hidden},hidden)}} fn target()->(i64,i64){keep!()}";
+    let mut q = prepare(in bad, "{keep!()}");
+    let unknown = call(inout q, in bad, "({let hidden=0;hidden},hidden)", "", "keep!()", "");
+    says(inout c, 254, in unknown, "typed Expr quotation: Category");
+}
+
+pub fn function_checks(inout c: Checks) {
+    header(inout c);
+    no_capture(inout c);
+    definition_claim(inout c);
+    initializer(inout c);
+    identities(inout c);
+    without_parameters(inout c);
+    parameter_scopes(inout c);
+    unsupported_headers(inout c);
+    nested_origins(inout c);
+    tuple_blocks(inout c);
+    sibling_locals(inout c);
+}

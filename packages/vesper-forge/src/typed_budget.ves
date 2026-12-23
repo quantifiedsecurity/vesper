@@ -1,0 +1,201 @@
+// The limits, errors and budget of typed Expr quotations. Every step of a
+// quotation is paid for before it allocates.
+use @vesper/front::util::saturating_mul_u64;
+use self::error::{ForgeError, error_message};
+use self::text::owned;
+
+pub copy struct TypedLimits {
+    pub max_slots: u64,
+    pub max_input_tokens: u64,
+    pub max_input_bytes: u64,
+    pub max_output_tokens: u64,
+    pub max_output_bytes: u64,
+    pub max_scope_entries: u64,
+    pub max_slot_occurrences: u64,
+    pub max_depth: u64,
+    pub max_metadata_bytes: u64,
+    pub max_work: u64,
+}
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1048576;
+
+pub fn default_typed_limits() -> TypedLimits {
+    TypedLimits {
+        max_slots: 64,
+        max_input_tokens: 16384,
+        max_input_bytes: 128 *% KIB,
+        max_output_tokens: 32768,
+        max_output_bytes: 256 *% KIB,
+        max_scope_entries: 262144,
+        max_slot_occurrences: 4096,
+        max_depth: 48,
+        max_metadata_bytes: MIB,
+        max_work: 16 *% MIB,
+    }
+}
+
+// The most any limit may be.
+pub fn hard_typed_limits() -> TypedLimits {
+    TypedLimits {
+        max_slots: 64,
+        max_input_tokens: 65536,
+        max_input_bytes: MIB,
+        max_output_tokens: 65536,
+        max_output_bytes: MIB,
+        max_scope_entries: 262144,
+        max_slot_occurrences: 4096,
+        max_depth: 128,
+        max_metadata_bytes: 16 *% MIB,
+        max_work: 128 *% MIB,
+    }
+}
+
+pub enum TypedError {
+    TypedInvalidLimits,
+    // The name of the exhausted resource.
+    TypedBudgetExceeded(String),
+    TypedInvalidSpan,
+    TypedLexical,
+    TypedUnsupported,
+    TypedCategory,
+    TypedForeign,
+    TypedSourceMismatch,
+    TypedSlot,
+    TypedStructural,
+    TypedForge(ForgeError),
+}
+
+// The error as a diagnostic names it: `Budget("work")`.
+pub fn push_typed_error(inout s: String, in e: TypedError) {
+    match e {
+        TypedError::TypedInvalidLimits => s.push_str(in "InvalidLimits"),
+        TypedError::TypedBudgetExceeded(name) => {
+            s.push_str(in "Budget(\"");
+            s.push_str(in name.as_str());
+            s.push_str(in "\")");
+        },
+        TypedError::TypedInvalidSpan => s.push_str(in "InvalidSpan"),
+        TypedError::TypedLexical => s.push_str(in "Lexical"),
+        TypedError::TypedUnsupported => s.push_str(in "Unsupported"),
+        TypedError::TypedCategory => s.push_str(in "Category"),
+        TypedError::TypedForeign => s.push_str(in "Foreign"),
+        TypedError::TypedSourceMismatch => s.push_str(in "SourceMismatch"),
+        TypedError::TypedSlot => s.push_str(in "Slot"),
+        TypedError::TypedStructural => s.push_str(in "Structural"),
+        TypedError::TypedForge(found) => {
+            let text = error_message(in found);
+            s.push_str(in "Forge(");
+            s.push_str(in text.as_str());
+            s.push_str(in ")");
+        },
+    }
+}
+
+pub fn typed_error_message(in e: TypedError) -> String {
+    let mut s = String::new();
+    s.push_str(in "typed Expr quotation: ");
+    push_typed_error(inout s, in e);
+    s
+}
+
+pub fn over_budget(in name: Str) -> TypedError {
+    TypedError::TypedBudgetExceeded(owned(in name))
+}
+
+pub const WHAT_WORK: Str = "work";
+pub const WHAT_METADATA: Str = "metadata";
+pub const WHAT_DEPTH: Str = "depth";
+pub const WHAT_OVERFLOW: Str = "overflow";
+const LARGEST: u64 = 18446744073709551615;
+
+pub fn add(a: u64, b: u64) -> Result[u64, TypedError] {
+    if b > LARGEST -% a {
+        return Result::Err(over_budget(WHAT_OVERFLOW));
+    }
+    Result::Ok(a +% b)
+}
+
+// `a * b`, or the exhausted resource `what` when it overflows.
+pub fn times(a: u64, b: u64, in what: Str) -> Result[u64, TypedError] {
+    let product = saturating_mul_u64(a, b);
+    if product == LARGEST && a != 1 && b != 1 {
+        return Result::Err(over_budget(in what));
+    }
+    Result::Ok(product)
+}
+
+pub fn cap(n: u64, max: u64, in what: Str) -> Result[(), TypedError] {
+    if n > max {
+        return Result::Err(over_budget(in what));
+    }
+    Result::Ok(())
+}
+
+fn within(n: u64, max: u64) -> bool {
+    n != 0 && n <= max
+}
+
+pub fn limits_valid(l: TypedLimits) -> bool {
+    let h = hard_typed_limits();
+    within(l.max_slots, h.max_slots)
+        && within(l.max_input_tokens, h.max_input_tokens)
+        && within(l.max_input_bytes, h.max_input_bytes)
+        && within(l.max_output_tokens, h.max_output_tokens)
+        && within(l.max_output_bytes, h.max_output_bytes)
+        && within(l.max_scope_entries, h.max_scope_entries)
+        && within(l.max_slot_occurrences, h.max_slot_occurrences)
+        && within(l.max_depth, h.max_depth)
+        && within(l.max_metadata_bytes, h.max_metadata_bytes)
+        && within(l.max_work, h.max_work)
+}
+
+pub struct TypedBudget {
+    pub limits: TypedLimits,
+    pub remaining: u64,
+    pub metadata_used: u64,
+    pub scopes_used: u64,
+}
+
+pub fn typed_budget(limits: TypedLimits) -> Result[TypedBudget, TypedError] {
+    if !limits_valid(limits) {
+        return Result::Err(TypedError::TypedInvalidLimits);
+    }
+    Result::Ok(
+        TypedBudget { limits, remaining: limits.max_work, metadata_used: 0, scopes_used: 0 },
+    )
+}
+
+impl TypedBudget {
+    pub fn used(in self) -> u64 {
+        self.limits.max_work -% self.remaining
+    }
+
+    // Spends `n` work; a request past the remainder spends all of it.
+    pub fn charge_work(inout self, n: u64) -> Result[(), TypedError] {
+        if n > self.remaining {
+            self.remaining = 0;
+            return Result::Err(over_budget(WHAT_WORK));
+        }
+        self.remaining = self.remaining -% n;
+        Result::Ok(())
+    }
+
+    // The quadratic charge for parsing `n` tokens.
+    pub fn parse_charge(inout self, n: u64) -> Result[(), TypedError] {
+        let more = add(n, 1)?;
+        let cost = times(more, more, WHAT_WORK)?;
+        self.charge_work(cost)
+    }
+
+    // Reserves `n` bytes of metadata, which also cost as much work.
+    pub fn metadata(inout self, n: u64) -> Result[(), TypedError] {
+        if n > self.limits.max_metadata_bytes
+            || self.metadata_used > self.limits.max_metadata_bytes -% n
+        {
+            return Result::Err(over_budget(WHAT_METADATA));
+        }
+        self.metadata_used = self.metadata_used +% n;
+        self.charge_work(n)
+    }
+}

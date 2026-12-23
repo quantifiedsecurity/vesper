@@ -1,0 +1,841 @@
+// Scope-set binder and reference resolution of the lexical fragment.
+//
+// A binding `b` is a candidate for a reference `r` when they have the same
+// symbol and `scopes(b)` is a subset of `scopes(r)`. The candidate with the
+// largest scope set wins; if the maximal candidates disagree the reference is
+// ambiguous and resolution fails. Each `let` mints a fresh binding scope that
+// is added to its binder and to everything in its body. Pre-resolved global
+// claims bypass lexical lookup but are validated against the trusted registry
+// from the point of view of the package that emitted the token.
+use self::error::ForgeError;
+use self::host::{ExpansionRecord, HygieneHost, InvocationSite, WHAT_NESTING_DEPTH};
+use self::identity::{
+    BinderId,
+    ExpansionId,
+    IdentityKind,
+    Resolution,
+    ScopeId,
+    ScopeSet,
+    Sym,
+    scope_set_new,
+};
+use self::index::{SortedIndex, index_new};
+use self::kernel::{PARSE_HEADER, parse_words, resolve_words};
+use self::registry::{DefId, DefKind, DefinitionRegistry, PackageId, Visibility, def_id, def_key};
+use self::term::{Path, Term, term_new};
+use self::text::owned;
+use self::token::{HostToken, Origin, copy_host_tokens, kind_code};
+use @vesper/forge-kernels::util::{Code, Node, Out, W};
+
+const SOURCE_PARAMETER: Str = "source parameter identifier";
+const DISTINCT_PARAMETER: Str = "distinct source parameter identifier";
+
+pub struct BinderInfo {
+    pub id: BinderId,
+    pub token: u64,
+    pub name: String,
+    pub origin: Origin,
+    pub scopes: ScopeSet,
+}
+
+pub struct ResolvedRef {
+    // The index of the path's first token.
+    pub token: u64,
+    pub name: String,
+    pub origin: Origin,
+    pub resolution: Resolution,
+    // Whether the global came from a validated pre-resolved claim.
+    pub pre_resolved: bool,
+}
+
+// An operation the fragment introduces that may need authority: a use of a
+// global (call or reference), `handle effect with handler`, or a call whose
+// callee is not statically a global or an alias of one, which has an unknown
+// target, so generated ones fail closed.
+pub copy enum OperationKind {
+    UseDef(DefId),
+    HandleWith(DefId, DefId),
+    IndirectCall
+}
+
+pub struct EmittedOperation {
+    pub kind: OperationKind,
+    // The index of the operation's first token.
+    pub token: u64,
+    // Every origin that contributed a token to the operation, ascending; the
+    // operation is attributed to each expansion listed here.
+    pub origins: ChunkSeq[Origin],
+}
+
+pub struct ResolvedFragment {
+    pub tokens: ChunkSeq[HostToken],
+    pub term: Term,
+    pub binders: ChunkSeq[BinderInfo],
+    pub references: ChunkSeq[ResolvedRef],
+    pub operations: ChunkSeq[EmittedOperation],
+    // Every expansion that contributed tokens, with its ancestors, ascending
+    // by id.
+    pub expansions: ChunkSeq[ExpansionRecord],
+}
+
+impl ResolvedFragment {
+    // The resolution of the reference starting at token `i`.
+    pub fn resolution_at(in self, i: u64) -> Option[Resolution] {
+        for r in self.references.as_slice() {
+            if r.token == i {
+                return Option::Some(r.resolution);
+            }
+        }
+        Option::None
+    }
+
+    // The position in `binders` of binder `id`.
+    pub fn binder_position(in self, id: BinderId) -> Option[u64] {
+        let mut at: u64 = 0;
+        for b in self.binders.as_slice() {
+            if b.id.index == id.index {
+                return Option::Some(at);
+            }
+            at = at +% 1;
+        }
+        Option::None
+    }
+}
+
+// The sort key of an origin: sources by package, then expansions by index.
+const EXPANSION_ORIGINS: u64 = 4294967296;
+
+pub fn origin_key(o: Origin) -> u64 {
+    match o {
+        Origin::Source(p) => p.index,
+        Origin::Expansion(x) => EXPANSION_ORIGINS +% x.index,
+    }
+}
+
+// The distinct origins of `tokens`, in `index`'s key order.
+struct OriginTable {
+    list: ChunkSeq[Origin],
+    index: SortedIndex,
+}
+
+fn origin_table(in tokens: ChunkSeq[HostToken]) -> OriginTable {
+    let mut list = ChunkSeq::new[Origin]();
+    let mut index = index_new();
+    for t in tokens.as_slice() {
+        let key = origin_key(t.origin);
+        if let Option::None = index.get(key) {
+            index.insert(key, list.len());
+            list.push(t.origin);
+        }
+    }
+    OriginTable { list, index }
+}
+
+fn depth_error(max_depth: u64) -> ForgeError {
+    ForgeError::QuoteLimit(owned(in WHAT_NESTING_DEPTH), max_depth)
+}
+
+fn want_text(code: u64) -> String {
+    if code == 1 {
+        owned(in "end of input")
+    } else if code == 2 {
+        owned(in "=")
+    } else if code == 3 {
+        owned(in ";")
+    } else if code == 4 {
+        owned(in "with")
+    } else if code == 5 {
+        owned(in ")")
+    } else if code == 6 {
+        owned(in "}")
+    } else if code == 7 {
+        owned(in "{")
+    } else {
+        owned(in "identifier")
+    }
+}
+
+// The number of words of a `Call` node and of a `Handle` node in the
+// parser's post-order, and of every other node.
+const CALL_NODE_WORDS: u64 = 4;
+const HANDLE_NODE_WORDS: u64 = 4;
+const NODE_WORDS: u64 = 2;
+
+fn word(in words: ChunkSeq[u64], at: u64) -> u64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+fn pop(inout stack: ChunkSeq[u64], inout depth: u64) -> u64 {
+    depth = depth -% 1;
+    stack.try_get(depth).unwrap_or(0)
+}
+
+fn push(inout stack: ChunkSeq[u64], inout depth: u64, value: u64) {
+    if depth < stack.len() {
+        stack.try_set(depth, value);
+    } else {
+        stack.push(value);
+    }
+    depth = depth +% 1;
+}
+
+// The items of `stack[depth - n..depth]`, popped.
+fn pop_run(inout stack: ChunkSeq[u64], inout depth: u64, n: u64) -> ChunkSeq[u64] {
+    depth = depth -% n;
+    let mut r#out = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        r#out.push(stack.try_get(depth +% i).unwrap_or(0));
+    }
+    r#out
+}
+
+// Builds the term from the parser's post-order words at `from`, whose paths
+// are already in `tree`.
+fn build_term(in words: ChunkSeq[u64], from: u64, inout tree: Term) {
+    let mut stack = ChunkSeq::new[u64]();
+    let mut depth: u64 = 0;
+    let mut at = from;
+    while at < words.len() {
+        let tag = word(in words, at);
+        let a = word(in words, at +% 1);
+        if tag == Node::Ref {
+            let made = tree.add_ref(a);
+            push(inout stack, inout depth, made);
+            at = at +% NODE_WORDS;
+        } else if tag == Node::Lit {
+            let made = tree.add_lit(a);
+            push(inout stack, inout depth, made);
+            at = at +% NODE_WORDS;
+        } else if tag == Node::Let {
+            let body = pop(inout stack, inout depth);
+            let value = pop(inout stack, inout depth);
+            let made = tree.add_let(a, value, body);
+            push(inout stack, inout depth, made);
+            at = at +% NODE_WORDS;
+        } else if tag == Node::Call {
+            let args = pop_run(inout stack, inout depth, word(in words, at +% 3));
+            let callee = pop(inout stack, inout depth);
+            let made = tree.add_call(a, word(in words, at +% 2), callee, in args);
+            push(inout stack, inout depth, made);
+            at = at +% CALL_NODE_WORDS;
+        } else if tag == Node::Handle {
+            let body = pop(inout stack, inout depth);
+            let made = tree.add_handle(a, word(in words, at +% 2), word(in words, at +% 3), body);
+            push(inout stack, inout depth, made);
+            at = at +% HANDLE_NODE_WORDS;
+        } else {
+            let items = pop_run(inout stack, inout depth, a);
+            let made = tree.add_block(in items);
+            push(inout stack, inout depth, made);
+            at = at +% NODE_WORDS;
+        }
+    }
+}
+
+// Checks the delimiters of, then parses, validated tokens. Every finished
+// path is interned in creation order, also when the parse fails later.
+pub fn check_and_parse(
+    inout host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+) -> Result[Term, ForgeError] {
+    let max_depth = host.quote_limits.max_depth;
+    let mut rows = ChunkSeq::new[u64]();
+    let mut text = ChunkSeq::new[u8]();
+    for t in tokens.as_slice() {
+        let s = host.text(t.text);
+        rows.push(kind_code(t.kind));
+        rows.push(text.len());
+        rows.push(s.len());
+        text.extend(in s.as_bytes());
+    }
+    let words = parse_words(in rows.as_slice(), in text.as_slice(), max_depth);
+    let code = word(in words, 0);
+    let e1 = word(in words, 1);
+    let mut tree = term_new();
+    let mut at = PARSE_HEADER;
+    for p in 0..word(in words, 3) {
+        let n = word(in words, at);
+        let mut joined = String::new();
+        let mut path_tokens = ChunkSeq::with_capacity[u64](n);
+        for i in 0..n {
+            let token = word(in words, at +% 1 +% i);
+            path_tokens.push(token);
+            if i > 0 {
+                joined.push_str(in "::");
+            }
+            if let Option::Some(t) = tokens.try_get(token) {
+                host.push_text(inout joined, t.text);
+            }
+        }
+        at = at +% 1 +% n;
+        let symbol = host.intern(in joined.as_str())?;
+        let added = tree.add_path(Path { tokens: path_tokens, symbol });
+    }
+    if code != 0 {
+        if code == Code::Depth {
+            return Result::Err(depth_error(max_depth));
+        }
+        if code == Code::Unbalanced {
+            return Result::Err(ForgeError::UnbalancedDelimiters(e1));
+        }
+        return Result::Err(ForgeError::Parse(e1, want_text(word(in words, 2))));
+    }
+    build_term(in words, at, inout tree);
+    Result::Ok(tree)
+}
+
+// Parses and resolves a fully expanded token sequence.
+pub fn resolve(
+    inout host: HygieneHost,
+    sink tokens: ChunkSeq[HostToken],
+) -> Result[ResolvedFragment, ForgeError] {
+    host.validate_tokens(in tokens)?;
+    let tree = check_and_parse(inout host, in tokens)?;
+    let parameters = ChunkSeq::new[u64]();
+    resolve_preparsed(inout host, sink tokens, sink tree, in parameters)
+}
+
+// Every expansion that contributed a token of `tokens`, with its ancestors.
+fn contributing(
+    in host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+) -> Result[ChunkSeq[ExpansionRecord], ForgeError] {
+    let mut index = index_new();
+    let mut found = ChunkSeq::new[ExpansionRecord]();
+    for t in tokens.as_slice() {
+        if let Origin::Expansion(first) = t.origin {
+            let mut x = first;
+            loop {
+                if let Option::Some(_) = index.get(x.index) {
+                    break;
+                }
+                let record = host.expansion(x)?;
+                index.insert(x.index, found.len());
+                found.push(record);
+                match record.site {
+                    InvocationSite::InExpansion(parent) => x = parent,
+                    InvocationSite::InSource(_) => break,
+                }
+            }
+        }
+    }
+    let mut ordered = ChunkSeq::with_capacity[ExpansionRecord](found.len());
+    for i in 0..index.len() {
+        if let Option::Some(at) = index.at_rank(i) {
+            if let Option::Some(record) = found.try_get(at) {
+                ordered.push(record);
+            }
+        }
+    }
+    Result::Ok(ordered)
+}
+
+// Resolves a tree already parsed from `tokens`; `parameters` are source
+// identifier tokens bound around it.
+pub fn resolve_preparsed(
+    inout host: HygieneHost,
+    sink tokens: ChunkSeq[HostToken],
+    sink tree: Term,
+    in parameters: ChunkSeq[u64],
+) -> Result[ResolvedFragment, ForgeError] {
+    host.validate_tokens(in tokens)?;
+    let expansions = contributing(in host, in tokens)?;
+    let mut binders = ChunkSeq::new[BinderInfo]();
+    let mut references = ChunkSeq::new[ResolvedRef]();
+    let mut operations = ChunkSeq::new[EmittedOperation]();
+    run_resolver(
+        inout host,
+        in tokens,
+        in tree,
+        in parameters,
+        inout binders,
+        inout references,
+        inout operations,
+    )?;
+    Result::Ok(
+        ResolvedFragment {
+            tokens,
+            term: tree,
+            binders,
+            references,
+            operations,
+            expansions,
+        },
+    )
+}
+
+// The words of the host table `g` and the `w` input of the resolver
+// kernel (layouts in resolve.ves).
+const G_HEADER: u64 = 6;
+const G_GLOBALS: u64 = 0;
+const G_GLOBAL_BASE: u64 = 1;
+const G_DEFS: u64 = 2;
+const G_DEF_BASE: u64 = 3;
+const G_PACKAGES: u64 = 4;
+const G_PACKAGE_BASE: u64 = 5;
+const GLOBAL_WORDS: u64 = 5;
+const PACKAGE_WORDS: u64 = 3;
+const DEF_WORDS: u64 = 6;
+const W_HEADER: u64 = 18;
+const W_ORIGINS: u64 = 7;
+const TOKEN_WORDS: u64 = 10;
+// The emitting package of an origin the host cannot attribute.
+const NO_PACKAGE: u64 = 4294967295;
+
+// The `DefKind` and `Visibility` codes of a definition row.
+const KIND_CODE_FUNCTION: u64 = 0;
+const KIND_CODE_EFFECT: u64 = 1;
+const KIND_CODE_EFFECT_OP: u64 = 2;
+const KIND_CODE_HANDLER: u64 = 3;
+const KIND_CODE_MACRO: u64 = 4;
+const VIS_CODE_PUBLIC: u64 = 0;
+const VIS_CODE_PACKAGE: u64 = 1;
+
+pub fn def_kind_code(kind: DefKind) -> u64 {
+    match kind {
+        DefKind::Function => KIND_CODE_FUNCTION,
+        DefKind::Effect => KIND_CODE_EFFECT,
+        DefKind::EffectOp => KIND_CODE_EFFECT_OP,
+        DefKind::Handler => KIND_CODE_HANDLER,
+        DefKind::Macro => KIND_CODE_MACRO,
+    }
+}
+
+fn def_kind_of(code: u64) -> DefKind {
+    if code == KIND_CODE_FUNCTION {
+        DefKind::Function
+    } else if code == KIND_CODE_EFFECT {
+        DefKind::Effect
+    } else if code == KIND_CODE_EFFECT_OP {
+        DefKind::EffectOp
+    } else if code == KIND_CODE_HANDLER {
+        DefKind::Handler
+    } else {
+        DefKind::Macro
+    }
+}
+
+fn zeros(inout words: ChunkSeq[u64], n: u64) {
+    for i in 0..n {
+        words.push(0);
+    }
+}
+
+fn set(inout words: ChunkSeq[u64], at: u64, value: u64) {
+    words.try_set(at, value);
+}
+
+fn append_str(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+// Appends the row of definition `id`, if the registry has it.
+fn def_row(
+    in registry: DefinitionRegistry,
+    id: DefId,
+    inout words: ChunkSeq[u64],
+    inout text: ChunkSeq[u8],
+) {
+    if let Option::Some(at) = registry.definition_position(id) {
+        if let Option::Some(info) = registry.def_list.try_get(at) {
+            words.push(id.package.index);
+            words.push(id.item);
+            words.push(def_kind_code(info.kind));
+            match info.visibility {
+                Visibility::Exported => words.push(VIS_CODE_PUBLIC),
+                Visibility::PackageOnly => words.push(VIS_CODE_PACKAGE),
+            }
+            words.push(text.len());
+            words.push(info.path.len());
+            append_str(inout text, in info.path.as_str());
+        }
+    }
+}
+
+// The registered definitions among `ids`, unique, in id order.
+struct DefSet {
+    list: ChunkSeq[DefId],
+    index: SortedIndex,
+}
+
+fn def_set_new() -> DefSet {
+    DefSet { list: ChunkSeq::new[DefId](), index: index_new() }
+}
+
+impl DefSet {
+    fn add(inout self, id: DefId) {
+        if let Option::None = self.index.get(def_key(id)) {
+            self.index.insert(def_key(id), self.list.len());
+            self.list.push(id);
+        }
+    }
+
+    fn has(in self, id: DefId) -> bool {
+        match self.index.get(def_key(id)) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn ranked(in self, i: u64) -> Option[DefId] {
+        match self.index.at_rank(i) {
+            Option::Some(at) => self.list.try_get(at),
+            Option::None => Option::None,
+        }
+    }
+}
+
+struct HostTable {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+    defs: DefSet,
+}
+
+fn host_table(in host: HygieneHost) -> HostTable {
+    let mut defs = def_set_new();
+    for g in host.globals.as_slice() {
+        if host.registry.has_definition(g.def) {
+            defs.add(g.def);
+        }
+    }
+    let packages = host.registry.package_count();
+    let globals = host.globals.len();
+    let mut words = ChunkSeq::new[u64]();
+    let mut text = ChunkSeq::new[u8]();
+    zeros(inout words, G_HEADER);
+    set(inout words, G_GLOBALS, globals);
+    set(inout words, G_GLOBAL_BASE, words.len());
+    let global_base = words.len();
+    zeros(inout words, globals *% GLOBAL_WORDS);
+    set(inout words, G_DEFS, defs.list.len());
+    set(inout words, G_DEF_BASE, words.len());
+    for i in 0..defs.list.len() {
+        if let Option::Some(id) = defs.ranked(i) {
+            def_row(in host.registry, id, inout words, inout text);
+        }
+    }
+    set(inout words, G_PACKAGES, packages);
+    set(inout words, G_PACKAGE_BASE, words.len());
+    let package_base = words.len();
+    zeros(inout words, packages *% PACKAGE_WORDS);
+    let mut row = global_base;
+    for g in host.globals.as_slice() {
+        let first = words.len();
+        for s in g.scopes.scopes.as_slice() {
+            words.push(s.index);
+        }
+        set(inout words, row, g.symbol.index);
+        set(inout words, row +% 1, first);
+        set(inout words, row +% 2, g.scopes.len());
+        set(inout words, row +% 3, g.def.package.index);
+        set(inout words, row +% 4, g.def.item);
+        row = row +% GLOBAL_WORDS;
+    }
+    for i in 0..packages {
+        if let Option::Some(at) = host.registry.package_at(i) {
+            if let Option::Some(p) = host.registry.package_list.try_get(at) {
+                let first = words.len();
+                for d in p.dependencies.as_slice() {
+                    words.push(d.index);
+                }
+                let prow = package_base +% (i *% PACKAGE_WORDS);
+                set(inout words, prow, p.id.index);
+                set(inout words, prow +% 1, first);
+                set(inout words, prow +% 2, p.dependencies.len());
+            }
+        }
+    }
+    HostTable { words, text, defs }
+}
+
+struct Input {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+}
+
+fn resolver_input(
+    in host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+    in origins: OriginTable,
+    in table: HostTable,
+    in tree: Term,
+    in parameters: ChunkSeq[u64],
+) -> Input {
+    let mut claimed = def_set_new();
+    for t in tokens.as_slice() {
+        if let Option::Some(d) = t.claimed_def {
+            if !table.defs.has(d) && host.registry.has_definition(d) {
+                claimed.add(d);
+            }
+        }
+    }
+    let mut words = ChunkSeq::new[u64]();
+    let mut text = ChunkSeq::new[u8]();
+    zeros(inout words, W_HEADER);
+    set(inout words, W::MaxDepth, host.quote_limits.max_depth);
+    set(inout words, W::NextScope, host.scopes.next);
+    set(inout words, W::ScopeLimit, host.scopes.limit);
+    set(inout words, W::NextBinder, host.binders.next);
+    set(inout words, W::BinderLimit, host.binders.limit);
+    let token_base = words.len();
+    set(inout words, W::Tokens, tokens.len());
+    set(inout words, W::TokenBase, token_base);
+    zeros(inout words, tokens.len() *% TOKEN_WORDS);
+    set(inout words, W_ORIGINS, origins.list.len());
+    set(inout words, W::OriginBase, words.len());
+    for o in origins.list.as_slice() {
+        match o {
+            Origin::Source(_) => words.push(0),
+            Origin::Expansion(x) => words.push(x.index +% 1),
+        }
+        match host.emitting_package(o) {
+            Result::Ok(p) => words.push(p.index),
+            Result::Err(_) => words.push(NO_PACKAGE),
+        }
+    }
+    set(inout words, W::DefBase, words.len());
+    let claim_base = words.len();
+    for i in 0..claimed.list.len() {
+        if let Option::Some(id) = claimed.ranked(i) {
+            def_row(in host.registry, id, inout words, inout text);
+        }
+    }
+    set(inout words, W::Defs, (words.len() -% claim_base) / DEF_WORDS);
+    set(inout words, W::Params, parameters.len());
+    set(inout words, W::ParamBase, words.len());
+    words.extend(in parameters.as_slice());
+    set(inout words, W::Term, words.len());
+    tree.encode(inout words);
+    let mut row = token_base;
+    for t in tokens.as_slice() {
+        let first = words.len();
+        for s in t.scopes.scopes.as_slice() {
+            words.push(s.index);
+        }
+        let start = text.len();
+        let s = host.text(t.text);
+        text.extend(in s.as_bytes());
+        let origin = origins.index.get(origin_key(t.origin)).unwrap_or(0);
+        set(inout words, row, kind_code(t.kind));
+        set(inout words, row +% 1, t.text.index);
+        set(inout words, row +% 2, origin);
+        if let Option::Some(d) = t.claimed_def {
+            set(inout words, row +% 3, 1);
+            set(inout words, row +% 4, d.package.index);
+            set(inout words, row +% 5, d.item);
+        }
+        set(inout words, row +% 6, first);
+        set(inout words, row +% 7, t.scopes.len());
+        set(inout words, row +% 8, start);
+        set(inout words, row +% 9, s.len());
+        row = row +% TOKEN_WORDS;
+    }
+    Input { words, text }
+}
+
+// The records of the kernel's result and their operation kinds (resolve.ves).
+const REC_BINDER: u64 = 1;
+const REC_REFERENCE: u64 = 2;
+const BINDER_WORDS: u64 = 4;
+const REFERENCE_WORDS: u64 = 7;
+const OPERATION_WORDS: u64 = 8;
+// The words before the first record.
+const OUT_WORDS: u64 = 8;
+const OP_USE: u64 = 1;
+const OP_HANDLER: u64 = 2;
+const TAG_LOCAL: u64 = 0;
+const TRIPLE_WORDS: u64 = 3;
+// The identity kind `Code::Exhausted` reports for scopes; else binders.
+const IDENTITY_SCOPE: u64 = 0;
+// The `Code::Parameter` detail of a parameter index with no token.
+const PARAMETER_MISSING: u64 = 0;
+
+fn resolution_of(tag: u64, a: u64, b: u64) -> Resolution {
+    if tag == TAG_LOCAL {
+        Resolution::Local(BinderId { index: a })
+    } else {
+        Resolution::Global(def_id(a, b))
+    }
+}
+
+fn symbol_name(in host: HygieneHost, index: u64) -> String {
+    host.text(Sym { index })
+}
+
+fn token_origin(in tokens: ChunkSeq[HostToken], at: u64) -> Origin {
+    match tokens.try_get(at) {
+        Option::Some(t) => t.origin,
+        Option::None => Origin::Source(PackageId { index: NO_PACKAGE }),
+    }
+}
+
+fn token_name(in host: HygieneHost, in tokens: ChunkSeq[HostToken], at: u64) -> String {
+    match tokens.try_get(at) {
+        Option::Some(t) => host.text(t.text),
+        Option::None => String::new(),
+    }
+}
+
+// The error of a failed kernel result, after its identities were replayed.
+fn kernel_error(in host: HygieneHost, in reply: ChunkSeq[u64], max_depth: u64) -> ForgeError {
+    let code = word(in reply, Out::Error);
+    let e1 = word(in reply, Out::E1);
+    let e2 = word(in reply, Out::E2);
+    let e3 = word(in reply, Out::E3);
+    let e4 = word(in reply, Out::E4);
+    if code == Code::Depth {
+        depth_error(max_depth)
+    } else if code == Code::Unbalanced {
+        ForgeError::UnbalancedDelimiters(e1)
+    } else if code == Code::Exhausted {
+        let kind = if e1 == IDENTITY_SCOPE {
+            IdentityKind::ScopeIds
+        } else {
+            IdentityKind::BinderIds
+        };
+        ForgeError::IdentityExhausted(kind, e2)
+    } else if code == Code::PreresolvedBinder {
+        ForgeError::PreResolvedBinder(e1, def_id(e2, e3))
+    } else if code == Code::MixedPath {
+        ForgeError::MixedPath(e1)
+    } else if code == Code::Unbound {
+        ForgeError::Unbound(e1, symbol_name(in host, e2))
+    } else if code == Code::Ambiguous {
+        let mut candidates = ChunkSeq::new[Resolution]();
+        let mut at = reply.len() -% word(in reply, Out::Extra);
+        while at < reply.len() {
+            candidates.push(
+                resolution_of(word(in reply, at), word(in reply, at +% 1), word(in reply, at +% 2)),
+            );
+            at = at +% TRIPLE_WORDS;
+        }
+        ForgeError::Ambiguous(e1, symbol_name(in host, e2), candidates)
+    } else if code == Code::WrongKind {
+        ForgeError::WrongDefinitionKind(e1, def_id(e2, e3), def_kind_of(e4))
+    } else if code == Code::ExpectedGlobal {
+        ForgeError::ExpectedGlobal(e1)
+    } else if code == Code::UnknownDefinition {
+        ForgeError::UnknownDefinition(def_id(e1, e2))
+    } else if code == Code::UnknownPackage {
+        ForgeError::UnknownPackage(PackageId { index: e1 })
+    } else if code == Code::NotADependency {
+        ForgeError::NotADependency(PackageId { index: e1 }, def_id(e2, e3))
+    } else if code == Code::Private {
+        ForgeError::PrivateDefinition(PackageId { index: e1 }, def_id(e2, e3))
+    } else if code == Code::PrintedMismatch {
+        let d = def_id(e1, e2);
+        ForgeError::PrintedNameMismatch(d, symbol_name(in host, e3), host.registry.path_of(d))
+    } else if e2 == PARAMETER_MISSING {
+        ForgeError::Parse(e1, owned(in SOURCE_PARAMETER))
+    } else {
+        ForgeError::Parse(e1, owned(in DISTINCT_PARAMETER))
+    }
+}
+
+fn run_resolver(
+    inout host: HygieneHost,
+    in tokens: ChunkSeq[HostToken],
+    in tree: Term,
+    in parameters: ChunkSeq[u64],
+    inout binders: ChunkSeq[BinderInfo],
+    inout references: ChunkSeq[ResolvedRef],
+    inout operations: ChunkSeq[EmittedOperation],
+) -> Result[(), ForgeError] {
+    let max_depth = host.quote_limits.max_depth;
+    let origins = origin_table(in tokens);
+    let table = host_table(in host);
+    let input = resolver_input(in host, in tokens, in origins, in table, in tree, in parameters);
+    let words = resolve_words(
+        in input.words.as_slice(),
+        in input.text.as_slice(),
+        in table.words.as_slice(),
+        in table.text.as_slice(),
+    );
+    // Replay the identities the kernel minted.
+    for i in 0..word(in words, Out::Scopes) {
+        let minted = host.fresh_scope()?;
+    }
+    for i in 0..word(in words, Out::Binders) {
+        let minted = host.fresh_binder()?;
+    }
+    if word(in words, Out::Error) != 0 {
+        return Result::Err(kernel_error(in host, in words, max_depth));
+    }
+    let session = host.session;
+    let mut at = OUT_WORDS;
+    while at < words.len() {
+        let tag = word(in words, at);
+        if tag == REC_BINDER {
+            let id = word(in words, at +% 1);
+            let token = word(in words, at +% 2);
+            let k = word(in words, at +% 3);
+            let mut scopes = scope_set_new();
+            for i in 0..k {
+                let index = word(in words, at +% BINDER_WORDS +% i);
+                scopes.insert(ScopeId { session, index });
+            }
+            binders.push(
+                BinderInfo {
+                    id: BinderId { index: id },
+                    token,
+                    name: token_name(in host, in tokens, token),
+                    origin: token_origin(in tokens, token),
+                    scopes,
+                },
+            );
+            at = at +% BINDER_WORDS +% k;
+        } else if tag == REC_REFERENCE {
+            let token = word(in words, at +% 1);
+            let resolution = resolution_of(
+                word(in words, at +% 3),
+                word(in words, at +% 4),
+                word(in words, at +% 5),
+            );
+            references.push(
+                ResolvedRef {
+                    token,
+                    name: symbol_name(in host, word(in words, at +% 2)),
+                    origin: token_origin(in tokens, token),
+                    resolution,
+                    pre_resolved: word(in words, at +% 6) != 0,
+                },
+            );
+            at = at +% REFERENCE_WORDS;
+        } else {
+            let op = word(in words, at +% 1);
+            let a = word(in words, at +% 2);
+            let b = word(in words, at +% 3);
+            let c = word(in words, at +% 4);
+            let d = word(in words, at +% 5);
+            let token = word(in words, at +% 6);
+            let k = word(in words, at +% 7);
+            let kind = if op == OP_USE {
+                OperationKind::UseDef(def_id(a, b))
+            } else if op == OP_HANDLER {
+                OperationKind::HandleWith(def_id(a, b), def_id(c, d))
+            } else {
+                OperationKind::IndirectCall
+            };
+            let mut keys = index_new();
+            for i in 0..k {
+                let o = word(in words, at +% OPERATION_WORDS +% i);
+                if let Option::Some(origin) = origins.list.try_get(o) {
+                    if let Option::None = keys.get(origin_key(origin)) {
+                        keys.insert(origin_key(origin), o);
+                    }
+                }
+            }
+            let mut emitted = ChunkSeq::with_capacity[Origin](keys.len());
+            for i in 0..keys.len() {
+                if let Option::Some(o) = keys.at_rank(i) {
+                    if let Option::Some(origin) = origins.list.try_get(o) {
+                        emitted.push(origin);
+                    }
+                }
+            }
+            operations.push(EmittedOperation { kind, token, origins: emitted });
+            at = at +% OPERATION_WORDS +% k;
+        }
+    }
+    Result::Ok(())
+}

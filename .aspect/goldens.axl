@@ -74,10 +74,11 @@ _PULSE_RT_LINKED = ["tests/executable/pulse-rt", "tests/executable/pulse-session
 # The Rust compiled into that library. A change to it runs those replays too: their Loom
 # dependency reaches only the runtime's Vesper package.
 _PULSE_RT_SOURCES = ["crates/vesper-fiber-abi", "crates/vesper-port-abi", "crates/vesper-pulse", "crates/vesper-pulse-rt"]
-# The forge-runner replay runs components in the Loom sandbox: the variable it reads the sandbox
-# program from, the package that program is built from, and the pins of the Wasmtime library it
-# links. A change to either runs the replay too: its Loom dependencies do not reach them.
-_SANDBOX_REPLAY = "tests/executable/forge-runner"
+# The forge-runner and forge-session replays run components in the Loom sandbox: the variable
+# they read the sandbox program from, the package that program is built from, and the pins of
+# the Wasmtime library it links. A change to either runs them too: their Loom dependencies do
+# not reach them.
+_SANDBOX_REPLAYS = ["tests/executable/forge-runner", "tests/executable/forge-session"]
 _SANDBOX_PINS = [".aspect/lib/loom-step.axl", ".aspect/lib/wasmtime-c-api.axl"]
 _SANDBOX_VARIABLE = "VESPER_LOOM_STEP"
 _SANDBOX_SCRATCH_PREFIX = "vesper-goldens-sandbox-"
@@ -193,7 +194,7 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
         directories = _closure(ctx, root, package)
         if package in _PULSE_RT_LINKED:
             directories = directories + _PULSE_RT_SOURCES
-        if package == _SANDBOX_REPLAY:
+        if package in _SANDBOX_REPLAYS:
             directories = directories + _closure(ctx, root, LOOM_STEP_PACKAGE) + _SANDBOX_PINS
         if package.startswith(_WARP_KEYS_LINKED_PREFIXES):
             directories = directories + [WARP_KEYS_DIRECTORY]
@@ -249,7 +250,7 @@ def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict | None:
 
 def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
-    if package == _SANDBOX_REPLAY:
+    if package in _SANDBOX_REPLAYS:
         environment.update(sandbox)
     if package.startswith(_TOOL_REPLAY_PREFIX) and crypto_dir:
         environment[_CRYPTO_VARIABLE] = crypto_dir
@@ -404,9 +405,10 @@ def _test_goldens(ctx: TaskContext) -> int:
     if base:
         packages = _affected(ctx, root, packages, base)
         ctx.std.io.stdout.write("golden replay: %d of %d package(s) depend on files changed since %s\n" % (len(packages), tracked, base))
-    if _SANDBOX_REPLAY in packages and not c_api_golden_host(ctx):
-        packages = [p for p in packages if p != _SANDBOX_REPLAY]
-        ctx.std.io.stdout.write("golden replay: %s skipped, its goldens describe Linux x86-64\n" % _SANDBOX_REPLAY)
+    if not c_api_golden_host(ctx):
+        for skipped in [p for p in packages if p in _SANDBOX_REPLAYS]:
+            ctx.std.io.stdout.write("golden replay: %s skipped, its goldens describe Linux x86-64\n" % skipped)
+        packages = [p for p in packages if p not in _SANDBOX_REPLAYS]
     vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
     workers = memory_capped_workers(ctx, root, _REPLAY_MIB_PER_WORKER, _REPLAY_RESERVE_MIB)
     errors = []
@@ -423,10 +425,11 @@ def _test_goldens(ctx: TaskContext) -> int:
     native_dir, broken = _build_native_stubs(ctx, root, unit_packages)
     errors.extend(["%s: replay did not build, its native stub failed" % p for p in broken])
     unit_packages = [p for p in unit_packages if p not in broken]
-    sandbox = _build_sandbox(ctx, vesper, root) if _SANDBOX_REPLAY in exe_packages else {}
+    sandbox_replays = [p for p in exe_packages if p in _SANDBOX_REPLAYS]
+    sandbox = _build_sandbox(ctx, vesper, root) if sandbox_replays else {}
     if sandbox == None:
-        errors.append("%s: replay did not run, %s did not build" % (_SANDBOX_REPLAY, LOOM_STEP_PACKAGE))
-        exe_packages = [p for p in exe_packages if p != _SANDBOX_REPLAY]
+        errors.extend(["%s: replay did not run, %s did not build" % (p, LOOM_STEP_PACKAGE) for p in sandbox_replays])
+        exe_packages = [p for p in exe_packages if p not in _SANDBOX_REPLAYS]
         sandbox = {}
     passed = {}
 

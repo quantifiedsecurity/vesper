@@ -1,0 +1,314 @@
+// Import of the untrusted flat output of `vesper:sandbox` components. The
+// transport carries guest-supplied scopes, spans and optional definition ids,
+// and none of it is trusted here: guest scopes are dropped, so every token
+// gets the macro's definition-site scope and the expansion's introduction
+// scope; spans are display data; a pre-resolved definition is a claim the
+// resolver checks; and flat output carries no splice evidence, so every token
+// is attributed to the macro.
+use @vesper-std/fmt::{write_u64};
+use @vesper/loom-transport::flat::{
+    DefId as WireDef,
+    Delimiter,
+    Diagnostic,
+    Invocation,
+    Outcome,
+    PROTOCOL_VERSION,
+    PackedTable,
+    Severity,
+    Span,
+    StepKind,
+    Token,
+    TokenKind as WireKind,
+    TransportLimits,
+    TransportViolation,
+    check_outcome,
+};
+use self::error::ForgeError;
+use self::host::HygieneHost;
+use self::identity::ExpansionId;
+use self::registry::{DefId, def_id};
+use self::text::owned;
+use self::token::{Delim, GeneratedToken, HostToken, ReportedSpan, TokenKind};
+
+fn delimiter(d: Delimiter) -> Delim {
+    match d {
+        Delimiter::DParen => Delim::Paren,
+        Delimiter::DBracket => Delim::Bracket,
+        Delimiter::DBrace => Delim::Brace,
+    }
+}
+
+fn wire_delimiter(d: Delim) -> Delimiter {
+    match d {
+        Delim::Paren => Delimiter::DParen,
+        Delim::Bracket => Delimiter::DBracket,
+        Delim::Brace => Delimiter::DBrace,
+    }
+}
+
+pub fn host_kind(kind: WireKind) -> TokenKind {
+    match kind {
+        WireKind::TokIdent => TokenKind::Ident,
+        WireKind::TokPunct => TokenKind::Punct,
+        WireKind::TokInt => TokenKind::Int,
+        WireKind::TokString => TokenKind::StrLit,
+        WireKind::TokOpen(d) => TokenKind::Open(delimiter(d)),
+        WireKind::TokClose(d) => TokenKind::Close(delimiter(d)),
+    }
+}
+
+pub fn wire_kind(kind: TokenKind) -> WireKind {
+    match kind {
+        TokenKind::Ident => WireKind::TokIdent,
+        TokenKind::Punct => WireKind::TokPunct,
+        TokenKind::Int => WireKind::TokInt,
+        TokenKind::StrLit => WireKind::TokString,
+        TokenKind::Open(d) => WireKind::TokOpen(wire_delimiter(d)),
+        TokenKind::Close(d) => WireKind::TokClose(wire_delimiter(d)),
+    }
+}
+
+pub fn host_def(def: WireDef) -> DefId {
+    def_id(widen_u64(def.package), widen_u64(def.item))
+}
+
+pub fn host_span(span: Span) -> ReportedSpan {
+    ReportedSpan {
+        file: widen_u64(span.file),
+        start: widen_u64(span.start),
+        end: widen_u64(span.end),
+    }
+}
+
+// Reported spans are display data that came in as 32-bit words.
+pub fn wire_span(span: ReportedSpan) -> Span {
+    Span {
+        file: wrapping_u32(span.file),
+        start: wrapping_u32(span.start),
+        end: wrapping_u32(span.end),
+    }
+}
+
+fn push_table(inout s: String, table: PackedTable) {
+    match table {
+        PackedTable::PkTokenText => s.push_str(in "TokenText"),
+        PackedTable::PkTokenScopes => s.push_str(in "TokenScopes"),
+        PackedTable::PkDiagnosticText => s.push_str(in "DiagnosticText"),
+    }
+}
+
+fn push_field(inout s: String, in label: Str, value: u64) {
+    s.push_str(in label);
+    let mut digits = ChunkSeq::new[u8]();
+    write_u64(inout digits, value);
+    match String::from_utf8(in digits.as_slice()) {
+        Option::Some(written) => s.push_str(in written.as_str()),
+        Option::None => {},
+    }
+}
+
+fn counted(in name: Str, in first: Str, value: u64, limit: u64) -> String {
+    let mut s = owned(in name);
+    push_field(inout s, in first, value);
+    push_field(inout s, in ", limit: ", limit);
+    s.push_str(in " }");
+    s
+}
+
+fn packed(in name: Str, table: PackedTable, index: u64) -> String {
+    let mut s = owned(in name);
+    s.push_str(in " { table: ");
+    push_table(inout s, table);
+    push_field(inout s, in ", index: ", index);
+    s.push_str(in " }");
+    s
+}
+
+// The text of a transport violation in a diagnostic.
+pub fn violation_text(violation: TransportViolation) -> String {
+    match violation {
+        TransportViolation::TvTooManyTokens(count, limit) => counted(
+            in "TooManyTokens",
+            in " { count: ",
+            count,
+            limit,
+        ),
+        TransportViolation::TvTooMuchText(bytes, limit) => counted(
+            in "TooMuchText",
+            in " { bytes: ",
+            bytes,
+            limit,
+        ),
+        TransportViolation::TvTooManyScopes(token, count, limit) => {
+            let mut s = owned(in "TooManyScopes");
+            push_field(inout s, in " { token: ", token);
+            push_field(inout s, in ", count: ", count);
+            push_field(inout s, in ", limit: ", limit);
+            s.push_str(in " }");
+            s
+        },
+        TransportViolation::TvTooManyDiagnostics(count, limit) => counted(
+            in "TooManyDiagnostics",
+            in " { count: ",
+            count,
+            limit,
+        ),
+        TransportViolation::TvTooManyScopesTotal(count, limit) => counted(
+            in "TooManyScopesTotal",
+            in " { count: ",
+            count,
+            limit,
+        ),
+        TransportViolation::TvUnbalancedDelimiters(token) => {
+            let mut s = owned(in "UnbalancedDelimiters");
+            push_field(inout s, in " { token: ", token);
+            s.push_str(in " }");
+            s
+        },
+        TransportViolation::TvSliceOutOfBounds(table, index) => packed(
+            in "SliceOutOfBounds",
+            table,
+            index,
+        ),
+        TransportViolation::TvInvalidUtf8(table, index) => packed(in "InvalidUtf8", table, index),
+        TransportViolation::TvTokensInFailure(count) => {
+            let mut s = owned(in "TokensInFailure");
+            push_field(inout s, in " { count: ", count);
+            s.push_str(in " }");
+            s
+        },
+    }
+}
+
+fn invalid_text(table: PackedTable, index: u64) -> ForgeError {
+    ForgeError::Transport(violation_text(TransportViolation::TvInvalidUtf8(table, index)))
+}
+
+// One untrusted transport token, the `index`th of its table. Guest scopes are
+// dropped.
+pub fn generated_from_transport(in token: Token, index: u64) -> Result[GeneratedToken, ForgeError] {
+    let text = match String::from_utf8(in token.text.as_slice()) {
+        Option::Some(found) => found,
+        Option::None => return Result::Err(invalid_text(PackedTable::PkTokenText, index)),
+    };
+    let claimed_def = match token.pre_resolved {
+        Option::Some(def) => Option::Some(host_def(def)),
+        Option::None => Option::None,
+    };
+    Result::Ok(
+        GeneratedToken {
+            kind: host_kind(token.kind),
+            text,
+            claimed_def,
+            reported_span: Option::Some(host_span(token.span)),
+        },
+    )
+}
+
+fn wire_token(in host: HygieneHost, in token: HostToken) -> Token {
+    let mut text = ChunkSeq::new[u8]();
+    let spelled = host.text(token.text);
+    text.extend(in spelled.as_bytes());
+    let span = match token.reported_span {
+        Option::Some(found) => wire_span(found),
+        Option::None => Span { file: 0, start: 0, end: 0 },
+    };
+    Token {
+        kind: wire_kind(token.kind),
+        text,
+        span,
+        scopes: ChunkSeq::new[u32](),
+        pre_resolved: Option::None,
+    }
+}
+
+// The invocation sent to a guest. Host scopes and definition ids are not
+// revealed.
+pub fn invocation_for(
+    in host: HygieneHost,
+    step: StepKind,
+    in entry: Str,
+    in tokens: ChunkSeq[HostToken],
+) -> Invocation {
+    let mut wire = ChunkSeq::new[Token]();
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => wire.push(wire_token(in host, in t)),
+            Option::None => {},
+        }
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in entry.as_bytes());
+    Invocation {
+        protocol_version: PROTOCOL_VERSION,
+        step,
+        entry: name,
+        args: ChunkSeq::new[ChunkSeq[u8]](),
+        tokens: wire,
+    }
+}
+
+fn error_text(in diagnostics: ChunkSeq[Diagnostic]) -> Option[String] {
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => {
+                match d.severity {
+                    Severity::SevError =>
+                        return Option::Some(
+                            match String::from_utf8(in d.message.as_slice()) {
+                                Option::Some(found) => found,
+                                Option::None => String::new(),
+                            },
+                        ),
+                    _ => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn abandoned(
+    inout host: HygieneHost,
+    id: ExpansionId,
+    sink fault: ForgeError,
+) -> ForgeError {
+    match host.abandon(id) {
+        Result::Ok(_) => fault,
+        Result::Err(e) => e,
+    }
+}
+
+// Finishes expansion `id` from a flat outcome. The outcome is checked against
+// `limits` first, and an error diagnostic of the guest fails the expansion.
+// The expansion is closed whatever the answer.
+pub fn finish_flat_outcome(
+    inout host: HygieneHost,
+    id: ExpansionId,
+    in outcome: Outcome,
+    limits: TransportLimits,
+) -> Result[ChunkSeq[HostToken], ForgeError] {
+    if let Option::Some(violation) = check_outcome(limits, in outcome) {
+        let fault = ForgeError::Transport(violation_text(violation));
+        return Result::Err(abandoned(inout host, id, sink fault));
+    }
+    match error_text(in outcome.diagnostics) {
+        Option::Some(message) => {
+            let fault = ForgeError::MacroReportedError(message);
+            return Result::Err(abandoned(inout host, id, sink fault));
+        },
+        Option::None => {},
+    }
+    let mut generated = ChunkSeq::new[GeneratedToken]();
+    for i in 0..outcome.tokens.len() {
+        match outcome.tokens.try_get(i) {
+            Option::Some(t) => match generated_from_transport(in t, i) {
+                Result::Ok(token) => generated.push(sink token),
+                Result::Err(fault) => return Result::Err(abandoned(inout host, id, sink fault)),
+            },
+            Option::None => {},
+        }
+    }
+    host.finish_generated(id, in generated)
+}

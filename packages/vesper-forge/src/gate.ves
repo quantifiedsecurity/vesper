@@ -1,0 +1,1022 @@
+// The emitted-code authority gate.
+//
+// Every operation that any expansion contributed to is checked, whichever
+// package defines its target: injected dependency calls and handler
+// constructions are checked exactly like calls into the macro's own package. A
+// requirement must be permitted by the `emits` policy of the expansion and of
+// every enclosing expansion, and by the capability ceiling of the root caller.
+use @vesper-std/fmt::text::push_u64;
+use @vesper/forge-kernels::fg_gate;
+use self::authority::{
+    GATE_NONE,
+    GraphTable,
+    graph_table,
+    op_words,
+    AUTHORITY_SCHEMA_VERSION,
+    Authority,
+    AuthorityGraph,
+    EffectId,
+    GraphFault,
+    Requirements,
+    authority_eq,
+    compare_authority,
+    compare_effect_id,
+    compare_path,
+    copy_authority,
+    copy_effect_id,
+    copy_graph_fault,
+    copy_path,
+    push_authority,
+    push_graph_fault,
+    push_path,
+};
+use self::host::{ExpansionRecord, InvocationSite};
+use self::identity::{ExpansionId, push_expansion_id};
+use self::index::{SortedIndex, index_new};
+use self::order::{Order, compare_str, compare_u64, is_less, is_same, order_insert};
+use self::registry::{DefId, PackageId, def_key, push_def_id, push_package_id};
+use self::resolution::{EmittedOperation, OperationKind, ResolvedFragment};
+use self::text::{copy_string, owned};
+use self::token::Origin;
+
+// A permission entry in an `emits` policy or a ceiling.
+pub enum AuthorityGrant {
+    GrantExact(Authority),
+    // The effect with any arguments.
+    GrantAnyArguments(EffectId),
+}
+
+pub fn grant_permits(in grant: AuthorityGrant, in a: Authority) -> bool {
+    match grant {
+        AuthorityGrant::GrantExact(exact) => authority_eq(in exact, in a),
+        AuthorityGrant::GrantAnyArguments(any) => {
+            is_same(compare_effect_id(in any, in a.id))
+        },
+    }
+}
+
+pub fn copy_grant(in grant: AuthorityGrant) -> AuthorityGrant {
+    match grant {
+        AuthorityGrant::GrantExact(exact) => AuthorityGrant::GrantExact(copy_authority(in exact)),
+        AuthorityGrant::GrantAnyArguments(any) => {
+            AuthorityGrant::GrantAnyArguments(copy_effect_id(in any))
+        },
+    }
+}
+
+// A macro package's declared `macro_emits_effects` for one macro.
+pub struct MacroPolicy {
+    pub macro_def: DefId,
+    pub version: u64,
+    pub emits: ChunkSeq[AuthorityGrant],
+}
+
+// The capability ceiling of the package containing the invocation.
+pub struct CallerCeiling {
+    pub package: PackageId,
+    pub version: u64,
+    pub grants: ChunkSeq[AuthorityGrant],
+}
+
+pub fn copy_grants(in grants: ChunkSeq[AuthorityGrant]) -> ChunkSeq[AuthorityGrant] {
+    let mut r = ChunkSeq::with_capacity[AuthorityGrant](grants.len());
+    for g in grants.as_slice() {
+        r.push(copy_grant(in g));
+    }
+    r
+}
+
+pub fn copy_macro_policy(in p: MacroPolicy) -> MacroPolicy {
+    MacroPolicy { macro_def: p.macro_def, version: p.version, emits: copy_grants(in p.emits) }
+}
+
+pub fn copy_ceiling(in c: CallerCeiling) -> CallerCeiling {
+    CallerCeiling { package: c.package, version: c.version, grants: copy_grants(in c.grants) }
+}
+
+// The policies and ceilings in force, keyed by macro and by package.
+pub struct PolicySet {
+    pub macro_index: SortedIndex,
+    pub macros: ChunkSeq[MacroPolicy],
+    pub ceiling_index: SortedIndex,
+    pub ceilings: ChunkSeq[CallerCeiling],
+}
+
+pub fn policy_set() -> PolicySet {
+    PolicySet {
+        macro_index: index_new(),
+        macros: ChunkSeq::new[MacroPolicy](),
+        ceiling_index: index_new(),
+        ceilings: ChunkSeq::new[CallerCeiling](),
+    }
+}
+
+impl PolicySet {
+    // Adds a macro's policy, replacing an earlier one of the same macro.
+    pub fn set_macro_policy(inout self, sink policy: MacroPolicy) {
+        let key = def_key(policy.macro_def);
+        match self.macro_index.get(key) {
+            Option::Some(at) => {
+                self.macros.try_set(at, sink policy);
+            },
+            Option::None => {
+                self.macro_index.insert(key, self.macros.len());
+                self.macros.push(sink policy);
+            },
+        }
+    }
+
+    // Adds a package's ceiling, replacing an earlier one of the same package.
+    pub fn set_ceiling(inout self, sink ceiling: CallerCeiling) {
+        let key = ceiling.package.index;
+        match self.ceiling_index.get(key) {
+            Option::Some(at) => {
+                self.ceilings.try_set(at, sink ceiling);
+            },
+            Option::None => {
+                self.ceiling_index.insert(key, self.ceilings.len());
+                self.ceilings.push(sink ceiling);
+            },
+        }
+    }
+}
+
+// The bound that rejected a requirement.
+pub copy enum Denial {
+    // (macro, policy version)
+    DeniedByEmits(DefId, u64),
+    // (caller, ceiling version)
+    DeniedByCeiling(PackageId, u64),
+}
+
+fn denial_rank(d: Denial) -> u64 {
+    match d {
+        Denial::DeniedByEmits(_, _) => 0,
+        Denial::DeniedByCeiling(_, _) => 1,
+    }
+}
+
+fn denial_key(d: Denial) -> (u64, u64) {
+    match d {
+        Denial::DeniedByEmits(m, version) => (def_key(m), version),
+        Denial::DeniedByCeiling(p, version) => (p.index, version),
+    }
+}
+
+pub fn compare_denial(a: Denial, b: Denial) -> Order {
+    let rank = compare_u64(denial_rank(a), denial_rank(b));
+    if !is_same(rank) {
+        return rank;
+    }
+    let (ak, av) = denial_key(a);
+    let (bk, bv) = denial_key(b);
+    let key = compare_u64(ak, bk);
+    if !is_same(key) {
+        return key;
+    }
+    compare_u64(av, bv)
+}
+
+fn operation_rank(op: OperationKind) -> u64 {
+    match op {
+        OperationKind::UseDef(_) => 0,
+        OperationKind::HandleWith(_, _) => 1,
+        OperationKind::IndirectCall => 2,
+    }
+}
+
+fn operation_key(op: OperationKind) -> (u64, u64) {
+    match op {
+        OperationKind::UseDef(d) => (def_key(d), 0),
+        OperationKind::HandleWith(on, handler) => (def_key(on), def_key(handler)),
+        OperationKind::IndirectCall => (0, 0),
+    }
+}
+
+pub fn compare_operation(a: OperationKind, b: OperationKind) -> Order {
+    let rank = compare_u64(operation_rank(a), operation_rank(b));
+    if !is_same(rank) {
+        return rank;
+    }
+    let (ax, ay) = operation_key(a);
+    let (bx, by) = operation_key(b);
+    let first = compare_u64(ax, bx);
+    if !is_same(first) {
+        return first;
+    }
+    compare_u64(ay, by)
+}
+
+pub fn push_operation(inout s: String, op: OperationKind) {
+    match op {
+        OperationKind::UseDef(d) => {
+            s.push_str(in "use of ");
+            push_def_id(inout s, d);
+        },
+        OperationKind::HandleWith(on, handler) => {
+            s.push_str(in "handler ");
+            push_def_id(inout s, handler);
+            s.push_str(in " for ");
+            push_def_id(inout s, on);
+        },
+        OperationKind::IndirectCall => s.push_str(in "indirect call"),
+    }
+}
+
+// A requirement of an operation that a bound of expansion `expansion` denies.
+pub struct Exceeded {
+    pub token: u64,
+    pub expansion: ExpansionId,
+    pub operation: OperationKind,
+    pub requirement: Authority,
+    pub witness: ChunkSeq[DefId],
+    pub denied_by: ChunkSeq[Denial],
+}
+
+// An operation whose requirements cannot be computed.
+pub struct Faulted {
+    pub token: u64,
+    pub expansion: ExpansionId,
+    pub operation: OperationKind,
+    pub fault: GraphFault,
+}
+
+// The variants order as listed.
+pub enum Violation {
+    ViolationExceeds(Exceeded),
+    ViolationGraph(Faulted),
+    // (expansion, macro)
+    ViolationMissingPolicy(ExpansionId, DefId),
+    ViolationMissingCeiling(PackageId),
+}
+
+fn violation_rank(in v: Violation) -> u64 {
+    match v {
+        Violation::ViolationExceeds(_) => 0,
+        Violation::ViolationGraph(_) => 1,
+        Violation::ViolationMissingPolicy(_, _) => 2,
+        Violation::ViolationMissingCeiling(_) => 3,
+    }
+}
+
+fn compare_expansion(a: ExpansionId, b: ExpansionId) -> Order {
+    let session = compare_u64(a.session, b.session);
+    if !is_same(session) {
+        return session;
+    }
+    compare_u64(a.index, b.index)
+}
+
+// The order of the fields every operation violation starts with.
+fn compare_site(
+    token: u64,
+    expansion: ExpansionId,
+    operation: OperationKind,
+    other_token: u64,
+    other_expansion: ExpansionId,
+    other_operation: OperationKind,
+) -> Order {
+    let by_token = compare_u64(token, other_token);
+    if !is_same(by_token) {
+        return by_token;
+    }
+    let by_expansion = compare_expansion(expansion, other_expansion);
+    if !is_same(by_expansion) {
+        return by_expansion;
+    }
+    compare_operation(operation, other_operation)
+}
+
+fn compare_denials(in a: ChunkSeq[Denial], in b: ChunkSeq[Denial]) -> Order {
+    let mut i: u64 = 0;
+    while i < a.len() && i < b.len() {
+        match a.try_get(i) {
+            Option::Some(x) => match b.try_get(i) {
+                Option::Some(y) => {
+                    let found = compare_denial(x, y);
+                    if !is_same(found) {
+                        return found;
+                    }
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    compare_u64(a.len(), b.len())
+}
+
+fn compare_exceeded(in a: Exceeded, in b: Exceeded) -> Order {
+    let site = compare_site(a.token, a.expansion, a.operation, b.token, b.expansion, b.operation);
+    if !is_same(site) {
+        return site;
+    }
+    let requirement = compare_authority(in a.requirement, in b.requirement);
+    if !is_same(requirement) {
+        return requirement;
+    }
+    let witness = compare_path(in a.witness, in b.witness);
+    if !is_same(witness) {
+        return witness;
+    }
+    compare_denials(in a.denied_by, in b.denied_by)
+}
+
+fn fault_rank(in f: GraphFault) -> u64 {
+    match f {
+        GraphFault::FaultUnknownCallee => 0,
+        GraphFault::FaultMissingNode(_, _) => 1,
+        GraphFault::FaultUnresolved(_, _, _) => 2,
+        GraphFault::FaultMissingHandlerRule(_, _) => 3,
+    }
+}
+
+fn compare_fault_path(
+    def: DefId,
+    in path: ChunkSeq[DefId],
+    other: DefId,
+    in b: ChunkSeq[DefId]
+) -> Order {
+    let by_def = compare_u64(def_key(def), def_key(other));
+    if !is_same(by_def) {
+        return by_def;
+    }
+    compare_path(in path, in b)
+}
+
+// Faults of one site come from one search, so only their variant, definition
+// and path distinguish them.
+fn compare_fault(in a: GraphFault, in b: GraphFault) -> Order {
+    let rank = compare_u64(fault_rank(in a), fault_rank(in b));
+    if !is_same(rank) {
+        return rank;
+    }
+    match a {
+        GraphFault::FaultUnknownCallee => rank,
+        GraphFault::FaultMissingNode(d, path) => match b {
+            GraphFault::FaultMissingNode(e, other) => {
+                compare_fault_path(d, in path, e, in other)
+            },
+            _ => rank,
+        },
+        GraphFault::FaultUnresolved(d, note, path) => match b {
+            GraphFault::FaultUnresolved(e, text, other) => {
+                let by_def = compare_u64(def_key(d), def_key(e));
+                if !is_same(by_def) {
+                    return by_def;
+                }
+                let by_note = compare_str(in note.as_str(), in text.as_str());
+                if !is_same(by_note) {
+                    return by_note;
+                }
+                compare_path(in path, in other)
+            },
+            _ => rank,
+        },
+        GraphFault::FaultMissingHandlerRule(d, path) => match b {
+            GraphFault::FaultMissingHandlerRule(e, other) => {
+                compare_fault_path(d, in path, e, in other)
+            },
+            _ => rank,
+        },
+    }
+}
+
+pub fn compare_violation(in a: Violation, in b: Violation) -> Order {
+    let rank = compare_u64(violation_rank(in a), violation_rank(in b));
+    if !is_same(rank) {
+        return rank;
+    }
+    match a {
+        Violation::ViolationExceeds(x) => match b {
+            Violation::ViolationExceeds(y) => compare_exceeded(in x, in y),
+            _ => rank,
+        },
+        Violation::ViolationGraph(x) => match b {
+            Violation::ViolationGraph(y) => {
+                let site = compare_site(
+                    x.token,
+                    x.expansion,
+                    x.operation,
+                    y.token,
+                    y.expansion,
+                    y.operation,
+                );
+                if !is_same(site) {
+                    return site;
+                }
+                compare_fault(in x.fault, in y.fault)
+            },
+            _ => rank,
+        },
+        Violation::ViolationMissingPolicy(x, m) => match b {
+            Violation::ViolationMissingPolicy(y, n) => {
+                let by_expansion = compare_expansion(x, y);
+                if !is_same(by_expansion) {
+                    return by_expansion;
+                }
+                compare_u64(def_key(m), def_key(n))
+            },
+            _ => rank,
+        },
+        Violation::ViolationMissingCeiling(p) => match b {
+            Violation::ViolationMissingCeiling(q) => compare_u64(p.index, q.index),
+            _ => rank,
+        },
+    }
+}
+
+fn push_denial(inout s: String, d: Denial) {
+    match d {
+        Denial::DeniedByEmits(m, version) => {
+            s.push_str(in " emits of macro ");
+            push_def_id(inout s, m);
+            s.push_str(in " v");
+            push_u64(inout s, version);
+            s.push_str(in ";");
+        },
+        Denial::DeniedByCeiling(p, version) => {
+            s.push_str(in " ceiling of ");
+            push_package_id(inout s, p);
+            s.push_str(in " v");
+            push_u64(inout s, version);
+            s.push_str(in ";");
+        },
+    }
+}
+
+fn push_site(inout s: String, code: Str, token: u64, operation: OperationKind, x: ExpansionId) {
+    s.push_str(in code);
+    s.push_str(in " token ");
+    push_u64(inout s, token);
+    s.push_str(in ": ");
+    push_operation(inout s, operation);
+    s.push_str(in " from expansion ");
+    push_expansion_id(inout s, x);
+}
+
+pub fn push_violation(inout s: String, in v: Violation) {
+    match v {
+        Violation::ViolationExceeds(e) => {
+            push_site(inout s, "FORGE-A001", e.token, e.operation, e.expansion);
+            s.push_str(in " requires ");
+            push_authority(inout s, in e.requirement);
+            s.push_str(in " (via ");
+            push_path(inout s, in e.witness);
+            s.push_str(in "), denied by");
+            for d in e.denied_by.as_slice() {
+                push_denial(inout s, d);
+            }
+        },
+        Violation::ViolationGraph(f) => {
+            push_site(inout s, "FORGE-A002", f.token, f.operation, f.expansion);
+            s.push_str(in ": ");
+            push_graph_fault(inout s, in f.fault);
+        },
+        Violation::ViolationMissingPolicy(x, m) => {
+            s.push_str(in "FORGE-A003 expansion ");
+            push_expansion_id(inout s, x);
+            s.push_str(in ": no emits policy for macro ");
+            push_def_id(inout s, m);
+        },
+        Violation::ViolationMissingCeiling(p) => {
+            s.push_str(in "FORGE-A004 no capability ceiling for caller ");
+            push_package_id(inout s, p);
+        },
+    }
+}
+
+// Every violation of a rejected expansion, ascending and unique.
+pub struct AuthorityRejection {
+    pub violations: ChunkSeq[Violation],
+    // The positions in `violations`, ascending by violation.
+    pub order: ChunkSeq[u64],
+}
+
+fn rejection_new() -> AuthorityRejection {
+    AuthorityRejection { violations: ChunkSeq::new[Violation](), order: ChunkSeq::new[u64]() }
+}
+
+impl AuthorityRejection {
+    pub fn len(in self) -> u64 {
+        self.order.len()
+    }
+
+    // The position in `violations` of the `i`th smallest violation.
+    pub fn at(in self, i: u64) -> u64 {
+        self.order.try_get(i).unwrap_or(0)
+    }
+
+    fn add(inout self, sink v: Violation) {
+        let mut lo: u64 = 0;
+        let mut hi = self.order.len();
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) >> 1);
+            let mut found = Order::OrderGreater;
+            match self.violations.try_get(self.at(mid)) {
+                Option::Some(other) => {
+                    found = compare_violation(in other, in v);
+                },
+                Option::None => {},
+            }
+            if is_same(found) {
+                return;
+            }
+            if is_less(found) {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        order_insert(inout self.order, lo, self.violations.len());
+        self.violations.push(sink v);
+    }
+}
+
+// The violations in order, one per line.
+pub fn rejection_message(in r: AuthorityRejection) -> String {
+    let mut s = String::new();
+    for i in 0..r.len() {
+        if i > 0 {
+            s.push_str(in "\n");
+        }
+        match r.violations.try_get(r.at(i)) {
+            Option::Some(v) => push_violation(inout s, in v),
+            Option::None => {},
+        }
+    }
+    s
+}
+
+// The policy versions an expansion was accepted under.
+pub copy struct PolicyStamp {
+    pub expansion: ExpansionId,
+    pub macro_def: DefId,
+    pub macro_policy_version: u64,
+    pub caller: PackageId,
+    pub caller_ceiling_version: u64,
+}
+
+pub struct OperationAudit {
+    pub token: u64,
+    pub operation: OperationKind,
+    pub expansions: ChunkSeq[ExpansionId],
+    pub requirements: ChunkSeq[Authority],
+}
+
+// Evidence recorded with accepted output. It is conditional on the trusted
+// graph, registry and policies named by version here.
+pub struct AuthorityAudit {
+    pub schema_version: u64,
+    pub session: u64,
+    pub graph_version: String,
+    pub policies: ChunkSeq[PolicyStamp],
+    pub operations: ChunkSeq[OperationAudit],
+    // Operations written entirely by source code: they are subject to the
+    // compiler's ordinary checks of that package, not to this gate.
+    pub source_operations: ChunkSeq[OperationKind],
+}
+
+pub struct AcceptedExpansion {
+    pub fragment: ResolvedFragment,
+    pub audit: AuthorityAudit,
+}
+
+// The gate table of `fg_gate` (layout in the gate kernel): its header words
+// and the grant kinds.
+const GATE_AUTHS: u64 = 0;
+const GATE_AUTH_BASE: u64 = 1;
+const GATE_POLICIES: u64 = 2;
+const GATE_POLICY_BASE: u64 = 3;
+const GATE_CEILINGS: u64 = 4;
+const GATE_CEILING_BASE: u64 = 5;
+const GATE_EXPANSIONS: u64 = 6;
+const GATE_EXPANSION_BASE: u64 = 7;
+const GATE_OPS: u64 = 8;
+const GATE_OP_BASE: u64 = 9;
+const GATE_HEADER_WORDS: u64 = 10;
+const GRANT_EXACT: u64 = 0;
+const GRANT_ANY_ARGUMENTS: u64 = 1;
+// The records of its result and the denial kinds.
+const REC_MISSING_POLICY: u64 = 1;
+const REC_MISSING_CEILING: u64 = 2;
+const REC_STAMP: u64 = 3;
+const REC_SOURCE: u64 = 4;
+const REC_FAULT: u64 = 5;
+const REC_EXCEEDS: u64 = 6;
+const REC_AUDIT: u64 = 7;
+const DENIAL_MACRO_EMITS: u64 = 0;
+// Expansion index to its position in the fragment's records.
+fn record_index(in records: ChunkSeq[ExpansionRecord]) -> SortedIndex {
+    let mut index = index_new();
+    let mut at: u64 = 0;
+    for r in records.as_slice() {
+        index.insert(r.id.index, at);
+        at = at +% 1;
+    }
+    index
+}
+
+// The position of expansion `x` among `records`, or `GATE_NONE`.
+fn record_position(
+    in index: SortedIndex,
+    in records: ChunkSeq[ExpansionRecord],
+    x: ExpansionId,
+) -> u64 {
+    match index.get(x.index) {
+        Option::Some(at) => match records.try_get(at) {
+            Option::Some(rec) => if rec.id.session == x.session { at } else { GATE_NONE },
+            Option::None => GATE_NONE,
+        },
+        Option::None => GATE_NONE,
+    }
+}
+
+// The expansions among an operation's origins, in origin order.
+fn op_expansions(in fragment: ResolvedFragment, i: u64) -> ChunkSeq[ExpansionId] {
+    let mut expansions = ChunkSeq::new[ExpansionId]();
+    match fragment.operations.try_get(i) {
+        Option::Some(op) => {
+            for o in op.origins.as_slice() {
+                match o {
+                    Origin::Expansion(x) => expansions.push(x),
+                    Origin::Source(_) => {},
+                }
+            }
+        },
+        Option::None => {},
+    }
+    expansions
+}
+
+// Writes a run of grants: a count, then (kind, authority or effect).
+fn push_grants(in grants: ChunkSeq[AuthorityGrant], in table: GraphTable, inout x: ChunkSeq[u64]) {
+    x.push(grants.len());
+    for g in grants.as_slice() {
+        match g {
+            AuthorityGrant::GrantExact(a) => {
+                x.push(GRANT_EXACT);
+                x.push(table.authority_number(in a));
+            },
+            AuthorityGrant::GrantAnyArguments(e) => {
+                x.push(GRANT_ANY_ARGUMENTS);
+                x.push(table.effect_number(in e));
+            },
+        }
+    }
+}
+
+// Starts a table of `n` offsets at header words `count` and `base`, and
+// returns where its offsets start. Each run that follows writes its own.
+fn push_offsets(inout x: ChunkSeq[u64], count: u64, base: u64, n: u64) -> u64 {
+    x.try_set(count, n);
+    let offsets = x.len();
+    x.try_set(base, offsets);
+    for _ in 0..n {
+        x.push(0);
+    }
+    offsets
+}
+
+// The gate table of `fg_gate`.
+fn gate_words(
+    in fragment: ResolvedFragment,
+    in table: GraphTable,
+    in policies: PolicySet,
+    in records: SortedIndex,
+) -> ChunkSeq[u64] {
+    let mut x = ChunkSeq::new[u64]();
+    for _ in 0..GATE_HEADER_WORDS {
+        x.push(0);
+    }
+    x.try_set(GATE_AUTHS, table.auths.len());
+    x.try_set(GATE_AUTH_BASE, x.len());
+    x.extend(in table.auth_effects.as_slice());
+    let macros = policies.macro_index.len();
+    let offsets = push_offsets(inout x, GATE_POLICIES, GATE_POLICY_BASE, macros);
+    for i in 0..macros {
+        x.try_set(offsets +% i, x.len());
+        match policies.macros.try_get(policies.macro_index.at_rank(i).unwrap_or(0)) {
+            Option::Some(m) => push_grants(in m.emits, in table, inout x),
+            Option::None => {},
+        }
+    }
+    let ceilings = policies.ceiling_index.len();
+    let offsets = push_offsets(inout x, GATE_CEILINGS, GATE_CEILING_BASE, ceilings);
+    for i in 0..ceilings {
+        x.try_set(offsets +% i, x.len());
+        match policies.ceilings.try_get(policies.ceiling_index.at_rank(i).unwrap_or(0)) {
+            Option::Some(c) => push_grants(in c.grants, in table, inout x),
+            Option::None => {},
+        }
+    }
+    x.try_set(GATE_EXPANSIONS, fragment.expansions.len());
+    x.try_set(GATE_EXPANSION_BASE, x.len());
+    for rec in fragment.expansions.as_slice() {
+        x.push(policies.macro_index.rank(def_key(rec.macro_def)).unwrap_or(GATE_NONE));
+        x.push(policies.ceiling_index.rank(rec.root_caller.index).unwrap_or(GATE_NONE));
+        x.push(
+            match rec.site {
+                InvocationSite::InExpansion(p) => {
+                    record_position(in records, in fragment.expansions, p)
+                },
+                InvocationSite::InSource(_) => GATE_NONE,
+            },
+        );
+    }
+    let ops = fragment.operations.len();
+    let offsets = push_offsets(inout x, GATE_OPS, GATE_OP_BASE, ops);
+    for i in 0..ops {
+        x.try_set(offsets +% i, x.len());
+        match fragment.operations.try_get(i) {
+            Option::Some(op) => {
+                let (kind, a, b, c, d) = op_words(op.kind);
+                x.push(kind);
+                x.push(a);
+                x.push(b);
+                x.push(c);
+                x.push(d);
+            },
+            Option::None => {},
+        }
+        let expansions = op_expansions(in fragment, i);
+        x.push(expansions.len());
+        for e in expansions.as_slice() {
+            x.push(record_position(in records, in fragment.expansions, e));
+        }
+    }
+    x
+}
+
+// Reads `fg_gate`'s result word by word.
+struct Cursor {
+    words: ChunkSeq[u64],
+    at: u64,
+}
+
+impl Cursor {
+    fn next(inout self) -> u64 {
+        self.at = self.at +% 1;
+        self.words.try_get(self.at -% 1).unwrap_or(0)
+    }
+
+    fn take(inout self, n: u64) -> ChunkSeq[u64] {
+        let mut taken = ChunkSeq::with_capacity[u64](n);
+        for _ in 0..n {
+            taken.push(self.next());
+        }
+        taken
+    }
+
+    fn done(in self) -> bool {
+        self.at >= self.words.len()
+    }
+}
+
+// What the gate's records are collected into: the rejection or the audit.
+struct Gate {
+    rejection: AuthorityRejection,
+    stamps: ChunkSeq[PolicyStamp],
+    operations: ChunkSeq[OperationAudit],
+    source_operations: ChunkSeq[OperationKind],
+}
+
+fn macro_policy_version(in policies: PolicySet, macro_def: DefId) -> u64 {
+    let at = policies.macro_index.get(def_key(macro_def)).unwrap_or(0);
+    match policies.macros.try_get(at) {
+        Option::Some(p) => p.version,
+        Option::None => 0,
+    }
+}
+
+fn ceiling_version(in policies: PolicySet, package: PackageId) -> u64 {
+    let at = policies.ceiling_index.get(package.index).unwrap_or(0);
+    match policies.ceilings.try_get(at) {
+        Option::Some(c) => c.version,
+        Option::None => 0,
+    }
+}
+
+// The denial of the bound numbered `index` among those of `kind`.
+fn denial(in policies: PolicySet, kind: u64, index: u64) -> Denial {
+    if kind == DENIAL_MACRO_EMITS {
+        let at = policies.macro_index.at_rank(index).unwrap_or(0);
+        match policies.macros.try_get(at) {
+            Option::Some(m) => Denial::DeniedByEmits(m.macro_def, m.version),
+            Option::None => Denial::DeniedByEmits(
+                DefId { package: PackageId { index: 0 }, item: 0 },
+                0,
+            ),
+        }
+    } else {
+        let at = policies.ceiling_index.at_rank(index).unwrap_or(0);
+        match policies.ceilings.try_get(at) {
+            Option::Some(c) => Denial::DeniedByCeiling(c.package, c.version),
+            Option::None => Denial::DeniedByCeiling(PackageId { index: 0 }, 0),
+        }
+    }
+}
+
+impl Gate {
+    // Collects the record at the cursor.
+    fn record(
+        inout self,
+        inout c: Cursor,
+        in fragment: ResolvedFragment,
+        in table: GraphTable,
+        in policies: PolicySet,
+    ) {
+        let tag = c.next();
+        if tag == REC_MISSING_POLICY {
+            match fragment.expansions.try_get(c.next()) {
+                Option::Some(rec) => {
+                    self.rejection.add(Violation::ViolationMissingPolicy(rec.id, rec.macro_def));
+                },
+                Option::None => {},
+            }
+        } else if tag == REC_MISSING_CEILING {
+            match fragment.expansions.try_get(c.next()) {
+                Option::Some(rec) => {
+                    self.rejection.add(Violation::ViolationMissingCeiling(rec.root_caller));
+                },
+                Option::None => {},
+            }
+        } else if tag == REC_STAMP {
+            match fragment.expansions.try_get(c.next()) {
+                Option::Some(rec) => {
+                    self.stamps.push(
+                        PolicyStamp {
+                            expansion: rec.id,
+                            macro_def: rec.macro_def,
+                            macro_policy_version: macro_policy_version(in policies, rec.macro_def),
+                            caller: rec.root_caller,
+                            caller_ceiling_version: ceiling_version(in policies, rec.root_caller),
+                        },
+                    );
+                },
+                Option::None => {},
+            }
+        } else if tag == REC_SOURCE {
+            match fragment.operations.try_get(c.next()) {
+                Option::Some(op) => self.source_operations.push(op.kind),
+                Option::None => {},
+            }
+        } else if tag == REC_FAULT {
+            self.fault(inout c, in fragment, in table);
+        } else if tag == REC_EXCEEDS {
+            self.exceeds(inout c, in fragment, in table, in policies);
+        } else {
+            // `REC_AUDIT`, the only other record the kernel writes.
+            self.audit(inout c, in fragment, in table);
+        }
+    }
+
+    // An operation whose requirements could not be computed rejects every
+    // expansion that contributed to it.
+    fn fault(
+        inout self,
+        inout c: Cursor,
+        in fragment: ResolvedFragment,
+        in table: GraphTable,
+    ) {
+        let i = c.next();
+        let n = c.next();
+        let words = c.take(n);
+        let fault = match table.decode(in words.as_slice()) {
+            Result::Err(found) => found,
+            Result::Ok(_) => GraphFault::FaultUnknownCallee,
+        };
+        match fragment.operations.try_get(i) {
+            Option::Some(op) => {
+                let expansions = op_expansions(in fragment, i);
+                for x in expansions.as_slice() {
+                    self.rejection.add(
+                        Violation::ViolationGraph(
+                            Faulted {
+                                token: op.token,
+                                expansion: x,
+                                operation: op.kind,
+                                fault: copy_graph_fault(in fault),
+                            },
+                        ),
+                    );
+                }
+            },
+            Option::None => {},
+        }
+    }
+
+    // A requirement that exceeds a bound of the expansion chain.
+    fn exceeds(
+        inout self,
+        inout c: Cursor,
+        in fragment: ResolvedFragment,
+        in table: GraphTable,
+        in policies: PolicySet,
+    ) {
+        let i = c.next();
+        let origin = c.next();
+        let number = c.next();
+        let steps = c.next();
+        let mut witness = ChunkSeq::with_capacity[DefId](steps);
+        for _ in 0..steps {
+            let package = PackageId { index: c.next() };
+            witness.push(DefId { package, item: c.next() });
+        }
+        let denials = c.next();
+        let mut denied_by = ChunkSeq::with_capacity[Denial](denials);
+        for _ in 0..denials {
+            let kind = c.next();
+            denied_by.push(denial(in policies, kind, c.next()));
+        }
+        let mut requirement = ChunkSeq::new[Authority]();
+        table.push_numbered(number, inout requirement);
+        let expansions = op_expansions(in fragment, i);
+        match fragment.operations.try_get(i) {
+            Option::Some(op) => match expansions.try_get(origin) {
+                Option::Some(x) => match requirement.pop() {
+                    Option::Some(a) => self.rejection.add(
+                        Violation::ViolationExceeds(
+                            Exceeded {
+                                token: op.token,
+                                expansion: x,
+                                operation: op.kind,
+                                requirement: a,
+                                witness,
+                                denied_by,
+                            },
+                        ),
+                    ),
+                    Option::None => {},
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+
+    fn audit(
+        inout self,
+        inout c: Cursor,
+        in fragment: ResolvedFragment,
+        in table: GraphTable,
+    ) {
+        let i = c.next();
+        let n = c.next();
+        let mut requirements = ChunkSeq::with_capacity[Authority](n);
+        for _ in 0..n {
+            table.push_numbered(c.next(), inout requirements);
+        }
+        match fragment.operations.try_get(i) {
+            Option::Some(op) => {
+                let expansions = op_expansions(in fragment, i);
+                self.operations.push(
+                    OperationAudit {
+                        token: op.token,
+                        operation: op.kind,
+                        expansions,
+                        requirements,
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Checks every expansion-contributed operation of `fragment`: `fg_gate`
+// decides, and its records are collected into the rejection or the audit.
+pub fn check_authority(
+    session: u64,
+    sink fragment: ResolvedFragment,
+    in graph: AuthorityGraph,
+    in policies: PolicySet,
+) -> Result[AcceptedExpansion, AuthorityRejection] {
+    let table = graph_table(in graph);
+    let records = record_index(in fragment.expansions);
+    let x = gate_words(in fragment, in table, in policies, in records);
+    let mut c = Cursor { words: fg_gate(in table.words.as_slice(), in x.as_slice()), at: 0 };
+    let mut gate = Gate {
+        rejection: rejection_new(),
+        stamps: ChunkSeq::new[PolicyStamp](),
+        operations: ChunkSeq::new[OperationAudit](),
+        source_operations: ChunkSeq::new[OperationKind](),
+    };
+    while !c.done() {
+        gate.record(inout c, in fragment, in table, in policies);
+    }
+    let Gate { rejection, stamps, operations, source_operations } = gate;
+    if rejection.len() > 0 {
+        return Result::Err(rejection);
+    }
+    let audit = AuthorityAudit {
+        schema_version: AUTHORITY_SCHEMA_VERSION,
+        session,
+        graph_version: copy_string(in graph.graph_version),
+        policies: stamps,
+        operations,
+        source_operations,
+    };
+    Result::Ok(AcceptedExpansion { fragment, audit })
+}

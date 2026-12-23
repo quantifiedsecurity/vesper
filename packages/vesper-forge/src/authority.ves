@@ -1,0 +1,890 @@
+// Effect authorities and the trusted resolved operation, call and handler graph
+// ([T-MacroConfinement]).
+//
+// Requirements are transitive over the graph: cycles are fine, reachability is a
+// fixpoint. Residual effect rows are carried for information only, because a
+// locally handled effect does not remove the authority its implementation needs.
+// Unknown nodes, unresolved edges and handler constructions without a rule fail
+// closed.
+use @vesper-std/fmt::text::push_u64;
+use @vesper/forge-kernels::fg_requirements;
+use @vesper/forge-kernels::util::wd;
+use self::error::ForgeError;
+use self::index::{SortedIndex, copy_index, index_new};
+use self::order::{Order, compare_str, compare_u64, is_less, is_same, order_insert};
+use self::registry::{DefId, PackageId, def_key, push_def_id, push_package_id};
+use self::resolution::OperationKind;
+use self::text::{copy_string, owned};
+
+// The version of serialized graphs, policies and audits.
+pub const AUTHORITY_SCHEMA_VERSION: u64 = 1;
+
+const AUTHORITY_NODE_ENTRY: Str = "authority node";
+const HANDLER_RULE_ENTRY: Str = "handler rule";
+// The separator of the definitions of a witness path.
+const PATH_SEPARATOR: Str = " -> ";
+// The path of a requirement that no definition leads to.
+const EMPTY_PATH: Str = "operation";
+
+// Package-qualified effect identity: `Net` of package A is not `Net` of B.
+pub struct EffectId {
+    pub package: PackageId,
+    pub name: String,
+}
+
+pub fn effect_id(package: PackageId, in name: Str) -> EffectId {
+    EffectId { package, name: owned(in name) }
+}
+
+pub fn copy_effect_id(in e: EffectId) -> EffectId {
+    EffectId { package: e.package, name: copy_string(in e.name) }
+}
+
+pub fn compare_effect_id(in a: EffectId, in b: EffectId) -> Order {
+    let package = compare_u64(a.package.index, b.package.index);
+    if !is_same(package) {
+        return package;
+    }
+    compare_str(in a.name.as_str(), in b.name.as_str())
+}
+
+// `pkg3::Net`.
+pub fn push_effect_id(inout s: String, in e: EffectId) {
+    push_package_id(inout s, e.package);
+    s.push_str(in "::");
+    s.push_str(in e.name.as_str());
+}
+
+// A typed authority argument, compared exactly. The variants order as listed.
+pub enum AuthorityArg {
+    ArgDef(DefId),
+    ArgText(String),
+    ArgInt(u64)
+}
+
+pub fn copy_authority_arg(in a: AuthorityArg) -> AuthorityArg {
+    match a {
+        AuthorityArg::ArgDef(d) => AuthorityArg::ArgDef(d),
+        AuthorityArg::ArgText(s) => AuthorityArg::ArgText(copy_string(in s)),
+        AuthorityArg::ArgInt(n) => AuthorityArg::ArgInt(n),
+    }
+}
+
+fn arg_rank(in a: AuthorityArg) -> u64 {
+    match a {
+        AuthorityArg::ArgDef(_) => 0,
+        AuthorityArg::ArgText(_) => 1,
+        AuthorityArg::ArgInt(_) => 2,
+    }
+}
+
+pub fn compare_authority_arg(in a: AuthorityArg, in b: AuthorityArg) -> Order {
+    let rank = compare_u64(arg_rank(in a), arg_rank(in b));
+    if !is_same(rank) {
+        return rank;
+    }
+    match a {
+        AuthorityArg::ArgDef(x) => match b {
+            AuthorityArg::ArgDef(y) => compare_u64(def_key(x), def_key(y)),
+            _ => rank,
+        },
+        AuthorityArg::ArgText(x) => match b {
+            AuthorityArg::ArgText(y) => compare_str(in x.as_str(), in y.as_str()),
+            _ => rank,
+        },
+        AuthorityArg::ArgInt(x) => match b {
+            AuthorityArg::ArgInt(y) => compare_u64(x, y),
+            _ => rank,
+        },
+    }
+}
+
+const ASCII_TAB: u8 = 9;
+const ASCII_NEWLINE: u8 = 10;
+const ASCII_RETURN: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+const ASCII_QUOTE: u8 = 34;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_DELETE: u8 = 127;
+const ASCII_LOWER_N: u8 = 110;
+const ASCII_LOWER_R: u8 = 114;
+const ASCII_LOWER_T: u8 = 116;
+const ASCII_LOWER_U: u8 = 117;
+const ASCII_OPEN_BRACE: u8 = 123;
+const ASCII_CLOSE_BRACE: u8 = 125;
+const HEX_RADIX: u8 = 16;
+const DECIMAL_DIGITS: u8 = 10;
+const ASCII_ZERO: u8 = 48;
+// What a digit above nine adds to reach its lowercase letter.
+const ASCII_LETTER_BASE: u8 = 87;
+
+fn push_hex_digit(inout bytes: ChunkSeq[u8], n: u8) {
+    if n < DECIMAL_DIGITS {
+        bytes.push(ASCII_ZERO +% n);
+    } else {
+        bytes.push(ASCII_LETTER_BASE +% n);
+    }
+}
+
+// The quoted form of `text` in a diagnostic: quotes, backslashes and ASCII
+// controls are escaped.
+fn push_quoted(inout s: String, in text: Str) {
+    let source = text.as_bytes();
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(ASCII_QUOTE);
+    for i in 0..source.len() {
+        let c = source.try_get(i).unwrap_or(0);
+        if c == ASCII_QUOTE || c == ASCII_BACKSLASH {
+            bytes.push(ASCII_BACKSLASH);
+            bytes.push(c);
+        } else if c == ASCII_NEWLINE {
+            bytes.push(ASCII_BACKSLASH);
+            bytes.push(ASCII_LOWER_N);
+        } else if c == ASCII_RETURN {
+            bytes.push(ASCII_BACKSLASH);
+            bytes.push(ASCII_LOWER_R);
+        } else if c == ASCII_TAB {
+            bytes.push(ASCII_BACKSLASH);
+            bytes.push(ASCII_LOWER_T);
+        } else if c == 0 {
+            bytes.push(ASCII_BACKSLASH);
+            bytes.push(ASCII_ZERO);
+        } else if c < ASCII_SPACE || c == ASCII_DELETE {
+            // `\u{..}` with the lowercase hexadecimal value.
+            bytes.push(ASCII_BACKSLASH);
+            bytes.push(ASCII_LOWER_U);
+            bytes.push(ASCII_OPEN_BRACE);
+            if c >= HEX_RADIX {
+                push_hex_digit(inout bytes, c / HEX_RADIX);
+            }
+            push_hex_digit(inout bytes, c % HEX_RADIX);
+            bytes.push(ASCII_CLOSE_BRACE);
+        } else {
+            bytes.push(c);
+        }
+    }
+    bytes.push(ASCII_QUOTE);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(quoted) => s.push_str(in quoted.as_str()),
+        Option::None => {},
+    }
+}
+
+pub fn push_authority_arg(inout s: String, in a: AuthorityArg) {
+    match a {
+        AuthorityArg::ArgDef(d) => push_def_id(inout s, d),
+        AuthorityArg::ArgText(text) => push_quoted(inout s, in text.as_str()),
+        AuthorityArg::ArgInt(n) => push_u64(inout s, n),
+    }
+}
+
+// One concrete authority, such as `Ffi[LibA]`.
+pub struct Authority {
+    pub id: EffectId,
+    pub args: ChunkSeq[AuthorityArg],
+}
+
+// The authority of `effect` without arguments.
+pub fn authority(sink id: EffectId) -> Authority {
+    Authority { id, args: ChunkSeq::new[AuthorityArg]() }
+}
+
+pub fn with_arg(sink a: Authority, sink arg: AuthorityArg) -> Authority {
+    let mut r = a;
+    r.args.push(sink arg);
+    r
+}
+
+pub fn copy_authority(in a: Authority) -> Authority {
+    let mut args = ChunkSeq::with_capacity[AuthorityArg](a.args.len());
+    for arg in a.args.as_slice() {
+        args.push(copy_authority_arg(in arg));
+    }
+    Authority { id: copy_effect_id(in a.id), args }
+}
+
+pub fn compare_authority(in a: Authority, in b: Authority) -> Order {
+    let by_id = compare_effect_id(in a.id, in b.id);
+    if !is_same(by_id) {
+        return by_id;
+    }
+    let mut i: u64 = 0;
+    while i < a.args.len() && i < b.args.len() {
+        match a.args.try_get(i) {
+            Option::Some(x) => match b.args.try_get(i) {
+                Option::Some(y) => {
+                    let found = compare_authority_arg(in x, in y);
+                    if !is_same(found) {
+                        return found;
+                    }
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    compare_u64(a.args.len(), b.args.len())
+}
+
+pub fn authority_eq(in a: Authority, in b: Authority) -> bool {
+    is_same(compare_authority(in a, in b))
+}
+
+// `pkg4::Ffi[pkg4#10]`.
+pub fn push_authority(inout s: String, in a: Authority) {
+    push_effect_id(inout s, in a.id);
+    if a.args.len() > 0 {
+        s.push_str(in "[");
+        let mut first = true;
+        for arg in a.args.as_slice() {
+            if !first {
+                s.push_str(in ", ");
+            }
+            first = false;
+            push_authority_arg(inout s, in arg);
+        }
+        s.push_str(in "]");
+    }
+}
+
+// A set of authorities, iterated in ascending order.
+pub struct AuthoritySet {
+    pub items: ChunkSeq[Authority],
+    // The positions in `items`, ascending by authority.
+    pub order: ChunkSeq[u64],
+}
+
+pub fn authority_set() -> AuthoritySet {
+    AuthoritySet { items: ChunkSeq::new[Authority](), order: ChunkSeq::new[u64]() }
+}
+
+impl AuthoritySet {
+    pub fn len(in self) -> u64 {
+        self.order.len()
+    }
+
+    // The position in `items` of the `i`th smallest authority.
+    pub fn at(in self, i: u64) -> u64 {
+        self.order.try_get(i).unwrap_or(0)
+    }
+
+    // The rank `a` has or would take, and whether it is present.
+    fn rank_of(in self, in a: Authority) -> (u64, bool) {
+        let mut lo: u64 = 0;
+        let mut hi = self.order.len();
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) >> 1);
+            let mut found = Order::OrderGreater;
+            match self.items.try_get(self.at(mid)) {
+                Option::Some(item) => {
+                    found = compare_authority(in item, in a);
+                },
+                Option::None => {},
+            }
+            if is_same(found) {
+                return (mid, true);
+            }
+            if is_less(found) {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo, false)
+    }
+
+    pub fn contains(in self, in a: Authority) -> bool {
+        let (_, found) = self.rank_of(in a);
+        found
+    }
+
+    pub fn insert(inout self, sink a: Authority) {
+        let (rank, found) = self.rank_of(in a);
+        if !found {
+            order_insert(inout self.order, rank, self.items.len());
+            self.items.push(sink a);
+        }
+    }
+}
+
+pub fn copy_authority_set(in set: AuthoritySet) -> AuthoritySet {
+    let mut r = authority_set();
+    for a in set.items.as_slice() {
+        r.insert(copy_authority(in a));
+    }
+    r
+}
+
+// An edge of a definition's body.
+pub enum GraphEdge {
+    EdgeCall(DefId),
+    // The definition constructs a handler: (effect, handler).
+    EdgeHandler(DefId, DefId),
+    // A reference the compiler could not resolve (say late-bound). Fails closed.
+    EdgeUnresolved(String),
+}
+
+pub fn copy_graph_edge(in e: GraphEdge) -> GraphEdge {
+    match e {
+        GraphEdge::EdgeCall(d) => GraphEdge::EdgeCall(d),
+        GraphEdge::EdgeHandler(on, handler) => GraphEdge::EdgeHandler(on, handler),
+        GraphEdge::EdgeUnresolved(note) => GraphEdge::EdgeUnresolved(copy_string(in note)),
+    }
+}
+
+pub struct AuthorityNode {
+    pub def: DefId,
+    // The authority the definition's own body uses directly.
+    pub direct: AuthoritySet,
+    // The lexical residual row after local handlers. Informational only.
+    pub residual_row: ChunkSeq[EffectId],
+    // The positions in `residual_row`, ascending by effect.
+    pub residual_order: ChunkSeq[u64],
+    pub edges: ChunkSeq[GraphEdge],
+}
+
+pub fn authority_node(def: DefId) -> AuthorityNode {
+    AuthorityNode {
+        def,
+        direct: authority_set(),
+        residual_row: ChunkSeq::new[EffectId](),
+        residual_order: ChunkSeq::new[u64](),
+        edges: ChunkSeq::new[GraphEdge](),
+    }
+}
+
+impl AuthorityNode {
+    pub fn add_direct(inout self, sink a: Authority) {
+        self.direct.insert(sink a);
+    }
+
+    pub fn add_residual(inout self, sink e: EffectId) {
+        let mut rank: u64 = 0;
+        while rank < self.residual_order.len() {
+            let mut found = Order::OrderGreater;
+            match self.residual_row.try_get(self.residual_order.try_get(rank).unwrap_or(0)) {
+                Option::Some(other) => {
+                    found = compare_effect_id(in other, in e);
+                },
+                Option::None => {},
+            }
+            if is_same(found) {
+                return;
+            }
+            if !is_less(found) {
+                break;
+            }
+            rank = rank +% 1;
+        }
+        order_insert(inout self.residual_order, rank, self.residual_row.len());
+        self.residual_row.push(sink e);
+    }
+
+    pub fn add_call(inout self, callee: DefId) {
+        self.edges.push(GraphEdge::EdgeCall(callee));
+    }
+
+    pub fn add_edge(inout self, sink e: GraphEdge) {
+        self.edges.push(sink e);
+    }
+}
+
+// The authority needed to construct a handler for an effect declaration.
+pub struct HandlerRule {
+    pub on: DefId,
+    pub needs: AuthoritySet,
+}
+
+// The trusted, versioned graph. Nodes and rules iterate in key order through
+// their indexes.
+pub struct AuthorityGraph {
+    pub graph_version: String,
+    pub node_index: SortedIndex,
+    pub nodes: ChunkSeq[AuthorityNode],
+    pub rule_index: SortedIndex,
+    pub rules: ChunkSeq[HandlerRule],
+}
+
+pub fn authority_graph(in graph_version: Str) -> AuthorityGraph {
+    AuthorityGraph {
+        graph_version: owned(in graph_version),
+        node_index: index_new(),
+        nodes: ChunkSeq::new[AuthorityNode](),
+        rule_index: index_new(),
+        rules: ChunkSeq::new[HandlerRule](),
+    }
+}
+
+fn copy_node(in node: AuthorityNode) -> AuthorityNode {
+    let mut residual_row = ChunkSeq::with_capacity[EffectId](node.residual_row.len());
+    for e in node.residual_row.as_slice() {
+        residual_row.push(copy_effect_id(in e));
+    }
+    let mut residual_order = ChunkSeq::with_capacity[u64](node.residual_order.len());
+    for at in node.residual_order.as_slice() {
+        residual_order.push(at);
+    }
+    let mut edges = ChunkSeq::with_capacity[GraphEdge](node.edges.len());
+    for e in node.edges.as_slice() {
+        edges.push(copy_graph_edge(in e));
+    }
+    AuthorityNode {
+        def: node.def,
+        direct: copy_authority_set(in node.direct),
+        residual_row,
+        residual_order,
+        edges,
+    }
+}
+
+pub fn copy_graph(in graph: AuthorityGraph) -> AuthorityGraph {
+    let mut nodes = ChunkSeq::with_capacity[AuthorityNode](graph.nodes.len());
+    for n in graph.nodes.as_slice() {
+        nodes.push(copy_node(in n));
+    }
+    let mut rules = ChunkSeq::with_capacity[HandlerRule](graph.rules.len());
+    for r in graph.rules.as_slice() {
+        rules.push(HandlerRule { on: r.on, needs: copy_authority_set(in r.needs) });
+    }
+    AuthorityGraph {
+        graph_version: copy_string(in graph.graph_version),
+        node_index: copy_index(in graph.node_index),
+        nodes,
+        rule_index: copy_index(in graph.rule_index),
+        rules,
+    }
+}
+
+fn duplicate_definition(in what: Str, id: DefId) -> ForgeError {
+    let mut text = String::new();
+    push_def_id(inout text, id);
+    ForgeError::DuplicateEntry(owned(in what), text)
+}
+
+// Why a requirement could not be computed. A path is the definitions from the
+// operation's target to the faulting one.
+pub enum GraphFault {
+    // A call whose target is not statically known.
+    FaultUnknownCallee,
+    FaultMissingNode(DefId, ChunkSeq[DefId]),
+    // (definition, note, path)
+    FaultUnresolved(DefId, String, ChunkSeq[DefId]),
+    // (effect, path)
+    FaultMissingHandlerRule(DefId, ChunkSeq[DefId]),
+}
+
+pub fn copy_path(in path: ChunkSeq[DefId]) -> ChunkSeq[DefId] {
+    let mut r = ChunkSeq::with_capacity[DefId](path.len());
+    for d in path.as_slice() {
+        r.push(d);
+    }
+    r
+}
+
+pub fn compare_path(in a: ChunkSeq[DefId], in b: ChunkSeq[DefId]) -> Order {
+    let mut i: u64 = 0;
+    while i < a.len() && i < b.len() {
+        match a.try_get(i) {
+            Option::Some(x) => match b.try_get(i) {
+                Option::Some(y) => {
+                    let found = compare_u64(def_key(x), def_key(y));
+                    if !is_same(found) {
+                        return found;
+                    }
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    compare_u64(a.len(), b.len())
+}
+
+pub fn copy_graph_fault(in f: GraphFault) -> GraphFault {
+    match f {
+        GraphFault::FaultUnknownCallee => GraphFault::FaultUnknownCallee,
+        GraphFault::FaultMissingNode(d, path) =>
+            GraphFault::FaultMissingNode(d, copy_path(in path)),
+        GraphFault::FaultUnresolved(d, note, path) => {
+            GraphFault::FaultUnresolved(d, copy_string(in note), copy_path(in path))
+        },
+        GraphFault::FaultMissingHandlerRule(d, path) => {
+            GraphFault::FaultMissingHandlerRule(d, copy_path(in path))
+        },
+    }
+}
+
+pub fn push_path(inout s: String, in path: ChunkSeq[DefId]) {
+    if path.len() == 0 {
+        s.push_str(in EMPTY_PATH);
+        return;
+    }
+    let mut first = true;
+    for d in path.as_slice() {
+        if !first {
+            s.push_str(in PATH_SEPARATOR);
+        }
+        first = false;
+        push_def_id(inout s, d);
+    }
+}
+
+pub fn push_graph_fault(inout s: String, in f: GraphFault) {
+    match f {
+        GraphFault::FaultUnknownCallee =>
+            s.push_str(in "callee is not a statically resolved global"),
+        GraphFault::FaultMissingNode(d, path) => {
+            s.push_str(in "definition ");
+            push_def_id(inout s, d);
+            s.push_str(in " is not in the authority graph (via ");
+            push_path(inout s, in path);
+            s.push_str(in ")");
+        },
+        GraphFault::FaultUnresolved(d, note, path) => {
+            s.push_str(in "unresolved edge in ");
+            push_def_id(inout s, d);
+            s.push_str(in ": ");
+            s.push_str(in note.as_str());
+            s.push_str(in " (via ");
+            push_path(inout s, in path);
+            s.push_str(in ")");
+        },
+        GraphFault::FaultMissingHandlerRule(d, path) => {
+            s.push_str(in "no handler-construction rule for effect ");
+            push_def_id(inout s, d);
+            s.push_str(in " (via ");
+            push_path(inout s, in path);
+            s.push_str(in ")");
+        },
+    }
+}
+
+// Transitive requirements, each with a witness path of definitions.
+pub struct Requirements {
+    pub set: AuthoritySet,
+    // The witness of the authority at the same position of `set.items`.
+    pub witnesses: ChunkSeq[PathBox],
+}
+
+pub struct PathBox {
+    pub path: ChunkSeq[DefId],
+}
+
+fn requirements_new() -> Requirements {
+    Requirements { set: authority_set(), witnesses: ChunkSeq::new[PathBox]() }
+}
+
+impl Requirements {
+    pub fn len(in self) -> u64 {
+        self.set.len()
+    }
+
+    // Records `a` with `path` unless it is already required.
+    fn require(inout self, in a: Authority, in path: ChunkSeq[DefId]) {
+        if !self.set.contains(in a) {
+            self.set.insert(copy_authority(in a));
+            self.witnesses.push(PathBox { path: copy_path(in path) });
+        }
+    }
+}
+
+// The graph table of `fg_requirements` and `fg_gate` (layout in the
+// authority kernel): the operation kinds and edge tags it takes.
+const AUTH_OP_USE: u64 = 0;
+const AUTH_OP_HANDLER: u64 = 1;
+const AUTH_OP_INDIRECT: u64 = 2;
+const EDGE_CALL: u64 = 0;
+const EDGE_HANDLER: u64 = 1;
+const EDGE_UNRESOLVED: u64 = 2;
+// A `requirements` result: a code, then on success a count of
+// (authority, path) records from `REQ_RECORDS`, or the faulting definition,
+// the unresolved edge's note and the path to it (an unresolved edge, code
+// 4, takes the last branch). A path is a count of (package, item) steps.
+const REQ_CODE: u64 = 0;
+const REQ_OK: u64 = 0;
+const REQ_UNKNOWN_CALLEE: u64 = 1;
+const REQ_MISSING_NODE: u64 = 2;
+const REQ_MISSING_HANDLER_RULE: u64 = 3;
+const REQ_COUNT: u64 = 1;
+const REQ_RECORDS: u64 = 2;
+const FAULT_PACKAGE: u64 = 1;
+const FAULT_ITEM: u64 = 2;
+const FAULT_PATH: u64 = 3;
+const UNRESOLVED_NOTE: u64 = 3;
+const UNRESOLVED_PATH: u64 = 4;
+const PATH_STEP_WORDS: u64 = 2;
+// An absent index: an authority or effect the graph does not name.
+pub const GATE_NONE: u64 = 4294967295;
+
+// The words the kernels take for one graph, with what their numbers mean:
+// the authorities the graph names, numbered in their sorted order, the
+// effects of those authorities, numbered the same way, and the notes of
+// its unresolved edges.
+pub struct GraphTable {
+    pub words: ChunkSeq[u64],
+    pub auths: AuthoritySet,
+    // The effect number of each authority.
+    pub auth_effects: ChunkSeq[u64],
+    pub effects: ChunkSeq[EffectId],
+    pub notes: ChunkSeq[String],
+}
+
+fn push_def(d: DefId, inout words: ChunkSeq[u64]) {
+    words.push(d.package.index);
+    words.push(d.item);
+}
+
+// An operation as the kernels take it: the kind, then a definition (a use)
+// or an effect and its handler (a handler construction).
+pub fn op_words(op: OperationKind) -> (u64, u64, u64, u64, u64) {
+    match op {
+        OperationKind::UseDef(def) => (AUTH_OP_USE, def.package.index, def.item, 0, 0),
+        OperationKind::HandleWith(effect, handler) => {
+            (
+                AUTH_OP_HANDLER,
+                effect.package.index,
+                effect.item,
+                handler.package.index,
+                handler.item,
+            )
+        },
+        OperationKind::IndirectCall => (AUTH_OP_INDIRECT, 0, 0, 0, 0),
+    }
+}
+
+fn collect_authorities(inout all: AuthoritySet, in set: AuthoritySet) {
+    for a in set.items.as_slice() {
+        all.insert(copy_authority(in a));
+    }
+}
+
+fn path_at(in out_: Slice[u64], inout at: u64) -> ChunkSeq[DefId] {
+    let len = wd(in out_, at);
+    at = at +% 1;
+    let mut path = ChunkSeq::with_capacity[DefId](len);
+    for _ in 0..len {
+        path.push(
+            DefId { package: PackageId { index: wd(in out_, at) }, item: wd(in out_, at +% 1) },
+        );
+        at = at +% PATH_STEP_WORDS;
+    }
+    path
+}
+
+impl GraphTable {
+    // The number of an authority the graph names, or `GATE_NONE`.
+    pub fn authority_number(in self, in a: Authority) -> u64 {
+        let (rank, found) = self.auths.rank_of(in a);
+        if found { rank } else { GATE_NONE }
+    }
+
+    // The number of an effect of the graph's authorities, or `GATE_NONE`.
+    pub fn effect_number(in self, in e: EffectId) -> u64 {
+        let mut lo: u64 = 0;
+        let mut hi = self.effects.len();
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) >> 1);
+            let mut found = Order::OrderGreater;
+            match self.effects.try_get(mid) {
+                Option::Some(other) => {
+                    found = compare_effect_id(in other, in e);
+                },
+                Option::None => {},
+            }
+            if is_same(found) {
+                return mid;
+            }
+            if is_less(found) {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        GATE_NONE
+    }
+
+    // A copy of authority number `number`, appended to `into`.
+    pub fn push_numbered(in self, number: u64, inout into: ChunkSeq[Authority]) {
+        match self.auths.items.try_get(self.auths.at(number)) {
+            Option::Some(a) => into.push(copy_authority(in a)),
+            Option::None => {},
+        }
+    }
+
+    // The requirements or the graph fault in a `requirements` result.
+    pub fn decode(in self, in out_: Slice[u64]) -> Result[Requirements, GraphFault] {
+        let code = wd(in out_, REQ_CODE);
+        if code == REQ_OK {
+            let n = wd(in out_, REQ_COUNT);
+            let mut at = REQ_RECORDS;
+            let mut found = requirements_new();
+            for _ in 0..n {
+                let aid = wd(in out_, at);
+                at = at +% 1;
+                let path = path_at(in out_, inout at);
+                match self.auths.items.try_get(self.auths.at(aid)) {
+                    Option::Some(a) => found.require(in a, in path),
+                    Option::None => {},
+                }
+            }
+            return Result::Ok(found);
+        }
+        if code == REQ_UNKNOWN_CALLEE {
+            return Result::Err(GraphFault::FaultUnknownCallee);
+        }
+        let d = DefId {
+            package: PackageId { index: wd(in out_, FAULT_PACKAGE) },
+            item: wd(in out_, FAULT_ITEM),
+        };
+        if code == REQ_MISSING_NODE {
+            let mut at = FAULT_PATH;
+            return Result::Err(GraphFault::FaultMissingNode(d, path_at(in out_, inout at)));
+        }
+        if code == REQ_MISSING_HANDLER_RULE {
+            let mut at = FAULT_PATH;
+            return Result::Err(GraphFault::FaultMissingHandlerRule(d, path_at(in out_, inout at)));
+        }
+        let nid = wd(in out_, UNRESOLVED_NOTE);
+        let mut at = UNRESOLVED_PATH;
+        let mut note = String::new();
+        match self.notes.try_get(nid) {
+            Option::Some(found) => note.push_str(in found.as_str()),
+            Option::None => {},
+        }
+        Result::Err(GraphFault::FaultUnresolved(d, note, path_at(in out_, inout at)))
+    }
+}
+
+pub fn graph_table(in graph: AuthorityGraph) -> GraphTable {
+    let mut auths = authority_set();
+    for node in graph.nodes.as_slice() {
+        collect_authorities(inout auths, in node.direct);
+    }
+    for rule in graph.rules.as_slice() {
+        collect_authorities(inout auths, in rule.needs);
+    }
+    let mut effects = ChunkSeq::new[EffectId]();
+    let mut auth_effects = ChunkSeq::with_capacity[u64](auths.len());
+    for i in 0..auths.len() {
+        match auths.items.try_get(auths.at(i)) {
+            Option::Some(a) => {
+                let mut known = false;
+                if effects.len() > 0 {
+                    match effects.try_get(effects.len() -% 1) {
+                        Option::Some(last) => {
+                            known = is_same(compare_effect_id(in last, in a.id));
+                        },
+                        Option::None => {},
+                    }
+                }
+                if !known {
+                    effects.push(copy_effect_id(in a.id));
+                }
+                auth_effects.push(effects.len() -% 1);
+            },
+            Option::None => {},
+        }
+    }
+    let mut table = GraphTable {
+        words: ChunkSeq::new[u64](),
+        auths,
+        auth_effects,
+        effects,
+        notes: ChunkSeq::new[String](),
+    };
+    table.words.push(graph.nodes.len());
+    table.words.push(graph.rules.len());
+    for i in 0..graph.node_index.len() {
+        let at = graph.node_index.at_rank(i).unwrap_or(0);
+        match graph.nodes.try_get(at) {
+            Option::Some(node) => push_node(inout table, in node),
+            Option::None => {},
+        }
+    }
+    for i in 0..graph.rule_index.len() {
+        let at = graph.rule_index.at_rank(i).unwrap_or(0);
+        match graph.rules.try_get(at) {
+            Option::Some(rule) => {
+                push_def(rule.on, inout table.words);
+                push_set(inout table, in rule.needs);
+            },
+            Option::None => {},
+        }
+    }
+    table
+}
+
+// A set of the graph's authorities: a count, then their numbers ascending.
+fn push_set(inout table: GraphTable, in set: AuthoritySet) {
+    table.words.push(set.len());
+    for i in 0..set.len() {
+        match set.items.try_get(set.at(i)) {
+            Option::Some(a) => {
+                let number = table.authority_number(in a);
+                table.words.push(number);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn push_node(inout table: GraphTable, in node: AuthorityNode) {
+    push_def(node.def, inout table.words);
+    push_set(inout table, in node.direct);
+    table.words.push(node.edges.len());
+    for e in node.edges.as_slice() {
+        match e {
+            GraphEdge::EdgeCall(callee) => {
+                table.words.push(EDGE_CALL);
+                push_def(callee, inout table.words);
+            },
+            GraphEdge::EdgeHandler(effect, handler) => {
+                table.words.push(EDGE_HANDLER);
+                push_def(effect, inout table.words);
+                push_def(handler, inout table.words);
+            },
+            GraphEdge::EdgeUnresolved(note) => {
+                table.words.push(EDGE_UNRESOLVED);
+                table.words.push(table.notes.len());
+                table.notes.push(copy_string(in note));
+            },
+        }
+    }
+}
+
+impl AuthorityGraph {
+    pub fn add_node(inout self, sink n: AuthorityNode) -> Result[(), ForgeError] {
+        let id = n.def;
+        let key = def_key(id);
+        if let Option::Some(_) = self.node_index.get(key) {
+            return Result::Err(duplicate_definition(in AUTHORITY_NODE_ENTRY, id));
+        }
+        self.node_index.insert(key, self.nodes.len());
+        self.nodes.push(sink n);
+        Result::Ok(())
+    }
+
+    pub fn add_handler_rule(inout self, sink r: HandlerRule) -> Result[(), ForgeError] {
+        let id = r.on;
+        let key = def_key(id);
+        if let Option::Some(_) = self.rule_index.get(key) {
+            return Result::Err(duplicate_definition(in HANDLER_RULE_ENTRY, id));
+        }
+        self.rule_index.insert(key, self.rules.len());
+        self.rules.push(sink r);
+        Result::Ok(())
+    }
+
+    // The transitive authority requirements of one operation.
+    pub fn requirements(in self, op: OperationKind) -> Result[Requirements, GraphFault] {
+        if let OperationKind::IndirectCall = op {
+            return Result::Err(GraphFault::FaultUnknownCallee);
+        }
+        let table = graph_table(in self);
+        let (kind, a, b, c, d) = op_words(op);
+        let out_ = fg_requirements(in table.words.as_slice(), kind, a, b, c, d);
+        table.decode(in out_.as_slice())
+    }
+}
