@@ -1,16 +1,19 @@
-<h1>Control flow</h1>
-<p class="lead">Use <code>if</code> to choose between two expressions, <code>match</code> to inspect a value, and loops to repeat work.</p>
+<h1>Control flow and pattern matching</h1>
+<p class="lead">Branches and matches in Vesper are expressions that produce values, loops pair cleanly with ranges and pattern bindings, and short-circuit operators propagate missing values or failures without losing track of ownership.</p>
 
-<h2 id="branches">Branches</h2>
-<p>The condition must have type <code>bool</code>. When you use the result of an <code>if</code>, both branches must produce the same type.</p>
-<pre data-file="minimum.ves" data-output="0"><code>fn main() -&gt; i64 {
-    let balance = -3;
-    if balance &lt; 0 { 0 } else { balance }
+<h2 id="branches">Conditional expressions</h2>
+<p>An <code>if</code> condition must evaluate to <code>bool</code>—there are no truthy integers or pointers. When you use the value of an <code>if</code> / <code>else</code> expression, both branches must produce compatible types and settle the exact same linear obligations.</p>
+<pre data-file="minimum.ves" data-output="0"><code>fn clamp_floor(balance: i64, floor: i64) -&gt; i64 {
+    if balance &lt; floor { floor } else { balance }
+}
+
+fn main() -&gt; i64 {
+    clamp_floor(-3, 0)
 }
 </code></pre>
 
-<h2 id="ranges">Ranges and loops</h2>
-<p>The range <a href="#range-example"><code>0..4</code></a> yields four values, from zero through three. Change it to <a href="glossary.html#range"><code>0..=4</code></a> to include the upper endpoint. The loop then runs five times and the function returns four.</p>
+<h2 id="ranges">Ranges and for loops</h2>
+<p>Iterate over half-open intervals with <code>a..b</code> (excluding <a href="#range-example"><code>b</code></a>), closed intervals with <code>a..=b</code> (including <a href="#range-example"><code>b</code></a>), fixed-size arrays such as <code>[4, 6, 3]</code>, or <a href="effects.html#generators">streams</a>. Half-open ranges align naturally with zero-based indices and adjacent slice splits.</p>
 <pre data-file="range.ves" id="range-example" data-output="3"><code>fn main() -&gt; u64 {
     let mut last: u64 = 0;
     for n in 0..4 {
@@ -19,8 +22,124 @@
     last
 }
 </code></pre>
-<p>A <code>while</code> loop checks its condition before each iteration. Inside a loop, <code>continue</code> skips to the next iteration and <code>break</code> ends the loop.</p>
+<p>Change <a href="#range-example"><code>0..4</code></a> to <code>0..=4</code> in the <a href="playground.html">playground</a> to include the upper endpoint and observe the result change from <code>3</code> to <code>4</code>.</p>
 
-<h2 id="matching">Pattern matching</h2>
-<p>A <code>match</code> expression chooses the first arm whose pattern fits the input. Cover every possible value or use a final <code>_</code> pattern for the remaining cases. The <a href="data.html#enums">enum example</a> shows how to bind the data inside a variant.</p>
-<p>Every branch must account for a linear value. In the <a href="docs/chapter-01.html#ch-1-4">transaction example</a>, one arm commits the transaction. The other aborts it before reporting an error.</p>
+<h2 id="loops-let">While, loop, and pattern-driven iteration</h2>
+<p>Use <code>while</code> when a Boolean condition guards each pass, <code>loop</code> with <code>break</code> and <code>continue</code> for state machines with mid-body exits, and <code>if let</code> / <code>while let</code> to unpack an <code>Option</code> or <code>Result</code> until a queue or stack runs dry.</p>
+<p>This Reverse Polish Notation evaluator pushes operands onto a <a href="borrowing.html#slices"><code>ChunkSeq</code></a> stack and uses <code>if let</code> and <code>while let</code> to fold bytecode tokens for $(3 + 4) \times 6 = 42$:</p>
+<pre data-file="rpn_stack.ves" id="rpn-example" data-output="42"><code>copy enum Token {
+    Push(i64),
+    Add,
+    Mul,
+}
+
+fn step(inout stack: ChunkSeq[i64], tok: Token) {
+    match tok {
+        Token::Push(v) =&gt; stack.push(v),
+        Token::Add =&gt; {
+            if let Option::Some(rhs) = stack.pop() {
+                if let Option::Some(lhs) = stack.pop() {
+                    stack.push(lhs +% rhs);
+                }
+            }
+        },
+        Token::Mul =&gt; {
+            if let Option::Some(rhs) = stack.pop() {
+                if let Option::Some(lhs) = stack.pop() {
+                    stack.push(lhs *% rhs);
+                }
+            }
+        },
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut stack = ChunkSeq::new[i64]();
+    for tok in [Token::Push(3), Token::Push(4), Token::Add, Token::Push(6), Token::Mul] {
+        step(inout stack, tok);
+    }
+    let mut total = 0;
+    while let Option::Some(top) = stack.pop() {
+        total = total +% top;
+    }
+    total
+}
+</code></pre>
+
+<h2 id="matching">Exhaustive match, or-patterns, and guards</h2>
+<p>A <code>match</code> expression tests arms top to bottom and requires exhaustive coverage of every variant or scalar domain. Combine alternatives that share the same bindings with an <a href="glossary.html#or-pattern">or-pattern</a> (<code>|</code>), and refine arms with an <code>if</code> <a href="glossary.html#match-guard">match guard</a>—knowing that if a guard evaluates to <code>false</code>, matching falls through cleanly to subsequent arms:</p>
+<pre data-file="vm_match.ves" id="vm-match-example" data-output="42"><code>const MAX_FAST_DELTA: i64 = 20;
+
+copy enum Instr {
+    Inc(i64),
+    Dec(i64),
+    Scale(i64),
+    Halt,
+}
+
+fn execute_one(acc: i64, op: Instr) -&gt; i64 {
+    match op {
+        // Or-pattern binding `delta` across two variants with a guard:
+        Instr::Inc(delta) | Instr::Dec(delta) if delta &lt;= 0 =&gt; acc,
+        Instr::Inc(delta) if delta &lt;= MAX_FAST_DELTA =&gt; acc +% delta,
+        Instr::Inc(_) =&gt; acc +% MAX_FAST_DELTA,
+        Instr::Dec(delta) =&gt; acc -% delta,
+        Instr::Scale(0) | Instr::Halt =&gt; acc,
+        Instr::Scale(k) =&gt; acc *% k,
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut reg = 10;
+    for op in [Instr::Inc(50), Instr::Dec(9), Instr::Scale(2), Instr::Halt] {
+        reg = execute_one(reg, op);
+    }
+    reg
+}
+</code></pre>
+<p>Follow the four steps: <a href="#vm-match-example"><code>Inc(50)</code></a> misses the $\le 20$ guard and clamps to $+20$ (giving <code>30</code>), <a href="#vm-match-example"><code>Dec(9)</code></a> subtracts to <code>21</code>, <a href="#vm-match-example"><code>Scale(2)</code></a> doubles to <code>42</code>, and <a href="#vm-match-example"><code>Halt</code></a> matches the shared <a href="#vm-match-example"><code>Scale(0) | Halt</code></a> arm unchanged.</p>
+
+<h2 id="fallbacks">Checked lookups, fallbacks, and error propagation</h2>
+<p>Rather than panicking or returning sentinel integers that collide with valid data, Vesper gives <code>Option</code> and <code>Result</code> concise control-flow operators:</p>
+<ul>
+  <li><code>s[? i]</code> performs bounds-checked indexing on a sequence or slice, returning <code>Some(elem)</code> in range and <code>None</code> out of range.</li>
+  <li><code>opt ?? fallback</code> unwraps <code>Some(v)</code> or lazily evaluates <a href="#parse-hex-example"><code>fallback</code></a> only when <a href="#parse-hex-example"><code>opt</code></a> is <code>None</code>.</li>
+  <li><code>opt !? err</code> unwraps <code>Some(v)</code> or raises <code>Fail</code> with <a href="#parse-hex-example"><code>err</code></a> when <a href="#parse-hex-example"><code>opt</code></a> is <code>None</code>.</li>
+  <li><code>expr?</code> unwraps <code>Ok(v)</code> (raising <code>Fail[E]</code> on <code>Err(e)</code>) or unwraps <code>Some(v)</code> (returning <code>None</code> early from an <code>Option</code>-returning function).</li>
+</ul>
+<p>This two-digit hexadecimal byte parser combines <code>Result</code>, <code>?</code>, checked slice lookup <code>[? i]</code>, <code>??</code>, and a lexical <code>Fail</code> handler—aborting immediately on invalid digits while keeping the happy path linear and clutter-free:</p>
+<pre data-file="sparse_parse.ves" id="parse-hex-example" data-output="42"><code>const ASCII_ZERO: u8 = 48_u8;
+const ASCII_NINE: u8 = 57_u8;
+const ASCII_A: u8 = 97_u8;
+const ASCII_F: u8 = 102_u8;
+
+fn hex_nibble(ch: u8) -&gt; Result[u64, i64] {
+    if ch &gt;= ASCII_ZERO &amp;&amp; ch &lt;= ASCII_NINE {
+        Ok((ch -% ASCII_ZERO) :&gt; u64)
+    } else if ch &gt;= ASCII_A &amp;&amp; ch &lt;= ASCII_F {
+        Ok(((ch -% ASCII_A) +% 10_u8) :&gt; u64)
+    } else {
+        Err(-1)
+    }
+}
+
+fn decode_hex_byte(in buf: Slice[u8], offset: u64) -&gt; u64 eff [Fail[i64]] {
+    let hi = hex_nibble(buf[? offset] ?? 0_u8)?;
+    let lo = hex_nibble(buf[?(offset +% 1)] ?? 0_u8)?;
+    (hi *% 16) +% lo
+}
+
+fn main() -&gt; i64 {
+    // "2a" in ASCII is [50, 97] = 0x2a = 42.
+    let mut raw = ChunkSeq::new[u8]();
+    raw.push(50_u8);
+    raw.push(97_u8);
+    handle Fail[i64] in {
+        decode_hex_byte(in raw.as_slice(), 0) as% i64
+    } with {
+        return byte =&gt; byte,
+        raise(code, _) =&gt; code,
+    }
+}
+</code></pre>
+<p>Try replacing <a href="#parse-hex-example"><code>97_u8</code></a> with <a href="#parse-hex-example"><code>122_u8</code></a> (<a href="#parse-hex-example"><code>'z'</code></a>): the second <code>?</code> short-circuits into the <code>raise</code> arm and returns <code>-1</code>. If a function holds an unconsumed <a href="ownership.html"><code>linear</code></a> value across <code>?</code>, the compiler rejects the early exit with <code>E0402</code> until you close or handle the resource first.</p>

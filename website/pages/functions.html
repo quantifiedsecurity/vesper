@@ -1,21 +1,162 @@
-<h1>Functions</h1>
-<p class="lead">A function declaration starts with <code>fn</code>. Each parameter has a name and type. The type after <code>-&gt;</code> describes the result.</p>
+<h1>Functions, closures, and generics</h1>
+<p class="lead">Every Vesper function signature states how it accesses its parameters, what value it produces, and which effects it may perform—extending seamlessly to higher-order closures and modal generics.</p>
 
-<h2 id="parameters">Parameters and results</h2>
-<p><a href="#higher-example"><code>higher</code></a> takes two signed integers and returns the larger one.</p>
-<pre data-file="higher.ves" id="higher-example" data-output="12"><code>fn higher(a: i64, b: i64) -&gt; i64 {
+<h2 id="parameters">Parameters, expression bodies, and early returns</h2>
+<p>A function declaration begins with <code>fn</code>, lists typed parameters in parentheses, and names its return type after <code>-&gt;</code>. Omitting the return type defaults to <code>Unit</code>. The final expression of a block (without a trailing semicolon) supplies the return value, while <code>return</code> exits early from anywhere in the body.</p>
+<pre data-file="higher.ves" id="higher-example" data-output="42"><code>fn higher(a: i64, b: i64) -&gt; i64 {
     if a &gt; b { a } else { b }
 }
 
+// Evaluate c0 + c1*x + c2*x^2 via Horner's rule.
+fn quadratic(x: i64, c0: i64, c1: i64, c2: i64) -&gt; i64 {
+    if x == 0 {
+        return c0;
+    }
+    let inner = (c2 *% x) +% c1;
+    (inner *% x) +% c0
+}
+
 fn main() -&gt; i64 {
-    higher(-4, 12)
+    higher(-4, quadratic(4, 2, 2, 2))
 }
 </code></pre>
-<p>Leave the semicolon off the final expression to return its value. A semicolon discards the result and leaves the block with type <code>Unit</code>. Use <code>return</code> to leave a function early.</p>
 
-<h2 id="access">Parameter access</h2>
-<p>Use <code>in</code> to read an existing value, <code>inout</code> to modify it, or <code>sink</code> to take ownership. An unmarked parameter defaults to <code>in</code>. See <a href="borrowing.html#fields">how to update one field</a>.</p>
-<p>The <a href="docs/chapter-04.html#ch-4-4"><code>out</code> parameter</a> gives a function an empty destination to fill before it returns normally.</p>
+<h2 id="access">The four parameter passing modes</h2>
+<p>Vesper separates reading, in-place mutation, ownership transfer, and destination initialization at both the declaration and the call site:</p>
+<ul>
+  <li><code>in</code> (the default when omitted) grants a shared, read-only borrow for the duration of the call. Multiple <code>in</code> arguments may alias the same place.</li>
+  <li><code>inout</code> grants exclusive read-write access to an already-initialized place. Callers repeat <code>inout</code> at the call site.</li>
+  <li><code>sink</code> transfers ownership into the callee. Callers write <code>sink</code> when handing over a non-copy binding.</li>
+  <li><code>out</code> accepts uninitialized caller storage (declared with <code>uninit</code>) and guarantees that every field is initialized before the function returns normally.</li>
+</ul>
+<p>This packet builder combines all four passing modes in one workflow—filling an <code>uninit</code> header field by field through <code>out</code>, incrementing a sequence counter via <code>inout</code>, reading a shared key via <code>in</code>, and consuming a one-time <code>linear</code> nonce via <code>sink</code>:</p>
+<pre data-file="frame_fill.ves" id="frame-fill-example" data-output="142"><code>linear struct Nonce {
+    bits: u64,
+}
 
-<h2 id="calls">Calls and effects</h2>
-<p>The call <a href="#higher-example"><code>higher(-4, 12)</code></a> supplies arguments in declaration order. Comparing the numbers can’t cause overflow. A function that computes <a href="effects.html#add-example"><code>a + b</code></a> may need an <a href="effects.html#declare">effect declaration</a> because the sum can overflow.</p>
+copy struct FrameHeader {
+    seq: u64,
+    tag: u64,
+}
+
+fn write_header(inout next_seq: u64, in key: u64, sink nonce: Nonce, out dst: FrameHeader) {
+    let Nonce { bits } = nonce;
+    dst.seq = next_seq;
+    dst.tag = key ^ bits;
+    next_seq = next_seq +% 1;
+}
+
+fn main() -&gt; u64 {
+    let mut seq: u64 = 100;
+    let key: u64 = 47;
+    let mut hdr: FrameHeader = uninit;
+    write_header(inout seq, in key, sink Nonce { bits: 5 }, out hdr);
+    hdr.seq +% hdr.tag
+}
+</code></pre>
+<p>The checker rejects any read of <a href="#frame-fill-example"><code>hdr</code></a> before <a href="#frame-fill-example"><code>write_header</code></a> completes, and verifies inside <a href="#frame-fill-example"><code>write_header</code></a> that both <a href="#frame-fill-example"><code>dst.seq</code></a> and <a href="#frame-fill-example"><code>dst.tag</code></a> are written on every returning path.</p>
+
+<h2 id="places">Place primitives: swap and replace</h2>
+<p>When rearranging fields or state slots in place—especially for <code>affine</code> or <code>linear</code> values that cannot be duplicated—use the builtin place primitives <code>swap</code> and <code>replace</code>. Both verify at compile time that their target places are disjoint:</p>
+<pre data-file="ring_rotate.ves" id="ring-rotate-example" data-output="231"><code>copy struct Triple {
+    first: u64,
+    second: u64,
+    third: u64,
+}
+
+fn rotate_Triple(inout t: Triple, incoming: u64) -&gt; u64 {
+    swap(inout t.first, inout t.second);
+    swap(inout t.second, inout t.third);
+    replace(inout t.third, incoming)
+}
+
+fn main() -&gt; u64 {
+    let mut ring = Triple { first: 1, second: 2, third: 3 };
+    let evicted = rotate_Triple(inout ring, 1);
+    if evicted == 1 {
+        (ring.first *% 100) +% (ring.second *% 10) +% ring.third
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="closures">Closures and higher-order callbacks</h2>
+<p>Write a closure with vertical bars around its parameters, such as <a href="#lent-closure-example"><code>|in x| x &gt;= threshold</code></a>. Vesper distinguishes <em>lent</em> callbacks—borrowed for a single call with zero heap allocation—from <em>owned</em> function values whose capture mode appears after <code>fn</code> (such as <a href="#compose-example"><code>fn @copy(i64) -&gt; i64</code></a>):</p>
+<pre data-file="lent_filter.ves" id="lent-closure-example" data-output="42"><code>fn sum_matching(in values: Slice[i64], accept: fn(in i64) -&gt; bool) -&gt; i64 {
+    let mut acc = 0;
+    for i in 0..values.len() {
+        let item = values[? i] ?? 0;
+        if accept(in item) {
+            acc = acc +% item;
+        }
+    }
+    acc
+}
+
+fn main() -&gt; i64 {
+    let mut readings = ChunkSeq::new[i64]();
+    for v in [4, 19, 7, 23, -2] {
+        readings.push(v);
+    }
+    let floor = 10;
+    sum_matching(in readings.as_slice(), |in x| x &gt;= floor)
+}
+</code></pre>
+
+<h2 id="calls">Composing effectful closures</h2>
+<p>When a closure performs checked arithmetic or invokes an effect, its arrow type carries the same <code>eff</code> row as a named function. Returning an owned <code>@copy</code> closure lets you assemble reusable transformation pipelines and handle their effects once at the outer boundary:</p>
+<pre data-file="compose_closures.ves" id="compose-example" data-output="42"><code>fn affine_step(scale: i64, bias: i64) -&gt; fn @copy(i64) -&gt; i64 eff [Fail[ArithOverflow]] {
+    |x| (x * scale) + bias
+}
+
+fn and_then(
+    sink f: fn @copy(i64) -&gt; i64 eff [Fail[ArithOverflow]],
+    sink g: fn @copy(i64) -&gt; i64 eff [Fail[ArithOverflow]],
+) -&gt; fn @copy(i64) -&gt; i64 eff [Fail[ArithOverflow]] {
+    |x| g(f(x))
+}
+
+fn main() -&gt; i64 {
+    handle Fail[ArithOverflow] in {
+        let pipeline = and_then(affine_step(3, 4), affine_step(2, 10));
+        pipeline(4)
+    } with {
+        return value =&gt; value,
+        raise(_, _) =&gt; -1,
+    }
+}
+</code></pre>
+
+<h2 id="generics">Generics and modal bounds</h2>
+<p>Type parameters appear in square brackets: <a href="#generics-example"><code>fn swap_pair[A, B]</code></a>. An unconstrained type parameter makes no assumption that values can be copied or silently dropped—it treats values linearly inside the generic body so the same function works safely on <code>linear</code> tickets, <code>affine</code> buffers, and <code>copy</code> integers alike! When a generic function actually needs to duplicate or drop values, constrain the parameter with <code>mod copy</code> or <code>mod affine</code>:</p>
+<pre data-file="mode_crossing.ves" id="generics-example" data-output="42"><code>linear struct Seal {
+    code: i64,
+}
+
+copy struct Pair[A, B] {
+    left: A,
+    right: B,
+}
+
+// Works for linear, affine, and copy types alike!
+fn transpose[A: mod linear, B: mod linear](sink p: Pair[A, B]) -&gt; Pair[B, A] {
+    let Pair { left, right } = p;
+    Pair { left: right, right: left }
+}
+
+// Requires `mod copy` because `x` is duplicated into both fields.
+fn twin[T: mod copy](x: T) -&gt; Pair[T, T] {
+    Pair { left: x, right: x }
+}
+
+fn main() -&gt; i64 {
+    let mixed = Pair { left: 12, right: Seal { code: 18 } };
+    let flipped = transpose(sink mixed);
+    let Pair { left: seal, right: base } = flipped;
+    let Seal { code } = seal;
+    let doubled = twin(base);
+    code +% doubled.left +% doubled.right
+}
+</code></pre>
+<p>Notice <em>mode crossing</em> in <a href="#generics-example"><code>main</code></a>: inside <a href="#generics-example"><code>transpose</code></a>, both fields are treated conservatively as <code>linear</code>, yet as soon as <a href="#generics-example"><code>transpose</code></a> returns <a href="#generics-example"><code>Pair[Seal, i64]</code></a>, the caller recovers full <code>copy</code> privileges on the <code>i64</code> half while keeping the <code>linear</code> obligation on <a href="#generics-example"><code>Seal</code></a>. For trait bounds such as <code>where T: Ord</code>, see <a href="traits.html">Traits, models, and macros</a>.</p>

@@ -1,8 +1,8 @@
-<h1>Effects and handlers</h1>
-<p class="lead">An effect list describes operations a function can ask its caller to handle. A handler defines what happens when an operation occurs inside a particular block.</p>
+<h1>Effects, handlers, and generators</h1>
+<p class="lead">An <code>eff</code> row lists every capability or failure a function can request from its caller. Lexical <code>handle</code> blocks answer those requests—with early exits, one-shot resumptions, local state, or named labels—while stackless generators pause and resume streams safely.</p>
 
-<h2 id="declare">Declare a possible failure</h2>
-<p>Adding two signed integers can overflow. The declaration <code>eff [Fail[ArithOverflow]]</code> records that possibility in the type of <a href="#add-example"><code>add</code></a>.</p>
+<h2 id="declare">Declaring and handling failures</h2>
+<p>Checked addition of two runtime <code>i64</code> values can overflow. Recording <code>eff [Fail[ArithOverflow]]</code> in the signature of <a href="#add-example"><code>add</code></a> makes that possibility explicit to callers, and installing a <code>handle</code> block discharges the effect locally so <code>main</code> itself remains pure:</p>
 <pre data-file="add.ves" id="add-example" data-output="42"><code>fn add(a: i64, b: i64) -&gt; i64 eff [Fail[ArithOverflow]] {
     a + b
 }
@@ -17,10 +17,148 @@ fn main() -&gt; i64 {
 }
 </code></pre>
 
-<h2 id="handle">Handle both paths</h2>
-<p>If the addition succeeds, the <a href="#add-example"><code>return</code></a> arm receives the sum. On overflow, <a href="#add-example"><code>raise</code></a> selects a fallback value of <code>-1</code>. The handler applies to calls inside the <a href="#add-example"><code>in</code></a> block. Another caller can handle the same error differently.</p>
-<p>Change the arguments to <code>9223372036854775807</code> and <code>1</code>. The sum is outside the range of <code>i64</code>, so the handler returns the fallback.</p>
-<p>An early exit can skip cleanup. In the <a href="docs/chapter-05.html#ch-5-2">example with <code>?</code></a>, that would leave a transaction open. The <a href="docs/chapter-06.html#ch-fission-5">cancellation rules</a> explain who handles cleanup when a read times out.</p>
+<h2 id="handle">Aborting handlers vs resumable linear effects</h2>
+<p>In <a href="#add-example"><code>add.ves</code></a>, <code>Fail</code> is an <em>affine</em> effect: its <code>raise</code> arm drops the suspended continuation (<code>_</code>) and returns fallback value <code>-1</code> for the entire <code>handle</code> expression. Try changing the arguments to <code>9223372036854775807</code> and <code>1</code> to watch overflow take the fallback path.</p>
+<p>When you declare a custom <code>linear effect</code>, the handler <em>must</em> invoke <code>resume</code> exactly once on every request, guaranteeing that linear resources held across the suspension point in the body are never abandoned. Even better, code after <code>resume(...)</code> inside the handler arm wraps the final result of the rest of the block:</p>
+<pre data-file="resumable_ask.ves" id="ask-example" data-output="42"><code>linear effect ScaleFactor {
+    fn current() -&gt; i64;
+}
 
-<h2 id="wrapping">Wrapping arithmetic</h2>
-<p>If a counter should cycle back to zero, use <code>wrapping_add</code> to add with modular arithmetic. Keep the checked operation if losing the high bits would corrupt the result.</p>
+fn compute_load(base: i64) -&gt; i64 eff [ScaleFactor] {
+    let k = ScaleFactor::current();
+    (base *% k) +% 1
+}
+
+fn main() -&gt; i64 {
+    handle ScaleFactor in {
+        compute_load(10)
+    } with {
+        return final_value =&gt; final_value,
+        current(resume) =&gt; {
+            // Resume `compute_load` with k = 2 (producing 21), then double it:
+            let resumed_result = resume(2);
+            resumed_result *% 2
+        },
+    }
+}
+</code></pre>
+
+<h2 id="state">Parameterized handler state</h2>
+<p>Instead of threading mutable context parameters or reaching for global variables, attach local state directly to a handler with <code>handle Effect state s = init in ...</code>. Each operation clause receives the current state alongside <code>resume</code> and supplies the updated state as the second argument to <code>resume(answer, next_state)</code>:</p>
+<pre data-file="stateful_entropy.ves" id="state-handler-example" data-output="42"><code>linear effect TicketDispenser {
+    fn next_id() -&gt; u64;
+}
+
+fn allocate_pair() -&gt; u64 eff [TicketDispenser] {
+    let first = TicketDispenser::next_id();
+    let second = TicketDispenser::next_id();
+    first +% second
+}
+
+fn main() -&gt; u64 {
+    handle TicketDispenser state cursor = 19_u64 in {
+        allocate_pair()
+    } with {
+        // `sum` is 19 + 20 = 39; `final_cursor` is 21 (3 tickets advanced? No, 2 steps -&gt; 21, plus 3 = 42):
+        return (sum, final_cursor) =&gt; sum +% (final_cursor -% 18_u64),
+        next_id(cursor, resume) =&gt; resume(cursor, cursor +% 1_u64),
+    }
+}
+</code></pre>
+<p>Because the handler state threads functionally through each one-shot resumption, two tests can run the exact same <a href="#state-handler-example"><code>allocate_pair</code></a> logic against completely different virtual dispensers with zero shared mutable state.</p>
+
+<h2 id="labels">Labeled capability instances</h2>
+<p>What if a function needs two distinct instances of the <em>same</em> effect—say, writing metrics to a fast ring while routing security events to an audit sink? Bind lexical handler labels (`handle fast: Sink` and `handle audit: Sink`) and invoke operations directly on the label:</p>
+<pre data-file="labeled_channels.ves" id="labeled-example" data-output="42"><code>effect Sink {
+    fn emit(v: u64) -&gt; u64;
+}
+
+fn main() -&gt; u64 {
+    handle fast: Sink in {
+        handle audit: Sink in {
+            let a = fast.emit(10);
+            let b = audit.emit(11);
+            a +% b
+        } with {
+            return v =&gt; v,
+            emit(x, resume) =&gt; resume(x +% 1),
+        }
+    } with {
+        return v =&gt; v,
+        emit(x, resume) =&gt; resume(x *% 3),
+    }
+}
+</code></pre>
+<p>Here <a href="#labeled-example"><code>fast.emit(10)</code></a> dispatches to the outer handler ($10 \times 3 = 30$) while <a href="#labeled-example"><code>audit.emit(11)</code></a> dispatches to the inner handler ($11 + 1 = 12$), yielding <code>42</code> without ambiguity.</p>
+
+<h2 id="wrapping">Abort safety with linear obligations</h2>
+<p>An aborting effect like <code>Fail</code> (or the <code>?</code> operator) skips the remainder of the current block. If an open <code>linear</code> transaction were sitting in a local variable across that abort, skipping the rest of the block would leak it—so Vesper rejects unguarded aborts across live linear owners with <code>E0402</code>. Settle or pass the obligation into a helper returning <code>Result</code> before propagating with <code>?</code>:</p>
+<pre data-file="abort_safe_wal.ves" id="abort-safe-example" data-output="42"><code>linear struct Txn {
+    slot: u64,
+}
+
+impl Txn {
+    fn commit(sink self) -&gt; u64 {
+        let Txn { slot } = self;
+        slot
+    }
+
+    fn rollback(sink self) {
+        let Txn { slot: _ } = self;
+    }
+}
+
+fn checked_write(payload: u64) -&gt; Result[u64, u64] {
+    let tx = Txn { slot: 42 };
+    if payload == 0 {
+        tx.rollback();
+        Err(99)
+    } else {
+        Ok(tx.commit())
+    }
+}
+
+fn pipeline(payload: u64) -&gt; u64 eff [Fail[u64]] {
+    checked_write(payload)?
+}
+
+fn main() -&gt; u64 {
+    handle Fail[u64] in {
+        pipeline(7)
+    } with {
+        return slot =&gt; slot,
+        raise(err_code, _) =&gt; err_code,
+    }
+}
+</code></pre>
+<p>When a counter should wrap modulo $2^N$ instead of raising <code>Fail[ArithOverflow]</code>, use <a href="types.html#arithmetic"><code>+%</code> or <code>wrapping_add</code></a> so no failure edge exists at all.</p>
+
+<h2 id="generators">Stackless generators, streams, and continuation fission</h2>
+<p>Vesper compiles generators (<code>gen fn</code> and inline <code>gen -&gt; T { ... }</code> expressions) into compact state machines that pause at <code>yield</code> and delegate sub-streams via <code>yield from</code>:</p>
+<pre data-file="generator_overview.ves"><code>gen fn countdown(start: u64) -&gt; u64 {
+    let mut cur = start;
+    while cur &gt; 0 {
+        yield cur;
+        cur = cur -% 1;
+    }
+}
+
+gen fn header_and_body() -&gt; u64 {
+    yield 36;
+    yield from countdown(3);
+}
+
+fn sum_stream() -&gt; u64 {
+    let mut s = header_and_body();
+    let mut total: u64 = 0;
+    for item in s {
+        total = total +% item;
+    }
+    total
+}
+</code></pre>
+<ul>
+  <li><strong>No mutable borrows across <code>yield</code>:</strong> Holding an active <code>inout</code> loan across a suspension point is rejected with <code>E0320</code> so caller and generator can never alias mutable storage between steps.</li>
+  <li><strong>Linear streams and borrowed loops:</strong> If a generator captures a linear resource across <code>yield</code>, it becomes a <code>linear gen fn</code>. An owned <code>for</code> loop must drain a linear stream to completion, whereas a borrowed loop (<code>for item in inout stream</code>) may break early and leave remaining items with the owner (<a href="docs/chapter-05.html#ch-5-generators">Chapter 5.6</a>).</li>
+  <li><strong>Escrow and continuation fission (<a href="docs/chapter-06.html">Chapter 6</a>):</strong> For asynchronous DMA and kernel I/O where hardware retains a buffer past a caller timeout, an <code>escrow</code> loan pairs memory with a linear ticket whose <code>reap</code> clause hands unfinished cleanup to a background reaper when cancelled.</li>
+</ul>

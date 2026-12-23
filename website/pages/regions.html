@@ -1,0 +1,99 @@
+<h1>Scoped regions and arenas</h1>
+<p class="lead">A lexical <code>region</code> block reserves a fixed-budget scratch arena for fast bump allocation, O(1) speculative backtracking via LIFO checkpoints, and deterministic reclamation when the scope exits—with zero garbage collection.</p>
+
+<h2 id="arenas">Bump allocation inside a lexical region</h2>
+<p>Write <code>region name(bytes) { ... }</code> to open a scoped memory region with an explicit byte capacity. Calling <a href="#region-bump-example"><code>r.box(value)</code></a> allocates a value inside region <a href="#region-bump-example"><code>r</code></a> and returns a branded handle of type <code>RegionBox[r, T]</code>. Because the handle’s type carries the region name <a href="#region-bump-example"><code>r</code></a>, the compiler statically prevents any handle from escaping into an outer variable, returned struct, or long-lived closure—while the block’s plain result value escapes normally:</p>
+<pre data-file="region_bump.ves" id="region-bump-example" data-output="42"><code>copy struct SpanNode {
+    start: u64,
+    len: u64,
+}
+
+fn main() -&gt; u64 {
+    region scratch(1024) {
+        let header = scratch.box(SpanNode { start: 0, len: 12 });
+        let body = scratch.box(SpanNode { start: 12, len: 30 });
+        scratch.get(header).len +% scratch.get(body).len
+    }
+}
+</code></pre>
+<p>When execution leaves the <code>region</code> block, the entire 1,024-byte arena is released in one constant-time step.</p>
+
+<h2 id="backtracking">Speculative backtracking with checkpoints and rewinds</h2>
+<p>Parsers, constraint solvers, and query planners frequently explore candidate branches that allocate scratch structures and then fail. Within a region, <a href="#backtrack-example"><code>r.checkpoint()</code></a> records the current watermark as a <code>linear</code>, <code>lifo</code> mark, and <a href="#backtrack-example"><code>r.rewind(sink mark)</code></a> reclaims every byte allocated after that mark in O(1):</p>
+<pre data-file="region_backtrack.ves" id="backtrack-example" data-output="42"><code>copy struct Candidate {
+    first: u64,
+    second: u64,
+    sum: u64,
+}
+
+fn main() -&gt; u64 {
+    let target: u64 = 42;
+    region solver(512) {
+        let baseline = solver.box(10_u64);
+        let baseline_bytes = solver.used();
+
+        // Speculative attempt 1: 10 + 19 + 8 = 37 (misses 42 -&gt; rewind!).
+        let attempt1 = solver.checkpoint();
+        let bad = solver.box(Candidate {
+            first: solver.get(baseline),
+            second: 19,
+            sum: solver.get(baseline) +% 19 +% 8,
+        });
+        let hit1 = solver.get(bad).sum == target;
+        solver.rewind(sink attempt1);
+
+        // Memory usage is back to `baseline_bytes`! Now allocate the winning state:
+        let reclaimed_cleanly = solver.used() == baseline_bytes &amp;&amp; !hit1;
+        let attempt2 = solver.checkpoint();
+        let good = solver.box(Candidate {
+            first: solver.get(baseline),
+            second: 32,
+            sum: solver.get(baseline) +% 32,
+        });
+        let answer = solver.get(good).sum;
+        solver.commit(sink attempt2);
+
+        if reclaimed_cleanly { answer } else { 0 }
+    }
+}
+</code></pre>
+<p>Notice the two ways to discharge a checkpoint’s linear obligation: <a href="#backtrack-example"><code>solver.rewind(sink attempt1)</code></a> rolls the arena back and invalidates any handles created after the mark, whereas <a href="#backtrack-example"><code>solver.commit(sink attempt2)</code></a> keeps the newer allocations live in the enclosing region.</p>
+
+<h2 id="lifo">Stack-ordered watermarks (LIFO safety)</h2>
+<p>Suppose you take an outer checkpoint, allocate a node, take an inner checkpoint, and then try to rewind the <em>outer</em> checkpoint while the inner checkpoint is still live. Doing so would destroy the memory underneath the inner watermark. Vesper assigns checkpoints the <code>lifo</code> release-order mode (<a href="docs/chapter-03.html#ch-3-3">Chapter 3.3</a>): you must rewind or commit the newest active checkpoint first, or the checker rejects the out-of-order release with <code>E0306</code>.</p>
+<p>Committing an older watermark while keeping a newer watermark active protects the older slice while leaving the tip eligible for extraction:</p>
+<pre data-file="region_commit_order.ves" id="commit-order-example" data-output="32"><code>copy struct Entry {
+    key: i64,
+    weight: i64,
+    ratio: f64,
+}
+
+fn main() -&gt; u64 {
+    region arena(1024) {
+        let a = arena.box(Entry { key: 1, weight: 20, ratio: 0.5 });
+        let b = arena.box(22_i64);
+        let mark = arena.checkpoint();
+        let _ = arena.box(Entry { key: 2, weight: 99, ratio: 1.5 });
+        arena.rewind(sink mark);
+        let sum = arena.get(a).weight +% arena.get(b);
+        if sum == 42 { arena.used() } else { 0 }
+    }
+}
+</code></pre>
+
+<h2 id="linear-take">Moving linear resources through a region</h2>
+<p>Regions aren’t restricted to <code>copy</code> data. You can box a <code>linear</code> resource inside a region and later extract ownership back out with <a href="#region-take-example"><code>r.take(sink handle)</code></a>. The checker guarantees that every linear value placed in the region is taken out and consumed before a rewind or scope exit could discard it:</p>
+<pre data-file="region_linear_take.ves" id="region-take-example" data-output="42"><code>linear struct EscrowPermit {
+    page_id: u64,
+}
+
+fn main() -&gt; u64 {
+    region stage(256) {
+        let slot_a = stage.box(EscrowPermit { page_id: 17 });
+        let slot_b = stage.box(EscrowPermit { page_id: 25 });
+        let EscrowPermit { page_id: a } = stage.take(sink slot_a);
+        let EscrowPermit { page_id: b } = stage.take(sink slot_b);
+        a +% b
+    }
+}
+</code></pre>

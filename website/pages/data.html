@@ -1,33 +1,169 @@
-<h1>Structs and enums</h1>
-<p class="lead">A struct groups named fields into one value. An enum describes a choice between variants, each with its own data.</p>
+<h1>Structs, enums, and layouts</h1>
+<p class="lead">Structs group named fields into records, algebraic enums model closed sets of states with per-variant payloads, <code>@fip</code> transforms recursive boxed trees with zero heap allocations, and layout qualifiers target SIMD caches.</p>
 
-<h2 id="structs">Structs</h2>
-<p>Name the fields inside braces when you create a struct. To read a field, put a dot between the value and the field name. Here, <code>copy</code> lets you duplicate the pair of coordinates.</p>
-<pre data-file="point.ves" data-output="9"><code>copy struct Point {
+<h2 id="structs">Structs and mode qualifiers</h2>
+<p>By default, a user-defined struct or enum is <code>affine</code> (move-only, droppable at scope exit) so adding an internal handle or buffer later doesn’t silently break callers that duplicated values. Prefix a value type with <code>copy</code> when bitwise duplication is part of its contract, or with <a href="ownership.html"><code>linear</code></a> when every instance must be explicitly consumed.</p>
+<pre data-file="point.ves" data-output="25"><code>copy struct Point {
     x: i64,
-    y: i64
+    y: i64,
+}
+
+fn norm_sq(in p: Point) -&gt; i64 {
+    (p.x *% p.x) +% (p.y *% p.y)
 }
 
 fn main() -&gt; i64 {
-    let start = Point { x: 4, y: 9 };
-    start.y
+    let x = 3;
+    let start = Point { x, y: 4 };
+    norm_sq(in start)
 }
 </code></pre>
+<p>When a local variable shares a field’s name, such as <a href="data.html#structs"><code>x</code></a> above, field-init shorthand writes <a href="#structs"><code>Point { x, y: 4 }</code></a> directly.</p>
 
-<h2 id="enums">Enums</h2>
-<p>A reading of zero is a real measurement. This enum gives a missing sample its own variant, so you can tell the two cases apart.</p>
-<pre data-file="reading.ves" id="reading-example" data-output="27"><code>enum Reading {
+<h2 id="enums">Algebraic enums: unit, tuple, and struct variants</h2>
+<p>An <code>enum</code> unites distinct states under one type, where each variant carries only the data valid in that state—unit variants carry nothing, tuple variants carry positional payloads, and brace variants carry named fields:</p>
+<pre data-file="reading.ves" id="reading-example" data-output="27"><code>copy enum Reading {
     Value(i64),
-    Missing
+    Calibrated {
+        raw: i64,
+        offset: i64,
+    },
+    Missing,
 }
 
-fn main() -&gt; i64 {
-    let sample = Reading::Value(27);
+fn decode(sample: Reading) -&gt; i64 {
     match sample {
         Reading::Value(n) =&gt; n,
+        Reading::Calibrated { raw, offset } =&gt; raw +% offset,
         Reading::Missing =&gt; -1,
     }
 }
+
+fn main() -&gt; i64 {
+    let s1 = Reading::Calibrated { raw: 30, offset: -3 };
+    decode(s1)
+}
 </code></pre>
-<p>The name <a href="#reading-example"><code>n</code></a> exists only inside the first arm. For any type of value that might be missing, you can use <a href="library.html#core"><code>Option</code></a>.</p>
-<p>Whether you can copy an enum depends on every variant. See how the <a href="docs/chapter-03.html#ch-3-2">field and variant rules</a> apply to <a href="glossary.html#option"><code>Option</code></a> when it holds a number or a linear transaction.</p>
+<p>Whether an enum or generic container is copyable, affine, or linear follows rule <a href="docs/chapter-03.html#rule-K-Adt"><code>[K-Adt]</code></a>: the container inherits the strictest restriction across all of its fields and variants. <code>Option[u64]</code> is <code>copy</code>, <code>Option[ChunkSeq[u8]]</code> is <code>affine</code>, and <code>Option[WriteTxn]</code> is <code>linear</code>.</p>
+
+<h2 id="methods">Inherent methods and receiver modes</h2>
+<p>Attach methods to a struct or enum inside an <code>impl</code> block. Just like free parameters, the method receiver states its exact access contract: <code>in self</code> reads, <code>inout self</code> mutates in place, and <code>sink self</code> consumes ownership.</p>
+<pre data-file="fraction_impl.ves" id="fraction-example" data-output="7"><code>copy struct Ratio {
+    num: u64,
+    den: u64,
+}
+
+fn gcd(x: u64, y: u64) -&gt; u64 {
+    let mut a = x;
+    let mut b = y;
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+impl Ratio {
+    fn normalize(inout self) {
+        if self.den != 0 {
+            let g = gcd(self.num, self.den);
+            if g &gt; 0 {
+                self.num = self.num / g;
+                self.den = self.den / g;
+            }
+        }
+    }
+
+    fn sum_parts(in self) -&gt; u64 {
+        self.num +% self.den
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut r = Ratio { num: 24, den: 60 };
+    r.normalize();
+    // 24/60 reduces by gcd=12 to 2/5 -&gt; 2 + 5 = 7.
+    r.sum_parts()
+}
+</code></pre>
+
+<h2 id="fip">Recursive boxed types and zero-allocation @fip reuse</h2>
+<p>Recursive data structures such as search trees and ASTs place child nodes behind an owned heap pointer, <a href="glossary.html#box"><code>Box[T]</code></a>, constructed with <code>Box::new(v)</code> and unpacked in a pattern with <code>Box(inner)</code>.</p>
+<p>In most functional or systems languages, recursively rewriting an owned tree allocates fresh nodes while freeing old ones. Marking a function <a href="glossary.html#fip"><code>@fip</code></a> (<em>Functional-In-Place</em>) instructs Vesper’s compiler to pair every destructured <code>Box</code> slot with a newly constructed <code>Box::new(...)</code> of matching layout—proving at compile time that the entire recursive transformation performs <strong>zero heap allocations</strong>:</p>
+<pre data-file="fip_tree.ves" id="fip-example" data-output="42"><code>enum Tree {
+    Leaf(i64),
+    Branch {
+        left: Box[Tree],
+        right: Box[Tree],
+    },
+}
+
+// Reverses every branch in place by reusing the incoming Box allocations!
+@fip
+fn mirror(sink t: Tree) -&gt; Tree {
+    match t {
+        Tree::Leaf(v) =&gt; Tree::Leaf(v),
+        Tree::Branch { left, right } =&gt; match left {
+            Box(l) =&gt; match right {
+                Box(r) =&gt; Tree::Branch {
+                    left: Box::new(mirror(sink r)),
+                    right: Box::new(mirror(sink l)),
+                },
+            },
+        },
+    }
+}
+
+fn leftmost(in t: Tree) -&gt; i64 {
+    match t {
+        Tree::Leaf(v) =&gt; v,
+        Tree::Branch { left, right: _ } =&gt; match left {
+            Box(l) =&gt; leftmost(in l),
+        },
+    }
+}
+
+fn main() -&gt; i64 {
+    let root = Tree::Branch {
+        left: Box::new(Tree::Leaf(7)),
+        right: Box::new(Tree::Branch {
+            left: Box::new(Tree::Leaf(19)),
+            right: Box::new(Tree::Leaf(42)),
+        }),
+    };
+    let flipped = mirror(sink root);
+    leftmost(in flipped)
+}
+</code></pre>
+<p>If you add an extra <code>Box::new(...)</code> inside <a href="#fip-example"><code>mirror</code></a> that has no matching consumed <code>Box</code> token on that branch, the <code>@fip</code> checker rejects the function at compile time.</p>
+
+<h2 id="layouts">Tiled layouts, portable SIMD vectors, and shaped tensors</h2>
+<p>For data-parallel workloads, Vesper provides first-class layout and vector primitives checked by the compiler:</p>
+<ul>
+  <li><strong>Tiled Structure-of-Arrays (<code>tiled</code>):</strong> Declaring <code>tiled(16) struct</code> with <code>hot</code> and <code>cold</code> field qualifiers packs blocks of 16 hot fields contiguously in cache lines while keeping cold metadata separate.</li>
+  <li><strong>ISA-gated SIMD vectors (<code>Vec</code>, <code>Mask</code>, <code>Isa</code>):</strong> Portable vector kernels declare their required instruction profile in the effect row (such as <code>eff [Isa[Baseline128]]</code> or <code>eff [Isa[Avx2]]</code>), use masked tail-safe loads (<code>Vec::load_masked</code>, <code>Mask::in_bounds</code>), and discharge the capability through checked multiversion dispatch with <code>Isa::supported[Avx2]()</code>.</li>
+  <li><strong>Dimension-typed tensors (<code>Tensor</code>):</strong> Compile-time dimension parameters (<code>[QH: dim, KV: dim, D: dim]</code>) verify matrix multiplication inner dimensions, RoPE parity, and linear paged KV-cache leases before any GPU kernel launches.</li>
+</ul>
+<pre data-file="tiled_simd_overview.ves"><code>copy tiled(16) struct Particle {
+    hot x: i64,
+    hot vx: i64,
+    cold label: u64,
+}
+
+fn count_newlines_128(s: String, offset: u64) -&gt; u64 eff [Isa[Baseline128]] {
+    let chunk = Vec::load_masked[u8, 16](s, offset);
+    let valid = Mask::in_bounds[u8, 16](s, offset);
+    let hits = Mask::and(Vec::eq(chunk, Vec::splat[u8, 16](10_u8)), valid);
+    Mask::count(hits)
+}
+
+fn scan_first_block(s: String) -&gt; u64 {
+    if Isa::supported[Baseline128]() {
+        count_newlines_128(s, 0)
+    } else {
+        0
+    }
+}
+</code></pre>
+<p>Pass SIMD and tiled modules to <a href="cli.html#check"><code>vesper check</code></a> or compile them to native AVX2 / NEON machine code with <a href="cli.html#run"><code>vesper build</code></a>.</p>

@@ -1,8 +1,8 @@
-<h1>Borrowing</h1>
-<p class="lead">When you lend a value to a function, the function can use it until the call ends. You keep ownership.</p>
+<h1>Borrowing, projections, and slices</h1>
+<p class="lead">Borrowing grants temporary read or write access while the caller keeps ownership. Field projections and sub-slices narrow a borrow to exact storage paths so one call can mutate one part of a record or buffer while reading another.</p>
 
-<h2 id="access">Read and write access</h2>
-<p>With <code>in</code>, several readers can share a value. With <code>inout</code>, the function gets exclusive access to a value you’ve already initialized. Repeating the marker at the call site makes that access visible.</p>
+<h2 id="access">Shared reads and exclusive writes</h2>
+<p>With <code>in</code>, any number of readers may inspect a value simultaneously. With <code>inout</code>, a function receives exclusive mutable access to an initialized place, and the caller repeats <code>inout</code> at the call site so state changes are never hidden behind ordinary value arguments:</p>
 <pre data-file="reset.ves" data-output="0"><code>fn reset(inout count: u64) {
     count = 0;
 }
@@ -14,11 +14,11 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 
-<h2 id="fields">Field projections</h2>
-<p>A projection narrows the borrow to a set of fields. Here <a href="docs/chapter-04.html#ch-4-3"><code>range.{start}</code></a> gives <a href="#advance-example"><code>advance</code></a> exclusive access to <a href="#advance-example"><code>start</code></a>. The caller can lend <a href="#advance-example"><code>end</code></a> to the same call for reading.</p>
+<h2 id="fields">Disjoint field projections</h2>
+<p>In many languages with alias-XOR-mutability, passing `&amp;mut struct` locks the entire record—even when the function only touches one counter and wants to read a sibling configuration field. In Vesper, a <em>projection</em> such as <a href="docs/chapter-04.html#ch-4-3"><code>inout range.{start}</code></a> restricts the mutable loan to the listed field set, leaving sibling fields free to borrow in the same call:</p>
 <pre data-file="range.ves" id="advance-example" data-output="20"><code>copy struct Range {
     start: u64,
-    end: u64
+    end: u64,
 }
 
 fn advance(inout range.{start}: Range, in next: u64) {
@@ -32,6 +32,102 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 
-<h2 id="conflicts">Conflicting borrows</h2>
-<p>Change the second argument to <a href="docs/chapter-04.html#ch-4-3"><code>in range.start</code></a> and the two borrows overlap. The checker rejects the call with <a href="docs/chapter-04.html#spec-ch-4-3"><code>E0301</code></a>. If you need the old value, copy <a href="#advance-example"><code>range.start</code></a> into a local variable before the call and pass that variable instead.</p>
-<p>The <a href="docs/chapter-04.html#ch-4-3">projection rules</a> also cover slices and explain when you can read a value while evaluating the other arguments to a call.</p>
+<h2 id="nested">Deep projections across nested records</h2>
+<p>Projections compose down arbitrary struct hierarchies. By declaring <a href="#deep-proj-example"><code>inout conn.{hdr.seq, stats.sent}</code></a>, a transport handler claims write access to two leaves in different sub-records while the caller simultaneously lends <a href="#deep-proj-example"><code>conn.hdr.window</code></a> and <a href="#deep-proj-example"><code>conn.stats.acks</code></a> for shared reading:</p>
+<pre data-file="deep_projections.ves" id="deep-proj-example" data-output="142"><code>copy struct Header {
+    seq: u64,
+    window: u64,
+}
+
+copy struct Telemetry {
+    sent: u64,
+    acks: u64,
+}
+
+copy struct Connection {
+    hdr: Header,
+    stats: Telemetry,
+}
+
+fn emit_segment(inout conn.{hdr.seq, stats.sent}: Connection, in window: u64, in acked: u64) {
+    conn.hdr.seq = conn.hdr.seq +% window;
+    conn.stats.sent = conn.stats.sent +% acked +% 1;
+}
+
+fn main() -&gt; u64 {
+    let mut conn = Connection {
+        hdr: Header { seq: 100, window: 32 },
+        stats: Telemetry { sent: 5, acks: 4 },
+    };
+    emit_segment(inout conn, in conn.hdr.window, in conn.stats.acks);
+    conn.hdr.seq +% conn.stats.sent
+}
+</code></pre>
+
+<h2 id="conflicts">Conflicting borrows and two-phase reservation</h2>
+<p>If you change the second argument in <a href="#advance-example"><code>range.ves</code></a> to <a href="docs/chapter-04.html#ch-4-3"><code>in range.start</code></a>, both loans touch <a href="#advance-example"><code>start</code></a> during the call—one writing, one reading—and the checker rejects the overlap with <code>E0301</code>. When a helper only needs a snapshot of a copyable field’s old value, bind it to a local variable before the call.</p>
+<p>Method calls evaluate arguments under a <em>two-phase reservation</em>: <a href="docs/chapter-04.html#ch-4-3"><code>seq.push(seq.len())</code></a> is valid because <a href="docs/chapter-04.html#ch-4-3"><code>seq.len()</code></a> finishes its short read and releases the shared loan before <a href="docs/chapter-04.html#ch-4-3"><code>push</code></a> activates exclusive write access. By contrast, <a href="docs/chapter-04.html#ch-4-3"><code>seq.extend(in seq[..])</code></a> is rejected because the slice view stays alive while <a href="docs/chapter-04.html#ch-4-3"><code>extend</code></a> reallocates.</p>
+
+<h2 id="slices">Sequences and disjoint sub-slices</h2>
+<p><code>ChunkSeq[T]</code> is Vesper’s growable contiguous/chunked sequence, and <code>Slice[T]</code> is a borrowed window over elements. Splitting a buffer at a midpoint index <a href="#slices-example"><code>mid</code></a> produces two non-overlapping ranges—<code>buf[0..mid]</code> and <code>buf[mid..len]</code>—that rule <a href="docs/chapter-04.html#rule-T-CallSliceProj"><code>[T-CallSliceProj]</code></a> allows you to pass as simultaneous <code>inout</code> arguments to a single call:</p>
+<pre data-file="disjoint_slices.ves" id="slices-example" data-output="42"><code>fn transform_halves(inout left: Slice[u64], inout right: Slice[u64]) {
+    for i in 0..left.len() {
+        let v = left[? i] ?? 0;
+        let _ = left.try_set(i, v *% 3);
+    }
+    for i in 0..right.len() {
+        let v = right[? i] ?? 0;
+        let _ = right.try_set(i, v +% 10);
+    }
+}
+
+fn sum_view(in view: Slice[u64]) -&gt; u64 {
+    let mut acc: u64 = 0;
+    for i in 0..view.len() {
+        acc = acc +% (view[? i] ?? 0);
+    }
+    acc
+}
+
+fn main() -&gt; u64 {
+    let mut buf = ChunkSeq::new[u64]();
+    for v in [2, 3, 2, 5] {
+        buf.push(v);
+    }
+    let mid: u64 = 2;
+    let end = buf.len();
+    // Disjoint mutable halves: [2, 3] -&gt; [6, 9], [2, 5] -&gt; [12, 15].
+    transform_halves(inout buf[0..mid], inout buf[mid..end]);
+    // Shared `in` views can overlap freely:
+    let full = sum_view(in buf.as_slice());
+    full
+}
+</code></pre>
+<p>Notice why <a href="#slices-example"><code>transform_halves</code></a> uses total methods (<a href="#slices-example"><code>left[? i]</code></a> and <a href="#slices-example"><code>try_set</code></a>): because no abortable failure effect may unwind across an active <code>inout</code> loan unless the invariant holds at every exit point, total slice accessors keep in-place buffer kernels completely effect-free.</p>
+
+<h2 id="wire">Endian binary framing on byte slices</h2>
+<p>Byte sequences (<code>ChunkSeq[u8]</code> and <code>Slice[u8]</code>) include total big-endian and little-endian readers and writers for 16-, 32-, and 64-bit words, letting network and storage codecs parse binary headers without unsafe pointer casts:</p>
+<pre data-file="wire_endian.ves" id="wire-example" data-output="42"><code>const MAGIC_BE: u32 = 0x5645_5350_u32;
+
+fn encode_packet(payload_len: u16) -&gt; ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(6, 0_u8);
+    let _ = wire.try_write_u32_be(0, MAGIC_BE);
+    let _ = wire.try_write_u16_le(4, payload_len);
+    wire
+}
+
+fn decode_length(in wire: Slice[u8]) -&gt; u64 {
+    let magic = wire.try_read_u32_be(0) ?? 0_u32;
+    if magic != MAGIC_BE {
+        return 0;
+    }
+    let len = wire.try_read_u16_le(4) ?? 0_u16;
+    len :&gt; u64
+}
+
+fn main() -&gt; u64 {
+    let frame = encode_packet(42_u16);
+    decode_length(in frame.as_slice())
+}
+</code></pre>

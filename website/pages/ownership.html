@@ -1,18 +1,19 @@
-<h1>Ownership</h1>
-<p class="lead">A type’s ownership mode tells you whether you can copy a value or leave it unused.</p>
+<h1>Modal ownership</h1>
+<p class="lead">Vesper’s modal type system tracks four orthogonal properties on every value—usage, portability, contention, and release order—turning resource leaks, double closes, and illegal protocol transitions into compile-time diagnostics.</p>
 
-<h2 id="modes">Ownership modes</h2>
+<h2 id="modes">The four modal axes</h2>
+<p>Rather than treating every non-copyable type as "move at most once with an implicit destructor," Vesper separates resource rules into four independent axes (packed into a single <code>ModeVec</code> byte inside the compiler):</p>
 <ul>
-  <li><code>copy</code> lets you duplicate the value or leave it unused. Integers work this way.</li>
-  <li><code>affine</code> lets you consume the value at most once. You can let it go out of scope unused. If you move it and then use the old name, the checker reports <a href="glossary.html#move"><code>E0300</code></a>.</li>
-  <li><code>linear</code> requires you to consume the value exactly once on every path. If you leave the scope without doing so, the checker reports <a href="cli.html#check"><code>E0302</code></a>.</li>
+  <li><strong>Usage (<code>copy</code>, <code>affine</code>, <code>linear</code>):</strong> <code>copy</code> values (like scalars and <code>copy struct</code> records) may be duplicated freely or ignored. <code>affine</code> values (the default for structs and enums) may be consumed at most once and dropped at scope exit; reusing a moved binding reports <code>E0300</code>. <code>linear</code> values must be consumed <em>exactly once on every control-flow path</em>; forgetting one reports <code>E0302</code>.</li>
+  <li><strong>Portability (<code>portable</code>, <code>pinned</code>):</strong> Governs whether ownership may cross to another worker thread (<code>portable</code> by default) or must remain bound to its creating thread (<code>pinned</code>).</li>
+  <li><strong>Contention (<code>uncontended</code>, <code>contended</code>):</strong> Governs whether shared readers see stable single-worker invariants or concurrent cross-worker mutations (stripping volatile refinement facts under <a href="docs/chapter-04.html#rule-M-ContendStrip"><code>[M-ContendStrip]</code></a>).</li>
+  <li><strong>Release order (<code>unordered</code>, <code>lifo</code>):</strong> Governs whether values may be consumed in any order or must obey strict last-in, first-out stack discipline (such as <a href="regions.html">region checkpoints</a>, reporting <code>E0306</code> on out-of-order release).</li>
 </ul>
-<p>Usage is one of <a href="docs/chapter-03.html#ch-3-1">four properties Vesper tracks</a>. The others govern transfer between workers, shared access, and release order.</p>
 
-<h2 id="consume">Consume a linear value</h2>
-<p>You can redeem a boarding pass once. The <code>sink</code> parameter transfers ownership to <a href="#pass-example"><code>redeem</code></a>. Taking the pass apart consumes it and gives the function the seat number.</p>
+<h2 id="consume">Consuming a linear obligation</h2>
+<p>A boarding pass, database write transaction, or hardware DMA ticket cannot rely on a silent drop when an error occurs: someone must decide whether to commit or abort it. Passing a linear value to a <code>sink</code> parameter transfers that obligation to the callee, and destructuring all of its fields discharges the wrapper:</p>
 <pre data-file="pass.ves" id="pass-example" data-output="14"><code>linear struct Pass {
-    seat: u64
+    seat: u64,
 }
 
 fn redeem(sink pass: Pass) -&gt; u64 {
@@ -25,7 +26,112 @@ fn main() -&gt; u64 {
     redeem(sink ticket)
 }
 </code></pre>
-<p>The <a href="docs/chapter-02.html#ch-2-surface-revision"><code>sink</code> marker at the call site</a> tells you where ownership changes hands. In the <a href="playground.html">playground</a>, replace <a href="#pass-example"><code>redeem(sink ticket)</code></a> with <code>0</code>. The checker reports that the pass is still unused when <a href="#pass-example"><code>main</code></a> returns.</p>
+<p>Every branch of an <code>if</code> or <code>match</code> must agree on which linear bindings it consumes (<a href="docs/chapter-04.html#rule-T-Match"><code>[T-Match]</code></a>). Try replacing <a href="#pass-example"><code>redeem(sink ticket)</code></a> with <code>0</code> in the <a href="playground.html">playground</a> to see <code>E0302</code> highlight the unconsumed obligation.</p>
 
-<h2 id="read">Inspect a value</h2>
-<p>If you only want to look up the seat number, use a shared <a href="borrowing.html">borrow</a>. Reading the pass leaves the caller responsible for redeeming it.</p>
+<h2 id="typestate">Zero-overhead typestate protocols</h2>
+<p>Because a <code>linear</code> value must move forward and can never be replayed after a <code>sink</code> transition, you can encode multi-step state machines—like network framing, cryptographic handshakes, or builders—with zero runtime state flags. Each protocol phase is its own <code>linear struct</code>:</p>
+<pre data-file="typestate_packet.ves" id="typestate-example" data-output="42"><code>const MAC_KEY: u64 = 0x2a;
+
+linear struct DraftPacket {
+    payload: u64,
+}
+
+linear struct SealedPacket {
+    payload: u64,
+    mac: u64,
+}
+
+copy struct DeliveryReceipt {
+    tag: u64,
+}
+
+fn seal(sink draft: DraftPacket) -&gt; SealedPacket {
+    let DraftPacket { payload } = draft;
+    SealedPacket { payload, mac: payload ^ MAC_KEY }
+}
+
+fn transmit(sink pkt: SealedPacket) -&gt; DeliveryReceipt {
+    let SealedPacket { payload, mac } = pkt;
+    DeliveryReceipt { tag: payload ^ mac }
+}
+
+fn main() -&gt; u64 {
+    let draft = DraftPacket { payload: 99 };
+    let sealed = seal(sink draft);
+    let receipt = transmit(sink sealed);
+    receipt.tag
+}
+</code></pre>
+<p>Calling <a href="#typestate-example"><code>transmit</code></a> on an unsealed <a href="#typestate-example"><code>DraftPacket</code></a> is a type error, transmitting the same <a href="#typestate-example"><code>SealedPacket</code></a> twice is a move error (<code>E0300</code>), and walking away from either intermediate state without finishing or canceling the handshake is a linearity error (<code>E0302</code>).</p>
+
+<h2 id="read">Inspecting and updating without surrendering ownership</h2>
+<p>Borrowing a linear value with <code>in</code> or <code>inout</code> lets helpers inspect or mutate its fields while leaving the caller responsible for its eventual consumption:</p>
+<pre data-file="inspect_and_redeem.ves" id="lease-example" data-output="42"><code>linear struct Lease {
+    slot: u64,
+    renewals: u64,
+}
+
+impl Lease {
+    fn current_slot(in self) -&gt; u64 {
+        self.slot
+    }
+
+    fn renew(inout self, bonus: u64) {
+        self.renewals = self.renewals +% bonus;
+    }
+
+    fn close(sink self) -&gt; u64 {
+        let Lease { slot, renewals } = self;
+        slot +% renewals
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut lease = Lease { slot: 30, renewals: 2 };
+    let base = lease.current_slot();
+    lease.renew(base / 3);
+    lease.close()
+}
+</code></pre>
+
+<h2 id="containers">Collections of linear values</h2>
+<p>What happens when you push <code>linear</code> values into a growable container such as <code>ChunkSeq[Ticket]</code>? By <a href="docs/chapter-03.html#rule-K-Adt"><code>[K-Adt]</code></a>, the sequence itself becomes <code>linear</code>! You cannot drop a non-empty or unverified queue of linear obligations; instead, pop and consume each element until <a href="#drain-example"><code>pop()</code></a> returns <code>None</code>, then discharge the empty sequence shell with <a href="#drain-example"><code>ChunkSeq::finish</code></a>:</p>
+<pre data-file="linear_batch_drain.ves" id="drain-example" data-output="42"><code>linear struct WorkPermit {
+    weight: u64,
+}
+
+fn settle(sink p: WorkPermit) -&gt; u64 {
+    let WorkPermit { weight } = p;
+    weight
+}
+
+fn drain_all(sink queue: ChunkSeq[WorkPermit], acc: u64) -&gt; u64 eff [Fail[RuntimeError]] {
+    let mut q = queue;
+    match q.pop() {
+        Option::Some(permit) =&gt; drain_all(sink q, acc +% settle(sink permit)),
+        Option::None =&gt; {
+            ChunkSeq::finish(sink q);
+            acc
+        },
+    }
+}
+
+fn main() -&gt; u64 {
+    handle Fail[RuntimeError] in {
+        let mut jobs = ChunkSeq::new[WorkPermit]();
+        jobs.push(WorkPermit { weight: 15 });
+        jobs.push(WorkPermit { weight: 27 });
+        drain_all(sink jobs, 0)
+    } with {
+        return total =&gt; total,
+        raise(_, _) =&gt; 0,
+    }
+}
+</code></pre>
+
+<h2 id="capsules-ghost">Worker capsules and zero-byte ghost permissions</h2>
+<p>Two additional modal abstractions scale ownership across threads and hardware boundaries:</p>
+<ul>
+  <li><strong><code>Capsule[T]</code> (<a href="docs/chapter-03.html#ch-3-3">Chapter 3.3</a>):</strong> Seals an isolated subgraph of heap objects (even one with internal cycles) so ownership can transfer to another worker in O(1) without copying, provided no external references or thread-pinned handles cross the boundary.</li>
+  <li><strong><code>ghost</code> / <code>@0</code> values (<a href="docs/chapter-03.html#ch-3-4">Chapter 3.4</a>):</strong> Capabilities such as DMA slot tokens or ghost map invariants obey full linear checking during compilation, cannot influence runtime branching, and erase completely to zero bytes in generated machine code.</li>
+</ul>

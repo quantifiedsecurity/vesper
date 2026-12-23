@@ -36,6 +36,10 @@ const paths = {
   copy: 'M10 9h9q2 0 2 2v8q0 2-2 2h-9q-2 0-2-2v-8q0-2 2-2ZM4 15q-2 0-2-2V5q0-2 2-2h9q2 0 2 2',
   check: 'm4 12 5 5L20 6',
   reset: 'M3 4v6h6M4 10a8 8 0 1 1 1 7',
+  grid: 'M3 3h7v7H3Zm11 0h7v7h-7ZM3 14h7v7H3Zm11 0h7v7h-7Z',
+  puzzle: 'M12 3a2.5 2.5 0 0 1 2.5 2.5V7H19a2 2 0 0 1 2 2v4.5h-1.5a2.5 2.5 0 0 0 0 5H21V20a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4.5V5.5A2.5 2.5 0 0 1 12 3Z',
+  cpu: 'M7 7h10v10H7ZM9 3v4m6-4v4M9 17v4m6-4v4M3 9h4m-4 6h4m10-6h4m-4 6h4',
+  compass: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.2 5.8-2.4 6-6 2.4 2.4-6Z',
 };
 
 function icon(name) {
@@ -245,8 +249,8 @@ function button(name, label, text) {
   return btn;
 }
 
-const tokenPattern = /(?<comment>\/\/.*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b\d+\b)|(?<name>\b[a-z_]\w*\b)/g;
-const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait']]);
+const tokenPattern = /(?<comment>\/\/.*)|(?<string>b?"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|gen|let|mut|const|if|else|match|for|while|loop|break|continue|in|inout|out|sink|uninit|return|yield|from|impl|trait|model|dyn|where|type|struct|enum|region|sugar|rule|macro|quote|use|eff|effect|handle|state|with|mod|linear|affine|copy|ghost|requires|ensures|escrow|reap|tiled|hot|cold|true|false|test)\b)|(?<type>\b(?:[ui]\d+|f32|f64|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?)(?:_?(?:[ui]\d+|f32|f64))?\b)|(?<name>\b[a-z_]\w*\b)/g;
+const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait'], ['model', 'model'], ['const', 'constant'], ['sugar', 'sugar'], ['macro', 'macro']]);
 function appendTokens(parent, text, link) {
   let cursor = 0;
   for (const token of text.matchAll(tokenPattern)) {

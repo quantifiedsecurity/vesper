@@ -1,0 +1,181 @@
+<h1>Traits, models, and macros</h1>
+<p class="lead">Pact separates shared trait interfaces from selectable named models so libraries never collide over global orphan rules, while Forge and hygienic <code>sugar</code> rules let you build expressive domain syntax that preserves call-site ownership and effect honesty.</p>
+
+<h2 id="traits">Pact traits, associated types, and bounds</h2>
+<p>A <code>trait</code> specifies operations and associated types (with optional modal bounds such as <code>type Out: mod copy;</code>) that conforming types supply. Generic functions constrain type parameters inline (<code>[T: Ord]</code>) or in a <code>where</code> clause, and value structs opt into standard structural comparison and hashing with concise <code>impl Ord for Key {}</code> conformances:</p>
+<pre data-file="pact_traits.ves"><code>copy struct Version {
+    major: u64,
+    minor: u64,
+}
+
+impl Ord for Version {}
+
+trait Summary {
+    type Code: mod copy;
+    fn summarize(in self) -&gt; Self::Code;
+}
+
+impl Summary for Version {
+    type Code = u64;
+    fn summarize(in self) -&gt; u64 {
+        (self.major *% 100) +% self.minor
+    }
+}
+
+fn latest[T: mod copy](a: T, b: T) -&gt; T where T: Ord {
+    match a.cmp(b) {
+        Less =&gt; b,
+        _ =&gt; a,
+    }
+}
+</code></pre>
+
+<h2 id="models">Named models and scoped coherence</h2>
+<p>Most trait systems force an uncomfortable trade-off: enforce strict global coherence (forcing wrapper newtypes whenever you need reverse sorting or big-endian serialization) or allow overlapping instances that silently corrupt ordered collections. Vesper’s <strong>Pact</strong> system gives you both safety and flexibility through named <code>model</code> declarations:</p>
+<pre data-file="named_models.ves"><code>copy struct Point {
+    x: i64,
+    y: i64,
+}
+
+trait Metric {
+    fn norm(in self) -&gt; i64;
+}
+
+// Canonical conformance: Manhattan distance
+impl Metric for Point {
+    fn norm(in self) -&gt; i64 {
+        self.x +% self.y
+    }
+}
+
+// Named model: horizontal projection
+model ByX: Metric for Point {
+    fn norm(in self) -&gt; i64 {
+        self.x
+    }
+}
+
+fn compare_views(in p: Point) -&gt; i64 {
+    let manhattan = p.norm();
+    let horizontal = {
+        use model ByX;
+        p.norm()
+    };
+    let direct = ByX::norm(p);
+    manhattan +% horizontal +% direct
+}
+</code></pre>
+<p>Within the lexical scope of <a href="#models"><code>use model ByX;</code></a>, generic helpers resolve <a href="#models"><code>Metric</code></a> for <a href="#models"><code>Point</code></a> to <a href="#models"><code>ByX</code></a>. Ordered collections such as <a href="library.html#collections"><code>CacheBTree</code></a> brand their type with the chosen model (<a href="docs/chapter-07.html#rule-T-ModelBrand"><code>[T-ModelBrand]</code></a>), making it a compile-time error to search a reverse-ordered B-tree using ascending-order lookups—with zero runtime vtable overhead.</p>
+
+<h2 id="dynamic">Dynamic dispatch with dyn Trait</h2>
+<p>When concrete types vary at run time, borrow heterogeneous values for a single call through <code>in x: dyn Trait</code> (zero heap allocation), or store owned trait objects in <code>Box[dyn Trait]</code>:</p>
+<pre data-file="dyn_pricer.ves"><code>copy struct FlatRate {
+    cents: i64,
+}
+
+copy struct TieredRate {
+    unit: i64,
+    fee: i64,
+}
+
+trait Pricer {
+    fn quote(in self, qty: i64) -&gt; i64;
+}
+
+impl Pricer for FlatRate {
+    fn quote(in self, qty: i64) -&gt; i64 {
+        self.cents *% qty
+    }
+}
+
+impl Pricer for TieredRate {
+    fn quote(in self, qty: i64) -&gt; i64 {
+        (self.unit *% qty) +% self.fee
+    }
+}
+
+fn invoice(in policy: dyn Pricer, units: i64) -&gt; i64 {
+    policy.quote(units)
+}
+</code></pre>
+<p>Because an owner can drop a <code>Box[dyn Trait]</code> without running protocol completion steps, Vesper prevents boxing a <code>linear</code> value behind a discardable trait object.</p>
+
+<h2 id="sugar">Hygienic syntactic sugar</h2>
+<p>Vesper’s <code>sugar</code> declarations let modules define infix operators, tagged literals, expression forms, and call shortcuts that expand deterministically before type, ownership, and effect checking—and run directly in the browser playground!</p>
+<p>Here a left-associative <code>|&gt;</code> pipeline operator threads a value into the first argument of a chain of transformations:</p>
+<pre data-file="sugar_pipe.ves" id="sugar-pipe-example" data-output="42"><code>sugar pipe: infix(`|&gt;`, pipeline, left) {
+    rule ($value:expr |&gt; $step:ident($($arg:expr),*)) =&gt; {
+        $step($value, $($arg),*)
+    }
+}
+
+fn scale(x: i64, factor: i64) -&gt; i64 {
+    x *% factor
+}
+
+fn offset(x: i64, delta: i64) -&gt; i64 {
+    x +% delta
+}
+
+fn clamp_max(x: i64, ceiling: i64) -&gt; i64 {
+    if x &gt; ceiling { ceiling } else { x }
+}
+
+fn main() -&gt; i64 {
+    12 |&gt; scale(4) |&gt; offset(-6) |&gt; clamp_max(100)
+}
+</code></pre>
+
+<h2 id="tags">Domain-specific tagged literals</h2>
+<p>A <code>tag</code> sugar attaches a unit or parser name directly to a brace or string literal (with no space before <a href="#sugar-tag-example"><code>{</code></a> or <a href="#sugar-tag-example"><code>"</code></a> so the LL(2) grammar distinguishes tags from blocks). Use tags to make capacities, bitfields, and time units self-documenting:</p>
+<pre data-file="sugar_tags.ves" id="sugar-tag-example" data-output="4096"><code>sugar kib: tag {
+    rule (kib{ $n:expr }) =&gt; {
+        $n *% 1024
+    }
+}
+
+sugar frame_budget: call {
+    rule (frame_budget!($payload:expr, $header:expr)) =&gt; {
+        $payload +% $header
+    }
+}
+
+fn main() -&gt; i64 {
+    let payload_bytes = kib{ 3 };
+    let header_bytes = kib{ 1 };
+    frame_budget!(payload_bytes, header_bytes)
+}
+</code></pre>
+
+<h2 id="hygiene">Macro hygiene and call-site honesty</h2>
+<p>Forge enforces strict lexical <em>hygiene</em>: temporary bindings introduced inside a <code>sugar</code> rule receive fresh syntax marks so they can never shadow or corrupt identically named variables in caller expressions passed into the template:</p>
+<pre data-file="sugar_hygiene.ves" id="sugar-hygiene-example" data-output="42"><code>sugar weighted_add: call {
+    rule (weighted_add!($expr_a:expr, $expr_b:expr)) =&gt; {
+        {
+            let weight = 10;
+            ($expr_a *% weight) +% $expr_b
+        }
+    }
+}
+
+fn main() -&gt; i64 {
+    // Caller's `weight` (3) stays completely distinct from the rule's `weight` (10):
+    let weight = 3;
+    weighted_add!(weight, 12)
+}
+</code></pre>
+<p>Try changing the caller’s <a href="#sugar-hygiene-example"><code>weight</code></a> to <code>4</code> (producing <code>52</code>): the rule’s internal <a href="#sugar-hygiene-example"><code>let weight = 10</code></a> never captures the argument expression! In addition, rules <a href="docs/chapter-07.html#rule-WF-SugarPass"><code>[WF-SugarPass]</code></a> and <a href="docs/chapter-07.html#rule-T-SugarEffectHonesty"><code>[T-SugarEffectHonesty]</code></a> require shortcuts that mutate or consume arguments to demand explicit <code>inout</code> or <code>sink</code> markers at the call site.</p>
+
+<h2 id="forge">Compile-time Forge macros and standard catalog</h2>
+<p>For procedural code generation, Forge compiles <code>macro</code> declarations (<code>quote { ... }</code>) and WebAssembly macro plugins inside a zero-ambient-authority sandbox (<a href="docs/chapter-07.html#rule-T-MacroConfinement"><code>[T-MacroConfinement]</code></a>: a macro has no filesystem or network access during expansion, and can emit effectful calls only within both its own declared capability grant and the target package’s ceiling):</p>
+<pre data-file="forge_quote.ves"><code>macro increment($x: expr) -&gt; expr {
+    quote {
+        wrapping_add($x, 1)
+    }
+}
+
+fn main() -&gt; i64 {
+    increment!(41)
+}
+</code></pre>
+<p>The <a href="library.html#sugar-catalog"><code>@vesper-std/sugar</code> and <code>@vesper-std/core</code> catalog</a> ships ready-to-use hygienic shortcuts including exit-aware <code>defer</code>, linear-checked <code>errdefer</code>, <code>ensure</code> guards, <code>holding</code> resource scopes, <code>transact</code> state snapshots, <code>emplace</code> field-order initialization, <code>within</code> timeout blocks, <code>par</code> parallel joins, and typestate channel steps (<code>send</code>, <code>recv</code>, <code>close</code>).</p>

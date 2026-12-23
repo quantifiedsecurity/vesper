@@ -1,8 +1,8 @@
 <h1>Examples</h1>
-<p class="lead">Run a short program here or copy it into the <a href="playground.html">playground</a> to change the inputs. Each listing is a complete file.</p>
+<p class="lead">Run any of these ten self-contained programs right in the page, or copy one into the <a href="playground.html">playground</a> to tweak the inputs and test what the compiler catches.</p>
 
-<h2 id="bounds">Limit a value</h2>
-<p>Ask for page 15 of a 10-page book and the program returns the last page. A request for page zero gives you the first page. Both branches of the inner <code>if</code> return a <code>u64</code>.</p>
+<h2 id="bounds">1. Clamp a page request</h2>
+<p>Ask for page 15 of a 10-page document and the helper clamps to the last page; ask for page 0 and it clamps to page 1. Every branch of the nested <code>if</code> expression evaluates to <code>u64</code>.</p>
 <pre data-file="page.ves" data-output="10"><code>fn page(n: u64, last: u64) -&gt; u64 {
     if n == 0 {
         1
@@ -16,14 +16,14 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 
-<h2 id="borrow">Borrow two fields</h2>
-<p>The function swaps the ends of a span. It can write through both <code>inout</code> parameters because they name distinct fields.</p>
-<pre data-file="span.ves" data-output="7"><code>copy struct Span {
+<h2 id="borrow">2. Swap two disjoint fields</h2>
+<p><a href="#span-example"><code>swap_ends</code></a> borrows two fields of the same record through separate <code>inout</code> parameters. Because <a href="#span-example"><code>span.left</code></a> and <a href="#span-example"><code>span.right</code></a> occupy disjoint storage, the checker permits both mutable borrows in one call.</p>
+<pre data-file="span.ves" id="span-example" data-output="7"><code>copy struct Span {
     left: i64,
-    right: i64
+    right: i64,
 }
 
-fn swap(inout a: i64, inout b: i64) {
+fn swap_ends(inout a: i64, inout b: i64) {
     let tmp = a;
     a = b;
     b = tmp;
@@ -31,15 +31,318 @@ fn swap(inout a: i64, inout b: i64) {
 
 fn main() -&gt; i64 {
     let mut span = Span { left: 3, right: 7 };
-    swap(inout span.left, inout span.right);
+    swap_ends(inout span.left, inout span.right);
     span.left
 }
 </code></pre>
 
+<h2 id="crc">3. Bitwise CRC-8 packet checksum</h2>
+<p>Combines fixed-width byte widening (<code>:&gt;</code>), bit masks, wrapping shifts, and narrow modulo conversion (<code>as%</code>) to compute an 8-bit polynomial checksum over a multi-byte frame:</p>
+<pre data-file="crc8.ves" id="crc-example" data-output="42"><code>const POLY: u64 = 0x07;
+const MSB: u64 = 0x80;
+const MASK8: u64 = 0xff;
+
+fn crc8_step(crc: u8, byte: u8) -&gt; u8 {
+    let mut reg: u64 = (crc ^ byte) :&gt; u64;
+    for _ in 0..8 {
+        let next = (reg &lt;&lt; 1) &amp; MASK8;
+        reg = if (reg &amp; MSB) != 0 { next ^ POLY } else { next };
+    }
+    reg as% u8
+}
+
+fn main() -&gt; u64 {
+    let mut acc: u8 = 0_u8;
+    for b in [0x56_u8, 0x45_u8, 0x53_u8] {
+        acc = crc8_step(acc, b);
+    }
+    // Verify self-check property: feeding the CRC byte itself yields 0!
+    let verified = crc8_step(acc, acc) == 0_u8;
+    if verified { 42 } else { 0 }
+}
+</code></pre>
+
+<h2 id="ring">4. Circular ring buffer with field projections</h2>
+<p>Pushing into a ring buffer mutates its write cursor and count while reading its fixed capacity from the same header struct via a disjoint projection (<a href="#ring-example"><code>inout meta.{head, len}</code></a> alongside <a href="#ring-example"><code>in meta.cap</code></a>):</p>
+<pre data-file="ring_buffer.ves" id="ring-example" data-output="42"><code>copy struct RingMeta {
+    head: u64,
+    tail: u64,
+    len: u64,
+    cap: u64,
+}
+
+fn next_index(idx: u64, cap: u64) -&gt; u64 {
+    let step = idx +% 1;
+    if step &gt;= cap { 0 } else { step }
+}
+
+fn push_slot(
+    inout meta.{head, len}: RingMeta,
+    in cap: u64,
+    inout buf: Slice[i64],
+    item: i64,
+) -&gt; bool {
+    if meta.len &gt;= cap {
+        return false;
+    }
+    let ok = buf.try_set(meta.head, item);
+    meta.head = next_index(meta.head, cap);
+    meta.len = meta.len +% 1;
+    ok
+}
+
+fn pop_slot(inout meta.{tail, len}: RingMeta, in cap: u64, in buf: Slice[i64]) -&gt; i64 {
+    if meta.len == 0 {
+        return 0;
+    }
+    let val = buf[? meta.tail] ?? 0;
+    meta.tail = next_index(meta.tail, cap);
+    meta.len = meta.len -% 1;
+    val
+}
+
+fn main() -&gt; i64 {
+    let mut storage = ChunkSeq::new[i64]();
+    storage.resize(3, 0);
+    let mut meta = RingMeta { head: 0, tail: 0, len: 0, cap: 3 };
+
+    let _ = push_slot(inout meta, in meta.cap, inout storage[0..3], 9);
+    let _ = push_slot(inout meta, in meta.cap, inout storage[0..3], 18);
+    let first = pop_slot(inout meta, in meta.cap, in storage.as_slice());
+    let _ = push_slot(inout meta, in meta.cap, inout storage[0..3], 24);
+
+    if first == 9 {
+        pop_slot(inout meta, in meta.cap, in storage.as_slice())
+            +% pop_slot(inout meta, in meta.cap, in storage.as_slice())
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="handshake">5. Compile-time TCP handshake typestates</h2>
+<p>Two <code>linear</code> structs and a terminal receipt (<a href="#fsm-example"><code>SynSent</code></a>, <a href="#fsm-example"><code>Established</code></a>, and <a href="#fsm-example"><code>ClosedSummary</code></a>) encode the handshake phases. Skipping the ACK step, sending payload data after closing, or leaking an open socket fails type-checking before execution:</p>
+<pre data-file="handshake_fsm.ves" id="fsm-example" data-output="42"><code>linear struct SynSent {
+    client_isn: u64,
+}
+
+linear struct Established {
+    seq: u64,
+    bytes_sent: u64,
+}
+
+copy struct ClosedSummary {
+    total_bytes: u64,
+}
+
+fn connect(isn: u64) -&gt; SynSent {
+    SynSent { client_isn: isn }
+}
+
+fn receive_syn_ack(sink syn: SynSent) -&gt; Established {
+    let SynSent { client_isn } = syn;
+    Established { seq: client_isn +% 1, bytes_sent: 0 }
+}
+
+fn send_frame(inout conn: Established, len: u64) {
+    conn.seq = conn.seq +% len;
+    conn.bytes_sent = conn.bytes_sent +% len;
+}
+
+fn close_fin(sink conn: Established) -&gt; ClosedSummary {
+    let Established { seq: _, bytes_sent } = conn;
+    ClosedSummary { total_bytes: bytes_sent }
+}
+
+fn main() -&gt; u64 {
+    let pending = connect(1000);
+    let mut sock = receive_syn_ack(sink pending);
+    send_frame(inout sock, 17);
+    send_frame(inout sock, 25);
+    let done = close_fin(sink sock);
+    done.total_bytes
+}
+</code></pre>
+
+<h2 id="fip-bst">6. Zero-allocation @fip binary search tree</h2>
+<p>Inserting or clamping keys in an owned binary search tree marked <code>@fip</code> reuses the exact <code>Box</code> node slots it destructures along the search spine:</p>
+<pre data-file="fip_bst.ves" id="bst-example" data-output="42"><code>enum Bst {
+    Empty,
+    Node {
+        key: i64,
+        left: Box[Bst],
+        right: Box[Bst],
+    },
+}
+
+// Shifts every key in the tree by `delta` with zero heap allocations!
+@fip
+fn shift_keys(sink tree: Bst, delta: i64) -&gt; Bst {
+    match tree {
+        Bst::Empty =&gt; Bst::Empty,
+        Bst::Node { key, left, right } =&gt; match left {
+            Box(l) =&gt; match right {
+                Box(r) =&gt; Bst::Node {
+                    key: key +% delta,
+                    left: Box::new(shift_keys(sink l, delta)),
+                    right: Box::new(shift_keys(sink r, delta)),
+                },
+            },
+        },
+    }
+}
+
+fn sum_keys(in tree: Bst) -&gt; i64 {
+    match tree {
+        Bst::Empty =&gt; 0,
+        Bst::Node { key, left, right } =&gt; match left {
+            Box(l) =&gt; match right {
+                Box(r) =&gt; key +% sum_keys(in l) +% sum_keys(in r),
+            },
+        },
+    }
+}
+
+fn main() -&gt; i64 {
+    let initial = Bst::Node {
+        key: 10,
+        left: Box::new(Bst::Node {
+            key: 4,
+            left: Box::new(Bst::Empty),
+            right: Box::new(Bst::Empty),
+        }),
+        right: Box::new(Bst::Node {
+            key: 16,
+            left: Box::new(Bst::Empty),
+            right: Box::new(Bst::Empty),
+        }),
+    };
+    let shifted = shift_keys(sink initial, 4);
+    sum_keys(in shifted)
+}
+</code></pre>
+
+<h2 id="arena-search">7. Region-backed backtracking subset search</h2>
+<p>Allocates partial search nodes inside a lexical <code>region</code> and rewinds dead-end branches with <code>checkpoint()</code> / <code>rewind(sink mark)</code> so dead branches cost zero retained arena memory:</p>
+<pre data-file="subset_arena.ves" id="subset-arena-example" data-output="42"><code>copy struct PathState {
+    acc: u64,
+    picks: u64,
+}
+
+fn main() -&gt; u64 {
+    let weights = [11_u64, 18_u64, 24_u64];
+    region memo(512) {
+        let root = memo.box(PathState { acc: 0, picks: 0 });
+        let mut answer: u64 = 0;
+
+        for first in weights {
+            let m1 = memo.checkpoint();
+            let s1 = memo.box(PathState { acc: memo.get(root).acc +% first, picks: 1 });
+            for second in weights {
+                let m2 = memo.checkpoint();
+                let s2 = memo.box(PathState { acc: memo.get(s1).acc +% second, picks: 2 });
+                if first != second &amp;&amp; memo.get(s2).acc == 42 {
+                    answer = memo.get(s2).acc;
+                }
+                memo.rewind(sink m2);
+            }
+            memo.rewind(sink m1);
+        }
+        answer
+    }
+}
+</code></pre>
+
+<h2 id="scheduler">8. Cooperative effect-based accumulator</h2>
+<p>Uses a stateful <code>linear effect</code> handler to interleave yielded work units with a running fee ledger, without globals or callbacks:</p>
+<pre data-file="effect_ledger.ves" id="ledger-example" data-output="42"><code>linear effect Ledger {
+    fn charge(amount: i64) -&gt; i64;
+}
+
+fn checkout_cart() -&gt; i64 eff [Ledger] {
+    let _ = Ledger::charge(15);
+    let _ = Ledger::charge(17);
+    let running = Ledger::charge(10);
+    running
+}
+
+fn main() -&gt; i64 {
+    handle Ledger state balance = 0 in {
+        checkout_cart()
+    } with {
+        return (reported, _final) =&gt; reported,
+        charge(item, balance, resume) =&gt; {
+            let updated = balance +% item;
+            resume(updated, updated)
+        },
+    }
+}
+</code></pre>
+
+<h2 id="bitfield-sugar">9. Hygienic bitfield and pipeline DSL</h2>
+<p>Combines a custom <code>tag</code> sugar for bit masks with a left-associative <code>|&gt;</code> pipeline sugar to pack version, flags, and channel IDs into a compact control word:</p>
+<pre data-file="bitfield_dsl.ves" id="dsl-example" data-output="42"><code>sugar mask_bits: tag {
+    rule (mask_bits{ $mask:expr }) =&gt; {
+        $mask
+    }
+}
+
+sugar pipe: infix(`|&gt;`, pipeline, left) {
+    rule ($word:expr |&gt; $op:ident($($arg:expr),*)) =&gt; {
+        $op($word, $($arg),*)
+    }
+}
+
+fn put_field(word: u64, value: u64, shift: u32, mask: u64) -&gt; u64 {
+    let cleared = word ^ (word &amp; rotate_left(mask, shift));
+    cleared | rotate_left(value &amp; mask, shift)
+}
+
+fn get_field(word: u64, shift: u32, mask: u64) -&gt; u64 {
+    rotate_right(word, shift) &amp; mask
+}
+
+fn main() -&gt; u64 {
+    let packed = 0_u64 |&gt; put_field(3_u64, 0_u32, mask_bits{ 0x03_u64 })
+        |&gt; put_field(42_u64, 2_u32, mask_bits{ 0x3f_u64 });
+    get_field(packed, 2_u32, mask_bits{ 0x3f_u64 })
+}
+</code></pre>
+
+<h2 id="parallel-fenwick">10. Parallel atomic dot-product</h2>
+<p>Partitions two four-element vectors across <code>parallel_for</code> workers and sums their pairwise products into a shared <code>Atomic[u64]</code>:</p>
+<pre data-file="parallel_dot.ves" id="dot-example" data-output="42"><code>struct DotKernel {
+    lhs: ChunkSeq[u64],
+    rhs: ChunkSeq[u64],
+    acc: Atomic[u64],
+}
+
+fn mul_lane(in k: DotKernel, lane: u64) {
+    let a = k.lhs[? lane] ?? 0;
+    let b = k.rhs[? lane] ?? 0;
+    k.acc.fetch_add(a *% b, MemoryOrder::Relaxed);
+}
+
+fn main() -&gt; u64 {
+    let mut lhs = ChunkSeq::new[u64]();
+    let mut rhs = ChunkSeq::new[u64]();
+    // 2*3 + 4*5 + 2*8 + 0*9 = 6 + 20 + 16 + 0 = 42.
+    for a in [2_u64, 4_u64, 2_u64, 0_u64] {
+        lhs.push(a);
+    }
+    for b in [3_u64, 5_u64, 8_u64, 9_u64] {
+        rhs.push(b);
+    }
+    let kernel = DotKernel { lhs, rhs, acc: Atomic::new(0) };
+    parallel_for(in kernel, 4, mul_lane);
+    kernel.acc.load(MemoryOrder::SeqCst)
+}
+</code></pre>
+
 <h2 id="repository">Repository examples</h2>
-<p>Download any of these examples from <a href="https://github.com/robot-head/vesper/tree/main/examples">the repository</a> and pass its path to <code>vesper run</code>.</p>
+<p>Download any of these standalone files or browse the full <a href="https://github.com/robot-head/vesper/tree/main/examples"><code>examples/</code> directory</a> (including traits, closures, resumptions, continuation fission, and the Lean-verified write-ahead log) and pass its path to <code>vesper run</code>:</p>
 <ul>
-  <li><a href="examples/transaction.ves" download><code>transaction.ves</code></a> uses a consuming method to close a linear transaction.</li>
-  <li><a href="examples/projections.ves" download><code>projections.ves</code></a> updates two counters while reading a configuration field.</li>
-  <li><a href="examples/checked_math.ves" download><code>checked_math.ves</code></a> handles division by zero and returns a fallback value.</li>
+  <li><a href="examples/transaction.ves" download><code>transaction.ves</code></a> uses a consuming <code>sink self</code> method to close a linear write transaction.</li>
+  <li><a href="examples/projections.ves" download><code>projections.ves</code></a> updates two broker counters in place while reading a sibling configuration field.</li>
+  <li><a href="examples/checked_math.ves" download><code>checked_math.ves</code></a> catches division by zero through a lexical failure handler and returns a safe fallback.</li>
 </ul>

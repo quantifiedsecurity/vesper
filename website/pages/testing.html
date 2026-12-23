@@ -1,8 +1,8 @@
 <h1>Testing</h1>
-<p class="lead">Put unit tests in a top-level <a href="#unit"><code>test</code></a> block in the same module as the code they exercise. Test functions can call private helpers.</p>
+<p class="lead">Put unit tests in a top-level <a href="#unit"><code>test</code></a> block right beside the code they exercise. Tests can call private helpers, parameterize edge cases with <code>@case</code> tables, and measure suite strength with built-in mutation testing.</p>
 
 <h2 id="unit">Write a unit test</h2>
-<p>Save this file as <a href="#capacity-example"><code>capacity.ves</code></a>. The test runner looks for functions whose names start with <a href="#capacity-example"><code>test_</code></a>. A Boolean test passes when it returns <code>true</code>.</p>
+<p>Save this file as <a href="#capacity-example"><code>capacity.ves</code></a>. Ordinary runs and release builds skip <code>test</code> blocks, while <code>vesper test</code> discovers functions starting with <code>test_</code> (or annotated with <a href="#unit"><code>// @test</code></a>). A Boolean test passes when it returns <code>true</code>.</p>
 <pre data-file="capacity.ves" id="capacity-example"><code>fn fits(items: u64, capacity: u64) -&gt; bool {
     items &lt;= capacity
 }
@@ -14,10 +14,10 @@ test {
 }
 </code></pre>
 <pre><code><a class="symbol" href="glossary.html#test">vesper test</a> <a class="symbol" href="#capacity-example">capacity.ves</a></code></pre>
-<p>A test fails if it returns an <a href="glossary.html#error"><code>Err</code></a> variant or triggers a runtime error.</p>
+<p>Tests returning <code>Result</code> or <code>Unit</code> are supported too: a test fails whenever it returns <code>false</code>, returns an <code>Err</code> variant, or triggers an unhandled failure or runtime trap.</p>
 
-<h2 id="cases">Test several inputs</h2>
-<p>Add this function to the same test block. Each <a href="#case-example"><code>@case</code></a> comment gives one set of arguments a unique name.</p>
+<h2 id="cases">Test several inputs with @case tables</h2>
+<p>Add this parameterized function inside the same <code>test</code> block. Each <code>@case</code> comment supplies a named argument tuple to the function directly beneath it:</p>
 <pre data-file="capacity.ves" id="case-example"><code>// @case exact(8, 8, true)
 // @case over(9, 8, false)
 fn test_fits(n: u64, limit: u64, expected: bool) -&gt; bool {
@@ -25,9 +25,66 @@ fn test_fits(n: u64, limit: u64, expected: bool) -&gt; bool {
 }
 </code></pre>
 
-<h2 id="filter">Run one case</h2>
+<h2 id="filter">Filter and replay a single case</h2>
 <pre><code><a class="symbol" href="glossary.html#test">vesper test</a> <a class="symbol" href="#capacity-example">capacity.ves</a> <a class="symbol" href="testing.html#filter">--filter</a> <a class="symbol" href="#case-example">test_fits::exact</a></code></pre>
-<p>Change <a href="#capacity-example"><code>&lt;=</code></a> to <a href="glossary.html#expression"><code>&lt;</code></a> in <a href="#capacity-example"><code>fits</code></a> and run the tests again. Only the request for exactly eight seats should fail. You can rerun that case by name, even in a large suite.</p>
+<p>Every row reports as <a href="#case-example"><code>function::case_name</code></a> at the exact line of its comment. If you change <code>&lt;=</code> to <code>&lt;</code> in <a href="#capacity-example"><code>fits</code></a>, only the boundary case for eight items fails—and <code>--filter</code> lets you rerun that single row immediately, even inside a multi-module package.</p>
 
-<h2 id="proofs">Check a proof</h2>
-<p>A unit test covers the inputs you supply. If you have a Lean theorem about a model of your program, you can <a href="docs/chapter-09.html#ch-8-5">replay the proof</a> and inspect its assumptions. The <a href="docs/chapter-09.html#ch-8-4">contract checks</a> tell you whether the theorem matches the function’s requirements and promises.</p>
+<h2 id="mutation">Mutation testing</h2>
+<p>Passing tests prove your code works on the inputs you wrote; <em>mutation testing</em> checks whether your assertions would actually fail if a subtle bug crept into the implementation. Pass <a href="#mutation"><code>--mutate</code></a> to <code>vesper test</code> to systematically flip comparisons, arithmetic operators, and branches in the code under test and replay your suite against every mutant:</p>
+<ul>
+  <li>A mutant is <strong>killed</strong> when at least one test catches the injected bug and fails.</li>
+  <li>A <strong>surviving</strong> mutant pinpoints a missing boundary case—such as testing <a href="#capacity-example"><code>items &lt; capacity</code></a> and <a href="#capacity-example"><code>items &gt; capacity</code></a> while forgetting the exact-equality row <a href="#case-example"><code>exact(8, 8, true)</code></a>!</li>
+  <li>Use <a href="#mutation"><code>--mutant-offset</code></a> and <a href="#mutation"><code>--max-mutants</code></a> to shard large mutation sweeps across CI workers, or <a href="#mutation"><code>--mutate-dependency</code></a> to run a package’s integration suite against mutations in a dependency module.</li>
+</ul>
+
+<h2 id="invariants">Algebraic law and state-machine checks</h2>
+<p>Combine deterministic PRNG streams with algebraic round-trip laws—such as encode/decode identity, idempotence, or conservation of linear tokens—to test hundreds of generated states in milliseconds. You can run this self-checking zigzag varint property suite right in the browser:</p>
+<pre data-file="zigzag_laws.ves" id="zigzag-example" data-output="1"><code>// Zigzag maps signed integers to small unsigned numbers:
+// 0 -&gt; 0, -1 -&gt; 1, 1 -&gt; 2, -2 -&gt; 3, 2 -&gt; 4, ...
+const ALL_ONES_U64: u64 = 0xffff_ffff_ffff_ffff_u64;
+const ALL_ONES_I64: i64 = -1;
+
+fn zigzag_encode(n: i64) -&gt; u64 {
+    let doubled = (n as% u64) *% 2;
+    if n &lt; 0 {
+        doubled ^ ALL_ONES_U64
+    } else {
+        doubled
+    }
+}
+
+fn zigzag_decode(z: u64) -&gt; i64 {
+    let half = (z / 2) as% i64;
+    if (z &amp; 1) == 0 {
+        half
+    } else {
+        half ^ ALL_ONES_I64
+    }
+}
+
+fn next_sample(seed: u64) -&gt; u64 {
+    (seed *% 6364136223846793005_u64) +% 1442695040888963407_u64
+}
+
+fn main() -&gt; u64 {
+    let mut state: u64 = 42;
+    for _ in 0..64 {
+        state = next_sample(state);
+        // Interpret low bits as a signed test value in [-32768, 32767]:
+        let signed = ((state &amp; 0xffff) as% i64) -% 32768;
+        if zigzag_decode(zigzag_encode(signed)) != signed {
+            return 0;
+        }
+    }
+    // Check edge Ordering anchor: -1 encodes to 1, +1 encodes to 2.
+    if zigzag_encode(-1) == 1 &amp;&amp; zigzag_encode(1) == 2 {
+        1
+    } else {
+        0
+    }
+}
+</code></pre>
+<p>In full Anvil test suites, attach <a href="#invariants"><code>@test_case(...)</code></a> pins inside <code>test</code> blocks to lock down regression counterexamples discovered during property generation, or use SimPulse deterministic simulation fences (<a href="docs/chapter-11.html"><code>vesper sim</code></a>) to test seeded network jitter and disk fault schedules reproducibly.</p>
+
+<h2 id="proofs">From tests to mechanized proofs</h2>
+<p>Unit and property tests sample finite inputs. When an invariant must hold for <em>all</em> $2^{64}$ word values or every possible fault interleaving, extract the checked Vesper module to Lean 4 and <a href="docs/chapter-09.html#ch-8-5">replay the proof certificate</a> with <code>vesper proof-audit</code>. The <a href="docs/chapter-09.html#ch-8-4">contract checks</a> confirm that the theorem’s hypotheses match your function’s actual preconditions and postconditions.</p>

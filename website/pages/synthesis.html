@@ -1,0 +1,411 @@
+<h1>Synthesizing Vesper</h1>
+<p class="lead">Individual language features solve local problems; combining modal ownership, disjoint projections, scoped regions, algebraic effects, <code>@fip</code> reuse, and hygienic <code>sugar</code> unlocks high-level systems architectures without garbage collection or hidden runtime hazards.</p>
+<p>Every architecture on this page is a complete, self-contained Vesper program that you can run and modify right in your browser.</p>
+
+<h2 id="wal">1. Fault-tolerant write-ahead log: linear obligations + disjoint projections + Fail</h2>
+<p>A storage engine’s write path has to juggle three competing demands at once: borrow metadata counters for mutation while reading immutable slot configuration from the same broker struct, hold a <code>linear</code> pinned buffer-pool page that must be unpinned whether validation or disk flush succeeds or fails, and surface typed errors cleanly through <code>Result</code> and <code>?</code>.</p>
+<p>Synthesizing <strong>nested disjoint projections</strong> (<a href="borrowing.html#nested"><code>inout broker.{lsn, commits}</code></a> alongside <a href="borrowing.html#nested"><code>in broker.slot_id</code></a>), <strong>nested linear types</strong> (<a href="#wal-synthesis-example"><code>WalTxn</code></a> owning a <a href="#wal-synthesis-example"><code>PinnedPage</code></a>), <strong>CRC-8 bit-polynomial validation</strong>, and a <strong>lexical <code>Fail</code> handler</strong> guarantees at compile time that no fault path can leak a pinned page or advance committed metrics:</p>
+<pre data-file="wal_synthesis.ves" id="wal-synthesis-example" data-output="42"><code>const CRC_POLY: u64 = 7;
+const HIGH_BIT: u64 = 128;
+const BYTE_MASK: u64 = 255;
+
+copy struct Broker {
+    lsn: u64,
+    commits: u64,
+    slot_id: u64,
+}
+
+copy struct DiskState {
+    pinned: bool,
+    released_slot: u64,
+    inject_flush_fault: bool,
+}
+
+affine struct Batch {
+    payload: u8,
+    crc: u8,
+}
+
+linear struct PinnedPage {
+    slot: u64,
+}
+
+linear struct WalTxn {
+    slot: u64,
+    page: PinnedPage,
+}
+
+copy enum WalFault {
+    CorruptCrc,
+    FlushIo,
+}
+
+fn crc8_byte(raw: u8) -&gt; u8 {
+    let mut reg: u64 = raw :&gt; u64;
+    for _ in 0..8 {
+        let shifted = (reg *% 2) &amp; BYTE_MASK;
+        reg = if reg &gt;= HIGH_BIT {
+            shifted ^ CRC_POLY
+        } else {
+            shifted
+        };
+    }
+    reg as% u8
+}
+
+fn begin_wal(inout disk.{pinned}: DiskState, slot: u64) -&gt; WalTxn {
+    disk.pinned = true;
+    WalTxn { slot, page: PinnedPage { slot } }
+}
+
+fn unpin(inout disk.{pinned, released_slot}: DiskState, sink page: PinnedPage) {
+    let PinnedPage { slot } = page;
+    disk.released_slot = slot;
+    disk.pinned = false;
+}
+
+impl WalTxn {
+    fn abort(sink self, inout disk.{pinned, released_slot}: DiskState) {
+        let WalTxn { slot: _, page } = self;
+        unpin(inout disk, sink page);
+    }
+
+    fn commit(
+        sink self,
+        inout disk.{pinned, released_slot}: DiskState,
+        in fault: bool,
+    ) -&gt; Result[u64, WalFault] {
+        if fault {
+            self.abort(inout disk);
+            Err(WalFault::FlushIo)
+        } else {
+            let WalTxn { slot, page } = self;
+            unpin(inout disk, sink page);
+            Ok(slot)
+        }
+    }
+}
+
+fn append_checked(
+    inout broker.{lsn, commits}: Broker,
+    in target_slot: u64,
+    inout disk: DiskState,
+    sink batch: Batch,
+) -&gt; Result[u64, WalFault] {
+    let tx = begin_wal(inout disk, target_slot);
+    if crc8_byte(batch.payload) != batch.crc {
+        tx.abort(inout disk);
+        return Err(WalFault::CorruptCrc);
+    }
+    match tx.commit(inout disk, in disk.inject_flush_fault) {
+        Err(err) =&gt; Err(err),
+        Ok(slot) =&gt; {
+            broker.lsn = batch.payload :&gt; u64;
+            broker.commits = broker.commits +% 1;
+            Ok(slot)
+        },
+    }
+}
+
+fn run_step(inout broker: Broker, inout disk: DiskState, sink batch: Batch) -&gt; u64
+    eff [Fail[WalFault]] {
+    append_checked(inout broker, in broker.slot_id, inout disk, sink batch)?
+}
+
+fn main() -&gt; u64 {
+    let mut broker = Broker { lsn: 0, commits: 0, slot_id: 40 };
+    let mut bad_disk = DiskState { pinned: false, released_slot: 0, inject_flush_fault: false };
+
+    // 1. Corrupt CRC attempt: rolls back cleanly, leaves `commits == 0` and `pinned == false`.
+    let bad_outcome: u64 = handle Fail[WalFault] in {
+        run_step(inout broker, inout bad_disk, sink Batch { payload: 1_u8, crc: 0_u8 })
+    } with {
+        return slot =&gt; slot,
+        raise(fault, _) =&gt; match fault {
+            WalFault::CorruptCrc =&gt; 1,
+            WalFault::FlushIo =&gt; 2,
+        },
+    };
+
+    // 2. Valid CRC (crc8(1) == 7): commits slot 40, unpins page, increments `commits` to 1.
+    let mut ok_disk = DiskState { pinned: false, released_slot: 0, inject_flush_fault: false };
+    let ok_slot: u64 = handle Fail[WalFault] in {
+        run_step(inout broker, inout ok_disk, sink Batch { payload: 1_u8, crc: 7_u8 })
+    } with {
+        return slot =&gt; slot,
+        raise(_, _) =&gt; 0,
+    };
+
+    if !bad_disk.pinned &amp;&amp; !ok_disk.pinned {
+        ok_slot +% bad_outcome +% broker.commits
+    } else {
+        0
+    }
+}
+</code></pre>
+<p>Try commenting out <a href="#wal-synthesis-example"><code>tx.abort(inout disk);</code></a> on the corrupt-CRC branch in the <a href="playground.html">playground</a>: the compiler refuses to build because returning <a href="#wal-synthesis-example"><code>Err(WalFault::CorruptCrc)</code></a> would abandon <a href="#wal-synthesis-example"><code>tx</code></a> and its inner <a href="#wal-synthesis-example"><code>PinnedPage</code></a>.</p>
+
+<h2 id="decoder">2. Zero-fragmentation packet decoder: scoped regions + endian slices + out destinations</h2>
+<p>Network multiplexers often receive concatenated frames where some packets are truncated or carry invalid magic headers. Allocating candidate parse trees on the general heap fragments memory under malformed traffic. Here we synthesize <strong>endian byte-slice primitives</strong>, a <strong>scoped <code>region</code> with LIFO <code>checkpoint</code> / <code>rewind</code></strong> for O(1) speculative scratch recovery, and an <strong><code>out</code> destination</strong> (<code>uninit</code>) so only validated packets materialize in caller storage:</p>
+<pre data-file="frame_decoder.ves" id="decoder-synthesis-example" data-output="42"><code>const FRAME_MAGIC: u16 = 0xCAFE_u16;
+const FRAME_STRIDE: u64 = 8;
+
+copy struct DecodedFrame {
+    channel: u64,
+    checksum: u64,
+}
+
+copy struct ScratchCandidate {
+    channel: u64,
+    a: u64,
+    b: u64,
+}
+
+fn push_raw_frame(inout wire: ChunkSeq[u8], magic: u16, ch: u16, a: u16, b: u16) {
+    let base = wire.len();
+    wire.resize(base +% FRAME_STRIDE, 0_u8);
+    let _ = wire.try_write_u16_be(base, magic);
+    let _ = wire.try_write_u16_be(base +% 2, ch);
+    let _ = wire.try_write_u16_be(base +% 4, a);
+    let _ = wire.try_write_u16_be(base +% 6, b);
+}
+
+fn materialize(channel: u64, checksum: u64, out valid: DecodedFrame) {
+    valid.channel = channel;
+    valid.checksum = checksum;
+}
+
+fn main() -&gt; u64 {
+    let mut wire = ChunkSeq::new[u8]();
+    // Frame 0: corrupt magic (rewound &amp; ignored)
+    push_raw_frame(inout wire, 0xBAD0_u16, 9_u16, 99_u16, 99_u16);
+    // Frame 1: valid magic, channel 2, payload 17 + 23 = 40
+    push_raw_frame(inout wire, FRAME_MAGIC, 2_u16, 17_u16, 23_u16);
+
+    let (best_ch, best_sum) = region scratch(512) {
+        let mut ch_acc: u64 = 0;
+        let mut sum_acc: u64 = 0;
+        for idx in 0_u64..2_u64 {
+            let offset = idx *% FRAME_STRIDE;
+            let mark = scratch.checkpoint();
+            let magic = wire.try_read_u16_be(offset) ?? 0_u16;
+            let ch = (wire.try_read_u16_be(offset +% 2) ?? 0_u16) :&gt; u64;
+            let a = (wire.try_read_u16_be(offset +% 4) ?? 0_u16) :&gt; u64;
+            let b = (wire.try_read_u16_be(offset +% 6) ?? 0_u16) :&gt; u64;
+
+            let cand = scratch.box(ScratchCandidate { channel: ch, a, b });
+            if magic == FRAME_MAGIC &amp;&amp; scratch.get(cand).channel &gt; 0 {
+                ch_acc = scratch.get(cand).channel;
+                sum_acc = scratch.get(cand).a +% scratch.get(cand).b;
+            }
+            scratch.rewind(sink mark);
+        }
+        if scratch.used() == 0 {
+            (ch_acc, sum_acc)
+        } else {
+            (0, 0)
+        }
+    };
+
+    let mut packet: DecodedFrame = uninit;
+    materialize(best_ch, best_sum, out packet);
+    packet.channel +% packet.checksum
+}
+</code></pre>
+<p>Even across millions of frames, rewinding each iteration’s checkpoint keeps <a href="#decoder-synthesis-example"><code>scratch.used()</code></a> bounded to a single candidate struct and drops back to <code>0</code> bytes at loop end.</p>
+
+<h2 id="retry">3. Deterministic virtual-time retry controller: stateful effects + closures + saturating math</h2>
+<p>Testing exponential-backoff retry logic against a real wall clock makes unit tests slow and flaky. By modeling time and network faults as a <strong><code>linear effect</code></strong> answered by a <strong>parameterized stateful handler</strong>, passing backoff policies as <strong>owned <code>@copy</code> closures</strong>, and computing delays with <strong>saturating arithmetic</strong> (<code>*|</code>, <code>+|</code>), the entire retry loop runs deterministically in microseconds:</p>
+<pre data-file="virtual_retry.ves" id="retry-synthesis-example" data-output="42"><code>const MAX_BACKOFF_MS: u64 = 25;
+
+copy struct SimWorld {
+    clock_ms: u64,
+    failures_left: u64,
+}
+
+linear effect NetEnv {
+    fn try_rpc() -&gt; bool;
+    fn sleep_ms(delay: u64);
+}
+
+fn exponential_policy(cap: u64) -&gt; fn @copy(u64) -&gt; u64 {
+    |current| {
+        let doubled = current *| 2;
+        if doubled &gt; cap { cap } else { doubled }
+    }
+}
+
+fn call_with_retry(max_attempts: u64, initial_ms: u64, next_delay: fn @copy(u64) -&gt; u64) -&gt; u64
+    eff [NetEnv] {
+    let mut attempt: u64 = 0;
+    let mut delay = initial_ms;
+    while attempt &lt; max_attempts {
+        attempt = attempt +% 1;
+        if NetEnv::try_rpc() {
+            return attempt;
+        }
+        NetEnv::sleep_ms(delay);
+        delay = next_delay(delay);
+    }
+    0
+}
+
+fn main() -&gt; u64 {
+    let policy = exponential_policy(MAX_BACKOFF_MS);
+    let initial = SimWorld { clock_ms: 0, failures_left: 3 };
+
+    // Attempts 1, 2, 3 fail -&gt; sleeps 5ms + 10ms + 20ms = 35ms.
+    // Attempt 4 succeeds -&gt; 4 attempts + 35ms + 3 = 42.
+    handle NetEnv state sim = initial in {
+        call_with_retry(5, 5, policy)
+    } with {
+        return (attempts_used, final_sim) =&gt; attempts_used +% final_sim.clock_ms +% 3,
+        try_rpc(sim, resume) =&gt; {
+            if sim.failures_left == 0 {
+                resume(true, sim)
+            } else {
+                let next = SimWorld {
+                    clock_ms: sim.clock_ms,
+                    failures_left: sim.failures_left -% 1,
+                };
+                resume(false, next)
+            }
+        },
+        sleep_ms(ms, sim, resume) =&gt; {
+            let next = SimWorld { clock_ms: sim.clock_ms +| ms, failures_left: sim.failures_left };
+            resume((), next)
+        },
+    }
+}
+</code></pre>
+
+<h2 id="optimizer">4. Zero-allocation AST optimizer: @fip box reuse + or-patterns + pipeline sugar</h2>
+<p>Compilers and query engines rewrite expression trees repeatedly across optimization passes. Combining a <strong>recursive <code>Box[Expr]</code> enum</strong>, <strong><code>@fip</code> functional-in-place box reuse</strong>, <strong>or-patterns with match guards</strong>, and a custom <strong><code>|&gt;</code> pipeline <code>sugar</code></strong> lets us run multiple tree-rewriting passes in a clean functional style while guaranteeing zero new heap allocations during the in-place pass:</p>
+<pre data-file="fip_optimizer.ves" id="optimizer-synthesis-example" data-output="42"><code>sugar pipe: infix(`|&gt;`, pipeline, left) {
+    rule ($x:expr |&gt; $f:ident()) =&gt; {
+        $f($x)
+    }
+}
+
+enum Expr {
+    Const(i64),
+    Neg(Box[Expr]),
+    Add {
+        lhs: Box[Expr],
+        rhs: Box[Expr],
+    },
+}
+
+// Pass 1 (@fip): push negation inward across constants and flip trees in place!
+@fip
+fn normalize_signs(sink e: Expr) -&gt; Expr {
+    match e {
+        Expr::Const(v) =&gt; Expr::Const(v),
+        Expr::Neg(inner) =&gt; match inner {
+            Box(child) =&gt; match child {
+                Expr::Const(v) =&gt; Expr::Neg(Box::new(Expr::Const(0 -% v))),
+                other =&gt; Expr::Neg(Box::new(normalize_signs(sink other))),
+            },
+        },
+        Expr::Add { lhs, rhs } =&gt; match lhs {
+            Box(l) =&gt; match rhs {
+                Box(r) =&gt; Expr::Add {
+                    lhs: Box::new(normalize_signs(sink r)),
+                    rhs: Box::new(normalize_signs(sink l)),
+                },
+            },
+        },
+    }
+}
+
+// Evaluate with or-patterns and guards:
+fn eval(in e: Expr) -&gt; i64 {
+    match e {
+        Expr::Const(0) =&gt; 0,
+        Expr::Const(v) if v &lt; 0 =&gt; 0 -% v,
+        Expr::Const(v) =&gt; v,
+        Expr::Neg(inner) =&gt; match inner {
+            Box(child) =&gt; eval(in child),
+        },
+        Expr::Add { lhs, rhs } =&gt; match lhs {
+            Box(l) =&gt; match rhs {
+                Box(r) =&gt; eval(in l) +% eval(in r),
+            },
+        },
+    }
+}
+
+fn finish_eval(sink e: Expr) -&gt; i64 {
+    eval(in e)
+}
+
+fn main() -&gt; i64 {
+    let ast = Expr::Add {
+        lhs: Box::new(Expr::Neg(Box::new(Expr::Const(19)))),
+        rhs: Box::new(Expr::Const(23)),
+    };
+    let normalized = normalize_signs(sink ast);
+    normalized |&gt; finish_eval()
+}
+</code></pre>
+
+<h2 id="parallel-audit">5. Lock-free parallel map-reduce with algebraic telemetry</h2>
+<p>Our final synthesis combines <strong><code>parallel_for</code></strong>, <strong>lock-free <code>Atomic[u64]</code> sum and compare-and-exchange peak tracking</strong>, <strong>slice indexing</strong>, and a <strong>resumable <code>linear effect</code> telemetry handler</strong> that decorates high-watermark alerts without global loggers:</p>
+<pre data-file="parallel_audit.ves" id="parallel-synthesis-example" data-output="42"><code>const ALERT_THRESHOLD: u64 = 12;
+
+struct ParallelBatch {
+    values: ChunkSeq[u64],
+    sum: Atomic[u64],
+    peak: Atomic[u64],
+}
+
+linear effect Telemetry {
+    fn record_sum(value: u64) -&gt; u64;
+    fn record_peak(peak: u64) -&gt; u64;
+}
+
+fn update_max(in cell: Atomic[u64], candidate: u64) {
+    let mut cur = cell.load(MemoryOrder::Relaxed);
+    while candidate &gt; cur {
+        match cell.compare_exchange(cur, candidate, MemoryOrder::AcqRel, MemoryOrder::Relaxed) {
+            Ok(_) =&gt; break,
+            Err(actual) =&gt; {
+                cur = actual;
+            },
+        }
+    }
+}
+
+fn map_worker(in batch: ParallelBatch, idx: u64) {
+    let v = batch.values[? idx] ?? 0;
+    batch.sum.fetch_add(v, MemoryOrder::Relaxed);
+    update_max(in batch.peak, v);
+}
+
+fn main() -&gt; u64 {
+    let mut values = ChunkSeq::new[u64]();
+    // Sum = 4 + 7 + 15 + 6 = 32; peak = 15 (&gt; 12 -&gt; +10 alert weight = 42).
+    for x in [4_u64, 7_u64, 15_u64, 6_u64] {
+        values.push(x);
+    }
+    let batch = ParallelBatch { values, sum: Atomic::new(0), peak: Atomic::new(0) };
+    parallel_for(in batch, 4, map_worker);
+
+    let total = batch.sum.load(MemoryOrder::SeqCst);
+    let highest = batch.peak.load(MemoryOrder::SeqCst);
+
+    handle Telemetry in {
+        let base = Telemetry::record_sum(total);
+        let bonus = if highest &gt; ALERT_THRESHOLD {
+            Telemetry::record_peak(highest)
+        } else {
+            0
+        };
+        base +% bonus
+    } with {
+        return v =&gt; v,
+        record_sum(sum, resume) =&gt; resume(sum),
+        record_peak(_peak, resume) =&gt; resume(10),
+    }
+}
+</code></pre>

@@ -1,23 +1,35 @@
 <h1>Packages</h1>
-<p class="lead">A Vesper package groups source files under a <a href="#manifest"><code>Loom.toml</code></a> manifest. <a href="docs/chapter-11.html">Loom</a> reads this file to find the package name, version, permissions, and dependencies.</p>
+<p class="lead">A Vesper package groups modules under a <a href="#manifest"><code>Loom.toml</code></a> manifest. <a href="docs/chapter-11.html">Loom</a> resolves dependency versions deterministically, enforces package-wide capability ceilings, and checks semantic-version compatibility before release.</p>
 
-<h2 id="manifest">Read a manifest</h2>
-<p>The manifest below belongs to <a href="https://github.com/robot-head/vesper/blob/main/packages/vesper-std/core/Loom.toml"><code>@vesper-std/core</code></a>, the package that provides <a href="library.html#core">core utilities</a>.</p>
+<h2 id="manifest">Manifests and capability ceilings</h2>
+<p>Every package declares its identity, edition, and upper bound on ambient authority in <a href="https://github.com/robot-head/vesper/blob/main/packages/vesper-std/core/Loom.toml"><code>Loom.toml</code></a>. Below is the manifest for <a href="https://github.com/robot-head/vesper/blob/main/packages/vesper-std/core/Loom.toml"><code>@vesper-std/core</code></a>:</p>
 <pre data-file="Loom.toml"><code><a class="symbol" href="glossary.html#package">[package]</a>
 <a class="symbol" href="glossary.html#manifest">name</a> = "<a class="symbol" href="https://github.com/robot-head/vesper/tree/main/packages/vesper-std/core">@vesper-std/core</a>"
 <a class="symbol" href="glossary.html#semver">version</a> = "0.1.0"
 <a class="symbol" href="https://github.com/robot-head/vesper/blob/main/packages/vesper-std/core/Loom.toml">edition</a> = "2026"
 <a class="symbol" href="docs/chapter-11.html#ch-10-2">capability_ceiling</a> = ["<a class="symbol" href="glossary.html#failure">Fail</a>", "<a class="symbol" href="glossary.html#capability">Alloc</a>"]</code></pre>
-<p>The <a href="docs/chapter-11.html#ch-10-2"><code>capability_ceiling</code></a> sets a limit on what the whole package can do. Here the package can report a failure with <a href="glossary.html#failure"><code>Fail</code></a> and request memory with <a href="glossary.html#capability"><code>Alloc</code></a>. Read each function’s <a href="effects.html#declare">effect list</a> to see what its caller needs to handle.</p>
+<p>Unlike ecosystems where importing a string-formatting helper can silently pull in filesystem or network syscalls, <a href="docs/chapter-11.html#ch-10-2"><code>capability_ceiling</code></a> sets an unforgeable compile-time bound on the entire package:</p>
+<ul>
+  <li>Pure algorithmic packages list at most <code>Fail</code> and <code>Alloc</code> (or an empty ceiling <code>[]</code> for pure constant/math libraries like <a href="library.html#core"><code>@vesper-std/num</code></a>).</li>
+  <li>Packages that reach the operating system declare explicit <code>.vsys</code> foreign capability bindings (such as <a href="#manifest"><code>StdFs</code></a>, <a href="#manifest"><code>StdEnv</code></a>, <a href="#manifest"><code>StdProcess</code></a>, or <a href="#manifest"><code>StdSync</code></a>) in their ceiling, and individual functions still expose those effects in their own <code>eff</code> rows.</li>
+  <li>Compile-time macros cannot smuggle unauthorized effects into a caller: under <a href="docs/chapter-07.html#rule-T-MacroConfinement"><code>[T-MacroConfinement]</code></a>, both the macro’s manifest and the consuming package’s ceiling must grant any emitted capability.</li>
+</ul>
 
-<h2 id="dependencies">Local dependencies</h2>
-<p>If a dependency is in the same checkout, give its path relative to the directory that holds the manifest. In this example, <a href="https://github.com/robot-head/vesper/blob/main/packages/vesper-std/tests/Loom.toml"><code>packages/vesper-std/tests</code></a> depends on the <a href="project.html#package"><code>core</code></a> package in the adjacent directory.</p>
+<h2 id="dependencies">Dependencies and workspace paths</h2>
+<p>Declare dependencies under <code>[dependencies]</code> with SemVer version requirements, adding a relative <code>path</code> for sibling packages in the same workspace or checkout. Here <a href="https://github.com/robot-head/vesper/blob/main/packages/vesper-std/tests/Loom.toml"><code>@vesper-std/tests</code></a> links against <a href="project.html#package"><code>@vesper-std/core</code></a>:</p>
 <pre data-file="Loom.toml"><code><a class="symbol" href="glossary.html#dependency">[dependencies]</a>
 "<a class="symbol" href="https://github.com/robot-head/vesper/tree/main/packages/vesper-std/core">@vesper-std/core</a>" = { <a class="symbol" href="glossary.html#semver">version</a> = "^0.1", <a class="symbol" href="#dependencies">path</a> = "<a class="symbol" href="https://github.com/robot-head/vesper/tree/main/packages/vesper-std/core">../core</a>" }</code></pre>
-<p>Run <a href="project.html#tests"><code>vesper test packages/vesper-std/tests</code></a> from the repository root to <a href="docs/chapter-11.html#ch-10-1">resolve the dependencies</a> and run the package tests.</p>
+<p>Run <a href="project.html#tests"><code>vesper test packages/vesper-std/tests</code></a> from the repository root to <a href="docs/chapter-11.html#ch-10-1">resolve the transitive dependency closure</a>, verify capability ceilings across every edge, and execute the suite.</p>
 
-<h2 id="lockfiles">Lockfiles</h2>
-<p>The <a href="glossary.html#manifest">manifest</a> can allow several versions of a library. <a href="glossary.html#lockfile"><code>Loom.lock</code></a> records which version Loom selected for each dependency. The <a href="https://github.com/robot-head/vesper/blob/main/docs/package-workflows.md">package workflow guide</a> explains how to work offline, check the lockfile, and compare releases.</p>
+<h2 id="lockfiles">Reproducible lockfiles and content digests</h2>
+<p>While <code>Loom.toml</code> specifies version ranges, <code>Loom.lock</code> pins the exact resolved version, BLAKE3 content digest, and capability summary of every package in the build graph. Passing <code>--locked</code> ensures CI and production builds refuse to run if the lockfile is out of sync with any manifest. See the <a href="https://github.com/robot-head/vesper/blob/main/docs/package-workflows.md">package workflow guide</a> for offline vendor stores, TUF trust roots, and content-addressed caching.</p>
 
-<h2 id="compatibility">Check a release</h2>
-<p>Before changing a public function, check which callers depend on its <a href="glossary.html#signature">signature</a>. Adding a <a href="glossary.html#failure"><code>Fail</code></a> effect can introduce an <a href="docs/chapter-05.html#ch-5-2">early exit</a> while a caller still owns a linear value. The <a href="docs/chapter-12.html#ch-11-3">versioning rules</a> classify this as a major change.</p>
+<h2 id="schemas">Wire schemas and code generation</h2>
+<p>Manifests can declare <code>[[codegen]]</code> entries that generate checked Vesper types, serializers, and validators directly from locked OpenAPI, AsyncAPI, Protocol Buffers, or JSON Schema contracts inside Loom’s deterministic WASI build sandbox—turning field constraints (such as non-empty identifiers or positive cent amounts) into Vesper types with provenance tracking (<a href="docs/chapter-11.html#ch-10-10">Chapter 11.10</a>).</p>
+
+<h2 id="compatibility">Proof-aware semantic versioning</h2>
+<p>Before publishing a new version, compare the old and new public interfaces with <code>vesper semver</code> (<a href="docs/chapter-12.html">Chapter 12</a>). In Vesper, SemVer checks go far beyond function names and parameter counts:</p>
+<ul>
+  <li>Tightening a return type from <code>affine</code> to <code>linear</code>, widening a parameter projection from <code>inout s.{a}</code> to <code>inout s.{a, b}</code>, or adding a new <code>Fail</code> effect to a function’s <code>eff</code> row can break existing callers (for example, introducing an <code>E0402</code> early-exit hazard across a caller’s live linear value) and therefore requires a <strong>major</strong> version bump.</li>
+  <li>Relaxing a parameter from <code>sink</code> to <code>in</code>, narrowing a mutable projection footprint, removing an effect from <code>eff</code>, or strengthening a verified <code>ensures</code> postcondition preserves every existing caller and qualifies as a compatible <strong>minor</strong> or <strong>patch</strong> update.</li>
+</ul>

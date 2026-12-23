@@ -1,0 +1,97 @@
+<h1>Concurrency, atomics, and verification</h1>
+<p class="lead">Vesper eliminates data races structurally through modal ownership and disjoint projections, provides lock-free <code>Atomic</code> primitives and structured <code>parallel_for</code> workers, and connects runtime invariants to machine-checked Lean 4 proofs.</p>
+
+<h2 id="parallel-for">Structured data parallelism with parallel_for</h2>
+<p><code>parallel_for(in ctx, workers, step_fn)</code> spawns a bounded team of <a href="#parallel-squares-example"><code>workers</code></a> over shared read-only context <a href="#parallel-squares-example"><code>ctx</code></a> and joins every worker before returning. Because <a href="#parallel-squares-example"><code>ctx</code></a> is lent by shared <code>in</code> reference, workers can freely read shared sequences and coordinate lock-free updates through <a href="glossary.html#atomic"><code>Atomic[u64]</code></a> fields with explicit <a href="glossary.html#memory-order"><code>MemoryOrder</code></a> guarantees:</p>
+<pre data-file="parallel_squares.ves" id="parallel-squares-example" data-output="30"><code>struct BatchJob {
+    samples: ChunkSeq[u64],
+    total: Atomic[u64],
+}
+
+fn accumulate_square(in job: BatchJob, worker_id: u64) {
+    let x = job.samples[? worker_id] ?? 0;
+    job.total.fetch_add(x *% x, MemoryOrder::Relaxed);
+}
+
+fn main() -&gt; u64 {
+    let mut samples = ChunkSeq::new[u64]();
+    // 1^2 + 2^2 + 3^2 + 4^2 = 1 + 4 + 9 + 16 = 30.
+    for v in [1_u64, 2_u64, 3_u64, 4_u64] {
+        samples.push(v);
+    }
+    let job = BatchJob { samples, total: Atomic::new(0) };
+    parallel_for(in job, 4, accumulate_square);
+    job.total.load(MemoryOrder::SeqCst)
+}
+</code></pre>
+
+<h2 id="atomics">Compare-and-exchange and lock-free bitmasks</h2>
+<p><code>Atomic[u64]</code> supports <code>load</code>, <code>store</code>, <code>swap</code>, <code>compare_exchange</code>, <code>fetch_add</code>, <code>fetch_sub</code>, <code>fetch_and</code>, <code>fetch_or</code>, and <code>fetch_xor</code> across <code>MemoryOrder::Relaxed</code>, <code>Acquire</code>, <code>Release</code>, <code>AcqRel</code>, and <code>SeqCst</code>. Here four workers race to claim a one-time leader latch with <code>compare_exchange</code> while recording their worker bit in a completion mask via <code>fetch_or</code>:</p>
+<pre data-file="atomic_cas_flags.ves" id="cas-example" data-output="115"><code>const UNCLAIMED: u64 = 999;
+
+struct Coordinator {
+    leader: Atomic[u64],
+    done_mask: Atomic[u64],
+}
+
+fn participate(in coord: Coordinator, worker: u64) {
+    let _ = coord.leader
+        .compare_exchange(UNCLAIMED, worker +% 100, MemoryOrder::AcqRel, MemoryOrder::Acquire);
+    let bit = rotate_left(1_u64, worker as% u32);
+    coord.done_mask.fetch_or(bit, MemoryOrder::Release);
+}
+
+fn main() -&gt; u64 {
+    let coord = Coordinator { leader: Atomic::new(UNCLAIMED), done_mask: Atomic::new(0) };
+    parallel_for(in coord, 4, participate);
+    let winner = coord.leader.load(MemoryOrder::Acquire);
+    let mask = coord.done_mask.load(MemoryOrder::Acquire);
+    // Serial/deterministic leader 0 claims 100, all 4 bits set mask = 0b1111 = 15 -&gt; 115.
+    winner +% mask
+}
+</code></pre>
+
+<h2 id="scoped-splits">Parallel slice initialization and deadlines</h2>
+<p>Beyond atomics, Vesper’s scoped task primitives (<a href="library.html#core"><code>Pulse::scope</code></a>, <code>par</code>, and <code>within</code> in <a href="library.html#core"><code>@vesper-std/core::pulse</code></a>) combine concurrency with disjoint ownership:</p>
+<ul>
+  <li><strong>Disjoint parallel writes:</strong> Two sibling tasks in <a href="docs/chapter-04.html#ch-4-6"><code>par { fill_header(out pkt[0..64]) } and { fill_body(out pkt[64..4096]) }</code></a> write directly into adjacent halves of one uninitialized packet buffer with zero locks and zero intermediate copies (<a href="docs/chapter-04.html#rule-T-OutSplitSlice"><code>[T-OutSplitSlice]</code></a>).</li>
+  <li><strong>Cooperative deadlines:</strong> <a href="docs/chapter-06.html#ch-fission-1"><code>within duration { work() } on_timeout { recover() }</code></a> installs a monotonic deadline checkpoint; nested <code>within</code> scopes honor outer expirations first while keeping non-timeout <code>Fail</code> handlers wired to the caller.</li>
+  <li><strong>Synchronization library:</strong> For blocking coordination across OS threads, <a href="library.html#systems"><code>@vesper-std/sync</code></a> provides <code>Mutex[T]</code> (with <code>holding_lock</code> linear unlock guards), <code>RwLock[T]</code>, <code>Condvar</code>, <code>Semaphore</code>, <code>Barrier</code>, <code>OnceLock[T]</code>, and <code>BoundedQueue[T]</code>.</li>
+</ul>
+
+<h2 id="contracts">Contracts, refinements, and Lean 4 proof extraction</h2>
+<p>When unit tests and types aren’t enough—such as proving that a storage write-ahead log never drops committed slots across every fault combination or that a bit-level loop preserves its invariant—Vesper supports specifications right on functions and types:</p>
+<ul>
+  <li><strong>Liquid refinements and strong updates (<a href="docs/chapter-04.html#ch-4-5">Chapter 4.5</a>):</strong> Refinement types such as <code>{ d: u64 | d != 0 }</code> attach logical predicates checked by the Sundance verifier, while <code>~&gt;</code> tracks how an <code>inout</code> mutation updates facts from pre-state to post-state.</li>
+  <li><strong>Function contracts and ghost proofs:</strong> <code>requires</code> and <code>ensures</code> state preconditions and postconditions; <a href="library.html#sugar-catalog"><code>@vesper-std/verify</code></a> provides <code>ghost calc</code> equational chains and verified loops (<code>while cond invariant inv decreases measure</code>) whose annotations erase cleanly after verification.</li>
+  <li><strong>Lean 4 extraction and kernel replay (<a href="docs/chapter-09.html">Chapter 9</a>):</strong> Run <a href="cli.html#verify"><code>vesper verify --extract</code></a> (or <a href="cli.html#verify"><code>vesper emit FILE --emit lean</code></a>) to extract checked Vesper code into a mathematical Lean 4 model, prove correspondence theorems, and replay the resulting proof certificates with <a href="cli.html#verify"><code>vesper proof-audit</code></a> to audit every axiom in the dependency cone.</li>
+</ul>
+<pre data-file="contract_model.ves" id="contract-model-example" data-output="1"><code>// Executable invariant check mirroring a postcondition:
+// after clamping `x` into `[lo, hi]` (with `lo &lt;= hi`), the result lies in bounds
+// and equals `x` whenever `x` already started inside `[lo, hi]`.
+fn clamp_u64(x: u64, lo: u64, hi: u64) -&gt; u64 {
+    if x &lt; lo {
+        lo
+    } else if x &gt; hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn check_contract(x: u64, lo: u64, hi: u64) -&gt; bool {
+    let r = clamp_u64(x, lo, hi);
+    let in_bounds = lo &lt;= r &amp;&amp; r &lt;= hi;
+    let idempotent = clamp_u64(r, lo, hi) == r;
+    let preserves_interior = !(lo &lt;= x &amp;&amp; x &lt;= hi) || (r == x);
+    in_bounds &amp;&amp; idempotent &amp;&amp; preserves_interior
+}
+
+fn main() -&gt; u64 {
+    let ok = check_contract(0, 10, 50)
+        &amp;&amp; check_contract(25, 10, 50)
+        &amp;&amp; check_contract(99, 10, 50)
+        &amp;&amp; check_contract(10, 10, 10);
+    if ok { 1 } else { 0 }
+}
+</code></pre>
