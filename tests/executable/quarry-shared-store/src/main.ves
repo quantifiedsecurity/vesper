@@ -1,5 +1,6 @@
 // Threads insert and commit rows through one `SharedStore`. The exit status is
 // the number of the first check that does not hold, or 0.
+use @vesper-std/sync::{Park, run_with_os_park};
 use @vesper/quarry-device::{device_of_sim, sim_new};
 use @vesper/quarry-shared-store::{
     SharedStore,
@@ -33,15 +34,15 @@ const STORE_ID: u64 = 1;
 const TABLE: Str = "t";
 const CREATE_TABLE: Str = "CREATE TABLE t (id U64 NOT NULL, note TEXT NOT NULL)";
 const NOTE: Str = "thread";
-const CHECK_OPENED: i32 = 1;
-const CHECK_CREATED: i32 = 2;
-const CHECK_SPAWNED: i32 = 3;
-const CHECK_JOINED: i32 = 4;
-const CHECK_COMMITTED: i32 = 5;
-const CHECK_COUNTED: i32 = 6;
-const CHECK_GROUPED: i32 = 7;
-const CHECK_RETURNED: i32 = 8;
-const CHECK_ROWS: i32 = 9;
+const CHECK_OPENED: u64 = 1;
+const CHECK_CREATED: u64 = 2;
+const CHECK_SPAWNED: u64 = 3;
+const CHECK_JOINED: u64 = 4;
+const CHECK_COMMITTED: u64 = 5;
+const CHECK_COUNTED: u64 = 6;
+const CHECK_GROUPED: u64 = 7;
+const CHECK_RETURNED: u64 = 8;
+const CHECK_ROWS: u64 = 9;
 
 struct Job {
     shared: SharedStore,
@@ -51,7 +52,7 @@ struct Job {
 }
 
 // Insert one row and commit it durably.
-fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Ffi[StdSync]] {
+fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Park] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in NOTE.as_bytes());
     let mut cells = ChunkSeq::new[Cell]();
@@ -86,7 +87,7 @@ fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Ffi[S
     }
 }
 
-fn work(in job: Job) eff [Ffi[QuarryOs], Ffi[StdSync]] {
+fn work(in job: Job) eff [Ffi[QuarryOs], Park] {
     let first = job.next.fetch_add(1, MemoryOrder::SeqCst) *% ID_STRIDE;
     for i in 0..COMMITS {
         if !commit_row(in job.shared, first +% i) {
@@ -95,7 +96,8 @@ fn work(in job: Job) eff [Ffi[QuarryOs], Ffi[StdSync]] {
     }
 }
 
-fn worker(arg: usize) -> usize eff [Ffi[QuarryOs], Ffi[StdSync]] {
+// The closure handed to `run_with_os_park` captures the raw handle, a plain word.
+fn work_on(arg: usize) -> u64 eff [Ffi[QuarryOs], Park] {
     let handle: Shared[Job] = Shared::from_raw(arg);
     match handle {
         Shared(job) => work(in job),
@@ -103,8 +105,13 @@ fn worker(arg: usize) -> usize eff [Ffi[QuarryOs], Ffi[StdSync]] {
     0
 }
 
+fn worker(arg: usize) -> usize eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    let _ = run_with_os_park(|| work_on(arg));
+    0
+}
+
 // Commit from every thread through its own handle, and wait for them all.
-fn run_threads(in shared: SharedStore) -> i32 eff [Ffi[StoreThreads]] {
+fn run_threads(in shared: SharedStore) -> u64 eff [Ffi[StoreThreads]] {
     let job = Shared::new(
         Job {
             shared: shared_store_clone(in shared),
@@ -149,7 +156,7 @@ fn row_count(inout store: Store) -> u64 eff [Ffi[QuarryOs]] {
     count
 }
 
-pub fn main() -> i32 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
+fn run() -> u64 eff [Ffi[QuarryOs], Ffi[StoreThreads], Park] {
     let opened = store_open(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID);
     let Opened { store, ok, error: _, report: _ } = opened;
     if !ok {
@@ -184,4 +191,8 @@ pub fn main() -> i32 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
         },
         Result::Err(_) => CHECK_RETURNED,
     }
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
+    run_with_os_park(|| run())
 }

@@ -33,6 +33,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    ITEM_CONSTANT,
     ImplNode,
     ItemNode,
     LIT_BYTE_STRING,
@@ -1383,8 +1384,33 @@ fn copy_bounds(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
     }
 }
 
-// Types, functions and effects are lowered (`erase` set); the other items are
-// copied as they are.
+// The declaration row of the module constant `id`. The uses of a constant are
+// calls of the `const$NAME` function the parser lowers it to, so the row only
+// serves lookups.
+fn copy_constant(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    match src.constants.try_get(widen_u64(id)) {
+        Option::Some(constant) => {
+            let mut row = constant;
+            row.name = name(inout c, in src, constant.name);
+            if constant.ty != NONE {
+                row.ty = copy_type(inout c, in src, in st, in cx, constant.ty);
+            }
+            row.initializer = copy_expr(inout c, in src, in st, in cx, constant.initializer);
+            if constant.literal != NONE {
+                row.literal = copy_lit(inout c, in src, constant.literal);
+            }
+            row.start = sp(in c, constant.start);
+            row.end = sp(in c, constant.end);
+            let copied = wrapping_u32(c.ast.constants.len());
+            c.ast.constants.push(row);
+            copied
+        },
+        Option::None => NONE,
+    }
+}
+
+// Types, functions and effects are lowered (`erase` set), a constant's row
+// with them; the other items are copied as they are.
 fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
     begin_module(inout c, in src);
     for i in 0..src.m_items.len() {
@@ -1395,6 +1421,8 @@ fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
             copy_function(inout c, in src, in st, in cx, item.node)
         } else if item.kind == ITEM_EFFECT {
             copy_effect_decl(inout c, in src, in st, in cx, item.node)
+        } else if item.kind == ITEM_CONSTANT {
+            copy_constant(inout c, in src, in st, in cx, item.node)
         } else if item.kind == ITEM_IMPL
             || item.kind == ITEM_TRAIT
             || item.kind == ITEM_CONFORMANCE
@@ -1431,6 +1459,10 @@ fn max_end(in src: Ast) -> u64 {
             end = widen_u64(fnn(in src, item.node).end);
         } else if item.kind == ITEM_EFFECT {
             end = widen_u64(effdecln(in src, item.node).end);
+        } else if item.kind == ITEM_CONSTANT {
+            if let Option::Some(constant) = src.constants.try_get(widen_u64(item.node)) {
+                end = widen_u64(constant.end);
+            }
         } else if item.kind == ITEM_IMPL {
             // `Item::Impl`: the last of its methods' ends.
             let node = src.impls.get_or(

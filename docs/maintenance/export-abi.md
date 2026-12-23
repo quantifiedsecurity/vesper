@@ -246,7 +246,9 @@ Everything else is refused, with a message that names the function:
 ## Checks
 
 The libraries under `tests/fixtures/export_abi/libraries` use every form above.
-Each has a Vesper caller under `tests/fixtures/export_abi/consumers`.
+Each has a Vesper caller under `tests/fixtures/export_abi/consumers`, except
+`wide.ves`: its 128-bit fields and options are checked only through its Rust
+binding, which `aspect ci test-port-abi` compiles.
 
 | Check | What it covers |
 |---|---|

@@ -2,14 +2,15 @@
 // value. `clone` gives another thread its own handle, and the value is dropped
 // with the last one.
 //
-// The mutex parks on the host's futex, with no `Park` handler: a thread needs
-// none to use it.
+// The mutex parks through `Park`: a thread installs the handler, such as
+// `run_with_os_park`, around its use of the mutex.
 //
 // `lock` moves the value out of the mutex into a linear `SharedGuard[T]`, and
 // `unlock` moves it back before it releases the lock, so a guard owns the value
-// outright and no borrow outlives the critical section.
+// outright and no borrow outlives the critical section. `holding_shared` locks
+// for one block and unlocks on every way out of it.
 
-use self::os_alloc_key;
+use self::Park;
 use self::condvar::{Condvar, WaitTimeoutResult};
 use self::raw_mutex::{MutexTicket, RawMutex};
 
@@ -42,8 +43,8 @@ fn refill[T: mod affine + portable + unordered](in slot: AtomicBox[T], sink valu
 }
 
 impl [T: mod affine + portable + unordered] SharedMutex[T] {
-    pub fn new(sink value: T) -> SharedMutex[T] eff [Ffi[StdSync]] {
-        SharedMutex::with_key(os_alloc_key(), sink value)
+    pub fn new(sink value: T) -> SharedMutex[T] eff [Park] {
+        SharedMutex::with_key(Park::alloc_key(), sink value)
     }
 
     pub fn with_key(wait_key: u64, sink value: T) -> SharedMutex[T] {
@@ -69,10 +70,10 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
         }
     }
 
-    pub fn lock(in self) -> SharedGuard[T] eff [Ffi[StdSync]] {
+    pub fn lock(in self) -> SharedGuard[T] eff [Park] {
         match self.control {
             Shared(c) => {
-                let ticket = c.lock.os_acquire();
+                let ticket = c.lock.acquire();
                 match c.slot.take(MemoryOrder::Acquire) {
                     Option::Some(held) => {
                         let Box(value) = held;
@@ -80,7 +81,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
                     },
                     Option::None => {
                         // A held lock is the only state with an empty slot.
-                        c.lock.os_unlock(sink ticket);
+                        c.lock.unlock(sink ticket);
                         loop {}
                     },
                 }
@@ -88,7 +89,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
         }
     }
 
-    pub fn try_lock(in self) -> Option[SharedGuard[T]] eff [Ffi[StdSync]] {
+    pub fn try_lock(in self) -> Option[SharedGuard[T]] eff [Park] {
         match self.control {
             Shared(c) => match c.lock.try_acquire() {
                 Option::None => Option::None,
@@ -98,7 +99,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
                         Option::Some(SharedGuard { ticket, value, key: c.lock.wait_key() })
                     },
                     Option::None => {
-                        c.lock.os_unlock(sink ticket);
+                        c.lock.unlock(sink ticket);
                         loop {}
                     },
                 },
@@ -108,7 +109,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
 
     // Put the value back and release the lock. A guard of another mutex never
     // returns: the thread stops here rather than swap the two values.
-    pub fn unlock(in self, sink guard: SharedGuard[T]) eff [Ffi[StdSync]] {
+    pub fn unlock(in self, sink guard: SharedGuard[T]) eff [Park] {
         let SharedGuard { ticket, value, key } = guard;
         match self.control {
             Shared(c) => {
@@ -116,7 +117,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
                     loop {}
                 }
                 refill(in c.slot, sink value);
-                c.lock.os_unlock(sink ticket);
+                c.lock.unlock(sink ticket);
             },
         }
     }
@@ -124,7 +125,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
     // Release the lock until `condvar` is notified or wakes spuriously, then
     // take it again.
     pub fn wait(in self, in condvar: Condvar, sink guard: SharedGuard[T]) -> SharedGuard[T]
-        eff [Ffi[StdSync]] {
+        eff [Park] {
         let SharedGuard { ticket, value, key } = guard;
         match self.control {
             Shared(c) => {
@@ -132,14 +133,14 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
                     loop {}
                 }
                 refill(in c.slot, sink value);
-                let next = condvar.os_wait(in c.lock, sink ticket);
+                let next = condvar.wait(in c.lock, sink ticket);
                 match c.slot.take(MemoryOrder::Acquire) {
                     Option::Some(held) => {
                         let Box(back) = held;
                         SharedGuard { ticket: next, value: back, key }
                     },
                     Option::None => {
-                        c.lock.os_unlock(sink next);
+                        c.lock.unlock(sink next);
                         loop {}
                     },
                 }
@@ -153,7 +154,7 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
         in condvar: Condvar,
         sink guard: SharedGuard[T],
         timeout_ns: u64,
-    ) -> (SharedGuard[T], WaitTimeoutResult) eff [Ffi[StdSync]] {
+    ) -> (SharedGuard[T], WaitTimeoutResult) eff [Park] {
         let SharedGuard { ticket, value, key } = guard;
         match self.control {
             Shared(c) => {
@@ -161,14 +162,14 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
                     loop {}
                 }
                 refill(in c.slot, sink value);
-                let (next, waited) = condvar.os_wait_timeout_ns(in c.lock, sink ticket, timeout_ns);
+                let (next, waited) = condvar.wait_timeout_ns(in c.lock, sink ticket, timeout_ns);
                 match c.slot.take(MemoryOrder::Acquire) {
                     Option::Some(held) => {
                         let Box(back) = held;
                         (SharedGuard { ticket: next, value: back, key }, waited)
                     },
                     Option::None => {
-                        c.lock.os_unlock(sink next);
+                        c.lock.unlock(sink next);
                         loop {}
                     },
                 }
@@ -191,6 +192,20 @@ impl [T: mod affine + portable + unordered] SharedMutex[T] {
                 Result::Ok(value)
             },
             Option::None => Result::Err(self),
+        }
+    }
+}
+
+// Hold `$mutex` for the duration of `$body`, with `$guard.value` the value.
+// Unlocks on normal completion, early `return`, `break`, or `Fail::raise`
+// before the block's exit resumes.
+pub sugar holding_shared: expr emits eff [Park] {
+    rule (holding_shared $guard:ident = $mutex:place $body:scope) => {
+        {
+            let mut $guard = ($mutex).lock();
+            let exit = $body;
+            ($mutex).unlock(sink $guard);
+            exit.resume()
         }
     }
 }

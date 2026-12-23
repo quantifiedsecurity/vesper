@@ -5,8 +5,11 @@
 // append their commit groups, then syncs the log once for all of them. The
 // others sleep until the log is durable through their commit. Every `commit`
 // returns only once its commit is durable.
+//
+// Every operation parks through `Park`: each thread installs a handler, such as
+// `run_with_os_park`, around its use of the store.
 
-use @vesper-std/sync::{os_alloc_key, os_sleep_ns, os_spin_hint};
+use @vesper-std/sync::Park;
 use @vesper-std/sync::condvar::Condvar;
 use @vesper-std/sync::shared_mutex::{SharedGuard, SharedMutex};
 use @vesper/quarry-error::{StoreError, StoreErrorKind, store_error};
@@ -44,12 +47,12 @@ pub copy struct SharedStoreCounts {
     pub log_syncs: u64,
 }
 
-pub fn shared_store_new(sink store: Store, window_ns: u64) -> SharedStore eff [Ffi[StdSync]] {
+pub fn shared_store_new(sink store: Store, window_ns: u64) -> SharedStore eff [Park] {
     SharedStore {
         state: SharedMutex::new(SharedStoreState { store, flushing: false, commits: 0 }),
-        durable: Shared::new(Condvar::os_new()),
+        durable: Shared::new(Condvar::new()),
         window_ns,
-        window_key: os_alloc_key(),
+        window_key: Park::alloc_key(),
     }
 }
 
@@ -65,19 +68,17 @@ pub fn shared_store_clone(in shared: SharedStore) -> SharedStore {
 
 // Exclusive access to the store, as `guard.value.store`, until
 // `shared_store_unlock`.
-pub fn shared_store_lock(in shared: SharedStore) -> SharedGuard[SharedStoreState]
-    eff [Ffi[StdSync]] {
+pub fn shared_store_lock(in shared: SharedStore) -> SharedGuard[SharedStoreState] eff [Park] {
     shared.state.lock()
 }
 
 pub fn shared_store_unlock(in shared: SharedStore, sink guard: SharedGuard[SharedStoreState])
-    eff [Ffi[StdSync]] {
+    eff [Park] {
     shared.state.unlock(sink guard);
 }
 
 // Give a leader's followers until its sync ends, then release the lock.
-fn await_leader(in shared: SharedStore, sink guard: SharedGuard[SharedStoreState])
-    eff [Ffi[StdSync]] {
+fn await_leader(in shared: SharedStore, sink guard: SharedGuard[SharedStoreState]) eff [Park] {
     let woken = match shared.durable {
         Shared(durable) => shared.state.wait(in durable, sink guard),
     };
@@ -86,17 +87,19 @@ fn await_leader(in shared: SharedStore, sink guard: SharedGuard[SharedStoreState
 
 // Wait out the window without the lock, then sync the log for every commit
 // appended by then and wake the followers.
-fn lead_sync(in shared: SharedStore) -> Result[u64, StoreError] eff [Ffi[QuarryOs], Ffi[StdSync]] {
+fn lead_sync(in shared: SharedStore) -> Result[u64, StoreError] eff [Ffi[QuarryOs], Park] {
     if shared.window_ns == 0 {
-        os_spin_hint();
+        Park::spin_hint();
     } else {
-        os_sleep_ns(shared.window_key, shared.window_ns);
+        // Nothing wakes this key, so the wait is the window.
+        let key = shared.window_key;
+        let _ = Park::wait(key, Park::epoch(key), shared.window_ns);
     }
     let mut guard = shared.state.lock();
     let synced = store_flush(inout guard.value.store);
     guard.value.flushing = false;
     match shared.durable {
-        Shared(durable) => durable.os_notify_all(),
+        Shared(durable) => durable.notify_all(),
     };
     shared.state.unlock(sink guard);
     synced
@@ -105,7 +108,7 @@ fn lead_sync(in shared: SharedStore) -> Result[u64, StoreError] eff [Ffi[QuarryO
 // Commits `txn` and returns once it is durable, sharing the log sync with
 // every commit appended during the leader's window.
 pub fn shared_store_commit(in shared: SharedStore, inout txn: Txn) -> Result[Commit, StoreError]
-    eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    eff [Ffi[QuarryOs], Park] {
     let mut guard = shared.state.lock();
     let mut commit = match store_commit_deferred(inout guard.value.store, inout txn) {
         Result::Ok(appended) => appended,
@@ -140,7 +143,7 @@ pub fn shared_store_commit(in shared: SharedStore, inout txn: Txn) -> Result[Com
 }
 
 // Commits so far, and the log syncs that made them durable.
-pub fn shared_store_counts(in shared: SharedStore) -> SharedStoreCounts eff [Ffi[StdSync]] {
+pub fn shared_store_counts(in shared: SharedStore) -> SharedStoreCounts eff [Park] {
     let guard = shared.state.lock();
     let counts = SharedStoreCounts {
         commits: guard.value.commits,

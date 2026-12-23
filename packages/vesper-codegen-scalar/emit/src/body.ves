@@ -497,6 +497,7 @@ const FN_FIELD_BYTES: u64 = 32;
 const FN_FIELD_STRIDE: u64 = 8;
 // An `INST_FN_ARGS` argument that names a closure literal.
 const RECORD_CLOSURE: u64 = 0;
+const RECORD_FUNCTION: u64 = 1;
 // A function value's record is the address of the code to call, then each
 // captured value, or for a written one the address of the caller's copy,
 // this many bytes apart: the widest scalar.
@@ -505,6 +506,7 @@ const RECORD_ALIGN_SHIFT: u8 = 4;
 // The name of the code a record holds, before a hash of its graph, and the
 // byte appended while the name is taken (`_`).
 const RECORD_CODE_PREFIX: Str = "__vesper_fn_value_";
+const FUNCTION_CODE_PREFIX: Str = "__vesper_fn_call_";
 const RECORD_CODE_MARK: u8 = 95;
 // The 64-bit FNV-1a parameters of that hash.
 const FNV_OFFSET: u64 = 14695981039346656037;
@@ -818,6 +820,9 @@ const INST_BIND_FIELDS: u64 = 72;
 const CALLEE_ID_MASK: u64 = 4294967295;
 // `codegen_swap::body::SRET_CALL` (#2654).
 const SRET_CALL: u64 = 34359738368;
+// `codegen_swap::body::VALUE_NAME`: with a function's name, ahead of the
+// callee word of the function held as a value.
+const VALUE_NAME: u64 = 1125899906842624;
 // `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
 // plain data, whose fresh storage is zeroed (#2962).
 const ZEROED_CALL: u64 = 68719476736;
@@ -11570,17 +11575,21 @@ impl Body {
                     latest
                 };
             }
-            let code = self.record_code(
-                inout m,
-                in w,
-                names_at,
-                captured,
-                own,
-                lanes_at,
-                result,
-                graph_at,
-                stride,
-            );
+            let code = if kind == RECORD_FUNCTION {
+                self.function_code(inout m, in w, site, own, lanes_at, result)
+            } else {
+                self.record_code(
+                    inout m,
+                    in w,
+                    names_at,
+                    captured,
+                    own,
+                    lanes_at,
+                    result,
+                    graph_at,
+                    stride,
+                )
+            };
             if code.id == invalid() {
                 return false;
             }
@@ -11664,6 +11673,78 @@ impl Body {
         recycle(inout self.free_ids, sink originals);
         recycle(inout self.free_ids, sink copies);
         true
+    }
+
+    // The code the record of the function named `name` holds: a function of
+    // the record and the value's parameters that calls it. The parameters'
+    // lanes are at `lanes_at`. An invalid id when the walk names no callee
+    // for it, or one that does not take the arguments as they are.
+    fn function_code(
+        inout self.{free_ids, callees},
+        inout m: Module,
+        in w: Words,
+        name: u64,
+        own: u64,
+        lanes_at: u64,
+        result: u64,
+    ) -> FuncId {
+        let mut word = NO_CALLEE;
+        for k in 0..self.callees.len() {
+            if at64(in self.callees.as_slice(), k) == (VALUE_NAME | name) {
+                word = at64(in self.callees.as_slice(), k +% 1);
+                break;
+            }
+        }
+        if word == NO_CALLEE
+            || (word & (FAIL_CALL | STATUS_CALL | WORDS_CALL | SRET_CALL | DYN_CALL)) != 0
+        {
+            return FuncId { id: invalid() };
+        }
+        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        for k in 0..own {
+            sig_param(inout m, sig, lane_type(w.arg(lanes_at +% k)));
+        }
+        sig_return(inout m, sig, lane_type(result));
+        // Records of one function at one type share their code.
+        let mut hash = (FNV_OFFSET ^ word) *% FNV_PRIME;
+        for k in 0..own {
+            hash = (hash ^ w.arg(lanes_at +% k)) *% FNV_PRIME;
+        }
+        let sym = function_code_name((hash ^ result) *% FNV_PRIME);
+        match m.get_function(in sym.as_slice()) {
+            Option::Some(known) => return known,
+            Option::None => {},
+        }
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        let mut words = checkout(inout self.free_ids);
+        for k in 0..own {
+            words.push(block_param(inout h, entry, wrapping_u32(k +% 1)).id);
+        }
+        let callee = m.import_function(inout h, target);
+        let _ = ins_call(inout h, callee, in words.as_slice());
+        words.clear();
+        words.push(inst_result(inout h, 0).id);
+        ins_return(inout h, in words.as_slice());
+        recycle(inout self.free_ids, sink words);
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
     }
 
     // The code a function value's record holds: a function of the record and
@@ -14244,6 +14325,15 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
+}
+
+// The symbol of the code `function_code` defines for records that hash to
+// `hash`.
+fn function_code_name(hash: u64) -> ChunkSeq[u8] {
+    let mut sym = ChunkSeq::new[u8]();
+    sym.extend(in FUNCTION_CODE_PREFIX.as_bytes());
+    hex16(inout sym, hash);
+    sym
 }
 
 // `hash` as 16 lowercase hex digits (`{:016x}`).

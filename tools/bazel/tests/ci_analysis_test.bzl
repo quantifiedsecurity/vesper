@@ -6,11 +6,16 @@ def _environment_test_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)
     asserts.equals(env, ctx.attr.expected, target[RunEnvironmentInfo].inherited_environment)
+    for name, value in ctx.attr.environment.items():
+        asserts.equals(env, value, target[RunEnvironmentInfo].environment.get(name))
     return analysistest.end(env)
 
 environment_test = analysistest.make(
     _environment_test_impl,
-    attrs = {"expected": attr.string_list()},
+    attrs = {
+        "environment": attr.string_dict(doc = "Variables the target must set, with their values."),
+        "expected": attr.string_list(doc = "The client variables the target inherits, exactly."),
+    },
 )
 
 def _compile_inputs_test_impl(ctx):

@@ -3477,7 +3477,7 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
-        if !self.body_scalar_type(i.ty) || !self.body_operand(in h, i.a, inout ops) {
+        if !self.body_value_type(i.ty) || !self.body_operand(in h, i.a, inout ops) {
             return false;
         }
         for k in 0..self.program.op(inc(i.a)) {
@@ -3486,7 +3486,7 @@ impl Gen {
                 return false;
             }
             let ty = n32(u64_at(in h.vty, u64_at(in ops, inc(k))));
-            if !self.body_scalar_type(ty) {
+            if !self.body_value_type(ty) {
                 return false;
             }
         }
@@ -3562,11 +3562,13 @@ impl Gen {
         count
     }
 
-    // What the function value `v` names and the graph its record's code runs:
-    // the entry of `INST_FN_ARGS` after the value. Every capture, parameter and
-    // result is a scalar, and the graph holds no closure, handler or `?`. The
-    // calls of a closure passed to a call are listed with the caller's; those
-    // of a `stored` one are not, so it has none.
+    // What the function value `v` names and the code its record holds: the
+    // entry of `INST_FN_ARGS` after the value. A named function is called
+    // (`body_function_record`). A closure's graph is the record's code: every
+    // capture, parameter and result is a scalar, and the graph holds no
+    // closure, handler or `?`. The calls of a closure passed to a call are
+    // listed with the caller's; those of a `stored` one are not, so it has
+    // none.
     fn body_record(
         inout self,
         in h: Header,
@@ -3602,27 +3604,21 @@ impl Gen {
         }
         let f = self.program.function(fi);
         let ch = self.body_header(f);
-        let mut own = ch.params.len();
-        if closure {
-            let inst = self.program.inst(x);
-            let ty = default_type(inout self.ctx.types, inst.ty);
-            let node = self.ctx.types.node(ty);
-            if node.kind != TyKind::Fn || widen_u64(node.n) > own {
-                return false;
-            }
-            // A record's code is given no handlers.
-            let row = self.ctx.types.row(node.r2);
-            if row.n != 0 || row.tail != 0 {
-                return false;
-            }
-            own = widen_u64(node.n);
-        } else {
-            let effects = function_effects(in self.program, in self.ctx, f);
-            let row = self.ctx.types.row(effects);
-            if row.n != 0 || row.tail != 0 {
-                return false;
-            }
+        if !closure {
+            return self.body_function_record(in ch, n32(target -% 1), inout records);
         }
+        let inst = self.program.inst(x);
+        let ty = default_type(inout self.ctx.types, inst.ty);
+        let node = self.ctx.types.node(ty);
+        if node.kind != TyKind::Fn || widen_u64(node.n) > ch.params.len() {
+            return false;
+        }
+        // A closure's record code is given no handlers.
+        let row = self.ctx.types.row(node.r2);
+        if row.n != 0 || row.tail != 0 {
+            return false;
+        }
+        let own = widen_u64(node.n);
         let captured = ch.params.len() -% own;
         if stored && !self.body_held_captures(in ch, captured) {
             self.why = why_of(WHY_HELD_CAPTURE, 0);
@@ -3643,23 +3639,16 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
-                // A named function's own calls are not listed either.
                 if op == Op::Closure
                     || op == Op::Handle
                     || op == Op::Try
-                    || (op == Op::Call && (!closure || stored))
+                    || (op == Op::Call && stored)
                 {
                     return false;
                 }
             }
         }
-        records.push(
-            if closure {
-                RECORD_CLOSURE
-            } else {
-                RECORD_FUNCTION
-            }
-        );
+        records.push(RECORD_CLOSURE);
         records.push(x);
         records.push(captured);
         records.push(own);
@@ -3685,6 +3674,48 @@ impl Gen {
         );
         swap(inout inner, inout self.fn_env);
         planned
+    }
+
+    // The record of the function named `name`, whose header is `ch`: its code
+    // calls the compiled function, so only the values it is called with and
+    // returns have to be ones a call through a record passes. Its graph is
+    // empty.
+    fn body_function_record(
+        inout self,
+        in ch: Header,
+        name: u32,
+        inout records: ChunkSeq[u64],
+    ) -> bool {
+        if !ch.plain || !ch.fails.is_empty() || !self.body_value_type(ch.result) {
+            return false;
+        }
+        for k in 0..ch.params.len() {
+            if u64_at(in ch.ppass, k) != PASS_IN
+                || !self.body_value_type(n32(u64_at(in ch.pty, k)))
+            {
+                return false;
+            }
+        }
+        records.push(RECORD_FUNCTION);
+        records.push(widen_u64(name));
+        records.push(0);
+        records.push(ch.params.len());
+        for k in 0..ch.params.len() {
+            records.push(u64_at(in ch.params, k));
+        }
+        for k in 0..ch.params.len() {
+            records.push(self.body_lane(n32(u64_at(in ch.pty, k))));
+        }
+        records.push(self.body_lane(ch.result));
+        records.push(0);
+        true
+    }
+
+    // Whether a call through a record passes a value of type `t`: a register
+    // scalar, or a sequence as its header's handle.
+    fn body_value_type(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        self.body_scalar_type(d) || self.body_is_sequence(d)
     }
 
     // Whether the instruction being planned is an indirect call of a closure
@@ -9479,7 +9510,10 @@ impl Gen {
             for ii in 0..row.ic {
                 let at = add(row.i0, ii);
                 let i = self.program.inst(at);
-                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))).is_none() {
+                // A call through a function value lends as a direct one does.
+                let lends = i.op == Op::Indirect
+                    || (i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))).is_none());
+                if lends {
                     for k in 0..self.program.op(inc(i.a)) {
                         let arg_at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                         if self.program.op(arg_at) == pass && self.program.op(inc(arg_at)) == v {

@@ -54,6 +54,7 @@ use @vesper/codegen-calls::instances::{
     Found,
     IVars,
     Syms,
+    bound_function,
     bound_value,
     boxed_object,
     capability_only,
@@ -98,6 +99,10 @@ pub const INLINE_CALL: u64 = 17592186044416;
 // `codegen_swap::body::TRAMPOLINE_CALL`: a foreign call's callee word naming
 // the function whose C-ABI trampoline it hands C (#7069).
 pub const TRAMPOLINE_CALL: u64 = 35184372088832;
+// `codegen_swap::body::VALUE_NAME`: with a function's name, the pair of words
+// that gives the callee word of a function held as a value.
+pub const VALUE_NAME: u64 = 1125899906842624;
+const VALUE_WORDS: u64 = 2;
 // `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
 // plain data, whose fresh storage is zeroed (#2962).
 pub const ZEROED_CALL: u64 = 68719476736;
@@ -592,6 +597,117 @@ fn has_param(in p: Program, f: FnRow, name: u32) -> bool {
         i = add(add(i, HEADER_PARAM_FIXED), nproj);
     }
     false
+}
+
+// The functions the graph of `fi` and the graphs expanded in it hold as
+// values: those they read whole by name, and those the `$fn:` bindings `vars`
+// give its parameters. `nested` lists the calls expanded in it.
+fn value_targets(
+    inout names: Names,
+    in t: Types,
+    in d: Calls,
+    in p: Program,
+    in graph_of: Slice[u64],
+    fi: u64,
+    in vars: IVars,
+    in nested: Slice[u64],
+) -> ChunkSeq[u32] {
+    let mut targets: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let header = p.function(fi).ha;
+    let mut i = inc(header);
+    for _ in 0..p.op(header) {
+        let bound = bound_function(inout names, in t, in vars, widen_u64(n32(p.op(i))));
+        if bound != NONE32 {
+            add_word(bound, inout targets);
+        }
+        let nproj = p.op(add(i, HEADER_PARAM_PROJECTIONS));
+        i = add(add(i, HEADER_PARAM_FIXED), nproj);
+    }
+    let graphs = expanded_graphs(in names, in p, in graph_of, fi, in nested);
+    for k in 0..graphs.len() {
+        let f = p.function(graphs.try_get(k).unwrap_or(0));
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let inst = p.inst(ii);
+                if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+                    continue;
+                }
+                let root = n32(p.op(inst.a));
+                let source = d.function(root);
+                if source == NONE32 || w(d.fn_info(source).generic_count) != 0 {
+                    continue;
+                }
+                let locals = header_locals(in p, f);
+                if !is_local(in locals, inc(widen_u64(root))) && !has_param(in p, f, root) {
+                    add_word(root, inout targets);
+                }
+            }
+        }
+    }
+    targets
+}
+
+// Graph `fi`, the graphs of the calls `nested` expands in it, and the graphs
+// of the closures all of those make, each once.
+fn expanded_graphs(
+    in names: Names,
+    in p: Program,
+    in graph_of: Slice[u64],
+    fi: u64,
+    in nested: Slice[u64],
+) -> ChunkSeq[u64] {
+    let mut graphs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    graphs.push(fi);
+    for j in 0..nested_sites(nested) {
+        let inst = p.inst(nested.try_get(j *% NESTED_SITE_WORDS).unwrap_or(0));
+        if inst.op != Op::Call {
+            continue;
+        }
+        let g = graph_of.try_get(w(n32(p.op(inst.a)))).unwrap_or(0);
+        if g != 0 {
+            add_graph(g -% 1, inout graphs);
+        }
+    }
+    let mut next: u64 = 0;
+    loop {
+        if next >= graphs.len() {
+            break;
+        }
+        let f = p.function(graphs.try_get(next).unwrap_or(0));
+        next = inc(next);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                if p.inst(ii).op != Op::Closure {
+                    continue;
+                }
+                let g = closure_graph_of(in p, in names, ii);
+                if g != NO_GRAPH && g < p.fn_count() {
+                    add_graph(g, inout graphs);
+                }
+            }
+        }
+    }
+    graphs
+}
+
+fn add_word(value: u32, inout words: ChunkSeq[u32]) {
+    for k in 0..words.len() {
+        if words.try_get(k).unwrap_or(NONE32) == value {
+            return;
+        }
+    }
+    words.push(value);
+}
+
+fn add_graph(graph: u64, inout graphs: ChunkSeq[u64]) {
+    for k in 0..graphs.len() {
+        if graphs.try_get(k).unwrap_or(NO_GRAPH) == graph {
+            return;
+        }
+    }
+    graphs.push(graph);
 }
 
 // A `Bind`'s pattern word, and a `Pat::Bind` pattern's name.
@@ -1302,6 +1418,41 @@ fn plain_call(
         }
     }
     let key = instance_key(inout names, in t, callee, in inst);
+    instance_word(
+        inout ls,
+        inout t,
+        inout names,
+        in wd,
+        in d,
+        k,
+        b,
+        in task,
+        key,
+        in f,
+        info,
+        fails,
+        taking,
+    )
+}
+
+// The callee word of a direct call of the instance `key`, a concrete `f`: its
+// id with the flags of the convention it is compiled with, or `NO_CALLEE` for
+// an instance the body hook does not call.
+fn instance_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    in task: Task,
+    key: u32,
+    in f: Conc,
+    info: FnInfo,
+    fails: bool,
+    taking: bool,
+) -> u64 {
     let i = task.instance(key);
     if i == NO_CALLEE {
         return NO_CALLEE;
@@ -1391,6 +1542,52 @@ fn plain_call(
     } else {
         id | FAIL_CALL
     }
+}
+
+// The callee word of the function named `name` as the code of a function
+// value calls it, or `NO_CALLEE` for one that is generic, takes function
+// values or has no instance.
+fn value_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    in task: Task,
+    name: u32,
+) -> u64 {
+    let source = d.function(name);
+    if source == NONE32 {
+        return NO_CALLEE;
+    }
+    let info = d.fn_info(source);
+    if w(info.generic_count) != 0 {
+        return NO_CALLEE;
+    }
+    let none = ivars_new();
+    let f = concrete(inout t, inout names, in d, name, in none);
+    if value_taking(inout t, in wd, in d, in f) || intercepted(in names, k, b, name) {
+        return NO_CALLEE;
+    }
+    let fails = fail_only(inout t, in names, in wd, k, in f);
+    let key = instance_key(inout names, in t, name, in none);
+    instance_word(
+        inout ls,
+        inout t,
+        inout names,
+        in wd,
+        in d,
+        k,
+        b,
+        in task,
+        key,
+        in f,
+        info,
+        fails,
+        false,
+    )
 }
 
 // `Codegen::dyn_call_word` of src/dyn_trait/native.rs: the callee word of a
@@ -1640,6 +1837,7 @@ fn graph_calls(
     fi: u64,
     in vars: IVars,
     in nested: Slice[u64],
+    in graph_of: Slice[u64],
     inout o: ChunkSeq[u64],
 ) {
     let f = p.function(fi);
@@ -1721,32 +1919,9 @@ fn graph_calls(
         // inlining call may have bound, not a function it calls.
         let foreign = inst.op == Op::Call
             && names.has_prefix(n32(p.op(inst.a)), in FOREIGN_EFFECT_PREFIX.as_bytes());
-        let bound_target = nested.try_get(inc(at)).unwrap_or(NO_TARGET);
-        if foreign && bound_target != NO_TARGET {
-            o.push(trampoline_of(in t, inout names, in task, bound_target));
-            continue;
-        }
-        // A foreign call in a graph may hand C a function, as in a body.
-        let graph = if owner < p.fn_count() {
-            p.function(owner)
-        } else {
-            f
-        };
-        let passed = bound_args(in d, in p, in t, graph, in own_locals, inst.a);
-        let tramp = trampoline_word(
-            in t,
-            inout names,
-            in d,
-            in p,
-            in task,
-            graph,
-            in own_locals,
-            inst.a,
-            passed,
-        );
-        // `sites` counts the nested calls, so `n` does not.
-        if tramp != NO_CALLEE {
-            o.push(tramp);
+        let handed = nested.try_get(inc(at)).unwrap_or(NO_TARGET);
+        if foreign && handed != NO_TARGET {
+            o.push(trampoline_of(in t, inout names, in task, handed));
             continue;
         }
         o.push(plain_call(
@@ -1767,6 +1942,28 @@ fn graph_calls(
             nested.try_get(inc(at)).unwrap_or(NO_TARGET),
             nested.try_get(add(at, NESTED_SITE_BOUND)).unwrap_or(0),
         ));
+    }
+    // Then the callee words of the functions held as values, each after its
+    // name (`value_targets`), counted with the nested calls.
+    let targets = value_targets(
+        inout names,
+        in t,
+        in d,
+        in p,
+        in graph_of,
+        fi,
+        in vars,
+        in nested,
+    );
+    let mut values: u64 = 0;
+    for j in 0..targets.len() {
+        let name = targets.try_get(j).unwrap_or(NONE32);
+        let word = value_word(inout ls, inout t, inout names, in wd, in d, k, b, in task, name);
+        if word != NO_CALLEE {
+            o.push(VALUE_NAME | widen_u64(name));
+            o.push(word);
+            values = add(values, VALUE_WORDS);
+        }
     }
     let vtables_from = o.len();
     // Then the slot callees of the vtables its `Box::new`s of a `dyn` build
@@ -1798,7 +1995,7 @@ fn graph_calls(
     let ok = o.try_set(
         at,
         n
-            | wrapping_shl_u64(sites, NESTED_CALLS_SHIFT)
+            | wrapping_shl_u64(add(sites, values), NESTED_CALLS_SHIFT)
             | wrapping_shl_u64(vtable_words, VTABLE_WORDS_SHIFT),
     );
 }
@@ -2081,6 +2278,7 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
                 g -% 1,
                 in vars,
                 in own_nested.as_slice(),
+                in graph_of.as_slice(),
                 inout o,
             );
             if freeing

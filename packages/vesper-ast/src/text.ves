@@ -56,13 +56,6 @@ pub fn push_string_literal(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
     r#out.push(QUOTE);
 }
 
-fn tb(in s: Str, i: u64) -> u8 {
-    match s.try_byte_at(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
-}
-
 // Appends the value of the token in start..end to the cleared output.
 pub fn decode_string(in s: String, start: u64, end: u64, inout r#out: String) {
     if !try_decode_string(in s, start, end, inout r#out) {
@@ -71,13 +64,15 @@ pub fn decode_string(in s: String, start: u64, end: u64, inout r#out: String) {
 }
 
 pub fn try_decode_string(in s: String, start: u64, end: u64, inout r#out: String) -> bool {
-    if tb(in s, start) == 114 {
+    // Read bytes through this view: passing `s` as a `Str` copies it.
+    let bytes = s.as_bytes();
+    if byte(in bytes, start) == 114 {
         let mut quote = start +% 1;
         loop {
             if quote >= end {
                 return false;
             }
-            if tb(in s, quote) == 34 {
+            if byte(in bytes, quote) == 34 {
                 break;
             }
             quote = quote +% 1;
@@ -90,7 +85,6 @@ pub fn try_decode_string(in s: String, start: u64, end: u64, inout r#out: String
         }
         return false;
     }
-    let bytes = s.as_bytes();
     if triple_quote_at(in bytes, start) {
         decode_multiline(in s, in bytes, start, end, inout r#out)
     } else {
@@ -133,6 +127,20 @@ fn decode_multiline(
     }
 }
 
+// The first byte at or after `at` that is not taken as it stands: a backslash,
+// a control character the string refuses, or `stop`.
+fn run_end(in bytes: Slice[u8], at: u64, stop: u64, multiline: bool) -> u64 {
+    let mut j = at;
+    while j < stop {
+        let c = byte(in bytes, j);
+        if c == 92 || (c < 32 && !(multiline && c == 9)) {
+            break;
+        }
+        j = j +% 1;
+    }
+    j
+}
+
 fn decode_cooked(
     in s: String,
     start: u64,
@@ -141,35 +149,31 @@ fn decode_cooked(
     inout r#out: String,
 ) -> bool {
     let bytes = s.as_bytes();
-    let mut j = start;
-    let mut run = j;
+    let mut run = start;
     loop {
+        // The loop that holds `r#out` turns once per escape: a turn can cost a
+        // copy of everything decoded so far.
+        let j = run_end(in bytes, run, stop, multiline);
         if j >= stop {
             if run < stop {
                 r#out.push_str(in s[run..stop]);
             }
             return true;
         }
-        let c = tb(in s, j);
-        if c < 32 && !(multiline && c == 9) {
+        if byte(in bytes, j) != 92 {
             return false;
         }
-        if c == 92 {
-            if run < j {
-                r#out.push_str(in s[run..j]);
-            }
-            let (scalar, next) = match text_escape(in bytes, j, stop) {
-                Option::Some(escape) => escape,
-                Option::None => return false,
-            };
-            if !r#out.push_char(scalar) {
-                return false;
-            }
-            j = next;
-            run = j;
-        } else {
-            j = j +% 1;
+        if run < j {
+            r#out.push_str(in s[run..j]);
         }
+        let (scalar, next) = match text_escape(in bytes, j, stop) {
+            Option::Some(escape) => escape,
+            Option::None => return false,
+        };
+        if !r#out.push_char(scalar) {
+            return false;
+        }
+        run = next;
     }
 }
 

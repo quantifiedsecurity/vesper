@@ -1032,6 +1032,63 @@ fn effects(inout r: R, row_id: u32, start: u32, end: u32) {
     }
 }
 
+// Whether effect `id` is `Ffi` with no library.
+fn bare_foreign(inout r: R, id: u32) -> bool {
+    let effect = effect_at(in r, id);
+    effect.label == NONE
+        && list_len(in r.ast, effect.args) == 0
+        && sym_is(in r, effect.name, in "Ffi")
+}
+
+// In a function type, `eff [Ffi]` is each direct library's effect: what a
+// function handed to C may call. A generated wrapper takes its callbacks at
+// this row. `Realtime` is left out, since a function type that names it takes
+// only functions checked under it.
+fn expand_callback_row(inout r: R, row_id: u32, start: u32, end: u32) {
+    let Option::Some(row) = r.ast.effects.get(idx_from_raw[EffectsNode](row_id)) else {
+        return;
+    };
+    let n = list_len(in r.ast, row.instances);
+    let mut bare = false;
+    for i in 0..n {
+        if bare_foreign(inout r, list_at(in r.ast, row.instances, i)) {
+            bare = true;
+        }
+    }
+    if !bare {
+        return;
+    }
+    if n != 1 || row.tail != NONE {
+        let mark = r.state.r#out.len();
+        r.state.put(in "`Ffi` without a library stands for the whole row");
+        let msg = message(inout r, mark);
+        raise(inout r, K_MALFORMED, msg, start, end);
+        return;
+    }
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for li in 0..r.state.libs.len() {
+        let library = r.state.lib(li);
+        if library.handler != H_DIRECT {
+            continue;
+        }
+        r.buf.push_str(in FOREIGN_EFFECT_PREFIX);
+        buf_name(inout r, library.name);
+        names.push(intern_buf(inout r));
+    }
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..names.len() {
+        let name = names.try_get(i).unwrap_or(NONE);
+        ids.push(r.ast.effect_nodes.alloc(EffectNode { label: NONE, name, args: 0 }).raw());
+    }
+    let mark = r.ast.list_mark();
+    for i in 0..ids.len() {
+        r.ast.list_word(ids.try_get(i).unwrap_or(NONE));
+    }
+    let instances = r.ast.finish_list(mark);
+    let _ = r.ast.effects
+        .set(idx_from_raw[EffectsNode](row_id), EffectsNode { instances, tail: NONE });
+}
+
 fn effect_at(in r: R, id: u32) -> EffectNode {
     r.ast.effect_nodes
         .get_or(idx_from_raw[EffectNode](id), EffectNode { label: NONE, name: NONE, args: 0 })
@@ -1057,6 +1114,7 @@ fn ty(inout r: R, type_id: u32, start: u32, end: u32) {
             ty(inout r, list_at(in r.ast, node.a, (i << 1) +% 1), start, end);
         }
         ty(inout r, node.b, start, end);
+        expand_callback_row(inout r, node.c, start, end);
         effects(inout r, node.c, start, end);
     } else if node.kind == T_ROW {
         effects(inout r, node.a, start, end);
@@ -2149,6 +2207,19 @@ test {
             in WORKER_ABI,
         )
             == DECLINE_REWRITE
+    }
+
+    fn test_bridge_bare_ffi_row_is_the_callback_row() -> bool {
+        worker_reason(
+            in "fn handler(sig: i32) { } fn listen(h: fn(i32) eff [Ffi]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler) }",
+            in WORKER_ABI,
+        )
+            == DECLINE_NONE
+            && worker_reason(
+                in "fn listen(h: fn(i32) eff [Ffi, Realtime]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { 0 }",
+                in WORKER_ABI,
+            )
+                == DECLINE_REWRITE
     }
 
     fn test_bridge_forwarder_is_not_generic() -> bool {
