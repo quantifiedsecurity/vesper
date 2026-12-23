@@ -502,5 +502,56 @@ test('glossary definitions are searchable and linked from prose without nesting 
   assert(!missing.size, `${missing.size} unlinked identifiers\n${[...missing].slice(0, exampleLimit).join('\n')}`);
 });
 
+test('standard library API reference covers prelude and all @vesper-std packages', async () => {
+  const minIndexedItems = 500;
+  const portal = pages.get('std.html')?.source;
+  assert(portal, 'Missing std.html portal');
+  assert(portal.includes('data-api-global-search'), 'Missing global Std API search widget');
+  assert(pages.has('std/prelude.html'), 'Missing std/prelude.html');
+
+  const stdPackagesDir = resolve(root, '..', 'packages', 'vesper-std');
+  const entries = await readdir(stdPackagesDir, { withFileTypes: true });
+  const expectedCrates = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'tests') continue;
+    try {
+      await access(resolve(stdPackagesDir, entry.name, 'Loom.toml'));
+      expectedCrates.push(entry.name);
+    } catch {
+      // Directory without a Loom manifest is not a publishable package.
+    }
+  }
+  assert(expectedCrates.length > 0, 'Expected @vesper-std packages');
+
+  for (const slug of ['prelude', ...expectedCrates]) {
+    const pageFile = `std/${slug}.html`;
+    const page = pages.get(pageFile);
+    assert(page, `Missing generated API page ${pageFile}`);
+    assert(portal.includes(`href="${pageFile}"`), `std.html does not link to ${pageFile}`);
+    assert(page.source.includes('<article class="api-article">'), `Missing api-article wrapper in ${pageFile}`);
+    assert(page.source.includes('data-api-page-filter'), `Missing in-package filter widget in ${pageFile}`);
+    assert(page.ids.has('overview'), `Missing #overview metadata card in ${pageFile}`);
+    assert(/#L\d+"/.test(page.source), `Missing line-numbered [src] links in ${pageFile}`);
+  }
+
+  const apiIndex = JSON.parse(await readFile(resolve(dist, 'std/api-index.json'), 'utf8'));
+  assert(apiIndex.length >= minIndexedItems, `Expected at least ${minIndexedItems} indexed stdlib items, got ${apiIndex.length}`);
+  const kinds = new Set(apiIndex.map(rec => rec.kind));
+  for (const requiredKind of ['struct', 'enum', 'trait', 'effect', 'sugar', 'fn', 'method', 'const']) {
+    assert(kinds.has(requiredKind), `Missing item kind ${requiredKind} in std/api-index.json`);
+  }
+  for (const rec of apiIndex) {
+    const [targetFile, fragment] = rec.url.split('#');
+    const targetPage = pages.get(`std/${targetFile}`);
+    assert(targetPage, `API index record ${rec.name} points to missing page std/${targetFile}`);
+    assert(fragment && targetPage.ids.has(fragment), `API index record ${rec.name} points to missing anchor #${fragment} in std/${targetFile}`);
+    assert(rec.sig, `Missing signature on API index record ${rec.name}`);
+  }
+  const indexedNames = new Set(apiIndex.map(rec => rec.name.split('::').pop()));
+  for (const symbol of ['Eq', ' clamp', 'CacheBTree', 'FlatTable', 'Mutex', 'defer'].map(s => s.trim())) {
+    assert(indexedNames.has(symbol), `Expected ${symbol} in std/api-index.json`);
+  }
+});
+
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));
 test('browser compiler agrees with the tour regression corpus', () => compareTour(wasm));

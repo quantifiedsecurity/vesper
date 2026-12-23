@@ -1,0 +1,1651 @@
+"""Generate browsable rustdoc-style API reference pages for Vesper preludes and @vesper-std."""
+
+load("./loom-manifest.axl", "read_loom_manifest")
+
+STD_INDEX_PAGE = "std.html"
+STD_DIR = "std/"
+API_INDEX_JSON = "std/api-index.json"
+
+_MAX_DIR_WALK = 2048
+_MAX_SCAN_LINES = 65536
+_INDENT_STEP = 4
+_CODE_INDENT = "    "
+_SUMMARY_CHARS = 160
+_SEARCH_TEXT_CAP = 320
+
+_CATEGORIES = [
+    (
+        "core-lang",
+        "Prelude, Core & Verification",
+        "Built-in language types and traits, everyday option/result/iterator helpers, hygienic control-flow sugar, and proof models.",
+        ["prelude", "core", "num", "sugar", "verify"],
+    ),
+    (
+        "containers",
+        "Collections, Arenas & Algorithms",
+        "Deterministic ordered B+trees, insertion-ordered hash maps, persistent radix sequences, typed index arenas, graphs, streams, and sorting.",
+        ["collections", "arena", "graph", "intern", "sort", "stream"],
+    ),
+    (
+        "text-wire",
+        "Bytes, Formatting, Hashing & Formats",
+        "Endian binary codecs, bitfield and literal tags, integer/text formatting, Unicode character tables, BLAKE3 and CRC-32C digests, and TOML.",
+        ["bytes", "fmt", "unicode", "hash", "toml"],
+    ),
+    (
+        "system-io",
+        "Concurrency, OS, CLI & Targets",
+        "Capability-gated filesystems, environment variables, child processes, blocking sync primitives, CPU intrinsics, scripts, tests, and WebAssembly memory.",
+        ["sync", "fs", "env", "process", "terminal", "cpu", "cli", "script", "test", "wasm"],
+    ),
+]
+
+_PACKAGE_SUMMARIES = {
+    "prelude": "Built-in compiler prelude types, traits, atomics, regions, strings, streams, structured Trace spans, and shaped Tensor / KvCachePool effects.",
+    "arena": "Typed 32-bit index arenas (Arena[T], Idx[T]) and dense side tables (IdxMap[K, V]) over contiguous ChunkSeq storage.",
+    "bytes": "Endian binary readers and writers, ASCII byte constants, packed bitfield tags (bits), and hex/bytes/dur/ip/re literal tags.",
+    "cli": "Command-line flag parsing, help rendering, and runtime support for @cli script argument structs.",
+    "collections": "Deterministic CacheBTree[K, V], FlatTable[K, V], OrderedSet[K], FlatSet[K], and persistent O(1)-snapshot RadixSeq[T].",
+    "core": "Core ordering, Option and Result combinators, emplace/focus/holding/pulse/retry/transact/chorus/fip/silicon modules, and stream comprehensions.",
+    "cpu": "Architecture cycle counters, CPUID, pause/yield hints, and hardware entropy under eff [Ffi[StdCpu]].",
+    "env": "Process arguments, environment variables, working directory, and host platform queries under eff [Ffi[StdEnv]].",
+    "fmt": "Allocation-controlled decimal, hexadecimal, and arbitrary-radix integer formatting and parsing, FNV-1a hashing, and fmt interpolation sugar.",
+    "fs": "Files, directories, atomic file replacement (replace_path), metadata, and bounded directory walking under eff [Ffi[StdFs]].",
+    "graph": "Compact CSR-style directed index graphs with reachability, topological sort, strongly connected components, and dominator trees.",
+    "hash": "Deterministic portable BLAKE3 (keyed and extendable output), slicing-by-8 CRC-32C (Castagnoli), FNV-1a, and XXH64.",
+    "intern": "Deterministic string interning (Interner) mapping distinct byte slices and strings to dense 32-bit Symbol handles.",
+    "num": "Zero-capability numeric width, bit-mask, and decimal radix constants shared across packages.",
+    "process": "Child process spawning (ProcChild), exit waiting, and checked streaming command pipelines under eff [Ffi[StdProcess]].",
+    "script": "Platform-native owned OS strings (raw bytes on POSIX, WTF-8 on Windows) for standalone Vesper scripts.",
+    "sort": "Deterministic in-place stable and unstable sorting, keyed projections, and total IEEE-754 float ordering over lent slices.",
+    "stream": "Pull-stream traits (Stream, EffStream, TryStream, IntoStream, Sink), lazy adapters, terminal folds, and linear Emit push handlers.",
+    "sugar": "Hygienic control-flow, pipeline, SIMD lane, and telemetry shortcuts (defer, errdefer, ensure, guard, |>, |?>, Vec4, lanes, log, trace_span).",
+    "sync": "Mutual exclusion and coordination primitives (Mutex[T], RwLock[T], Condvar, Semaphore, Barrier, OnceLock[T], BoundedQueue[T], SpinLock).",
+    "terminal": "TTY detection and terminal dimension queries under eff [Ffi[StdTerminal]].",
+    "test": "Assertion and expectation helpers for Vesper unit, table, and property tests.",
+    "toml": "Span- and order-preserving TOML document parser and canonical serializer.",
+    "unicode": "UTF-8 scalar decoding, case mapping, NFC/NFD normalization, and Unicode Character Database code-point properties.",
+    "verify": "Unbounded mathematical specification types (Int, Seq, Map, Set) and ghost_calc, while_verified, and assert_because verification sugars.",
+    "wasm": "Core wasm32 linear-memory copy, bump-heap mark/reset/retain, and state-cell intrinsics for exported WebAssembly modules.",
+}
+
+_KIND_ORDER = ["struct", "enum", "trait", "model", "effect", "sugar", "fn", "const", "type", "reexport"]
+
+_KIND_LABELS = {
+    "struct": ("Structs", "struct"),
+    "enum": ("Enums", "enum"),
+    "trait": ("Traits", "trait"),
+    "model": ("Models", "model"),
+    "effect": ("Effects", "effect"),
+    "sugar": ("Syntactic Sugar", "sugar"),
+    "fn": ("Functions", "fn"),
+    "const": ("Constants", "const"),
+    "type": ("Type Aliases & Capabilities", "type"),
+    "reexport": ("Re-exports", "use"),
+}
+
+_BANNED_STATUS_WORDS = [
+    "proposed",
+    "proposes",
+    "proposal",
+    "proposals",
+    "unimplemented",
+    "future work",
+    "not yet implemented",
+    "design draft",
+]
+
+def _escape_html(text):
+    return (
+        text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+    )
+
+def _between(text, left, right):
+    _, start, remaining = text.partition(left)
+    value, end, _ = remaining.partition(right)
+    if not start or not end:
+        return ""
+    return value
+
+def _is_ident_char(ch):
+    return ch.isalnum() or ch == "_"
+
+def _leading_ident(text):
+    s = text.lstrip()
+    out = []
+    for ch in s.elems():
+        if _is_ident_char(ch):
+            out.append(ch)
+        else:
+            break
+    return "".join(out)
+
+def _clean_doc_line(raw):
+    # Strip internal migration notes like `(self-hosting SH2 lane 1, #1127)` and guard against banned words.
+    text = raw
+    if "(self-hosting " in text:
+        before, _, after = text.partition("(self-hosting ")
+        _, closed, tail = after.partition(")")
+        if closed:
+            text = before.rstrip() + tail
+    low = text.lower()
+    for banned in _BANNED_STATUS_WORDS:
+        if banned in low:
+            return ""
+    return text
+
+def _brace_delta(line):
+    """Net `{` minus `}` outside strings, character literals, and `//` line comments."""
+    delta = 0
+    in_str = False
+    in_chr = False
+    escaped = False
+    chars = line.elems()
+    n = len(chars)
+    skip_until = 0
+    for i in range(n):
+        if i < skip_until:
+            continue
+        ch = chars[i]
+        nxt = chars[i + 1] if i + 1 < n else ""
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if in_chr:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "'":
+                in_chr = False
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == '"':
+            in_str = True
+        elif ch == "'" and i + 2 < n and (chars[i + 2] == "'" or (nxt == "\\" and i + 3 < n and chars[i + 3] == "'")):
+            in_chr = True
+        elif ch == "{":
+            delta += 1
+        elif ch == "}":
+            delta -= 1
+    return delta
+
+def _strip_line_comment(line):
+    in_str = False
+    escaped = False
+    chars = line.elems()
+    n = len(chars)
+    for i in range(n):
+        ch = chars[i]
+        nxt = chars[i + 1] if i + 1 < n else ""
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "/" and nxt == "/":
+            return line[:i].rstrip()
+    return line.rstrip()
+
+def _read_capability_ceiling(loom_text):
+    for raw in loom_text.replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if line.startswith("capability_ceiling"):
+            _, eq, rhs = line.partition("=")
+            if eq:
+                inner = _between(rhs, "[", "]")
+                if not inner.strip() and "[]" in rhs:
+                    return []
+                caps = []
+                for part in inner.split(","):
+                    cleaned = part.strip().strip('"').strip("'")
+                    if cleaned:
+                        caps.append(cleaned)
+                return caps
+    return []
+
+def _read_version(loom_text):
+    for raw in loom_text.replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if line.startswith("version"):
+            _, eq, rhs = line.partition("=")
+            if eq:
+                return rhs.strip().strip('"').strip("'")
+    return "0.1.0"
+
+def _extract_eff_badges(sig):
+    # Find ` eff [` in signature header.
+    flat = " ".join([part.strip() for part in sig.split("\n")])
+    if " eff [" not in flat:
+        return []
+    _, _, after = flat.partition(" eff [")
+    depth = 1
+    buf = []
+    for ch in after.elems():
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                break
+            buf.append(ch)
+        else:
+            buf.append(ch)
+    inside = "".join(buf).strip()
+    if not inside:
+        return []
+    # Split top-level commas inside eff [...]
+    items = []
+    cur = []
+    bdepth = 0
+    for ch in inside.elems():
+        if ch == "[":
+            bdepth += 1
+            cur.append(ch)
+        elif ch == "]":
+            bdepth -= 1
+            cur.append(ch)
+        elif ch == "," and bdepth == 0:
+            token = "".join(cur).strip()
+            if token:
+                items.append(token)
+            cur = []
+        else:
+            cur.append(ch)
+    last = "".join(cur).strip()
+    if last:
+        items.append(last)
+    return items
+
+def _receiver_badge(sig):
+    _, lp, after = sig.partition("(")
+    if not lp:
+        return "assoc fn"
+    first = after.partition(")")[0].partition(",")[0].strip()
+    if first == "self" or first.startswith("self:"):
+        return "self"
+    if first == "in self" or first.startswith("in self:"):
+        return "in self"
+    if first == "inout self" or first.startswith("inout self"):
+        return "inout self"
+    if first == "sink self" or first.startswith("sink self:"):
+        return "sink self"
+    return "assoc fn"
+
+def _parse_impl_header(header):
+    """Parse `impl [G] Trait for SelfTy where ...` or `impl [G] SelfTy where ...`."""
+    rest = header.strip().removeprefix("impl").strip()
+    generics = ""
+    if rest.startswith("["):
+        depth = 0
+        end_idx = 0
+        chars = rest.elems()
+        for idx in range(len(chars)):
+            if chars[idx] == "[":
+                depth += 1
+            elif chars[idx] == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx + 1
+                    break
+        if end_idx > 0:
+            generics = rest[:end_idx]
+            rest = rest[end_idx:].strip()
+    body = rest.partition(" where ")[0].strip()
+    if body.endswith("{"):
+        body = body[:-1].strip()
+    # Split top-level ` for ` outside `[...]` and `(...)`
+    trait_name = ""
+    self_ty = body
+    bdepth = 0
+    pdepth = 0
+    chars = body.elems()
+    for idx in range(len(chars)):
+        ch = chars[idx]
+        if ch == "[":
+            bdepth += 1
+        elif ch == "]":
+            bdepth -= 1
+        elif ch == "(":
+            pdepth += 1
+        elif ch == ")":
+            pdepth -= 1
+        elif bdepth == 0 and pdepth == 0 and body[idx:idx + 5] == " for ":
+            trait_name = body[:idx].strip()
+            self_ty = body[idx + 5:].strip()
+            break
+        elif bdepth == 0 and pdepth == 0 and body[idx:idx + 4] == " for" and idx + 4 < len(chars) and chars[idx + 4] == "(":
+            trait_name = body[:idx].strip()
+            self_ty = body[idx + 4:].strip()
+            break
+    base = _leading_ident(self_ty)
+    if not base and self_ty.startswith("("):
+        base = "Tuple" if "," in self_ty else "Unit"
+    return struct(
+        header = header.strip().removesuffix("{").strip(),
+        generics = generics,
+        trait_ref = trait_name,
+        self_ty = self_ty,
+        base_type = base,
+    )
+
+def _extract_sugar_signature(header_lines, block_lines):
+    rules = []
+    in_rule = False
+    cur = []
+    pdepth = 0
+    for raw in block_lines:
+        stripped = raw.strip()
+        if not in_rule:
+            if stripped.startswith("rule ") or stripped.startswith("rule("):
+                in_rule = True
+                cur = [stripped]
+                pdepth = stripped.count("(") - stripped.count(")")
+                if "=>" in stripped and pdepth <= 0:
+                    lhs = stripped.partition("=>")[0].rstrip()
+                    rules.append("    " + lhs)
+                    in_rule = False
+                    cur = []
+        else:
+            cur.append(stripped)
+            pdepth += stripped.count("(") - stripped.count(")")
+            if "=>" in stripped and pdepth <= 0:
+                joined = " ".join(cur)
+                lhs = joined.partition("=>")[0].rstrip()
+                rules.append("    " + lhs)
+                in_rule = False
+                cur = []
+    head = "\n".join(header_lines).rstrip()
+    if not head.endswith("{"):
+        head = head + " {"
+    if not rules:
+        return head.removesuffix("{").rstrip()
+    return head + "\n" + "\n".join(rules) + "\n}"
+
+def _format_struct_signature(header_lines, body_lines, is_prelude, is_copy):
+    pub_fields = []
+    plain_fields = []
+    private_count = 0
+    pending_comments = []
+    for raw in body_lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("//"):
+            cleaned = _clean_doc_line(s)
+            if cleaned and not cleaned.startswith("// @verify"):
+                pending_comments.append("    " + cleaned)
+            continue
+        if s.startswith("pub "):
+            pub_fields.extend(pending_comments)
+            pub_fields.append("    " + s)
+        elif ":" in s:
+            plain_fields.extend(pending_comments)
+            plain_fields.append("    " + s)
+            private_count += 1
+        pending_comments = []
+    head = "\n".join(header_lines).rstrip()
+    if head.endswith("{}"):
+        return head
+    if not head.endswith("{"):
+        head += " {"
+    chosen = []
+    if pub_fields:
+        chosen.extend(pub_fields)
+        if private_count > 0:
+            chosen.append("    // %d private field%s omitted" % (private_count, "" if private_count == 1 else "s"))
+    elif (is_prelude or is_copy) and len(plain_fields) <= 8:
+        chosen.extend(plain_fields)
+    elif private_count > 0:
+        chosen.append("    // %d private field%s" % (private_count, "" if private_count == 1 else "s"))
+    if not chosen:
+        return head + "}"
+    return head + "\n" + "\n".join(chosen) + "\n}"
+
+def _parse_item_header(raw_after_pub):
+    """Classify a declaration after stripping attributes and optional `pub `."""
+    s = raw_after_pub.strip()
+    mode = ""
+    for m in ["copy", "affine", "linear", "ghost"]:
+        if s.startswith(m + " "):
+            mode = m
+            s = s[len(m) + 1:].lstrip()
+            break
+    # Optional layout qualifiers `tiled(...)` or `wire`
+    layout = ""
+    if s.startswith("tiled("):
+        _, rp, after = s.partition(")")
+        if rp:
+            layout = "tiled"
+            s = after.lstrip()
+    elif s.startswith("wire "):
+        layout = "wire"
+        if not mode:
+            mode = "copy"
+        s = s[5:].lstrip()
+
+    if s.startswith("struct "):
+        name = _leading_ident(s[7:])
+        return struct(kind = "struct", name = name, mode = mode or "affine", extra = layout)
+    if s.startswith("enum "):
+        name = _leading_ident(s[5:])
+        return struct(kind = "enum", name = name, mode = mode or "affine", extra = "")
+    if s.startswith("quotient "):
+        name = _leading_ident(s[9:])
+        return struct(kind = "struct", name = name, mode = mode or "copy", extra = "quotient")
+    if s.startswith("trait "):
+        name = _leading_ident(s[6:])
+        return struct(kind = "trait", name = name, mode = "", extra = "")
+    if s.startswith("model "):
+        name = _leading_ident(s[6:])
+        return struct(kind = "model", name = name, mode = "", extra = "")
+    if s.startswith("effect alias "):
+        name = _leading_ident(s[13:])
+        return struct(kind = "effect", name = name, mode = "alias", extra = "")
+    if s.startswith("effect "):
+        name = _leading_ident(s[7:])
+        return struct(kind = "effect", name = name, mode = "linear" if mode == "linear" else "effect", extra = "")
+    if s.startswith("sugar "):
+        rest = s[6:]
+        name = _leading_ident(rest)
+        cat = rest.partition(":")[2].partition("{")[0].partition("emits")[0].strip()
+        if cat.startswith("infix"):
+            cat = "infix"
+        return struct(kind = "sugar", name = name, mode = cat or "rule", extra = "")
+    if s.startswith("gen fn "):
+        name = _leading_ident(s[7:])
+        return struct(kind = "fn", name = name, mode = "linear gen" if mode == "linear" else "gen", extra = "")
+    if s.startswith("fn "):
+        name = _leading_ident(s[3:])
+        return struct(kind = "fn", name = name, mode = mode, extra = "")
+    if s.startswith("const "):
+        name = _leading_ident(s[6:])
+        return struct(kind = "const", name = name, mode = "copy", extra = "")
+    if s.startswith("type "):
+        name = _leading_ident(s[5:])
+        return struct(kind = "type", name = name, mode = mode, extra = "type")
+    if s.startswith("capability "):
+        name = _leading_ident(s[11:])
+        return struct(kind = "type", name = name, mode = "", extra = "capability")
+    if s.startswith("use "):
+        target = s[4:].rstrip(";").strip()
+        return struct(kind = "reexport", name = target, mode = "", extra = "")
+    return None
+
+def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = False):
+    """Extract module docs, public items, and impl blocks from one `.ves` file."""
+    lines = source_text.replace("\r\n", "\n").split("\n")
+    n = len(lines)
+
+    # 1. Extract leading module doc comments at top of file.
+    module_docs = []
+    idx = 0
+    first_block = []
+    for k in range(n):
+        s = lines[k].strip()
+        if s.startswith("//") and not s.startswith("// @verify"):
+            cleaned = _clean_doc_line(s[2:].removeprefix(" "))
+            first_block.append(cleaned)
+            idx = k + 1
+        else:
+            break
+    if first_block:
+        next_line = lines[idx].strip() if idx < n else ""
+        # Keep top comment block as module docs if followed by blank line, `use`, or starts with `@vesper-std/` / `The `.
+        if (not next_line or next_line.startswith("use ") or
+            first_block[0].startswith("@vesper-std/") or
+            first_block[0].startswith("The ") or
+            is_prelude):
+            module_docs.extend(first_block)
+            # Also absorb immediately following comment paragraphs separated by blank lines before any code!
+            cursor = idx
+            for _ in range(_MAX_SCAN_LINES):
+                if cursor >= n:
+                    break
+                cur_s = lines[cursor].strip()
+                if not cur_s:
+                    # Peek ahead to see if another comment paragraph follows before an item
+                    p = cursor + 1
+                    para = []
+                    for _ in range(256):
+                        if p >= n:
+                            break
+                        ps = lines[p].strip()
+                        if ps.startswith("//") and not ps.startswith("// @verify"):
+                            para.append(_clean_doc_line(ps[2:].removeprefix(" ")))
+                            p += 1
+                        else:
+                            break
+                    after_para = lines[p].strip() if p < n else ""
+                    if para and (not after_para or after_para.startswith("use ")):
+                        module_docs.append("")
+                        module_docs.extend(para)
+                        cursor = p
+                        idx = p
+                        continue
+                    idx = cursor + 1
+                    break
+                break
+        else:
+            idx = 0
+
+    items = []
+    impls = []
+    doc_buf = []
+    verify_buf = []
+    attr_buf = []
+
+    line_no = idx
+    for _ in range(_MAX_SCAN_LINES):
+        if line_no >= n:
+            break
+        raw = lines[line_no]
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" "))
+
+        if not stripped:
+            doc_buf = []
+            verify_buf = []
+            attr_buf = []
+            line_no += 1
+            continue
+
+        # Skip `test { ... }` blocks completely.
+        if indent == 0 and (stripped == "test {" or stripped.startswith("test {")):
+            depth = _brace_delta(raw)
+            line_no += 1
+            for _ in range(_MAX_SCAN_LINES):
+                if line_no >= n or depth <= 0:
+                    break
+                depth += _brace_delta(lines[line_no])
+                line_no += 1
+            doc_buf = []
+            verify_buf = []
+            attr_buf = []
+            continue
+
+        if indent == 0 and stripped.startswith("// @verify"):
+            clause = stripped[len("// @verify"):].strip()
+            if stripped.startswith("// @verify    ") and verify_buf:
+                verify_buf[-1] = verify_buf[-1] + " " + clause
+            elif clause:
+                verify_buf.append(clause)
+            line_no += 1
+            continue
+
+        if indent == 0 and stripped.startswith("//"):
+            cleaned = _clean_doc_line(stripped[2:].removeprefix(" "))
+            if cleaned:
+                doc_buf.append(cleaned)
+            elif doc_buf and doc_buf[-1] != "":
+                doc_buf.append("")
+            line_no += 1
+            continue
+
+        if indent == 0 and stripped.startswith("@") and " fn " not in stripped and " struct " not in stripped and " enum " not in stripped and " type " not in stripped:
+            attr_buf.append(stripped)
+            line_no += 1
+            continue
+
+        # Top-level `impl` block!
+        if indent == 0 and (stripped.startswith("impl ") or stripped.startswith("impl[")):
+            start_line = line_no + 1
+            header_parts = [_strip_line_comment(stripped)]
+            depth = _brace_delta(raw)
+            line_no += 1
+            for _ in range(128):
+                if "{" in header_parts[-1] or line_no >= n:
+                    break
+                nxt_raw = lines[line_no]
+                header_parts.append(_strip_line_comment(nxt_raw.strip()))
+                depth += _brace_delta(nxt_raw)
+                line_no += 1
+            full_impl_header = " ".join([p for p in header_parts if p])
+            parsed_impl = _parse_impl_header(full_impl_header)
+            is_empty_brace = "{}" in full_impl_header or depth <= 0
+
+            methods = []
+            m_docs = []
+            m_verify = []
+            m_attrs = []
+            if not is_empty_brace:
+                for _ in range(_MAX_SCAN_LINES):
+                    if line_no >= n or depth <= 0:
+                        break
+                    m_raw = lines[line_no]
+                    m_strip = m_raw.strip()
+                    m_indent = len(m_raw) - len(m_raw.lstrip(" "))
+                    if depth == 1:
+                        if not m_strip:
+                            m_docs = []
+                            m_verify = []
+                            m_attrs = []
+                            depth += _brace_delta(m_raw)
+                            line_no += 1
+                            continue
+                        if m_strip.startswith("// @verify"):
+                            cl = m_strip[len("// @verify"):].strip()
+                            if m_strip.startswith("// @verify    ") and m_verify:
+                                m_verify[-1] = m_verify[-1] + " " + cl
+                            elif cl:
+                                m_verify.append(cl)
+                            line_no += 1
+                            continue
+                        if m_strip.startswith("//"):
+                            cl = _clean_doc_line(m_strip[2:].removeprefix(" "))
+                            if cl:
+                                m_docs.append(cl)
+                            line_no += 1
+                            continue
+                        if m_strip.startswith("@") and " fn " not in m_strip:
+                            m_attrs.append(m_strip)
+                            line_no += 1
+                            continue
+                        check_m = m_strip
+                        for pfx in ["@respects ", "@fip ", "@realtime ", "@must_inspect "]:
+                            if check_m.startswith(pfx):
+                                m_attrs.append(pfx.strip())
+                                check_m = check_m[len(pfx):].lstrip()
+                        is_pub_m = check_m.startswith("pub fn ")
+                        is_trait_or_prelude_m = (bool(parsed_impl.trait_ref) or is_prelude) and check_m.startswith("fn ")
+                        if is_pub_m or is_trait_or_prelude_m:
+                            m_line = line_no + 1
+                            after_fn = check_m.removeprefix("pub ").removeprefix("fn ")
+                            m_name = _leading_ident(after_fn)
+                            sig_lines = [_strip_line_comment(m_raw.strip())]
+                            m_depth = _brace_delta(m_raw)
+                            line_no += 1
+                            # Collect multi-line method signature until `{` or `;`
+                            for _ in range(64):
+                                if "{" in sig_lines[-1] or sig_lines[-1].endswith(";") or line_no >= n:
+                                    break
+                                s_raw = lines[line_no]
+                                sig_lines.append("    " + _strip_line_comment(s_raw.strip()))
+                                m_depth += _brace_delta(s_raw)
+                                line_no += 1
+                            # Skip method body until we return to impl block depth 1
+                            for _ in range(_MAX_SCAN_LINES):
+                                if m_depth <= 0 or line_no >= n:
+                                    break
+                                m_depth += _brace_delta(lines[line_no])
+                                line_no += 1
+                            depth += m_depth
+                            if not m_name.startswith("raw_") and not m_name.startswith("vesper_builtin_"):
+                                clean_sig = "\n".join(sig_lines).partition("{")[0].rstrip()
+                                if m_attrs:
+                                    clean_sig = "\n".join(m_attrs) + "\n" + clean_sig
+                                methods.append(struct(
+                                    name = m_name,
+                                    sig = clean_sig,
+                                    receiver = _receiver_badge(clean_sig),
+                                    effs = _extract_eff_badges(clean_sig),
+                                    docs = list(m_docs),
+                                    verify = list(m_verify),
+                                    line = m_line,
+                                    file = rel_repo_path,
+                                ))
+                            m_docs = []
+                            m_verify = []
+                            m_attrs = []
+                            continue
+                    depth += _brace_delta(m_raw)
+                    line_no += 1
+
+            if methods or (is_empty_brace and parsed_impl.trait_ref):
+                impls.append(struct(
+                    header = parsed_impl.header,
+                    trait_ref = parsed_impl.trait_ref,
+                    self_ty = parsed_impl.self_ty,
+                    base_type = parsed_impl.base_type,
+                    methods = methods,
+                    docs = list(doc_buf),
+                    line = start_line,
+                    file = rel_repo_path,
+                    module = module_name,
+                ))
+            doc_buf = []
+            verify_buf = []
+            attr_buf = []
+            continue
+
+        # Top-level declaration: check inline leading attributes like `@fip pub fn` or `@derive(...)`
+        work = stripped
+        inline_attrs = list(attr_buf)
+        for pfx in ["@fip ", "@realtime ", "@must_inspect ", "@trusted ", "@proof "]:
+            if work.startswith(pfx):
+                inline_attrs.append(pfx.strip())
+                work = work[len(pfx):].lstrip()
+
+        is_pub = work.startswith("pub ")
+        if is_pub or is_prelude:
+            decl_body = work[4:].lstrip() if is_pub else work
+            meta = _parse_item_header(decl_body)
+            if meta and meta.name and not meta.name.startswith("vesper_builtin_") and not meta.name.startswith("raw_"):
+                start_line = line_no + 1
+                head_lines = [_strip_line_comment(raw.rstrip())]
+                depth = _brace_delta(raw)
+                has_open_brace = "{" in head_lines[0]
+                has_semi = head_lines[0].rstrip().endswith(";")
+                line_no += 1
+
+                # Advance until `{` or `;` to finish the signature header
+                for _ in range(128):
+                    if has_open_brace or has_semi or line_no >= n:
+                        break
+                    h_raw = lines[line_no]
+                    h_clean = _strip_line_comment(h_raw.rstrip())
+                    head_lines.append(h_clean)
+                    depth += _brace_delta(h_raw)
+                    if "{" in h_clean:
+                        has_open_brace = True
+                    if h_clean.rstrip().endswith(";"):
+                        has_semi = True
+                    line_no += 1
+
+                # Collect body lines inside `{ ... }` when needed (structs, enums, traits, effects, sugar, models)
+                body_lines = []
+                if has_open_brace and depth > 0:
+                    for _ in range(_MAX_SCAN_LINES):
+                        if line_no >= n or depth <= 0:
+                            break
+                        b_raw = lines[line_no]
+                        depth += _brace_delta(b_raw)
+                        if depth > 0:
+                            body_lines.append(b_raw.rstrip())
+                        line_no += 1
+
+                # Build clean display signature by kind
+                sig_text = ""
+                if meta.kind == "fn":
+                    joined_head = "\n".join(head_lines)
+                    sig_text = joined_head.partition("{")[0].rstrip()
+                elif meta.kind in ["const", "type", "reexport"]:
+                    sig_text = "\n".join(head_lines).strip()
+                elif meta.kind == "sugar":
+                    sig_text = _extract_sugar_signature(head_lines, body_lines)
+                elif meta.kind == "struct" and meta.extra != "quotient":
+                    sig_text = _format_struct_signature(head_lines, body_lines, is_prelude, meta.mode == "copy")
+                elif meta.kind in ["enum", "trait", "effect"]:
+                    if not body_lines:
+                        sig_text = "\n".join(head_lines).strip()
+                    else:
+                        clean_body = []
+                        for bl in body_lines:
+                            bs = bl.strip()
+                            if not bs:
+                                continue
+                            if bs.startswith("//"):
+                                cl = _clean_doc_line(bs)
+                                if cl:
+                                    clean_body.append("    " + cl)
+                            elif meta.kind == "trait" and bs.endswith("{"):
+                                clean_body.append("    " + bs.partition("{")[0].rstrip() + ";")
+                            else:
+                                clean_body.append("    " + _strip_line_comment(bs))
+                        h_prefix = "\n".join(head_lines).rstrip()
+                        if not h_prefix.endswith("{"):
+                            h_prefix += " {"
+                        sig_text = h_prefix + "\n" + "\n".join(clean_body) + "\n}"
+                else:
+                    # model or quotient: show header + method signatures
+                    sig_methods = []
+                    for bl in body_lines:
+                        bs = bl.strip()
+                        if bs.startswith("fn ") or bs.startswith("pub fn ") or bs.startswith("@respects "):
+                            sig_methods.append("    " + bs.partition("{")[0].rstrip() + ";")
+                    h_prefix = "\n".join(head_lines).partition("{")[0].rstrip()
+                    if sig_methods:
+                        sig_text = h_prefix + " {\n" + "\n".join(sig_methods) + "\n}"
+                    else:
+                        sig_text = h_prefix
+
+                if attr_buf:
+                    sig_text = "\n".join(attr_buf) + "\n" + sig_text
+
+                items.append(struct(
+                    kind = meta.kind,
+                    name = meta.name,
+                    mode = meta.mode,
+                    extra = meta.extra,
+                    attrs = inline_attrs,
+                    sig = sig_text,
+                    effs = _extract_eff_badges(sig_text) if meta.kind == "fn" else [],
+                    docs = list(doc_buf),
+                    verify = list(verify_buf),
+                    line = start_line,
+                    file = rel_repo_path,
+                    module = module_name,
+                ))
+                doc_buf = []
+                verify_buf = []
+                attr_buf = []
+                continue
+
+        # Any non-public item: skip balanced braces so internal functions/structs don't leak or desync depth!
+        depth = _brace_delta(raw)
+        line_no += 1
+        if depth > 0:
+            for _ in range(_MAX_SCAN_LINES):
+                if line_no >= n or depth <= 0:
+                    break
+                depth += _brace_delta(lines[line_no])
+                line_no += 1
+        doc_buf = []
+        verify_buf = []
+        attr_buf = []
+
+    return struct(
+        name = module_name,
+        file = rel_repo_path,
+        docs = module_docs,
+        items = items,
+        impls = impls,
+    )
+
+def _discover_ves_files(fs, base_dir):
+    """Sorted relative `.ves` paths under `base_dir` without recursion or `while`."""
+    if not fs.exists(base_dir):
+        return []
+    found = []
+    pending = [""]
+    for _ in range(_MAX_DIR_WALK):
+        if not pending:
+            break
+        prefix = pending.pop()
+        cur = base_dir if not prefix else base_dir + "/" + prefix.removesuffix("/")
+        for entry in fs.read_dir(cur):
+            bname = entry.path.replace("\\", "/").rsplit("/", 1)[-1]
+            if bname.startswith("."):
+                continue
+            rel = prefix + bname
+            if entry.is_dir:
+                pending.append(rel + "/")
+            elif entry.is_file and bname.endswith(".ves") and bname != "stress_tests.ves":
+                found.append(rel)
+    return sorted(found)
+
+def _unique_id(used, candidate):
+    clean = []
+    for ch in candidate.elems():
+        if ch.isalnum() or ch in ["-", "_"]:
+            clean.append(ch)
+        else:
+            clean.append("-")
+    base = "".join(clean).strip("-") or "item"
+    if base not in used:
+        used[base] = 1
+        return base
+    for step in range(2, 1024):
+        actual = "%s-%d" % (base, step)
+        if actual not in used:
+            used[actual] = 1
+            return actual
+    fail("Too many duplicate anchors for " + base)
+
+def _first_sentence(doc_lines, fallback = ""):
+    chunks = []
+    for line in doc_lines:
+        s = line.strip()
+        if not s:
+            if chunks:
+                break
+            continue
+        if s.startswith("- ") or s.startswith(_CODE_INDENT):
+            if chunks:
+                break
+            continue
+        chunks.append(s)
+        if ". " in s or s.endswith("."):
+            break
+    joined = " ".join(chunks).strip()
+    if not joined:
+        return fallback
+    if len(joined) > _SUMMARY_CHARS:
+        trimmed = joined[:_SUMMARY_CHARS - 1].rstrip()
+        if trimmed.count("`") % 2 == 1:
+            trimmed = trimmed.rpartition("`")[0].rstrip()
+        return trimmed + "…"
+    return joined
+
+def _render_inline_text(raw, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix):
+    """Render inline prose with backtick `code` spans linked to local item, std symbol, glossary, or `current_anchor`."""
+    parts = raw.split("`")
+    if len(parts) == 1:
+        return _escape_html(raw)
+    out = []
+    for i in range(len(parts)):
+        seg = parts[i]
+        if i % 2 == 0:
+            out.append(_escape_html(seg))
+        else:
+            code_val = seg.strip()
+            if not code_val:
+                continue
+            if code_val.removeprefix("-").isdigit():
+                out.append("<code>%s</code>" % _escape_html(code_val))
+                continue
+            lookup_key = code_val.partition("[")[0].partition("(")[0].partition("::")[0].strip()
+            target = ""
+            if code_val in local_symbols:
+                target = "#" + local_symbols[code_val]
+            elif lookup_key in local_symbols:
+                target = "#" + local_symbols[lookup_key]
+            elif code_val in global_symbols:
+                target = global_symbols[code_val]
+            elif lookup_key in global_symbols:
+                target = global_symbols[lookup_key]
+            elif vocab_names and code_val in vocab_names:
+                target = "%sglossary.html#%s" % (glossary_prefix, vocab_names[code_val])
+            elif vocab_names and lookup_key in vocab_names:
+                target = "%sglossary.html#%s" % (glossary_prefix, vocab_names[lookup_key])
+            else:
+                target = "#" + current_anchor
+            out.append('<a href="%s"><code>%s</code></a>' % (_escape_html(target), _escape_html(code_val)))
+    return "".join(out)
+
+def _render_doc_block(doc_lines, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix):
+    if not doc_lines:
+        return ""
+    blocks = []
+    para = []
+    bullets = []
+    code_lines = []
+
+    def flush_all():
+        if para:
+            text = " ".join(para).strip()
+            if text:
+                blocks.append("<p>%s</p>" % _render_inline_text(text, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix))
+            para.clear()
+        if bullets:
+            lis = "".join(["<li>%s</li>" % _render_inline_text(b, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix) for b in bullets])
+            blocks.append("<ul>%s</ul>" % lis)
+            bullets.clear()
+        if code_lines:
+            blocks.append('<pre class="api-doc-code"><code>%s</code></pre>' % _escape_html("\n".join(code_lines)))
+            code_lines.clear()
+
+    for line in doc_lines:
+        if line.startswith(_CODE_INDENT) and not bullets:
+            if para:
+                flush_all()
+            code_lines.append(line[len(_CODE_INDENT):])
+            continue
+        if code_lines:
+            flush_all()
+        stripped = line.strip()
+        if not stripped:
+            flush_all()
+            continue
+        if stripped.startswith("- "):
+            if para:
+                flush_all()
+            bullets.append(stripped[2:].strip())
+        elif bullets and line.startswith("  "):
+            bullets[-1] = bullets[-1] + " " + stripped
+        else:
+            if bullets:
+                flush_all()
+            para.append(stripped)
+    flush_all()
+    if not blocks:
+        return ""
+    return '<div class="api-doc">%s</div>' % "".join(blocks)
+
+def _render_badges(item):
+    badges = []
+    if item.mode and item.kind in ["struct", "enum"]:
+        badges.append('<span class="api-badge api-mode-%s">%s</span>' % (_escape_html(item.mode), _escape_html(item.mode)))
+    elif item.kind == "effect":
+        lbl = "linear effect" if item.mode == "linear" else ("effect alias" if item.mode == "alias" else "effect")
+        badges.append('<span class="api-badge api-mode-%s">%s</span>' % ("linear" if item.mode == "linear" else "affine", lbl))
+    elif item.kind == "sugar" and item.mode:
+        badges.append('<span class="api-badge api-mode-sugar">%s</span>' % _escape_html(item.mode))
+    elif item.kind == "fn" and item.mode:
+        badges.append('<span class="api-badge api-mode-sugar">%s</span>' % _escape_html(item.mode))
+    if item.extra:
+        badges.append('<span class="api-badge api-mode-extra">%s</span>' % _escape_html(item.extra))
+    for attr in item.attrs:
+        short = attr.partition("(")[0]
+        badges.append('<span class="api-badge api-attr">%s</span>' % _escape_html(short))
+    if item.kind == "fn":
+        if item.effs:
+            for ef in item.effs:
+                badges.append('<span class="api-badge api-eff">eff [%s]</span>' % _escape_html(ef))
+        else:
+            badges.append('<span class="api-badge api-pure">pure</span>')
+    return "".join(badges)
+
+def _render_verify_box(verify_clauses):
+    if not verify_clauses:
+        return ""
+    rows = "".join(['<pre class="api-verify-line"><code>%s</code></pre>' % _escape_html(c) for c in verify_clauses])
+    return '<div class="api-verify"><span class="api-verify-title">Verified contract</span>%s</div>' % rows
+
+def _load_all_packages(fs, root):
+    packages = []
+
+    # 1. Built-in compiler preludes (`std/prelude.html`)
+    prelude_mods = []
+    core_traits_rel = "packages/vesper-std/core/preludes/builtin_traits.ves"
+    if fs.exists(root + "/" + core_traits_rel):
+        prelude_mods.append(parse_vesper_module(
+            fs.read_to_string(root + "/" + core_traits_rel),
+            "builtin_traits",
+            core_traits_rel,
+            True,
+        ))
+    prelude_dir = root + "/packages/vesper-preludes/preludes"
+    for rel in _discover_ves_files(fs, prelude_dir):
+        mod_name = rel.removesuffix(".ves").replace("/", "::")
+        repo_rel = "packages/vesper-preludes/preludes/" + rel
+        prelude_mods.append(parse_vesper_module(
+            fs.read_to_string(prelude_dir + "/" + rel),
+            mod_name,
+            repo_rel,
+            True,
+        ))
+    packages.append(struct(
+        slug = "prelude",
+        full_name = "vesper::prelude",
+        short_name = "prelude",
+        version = "2026",
+        caps = [],
+        vsys = [],
+        deps = [],
+        repo_path = "packages/vesper-preludes/preludes",
+        summary = _PACKAGE_SUMMARIES["prelude"],
+        modules = prelude_mods,
+    ))
+
+    # 2. All 25 `@vesper-std/<pkg>` packages
+    std_root = root + "/packages/vesper-std"
+    pkg_names = []
+    for entry in fs.read_dir(std_root):
+        bname = entry.path.replace("\\", "/").rsplit("/", 1)[-1]
+        if entry.is_dir and not bname.startswith(".") and bname != "tests":
+            if fs.exists(std_root + "/" + bname + "/Loom.toml"):
+                pkg_names.append(bname)
+    for slug in sorted(pkg_names):
+        pkg_dir = std_root + "/" + slug
+        loom_path = pkg_dir + "/Loom.toml"
+        loom_text = fs.read_to_string(loom_path)
+        manifest = read_loom_manifest(loom_text, loom_path)
+        caps = _read_capability_ceiling(loom_text)
+        ver = _read_version(loom_text)
+        mods = []
+        src_dir = pkg_dir + "/src"
+        for rel in _discover_ves_files(fs, src_dir):
+            mod_name = "root" if rel == "lib.ves" else rel.removesuffix(".ves").replace("/", "::")
+            repo_rel = "packages/vesper-std/%s/src/%s" % (slug, rel)
+            mods.append(parse_vesper_module(
+                fs.read_to_string(src_dir + "/" + rel),
+                mod_name,
+                repo_rel,
+                False,
+            ))
+        # Sort `root` (`lib.ves`) first, then submodules alphabetically
+        ordered_mods = [m for m in mods if m.name == "root"] + [m for m in mods if m.name != "root"]
+        dep_slugs = []
+        for dep_name in sorted(manifest.deps.keys()):
+            if dep_name.startswith("@vesper-std/"):
+                dep_slugs.append(dep_name.removeprefix("@vesper-std/"))
+        packages.append(struct(
+            slug = slug,
+            full_name = manifest.name or ("@vesper-std/" + slug),
+            short_name = slug,
+            version = ver,
+            caps = caps,
+            vsys = manifest.vsys,
+            deps = dep_slugs,
+            repo_path = "packages/vesper-std/" + slug,
+            summary = _PACKAGE_SUMMARIES.get(slug, "Vesper standard library package."),
+            modules = ordered_mods,
+        ))
+    return packages
+
+def _render_cap_pills(caps, anchor):
+    if not caps:
+        return '<span class="api-cap api-cap-pure">pure []</span>'
+    out = []
+    for c in caps:
+        cls = "api-cap-ffi" if "Ffi[" in c else "api-cap"
+        out.append('<a class="%s" href="#%s"><code>%s</code></a>' % (cls, anchor, _escape_html(c)))
+    return "".join(out)
+
+def build_std_api(fs, root, template, vocab):
+    """Build `std.html`, `std/<pkg>.html`, `std/api-index.json`, and search topics."""
+    github_base = _between(template, 'data-icon="github" href="', '"').rstrip("/")
+    blob_base = github_base + "/blob/main/"
+    tree_base = github_base + "/tree/main/"
+
+    packages = _load_all_packages(fs, root)
+    pkg_by_slug = {p.slug: p for p in packages}
+
+    # Pass 1: Assign deterministic unique HTML anchor IDs for every item and method in every package,
+    # and populate global cross-crate symbol maps!
+    pkg_anchors = {}
+    pkg_local_map = {}
+    global_from_std_dir = {}
+    global_from_root = {}
+
+    for pkg in packages:
+        used = {
+            "topics": 1,
+            "main": 1,
+            "search": 1,
+            "api-search": 1,
+            "copy-status": 1,
+            "summary": 1,
+            "overview": 1,
+            "modules": 1,
+            "structs": 1,
+            "enums": 1,
+            "traits": 1,
+            "models": 1,
+            "effects": 1,
+            "sugar": 1,
+            "functions": 1,
+            "constants": 1,
+            "types": 1,
+            "reexports": 1,
+            "builtin-impls": 1,
+        }
+        anchors = {}
+        local_map = {}
+        for mod in pkg.modules:
+            mod_id = _unique_id(used, "mod-" + mod.name.replace("::", "-"))
+            anchors[("mod", mod.name)] = mod_id
+            if mod.name != "root":
+                local_map[mod.name] = mod_id
+            for idx in range(len(mod.items)):
+                it = mod.items[idx]
+                prefix = it.kind if it.kind != "reexport" else "use"
+                mod_part = "" if mod.name == "root" else (mod.name.replace("::", "-") + "-")
+                aid = _unique_id(used, "%s-%s%s" % (prefix, mod_part, it.name))
+                anchors[("item", mod.name, idx)] = aid
+                if it.name not in local_map or it.kind in ["struct", "enum", "trait", "effect"]:
+                    local_map[it.name] = aid
+                if it.kind in ["struct", "enum", "trait", "effect", "sugar"] or it.name not in global_from_std_dir:
+                    global_from_std_dir[it.name] = "%s.html#%s" % (pkg.slug, aid)
+                    global_from_root[it.name] = "%s%s.html#%s" % (STD_DIR, pkg.slug, aid)
+            for i_idx in range(len(mod.impls)):
+                imp = mod.impls[i_idx]
+                imp_id = _unique_id(used, "impl-%s-%s" % (imp.base_type or "type", imp.trait_ref or "inherent"))
+                anchors[("impl", mod.name, i_idx)] = imp_id
+                for m_idx in range(len(imp.methods)):
+                    m = imp.methods[m_idx]
+                    mid = _unique_id(used, "method-%s-%s" % (imp.base_type or "type", m.name))
+                    anchors[("method", mod.name, i_idx, m_idx)] = mid
+                    qualified = "%s::%s" % (imp.base_type, m.name)
+                    local_map[qualified] = mid
+                    if m.name not in local_map:
+                        local_map[m.name] = mid
+        pkg_anchors[pkg.slug] = anchors
+        pkg_local_map[pkg.slug] = local_map
+
+    # Pass 2: Render each `std/<pkg>.html` article + collect `api-index.json` records & `search.json` entries!
+    articles_by_page = {}
+    api_records = []
+    search_topics = []
+    pkg_counts = {}
+
+    for pkg in packages:
+        page_path = STD_DIR + pkg.slug + ".html"
+        anchors = pkg_anchors[pkg.slug]
+        local_map = pkg_local_map[pkg.slug]
+
+        # Group items by kind and attach `impl` blocks to local structs/enums
+        by_kind = {k: [] for k in _KIND_ORDER}
+        type_keys = {}
+        for mod in pkg.modules:
+            for idx in range(len(mod.items)):
+                it = mod.items[idx]
+                aid = anchors[("item", mod.name, idx)]
+                entry = struct(item = it, id = aid, mod = mod)
+                by_kind[it.kind].append(entry)
+                if it.kind in ["struct", "enum"] and it.name not in type_keys:
+                    type_keys[it.name] = []
+
+        foreign_impls = []
+        method_total = 0
+        for mod in pkg.modules:
+            for i_idx in range(len(mod.impls)):
+                imp = mod.impls[i_idx]
+                imp_id = anchors[("impl", mod.name, i_idx)]
+                m_entries = []
+                for m_idx in range(len(imp.methods)):
+                    m = imp.methods[m_idx]
+                    mid = anchors[("method", mod.name, i_idx, m_idx)]
+                    m_entries.append(struct(method = m, id = mid))
+                    method_total += 1
+                    m_summary = _first_sentence(m.docs, "Method on %s." % imp.self_ty)
+                    qual_title = "%s::%s" % (imp.base_type, m.name)
+                    api_records.append({
+                        "name": qual_title,
+                        "pkg": pkg.full_name,
+                        "slug": pkg.slug,
+                        "mod": mod.name,
+                        "kind": "method",
+                        "mode": m.receiver,
+                        "sig": " ".join([s.strip() for s in m.sig.split("\n")]),
+                        "eff": ", ".join(m.effs) if m.effs else "pure",
+                        "doc": m_summary.replace("`", ""),
+                        "url": "%s.html#%s" % (pkg.slug, mid),
+                    })
+                wrapped_imp = struct(imp = imp, id = imp_id, methods = m_entries)
+                if imp.base_type in type_keys:
+                    type_keys[imp.base_type].append(wrapped_imp)
+                else:
+                    foreign_impls.append(wrapped_imp)
+
+        counts = {k: len(by_kind[k]) for k in _KIND_ORDER}
+        counts["method"] = method_total
+        pkg_counts[pkg.slug] = counts
+
+        # Build crate switcher pills / breadcrumbs + metadata header
+        parts = []
+        parts.append('<div class="api-breadcrumbs"><a href="../%s">Std API</a> <span>/</span> <strong>%s</strong> <span class="api-ver">v%s</span><a class="api-src" href="%s">package src</a></div>' % (
+            STD_INDEX_PAGE,
+            _escape_html(pkg.full_name),
+            _escape_html(pkg.version),
+            _escape_html(tree_base + pkg.repo_path),
+        ))
+        parts.append("<h1>%s</h1>" % _escape_html(pkg.full_name))
+        parts.append('<p class="lead">%s</p>' % _escape_html(pkg.summary))
+
+        # Package metadata bar: capability ceiling, .vsys, dependencies, sibling quick-jump
+        meta_rows = []
+        meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">Capability ceiling</span><div class="api-cap-list">%s</div></div>' % _render_cap_pills(pkg.caps, "overview"))
+        if pkg.vsys:
+            vsys_links = ", ".join(['<a href="%s"><code>%s</code></a>' % (_escape_html(tree_base + pkg.repo_path), _escape_html(v)) for v in pkg.vsys])
+            meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">System ABI (.vsys)</span><div>%s</div></div>' % vsys_links)
+        if pkg.deps:
+            dep_links = " ".join(['<a class="api-dep-chip" href="%s.html"><code>@vesper-std/%s</code></a>' % (_escape_html(d), _escape_html(d)) for d in pkg.deps if d in pkg_by_slug])
+            if dep_links:
+                meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">Dependencies</span><div class="api-cap-list">%s</div></div>' % dep_links)
+        parts.append('<div class="api-meta-card" id="overview">%s</div>' % "".join(meta_rows))
+
+        # Render root module overview docs (`src/lib.ves`) when present
+        for mod in pkg.modules:
+            if mod.name == "root" and mod.docs:
+                parts.append(_render_doc_block(mod.docs, "overview", local_map, global_from_std_dir, vocab.names, "../"))
+
+        # Interactive in-package filter bar & kind pills
+        pills = ['<button type="button" class="api-pill" data-kind-filter="all" aria-pressed="true">All</button>']
+        for k in ["struct", "enum", "trait", "model", "effect", "sugar", "fn", "const", "type"]:
+            if counts[k] > 0:
+                label_title, badge_short = _KIND_LABELS[k]
+                pills.append('<button type="button" class="api-pill" data-kind-filter="%s" aria-pressed="false">%s <span>%d</span></button>' % (k, label_title.split(" ")[0], counts[k]))
+        parts.append(
+            '<div class="api-filter-box" data-api-page-filter>' +
+            '<input type="search" class="api-filter-input" placeholder="Filter items in %s by name, type, mode (linear, inout, sink), or eff [...] (press /)" aria-label="Filter items in package">' % _escape_html(pkg.full_name) +
+            '<div class="api-pills">%s</div>' % "".join(pills) +
+            '<p class="api-filter-empty" hidden>No matching items in this package.</p>' +
+            '</div>'
+        )
+
+        # Submodules summary table (if >1 module or non-root module)
+        submods = [m for m in pkg.modules if m.name != "root"]
+        if submods:
+            mod_rows = []
+            for m in submods:
+                mid = anchors[("mod", m.name)]
+                msum = _first_sentence(m.docs, "%d public declarations in %s." % (len(m.items), m.file.rsplit("/", 1)[-1]))
+                mod_rows.append(
+                    '<div class="api-summary-row" id="%s" data-api-entry data-kind="mod" data-search="%s">' % (mid, _escape_html((m.name + " " + msum).lower())) +
+                    '<div class="api-summary-name"><span class="api-kind api-kind-mod">mod</span><a href="%s"><code>%s</code></a></div>' % (_escape_html(blob_base + m.file), _escape_html(m.name)) +
+                    '<div class="api-summary-desc">%s</div></div>' % _render_inline_text(msum, mid, local_map, global_from_std_dir, vocab.names, "../")
+                )
+            parts.append('<h2 id="modules">Modules</h2><div class="api-summary-table">%s</div>' % "".join(mod_rows))
+
+        # Rustdoc Summary Tables + Detailed Sections per item kind!
+        # First emit compact jump summary tables for fast top-level scanning, then full item cards!
+        summary_groups = []
+        for k in _KIND_ORDER:
+            entries = by_kind[k]
+            if not entries:
+                continue
+            _, short_k = _KIND_LABELS[k]
+            for entry in entries:
+                it = entry.item
+                qual = it.name if entry.mod.name == "root" or it.kind == "reexport" else "%s::%s" % (entry.mod.name, it.name)
+                isum = _first_sentence(it.docs, "%s in %s." % (short_k.capitalize(), pkg.full_name))
+                summary_groups.append(
+                    '<div class="api-summary-row" data-api-entry data-kind="%s" data-search="%s">' % (
+                        _escape_html(it.kind),
+                        _escape_html((qual + " " + it.mode + " " + " ".join(it.effs) + " " + isum).lower()),
+                    ) +
+                    '<div class="api-summary-name"><span class="api-kind api-kind-%s">%s</span><a href="#%s"><code>%s</code></a>%s</div>' % (
+                        _escape_html(it.kind),
+                        _escape_html(short_k),
+                        _escape_html(entry.id),
+                        _escape_html(qual),
+                        _render_badges(it),
+                    ) +
+                    '<div class="api-summary-desc">%s</div></div>' % _render_inline_text(isum, entry.id, local_map, global_from_std_dir, vocab.names, "../")
+                )
+        if summary_groups:
+            parts.append('<h2 id="summary">Package Index</h2><div class="api-summary-table">%s</div>' % "".join(summary_groups))
+
+        # Full Detailed Sections by Kind
+        section_ids = {
+            "struct": "structs",
+            "enum": "enums",
+            "trait": "traits",
+            "model": "models",
+            "effect": "effects",
+            "sugar": "sugar",
+            "fn": "functions",
+            "const": "constants",
+            "type": "types",
+            "reexport": "reexports",
+        }
+
+        page_topic_names = []
+        for k in _KIND_ORDER:
+            entries = by_kind[k]
+            if not entries:
+                continue
+            sec_title, short_k = _KIND_LABELS[k]
+            sec_id = section_ids[k]
+            cards = []
+            for entry in entries:
+                it = entry.item
+                qual = it.name if entry.mod.name == "root" or it.kind == "reexport" else "%s::%s" % (entry.mod.name, it.name)
+                page_topic_names.append(qual)
+                src_href = "%s%s#L%d" % (blob_base, it.file, it.line)
+                flat_sig = " ".join([s.strip() for s in it.sig.split("\n")])
+                isum = _first_sentence(it.docs, "%s in %s." % (sec_title[:-1] if sec_title.endswith("s") else sec_title, pkg.full_name))
+
+                # Record in `std/api-index.json` and global `search.json`!
+                if it.kind != "reexport":
+                    api_records.append({
+                        "name": qual,
+                        "pkg": pkg.full_name,
+                        "slug": pkg.slug,
+                        "mod": entry.mod.name,
+                        "kind": it.kind,
+                        "mode": it.mode,
+                        "sig": flat_sig,
+                        "eff": ", ".join(it.effs) if it.effs else ("pure" if it.kind == "fn" else ""),
+                        "doc": isum.replace("`", ""),
+                        "url": "%s.html#%s" % (pkg.slug, entry.id),
+                    })
+                    if it.kind in ["struct", "enum", "trait", "model", "effect", "sugar", "fn"]:
+                        search_topics.append({
+                            "title": "%s (%s)" % (qual, pkg.full_name),
+                            "section": "Std API · " + pkg.full_name,
+                            "text": (isum.replace("`", "") + " " + flat_sig)[:_SEARCH_TEXT_CAP],
+                            "url": "%s#%s" % (page_path, entry.id),
+                            "aliases": [it.name, qual],
+                        })
+
+                # Attached impl blocks for structs and enums!
+                attached_html = ""
+                if it.kind in ["struct", "enum"] and it.name in type_keys and type_keys[it.name]:
+                    impl_blocks = []
+                    for w_imp in type_keys[it.name]:
+                        imp = w_imp.imp
+                        imp_src = "%s%s#L%d" % (blob_base, imp.file, imp.line)
+                        if not w_imp.methods:
+                            impl_blocks.append(
+                                '<div class="api-impl-empty" id="%s"><span class="api-kind api-kind-trait">impl</span><a href="#%s"><code>%s</code></a><a class="api-src" href="%s">[src]</a></div>' % (
+                                    w_imp.id,
+                                    w_imp.id,
+                                    _escape_html(imp.header),
+                                    _escape_html(imp_src),
+                                )
+                            )
+                        else:
+                            m_cards = []
+                            for wm in w_imp.methods:
+                                m = wm.method
+                                m_src = "%s%s#L%d" % (blob_base, m.file, m.line)
+                                m_eff = "".join(['<span class="api-badge api-eff">eff [%s]</span>' % _escape_html(ef) for ef in m.effs]) if m.effs else '<span class="api-badge api-pure">pure</span>'
+                                m_cards.append(
+                                    '<div class="api-method" id="%s" data-api-entry data-kind="fn" data-search="%s">' % (
+                                        wm.id,
+                                        _escape_html((it.name + " " + m.name + " " + m.sig + " " + " ".join(m.docs)).lower()),
+                                    ) +
+                                    '<div class="api-method-head"><a class="api-anchor" href="#%s"><code>%s</code></a><span class="api-badge api-recv">%s</span>%s<a class="api-src" href="%s">[src]</a></div>' % (
+                                        wm.id,
+                                        _escape_html(m.name),
+                                        _escape_html(m.receiver),
+                                        m_eff,
+                                        _escape_html(m_src),
+                                    ) +
+                                    '<pre class="api-sig"><code>%s</code></pre>' % _escape_html(m.sig) +
+                                    _render_verify_box(m.verify) +
+                                    _render_doc_block(m.docs, wm.id, local_map, global_from_std_dir, vocab.names, "../") +
+                                    '</div>'
+                                )
+                            impl_label = "Trait Implementation" if imp.trait_ref else "Implementations"
+                            impl_blocks.append(
+                                '<details class="api-impl-group" id="%s" open>' % w_imp.id +
+                                '<summary><span class="api-impl-tag">%s</span><a class="api-impl-anchor" href="#%s"><code>%s</code></a><a class="api-src" href="%s">[src]</a></summary>' % (
+                                    impl_label,
+                                    w_imp.id,
+                                    _escape_html(imp.header),
+                                    _escape_html(imp_src),
+                                ) +
+                                '<div class="api-methods">%s</div></details>' % "".join(m_cards)
+                            )
+                    # Clear so duplicate struct names in platform submodules don't render impls twice
+                    type_keys[it.name] = []
+                    attached_html = '<div class="api-impls">%s</div>' % "".join(impl_blocks)
+
+                search_blob = (qual + " " + it.kind + " " + it.mode + " " + flat_sig + " " + " ".join(it.docs)).lower()
+                cards.append(
+                    '<section class="api-item" id="%s" data-api-entry data-kind="%s" data-search="%s">' % (
+                        _escape_html(entry.id),
+                        _escape_html(it.kind),
+                        _escape_html(search_blob),
+                    ) +
+                    '<div class="api-item-head">' +
+                    '<span class="api-kind api-kind-%s">%s</span>' % (_escape_html(it.kind), _escape_html(short_k)) +
+                    '<a class="api-item-title" href="#%s"><code>%s</code></a>' % (_escape_html(entry.id), _escape_html(qual)) +
+                    _render_badges(it) +
+                    '<a class="api-src" href="%s">[src]</a>' % _escape_html(src_href) +
+                    '</div>' +
+                    '<pre class="api-sig"><code>%s</code></pre>' % _escape_html(it.sig) +
+                    _render_verify_box(it.verify) +
+                    _render_doc_block(it.docs, entry.id, local_map, global_from_std_dir, vocab.names, "../") +
+                    attached_html +
+                    '</section>'
+                )
+            parts.append('<h2 id="%s" data-api-section="%s">%s</h2>%s' % (sec_id, k, sec_title, "".join(cards)))
+
+        # Implementations on Built-in / External Types (e.g., `impl Option[T]`, `impl Str`, `impl String`, `impl (T0, T1)`)
+        if foreign_impls:
+            f_cards = []
+            for w_imp in foreign_impls:
+                imp = w_imp.imp
+                imp_src = "%s%s#L%d" % (blob_base, imp.file, imp.line)
+                m_cards = []
+                for wm in w_imp.methods:
+                    m = wm.method
+                    m_src = "%s%s#L%d" % (blob_base, m.file, m.line)
+                    m_eff = "".join(['<span class="api-badge api-eff">eff [%s]</span>' % _escape_html(ef) for ef in m.effs]) if m.effs else '<span class="api-badge api-pure">pure</span>'
+                    m_cards.append(
+                        '<div class="api-method" id="%s" data-api-entry data-kind="fn" data-search="%s">' % (
+                            wm.id,
+                            _escape_html((imp.self_ty + " " + m.name + " " + m.sig + " " + " ".join(m.docs)).lower()),
+                        ) +
+                        '<div class="api-method-head"><a class="api-anchor" href="#%s"><code>%s</code></a><span class="api-badge api-recv">%s</span>%s<a class="api-src" href="%s">[src]</a></div>' % (
+                            wm.id,
+                            _escape_html(m.name),
+                            _escape_html(m.receiver),
+                            m_eff,
+                            _escape_html(m_src),
+                        ) +
+                        '<pre class="api-sig"><code>%s</code></pre>' % _escape_html(m.sig) +
+                        _render_verify_box(m.verify) +
+                        _render_doc_block(m.docs, wm.id, local_map, global_from_std_dir, vocab.names, "../") +
+                        '</div>'
+                    )
+                f_cards.append(
+                    '<section class="api-item" id="%s" data-api-entry data-kind="fn" data-search="%s">' % (
+                        w_imp.id,
+                        _escape_html((imp.header + " " + " ".join([wm.method.name for wm in w_imp.methods])).lower()),
+                    ) +
+                    '<div class="api-item-head"><span class="api-kind api-kind-trait">impl</span><a class="api-item-title" href="#%s"><code>%s</code></a><a class="api-src" href="%s">[src]</a></div>' % (
+                        w_imp.id,
+                        _escape_html(imp.header),
+                        _escape_html(imp_src),
+                    ) +
+                    _render_doc_block(imp.docs, w_imp.id, local_map, global_from_std_dir, vocab.names, "../") +
+                    '<div class="api-methods">%s</div></section>' % "".join(m_cards)
+                )
+            parts.append('<h2 id="builtin-impls">Built-in Type Implementations</h2>%s' % "".join(f_cards))
+
+        articles_by_page[page_path] = "\n".join(parts)
+        search_topics.append({
+            "title": pkg.full_name,
+            "section": "Std API package",
+            "text": pkg.summary + " " + " ".join(page_topic_names[:32]),
+            "url": page_path,
+            "aliases": [pkg.slug, pkg.full_name],
+        })
+
+    # Pass 3: Render the master `std.html` Standard Library API Portal!
+    total_pkgs = len(packages)
+    total_items = len(api_records)
+    portal = []
+    portal.append("<h1>Standard library API reference</h1>")
+    portal.append('<p class="lead">Browse checked public types, traits, algebraic effects, hygienic <a href="glossary.html#sugar"><code>sugar</code></a> declarations, capability ceilings, and method signatures across Vesper’s built-in prelude and all %d <a href="%s"><code>@vesper-std</code></a> packages (%d indexed items).</p>' % (
+        total_pkgs - 1,
+        _escape_html(tree_base + "packages/vesper-std"),
+        total_items,
+    ))
+
+    # Instant cross-crate Rustdoc search & signature filter widget
+    portal.append(
+        '<div class="api-portal-search" id="api-search" data-api-global-search data-index-url="%s">' % API_INDEX_JSON +
+        '<div class="api-search-row">' +
+        '<input type="search" class="api-filter-input" placeholder="Search all %d stdlib items by name, signature (Option -> Result, Slice[u8], inout, sink), or eff [Park] (press /)" aria-label="Search all Vesper standard library APIs">' % total_items +
+        '</div>' +
+        '<div class="api-pills">' +
+        '<button type="button" class="api-pill" data-kind-filter="all" aria-pressed="true">All <span>%d</span></button>' % total_items +
+        '<button type="button" class="api-pill" data-kind-filter="struct" aria-pressed="false">Structs</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="enum" aria-pressed="false">Enums</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="trait" aria-pressed="false">Traits</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="effect" aria-pressed="false">Effects</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="sugar" aria-pressed="false">Sugar</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="fn" aria-pressed="false">Functions</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="method" aria-pressed="false">Methods</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="const" aria-pressed="false">Constants</button>' +
+        '</div>' +
+        '<div class="api-live-results" hidden></div>' +
+        '</div>'
+    )
+
+    for cat_id, cat_title, cat_desc, slugs in _CATEGORIES:
+        cards = []
+        for slug in slugs:
+            if slug not in pkg_by_slug:
+                continue
+            pkg = pkg_by_slug[slug]
+            c = pkg_counts[slug]
+            stat_parts = []
+            for k, lbl in [("struct", "structs"), ("enum", "enums"), ("trait", "traits"), ("effect", "effects"), ("sugar", "sugars"), ("fn", "fns"), ("method", "methods"), ("const", "consts")]:
+                val = c.get(k, 0)
+                if val > 0:
+                    stat_parts.append("%d %s" % (val, lbl[:-1] if val == 1 and lbl.endswith("s") else lbl))
+            stats_line = " · ".join(stat_parts) if stat_parts else "declarations"
+
+            submod_chips = []
+            for m in pkg.modules:
+                if m.name != "root" and len(submod_chips) < 8:
+                    mid = pkg_anchors[slug][("mod", m.name)]
+                    submod_chips.append('<a class="api-mod-chip" href="%s%s.html#%s"><code>%s</code></a>' % (STD_DIR, slug, mid, _escape_html(m.name)))
+            mods_row = ('<div class="api-card-mods">%s</div>' % "".join(submod_chips)) if submod_chips else ""
+
+            cap_badges = '<span class="api-cap api-cap-pure">pure []</span>' if not pkg.caps else "".join([
+                '<a class="%s" href="%s%s.html#overview"><code>%s</code></a>' % (
+                    "api-cap-ffi" if "Ffi[" in cap else "api-cap",
+                    STD_DIR,
+                    slug,
+                    _escape_html(cap),
+                )
+                for cap in pkg.caps
+            ])
+
+            cards.append(
+                '<div class="api-crate-card">' +
+                '<div class="api-crate-top">' +
+                '<a class="api-crate-title" href="%s%s.html"><code>%s</code></a>' % (STD_DIR, slug, _escape_html(pkg.full_name)) +
+                '<div class="api-cap-list">%s</div>' % cap_badges +
+                '</div>' +
+                '<p class="api-crate-desc">%s</p>' % _escape_html(pkg.summary) +
+                mods_row +
+                '<div class="api-crate-foot"><span>%s</span><a href="%s%s.html">Browse API →</a></div>' % (_escape_html(stats_line), STD_DIR, slug) +
+                '</div>'
+            )
+        portal.append('<h2 id="%s">%s</h2><p>%s</p><div class="api-crate-grid">%s</div>' % (
+            cat_id,
+            _escape_html(cat_title),
+            _escape_html(cat_desc),
+            "".join(cards),
+        ))
+
+    articles_by_page[STD_INDEX_PAGE] = "\n".join(portal)
+    search_topics.insert(0, {
+        "title": "Standard library API reference",
+        "section": "Vesper documentation",
+        "text": "Browsable rustdoc-style API reference for vesper::prelude and all @vesper-std packages, types, traits, effects, sugars, and functions.",
+        "url": STD_INDEX_PAGE,
+        "aliases": ["std", "rustdoc", "api reference", "@vesper-std"],
+    })
+
+    std_nav = [(STD_DIR + p.slug + ".html", p.full_name, p.caps) for p in packages]
+    titles = {STD_INDEX_PAGE: "Std API"}
+    for p in packages:
+        titles[STD_DIR + p.slug + ".html"] = p.full_name
+    return struct(
+        articles = articles_by_page,
+        pages = [STD_INDEX_PAGE] + [STD_DIR + p.slug + ".html" for p in packages],
+        titles = titles,
+        std_nav = std_nav,
+        pkg_repo_paths = {STD_DIR + p.slug + ".html": p.repo_path for p in packages},
+        api_records = api_records,
+        search_topics = search_topics,
+        global_symbols = global_from_root,
+    )
+
+def render_std_sidebar(std_nav, current_page):
+    """Build a dedicated rustdoc crate-switcher sidebar with root-relative links."""
+    parts = [
+        '<div class="mobile-links">' +
+        '<a href="std.html" data-icon="library">Std API</a>' +
+        '<a href="examples.html" data-icon="code">Examples</a>' +
+        '<a href="playground.html" data-icon="play">Playground</a>' +
+        '</div>',
+        '<h2>API Reference</h2>',
+        '<a href="index.html" data-icon="left">Back to language docs</a>',
+        '<a href="std.html" data-icon="grid"%s>All @vesper-std crates</a>' % (
+            ' aria-current="page"' if current_page == STD_INDEX_PAGE else ""
+        ),
+        '<h2>Crates &amp; Prelude</h2>',
+    ]
+    for page_rel, full_name, caps in std_nav:
+        cur = ' aria-current="page"' if page_rel == current_page else ""
+        icon = "bolt" if page_rel.endswith("/prelude.html") else ("cpu" if any(["Ffi[" in c for c in caps]) else "package")
+        label = "vesper::prelude" if full_name == "vesper::prelude" else full_name.removeprefix("@vesper-std/")
+        parts.append('<a href="%s" data-icon="%s"%s>%s</a>' % (_escape_html(page_rel), icon, cur, _escape_html(label)))
+    return "\n      ".join(parts)

@@ -141,7 +141,7 @@ function updateOutline() {
 window.addEventListener('scroll', updateOutline, { passive: true });
 function revealTarget() {
   const target = document.getElementById(location.hash.slice(1));
-  const panel = target?.closest('details.source-note');
+  const panel = target?.closest('details.source-note, details.api-impl-group');
   if (panel && !panel.open) {
     panel.open = true;
     target.scrollIntoView({ block: 'start' });
@@ -532,4 +532,188 @@ function wireExample(pre) {
   };
 }
 for (const pre of all('article:not(.spec) > pre, article.spec > pre[data-editable]')) wireExample(pre);
+for (const code of all('.api-sig code, .api-doc-code code, .api-verify-line code')) {
+  const source = code.textContent.replace(/\n$/, '');
+  code.replaceChildren();
+  appendTokens(code, source);
+}
 linkListings();
+
+const pageFilter = one('[data-api-page-filter]');
+if (pageFilter) {
+  const filterInput = pageFilter.querySelector('.api-filter-input');
+  const pills = [...pageFilter.querySelectorAll('[data-kind-filter]')];
+  const emptyNote = pageFilter.querySelector('.api-filter-empty');
+  const summaryTables = all('.api-summary-table');
+  const topItems = all('.api-item[data-api-entry]');
+  const sectionHeadings = all('article h2[data-api-section], article h2#builtin-impls');
+  let activeKind = 'all';
+
+  function applyPageFilter() {
+    const query = filterInput.value.trim().toLowerCase();
+    const words = query ? query.split(/\s+/) : [];
+    let visibleCount = 0;
+
+    for (const table of summaryTables) {
+      let tableVisible = 0;
+      for (const row of table.querySelectorAll('.api-summary-row[data-api-entry]')) {
+        const kindOk = activeKind === 'all' || row.dataset.kind === activeKind;
+        const textOk = words.every(word => row.dataset.search.includes(word));
+        const show = kindOk && textOk;
+        row.hidden = !show;
+        if (show) tableVisible++;
+      }
+      table.hidden = tableVisible === 0;
+      const prevHeading = table.previousElementSibling;
+      if (prevHeading?.tagName === 'H2') prevHeading.hidden = tableVisible === 0;
+      visibleCount += tableVisible;
+    }
+
+    for (const item of topItems) {
+      const methods = [...item.querySelectorAll('.api-method[data-api-entry]')];
+      const itemKindOk = activeKind === 'all' || item.dataset.kind === activeKind;
+      const itemTextOk = words.every(word => item.dataset.search.includes(word));
+      const selfMatches = itemKindOk && itemTextOk;
+      let matchingMethods = 0;
+      for (const method of methods) {
+        const methodKindOk = activeKind === 'all' || activeKind === 'fn' || item.dataset.kind === activeKind;
+        const methodTextOk = words.every(word => method.dataset.search.includes(word));
+        const showMethod = selfMatches ? (activeKind === 'all' || activeKind === item.dataset.kind || methodTextOk) : (methodKindOk && methodTextOk && (words.length > 0 || activeKind === 'fn'));
+        method.hidden = !showMethod;
+        if (showMethod) matchingMethods++;
+      }
+      for (const group of item.querySelectorAll('.api-impl-group')) {
+        const anyOpenMethod = [...group.querySelectorAll('.api-method')].some(node => !node.hidden);
+        group.hidden = !anyOpenMethod;
+      }
+      const showItem = selfMatches || matchingMethods > 0;
+      item.hidden = !showItem;
+      if (showItem) visibleCount++;
+    }
+
+    for (const heading of sectionHeadings) {
+      let cursor = heading.nextElementSibling;
+      let hasVisible = false;
+      while (cursor && cursor.tagName !== 'H2') {
+        if (!cursor.hidden) hasVisible = true;
+        cursor = cursor.nextElementSibling;
+      }
+      heading.hidden = !hasVisible;
+    }
+    if (emptyNote) emptyNote.hidden = visibleCount > 0;
+  }
+
+  filterInput.addEventListener('input', applyPageFilter);
+  for (const pill of pills) {
+    pill.addEventListener('click', () => {
+      activeKind = pill.dataset.kindFilter;
+      for (const other of pills) other.setAttribute('aria-pressed', String(other === pill));
+      applyPageFilter();
+    });
+  }
+}
+
+const portalSearch = one('[data-api-global-search]');
+if (portalSearch) {
+  const filterInput = portalSearch.querySelector('.api-filter-input');
+  const pills = [...portalSearch.querySelectorAll('[data-kind-filter]')];
+  const liveBox = portalSearch.querySelector('.api-live-results');
+  const indexUrl = new URL(portalSearch.dataset.indexUrl, siteRoot);
+  const apiResultLimit = 40;
+  const exactApiNameWeight = 32;
+  const prefixApiNameWeight = 16;
+  const substringApiNameWeight = 8;
+  const sigMatchWeight = 4;
+  let apiRecords;
+  let loadingPromise;
+  let activeKind = 'all';
+
+  async function ensureApiIndex() {
+    if (apiRecords) return apiRecords;
+    if (!loadingPromise) {
+      loadingPromise = fetch(indexUrl).then(res => res.ok ? res.json() : []);
+    }
+    apiRecords = await loadingPromise;
+    return apiRecords;
+  }
+
+  async function renderGlobalResults() {
+    const query = filterInput.value.trim().toLowerCase();
+    if (!query && activeKind === 'all') {
+      liveBox.hidden = true;
+      liveBox.replaceChildren();
+      return;
+    }
+    liveBox.hidden = false;
+    if (!apiRecords) {
+      liveBox.replaceChildren(element('div', 'api-result-meta', 'Loading standard library index…'));
+      await ensureApiIndex();
+    }
+    const words = query ? query.split(/\s+/) : [];
+    const scored = [];
+    for (const rec of apiRecords) {
+      if (activeKind !== 'all' && rec.kind !== activeKind) continue;
+      const lowerName = rec.name.toLowerCase();
+      const shortName = lowerName.split('::').pop();
+      const lowerSig = (rec.sig || '').toLowerCase();
+      const lowerBlob = [lowerName, rec.pkg, rec.mod, rec.mode, rec.eff, lowerSig, rec.doc].join(' ').toLowerCase();
+      if (!words.every(word => lowerBlob.includes(word))) continue;
+      let score = 1;
+      if (query) {
+        if (shortName === query || lowerName === query) score += exactApiNameWeight;
+        else if (shortName.startsWith(query) || lowerName.startsWith(query)) score += prefixApiNameWeight;
+        else if (lowerName.includes(query)) score += substringApiNameWeight;
+        if (lowerSig.includes(query)) score += sigMatchWeight;
+      }
+      scored.push({ rec, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.rec.name.localeCompare(b.rec.name));
+    liveBox.replaceChildren();
+    const headerText = scored.length === 0
+      ? 'No matching standard library declarations.'
+      : `Showing ${Math.min(scored.length, apiResultLimit)} of ${scored.length} matching declarations`;
+    liveBox.append(element('div', 'api-result-meta', headerText));
+    for (const { rec } of scored.slice(0, apiResultLimit)) {
+      const row = element('a', 'api-result-row');
+      row.href = new URL(rec.url, indexUrl);
+      const top = element('div', 'api-result-top');
+      top.append(element('span', `api-kind api-kind-${rec.kind}`, rec.kind));
+      top.append(element('span', 'api-result-name', rec.name));
+      if (rec.mode) top.append(element('span', `api-badge api-mode-${rec.mode}`, rec.mode));
+      if (rec.eff) top.append(element('span', rec.eff === 'pure' ? 'api-badge api-pure' : 'api-badge api-eff', rec.eff === 'pure' ? 'pure' : `eff [${rec.eff}]`));
+      top.append(element('span', 'api-result-pkg', rec.pkg));
+      row.append(top);
+      if (rec.sig) {
+        const sigLine = element('div', 'api-result-sig');
+        appendTokens(sigLine, rec.sig);
+        row.append(sigLine);
+      }
+      if (rec.doc) row.append(element('div', 'api-result-doc', rec.doc));
+      liveBox.append(row);
+    }
+  }
+
+  filterInput.addEventListener('focus', () => { ensureApiIndex(); });
+  filterInput.addEventListener('input', renderGlobalResults);
+  for (const pill of pills) {
+    pill.addEventListener('click', () => {
+      activeKind = pill.dataset.kindFilter;
+      for (const other of pills) other.setAttribute('aria-pressed', String(other === pill));
+      renderGlobalResults();
+    });
+  }
+}
+
+document.addEventListener('keydown', event => {
+  if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const active = document.activeElement;
+    if (active && ['INPUT', 'TEXTAREA'].includes(active.tagName)) return;
+    if (search.open) return;
+    const apiInput = one('.api-filter-input');
+    if (apiInput) {
+      event.preventDefault();
+      apiInput.focus();
+      apiInput.select();
+    }
+  }
+});
