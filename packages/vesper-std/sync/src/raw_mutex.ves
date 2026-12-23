@@ -5,7 +5,17 @@
 //   1 = LOCKED     (owned, no known parked waiters; unlock skips `Park::wake_one`)
 //   2 = CONTENDED  (owned, one or more waiters may be parked; unlock wakes one)
 
-use self::{NO_TIMEOUT_NS, Park, run_with_sim_park};
+use self::{
+    NO_TIMEOUT_NS,
+    Park,
+    os_alloc_key,
+    os_park_epoch,
+    os_park_wait,
+    os_park_wake_all,
+    os_park_wake_one,
+    os_spin_hint,
+    run_with_sim_park,
+};
 
 const RAW_MUTEX_UNLOCKED: u32 = 0;
 const RAW_MUTEX_LOCKED: u32 = 1;
@@ -141,6 +151,41 @@ impl RawMutex {
     }
 }
 
+// The lock on the host's own futex, for a caller with no `Park` handler around
+// it.
+impl RawMutex {
+    pub fn os_new() -> RawMutex eff [Ffi[StdSync]] {
+        RawMutex::with_key(os_alloc_key())
+    }
+
+    pub fn os_acquire(in self) -> MutexTicket eff [Ffi[StdSync]] {
+        handle Park in {
+            self.acquire()
+        } with {
+            return value => value,
+            alloc_key(resume) => resume(os_alloc_key()),
+            epoch(key, resume) => resume(os_park_epoch(key)),
+            wait(key, expected_epoch, timeout_ns, resume) => {
+                resume(os_park_wait(key, expected_epoch, timeout_ns))
+            },
+            wake_one(key, resume) => resume(os_park_wake_one(key)),
+            wake_all(key, resume) => resume(os_park_wake_all(key)),
+            spin_hint(resume) => {
+                os_spin_hint();
+                resume(())
+            },
+        }
+    }
+
+    pub fn os_unlock(in self, sink ticket: MutexTicket) eff [Ffi[StdSync]] {
+        let MutexTicket { key: _ } = ticket;
+        let prev = self.state.swap(RAW_MUTEX_UNLOCKED, MemoryOrder::SeqCst);
+        if prev == RAW_MUTEX_CONTENDED {
+            let _ = os_park_wake_one(self.wait_key);
+        }
+    }
+}
+
 // Acquire `$lock` for the duration of `$body`, unlocking on normal completion,
 // early `return`, `break`, or `Fail::raise` before resuming the block exit.
 pub sugar holding_lock: expr emits eff [Park] {
@@ -156,20 +201,22 @@ pub sugar holding_lock: expr emits eff [Park] {
 
 test {
     fn test_raw_mutex_uncontended_skips_wake() -> bool {
-        let (ok, stats) = run_with_sim_park(|| {
-            let m = RawMutex::new();
-            let t = m.acquire();
-            let locked = m.is_locked();
-            let busy = match m.try_acquire() {
-                Option::None => true,
-                Option::Some(extra) => {
-                    m.unlock(sink extra);
-                    false
-                },
-            };
-            m.unlock(sink t);
-            locked && busy && !m.is_locked()
-        });
+        let (ok, stats) = run_with_sim_park(
+            || {
+                let m = RawMutex::new();
+                let t = m.acquire();
+                let locked = m.is_locked();
+                let busy = match m.try_acquire() {
+                    Option::None => true,
+                    Option::Some(extra) => {
+                        m.unlock(sink extra);
+                        false
+                    },
+                };
+                m.unlock(sink t);
+                locked && busy && !m.is_locked()
+            }
+        );
         ok && stats.waits == 0 && stats.wake_ones == 0
     }
 
@@ -185,12 +232,14 @@ test {
     }
 
     fn test_holding_lock_unlocks_on_normal_and_early_return() -> bool {
-        let (ok, _) = run_with_sim_park(|| {
-            let m = RawMutex::new();
-            let a = early_return_under_lock(in m, false);
-            let b = early_return_under_lock(in m, true);
-            a == 42 && b == 7 && !m.is_locked()
-        });
+        let (ok, _) = run_with_sim_park(
+            || {
+                let m = RawMutex::new();
+                let a = early_return_under_lock(in m, false);
+                let b = early_return_under_lock(in m, true);
+                a == 42 && b == 7 && !m.is_locked()
+            }
+        );
         ok
     }
 
@@ -202,16 +251,18 @@ test {
     }
 
     fn test_holding_lock_unlocks_on_fail() -> bool {
-        let (ok, _) = run_with_sim_park(|| {
-            let m = RawMutex::new();
-            let caught = handle Fail[RuntimeError] in {
-                fail_under_lock(in m)
-            } with {
-                return _ => false,
-                raise(err, _) => err == RuntimeError::DivisionByZero,
-            };
-            caught && !m.is_locked()
-        });
+        let (ok, _) = run_with_sim_park(
+            || {
+                let m = RawMutex::new();
+                let caught = handle Fail[RuntimeError] in {
+                    fail_under_lock(in m)
+                } with {
+                    return _ => false,
+                    raise(err, _) => err == RuntimeError::DivisionByZero,
+                };
+                caught && !m.is_locked()
+            }
+        );
         ok
     }
 }

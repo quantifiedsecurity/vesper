@@ -6,40 +6,23 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     Ast,
     ConstantDecl,
-    EX_BINARY,
-    EX_BLOCK,
-    EX_LITERAL,
-    EX_NAME,
-    EX_UNARY,
-    ExprNode,
     FieldNode,
     LIT_INT,
+    SUBSET_ARITY,
+    SUBSET_BASE_INDEX,
+    SUBSET_BINDER_INDEX,
+    SUBSET_PRED_INDEX,
     SUBSET_REFINEMENT_TYPE_NAME,
     TYPE_NAMED,
     VariantNode,
-    expr_at,
     list_at,
     list_len,
     lit_at,
-    none,
     type_at,
 };
-use @vesper/ast::lower::fold_integer_suffix_kind;
+use @vesper/ast::refined_values::{RefinedValue, refined_truth};
 use @vesper/check-collect::name_is;
-use self::source_proof::{
-    AND,
-    AT_LEAST,
-    AT_MOST,
-    DISTINCT,
-    EQUAL,
-    GREATER,
-    LESS,
-    MINUS,
-    NOT,
-    OR,
-    resolve,
-};
-use self::type_alias::{SUBSET_ARITY, SUBSET_BASE_INDEX, SUBSET_BINDER_INDEX, SUBSET_PRED_INDEX};
+use self::source_proof::resolve;
 
 // Whether a payload type admits a value: it does, it does not, or the
 // evaluation cannot tell.
@@ -49,13 +32,6 @@ const UNDECIDED: u8 = 2;
 
 // The longest chain of refinements over refinements that is followed.
 const REFINEMENT_DEPTH: u64 = 8;
-
-// An integer as a sign and a 128-bit magnitude. Zero is never negative.
-copy struct Number {
-    negative: bool,
-    high: u64,
-    bits: u64,
-}
 
 // A sentinel its payload type does not exclude: the span of the value, and
 // whether the type admits it (rather than being undecided).
@@ -113,12 +89,12 @@ fn payload_admits(in a: Ast, c: ConstantDecl, ty: u32) -> u8 {
     if lit.kind != LIT_INT {
         return UNDECIDED;
     }
-    let value = Number { negative: lit.neg, high: lit.hi, bits: lit.bits };
+    let value = RefinedValue { negative: lit.neg, high: lit.hi, bits: lit.bits };
     admits(in a, ty, type_at(in a, c.ty).a, value, 0)
 }
 
 // Whether type `ty`, over representation `repr`, admits `value`.
-fn admits(in a: Ast, ty: u32, repr: u32, value: Number, depth: u64) -> u8 {
+fn admits(in a: Ast, ty: u32, repr: u32, value: RefinedValue, depth: u64) -> u8 {
     if depth >= REFINEMENT_DEPTH {
         return UNDECIDED;
     }
@@ -136,7 +112,7 @@ fn admits(in a: Ast, ty: u32, repr: u32, value: Number, depth: u64) -> u8 {
     }
     let binder = type_at(in a, list_at(in a, node.b, SUBSET_BINDER_INDEX)).a;
     let predicate = type_at(in a, list_at(in a, node.b, SUBSET_PRED_INDEX)).a;
-    let holds = truth(in a, predicate, binder, value, 0);
+    let holds = refined_truth(in a, predicate, binder, value, 0);
     if holds == Option::Some(false) {
         return EXCLUDED;
     }
@@ -148,116 +124,4 @@ fn admits(in a: Ast, ty: u32, repr: u32, value: Number, depth: u64) -> u8 {
     } else {
         UNDECIDED
     }
-}
-
-// The value of Boolean expression `id` with `binder` bound to `value`, if it
-// is built from comparisons of the binder and literals.
-fn truth(in a: Ast, id: u32, binder: u32, value: Number, depth: u64) -> Option[bool] {
-    if id == none() || depth >= REFINEMENT_DEPTH *% REFINEMENT_DEPTH {
-        return Option::None;
-    }
-    let e = expr_at(in a, id);
-    let next = depth +% 1;
-    if parenthesized(e) {
-        return truth(in a, e.b, binder, value, next);
-    }
-    if e.kind == EX_UNARY && name_is(in a, e.a, in NOT) {
-        return match truth(in a, e.b, binder, value, next) {
-            Option::Some(v) => Option::Some(!v),
-            Option::None => Option::None,
-        };
-    }
-    if e.kind != EX_BINARY {
-        return Option::None;
-    }
-    let and = name_is(in a, e.a, in AND);
-    if and || name_is(in a, e.a, in OR) {
-        let left = truth(in a, e.b, binder, value, next);
-        let right = truth(in a, e.c, binder, value, next);
-        // `false` decides `&&` and `true` decides `||`.
-        let decisive = Option::Some(!and);
-        if left == decisive || right == decisive {
-            return decisive;
-        }
-        return if left == Option::None || right == Option::None {
-            Option::None
-        } else {
-            Option::Some(and)
-        };
-    }
-    let x = match number(in a, e.b, binder, value, next) {
-        Option::Some(x) => x,
-        Option::None => return Option::None,
-    };
-    let y = match number(in a, e.c, binder, value, next) {
-        Option::Some(y) => y,
-        Option::None => return Option::None,
-    };
-    if name_is(in a, e.a, in LESS) {
-        Option::Some(less(x, y))
-    } else if name_is(in a, e.a, in AT_MOST) {
-        Option::Some(!less(y, x))
-    } else if name_is(in a, e.a, in GREATER) {
-        Option::Some(less(y, x))
-    } else if name_is(in a, e.a, in AT_LEAST) {
-        Option::Some(!less(x, y))
-    } else if name_is(in a, e.a, in EQUAL) {
-        Option::Some(!less(x, y) && !less(y, x))
-    } else if name_is(in a, e.a, in DISTINCT) {
-        Option::Some(less(x, y) || less(y, x))
-    } else {
-        Option::None
-    }
-}
-
-// A block that is only its value: a parenthesized expression.
-fn parenthesized(e: ExprNode) -> bool {
-    e.kind == EX_BLOCK && e.a == 0 && e.b != none()
-}
-
-fn number(in a: Ast, id: u32, binder: u32, value: Number, depth: u64) -> Option[Number] {
-    if id == none() || depth >= REFINEMENT_DEPTH *% REFINEMENT_DEPTH {
-        return Option::None;
-    }
-    let e = expr_at(in a, id);
-    let next = depth +% 1;
-    if parenthesized(e) {
-        return number(in a, e.b, binder, value, next);
-    }
-    if e.kind == EX_NAME && e.a == binder {
-        return Option::Some(value);
-    }
-    // A suffixed literal, such as `100u32`.
-    if fold_integer_suffix_kind(in a, id) != Option::None {
-        return number(in a, e.b, binder, value, next);
-    }
-    if e.kind == EX_LITERAL {
-        let lit = lit_at(in a, e.a);
-        return if lit.kind == LIT_INT {
-            Option::Some(Number { negative: lit.neg, high: lit.hi, bits: lit.bits })
-        } else {
-            Option::None
-        };
-    }
-    if e.kind == EX_UNARY && name_is(in a, e.a, in MINUS) {
-        return match number(in a, e.b, binder, value, next) {
-            Option::Some(n) => {
-                let zero = n.high == 0 && n.bits == 0;
-                Option::Some(
-                    Number { negative: !n.negative && !zero, high: n.high, bits: n.bits },
-                )
-            },
-            Option::None => Option::None,
-        };
-    }
-    Option::None
-}
-
-fn less(x: Number, y: Number) -> bool {
-    if x.negative != y.negative {
-        return x.negative;
-    }
-    let smaller = x.high < y.high || (x.high == y.high && x.bits < y.bits);
-    let larger = y.high < x.high || (x.high == y.high && y.bits < x.bits);
-    if x.negative { larger } else { smaller }
 }

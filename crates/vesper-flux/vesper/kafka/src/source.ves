@@ -126,7 +126,7 @@ const MAX_U64: u64 = 18446744073709551615;
 // The digits of the largest u64.
 const DECIMAL_DIGITS: u64 = 20;
 // Why a record is malformed.
-const RECORD_FINE: u64 = 0;
+pub const RECORD_FINE: u64 = 0;
 const NO_VALUE: u64 = 1;
 const WRONG_LENGTH: u64 = 2;
 const WRONG_PARTITION: u64 = 3;
@@ -224,18 +224,17 @@ fn index_failed(error: IndexError) -> KafkaError {
     KafkaError::KafkaIndex { error }
 }
 
-fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
-    let mut left = value;
-    for _ in 0..width {
-        bytes.push(wrapping_u8(left & BYTE_MASK));
-        left = left >> 8;
-    }
-}
-
 // The fingerprint of the bindings, the input widths they feed included.
-fn fingerprint(in policy: CdcPolicy, in bindings: Bindings, in widths: Slice[u64]) -> ChunkSeq[u8] {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in SOURCE_DOMAIN.as_bytes());
+// `prefix` starts with the kind of source; `weights` covers each binding's
+// weight policy.
+pub fn binding_fingerprint(
+    in policy: CdcPolicy,
+    in bindings: Bindings,
+    in widths: Slice[u64],
+    in prefix: Slice[u8],
+    weights: bool,
+) -> ChunkSeq[u8] {
+    let mut bytes = bytes_of(in prefix);
     for i in 0..widths.len() {
         push_le(inout bytes, widths.try_get(i).unwrap_or(0), U64_BYTES);
     }
@@ -249,7 +248,9 @@ fn fingerprint(in policy: CdcPolicy, in bindings: Bindings, in widths: Slice[u64
         push_le(inout bytes, widen_u64(binding.schema_id), U16_BYTES);
         push_le(inout bytes, binding.input, U64_BYTES);
         push_le(inout bytes, binding.first_lsn, U64_BYTES);
-        bytes.push(if binding.weights == WEIGHT_UNIT { 1 } else { 0 });
+        if weights {
+            bytes.push(if binding.weights == WEIGHT_UNIT { 1 } else { 0 });
+        }
     }
     let mut hasher = blake3_new();
     hasher.update(in bytes.as_slice());
@@ -258,7 +259,15 @@ fn fingerprint(in policy: CdcPolicy, in bindings: Bindings, in widths: Slice[u64
     digest
 }
 
-fn read_all(file: i64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
+    let mut left = value;
+    for _ in 0..width {
+        bytes.push(wrapping_u8(left & BYTE_MASK));
+        left = left >> 8;
+    }
+}
+
+pub fn read_all(file: i64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[KafkaError]] {
     let length = match os_length(file) {
         Result::Ok(value) => value,
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -283,7 +292,7 @@ fn read_all(file: i64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[KafkaError]] {
     bytes
 }
 
-fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
     match os_seek(file, at) {
         Result::Ok(_) => {},
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -302,7 +311,7 @@ fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Ffi[QuarryOs], Fail[Kaf
     }
 }
 
-fn synced(file: i64) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn synced(file: i64) eff [Ffi[QuarryOs], Fail[KafkaError]] {
     match os_sync(file) {
         Result::Ok(_) => {},
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -310,7 +319,7 @@ fn synced(file: i64) eff [Ffi[QuarryOs], Fail[KafkaError]] {
 }
 
 // Make the new file's name durable, where directories are flushed.
-fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
     if !os_syncs_directories() {
         return;
     }
@@ -344,7 +353,7 @@ fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
     }
 }
 
-fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[KafkaError]] {
+pub fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[KafkaError]] {
     handle Fail[IoError] in {
         create_new(path, in header)
     } with {
@@ -353,7 +362,7 @@ fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[KafkaEr
     }
 }
 
-fn opened(in path: Slice[u8]) -> i64 eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn opened(in path: Slice[u8]) -> i64 eff [Ffi[QuarryOs], Fail[KafkaError]] {
     match os_open_file(in path) {
         Result::Ok(file) => file,
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -402,7 +411,7 @@ fn positions_before(in index: SourceIndex, epoch: u64, count: u64) -> ChunkSeq[P
 // ---------------------------------------------------------------------
 // opening
 
-fn check_bindings(in bindings: Bindings) eff [Fail[KafkaError]] {
+pub fn check_bindings(in bindings: Bindings) eff [Fail[KafkaError]] {
     for i in 0..bindings_count(in bindings) {
         if bindings_partition(in bindings, i) < 0 {
             Fail::raise(KafkaError::KafkaBindingSet);
@@ -419,7 +428,7 @@ fn check_bindings(in bindings: Bindings) eff [Fail[KafkaError]] {
     }
 }
 
-fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+pub fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -431,7 +440,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     true
 }
 
-fn check_circuit(in circuit: Circuit, in policy: CdcPolicy) eff [Fail[KafkaError]] {
+pub fn check_circuit(in circuit: Circuit, in policy: CdcPolicy) eff [Fail[KafkaError]] {
     handle Fail[FluxError] in {
         cdc_validate(in circuit, in policy)
     } with {
@@ -486,7 +495,13 @@ pub fn kafka_source_open(
     }
     check_bindings(in bindings);
     let widths = input_widths(in circuit);
-    let fp = fingerprint(in policy, in bindings, in widths.as_slice());
+    let fp = binding_fingerprint(
+        in policy,
+        in bindings,
+        in widths.as_slice(),
+        in SOURCE_DOMAIN.as_bytes(),
+        true,
+    );
     let mut torn: u64 = 0;
     let mut file: i64 = -1;
     let log = if exists(index) {
@@ -550,7 +565,7 @@ pub fn kafka_source_len(in source: KafkaSource) -> u64 {
 // ---------------------------------------------------------------------
 // decoding
 
-fn charge(inout budget: u64, amount: u64) eff [Fail[KafkaError]] {
+pub fn charge(inout budget: u64, amount: u64) eff [Fail[KafkaError]] {
     if budget < amount {
         Fail::raise(KafkaError::KafkaFlux { error: FluxError::WorkLimit });
     }
@@ -561,8 +576,38 @@ fn word_of(in words: Slice[i64], at: u64) -> i64 {
     words.try_get(at).unwrap_or(0)
 }
 
+// Append the row of a checked record to `rows` as `[input, cells, weight]`
+// and advance the binding's next LSN; false for a producer retry.
+pub fn take_row(
+    in words: Slice[i64],
+    input: u64,
+    width: u64,
+    inout next: u64,
+    inout budget: u64,
+    inout rows: ChunkSeq[i64],
+) -> bool eff [Fail[KafkaError]] {
+    let lsn = wrapping_u64(word_of(in words, WORD_LSN));
+    if lsn < next {
+        return false;
+    }
+    if lsn != next {
+        Fail::raise(KafkaError::KafkaCdc { error: CdcErr::Offset });
+    }
+    if next == MAX_U64 {
+        Fail::raise(KafkaError::KafkaFlux { error: FluxError::SumOverflow });
+    }
+    next = next +% 1;
+    charge(inout budget, width +% 1);
+    rows.push(wrapping_i64(input));
+    let cells_start = RECORD_HEADER_WORDS;
+    let cells_end = RECORD_HEADER_WORDS +% width;
+    rows.extend(in words[cells_start..cells_end]);
+    rows.push(word_of(in words, WORD_WEIGHT));
+    true
+}
+
 // The words of record `k`, and why it is malformed for binding `i`.
-fn check_record(
+pub fn check_record(
     in policy: CdcPolicy,
     in found: Records,
     k: u64,
@@ -618,7 +663,7 @@ fn header_of(in words: Slice[i64]) -> CdcHeader {
     }
 }
 
-fn malformed(reason: u64) -> KafkaError {
+pub fn malformed(reason: u64) -> KafkaError {
     if reason == NO_VALUE {
         KafkaError::KafkaRecordMissing
     } else if reason == WRONG_LENGTH {
@@ -723,7 +768,7 @@ struct Decoded {
 }
 
 // The rows of one input, from the flat list of `[input, cells, weight]`.
-fn input_rows(
+pub fn input_rows(
     in rows: Slice[i64],
     in widths: Slice[u64],
     input: u64,
@@ -806,23 +851,15 @@ fn decode(inout source: KafkaSource, in start: Slice[Position], in ends: Slice[i
                 }
                 dead_copy(inout dead, in found, k, in topic.as_slice(), partition, reason);
             } else {
-                let lsn = wrapping_u64(word_of(in words.as_slice(), WORD_LSN));
-                if lsn < next {
+                if !take_row(
+                    in words.as_slice(),
+                    binding.input,
+                    width,
+                    inout next,
+                    inout budget,
+                    inout rows,
+                ) {
                     duplicates = duplicates +% 1;
-                } else {
-                    if lsn != next {
-                        Fail::raise(KafkaError::KafkaCdc { error: CdcErr::Offset });
-                    }
-                    if next == MAX_U64 {
-                        Fail::raise(KafkaError::KafkaFlux { error: FluxError::SumOverflow });
-                    }
-                    next = next +% 1;
-                    charge(inout budget, width +% 1);
-                    rows.push(wrapping_i64(binding.input));
-                    let cells_end = RECORD_HEADER_WORDS +% width;
-                    let cells_start = RECORD_HEADER_WORDS;
-                    rows.extend(in words.as_slice()[cells_start..cells_end]);
-                    rows.push(word_of(in words.as_slice(), WORD_WEIGHT));
                 }
             }
         }
@@ -847,7 +884,7 @@ fn decode(inout source: KafkaSource, in start: Slice[Position], in ends: Slice[i
 // ---------------------------------------------------------------------
 // epochs
 
-fn sets_copy(in sets: ZSets) -> ZSets {
+pub fn sets_copy(in sets: ZSets) -> ZSets {
     let mut held = zsets_new();
     for i in 0..zsets_count(in sets) {
         let set = zsets_get(in sets, i);
@@ -856,32 +893,44 @@ fn sets_copy(in sets: ZSets) -> ZSets {
     held
 }
 
-// Keep the newest decoded epochs.
-fn remember(inout source: KafkaSource, epoch: u64, in sets: ZSets) {
+// Keep the newest `limit` decoded epochs, at least one.
+pub fn remember_in(
+    inout cached: ChunkSeq[u64],
+    inout cache: ChunkSeq[ZSets],
+    limit: u64,
+    epoch: u64,
+    in sets: ZSets,
+) {
     let mut keys = ChunkSeq::new[u64]();
     let mut kept = ChunkSeq::new[ZSets]();
-    let limit = if source.options.cache_epochs == 0 {
-        1
-    } else {
-        source.options.cache_epochs
-    };
-    let held = source.cached.len();
-    let drop = if held +% 1 > limit {
-        held +% 1 -% limit
+    let most = if limit == 0 { 1 } else { limit };
+    let held = cached.len();
+    let drop = if held +% 1 > most {
+        held +% 1 -% most
     } else {
         0
     };
     for i in drop..held {
-        keys.push(source.cached.try_get(i).unwrap_or(0));
-        match source.cache.try_get(i) {
+        keys.push(cached.try_get(i).unwrap_or(0));
+        match cache.try_get(i) {
             Option::Some(s) => kept.push(sets_copy(in s)),
             Option::None => kept.push(zsets_new()),
         }
     }
     keys.push(epoch);
     kept.push(sets_copy(in sets));
-    swap(inout source.cached, inout keys);
-    swap(inout source.cache, inout kept);
+    swap(inout cached, inout keys);
+    swap(inout cache, inout kept);
+}
+
+fn remember(inout source: KafkaSource, epoch: u64, in sets: ZSets) {
+    remember_in(
+        inout source.cached,
+        inout source.cache,
+        source.options.cache_epochs,
+        epoch,
+        in sets,
+    );
 }
 
 fn append_frame(inout source: KafkaSource, in ends: Slice[Position])

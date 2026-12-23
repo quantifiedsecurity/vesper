@@ -10,18 +10,30 @@ use @vesper/flux-cluster::{
     ALIGNED,
     ClusterConfig,
     ClusterError,
+    ClusterExec,
     ClusterResult,
     ClusterRun,
     Fault,
     LiveRescale,
     MemorySink,
     RescaleRequest,
+    SinkRecord,
     UNALIGNED,
     Violation,
+    cluster_advance,
+    cluster_begin,
+    cluster_committed,
     cluster_config,
+    cluster_finish,
+    cluster_output,
+    cluster_output_count,
+    cluster_output_epoch,
     memory_sink,
-    run_cluster,
+    memory_sink_restored,
+    sink_last,
+    sink_output,
     sink_output_count,
+    sink_output_epoch,
     source_of_epochs,
 };
 use @vesper/flux-codec-text::{digest, next_line, put_word, same};
@@ -64,6 +76,9 @@ const ORIGIN: u64 = 1;
 // The answer's tags.
 const RAN: u64 = 0;
 const REFUSED: u64 = 1;
+// Written when the stepped run and its own sink differ, which no recorded
+// answer holds.
+const DIVERGED: u64 = 2;
 // A refusal the recorded answers have no code for.
 const UNLISTED: u64 = 100;
 // An object file's name is its digest in hex.
@@ -428,35 +443,149 @@ fn put_objects(inout r#out: ChunkSeq[u8], in root: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
+// A sink of the replay's own: the last commit and every committed output, as
+// `cluster_advance` reports them.
+struct Outside {
+    record: ChunkSeq[SinkRecord],
+    epochs: ChunkSeq[u64],
+    sets: ChunkSeq[ZSet],
+    // False once a report breaks the commit protocol or differs from the run's
+    // sink.
+    agrees: bool,
+}
+
+fn outside_new() -> Outside {
+    Outside {
+        record: ChunkSeq::new[SinkRecord](),
+        epochs: ChunkSeq::new[u64](),
+        sets: ChunkSeq::new[ZSet](),
+        agrees: true,
+    }
+}
+
+fn restored(in outside: Outside) -> MemorySink {
+    match outside.record.try_get(0) {
+        Option::Some(r) =>
+            memory_sink_restored(in r, in outside.epochs.as_slice(), in outside.sets),
+        Option::None => memory_sink(),
+    }
+}
+
+// Write what the run's sink took since the last call to the outside sink.
+fn mirror(in x: ClusterExec, inout outside: Outside) {
+    let mut floor: u64 = 0;
+    let mut floored = false;
+    match outside.record.try_get(0) {
+        Option::Some(r) => {
+            floor = r.after_epoch;
+            floored = true;
+        },
+        Option::None => {},
+    }
+    match cluster_committed(in x) {
+        Option::Some(r) => {
+            if floored && r.after_epoch < floor {
+                outside.agrees = false;
+            }
+            for i in outside.epochs.len()..cluster_output_count(in x) {
+                let epoch = cluster_output_epoch(in x, i);
+                if (floored && epoch <= floor) || epoch > r.after_epoch {
+                    outside.agrees = false;
+                }
+                outside.epochs.push(epoch);
+                outside.sets.push(cluster_output(in x, i));
+            }
+            outside.record.clear();
+            outside.record.push(sink r);
+        },
+        Option::None => {
+            outside.agrees = false;
+        },
+    }
+}
+
+fn same_output(in a: ZSet, in b: ZSet) -> bool {
+    let mut left = ChunkSeq::new[u8]();
+    put_set(inout left, in a);
+    let mut right = ChunkSeq::new[u8]();
+    put_set(inout right, in b);
+    same(in left.as_slice(), in right.as_slice())
+}
+
+fn holds_same(in outside: Outside, in outbox: MemorySink) -> bool {
+    if !outside.agrees || outside.epochs.len() != sink_output_count(in outbox) {
+        return false;
+    }
+    for i in 0..outside.epochs.len() {
+        if outside.epochs.try_get(i).unwrap_or(0) != sink_output_epoch(in outbox, i) {
+            return false;
+        }
+        match outside.sets.try_get(i) {
+            Option::Some(set) => {
+                let held = sink_output(in outbox, i);
+                if !same_output(in set, in held) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    match sink_last(in outbox) {
+        Option::Some(last) => match outside.record.try_get(0) {
+            Option::Some(r) =>
+                r.after_epoch == last.after_epoch
+                    && r.workers == last.workers
+                    && same(in r.global.as_slice(), in last.global.as_slice())
+                    && same(in r.fingerprint.as_slice(), in last.fingerprint.as_slice()),
+            Option::None => false,
+        },
+        Option::None => outside.record.len() == 0,
+    }
+}
+
 struct Attempt {
     code: u64,
     result: ChunkSeq[ClusterResult],
+    outside: Outside,
 }
 
+// One run, a commit at a time.
 fn attempt(
     in built: Circuit,
     sink epochs: ChunkSeq[ZSets],
-    sink outbox: MemorySink,
+    sink outside: Outside,
     in root: Slice[u8],
     in settings: Settings,
 ) -> Attempt eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
     handle Fail[ClusterError] in {
+        let mut held = outside;
         let source = source_of_epochs(sink epochs);
-        let done = run_cluster(
+        let mut x = cluster_begin(
             in built,
             sink source,
-            sink outbox,
+            restored(in held),
             in root,
             false,
             in settings.cfg,
             in settings.faults.as_slice(),
         );
+        loop {
+            if !cluster_advance(inout x) {
+                break;
+            }
+            mirror(in x, inout held);
+        }
+        let done = cluster_finish(sink x);
         let mut result = ChunkSeq::new[ClusterResult]();
         result.push(sink done);
-        Attempt { code: 0, result }
+        Attempt { code: 0, result, outside: held }
     } with {
         return value => value,
-        raise(error, _) => Attempt { code: code(error), result: ChunkSeq::new[ClusterResult]() },
+        raise(error, _) => Attempt {
+            code: code(error),
+            result: ChunkSeq::new[ClusterResult](),
+            outside: outside_new(),
+        },
     }
 }
 
@@ -469,30 +598,35 @@ fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
     let epochs_at = r.at;
     let _skipped = read_epochs(in case, inout r, in widths.as_slice(), 0);
     let runs = byte(in case, inout r);
-    let mut sinks = ChunkSeq::new[MemorySink]();
-    sinks.push(memory_sink());
+    let mut sinks = ChunkSeq::new[Outside]();
+    sinks.push(outside_new());
     let mut trace = ChunkSeq::new[u8]();
     for _ in 0..runs {
         let settings = read_settings(in case, inout r);
         let mut again = Reader { at: epochs_at };
         let epochs = read_epochs(in case, inout again, in widths.as_slice(), settings.epochs);
-        let outbox = match sinks.pop() {
+        let outside = match sinks.pop() {
             Option::Some(s) => s,
             Option::None => break,
         };
-        let mut tried = attempt(in built, sink epochs, sink outbox, in root, in settings);
-        if tried.code != 0 {
+        let tried = attempt(in built, sink epochs, sink outside, in root, in settings);
+        let Attempt { code: refusal, result: done, outside: kept } = tried;
+        let mut result = done;
+        if refusal != 0 {
             put_word(inout trace, REFUSED);
-            put_word(inout trace, tried.code);
+            put_word(inout trace, refusal);
             break;
         }
-        match tried.result.pop() {
+        match result.pop() {
             Option::Some(done) => {
-                let ClusterResult { run, outbox: kept, .. } = done;
+                let ClusterResult { run, outbox, .. } = done;
                 put_word(inout trace, RAN);
                 put_report(inout trace, in run);
                 put_objects(inout trace, in root);
-                put_word(inout trace, sink_output_count(in kept));
+                put_word(inout trace, sink_output_count(in outbox));
+                if !holds_same(in kept, in outbox) {
+                    put_word(inout trace, DIVERGED);
+                }
                 sinks.push(sink kept);
             },
             Option::None => {},

@@ -68,6 +68,9 @@ use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
+    ATOMIC_BOX_ADDRESS,
+    ATOMIC_BOX_CELL_OF,
+    ATOMIC_BOX_EXCHANGE,
     ATOMIC_CAS,
     ATOMIC_LOAD,
     CONV_NARROW,
@@ -94,6 +97,8 @@ use super::{
     Ops,
     SHARED_CLONE,
     SHARED_COUNT,
+    SHARED_FROM_RAW,
+    SHARED_INTO_RAW,
     SHARED_NEW,
     SHARED_PTR_EQ,
     TABLE_PREFIX,
@@ -102,7 +107,14 @@ use super::{
     kind_unsigned,
 };
 use super::blocks::{Layout, layout};
-use super::box_drops::{Point, Schedule, append_releases, disarm_boxes, has_box_schedule};
+use super::box_drops::{
+    Point,
+    Schedule,
+    append_releases,
+    armed_trees,
+    disarm_boxes,
+    has_box_schedule,
+};
 use super::fields::NODE_STR;
 use super::handlers::{
     CLOSURE_TARGET,
@@ -189,6 +201,9 @@ const PARALLEL_FOR_LEN: u64 = 12;
 const INSTANCE_OPEN: u8 = 60;
 const INSTANCE_MARK: u8 = 36;
 
+// The first byte of the name of a graph nested in another (a closure's, or a
+// handled body's or clause's).
+const NESTED_GRAPH_PREFIX: Str = "$";
 // `ffi_lowering::EFFECT_PREFIX`: a `.vsys` library's effect is `Ffi$Lib`.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 
@@ -2173,7 +2188,11 @@ impl Gen {
         inout extra: ChunkSeq[u64],
     ) -> bool {
         let nargs = self.program.op(inc(i.a));
-        let wanted: u64 = if code == SHARED_PTR_EQ { 2 } else { 1 };
+        let wanted: u64 = if code == SHARED_PTR_EQ || code == ATOMIC_BOX_EXCHANGE {
+            2
+        } else {
+            1
+        };
         if nargs != wanted {
             return false;
         }
@@ -2193,7 +2212,22 @@ impl Gen {
         }
         let mut count_at: u64 = 0;
         let mut store: u64 = 0;
-        if code == SHARED_NEW || code == SHARED_CLONE || code == SHARED_COUNT {
+        if code == SHARED_FROM_RAW {
+            // The result is a handle that owns the count the word carried.
+            let shared = default_type(inout self.ctx.types, i.ty);
+            if !self.is_shared(shared) {
+                return false;
+            }
+        } else if code == SHARED_INTO_RAW
+            || code == ATOMIC_BOX_CELL_OF
+            || code == ATOMIC_BOX_ADDRESS
+        {
+            // The handle moves into the word or the cell, so nothing releases
+            // it here.
+            if self.program.op(add(i.a, CALL_ARGS)) != PASS_SINK {
+                return false;
+            }
+        } else if code == SHARED_NEW || code == SHARED_CLONE || code == SHARED_COUNT {
             let held = if code == SHARED_COUNT {
                 n32(u64_at(in h.vty, u64_at(in ops, 0)))
             } else {
@@ -2592,16 +2626,69 @@ impl Gen {
                 return false;
             }
         }
-        // Preserve the graph and its instruction numbers, which index
+        // Preserve the graphs and their instruction numbers, which index
         // call slots, aliases and closure targets. Restore each changed
         // word and row on either success or refusal before planning another
         // site. A row goes back as the record the table held, not a copy:
         // Stage 2 stores a record by address, and a copy made here is freed
         // when `body_plans_why` resets the heap after this function.
+        // The function's closure and handler graphs name its type
+        // parameters, so they are instantiated with it.
+        let mut graphs = self.nested_graphs_of(fi);
+        graphs.push(fi);
         let mut saved = self.take_words();
         let mut originals = ChunkSeq::new[InstRow]();
         // The generic names are dead once inference is complete.
         self.inline_types = names;
+        let mark = self.instantiated.len();
+        for g in 0..graphs.len() {
+            let graph = self.program.function(u64_at(in graphs, g));
+            self.body_substitute_graph(graph, in vars, inout saved, inout originals);
+            self.instantiated.push(inc(graph.ha));
+        }
+        let ok = self.body_inline_call(
+            in h,
+            i,
+            call,
+            fi,
+            inout builtin_calls,
+            inout ops,
+            inout extra,
+        );
+        self.instantiated.truncate(mark);
+        for k in 0..saved.len() / 2 {
+            let off = k *% 2;
+            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
+        }
+        let mut index: u64 = 0;
+        for g in 0..graphs.len() {
+            let graph = self.program.function(u64_at(in graphs, g));
+            for bi in 0..graph.bc {
+                let block = self.program.block(add(graph.b0, bi));
+                for j in 0..block.ic {
+                    match originals.try_get(index) {
+                        Option::Some(original) => {
+                            let _ = self.program.insts.try_set(add(block.i0, j), original);
+                        },
+                        Option::None => {},
+                    }
+                    index = inc(index);
+                }
+            }
+        }
+        self.recycle_words(sink saved);
+        ok
+    }
+
+    // Substitute `vars` into graph `f`, recording each changed word in
+    // `saved` and every instruction's row in `originals`.
+    fn body_substitute_graph(
+        inout self.{ctx.types, program},
+        f: FnRow,
+        in vars: Vars,
+        inout saved: ChunkSeq[u64],
+        inout originals: ChunkSeq[InstRow],
+    ) {
         self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
@@ -2615,37 +2702,16 @@ impl Gen {
                 self.body_substitute_words(inst.a, inst.n, in vars, inout saved);
             }
         }
-        let enclosing = self.instantiated_header;
-        self.instantiated_header = inc(f.ha);
-        let ok = self.body_inline_call(
-            in h,
-            i,
-            call,
-            fi,
-            inout builtin_calls,
-            inout ops,
-            inout extra,
-        );
-        self.instantiated_header = enclosing;
-        for k in 0..saved.len() / 2 {
-            let off = k *% 2;
-            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
-        }
-        let mut index: u64 = 0;
-        for bi in 0..f.bc {
-            let block = self.program.block(add(f.b0, bi));
-            for j in 0..block.ic {
-                match originals.try_get(index) {
-                    Option::Some(original) => {
-                        let _ = self.program.insts.try_set(add(block.i0, j), original);
-                    },
-                    Option::None => {},
-                }
-                index = inc(index);
+    }
+
+    // Whether the header at offset + 1 `header` is instantiated.
+    fn body_instantiated(in self, header: u64) -> bool {
+        for k in 0..self.instantiated.len() {
+            if u64_at(in self.instantiated, k) == header {
+                return true;
             }
         }
-        self.recycle_words(sink saved);
-        ok
+        false
     }
 
     fn body_substitute_words(
@@ -3354,7 +3420,12 @@ impl Gen {
         }
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
-        let tail_ok = worker_loop_name(in self.ctx.names, f.name);
+        // The workers prelude's loop, a function expanded for its function
+        // values, and a closure or handler graph inside one may have a row
+        // variable: each call in the graph is planned on its own row.
+        let tail_ok = self.ctx.names.has_prefix(f.name, in NESTED_GRAPH_PREFIX.as_bytes())
+            || worker_loop_name(in self.ctx.names, f.name)
+            || inline_function_param(in self.program, inout self.ctx, f);
         let (eff_plain, eff_captures) = self.body_header_effects(
             effects,
             tail_ok,
@@ -3374,7 +3445,7 @@ impl Gen {
         // A handler's nested graph reads the names it captures from the
         // scope it is emitted in (#2657); `body` refuses them.
         h.captures = add(h.captures, nc);
-        if nb != 0 && self.instantiated_header != inc(f.ha) {
+        if nb != 0 && !self.body_instantiated(inc(f.ha)) {
             h.plain = false;
         }
         let nv = self.program.op(i);
@@ -6824,7 +6895,7 @@ impl Gen {
             // Emitted with no callee word, as a builtin is.
             builtin_calls.push(call);
         } else if i.op == Op::Call
-            && self.ctx.world.shared_active
+            && (self.ctx.world.shared_active || self.ctx.world.atomic_box_active)
             && get(in self.tables.shared_ops, n32(self.program.op(i.a))) != 0
         {
             kind = INST_SHARED;
@@ -11774,6 +11845,7 @@ impl Gen {
             let mut replayed: u64 = 0;
             for ii in 0..row.ic {
                 let mut armed: u64 = 0;
+                let mut trees: u64 = 0;
                 if !schedule.releases.is_empty() {
                     replayed = add(
                         replayed,
@@ -11781,6 +11853,7 @@ impl Gen {
                     );
                     armed = append_releases(in schedule, bi, Point::Abort, ii, inout block_words);
                     replayed = add(replayed, armed);
+                    trees = armed_trees(in schedule, bi, ii);
                 }
                 let x = add(row.i0, ii);
                 if self.tmc_role(x) == TMC_DROPPED {
@@ -11900,10 +11973,11 @@ impl Gen {
                         return false;
                     }
                 }
-                if armed != 0 {
-                    disarm_boxes(armed, inout block_words);
+                if armed != trees {
+                    disarm_boxes(armed -% trees, inout block_words);
                     replayed = inc(replayed);
                 }
+                held = add(held, trees);
                 if held != 0 {
                     block_words.push(INST_DISARM_TEMPS);
                     block_words.push(held);
@@ -12856,8 +12930,8 @@ fn worker_loop_name(in names: Names, sym: u32) -> bool {
 // an effect row of foreign effects and `Fail` instances only (or an empty one)
 // that takes a function value and does not return one
 // (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
-// bounds), as the walk inlines it. The workers prelude's `parallel_for` has a
-// row variable and counts too (`worker_loop_name`, #7144).
+// bounds), as the walk inlines it. One that takes a function value may have a
+// row variable, as the workers prelude's `parallel_for` does (#7144).
 fn inline_function_param(
     in program: Program,
     inout ctx.{types, names, world}: Ctx,
@@ -12884,7 +12958,9 @@ fn inline_function_param(
     }
     let effects = n32(program.op(inc(i)));
     let row = ctx.types.row(ctx.types.node(effects).r2);
-    if row.tail != 0 && !worker_loop_name(in ctx.names, f.name) {
+    // A row variable stands for what the function arguments do, which the
+    // expanded body does under the caller's handlers.
+    if row.tail != 0 && !takes_function {
         return false;
     }
     for k in 0..widen_u64(row.n) {

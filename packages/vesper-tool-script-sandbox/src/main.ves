@@ -1,0 +1,502 @@
+// `vesper-script-sandbox COMPONENT FUEL [--allow-read PATH|--allow-write PATH|
+// --allow-env NAME]... -- ARG...`: runs the script component `vesper run` built
+// for its sandbox tier.
+//
+// The script gets the process's standard output and error, a closed standard
+// input, the system's clocks and random generator and no network. It reaches
+// the granted paths alone, each under its own name, and reads of the
+// environment the granted names that are set. The arguments after `--` are its
+// own. Its exit status is what `main` answers. A script that traps, calls
+// `exit` or cannot be run ends the sandbox with status 1 and a line on standard
+// error.
+use @vesper-std/env::{arg_bytes, arg_count, var_bytes};
+use @vesper-std/fmt::parse_u64;
+use @vesper-std/fs::{IoError, read_path, write_stderr};
+use @vesper/wasi-host::{
+    WasiConfig,
+    define_wasi,
+    delete_wasi,
+    exit_requested,
+    new_wasi,
+    preopen,
+    run_as_program,
+};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    ValueKind,
+    compile_component,
+    error_message,
+    exported_function,
+    finish_call,
+    finish_instantiate,
+    kind_of,
+    new_engine,
+    new_store,
+    new_values,
+    poll,
+    result_count,
+    scalar_of,
+    set_fuel,
+    start_call,
+    start_instantiate,
+};
+
+const ENTRY_INTERFACE: Str = "vesper:program/entry@0.1.0";
+// The function of `ENTRY_INTERFACE` that runs the script.
+const ENTRY_MAIN: Str = "main";
+// Separates the sandbox's flags from the script's own arguments.
+const ARGS_SEPARATOR: Str = "--";
+const ALLOW_READ_FLAG: Str = "--allow-read";
+const ALLOW_WRITE_FLAG: Str = "--allow-write";
+const ALLOW_ENV_FLAG: Str = "--allow-env";
+const PREFIX: Str = "vesper: script sandbox: ";
+const NOT_UTF8: Str = "WASI argument or environment value is not UTF-8";
+const NEWLINE: u8 = 10;
+// Ends each string of a list.
+const NUL: u8 = 0;
+// Joins a variable's name to its value, so no name holds it.
+const EQUALS: u8 = 61;
+const WRITABLE: u8 = 1;
+const READ_ONLY: u8 = 0;
+const EXIT_FAILED: i32 = 1;
+// What one script may use: each linear memory, the elements of each table, and
+// the instances. Tables and memories keep Wasmtime's own limit.
+const MAX_MEMORY_BYTES: i64 = 67108864;
+const MAX_TABLE_ELEMENTS: i64 = 100000;
+const MAX_INSTANCES: i64 = 16;
+const MAX_TABLES: i64 = 10000;
+// The most native stack the script may use.
+const STACK_BYTES: u64 = 524288;
+// What a signed result of 8 and of 16 bits counts from, and its range.
+const S8_SIGN: u64 = 128;
+const S8_VALUES: i32 = 256;
+const S16_SIGN: u64 = 32768;
+const S16_VALUES: i32 = 65536;
+
+// The command line after the component and the fuel.
+struct Grants {
+    // NUL-terminated paths, and whether the script may change each.
+    paths: ChunkSeq[u8],
+    writable: ChunkSeq[u8],
+    // NUL-terminated names and values, a name then its value.
+    environment: ChunkSeq[u8],
+    // Why the command line cannot be run, or empty.
+    error: ChunkSeq[u8],
+}
+
+fn bytes_of(text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+fn joined(first: Slice[u8], in second: Str) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in first);
+    text.extend(in second.as_bytes());
+    text
+}
+
+// Prints why the script was not run, or stopped, and answers the status.
+fn fail(in reason: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+    let mut line = bytes_of(PREFIX);
+    line.extend(in reason);
+    line.push(NEWLINE);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+        EXIT_FAILED
+    } with {
+        return v => v,
+        raise(_, _) => EXIT_FAILED,
+    }
+}
+
+fn fail_with(reason: Str) -> i32 eff [Ffi[StdFs]] {
+    fail(in reason.as_bytes())
+}
+
+fn is_text(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn argument(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(i) {
+        Option::Some(word) => word,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn append(inout list: ChunkSeq[u8], in item: Slice[u8]) {
+    list.extend(in item);
+    list.push(NUL);
+}
+
+fn holds(in bytes: Slice[u8], wanted: u8) -> bool {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(wanted) == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+// Grants the variable `name`, when it is set.
+fn grant_variable(
+    inout environment: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+    in name: Slice[u8],
+) eff [Ffi[StdEnv]] {
+    if name.is_empty() || holds(in name, EQUALS) || holds(in name, NUL) {
+        error = bytes_of("invalid environment name");
+        return;
+    }
+    let text = match String::from_utf8(in name) {
+        Option::Some(found) => found,
+        Option::None => {
+            error = bytes_of(NOT_UTF8);
+            return;
+        },
+    };
+    match var_bytes(in text.as_str()) {
+        Option::Some(value) => {
+            if !is_text(in value.as_slice()) {
+                error = bytes_of(NOT_UTF8);
+                return;
+            }
+            append(inout environment, in name);
+            append(inout environment, in value.as_slice());
+        },
+        Option::None => {},
+    }
+}
+
+fn grant(inout grants: Grants, in flag: Slice[u8], in value: Slice[u8]) eff [Ffi[StdEnv]] {
+    let writes = flag.eq(in ALLOW_WRITE_FLAG.as_bytes());
+    if writes || flag.eq(in ALLOW_READ_FLAG.as_bytes()) {
+        if !is_text(in value) {
+            grants.error = bytes_of("WASI preopen path is not UTF-8");
+            return;
+        }
+        append(inout grants.paths, in value);
+        grants.writable.push(if writes { WRITABLE } else { READ_ONLY });
+    } else if flag.eq(in ALLOW_ENV_FLAG.as_bytes()) {
+        grant_variable(inout grants.environment, inout grants.error, in value);
+    } else {
+        let mut message = bytes_of("unknown sandbox flag ");
+        message.extend(in flag);
+        grants.error = message;
+    }
+}
+
+// Reads the flags from argument `from` up to `--`, and appends the script's
+// arguments after it to `arguments`.
+fn read_grants(from: u64, inout arguments: ChunkSeq[u8]) -> Grants eff [Ffi[StdEnv]] {
+    let mut grants = Grants {
+        paths: ChunkSeq::new[u8](),
+        writable: ChunkSeq::new[u8](),
+        environment: ChunkSeq::new[u8](),
+        error: ChunkSeq::new[u8](),
+    };
+    let count = arg_count();
+    let mut at = from;
+    loop {
+        if at >= count {
+            grants.error = bytes_of("missing -- before script arguments");
+            return grants;
+        }
+        let flag = argument(at);
+        at = at +% 1;
+        if flag.as_slice().eq(in ARGS_SEPARATOR.as_bytes()) {
+            break;
+        }
+        if at >= count {
+            grants.error = joined(in flag.as_slice(), in " requires a value");
+            return grants;
+        }
+        let value = argument(at);
+        at = at +% 1;
+        grant(inout grants, in flag.as_slice(), in value.as_slice());
+        if !grants.error.is_empty() {
+            return grants;
+        }
+    }
+    loop {
+        if at >= count {
+            break;
+        }
+        let value = argument(at);
+        at = at +% 1;
+        if !is_text(in value.as_slice()) {
+            grants.error = bytes_of(NOT_UTF8);
+            return grants;
+        }
+        append(inout arguments, in value.as_slice());
+    }
+    grants
+}
+
+// Where the string of `list` that starts at `from` ends.
+fn end_of_string(in list: Slice[u8], from: u64) -> u64 {
+    let mut end = from;
+    while end < list.len() && list.try_get(end).unwrap_or(NUL) != NUL {
+        end = end +% 1;
+    }
+    end
+}
+
+// Whether `first` sorts before `second`.
+fn before(in first: Slice[u8], in second: Slice[u8]) -> bool {
+    let shorter = if first.len() < second.len() { first.len() } else { second.len() };
+    for i in 0..shorter {
+        let left = first.try_get(i).unwrap_or(NUL);
+        let right = second.try_get(i).unwrap_or(NUL);
+        if left != right {
+            return left < right;
+        }
+    }
+    first.len() < second.len()
+}
+
+// The least granted path that sorts after `last`, or nothing when there is
+// none.
+fn next_path(in paths: Slice[u8], in last: Slice[u8]) -> ChunkSeq[u8] {
+    let mut best = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    while start < paths.len() {
+        let end = end_of_string(in paths, start);
+        if before(in last, in paths[start..end])
+            && (best.is_empty() || before(in paths[start..end], in best.as_slice()))
+        {
+            best = ChunkSeq::new[u8]();
+            best.extend(in paths[start..end]);
+        }
+        start = end +% 1;
+    }
+    best
+}
+
+// Whether any grant of `path` lets the script change it.
+fn may_change(in grants: Grants, in path: Slice[u8]) -> bool {
+    let paths = grants.paths.as_slice();
+    let mut start: u64 = 0;
+    let mut index: u64 = 0;
+    while start < paths.len() {
+        let end = end_of_string(in paths, start);
+        if paths[start..end].eq(in path) && grants.writable.try_get(index) == Option::Some(WRITABLE)
+        {
+            return true;
+        }
+        start = end +% 1;
+        index = index +% 1;
+    }
+    false
+}
+
+// Gives the script each granted path once, in the paths' order. Answers why one
+// could not be given, or nothing.
+fn give_paths(wasi: u64, in grants: Grants) -> ChunkSeq[u8]
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let mut path = next_path(in grants.paths.as_slice(), in "".as_bytes());
+    loop {
+        if path.is_empty() {
+            break;
+        }
+        let name = path.as_slice();
+        if !preopen(wasi, in name, in name, may_change(in grants, in name)) {
+            return joined(in name, in ": not a directory that can be opened");
+        }
+        path = next_path(in grants.paths.as_slice(), in name);
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The exit status of the value `main` answered, or `None` for one that is not a
+// whole number.
+fn status_of(value: u64) -> Option[i32] eff [Ffi[WasmtimeMemory]] {
+    let kind = kind_of(value);
+    let bits = scalar_of(value);
+    match kind {
+        ValueKind::S8 => {
+            let low = wrapping_i32(bits);
+            Option::Some(if bits >= S8_SIGN { low -% S8_VALUES } else { low })
+        },
+        ValueKind::S16 => {
+            let low = wrapping_i32(bits);
+            Option::Some(if bits >= S16_SIGN { low -% S16_VALUES } else { low })
+        },
+        ValueKind::U8 | ValueKind::U16 | ValueKind::S32 | ValueKind::U32 => {
+            Option::Some(wrapping_i32(bits))
+        },
+        ValueKind::S64 | ValueKind::U64 => Option::Some(wrapping_i32(bits)),
+        _ => Option::None,
+    }
+}
+
+// Instantiates the component in the store and calls `main`.
+fn call_main(wasi: u64, linker: u64, context: u64, component: u64) -> i32
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let starting = start_instantiate(linker, context, component);
+    while !poll(in starting) {}
+    let instance = match finish_instantiate(sink starting) {
+        Result::Ok(found) => found,
+        Result::Err(message) => {
+            return fail(in message.as_slice());
+        },
+    };
+    let function = match exported_function(context, in instance, ENTRY_INTERFACE, ENTRY_MAIN) {
+        Option::Some(found) => found,
+        Option::None => {
+            return fail_with("missing script main export");
+        },
+    };
+    let count = match result_count(context, in function) {
+        Option::Some(found) => found,
+        Option::None => {
+            return fail_with("cannot read the type of the script's main");
+        },
+    };
+    let results = new_values(1);
+    if results == 0 {
+        return fail_with("no memory");
+    }
+    let calling = start_call(context, in function, 0, 0, results, count);
+    while !poll(in calling) {}
+    let error = finish_call(sink calling);
+    if error != 0 {
+        let message = error_message(error);
+        return match exit_requested(wasi) {
+            Option::Some(_) => fail_with("the script called exit"),
+            Option::None => fail(in message.as_slice()),
+        };
+    }
+    if count == 0 {
+        return 0;
+    }
+    match status_of(results) {
+        Option::Some(status) => status,
+        Option::None => fail_with("invalid script exit value"),
+    }
+}
+
+// Runs the component at `bytes` under the grants. The process ends afterwards,
+// which frees what Wasmtime holds.
+fn run_component(
+    in bytes: Slice[u8],
+    fuel: u64,
+    in grants: Grants,
+    in arguments: Slice[u8],
+) -> i32
+    eff [
+        Ffi[StdFs],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[HostFiles],
+        Ffi[HostProcess],
+    ] {
+    let settings = WasiConfig {
+        wall_clock_ns: 0,
+        monotonic_ns: 0,
+        random_seed: 0,
+        max_stdio_bytes: 0,
+        max_sleep_ns: 0,
+    };
+    let wasi = new_wasi(in settings);
+    if wasi == 0
+        || !run_as_program(wasi, in arguments, in grants.environment.as_slice())
+    {
+        return fail_with("cannot set up the script's system interface");
+    }
+    let refused = give_paths(wasi, in grants);
+    if !refused.is_empty() {
+        delete_wasi(wasi);
+        return fail(in refused.as_slice());
+    }
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: true,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    if engine == 0 {
+        return fail_with("cannot make an engine");
+    }
+    let component = match compile_component(engine, in bytes) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(message) => {
+            return fail(in message.as_slice());
+        },
+    };
+    let limits = StoreLimits {
+        memory_bytes: MAX_MEMORY_BYTES,
+        table_elements: MAX_TABLE_ELEMENTS,
+        instances: MAX_INSTANCES,
+        tables: MAX_TABLES,
+        memories: MAX_TABLES,
+    };
+    let store = new_store(engine, in limits);
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    if store == 0 || !define_wasi(linker, engine, component, wasi) {
+        return fail_with("cannot link the system interface");
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    let fuelled = set_fuel(context, fuel);
+    if fuelled != 0 {
+        let message = error_message(fuelled);
+        return fail(in message.as_slice());
+    }
+    call_main(wasi, linker, context, component)
+}
+
+fn run() -> i32
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[HostFiles],
+        Ffi[HostProcess],
+    ] {
+    if arg_count() < 2 {
+        return fail_with("missing component");
+    }
+    let path = argument(1);
+    if arg_count() < 3 {
+        return fail_with("missing fuel budget");
+    }
+    let budget = argument(2);
+    let fuel = match parse_u64(in budget.as_slice()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            return fail_with("invalid fuel budget");
+        },
+    };
+    let mut arguments = ChunkSeq::new[u8]();
+    let grants = read_grants(3, inout arguments);
+    if !grants.error.is_empty() {
+        return fail(in grants.error.as_slice());
+    }
+    handle Fail[IoError] in {
+        let bytes = read_path(in path.as_slice());
+        run_component(in bytes.as_slice(), fuel, in grants, in arguments.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => fail_with("cannot read the component"),
+    }
+}
+
+pub fn main() -> i32
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[HostFiles],
+        Ffi[HostProcess],
+    ] {
+    run()
+}

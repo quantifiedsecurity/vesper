@@ -47,6 +47,7 @@ use @vesper/check-data::types::{
     Types,
     Vars,
     default_type,
+    has_option_args,
     substitute,
     substitute_row,
     types_new,
@@ -119,6 +120,7 @@ use @vesper/place-ir-lower::ast::{
     call_arg_projection_range,
     handler_parameters,
     handler_return_input,
+    lent_function_type,
 };
 use @vesper/place-ir-lower::ops::{
     INTO_STREAM,
@@ -4858,6 +4860,15 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
     }
     let value = call_arg_expr(in a, call, ai);
     let site = a.ex(value);
+    // A callback lent `inout` is passed like one lent `in` (§4.2), and a
+    // call may still write `inout` before the argument.
+    if pass == TyPass::In
+        && wrapping_u8(written) == TyPass::Inout
+        && ty != NONE32
+        && lent_function_type(in tc.types, ty)
+    {
+        return;
+    }
     if call_arg_mode_explicit(written) {
         if wrapping_u8(written) != pass {
             tc.passing_mode_fault = Option::Some((site, PassingFault::Argument, NONE32));
@@ -5896,7 +5907,7 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
             check_sugar_call_row(inout tc, e, actual);
         }
         output
-    } else if argc == 1
+    } else if has_option_args(in tc.types, in tc.names, operand)
         && tc.names.spells(name, in "Option".as_bytes())
         && tc.names.spells(tc.types.name(tc.ret_ty), in "Option".as_bytes())
     {
@@ -6381,7 +6392,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             let sub = u64_at(in a.xs, e.a +% i);
             // Rust's goal for an element: the expected element type only
             // when it is a float or a tuple; integer literals settle later
-            // (`constrain_literals`).
+            // (`constrain_literals`). A 128-bit integer is the goal here
+            // too: it is two words, and not every tuple in a typed position
+            // is constrained afterwards, so a literal left at `i64` would
+            // lay the tuple out a word short.
             let exp_i = if tc.types.kind(dt) == TyKind::Tuple && i < tc.types.arity(dt) {
                 let et = tc.types.arg(dt, i);
                 let float = tc.types.kind(et) == TyKind::Named
@@ -6393,7 +6407,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 let bare_ctor = a.ex(sub).kind == X_NAME
                     && tc.types.kind(et) == TyKind::Named
                     && tc.types.arity(et) > 0;
+                let wide = tc.types.kind(et) == TyKind::Named
+                    && (tc.types.name(et) == tc.world.k.u128_
+                        || tc.types.name(et) == tc.world.k.i128_);
                 if float
+                    || wide
                     || tc.types.kind(et) == TyKind::Tuple
                     || tc.types.kind(et) == TyKind::Fn
                     || bare_ctor

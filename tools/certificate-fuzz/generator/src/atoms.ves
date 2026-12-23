@@ -1,0 +1,957 @@
+// One obligation with the record that discharges it, both written by the
+// production solvers, key builder, record writer and manifest writer in
+// `@vesper/coma`. Cases are built by combining and damaging these.
+use @vesper-std/hash::blake3::{Digest};
+use @vesper-std/verify::{Int, add, from_i64, from_u64, multiply};
+use @vesper/cert::arith_theory::Atoms;
+use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
+use @vesper/cert::datatype::Arena;
+use @vesper/cert::mixed_receipt::Query as MixedQuery;
+use @vesper/cert::theory::Terms;
+use @vesper/coma::discharge::{COUNTEREXAMPLE, PROVED};
+use @vesper/coma::receipt_manifest::{PREFIX, SUFFIX};
+use @vesper/coma::receipt_stream::{
+    DatatypeLimits,
+    MixedLimits,
+    Receipts,
+    begin,
+    manifest,
+    record_datatype_model,
+    record_integer_model,
+    require_coverage,
+    resolve,
+    resolve_datatype,
+    resolve_integer,
+    resolve_mixed,
+    resolve_word,
+    try_resolve_derived_mixed,
+};
+use @vesper/sundance::bitvec::{Builder, new};
+use @vesper/sundance::cdcl::{SAT, UNSAT};
+use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
+use self::bytes::DECIMAL_RADIX;
+use self::rng::{Rng, below, between, chance, coin, next, signed};
+
+// The obligation kinds the checker accepts, as the manifest spells them.
+pub const KIND_GOAL: u64 = 0;
+pub const KIND_REFUTATION: u64 = 1;
+pub const KIND_MODEL: u64 = 2;
+pub const KIND_WORD_REFUTATION: u64 = 3;
+pub const KIND_WORD_MODEL: u64 = 4;
+pub const KIND_INTEGER: u64 = 5;
+pub const KIND_INTEGER_MODEL: u64 = 6;
+pub const KIND_MIXED: u64 = 7;
+pub const KIND_DATATYPE: u64 = 8;
+pub const KIND_DATATYPE_MODEL: u64 = 9;
+pub const KIND_COUNT: u64 = 10;
+
+pub fn kind_name(kind: u64) -> Str {
+    match kind {
+        KIND_GOAL => "goal",
+        KIND_REFUTATION => "refutation",
+        KIND_MODEL => "model",
+        KIND_WORD_REFUTATION => "word-refutation",
+        KIND_WORD_MODEL => "word-model",
+        KIND_INTEGER => "integer",
+        KIND_INTEGER_MODEL => "integer-model",
+        KIND_MIXED => "mixed",
+        KIND_DATATYPE => "datatype",
+        _ => "datatype-model",
+    }
+}
+
+pub struct Atom {
+    pub kind: u64,
+    // The JSON object of the request, as it stands in `obligations`.
+    pub request: ChunkSeq[u8],
+    // The key, tag, length and payload of the record.
+    pub record: ChunkSeq[u8],
+}
+
+const EMPTY_AXIOMS_TAIL: Str = "],\"sourceAxioms\":[";
+const SOURCE: Str = "certificate fuzz";
+const SOLVER_BUDGET: u64 = 65536;
+
+const TAG_ATOM: u64 = 0;
+const TAG_NOT: u64 = 1;
+const TAG_AND: u64 = 2;
+const TAG_OR: u64 = 3;
+const TAG_IMPLIES: u64 = 4;
+const BINARY_TAGS: u64 = 3;
+const MAX_ATOMS: u64 = 5;
+const MAX_GATES: u64 = 10;
+const TAUTOLOGY_SHAPES: u64 = 5;
+
+const MAX_WORD_INPUTS: u64 = 8;
+const MAX_WORD_GATES: u64 = 16;
+
+const MAX_COLUMNS: u64 = 4;
+const MAX_ROWS: u64 = 5;
+const SMALL_COEFFICIENT: u64 = 5;
+const SMALL_BOUND: u64 = 20;
+const MAX_WEIGHT: u64 = 3;
+const MAX_WIDE_DIGITS: u64 = 60;
+const HUGE_WIDE_DIGITS: u64 = 600;
+const HUGE_WIDE_PERCENT: u64 = 3;
+
+const SHAPE_FARKAS: u64 = 0;
+const SHAPE_ROUNDED: u64 = 1;
+const SHAPE_SPLIT: u64 = 2;
+const SHAPE_WIDE: u64 = 3;
+const INTEGER_SHAPES: u64 = 4;
+
+const MIXED_LINKS: u64 = 16;
+const MIXED_LEMMAS: u64 = 32;
+const MIXED_THEORY: u64 = 4096;
+const MIXED_SEARCH: u64 = 4096;
+const MIXED_ROUNDS: u64 = 2;
+const MAX_CHAIN: u64 = 5;
+const SYMBOL_BASE: u64 = 10;
+const DERIVATION_BUDGET: u64 = 256;
+const DERIVED_PERCENT: u64 = 25;
+
+const DATA_LEMMAS: u64 = 32;
+const DATA_THEORY: u64 = 4096;
+const DATA_SEARCH: u64 = 4096;
+const MAX_VARIABLES: u64 = 4;
+const MAX_BUILT: u64 = 5;
+const MAX_UNITS: u64 = 5;
+const MAX_CLAUSE: u64 = 3;
+const CONSTRUCTOR_BASE: u64 = 100;
+// Per sort: a nullary constructor, a unary one and a binary one.
+const CONSTRUCTORS_PER_SORT: u64 = 3;
+const MAX_SORTS: u64 = 2;
+
+fn fresh_tape() -> Receipts {
+    let mut tape = begin(in SOURCE.as_bytes(), ChunkSeq::new[u8]());
+    require_coverage(inout tape);
+    tape
+}
+
+// Takes the single request and record of `tape`, none when the writer
+// abandoned the obligation.
+fn take(in tape: Receipts, kind: u64) -> Option[Atom] {
+    let written = manifest(in tape, ChunkSeq::new[Digest]())?;
+    let head = PREFIX.as_bytes().len();
+    let tail = EMPTY_AXIOMS_TAIL.as_bytes().len() +% SUFFIX.as_bytes().len();
+    if written.len() < (head +% tail) {
+        return Option::None;
+    }
+    let end = written.len() -% tail;
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(in written.as_slice()[head..end]);
+    let mut record = ChunkSeq::new[u8]();
+    record.extend(in tape.output.as_slice());
+    Option::Some(Atom { kind, request, record })
+}
+
+struct Formula {
+    tags: ChunkSeq[u64],
+    a: ChunkSeq[u64],
+    b: ChunkSeq[u64],
+}
+
+fn node(inout f: Formula, tag: u64, left: u64, right: u64) -> u64 {
+    let index = f.tags.len();
+    f.tags.push(tag);
+    f.a.push(left);
+    f.b.push(right);
+    index
+}
+
+fn random_formula(inout rng: Rng) -> Formula {
+    let mut f = Formula {
+        tags: ChunkSeq::new[u64](),
+        a: ChunkSeq::new[u64](),
+        b: ChunkSeq::new[u64](),
+    };
+    let atoms = between(inout rng, 1, MAX_ATOMS);
+    for _i in 0..atoms {
+        let _ = node(inout f, TAG_ATOM, 0, 0);
+    }
+    let gates = below(inout rng, MAX_GATES);
+    for _i in 0..gates {
+        let count = f.tags.len();
+        let x = below(inout rng, count);
+        let y = below(inout rng, count);
+        if chance(inout rng, 20) {
+            let _ = node(inout f, TAG_NOT, x, 0);
+        } else {
+            let tag = TAG_AND +% below(inout rng, BINARY_TAGS);
+            let _ = node(inout f, tag, x, y);
+        }
+    }
+    f
+}
+
+// A root that holds under every assignment.
+fn tautology(inout rng: Rng, inout f: Formula) -> u64 {
+    let count = f.tags.len();
+    let p = below(inout rng, count);
+    let q = below(inout rng, count);
+    let shape = below(inout rng, TAUTOLOGY_SHAPES);
+    if shape == 0 {
+        node(inout f, TAG_IMPLIES, p, p)
+    } else if shape == 1 {
+        let negated = node(inout f, TAG_NOT, p, 0);
+        node(inout f, TAG_OR, p, negated)
+    } else if shape == 2 {
+        let both = node(inout f, TAG_AND, p, q);
+        node(inout f, TAG_IMPLIES, both, p)
+    } else if shape == 3 {
+        let either = node(inout f, TAG_OR, p, q);
+        node(inout f, TAG_IMPLIES, p, either)
+    } else {
+        let step = node(inout f, TAG_IMPLIES, p, q);
+        let premises = node(inout f, TAG_AND, p, step);
+        node(inout f, TAG_IMPLIES, premises, q)
+    }
+}
+
+fn boolean_atom(inout rng: Rng, proof: bool) -> Option[Atom] {
+    let mut f = random_formula(inout rng);
+    let root = if proof && chance(inout rng, 80) {
+        tautology(inout rng, inout f)
+    } else {
+        below(inout rng, f.tags.len())
+    };
+    let mut tape = fresh_tape();
+    let status = resolve(in f.tags, in f.a, in f.b, root, SOLVER_BUDGET, inout tape);
+    if proof {
+        if status != PROVED {
+            return Option::None;
+        }
+        take(in tape, KIND_GOAL)
+    } else {
+        if status != COUNTEREXAMPLE {
+            return Option::None;
+        }
+        take(in tape, KIND_MODEL)
+    }
+}
+
+fn starts_with_at(in bytes: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
+    if at > bytes.len() || part.len() > (bytes.len() -% at) {
+        return false;
+    }
+    let end = at +% part.len();
+    bytes[at..end].eq(in part)
+}
+
+pub fn find(in bytes: Slice[u8], in part: Slice[u8]) -> Option[u64] {
+    for at in 0..bytes.len() {
+        if starts_with_at(in bytes, at, in part) {
+            return Option::Some(at);
+        }
+    }
+    Option::None
+}
+
+// A goal's clauses alone ask only for their refutation, and its record is one.
+fn refutation_atom(inout rng: Rng) -> Option[Atom] {
+    let goal = boolean_atom(inout rng, true)?;
+    let text = goal.request.as_slice();
+    let kind_at = find(in text, in "\"goal\"".as_bytes())?;
+    let dag_at = find(in text, in ",\"tags\":".as_bytes())?;
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(in text[0..kind_at]);
+    request.extend(in "\"refutation\"".as_bytes());
+    let after = kind_at +% "\"goal\"".as_bytes().len();
+    request.extend(in text[after..dag_at]);
+    request.extend(in "}".as_bytes());
+    let mut record = ChunkSeq::new[u8]();
+    record.extend(in goal.record.as_slice());
+    Option::Some(Atom { kind: KIND_REFUTATION, request, record })
+}
+
+fn input_literals(inputs: u64) -> ChunkSeq[u64] {
+    let mut pool = ChunkSeq::new[u64]();
+    for i in 0..inputs {
+        pool.push(input_bit(i));
+    }
+    pool
+}
+
+fn random_literal(inout rng: Rng, in pool: Slice[u64]) -> u64 {
+    let picked = pool.try_get(below(inout rng, pool.len())).unwrap_or(0);
+    if coin(inout rng) {
+        opposite(picked)
+    } else {
+        picked
+    }
+}
+
+fn word_atom(inout rng: Rng, proof: bool) -> Option[Atom] {
+    let inputs = between(inout rng, 2, MAX_WORD_INPUTS);
+    let mut g = new(inputs)?;
+    let mut pool = input_literals(inputs);
+    let gates = between(inout rng, 1, MAX_WORD_GATES);
+    for _i in 0..gates {
+        let x = random_literal(inout rng, in pool.as_slice());
+        let y = random_literal(inout rng, in pool.as_slice());
+        pool.push(conjunction(inout g, x, y)?);
+    }
+    let mut root = random_literal(inout rng, in pool.as_slice());
+    if proof {
+        // Two associations of three literals never differ.
+        let x = random_literal(inout rng, in pool.as_slice());
+        let y = random_literal(inout rng, in pool.as_slice());
+        let z = random_literal(inout rng, in pool.as_slice());
+        let xy = conjunction(inout g, x, y)?;
+        let left = conjunction(inout g, xy, z)?;
+        let yz = conjunction(inout g, y, z)?;
+        let right = conjunction(inout g, x, yz)?;
+        let only_left = conjunction(inout g, left, opposite(right))?;
+        let only_right = conjunction(inout g, right, opposite(left))?;
+        let neither = conjunction(inout g, opposite(only_left), opposite(only_right))?;
+        root = opposite(neither);
+        if chance(inout rng, 30) {
+            root = conjunction(inout g, root, random_literal(inout rng, in pool.as_slice()))?;
+        }
+    }
+    let mut tape = fresh_tape();
+    let status = resolve_word(in g, root, SOLVER_BUDGET, inout tape);
+    if proof {
+        if status != UNSAT {
+            return Option::None;
+        }
+        take(in tape, KIND_WORD_REFUTATION)
+    } else {
+        if status != SAT {
+            return Option::None;
+        }
+        take(in tape, KIND_WORD_MODEL)
+    }
+}
+
+fn scaled(value: i64, in factor: Int) -> Int {
+    let small = from_i64(value);
+    multiply(in small, in factor)
+}
+
+fn power_of_ten(digits: u64) -> Int {
+    let ten = from_u64(DECIMAL_RADIX);
+    let mut value = from_i64(1);
+    for _i in 0..digits {
+        value = multiply(in value, in ten);
+    }
+    value
+}
+
+struct System {
+    columns: u64,
+    coefficients: ChunkSeq[Int],
+    bounds: ChunkSeq[Int],
+}
+
+// Random rows and then one that contradicts a nonnegative combination of
+// them, so no point satisfies the system. Every number is scaled by `factor`.
+fn farkas_system(inout rng: Rng, in factor: Int) -> System {
+    let columns = between(inout rng, 1, MAX_COLUMNS);
+    let rows = between(inout rng, 1, MAX_ROWS);
+    let mut coefficients = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    let mut sums = ChunkSeq::new[i64]();
+    sums.resize(columns, 0);
+    let mut total: i64 = 0;
+    for _row in 0..rows {
+        let weight = wrapping_i64(between(inout rng, 1, MAX_WEIGHT));
+        for column in 0..columns {
+            let c = signed(inout rng, SMALL_COEFFICIENT);
+            coefficients.push(scaled(c, in factor));
+            let old = sums.try_get(column).unwrap_or(0);
+            let _ = sums.try_set(column, old +% (weight *% c));
+        }
+        let b = signed(inout rng, SMALL_BOUND);
+        bounds.push(scaled(b, in factor));
+        total = total +% (weight *% b);
+    }
+    for column in 0..columns {
+        let c = sums.try_get(column).unwrap_or(0);
+        coefficients.push(scaled(0 -% c, in factor));
+    }
+    let slack = wrapping_i64(below(inout rng, SMALL_BOUND));
+    bounds.push(scaled((0 -% total) -% 1 -% slack, in factor));
+    System { columns, coefficients, bounds }
+}
+
+// `k*x <= k*q + high` and `k*x >= k*q + low` with `0 < low <= high < k`: a
+// rational solution and no integer one.
+fn rounded_system(inout rng: Rng) -> System {
+    let k = wrapping_i64(between(inout rng, 2, SMALL_BOUND));
+    let q = signed(inout rng, SMALL_BOUND);
+    let low = wrapping_i64(between(inout rng, 1, wrapping_u64(k) -% 1));
+    let high = wrapping_i64(between(inout rng, wrapping_u64(low), wrapping_u64(k) -% 1));
+    let mut coefficients = ChunkSeq::new[Int]();
+    coefficients.push(from_i64(k));
+    coefficients.push(from_i64(0 -% k));
+    let mut bounds = ChunkSeq::new[Int]();
+    bounds.push(from_i64((k *% q) +% high));
+    bounds.push(from_i64(0 -% ((k *% q) +% low)));
+    System { columns: 1, coefficients, bounds }
+}
+
+fn push_pair(inout row: ChunkSeq[Int], x: i64, y: i64) {
+    row.push(from_i64(x));
+    row.push(from_i64(y));
+}
+
+// `x + y = 2t` and `x - y = 2u + 1` have a rational solution only.
+fn split_system(inout rng: Rng) -> System {
+    let t = signed(inout rng, SMALL_BOUND);
+    let u = signed(inout rng, SMALL_BOUND);
+    let mut coefficients = ChunkSeq::new[Int]();
+    // x + y - 2t <= 0 and its negation, then x - y - 2u <= 1 and its negation.
+    push_pair(inout coefficients, 1, 1);
+    push_pair(inout coefficients, -1, -1);
+    push_pair(inout coefficients, 1, -1);
+    push_pair(inout coefficients, -1, 1);
+    let mut bounds = ChunkSeq::new[Int]();
+    bounds.push(from_i64(t +% t));
+    bounds.push(from_i64(0 -% (t +% t)));
+    bounds.push(from_i64(u +% u +% 1));
+    bounds.push(from_i64(0 -% (u +% u +% 1)));
+    System { columns: 2, coefficients, bounds }
+}
+
+fn wide_factor(inout rng: Rng) -> Int {
+    let limit = if chance(inout rng, HUGE_WIDE_PERCENT) {
+        HUGE_WIDE_DIGITS
+    } else {
+        MAX_WIDE_DIGITS
+    };
+    let power = power_of_ten(below(inout rng, limit));
+    let odd = from_u64(next(inout rng) | 1);
+    multiply(in power, in odd)
+}
+
+fn integer_atom(inout rng: Rng) -> Option[Atom] {
+    let shape = below(inout rng, INTEGER_SHAPES);
+    let system = if shape == SHAPE_FARKAS {
+        let one = from_i64(1);
+        farkas_system(inout rng, in one)
+    } else if shape == SHAPE_ROUNDED {
+        rounded_system(inout rng)
+    } else if shape == SHAPE_SPLIT {
+        split_system(inout rng)
+    } else {
+        let factor = wide_factor(inout rng);
+        farkas_system(inout rng, in factor)
+    };
+    let mut tape = fresh_tape();
+    let status = resolve_integer(
+        system.columns,
+        in system.coefficients,
+        in system.bounds,
+        in SOURCE.as_bytes(),
+        SOLVER_BUDGET,
+        inout tape,
+    );
+    if status != PROVED {
+        return Option::None;
+    }
+    take(in tape, KIND_INTEGER)
+}
+
+fn small_point(inout rng: Rng, columns: u64) -> ChunkSeq[i64] {
+    let mut point = ChunkSeq::new[i64]();
+    for _column in 0..columns {
+        point.push(signed(inout rng, SMALL_BOUND));
+    }
+    point
+}
+
+fn integer_model_atom(inout rng: Rng) -> Option[Atom] {
+    let columns = between(inout rng, 1, MAX_COLUMNS);
+    let rows = between(inout rng, 1, MAX_ROWS);
+    let factor = if chance(inout rng, 30) {
+        wide_factor(inout rng)
+    } else {
+        from_i64(1)
+    };
+    let small = small_point(inout rng, columns);
+    let mut point = ChunkSeq::new[Int]();
+    for column in 0..columns {
+        point.push(scaled(small.try_get(column).unwrap_or(0), in factor));
+    }
+    let mut coefficients = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    for _row in 0..rows {
+        let slack = wrapping_i64(below(inout rng, 4));
+        let mut bound = from_i64(slack);
+        for column in 0..columns {
+            let c = from_i64(signed(inout rng, SMALL_COEFFICIENT));
+            let at = scaled(small.try_get(column).unwrap_or(0), in factor);
+            let product = multiply(in c, in at);
+            bound = add(in bound, in product);
+            coefficients.push(sink c);
+        }
+        bounds.push(sink bound);
+    }
+    let mut tape = fresh_tape();
+    record_integer_model(
+        columns,
+        in coefficients,
+        in bounds,
+        in point,
+        in SOURCE.as_bytes(),
+        SOLVER_BUDGET,
+        inout tape,
+    );
+    take(in tape, KIND_INTEGER_MODEL)
+}
+
+// A cycle `x0 <= x1 <= ... <= x0` makes `x0` and the last variable equal, so
+// applying one function to them cannot give different results.
+fn mixed_query(inout rng: Rng) -> MixedQuery {
+    let n = between(inout rng, 2, MAX_CHAIN);
+    let mut terms = Terms {
+        symbols: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        children: ChunkSeq::new[u64](),
+        atom_left: ChunkSeq::new[u64](),
+        atom_right: ChunkSeq::new[u64](),
+    };
+    let mut term_columns = ChunkSeq::new[Option[u64]]();
+    terms.offsets.push(0);
+    for i in 0..n {
+        terms.symbols.push(SYMBOL_BASE +% i);
+        terms.offsets.push(0);
+        term_columns.push(Option::Some(i));
+    }
+    let function = SYMBOL_BASE +% n;
+    let last = n -% 1;
+    terms.symbols.push(function);
+    terms.children.push(0);
+    terms.offsets.push(terms.children.len());
+    term_columns.push(Option::None);
+    terms.symbols.push(function);
+    terms.children.push(last);
+    terms.offsets.push(terms.children.len());
+    term_columns.push(Option::None);
+
+    let mut kinds = ChunkSeq::new[u64]();
+    let mut atoms = Atoms {
+        columns: n,
+        coefficients: ChunkSeq::new[i64](),
+        bounds: ChunkSeq::new[i64](),
+    };
+    let mut literals = ChunkSeq::new[u64]();
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    // Atom 0: f(x0) = f(x_last), asserted false.
+    kinds.push(EUF_ATOM);
+    terms.atom_left.push(n);
+    terms.atom_right.push(n +% 1);
+    for _c in 0..n {
+        atoms.coefficients.push(0);
+    }
+    atoms.bounds.push(0);
+    literals.push(3);
+    offsets.push(literals.len());
+    for i in 0..n {
+        let next_column = if (i +% 1) == n { 0 } else { i +% 1 };
+        kinds.push(INTEGER_ATOM);
+        terms.atom_left.push(0);
+        terms.atom_right.push(0);
+        for c in 0..n {
+            let value: i64 = if c == i {
+                1
+            } else if c == next_column {
+                -1
+            } else {
+                0
+            };
+            atoms.coefficients.push(value);
+        }
+        atoms.bounds.push(0);
+        literals.push((i +% 2) *% 2);
+        offsets.push(literals.len());
+    }
+    // Further clauses keep the query unsatisfiable.
+    let extra = below(inout rng, MAX_CLAUSE);
+    for _k in 0..extra {
+        let width = between(inout rng, 1, MAX_CLAUSE);
+        for _w in 0..width {
+            let atom = below(inout rng, kinds.len());
+            literals.push(((atom +% 1) *% 2) +% below(inout rng, 2));
+        }
+        offsets.push(literals.len());
+    }
+    MixedQuery { literals, offsets, kinds, terms, atoms, term_columns }
+}
+
+fn mixed_atom(inout rng: Rng) -> Option[Atom] {
+    let query = mixed_query(inout rng);
+    let limits = MixedLimits {
+        links: MIXED_LINKS,
+        lemmas: MIXED_LEMMAS,
+        theory: MIXED_THEORY,
+        search: MIXED_SEARCH,
+        arrangement_rounds: MIXED_ROUNDS,
+    };
+    let mut tape = fresh_tape();
+    let status = if chance(inout rng, DERIVED_PERCENT) {
+        try_resolve_derived_mixed(
+            in query,
+            in SOURCE.as_bytes(),
+            limits,
+            DERIVATION_BUDGET,
+            inout tape,
+        )
+    } else {
+        resolve_mixed(in query, in SOURCE.as_bytes(), limits, inout tape)
+    };
+    if status != PROVED {
+        return Option::None;
+    }
+    take(in tape, KIND_MIXED)
+}
+
+// Term tables over `sorts` sorts, each with a nullary, a unary and a binary
+// constructor whose fields have the sort itself and then the first sort.
+struct Universe {
+    sorts: u64,
+    arena: Arena,
+}
+
+fn constructor_symbol(sort: u64, arity: u64) -> u64 {
+    CONSTRUCTOR_BASE +% (sort *% CONSTRUCTORS_PER_SORT) +% arity
+}
+
+fn field_sort(sort: u64, field: u64) -> u64 {
+    if field == 0 { sort } else { 0 }
+}
+
+fn terms_of_sort(in arena: Arena, sort: u64) -> ChunkSeq[u64] {
+    let mut matching = ChunkSeq::new[u64]();
+    for i in 0..arena.sorts.len() {
+        if arena.sorts.try_get(i) == Option::Some(sort) {
+            matching.push(i);
+        }
+    }
+    matching
+}
+
+fn term_of_sort(inout rng: Rng, in arena: Arena, sort: u64) -> Option[u64] {
+    let matching = terms_of_sort(in arena, sort);
+    matching.try_get(below(inout rng, matching.len()))
+}
+
+// A term for each field of a constructor, as far as the sorts have terms.
+fn fields_for(inout rng: Rng, in arena: Arena, sort: u64, arity: u64) -> ChunkSeq[u64] {
+    let mut children = ChunkSeq::new[u64]();
+    for field in 0..arity {
+        match term_of_sort(inout rng, in arena, field_sort(sort, field)) {
+            Option::Some(child) => children.push(child),
+            Option::None => {},
+        }
+    }
+    children
+}
+
+fn universe(inout rng: Rng) -> Universe {
+    let sorts = between(inout rng, 1, MAX_SORTS);
+    let mut arena = Arena {
+        terms: Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64](),
+        },
+        sorts: ChunkSeq::new[u64](),
+        constructors: ChunkSeq::new[bool](),
+    };
+    arena.terms.offsets.push(0);
+    let variables = between(inout rng, 1, MAX_VARIABLES);
+    for i in 0..variables {
+        arena.terms.symbols.push(i);
+        arena.terms.offsets.push(0);
+        arena.sorts.push(below(inout rng, sorts));
+        arena.constructors.push(false);
+    }
+    for sort in 0..sorts {
+        arena.terms.symbols.push(constructor_symbol(sort, 0));
+        arena.terms.offsets.push(arena.terms.children.len());
+        arena.sorts.push(sort);
+        arena.constructors.push(true);
+    }
+    let built = below(inout rng, MAX_BUILT);
+    for _i in 0..built {
+        let sort = below(inout rng, sorts);
+        let arity = between(inout rng, 1, 2);
+        let children = fields_for(inout rng, in arena, sort, arity);
+        if children.len() == arity {
+            for child in children {
+                arena.terms.children.push(child);
+            }
+            arena.terms.symbols.push(constructor_symbol(sort, arity));
+            arena.terms.offsets.push(arena.terms.children.len());
+            arena.sorts.push(sort);
+            arena.constructors.push(true);
+        }
+    }
+    let atoms = between(inout rng, 1, MAX_UNITS);
+    for _i in 0..atoms {
+        let sort = below(inout rng, sorts);
+        let left = term_of_sort(inout rng, in arena, sort).unwrap_or(0);
+        let right = term_of_sort(inout rng, in arena, sort).unwrap_or(left);
+        arena.terms.atom_left.push(left);
+        arena.terms.atom_right.push(right);
+    }
+    Universe { sorts, arena }
+}
+
+fn datatype_limits() -> DatatypeLimits {
+    DatatypeLimits { lemmas: DATA_LEMMAS, theory: DATA_THEORY, search: DATA_SEARCH }
+}
+
+// Clauses in the compressed form the writers take: clause `i` holds the
+// literals from `offsets[i]` to `offsets[i + 1]`.
+struct Clauses {
+    literals: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+}
+
+// One clause of one literal for each atom.
+fn unit_clauses(inout rng: Rng, atoms: u64) -> Clauses {
+    let mut literals = ChunkSeq::new[u64]();
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    for atom in 0..atoms {
+        literals.push(((atom +% 1) *% 2) +% below(inout rng, 2));
+        offsets.push(literals.len());
+    }
+    Clauses { literals, offsets }
+}
+
+fn datatype_atom(inout rng: Rng) -> Option[Atom] {
+    let u = universe(inout rng);
+    let atoms = u.arena.terms.atom_left.len();
+    let clauses = unit_clauses(inout rng, atoms);
+    let mut tape = fresh_tape();
+    let status = resolve_datatype(
+        in clauses.literals,
+        in clauses.offsets,
+        in u.arena,
+        in SOURCE.as_bytes(),
+        datatype_limits(),
+        inout tape,
+    );
+    if status != PROVED {
+        return Option::None;
+    }
+    take(in tape, KIND_DATATYPE)
+}
+
+// The ground constructor values of a witness, each stored once.
+struct Ground {
+    symbols: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+    children: ChunkSeq[u64],
+}
+
+fn same_children(in children: Slice[u64], start: u64, end: u64, in args: Slice[u64]) -> bool {
+    if end -% start != args.len() {
+        return false;
+    }
+    for i in 0..args.len() {
+        if children.try_get(start +% i) != args.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn intern(inout g: Ground, symbol: u64, in args: Slice[u64]) -> u64 {
+    for i in 0..g.symbols.len() {
+        if g.symbols.try_get(i) != Option::Some(symbol) {
+            continue;
+        }
+        let start = g.offsets.try_get(i).unwrap_or(0);
+        let end = g.offsets.try_get(i +% 1).unwrap_or(0);
+        if same_children(in g.children.as_slice(), start, end, in args) {
+            return i;
+        }
+    }
+    let index = g.symbols.len();
+    g.symbols.push(symbol);
+    for i in 0..args.len() {
+        g.children.push(args.try_get(i).unwrap_or(0));
+    }
+    g.offsets.push(g.children.len());
+    index
+}
+
+fn push_word(inout words: ChunkSeq[u64], value: u64) {
+    words.push(value);
+}
+
+fn declarations(sorts: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "[".as_bytes());
+    for sort in 0..sorts {
+        for arity in 0..CONSTRUCTORS_PER_SORT {
+            if text.len() > 1 {
+                text.extend(in ",".as_bytes());
+            }
+            text.extend(in "{\"symbol\":".as_bytes());
+            push_number(inout text, constructor_symbol(sort, arity));
+            text.extend(in ",\"sort\":".as_bytes());
+            push_number(inout text, sort);
+            text.extend(in ",\"fields\":[".as_bytes());
+            for field in 0..arity {
+                if field > 0 {
+                    text.extend(in ",".as_bytes());
+                }
+                push_number(inout text, field_sort(sort, field));
+            }
+            text.extend(in "]}".as_bytes());
+        }
+    }
+    text.extend(in "]".as_bytes());
+    text
+}
+
+pub fn push_number(inout r#out: ChunkSeq[u8], value: u64) {
+    @vesper/check-data::util::push_decimal(inout r#out, value);
+}
+
+fn singleton(value: u64) -> ChunkSeq[u64] {
+    let mut one = ChunkSeq::new[u64]();
+    one.push(value);
+    one
+}
+
+// The values of the children of term `i`.
+fn child_values(in arena: Arena, in values: Slice[u64], i: u64) -> ChunkSeq[u64] {
+    let start = arena.terms.offsets.try_get(i).unwrap_or(0);
+    let end = arena.terms.offsets.try_get(i +% 1).unwrap_or(0);
+    let mut args = ChunkSeq::new[u64]();
+    for at in start..end {
+        let child = arena.terms.children.try_get(at).unwrap_or(0);
+        args.push(values.try_get(child).unwrap_or(0));
+    }
+    args
+}
+
+// A ground value for each term of the arena.
+fn ground_values(inout rng: Rng, inout ground: Ground, in arena: Arena) -> ChunkSeq[u64] {
+    let mut values = ChunkSeq::new[u64]();
+    let terms = arena.terms.symbols.len();
+    for i in 0..terms {
+        let sort = arena.sorts.try_get(i).unwrap_or(0);
+        let symbol = arena.terms.symbols.try_get(i).unwrap_or(0);
+        if arena.constructors.try_get(i) == Option::Some(true) {
+            let args = child_values(in arena, in values.as_slice(), i);
+            values.push(intern(inout ground, symbol, in args.as_slice()));
+        } else if coin(inout rng) {
+            // The nullary value of the sort has the sort's index.
+            values.push(sort);
+        } else {
+            let args = singleton(sort);
+            values.push(intern(inout ground, constructor_symbol(sort, 1), in args.as_slice()));
+        }
+    }
+    values
+}
+
+// Clauses of equalities that the values satisfy.
+fn model_clauses(inout rng: Rng, in arena: Arena, in values: Slice[u64]) -> Clauses {
+    let atoms = arena.terms.atom_left.len();
+    let mut literals = ChunkSeq::new[u64]();
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    let clauses = between(inout rng, 1, MAX_UNITS);
+    for _k in 0..clauses {
+        let atom = below(inout rng, atoms);
+        let left = arena.terms.atom_left.try_get(atom).unwrap_or(0);
+        let right = arena.terms.atom_right.try_get(atom).unwrap_or(0);
+        let holds = values.try_get(left) == values.try_get(right);
+        literals.push(((atom +% 1) *% 2) +% (if holds { 0 } else { 1 }));
+        if chance(inout rng, 30) {
+            let other = below(inout rng, atoms);
+            literals.push(((other +% 1) *% 2) +% below(inout rng, 2));
+        }
+        offsets.push(literals.len());
+    }
+    Clauses { literals, offsets }
+}
+
+// The witness as words: the ground values, then the value of each term.
+fn witness_words(in ground: Ground, in values: Slice[u64]) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    push_word(inout words, ground.symbols.len());
+    for i in 0..ground.symbols.len() {
+        let start = ground.offsets.try_get(i).unwrap_or(0);
+        let end = ground.offsets.try_get(i +% 1).unwrap_or(0);
+        push_word(inout words, ground.symbols.try_get(i).unwrap_or(0));
+        push_word(inout words, end -% start);
+        for at in start..end {
+            push_word(inout words, ground.children.try_get(at).unwrap_or(0));
+        }
+    }
+    for i in 0..values.len() {
+        push_word(inout words, values.try_get(i).unwrap_or(0));
+    }
+    words
+}
+
+fn datatype_model_atom(inout rng: Rng) -> Option[Atom] {
+    let u = universe(inout rng);
+    let mut ground = Ground {
+        symbols: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        children: ChunkSeq::new[u64](),
+    };
+    ground.offsets.push(0);
+    let none = singleton(0);
+    for sort in 0..u.sorts {
+        let _ = intern(inout ground, constructor_symbol(sort, 0), in none.as_slice()[0..0]);
+    }
+    let values = ground_values(inout rng, inout ground, in u.arena);
+    let clauses = model_clauses(inout rng, in u.arena, in values.as_slice());
+    let words = witness_words(in ground, in values.as_slice());
+    let decls = declarations(u.sorts);
+    let mut tape = fresh_tape();
+    record_datatype_model(
+        in clauses.literals,
+        in clauses.offsets,
+        in u.arena,
+        in decls.as_slice(),
+        in words.as_slice(),
+        in SOURCE.as_bytes(),
+        datatype_limits(),
+        inout tape,
+    );
+    take(in tape, KIND_DATATYPE_MODEL)
+}
+
+fn try_atom(inout rng: Rng, kind: u64) -> Option[Atom] {
+    match kind {
+        KIND_GOAL => boolean_atom(inout rng, true),
+        KIND_REFUTATION => refutation_atom(inout rng),
+        KIND_MODEL => boolean_atom(inout rng, false),
+        KIND_WORD_REFUTATION => word_atom(inout rng, true),
+        KIND_WORD_MODEL => word_atom(inout rng, false),
+        KIND_INTEGER => integer_atom(inout rng),
+        KIND_INTEGER_MODEL => integer_model_atom(inout rng),
+        KIND_MIXED => mixed_atom(inout rng),
+        KIND_DATATYPE => datatype_atom(inout rng),
+        _ => datatype_model_atom(inout rng),
+    }
+}
+
+const ATTEMPTS: u64 = 1000;
+
+// A random atom of `kind`, none only if the generator cannot produce one.
+pub fn atom(inout rng: Rng, kind: u64) -> Option[Atom] {
+    for _i in 0..ATTEMPTS {
+        match try_atom(inout rng, kind) {
+            Option::Some(found) => return Option::Some(found),
+            Option::None => {},
+        }
+    }
+    Option::None
+}

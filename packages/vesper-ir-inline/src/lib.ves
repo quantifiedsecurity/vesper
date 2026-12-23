@@ -4153,6 +4153,10 @@ fn inline_into(
             let mut folded = folded_none(0);
             let mut split_plan = no_split();
             let mut cost_here: u64 = 0;
+            // A body cheaper than a pointer is inlined whatever the size and
+            // growth caps say, and is charged to none: it is no larger than the
+            // call it replaces.
+            let mut below_pointer = false;
             if why == R_OK && (prog.op(inc(ops_at)) != 0 || callee == caller_index) {
                 why = R_SITE_TYPES;
             }
@@ -4197,10 +4201,12 @@ fn inline_into(
                 );
                 let at_site = add(folded_cost(in prog, target, in folded), handlers);
                 let single = u64_at(in sites, w(callee)) == 1;
-                let fits = at_site <= prog.small_callee
+                below_pointer = prog_callee_below_pointer_threshold(in prog, callee);
+                let fits = below_pointer
+                    || at_site <= prog.small_callee
                     || (single && at_site <= prog.single_site_callee);
                 if fits {
-                    cost_here = at_site;
+                    cost_here = if below_pointer { 0 } else { at_site };
                 } else {
                     if handlers == 0 && partial_ok(in prog, target, in bindings) {
                         split_plan = split(
@@ -4218,7 +4224,7 @@ fn inline_into(
                     }
                 }
             }
-            if why == R_OK {
+            if why == R_OK && !below_pointer {
                 // The copy also duplicates every body already inlined into
                 // the callee: charge those callees' caps too.
                 let cap = prog.callee_growth;
@@ -5442,4 +5448,113 @@ pub fn inline_entry(in input: Str) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_report(in prog, in report, inout r#out);
     r#out
+}
+
+// ---------------------------------------------------------------- Balabonski pointer-threshold space-safe beta-inlining (§8.5)
+
+// Target representation bit-cost of one closure/call indirection pointer (64-bit word).
+// Under Balabonski's space-invariant greedy regime (ICFP 2026), closed weak-reduction
+// beta steps fire unconditionally whenever `bitcost(u) < POINTER_BIT_COST` (`64`),
+// eliminating indirection pointer bloat while preventing exponential term blowup.
+pub const POINTER_BIT_COST: u64 = 64;
+const UNIT_OP_BIT_COST: u64 = 0;
+const CONST_SCALAR_BIT_COST: u64 = 16;
+const READ_ALIAS_BIT_COST: u64 = 32;
+const UNARY_SCALAR_BIT_COST: u64 = 48;
+const GENERAL_INST_BIT_COST: u64 = 64;
+
+// The closed representation bit-cost of one instruction.
+fn op_bit_cost(op: u8) -> u64 {
+    if op == O_UNIT {
+        UNIT_OP_BIT_COST
+    } else if op == O_CONST {
+        CONST_SCALAR_BIT_COST
+    } else if op == O_READ {
+        READ_ALIAS_BIT_COST
+    } else if op == O_UNARY {
+        UNARY_SCALAR_BIT_COST
+    } else {
+        GENERAL_INST_BIT_COST
+    }
+}
+
+// Computes the closed representation bit-cost of a single-block, handler-free
+// instruction sequence `opcodes`. Any multi-block or effectful body returns at
+// least `POINTER_BIT_COST`.
+pub fn closed_body_bit_cost(block_count: u64, has_handlers: bool, in opcodes: Slice[u8]) -> u64 {
+    if block_count != 1 || has_handlers {
+        return POINTER_BIT_COST;
+    }
+    let mut bits: u64 = 0;
+    for i in 0..opcodes.len() {
+        bits = add(bits, op_bit_cost(opcodes.try_get(i).unwrap_or(O_CALL)));
+        if bits >= POINTER_BIT_COST {
+            return bits;
+        }
+    }
+    bits
+}
+
+// Whether a candidate weak-reduction callee fits strictly below the 64-bit
+// pointer indirection threshold (`bitcost(u) < bitcost(ptr)`).
+pub fn fits_pointer_bit_threshold(
+    block_count: u64,
+    has_handlers: bool,
+    in opcodes: Slice[u8],
+) -> bool {
+    closed_body_bit_cost(block_count, has_handlers, in opcodes) < POINTER_BIT_COST
+}
+
+// `fits_pointer_bit_threshold` on a decoded `Prog` function, without building
+// an opcode list: the inliner asks this at every call site.
+pub fn prog_callee_below_pointer_threshold(in prog: Prog, fun_index: u32) -> bool {
+    let func = prog.fun(fun_index);
+    if w(func.block_count) != 1 {
+        return false;
+    }
+    let blk = prog.block(func, 0);
+    if blk.term != T_RETURN {
+        return false;
+    }
+    let mut bits: u64 = 0;
+    for k in 0..w(blk.inst_count) {
+        let inst = prog.inst_of(blk, k);
+        if inst.flags != 0 {
+            return false;
+        }
+        bits = add(bits, op_bit_cost(inst.op));
+        if bits >= POINTER_BIT_COST {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    fn test_balabonski_pointer_bit_threshold_admits_sub_pointer_terms_only() -> bool {
+        let mut unit_body = ChunkSeq::new[u8]();
+        unit_body.push(O_UNIT);
+
+        let mut alias_body = ChunkSeq::new[u8]();
+        alias_body.push(O_READ);
+
+        let mut small_const_pair = ChunkSeq::new[u8]();
+        small_const_pair.push(O_CONST);
+        small_const_pair.push(O_READ);
+
+        let mut over_budget = ChunkSeq::new[u8]();
+        over_budget.push(O_READ);
+        over_budget.push(O_READ);
+
+        let mut call_body = ChunkSeq::new[u8]();
+        call_body.push(O_CALL);
+
+        fits_pointer_bit_threshold(1, false, in unit_body.as_slice())
+            && fits_pointer_bit_threshold(1, false, in alias_body.as_slice())
+            && fits_pointer_bit_threshold(1, false, in small_const_pair.as_slice())
+            && !fits_pointer_bit_threshold(1, false, in over_budget.as_slice())
+            && !fits_pointer_bit_threshold(1, false, in call_body.as_slice())
+            && !fits_pointer_bit_threshold(2, false, in unit_body.as_slice())
+            && !fits_pointer_bit_threshold(1, true, in unit_body.as_slice())
+    }
 }

@@ -32,8 +32,8 @@ use crate::plan::{
 };
 use crate::vector::Aggregate;
 use crate::{
-    bound, identifier, ColumnDef, DdlChange, Error, ErrorKind, HermeticCatalog, Limits, ParamDef,
-    Result, ScalarType, Value,
+    bound, identifier, ColumnDef, Error, ErrorKind, HermeticCatalog, Limits, ParamDef, Result,
+    ScalarType, Value,
 };
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -524,11 +524,7 @@ fn checked(q: binding::Q) -> Result<binding::Q> {
 }
 
 /// `HermeticCatalog::apply_ddl_changes` through the port.
-pub(crate) fn apply_ddl(
-    catalog: &mut HermeticCatalog,
-    sql: &str,
-    limits: Limits,
-) -> Result<Vec<DdlChange>> {
+pub(crate) fn apply_ddl(catalog: &mut HermeticCatalog, sql: &str, limits: Limits) -> Result<()> {
     let mut e = Enc::default();
     e.catalog(catalog);
     let q = checked(binding::ddl_apply(
@@ -546,7 +542,6 @@ pub(crate) fn apply_ddl(
         at: 0,
     };
     let mut next = catalog.clone();
-    let mut changes = Vec::new();
     for _ in 0..d.n() {
         if d.w() == DDL_CREATE {
             let name = d.s();
@@ -557,18 +552,16 @@ pub(crate) fn apply_ddl(
                     nullable: d.b(),
                 })
                 .collect();
-            next.tables.insert(name.clone(), cols.clone());
-            changes.push(DdlChange::Create(name, cols));
+            next.tables.insert(name, cols);
         } else {
             let name = d.s();
             next.tables.remove(&name);
-            changes.push(DdlChange::Drop(name));
         }
         // The port has already rejected a revision overflow.
         next.revision = next.revision.wrapping_add(1);
     }
     *catalog = next;
-    Ok(changes)
+    Ok(())
 }
 
 /// `HermeticCatalog::prepare` through the port.

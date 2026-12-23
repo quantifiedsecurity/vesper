@@ -11,12 +11,11 @@ callers.
 checking, relational optimization, reference row execution, vectorized
 execution (single-table plans and hash/nested-loop joins, with AoSoA tile
 output), recoverable slotted-page/pin slices, a durable write-ahead-logged
-record store, and a transactional B+Tree table store with MVCC snapshot
-isolation (`store::Store`) of [manuscript §35](../../docs/manuscript/README.md). It is **not** a source
+record store of [manuscript §35](../../docs/manuscript/README.md). It is **not** a source
 `@sql` macro, WASI component, or compiler integration: source `@sql` remains a
 Forge-macro step, and nothing here is reachable from Vesper source. `durable::Db`
-holds opaque records; `store::Store` holds typed SQL tables
-and runs `PreparedQuery` plans over committed snapshots.
+holds opaque records; typed SQL tables are the
+[table store](#transactional-table-store-vesperquarry-store), a Vesper package.
 
 Run the self-checking example from the repository root:
 
@@ -322,23 +321,6 @@ says nothing about whether a real filesystem, kernel or disk honours `fsync`.
 Quarry does not reuse the `wal-frame-v1` model of `@vesper/sim-session`: that model
 logs checked source values for the CEK evaluator, not byte pages.
 
-The table store's log (`store/log.rs`: two log regions, a ping-pong header and
-commit groups of page images, page diffs and commits) is `StoreRecord`,
-`scan` and `StoreLog` in `packages/vesper-quarry-store-log`
-(`@vesper/quarry-store-log`), over the `Device` struct of
-`@vesper/quarry-device` (the file device or the simulated one). A script of
-appends, flushes, region switches, crashes, torn and junk log tails and recovery
-scans is run on both over a `SimDevice` by
-`src/store/log/vesper_differential.rs`, which requires equal results, log
-state, device state and log file bytes.
-
-`Meta` (the catalog: tables, columns, secondary indexes) and the free-space map
-page are `packages/vesper-quarry-catalog` (`@vesper/quarry-catalog`), with the
-catalog as parallel arrays and the tables and indexes iterated in name order.
-`src/store/pages/vesper_catalog_differential.rs` encodes and decodes generated
-catalogs, free sets and corrupted pages on both and requires equal page
-fingerprints, decoded values and error messages.
-
 The durable record store (`durable.rs`: transactions over slotted pages, a
 steal/no-force buffer pool, redo, undo with compensation records, full-page
 images and sharp checkpoints) is `Db` in `packages/vesper-quarry-durable`
@@ -508,66 +490,55 @@ configurations (batch 1, 7, 64 and the default), for both `execute_vectorized`
 and `execute_tiled` (8,064 comparisons), plus three-way, self and outer-chain
 joins with aggregates, tile layout and reuse, and join budgets.
 
-## Transactional table store (`store::Store`)
+## Transactional table store (`@vesper/quarry-store`)
 
-`store::Store<D: Device>` keeps SQL tables in B+Trees over 16 KiB durable
-pages, on the same `Device` crash model as `durable::Db`, with its own WAL.
+[`packages/vesper-quarry-store`](../../packages/vesper-quarry-store) keeps SQL
+tables in B+Trees over 16 KiB durable pages, on the same device crash model as
+`durable::Db`, with its own WAL. It is a Vesper package; this crate has no Rust
+interface to it. Its parts are the tree (`@vesper/quarry-tree`), the log
+(`@vesper/quarry-store-log`), the catalog and free-space map
+(`@vesper/quarry-catalog`) and the transaction table
+(`@vesper/quarry-txn`).
 
-* **DDL and catalog.** `execute_ddl` applies `CREATE TABLE`/`DROP TABLE`
-  through `HermeticCatalog` and persists the catalog, table roots and counters
-  in the meta page (page 0). DDL requires no open transactions.
+* **DDL and catalog.** `store_execute_ddl` applies `CREATE TABLE` and `DROP
+  TABLE`, and `store_create_index` and `store_drop_index` manage secondary
+  indexes. The catalog, table roots and counters are in the meta page (page 0).
+  Schema changes require that no transaction is active.
 * **Pages.** Internal pages are fixed key/child arrays. Leaves use a PAX
   layout: per column a null bitmap and fixed-width data (or `(offset, len)`
   into a heap growing down from the page end), plus a key array of versions
   `(rowid, !commit_ts)` and a tombstone bitmap. A free-space bitmap (page 1)
   records free pages; freed pages and leaf slots are reused, and leaf heaps
-  are compacted when tombstoned or collected versions leave garbage. Rows are
-  at most 4,096 encoded bytes. The page layer and the tree operations (insert,
-  remove, split, merge, rebalance, visit, structure check) also exist as the
-  Vesper package `@vesper/quarry-tree` over a `Pager` trait; the
-  `store::vesper_tree` test replays generated scripts on both trees and
-  compares every result and every page. Secondary-index maintenance (the
-  distinct value prefixes of a row and the index update from one set to the
-  next) is in the same package and is checked the same way.
-* **MVCC.** `begin` takes a snapshot at the newest durable commit. Writes are
-  buffered per transaction (deferred update, no steal) under no-wait
-  record-level locks on `(table, rowid)`; a lock held by another transaction,
-  or a committed version newer than the snapshot, is `Conflict` (first
-  committer wins). This is snapshot isolation: write skew is allowed, and
-  `tests/store.rs` checks that dirty writes, dirty reads, non-repeatable
-  reads, lost updates, phantoms and read skew do not occur while write skew
-  does. A version is collected once no
-  open snapshot can see it.
+  are compacted when tombstoned or collected versions leave garbage.
+* **Transactions.** `store_begin` takes a snapshot at the newest durable
+  commit; `store_begin_with` chooses snapshot or serializable isolation. Writes
+  are buffered per transaction (deferred update, no steal) under no-wait
+  record-level locks, so a conflicting writer fails at once. A version is
+  collected once no open snapshot can see it.
 * **Commit groups.** A commit stages copies of the pages it touches, applies
   the tree operations to the copies, appends one log group (page images on
   first touch after a checkpoint, otherwise byte diffs, then `Commit`) and
-  only then installs the pages. `commit` syncs; `commit_deferred` returns
-  before the sync, and one `flush` makes all pending commits durable and
-  visible (ten deferred commits, one sync). `SharedStore` lets threads commit
-  through a leader that waits a short window and syncs once for the group
-  (8 threads × 25 commits: 200 commits, 40 syncs in one run; counts vary).
-* **Fuzzy checkpoints.** The log has two regions. `checkpoint_begin` switches
-  regions; `checkpoint_step` writes back a few pages dirty at the switch while
-  commits continue; when they are all written the data file is synced and the
-  previous region dropped. Groups start a checkpoint when a region is half
-  full.
+  only then installs the pages. `store_commit` syncs; `store_commit_deferred`
+  returns before the sync, and one `store_flush` makes all pending commits
+  durable and visible.
+* **Fuzzy checkpoints.** The log has two regions. A checkpoint switches
+  regions and writes back the pages dirty at the switch in steps while commits
+  continue; when they are all written the data file is synced and the previous
+  region dropped.
 * **Recovery.** Open scans both regions, redoes complete groups by page LSN
   (an incomplete trailing group is ignored, never partly applied), writes the
-  pages back, syncs and starts a fresh log generation. No undo is needed
-  because uncommitted writes never reach the log or the disk.
-* **SQL.** `dataset(&txn)` materializes a snapshot as a `DataSet`;
-  `query`/`query_vectorized` run a `PreparedQuery` over it.
+  pages back, syncs and starts a fresh log generation.
+* **SQL.** `store_query` and `store_query_vectorized` prepare a statement
+  against the catalog and run it over a transaction's snapshot.
 
-`tests/store_crash.rs` runs seeded workloads (inserts, updates, deletes,
-aborts, deferred commits, checkpoints, vacuum) and, for every device operation
-of the run, crashes there under several crash choices and also tears the WAL
-at every frame boundary of the last write; each recovery must equal the state
-after exactly the acknowledged commits (or one more when a commit was in
-flight) and pass structural checks of every tree and the page partition. One
-run: 427 crash points, 2,079 recoveries, 371 WAL frame boundaries. Removing
-the log flush before page write-back, or redoing an incomplete trailing group,
-each makes the test fail. Crashes during recovery and during store creation
-are enumerated too.
+A store value is used by one thread at a time. Threads share a store through
+[`@vesper/quarry-shared-store`](../../packages/vesper-quarry-shared-store),
+which locks it for each operation and syncs the log once for the commits that
+wait together
+([`tests/executable/quarry-shared-store`](../../tests/executable/quarry-shared-store)).
+[`tests/executable/quarry-store`](../../tests/executable/quarry-store) replays
+recorded scripts over the store and its parts, including crash images, against
+their transcripts.
 
 `lean/QuarryWal.lean` (checked by `tests/lean_model.rs` when `VESPER_LEAN` is
 set) proves, about small models only: redo by page LSN from any WAL-consistent
@@ -575,11 +546,7 @@ disk yields the full history and is idempotent; recovery ignores a torn
 trailing group; undo of losers under strict record locks restores the winners'
 state, and is the identity under no-steal; and the §35.4 pin conservation for
 a reference pool scan on its Ok and Err paths. It is not a proof about the
-Rust code.
-
-Not built: latch coupling or concurrency inside one `Store` (callers serialize
-through `&mut` or `SharedStore`), leaf merge or rebalancing (empty leaves are
-freed), secondary indexes, serializable isolation, rows over 4,096 bytes.
+code.
 
 ## Planner and online DDL specification
 

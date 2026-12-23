@@ -1,0 +1,107 @@
+// Boxes handed through `AtomicBox`: taken, swapped, consumed with the cell, and
+// released with the cell that still holds one, from a local and from inside a
+// `Shared` value. The exit status is the number of the first check that does
+// not hold, or 0.
+struct Block {
+    rows: ChunkSeq[u64],
+}
+
+struct Slot {
+    cell: AtomicBox[Block],
+}
+
+const ROWS: u64 = 1000;
+const MORE_ROWS: u64 = 2000;
+const ROUNDS: u64 = 100;
+const CHECK_TAKEN: i32 = 1;
+const CHECK_SWAPPED: i32 = 2;
+const CHECK_CONSUMED: i32 = 3;
+const CHECK_SHARED: i32 = 4;
+
+fn block(n: u64) -> Box[Block] {
+    let mut rows = ChunkSeq::new[u64]();
+    for i in 0..n {
+        rows.push(i);
+    }
+    Box::new(Block { rows: rows })
+}
+
+fn rows_in(sink held: Option[Box[Block]]) -> u64 {
+    match held {
+        Option::Some(b) => match b {
+            Box(v) => v.rows.len(),
+        },
+        Option::None => 0,
+    }
+}
+
+// A cell gives its box out once.
+fn taken() -> bool {
+    let cell = AtomicBox::new(block(ROWS));
+    if !cell.is_some(MemoryOrder::Acquire) {
+        return false;
+    }
+    if rows_in(cell.take(MemoryOrder::AcqRel)) != ROWS {
+        return false;
+    }
+    !cell.is_some(MemoryOrder::Relaxed) && rows_in(cell.take(MemoryOrder::SeqCst)) == 0
+}
+
+// A swap returns what the cell held; the cell releases what it holds last.
+fn swapped() -> bool {
+    let cell: AtomicBox[Block] = AtomicBox::empty();
+    if rows_in(cell.swap(Option::Some(block(ROWS)), MemoryOrder::Release)) != 0 {
+        return false;
+    }
+    if rows_in(cell.swap(Option::Some(block(MORE_ROWS)), MemoryOrder::AcqRel)) != ROWS {
+        return false;
+    }
+    cell.is_some(MemoryOrder::SeqCst)
+}
+
+fn consumed() -> bool {
+    let cell = AtomicBox::new(block(ROWS));
+    rows_in(cell.into_inner()) == ROWS
+}
+
+fn take_from(in slot: Shared[Slot]) -> Option[Box[Block]] {
+    match slot {
+        Shared(s) => s.cell.take(MemoryOrder::AcqRel),
+    }
+}
+
+fn put_into(in slot: Shared[Slot], sink held: Box[Block]) -> u64 {
+    match slot {
+        Shared(s) => rows_in(s.cell.swap(Option::Some(held), MemoryOrder::AcqRel)),
+    }
+}
+
+// Both handles of a `Shared` value reach one cell.
+fn shared() -> bool {
+    let first = Shared::new(Slot { cell: AtomicBox::new(block(ROWS)) });
+    let second = first.clone();
+    if rows_in(take_from(in first)) != ROWS {
+        return false;
+    }
+    put_into(in second, block(MORE_ROWS)) == 0
+        && rows_in(take_from(in first)) == MORE_ROWS
+        && put_into(in first, block(ROWS)) == 0
+}
+
+fn main() -> i32 {
+    for i in 0..ROUNDS {
+        if !taken() {
+            return CHECK_TAKEN;
+        }
+        if !swapped() {
+            return CHECK_SWAPPED;
+        }
+        if !consumed() {
+            return CHECK_CONSUMED;
+        }
+        if !shared() {
+            return CHECK_SHARED;
+        }
+    }
+    0
+}

@@ -5,12 +5,15 @@
 use self::names::Names;
 use self::types::{EffNode, MAX_MONO_INSTANCES, TyKind, TyMode, Types, Vars, substitute, vars_new};
 use self::util::{
+    PACKED_OPTION_ARGS,
     add,
     copy_seq,
     fold,
     inc,
     inc32,
+    is_packed_niche,
     n32,
+    packed_witness,
     return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
@@ -78,6 +81,7 @@ pub copy struct Field {
 }
 
 use self::names::{
+    ATOMIC_BOX_NAME,
     NODE_ID_NAME,
     NONZERO_U64_NAME,
     REGION_BOX_NAME,
@@ -106,6 +110,7 @@ pub copy struct Known {
     tiled_seq: u32,
     box_: u32,
     shared: u32,
+    atomic_box: u32,
     vec: u32,
     mask: u32,
     u8_: u32,
@@ -150,6 +155,7 @@ pub fn known_new(inout names: Names) -> Known {
         tiled_seq: names.intern(in "TiledSeq".as_bytes()),
         box_: names.intern(in "Box".as_bytes()),
         shared: names.intern(in SHARED_NAME.as_bytes()),
+        atomic_box: names.intern(in ATOMIC_BOX_NAME.as_bytes()),
         vec: names.intern(in "Vec".as_bytes()),
         mask: names.intern(in "Mask".as_bytes()),
         u8_: names.intern(in "u8".as_bytes()),
@@ -470,6 +476,9 @@ pub struct World {
     // Whether `Shared` is the shared prelude's handle, a box whose block holds
     // the strong count after the value (`mark_shared`).
     shared_active: bool,
+    // Whether `AtomicBox` is the atomic box prelude's cell, a box whose block
+    // holds another box's address or nothing (`mark_shared`).
+    atomic_box_active: bool,
     k: Known,
     // `world.effects`.
     effects: ChunkSeq[EffectRow],
@@ -522,6 +531,7 @@ pub fn world_new(k: Known) -> World {
         by_name: ChunkSeq::new[u32](),
         box_active: false,
         shared_active: false,
+        atomic_box_active: false,
         k,
         effects: ChunkSeq::new[EffectRow](),
         sentinels: ChunkSeq::new[SentinelRow](),
@@ -879,6 +889,7 @@ impl World {
             by_name: copy_seq[u32](in self.by_name),
             box_active: self.box_active,
             shared_active: self.shared_active,
+            atomic_box_active: self.atomic_box_active,
             k: self.k,
             effects: copy_seq[EffectRow](in self.effects),
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -973,6 +984,7 @@ impl World {
             tiled_seq: self.k.tiled_seq,
             box_: self.k.box_,
             shared: self.k.shared,
+            atomic_box: self.k.atomic_box,
             vec: self.k.vec,
             mask: self.k.mask,
             u8_: self.k.u8_,
@@ -1017,6 +1029,7 @@ impl World {
             by_name: copy_seq[u32](in self.by_name),
             box_active: self.box_active,
             shared_active: self.shared_active,
+            atomic_box_active: self.atomic_box_active,
             k: known,
             effects,
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -1088,40 +1101,49 @@ impl World {
         }
     }
 
-    // `world.adts.get(name)`.
-    // Whether the type named `name` with one argument is a builtin box: `Box`,
-    // or the prelude's `Shared`, whose block holds the strong count after the
-    // value and is otherwise read as a box.
-    // Turns on the `Shared` handle when the world's `Shared` is the shared
-    // prelude's: an enum `Shared[A]` with the one variant `Shared(A)`.
+    // Turns on the `Shared` handle and the `AtomicBox` cell when the world's
+    // types of those names are the preludes'.
     pub fn mark_shared(inout self, in types: Types) {
-        self.shared_active = false;
-        let at = self.lookup(self.k.shared);
+        self.shared_active = self.is_prelude_handle(in types, self.k.shared);
+        self.atomic_box_active = self.is_prelude_handle(in types, self.k.atomic_box);
+    }
+
+    // Whether the world's `name` is a prelude handle: an enum `name[A]` with
+    // the one variant `name(A)`.
+    fn is_prelude_handle(in self, in types: Types, name: u32) -> bool {
+        let at = self.lookup(name);
         if at == NO_ADT {
-            return;
+            return false;
         }
         let adt = self.adt(at);
         if !adt.is_enum || adt.gn != 1 || adt.vn != 1 {
-            return;
+            return false;
         }
         let variant = self.variant(widen_u64(adt.va));
-        if variant.name != self.k.shared || variant.fc != 1 {
-            return;
+        if variant.name != name || variant.fc != 1 {
+            return false;
         }
         let held = types.node(self.field(widen_u64(variant.fa)).ty);
-        self.shared_active = held.kind == TyKind::Named
+        held.kind == TyKind::Named
             && held.n == 0
-            && held.name == self.generic(widen_u64(adt.ga)).name;
+            && held.name == self.generic(widen_u64(adt.ga)).name
     }
 
     pub fn boxes_active(in self) -> bool {
-        self.box_active || self.shared_active
+        self.box_active || self.shared_active || self.atomic_box_active
     }
 
+    // Whether the type named `name` with one argument is a builtin box: `Box`,
+    // the prelude's `Shared`, whose block holds the strong count after the
+    // value, or its `AtomicBox`, whose block holds a box's address. Each is
+    // one word that names a heap block.
     pub fn is_box_name(in self, name: u32) -> bool {
-        (self.box_active && name == self.k.box_) || (self.shared_active && name == self.k.shared)
+        (self.box_active && name == self.k.box_)
+            || (self.shared_active && name == self.k.shared)
+            || (self.atomic_box_active && name == self.k.atomic_box)
     }
 
+    // `world.adts.get(name)`.
     pub fn lookup(in self, name: u32) -> u32 {
         let entry = u32_at(in self.by_name, w(name));
         if entry == 0 { NO_ADT } else { entry -% 1 }
@@ -1475,6 +1497,25 @@ pub fn profile_bits(in names: Names, profile: u32) -> u32 {
 pub fn profile_vector(in names: Names, sym: u32) -> bool {
     names.spells(sym, in PROFILE_VECTOR_NAME.as_bytes())
         || names.spells(sym, in PROFILE_MASK_NAME.as_bytes())
+}
+
+// The witness of `Option` of a `@sentinel_packed` alias, which `None` stores;
+// none for any other type.
+pub fn packed_option_witness(
+    in types: Types,
+    in names: Names,
+    known: Known,
+    ty: u32,
+) -> Option[u64] {
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.name != known.option || node.n != PACKED_OPTION_ARGS {
+        return Option::None;
+    }
+    let brand = types.name(types.arg(ty, 1));
+    if !is_packed_niche(in names, brand) {
+        return Option::None;
+    }
+    Option::Some(packed_witness(in names, brand))
 }
 
 // `vector::layout_words`: words of a valid vector or mask, or 0.

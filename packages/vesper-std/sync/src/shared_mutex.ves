@@ -1,0 +1,196 @@
+// A mutex that threads share: `SharedMutex[T]` is a handle to one lock and one
+// value. `clone` gives another thread its own handle, and the value is dropped
+// with the last one.
+//
+// The mutex parks on the host's futex, with no `Park` handler: a thread needs
+// none to use it.
+//
+// `lock` moves the value out of the mutex into a linear `SharedGuard[T]`, and
+// `unlock` moves it back before it releases the lock, so a guard owns the value
+// outright and no borrow outlives the critical section.
+
+use self::os_alloc_key;
+use self::condvar::{Condvar, WaitTimeoutResult};
+use self::raw_mutex::{MutexTicket, RawMutex};
+
+affine struct SharedMutexControl[T: mod affine + portable + unordered] {
+    lock: RawMutex,
+    // The value while no guard holds it.
+    slot: AtomicBox[T],
+}
+
+pub affine struct SharedMutex[T: mod affine + portable + unordered] {
+    control: Shared[SharedMutexControl[T]],
+}
+
+pub linear struct SharedGuard[T: mod affine + portable + unordered] {
+    ticket: MutexTicket,
+    pub value: T,
+    // The wait key of the mutex that the value came from.
+    key: u64,
+}
+
+// Put a guard's value back into its slot, which is empty while the guard holds
+// it.
+fn refill[T: mod affine + portable + unordered](in slot: AtomicBox[T], sink value: T) {
+    match slot.swap(Option::Some(Box::new(sink value)), MemoryOrder::Release) {
+        Option::Some(displaced) => {
+            let Box(extra) = displaced;
+        },
+        Option::None => {},
+    }
+}
+
+impl [T: mod affine + portable + unordered] SharedMutex[T] {
+    pub fn new(sink value: T) -> SharedMutex[T] eff [Ffi[StdSync]] {
+        SharedMutex::with_key(os_alloc_key(), sink value)
+    }
+
+    pub fn with_key(wait_key: u64, sink value: T) -> SharedMutex[T] {
+        SharedMutex {
+            control: Shared::new(SharedMutexControl {
+                lock: RawMutex::with_key(wait_key),
+                slot: AtomicBox::new(Box::new(sink value)),
+            }),
+        }
+    }
+
+    pub fn clone(in self) -> SharedMutex[T] {
+        SharedMutex { control: self.control.clone() }
+    }
+
+    pub fn strong_count(in self) -> u64 {
+        self.control.strong_count()
+    }
+
+    pub fn is_locked(in self) -> bool {
+        match self.control {
+            Shared(c) => c.lock.is_locked(),
+        }
+    }
+
+    pub fn lock(in self) -> SharedGuard[T] eff [Ffi[StdSync]] {
+        match self.control {
+            Shared(c) => {
+                let ticket = c.lock.os_acquire();
+                match c.slot.take(MemoryOrder::Acquire) {
+                    Option::Some(held) => {
+                        let Box(value) = held;
+                        SharedGuard { ticket, value, key: c.lock.wait_key() }
+                    },
+                    Option::None => {
+                        // A held lock is the only state with an empty slot.
+                        c.lock.os_unlock(sink ticket);
+                        loop {}
+                    },
+                }
+            },
+        }
+    }
+
+    pub fn try_lock(in self) -> Option[SharedGuard[T]] eff [Ffi[StdSync]] {
+        match self.control {
+            Shared(c) => match c.lock.try_acquire() {
+                Option::None => Option::None,
+                Option::Some(ticket) => match c.slot.take(MemoryOrder::Acquire) {
+                    Option::Some(held) => {
+                        let Box(value) = held;
+                        Option::Some(SharedGuard { ticket, value, key: c.lock.wait_key() })
+                    },
+                    Option::None => {
+                        c.lock.os_unlock(sink ticket);
+                        loop {}
+                    },
+                },
+            },
+        }
+    }
+
+    // Put the value back and release the lock. A guard of another mutex never
+    // returns: the thread stops here rather than swap the two values.
+    pub fn unlock(in self, sink guard: SharedGuard[T]) eff [Ffi[StdSync]] {
+        let SharedGuard { ticket, value, key } = guard;
+        match self.control {
+            Shared(c) => {
+                if key != c.lock.wait_key() {
+                    loop {}
+                }
+                refill(in c.slot, sink value);
+                c.lock.os_unlock(sink ticket);
+            },
+        }
+    }
+
+    // Release the lock until `condvar` is notified or wakes spuriously, then
+    // take it again.
+    pub fn wait(in self, in condvar: Condvar, sink guard: SharedGuard[T]) -> SharedGuard[T]
+        eff [Ffi[StdSync]] {
+        let SharedGuard { ticket, value, key } = guard;
+        match self.control {
+            Shared(c) => {
+                if key != c.lock.wait_key() {
+                    loop {}
+                }
+                refill(in c.slot, sink value);
+                let next = condvar.os_wait(in c.lock, sink ticket);
+                match c.slot.take(MemoryOrder::Acquire) {
+                    Option::Some(held) => {
+                        let Box(back) = held;
+                        SharedGuard { ticket: next, value: back, key }
+                    },
+                    Option::None => {
+                        c.lock.os_unlock(sink next);
+                        loop {}
+                    },
+                }
+            },
+        }
+    }
+
+    // `wait`, giving up after `timeout_ns` nanoseconds.
+    pub fn wait_timeout_ns(
+        in self,
+        in condvar: Condvar,
+        sink guard: SharedGuard[T],
+        timeout_ns: u64,
+    ) -> (SharedGuard[T], WaitTimeoutResult) eff [Ffi[StdSync]] {
+        let SharedGuard { ticket, value, key } = guard;
+        match self.control {
+            Shared(c) => {
+                if key != c.lock.wait_key() {
+                    loop {}
+                }
+                refill(in c.slot, sink value);
+                let (next, waited) = condvar.os_wait_timeout_ns(in c.lock, sink ticket, timeout_ns);
+                match c.slot.take(MemoryOrder::Acquire) {
+                    Option::Some(held) => {
+                        let Box(back) = held;
+                        (SharedGuard { ticket: next, value: back, key }, waited)
+                    },
+                    Option::None => {
+                        c.lock.os_unlock(sink next);
+                        loop {}
+                    },
+                }
+            },
+        }
+    }
+
+    // The value, when this is the only handle and no guard holds it;
+    // otherwise the handle back.
+    pub fn try_into_inner(sink self) -> Result[T, SharedMutex[T]] {
+        if self.control.strong_count() != 1 {
+            return Result::Err(self);
+        }
+        let held = match self.control {
+            Shared(c) => c.slot.take(MemoryOrder::Acquire),
+        };
+        match held {
+            Option::Some(boxed) => {
+                let Box(value) = boxed;
+                Result::Ok(value)
+            },
+            Option::None => Result::Err(self),
+        }
+    }
+}

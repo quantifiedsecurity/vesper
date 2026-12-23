@@ -17,6 +17,197 @@ pub sugar morph: expr {
     }
 }
 
+// First-order defunctionalized `lazy` constructor forcing with Schorr-Waite
+// O(1)-stack pointer reversal, stackless path splitting, and deterministic
+// blackhole cycle detection (manuscript §13.4).
+
+pub const LAZY_NONE_NODE: u64 = 18446744073709551615;
+const TAG_NIL: u8 = 0;
+const TAG_CONS: u8 = 1;
+const TAG_LAZY_APPEND: u8 = 2;
+const TAG_IND: u8 = 3;
+const TAG_BLACKHOLE: u8 = 4;
+
+pub copy enum WhnfKind {
+    WhnfNil,
+    WhnfCons,
+    WhnfBlackholeCycle,
+}
+
+pub copy struct WhnfStep[T] {
+    kind: WhnfKind,
+    head: T,
+    tail: u64,
+}
+
+// Arena-backed first-order lazy catenable list (`StreamList[T]`) whose
+// `LazyAppend(!left, right)` variant forces deep left spines in O(1) call-stack
+// space by reversing the `!`-marked child link in place (`reuse-always`) and
+// halving indirection chains via path splitting.
+pub struct LazyStreamArena[T] {
+    tags: ChunkSeq[u8],
+    heads: ChunkSeq[T],
+    // For Cons: tail; for LazyAppend: `!` spine `left` (or reversed parent during Schorr-Waite);
+    // for Ind: target cell.
+    primary: ChunkSeq[u64],
+    // For LazyAppend: `right` continuation list.
+    secondary: ChunkSeq[u64],
+    fallback: T,
+}
+
+pub fn lazy_stream_arena_new[T: mod copy](fallback: T) -> LazyStreamArena[T] {
+    LazyStreamArena {
+        tags: ChunkSeq::new[u8](),
+        heads: ChunkSeq::new[T](),
+        primary: ChunkSeq::new[u64](),
+        secondary: ChunkSeq::new[u64](),
+        fallback,
+    }
+}
+
+impl [T: mod copy] LazyStreamArena[T] {
+    pub fn alloc_nil(inout self) -> u64 {
+        let id = self.tags.len();
+        self.tags.push(TAG_NIL);
+        self.heads.push(self.fallback);
+        self.primary.push(LAZY_NONE_NODE);
+        self.secondary.push(LAZY_NONE_NODE);
+        id
+    }
+
+    pub fn alloc_cons(inout self, head: T, tail: u64) -> u64 {
+        let id = self.tags.len();
+        self.tags.push(TAG_CONS);
+        self.heads.push(head);
+        self.primary.push(tail);
+        self.secondary.push(LAZY_NONE_NODE);
+        id
+    }
+
+    // Defunctionalized `lazy Append(!left, right)` constructor.
+    pub fn alloc_lazy_append(inout self, spine_left: u64, right: u64) -> u64 {
+        let id = self.tags.len();
+        self.tags.push(TAG_LAZY_APPEND);
+        self.heads.push(self.fallback);
+        self.primary.push(spine_left);
+        self.secondary.push(right);
+        id
+    }
+
+    // Re-entrant cycle fixture helper: wraps an explicit self-referential lazy node.
+    pub fn tie_lazy_cycle(inout self, right: u64) -> u64 {
+        let id = self.tags.len();
+        self.tags.push(TAG_LAZY_APPEND);
+        self.heads.push(self.fallback);
+        self.primary.push(id);
+        self.secondary.push(right);
+        id
+    }
+
+    // Stackless path-splitting indirection chase: compresses `u -> v -> w` to `u -> w`
+    // during traversal so repeated amortized queue accesses avoid O(n^2) chains.
+    pub fn resolve_indirection(inout self, start: u64) -> u64 {
+        let mut cur = start;
+        loop {
+            if self.tags.try_get(cur).unwrap_or(TAG_NIL) != TAG_IND {
+                return cur;
+            }
+            let next = self.primary.try_get(cur).unwrap_or(LAZY_NONE_NODE);
+            if next == LAZY_NONE_NODE {
+                return cur;
+            }
+            if self.tags.try_get(next).unwrap_or(TAG_NIL) == TAG_IND {
+                let grand = self.primary.try_get(next).unwrap_or(next);
+                let _ = self.primary.try_set(cur, grand);
+            }
+            if next == cur {
+                return cur;
+            }
+            cur = next;
+        }
+    }
+
+    // Forces `root` to weak head normal form (`Nil` or `Cons`) in O(1) call-stack
+    // space using Schorr-Waite pointer reversal along the `!`-marked `primary` spine,
+    // overwriting forced cells in place (`reuse-always`) and detecting blackhole cycles.
+    pub fn force_whnf(inout self, root: u64) -> WhnfStep[T] {
+        let mut cur = self.resolve_indirection(root);
+        let mut parent = LAZY_NONE_NODE;
+
+        loop {
+            let tag = self.tags.try_get(cur).unwrap_or(TAG_NIL);
+            if tag == TAG_BLACKHOLE {
+                return WhnfStep {
+                    kind: WhnfKind::WhnfBlackholeCycle,
+                    head: self.fallback,
+                    tail: LAZY_NONE_NODE,
+                };
+            }
+            if tag == TAG_LAZY_APPEND {
+                let left_raw = self.primary.try_get(cur).unwrap_or(LAZY_NONE_NODE);
+                let _ = self.tags.try_set(cur, TAG_BLACKHOLE);
+                let _ = self.primary.try_set(cur, parent);
+                parent = cur;
+                cur = self.resolve_indirection(left_raw);
+                continue;
+            }
+
+            if parent == LAZY_NONE_NODE {
+                if tag == TAG_NIL {
+                    return WhnfStep {
+                        kind: WhnfKind::WhnfNil,
+                        head: self.fallback,
+                        tail: LAZY_NONE_NODE,
+                    };
+                }
+                let head = self.heads.try_get(cur).unwrap_or(self.fallback);
+                let tail = self.primary.try_get(cur).unwrap_or(LAZY_NONE_NODE);
+                return WhnfStep { kind: WhnfKind::WhnfCons, head, tail };
+            }
+
+            let frame = parent;
+            let grand_parent = self.primary.try_get(frame).unwrap_or(LAZY_NONE_NODE);
+            let right = self.secondary.try_get(frame).unwrap_or(LAZY_NONE_NODE);
+
+            if tag == TAG_NIL {
+                let resolved_right = self.resolve_indirection(right);
+                let r_tag = self.tags.try_get(resolved_right).unwrap_or(TAG_NIL);
+                if r_tag == TAG_NIL {
+                    let _ = self.tags.try_set(frame, TAG_NIL);
+                    let _ = self.primary.try_set(frame, LAZY_NONE_NODE);
+                    let _ = self.secondary.try_set(frame, LAZY_NONE_NODE);
+                } else if r_tag == TAG_CONS {
+                    let r_head = self.heads.try_get(resolved_right).unwrap_or(self.fallback);
+                    let r_tail = self.primary.try_get(resolved_right).unwrap_or(LAZY_NONE_NODE);
+                    let _ = self.tags.try_set(frame, TAG_CONS);
+                    let _ = self.heads.try_set(frame, r_head);
+                    let _ = self.primary.try_set(frame, r_tail);
+                    let _ = self.secondary.try_set(frame, LAZY_NONE_NODE);
+                } else {
+                    let _ = self.tags.try_set(frame, TAG_IND);
+                    let _ = self.primary.try_set(frame, resolved_right);
+                    let _ = self.secondary.try_set(frame, LAZY_NONE_NODE);
+                    parent = grand_parent;
+                    cur = resolved_right;
+                    continue;
+                }
+                parent = grand_parent;
+                cur = frame;
+            } else {
+                let head = self.heads.try_get(cur).unwrap_or(self.fallback);
+                let tail = self.primary.try_get(cur).unwrap_or(LAZY_NONE_NODE);
+                let deferred_tail = self.alloc_lazy_append(tail, right);
+                let _ = self.tags.try_set(frame, TAG_CONS);
+                let _ = self.heads.try_set(frame, head);
+                let _ = self.primary.try_set(frame, deferred_tail);
+                let _ = self.secondary.try_set(frame, LAZY_NONE_NODE);
+                parent = grand_parent;
+                cur = frame;
+            }
+        }
+    }
+}
+
 test {
     enum Color {
         Red(u64),
@@ -37,5 +228,38 @@ test {
             Box(Color::Red(n)) => n == 42,
             Box(Color::Black(_)) => false,
         }
+    }
+
+    fn test_schorr_waite_deep_lazy_append_and_blackhole_detection() -> bool {
+        let mut arena = lazy_stream_arena_new[u64](0);
+        let nil = arena.alloc_nil();
+        let mut acc = nil;
+        let count: u64 = 64;
+        for i in 0..count {
+            let single = arena.alloc_cons(i +% 1, nil);
+            acc = arena.alloc_lazy_append(acc, single);
+        }
+        let mut sum: u64 = 0;
+        let mut seen: u64 = 0;
+        let mut cursor = acc;
+        loop {
+            let step = arena.force_whnf(cursor);
+            match step.kind {
+                WhnfKind::WhnfNil => break,
+                WhnfKind::WhnfCons => {
+                    seen = seen +% 1;
+                    if step.head != seen {
+                        return false;
+                    }
+                    sum = sum +% step.head;
+                    cursor = step.tail;
+                },
+                WhnfKind::WhnfBlackholeCycle => return false,
+            }
+        }
+        let cyc = arena.tie_lazy_cycle(nil);
+        let cyc_step = arena.force_whnf(cyc);
+        let trapped = cyc_step.kind == WhnfKind::WhnfBlackholeCycle;
+        seen == count && sum == 2080 && trapped
     }
 }

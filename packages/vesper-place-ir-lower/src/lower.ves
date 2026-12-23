@@ -95,6 +95,8 @@ use self::ast::{
     handler_return_input,
     hd_body_ty,
     hd_out_ty,
+    lent_function_type,
+    lowered_pass,
 };
 use self::lower_parts::{LoopNames, empty_loops};
 use self::ops::{
@@ -3858,7 +3860,7 @@ fn param_argument(inout l: L, id: u64, param_start: u64, param_count: u64, i: u6
                 return view;
             }
         }
-        if param.pass == TyPass::In && lent_function_type(in l, param.ty) {
+        if param.pass == TyPass::In && lent_function_type(in l.ctx.types, param.ty) {
             let literal = l.ast.ex(id);
             if literal.kind == X_CLOSURE {
                 l.free_names.lent_literals.push(literal.s0);
@@ -3867,12 +3869,6 @@ fn param_argument(inout l: L, id: u64, param_start: u64, param_count: u64, i: u6
         return argument(inout l, id, param.pass, param.proj_start, param.proj_count);
     }
     argument(inout l, id, TyPass::In, 0, 0)
-}
-
-// Whether a parameter of type `ty` passed `in` is a lent function parameter
-// (§4.2): a function type that is not `copy`.
-fn lent_function_type(in l: L, ty: u32) -> bool {
-    ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Fn && l.ctx.types.node(ty).mode != TyMode::Copy
 }
 
 // Region sequences carry the capability before their element type.
@@ -3928,14 +3924,18 @@ fn indirect(inout l: L, ex: Ex, callee: Ex) -> u32 {
     for i in 0..ex.n {
         let pair_at = add(ex.b, i *% 2);
         let pass = if i < mode_count {
-            l.ctx.types.param_pass(callee_ty, i)
+            lowered_pass(
+                in l.ctx.types,
+                l.ctx.types.param_pass(callee_ty, i),
+                l.ctx.types.arg(callee_ty, i),
+            )
         } else {
             wrapping_u8(l.ast.x(pair_at))
         };
         let value = l.ast.x(inc(pair_at));
         if i < mode_count
             && pass == TyPass::In
-            && lent_function_type(in l, l.ctx.types.arg(callee_ty, i))
+            && lent_function_type(in l.ctx.types, l.ctx.types.arg(callee_ty, i))
         {
             let literal = l.ast.ex(value);
             if literal.kind == X_CLOSURE {
@@ -5232,7 +5232,9 @@ fn call_written_roots(inout l: L, ex: Ex, inout r#out: ChunkSeq[u32]) {
         let callee_ty = l.ctx.world.expr_type(callee.s0, callee.s1);
         if callee_ty != NONE32 && l.ctx.types.kind(callee_ty) == TyKind::Fn {
             for i in 0..min_u64(ex.n, l.ctx.types.arity(callee_ty)) {
-                if l.ctx.types.param_pass(callee_ty, i) == TyPass::Inout {
+                let declared = l.ctx.types.param_pass(callee_ty, i);
+                let param_ty = l.ctx.types.arg(callee_ty, i);
+                if lowered_pass(in l.ctx.types, declared, param_ty) == TyPass::Inout {
                     push_written(inout r#out, written_root(in l, call_argument(in l, ex, i)));
                 }
             }

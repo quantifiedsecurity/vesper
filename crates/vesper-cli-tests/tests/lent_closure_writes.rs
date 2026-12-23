@@ -1,6 +1,6 @@
 //! Lent closures that write a caller's name (§4.2, Chapter 4 slice F, #8147).
 //!
-//! A closure literal written as the argument of a function-typed `in`
+//! A closure literal written as the argument of a function-typed `inout`
 //! parameter borrows each name it uses from the enclosing scope for the
 //! call: `in` when it only reads the name, `inout` when its body writes it
 //! (an assignment, an `inout` argument or an `inout` receiver). The checker
@@ -103,7 +103,7 @@ fn rejects(source: &str, code: &str) {
 fn assigns_a_mut_local() {
     runs(
         r#"struct S { n: u64, m: u64 }
-fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut s = S { n: 5, m: 0 };
     let r = apply(|x: u64| {
@@ -124,7 +124,7 @@ fn passes_and_pushes_inout() {
     runs(
         r#"struct S { n: u64, v: ChunkSeq[u64] }
 fn bump(inout s: S, d: u64) -> u64 { s.n = wrapping_add(s.n, d); s.n }
-fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut s = S { n: 0, v: ChunkSeq::new[u64]() };
     let r = apply(|x: u64| {
@@ -147,7 +147,7 @@ fn bump(inout s: S) -> u64 {
     let a = apply(|x: u64| { s.n = wrapping_add(s.n, x); s.n });
     wrapping_add(a, s.n)
 }
-fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut s = S { n: 10 };
     let r = bump(inout s);
@@ -164,7 +164,7 @@ fn writes_a_local_from_a_method_callback() {
     runs(
         r#"struct Tab { vals: ChunkSeq[u64] }
 impl Tab {
-    pub fn each(in self, f: fn(in u64) -> u64) -> u64 {
+    pub fn each(in self, inout f: fn(in u64) -> u64) -> u64 {
         let mut acc = 0;
         for i in 0..self.vals.len() {
             match self.vals.try_get(i) {
@@ -210,7 +210,7 @@ fn writes_through_a_function_value() {
     runs(
         r#"struct S { n: u64 }
 fn bump(inout s: S, d: u64) -> u64 { s.n = wrapping_add(s.n, d); s.n }
-fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut s = S { n: 0 };
     let t = bump;
@@ -241,7 +241,7 @@ fn main() -> u64 {
 fn immutable_binding_is_still_rejected() {
     rejects(
         r#"struct S { n: u64 }
-fn apply(f: fn(u64) -> u64) -> u64 { f(1) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { f(1) }
 fn main() -> u64 {
     let s = S { n: 0 };
     apply(|x: u64| {
@@ -259,7 +259,7 @@ fn main() -> u64 {
 #[test]
 fn write_before_a_shadowing_local_still_writes() {
     runs(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut s = 0;
     apply(|x: u64| { s = x; let s = 0; wrapping_add(s, x) });
@@ -276,7 +276,7 @@ fn writes_an_inout_parameter_from_a_method_callback() {
     runs(
         r#"struct Tab { vals: ChunkSeq[u64] }
 impl Tab {
-    pub fn each(in self, f: fn(in u64) -> u64) -> u64 {
+    pub fn each(in self, inout f: fn(in u64) -> u64) -> u64 {
         let mut acc = 0;
         for i in 0..self.vals.len() {
             match self.vals.try_get(i) {
@@ -309,14 +309,14 @@ fn main() -> u64 {
 fn writer_beside_a_shared_argument_is_not_certified() {
     for source in [
         r#"struct S { n: u64 }
-fn use_both(f: fn(u64) -> u64, in s: S) -> u64 { wrapping_add(f(1), s.n) }
+fn use_both(inout f: fn(u64) -> u64, in s: S) -> u64 { wrapping_add(f(1), s.n) }
 fn main() -> u64 {
     let mut s = S { n: 0 };
     use_both(|x: u64| { s.n = x; x }, in s)
 }
 "#,
         r#"struct S { v: ChunkSeq[u64] }
-fn use_both(f: fn(u64) -> u64, in s: S) -> u64 { wrapping_add(f(1), s.v.len()) }
+fn use_both(inout f: fn(u64) -> u64, in s: S) -> u64 { wrapping_add(f(1), s.v.len()) }
 fn main() -> u64 {
     let mut s = S { v: ChunkSeq::new[u64]() };
     use_both(|x: u64| { s.v.push(x); x }, in s)
@@ -338,7 +338,7 @@ fn main() -> u64 {
 #[test]
 fn writes_through_an_alias_and_a_shadowing_initializer() {
     runs(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut s = 0;
     let a = apply;
@@ -357,7 +357,7 @@ fn main() -> u64 {
 #[test]
 fn writes_an_inout_parameter_through_an_alias() {
     runs(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn update(inout s: u64) -> u64 { let a = apply; a(|x: u64| { s = x; x }) }
 fn main() -> u64 {
     let mut s = 0;
@@ -372,7 +372,7 @@ fn main() -> u64 {
 #[test]
 fn for_iterable_write_is_to_the_outer_name() {
     runs(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut t = 7;
     apply(|x: u64| { let mut n = 0; for t in 0..(wrapping_add(x, { t = x; 0 })) { n = t; }; n });
@@ -387,7 +387,7 @@ fn main() -> u64 {
 #[test]
 fn writes_a_fixed_array_with_set() {
     runs(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut a: [u64; 2] = [0, 0];
     apply(|x: u64| { a.set(0, x); x });
@@ -403,7 +403,7 @@ fn main() -> u64 {
 #[test]
 fn writer_after_a_copied_scalar_argument_runs() {
     runs(
-        r#"fn both(a: u64, f: fn(u64) -> u64) -> u64 { wrapping_add(a, f(1)) }
+        r#"fn both(a: u64, inout f: fn(u64) -> u64) -> u64 { wrapping_add(a, f(1)) }
 fn main() -> u64 {
     let mut s = 5;
     both(wrapping_add(s, 1), |x: u64| { s = x; x })
@@ -417,7 +417,7 @@ fn main() -> u64 {
 #[test]
 fn writes_through_a_mutable_element_view() {
     runs(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut xs = ChunkSeq::new[u64]();
     xs.push(0);
@@ -438,7 +438,7 @@ fn refuse(code: i64) -> i64 eff [Fail[Refusal]] {
     if code > 5 { Fail::raise(Refusal { code }); }
     code
 }
-fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> i64 {
     let mut t = 0;
     apply(|x: u64| { t = x; x });
@@ -455,7 +455,7 @@ fn main() -> i64 {
 fn writer_that_performs_an_operation() {
     runs(
         r#"effect Ask { fn ask(x: u64) -> u64; }
-fn apply(f: fn(u64) -> u64 eff [Ask]) -> u64 eff [Ask] { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64 eff [Ask]) -> u64 eff [Ask] { wrapping_add(f(1), f(2)) }
 fn body() -> u64 eff [Ask] {
     let mut t = 0;
     let r = apply(|x: u64| { t = wrapping_add(t, Ask::ask(x)); x });
@@ -477,7 +477,7 @@ fn main() -> u64 {
 fn writer_called_before_and_after_a_resume() {
     runs(
         r#"effect Ask { fn ask(x: u64) -> u64; }
-fn apply(f: fn(u64) -> u64) -> u64 eff [Ask] {
+fn apply(inout f: fn(u64) -> u64) -> u64 eff [Ask] {
     let a = f(1);
     let b = Ask::ask(0);
     wrapping_add(wrapping_add(a, b), f(2))
@@ -504,7 +504,7 @@ fn writer_across_nested_handlers() {
     runs(
         r#"effect Inner { fn inner(x: u64) -> u64; }
 effect Outer { fn outer(x: u64) -> u64; }
-fn apply(f: fn(u64) -> u64) -> u64 eff [Inner] {
+fn apply(inout f: fn(u64) -> u64) -> u64 eff [Inner] {
     let a = f(1);
     let b = Inner::inner(0);
     wrapping_add(wrapping_add(a, b), f(2))
@@ -536,7 +536,7 @@ fn writer_of_a_name_between_handlers() {
     runs(
         r#"effect Inner { fn inner(x: u64) -> u64; }
 effect Outer { fn outer(x: u64) -> u64; }
-fn apply(f: fn(u64) -> u64) -> u64 eff [Inner] {
+fn apply(inout f: fn(u64) -> u64) -> u64 eff [Inner] {
     let a = f(1);
     let b = Inner::inner(0);
     wrapping_add(wrapping_add(a, b), f(2))
@@ -565,7 +565,7 @@ fn main() -> u64 {
 fn writer_of_names_on_both_sides_of_a_handler() {
     runs(
         r#"effect Ask { fn ask(x: u64) -> u64; }
-fn apply(f: fn(u64) -> u64) -> u64 eff [Ask] {
+fn apply(inout f: fn(u64) -> u64) -> u64 eff [Ask] {
     let a = f(1);
     let b = Ask::ask(0);
     wrapping_add(wrapping_add(a, b), f(2))
@@ -623,7 +623,7 @@ fn main() -> u64 {
 #[test]
 fn wasm_builds_a_writer() {
     wasm_builds(
-        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+        r#"fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn main() -> u64 {
     let mut t = 7;
     let r = apply(|x: u64| { t = wrapping_add(t, x); t });
@@ -638,7 +638,7 @@ fn main() -> u64 {
 fn wasm_builds_a_writer_over_inout_parameters() {
     wasm_builds(
         r#"struct S { n: u64, v: ChunkSeq[u64] }
-fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn apply(inout f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
 fn go(inout s: S, inout k: u64) -> u64 {
     let r = apply(|x: u64| { s.n = wrapping_add(s.n, x); s.v.push(x); k = wrapping_add(k, 10); k });
     wrapping_add(wrapping_add(r, s.n), s.v.len())
@@ -659,7 +659,7 @@ fn main() -> u64 {
 fn wasm_declines_a_writer_in_a_program_with_handlers() {
     let temp = Temp::new(
         r#"effect Ask { fn ask(x: u64) -> u64; }
-fn apply(f: fn(u64) -> u64) -> u64 eff [Ask] {
+fn apply(inout f: fn(u64) -> u64) -> u64 eff [Ask] {
     let a = f(1);
     let b = Ask::ask(0);
     wrapping_add(wrapping_add(a, b), f(2))
@@ -722,7 +722,7 @@ fn main() -> u64 {
     combine(|| consume(sink tok), tok.id)
 }
 "#,
-        "E0302",
+        "E0305",
     );
 }
 

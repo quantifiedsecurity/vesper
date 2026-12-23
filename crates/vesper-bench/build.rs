@@ -1,13 +1,13 @@
-//! Link the Vesper port in vesper/ and set cfg(vesper_port); see "Crates the
-//! compiler links" in docs/maintenance/porting-a-crate.md. The seed package
-//! (seed/) is the Rust build and has no build script.
+//! Link the Vesper library in port/runner/ (over packages/vesper-bench) and
+//! set cfg(vesper_port); see "Crates the compiler links" in
+//! docs/maintenance/porting-a-crate.md.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let port = vesper_port_harness::Port::new("bench", "vesper")
+    let port = vesper_port_harness::Port::new("bench", "port/runner")
         .binding("port/binding.rs")
         .rust_types("crate::port");
     // The divergent build applies the edit of one module, picked by
-    // VESPER_BENCH_DIVERGE (port/check.sh runs each).
+    // VESPER_BENCH_DIVERGE (`aspect crate bench check` runs each).
     #[cfg(feature = "vesper-port-divergent")]
     let port = {
         println!("cargo:rerun-if-env-changed=VESPER_BENCH_DIVERGE");
@@ -22,65 +22,17 @@ fn main() {
     port.build();
 }
 
-/// The divergence checks, one per ported module (mirrored in BUILD.bazel
-/// and asserted by scripts/test-port-harness.sh).
+/// The divergence checks, one deliberate edit per fold the tests observe
+/// (`aspect crate bench check` asserts which tests fail under each).
 #[cfg(feature = "vesper-port-divergent")]
 const EDITS: &[(&str, &str, &str)] = &[
-    // arithmetic.rs: the full-width residue runs backwards.
-    (
-        "arithmetic",
-        "return (end -% start);",
-        "return (start -% end);",
-    ),
-    // paired_difference.rs: a fractional difference reports out of range.
-    (
-        "paired_difference",
-        "return (Exactness::Fractional, 0);",
-        "return (Exactness::OutOfRange, 0);",
-    ),
-    // walsh.rs: odd and even medians swap.
-    (
-        "walsh",
-        "if rem(count, 2) == 0 {",
-        "if rem(count, 2) == 1 {",
-    ),
-    // signed_rank.rs: each tied group counts twice.
-    (
-        "signed_rank",
-        "tied_groups = inc(tied_groups);",
-        "tied_groups = add(tied_groups, 2);",
-    ),
-    // signed_rank_confidence.rs: the inversion tests at 10%, not 5%.
-    (
-        "signed_rank_confidence",
-        "mul(TAIL_LIMIT_SCALE, tail) > pow2(n)",
-        "mul(20, tail) > pow2(n)",
-    ),
-    // hodges_lehmann.rs: the interval's critical rank is the 10% one.
-    (
-        "hodges_lehmann",
-        "if mul(TAIL_LIMIT_SCALE, tail) <= total {",
-        "if mul(20, tail) <= total {",
-    ),
-    // statistics.rs: the median interval's binomial tail is 2.5%, not 5%.
+    // The median interval's binomial tail is 2.5%, not 5%.
     (
         "statistics",
         "w_mul_small(tail, ALPHA_TAIL_DENOMINATOR)",
         "w_mul_small(tail, 100)",
     ),
-    // statistics.rs (Mann-Whitney): each tie counts twice.
-    ("mann_whitney", "tied = inc(tied);", "tied = add(tied, 2);"),
-    // contract.rs: the stabilizer field is misspelled.
-    ("contract", "\"stabilizer_pages\"", "\"stabilizer_page\""),
-    // contract_gate.rs: a count exactly at the limit fails.
-    (
-        "contract_gate",
-        "if w_ult(right, left) {",
-        "if !w_ult(left, right) {",
-    ),
-    // wire.rs: 10001 basis points are accepted.
-    ("wire", "if bp > BP_SCALE {", "if bp > 10001 {"),
-    // execution.rs: an epoch's sample counts three windows of operations.
+    // An epoch's sample counts three windows of operations.
     (
         "execution",
         "do_paired_sample_new(a, b, cmul(operations, WINDOWS_PER_ARM))",

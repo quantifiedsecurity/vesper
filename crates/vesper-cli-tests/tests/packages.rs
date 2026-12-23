@@ -86,6 +86,18 @@ fn a_variant_spelled_like_a_type_leaves_the_type_alone() {
 }
 
 #[test]
+fn a_sugar_template_names_its_own_modules_helpers() {
+    // `twice` calls the private `scale` and its module's `double`, not the
+    // caller's: (2 + 2) * 10 + (1 + 100).
+    let o = cli()
+        .args(["run", "tests/fixtures/packages/accept/sugar_helpers"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "141");
+}
+
+#[test]
 fn optional_dependencies_are_not_loaded() {
     let o = cli()
         .args(["run", "tests/fixtures/packages/accept/optional_dependency"])

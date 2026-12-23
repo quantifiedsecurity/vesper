@@ -1,0 +1,170 @@
+// @vesper/quarry-shared-store: a Quarry store that threads share, with leader
+// and follower group commit. `lock` gives one thread the store for begin, reads
+// and writes. In `commit`, the first committer that finds no log sync in
+// progress leads: it releases the lock for the window so that other threads can
+// append their commit groups, then syncs the log once for all of them. The
+// others sleep until the log is durable through their commit. Every `commit`
+// returns only once its commit is durable.
+
+use @vesper-std/sync::{os_alloc_key, os_sleep_ns, os_spin_hint};
+use @vesper-std/sync::condvar::Condvar;
+use @vesper-std/sync::shared_mutex::{SharedGuard, SharedMutex};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, store_error};
+use @vesper/quarry-store::{
+    Commit,
+    Store,
+    Txn,
+    store_commit_deferred,
+    store_flush,
+    store_poisoned,
+    store_stats,
+};
+
+const POISONED_BEFORE_DURABLE: Str = "store poisoned before this commit became durable; outcome unknown";
+
+// What the lock of a `SharedStore` guards.
+pub affine struct SharedStoreState {
+    pub store: Store,
+    // A leader is collecting commits for its log sync.
+    flushing: bool,
+    commits: u64,
+}
+
+pub affine struct SharedStore {
+    state: SharedMutex[SharedStoreState],
+    // Notified when a leader's sync ends.
+    durable: Shared[Condvar],
+    window_ns: u64,
+    // The key a leader sleeps on for the window.
+    window_key: u64,
+}
+
+pub copy struct SharedStoreCounts {
+    pub commits: u64,
+    pub log_syncs: u64,
+}
+
+pub fn shared_store_new(sink store: Store, window_ns: u64) -> SharedStore eff [Ffi[StdSync]] {
+    SharedStore {
+        state: SharedMutex::new(SharedStoreState { store, flushing: false, commits: 0 }),
+        durable: Shared::new(Condvar::os_new()),
+        window_ns,
+        window_key: os_alloc_key(),
+    }
+}
+
+// Another handle to the same store, for another thread.
+pub fn shared_store_clone(in shared: SharedStore) -> SharedStore {
+    SharedStore {
+        state: shared.state.clone(),
+        durable: shared.durable.clone(),
+        window_ns: shared.window_ns,
+        window_key: shared.window_key,
+    }
+}
+
+// Exclusive access to the store, as `guard.value.store`, until
+// `shared_store_unlock`.
+pub fn shared_store_lock(in shared: SharedStore) -> SharedGuard[SharedStoreState]
+    eff [Ffi[StdSync]] {
+    shared.state.lock()
+}
+
+pub fn shared_store_unlock(in shared: SharedStore, sink guard: SharedGuard[SharedStoreState])
+    eff [Ffi[StdSync]] {
+    shared.state.unlock(sink guard);
+}
+
+// Give a leader's followers until its sync ends, then release the lock.
+fn await_leader(in shared: SharedStore, sink guard: SharedGuard[SharedStoreState])
+    eff [Ffi[StdSync]] {
+    let woken = match shared.durable {
+        Shared(durable) => shared.state.wait(in durable, sink guard),
+    };
+    shared.state.unlock(sink woken);
+}
+
+// Wait out the window without the lock, then sync the log for every commit
+// appended by then and wake the followers.
+fn lead_sync(in shared: SharedStore) -> Result[u64, StoreError] eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    if shared.window_ns == 0 {
+        os_spin_hint();
+    } else {
+        os_sleep_ns(shared.window_key, shared.window_ns);
+    }
+    let mut guard = shared.state.lock();
+    let synced = store_flush(inout guard.value.store);
+    guard.value.flushing = false;
+    match shared.durable {
+        Shared(durable) => durable.os_notify_all(),
+    };
+    shared.state.unlock(sink guard);
+    synced
+}
+
+// Commits `txn` and returns once it is durable, sharing the log sync with
+// every commit appended during the leader's window.
+pub fn shared_store_commit(in shared: SharedStore, inout txn: Txn) -> Result[Commit, StoreError]
+    eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    let mut guard = shared.state.lock();
+    let mut commit = match store_commit_deferred(inout guard.value.store, inout txn) {
+        Result::Ok(appended) => appended,
+        Result::Err(refused) => {
+            shared.state.unlock(sink guard);
+            return Result::Err(refused);
+        },
+    };
+    guard.value.commits = guard.value.commits +% 1;
+    shared.state.unlock(sink guard);
+    loop {
+        if commit.durable {
+            return Result::Ok(commit);
+        }
+        let mut turn = shared.state.lock();
+        if turn.value.store.core.log.durable_lsn >= commit.lsn {
+            commit.durable = true;
+            shared.state.unlock(sink turn);
+        } else if store_poisoned(in turn.value.store) {
+            shared.state.unlock(sink turn);
+            return Result::Err(
+                store_error(StoreErrorKind::State, in POISONED_BEFORE_DURABLE),
+            );
+        } else if turn.value.flushing {
+            await_leader(in shared, sink turn);
+        } else {
+            turn.value.flushing = true;
+            shared.state.unlock(sink turn);
+            lead_sync(in shared)?;
+        }
+    }
+}
+
+// Commits so far, and the log syncs that made them durable.
+pub fn shared_store_counts(in shared: SharedStore) -> SharedStoreCounts eff [Ffi[StdSync]] {
+    let guard = shared.state.lock();
+    let counts = SharedStoreCounts {
+        commits: guard.value.commits,
+        log_syncs: store_stats(in guard.value.store).log_flushes,
+    };
+    shared.state.unlock(sink guard);
+    counts
+}
+
+// The store back, when this is its only handle; otherwise the handle back.
+pub fn shared_store_into_inner(sink shared: SharedStore) -> Result[Store, SharedStore] {
+    let SharedStore { state, durable, window_ns, window_key } = shared;
+    match state.try_into_inner() {
+        Result::Ok(inner) => {
+            let SharedStoreState { store, flushing: _, commits: _ } = inner;
+            Result::Ok(store)
+        },
+        Result::Err(still) => Result::Err(
+            SharedStore {
+                state: still,
+                durable,
+                window_ns,
+                window_key,
+            },
+        ),
+    }
+}

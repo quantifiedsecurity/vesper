@@ -10,6 +10,9 @@ mutant listed in the package's `mutants.json`: it edits one source, and the
 named replay tests must fail. A replay no mutant can fail would pass for any
 implementation.
 
+A build, replay or mutant run that does not finish in half an hour is killed and
+fails the task: a mutant that hangs a replay gives no verdict.
+
 With `BASE_SHA` set (a pull request), a replay runs only when a file it depends
 on changed since the merge base: its own package, the packages it depends on
 through Loom.toml (the replayed library and the golden library), the Rust of a
@@ -41,7 +44,8 @@ _TOOL_REPLAY_PREFIX = "tests/cli/tools-"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 _CRYPTO_VARIABLE = "VESPER_CRYPTO_SYS_DIR"
 # Replay executables whose own build links the crypto library (`vesper build --link-search`): the
-# aegis verifier replays call `@vesper/crypto`, and the Beacon TLS, transport and collector replays,
+# aegis verifier and Loom TUF replays call `@vesper/crypto`, and the Beacon TLS, transport and
+# collector replays,
 # the Warp transport replay and the Kafka SASL replay depend on packages that do.
 _CRYPTO_LINKED_PREFIXES = (
     "tests/executable/aegis-",
@@ -55,6 +59,7 @@ _CRYPTO_LINKED_PREFIXES = (
     "tests/executable/beacon-transport",
     "tests/executable/chorus-warp",
     "tests/executable/flux-sasl",
+    "tests/executable/loom-tuf",
     "tests/executable/vsys-artifact",
 )
 # Replay executables that depend on `@vesper/warp-tls`, whose manifest declares the static warp
@@ -120,6 +125,9 @@ _MAX_CLOSURE = 4096
 # Memory budget per concurrent golden replay worker (MiB).
 _REPLAY_MIB_PER_WORKER = 1024
 _REPLAY_RESERVE_MIB = 3072
+# How long one build, replay or mutant run may take before it is killed. Far above the slowest
+# replay: it only ends a run that would not end by itself.
+_RUN_TIME_LIMIT_SECONDS = 30 * 60
 
 def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
     tracked = capture(ctx, "git", ["ls-files", "-z", "--"] + _GOLDEN_EXTENSIONS, root).split("\x00")
@@ -293,6 +301,12 @@ def _mutant_waves(items: list) -> list[list]:
             waves.append([item])
     return waves
 
+def _run_limited(ctx: TaskContext, items: list, workers: int, command_fn) -> list:
+    return run_pool_spooled(ctx, items, workers, command_fn, time_limit_seconds = _RUN_TIME_LIMIT_SECONDS)
+
+def _timeout_error(package: str, mutant: dict, step: str) -> str:
+    return "%s: mutant %s: the %s did not finish in %d seconds" % (package, mutant["name"], step, _RUN_TIME_LIMIT_SECONDS)
+
 def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, sandbox: dict, warp_keys_dir: str) -> list[str]:
     """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
     errors = []
@@ -326,7 +340,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
         for package, _ in exe_jobs:
             stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
             exe_stages.append((stage, stage + _EXECUTABLE))
-        built_outputs = run_pool_spooled(
+        built_outputs = _run_limited(
             ctx,
             list(zip(exe_jobs, exe_stages)),
             workers,
@@ -336,14 +350,14 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
     for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
         if built_outputs[idx].status.success:
             run_exes.append((idx, package, exe_path))
-    exe_run_outputs = run_pool_spooled(
+    exe_run_outputs = _run_limited(
         ctx,
         run_exes,
         workers,
         lambda _idx, pair: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir, sandbox)),
     )
     exe_run_by_idx = {pair[0]: exe_run_outputs[pos] for pos, pair in enumerate(run_exes)}
-    unit_outputs = run_pool_spooled(
+    unit_outputs = _run_limited(
         ctx,
         unit_jobs,
         workers,
@@ -359,21 +373,31 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
             ctx.std.fs.remove_dir_all(stage)
 
     for idx, (package, mutant) in enumerate(exe_jobs):
-        if not built_outputs[idx].status.success:
+        if built_outputs[idx].timed_out:
+            errors.append(_timeout_error(package, mutant, "build"))
+        elif not built_outputs[idx].status.success:
             errors.append("%s: mutant %s did not build, so no replay ran" % (package, mutant["name"]))
+        elif exe_run_by_idx[idx].timed_out:
+            errors.append(_timeout_error(package, mutant, "replay"))
         elif exe_run_by_idx[idx].status.success:
             errors.append("%s: mutant %s was not caught" % (package, mutant["name"]))
         else:
             ctx.std.io.stdout.write("%s: mutant %s caught\n" % (package, mutant["name"]))
 
     failed_by_key = {}
+    hung = {}
     for (package, mutant, _name), out in zip(unit_jobs, unit_outputs):
         key = (package, mutant["name"])
+        if out.timed_out:
+            hung[key] = True
         bucket = failed_by_key.setdefault(key, {})
         if out.stdout:
             bucket.update(_failed_tests(out.stdout))
     for package, mutant in applied:
         if _is_executable(package):
+            continue
+        if (package, mutant["name"]) in hung:
+            errors.append(_timeout_error(package, mutant, "test"))
             continue
         failed = failed_by_key.get((package, mutant["name"]), {})
         missing = [name for name in mutant["fails"] if name not in failed]
@@ -438,7 +462,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         _stage_joined(ctx, root, package)
         stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
         exe_stages.append((stage, stage + _EXECUTABLE))
-    built_exe = run_pool_spooled(
+    built_exe = _run_limited(
         ctx,
         list(zip(exe_packages, exe_stages)),
         workers,
@@ -448,7 +472,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):
         if built_exe[idx].status.success:
             runnable_exe.append((idx, package, exe_path))
-    exe_results = run_pool_spooled(
+    exe_results = _run_limited(
         ctx,
         runnable_exe,
         workers,
@@ -473,7 +497,7 @@ def _test_goldens(ctx: TaskContext) -> int:
 
     for package in unit_packages:
         _stage_joined(ctx, root, package)
-    unit_results = run_pool_spooled(
+    unit_results = _run_limited(
         ctx,
         unit_packages,
         workers,

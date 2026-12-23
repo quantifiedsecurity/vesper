@@ -1,0 +1,149 @@
+// Run as `SCRIPT MODE READABLE WRITABLE` by `vesper-script-sandbox`, with the
+// two directories and the variable `SANDBOX_GRANTED` granted. `check` answers
+// 0, or the number of the first check that fails; `negative` answers -1; `spin`
+// never ends.
+use @vesper-std/env::{arg_bytes, arg_count, var_bytes, var_count};
+use @vesper-std/fs::{IoError, metadata_path, read_path, write_path, write_stderr, write_stdout};
+
+const MODE_AT: u64 = 1;
+const READABLE_AT: u64 = 2;
+const WRITABLE_AT: u64 = 3;
+const ARGUMENTS: u64 = 4;
+// The size of `READABLE/in.txt`, "from the host".
+const INPUT_BYTES: u64 = 13;
+
+const WRONG_ARGUMENTS: i32 = 1;
+const WRONG_VARIABLE: i32 = 2;
+const HIDDEN_VARIABLE: i32 = 3;
+const WRONG_INPUT: i32 = 4;
+const WROTE_READ_ONLY: i32 = 5;
+const CANNOT_WRITE: i32 = 6;
+const WRONG_METADATA: i32 = 7;
+const LEFT_THE_GRANT: i32 = 8;
+const CANNOT_PRINT: i32 = 9;
+
+fn argument(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(i) {
+        Option::Some(found) => found,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn is(in text: Slice[u8], in wanted: Str) -> bool {
+    text.eq(in wanted.as_bytes())
+}
+
+fn beneath(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in directory);
+    bytes.extend(in name.as_bytes());
+    bytes
+}
+
+fn granted() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in "SANDBOX_GRANTED") {
+        Option::Some(value) => is(in value.as_slice(), in "granted"),
+        Option::None => false,
+    }
+}
+
+fn hidden() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in "SANDBOX_HIDDEN") {
+        Option::Some(_) => false,
+        Option::None => var_count() == 1,
+    }
+}
+
+fn holds(in path: Slice[u8], in wanted: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path(in path);
+        is(in bytes.as_slice(), in wanted)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn writes(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in "written".as_bytes());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Whether the input has its size and a time of its own, which a sandbox with
+// fixed clocks would report as 0.
+fn described(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = metadata_path(in path);
+        meta.size == INPUT_BYTES && meta.mtime_s > 0
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn say() -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in "checked\n".as_bytes());
+        write_stderr(in "to standard error\n".as_bytes());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn check() -> i32 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    if arg_count() != ARGUMENTS {
+        return WRONG_ARGUMENTS;
+    }
+    if !granted() {
+        return WRONG_VARIABLE;
+    }
+    if !hidden() {
+        return HIDDEN_VARIABLE;
+    }
+    let readable = argument(READABLE_AT);
+    let input = beneath(in readable.as_slice(), in "/in.txt");
+    if !holds(in input.as_slice(), in "from the host") {
+        return WRONG_INPUT;
+    }
+    let refused = beneath(in readable.as_slice(), in "/out.txt");
+    if writes(in refused.as_slice()) {
+        return WROTE_READ_ONLY;
+    }
+    let writable = argument(WRITABLE_AT);
+    let output = beneath(in writable.as_slice(), in "/out.txt");
+    if !writes(in output.as_slice()) || !holds(in output.as_slice(), in "written") {
+        return CANNOT_WRITE;
+    }
+    if !described(in input.as_slice()) {
+        return WRONG_METADATA;
+    }
+    let outside = beneath(in readable.as_slice(), in "/../outside.txt");
+    if holds(in outside.as_slice(), in "outside") {
+        return LEFT_THE_GRANT;
+    }
+    if !say() {
+        return CANNOT_PRINT;
+    }
+    0
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mode = argument(MODE_AT);
+    if is(in mode.as_slice(), in "negative") {
+        return -1;
+    }
+    if is(in mode.as_slice(), in "spin") {
+        let mut turns: u64 = 0;
+        loop {
+            turns = turns +% 1;
+        }
+    }
+    check()
+}

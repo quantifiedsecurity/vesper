@@ -1,8 +1,7 @@
-// Maintenance of an open store: `Store::vacuum` and `Store::check` of
-// crates/vesper-quarry/src/store/mod.rs.
+// Maintenance of an open store: vacuum and the whole-store check.
 //
 // Both read one page at a time through the page cache. The order of the reads
-// decides which frames stay resident, so the walks here follow the Rust ones.
+// decides which frames stay resident.
 use @vesper/quarry::gc_collectable;
 use @vesper/quarry-catalog::{
     FSM_PAGE,
@@ -25,7 +24,7 @@ use @vesper/quarry-catalog::{
 };
 use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt};
 use @vesper/quarry-store-log::log_flush;
-use @vesper/quarry-tree::{Fault, Key, TreeCfg, TreeError, TreeShape};
+use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError, TreeShape, Why};
 use @vesper/quarry-tree::entries::{Entries, entries_len, entries_new, is_tomb, key_at, push_entry};
 use @vesper/quarry-tree::leaf::{compact, garbage};
 use @vesper/quarry-tree::page_format::{KIND_INTERNAL, KIND_LEAF};
@@ -58,7 +57,6 @@ const TOO_DEEP: Str = "B+Tree: too deep";
 // `tree_check`'s answer for a page reached twice or a tree deeper than any
 // valid one.
 const CYCLE_OR_DEEP: Str = "B+Tree: cycle or too deep";
-const VICTIM_VANISHED: Str = "vacuum victim vanished";
 
 // What one `store_vacuum` did.
 pub copy struct VacuumReport {
@@ -159,7 +157,7 @@ fn tree_page_ids(inout s: Store, root: u64, inout ids: ChunkSeq[u64]) -> Result[
 // `tree_check` reads them in.
 fn load_tree(
     inout s: Store,
-    inout snap: SnapshotPager,
+    inout snap: Pages[SnapshotPager],
     id: u64,
     depth: u64,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
@@ -359,14 +357,14 @@ affine struct VacuumBody {
 impl GroupBody for VacuumBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
-        let t = meta_find_table(in st.meta, in self.table.as_slice());
-        let tags = table_tags(in st.meta, t);
-        let indexes = table_indexes(in st.meta, t);
-        let mut root = meta_table_root(in st.meta, t);
+        let t = meta_find_table(in st.map.meta, in self.table.as_slice());
+        let tags = table_tags(in st.map.meta, t);
+        let indexes = table_indexes(in st.map.meta, t);
+        let mut root = meta_table_root(in st.map.meta, t);
         let mut rows = ChunkSeq::new[u64]();
         for i in 0..self.rowids.len() {
             let _ = set_insert(inout rows, self.rowids.try_get(i).unwrap_or(0));
@@ -376,7 +374,7 @@ impl GroupBody for VacuumBody {
             let rowid = rows.try_get(n).unwrap_or(0);
             for k in 0..indexes.len() {
                 let index = indexes.try_get(k).unwrap_or(0);
-                let column = meta_index_column(in st.meta, index);
+                let column = meta_index_column(in st.map.meta, index);
                 let prefixes = row_prefixes(in st, in tags.as_slice(), root, rowid, column)?;
                 before.push(sink prefixes);
             }
@@ -388,7 +386,10 @@ impl GroupBody for VacuumBody {
             };
             let r = remove(inout st, cfg, in tags.as_slice(), root, key)?;
             if !r.existed {
-                return Result::Err(TreeError { fault: Fault::TreeCorrupt, what: VICTIM_VANISHED });
+                return Result::Err(TreeError {
+                    fault: Fault::TreeCorrupt,
+                    why: Why::VictimVanished,
+                });
             }
             root = r.root;
         }
@@ -397,23 +398,30 @@ impl GroupBody for VacuumBody {
             let rowid = rows.try_get(n).unwrap_or(0);
             for k in 0..indexes.len() {
                 let index = indexes.try_get(k).unwrap_or(0);
-                let column = meta_index_column(in st.meta, index);
+                let column = meta_index_column(in st.map.meta, index);
                 let after = row_prefixes(in st, in tags.as_slice(), root, rowid, column)?;
                 let mut ty = ChunkSeq::new[u8]();
                 ty.push(tags.try_get(column).unwrap_or(0));
-                let index_root = meta_index_root(in st.meta, index);
+                let index_root = meta_index_root(in st.map.meta, index);
                 let next = match before.try_get(at) {
                     Option::Some(b) =>
                         apply(inout st, cfg, in ty.as_slice(), index_root, rowid, in b, in after)?,
                     Option::None => index_root,
                 };
-                meta_set_index_root(inout st.meta.{index_nums}, index, next);
+                meta_set_index_root(inout st.map.meta.{index_nums}, index, next);
                 at = at +% 1;
             }
         }
-        meta_set_table_root(inout st.meta.{table_nums}, t, root);
+        meta_set_table_root(inout st.map.meta.{table_nums}, t, root);
         Result::Ok(Result::Ok(0))
     }
+}
+
+// Closes the holes in the heap of the leaf `b`, using `scratch`.
+fn compact_page(inout b: Slice[u8], inout scratch: Slice[u8]) -> Result[bool, TreeError] {
+    let lay = layout_of(in b)?;
+    compact(inout b, lay.dir, lay.end, in lay.var_cols.as_slice(), inout scratch);
+    Result::Ok(true)
 }
 
 // Rewrites the heaps of leaves with holes.
@@ -424,7 +432,7 @@ affine struct CompactBody {
 impl GroupBody for CompactBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
@@ -433,15 +441,9 @@ impl GroupBody for CompactBody {
             // back, and the bytes below the live values must be zero.
             let mut scratch = ChunkSeq::new[u8]();
             scratch.resize(PAGE_SIZE, 0);
-            let b = st.page_mut(self.pages.try_get(i).unwrap_or(0))?;
-            let lay = layout_of(in b)?;
-            compact(
-                inout b,
-                lay.dir,
-                lay.end,
-                in lay.var_cols.as_slice(),
-                inout scratch.as_slice_mut(),
-            );
+            let id = self.pages.try_get(i).unwrap_or(0);
+            let at = st.map.find_mut(inout st.frames, id)?;
+            compact_page(inout st.frames[at..at +% PAGE_SIZE], inout scratch.as_slice_mut())?;
         }
         Result::Ok(Result::Ok(0))
     }

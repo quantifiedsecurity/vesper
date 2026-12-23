@@ -69,6 +69,7 @@ use @vesper/check-data::world::{
     field_step,
     generic_rows_clone,
     mode_of,
+    packed_option_witness,
     set_by_symbol,
 };
 use self::floats::{float_call, float_unary_conversion, retype_float_literal, to_bits_method};
@@ -237,6 +238,7 @@ const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
 const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
+const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
 // The label's field in `$latent:<origin>:<label>:<Eff>` (after two colons).
@@ -4519,10 +4521,31 @@ fn construct(
             args.push(arg_ty);
         }
     }
-    let checked_result = ck.ctx.types.named(adt.name, in args);
+    let checked_result = if is_named(in ck, expected, adt.name)
+        && is_packed_option(in ck, expected)
+    {
+        // The alias expander marked the type where it was written, and the
+        // fields were checked against its payload: the value is of that type.
+        expected
+    } else {
+        ck.ctx.types.named(adt.name, in args)
+    };
     return_vector[u32](inout ck.work.ids, sink seen);
     return_vector[u32](inout ck.work.ids, sink args);
     checked_result
+}
+
+// Whether `ty` is `Option` of a `@sentinel_packed` alias.
+pub fn is_packed_option(in ck: Ck, ty: u32) -> bool {
+    packed_option_witness(in ck.ctx.types, in ck.ctx.names, ck.ctx.world.k, ty).is_some()
+}
+
+// Whether `ty` is an `Option`, packed or not.
+fn is_option_type(in ck: Ck, ty: u32, option_sym: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.name == option_sym
+        && (node.n == 1 || is_packed_option(in ck, ty))
 }
 
 // `Checker::generic_bounds` over an ADT's generics.
@@ -4866,16 +4889,45 @@ fn immutable_bytes_source(inout ck: Ck, value: Ex) -> bool {
     source.pat == NONE32
 }
 
+// Whether the `match` `ex` on a value of `scrutinee_ty` hands out a view into
+// a `Shared` block: a `Str` or `Slice` result other than a literal outlives
+// the borrow that keeps the block alive.
+fn views_shared(in ck: Ck, ex: Ex, scrutinee_ty: u32, result: u32) -> bool {
+    if !ck.ctx.world.shared_active || !(is_str(in ck, result) || is_slice(in ck, result)) {
+        return false;
+    }
+    let node = ck.ctx.types.node(scrutinee_ty);
+    if node.kind != TyKind::Named || node.name != ck.ctx.world.k.shared {
+        return false;
+    }
+    for i in 0..w(ex.n) {
+        if ck.ex(ck.arm(add(w(ex.a), i)).body).kind != E_STRING {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether `pat` destructures a `Shared` handle, which would move its value out
 // of the block that other handles read.
 fn unpacks_shared(in ck: Ck, pat: u32) -> bool {
+    ck.ctx.world.shared_active && destructures(in ck, pat, ck.ctx.world.k.shared)
+}
+
+// Whether `pat` destructures an `AtomicBox`, whose cell is private.
+fn opens_atomic_box(in ck: Ck, pat: u32) -> bool {
+    ck.ctx.world.atomic_box_active && destructures(in ck, pat, ck.ctx.world.k.atomic_box)
+}
+
+// Whether `pat` holds a constructor pattern of the variant `name`.
+fn destructures(in ck: Ck, pat: u32, name: u32) -> bool {
     let p = ck.pats.pat(pat);
-    if p.kind == P_CTOR && ck.ctx.world.shared_active && p.name == ck.ctx.world.k.shared {
+    if p.kind == P_CTOR && p.name == name {
         return true;
     }
     if p.kind == P_CTOR || p.kind == P_TUPLE {
         for i in 0..w(p.kid_count) {
-            if unpacks_shared(in ck, ck.pats.kid(w(p.kid_start) +% i)) {
+            if destructures(in ck, ck.pats.kid(w(p.kid_start) +% i), name) {
                 return true;
             }
         }
@@ -4981,6 +5033,9 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     pat_extra.start,
                     pat_extra.end,
                 );
+            }
+            if opens_atomic_box(in ck, stmt.pat) {
+                error(inout ck, ATOMIC_BOX_PRIVATE, pat_extra.start, pat_extra.end);
             }
             if unpacks_shared(in ck, stmt.pat) {
                 error(
@@ -6211,6 +6266,20 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         constrain_literals(inout ck, if guarded != NONE32 { guarded } else { body }, result);
     }
     let checked_result = result;
+    for i in 0..arm_pats.len() {
+        if opens_atomic_box(in ck, u32_at(in arm_pats, i)) {
+            error(inout ck, ATOMIC_BOX_PRIVATE, ex.start, ex.end);
+            break;
+        }
+    }
+    if views_shared(in ck, ex, scrutinee_ty, checked_result) {
+        error(
+            inout ck,
+            "E0827 a view of a `Shared` value cannot leave its `match`; return an owned copy",
+            ex.start,
+            ex.end,
+        );
+    }
     return_vector[u32](inout ck.work.ids, sink arm_pats);
     return_vector[u32](inout ck.work.ids, sink arm_bodies);
     return_vector[u32](inout ck.work.ids, sink coverage);
@@ -7186,7 +7255,7 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.name == option_sym && node.n == 1 {
+    if is_option_type(in ck, ty, option_sym) {
         return try_option(inout ck, ex, ck.ctx.types.arg(ty, 0));
     }
     if node.kind != TyKind::Named || node.name != result_sym || node.n != 2 {
@@ -7303,10 +7372,7 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let option_sym = ck.ctx.names.intern(in OPTION_NAME.as_bytes());
     let result = ck.fn_result;
-    let result_node = ck.ctx.types.node(result);
-    let returns_option = result_node.kind == TyKind::Named
-        && result_node.name == option_sym
-        && result_node.n == 1;
+    let returns_option = is_option_type(in ck, result, option_sym);
     if !returns_option && result != hole {
         error(
             inout ck,
@@ -8326,11 +8392,8 @@ fn next_item(inout ck: Ck, ty: u32, loop_start: u64, slot: u64) -> u32 {
     if result == NONE32 {
         return NONE32;
     }
-    let node = ck.ctx.types.node(result);
-    if node.kind != TyKind::Named
-        || node.name != ck.ctx.names.intern(in STREAM_OPTION.as_bytes())
-        || node.n != 1
-    {
+    let option_sym = ck.ctx.names.intern(in STREAM_OPTION.as_bytes());
+    if !is_option_type(in ck, result, option_sym) {
         return NONE32;
     }
     ck.ctx.types.arg(result, 0)
@@ -10235,6 +10298,18 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         ck.skip = true;
         return hole;
     }
+    if is_packed_option(in ck, receiver_ty) {
+        fail(
+            inout ck,
+            "E0227 a packed Option has no method '$n'; match it instead",
+            w(callee.y),
+            0,
+            0,
+            callee.start,
+            callee.end,
+        );
+        return hole;
+    }
     let inherent = inherent_index(in ck, receiver_ty, callee.y);
     let method_index = if inherent == NONE32 {
         boxed_stub(in ck, receiver_ty, callee.y)
@@ -11106,6 +11181,27 @@ pub fn actual_arg(in ck: Ck, ex: Ex, i: u64) -> Arg {
     ck.arg(add(w(ex.a), i))
 }
 
+// Whether `ty` is the type of a lent callback when a parameter takes it `in`
+// or `inout`: a function type that is not `copy` (§4.2).
+fn lent_callback_type(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Fn && node.mode != TyMode::Copy
+}
+
+// Whether the argument of an `inout` callback is a bare name the call only
+// reads: a function item, or a callback the caller itself takes `in`.
+fn shared_callback(in ck: Ck, arg: Arg, arg_ex: Ex) -> bool {
+    if arg.explicit || arg_ex.kind != E_NAME {
+        return false;
+    }
+    let bound = lookup(in ck, arg_ex.x);
+    if bound == NONE32 {
+        return fn_index(in ck, arg_ex.x) != NONE32;
+    }
+    let bind = binding(in ck, bound);
+    bind.pass == P_IN && lent_callback_type(in ck, bind.ty)
+}
+
 fn actual_at(in actuals: Slice[Arg], i: u64) -> Arg {
     match actuals.try_get(i) {
         Option::Some(x) => x,
@@ -11331,6 +11427,15 @@ fn apply_args_loaned(
             // argument is only peeked at (a projected parameter).
             record_site(inout ck, arg.expr);
         }
+        // A callback lent `inout` (§4.2) takes a closure literal, or lends on a
+        // callback the caller only reads; neither is a place it may replace.
+        let lent_inout = param.pass == P_INOUT
+            && param.projections == 0
+            && lent_callback_type(in ck, param.ty);
+        let lent_value = lent_inout && shared_callback(in ck, arg, arg_ex);
+        if lent_value {
+            place = NONE32;
+        }
         if place != NONE32 && param.pass == P_INOUT {
             let bind = lookup(in ck, place);
             check_payload_write(inout ck, bind, arg.expr);
@@ -11372,7 +11477,8 @@ fn apply_args_loaned(
                 mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
             }
         }
-        if param.pass == P_INOUT && place == NONE32 {
+        let lent_literal = lent_inout && arg_ex.kind == E_CLOSURE;
+        if param.pass == P_INOUT && place == NONE32 && !lent_literal && !lent_value {
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
         }
         let context = with_infer(in ck, in vars, in generics);
@@ -11393,7 +11499,7 @@ fn apply_args_loaned(
         // A closure literal for a lent function parameter is a lent
         // closure (§4.2): it takes the parameter's mode.
         let target_node = ck.ctx.types.node(target);
-        let lent = param.pass == P_IN
+        let lent = (param.pass == P_IN || param.pass == P_INOUT)
             && !projected
             && target_node.kind == TyKind::Fn
             && target_node.mode != TyMode::Copy
@@ -11419,7 +11525,7 @@ fn apply_args_loaned(
             peeked
         } else if projected {
             expr_expected(inout ck, arg.expr, target)
-        } else if param.pass == P_INOUT
+        } else if (param.pass == P_INOUT && !lent)
             || is_str(in ck, target)
             || (param.pass == P_IN && is_slice(in ck, target))
         {
@@ -11441,7 +11547,7 @@ fn apply_args_loaned(
         } else {
             checked_arg
         };
-        if !arg.explicit && param.pass != P_IN && (receiver == NONE32 || i != 0) {
+        if !arg.explicit && param.pass != P_IN && !lent_value && (receiver == NONE32 || i != 0) {
             note_marker(
                 inout ck,
                 arg.expr,
@@ -11493,7 +11599,12 @@ fn apply_args_loaned(
             substitute(inout ck.ctx.types, param.ty, in vars)
         };
         leave_regions(inout ck);
-        if param.pass == P_INOUT && !compatible(in ck.ctx.types, known, actual, want) {
+        // A callback argument is no place whose type the call could change.
+        if param.pass == P_INOUT
+            && !lent_literal
+            && !lent_value
+            && !compatible(in ck.ctx.types, known, actual, want)
+        {
             error(
                 inout ck,
                 "E0403 inout arguments must preserve the place's capability scope and value type",

@@ -1,0 +1,820 @@
+// A consumer-group source whose rebalances are tied to checkpoints.
+//
+// A `KafkaGroupSource` is one member of a classic consumer group (protocol
+// type `consumer` with a round-robin assignor, so standard tools can describe
+// the group). It cuts epochs, like the fixed-assignment source, only from the
+// partitions assigned to it, into a durable epoch index that also records
+// which bindings each epoch owned, so every epoch replays identically.
+//
+// Input offsets reach the group only at checkpoints: the sink commits the
+// offsets at the end of each published epoch inside that epoch's output
+// transaction, carrying the member's generation, so a member the group has
+// replaced is rejected. When a heartbeat reports a rebalance,
+// `kafka_group_poll` stops cutting epochs until every epoch it cut is
+// published, and only then rejoins, so a partition changes owner exactly at a
+// published checkpoint.
+//
+// The state of a member does not move between members: the guarantee across a
+// rebalance holds for circuits whose output for a binding depends only on that
+// binding's records; with shared state, use static membership.
+use self::{
+    Connection,
+    GroupOffsets,
+    KafkaError,
+    bytes_of,
+    committed_count,
+    committed_metadata,
+    committed_offset,
+    group_offsets_add,
+    group_offsets_instance,
+    group_offsets_member,
+    group_offsets_new,
+    kafka_close,
+    kafka_fetch,
+    kafka_group_heartbeat,
+    kafka_group_join_step,
+    kafka_leave_group,
+    kafka_group_offsets,
+    kafka_group_sync,
+    kafka_now_ms,
+    kafka_offsets,
+    records_len,
+};
+use @vesper-std/fs::exists;
+use @vesper/flux::{CdcErr, kg_input_metadata, kg_parse_input_metadata};
+use @vesper/flux-channel::{
+    group_log_accept,
+    group_log_cut,
+    group_log_epochs,
+    group_log_frame,
+    group_log_header,
+    group_log_keep,
+    group_log_latest,
+    group_log_open,
+    group_log_publish,
+    group_log_resume,
+    group_log_span,
+    membership_abandon,
+    membership_adopt,
+    membership_new,
+    membership_poll,
+};
+use @vesper/flux-client::{
+    GroupAction,
+    GroupIndex,
+    GroupSpan,
+    IndexError,
+    Member,
+    Position,
+    member_generation,
+    member_id,
+    member_joins,
+    member_owned,
+    member_staged,
+    position_lsn,
+    position_new,
+    position_offset,
+    span_decoded,
+    span_end,
+    span_end_lsn,
+    span_owned,
+    span_start,
+    span_start_lsn,
+};
+use @vesper/flux-engine::{
+    CdcPolicy,
+    Circuit,
+    FluxError,
+    Limits,
+    ZSets,
+    cdc_binding,
+    cdc_binding_count,
+    input_widths,
+    limits_of,
+    zsets_new,
+};
+use @vesper/flux-wire::KwErr;
+use @vesper/quarry-os::{os_close, os_set_len};
+use self::source::{
+    Bindings,
+    RECORD_FINE,
+    SourceOptions,
+    binding_fingerprint,
+    bindings_count,
+    bindings_partition,
+    bindings_topic,
+    charge,
+    check_bindings,
+    check_circuit,
+    check_record,
+    create_file,
+    input_rows,
+    malformed,
+    opened,
+    push_le,
+    read_all,
+    remember_in,
+    sets_copy,
+    sync_directory,
+    synced,
+    take_row,
+    write_at,
+};
+
+effect alias KafkaEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Fail[KafkaError],
+];
+
+// The hash domain of a group source's binding fingerprint.
+const GROUP_DOMAIN: Str = "vesper.flux.kafka-group-source/1";
+const DEFAULT_SESSION_MS: u64 = 10000;
+const DEFAULT_REBALANCE_MS: u64 = 30000;
+const DEFAULT_HEARTBEAT_MS: u64 = 1000;
+// The most records one epoch may take from a partition.
+const MAX_RECORDS_PER_EPOCH: u64 = 65536;
+const MAX_TIMEOUT_MS: u64 = 2147483647;
+const MAX_U64: u64 = 18446744073709551615;
+const U64_BYTES: u64 = 8;
+
+// Group membership settings. `group_config_instance` makes the membership
+// static (KIP-345): the same member across restarts.
+pub struct KafkaGroupConfig {
+    pub session_ms: u64,
+    pub rebalance_ms: u64,
+    pub heartbeat_ms: u64,
+    group: ChunkSeq[u8],
+    has_instance: bool,
+    instance: ChunkSeq[u8],
+}
+
+pub fn group_config(in group: Slice[u8]) -> KafkaGroupConfig {
+    KafkaGroupConfig {
+        session_ms: DEFAULT_SESSION_MS,
+        rebalance_ms: DEFAULT_REBALANCE_MS,
+        heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+        group: bytes_of(in group),
+        has_instance: false,
+        instance: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn group_config_instance(
+    inout cfg.{has_instance, instance}: KafkaGroupConfig,
+    in id: Slice[u8],
+) {
+    cfg.has_instance = true;
+    cfg.instance = bytes_of(in id);
+}
+
+// What `kafka_group_poll` did.
+pub copy enum GroupPoll {
+    // Cut this epoch.
+    GroupEpoch {
+        epoch: u64,
+    },
+    // Nothing new in the assigned partitions.
+    GroupIdle,
+    // A rebalance waits for the cut epochs to be published.
+    GroupRebalancing,
+}
+
+pub struct KafkaGroupSource {
+    conn: Connection,
+    policy: CdcPolicy,
+    bindings: Bindings,
+    widths: ChunkSeq[u64],
+    limits: Limits,
+    options: SourceOptions,
+    config: KafkaGroupConfig,
+    member: Member,
+    // Whether each binding has a position, and the position.
+    held: ChunkSeq[bool],
+    positions: ChunkSeq[Position],
+    last_heartbeat: u64,
+    published: Option[u64],
+    index: GroupIndex,
+    file: i64,
+    cached: ChunkSeq[u64],
+    cache: ChunkSeq[ZSets],
+}
+
+fn index_failed(error: IndexError) -> KafkaError {
+    KafkaError::KafkaIndex { error }
+}
+
+fn opened_index(in bytes: Slice[u8], in fp: Slice[u8], count: u64, max_epochs: u64) -> GroupIndex
+    eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        group_log_open(in bytes, in fp, count, max_epochs)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn header_bytes(in fp: Slice[u8], count: u64) -> ChunkSeq[u8] eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        group_log_header(in fp, count)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn span_of(in index: GroupIndex, epoch: u64, binding: u64) -> GroupSpan eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        group_log_span(in index, epoch, binding)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn spans_of(in index: GroupIndex, epoch: u64, count: u64) -> ChunkSeq[GroupSpan]
+    eff [Fail[KafkaError]] {
+    let mut held = ChunkSeq::new[GroupSpan]();
+    for i in 0..count {
+        held.push(span_of(in index, epoch, i));
+    }
+    held
+}
+
+fn latest_of(in index: GroupIndex, binding: u64) -> Option[Position] eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        group_log_latest(in index, binding)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn resumed(
+    in index: GroupIndex,
+    binding: u64,
+    committed: Option[Position],
+    first: Position,
+) -> Position eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        group_log_resume(in index, binding, committed, first)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn new_member(in config: KafkaGroupConfig, in bindings: Bindings) -> Member eff [Fail[KafkaError]] {
+    let mut names = ChunkSeq::new[u8]();
+    let mut lengths = ChunkSeq::new[u64]();
+    let mut partitions = ChunkSeq::new[i64]();
+    for i in 0..bindings_count(in bindings) {
+        let topic = bindings_topic(in bindings, i);
+        names.extend(in topic.as_slice());
+        lengths.push(topic.len());
+        partitions.push(bindings_partition(in bindings, i));
+    }
+    if config.session_ms > MAX_TIMEOUT_MS || config.rebalance_ms > MAX_TIMEOUT_MS {
+        Fail::raise(KafkaError::KafkaSourceLimit);
+    }
+    handle Fail[KwErr] in {
+        membership_new(
+            in config.group.as_slice(),
+            config.has_instance,
+            in config.instance.as_slice(),
+            wrapping_i64(config.session_ms),
+            wrapping_i64(config.rebalance_ms),
+            in names.as_slice(),
+            in lengths.as_slice(),
+            in partitions.as_slice(),
+        )
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(KafkaError::KafkaBindingSet),
+    }
+}
+
+// Open (or create) the epoch index and join the group, blocking until the
+// group has an assignment.
+pub fn kafka_group_join(
+    sink conn: Connection,
+    in circuit: Circuit,
+    sink policy: CdcPolicy,
+    sink bindings: Bindings,
+    in index: Str,
+    options: SourceOptions,
+    sink config: KafkaGroupConfig,
+) -> KafkaGroupSource eff [KafkaEff, Ffi[StdFs], Ffi[QuarryOs]] {
+    check_circuit(in circuit, in policy);
+    let limits = limits_of(in circuit);
+    let count = bindings_count(in bindings);
+    if count != cdc_binding_count(in policy)
+        || options.max_records_per_epoch == 0
+        || options.max_records_per_epoch > MAX_RECORDS_PER_EPOCH
+        || options.max_records_per_epoch > limits.max_input_entries
+        || options.max_epochs == 0
+        || config.group.len() == 0
+        || config.heartbeat_ms >= config.session_ms
+    {
+        Fail::raise(KafkaError::KafkaSourceLimit);
+    }
+    check_bindings(in bindings);
+    let widths = input_widths(in circuit);
+    let mut prefix = bytes_of(in GROUP_DOMAIN.as_bytes());
+    push_le(inout prefix, config.group.len(), U64_BYTES);
+    prefix.extend(in config.group.as_slice());
+    let fp = binding_fingerprint(
+        in policy,
+        in bindings,
+        in widths.as_slice(),
+        in prefix.as_slice(),
+        false,
+    );
+    let member = new_member(in config, in bindings);
+    let mut file: i64 = -1;
+    let log = if exists(index) {
+        file = opened(in index.as_bytes());
+        let bytes = read_all(file);
+        let found = opened_index(in bytes.as_slice(), in fp.as_slice(), count, options.max_epochs);
+        let keep = group_log_keep(in found);
+        if keep < bytes.len() {
+            // A torn final append is cut off.
+            match os_set_len(file, keep) {
+                Result::Ok(_) => {},
+                Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+            }
+            synced(file);
+        }
+        found
+    } else {
+        let head = header_bytes(in fp.as_slice(), count);
+        create_file(index, in head.as_slice());
+        file = opened(in index.as_bytes());
+        synced(file);
+        sync_directory(in index.as_bytes());
+        opened_index(in head.as_slice(), in fp.as_slice(), count, options.max_epochs)
+    };
+    let mut held = ChunkSeq::new[bool]();
+    let mut positions = ChunkSeq::new[Position]();
+    for i in 0..count {
+        held.push(false);
+        positions.push(position_new(0, 0));
+    }
+    let mut source = KafkaGroupSource {
+        conn,
+        policy,
+        bindings,
+        widths,
+        limits,
+        options,
+        config,
+        member,
+        held,
+        positions,
+        last_heartbeat: 0,
+        published: Option::None,
+        index: log,
+        file,
+        cached: ChunkSeq::new[u64](),
+        cache: ChunkSeq::new[ZSets](),
+    };
+    rejoin(inout source);
+    source
+}
+
+pub fn kafka_group_close(inout source: KafkaGroupSource)
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Ffi[QuarryOs]] {
+    os_close(source.file);
+    kafka_close(inout source.conn);
+}
+
+pub fn kafka_group_generation(in source: KafkaGroupSource) -> i64 {
+    member_generation(in source.member)
+}
+
+// Completed joins, the first one included.
+pub fn kafka_group_joins(in source: KafkaGroupSource) -> u64 {
+    member_joins(in source.member)
+}
+
+// The bindings currently assigned to this member.
+pub fn kafka_group_assignment(in source: KafkaGroupSource) -> ChunkSeq[u64] {
+    member_owned(in source.member)
+}
+
+// The last epoch the sink reported published.
+pub fn kafka_group_published(in source: KafkaGroupSource) -> Option[u64] {
+    source.published
+}
+
+pub fn kafka_group_epochs(in source: KafkaGroupSource) -> u64 {
+    group_log_epochs(in source.index)
+}
+
+// ---------------------------------------------------------------------
+// membership
+
+fn includes(in words: Slice[u64], value: u64) -> bool {
+    for i in 0..words.len() {
+        if words.try_get(i).unwrap_or(MAX_U64) == value {
+            return true;
+        }
+    }
+    false
+}
+
+// Join (or rejoin) the group and take up the new assignment. A failure leaves
+// the member as it was.
+fn rejoin(inout source: KafkaGroupSource) eff [KafkaEff] {
+    let joined: Result[(), KafkaError] = handle Fail[KafkaError] in {
+        join_and_place(inout source)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match joined {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            membership_abandon(inout source.member);
+            Fail::raise(error);
+        },
+    }
+}
+
+// The group's committed position of a binding.
+fn committed_position(inout source: KafkaGroupSource, binding: u64) -> Option[Position]
+    eff [KafkaEff] {
+    let topic = bindings_topic(in source.bindings, binding);
+    let mut partitions = ChunkSeq::new[i64]();
+    partitions.push(bindings_partition(in source.bindings, binding));
+    let found = kafka_group_offsets(
+        inout source.conn,
+        in source.config.group.as_slice(),
+        in topic.as_slice(),
+        in partitions.as_slice(),
+    );
+    if committed_count(in found) == 0 {
+        return Option::None;
+    }
+    let metadata = committed_metadata(in found, 0);
+    let lsn = handle Fail[CdcErr] in {
+        kg_parse_input_metadata(in metadata.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaCdc { error }),
+    };
+    Option::Some(position_new(committed_offset(in found, 0), lsn))
+}
+
+fn join_and_place(inout source: KafkaGroupSource) eff [KafkaEff] {
+    while kafka_group_join_step(inout source.conn, inout source.member) {}
+    kafka_group_sync(inout source.conn, inout source.member);
+    let owned = member_staged(in source.member);
+    let count = bindings_count(in source.bindings);
+    let mut held = ChunkSeq::new[bool]();
+    let mut positions = ChunkSeq::new[Position]();
+    for i in 0..count {
+        if !includes(in owned.as_slice(), i) {
+            held.push(false);
+            positions.push(position_new(0, 0));
+        } else {
+            // Our own end where we cut beyond the group's offset (the sink
+            // publishes those epochs with their offsets), else the group's
+            // committed offset, else the start of the partition.
+            let group = committed_position(inout source, i);
+            let local = latest_of(in source.index, i);
+            let mut first = position_new(0, 0);
+            if group.is_none() && local.is_none() {
+                let topic = bindings_topic(in source.bindings, i);
+                let offsets = kafka_offsets(
+                    inout source.conn,
+                    in topic.as_slice(),
+                    bindings_partition(in source.bindings, i),
+                );
+                first = position_new(offsets.earliest, cdc_binding(in source.policy, i).first_lsn);
+            }
+            held.push(true);
+            positions.push(resumed(in source.index, i, group, first));
+        }
+    }
+    handle Fail[KwErr] in {
+        membership_adopt(inout source.member)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaWire { error }),
+    };
+    swap(inout source.held, inout held);
+    swap(inout source.positions, inout positions);
+    source.last_heartbeat = kafka_now_ms();
+}
+
+// Heartbeat now if the interval has passed. Call this from long processing
+// between polls: a member whose session expires while it holds unpublished
+// epochs cannot commit their input offsets any more.
+pub fn kafka_group_keep_alive(inout source: KafkaGroupSource) eff [KafkaEff] {
+    if kafka_now_ms() -% source.last_heartbeat < source.config.heartbeat_ms {
+        return;
+    }
+    let beat: Result[(), KafkaError] = handle Fail[KafkaError] in {
+        kafka_group_heartbeat(inout source.conn, inout source.member)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    source.last_heartbeat = kafka_now_ms();
+    match beat {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(error),
+    }
+}
+
+// Leave the group: other members take the partitions at once.
+pub fn kafka_group_leave(inout source: KafkaGroupSource) eff [KafkaEff] {
+    kafka_leave_group(inout source.conn, in source.member);
+}
+
+// ---------------------------------------------------------------------
+// epochs
+
+struct Cut {
+    sets: ZSets,
+    lsns: ChunkSeq[u64],
+}
+
+// Fetch and decode what the owned spans hold.
+fn decode(inout source: KafkaGroupSource, in spans: Slice[GroupSpan]) -> Cut eff [KafkaEff] {
+    let mut budget = source.limits.max_work;
+    let mut lsns = ChunkSeq::new[u64]();
+    let mut rows = ChunkSeq::new[i64]();
+    let mut words = ChunkSeq::new[i64]();
+    for i in 0..spans.len() {
+        let span = match spans.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => Fail::raise(KafkaError::KafkaIndex { error: IndexError::BindingIndex }),
+        };
+        let binding = cdc_binding(in source.policy, i);
+        let width = source.widths.try_get(binding.input).unwrap_or(0);
+        let mut next = span_start_lsn(in span);
+        if span_owned(in span) {
+            let topic = bindings_topic(in source.bindings, i);
+            let partition = bindings_partition(in source.bindings, i);
+            let found = kafka_fetch(
+                inout source.conn,
+                in topic.as_slice(),
+                partition,
+                span_start(in span),
+                span_end(in span),
+            );
+            for k in 0..records_len(in found) {
+                charge(inout budget, 1);
+                let reason = check_record(in source.policy, in found, k, width, i, inout words);
+                if reason != RECORD_FINE {
+                    Fail::raise(malformed(reason));
+                }
+                // A producer retry is dropped.
+                let _taken = take_row(
+                    in words.as_slice(),
+                    binding.input,
+                    width,
+                    inout next,
+                    inout budget,
+                    inout rows,
+                );
+            }
+        }
+        lsns.push(next);
+    }
+    let mut sets = zsets_new();
+    for input in 0..source.widths.len() {
+        input_rows(
+            in rows.as_slice(),
+            in source.widths.as_slice(),
+            input,
+            source.limits,
+            inout sets,
+        );
+    }
+    Cut { sets, lsns }
+}
+
+fn remember(inout source: KafkaGroupSource, epoch: u64, in sets: ZSets) {
+    remember_in(
+        inout source.cached,
+        inout source.cache,
+        source.options.cache_epochs,
+        epoch,
+        in sets,
+    );
+}
+
+fn append_frame(inout source: KafkaGroupSource, in spans: Slice[GroupSpan])
+    eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    let generation = wrapping_i32(member_generation(in source.member));
+    let frame = handle Fail[IndexError] in {
+        group_log_frame(in source.index, generation, in spans)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    };
+    write_at(source.file, group_log_keep(in source.index), in frame.as_slice());
+    synced(source.file);
+    handle Fail[IndexError] in {
+        group_log_accept(inout source.index, in frame.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    };
+}
+
+// The next span of every binding: empty for those without a position.
+fn cut_spans(inout source: KafkaGroupSource) -> ChunkSeq[GroupSpan] eff [KafkaEff] {
+    let cap = wrapping_i64(source.options.max_records_per_epoch);
+    let mut spans = ChunkSeq::new[GroupSpan]();
+    for i in 0..bindings_count(in source.bindings) {
+        let mut position: Option[Position] = Option::None;
+        let mut earliest: i64 = 0;
+        let mut latest: i64 = 0;
+        if source.held.try_get(i).unwrap_or(false) {
+            position = source.positions.try_get(i);
+            let topic = bindings_topic(in source.bindings, i);
+            let offsets = kafka_offsets(
+                inout source.conn,
+                in topic.as_slice(),
+                bindings_partition(in source.bindings, i),
+            );
+            earliest = offsets.earliest;
+            latest = offsets.latest;
+        }
+        let span = handle Fail[IndexError] in {
+            group_log_cut(in source.index, i, position, earliest, latest, cap)
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(index_failed(error)),
+        };
+        spans.push(span);
+    }
+    spans
+}
+
+// Heartbeat; rejoin when a rebalance is pending and everything cut is
+// published; otherwise cut the next epoch from the owned partitions.
+pub fn kafka_group_poll(inout source: KafkaGroupSource) -> GroupPoll eff [KafkaEff, Ffi[QuarryOs]] {
+    kafka_group_keep_alive(inout source);
+    let cut = group_log_epochs(in source.index);
+    // Waiting for a lost membership would never end: the group already gave
+    // the partitions away, so these epochs cannot be published here.
+    let action = handle Fail[KwErr] in {
+        membership_poll(in source.member, cut, source.published)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(KafkaError::KafkaGroupLost),
+    };
+    match action {
+        GroupAction::PollRecords => {},
+        GroupAction::WaitForPublish => return GroupPoll::GroupRebalancing,
+        GroupAction::Rejoin => rejoin(inout source),
+    }
+    if cut >= source.options.max_epochs {
+        Fail::raise(KafkaError::KafkaEpochLimit);
+    }
+    let mut spans = cut_spans(inout source);
+    let mut any = false;
+    for i in 0..spans.len() {
+        match spans.try_get(i) {
+            Option::Some(s) => {
+                if span_end(in s) > span_start(in s) {
+                    any = true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if !any {
+        return GroupPoll::GroupIdle;
+    }
+    let decoded = decode(inout source, in spans.as_slice());
+    let mut finished = ChunkSeq::new[GroupSpan]();
+    for i in 0..spans.len() {
+        match spans.try_get(i) {
+            Option::Some(s) =>
+                finished.push(span_decoded(in s, decoded.lsns.try_get(i).unwrap_or(0))),
+            Option::None => {},
+        }
+    }
+    let epoch = group_log_epochs(in source.index);
+    append_frame(inout source, in finished.as_slice());
+    for i in 0..finished.len() {
+        match finished.try_get(i) {
+            Option::Some(s) => {
+                if span_owned(in s) {
+                    source.held.try_set(i, true);
+                    source.positions.try_set(i, position_new(span_end(in s), span_end_lsn(in s)));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    remember(inout source, epoch, in decoded.sets);
+    GroupPoll::GroupEpoch { epoch }
+}
+
+// The inputs of an epoch: from the cache, or fetched again from the broker.
+pub fn kafka_group_read(inout source: KafkaGroupSource, epoch: u64) -> ZSets eff [KafkaEff] {
+    for i in 0..source.cached.len() {
+        if source.cached.try_get(i).unwrap_or(0) == epoch {
+            match source.cache.try_get(i) {
+                Option::Some(sets) => return sets_copy(in sets),
+                Option::None => {},
+            }
+        }
+    }
+    let spans = spans_of(in source.index, epoch, bindings_count(in source.bindings));
+    let decoded = decode(inout source, in spans.as_slice());
+    for i in 0..spans.len() {
+        match spans.try_get(i) {
+            Option::Some(s) => {
+                if decoded.lsns.try_get(i).unwrap_or(0) != span_end_lsn(in s) {
+                    Fail::raise(KafkaError::KafkaReplayDiffers);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    remember(inout source, epoch, in decoded.sets);
+    decoded.sets
+}
+
+// ---------------------------------------------------------------------
+// publication
+
+// The group offsets the output transaction of `epoch` commits: none when the
+// source has nothing to commit for it.
+pub fn kafka_group_offsets_after(inout source: KafkaGroupSource, epoch: u64) -> Option[GroupOffsets]
+    eff [KafkaEff] {
+    // Publication can take long: keep the session alive.
+    kafka_group_keep_alive(inout source);
+    let spans = spans_of(in source.index, epoch, bindings_count(in source.bindings));
+    let owned = member_owned(in source.member);
+    let mut offsets = group_offsets_new(in source.config.group.as_slice());
+    let id = member_id(in source.member);
+    group_offsets_member(inout offsets, member_generation(in source.member), in id.as_slice());
+    if source.config.has_instance {
+        group_offsets_instance(inout offsets, in source.config.instance.as_slice());
+    }
+    let mut any = false;
+    for i in 0..spans.len() {
+        let assigned = match spans.try_get(i) {
+            Option::Some(s) => span_owned(in s),
+            Option::None => false,
+        };
+        if assigned {
+            // The epoch must continue exactly where the group's offset is: a
+            // partition another member read meanwhile, or one the group gave
+            // away, would deliver its records twice.
+            let committed = committed_position(inout source, i);
+            let at = match committed {
+                Option::Some(p) => Option::Some(position_offset(in p)),
+                Option::None => Option::None,
+            };
+            let published = handle Fail[IndexError] in {
+                group_log_publish(in source.index, epoch, i, includes(in owned.as_slice(), i), at)
+            } with {
+                return value => value,
+                raise(error, _) => Fail::raise(index_failed(error)),
+            };
+            match published {
+                Option::Some(end) => {
+                    let topic = bindings_topic(in source.bindings, i);
+                    let metadata = kg_input_metadata(position_lsn(in end));
+                    group_offsets_add(
+                        inout offsets,
+                        in topic.as_slice(),
+                        bindings_partition(in source.bindings, i),
+                        position_offset(in end),
+                        in metadata.as_slice(),
+                    );
+                    any = true;
+                },
+                Option::None => {},
+            }
+        }
+    }
+    if any {
+        Option::Some(offsets)
+    } else {
+        Option::None
+    }
+}
+
+// `epoch` and everything before it is published.
+pub fn kafka_group_mark_published(inout source: KafkaGroupSource, epoch: u64) {
+    let through = match source.published {
+        Option::Some(p) => if p > epoch { p } else { epoch },
+        Option::None => epoch,
+    };
+    source.published = Option::Some(through);
+}

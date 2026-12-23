@@ -35,7 +35,7 @@ fn divergent_lexer_fails_the_front_end_transcript() {
     run(
         "VESPER_QUARRY_DIVERGENT_LEX",
         &["front_end_transcript_matches_golden"],
-        "golden_results_equal_filtered_index_lookups",
+        "access_plan_rejects_a_stale_data_snapshot",
     );
 }
 
@@ -74,7 +74,7 @@ fn divergent_access_planner_fails_the_golden_access_paths() {
     run(
         "VESPER_QUARRY_DIVERGENT_STATS",
         &["planner_chooses_the_golden_access_paths"],
-        "golden_results_equal_filtered_index_lookups",
+        "access_plan_rejects_a_stale_data_snapshot",
     );
 }
 
@@ -102,44 +102,6 @@ fn divergent_wal_fails_reopen_recovery_test() {
         "VESPER_QUARRY_DIVERGENT_WAL",
         &["committed_changes_survive_reopen_and_aborts_roll_back"],
         "page_locks_conflict_without_waiting_and_handles_are_checked",
-    );
-}
-
-#[test]
-fn divergent_internal_fails_store_test() {
-    // A single-threaded split test: the threaded store_ssi test only
-    // reaches an internal node on some schedules, so it sometimes passed.
-    run(
-        "VESPER_QUARRY_DIVERGENT_INTERNAL",
-        &["btree_splits_reuses_freed_pages_and_survives_reopen"],
-        "snapshot_isolation_anomalies",
-    );
-}
-
-#[test]
-fn divergent_store_log_fails_store_reopen_test() {
-    run(
-        "VESPER_QUARRY_DIVERGENT_STORE_LOG",
-        &["fuzzy_checkpoint_runs_while_transactions_commit"],
-        "dropped_transactions_are_counted_and_limits_hold",
-    );
-}
-
-#[test]
-fn divergent_leaf_check_fails_store_ssi_test() {
-    run(
-        "VESPER_QUARRY_DIVERGENT_LEAF",
-        &["write_skew_on_call_doctors_is_rejected"],
-        "phantom_write_skew_through_an_index_range_is_rejected",
-    );
-}
-
-#[test]
-fn divergent_meta_fails_store_reopen_test() {
-    run(
-        "VESPER_QUARRY_DIVERGENT_META",
-        &["btree_splits_reuses_freed_pages_and_survives_reopen"],
-        "dropped_transactions_are_counted_and_limits_hold",
     );
 }
 

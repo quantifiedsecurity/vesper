@@ -1,0 +1,252 @@
+// The Vesper types of a module's `enum`, `flags` and `c struct` declarations.
+//
+// An `enum` is a closed representation enum (`repr`) over its carrier, so it has
+// `to_raw` and `from_raw`. A `flags` is a
+// `copy struct` over its `bits`, with a lower-case function per member and the
+// set operations. A `c struct` is a `copy struct` with the declared fields; one
+// whose fields have no Vesper type, such as a pointer, is left out.
+use self::module_ir::{
+    SysEnum,
+    SysInt,
+    SysModuleIr,
+    SysName,
+    SysScalar,
+    SysStruct,
+    SysStructKind,
+    SysTypeKind,
+    enum_at,
+    field_at,
+    struct_at,
+    type_at,
+    variant_at,
+};
+use self::module_library::put_integer;
+use self::module_target::{SysTarget, resolve_scalar, scalar_name};
+
+// The flags member every `flags` type has, declared or not.
+const EMPTY_FLAGS: Str = "none";
+
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_STEP: u8 = 32;
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+pub fn types_source(in ir: SysModuleIr, target: SysTarget) -> ChunkSeq[u8] {
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..ir.enums.len() {
+        let item = enum_at(in ir, i);
+        if item.flags {
+            put_flags(inout text_out, in ir, item, target);
+        } else {
+            put_enum(inout text_out, in ir, item, target);
+        }
+    }
+    for i in 0..ir.structs.len() {
+        let item = struct_at(in ir, i);
+        if struct_expressible(in ir, item) {
+            put_struct(inout text_out, in ir, item, target);
+        }
+    }
+    text_out
+}
+
+// The fixed-width type a declaration with carrier `ty` holds; `repr` takes no
+// pointer-sized one.
+fn carrier_name(in ir: SysModuleIr, ty: u64, target: SysTarget) -> Str {
+    match resolve_scalar(type_at(in ir, ty).scalar, target) {
+        SysScalar::YcUsize => scalar_name(SysScalar::YcU64),
+        SysScalar::YcIsize => scalar_name(SysScalar::YcI64),
+        fixed => scalar_name(fixed),
+    }
+}
+
+fn put_enum(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: SysEnum, target: SysTarget) {
+    put(inout text_out, "pub copy enum ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, ": repr ");
+    put(inout text_out, carrier_name(in ir, item.ty, target));
+    put(inout text_out, " {\n");
+    for i in 0..item.variants.count {
+        let variant = variant_at(in ir, item.variants.start +% i);
+        put(inout text_out, "    ");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, " = ");
+        put_integer(inout text_out, variant.value);
+        put(inout text_out, ",\n");
+    }
+    put(inout text_out, "}\n");
+}
+
+fn lower_name(in ir: SysModuleIr, name: SysName) -> ChunkSeq[u8] {
+    let mut lower: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for byte in ir.arena[name.start..name.end] {
+        if byte >= UPPER_A && byte <= UPPER_Z {
+            lower.push(byte +% CASE_STEP);
+        } else {
+            lower.push(byte);
+        }
+    }
+    lower
+}
+
+// `pub fn <name>() -> <ty> { <ty> { bits: <value> } }`, without the value.
+fn put_member_start(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: SysName,
+    in name: Slice[u8],
+) {
+    put(inout text_out, "    pub fn ");
+    text_out.extend(in name);
+    put(inout text_out, "() -> ");
+    put_name(inout text_out, in ir, ty);
+    put(inout text_out, " {\n        ");
+    put_name(inout text_out, in ir, ty);
+    put(inout text_out, " { bits: ");
+}
+
+// A method that combines the bits of `self` and `other` into a new value.
+fn put_combine(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: SysName,
+    in name: Str,
+    in bits: Str,
+) {
+    put(inout text_out, "    pub fn ");
+    put(inout text_out, name);
+    put(inout text_out, "(in self, other: ");
+    put_name(inout text_out, in ir, ty);
+    put(inout text_out, ") -> ");
+    put_name(inout text_out, in ir, ty);
+    put(inout text_out, " {\n        ");
+    put_name(inout text_out, in ir, ty);
+    put(inout text_out, " { bits: ");
+    put(inout text_out, bits);
+    put(inout text_out, " }\n    }\n");
+}
+
+fn put_flags(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: SysEnum, target: SysTarget) {
+    let carrier = carrier_name(in ir, item.ty, target);
+    put(inout text_out, "pub copy struct ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n    pub bits: ");
+    put(inout text_out, carrier);
+    put(inout text_out, ",\n}\nimpl ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n");
+    let mut declares_empty = false;
+    for i in 0..item.variants.count {
+        let variant = variant_at(in ir, item.variants.start +% i);
+        let name = lower_name(in ir, variant.name);
+        if name.as_slice().eq(in EMPTY_FLAGS.as_bytes()) {
+            declares_empty = true;
+        }
+        put_member_start(inout text_out, in ir, item.name, in name.as_slice());
+        put_integer(inout text_out, variant.value);
+        put(inout text_out, " }\n    }\n");
+    }
+    if !declares_empty {
+        put_member_start(inout text_out, in ir, item.name, in EMPTY_FLAGS.as_bytes());
+        put(inout text_out, "0 }\n    }\n");
+    }
+    put_combine(inout text_out, in ir, item.name, "or", "self.bits | other.bits");
+    put_combine(inout text_out, in ir, item.name, "and", "self.bits & other.bits");
+    put_combine(
+        inout text_out,
+        in ir,
+        item.name,
+        "without",
+        "self.bits ^ (self.bits & other.bits)",
+    );
+    put(inout text_out, "    pub fn contains(in self, other: ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, ") -> bool {\n        (self.bits & other.bits) == other.bits\n    }\n");
+    put(inout text_out, "    pub fn is_empty(in self) -> bool {\n        self.bits == 0\n    }\n");
+    put(inout text_out, "    pub fn from_bits(bits: ");
+    put(inout text_out, carrier);
+    put(inout text_out, ") -> ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n        ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " { bits }\n    }\n}\n");
+}
+
+// Whether a field of type `ty` has a Vesper type.
+fn expressible(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger
+        | SysTypeKind::YtFloat32
+        | SysTypeKind::YtFloat64
+        | SysTypeKind::YtBool
+        | SysTypeKind::YtCBool32
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtFlags => true,
+        SysTypeKind::YtStruct => struct_expressible(in ir, struct_at(in ir, node.item)),
+        SysTypeKind::YtArray => expressible(in ir, node.inner),
+        _ => false,
+    }
+}
+
+fn struct_expressible(in ir: SysModuleIr, item: SysStruct) -> bool {
+    if item.kind != SysStructKind::YsCStruct {
+        return false;
+    }
+    for i in 0..item.fields.count {
+        if !expressible(in ir, field_at(in ir, item.fields.start +% i).ty) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, ty: u64, target: SysTarget) {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger =>
+            put(inout text_out, scalar_name(resolve_scalar(node.scalar, target))),
+        SysTypeKind::YtFloat32 => put(inout text_out, "f32"),
+        SysTypeKind::YtFloat64 => put(inout text_out, "f64"),
+        SysTypeKind::YtBool => put(inout text_out, "bool"),
+        SysTypeKind::YtCBool32 => put(inout text_out, "i32"),
+        SysTypeKind::YtEnum => put_name(inout text_out, in ir, enum_at(in ir, node.item).name),
+        SysTypeKind::YtFlags => put_name(inout text_out, in ir, enum_at(in ir, node.item).name),
+        SysTypeKind::YtStruct => put_name(inout text_out, in ir, struct_at(in ir, node.item).name),
+        SysTypeKind::YtArray => {
+            put(inout text_out, "[");
+            put_type(inout text_out, in ir, node.inner, target);
+            put(inout text_out, "; ");
+            put_integer(inout text_out, SysInt { negative: false, magnitude: node.length });
+            put(inout text_out, "]");
+        },
+        _ => (),
+    }
+}
+
+fn put_struct(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: SysStruct,
+    target: SysTarget,
+) {
+    put(inout text_out, "pub copy struct ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n");
+    for i in 0..item.fields.count {
+        let field = field_at(in ir, item.fields.start +% i);
+        put(inout text_out, "    pub ");
+        put_name(inout text_out, in ir, field.name);
+        put(inout text_out, ": ");
+        put_type(inout text_out, in ir, field.ty, target);
+        put(inout text_out, ",\n");
+    }
+    put(inout text_out, "}\n");
+}

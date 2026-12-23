@@ -1,0 +1,570 @@
+// Differential fuzzing of the certificate checker. Every case goes to the
+// natively compiled Lean `checkBytes`, to the component's `check` export and to
+// the component's `run` command. A case that either Wasm entry point accepts
+// and the native checker does not is a wrong acceptance.
+//
+// A case is a function of the seed, its kind, its class and its round, so
+// `--seed S --only K,C,R` builds any reported case again.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, create_dir_all_path, write_path, write_stderr, write_stdout};
+use @vesper/certificate-fuzz-wire::{
+    ACCEPTED,
+    Entry,
+    LINE_END,
+    REJECTED,
+    TRAPPED,
+    append_part,
+    read_entry,
+};
+use self::atoms::{KIND_COUNT, kind_name, push_number};
+use self::bytes::{DECIMAL_RADIX, DIGIT_ZERO};
+use self::cases::{CLASS_COUNT, CLASS_LARGE, CLASS_VALID, Case, build, class_name};
+use self::check::{BAD_ECHO, DIED, NOT_EXPRESSIBLE, Runner, TIMED_OUT, answers, run_command};
+use self::rng::{Rng, next, seeded};
+
+const BATCH_CASES: u64 = 200;
+const BATCH_BYTES: u64 = 8388608;
+const SAVED_PER_FINDING: u64 = 10;
+const USAGE_STATUS: i32 = 2;
+const FAILED_STATUS: i32 = 3;
+const FOUND_STATUS: i32 = 1;
+const COMMA: u8 = 44;
+const USAGE: Str = "usage: certificate-fuzz --oracle P --host P --component WASM --wasmtime P --precompiled CWASM --work DIR [--seed N] [--rounds N] [--large N] [--only K,C,R] [--fresh 1]\n";
+const KIND_SHIFT: u32 = 48;
+const CLASS_SHIFT: u32 = 40;
+
+// The findings, from the gravest.
+const WRONG_ACCEPT: u64 = 0;
+const BAD_ECHOED: u64 = 1;
+const VALID_REJECTED: u64 = 2;
+const WASM_REFUSED: u64 = 3;
+const ENTRIES_DIFFER: u64 = 4;
+const FAILURE_DIFFERS: u64 = 5;
+const FINDING_COUNT: u64 = 6;
+
+fn finding_name(finding: u64) -> Str {
+    match finding {
+        WRONG_ACCEPT => "wrong-acceptance",
+        BAD_ECHOED => "bad-echo",
+        VALID_REJECTED => "valid-not-accepted",
+        WASM_REFUSED => "wasm-refused-what-native-accepts",
+        ENTRIES_DIFFER => "entry-points-fail-differently",
+        _ => "native-and-wasm-fail-differently",
+    }
+}
+
+// The counts for one kind and class.
+const TOTAL: u64 = 0;
+const NATIVE_ACCEPTED: u64 = 1;
+const CHECK_ACCEPTED: u64 = 2;
+const RUN_ACCEPTED: u64 = 3;
+const NATIVE_DIED: u64 = 4;
+const WASM_TRAPPED: u64 = 5;
+const RUN_SKIPPED: u64 = 6;
+const COLUMN_COUNT: u64 = 7;
+
+struct Options {
+    oracle: ChunkSeq[u8],
+    host: ChunkSeq[u8],
+    component: ChunkSeq[u8],
+    runner: Runner,
+    work: ChunkSeq[u8],
+    seed: u64,
+    rounds: u64,
+    large: u64,
+    only: ChunkSeq[u64],
+    fresh: bool,
+}
+
+struct Tally {
+    counts: ChunkSeq[u64],
+    findings: ChunkSeq[u64],
+    skipped: u64,
+}
+
+// The cases waiting for the checkers.
+struct Pending {
+    batch: ChunkSeq[u8],
+    kinds: ChunkSeq[u64],
+    classes: ChunkSeq[u64],
+    rounds: ChunkSeq[u64],
+}
+
+fn empty_pending() -> Pending {
+    Pending {
+        batch: ChunkSeq::new[u8](),
+        kinds: ChunkSeq::new[u64](),
+        classes: ChunkSeq::new[u64](),
+        rounds: ChunkSeq::new[u64](),
+    }
+}
+
+fn number(in text: Slice[u8]) -> u64 {
+    let mut value = 0u64;
+    for b in text {
+        value = value *% DECIMAL_RADIX +% widen_u64(b -% DIGIT_ZERO);
+    }
+    value
+}
+
+fn numbers(in text: Slice[u8]) -> ChunkSeq[u64] {
+    let mut all = ChunkSeq::new[u64]();
+    let mut start = 0u64;
+    for at in 0..text.len() {
+        if text.try_get(at) == Option::Some(COMMA) {
+            all.push(number(in text[start..at]));
+            start = at +% 1;
+        }
+    }
+    all.push(number(in text[start..text.len()]));
+    all
+}
+
+fn argument(index: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(index) {
+        Option::Some(found) => found,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn option_value(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let count = arg_count();
+    let mut i = 1u64;
+    while i < count {
+        let found = argument(i);
+        if found.as_slice().eq(in name.as_bytes()) {
+            return argument(i +% 1);
+        }
+        i = i +% 1;
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn options() -> Option[Options] eff [Ffi[StdEnv]] {
+    let oracle = option_value(in "--oracle");
+    let host = option_value(in "--host");
+    let component = option_value(in "--component");
+    let wasmtime = option_value(in "--wasmtime");
+    let precompiled = option_value(in "--precompiled");
+    let work = option_value(in "--work");
+    if oracle.is_empty()
+        || host.is_empty()
+        || component.is_empty()
+        || wasmtime.is_empty()
+        || precompiled.is_empty()
+        || work.is_empty()
+    {
+        return Option::None;
+    }
+    let mut stage = ChunkSeq::new[u8]();
+    stage.extend(in work.as_slice());
+    stage.extend(in "/stage".as_bytes());
+    let only_text = option_value(in "--only");
+    let only = if only_text.is_empty() {
+        ChunkSeq::new[u64]()
+    } else {
+        numbers(in only_text.as_slice())
+    };
+    let fresh = option_value(in "--fresh");
+    Option::Some(
+        Options {
+            oracle,
+            host,
+            component,
+            runner: Runner { wasmtime, component: precompiled, stage },
+            work,
+            seed: number(in option_value(in "--seed").as_slice()),
+            rounds: number(in option_value(in "--rounds").as_slice()),
+            large: number(in option_value(in "--large").as_slice()),
+            only,
+            fresh: !fresh.is_empty(),
+        },
+    )
+}
+
+fn case_rng(seed: u64, kind: u64, class: u64, round: u64) -> Rng {
+    let mut outer = seeded(seed);
+    let base = next(inout outer);
+    seeded(
+        base ^ wrapping_shl_u64(kind, KIND_SHIFT) ^ wrapping_shl_u64(class, CLASS_SHIFT) ^ round,
+    )
+}
+
+fn say(in text: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in text);
+    line.push(LINE_END);
+    write_stdout(in line.as_slice());
+}
+
+fn push_text(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn add_count(inout counts: ChunkSeq[u64], kind: u64, class: u64, column: u64) {
+    let at = ((kind *% CLASS_COUNT) +% class) *% COLUMN_COUNT +% column;
+    let old = counts.try_get(at).unwrap_or(0);
+    let _ = counts.try_set(at, old +% 1);
+}
+
+fn count_of(in tally: Tally, kind: u64, class: u64, column: u64) -> u64 {
+    let at = ((kind *% CLASS_COUNT) +% class) *% COLUMN_COUNT +% column;
+    tally.counts.try_get(at).unwrap_or(0)
+}
+
+fn save(in directory: Slice[u8], in stem: Slice[u8], in suffix: Str, in data: Slice[u8])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory);
+    path.extend(in "/".as_bytes());
+    path.extend(in stem);
+    path.extend(in suffix.as_bytes());
+    write_path(in path.as_slice(), in data);
+}
+
+// The line that names a finding and the case that produced it.
+fn finding_line(
+    finding: u64,
+    kind: u64,
+    class: u64,
+    round: u64,
+    native: u8,
+    check: u8,
+    run: u8,
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    push_text(inout text, "FINDING ");
+    push_text(inout text, finding_name(finding));
+    push_text(inout text, " kind=");
+    push_text(inout text, kind_name(kind));
+    push_text(inout text, " class=");
+    push_text(inout text, class_name(class));
+    push_text(inout text, " only=");
+    push_number(inout text, kind);
+    text.push(COMMA);
+    push_number(inout text, class);
+    text.push(COMMA);
+    push_number(inout text, round);
+    push_text(inout text, " native=");
+    text.push(native);
+    push_text(inout text, " check=");
+    text.push(check);
+    push_text(inout text, " run=");
+    text.push(run);
+    text
+}
+
+// The name of a finding's saved inputs, without the suffix.
+fn finding_stem(finding: u64, seen: u64) -> ChunkSeq[u8] {
+    let mut stem = ChunkSeq::new[u8]();
+    push_text(inout stem, finding_name(finding));
+    push_text(inout stem, "-");
+    push_number(inout stem, seen);
+    stem
+}
+
+// Reports a finding, and keeps the inputs of the first few of each sort.
+fn report(
+    inout findings: ChunkSeq[u64],
+    in options: Options,
+    finding: u64,
+    kind: u64,
+    class: u64,
+    round: u64,
+    native: u8,
+    check: u8,
+    run: u8,
+    in manifest: Slice[u8],
+    in receipt: Slice[u8],
+    in pins: Slice[u8],
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let seen = findings.try_get(finding).unwrap_or(0);
+    let _ = findings.try_set(finding, seen +% 1);
+    if seen >= SAVED_PER_FINDING {
+        return;
+    }
+    let line = finding_line(finding, kind, class, round, native, check, run);
+    say(in line.as_slice());
+    let stem = finding_stem(finding, seen);
+    let mut directory = ChunkSeq::new[u8]();
+    directory.extend(in options.work.as_slice());
+    directory.extend(in "/findings".as_bytes());
+    create_dir_all_path(in directory.as_slice());
+    save(in directory.as_slice(), in stem.as_slice(), ".json", in manifest);
+    save(in directory.as_slice(), in stem.as_slice(), ".receipt", in receipt);
+    save(in directory.as_slice(), in stem.as_slice(), ".pins", in pins);
+}
+
+fn judge(
+    inout counts: ChunkSeq[u64],
+    inout findings: ChunkSeq[u64],
+    in options: Options,
+    kind: u64,
+    class: u64,
+    round: u64,
+    native: u8,
+    check: u8,
+    run: u8,
+    in manifest: Slice[u8],
+    in receipt: Slice[u8],
+    in pins: Slice[u8],
+) eff [Ffi[StdFs], Fail[IoError]] {
+    add_count(inout counts, kind, class, TOTAL);
+    if native == ACCEPTED {
+        add_count(inout counts, kind, class, NATIVE_ACCEPTED);
+    }
+    if check == ACCEPTED {
+        add_count(inout counts, kind, class, CHECK_ACCEPTED);
+    }
+    if run == ACCEPTED {
+        add_count(inout counts, kind, class, RUN_ACCEPTED);
+    }
+    if native == DIED || native == TIMED_OUT {
+        add_count(inout counts, kind, class, NATIVE_DIED);
+    }
+    if check != ACCEPTED && check != REJECTED {
+        add_count(inout counts, kind, class, WASM_TRAPPED);
+    } else if run != ACCEPTED && run != REJECTED && run != NOT_EXPRESSIBLE {
+        add_count(inout counts, kind, class, WASM_TRAPPED);
+    }
+    let run_given = run != NOT_EXPRESSIBLE;
+    if !run_given {
+        add_count(inout counts, kind, class, RUN_SKIPPED);
+    }
+    let mut found = FINDING_COUNT;
+    if native != ACCEPTED && (check == ACCEPTED || run == ACCEPTED) {
+        found = WRONG_ACCEPT;
+    } else if run == BAD_ECHO {
+        found = BAD_ECHOED;
+    } else if class == CLASS_VALID && native != ACCEPTED {
+        found = VALID_REJECTED;
+    } else if native == ACCEPTED && (check != ACCEPTED || (run_given && run != ACCEPTED)) {
+        found = WASM_REFUSED;
+    } else if run_given && check != run {
+        found = ENTRIES_DIFFER;
+    } else if native != check {
+        found = FAILURE_DIFFERS;
+    }
+    if found < FINDING_COUNT {
+        report(
+            inout findings,
+            in options,
+            found,
+            kind,
+            class,
+            round,
+            native,
+            check,
+            run,
+            in manifest,
+            in receipt,
+            in pins,
+        );
+    }
+}
+
+fn flush(
+    inout counts: ChunkSeq[u64],
+    inout findings: ChunkSeq[u64],
+    in options: Options,
+    inout pending: Pending,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let count = pending.kinds.len();
+    if count == 0 {
+        return;
+    }
+    let native = answers(
+        in options.oracle.as_slice(),
+        in "".as_bytes(),
+        false,
+        in pending.batch.as_slice(),
+        count,
+        in options.work.as_slice(),
+    );
+    let check = answers(
+        in options.host.as_slice(),
+        in options.component.as_slice(),
+        options.fresh,
+        in pending.batch.as_slice(),
+        count,
+        in options.work.as_slice(),
+    );
+    let mut pos = 0u64;
+    for i in 0..count {
+        let entry = match read_entry(in pending.batch.as_slice(), pos) {
+            Option::Some(found) => found,
+            Option::None => break,
+        };
+        pos = entry.next;
+        let m = entry.manifest;
+        let r = entry.receipt;
+        let p = entry.pins;
+        let data = pending.batch.as_slice();
+        let run = run_command(
+            in options.runner,
+            in data[m.start..m.end],
+            in data[r.start..r.end],
+            in data[p.start..p.end],
+        );
+        judge(
+            inout counts,
+            inout findings,
+            in options,
+            pending.kinds.try_get(i).unwrap_or(0),
+            pending.classes.try_get(i).unwrap_or(0),
+            pending.rounds.try_get(i).unwrap_or(0),
+            native.try_get(i).unwrap_or(0),
+            check.try_get(i).unwrap_or(0),
+            run,
+            in data[m.start..m.end],
+            in data[r.start..r.end],
+            in data[p.start..p.end],
+        );
+    }
+    pending = empty_pending();
+}
+
+fn add_case(
+    inout tally: Tally,
+    in options: Options,
+    inout pending: Pending,
+    kind: u64,
+    class: u64,
+    round: u64,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut rng = case_rng(options.seed, kind, class, round);
+    let case = match build(inout rng, kind, class, round) {
+        Option::Some(made) => made,
+        Option::None => {
+            tally.skipped = tally.skipped +% 1;
+            return;
+        },
+    };
+    append_part(inout pending.batch, in case.manifest.as_slice());
+    append_part(inout pending.batch, in case.receipt.as_slice());
+    append_part(inout pending.batch, in case.pins.as_slice());
+    pending.kinds.push(kind);
+    pending.classes.push(class);
+    pending.rounds.push(round);
+    if pending.kinds.len() >= BATCH_CASES || pending.batch.len() >= BATCH_BYTES {
+        flush(inout tally.counts, inout tally.findings, in options, inout pending);
+    }
+}
+
+fn push_column(inout r#out: ChunkSeq[u8], value: u64) {
+    push_text(inout r#out, "\t");
+    push_number(inout r#out, value);
+}
+
+fn row_line(in tally: Tally, kind: u64, class: u64) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    push_text(inout line, kind_name(kind));
+    push_text(inout line, "\t");
+    push_text(inout line, class_name(class));
+    for column in 0..COLUMN_COUNT {
+        push_column(inout line, count_of(in tally, kind, class, column));
+    }
+    line
+}
+
+fn totals(in tally: Tally, total: u64) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    push_text(inout line, "cases");
+    push_column(inout line, total);
+    push_text(inout line, "\nnot built");
+    push_column(inout line, tally.skipped);
+    for finding in 0..FINDING_COUNT {
+        push_text(inout line, "\n");
+        push_text(inout line, finding_name(finding));
+        push_column(inout line, tally.findings.try_get(finding).unwrap_or(0));
+    }
+    line
+}
+
+fn summary(in tally: Tally) eff [Ffi[StdFs], Fail[IoError]] {
+    say(
+        in "kind\tclass\tcases\tnative-accepted\tcheck-accepted\trun-accepted\tnative-died\twasm-trapped\trun-not-given"
+            .as_bytes(),
+    );
+    let mut total = 0u64;
+    for kind in 0..KIND_COUNT {
+        for class in 0..CLASS_COUNT {
+            if count_of(in tally, kind, class, TOTAL) == 0 {
+                continue;
+            }
+            total = total +% count_of(in tally, kind, class, TOTAL);
+            let line = row_line(in tally, kind, class);
+            say(in line.as_slice());
+        }
+    }
+    let line = totals(in tally, total);
+    say(in line.as_slice());
+}
+
+fn campaign(in options: Options) -> i32 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all_path(in options.runner.stage.as_slice());
+    let mut tally = Tally {
+        counts: ChunkSeq::new[u64](),
+        findings: ChunkSeq::new[u64](),
+        skipped: 0,
+    };
+    tally.counts.resize((KIND_COUNT *% CLASS_COUNT) *% COLUMN_COUNT, 0);
+    tally.findings.resize(FINDING_COUNT, 0);
+    let mut pending = empty_pending();
+    if options.only.len() > 0 {
+        add_case(
+            inout tally,
+            in options,
+            inout pending,
+            options.only.try_get(0).unwrap_or(0),
+            options.only.try_get(1).unwrap_or(0),
+            options.only.try_get(2).unwrap_or(0),
+        );
+    } else {
+        for round in 0..options.rounds {
+            for kind in 0..KIND_COUNT {
+                // Every class but the large one, which has its own count.
+                for class in 0..CLASS_LARGE {
+                    add_case(inout tally, in options, inout pending, kind, class, round);
+                }
+                if round < options.large {
+                    add_case(inout tally, in options, inout pending, kind, CLASS_LARGE, round);
+                }
+            }
+        }
+    }
+    flush(inout tally.counts, inout tally.findings, in options, inout pending);
+    summary(in tally);
+    if tally.findings.try_get(WRONG_ACCEPT).unwrap_or(0) > 0
+        || tally.findings.try_get(BAD_ECHOED).unwrap_or(0) > 0
+    {
+        FOUND_STATUS
+    } else {
+        0
+    }
+}
+
+fn usage() eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in USAGE.as_bytes());
+    } with {
+        return done => done,
+        raise(_, _) => (),
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let given = match options() {
+        Option::Some(found) => found,
+        Option::None => {
+            usage();
+            return USAGE_STATUS;
+        },
+    };
+    handle Fail[IoError] in {
+        campaign(in given)
+    } with {
+        return status => status,
+        raise(_, _) => FAILED_STATUS,
+    }
+}

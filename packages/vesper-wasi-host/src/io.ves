@@ -35,7 +35,15 @@ use self::answers::{
     set_number,
 };
 use self::reps::{CLOCK_REPS, DESCRIPTOR_REPS, LISTING_REPS, POLLABLE_REPS, STREAM_REPS, slot_of};
-use self::state::{close_descriptor, close_listing, close_stream, sleep};
+use self::state::{
+    NANOS_PER_MILLI,
+    close_descriptor,
+    close_listing,
+    close_stream,
+    elapsed_ns,
+    hosted,
+    sleep,
+};
 use self::streams::{
     Flow,
     STREAM_CLOSED,
@@ -108,7 +116,7 @@ pub fn drop_resource(data: u64, context: u64, rep: u32) -> u64
 // standard streams and for a file stream, which finishes what it was asked.
 // `None` for anything that is not a pollable.
 fn wait_of(data: u64, context: u64, value: u64) -> Option[u64]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let rep = match rep_of(context, value, POLLABLE) {
         Option::Some(found) => found,
         Option::None => {
@@ -116,7 +124,12 @@ fn wait_of(data: u64, context: u64, value: u64) -> Option[u64]
         },
     };
     if rep >= CLOCK_REPS {
-        return Option::Some(widen_u64(rep -% CLOCK_REPS));
+        let named = widen_u64(rep -% CLOCK_REPS);
+        if !hosted(data) {
+            return Option::Some(named);
+        }
+        let now = elapsed_ns(data) / NANOS_PER_MILLI;
+        return Option::Some(if named > now { named -% now } else { 0 });
     }
     match slot_of(rep, POLLABLE_REPS) {
         Option::Some(slot) => {
@@ -139,7 +152,7 @@ pub fn pollable_block(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     match wait_of(data, context, args) {
         Option::Some(millis) => if !sleep(data, millis) {
             return slept_too_long();
@@ -151,7 +164,7 @@ pub fn pollable_block(
     0
 }
 
-// A timer is ready only once waited for, since the clocks stand still.
+// Where the clocks stand still, a timer is ready only once waited for.
 pub fn pollable_is_ready(
     data: u64,
     context: u64,
@@ -160,7 +173,7 @@ pub fn pollable_is_ready(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let millis = match wait_of(data, context, args) {
         Option::Some(found) => found,
         Option::None => {
@@ -175,7 +188,7 @@ pub fn pollable_is_ready(
 // How long each of the `count` pollables of `args` waits, in their order, up to
 // the first that is not a pollable.
 fn waits_of(data: u64, context: u64, args: u64, count: u64) -> ChunkSeq[u64]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let mut waits = ChunkSeq::new[u64]();
     for i in 0..count {
         match wait_of(data, context, element_of(args, i)) {
@@ -200,7 +213,7 @@ pub fn poll_all(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let count = length_of(args);
     if count == 0 {
         return host_error("empty poll list");
@@ -386,7 +399,7 @@ pub fn output_check_write(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
     let rep = output_of(context, args);
     if !writes(data, rep) {
         return not_a_resource();
@@ -397,7 +410,7 @@ pub fn output_check_write(
 
 // Writes the list `bytes` to the stream `rep`, waiting when `flushes`.
 fn write_list(data: u64, context: u64, rep: u32, bytes: u64, results: u64, flushes: bool) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let count = length_of(bytes);
     let buffer = bytes_of_list(bytes);
     if buffer == 0 {
@@ -420,7 +433,7 @@ pub fn output_write(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let rep = output_of(context, args);
     if !writes(data, rep) {
         return not_a_resource();
@@ -440,7 +453,7 @@ pub fn output_blocking_write_and_flush(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let bytes = value_at(args, BYTES);
     if length_of(bytes) > MOST_FLUSHED_BYTES {
         return too_much_to_flush();
@@ -454,7 +467,7 @@ pub fn output_blocking_write_and_flush(
 
 // Writes `count` zero bytes to the stream `rep`, waiting when `flushes`.
 fn write_zeros(data: u64, context: u64, rep: u32, count: u64, results: u64, flushes: bool) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let buffer = allocate(count +% 1, 1);
     if buffer == 0 {
         return host_error("no memory for a write");
@@ -476,7 +489,7 @@ pub fn output_write_zeroes(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let rep = output_of(context, args);
     if !writes(data, rep) {
         return not_a_resource();
@@ -500,7 +513,7 @@ pub fn output_blocking_write_zeroes_and_flush(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let count = scalar_of(value_at(args, LENGTH));
     if count > MOST_FLUSHED_BYTES {
         return too_much_to_flush();
@@ -539,7 +552,7 @@ pub fn output_blocking_flush(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let rep = output_of(context, args);
     if !writes(data, rep) {
         return not_a_resource();
@@ -553,7 +566,7 @@ pub fn output_blocking_flush(
 
 // Moves up to `length` bytes between two streams, waiting when `waits`.
 fn splice_between(data: u64, context: u64, args: u64, results: u64, waits: bool) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     let rep = output_of(context, args);
     let source = match rep_of(context, value_at(args, SOURCE), INPUT_STREAM) {
         Option::Some(found) => file_stream(data, found),
@@ -606,7 +619,7 @@ pub fn output_splice(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     splice_between(data, context, args, results, false)
 }
 
@@ -618,7 +631,7 @@ pub fn output_blocking_splice(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[HostProcess]] {
     splice_between(data, context, args, results, true)
 }
 

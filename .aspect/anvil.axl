@@ -798,6 +798,8 @@ test_kafka_anvil = task(
 )
 
 _FLUX_KAFKA_LIVE = "crates/vesper-flux/vesper/tests/kafka-live"
+# The number naming the topics the two group members share.
+_FLUX_KAFKA_PAIR_RUN = "1"
 _FLUX_KAFKA_LIVE_USAGE = "aspect ci test-flux-kafka-live -- [--compiler COMPILER] [--junit-dir DIR]"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 
@@ -822,14 +824,33 @@ def _run_flux_kafka_live(ctx):
     _broker_certificate(ctx, work, work + "/test-ca.pem")
     _start_kafka(ctx, home, work, options.junit_dir or "")
     bootstrap = "127.0.0.1:%d" % _KAFKA_REPLICATION_PORT
-    status = command(ctx, program, [bootstrap, work + "/indexes"], work).status()
-    _require(status.success, "The Flux Kafka live test failed at check %d" % exit_code(status))
+    _require_checks(command(ctx, program, [bootstrap, work + "/indexes"], work).status())
+    _run_flux_kafka_pair(ctx, program, bootstrap, work)
     return 0
+
+def _require_checks(status):
+    _require(status.success, "The Flux Kafka live test failed at check %d" % exit_code(status))
+
+def _run_flux_kafka_pair(ctx, program, bootstrap, work):
+    """Rebalance a consumer group between two members, each its own process, then check both outputs."""
+    scratch = work + "/pair"
+    ctx.std.fs.create_dir_all(scratch)
+    first = command(ctx, program, [bootstrap, scratch, "member-a", _FLUX_KAFKA_PAIR_RUN], work).spawn()
+
+    # The second member may join once the first holds every partition.
+    for _ in range(_KAFKA_READY_POLLS):
+        if ctx.std.fs.exists(scratch + "/ready"):
+            break
+        _require(first.try_wait(timeout_ms = _KAFKA_POLL_MS) == None, "The first group member exited before the second joined")
+    second = command(ctx, program, [bootstrap, scratch, "member-b", _FLUX_KAFKA_PAIR_RUN], work).spawn()
+    _require_checks(second.wait())
+    _require_checks(first.wait())
+    _require_checks(command(ctx, program, [bootstrap, scratch, "members-check", _FLUX_KAFKA_PAIR_RUN], work).status())
 
 test_flux_kafka_live = task(
     kind = "test-flux-kafka-live",
     group = ["ci"],
-    summary = "Run the Vesper Flux Kafka source and producer against the pinned Kafka broker",
+    summary = "Run the Vesper Flux Kafka sources, producer and sink against the pinned Kafka broker",
     implementation = _run_flux_kafka_live,
     args = {"tool_args": args.trailing_var_args(description = _FLUX_KAFKA_LIVE_USAGE)},
 )

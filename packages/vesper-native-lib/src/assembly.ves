@@ -1,0 +1,317 @@
+// `.vasm` routines as functions of an object's module. `vesper build` makes
+// an object of each file (@vesper/exe-builder); a library build puts the
+// routines of every file its request carries into the library's one object.
+use @vesper/asm::{
+    FIXUP_ARM64_BRANCH,
+    FIXUP_ARM64_PAGE,
+    FIXUP_ARM64_PAGE_OFFSET,
+    FIXUP_X86_BRANCH,
+    FIXUP_X86_PCREL,
+};
+use @vesper/cranelift-native::api::{
+    FuncId,
+    Module,
+    call_conv_default,
+    declare_function,
+    define_function_bytes,
+    define_function_unwind,
+    func_word,
+    linkage_export,
+    linkage_local,
+    module_error_text,
+    module_function_signature,
+    module_get_function,
+    reloc_target_function,
+    sig_new,
+};
+use @vesper/cranelift-native::codes::RelocKind;
+use @vesper/cranelift-native::reloc::REL32_ADDEND;
+use @vesper/vasm::{Assembly, assemble_file, import_named, name_of, symbol_named, triple_target};
+use super::{Reader, at64};
+use super::declare::Declared;
+
+// A Mach-O header starts with this word; `ld64` may move apart or drop the
+// code of symbols while the header's flags say each starts a subsection,
+// which the pieces of a routine with exported labels do not.
+const MACHO_MAGIC: u64 = 0xfeedfacf;
+const MACHO_FLAGS_AT: u64 = 24;
+const MACHO_WORD_BYTES: u64 = 4;
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+
+const MALFORMED_FILES: Str = "malformed `.vasm` files in the library request";
+const REFUSED_FILE: Str = "vasm ";
+const REFUSED_LINE: Str = ": line ";
+const REFUSED_WHY: Str = ": ";
+const NO_FUNCTION: Str = ": `extern` names a function the library does not compile: ";
+const NOT_DEFINED: Str = ": no object code: ";
+
+// The relocation word of each import of a file, by import index, and
+// whether something binds it: a reference to an unbound import is refused.
+pub struct Imports {
+    pub words: ChunkSeq[u64],
+    pub bound: ChunkSeq[bool],
+}
+
+fn kind_of(fixup: u64) -> u32 {
+    if fixup == FIXUP_X86_BRANCH {
+        RelocKind::X86CallPltRel4
+    } else if fixup == FIXUP_X86_PCREL {
+        RelocKind::X86PcRel4
+    } else if fixup == FIXUP_ARM64_BRANCH {
+        RelocKind::Arm64Call
+    } else if fixup == FIXUP_ARM64_PAGE {
+        RelocKind::Arm64AdrPrelPgHi21
+    } else {
+        RelocKind::Arm64AddAbsLo12
+    }
+}
+
+// An x86-64 field is relative to its end, four bytes after its start.
+fn addend_of(fixup: u64) -> u64 {
+    if fixup == FIXUP_X86_BRANCH || fixup == FIXUP_X86_PCREL {
+        REL32_ADDEND
+    } else {
+        0
+    }
+}
+
+// Whether `assembly` defines a symbol for `target`.
+pub fn has_target(in assembly: Assembly, target: u64) -> bool {
+    for i in 0..assembly.symbols.len() {
+        if let Option::Some(symbol) = assembly.symbols.try_get(i) {
+            if symbol.target == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Declare each symbol of `target` in order and define its code, which runs
+// on into the next symbol's where its routine has exported labels. A symbol
+// without `@export` takes the linkage `unexported`. A name the module's own
+// code already calls keeps the signature that code gave it.
+pub fn define_routines(
+    inout m: Module,
+    in assembly: Assembly,
+    target: u64,
+    in imports: Imports,
+    unexported: u32,
+) -> bool {
+    let sig = sig_new(inout m, call_conv_default());
+    let mut ids = ChunkSeq::new[FuncId]();
+    // Each symbol's relocation word, by symbol index.
+    let mut words = ChunkSeq::new[u64]();
+    words.resize(assembly.symbols.len(), 0);
+    for i in 0..assembly.symbols.len() {
+        if let Option::Some(symbol) = assembly.symbols.try_get(i) {
+            if symbol.target == target {
+                let linkage = if symbol.exported {
+                    linkage_export()
+                } else {
+                    unexported
+                };
+                let name = name_of(in assembly, symbol.name_start, symbol.name_end);
+                let declared = match module_get_function(in m, in name.as_slice()) {
+                    Option::Some(called) => module_function_signature(in m, called),
+                    Option::None => sig,
+                };
+                let id = declare_function(inout m, in name.as_slice(), linkage, declared);
+                ids.push(id);
+                let _ = words.try_set(i, func_word(id));
+            }
+        }
+    }
+    let mut next: u64 = 0;
+    for i in 0..assembly.symbols.len() {
+        let symbol = match assembly.symbols.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if symbol.target != target {
+            continue;
+        }
+        let id = match ids.try_get(next) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        next = next +% 1;
+        let mut relocs = ChunkSeq::new[u64]();
+        for k in 0..assembly.references.len() {
+            let reference = match assembly.references.try_get(k) {
+                Option::Some(r) => r,
+                Option::None => continue,
+            };
+            if reference.symbol != i {
+                continue;
+            }
+            let name = name_of(in assembly, reference.name_start, reference.name_end);
+            let word = match symbol_named(in assembly, target, in name.as_slice()) {
+                Option::Some(to) => words.try_get(to).unwrap_or(0),
+                Option::None => {
+                    let Option::Some(import) = import_named(in assembly, in name.as_slice()) else {
+                        return false;
+                    };
+                    if !imports.bound.try_get(import).unwrap_or(false) {
+                        return false;
+                    }
+                    imports.words.try_get(import).unwrap_or(0)
+                },
+            };
+            relocs.push(reference.offset);
+            relocs.push(widen_u64(kind_of(reference.kind)));
+            relocs.push(reloc_target_function());
+            relocs.push(word);
+            relocs.push(addend_of(reference.kind));
+        }
+        if !define_function_bytes(
+            inout m,
+            id,
+            symbol.align,
+            in assembly.code[symbol.code_start..symbol.code_end],
+            in relocs.as_slice(),
+        ) {
+            return false;
+        }
+        for k in 0..assembly.unwinds.len() {
+            if let Option::Some(unwind) = assembly.unwinds.try_get(k) {
+                if unwind.symbol == i
+                    && !define_function_unwind(
+                        inout m,
+                        id,
+                        unwind.begin,
+                        unwind.end,
+                        in assembly.records[unwind.record_start..unwind.record_end],
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Let a Mach-O object's linker keep the pieces of a routine together.
+pub fn clear_macho_flags(inout bytes: ChunkSeq[u8]) {
+    let magic = match bytes.as_slice().try_read_u32_le(0) {
+        Option::Some(word) => widen_u64(word),
+        Option::None => 0,
+    };
+    if magic != MACHO_MAGIC {
+        return;
+    }
+    for i in 0..MACHO_WORD_BYTES {
+        let _ = bytes.try_set(MACHO_FLAGS_AT +% i, 0);
+    }
+}
+
+fn put_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout r#out, value / DECIMAL);
+    }
+    r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn refusal(in path: Slice[u8], in why: Str, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in REFUSED_FILE.as_bytes());
+    message.extend(in path);
+    message.extend(in why.as_bytes());
+    message.extend(in detail);
+    message
+}
+
+fn malformed_files() -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in MALFORMED_FILES.as_bytes());
+    message
+}
+
+// The declared instance whose key is `function`, or `d.ids.len()`.
+fn instance_of(in d: Declared, in function: Slice[u8]) -> u64 {
+    for i in 0..d.ids.len() {
+        let start = at64(in d.key_at, i);
+        let end = d.key_at.try_get(i +% 1).unwrap_or(d.keys.len());
+        if (end -% start) != function.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..function.len() {
+            if d.keys.try_get(start +% k).unwrap_or(0) != function.try_get(k).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return i;
+        }
+    }
+    d.ids.len()
+}
+
+// Define the routines of the `.vasm` files `files` holds (@vesper/vasm
+// `ASSEMBLY_TRAILER`) in the module of the library `d` declares. Each
+// `extern` name refers to the instance of the function it names, and a
+// routine without `@export` is local to the object. Empty on success, else
+// the error.
+pub fn define_library_routines(
+    inout m: Module,
+    in files: Slice[u8],
+    in d: Declared,
+) -> ChunkSeq[u8] {
+    let mut r = Reader { pos: 0, bad: false };
+    let count = r.word(in files);
+    for _ in 0..count {
+        let triple = r.bytes(in files);
+        let path = r.bytes(in files);
+        let source = r.bytes(in files);
+        let bindings = r.word(in files);
+        if r.bad {
+            return malformed_files();
+        }
+        let file = assemble_file(in source.as_slice());
+        if !file.ok {
+            let mut line = ChunkSeq::new[u8]();
+            put_number(inout line, file.line);
+            line.extend(in REFUSED_WHY.as_bytes());
+            line.extend(in file.message.as_slice());
+            return refusal(in path.as_slice(), in REFUSED_LINE, in line.as_slice());
+        }
+        let mut imports = Imports { words: ChunkSeq::new[u64](), bound: ChunkSeq::new[bool]() };
+        imports.words.resize(file.assembly.imports.len(), 0);
+        imports.bound.resize(file.assembly.imports.len(), false);
+        for _ in 0..bindings {
+            let name = r.bytes(in files);
+            let function = r.bytes(in files);
+            if r.bad {
+                return malformed_files();
+            }
+            let index = instance_of(in d, in function.as_slice());
+            if index == d.ids.len() {
+                return refusal(in path.as_slice(), in NO_FUNCTION, in function.as_slice());
+            }
+            if let Option::Some(import) = import_named(in file.assembly, in name.as_slice()) {
+                let id = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
+                let _ = imports.words.try_set(import, func_word(id));
+                let _ = imports.bound.try_set(import, true);
+            }
+        }
+        let target = triple_target(in triple.as_slice());
+        if has_target(in file.assembly, target)
+            && !define_routines(inout m, in file.assembly, target, in imports, linkage_local())
+        {
+            let why = module_error_text(in m);
+            return refusal(in path.as_slice(), in NOT_DEFINED, in why.as_slice());
+        }
+    }
+    malformed_unless_read(in r)
+}
+
+fn malformed_unless_read(in r: Reader) -> ChunkSeq[u8] {
+    if r.bad {
+        return malformed_files();
+    }
+    ChunkSeq::new[u8]()
+}

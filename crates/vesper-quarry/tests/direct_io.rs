@@ -1,7 +1,5 @@
 //! `O_DIRECT` data-file I/O for `FsDevice`, with its stated fallback.
 use vesper_quarry::device::{Device, DirectIo, DirectMode, FileId, FsDevice, DIRECT_ALIGN};
-use vesper_quarry::store::{Store, StoreLimits};
-use vesper_quarry::Value;
 
 fn dir(tag: &str) -> std::path::PathBuf {
     // Prefer a directory on the build disk (often not tmpfs) so the direct
@@ -56,34 +54,6 @@ fn prefer_reports_what_it_does_and_round_trips() {
     );
     dev.sync(FileId::Data).unwrap();
     drop(dev);
-    std::fs::remove_dir_all(&d).unwrap();
-}
-
-#[test]
-fn store_runs_and_recovers_over_direct_io() {
-    let d = dir("store");
-    {
-        let dev = FsDevice::open_with(&d, DirectMode::Prefer).unwrap();
-        let (mut s, _) = Store::open(dev, StoreLimits::default()).unwrap();
-        s.execute_ddl("CREATE TABLE t (k I64 NOT NULL, v TEXT)")
-            .unwrap();
-        let mut t = s.begin().unwrap();
-        for k in 0..300 {
-            s.insert(&mut t, "t", &[Value::I64(k), Value::Text(format!("v{k}"))])
-                .unwrap();
-        }
-        s.commit(t).unwrap();
-        s.checkpoint().unwrap();
-        // Crash: no close.
-        drop(s.into_device());
-    }
-    let dev = FsDevice::open_with(&d, DirectMode::Prefer).unwrap();
-    let (mut s, _) = Store::open(dev, StoreLimits::default()).unwrap();
-    let t = s.begin().unwrap();
-    assert_eq!(s.scan(&t, "t").unwrap().len(), 300);
-    s.commit(t).unwrap();
-    s.check().unwrap();
-    drop(s);
     std::fs::remove_dir_all(&d).unwrap();
 }
 

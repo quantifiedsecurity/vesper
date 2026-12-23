@@ -1,0 +1,603 @@
+// `vesper-wasi-host`: a Wasmtime command host for `wasm32-wasip2` Vesper
+// components that call native libraries.
+//
+// `run` and `compile` take the flags of `wasmtime run` and `wasmtime compile`
+// that the Vesper gates pass (`--dir`, `--env`, `--argv0`,
+// `--allow-precompiled`), so a gate swaps one binary, and `run` provides
+// `vesper:run/foreign@0.1.0` (src/foreign.ves) on top of WASI 0.2. The
+// interface is a denial unless the command line says
+// `--allow-native-libraries`.
+//
+// The component gets the process's standard output and error, a closed
+// standard input, the system's clocks and random generator, no network, the
+// directories of `--dir` to read and change, and the arguments and environment
+// of the command line. It exits with what its `run` answers, with 134 after a
+// trap and with 1 for any other failure.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, read_path, write_path, write_stderr, write_stdout};
+use @vesper/wasi-host::{
+    WasiConfig,
+    define_wasi,
+    exit_requested,
+    new_wasi,
+    preopen,
+    run_as_program,
+};
+use @vesper/wasmtime::{
+    ValueKind,
+    call,
+    compile_component,
+    error_message,
+    exported_function,
+    instantiate,
+    linker_instance,
+    load_component,
+    new_values,
+    result_is_ok,
+    save_component,
+    set_scalar,
+};
+use self::foreign::{add_mapping, exchange_call, finish_foreign, new_foreign, next_call};
+
+const VERSION: Str = "vesper-wasi-host 0.1.0";
+const USAGE: Str = "usage: vesper-wasi-host run [--dir HOST::GUEST]... [--env KEY=VALUE]... [--argv0 NAME] [--allow-precompiled] [--allow-native-libraries] [--stub-receipt-kernel] COMPONENT [ARGUMENT]...\n       vesper-wasi-host compile COMPONENT -o OUTPUT\n       vesper-wasi-host --version";
+const VERSION_COMMAND: Str = "--version";
+const COMPILE_COMMAND: Str = "compile";
+const RUN_COMMAND: Str = "run";
+const OUTPUT_FLAG: Str = "-o";
+const DIR_FLAG: Str = "--dir";
+const ENV_FLAG: Str = "--env";
+const ARGV0_FLAG: Str = "--argv0";
+const PRECOMPILED_FLAG: Str = "--allow-precompiled";
+const NATIVE_FLAG: Str = "--allow-native-libraries";
+// A CLI built without its plugged receipt checker still imports the kernel;
+// this stub rejects every receipt.
+const STUB_KERNEL_FLAG: Str = "--stub-receipt-kernel";
+// Separates a directory's host path from its guest path.
+const DIR_SEPARATOR: Str = "::";
+const ERROR_PREFIX: Str = "Error: ";
+const NOT_UTF8: Str = "argument is not UTF-8";
+const NO_MEMORY: Str = "out of memory";
+
+const FOREIGN_INTERFACE: Str = "vesper:run/foreign@0.1.0";
+const EXCHANGE: Str = "exchange";
+const NEXT: Str = "next";
+const RECEIPT_INTERFACE: Str = "vesper:certificate/kernel@0.1.0";
+const RECEIPT_CHECK: Str = "check";
+const RUN_INTERFACE: Str = "wasi:cli/run@0.2.0";
+const RUN_FUNCTION: Str = "run";
+
+const NEWLINE: u8 = 10;
+const NUL: u8 = 0;
+const DASH: u8 = 45;
+const EQUALS: u8 = 61;
+
+// Success.
+const EXIT_OK: i32 = 0;
+// What it exits with for any failure but a trap.
+const EXIT_FAILED: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+// What `wasmtime` exits with after a trap on Unix (128 + SIGABRT).
+const EXIT_TRAPPED: i32 = 134;
+
+fn bytes_of(words: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in words.as_bytes());
+    bytes
+}
+
+fn joined(in first: Slice[u8], in second: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in first);
+    bytes.extend(in second);
+    bytes
+}
+
+fn said(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut line = bytes_of("");
+    line.extend(in message);
+    line.push(NEWLINE);
+    line
+}
+
+// Writes `message` and a newline to standard error and answers `status`.
+fn complain(in message: Slice[u8], status: i32) -> i32 eff [Ffi[StdFs]] {
+    let line = said(in message);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+        status
+    } with {
+        return v => v,
+        raise(_, _) => status,
+    }
+}
+
+fn fail_with(in reason: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+    let line = joined(in ERROR_PREFIX.as_bytes(), in reason);
+    complain(in line.as_slice(), EXIT_FAILED)
+}
+
+fn fail(reason: Str) -> i32 eff [Ffi[StdFs]] {
+    fail_with(in reason.as_bytes())
+}
+
+fn trapped(in reason: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+    let line = joined(in ERROR_PREFIX.as_bytes(), in reason);
+    complain(in line.as_slice(), EXIT_TRAPPED)
+}
+
+fn argument(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(i) {
+        Option::Some(word) => word,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn is_text(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn is(in word: Slice[u8], wanted: Str) -> bool {
+    word.eq(in wanted.as_bytes())
+}
+
+fn append(inout list: ChunkSeq[u8], in item: Slice[u8]) {
+    list.extend(in item);
+    list.push(NUL);
+}
+
+// Where `separator` first starts in `text`, or the length of `text`.
+fn found_at(in text: Slice[u8], in separator: Slice[u8]) -> u64 {
+    let width = separator.len();
+    let mut at: u64 = 0;
+    while width <= text.len() && at <= text.len() -% width {
+        if text[at..at +% width].eq(in separator) {
+            return at;
+        }
+        at = at +% 1;
+    }
+    text.len()
+}
+
+fn compile() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let count = arg_count();
+    for i in 2..count {
+        let word = argument(i);
+        if !is_text(in word.as_slice()) {
+            return fail(NOT_UTF8);
+        }
+    }
+    let flag = argument(3);
+    if count != 5 || !is(in flag.as_slice(), OUTPUT_FLAG) {
+        return fail(USAGE);
+    }
+    let source = argument(2);
+    let target = argument(4);
+    handle Fail[IoError] in {
+        let bytes = read_path(in source.as_slice());
+        let engine = Wasmtime::wasm_engine_new();
+        let component = match compile_component(engine, in bytes.as_slice()) {
+            Result::Ok(compiled) => compiled,
+            Result::Err(message) => {
+                return fail_with(in message.as_slice());
+            },
+        };
+        match save_component(component) {
+            Result::Ok(saved) => {
+                write_path(in target.as_slice(), in saved.as_slice());
+                EXIT_OK
+            },
+            Result::Err(message) => fail_with(in message.as_slice()),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => fail("cannot read the component or write the output"),
+    }
+}
+
+// What the flags of `run` ask for.
+struct Invocation {
+    precompiled: bool,
+    allowed: bool,
+    stub_kernel: bool,
+    // NUL-terminated strings: guest paths and host paths, in pairs.
+    mappings: ChunkSeq[u8],
+    // NUL-terminated names and values, a name then its value.
+    environment: ChunkSeq[u8],
+    // NUL-terminated strings, the component's arguments.
+    arguments: ChunkSeq[u8],
+    component: ChunkSeq[u8],
+    // The status to exit with when the command line cannot be run.
+    stopped: bool,
+    status: i32,
+}
+
+fn stop(inout invocation.{stopped, status}: Invocation, code: i32) {
+    invocation.stopped = true;
+    invocation.status = code;
+}
+
+// Gives the guest the directory of a `--dir` value and notes it for the
+// foreign host.
+fn add_directory(wasi: u64, inout mappings: ChunkSeq[u8], in value: Slice[u8]) -> bool
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let split = found_at(in value, in DIR_SEPARATOR.as_bytes());
+    let mut host = ChunkSeq::new[u8]();
+    host.extend(in value[0..split]);
+    let mut guest = ChunkSeq::new[u8]();
+    if split == value.len() {
+        guest.extend(in value);
+    } else {
+        guest.extend(in value[split +% DIR_SEPARATOR.as_bytes().len()..value.len()]);
+    }
+    append(inout mappings, in guest.as_slice());
+    append(inout mappings, in host.as_slice());
+    preopen(wasi, in host.as_slice(), in guest.as_slice(), true)
+}
+
+fn add_variable(inout environment: ChunkSeq[u8], in value: Slice[u8]) {
+    let split = found_at(in value, in "=".as_bytes());
+    append(inout environment, in value[0..split]);
+    if split == value.len() {
+        environment.push(NUL);
+    } else {
+        append(inout environment, in value[split +% 1..value.len()]);
+    }
+}
+
+// Reads the flags of `run`, the component and its arguments.
+fn read_invocation(wasi: u64) -> Invocation
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let mut invocation = Invocation {
+        precompiled: false,
+        allowed: false,
+        stub_kernel: false,
+        mappings: ChunkSeq::new[u8](),
+        environment: ChunkSeq::new[u8](),
+        arguments: ChunkSeq::new[u8](),
+        component: ChunkSeq::new[u8](),
+        stopped: false,
+        status: EXIT_OK,
+    };
+    let count = arg_count();
+    let mut argv0 = ChunkSeq::new[u8]();
+    let mut named = false;
+    let mut at: u64 = 2;
+    loop {
+        if at >= count {
+            stop(inout invocation, fail(USAGE));
+            return invocation;
+        }
+        let flag = argument(at);
+        at = at +% 1;
+        if !is_text(in flag.as_slice()) {
+            stop(inout invocation, fail(NOT_UTF8));
+            return invocation;
+        }
+        let takes_value = is(in flag.as_slice(), DIR_FLAG)
+            || is(in flag.as_slice(), ENV_FLAG)
+            || is(in flag.as_slice(), ARGV0_FLAG);
+        if !takes_value {
+            if is(in flag.as_slice(), PRECOMPILED_FLAG) {
+                invocation.precompiled = true;
+                continue;
+            }
+            if is(in flag.as_slice(), NATIVE_FLAG) {
+                invocation.allowed = true;
+                continue;
+            }
+            if is(in flag.as_slice(), STUB_KERNEL_FLAG) {
+                invocation.stub_kernel = true;
+                continue;
+            }
+            if flag.as_slice().try_get(0) == Option::Some(DASH) {
+                let reason = joined(in "unknown option ".as_bytes(), in flag.as_slice());
+                stop(inout invocation, fail_with(in reason.as_slice()));
+                return invocation;
+            }
+            invocation.component.extend(in flag.as_slice());
+            break;
+        }
+        if at >= count {
+            let reason = joined(in flag.as_slice(), in " requires a value".as_bytes());
+            stop(inout invocation, fail_with(in reason.as_slice()));
+            return invocation;
+        }
+        let value = argument(at);
+        at = at +% 1;
+        if !is_text(in value.as_slice()) {
+            stop(inout invocation, fail(NOT_UTF8));
+            return invocation;
+        }
+        if is(in flag.as_slice(), ENV_FLAG) {
+            add_variable(inout invocation.environment, in value.as_slice());
+        } else if is(in flag.as_slice(), ARGV0_FLAG) {
+            argv0 = value;
+            named = true;
+        } else if !add_directory(wasi, inout invocation.mappings, in value.as_slice()) {
+            let reason = joined(
+                in value.as_slice(),
+                in ": not a directory that can be opened".as_bytes(),
+            );
+            stop(inout invocation, fail_with(in reason.as_slice()));
+            return invocation;
+        }
+    }
+    if named {
+        append(inout invocation.arguments, in argv0.as_slice());
+    } else {
+        append(inout invocation.arguments, in invocation.component.as_slice());
+    }
+    while at < count {
+        let value = argument(at);
+        at = at +% 1;
+        if !is_text(in value.as_slice()) {
+            stop(inout invocation, fail(NOT_UTF8));
+            return invocation;
+        }
+        append(inout invocation.arguments, in value.as_slice());
+    }
+    invocation
+}
+
+// Where the string of `list` that starts at `from` ends.
+fn end_of_string(in list: Slice[u8], from: u64) -> u64 {
+    let mut end = from;
+    while end < list.len() && list.try_get(end).unwrap_or(NUL) != NUL {
+        end = end +% 1;
+    }
+    end
+}
+
+fn map_directories(foreign: u64, in mappings: Slice[u8]) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let mut at: u64 = 0;
+    let mut mapped = true;
+    while at < mappings.len() {
+        let guest_end = end_of_string(in mappings, at);
+        let host_start = guest_end +% 1;
+        let host_end = end_of_string(in mappings, host_start);
+        mapped = add_mapping(foreign, in mappings[at..guest_end], in mappings[host_start..host_end])
+            && mapped;
+        at = host_end +% 1;
+    }
+    mapped
+}
+
+// Whether an addition to the linker worked.
+fn linked(error: u64) -> bool eff [Ffi[Wasmtime]] {
+    if error == 0 {
+        return true;
+    }
+    Wasmtime::wasmtime_error_delete(error);
+    false
+}
+
+// `vesper:certificate/kernel`'s `check`, rejecting every receipt.
+fn reject_receipt(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    set_scalar(results, in ValueKind::Bool, 0);
+    0
+}
+
+// Defines `vesper:run/foreign`, and the receipt kernel's stub when asked, in
+// `linker`.
+fn define_foreign(linker: u64, foreign: u64, stub_kernel: bool) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let instance = match linker_instance(linker, FOREIGN_INTERFACE) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let exchanged = linked(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            instance,
+            in EXCHANGE.as_bytes(),
+            exchange_call,
+            foreign,
+            0,
+        ),
+    );
+    let answered = linked(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            instance,
+            in NEXT.as_bytes(),
+            next_call,
+            foreign,
+            0,
+        ),
+    );
+    Wasmtime::wasmtime_component_linker_instance_delete(instance);
+    if !exchanged || !answered {
+        return false;
+    }
+    if !stub_kernel {
+        return true;
+    }
+    let kernel = match linker_instance(linker, RECEIPT_INTERFACE) {
+        Result::Ok(found) => found,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let stubbed = linked(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            kernel,
+            in RECEIPT_CHECK.as_bytes(),
+            reject_receipt,
+            0,
+            0,
+        ),
+    );
+    Wasmtime::wasmtime_component_linker_instance_delete(kernel);
+    stubbed
+}
+
+// Instantiates the component and calls its `run`.
+fn call_run(wasi: u64, linker: u64, context: u64, component: u64) -> i32
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let instance = match instantiate(linker, context, component) {
+        Result::Ok(found) => found,
+        Result::Err(message) => {
+            return trapped(in message.as_slice());
+        },
+    };
+    let function = match exported_function(context, in instance, RUN_INTERFACE, RUN_FUNCTION) {
+        Option::Some(found) => found,
+        Option::None => {
+            return fail("the component exports no wasi:cli/run");
+        },
+    };
+    let results = new_values(1);
+    if results == 0 {
+        return fail(NO_MEMORY);
+    }
+    let error = call(context, in function, 0, 0, results, 1);
+    if error != 0 {
+        let message = error_message(error);
+        return match exit_requested(wasi) {
+            Option::Some(succeeded) => if succeeded { EXIT_OK } else { EXIT_FAILED },
+            Option::None => trapped(in message.as_slice()),
+        };
+    }
+    if result_is_ok(results) {
+        EXIT_OK
+    } else {
+        EXIT_FAILED
+    }
+}
+
+// Says that the component at `path` cannot be read.
+fn unreadable(in path: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+    let mut reason = bytes_of("failed to read from `");
+    reason.extend(in path);
+    reason.extend(in "`".as_bytes());
+    fail_with(in reason.as_slice())
+}
+
+// Runs the component's bytes as the command line asks. The process ends
+// afterwards, which frees what Wasmtime holds.
+fn run_bytes(wasi: u64, in bytes: Slice[u8], in invocation: Invocation) -> i32
+    eff [
+        Ffi[StdFs],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[ForeignNative],
+    ] {
+    let engine = Wasmtime::wasm_engine_new();
+    let loaded = if invocation.precompiled {
+        // The caller promises the file came from `compile` of this build, as
+        // `wasmtime run --allow-precompiled` does.
+        load_component(engine, in bytes)
+    } else {
+        compile_component(engine, in bytes)
+    };
+    let component = match loaded {
+        Result::Ok(found) => found,
+        Result::Err(message) => {
+            return fail_with(in message.as_slice());
+        },
+    };
+    let foreign = new_foreign(invocation.allowed);
+    if foreign == 0 || !map_directories(foreign, in invocation.mappings.as_slice()) {
+        return fail(NO_MEMORY);
+    }
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    // `define_wasi` turns what is still undefined into traps, so it goes last.
+    if !define_foreign(linker, foreign, invocation.stub_kernel)
+        || !define_wasi(linker, engine, component, wasi)
+    {
+        return fail("cannot link the host interfaces");
+    }
+    let store = Wasmtime::wasmtime_store_new(engine, 0, 0);
+    let context = Wasmtime::wasmtime_store_context(store);
+    let status = call_run(wasi, linker, context, component);
+    finish_foreign(foreign);
+    status
+}
+
+fn run_component() -> i32
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[HostFiles],
+        Ffi[HostProcess],
+        Ffi[ForeignNative],
+    ] {
+    let settings = WasiConfig {
+        wall_clock_ns: 0,
+        monotonic_ns: 0,
+        random_seed: 0,
+        max_stdio_bytes: 0,
+        max_sleep_ns: 0,
+    };
+    let wasi = new_wasi(in settings);
+    if wasi == 0 {
+        return fail(NO_MEMORY);
+    }
+    let invocation = read_invocation(wasi);
+    if invocation.stopped {
+        return invocation.status;
+    }
+    if !run_as_program(
+        wasi,
+        in invocation.arguments.as_slice(),
+        in invocation.environment.as_slice(),
+    ) {
+        return fail("cannot set up the component's system interface");
+    }
+    handle Fail[IoError] in {
+        let bytes = read_path(in invocation.component.as_slice());
+        run_bytes(wasi, in bytes.as_slice(), in invocation)
+    } with {
+        return v => v,
+        raise(_, _) => unreadable(in invocation.component.as_slice()),
+    }
+}
+
+fn print_version() -> i32 eff [Ffi[StdFs]] {
+    let line = said(in VERSION.as_bytes());
+    handle Fail[IoError] in {
+        write_stdout(in line.as_slice());
+        EXIT_OK
+    } with {
+        return v => v,
+        raise(_, _) => EXIT_FAILED,
+    }
+}
+
+pub fn main() -> i32
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[HostFiles],
+        Ffi[HostProcess],
+        Ffi[ForeignNative],
+    ] {
+    let command = argument(1);
+    if is(in command.as_slice(), VERSION_COMMAND) {
+        return print_version();
+    }
+    if is(in command.as_slice(), COMPILE_COMMAND) {
+        return compile();
+    }
+    if is(in command.as_slice(), RUN_COMMAND) {
+        return run_component();
+    }
+    complain(in USAGE.as_bytes(), EXIT_USAGE)
+}

@@ -3,8 +3,9 @@
 LOOM_CRATES = {
     "crates/vesper-bench": [
         struct(
-            name = "port_package",
-            directory = "vesper",
+            name = "runner_package",
+            directory = "port/runner",
+            deps = ["//packages/vesper-bench:package"],
         ),
     ],
     "crates/vesper-fiber-abi": [
@@ -193,6 +194,7 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:engine_package",
                 "//crates/vesper-flux:kafka_package",
                 "//crates/vesper-flux:port_package",
+                "//crates/vesper-flux:pulse_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],

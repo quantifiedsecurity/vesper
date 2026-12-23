@@ -1,0 +1,482 @@
+// The classes of input, each built from obligations of one kind.
+use @vesper/coma::receipt_manifest::PREFIX;
+use self::atoms::{Atom, KIND_COUNT, KIND_INTEGER, KIND_INTEGER_MODEL, atom, find, push_number};
+use self::bytes::{CLOSE_BRACE, DECIMAL_RADIX, DIGEST_BYTES, DIGIT_ZERO, HEX_RADIX, SPACE};
+use self::damage::{
+    copy_of,
+    damage_manifest,
+    damage_pins,
+    damage_receipt,
+    noise,
+    splice,
+    write_word,
+};
+use self::rng::{Rng, below, between, byte, chance, coin};
+
+pub const CLASS_VALID: u64 = 0;
+pub const CLASS_DAMAGED_RECEIPT: u64 = 1;
+pub const CLASS_DAMAGED_MANIFEST: u64 = 2;
+pub const CLASS_DAMAGED_PINS: u64 = 3;
+pub const CLASS_WRONG_OBLIGATION: u64 = 4;
+pub const CLASS_MALFORMED: u64 = 5;
+pub const CLASS_LARGE: u64 = 6;
+pub const CLASS_COUNT: u64 = 7;
+
+pub fn class_name(class: u64) -> Str {
+    match class {
+        CLASS_VALID => "valid",
+        CLASS_DAMAGED_RECEIPT => "damaged-receipt",
+        CLASS_DAMAGED_MANIFEST => "damaged-manifest",
+        CLASS_DAMAGED_PINS => "damaged-pins",
+        CLASS_WRONG_OBLIGATION => "wrong-obligation",
+        CLASS_MALFORMED => "malformed",
+        _ => "large",
+    }
+}
+
+pub struct Case {
+    pub kind: u64,
+    pub class: u64,
+    pub manifest: ChunkSeq[u8],
+    pub receipt: ChunkSeq[u8],
+    pub pins: ChunkSeq[u8],
+}
+
+const HEX_DIGITS: Str = "0123456789abcdef";
+const MAX_STREAM: u64 = 4;
+const MAX_PINS: u64 = 3;
+const MIX_PERCENT: u64 = 20;
+const PIN_PERCENT: u64 = 25;
+const MAX_RECEIPT_BYTES: u64 = 16777216;
+const MAX_MANIFEST_BYTES: u64 = 67108864;
+const SMALL_COPIES: u64 = 100;
+const MEDIUM_COPIES: u64 = 2000;
+const LARGE_COPIES: u64 = 20000;
+const SHALLOW_DEPTH: u64 = 1000;
+const MEDIUM_DEPTH: u64 = 100000;
+const DEEP_DEPTH: u64 = 3000000;
+const SHORT_DIGITS: u64 = 1000;
+const LONG_DIGITS: u64 = 100000;
+const NOISE_LIMIT: u64 = 2048;
+const LARGE_SHAPES: u64 = 7;
+
+// Appends `made` to the stream and its request to the list.
+fn add_atom(inout requests: ChunkSeq[u8], inout receipt: ChunkSeq[u8], in made: Atom) {
+    if !requests.is_empty() {
+        requests.extend(in ",".as_bytes());
+    }
+    requests.extend(in made.request.as_slice());
+    receipt.extend(in made.record.as_slice());
+}
+
+fn push_hex(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let alphabet = HEX_DIGITS.as_bytes();
+    for b in bytes {
+        r#out.push(alphabet.try_get(widen_u64(b / HEX_RADIX)).unwrap_or(0));
+        r#out.push(alphabet.try_get(widen_u64(b % HEX_RADIX)).unwrap_or(0));
+    }
+}
+
+// The manifest around `requests`, which admits the first `admitted` pins.
+fn manifest_of(
+    inout rng: Rng,
+    in requests: Slice[u8],
+    in pins: Slice[u8],
+    admitted: u64,
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in PREFIX.as_bytes());
+    text.extend(in requests);
+    if admitted == 0 && chance(inout rng, 10) {
+        text.extend(in "]}".as_bytes());
+        return text;
+    }
+    text.extend(in "],\"sourceAxioms\":[".as_bytes());
+    for i in 0..admitted {
+        if i > 0 {
+            text.extend(in ",".as_bytes());
+        }
+        let start = i *% DIGEST_BYTES;
+        let end = start +% DIGEST_BYTES;
+        text.extend(in "\"".as_bytes());
+        push_hex(inout text, in pins[start..end]);
+        text.extend(in "\"".as_bytes());
+    }
+    text.extend(in "]}".as_bytes());
+    text
+}
+
+struct Stream {
+    requests: ChunkSeq[u8],
+    receipt: ChunkSeq[u8],
+}
+
+// One to a few obligations, the first of `kind`.
+fn stream(inout rng: Rng, kind: u64) -> Option[Stream] {
+    let mut requests = ChunkSeq::new[u8]();
+    let mut receipt = ChunkSeq::new[u8]();
+    let count = between(inout rng, 1, MAX_STREAM);
+    for i in 0..count {
+        let chosen = if i > 0 && chance(inout rng, MIX_PERCENT) {
+            below(inout rng, KIND_COUNT)
+        } else {
+            kind
+        };
+        let made = atom(inout rng, chosen)?;
+        add_atom(inout requests, inout receipt, in made);
+    }
+    Option::Some(Stream { requests, receipt })
+}
+
+fn valid(inout rng: Rng, kind: u64) -> Option[Case] {
+    let made = stream(inout rng, kind)?;
+    let mut pins = ChunkSeq::new[u8]();
+    let mut admitted = 0u64;
+    if chance(inout rng, PIN_PERCENT) {
+        let count = between(inout rng, 1, MAX_PINS);
+        for _i in 0..count {
+            for _b in 0..DIGEST_BYTES {
+                pins.push(byte(inout rng));
+            }
+        }
+        admitted = between(inout rng, 0, count);
+    }
+    let manifest = manifest_of(
+        inout rng,
+        in made.requests.as_slice(),
+        in pins.as_slice(),
+        admitted,
+    );
+    Option::Some(Case { kind, class: CLASS_VALID, manifest, receipt: made.receipt, pins })
+}
+
+fn damaged_receipt(inout rng: Rng, kind: u64) -> Option[Case] {
+    let base = valid(inout rng, kind)?;
+    let receipt = damage_receipt(inout rng, in base.receipt.as_slice());
+    Option::Some(
+        Case {
+            kind,
+            class: CLASS_DAMAGED_RECEIPT,
+            manifest: base.manifest,
+            receipt,
+            pins: base.pins,
+        },
+    )
+}
+
+fn damaged_manifest(inout rng: Rng, kind: u64) -> Option[Case] {
+    let base = valid(inout rng, kind)?;
+    let manifest = damage_manifest(inout rng, in base.manifest.as_slice());
+    Option::Some(
+        Case {
+            kind,
+            class: CLASS_DAMAGED_MANIFEST,
+            manifest,
+            receipt: base.receipt,
+            pins: base.pins,
+        },
+    )
+}
+
+// Pins matter only when the manifest admits an axiom, so this class always
+// does.
+fn damaged_pins(inout rng: Rng, kind: u64) -> Option[Case] {
+    let made = stream(inout rng, kind)?;
+    let mut pins = ChunkSeq::new[u8]();
+    let count = between(inout rng, 1, MAX_PINS);
+    for _i in 0..(count *% DIGEST_BYTES) {
+        pins.push(byte(inout rng));
+    }
+    let manifest = manifest_of(inout rng, in made.requests.as_slice(), in pins.as_slice(), count);
+    let changed = damage_pins(inout rng, in pins.as_slice());
+    Option::Some(
+        Case { kind, class: CLASS_DAMAGED_PINS, manifest, receipt: made.receipt, pins: changed },
+    )
+}
+
+// The record of `proof` under the key that `obligation` names, so that it
+// passes the framing and reaches the rules.
+fn rekeyed(in obligation: Atom, in proof: Atom) -> ChunkSeq[u8] {
+    let own = obligation.record.as_slice();
+    let other = proof.record.as_slice();
+    if own.len() < DIGEST_BYTES || other.len() < DIGEST_BYTES {
+        return copy_of(in other);
+    }
+    splice(in other, 0, DIGEST_BYTES, in own[0..DIGEST_BYTES])
+}
+
+fn wrong_obligation(inout rng: Rng, kind: u64) -> Option[Case] {
+    let first = atom(inout rng, kind)?;
+    // Mostly another obligation of the same kind, whose record has the right
+    // tag and shape.
+    let other_kind = if chance(inout rng, 75) {
+        kind
+    } else {
+        below(inout rng, KIND_COUNT)
+    };
+    let second = atom(inout rng, other_kind)?;
+    let mut requests = ChunkSeq::new[u8]();
+    let mut receipt = ChunkSeq::new[u8]();
+    requests.extend(in first.request.as_slice());
+    if chance(inout rng, 80) {
+        let record = rekeyed(in first, in second);
+        receipt.extend(in record.as_slice());
+    } else {
+        // Two requests with each other's records.
+        requests.extend(in ",".as_bytes());
+        requests.extend(in second.request.as_slice());
+        let one = rekeyed(in first, in second);
+        let two = rekeyed(in second, in first);
+        receipt.extend(in one.as_slice());
+        receipt.extend(in two.as_slice());
+    }
+    let manifest = manifest_of(inout rng, in requests.as_slice(), in "".as_bytes(), 0);
+    Option::Some(
+        Case { kind, class: CLASS_WRONG_OBLIGATION, manifest, receipt, pins: ChunkSeq::new[u8]() },
+    )
+}
+
+fn repeat(inout r#out: ChunkSeq[u8], in part: Str, count: u64) {
+    for _i in 0..count {
+        r#out.extend(in part.as_bytes());
+    }
+}
+
+// JSON that nests `depth` containers inside the `obligations` field.
+fn nested(inout rng: Rng, depth: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in PREFIX.as_bytes());
+    let arrays = coin(inout rng);
+    repeat(inout text, if arrays { "[" } else { "{\"a\":" }, depth);
+    if chance(inout rng, 75) {
+        if !arrays {
+            text.extend(in "0".as_bytes());
+        }
+        repeat(inout text, if arrays { "]" } else { "}" }, depth);
+        text.extend(in "]}".as_bytes());
+    }
+    text
+}
+
+// A byte order mark, or one byte that is no UTF-8.
+fn stray_bytes(inout rng: Rng) -> ChunkSeq[u8] {
+    let marks: [u8; 3] = [239, 187, 191];
+    let mut extra = ChunkSeq::new[u8]();
+    if coin(inout rng) {
+        for mark in marks {
+            extra.push(mark);
+        }
+    } else {
+        extra.push(byte(inout rng) | 128);
+    }
+    extra
+}
+
+// Appends one of `choices`.
+fn append_one(inout rng: Rng, inout text: ChunkSeq[u8], in choices: Slice[u8]) {
+    let at = below(inout rng, choices.len());
+    text.extend(in choices[at..at +% 1]);
+}
+
+fn malformed_manifest(inout rng: Rng, in manifest: Slice[u8]) -> ChunkSeq[u8] {
+    let pick = below(inout rng, 9);
+    if pick == 0 {
+        ChunkSeq::new[u8]()
+    } else if pick == 1 {
+        let size = below(inout rng, NOISE_LIMIT);
+        noise(inout rng, size)
+    } else if pick == 2 {
+        let depth = between(inout rng, 1, SHALLOW_DEPTH);
+        nested(inout rng, depth)
+    } else if pick == 3 {
+        // A byte order mark, or bytes that are no UTF-8, inside a sound text.
+        let at = if coin(inout rng) {
+            0
+        } else {
+            below(inout rng, manifest.len())
+        };
+        let extra = stray_bytes(inout rng);
+        splice(in manifest, at, at, in extra.as_slice())
+    } else if pick == 4 {
+        copy_of(in "{\"schema\":\"vesper-kernel-obligations/1\",\"obligations\":[]}".as_bytes())
+    } else if pick == 5 {
+        let marker = "obligations/1".as_bytes();
+        match find(in manifest, in marker) {
+            Option::Some(at) => {
+                let end = at +% marker.len();
+                splice(in manifest, at, end, in "obligations/2".as_bytes())
+            },
+            Option::None => copy_of(in manifest),
+        }
+    } else if pick == 6 {
+        // Text around or after a sound document.
+        let mut text = copy_of(in manifest);
+        append_one(inout rng, inout text, in " \n\t}]x".as_bytes());
+        text
+    } else if pick == 7 {
+        let cut = below(inout rng, manifest.len());
+        splice(in manifest, cut, manifest.len(), in "".as_bytes())
+    } else {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "{\"schema\":\"vesper-kernel-obligations/1\",\"obligations\":".as_bytes());
+        append_one(inout rng, inout text, in "01-{[".as_bytes());
+        text.extend(in "}".as_bytes());
+        text
+    }
+}
+
+fn malformed(inout rng: Rng, kind: u64) -> Option[Case] {
+    let base = valid(inout rng, kind)?;
+    let pick = below(inout rng, 10);
+    let manifest = if pick < 7 {
+        malformed_manifest(inout rng, in base.manifest.as_slice())
+    } else {
+        copy_of(in base.manifest.as_slice())
+    };
+    let receipt = if pick < 6 {
+        copy_of(in base.receipt.as_slice())
+    } else if pick == 7 {
+        ChunkSeq::new[u8]()
+    } else {
+        let size = below(inout rng, NOISE_LIMIT);
+        noise(inout rng, size)
+    };
+    Option::Some(Case { kind, class: CLASS_MALFORMED, manifest, receipt, pins: base.pins })
+}
+
+// `copies` of one obligation and its record, which the checker must accept when
+// they fit its limits.
+fn repeated(inout rng: Rng, kind: u64, copies: u64) -> Option[Case] {
+    let made = atom(inout rng, kind)?;
+    let mut requests = ChunkSeq::new[u8]();
+    let mut receipt = ChunkSeq::new[u8]();
+    for _i in 0..copies {
+        add_atom(inout requests, inout receipt, in made);
+    }
+    if chance(inout rng, 30) {
+        let length = receipt.len();
+        let at = below(inout rng, length);
+        let value = byte(inout rng);
+        let _ = receipt.try_set(at, value);
+    }
+    let manifest = manifest_of(inout rng, in requests.as_slice(), in "".as_bytes(), 0);
+    Option::Some(
+        Case { kind, class: CLASS_LARGE, manifest, receipt, pins: ChunkSeq::new[u8]() },
+    )
+}
+
+// A number of `digits + 1` digits, negative one time in four.
+fn digit_string(inout rng: Rng, digits: u64) -> ChunkSeq[u8] {
+    let mut number = ChunkSeq::new[u8]();
+    if chance(inout rng, 25) {
+        number.extend(in "-".as_bytes());
+    }
+    number.push(DIGIT_ZERO +% 1);
+    for _i in 0..digits {
+        number.push(DIGIT_ZERO +% wrapping_u8(below(inout rng, DECIMAL_RADIX)));
+    }
+    number
+}
+
+// An integer obligation whose first bound has `digits` digits.
+fn long_number(inout rng: Rng, kind: u64, digits: u64) -> Option[Case] {
+    let numeric = if coin(inout rng) {
+        KIND_INTEGER
+    } else {
+        KIND_INTEGER_MODEL
+    };
+    let made = atom(inout rng, numeric)?;
+    let text = made.request.as_slice();
+    let marker = "\"bound\":".as_bytes();
+    let at = find(in text, in marker)?;
+    let start = at +% marker.len();
+    let mut end = start;
+    while end < text.len() && text.try_get(end) != Option::Some(CLOSE_BRACE) {
+        end = end +% 1;
+    }
+    let number = digit_string(inout rng, digits);
+    let request = splice(in text, start, end, in number.as_slice());
+    let manifest = manifest_of(inout rng, in request.as_slice(), in "".as_bytes(), 0);
+    Option::Some(
+        Case {
+            kind: numeric,
+            class: CLASS_LARGE,
+            manifest,
+            receipt: made.record,
+            pins: ChunkSeq::new[u8](),
+        },
+    )
+}
+
+// Inputs at and past the limits on size. `shape` cycles through them so that
+// a short campaign meets each one.
+fn large(inout rng: Rng, kind: u64, shape: u64) -> Option[Case] {
+    let pick = shape % LARGE_SHAPES;
+    if pick == 0 {
+        let copies = between(inout rng, 2, SMALL_COPIES);
+        repeated(inout rng, kind, copies)
+    } else if pick == 1 {
+        let copies = between(inout rng, SMALL_COPIES, MEDIUM_COPIES);
+        repeated(inout rng, kind, copies)
+    } else if pick == 2 {
+        let copies = if chance(inout rng, 20) {
+            LARGE_COPIES
+        } else {
+            MEDIUM_COPIES
+        };
+        repeated(inout rng, kind, copies)
+    } else if pick == 3 {
+        let digits = if chance(inout rng, 20) {
+            LONG_DIGITS
+        } else {
+            SHORT_DIGITS
+        };
+        let length = between(inout rng, 100, digits);
+        long_number(inout rng, kind, length)
+    } else if pick == 4 {
+        let base = valid(inout rng, kind)?;
+        let depth = if chance(inout rng, 30) {
+            DEEP_DEPTH
+        } else {
+            MEDIUM_DEPTH
+        };
+        let chosen = between(inout rng, SHALLOW_DEPTH, depth);
+        let manifest = nested(inout rng, chosen);
+        Option::Some(
+            Case { kind, class: CLASS_LARGE, manifest, receipt: base.receipt, pins: base.pins },
+        )
+    } else if pick == 5 {
+        // A receipt at its size limit or one past it. The record's length
+        // covers the padding.
+        let base = valid(inout rng, kind)?;
+        let mut receipt = copy_of(in base.receipt.as_slice());
+        let size = MAX_RECEIPT_BYTES +% below(inout rng, 2);
+        receipt.resize(size, 0);
+        if coin(inout rng) {
+            write_word(inout receipt, DIGEST_BYTES +% 1, size -% (DIGEST_BYTES +% 9));
+        }
+        Option::Some(
+            Case { kind, class: CLASS_LARGE, manifest: base.manifest, receipt, pins: base.pins },
+        )
+    } else {
+        // Trailing spaces up to the manifest's limit or one past it.
+        let base = valid(inout rng, kind)?;
+        let mut manifest = copy_of(in base.manifest.as_slice());
+        manifest.resize(MAX_MANIFEST_BYTES +% below(inout rng, 2), SPACE);
+        Option::Some(
+            Case { kind, class: CLASS_LARGE, manifest, receipt: base.receipt, pins: base.pins },
+        )
+    }
+}
+
+pub fn build(inout rng: Rng, kind: u64, class: u64, shape: u64) -> Option[Case] {
+    match class {
+        CLASS_VALID => valid(inout rng, kind),
+        CLASS_DAMAGED_RECEIPT => damaged_receipt(inout rng, kind),
+        CLASS_DAMAGED_MANIFEST => damaged_manifest(inout rng, kind),
+        CLASS_DAMAGED_PINS => damaged_pins(inout rng, kind),
+        CLASS_WRONG_OBLIGATION => wrong_obligation(inout rng, kind),
+        CLASS_MALFORMED => malformed(inout rng, kind),
+        _ => large(inout rng, kind, shape),
+    }
+}

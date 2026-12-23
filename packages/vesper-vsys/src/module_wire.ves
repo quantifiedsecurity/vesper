@@ -1,0 +1,458 @@
+// The library's `wire struct` of a `c struct` that a function takes by pointer,
+// and the conversions between it and the module's `struct`.
+//
+// The `wire struct` has one integer field for each scalar the `c struct` holds,
+// those of nested structs and arrays included, and `ZeroPad` for the padding, so
+// its bytes are the C layout. The wrapper copies the module's value into it
+// before the call and, for a struct C writes, back out afterwards.
+//
+// A struct that holds a pointer, union or opaque struct has no `wire struct`.
+// The checker refuses one that C writes and that holds a `bool` or an `enum`
+// (E0844), so every value C writes back is valid.
+use self::module_ir::{
+    SysInt,
+    SysModuleIr,
+    SysName,
+    SysScalar,
+    SysStruct,
+    SysStructKind,
+    SysTypeKind,
+    enum_at,
+    field_at,
+    struct_at,
+    type_at,
+};
+use self::module_library::{carrier, carrier_repr, element_bytes, put_integer};
+use self::module_target::scalar_name;
+
+// The most fields and paddings of one `wire struct` the library parser takes.
+const MAX_WIRE_FIELDS: u64 = 256;
+
+const FLOAT32_BYTES: u64 = 4;
+const FLOAT64_BYTES: u64 = 8;
+const BOOL32_BYTES: u64 = 4;
+
+// Where the next field of a `wire struct` goes, and how many fields and
+// paddings it has so far.
+struct Cursor {
+    offset: u64,
+    fields: u64,
+    pads: u64,
+}
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+fn put_count(inout text_out: ChunkSeq[u8], value: u64) {
+    put_integer(inout text_out, SysInt { negative: false, magnitude: value });
+}
+
+// The name the library gives the `wire struct` of the struct at `item`.
+pub fn put_wire_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, struct_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The scalars a value of type `ty` holds, capped past `MAX_WIRE_FIELDS`; more
+// than the cap when it has no `wire struct`.
+fn scalar_count(in ir: SysModuleIr, ty: u64) -> u64 {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger
+        | SysTypeKind::YtFloat32
+        | SysTypeKind::YtFloat64
+        | SysTypeKind::YtBool
+        | SysTypeKind::YtCBool32
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtFlags => 1,
+        SysTypeKind::YtStruct => struct_scalar_count(in ir, node.item),
+        SysTypeKind::YtArray => {
+            let each = scalar_count(in ir, node.inner);
+            if node.length > MAX_WIRE_FIELDS {
+                MAX_WIRE_FIELDS +% 1
+            } else {
+                node.length *% each
+            }
+        },
+        _ => MAX_WIRE_FIELDS +% 1,
+    }
+}
+
+fn struct_scalar_count(in ir: SysModuleIr, item: u64) -> u64 {
+    let declaration = struct_at(in ir, item);
+    if declaration.kind != SysStructKind::YsCStruct {
+        return MAX_WIRE_FIELDS +% 1;
+    }
+    let mut count: u64 = 0;
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        count = count +% scalar_count(in ir, field.ty);
+        if count > MAX_WIRE_FIELDS {
+            return MAX_WIRE_FIELDS +% 1;
+        }
+    }
+    count
+}
+
+// Whether the struct at `item` has a `wire struct`: every scalar has a field,
+// none overlaps another, and the fields and paddings fit the parser's budget.
+pub fn wire_mountable(in ir: SysModuleIr, item: u64) -> bool {
+    if struct_scalar_count(in ir, item) > MAX_WIRE_FIELDS {
+        return false;
+    }
+    let mut scratch: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut cursor = Cursor { offset: 0, fields: 0, pads: 0 };
+    let fits = put_struct_fields(inout scratch, in ir, item, 0, inout cursor);
+    fits && cursor.fields +% cursor.pads <= MAX_WIRE_FIELDS
+}
+
+fn put_pad(inout text_out: ChunkSeq[u8], inout cursor: Cursor, offset: u64) {
+    if offset == cursor.offset {
+        return;
+    }
+    if cursor.fields +% cursor.pads != 0 {
+        put(inout text_out, ", ");
+    }
+    put(inout text_out, "p");
+    put_count(inout text_out, cursor.pads);
+    put(inout text_out, ": ZeroPad[");
+    put_count(inout text_out, offset -% cursor.offset);
+    put(inout text_out, "]");
+    cursor.pads = cursor.pads +% 1;
+    cursor.offset = offset;
+}
+
+// The integer a `wire struct` holds a scalar of type `ty` as.
+fn wire_scalar(in ir: SysModuleIr, ty: u64) -> SysScalar {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => carrier_repr(node.scalar),
+        SysTypeKind::YtEnum | SysTypeKind::YtFlags => carrier_repr(carrier(in ir, node.item)),
+        SysTypeKind::YtFloat32 => SysScalar::YcU32,
+        SysTypeKind::YtFloat64 => SysScalar::YcU64,
+        SysTypeKind::YtCBool32 => SysScalar::YcI32,
+        _ => SysScalar::YcU8,
+    }
+}
+
+fn wire_bytes(in ir: SysModuleIr, ty: u64) -> u64 {
+    match type_at(in ir, ty).kind {
+        SysTypeKind::YtFloat32 => FLOAT32_BYTES,
+        SysTypeKind::YtFloat64 => FLOAT64_BYTES,
+        SysTypeKind::YtBool => 1,
+        SysTypeKind::YtCBool32 => BOOL32_BYTES,
+        _ => element_bytes(wire_scalar(in ir, ty)),
+    }
+}
+
+// The fields of a value of type `ty` at `offset`; `false` when a field would
+// start inside the one before it.
+fn put_fields(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    offset: u64,
+    inout cursor: Cursor,
+) -> bool {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtStruct {
+        return put_struct_fields(inout text_out, in ir, node.item, offset, inout cursor);
+    }
+    if node.kind == SysTypeKind::YtArray {
+        let size = type_size(in ir, node.inner);
+        for i in 0..node.length {
+            if !put_fields(inout text_out, in ir, node.inner, offset +% i *% size, inout cursor) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if offset < cursor.offset {
+        return false;
+    }
+    put_pad(inout text_out, inout cursor, offset);
+    if cursor.fields +% cursor.pads != 0 {
+        put(inout text_out, ", ");
+    }
+    put(inout text_out, "f");
+    put_count(inout text_out, cursor.fields);
+    put(inout text_out, ": ");
+    put(inout text_out, scalar_name(wire_scalar(in ir, ty)));
+    cursor.fields = cursor.fields +% 1;
+    cursor.offset = offset +% wire_bytes(in ir, ty);
+    true
+}
+
+fn type_size(in ir: SysModuleIr, ty: u64) -> u64 {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtStruct => struct_at(in ir, node.item).size,
+        SysTypeKind::YtArray => node.length *% type_size(in ir, node.inner),
+        _ => wire_bytes(in ir, ty),
+    }
+}
+
+// The fields of the struct at `item`, with its padding up to its size.
+fn put_struct_fields(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    offset: u64,
+    inout cursor: Cursor,
+) -> bool {
+    let declaration = struct_at(in ir, item);
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        if !put_fields(inout text_out, in ir, field.ty, offset +% field.offset, inout cursor) {
+            return false;
+        }
+    }
+    let end = offset +% declaration.size;
+    if end < cursor.offset {
+        return false;
+    }
+    put_pad(inout text_out, inout cursor, end);
+    true
+}
+
+// `wire struct S__module { .. }` of the struct at `item`.
+pub fn put_wire_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    wire struct ");
+    put_wire_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " { ");
+    let mut cursor = Cursor { offset: 0, fields: 0, pads: 0 };
+    let _ = put_struct_fields(inout text_out, in ir, item, 0, inout cursor);
+    put(inout text_out, " }\n");
+}
+
+// One field of the `wire struct` literal: the scalar at `path` of the module's
+// value.
+fn put_wire_scalar(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in path: ChunkSeq[u8],
+) {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtFloat32 => {
+            put(inout text_out, "to_bits_f32(");
+            text_out.extend(in path.as_slice());
+            put(inout text_out, ")");
+        },
+        SysTypeKind::YtFloat64 => {
+            put(inout text_out, "to_bits_f64(");
+            text_out.extend(in path.as_slice());
+            put(inout text_out, ")");
+        },
+        SysTypeKind::YtBool => {
+            put(inout text_out, "if ");
+            text_out.extend(in path.as_slice());
+            put(inout text_out, " { 1 } else { 0 }");
+        },
+        SysTypeKind::YtEnum => {
+            text_out.extend(in path.as_slice());
+            put(inout text_out, ".to_raw()");
+        },
+        SysTypeKind::YtFlags => {
+            text_out.extend(in path.as_slice());
+            put(inout text_out, ".bits");
+        },
+        SysTypeKind::YtInteger => {
+            let converted = node.scalar != wire_scalar(in ir, ty);
+            if converted {
+                put(inout text_out, "wrapping_");
+                put(inout text_out, scalar_name(wire_scalar(in ir, ty)));
+                put(inout text_out, "(");
+            }
+            text_out.extend(in path.as_slice());
+            if converted {
+                put(inout text_out, ")");
+            }
+        },
+        _ => text_out.extend(in path.as_slice()),
+    }
+}
+
+// The `wire struct` literal fields of a value of type `ty` whose place in the
+// module's value is `path`. `count` numbers the fields.
+fn put_wire_values(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    inout path: ChunkSeq[u8],
+    inout count: u64,
+) {
+    let node = type_at(in ir, ty);
+    let mark = path.len();
+    if node.kind == SysTypeKind::YtStruct {
+        let declaration = struct_at(in ir, node.item);
+        for i in 0..declaration.fields.count {
+            let field = field_at(in ir, declaration.fields.start +% i);
+            put(inout path, ".");
+            put_name(inout path, in ir, field.name);
+            put_wire_values(inout text_out, in ir, field.ty, inout path, inout count);
+            path.truncate(mark);
+        }
+        return;
+    }
+    if node.kind == SysTypeKind::YtArray {
+        for i in 0..node.length {
+            put(inout path, "[");
+            put_count(inout path, i);
+            put(inout path, "]");
+            put_wire_values(inout text_out, in ir, node.inner, inout path, inout count);
+            path.truncate(mark);
+        }
+        return;
+    }
+    if count != 0 {
+        put(inout text_out, ", ");
+    }
+    put(inout text_out, "f");
+    put_count(inout text_out, count);
+    put(inout text_out, ": ");
+    put_wire_scalar(inout text_out, in ir, ty, in path);
+    count = count +% 1;
+}
+
+// `S__module { .. }`: the `wire struct` of the module's value `name`.
+pub fn put_wire_literal(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    name: SysName,
+    in module: Slice[u8],
+) {
+    put_wire_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " { ");
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_name(inout path, in ir, name);
+    let mut count: u64 = 0;
+    let declaration = struct_at(in ir, item);
+    let mark = path.len();
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        put(inout path, ".");
+        put_name(inout path, in ir, field.name);
+        put_wire_values(inout text_out, in ir, field.ty, inout path, inout count);
+        path.truncate(mark);
+    }
+    put(inout text_out, " }");
+}
+
+// The module's value of type `ty` from the fields of `wire`, numbered by
+// `count`.
+fn put_module_value(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in wire: ChunkSeq[u8],
+    inout count: u64,
+) {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtStruct {
+        put_module_struct(inout text_out, in ir, node.item, in wire, inout count);
+        return;
+    }
+    if node.kind == SysTypeKind::YtArray {
+        put(inout text_out, "[");
+        for i in 0..node.length {
+            if i != 0 {
+                put(inout text_out, ", ");
+            }
+            put_module_value(inout text_out, in ir, node.inner, in wire, inout count);
+        }
+        put(inout text_out, "]");
+        return;
+    }
+    let mut field: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    field.extend(in wire.as_slice());
+    put(inout field, ".f");
+    put_count(inout field, count);
+    count = count +% 1;
+    match node.kind {
+        SysTypeKind::YtFloat32 => {
+            put(inout text_out, "from_bits_f32(");
+            text_out.extend(in field.as_slice());
+            put(inout text_out, ")");
+        },
+        SysTypeKind::YtFloat64 => {
+            put(inout text_out, "from_bits_f64(");
+            text_out.extend(in field.as_slice());
+            put(inout text_out, ")");
+        },
+        SysTypeKind::YtBool => {
+            text_out.extend(in field.as_slice());
+            put(inout text_out, " != 0");
+        },
+        SysTypeKind::YtFlags => {
+            put_name(inout text_out, in ir, enum_at(in ir, node.item).name);
+            put(inout text_out, " { bits: ");
+            text_out.extend(in field.as_slice());
+            put(inout text_out, " }");
+        },
+        SysTypeKind::YtInteger => {
+            let converted = node.scalar != wire_scalar(in ir, ty);
+            if converted {
+                put(inout text_out, "wrapping_");
+                put(inout text_out, scalar_name(node.scalar));
+                put(inout text_out, "(");
+            }
+            text_out.extend(in field.as_slice());
+            if converted {
+                put(inout text_out, ")");
+            }
+        },
+        _ => text_out.extend(in field.as_slice()),
+    }
+}
+
+fn put_module_struct(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in wire: ChunkSeq[u8],
+    inout count: u64,
+) {
+    let declaration = struct_at(in ir, item);
+    put_name(inout text_out, in ir, declaration.name);
+    put(inout text_out, " { ");
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        if i != 0 {
+            put(inout text_out, ", ");
+        }
+        put_name(inout text_out, in ir, field.name);
+        put(inout text_out, ": ");
+        put_module_value(inout text_out, in ir, field.ty, in wire, inout count);
+    }
+    put(inout text_out, " }");
+}
+
+// `S { .. }`: the module's value of the `wire struct` in the local `wire`.
+pub fn put_module_literal(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in wire: ChunkSeq[u8],
+) {
+    let mut count: u64 = 0;
+    put_module_struct(inout text_out, in ir, item, in wire, inout count);
+}

@@ -7,6 +7,7 @@ use @vesper/ast::{Ast, DYN_TYPE_NAME, TYPE_NAMED, type_at};
 use @vesper/ast::lower::lower_source_tests;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
+use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::source_contracts::contract_erased;
 use @vesper/check-lower-input::{
     TensorModule,
@@ -138,7 +139,9 @@ pub fn check_fields(in text: Str, in a: Ast, dyn_checked: bool) -> ModuleChecks 
 
 // `check_fields` as the verdict the unit-test run needs.
 pub fn check_module(in text: Str, in a: Ast) -> Verdict {
-    match check_fields(in text, in a, false) {
+    // The checker answers function objects, which have an executable form.
+    let objects = executable_fn_module(in a, text.len()).is_some();
+    match check_fields(in text, in a, objects) {
         ModuleChecks::ModuleAnswered(count, fields) => diagnosed(count, in fields),
         ModuleChecks::ModuleUnanswered => Verdict::VerdictUnchecked,
     }
@@ -256,6 +259,11 @@ fn word_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
 // The lowered, optimized program of `text`, or None when this host does not
 // lower it.
 pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
+    // Function objects are lowered from their executable form.
+    let written = parse_without(in text, in drop, ITEM_NONE);
+    if let Option::Some(objects) = executable_fn_module(in written, text.len()) {
+        return lowered_program_of(in text, in objects);
+    }
     let parsed = lowered_module(in text, in drop)?;
     lowered_program_of(in text, in parsed)
 }
@@ -365,6 +373,9 @@ pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
 
 const EFFECT_SEPARATOR: Str = "::";
 
+// How the host stops a run that calls a library it was not given.
+const UNBOUND_LIBRARY: Str = "Codegen: no imported library for an effect";
+
 // `run_test` for a package with `.vsys` libraries: the evaluator stops at
 // each library operation and the host calls the library. Only the libraries
 // the program calls are loaded, as `vesper jit` selects them.
@@ -385,6 +396,8 @@ pub fn run_test_host(
     table.clear();
     table.push(0);
     let mut selected: u64 = 0;
+    // Whether the program calls a library that only `vesper build` links.
+    let mut object_calls = false;
     for library in libraries {
         let mut prefix = ChunkSeq::new[u8]();
         prefix.extend(in FOREIGN_PREFIX.as_bytes());
@@ -392,17 +405,19 @@ pub fn run_test_host(
         prefix.extend(in EFFECT_SEPARATOR.as_bytes());
         if calls_prefixed(in l, in prefix.as_slice()) {
             // Object-provided libraries are linked by `vesper build` only
-            // (`jit_object_error`).
+            // (`jit_object_error`), so the host is not given one.
             if library.statically {
-                return Outcome::TestDeclined(text_of(in "a statically linked library"));
+                object_calls = true;
+                continue;
             }
             table.extend(in library.words.as_slice());
             selected = selected +% 1;
         }
     }
     // Nothing to service: the plain evaluator also runs where the host
-    // cannot call a native library.
-    if selected == 0 {
+    // cannot call a native library. It encodes a library call only when the
+    // host's effects are bound, even one this test never reaches.
+    if selected == 0 && !object_calls {
         return run_test(in text, inout l, in entry, fuel);
     }
     let _ = table.try_set(0, selected);
@@ -419,6 +434,12 @@ pub fn run_test_host(
     } else {
         host.evaluate(in bytes.as_slice(), in table.as_slice())
     };
+    if object_calls
+        && answer.status != RUN_OK
+        && same_text(in answer.message.as_slice(), in UNBOUND_LIBRARY.as_bytes())
+    {
+        return Outcome::TestDeclined(text_of(in "a statically linked library"));
+    }
     outcome_of(sink answer)
 }
 

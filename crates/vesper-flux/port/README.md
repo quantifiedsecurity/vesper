@@ -141,6 +141,23 @@ Run `cargo test --release -p vesper-flux --lib transaction_abba -- --ignored --n
 to time 32 transactions of eight rows on a fresh Quarry simulated device
 per arm. Each arm checks the recovered record and all outputs outside the timer.
 
+## Quarry database I/O
+
+`@vesper/flux-quarry` is the sink with its database in Vesper: it opens and
+recovers, commits, reads outputs and simulates crashes over
+`@vesper/quarry-durable`, using the record scan, write order and checkpoint
+cadence of `@vesper/flux`. It runs on the systems `@vesper/quarry-device` has a
+disk binding for. Rust callers use the Rust `QuarrySink`.
+
+`tests/executable/flux-quarry` is a script of sink calls and the transcript of
+the Rust sink for it, which `aspect acceptance test-goldens` replays.
+`tests/vesper_quarry_sink.rs` records that transcript (`VESPER_BLESS=1`
+rewrites it) and compares the two sinks on random scripts. Both need the
+shipped compiler, named by `VESPER_COMPILER` or on `PATH`. Run
+`cargo test --release -p vesper-flux --test vesper_quarry_sink sink_abba -- --ignored --nocapture`
+to time 256 commits of eight rows on a simulated device and on files; the
+Vesper arm includes process start.
+
 ## Replay
 
 `kafka-4.3.2.wire` contains one real PLAINTEXT exchange recorded on loopback from the SHA-512-verified Apache Kafka 4.3.2 release used by the Flux workflow. It contains 12 alternating request and response pairs, each frame including its big-endian signed 32-bit Kafka length. It contains no passwords or private keys.

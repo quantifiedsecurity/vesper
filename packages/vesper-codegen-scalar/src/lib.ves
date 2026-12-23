@@ -135,6 +135,15 @@ pub const SHARED_NEW: u32 = 1;
 pub const SHARED_CLONE: u32 = 2;
 pub const SHARED_COUNT: u32 = 3;
 pub const SHARED_PTR_EQ: u32 = 4;
+pub const SHARED_INTO_RAW: u32 = 5;
+pub const SHARED_FROM_RAW: u32 = 6;
+// The `AtomicBox[T]` operations on its cell (preludes/atomic_box.ves), coded
+// with the shared ones.
+pub const ATOMIC_BOX_CELL_OF: u32 = 7;
+pub const ATOMIC_BOX_EXCHANGE: u32 = 8;
+pub const ATOMIC_BOX_READ: u32 = 9;
+pub const ATOMIC_BOX_ADDRESS: u32 = 10;
+pub const ATOMIC_BOX_BOXED: u32 = 11;
 
 // Each shared prelude method's code (preludes/shared.ves) by its callee's
 // name symbol.
@@ -144,6 +153,13 @@ fn shared_op_table(inout names: Names) -> ChunkSeq[u32] {
     set_by_symbol(inout ops, intern(inout names, "Shared::clone"), SHARED_CLONE);
     set_by_symbol(inout ops, intern(inout names, "Shared::strong_count"), SHARED_COUNT);
     set_by_symbol(inout ops, intern(inout names, "Shared::ptr_eq"), SHARED_PTR_EQ);
+    set_by_symbol(inout ops, intern(inout names, "Shared::into_raw"), SHARED_INTO_RAW);
+    set_by_symbol(inout ops, intern(inout names, "Shared::from_raw"), SHARED_FROM_RAW);
+    set_by_symbol(inout ops, intern(inout names, "AtomicBox::raw_cell_of"), ATOMIC_BOX_CELL_OF);
+    set_by_symbol(inout ops, intern(inout names, "AtomicBox::raw_exchange"), ATOMIC_BOX_EXCHANGE);
+    set_by_symbol(inout ops, intern(inout names, "AtomicBox::raw_read"), ATOMIC_BOX_READ);
+    set_by_symbol(inout ops, intern(inout names, "AtomicBox::raw_address"), ATOMIC_BOX_ADDRESS);
+    set_by_symbol(inout ops, intern(inout names, "AtomicBox::raw_boxed"), ATOMIC_BOX_BOXED);
     ops
 }
 
@@ -874,11 +890,15 @@ pub struct Gen {
     // The `raise` clause's bound continuation while its plan is made
     // (NO_LOCAL otherwise): its control tag, a word (#2829).
     bound_cont: u64,
+    // Whether a clause of the handler being planned resumes before its tail.
+    resume_saved: bool,
     // Nesting depth of the handler graph being planned (0: the function's own).
     nested_depth: u64,
-    // Header offset + 1 of the checked, currently instantiated inline
-    // graph. A declaration with unresolved bounds remains unplannable.
-    instantiated_header: u64,
+    // Header offset + 1 of each graph of the checked, currently
+    // instantiated inline functions: a function's own and those of its
+    // closures and handlers. A declaration with unresolved bounds remains
+    // unplannable.
+    instantiated: ChunkSeq[u64],
     exit_owner: u32,
     exit_result: u32,
     // Words the enclosing function returns in registers (`enums.returns`).
@@ -1008,6 +1028,15 @@ impl Gen {
         node.kind == TyKind::Named
             && node.n == 0
             && (node.name == self.ops.string || node.name == self.ops.str_)
+    }
+
+    // Whether `ty` is the atomic box prelude's `AtomicBox[T]`.
+    fn is_atomic_box(in self, ty: u32) -> bool {
+        let node = self.ctx.types.node(ty);
+        self.ctx.world.atomic_box_active
+            && node.kind == TyKind::Named
+            && node.n == 1
+            && node.name == self.ctx.world.k.atomic_box
     }
 
     // Whether `ty` is the shared prelude's `Shared[A]`.
@@ -2001,8 +2030,9 @@ fn read_gen_with_options(
             foreign,
             foreign_first: ChunkSeq::new[u64](),
             bound_cont: NO_LOCAL,
+            resume_saved: false,
             nested_depth: 0,
-            instantiated_header: 0,
+            instantiated: ChunkSeq::new[u64](),
             exit_owner: NONE32,
             exit_result: NONE32,
             exit_returned: 0,

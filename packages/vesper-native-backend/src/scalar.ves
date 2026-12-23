@@ -77,6 +77,7 @@ use self::x86_64::{
     SUB_RM_R64,
     UNASSIGNED,
     VECTOR_BITS,
+    VECTOR_HOME_CANDIDATES,
     WIN64_ARGUMENTS,
     WIN64_NONVOLATILE_XMM_MASK,
     WIN64_XMM_LEFT_SCRATCH,
@@ -112,6 +113,7 @@ use self::x86_64::{
     register_bit,
     store_immediate,
     store_immediate_fits,
+    vector_home_candidate,
     win64_arg_register,
     win64_reserved_registers,
     xmm_home_register,
@@ -338,6 +340,11 @@ pub const CALL_FLOAT32_PAIR: u64 = 212;
 // vector and its high two from the right, by the four two-bit fields of the
 // immediate in `extra`.
 pub const VECTOR_SHUFFLE_DWORDS: u64 = 213;
+// A vector's frame home: `VECTOR_LOAD` and `VECTOR_STORE` of a stack slot by
+// offset, as `STACK_LOAD` and `STACK_STORE_QWORD` are for an integer. The
+// encoder keeps the hottest of them in vector registers.
+pub const VECTOR_STACK_LOAD: u64 = 214;
+pub const VECTOR_STACK_STORE: u64 = 215;
 const SHUFFLE_DWORDS_IMMEDIATE_MAX: u64 = 0xff;
 const POWER_SHIFT_MASK: u64 = QWORD_BITS - 1;
 const POWER_SIGNED: u64 = 0x40;
@@ -491,6 +498,12 @@ struct FrameLayout {
     gp_homes: u32,
     single_homes: u32,
     double_homes: u32,
+    // The home slot offsets of the vector homes that stay in registers, and
+    // the register of each.
+    vector_offsets: ChunkSeq[u64],
+    vector_registers: ChunkSeq[u8],
+    // The registers that float arguments arrive in.
+    float_arguments: u32,
 }
 
 copy enum Location {
@@ -788,6 +801,9 @@ fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLay
         gp_homes: 0,
         single_homes: 0,
         double_homes: 0,
+        vector_offsets: ChunkSeq::new[u64](),
+        vector_registers: ChunkSeq::new[u8](),
+        float_arguments: 0,
     })
 }
 
@@ -848,10 +864,17 @@ fn is_stack_store(op: u64) -> bool {
     (op >= STACK_STORE_BYTE && op <= STACK_STORE_QWORD)
         || op == FLOAT_STACK_STORE32
         || op == FLOAT_STACK_STORE64
+        || op == VECTOR_STACK_STORE
 }
 
 fn is_stack_operation(op: u64) -> bool {
-    (op >= STACK_ADDRESS && op <= STACK_STORE_QWORD) || is_float_stack_operation(op)
+    (op >= STACK_ADDRESS && op <= STACK_STORE_QWORD)
+        || is_float_stack_operation(op)
+        || is_vector_stack_operation(op)
+}
+
+pub fn is_vector_stack_operation(op: u64) -> bool {
+    op == VECTOR_STACK_LOAD || op == VECTOR_STACK_STORE
 }
 
 fn is_float_stack_operation(op: u64) -> bool {
@@ -859,7 +882,8 @@ fn is_float_stack_operation(op: u64) -> bool {
 }
 
 fn is_home_reload(in record: Record, home_slot: u64) -> bool {
-    (record.op == STACK_LOAD || record.op == FLOAT_STACK_LOAD) && record.left == home_slot
+    (record.op == STACK_LOAD || record.op == FLOAT_STACK_LOAD || record.op == VECTOR_STACK_LOAD)
+        && record.left == home_slot
 }
 
 fn stack_slot(in record: Record) -> u64 {
@@ -1000,7 +1024,7 @@ fn store_width(op: u64) -> u64 {
         STORE_BYTE | STACK_STORE_BYTE => BYTE_BITS,
         STORE_WORD | STACK_STORE_WORD => WORD_BITS,
         STORE_DWORD | STACK_STORE_DWORD | FLOAT_STORE32 | FLOAT_STACK_STORE32 => DWORD_BITS,
-        VECTOR_STORE => VECTOR_BITS,
+        VECTOR_STORE | VECTOR_STACK_STORE => VECTOR_BITS,
         _ => QWORD_BITS,
     }
 }
@@ -1031,6 +1055,11 @@ fn stack_displacement(in frame: FrameLayout, in record: Record) -> Option[u32] {
             return Option::None;
         }
         record.extra
+    } else if record.op == VECTOR_STACK_LOAD {
+        if record.extra != VECTOR_BITS {
+            return Option::None;
+        }
+        record.extra
     } else {
         0
     };
@@ -1047,10 +1076,27 @@ fn stack_displacement(in frame: FrameLayout, in record: Record) -> Option[u32] {
 }
 
 fn track_home(
-    inout frame.{double_homes, gp_homes, promoted, single_homes, home_slot}: FrameLayout,
+    inout frame.{
+        double_homes,
+        gp_homes,
+        promoted,
+        single_homes,
+        home_slot,
+        vector_offsets
+    }: FrameLayout,
     in record: Record,
 ) {
     if frame.promoted == 0 || stack_slot(in record) != frame.home_slot {
+        return;
+    }
+    if is_vector_stack_operation(record.op) {
+        let offset = stack_access_offset(in record);
+        for known in 0..frame.vector_offsets.len() {
+            if frame.vector_offsets.try_get(known).unwrap_or(NO_VALUE) == offset {
+                return;
+            }
+        }
+        frame.vector_offsets.push(offset);
         return;
     }
     let offset = stack_access_offset(in record);
@@ -1080,6 +1126,110 @@ fn track_home(
         frame.single_homes = frame.single_homes | bit;
     } else {
         frame.double_homes = frame.double_homes | bit;
+    }
+}
+
+// Gives the first vector homes, which the producer orders hottest first, the
+// vector registers that nothing else in the function claims.
+fn assign_vector_homes(
+    inout frame.{
+        double_homes,
+        float_arguments,
+        gp_homes,
+        promoted,
+        single_homes,
+        vector_offsets,
+        vector_registers
+    }: FrameLayout,
+) {
+    for k in 1..frame.vector_offsets.len() {
+        let x = frame.vector_offsets.try_get(k).unwrap_or(0);
+        let mut j = k;
+        while j != 0 && frame.vector_offsets.try_get(j -% 1).unwrap_or(0) > x {
+            let _ = frame.vector_offsets
+                .try_set(j, frame.vector_offsets.try_get(j -% 1).unwrap_or(0));
+            j = j -% 1;
+        }
+        let _ = frame.vector_offsets.try_set(j, x);
+    }
+    frame.vector_registers.clear();
+    let scalar_homes = frame.gp_homes | frame.single_homes | frame.double_homes;
+    let mut taken = frame.float_arguments;
+    for home in 0..frame.promoted {
+        if ((frame.single_homes | frame.double_homes) & register_bit(wrapping_u8(home))) != 0 {
+            taken = taken | register_bit(xmm_home_register(home));
+        }
+    }
+    // Homes that overlap one another must all stay in memory.
+    let mut overlap = false;
+    let mut end: u64 = 0;
+    for k in 0..frame.vector_offsets.len() {
+        let offset = frame.vector_offsets.try_get(k).unwrap_or(0);
+        overlap = overlap || offset % SPILL_SLOT_BYTES != 0 || offset < end;
+        end = offset +% VECTOR_SLOT_BYTES;
+    }
+    // The kept homes move to the front, in step with their registers.
+    let mut candidate: u64 = 0;
+    for k in 0..frame.vector_offsets.len() {
+        if frame.promoted == 0 || overlap {
+            break;
+        }
+        let offset = frame.vector_offsets.try_get(k).unwrap_or(0);
+        let cell = offset / SPILL_SLOT_BYTES;
+        if (cell < frame.promoted && (scalar_homes & register_bit(wrapping_u8(cell))) != 0)
+            || ((cell +% 1) < frame.promoted
+                && (scalar_homes & register_bit(wrapping_u8(cell +% 1))) != 0)
+        {
+            continue;
+        }
+        while candidate < VECTOR_HOME_CANDIDATES
+            && (taken & register_bit(vector_home_candidate(candidate))) != 0
+        {
+            candidate = candidate +% 1;
+        }
+        if candidate == VECTOR_HOME_CANDIDATES {
+            break;
+        }
+        let _ = frame.vector_offsets.try_set(frame.vector_registers.len(), offset);
+        frame.vector_registers.push(vector_home_candidate(candidate));
+        candidate = candidate +% 1;
+    }
+    frame.vector_offsets.truncate(frame.vector_registers.len());
+}
+
+fn promoted_vector_home(in frame: FrameLayout, in record: Record) -> u8 {
+    if stack_slot(in record) != frame.home_slot {
+        return UNASSIGNED;
+    }
+    let offset = stack_access_offset(in record);
+    for k in 0..frame.vector_offsets.len() {
+        if frame.vector_offsets.try_get(k).unwrap_or(NO_VALUE) == offset {
+            return frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED);
+        }
+    }
+    UNASSIGNED
+}
+
+// Writes the vector homes to their frame cells around a call, which may change
+// every vector register, or reads them back.
+fn preserve_vector_homes(
+    inout r#out: ChunkSeq[u8],
+    in frame: FrameLayout,
+    local_frame: u64,
+    restoring: bool,
+) {
+    let home = frame.slots.try_get(frame.home_slot).unwrap_or(FrameSlot { offset: 0, size: 0 });
+    for k in 0..frame.vector_offsets.len() {
+        let reg = frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED);
+        let offset = wrapping_u32(
+            local_frame +% home.offset +% frame.vector_offsets.try_get(k).unwrap_or(0),
+        );
+        let instruction = if restoring {
+            Instruction::Load(reg, RSP, offset, VECTOR_BITS)
+        } else {
+            Instruction::Store(reg, RSP, offset, VECTOR_BITS)
+        };
+        emit(inout r#out, in instruction);
     }
 }
 
@@ -1115,6 +1265,7 @@ fn reads_left(in record: Record) -> bool {
         && op != STACK_ADDRESS
         && op != STACK_LOAD
         && op != FLOAT_STACK_LOAD
+        && op != VECTOR_STACK_LOAD
         && op != RETURN_PAIR
         && !is_call(op)
         && op != TAIL_CALL
@@ -1275,7 +1426,8 @@ fn is_vector_convert(op: u64) -> bool {
 }
 
 pub fn uses_vector_left(op: u64) -> bool {
-    is_vector_binary(op)
+    op == VECTOR_STACK_STORE
+        || is_vector_binary(op)
         || is_vector_convert(op)
         || is_vector_float_unary(op)
         || is_vector_shift(op)
@@ -1284,7 +1436,10 @@ pub fn uses_vector_left(op: u64) -> bool {
 }
 
 pub fn is_vector_operation(op: u64) -> bool {
-    is_vector_result(op) || op == VECTOR_STORE || (op >= VECTOR_EXTRACT && op <= VECTOR_HIGH_BITS)
+    is_vector_result(op)
+        || op == VECTOR_STORE
+        || op == VECTOR_STACK_STORE
+        || (op >= VECTOR_EXTRACT && op <= VECTOR_HIGH_BITS)
 }
 
 pub fn valid_vector_lane(index: u64, width: u64) -> bool {
@@ -1312,6 +1467,7 @@ pub fn is_vector_result(op: u64) -> bool {
         || op == VECTOR_INTEGER_COMPARE
         || (op >= VECTOR_FLOAT_ADD && op <= VECTOR_SIGNED_DWORDS_TO_FLOAT)
         || op == VECTOR_SHUFFLE_DWORDS
+        || op == VECTOR_STACK_LOAD
 }
 
 pub fn vector_value(in words: Slice[u64], arguments: u64, value: u64) -> bool {
@@ -1805,6 +1961,10 @@ fn find_last_reads(
         {
             frame.floating = true;
             let entry_start = frame.slots.len() +% (if labeled { 1 } else { 0 });
+            if record.op == FLOAT_ARGUMENT && record.left < XMM_ARGUMENTS {
+                frame.float_arguments = frame.float_arguments
+                    | register_bit(XMM0 +% wrapping_u8(record.left));
+            }
             if record.op == FLOAT_ARGUMENT {
                 let valid = if windows_abi {
                     // Floating argument registers are allowed to have gaps in Win64.
@@ -1881,6 +2041,8 @@ fn find_last_reads(
             let valid = match record.op {
                 VECTOR_CONSTANT | VECTOR_AND | VECTOR_OR | VECTOR_XOR => record.extra == 0,
                 VECTOR_LOAD => record.right <= DISP32_MASK && record.extra == 0,
+                VECTOR_STACK_LOAD => record.extra == VECTOR_BITS,
+                VECTOR_STACK_STORE => record.extra <= DISP32_MASK,
                 VECTOR_STORE => record.extra <= DISP32_MASK,
                 VECTOR_SPLAT => record.right == 0 && valid_width(record.extra),
                 VECTOR_ADD | VECTOR_SUB => valid_width(record.extra),
@@ -2282,6 +2444,7 @@ fn find_last_reads(
             frame.double_homes & ~conflicts
         };
     }
+    assign_vector_homes(inout frame);
     if labeled {
         for argument in 0..arguments {
             if last_read(in reads.as_slice(), argument) >= entry_end {
@@ -2313,7 +2476,7 @@ fn emits_instruction(in record: Record, result_live: bool, home_slot: u64) -> bo
             || op == LOAD
             || op == FLOAT_LOAD
             || op == VECTOR_LOAD
-            || ((op == STACK_LOAD || op == FLOAT_STACK_LOAD)
+            || ((op == STACK_LOAD || op == FLOAT_STACK_LOAD || op == VECTOR_STACK_LOAD)
                 && !is_home_reload(in record, home_slot))
             || is_call(op)
             || is_atomic_update(op)
@@ -2424,6 +2587,9 @@ fn allocate(
         if (xmm_homes & bit) != 0 {
             reserved = reserved | register_bit(xmm_home_register(home));
         }
+    }
+    for k in 0..frame.vector_registers.len() {
+        reserved = reserved | register_bit(frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED));
     }
     let mut used = reserved | callee_save_mask;
     let callee_saved = callee_saved_registers() | if windows_abi {
@@ -4390,6 +4556,7 @@ fn encode_block_pass(
                 inout ignored_events,
             );
             if call {
+                preserve_vector_homes(inout output, in frame, allocation.local_frame, false);
                 emit_call_relocation(
                     inout output,
                     in words,
@@ -4401,6 +4568,7 @@ fn encode_block_pass(
                     windows_abi,
                     inout relocations,
                 );
+                preserve_vector_homes(inout output, in frame, allocation.local_frame, true);
             } else if is_atomic_cas(record.op) {
                 emit_atomic_cas(inout output, in allocation, in record, in home);
             } else if atomic_uses_retry(record.op) {
@@ -4477,8 +4645,16 @@ fn encode_block_pass(
         }
         if is_stack_store(record.op) {
             let source = assigned(in allocation.locations.as_slice(), record.left);
-            let promoted = promoted_home(in frame, in record);
-            if promoted != UNASSIGNED {
+            let vector = record.op == VECTOR_STACK_STORE;
+            let promoted = if vector {
+                promoted_vector_home(in frame, in record)
+            } else {
+                promoted_home(in frame, in record)
+            };
+            if promoted != UNASSIGNED && vector {
+                let value = materialize_width(inout output, in source, promoted, VECTOR_BITS);
+                emit(inout output, in Instruction::Move(promoted, value));
+            } else if promoted != UNASSIGNED {
                 move_return(inout output, in source, promoted);
             } else {
                 let offset = match local_displacement(in frame, in record, allocation.local_frame) {
@@ -4596,7 +4772,7 @@ fn encode_block_pass(
             );
         } else if is_scalar_fp_instruction(record.op) {
             emit_scalar_fp(inout output, in record, destination, left, right, third, windows_abi);
-        } else if is_vector_operation(record.op) {
+        } else if is_vector_operation(record.op) && !is_stack_operation(record.op) {
             emit_vector_instruction(inout output, in record, destination, left, right, third);
         } else if is_scalar_bit_operation(record.op) {
             emit_bit_operation(inout output, in record, destination, left);
@@ -4639,10 +4815,17 @@ fn encode_block_pass(
                 Option::Some(offset) => offset,
                 Option::None => return ChunkSeq::new[u8](),
             };
-            let promoted = promoted_home(in frame, in record);
+            let promoted = if record.op == VECTOR_STACK_LOAD {
+                promoted_vector_home(in frame, in record)
+            } else {
+                promoted_home(in frame, in record)
+            };
             let instruction = if promoted != UNASSIGNED {
                 Instruction::Move(destination, promoted)
-            } else if record.op == STACK_LOAD || record.op == FLOAT_STACK_LOAD {
+            } else if record.op == STACK_LOAD
+                || record.op == FLOAT_STACK_LOAD
+                || record.op == VECTOR_STACK_LOAD
+            {
                 Instruction::Load(destination, RSP, offset, record.extra)
             } else {
                 Instruction::StackAddress(destination, offset)

@@ -36,6 +36,7 @@ use self::machine::{
     CC_ULT,
     CC_WINDOWS,
     DATA_NAMESPACE,
+    FAILURE_TAG_OFFSET,
     FCC_GREATER_THAN,
     FCC_GREATER_THAN_OR_EQUAL,
     FCC_LESS_THAN,
@@ -280,6 +281,7 @@ use self::machine::{
     sign_extended_immediate,
     stack_location,
     stack_operand,
+    status_in_record,
     supports_memory_format,
     trailing_zeros,
     ty_bytes,
@@ -1087,6 +1089,18 @@ fn call(
     let mut high = ABSENT;
     if return_cells == GP_RESULTS {
         high = m.append(OP_CALL_HIGH, 0, 0, 0);
+    }
+    if status_in_record(in f, sig) {
+        let record = values.lo(f.resolve(f.arg(inst, first +% n32(n_args -% 1))));
+        if record == ABSENT {
+            return false;
+        }
+        let status = m.append(OP_LOAD, record, FAILURE_TAG_OFFSET, INTEGER_CELL_BITS);
+        let r0 = f.result(inst, 0);
+        values.set_lo(r0, m.normalize(id, f.value_type(r0)));
+        values.set_hi(r0, high);
+        values.set_lo(f.result(inst, 1), status);
+        return true;
     }
     if nr >= 1 {
         let r0 = f.result(inst, 0);
@@ -2623,7 +2637,7 @@ const SHUFFLE_PICK_BITS: u64 = 2;
 // The dword of the two operands (0 to 7) that each dword of `mask` copies,
 // or `Option::None` if `mask` does not move whole dwords.
 fn dword_picks(in mask: Slice[u8]) -> Option[[u64; 4]] {
-    let mut picks = [0; 4];
+    let mut picks: [u64; 4] = [0; 4];
     for k in 0..DWORDS_PER_VECTOR {
         let first = widen_u64(mask.try_get(k *% DWORD_LANE_BYTES).unwrap_or(0));
         if (first & (DWORD_LANE_BYTES -% 1)) != 0 {
@@ -2640,12 +2654,14 @@ fn dword_picks(in mask: Slice[u8]) -> Option[[u64; 4]] {
     Option::Some(picks)
 }
 
-fn shufps_immediate(first: u64, second: u64, third: u64, fourth: u64) -> u64 {
+// The `SHUFPS` immediate bits that copy `dword` of an operand to `lane`.
+fn shufps_pick(dword: u64, lane: u64) -> u64 {
     let low = DWORDS_PER_VECTOR -% 1;
-    (first & low)
-        | wrapping_shl_u64(second & low, SHUFFLE_PICK_BITS)
-        | wrapping_shl_u64(third & low, SHUFFLE_PICK_BITS *% 2)
-        | wrapping_shl_u64(fourth & low, SHUFFLE_PICK_BITS *% 3)
+    wrapping_shl_u64(dword & low, wrapping_u32(lane *% SHUFFLE_PICK_BITS))
+}
+
+fn shufps_immediate(first: u64, second: u64, third: u64, fourth: u64) -> u64 {
+    shufps_pick(first, 0) | shufps_pick(second, 1) | shufps_pick(third, 2) | shufps_pick(fourth, 3)
 }
 
 // The dword shuffle of `left` and `right` in at most two `SHUFPS`, or
@@ -2677,28 +2693,23 @@ fn x86_dword_shuffle(
         return ABSENT;
     }
     // Gather the two dwords of each operand, then put them in place.
-    let mut gathered = [0; 4];
-    let mut at = [0; 4];
+    let mut gather: u64 = 0;
+    let mut place: u64 = 0;
     let mut next_left: u64 = 0;
     let mut next_right: u64 = 2;
     for k in 0..DWORDS_PER_VECTOR {
+        let mut position = next_left;
         if picks[k] >= DWORDS_PER_VECTOR {
-            gathered[next_right] = picks[k];
-            at[k] = next_right;
+            position = next_right;
             next_right = next_right +% 1;
         } else {
-            gathered[next_left] = picks[k];
-            at[k] = next_left;
             next_left = next_left +% 1;
         }
+        gather = gather | shufps_pick(picks[k], position);
+        place = place | shufps_pick(position, k);
     }
-    let both = m.append(
-        OP_VECTOR_SHUFFLE_DWORDS,
-        left,
-        right,
-        shufps_immediate(gathered[0], gathered[1], gathered[2], gathered[3]),
-    );
-    m.append(OP_VECTOR_SHUFFLE_DWORDS, both, both, shufps_immediate(at[0], at[1], at[2], at[3]))
+    let both = m.append(OP_VECTOR_SHUFFLE_DWORDS, left, right, gather);
+    m.append(OP_VECTOR_SHUFFLE_DWORDS, both, both, place)
 }
 
 fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -> u64 {

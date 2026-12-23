@@ -14,6 +14,10 @@ use @vesper/flux-channel::{
     cluster_deliver,
     cluster_fetch,
     cluster_finish_transaction,
+    cluster_group_heartbeat,
+    cluster_group_join,
+    cluster_group_leave,
+    cluster_group_sync,
     cluster_init_producer,
     cluster_leaders,
     cluster_list_offset,
@@ -40,6 +44,7 @@ use @vesper/flux-client::{
     Client,
     Fetched,
     IndexError,
+    Member,
     Producer,
     fetched_end,
     fetched_headers,
@@ -48,8 +53,10 @@ use @vesper/flux-client::{
     fetched_log_start,
     fetched_payload,
     fetched_records,
+    producer_active,
     producer_epoch,
     producer_id,
+    producer_unopened,
 };
 use @vesper/flux-engine::FluxError;
 use @vesper/flux-pulse::{SocketError, tcp_now_ms, tcp_sleep_ms};
@@ -113,6 +120,15 @@ pub copy enum KafkaError {
     KafkaReplayDiffers,
     // A CDC record without a value.
     KafkaRecordMissing,
+    // The group gave the partitions away while epochs were unpublished.
+    KafkaGroupLost,
+    KafkaSinkConfiguration,
+    KafkaOutputRecord,
+    KafkaOutputSequence,
+    KafkaOutputCircuit,
+    KafkaOutputTruncated,
+    KafkaNotReadCommitted,
+    KafkaInjectedFault,
     KafkaChannel {
         error: ChannelError,
     },
@@ -422,7 +438,7 @@ pub fn kafka_offsets(
     PartitionOffsets { earliest, latest }
 }
 
-fn now_ms() -> u64 eff [Ffi[FluxClock], Fail[KafkaError]] {
+pub fn kafka_now_ms() -> u64 eff [Ffi[FluxClock], Fail[KafkaError]] {
     let result: Result[u64, SocketError] = handle Fail[SocketError] in {
         tcp_now_ms()
     } with {
@@ -456,14 +472,14 @@ pub fn kafka_wait_stable(
     partition: i64,
     timeout_ms: u64,
 ) -> bool eff [KafkaEff] {
-    let start = now_ms();
+    let start = kafka_now_ms();
     loop {
         let stable = list_offset(inout conn, in topic, partition, LATEST_TIMESTAMP, true);
         let high = list_offset(inout conn, in topic, partition, LATEST_TIMESTAMP, false);
         if stable >= high {
             return true;
         }
-        if now_ms() -% start >= timeout_ms {
+        if kafka_now_ms() -% start >= timeout_ms {
             return false;
         }
         pause(STABLE_POLL_MS);
@@ -1316,4 +1332,128 @@ pub fn kafka_commit(inout p: KafkaProducer) eff [KafkaEff] {
 
 pub fn kafka_abort(inout p: KafkaProducer) eff [KafkaEff] {
     finish(inout p, false);
+}
+
+pub fn kafka_read_committed(in conn: Connection) -> bool {
+    conn.read_committed
+}
+
+// How long retriable failures are retried.
+pub fn kafka_retry_ms(in conn: Connection) -> u64 {
+    conn.retry_ms
+}
+
+// ---------------------------------------------------------------------
+// group membership
+
+fn refused(in result: Result[(), ChannelError]) eff [Fail[KafkaError]] {
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// JoinGroup once; true asks for another call.
+pub fn kafka_group_join_step(inout conn: Connection, inout member: Member) -> bool eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let result: Result[bool, ChannelError] = handle Fail[ChannelError] in {
+        cluster_group_join(
+            inout conn.cluster,
+            inout conn.routes,
+            inout member,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(again) => again,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// SyncGroup, sent once.
+pub fn kafka_group_sync(inout conn: Connection, inout member: Member) eff [KafkaEff] {
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_group_sync(
+            inout conn.cluster,
+            inout conn.routes,
+            inout member,
+            inout conn.refusal,
+            0,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    refused(in result);
+}
+
+// A rebalance or a lost membership sets the member's flags.
+pub fn kafka_group_heartbeat(inout conn: Connection, inout member: Member) eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_group_heartbeat(
+            inout conn.cluster,
+            inout conn.routes,
+            inout member,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    refused(in result);
+}
+
+pub fn kafka_leave_group(inout conn: Connection, in member: Member) eff [KafkaEff] {
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_group_leave(inout conn.cluster, inout conn.routes, in member, inout conn.refusal, 0)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    refused(in result);
+}
+
+// ---------------------------------------------------------------------
+// a producer whose identity is asked for later
+
+// A transactional producer that fences nothing until `kafka_producer_renew`.
+pub fn kafka_producer_deferred(sink conn: Connection, in id: Slice[u8]) -> KafkaProducer
+    eff [Fail[KafkaError]] {
+    if id.len() == 0 {
+        Fail::raise(KafkaError::KafkaTransactionalId);
+    }
+    KafkaProducer {
+        conn,
+        state: producer_unopened(in id),
+        transactional: true,
+        txn: bytes_of(in id),
+    }
+}
+
+// Ask for a new identity: it fences every earlier producer with the id and
+// aborts the transaction left open.
+pub fn kafka_producer_renew(inout p: KafkaProducer) eff [KafkaEff] {
+    let txn = bytes_of(in p.txn.as_slice());
+    let state = init_producer(inout p.conn, p.transactional, in txn.as_slice());
+    p.state = state;
+}
+
+pub fn kafka_in_transaction(in p: KafkaProducer) -> bool {
+    producer_active(in p.state)
+}
+
+// Group offsets over the producer's connection.
+pub fn kafka_producer_group_offsets(
+    inout p: KafkaProducer,
+    in group: Slice[u8],
+    in topic: Slice[u8],
+    in partitions: Slice[i64],
+) -> CommittedOffsets eff [KafkaEff] {
+    kafka_group_offsets(inout p.conn, in group, in topic, in partitions)
 }

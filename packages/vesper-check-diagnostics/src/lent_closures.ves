@@ -1,0 +1,405 @@
+// `[T-LentAbs]` second-class lent callbacks, the owned capture set of a `sink`
+// function value (`[T-Abs]`), boxed generic adapter capture scope checking
+// (`E0324`), and sparse 0-CFA caller-provided environment
+// register spreading (`CLOSURE_REG_SPREAD_MAX = 3`, manuscript §4.2).
+
+use self::gate_diagnostic::{CODE_BOXED_CAPTURE_ESCAPE, GateDiagnostic, GateReason, reject_gate};
+use self::modes_4axis::{InvocationMult, SkewUsage, skew_scale_capture};
+
+// Maximum number of disjoint projection pointers spread directly in registers
+// before packing the remaining non-escaping captures into a caller stack slot.
+pub const CLOSURE_REG_SPREAD_MAX: u64 = 3;
+
+pub const CODE_LENT_OVERLAP: Str = "E0301";
+pub const CODE_LENT_IMMUTABLE: Str = "E0307";
+pub const CODE_LENT_ABORT: Str = "E0402";
+pub const CODE_LENT_ESCAPE: Str = "E0310";
+
+pub copy enum LentPass {
+    LentIn,
+    LentInout,
+    LentSink,
+}
+
+// One caller projection `nu_i p_i` in a lent closure's capture set `Gamma_cap`.
+// `field_mask` bit-encodes projected root leaf fields (`18446744073709551615` for whole root).
+pub copy struct CaptureProj {
+    root: u32,
+    field_mask: u64,
+    pass: LentPass,
+    usage: SkewUsage,
+    stationary: bool,
+    scope_depth: u32,
+}
+
+// A sibling argument loan active across the enclosing call site.
+pub copy struct SiblingLoan {
+    root: u32,
+    field_mask: u64,
+    exclusive: bool,
+}
+
+pub copy enum LentCheckOutcome {
+    LentValid(InvocationMult),
+    LentOverlapConflict(u32),
+    LentReceiverViolation(u32),
+    LentNonStationaryAbort(u32),
+    LentAdapterEscape(u32),
+}
+
+pub fn lent_outcome_code(outcome: LentCheckOutcome) -> Str {
+    match outcome {
+        LentCheckOutcome::LentValid(_) => "",
+        LentCheckOutcome::LentOverlapConflict(_) => CODE_LENT_OVERLAP,
+        LentCheckOutcome::LentReceiverViolation(_) => CODE_LENT_IMMUTABLE,
+        LentCheckOutcome::LentNonStationaryAbort(_) => CODE_LENT_ABORT,
+        LentCheckOutcome::LentAdapterEscape(_) => CODE_BOXED_CAPTURE_ESCAPE,
+    }
+}
+
+fn proj_overlaps(a_root: u32, a_mask: u64, b_root: u32, b_mask: u64) -> bool {
+    a_root == b_root && (a_mask & b_mask) != 0
+}
+
+// Checks the captures of a closure passed with receiver pass mode `fn_pass`:
+// an `in` or `inout` callback is lent (`[T-LentAbs]`), and a `sink` function
+// value is an owned closure (`[T-Abs]`). `caps` are its capture projections,
+// `siblings` the other arguments of the call, and `abortable_body` says whether
+// the body may hit an abortable checkpoint.
+pub fn check_lent_abs(
+    fn_pass: LentPass,
+    in caps: Slice[CaptureProj],
+    in siblings: Slice[SiblingLoan],
+    abortable_body: bool,
+) -> LentCheckOutcome {
+    for i in 0..caps.len() {
+        let ci = match caps.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        // Receiver pass compatibility:
+        // - `in` callback: every capture must be `in`.
+        // - `inout` callback: captures must be `in` or `inout`, and `inout` must be stationary.
+        // - `sink` function value: owns every capture (`sink`), so it borrows and
+        //   writes none of the caller's places, and it is called once.
+        match fn_pass {
+            LentPass::LentIn => {
+                if ci.pass != LentPass::LentIn {
+                    return LentCheckOutcome::LentReceiverViolation(ci.root);
+                }
+            },
+            LentPass::LentInout => {
+                if ci.pass == LentPass::LentSink {
+                    return LentCheckOutcome::LentReceiverViolation(ci.root);
+                }
+                if ci.pass == LentPass::LentInout
+                    && (!ci.stationary || (abortable_body && !ci.stationary))
+                {
+                    return LentCheckOutcome::LentNonStationaryAbort(ci.root);
+                }
+            },
+            LentPass::LentSink => {
+                if ci.pass != LentPass::LentSink {
+                    return LentCheckOutcome::LentReceiverViolation(ci.root);
+                }
+            },
+        }
+
+        // Pairwise disjointness within `Gamma_cap`: overlapping paths require both `In`.
+        for j in (i +% 1)..caps.len() {
+            if let Option::Some(cj) = caps.try_get(j) {
+                if proj_overlaps(ci.root, ci.field_mask, cj.root, cj.field_mask)
+                    && !(ci.pass == LentPass::LentIn && cj.pass == LentPass::LentIn)
+                {
+                    return LentCheckOutcome::LentOverlapConflict(ci.root);
+                }
+            }
+        }
+
+        // Reservation across all sibling call arguments (both before and after the closure).
+        for s in 0..siblings.len() {
+            if let Option::Some(sib) = siblings.try_get(s) {
+                if proj_overlaps(ci.root, ci.field_mask, sib.root, sib.field_mask)
+                    && (sib.exclusive || ci.pass != LentPass::LentIn)
+                {
+                    return LentCheckOutcome::LentOverlapConflict(ci.root);
+                }
+            }
+        }
+    }
+
+    let mult = match fn_pass {
+        LentPass::LentSink => InvocationMult::MultOnce,
+        LentPass::LentIn | LentPass::LentInout => InvocationMult::MultMany,
+    };
+    // Verify skew-semiring capture scaling consistency for every capture.
+    for i in 0..caps.len() {
+        if let Option::Some(ci) = caps.try_get(i) {
+            let stationary_loan = ci.pass != LentPass::LentSink;
+            if skew_scale_capture(mult, ci.usage, stationary_loan) == SkewUsage::SkewBottom {
+                return LentCheckOutcome::LentReceiverViolation(ci.root);
+            }
+        }
+    }
+    LentCheckOutcome::LentValid(mult)
+}
+
+// Verifies that a generic adapter boxing a capture set `{Gamma_cap, handler_depths}`
+// does not escape to a target lexical depth shallower than any captured borrowed root
+// or lexical effect handler binder (`E0324`).
+pub fn check_boxed_capture_escape(
+    target_depth: u32,
+    in caps: Slice[CaptureProj],
+    in handler_depths: Slice[u32],
+    span_start: u64,
+    span_end: u64,
+    inout diag: Option[GateDiagnostic],
+) -> LentCheckOutcome {
+    for i in 0..caps.len() {
+        if let Option::Some(c) = caps.try_get(i) {
+            if target_depth < c.scope_depth {
+                reject_gate(inout diag, GateReason::BoxedCaptureEscape, span_start, span_end);
+                return LentCheckOutcome::LentAdapterEscape(c.root);
+            }
+        }
+    }
+    for i in 0..handler_depths.len() {
+        let h_depth = handler_depths.try_get(i).unwrap_or(0);
+        if target_depth < h_depth {
+            reject_gate(inout diag, GateReason::BoxedCaptureEscape, span_start, span_end);
+            return LentCheckOutcome::LentAdapterEscape(h_depth);
+        }
+    }
+    LentCheckOutcome::LentValid(InvocationMult::MultMany)
+}
+
+// Liveness interval of one captured variable across multi-stage caller scopes (0-CFA).
+pub copy struct CaptureInterval {
+    sym: u32,
+    live_start: u32,
+    live_end: u32,
+    used_in_body: bool,
+}
+
+pub copy struct CallerEnvPlan {
+    kept_captures: u64,
+    pruned_dead_captures: u64,
+    register_spread_count: u64,
+    caller_frame_slots: u64,
+}
+
+// Plans a caller-provided closure environment:
+// 1. Prunes dead loop/stage captures (`!used_in_body`) for space safety;
+// 2. Spreads up to `CLOSURE_REG_SPREAD_MAX` (`3`) projection pointers directly in registers;
+// 3. Packs remaining captures into caller stack slots by greedy disjoint interval reuse.
+pub fn plan_caller_closure_env(in intervals: Slice[CaptureInterval]) -> CallerEnvPlan {
+    let mut active_starts = ChunkSeq::new[u32]();
+    let mut active_ends = ChunkSeq::new[u32]();
+    let mut pruned: u64 = 0;
+    for i in 0..intervals.len() {
+        if let Option::Some(iv) = intervals.try_get(i) {
+            if !iv.used_in_body {
+                pruned = pruned +% 1;
+            } else {
+                active_starts.push(iv.live_start);
+                active_ends.push(iv.live_end);
+            }
+        }
+    }
+    let kept = active_starts.len();
+    if kept <= CLOSURE_REG_SPREAD_MAX {
+        return CallerEnvPlan {
+            kept_captures: kept,
+            pruned_dead_captures: pruned,
+            register_spread_count: kept,
+            caller_frame_slots: 0,
+        };
+    }
+    let mut slot_ends = ChunkSeq::new[u32]();
+    for i in CLOSURE_REG_SPREAD_MAX..kept {
+        let s = active_starts.try_get(i).unwrap_or(0);
+        let e = active_ends.try_get(i).unwrap_or(0);
+        let mut reused = false;
+        for slot in 0..slot_ends.len() {
+            let prev_end = slot_ends.try_get(slot).unwrap_or(0);
+            if prev_end <= s {
+                let _ = slot_ends.try_set(slot, e);
+                reused = true;
+                break;
+            }
+        }
+        if !reused {
+            slot_ends.push(e);
+        }
+    }
+    CallerEnvPlan {
+        kept_captures: kept,
+        pruned_dead_captures: pruned,
+        register_spread_count: CLOSURE_REG_SPREAD_MAX,
+        caller_frame_slots: slot_ends.len(),
+    }
+}
+
+test {
+    fn test_lent_abs_disjoint_projections_and_sibling_conflicts() -> bool {
+        let mut caps = ChunkSeq::new[CaptureProj]();
+        // Disjoint fields `broker.index` (bit 1) and `broker.metrics` (bit 2) captured `inout`.
+        caps.push(CaptureProj {
+            root: 10,
+            field_mask: 1,
+            pass: LentPass::LentInout,
+            usage: SkewUsage::SkewOne,
+            stationary: true,
+            scope_depth: 2,
+        });
+        caps.push(CaptureProj {
+            root: 10,
+            field_mask: 2,
+            pass: LentPass::LentInout,
+            usage: SkewUsage::SkewOne,
+            stationary: true,
+            scope_depth: 2,
+        });
+        let mut disjoint_sib = ChunkSeq::new[SiblingLoan]();
+        disjoint_sib.push(SiblingLoan { root: 10, field_mask: 4, exclusive: false });
+        let ok = match check_lent_abs(
+            LentPass::LentInout,
+            in caps.as_slice(),
+            in disjoint_sib.as_slice(),
+            true,
+        ) {
+            LentCheckOutcome::LentValid(m) => m == InvocationMult::MultMany,
+            _ => false,
+        };
+
+        // Overlapping sibling loan written after the closure (`field_mask: 2`) triggers E0301.
+        let mut clash_sib = ChunkSeq::new[SiblingLoan]();
+        clash_sib.push(SiblingLoan { root: 10, field_mask: 2, exclusive: false });
+        let clash = check_lent_abs(
+            LentPass::LentInout,
+            in caps.as_slice(),
+            in clash_sib.as_slice(),
+            false,
+        );
+        let clash_is_e0301 = lent_outcome_code(clash).as_bytes().eq(in "E0301".as_bytes());
+
+        // `in` callback rejects `inout` capture with E0307.
+        let bad_in = check_lent_abs(
+            LentPass::LentIn,
+            in caps.as_slice(),
+            in disjoint_sib.as_slice(),
+            false,
+        );
+        let bad_in_is_e0307 = lent_outcome_code(bad_in).as_bytes().eq(in "E0307".as_bytes());
+
+        // Non-stationary `inout` capture rejects abortable checkpoint with E0402.
+        let mut non_stat = ChunkSeq::new[CaptureProj]();
+        non_stat.push(CaptureProj {
+            root: 11,
+            field_mask: 1,
+            pass: LentPass::LentInout,
+            usage: SkewUsage::SkewOne,
+            stationary: false,
+            scope_depth: 2,
+        });
+        let abort_err = check_lent_abs(
+            LentPass::LentInout,
+            in non_stat.as_slice(),
+            in disjoint_sib.as_slice(),
+            true,
+        );
+        let abort_is_e0402 = lent_outcome_code(abort_err).as_bytes().eq(in "E0402".as_bytes());
+
+        // `sink` function value with a linear capture yields exact-once multiplicity.
+        let mut sink_caps = ChunkSeq::new[CaptureProj]();
+        sink_caps.push(CaptureProj {
+            root: 12,
+            field_mask: 1,
+            pass: LentPass::LentSink,
+            usage: SkewUsage::SkewOne,
+            stationary: true,
+            scope_depth: 2,
+        });
+        let sink_once = match check_lent_abs(
+            LentPass::LentSink,
+            in sink_caps.as_slice(),
+            in disjoint_sib.as_slice(),
+            false,
+        ) {
+            LentCheckOutcome::LentValid(m) => m == InvocationMult::MultOnce,
+            _ => false,
+        };
+
+        // A `sink` function value cannot borrow a caller place to write it.
+        let sink_borrow = check_lent_abs(
+            LentPass::LentSink,
+            in non_stat.as_slice(),
+            in disjoint_sib.as_slice(),
+            false,
+        );
+        let sink_borrow_is_e0307 = lent_outcome_code(sink_borrow)
+            .as_bytes()
+            .eq(in "E0307".as_bytes());
+
+        ok
+            && clash_is_e0301
+            && bad_in_is_e0307
+            && abort_is_e0402
+            && sink_once
+            && sink_borrow_is_e0307
+    }
+
+    fn test_boxed_capture_escape_e0324_and_reg_spread() -> bool {
+        let mut caps = ChunkSeq::new[CaptureProj]();
+        caps.push(CaptureProj {
+            root: 7,
+            field_mask: 1,
+            pass: LentPass::LentIn,
+            usage: SkewUsage::SkewAffine,
+            stationary: true,
+            scope_depth: 3,
+        });
+        let mut handlers = ChunkSeq::new[u32]();
+        handlers.push(4);
+        let mut diag_ok: Option[GateDiagnostic] = Option::None;
+        let stay_inside = match check_boxed_capture_escape(
+            4,
+            in caps.as_slice(),
+            in handlers.as_slice(),
+            10,
+            20,
+            inout diag_ok,
+        ) {
+            LentCheckOutcome::LentValid(m) => m == InvocationMult::MultMany,
+            _ => false,
+        };
+
+        let mut diag_err: Option[GateDiagnostic] = Option::None;
+        let escape_handler = check_boxed_capture_escape(
+            2,
+            in caps.as_slice(),
+            in handlers.as_slice(),
+            10,
+            20,
+            inout diag_err,
+        );
+        let is_e0324 = lent_outcome_code(escape_handler).as_bytes().eq(in "E0324".as_bytes());
+
+        // 6 total captures: 1 dead (pruned), 5 live -> 3 in registers, 2 disjoint intervals share 1 stack slot!
+        let mut ivs = ChunkSeq::new[CaptureInterval]();
+        ivs.push(CaptureInterval { sym: 1, live_start: 0, live_end: 10, used_in_body: true });
+        ivs.push(CaptureInterval { sym: 2, live_start: 0, live_end: 10, used_in_body: true });
+        ivs.push(CaptureInterval { sym: 3, live_start: 0, live_end: 10, used_in_body: true });
+        ivs.push(CaptureInterval { sym: 4, live_start: 0, live_end: 4, used_in_body: true });
+        ivs.push(CaptureInterval { sym: 5, live_start: 4, live_end: 8, used_in_body: true });
+        ivs.push(CaptureInterval { sym: 6, live_start: 0, live_end: 10, used_in_body: false });
+        let plan = plan_caller_closure_env(in ivs.as_slice());
+
+        stay_inside
+            && is_e0324
+            && plan.kept_captures == 5
+            && plan.pruned_dead_captures == 1
+            && plan.register_spread_count == CLOSURE_REG_SPREAD_MAX
+            && plan.caller_frame_slots == 1
+    }
+}

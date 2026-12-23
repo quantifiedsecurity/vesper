@@ -1,0 +1,88 @@
+// One value shared with several threads. Each thread takes its handle through
+// its start word, sums the rows, allocates blocks of its own and releases the
+// handle. The exit status is the number of the first check that does not hold,
+// or 0.
+struct Table {
+    rows: ChunkSeq[u64],
+    total: Atomic[u64],
+}
+
+const ROWS: u64 = 1000;
+const WORKERS: u64 = 8;
+const ROUNDS: u64 = 50;
+const CHECK_SPAWNED: i32 = 1;
+const CHECK_JOINED: i32 = 2;
+const CHECK_SUMMED: i32 = 3;
+const CHECK_RELEASED: i32 = 4;
+
+fn table() -> Shared[Table] {
+    let mut rows = ChunkSeq::new[u64]();
+    for i in 0..ROWS {
+        rows.push(i);
+    }
+    Shared::new(Table { rows: rows, total: Atomic::new(0) })
+}
+
+fn sum(in t: Table) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..t.rows.len() {
+        match t.rows.try_get(i) {
+            Option::Some(v) => {
+                s = s +% v;
+            },
+            Option::None => {},
+        }
+    }
+    s
+}
+
+fn worker(arg: usize) -> usize {
+    let handle: Shared[Table] = Shared::from_raw(arg);
+    for _ in 0..ROUNDS {
+        let own = handle.clone();
+        let boxed = Box::new(Shared::new(ROWS));
+        match own {
+            Shared(t) => {
+                let _ = t.total.fetch_add(sum(in t), MemoryOrder::SeqCst);
+            },
+        }
+    }
+    0
+}
+
+fn total_of(in t: Shared[Table]) -> u64 {
+    match t {
+        Shared(v) => v.total.load(MemoryOrder::SeqCst),
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[SharedThreads]] {
+    let shared = table();
+    let expected = match shared {
+        Shared(t) => sum(in t) *% ROUNDS *% WORKERS,
+    };
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    for _ in 0..WORKERS {
+        let mut thread: u64 = 0;
+        let word = Shared::into_raw(sink shared.clone());
+        if SharedThreads::pthread_create(inout thread, in none, worker, word) != 0 {
+            return CHECK_SPAWNED;
+        }
+        threads.push(thread);
+    }
+    for i in 0..WORKERS {
+        let mut result: usize = 0;
+        let thread = threads.try_get(i).unwrap_or(0);
+        if SharedThreads::pthread_join(thread, inout result) != 0 {
+            return CHECK_JOINED;
+        }
+    }
+    if total_of(in shared) != expected {
+        return CHECK_SUMMED;
+    }
+    if shared.strong_count() != 1 {
+        return CHECK_RELEASED;
+    }
+    0
+}

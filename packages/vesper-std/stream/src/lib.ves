@@ -1119,3 +1119,159 @@ test {
         pure_total == 42 && lin_total == 42 && drained
     }
 }
+
+// ---------------------------------------------------------------- Colorless Stream unification & Hyperfunction transducer fusion (§5.6, §7.3)
+
+// Lifts any `EffStream[T, r]` (over `T: mod linear`) into the unified
+// row-polymorphic `Source[r, Item = T]` contract.
+pub linear struct EffSource[T: mod linear, S: mod linear] {
+    inner: S,
+}
+
+pub fn eff_source[T: mod linear, r: eff, S: mod linear + EffStream[T, r]](
+    sink inner: S,
+) -> EffSource[T, S] {
+    EffSource { inner }
+}
+
+impl [T: mod linear, r: eff, S: mod linear + EffStream[T, r]] Source[r] for EffSource[T, S] {
+    type Item = T;
+
+    fn next(inout self) -> Option[T] eff [r] {
+        self.inner.next()
+    }
+}
+
+// Projects `TryStream[T, E]` (`Result[Option[T], E]`) into `EffStream[T, [Fail[E]]]`
+// and `Source[[Fail[E]], Item = T]`.
+pub affine struct TryAsEffStream[T: mod affine, E: mod affine, S: mod affine] {
+    inner: S,
+}
+
+pub fn try_as_eff_stream[T: mod affine, E: mod affine, S: mod affine + TryStream[T, E]](
+    sink inner: S,
+) -> TryAsEffStream[T, E, S] {
+    TryAsEffStream { inner }
+}
+
+impl [T: mod affine, E: mod affine, S: mod affine + TryStream[T, E]] EffStream[
+    T,
+    [Fail[E]],
+] for TryAsEffStream[T, E, S] {
+    fn next(inout self) -> Option[T] eff [Fail[E]] {
+        match self.inner.try_next() {
+            Result::Ok(opt) => opt,
+            Result::Err(err) => Fail::raise(sink err),
+        }
+    }
+}
+
+// Hyperfunction pull-push transducer fusion (Kidney and Wu, POPL 2026):
+// fuses a colorless pull `Source[r1, Item = In]`, a stateful `inout State`
+// filter-map transducer, and a push consumer fold into one flat state-machine
+// loop with zero heap-allocated continuation closures, admitting `linear` items.
+pub fn fuse_pull_push_transducer[S, In: mod linear, Out: mod linear, State, Acc, r: eff](
+    inout src: S,
+    inout state: State,
+    sink init: Acc,
+    in transduce: fn(inout State, sink In) -> Option[Out] eff [r],
+    in consume: fn(sink Acc, sink Out) -> Acc eff [r],
+) -> Acc eff [r] where S: Source[r, Item = In], {
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => {
+                match transduce(inout state, sink item) {
+                    Option::Some(mapped) => {
+                        acc = consume(sink acc, sink mapped);
+                    },
+                    Option::None => (),
+                }
+            },
+            Option::None => break acc,
+        }
+    }
+}
+
+// Drives any colorless `Source[r, Item = T]` (including `linear` items) directly
+// into an active `Emit[T]` lexical capability without intermediate buffers.
+pub fn emit_colorless_source[S, T: mod linear, r: eff](inout src: S) eff [Emit[T] | r]
+    where S: Source[r, Item = T], {
+    loop {
+        match src.next() {
+            Option::Some(item) => Emit::emit(sink item),
+            Option::None => break,
+        }
+    }
+}
+
+test {
+    struct StepFailTry {
+        cursor: i64,
+    }
+
+    impl TryStream[i64, i64] for StepFailTry {
+        fn try_next(inout self) -> Result[Option[i64], i64] {
+            self.cursor = wrapping_add(self.cursor, 1);
+            if self.cursor == 1 {
+                Result::Ok(Option::Some(20))
+            } else if self.cursor == 2 {
+                Result::Ok(Option::Some(22))
+            } else if self.cursor == 3 {
+                Result::Err(99)
+            } else {
+                Result::Ok(Option::None)
+            }
+        }
+    }
+
+    fn test_try_stream_projects_into_eff_stream() -> bool {
+        let base = StepFailTry { cursor: 0 };
+        let mut eff_s = try_as_eff_stream[i64, i64, StepFailTry](sink base);
+        handle Fail[i64] in {
+            let a = eff_s.next().unwrap_or(0);
+            let b = eff_s.next().unwrap_or(0);
+            if a == 20 && b == 22 {
+                let _ = eff_s.next();
+            }
+            false
+        } with {
+            raise(err, _k) => err == 99,
+        }
+    }
+
+    linear struct LinearVoucher {
+        pts: u64,
+    }
+
+    fn test_hyperfunction_flat_transducer_fusion_with_linear_items() -> bool {
+        let mut r = range_source(1, 6);
+        let mut dropped_count: u64 = 0;
+        let fused_sum = fuse_pull_push_transducer[
+            RangeSource,
+            u64,
+            LinearVoucher,
+            u64,
+            u64,
+            [],
+        ](
+            inout r,
+            inout dropped_count,
+            0,
+            |inout skipped: u64, sink v: u64| {
+                if (v % 2) == 0 {
+                    skipped = wrapping_add(skipped, 1);
+                    Option::None
+                } else {
+                    Option::Some(LinearVoucher { pts: wrapping_mul(v, 10) })
+                }
+            },
+            |sink total: u64, sink voucher: LinearVoucher| {
+                let LinearVoucher { pts } = voucher;
+                wrapping_add(total, pts)
+            },
+        );
+        // Odd numbers in 1..6 are 1, 3, 5 -> 10 + 30 + 50 = 90; skipped even count (2, 4) = 2.
+        fused_sum == 90 && dropped_count == 2
+    }
+}

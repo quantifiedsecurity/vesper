@@ -1,0 +1,126 @@
+// Threads update one value through a `SharedMutex` while the main thread waits
+// on a `Condvar` for the last of them. The exit status is the number of the
+// first check that does not hold, or 0.
+use @vesper-std/sync::condvar::Condvar;
+use @vesper-std/sync::shared_mutex::SharedMutex;
+
+struct Tally {
+    total: u64,
+    finished: u64,
+    rows: ChunkSeq[u64],
+}
+
+struct Job {
+    tally: SharedMutex[Tally],
+    done: Condvar,
+}
+
+const WORKERS: u64 = 8;
+const SHORT_WAIT_NS: u64 = 1000000;
+const ROUNDS: u64 = 500;
+const CHECK_SPAWNED: i32 = 1;
+const CHECK_JOINED: i32 = 2;
+const CHECK_TOTAL: i32 = 3;
+const CHECK_ROWS: i32 = 4;
+const CHECK_RELEASED: i32 = 5;
+const CHECK_TRY_LOCK: i32 = 6;
+
+fn work(in job: Job) eff [Ffi[StdSync]] {
+    for round in 0..ROUNDS {
+        let mut guard = job.tally.lock();
+        guard.value.total = guard.value.total +% 1;
+        guard.value.rows.push(round);
+        job.tally.unlock(sink guard);
+    }
+    let mut guard = job.tally.lock();
+    guard.value.finished = guard.value.finished +% 1;
+    job.tally.unlock(sink guard);
+    job.done.os_notify_all();
+}
+
+fn worker(arg: usize) -> usize eff [Ffi[StdSync]] {
+    let handle: Shared[Job] = Shared::from_raw(arg);
+    match handle {
+        Shared(job) => work(in job),
+    }
+    0
+}
+
+// Sleep on the condvar until every worker is done.
+fn await_workers(in job: Job) eff [Ffi[StdSync]] {
+    loop {
+        let guard = job.tally.lock();
+        if guard.value.finished == WORKERS {
+            job.tally.unlock(sink guard);
+            break;
+        }
+        let woken = job.tally.wait(in job.done, sink guard);
+        job.tally.unlock(sink woken);
+    }
+}
+
+// Check what the workers left behind.
+fn checked(in job: Job) -> i32 eff [Ffi[StdSync]] {
+    await_workers(in job);
+    // A wait that nobody notifies comes back on its own, holding the lock.
+    let first = job.tally.lock();
+    let (guard, _waited) = job.tally.wait_timeout_ns(in job.done, sink first, SHORT_WAIT_NS);
+    let held = match job.tally.try_lock() {
+        Option::None => true,
+        Option::Some(extra) => {
+            job.tally.unlock(sink extra);
+            false
+        },
+    };
+    let total = guard.value.total;
+    let rows = guard.value.rows.len();
+    job.tally.unlock(sink guard);
+    if !held {
+        return CHECK_TRY_LOCK;
+    }
+    if total != WORKERS *% ROUNDS {
+        return CHECK_TOTAL;
+    }
+    if rows != WORKERS *% ROUNDS {
+        return CHECK_ROWS;
+    }
+    0
+}
+
+fn run() -> i32 eff [Ffi[StdSync], Ffi[MutexThreads]] {
+    let shared = Shared::new(Job {
+        tally: SharedMutex::new(Tally { total: 0, finished: 0, rows: ChunkSeq::new[u64]() }),
+        done: Condvar::os_new(),
+    });
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    for _ in 0..WORKERS {
+        let mut thread: u64 = 0;
+        let word = Shared::into_raw(sink shared.clone());
+        if MutexThreads::pthread_create(inout thread, in none, worker, word) != 0 {
+            return CHECK_SPAWNED;
+        }
+        threads.push(thread);
+    }
+    let verdict = match shared {
+        Shared(job) => checked(in job),
+    };
+    for i in 0..WORKERS {
+        let mut result: usize = 0;
+        let thread = threads.try_get(i).unwrap_or(0);
+        if MutexThreads::pthread_join(thread, inout result) != 0 {
+            return CHECK_JOINED;
+        }
+    }
+    if verdict != 0 {
+        return verdict;
+    }
+    if shared.strong_count() != 1 {
+        return CHECK_RELEASED;
+    }
+    0
+}
+
+pub fn main() -> i32 eff [Ffi[StdSync], Ffi[MutexThreads]] {
+    run()
+}

@@ -5,37 +5,18 @@
 //! and disposal run afterward. No zero-allocation/spill, cycle, precision or
 //! scheduler-isolation claim is made.
 //!
-//! [`wire`] is the 64-byte padding-free `PmuSampleWire` record with explicit
-//! availability. Layout randomization is `@vesper/bench-layout` and causal
-//! profiling is `@vesper/bench-causal`.
-//!
-//! This package links the Vesper port in `vesper/` in every build: the
-//! statistics, contracts, wire format and the pure folds of the drivers
-//! forward to it. The clock and the callback run loop are Rust.
+//! The crate is the callback runner that Rust crates measure with. The clock
+//! and the run loop are Rust; the configuration check, the epoch fold and the
+//! median-ratio analysis are the Vesper package `@vesper/bench` in
+//! `packages/vesper-bench`, linked through `port/runner/`. Vesper programs use that package directly, with
+//! `@vesper/bench-layout` for layout randomization and `@vesper/bench-causal`
+//! for causal profiling.
 // The port is linked through the generated binding, which calls the C ABI.
 #![deny(unsafe_code)]
-mod arithmetic;
-pub mod contract;
-pub mod contract_gate;
 mod execution;
-mod hodges_lehmann;
-mod signed_rank;
-
-mod paired_difference;
-mod signed_rank_confidence;
 mod statistics;
-mod walsh;
-pub mod wire;
-pub use arithmetic::*;
 pub use execution::*;
-pub use signed_rank::*;
-
-pub use paired_difference::*;
-pub use signed_rank_confidence::*;
-
-pub use hodges_lehmann::*;
 pub use statistics::*;
-pub use walsh::*;
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -44,16 +25,6 @@ pub use walsh::*;
 #[path = "../port/binding.rs"]
 mod port_binding;
 mod port;
-
-/// Which build this is: `"vesper"`, the port-backed package `vesper-bench`
-/// (a Rust build of the same sources would report `"rust"`).
-pub const IMPLEMENTATION: &str = "vesper";
-
-/// Live sequence allocations of the Vesper port (for leak tests).
-#[doc(hidden)]
-pub fn port_live_allocations() -> i64 {
-    port_binding::live_allocations()
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -76,41 +47,3 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvidenceRequirement {
-    HardwareCycles,
-    RetiredInstructions,
-    L1DataMisses,
-    LlcMisses,
-    BranchMispredicts,
-    SimdVectorOperations,
-    TmaBackendSlots,
-    ZeroAllocation,
-    Vectorization,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnavailableReason {
-    NoPmuProvider,
-    NoAllocationInstrumentation,
-    NoCompilerVectorizationEvidence,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnavailableEvidence {
-    pub requirement: EvidenceRequirement,
-    pub reason: UnavailableReason,
-}
-/// This backend has no hardware/static evidence provider. A requirement remains
-/// inconclusive; caller assertions and wall time never authorize it to pass.
-pub fn unavailable_evidence(requirement: EvidenceRequirement) -> UnavailableEvidence {
-    port::unavailable_evidence(requirement)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EvidenceGate {
-    pub decision: Decision,
-    pub unavailable: UnavailableEvidence,
-}
-pub fn evaluate_evidence_requirement(requirement: EvidenceRequirement) -> EvidenceGate {
-    port::evaluate_evidence_requirement(requirement)
-}

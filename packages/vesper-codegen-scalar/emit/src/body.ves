@@ -884,10 +884,29 @@ const DROP_BOXED_TREE: u64 = 2;
 const DROP_SOURCE_PLACE: u64 = 1;
 const DROP_NO_OFFSET: u64 = 18446744073709551615;
 const INST_ARM_TEMP: u64 = 161;
+// `codegen_scalar::box_drops::INST_ARM_DROP_BOXED`: `INST_DROP_BOXED`'s
+// operands, kept with the armed temporaries until the disarm.
+const INST_ARM_DROP_BOXED: u64 = 164;
 const INST_DISARM_TEMPS: u64 = 162;
 // The words of one armed temporary: its value id, then where its drop tree
 // starts in `abort_trees` and how long it is.
 const ABORT_TEMP_WORDS: u64 = 3;
+// The words of one handler's entry in `hbase`: how many drop slots, armed
+// boxes and armed temporaries stand outside its handled body.
+const HBASE_WORDS: u64 = 3;
+const HBASE_BOXES: u64 = 1;
+const HBASE_TEMPS: u64 = 2;
+// The words of one clause frame: for the drop slots, armed boxes and armed
+// temporaries of its handled body, the first entry and the end; the variable
+// its resumption sets; and where `clause_vars` holds the boxes' values and the
+// temporaries'.
+const FRAME_DROPS: u64 = 0;
+const FRAME_BOXES: u64 = 2;
+const FRAME_TEMPS: u64 = 4;
+const FRAME_RESUMED: u64 = 6;
+const FRAME_BOX_VARS: u64 = 7;
+const FRAME_TEMP_VARS: u64 = 8;
+const FRAME_WORDS: u64 = 9;
 const INST_EXIT_JOIN: u64 = 155;
 const INST_SESSION_PARK: u64 = 156;
 
@@ -937,12 +956,16 @@ const INST_PROJECT_COPY: u64 = 135;
 // cell's bit width and signedness, a `compare_exchange`'s `Result` size,
 // tags and payload offset, then the read kinds of the receiver and values.
 const INST_ATOMIC: u64 = 136;
-// `codegen_scalar::body::INST_SHARED`, its codes (`SHARED_*`) and the value
-// of a new handle's count.
+// `codegen_scalar::body::INST_SHARED`, its codes (`SHARED_*`,
+// `ATOMIC_BOX_*`) and the value of a new handle's count.
 const INST_SHARED: u64 = 158;
 const SHARED_NEW: u64 = 1;
 const SHARED_CLONE: u64 = 2;
 const SHARED_COUNT: u64 = 3;
+const SHARED_PTR_EQ: u64 = 4;
+const ATOMIC_BOX_EXCHANGE: u64 = 8;
+const ATOMIC_BOX_READ: u64 = 9;
+const SHARED_ATOMIC_XCHG: u32 = 7;
 const SHARED_FIRST_COUNT: i64 = 1;
 const SHARED_ATOMIC_ADD: u32 = 1;
 // An atomic cell's element widths.
@@ -1320,6 +1343,7 @@ const FOREIGN_PARAM_OPTION_POINTER: u64 = 14;
 const FOREIGN_PARAM_STRUCT_POINTER: u64 = 15;
 // A tuple (or an `Option` of one) marshalled element by element.
 const FOREIGN_PARAM_TUPLE_SLICE: u64 = 17;
+const FOREIGN_PARAM_SLICE_DATA: u64 = 18;
 const SLICE_SCALAR: u64 = 0;
 // The field kinds of a wire layout's words (`body_wire`).
 const WIRE_INTEGER: u64 = 0;
@@ -2522,9 +2546,16 @@ pub struct Body {
     hcap_n: ChunkSeq[u64],
     hcap_names: ChunkSeq[u64],
     hcap_slots: ChunkSeq[u64],
-    // Where each handler in scope starts in `drops` (`exits_depth`): what a raise
-    // frees, the slots of the graphs the handled body opened.
+    // Where each handler in scope starts in `drops` (`exits_depth`),
+    // `abort_boxes` and `abort_temps` (`HBASE_WORDS` each): what leaving its
+    // handled body releases.
     hbase: ChunkSeq[u64],
+    // The effect clauses being emitted over a handled body that owns values,
+    // innermost last (`FRAME_WORDS` each): until the clause resumes, a way out
+    // of it releases them. `clause_vars` holds the armed values in variables,
+    // which reach the blocks a resumption returns to.
+    clause_frames: ChunkSeq[u64],
+    clause_vars: ChunkSeq[u32],
     // An effect handler (#6683) also has: its return selector's variable and
     // its state's (invalid for `Fail`, and for no state), its identity (the
     // return blocks of `hret_block` name their owner in `hret_owner`), and its
@@ -2543,6 +2574,9 @@ pub struct Body {
     // name, entry block, handler depth and number of values it takes.
     cont_name: ChunkSeq[u64],
     cont_entry: ChunkSeq[u32],
+    // Per bound continuation, the variable a resumption sets when its
+    // handled body owns values (`invalid` when it owns none).
+    cont_resumed: ChunkSeq[u32],
     cont_sel: ChunkSeq[u32],
     cont_id: ChunkSeq[u64],
     cont_params: ChunkSeq[u64],
@@ -3036,8 +3070,139 @@ impl Body {
     // `seq_drop_exit(0)`: a failure or `return` leaving the function frees
     // its drop slots from the function's own graph or a nested one.
     fn drop_all(inout self, inout b: Builder, inout m: Module) {
-        for k in 0..self.drops.len() {
+        self.drop_from(inout b, inout m, 0);
+    }
+
+    // Frees the drop slots from `from` up.
+    fn drop_from(inout self, inout b: Builder, inout m: Module, from: u64) {
+        for k in from..self.drops.len() {
+            let done = self.unless_resumed(inout b, FRAME_DROPS, k);
             self.drop_free(inout b, inout m, at64(in self.drops.as_slice(), k));
+            self.close_unless(inout b, done);
+        }
+    }
+
+    // Emission goes on in a block that runs only while no clause whose frame
+    // covers entry `k` (of the list `list` names) has resumed: the handled
+    // body releases that entry after a resumption. `close_unless` of the
+    // result joins the two paths again.
+    fn unless_resumed(in self, inout b.{raw}: Builder, list: u64, k: u64) -> Block {
+        let mut done = Block { id: invalid() };
+        for f in 0..self.clause_frames.len() / FRAME_WORDS {
+            let at = f *% FRAME_WORDS;
+            if k >= at64(in self.clause_frames.as_slice(), at +% list)
+                && k < at64(in self.clause_frames.as_slice(), at +% list +% 1)
+            {
+                if done.id == invalid() {
+                    done = create_block(inout b);
+                }
+                let flag = Var {
+                    id: wrapping_u32(
+                        at64(in self.clause_frames.as_slice(), at +% FRAME_RESUMED),
+                    ),
+                };
+                let resumed = use_var(inout b, flag);
+                let held = create_block(inout b);
+                ins_brif0(inout b, resumed, done, held);
+                switch_to_block(inout b, held);
+            }
+        }
+        done
+    }
+
+    fn close_unless(inout self.{call_args}, inout b.{raw}: Builder, done: Block) {
+        if done.id != invalid() {
+            self.call_args.clear();
+            ins_jump(inout b, done, in self.call_args.as_slice());
+            switch_to_block(inout b, done);
+        }
+    }
+
+    // The armed value of entry `k` (of the list `list` names, its variables
+    // at frame word `vars`), `value` where no clause frame covers it.
+    fn armed_value(
+        in self,
+        inout b.{raw}: Builder,
+        list: u64,
+        vars: u64,
+        k: u64,
+        value: Value,
+    ) -> Value {
+        for f in 0..self.clause_frames.len() / FRAME_WORDS {
+            let at = f *% FRAME_WORDS;
+            let start = at64(in self.clause_frames.as_slice(), at +% list);
+            if k >= start && k < at64(in self.clause_frames.as_slice(), at +% list +% 1) {
+                let first = at64(in self.clause_frames.as_slice(), at +% vars);
+                let var = at32(in self.clause_vars.as_slice(), first +% (k -% start));
+                return use_var(inout b, Var { id: var });
+            }
+        }
+        value
+    }
+
+    // A variable holding `value`, in `clause_vars`; `invalid` for a value the
+    // plan keeps nowhere.
+    fn keep_armed(inout self.{clause_vars}, inout b.{raw}: Builder, value: Value) {
+        if is_invalid(value) {
+            self.clause_vars.push(invalid());
+            return;
+        }
+        let ty = value_type(inout b, value);
+        let var = declare_var(inout b, ty);
+        def_var(inout b, var, value);
+        self.clause_vars.push(var.id);
+    }
+
+    // The frame of a clause over the handled body whose entries start at
+    // `base`, `box_base` and `temp_base`, with `resumed` as its flag.
+    fn push_clause_frame(
+        inout self,
+        inout b.{raw}: Builder,
+        base: u64,
+        box_base: u64,
+        temp_base: u64,
+        resumed: Var,
+    ) {
+        let box_vars = self.clause_vars.len();
+        for k in box_base..self.abort_boxes.len() {
+            let value = Value { id: at32(in self.abort_boxes.as_slice(), k) };
+            let held = self.armed_value(inout b, FRAME_BOXES, FRAME_BOX_VARS, k, value);
+            self.keep_armed(inout b, held);
+        }
+        let temp_vars = self.clause_vars.len();
+        let temps = self.abort_temps.len() / ABORT_TEMP_WORDS;
+        for k in temp_base..temps {
+            let word = at64(in self.abort_temps.as_slice(), k *% ABORT_TEMP_WORDS);
+            let value = Value { id: wrapping_u32(word) };
+            let held = self.armed_value(inout b, FRAME_TEMPS, FRAME_TEMP_VARS, k, value);
+            self.keep_armed(inout b, held);
+        }
+        self.clause_frames.push(base);
+        self.clause_frames.push(self.drops.len());
+        self.clause_frames.push(box_base);
+        self.clause_frames.push(self.abort_boxes.len());
+        self.clause_frames.push(temp_base);
+        self.clause_frames.push(temps);
+        self.clause_frames.push(widen_u64(resumed.id));
+        self.clause_frames.push(box_vars);
+        self.clause_frames.push(temp_vars);
+    }
+
+    fn pop_clause_frame(inout self.{clause_frames, clause_vars}) {
+        let at = self.clause_frames.len() -% FRAME_WORDS;
+        self.clause_vars.truncate(at64(in self.clause_frames.as_slice(), at +% FRAME_BOX_VARS));
+        self.clause_frames.truncate(at);
+    }
+
+    fn push_handler_base(inout self.{abort_boxes, abort_temps, drops, hbase}) {
+        self.hbase.push(self.drops.len());
+        self.hbase.push(self.abort_boxes.len());
+        self.hbase.push(self.abort_temps.len() / ABORT_TEMP_WORDS);
+    }
+
+    fn pop_handler_base(inout self.{hbase}) {
+        for _ in 0..HBASE_WORDS {
+            let _ = self.hbase.pop();
         }
     }
 
@@ -3046,14 +3211,10 @@ impl Body {
     fn drop_exit(inout self, inout b: Builder, inout m: Module) {
         if self.join != invalid() {
             // A nested graph's `return` frees the slots it declared.
-            for k in self.drop_base..self.drops.len() {
-                self.drop_free(inout b, inout m, at64(in self.drops.as_slice(), k));
-            }
+            self.drop_from(inout b, inout m, self.drop_base);
             return;
         }
-        for k in 0..self.drops.len() {
-            self.drop_free(inout b, inout m, at64(in self.drops.as_slice(), k));
-        }
+        self.drop_from(inout b, inout m, 0);
     }
 
     // The position in `self.fused` of value index `v`'s fused read, or
@@ -3832,13 +3993,14 @@ impl Body {
                 }
             }
             if form == FOREIGN_PARAM_SLICE
+                || form == FOREIGN_PARAM_SLICE_DATA
                 || form == FOREIGN_PARAM_CSTR
                 || form == FOREIGN_PARAM_CSTR_LIST
                 || form == FOREIGN_PARAM_CWSTR
             {
                 // `(data + start * stride, len)`, a zeroed word's address
                 // when the sequence has no data.
-                let stride = if form == FOREIGN_PARAM_SLICE {
+                let stride = if form == FOREIGN_PARAM_SLICE || form == FOREIGN_PARAM_SLICE_DATA {
                     scalar
                 } else if form == FOREIGN_PARAM_CWSTR {
                     CWSTR_UNIT_BYTES
@@ -3870,6 +4032,9 @@ impl Body {
                     work.list_buffers.push(array.id);
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     work.args.push(array.id);
+                } else if form == FOREIGN_PARAM_SLICE_DATA {
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    work.args.push(view.id);
                 } else {
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     sig_param_ext(inout m, sig, ty_i64(), ext_none());
@@ -5204,19 +5369,21 @@ impl Body {
         r#out
     }
 
-    // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
-    // reads, dropped through its vtable and freed (`emit_drop_boxed`).
-    fn abort_drops(inout self, inout b: Builder, inout m: Module) {
-        for k in 0..self.abort_temps.len() / ABORT_TEMP_WORDS {
+    // Releases the armed temporaries from entry `temp_base` up, then the armed
+    // boxes from `box_base` up.
+    fn armed_drops(inout self, inout b: Builder, inout m: Module, box_base: u64, temp_base: u64) {
+        for k in temp_base..self.abort_temps.len() / ABORT_TEMP_WORDS {
             let at = k *% ABORT_TEMP_WORDS;
-            let value = Value { id: wrapping_u32(at64(in self.abort_temps.as_slice(), at)) };
+            let armed = Value { id: wrapping_u32(at64(in self.abort_temps.as_slice(), at)) };
             let start = at64(in self.abort_temps.as_slice(), at +% 1);
             let len = at64(in self.abort_temps.as_slice(), at +% 2);
             // A value the plan keeps nowhere is left to leak.
-            if is_invalid(value) {
+            if is_invalid(armed) {
                 continue;
             }
+            let value = self.armed_value(inout b, FRAME_TEMPS, FRAME_TEMP_VARS, k, armed);
             self.ensure_runtime(inout m);
+            let done = self.unless_resumed(inout b, FRAME_TEMPS, k);
             if len == 0 {
                 seq_free(inout self.call_args, inout b, inout m, value);
             } else {
@@ -5228,13 +5395,26 @@ impl Body {
                 emit_drop_tree_words(in tree.as_slice(), inout pos, inout b, inout m, value);
                 recycle(inout self.free_words, sink tree);
             }
+            self.close_unless(inout b, done);
         }
-        for k in 0..self.abort_boxes.len() {
-            let ptr = Value { id: at32(in self.abort_boxes.as_slice(), k) };
+        for k in box_base..self.abort_boxes.len() {
+            let armed = Value { id: at32(in self.abort_boxes.as_slice(), k) };
+            let ptr = self.armed_value(inout b, FRAME_BOXES, FRAME_BOX_VARS, k, armed);
+            let done = self.unless_resumed(inout b, FRAME_BOXES, k);
             if !self.box_free(inout b, inout m, ptr) {
                 self.abort_failed = true;
                 return;
             }
+            self.close_unless(inout b, done);
+        }
+    }
+
+    // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
+    // reads, dropped through its vtable and freed (`emit_drop_boxed`).
+    fn abort_drops(inout self, inout b: Builder, inout m: Module) {
+        self.armed_drops(inout b, inout m, 0, 0);
+        if self.abort_failed {
+            return;
         }
         if is_invalid(self.abort_drop) {
             return;
@@ -8001,7 +8181,7 @@ impl Body {
             }
             return self.box_free(inout b, inout m, ptr);
         }
-        if kind == INST_DROP_BOXED {
+        if kind == INST_DROP_BOXED || kind == INST_ARM_DROP_BOXED {
             let held = if at64(in ops.as_slice(), DROP_BOXED_SOURCE) == DROP_SOURCE_PLACE {
                 self.use_local(inout b, dest)
             } else {
@@ -8018,6 +8198,15 @@ impl Body {
                 let field = ins_iadd_imm(inout b, held, wrapping_i64(offset));
                 ins_load(inout b, ty_i64(), PLAIN, field, 0)
             };
+            if kind == INST_ARM_DROP_BOXED {
+                self.abort_temps.push(widen_u64(handle.id));
+                self.abort_temps.push(self.abort_trees.len());
+                self.abort_temps.push(ops.len() -% DROP_BOXED_TREE);
+                for k in DROP_BOXED_TREE..ops.len() {
+                    self.abort_trees.push(at64(in ops.as_slice(), k));
+                }
+                return true;
+            }
             self.ensure_runtime(inout m);
             let mut pos: u64 = DROP_BOXED_TREE;
             emit_drop_tree_words(in ops.as_slice(), inout pos, inout b, inout m, handle);
@@ -8189,16 +8378,26 @@ impl Body {
                 // bind_alias assigns the new binding and installs its
                 // element address. It never stores into the former home.
                 def_var(inout b, var_at(in self.locals, local), element);
-                let pointer_ty = value_type(inout b, addr);
-                let address = declare_var(inout b, pointer_ty);
+                // A copied loop binds the same local again. Every bind of a
+                // narrow view defines one address variable, so an access
+                // reads the address of the bind that reaches it.
+                let (home, _) = self.narrow_home(local);
+                let address = if narrow && home != invalid() {
+                    Var { id: home }
+                } else {
+                    let pointer_ty = value_type(inout b, addr);
+                    declare_var(inout b, pointer_ty)
+                };
                 def_var(inout b, address, addr);
                 if narrow {
                     // The borrowed element replaces the initial spill slot.
                     // A word-sized store here would clobber its neighbors.
                     let _ = self.addresses.try_set(local, invalid());
-                    self.narrow.push(local);
-                    self.narrow.push(widen_u64(address.id));
-                    self.narrow.push(stride);
+                    if home == invalid() {
+                        self.narrow.push(local);
+                        self.narrow.push(widen_u64(address.id));
+                        self.narrow.push(stride);
+                    }
                 } else {
                     let _ok = self.addresses.try_set(local, address.id);
                 }
@@ -9807,10 +10006,19 @@ impl Body {
             } else if code == SHARED_COUNT {
                 let count = ins_iadd_imm(inout b, handle, count_at);
                 ins_atomic_load(inout b, ty_i64(), mem_trusted(), count)
-            } else {
+            } else if code == SHARED_PTR_EQ {
                 let other = self.value(at64(in ops.as_slice(), 1));
                 let same = ins_icmp(inout b, cc_eq(), handle, other);
                 ins_uextend(inout b, ty_i64(), same)
+            } else if code == ATOMIC_BOX_EXCHANGE {
+                let word = self.value(at64(in ops.as_slice(), 1));
+                ins_atomic_rmw(inout b, SHARED_ATOMIC_XCHG, ty_i64(), mem_trusted(), handle, word)
+            } else if code == ATOMIC_BOX_READ {
+                ins_atomic_load(inout b, ty_i64(), mem_trusted(), handle)
+            } else {
+                // The conversions between a handle and its word: the handle is
+                // the block's address.
+                handle
             }
         } else if kind == INST_PINNED_ADDRESS {
             // `call_function_into`'s intercept of `Pinned::address`: the
@@ -11489,7 +11697,7 @@ impl Body {
             self.herr.push(err_name);
             self.hcont.push(cont_name);
             self.hclause.push(clause);
-            self.hbase.push(self.drops.len());
+            self.push_handler_base();
             self.hcap_a.push(self.hcap_names.len());
             self.hcap_n.push(captured_names.len());
             self.hcap_names.extend(in captured_names.as_slice());
@@ -11503,7 +11711,7 @@ impl Body {
             let he = self.herr.pop();
             let hn_cont = self.hcont.pop();
             let hc = self.hclause.pop();
-            let _ = self.hbase.pop();
+            self.pop_handler_base();
             let ha = self.hcap_a.pop();
             let hn = self.hcap_n.pop();
             if is_invalid(body) {
@@ -11563,17 +11771,27 @@ impl Body {
         depth: u64,
         error: Value,
     ) -> Value {
-        // `raise` never resumes: the slots the handled body owns are freed
-        // here and left out of the clause, which is emitted without them.
-        let base = at64(in self.hbase.as_slice(), depth);
+        // `raise` never resumes: what the handled body owns is released here
+        // and left out of the clause, which is emitted without it.
+        let base_at = depth *% HBASE_WORDS;
+        let base = at64(in self.hbase.as_slice(), base_at);
+        let box_base = at64(in self.hbase.as_slice(), base_at +% HBASE_BOXES);
+        let temp_base = at64(in self.hbase.as_slice(), base_at +% HBASE_TEMPS);
+        self.armed_drops(inout b, inout m, box_base, temp_base);
+        self.drop_from(inout b, inout m, base);
         let mut unwound = checkout(inout self.free_words);
         for k in base..self.drops.len() {
             unwound.push(at64(in self.drops.as_slice(), k));
         }
-        for k in 0..unwound.len() {
-            self.drop_free(inout b, inout m, at64(in unwound.as_slice(), k));
-        }
         self.drops.truncate(base);
+        let unwound_boxes = tail_u32(in self.abort_boxes, box_base);
+        self.abort_boxes.truncate(box_base);
+        let unwound_temps = tail_u64(in self.abort_temps, temp_base *% ABORT_TEMP_WORDS);
+        self.abort_temps.truncate(temp_base *% ABORT_TEMP_WORDS);
+        // The clause's own entries take those places: no clause frame covers
+        // them.
+        let frames = tail_u64(in self.clause_frames, 0);
+        self.clamp_clause_frames(base, box_base, temp_base);
         let a = at64(in self.hcap_a.as_slice(), depth);
         let n = at64(in self.hcap_n.as_slice(), depth);
         let mut cap_names = checkout(inout self.free_words);
@@ -11612,6 +11830,10 @@ impl Body {
         swap(inout slots, inout self.sslots);
         self.drops.extend(in unwound.as_slice());
         recycle(inout self.free_words, sink unwound);
+        self.abort_boxes.extend(in unwound_boxes.as_slice());
+        self.abort_temps.extend(in unwound_temps.as_slice());
+        self.clause_frames.clear();
+        self.clause_frames.extend(in frames.as_slice());
         if is_invalid(r#out) {
             return r#out;
         }
@@ -11630,6 +11852,23 @@ impl Body {
         );
         switch_to_block(inout b, entry);
         resumed
+    }
+
+    // Ends every clause frame's ranges at `base` drop slots, `box_base` armed
+    // boxes and `temp_base` armed temporaries.
+    fn clamp_clause_frames(inout self.{clause_frames}, base: u64, box_base: u64, temp_base: u64) {
+        for f in 0..self.clause_frames.len() / FRAME_WORDS {
+            let at = f *% FRAME_WORDS;
+            self.clamp_frame_word(at +% FRAME_DROPS +% 1, base);
+            self.clamp_frame_word(at +% FRAME_BOXES +% 1, box_base);
+            self.clamp_frame_word(at +% FRAME_TEMPS +% 1, temp_base);
+        }
+    }
+
+    fn clamp_frame_word(inout self.{clause_frames}, at: u64, end: u64) {
+        if at64(in self.clause_frames.as_slice(), at) > end {
+            let ok = self.clause_frames.try_set(at, end);
+        }
     }
 
     // The handlers from `depth` up, taken off the handler stack while the
@@ -11660,7 +11899,7 @@ impl Body {
             err: tail_u64(in self.herr, depth),
             cont: tail_u64(in self.hcont, depth),
             clause: tail_u64(in self.hclause, depth),
-            base: tail_u64(in self.hbase, depth),
+            base: tail_u64(in self.hbase, depth *% HBASE_WORDS),
             cap_a: tail_u64(in self.hcap_a, depth),
             cap_n: tail_u64(in self.hcap_n, depth),
             sel: tail_u32(in self.hsel, depth),
@@ -11674,7 +11913,7 @@ impl Body {
         self.herr.truncate(depth);
         self.hcont.truncate(depth);
         self.hclause.truncate(depth);
-        self.hbase.truncate(depth);
+        self.hbase.truncate(depth *% HBASE_WORDS);
         self.hcap_a.truncate(depth);
         self.hcap_n.truncate(depth);
         self.hsel.truncate(depth);
@@ -11786,7 +12025,7 @@ impl Body {
         self.herr.push(NO_LOCAL);
         self.hcont.push(NO_LOCAL);
         self.hclause.push(0);
-        self.hbase.push(self.drops.len());
+        self.push_handler_base();
         self.hcap_a.push(self.hcap_names.len());
         self.hcap_n.push(captured_names.len());
         self.hcap_names.extend(in captured_names.as_slice());
@@ -11804,7 +12043,7 @@ impl Body {
         let _ = self.herr.pop();
         let _ = self.hcont.pop();
         let _ = self.hclause.pop();
-        let _ = self.hbase.pop();
+        self.pop_handler_base();
         let ha = self.hcap_a.pop();
         let hn = self.hcap_n.pop();
         self.pop_handler_extras();
@@ -11963,6 +12202,22 @@ impl Body {
         if stateful {
             let _ = append_block_param(inout b, entry, ty_i64());
         }
+        // A clause that leaves without resuming abandons the handled body, and
+        // releases what that body owns.
+        let base_at = depth *% HBASE_WORDS;
+        let base = at64(in self.hbase.as_slice(), base_at);
+        let box_base = at64(in self.hbase.as_slice(), base_at +% HBASE_BOXES);
+        let temp_base = at64(in self.hbase.as_slice(), base_at +% HBASE_TEMPS);
+        let mut did_resume = Var { id: invalid() };
+        if base < self.drops.len()
+            || box_base < self.abort_boxes.len()
+            || temp_base < self.abort_temps.len() / ABORT_TEMP_WORDS
+        {
+            did_resume = declare_var(inout b, ty_i64());
+            let no = ins_iconst(inout b, ty_i64(), 0);
+            def_var(inout b, did_resume, no);
+            self.push_clause_frame(inout b, base, box_base, temp_base, did_resume);
+        }
         // A bound continuation is the next closure's control tag.
         let mut bound = false;
         if cont_name != NO_LOCAL {
@@ -11971,6 +12226,7 @@ impl Body {
             self.bind_name(inout b, cont_name, tag);
             self.cont_name.push(cont_name);
             self.cont_entry.push(entry.id);
+            self.cont_resumed.push(did_resume.id);
             // The handler's selector and id, for a resumption emitted while
             // the handler is set aside.
             self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
@@ -11989,6 +12245,7 @@ impl Body {
         if bound {
             let _ = self.cont_name.pop();
             let _ = self.cont_entry.pop();
+            let _ = self.cont_resumed.pop();
             let _ = self.cont_sel.pop();
             let _ = self.cont_id.pop();
             let _ = self.cont_params.pop();
@@ -12004,6 +12261,13 @@ impl Body {
             at64(in self.hkind.as_slice(), depth),
             self.optimize,
         );
+        if did_resume.id != invalid() {
+            // The frame still stands: each release runs only while the clause
+            // has not resumed.
+            self.armed_drops(inout b, inout m, box_base, temp_base);
+            self.drop_from(inout b, inout m, base);
+            self.pop_clause_frame();
+        }
         self.call_args.clear();
         self.call_args.push(output.id);
         ins_jump(
@@ -12032,6 +12296,7 @@ impl Body {
             cont_id,
             cont_name,
             cont_params,
+            cont_resumed,
             cont_sel,
             hret_block,
             hret_owner,
@@ -12053,6 +12318,11 @@ impl Body {
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);
+        let flag = at32(in self.cont_resumed.as_slice(), at);
+        if !tail && flag != invalid() {
+            let yes = ins_iconst(inout b, ty_i64(), 1);
+            def_var(inout b, Var { id: flag }, yes);
+        }
         if tail {
             ins_jump(inout b, entry, in self.call_args.as_slice());
             let unreachable = create_block(inout b);
@@ -12815,6 +13085,8 @@ pub fn emit_session_body_words_why(
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
         hbase: ChunkSeq::new[u64](),
+        clause_frames: ChunkSeq::new[u64](),
+        clause_vars: ChunkSeq::new[u32](),
         hsel: ChunkSeq::new[u32](),
         hstate: ChunkSeq::new[u32](),
         hid: ChunkSeq::new[u64](),
@@ -12825,6 +13097,7 @@ pub fn emit_session_body_words_why(
         handler_ids: 0,
         cont_name: ChunkSeq::new[u64](),
         cont_entry: ChunkSeq::new[u32](),
+        cont_resumed: ChunkSeq::new[u32](),
         cont_sel: ChunkSeq::new[u32](),
         cont_id: ChunkSeq::new[u64](),
         cont_params: ChunkSeq::new[u64](),

@@ -1,0 +1,1165 @@
+// The host side of `vesper:run/foreign@0.1.0`
+// (crates/vesper-loom-sandbox/wit/run-foreign/run-foreign.wit): how a
+// `wasm32-wasip2` Vesper component calls the native libraries a package's
+// `.vsys` files import. The interface has two functions: `exchange` sends one
+// request frame and answers the byte length of the reply it leaves pending,
+// and `next` reads the pending reply eight bytes at a time. Both are scalar
+// valued, so a component lowers them without returning a list.
+//
+// A WASI guest has its own linear memory, so no native pointer is valid on
+// both sides. The guest therefore never sees an address: it sends frames
+// (little-endian) that name libraries and symbols by index and carry every
+// buffer's bytes, and this host owns the native memory. A frame is `op: u32`
+// and the op's fields; a reply is `status: u32` and, for `STATUS_OK`, the op's
+// fields, or a message (`u32` length and UTF-8 bytes) for any other status. A
+// request that cannot be decoded gets `STATUS_INVALID`; no request makes the
+// host trap.
+//
+// The authority is the one `vesper run` has natively: call a function of a
+// library the package declares, with integer words and buffers. It is off
+// unless the host is made to allow it: every operation but `OP_HELLO` is then
+// `STATUS_DENIED`, and the guest declines the run. A guest can call only
+// symbols this host bound, or, for an indirect call, an address this host
+// handed out as a call result.
+//
+// The ops, in the order of a run:
+//
+// - `OP_HELLO`: no fields. Reply: `version: u32`, `allowed: u8`.
+// - `OP_OPEN`: `name: bytes`, `count: u32`, `dir: bytes` * count. A link name
+//   the process already links resolves in the process; any other is `dlopen`ed
+//   from each search directory, then the system path. Reply: `library: u32`,
+//   `path: bytes` (the file `dlopen`ed, empty for a library the process links).
+//   On failure, `STATUS_NOT_FOUND` and what each attempt said.
+// - `OP_BIND`: `library: u32`, `check: u8`, `symbol: bytes`. Reply:
+//   `symbol: u32`. With `check`, two names that resolve to different functions
+//   are `STATUS_CONFLICT`.
+// - `OP_CALL`: `kind: u8` (`TARGET_SYMBOL` or `TARGET_ADDRESS`), `target: u64`,
+//   `count: u32`, (`value: u64`, `buffer: u32`) * count, `count: u32`,
+//   (`flags: u8`, `data: bytes`) * count, `result: u8`. A word whose buffer is
+//   not `NO_BUFFER` is replaced by that buffer's native address. Reply:
+//   `raw: u64`, `errno: u32`, `count: u32`, (`index: u32`, `data: bytes`) *
+//   count for each buffer flagged `BUFFER_WRITTEN`, `has_text: u8` and, if set,
+//   `text: bytes`.
+// - `OP_STDOUT_ASIDE`: `on: u8`. Points the process's standard output at its
+//   standard error (and back), flushing C's buffers around the switch.
+// - `OP_REPLAY`: no fields. Reply: the previous reply again.
+use @vesper/wasmtime::{
+    ValueKind,
+    allocate,
+    byte_at,
+    bytes_at,
+    element_of,
+    length_of,
+    release,
+    scalar_of,
+    set_scalar,
+    word_at,
+    write_byte,
+    write_bytes,
+    write_word,
+};
+use self::memory::{append_record, list_length, record, set_add, set_holds};
+
+// The protocol revision `OP_HELLO` reports.
+const PROTOCOL_VERSION: u32 = 1;
+
+const OP_HELLO: u32 = 0;
+const OP_OPEN: u32 = 1;
+const OP_BIND: u32 = 2;
+const OP_CALL: u32 = 3;
+const OP_STDOUT_ASIDE: u32 = 4;
+const OP_REPLAY: u32 = 5;
+
+const STATUS_OK: u32 = 0;
+// The host does not allow native libraries, or the guest named an address the
+// host never handed out.
+const STATUS_DENIED: u32 = 1;
+// The frame is malformed or over a limit.
+const STATUS_INVALID: u32 = 2;
+// A library or symbol is not there, or a wide string address is not valid.
+const STATUS_NOT_FOUND: u32 = 3;
+// Two names resolve to different functions in one run.
+const STATUS_CONFLICT: u32 = 4;
+// A library or symbol index the host did not issue.
+const STATUS_UNKNOWN_HANDLE: u32 = 5;
+
+// What a call's target field names.
+const TARGET_SYMBOL: u8 = 0;
+const TARGET_ADDRESS: u8 = 1;
+// A word that is a plain value, not a buffer's address.
+const NO_BUFFER: u32 = 4294967295;
+// A buffer the call may write: its bytes come back.
+const BUFFER_WRITTEN: u8 = 1;
+// A buffer of NUL-terminated strings (and one extra NUL) that C receives as a
+// `char**` of the strings, ended by a null pointer.
+const BUFFER_STRING_LIST: u8 = 2;
+// What a call's result is: the word itself, a NUL-terminated byte string at
+// that address, or a NUL-terminated array of `u16` there.
+const RESULT_WORD: u8 = 0;
+const RESULT_CSTR: u8 = 1;
+const RESULT_CWSTR: u8 = 2;
+
+// Most argument words of a call (`@vesper/run`'s `MAX_WORDS`).
+const MAX_WORDS: u64 = 10;
+// Most bytes of one buffer.
+const MAX_BUFFER_BYTES: u64 = 67108864;
+// Most buffers of one call.
+const MAX_BUFFERS: u64 = 256;
+// Most search directories of an open.
+const MAX_SEARCH_DIRS: u64 = 1024;
+// Most bytes of a name, a directory or a symbol.
+const MAX_NAME_BYTES: u64 = 4096;
+// Most bytes of a request.
+const MAX_REQUEST_BYTES: u64 = 268435456;
+
+// `ForeignNative::OS` on macOS.
+const MACOS: u32 = 2;
+
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const POINTER_BYTES: u64 = 8;
+const UTF16_UNIT_BYTES: u64 = 2;
+const BYTE_BITS: u64 = 8;
+const NUL: u8 = 0;
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const STDOUT_FD: i32 = 1;
+const STDERR_FD: i32 = 2;
+// `fflush`'s null stream: every open output stream.
+const ALL_STREAMS: u64 = 0;
+
+const MALFORMED: Str = "run: malformed foreign request";
+const NOT_ALLOWED: Str = "native libraries are not allowed in this host";
+const UNKNOWN_LIBRARY: Str = "run: unknown foreign library";
+const UNKNOWN_SYMBOL: Str = "run: unknown foreign symbol";
+const MISSING_SYMBOL: Str = "run: symbol is not in the library";
+const NOT_ISSUED: Str = "run: indirect call to an address the host did not hand out";
+const NO_MEMORY: Str = "run: could not allocate a foreign argument buffer";
+const BAD_WIDE_ADDRESS: Str = "run: invalid wide C string address";
+const DLOPEN_FAILED: Str = "dlopen failed";
+const CONFLICT_PREFIX: Str = "run: symbol '";
+const CONFLICT_SUFFIX: Str = "' resolves to different functions in two imported libraries";
+const LIBRARY_PREFIX: Str = "lib";
+const SHARED_SUFFIX: Str = ".so";
+const DYLIB_SUFFIX: Str = ".dylib";
+const ATTEMPT_SEPARATOR: Str = "; ";
+const REASON_SEPARATOR: Str = ": ";
+
+// The words of the host's state.
+const ALLOWED: u64 = 0;
+// The pending reply, its length and how much of it `next` has read.
+const PENDING: u64 = 8;
+const PENDING_LENGTH: u64 = 16;
+const CURSOR: u64 = 24;
+// The last reply but a replay's, and its length.
+const LAST: u64 = 32;
+const LAST_LENGTH: u64 = 40;
+// One more than the descriptor standard output was saved in, or 0.
+const ASIDE: u64 = 48;
+// Lists and the set of issued addresses.
+const LIBRARIES: u64 = 56;
+const SYMBOLS: u64 = 80;
+const BOUND: u64 = 104;
+const MAPPINGS: u64 = 128;
+const ISSUED: u64 = 152;
+const STATE_BYTES: u64 = 176;
+
+// A library: its link name, its handle and the file it was opened from.
+const LIBRARY_WORDS: u64 = 5;
+const LIBRARY_NAME: u64 = 0;
+const LIBRARY_NAME_LENGTH: u64 = 8;
+const LIBRARY_HANDLE: u64 = 16;
+const LIBRARY_PATH: u64 = 24;
+const LIBRARY_PATH_LENGTH: u64 = 32;
+// A symbol: its address.
+const SYMBOL_WORDS: u64 = 1;
+// A symbol bound with `check`: its name and address.
+const BOUND_WORDS: u64 = 3;
+const BOUND_NAME: u64 = 0;
+const BOUND_NAME_LENGTH: u64 = 8;
+const BOUND_ADDRESS: u64 = 16;
+// A preopened directory: its guest path and host path.
+const MAPPING_WORDS: u64 = 4;
+const MAPPING_GUEST: u64 = 0;
+const MAPPING_GUEST_LENGTH: u64 = 8;
+const MAPPING_HOST: u64 = 16;
+const MAPPING_HOST_LENGTH: u64 = 24;
+
+// The state of one run's host, 0 when C has no memory. The process's end frees
+// it.
+pub fn new_foreign(allowed: bool) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let state = allocate(STATE_BYTES, 1);
+    if state != 0 && allowed {
+        write_word(state +% ALLOWED, 1);
+    }
+    state
+}
+
+// A copy of `bytes` with a NUL after them, 0 when C has no memory.
+fn copied(in bytes: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let address = allocate(bytes.len() +% 1, 1);
+    if address != 0 {
+        write_bytes(address, in bytes);
+    }
+    address
+}
+
+// Records that the guest sees the host directory `host` as `guest`.
+pub fn add_mapping(state: u64, in guest: Slice[u8], in host: Slice[u8]) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let guest_copy = copied(in guest);
+    let host_copy = copied(in host);
+    let slot = append_record(state +% MAPPINGS, MAPPING_WORDS);
+    if guest_copy == 0 || host_copy == 0 || slot == 0 {
+        return false;
+    }
+    write_word(slot +% MAPPING_GUEST, guest_copy);
+    write_word(slot +% MAPPING_GUEST_LENGTH, guest.len());
+    write_word(slot +% MAPPING_HOST, host_copy);
+    write_word(slot +% MAPPING_HOST_LENGTH, host.len());
+    true
+}
+
+fn text(in words: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in words.as_bytes());
+    bytes
+}
+
+fn push_u32(inout frame: ChunkSeq[u8], value: u32) {
+    let at = frame.len();
+    frame.resize(at +% U32_BYTES, 0);
+    let _ = frame.try_write_u32_le(at, value);
+}
+
+fn push_u64(inout frame: ChunkSeq[u8], value: u64) {
+    let at = frame.len();
+    frame.resize(at +% U64_BYTES, 0);
+    let _ = frame.try_write_u64_le(at, value);
+}
+
+fn push_bytes(inout frame: ChunkSeq[u8], in data: Slice[u8]) {
+    push_u32(inout frame, wrapping_u32(data.len()));
+    frame.extend(in data);
+}
+
+fn success() -> ChunkSeq[u8] {
+    let mut reply = ChunkSeq::new[u8]();
+    push_u32(inout reply, STATUS_OK);
+    reply
+}
+
+fn failure_bytes(status: u32, in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = ChunkSeq::new[u8]();
+    push_u32(inout reply, status);
+    push_bytes(inout reply, in message);
+    reply
+}
+
+fn failure(status: u32, message: Str) -> ChunkSeq[u8] {
+    failure_bytes(status, in message.as_bytes())
+}
+
+// A handler's answer to a frame it cannot decode: no reply at all, which
+// `answer` turns into `STATUS_INVALID`.
+fn undecoded() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+// Where a request is read from, and whether it ran out or broke a limit.
+struct Reader {
+    at: u64,
+    failed: bool,
+}
+
+// A run of a request's bytes.
+copy struct Span {
+    start: u64,
+    length: u64,
+}
+
+fn take(in data: Slice[u8], inout reader: Reader, count: u64) -> Span {
+    if reader.failed || count > data.len() -% reader.at {
+        reader.failed = true;
+        return Span { start: 0, length: 0 };
+    }
+    let start = reader.at;
+    reader.at = start +% count;
+    Span { start, length: count }
+}
+
+fn take_u8(in data: Slice[u8], inout reader: Reader) -> u8 {
+    let span = take(in data, inout reader, 1);
+    if reader.failed {
+        return 0;
+    }
+    data.try_get(span.start).unwrap_or(0)
+}
+
+fn take_u32(in data: Slice[u8], inout reader: Reader) -> u32 {
+    let span = take(in data, inout reader, U32_BYTES);
+    if reader.failed {
+        return 0;
+    }
+    data.try_read_u32_le(span.start).unwrap_or(0)
+}
+
+fn take_u64(in data: Slice[u8], inout reader: Reader) -> u64 {
+    let span = take(in data, inout reader, U64_BYTES);
+    if reader.failed {
+        return 0;
+    }
+    data.try_read_u64_le(span.start).unwrap_or(0)
+}
+
+// A `u32` length of at most `limit`, then that many bytes.
+fn take_bytes(in data: Slice[u8], inout reader: Reader, limit: u64) -> Span {
+    let length = widen_u64(take_u32(in data, inout reader));
+    if length > limit {
+        reader.failed = true;
+    }
+    take(in data, inout reader, length)
+}
+
+fn finished(in data: Slice[u8], in reader: Reader) -> bool {
+    !reader.failed && reader.at == data.len()
+}
+
+fn is_text(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn holds_nul(in bytes: Slice[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(1) == NUL {
+            return true;
+        }
+    }
+    false
+}
+
+// The C string at `address`.
+fn c_string(address: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    bytes_at(address, ForeignNative::strlen(address))
+}
+
+fn starts_with_slash(in path: Slice[u8]) -> bool {
+    path.try_get(0) == Option::Some(SLASH)
+}
+
+// Where the part of `guest` below the directory `prefix` starts, or `None`
+// when `guest` is outside it.
+fn below(in guest: Slice[u8], in prefix: Slice[u8]) -> Option[u64] {
+    let length = prefix.len();
+    if length > guest.len() || !guest[0..length].eq(in prefix) {
+        return Option::None;
+    }
+    if length == guest.len() {
+        return Option::Some(length);
+    }
+    if guest.try_get(length) == Option::Some(SLASH) {
+        return Option::Some(length +% 1);
+    }
+    if length > 0 && prefix.try_get(length -% 1) == Option::Some(SLASH) {
+        return Option::Some(length);
+    }
+    Option::None
+}
+
+// `host` without the slashes it ends in, then `/` and `rest`.
+fn joined_path(in host: Slice[u8], in rest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = host.len();
+    while end > 0 && host.try_get(end -% 1) == Option::Some(SLASH) {
+        end = end -% 1;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in host[0..end]);
+    path.push(SLASH);
+    path.extend(in rest);
+    path
+}
+
+fn mapping_text(slot: u64, at: u64, length_at: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(word_at(slot +% at), word_at(slot +% length_at))
+}
+
+// The host path of the guest search directory `guest`, or empty when the guest
+// cannot see it. Without preopens both share one namespace.
+fn host_directory(state: u64, in guest: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    let list = state +% MAPPINGS;
+    let count = list_length(list);
+    let mut path = ChunkSeq::new[u8]();
+    if count == 0 {
+        path.extend(in guest);
+        return path;
+    }
+    if !starts_with_slash(in guest) {
+        // A relative path resolves against the `.` preopen, else the first
+        // one, as the guest's own filesystem resolver does.
+        let mut chosen: u64 = 0;
+        for i in 0..count {
+            let slot = record(list, i, MAPPING_WORDS);
+            let prefix = mapping_text(slot, MAPPING_GUEST, MAPPING_GUEST_LENGTH);
+            if prefix.len() == 1 && prefix.try_get(0) == Option::Some(DOT) {
+                chosen = i;
+                break;
+            }
+        }
+        let host = mapping_text(
+            record(list, chosen, MAPPING_WORDS),
+            MAPPING_HOST,
+            MAPPING_HOST_LENGTH,
+        );
+        return joined_path(in host.as_slice(), in guest);
+    }
+    let mut found = false;
+    let mut longest: u64 = 0;
+    let mut best: u64 = 0;
+    let mut rest: u64 = 0;
+    for i in 0..count {
+        let slot = record(list, i, MAPPING_WORDS);
+        let prefix = mapping_text(slot, MAPPING_GUEST, MAPPING_GUEST_LENGTH);
+        match below(in guest, in prefix.as_slice()) {
+            Option::Some(at) => {
+                if !found || prefix.len() > longest {
+                    found = true;
+                    longest = prefix.len();
+                    best = i;
+                    rest = at;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if !found {
+        return path;
+    }
+    let host = mapping_text(record(list, best, MAPPING_WORDS), MAPPING_HOST, MAPPING_HOST_LENGTH);
+    if rest == guest.len() {
+        host
+    } else {
+        joined_path(in host.as_slice(), in guest[rest..guest.len()])
+    }
+}
+
+// Whether the process already links the library `name`, as `@vesper/run-host`
+// lists them.
+fn linked_already(in name: Slice[u8]) -> bool {
+    name.eq(in "c".as_bytes())
+        || name.eq(in "m".as_bytes())
+        || name.eq(in "pthread".as_bytes())
+        || name.eq(in "dl".as_bytes())
+        || (ForeignNative::OS == MACOS && name.eq(in "System".as_bytes()))
+}
+
+fn library_file(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut file = text(in LIBRARY_PREFIX);
+    file.extend(in name);
+    let suffix = if ForeignNative::OS == MACOS {
+        DYLIB_SUFFIX
+    } else {
+        SHARED_SUFFIX
+    };
+    file.extend(in suffix.as_bytes());
+    file
+}
+
+// Why `dlopen` failed.
+fn loader_reason() -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let message = ForeignNative::dlerror();
+    if message == 0 {
+        return text(in DLOPEN_FAILED);
+    }
+    let reason = c_string(message);
+    if reason.is_empty() {
+        return text(in DLOPEN_FAILED);
+    }
+    reason
+}
+
+// What `try_open` found.
+struct Opened {
+    handle: u64,
+    path: ChunkSeq[u8],
+    tried: ChunkSeq[u8],
+}
+
+// `dlopen`s `path`, adding what the loader said to `tried` when it cannot.
+fn try_open(inout found: Opened, in path: Slice[u8]) eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    if holds_nul(in path) {
+        return;
+    }
+    let name = copied(in path);
+    if name == 0 {
+        return;
+    }
+    let handle = ForeignNative::dlopen(name, ForeignNative::RTLD_NOW_GLOBAL);
+    release(name);
+    if handle != 0 {
+        found.handle = handle;
+        found.path = ChunkSeq::new[u8]();
+        found.path.extend(in path);
+        return;
+    }
+    let reason = loader_reason();
+    if !found.tried.is_empty() {
+        found.tried.extend(in ATTEMPT_SEPARATOR.as_bytes());
+    }
+    found.tried.extend(in path);
+    found.tried.extend(in REASON_SEPARATOR.as_bytes());
+    found.tried.extend(in reason.as_slice());
+}
+
+fn library_slot(state: u64, index: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    record(state +% LIBRARIES, index, LIBRARY_WORDS)
+}
+
+fn opened_reply(state: u64, index: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    let slot = library_slot(state, index);
+    let path = bytes_at(word_at(slot +% LIBRARY_PATH), word_at(slot +% LIBRARY_PATH_LENGTH));
+    let mut reply = success();
+    push_u32(inout reply, wrapping_u32(index));
+    push_bytes(inout reply, in path.as_slice());
+    reply
+}
+
+// The index of the library opened under `name`, or how many there are.
+fn known_library(state: u64, in name: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let count = list_length(state +% LIBRARIES);
+    for i in 0..count {
+        let slot = library_slot(state, i);
+        let known = bytes_at(word_at(slot +% LIBRARY_NAME), word_at(slot +% LIBRARY_NAME_LENGTH));
+        if known.as_slice().eq(in name) {
+            return i;
+        }
+    }
+    count
+}
+
+fn add_library(state: u64, in name: Slice[u8], handle: u64, in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let name_copy = copied(in name);
+    let path_copy = copied(in path);
+    let slot = append_record(state +% LIBRARIES, LIBRARY_WORDS);
+    if name_copy == 0 || path_copy == 0 || slot == 0 {
+        return failure(STATUS_INVALID, NO_MEMORY);
+    }
+    write_word(slot +% LIBRARY_NAME, name_copy);
+    write_word(slot +% LIBRARY_NAME_LENGTH, name.len());
+    write_word(slot +% LIBRARY_HANDLE, handle);
+    write_word(slot +% LIBRARY_PATH, path_copy);
+    write_word(slot +% LIBRARY_PATH_LENGTH, path.len());
+    opened_reply(state, list_length(state +% LIBRARIES) -% 1)
+}
+
+fn open(state: u64, in data: Slice[u8], inout reader: Reader) -> ChunkSeq[u8]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let name_span = take_bytes(in data, inout reader, MAX_NAME_BYTES);
+    if reader.failed || !is_text(in data[name_span.start..name_span.start +% name_span.length]) {
+        return undecoded();
+    }
+    let count = widen_u64(take_u32(in data, inout reader));
+    if reader.failed || count > MAX_SEARCH_DIRS {
+        return undecoded();
+    }
+    let dirs_at = reader.at;
+    for _ in 0..count {
+        let span = take_bytes(in data, inout reader, MAX_NAME_BYTES);
+        if reader.failed || !is_text(in data[span.start..span.start +% span.length]) {
+            return undecoded();
+        }
+    }
+    if !finished(in data, in reader) {
+        return undecoded();
+    }
+    let name_end = name_span.start +% name_span.length;
+    let index = known_library(state, in data[name_span.start..name_end]);
+    if index < list_length(state +% LIBRARIES) {
+        return opened_reply(state, index);
+    }
+    if linked_already(in data[name_span.start..name_end]) {
+        let empty = ChunkSeq::new[u8]();
+        return add_library(
+            state,
+            in data[name_span.start..name_end],
+            ForeignNative::RTLD_DEFAULT,
+            in empty.as_slice(),
+        );
+    }
+    let file = library_file(in data[name_span.start..name_end]);
+    let mut found = Opened {
+        handle: 0,
+        path: ChunkSeq::new[u8](),
+        tried: ChunkSeq::new[u8](),
+    };
+    let mut dirs = Reader { at: dirs_at, failed: false };
+    for _ in 0..count {
+        let span = take_bytes(in data, inout dirs, MAX_NAME_BYTES);
+        let directory = host_directory(state, in data[span.start..span.start +% span.length]);
+        // A directory the guest cannot see is not searched.
+        if !directory.is_empty() && found.handle == 0 {
+            let mut candidate = ChunkSeq::new[u8]();
+            candidate.extend(in directory.as_slice());
+            candidate.push(SLASH);
+            candidate.extend(in file.as_slice());
+            try_open(inout found, in candidate.as_slice());
+        }
+    }
+    if found.handle == 0 {
+        try_open(inout found, in file.as_slice());
+    }
+    if found.handle == 0 {
+        return failure_bytes(STATUS_NOT_FOUND, in found.tried.as_slice());
+    }
+    add_library(state, in data[name_span.start..name_end], found.handle, in found.path.as_slice())
+}
+
+// The index of the symbol at `address`, added when it is new, or `None` when C
+// has no memory.
+fn symbol_index(state: u64, address: u64) -> Option[u64]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let list = state +% SYMBOLS;
+    for i in 0..list_length(list) {
+        if word_at(record(list, i, SYMBOL_WORDS)) == address {
+            return Option::Some(i);
+        }
+    }
+    let slot = append_record(list, SYMBOL_WORDS);
+    if slot == 0 {
+        return Option::None;
+    }
+    write_word(slot, address);
+    Option::Some(list_length(list) -% 1)
+}
+
+// Records that `name` resolves to `address`. False when it resolved to another
+// address before.
+fn agrees(state: u64, in name: Slice[u8], address: u64) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let list = state +% BOUND;
+    for i in 0..list_length(list) {
+        let slot = record(list, i, BOUND_WORDS);
+        let known = bytes_at(word_at(slot +% BOUND_NAME), word_at(slot +% BOUND_NAME_LENGTH));
+        if known.as_slice().eq(in name) {
+            return word_at(slot +% BOUND_ADDRESS) == address;
+        }
+    }
+    let name_copy = copied(in name);
+    let slot = append_record(list, BOUND_WORDS);
+    if name_copy != 0 && slot != 0 {
+        write_word(slot +% BOUND_NAME, name_copy);
+        write_word(slot +% BOUND_NAME_LENGTH, name.len());
+        write_word(slot +% BOUND_ADDRESS, address);
+    }
+    true
+}
+
+fn bind(state: u64, in data: Slice[u8], inout reader: Reader) -> ChunkSeq[u8]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let library = widen_u64(take_u32(in data, inout reader));
+    let check = take_u8(in data, inout reader) != 0;
+    let span = take_bytes(in data, inout reader, MAX_NAME_BYTES);
+    if reader.failed {
+        return undecoded();
+    }
+    if library >= list_length(state +% LIBRARIES) {
+        return failure(STATUS_UNKNOWN_HANDLE, UNKNOWN_LIBRARY);
+    }
+    let end = span.start +% span.length;
+    if holds_nul(in data[span.start..end]) {
+        return undecoded();
+    }
+    let name = copied(in data[span.start..end]);
+    if name == 0 {
+        return failure(STATUS_INVALID, NO_MEMORY);
+    }
+    let handle = word_at(library_slot(state, library) +% LIBRARY_HANDLE);
+    let address = ForeignNative::dlsym(handle, name);
+    release(name);
+    if address == 0 {
+        return failure(STATUS_NOT_FOUND, MISSING_SYMBOL);
+    }
+    if check && !agrees(state, in data[span.start..end], address) {
+        let mut message = text(in CONFLICT_PREFIX);
+        message.extend(in data[span.start..end]);
+        message.extend(in CONFLICT_SUFFIX.as_bytes());
+        return failure_bytes(STATUS_CONFLICT, in message.as_slice());
+    }
+    let added = set_add(state +% ISSUED, address);
+    match symbol_index(state, address) {
+        Option::Some(index) => {
+            if !added {
+                return failure(STATUS_INVALID, NO_MEMORY);
+            }
+            let mut reply = success();
+            push_u32(inout reply, wrapping_u32(index));
+            reply
+        },
+        Option::None => failure(STATUS_INVALID, NO_MEMORY),
+    }
+}
+
+// Calls the C function at `address` with `words` as its integer arguments, at
+// most `MAX_WORDS` of them.
+fn call_words(address: u64, in words: Slice[u64]) -> u64 eff [Ffi[ForeignNative]] {
+    let a = words.try_get(0).unwrap_or(0);
+    let b = words.try_get(1).unwrap_or(0);
+    let c = words.try_get(2).unwrap_or(0);
+    let d = words.try_get(3).unwrap_or(0);
+    let e = words.try_get(4).unwrap_or(0);
+    let f = words.try_get(5).unwrap_or(0);
+    let g = words.try_get(6).unwrap_or(0);
+    let h = words.try_get(7).unwrap_or(0);
+    let i = words.try_get(8).unwrap_or(0);
+    let j = words.try_get(9).unwrap_or(0);
+    match words.len() {
+        0 => match ForeignNative::as_call0(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call0(found),
+            Option::None => 0,
+        },
+        1 => match ForeignNative::as_call1(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call1(found, a),
+            Option::None => 0,
+        },
+        2 => match ForeignNative::as_call2(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call2(found, a, b),
+            Option::None => 0,
+        },
+        3 => match ForeignNative::as_call3(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call3(found, a, b, c),
+            Option::None => 0,
+        },
+        4 => match ForeignNative::as_call4(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call4(found, a, b, c, d),
+            Option::None => 0,
+        },
+        5 => match ForeignNative::as_call5(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call5(found, a, b, c, d, e),
+            Option::None => 0,
+        },
+        6 => match ForeignNative::as_call6(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call6(found, a, b, c, d, e, f),
+            Option::None => 0,
+        },
+        7 => match ForeignNative::as_call7(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call7(found, a, b, c, d, e, f, g),
+            Option::None => 0,
+        },
+        8 => match ForeignNative::as_call8(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call8(found, a, b, c, d, e, f, g, h),
+            Option::None => 0,
+        },
+        9 => match ForeignNative::as_call9(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call9(found, a, b, c, d, e, f, g, h, i),
+            Option::None => 0,
+        },
+        _ => match ForeignNative::as_call10(address, address, 0) {
+            Option::Some(found) => ForeignNative::Call10(found, a, b, c, d, e, f, g, h, i, j),
+            Option::None => 0,
+        },
+    }
+}
+
+// The native copies of a call's buffers: what C receives for each, and every
+// block to release.
+struct Buffers {
+    addresses: ChunkSeq[u64],
+    held: ChunkSeq[u64],
+    blocks: ChunkSeq[u64],
+}
+
+fn release_all(in buffers: Buffers) eff [Ffi[WasmtimeMemory]] {
+    for i in 0..buffers.blocks.len() {
+        release(buffers.blocks.try_get(i).unwrap_or(0));
+    }
+}
+
+// The pointer array of the string list at `base`: one pointer per
+// NUL-terminated string of `data` less its extra final NUL, then a null
+// pointer. 0 for a list without that NUL, or when C has no memory.
+fn string_pointers(base: u64, in data: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    if data.is_empty() {
+        return 0;
+    }
+    let body = data.len() -% 1;
+    let mut count: u64 = 1;
+    let mut start = true;
+    for i in 0..body {
+        if start {
+            count = count +% 1;
+        }
+        start = data.try_get(i) == Option::Some(NUL);
+    }
+    let array = allocate(count, POINTER_BYTES);
+    if array == 0 {
+        return 0;
+    }
+    let mut at = array;
+    start = true;
+    for i in 0..body {
+        if start {
+            write_word(at, base +% i);
+            at = at +% POINTER_BYTES;
+        }
+        start = data.try_get(i) == Option::Some(NUL);
+    }
+    array
+}
+
+// Copies the buffer `data` into C memory. False when C has no memory.
+fn add_buffer(inout buffers: Buffers, flags: u8, in data: Slice[u8]) -> bool
+    eff [Ffi[WasmtimeMemory]] {
+    let address = copied(in data);
+    if address == 0 {
+        return false;
+    }
+    buffers.blocks.push(address);
+    buffers.held.push(address);
+    if (flags & BUFFER_STRING_LIST) != 0 {
+        let array = string_pointers(address, in data);
+        if array == 0 {
+            return false;
+        }
+        buffers.blocks.push(array);
+        buffers.addresses.push(array);
+    } else {
+        buffers.addresses.push(address);
+    }
+    true
+}
+
+// The bytes of the `u16` array at the even, nonzero `address`, up to its zero
+// unit.
+fn wide_string(address: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut at = address;
+    loop {
+        let low = byte_at(at);
+        let high = byte_at(at +% 1);
+        if low == 0 && high == 0 {
+            break;
+        }
+        bytes.push(low);
+        bytes.push(high);
+        at = at +% UTF16_UNIT_BYTES;
+    }
+    bytes
+}
+
+// The text a result of kind `result` carries after the reply's buffers.
+fn push_text(inout reply: ChunkSeq[u8], result: u8, raw: u64) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    // A null string result has no text.
+    if result == RESULT_WORD || raw == 0 {
+        reply.push(0);
+        return true;
+    }
+    if result == RESULT_CWSTR && (raw & 1) != 0 {
+        return false;
+    }
+    let found = if result == RESULT_CSTR {
+        c_string(raw)
+    } else {
+        wide_string(raw)
+    };
+    reply.push(1);
+    push_bytes(inout reply, in found.as_slice());
+    true
+}
+
+fn errno_word() -> u32 eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let bytes = bytes_at(ForeignNative::errno_address(), U32_BYTES);
+    bytes.as_slice().try_read_u32_le(0).unwrap_or(0)
+}
+
+fn clear_errno() eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let address = ForeignNative::errno_address();
+    for i in 0..U32_BYTES {
+        write_byte(address +% i, 0);
+    }
+}
+
+// Appends the count of the buffers the call may have written, then each one's
+// index and bytes. The frame's buffers start at `buffers_at`.
+fn push_written(
+    inout reply: ChunkSeq[u8],
+    in data: Slice[u8],
+    buffers_at: u64,
+    buffer_count: u64,
+    in buffers: Buffers,
+) eff [Ffi[WasmtimeMemory]] {
+    let mut counting = Reader { at: buffers_at, failed: false };
+    let mut written: u32 = 0;
+    for _ in 0..buffer_count {
+        let flags = take_u8(in data, inout counting);
+        let span = take_bytes(in data, inout counting, MAX_BUFFER_BYTES);
+        if (flags & BUFFER_WRITTEN) != 0 && span.length != 0 {
+            written = written +% 1;
+        }
+    }
+    push_u32(inout reply, written);
+    let mut again = Reader { at: buffers_at, failed: false };
+    for i in 0..buffer_count {
+        let flags = take_u8(in data, inout again);
+        let span = take_bytes(in data, inout again, MAX_BUFFER_BYTES);
+        if (flags & BUFFER_WRITTEN) != 0 && span.length != 0 {
+            let bytes = bytes_at(buffers.held.try_get(i).unwrap_or(0), span.length);
+            push_u32(inout reply, wrapping_u32(i));
+            push_bytes(inout reply, in bytes.as_slice());
+        }
+    }
+}
+
+// Calls `callee` with the frame's words and buffers, which `reader` is past,
+// and answers the reply. `words_at` and `buffers_at` are where each list is in
+// the frame.
+fn run_call(
+    state: u64,
+    callee: u64,
+    in data: Slice[u8],
+    words_at: u64,
+    word_count: u64,
+    buffers_at: u64,
+    buffer_count: u64,
+    result: u8,
+) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let mut buffers = Buffers {
+        addresses: ChunkSeq::new[u64](),
+        held: ChunkSeq::new[u64](),
+        blocks: ChunkSeq::new[u64](),
+    };
+    let mut specs = Reader { at: buffers_at, failed: false };
+    for _ in 0..buffer_count {
+        let flags = take_u8(in data, inout specs);
+        let span = take_bytes(in data, inout specs, MAX_BUFFER_BYTES);
+        if !add_buffer(inout buffers, flags, in data[span.start..span.start +% span.length]) {
+            release_all(in buffers);
+            return failure(STATUS_INVALID, NO_MEMORY);
+        }
+    }
+    // `MAX_WORDS` of them.
+    let mut arguments: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut words = Reader { at: words_at, failed: false };
+    for i in 0..word_count {
+        let value = take_u64(in data, inout words);
+        let buffer = take_u32(in data, inout words);
+        if buffer == NO_BUFFER {
+            arguments[i] = value;
+        } else if widen_u64(buffer) < buffers.addresses.len() {
+            arguments[i] = buffers.addresses.try_get(widen_u64(buffer)).unwrap_or(0);
+        } else {
+            release_all(in buffers);
+            return undecoded();
+        }
+    }
+    clear_errno();
+    let raw = call_words(callee, in arguments[0..word_count]);
+    let os_error = errno_word();
+    let added = set_add(state +% ISSUED, raw);
+    let mut reply = success();
+    push_u64(inout reply, raw);
+    push_u32(inout reply, os_error);
+    push_written(inout reply, in data, buffers_at, buffer_count, in buffers);
+    // The text is read before the buffers are freed: it may point into one.
+    let told = push_text(inout reply, result, raw);
+    release_all(in buffers);
+    if !told {
+        return failure(STATUS_NOT_FOUND, BAD_WIDE_ADDRESS);
+    }
+    if !added {
+        return failure(STATUS_INVALID, NO_MEMORY);
+    }
+    reply
+}
+
+fn call(state: u64, in data: Slice[u8], inout reader: Reader) -> ChunkSeq[u8]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let kind = take_u8(in data, inout reader);
+    let target = take_u64(in data, inout reader);
+    let word_count = widen_u64(take_u32(in data, inout reader));
+    if reader.failed || word_count > MAX_WORDS {
+        return undecoded();
+    }
+    let words_at = reader.at;
+    for _ in 0..word_count {
+        let _ = take_u64(in data, inout reader);
+        let _ = take_u32(in data, inout reader);
+    }
+    let buffer_count = widen_u64(take_u32(in data, inout reader));
+    if reader.failed || buffer_count > MAX_BUFFERS {
+        return undecoded();
+    }
+    let buffers_at = reader.at;
+    for _ in 0..buffer_count {
+        let _ = take_u8(in data, inout reader);
+        let _ = take_bytes(in data, inout reader, MAX_BUFFER_BYTES);
+    }
+    let result = take_u8(in data, inout reader);
+    if reader.failed || result > RESULT_CWSTR || !finished(in data, in reader) {
+        return undecoded();
+    }
+    let mut callee: u64 = 0;
+    if kind == TARGET_SYMBOL {
+        let list = state +% SYMBOLS;
+        if target >= list_length(list) {
+            return failure(STATUS_UNKNOWN_HANDLE, UNKNOWN_SYMBOL);
+        }
+        callee = word_at(record(list, target, SYMBOL_WORDS));
+    } else if kind == TARGET_ADDRESS {
+        if !set_holds(state +% ISSUED, target) {
+            return failure(STATUS_DENIED, NOT_ISSUED);
+        }
+        callee = target;
+    } else {
+        return undecoded();
+    }
+    run_call(state, callee, in data, words_at, word_count, buffers_at, buffer_count, result)
+}
+
+// Points standard output back where it was.
+fn restore_stdout(state: u64) eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let saved = word_at(state +% ASIDE);
+    if saved != 0 {
+        let descriptor = wrapping_i32(saved -% 1);
+        let _ = ForeignNative::dup2(descriptor, STDOUT_FD);
+        let _ = ForeignNative::close(descriptor);
+        write_word(state +% ASIDE, 0);
+    }
+}
+
+fn stdout_aside(state: u64, in data: Slice[u8], inout reader: Reader) -> ChunkSeq[u8]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let on = take_u8(in data, inout reader) != 0;
+    if reader.failed {
+        return undecoded();
+    }
+    let _ = ForeignNative::fflush(ALL_STREAMS);
+    if on && word_at(state +% ASIDE) == 0 {
+        let saved = ForeignNative::dup(STDOUT_FD);
+        if saved >= 0 {
+            let _ = ForeignNative::dup2(STDERR_FD, STDOUT_FD);
+            write_word(state +% ASIDE, wrapping_u64(widen_i64(saved)) +% 1);
+        }
+    } else if !on {
+        restore_stdout(state);
+    }
+    success()
+}
+
+// Writes what C still buffers and gives standard output back: the guest has
+// ended.
+pub fn finish_foreign(state: u64) eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let _ = ForeignNative::fflush(ALL_STREAMS);
+    restore_stdout(state);
+}
+
+fn is_replay(in request: Slice[u8]) -> bool {
+    request.try_read_u32_le(0) == Option::Some(OP_REPLAY)
+}
+
+// The reply to one request.
+fn answer(state: u64, in data: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let mut reader = Reader { at: 0, failed: false };
+    let op = take_u32(in data, inout reader);
+    if reader.failed {
+        return failure(STATUS_INVALID, MALFORMED);
+    }
+    let allowed = word_at(state +% ALLOWED) != 0;
+    if op == OP_HELLO {
+        let mut reply = success();
+        push_u32(inout reply, PROTOCOL_VERSION);
+        reply.push(if allowed { 1 } else { 0 });
+        return reply;
+    }
+    if !allowed {
+        return failure(STATUS_DENIED, NOT_ALLOWED);
+    }
+    if op == OP_REPLAY {
+        return bytes_at(word_at(state +% LAST), word_at(state +% LAST_LENGTH));
+    }
+    let reply = if op == OP_OPEN {
+        open(state, in data, inout reader)
+    } else if op == OP_BIND {
+        bind(state, in data, inout reader)
+    } else if op == OP_CALL {
+        call(state, in data, inout reader)
+    } else if op == OP_STDOUT_ASIDE {
+        stdout_aside(state, in data, inout reader)
+    } else {
+        undecoded()
+    };
+    if reply.is_empty() || !finished(in data, in reader) {
+        return failure(STATUS_INVALID, MALFORMED);
+    }
+    reply
+}
+
+// Keeps a copy of `bytes` in the state words at `at` and `length_at`.
+fn keep(state: u64, at: u64, length_at: u64, in bytes: Slice[u8]) eff [Ffi[WasmtimeMemory]] {
+    release(word_at(state +% at));
+    let address = copied(in bytes);
+    write_word(state +% at, address);
+    write_word(state +% length_at, if address == 0 { 0 } else { bytes.len() });
+}
+
+// `exchange`: answers the request frame in the list at `args` and leaves the
+// reply pending; the result is its length.
+pub fn exchange_call(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let length = length_of(args);
+    let mut request = ChunkSeq::new[u8]();
+    // A request over the limit is not read: it is malformed.
+    if length <= MAX_REQUEST_BYTES {
+        request.reserve(length);
+        for i in 0..length {
+            request.push(wrapping_u8(scalar_of(element_of(args, i))));
+        }
+    }
+    let reply = answer(data, in request.as_slice());
+    if !is_replay(in request.as_slice()) {
+        keep(data, LAST, LAST_LENGTH, in reply.as_slice());
+    }
+    keep(data, PENDING, PENDING_LENGTH, in reply.as_slice());
+    write_word(data +% CURSOR, 0);
+    set_scalar(results, in ValueKind::U32, word_at(data +% PENDING_LENGTH));
+    0
+}
+
+// `next`: the next eight bytes of the pending reply, little-endian, zero padded
+// past its end.
+pub fn next_call(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let length = word_at(data +% PENDING_LENGTH);
+    let cursor = word_at(data +% CURSOR);
+    let pending = word_at(data +% PENDING);
+    let mut word: u64 = 0;
+    let mut at = cursor;
+    for i in 0..U64_BYTES {
+        if at < length {
+            let shift = wrapping_u32(i *% BYTE_BITS);
+            word = word | wrapping_shl_u64(widen_u64(byte_at(pending +% at)), shift);
+            at = at +% 1;
+        }
+    }
+    write_word(data +% CURSOR, at);
+    set_scalar(results, in ValueKind::U64, word);
+    0
+}

@@ -46,6 +46,10 @@ const ORDER_SEQCST: u32 = 4;
 // The symbols the rules compare against, interned once.
 pub struct Syms {
     atomic: u32,
+    atomic_box: u32,
+    take: u32,
+    swap: u32,
+    is_some: u32,
     memory_order: u32,
     parallel_for: u32,
     cell: u32,
@@ -94,6 +98,10 @@ pub fn syms_new(inout names: Names) -> Syms {
     orders.push(intern(inout names, "MemoryOrder::SeqCst"));
     Syms {
         atomic: intern(inout names, "Atomic"),
+        atomic_box: intern(inout names, "AtomicBox"),
+        take: intern(inout names, "take"),
+        swap: intern(inout names, "swap"),
+        is_some: intern(inout names, "is_some"),
         memory_order: intern(inout names, "MemoryOrder"),
         parallel_for: intern(inout names, "parallel_for"),
         cell: intern(inout names, "cell"),
@@ -260,6 +268,72 @@ pub struct Atomics {
     workers: bool,
 }
 
+// The order argument of an `AtomicBox` operation (§14.4), its last: a literal
+// `MemoryOrder`, never `Release` for `take` nor `Release` or `AcqRel` for
+// `is_some`, which only read the cell or take from it.
+fn check_atomic_box(
+    inout output: ChunkSeq[u8],
+    in types: Types,
+    in names: Names,
+    in world: World,
+    in exprs: Exprs,
+    in syms: Syms,
+    expr: u32,
+) {
+    let row = exprs.row(expr);
+    if row.kind != E_CALL {
+        return;
+    }
+    let callee = exprs.kid(expr, 0);
+    let callee_row = exprs.row(callee);
+    let mut method = NONE32;
+    if callee_row.kind == E_FIELD {
+        let receiver = ty_of(in world, in exprs, exprs.kid(callee, 0));
+        if receiver != NONE32 {
+            let node = types.node(receiver);
+            if node.kind == TyKind::Named && node.name == syms.atomic_box && node.n == 1 {
+                method = callee_row.name;
+            }
+        }
+    } else if callee_row.kind == E_NAME
+        && names.has_prefix(callee_row.name, in "AtomicBox::".as_bytes())
+    {
+        method = strip(in names, callee_row.name, "AtomicBox::");
+    }
+    if method != syms.take && method != syms.swap && method != syms.is_some {
+        return;
+    }
+    let last = exprs.kid_count(expr) -% 1;
+    if last == 0 {
+        return;
+    }
+    let arg = exprs.kid(expr, last);
+    let arg_row = exprs.row(arg);
+    let order = order_name(in syms, in exprs, arg);
+    if order == NONE32 {
+        open(inout output, "E0820", arg_row.start, arg_row.end);
+        put(inout output, "the memory order of '");
+        names.write(method, inout output);
+        put(inout output, "' must be a literal 'MemoryOrder'");
+        help(
+            inout output,
+            "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`",
+        );
+        return;
+    }
+    let refused = (method == syms.take && order == ORDER_RELEASE)
+        || (method == syms.is_some && (order == ORDER_RELEASE || order == ORDER_ACQREL));
+    if refused {
+        open(inout output, "E0820", arg_row.start, arg_row.end);
+        put(inout output, "'");
+        names.write(method, inout output);
+        put(inout output, "' cannot use 'MemoryOrder::");
+        put(inout output, order_text(order));
+        put(inout output, "'");
+        output.push(10);
+    }
+}
+
 // `check_expr`: the rules of one expression of a body.
 fn check_expr(
     inout output: ChunkSeq[u8],
@@ -280,6 +354,7 @@ fn check_expr(
     if row.kind != E_CALL {
         return;
     }
+    check_atomic_box(inout output, in types, in names, in world, in exprs, in atomics.syms, expr);
     let callee = exprs.kid(expr, 0);
     let callee_row = exprs.row(callee);
     let arg_count = exprs.kid_count(expr) -% 1;

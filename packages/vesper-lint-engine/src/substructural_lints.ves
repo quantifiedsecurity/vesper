@@ -9,6 +9,7 @@ use @vesper/ast::{
     ItemNode,
     ParamNode,
     StmtNode,
+    TypeNode,
     expr_at,
     list_at,
     list_len,
@@ -23,6 +24,7 @@ use @vesper/ast::{
     EX_LITERAL,
     EX_NAME,
     LIT_INT,
+    TYPE_FUNCTION,
 };
 use @vesper-std/arena::idx_from_raw;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
@@ -371,6 +373,26 @@ fn inout_modes(
     append_inout_modes(in ast, in result, in sorted, source_len, inout found);
 }
 
+// Whether the parameter of `f` declared at `start` is a callback lent `inout`
+// (§4.2): the body only calls or lends it, and `in` would stop the closure
+// passed for it from writing its captures.
+fn lent_callback_param(in ast: Ast, f: FnNode, start: u64) -> bool {
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(param) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            if widen_u64(param.start) != start || param.projections != 0 {
+                continue;
+            }
+            return match ast.types.get(idx_from_raw[TypeNode](param.ty)) {
+                Option::Some(ty) => ty.kind == TYPE_FUNCTION && wrapping_u8(ty.d) != TyMode::Copy,
+                Option::None => false,
+            };
+        }
+    }
+    false
+}
+
 pub fn append_inout_modes(
     in ast: Ast,
     in result: ChunkSeq[u64],
@@ -386,16 +408,13 @@ pub fn append_inout_modes(
         let fi = result.try_get(at).unwrap_or(NO_ROW);
         let start = result.try_get(at +% MODE_START).unwrap_or(0);
         let end = result.try_get(at +% MODE_END).unwrap_or(0);
-        if fi < sorted.len()
-            && start < end
-            && end <= source_len
-            && !lends_exclusive_view(
-                in ast,
-                lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none())),
-                start,
-            )
-        {
-            finding(inout found, MODE, fi, start, end, MODE_INOUT);
+        if fi < sorted.len() && start < end && end <= source_len {
+            let node = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+            if !lends_exclusive_view(in ast, node, start)
+                && !lent_callback_param(in ast, node, start)
+            {
+                finding(inout found, MODE, fi, start, end, MODE_INOUT);
+            }
         }
         let n = result.try_get(at +% MODE_MESSAGE_LEN).unwrap_or(0);
         let packed = (n +% (BYTES_PER_WORD -% 1)) / BYTES_PER_WORD;

@@ -1,4 +1,4 @@
-// B+Tree over store pages (`store/btree.rs`): internal nodes route by key,
+// B+Tree over store pages: internal nodes route by key,
 // PAX leaves hold the entries and are chained left to right through the
 // header's right-sibling field. Splits propagate to the root. After a removal
 // an underfull leaf merges with its neighbour under the same parent when the
@@ -10,7 +10,7 @@
 // this code never sees a concurrent change. Paths are flat words: the page id
 // and the child index taken, for each internal node from the root down.
 use self::page_format::{BYTE_MASK, KEY_WORDS, KIND_INTERNAL, KIND_LEAF, MAX_DEPTH};
-use self::{Fault, Key, Pager, TreeCfg, TreeError, TreeShape};
+use self::{Fault, Key, PAGE_SIZE, PageMap, Pages, TreeCfg, TreeError, TreeShape, Why};
 use self::entries::{Entries, entries_len, entries_new, key_at, push_entry, var_bytes_at, word};
 use self::leaf::split_candidates;
 use self::pages::{
@@ -72,31 +72,8 @@ const BIT_MASK: u64 = 63;
 const LINK_PAIR: u64 = 2;
 const NO_LEVEL: u64 = 0;
 
-const TOO_DEEP: Str = "B+Tree: too deep";
-const CHILD_LEVEL: Str = "B+Tree: child level";
-const UNEXPECTED_KIND: Str = "B+Tree: unexpected page kind";
-const SCHEMA_DIFFERS: Str = "B+Tree: leaf schema differs from its table";
-const DUPLICATE: Str = "B+Tree: duplicate row version";
-const SPLIT_DOES_NOT_FIT: Str = "B+Tree: split halves do not fit";
-const EMPTY_LEAF_DOES_NOT_FIT: Str = "B+Tree: empty leaf does not fit";
-const LEAF_WITHOUT_PARENT: Str = "B+Tree: leaf without parent";
-const SIBLING_LINK: Str = "B+Tree: right-sibling link differs from the parent";
-const MERGED_DOES_NOT_FIT: Str = "B+Tree: merged leaf does not fit";
-const REBALANCED_DOES_NOT_FIT: Str = "B+Tree: rebalanced leaves do not fit";
-const EMPTY_ROOT_DOES_NOT_FIT: Str = "B+Tree: empty root leaf does not fit";
-const NEIGHBOUR_LEVEL: Str = "B+Tree: internal neighbour level";
-const CHAIN_ORDER: Str = "B+Tree: right-sibling chain differs from key order";
-const LAST_SIBLING: Str = "B+Tree: last leaf has a right sibling";
-const SEPARATOR_RANGE: Str = "B+Tree: separator outside its range";
-const CYCLE_OR_DEEP: Str = "B+Tree: cycle or too deep";
-const LEAF_SCHEMA: Str = "B+Tree: leaf schema";
-const KEY_RANGE: Str = "B+Tree: key outside its separators";
-const LEAF_DEPTHS: Str = "B+Tree: leaves at different depths";
-const EMPTY_NON_ROOT: Str = "B+Tree: empty non-root leaf";
-const TOO_LARGE_TO_SPLIT: Str = "row versions too large to split a leaf";
-
-fn tree_corrupt(what: Str) -> TreeError {
-    corrupt(what)
+fn tree_corrupt(why: Why) -> TreeError {
+    corrupt(why)
 }
 
 fn tags_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -113,51 +90,57 @@ fn tags_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // ---- small page reads ------------------------------------------------------
 
-fn count_of[P: Pager](in p: P, id: u64) -> Result[u64, TreeError] {
-    let b = p.page(id)?;
+fn count_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(count(in b))
 }
 
-fn kind_of[P: Pager](in p: P, id: u64) -> Result[u64, TreeError] {
-    let b = p.page(id)?;
+fn kind_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(kind(in b))
 }
 
-fn level_of[P: Pager](in p: P, id: u64) -> Result[u64, TreeError] {
-    let b = p.page(id)?;
+fn level_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(level(in b))
 }
 
-fn sibling_of[P: Pager](in p: P, id: u64) -> Result[u64, TreeError] {
-    let b = p.page(id)?;
+fn sibling_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(sibling(in b))
 }
 
-fn key_of[P: Pager](in p: P, id: u64, i: u64) -> Result[Key, TreeError] {
-    let b = p.page(id)?;
+fn key_of[M: PageMap](in p: Pages[M], id: u64, i: u64) -> Result[Key, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(internal_key(in b, i))
 }
 
-fn child_of[P: Pager](in p: P, id: u64, i: u64) -> Result[u64, TreeError] {
-    let b = p.page(id)?;
+fn child_of[M: PageMap](in p: Pages[M], id: u64, i: u64) -> Result[u64, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(internal_child(in b, i))
 }
 
-fn set_sibling_of[P: Pager](inout p: P, id: u64, to: u64) -> Result[bool, TreeError] {
-    let mut b = p.page_mut(id)?;
-    set_sibling(inout b, to);
+fn set_sibling_of[M: PageMap](inout p: Pages[M], id: u64, to: u64) -> Result[bool, TreeError] {
+    let off = p.map.find_mut(inout p.frames, id)?;
+    set_sibling(inout p.frames[off..off +% PAGE_SIZE], to);
     Result::Ok(true)
 }
 
-fn set_key_of[P: Pager](inout p: P, id: u64, i: u64, key: Key) -> Result[bool, TreeError] {
-    let mut b = p.page_mut(id)?;
-    internal_set_key(inout b, i, key);
+fn set_key_of[M: PageMap](inout p: Pages[M], id: u64, i: u64, key: Key) -> Result[bool, TreeError] {
+    let off = p.map.find_mut(inout p.frames, id)?;
+    internal_set_key(inout p.frames[off..off +% PAGE_SIZE], i, key);
     Result::Ok(true)
 }
 
-fn remove_child_of[P: Pager](inout p: P, id: u64, i: u64) -> Result[bool, TreeError] {
-    let mut b = p.page_mut(id)?;
-    internal_remove(inout b, i);
+fn remove_child_of[M: PageMap](inout p: Pages[M], id: u64, i: u64) -> Result[bool, TreeError] {
+    let off = p.map.find_mut(inout p.frames, id)?;
+    internal_remove(inout p.frames[off..off +% PAGE_SIZE], i);
     Result::Ok(true)
 }
 
@@ -174,8 +157,8 @@ fn path_len(in path: Slice[u64]) -> u64 {
 }
 
 // Builds page `id` as a leaf of entries `lo..hi` of `e`.
-fn build_leaf_at[P: Pager](
-    inout p: P,
+fn build_leaf_at[M: PageMap](
+    inout p: Pages[M],
     id: u64,
     in tags: Slice[u8],
     in e: Entries,
@@ -183,16 +166,28 @@ fn build_leaf_at[P: Pager](
     hi: u64,
     max_entries: u64,
 ) -> Result[bool, TreeError] {
-    let mut b = p.page_mut(id)?;
-    Result::Ok(leaf_build(inout b, id, in tags, in e, lo, hi, max_entries))
+    let off = p.map.find_mut(inout p.frames, id)?;
+    Result::Ok(leaf_build(
+        inout p.frames[off..off +% PAGE_SIZE],
+        id,
+        in tags,
+        in e,
+        lo,
+        hi,
+        max_entries,
+    ))
 }
 
 // Creates an empty leaf for a new table.
-pub fn new_leaf[P: Pager](inout p: P, in tags: Slice[u8], cfg: TreeCfg) -> Result[u64, TreeError] {
-    let id = p.alloc()?;
+pub fn new_leaf[M: PageMap](
+    inout p: Pages[M],
+    in tags: Slice[u8],
+    cfg: TreeCfg,
+) -> Result[u64, TreeError] {
+    let id = p.map.alloc(inout p.frames)?;
     let empty = entries_new(tags.len());
     if !build_leaf_at(inout p, id, in tags, in empty, 0, 0, cfg.leaf_max)? {
-        return Result::Err(tree_corrupt(EMPTY_LEAF_DOES_NOT_FIT));
+        return Result::Err(tree_corrupt(Why::EmptyLeafDoesNotFit));
     }
     Result::Ok(id)
 }
@@ -204,12 +199,13 @@ pub affine struct Descent {
     pub leaf: u64,
 }
 
-fn step_at[P: Pager](in p: P, id: u64, inout st: ChunkSeq[u64]) -> Result[u64, TreeError] {
-    let b = p.page(id)?;
+fn step_at[M: PageMap](in p: Pages[M], id: u64, inout st: ChunkSeq[u64]) -> Result[u64, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(descend_step(in b, inout st[0..ST_WORDS]))
 }
 
-fn descend[P: Pager](in p: P, root: u64, key: Key) -> Result[Descent, TreeError] {
+fn descend[M: PageMap](in p: Pages[M], root: u64, key: Key) -> Result[Descent, TreeError] {
     let mut path = ChunkSeq::new[u64]();
     let mut id = root;
     let mut st = ChunkSeq::new[u64]();
@@ -222,13 +218,13 @@ fn descend[P: Pager](in p: P, root: u64, key: Key) -> Result[Descent, TreeError]
             return Result::Ok(Descent { path, leaf: id });
         }
         if step == STEP_CHILD_LEVEL {
-            return Result::Err(tree_corrupt(CHILD_LEVEL));
+            return Result::Err(tree_corrupt(Why::ChildLevel));
         }
         if step == STEP_TOO_DEEP {
-            return Result::Err(tree_corrupt(TOO_DEEP));
+            return Result::Err(tree_corrupt(Why::TooDeep));
         }
         if step != STEP_DOWN {
-            return Result::Err(tree_corrupt(UNEXPECTED_KIND));
+            return Result::Err(tree_corrupt(Why::UnexpectedKind));
         }
         path.push(id);
         path.push(word(st.as_slice(), ST_INDEX));
@@ -259,8 +255,8 @@ fn with_inserted(in all: Entries, pos: u64, in e: Entries, at: u64) -> Entries {
     res
 }
 
-fn place[P: Pager](
-    inout p: P,
+fn place[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in tags: Slice[u8],
     leaf: u64,
@@ -268,14 +264,27 @@ fn place[P: Pager](
     at: u64,
     key: Key,
 ) -> Result[Placed, TreeError] {
-    let mut b = p.page_mut(leaf)?;
+    let off = p.map.find_mut(inout p.frames, leaf)?;
+    place_in(inout p.frames[off..off +% PAGE_SIZE], cfg, in tags, leaf, in e, at, key)
+}
+
+// `place` on the leaf's bytes `b`.
+fn place_in(
+    inout b: Slice[u8],
+    cfg: TreeCfg,
+    in tags: Slice[u8],
+    leaf: u64,
+    in e: Entries,
+    at: u64,
+    key: Key,
+) -> Result[Placed, TreeError] {
     let lay = layout_of(in b)?;
     if !tags_equal(in lay.tags.as_slice(), in tags) {
-        return Result::Err(tree_corrupt(SCHEMA_DIFFERS));
+        return Result::Err(tree_corrupt(Why::SchemaDiffers));
     }
     let found = leaf_search(in b, in lay, key);
     if search_found(found) {
-        return Result::Err(tree_corrupt(DUPLICATE));
+        return Result::Err(tree_corrupt(Why::Duplicate));
     }
     let pos = search_index(found);
     if count(in b) < cfg.leaf_max && leaf_insert(inout b, in lay, pos, in e, at) {
@@ -293,8 +302,8 @@ fn place[P: Pager](
 
 // Inserts entry `at` of `e` as a new version; returns the (possibly new)
 // root.
-pub fn insert[P: Pager](
-    inout p: P,
+pub fn insert[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in tags: Slice[u8],
     root: u64,
@@ -312,14 +321,14 @@ pub fn insert[P: Pager](
     let n = entries_len(in all);
     let k = split_leaf(in tags, in all, cfg.leaf_max)?;
     let next = sibling_of(in p, leaf)?;
-    let right_id = p.alloc()?;
+    let right_id = p.map.alloc(inout p.frames)?;
     let sep = key_at(in all, k);
     let right_ok = build_leaf_at(inout p, right_id, in tags, in all, k, n, cfg.leaf_max)?;
     if !right_ok {
-        return Result::Err(tree_corrupt(SPLIT_DOES_NOT_FIT));
+        return Result::Err(tree_corrupt(Why::SplitDoesNotFit));
     }
     if !build_leaf_at(inout p, leaf, in tags, in all, 0, k, cfg.leaf_max)? {
-        return Result::Err(tree_corrupt(SPLIT_DOES_NOT_FIT));
+        return Result::Err(tree_corrupt(Why::SplitDoesNotFit));
     }
     set_sibling_of(inout p, right_id, next)?;
     set_sibling_of(inout p, leaf, right_id)?;
@@ -341,7 +350,7 @@ fn split_leaf(in tags: Slice[u8], in all: Entries, leaf_max: u64) -> Result[u64,
             return Result::Ok(k);
         }
     }
-    Result::Err(TreeError { fault: Fault::TreeLimit, what: TOO_LARGE_TO_SPLIT })
+    Result::Err(TreeError { fault: Fault::TreeLimit, why: Why::TooLargeToSplit })
 }
 
 fn leaf_entry_sizes(in tags: Slice[u8], in all: Entries) -> ChunkSeq[u64] {
@@ -370,8 +379,8 @@ fn insert_separator(in parts: Parts, i: u64, sep: Key, right: u64) -> Parts {
     Parts { children, keys }
 }
 
-fn propagate[P: Pager](
-    inout p: P,
+fn propagate[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in path: Slice[u64],
     sep_in: Key,
@@ -397,17 +406,17 @@ fn propagate[P: Pager](
     }
     let lvl = level_of(in p, root)?;
     if tree_depth_exceeded(lvl +% 1) {
-        return Result::Err(tree_corrupt(TOO_DEEP));
+        return Result::Err(tree_corrupt(Why::TooDeep));
     }
-    let new_root = p.alloc()?;
+    let new_root = p.map.alloc(inout p.frames)?;
     let mut parts = Parts { children: ChunkSeq::new[u64](), keys: ChunkSeq::new[u64]() };
     parts.children.push(root);
     parts.children.push(right);
     parts.keys.push(sep.rowid);
     parts.keys.push(sep.inv_ts);
-    let mut b = p.page_mut(new_root)?;
+    let off = p.map.find_mut(inout p.frames, new_root)?;
     internal_build(
-        inout b,
+        inout p.frames[off..off +% PAGE_SIZE],
         new_root,
         lvl +% 1,
         in parts.children.as_slice(),
@@ -418,17 +427,17 @@ fn propagate[P: Pager](
 
 // Puts separator `sep` and child `right` into the node `pid` at `i` when it
 // has room.
-fn try_insert_separator[P: Pager](
-    inout p: P,
+fn try_insert_separator[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     pid: u64,
     i: u64,
     sep: Key,
     right: u64,
 ) -> Result[bool, TreeError] {
-    let mut b = p.page_mut(pid)?;
-    if count(in b) < cfg.fanout {
-        internal_insert(inout b, i, sep, right);
+    let off = p.map.find_mut(inout p.frames, pid)?;
+    if count(in p.frames[off..off +% PAGE_SIZE]) < cfg.fanout {
+        internal_insert(inout p.frames[off..off +% PAGE_SIZE], i, sep, right);
         return Result::Ok(true);
     }
     Result::Ok(false)
@@ -439,15 +448,16 @@ affine struct Split {
     right: u64,
 }
 
-fn parts_of[P: Pager](in p: P, id: u64) -> Result[Parts, TreeError] {
-    let b = p.page(id)?;
+fn parts_of[M: PageMap](in p: Pages[M], id: u64) -> Result[Parts, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(internal_parts(in b))
 }
 
 // Splits the full node `pid` after inserting `sep` and `right` at `i`; the
 // middle separator moves up.
-fn split_internal[P: Pager](
-    inout p: P,
+fn split_internal[M: PageMap](
+    inout p: Pages[M],
     pid: u64,
     i: u64,
     sep: Key,
@@ -458,7 +468,7 @@ fn split_internal[P: Pager](
     let Parts { children, keys } = insert_separator(in parts, i, sep, right);
     let nkeys = keys.len() / KEY_WORDS;
     let mid = nkeys / 2;
-    let rid = p.alloc()?;
+    let rid = p.map.alloc(inout p.frames)?;
     rebuild_internal(inout p, pid, lvl, in children.as_slice(), in keys.as_slice(), 0, mid)?;
     rebuild_internal(
         inout p,
@@ -474,8 +484,8 @@ fn split_internal[P: Pager](
 
 // Builds page `id` as an internal node of keys `lo..hi` and the children
 // `lo..=hi` of the given lists.
-fn rebuild_internal[P: Pager](
-    inout p: P,
+fn rebuild_internal[M: PageMap](
+    inout p: Pages[M],
     id: u64,
     lvl: u64,
     in children: Slice[u64],
@@ -483,9 +493,9 @@ fn rebuild_internal[P: Pager](
     lo: u64,
     hi: u64,
 ) -> Result[bool, TreeError] {
-    let mut b = p.page_mut(id)?;
+    let off = p.map.find_mut(inout p.frames, id)?;
     internal_build(
-        inout b,
+        inout p.frames[off..off +% PAGE_SIZE],
         id,
         lvl,
         in children[lo..hi +% 1],
@@ -506,16 +516,21 @@ copy struct Taken {
     left: u64,
 }
 
-fn take_from_leaf[P: Pager](
-    inout p: P,
+fn take_from_leaf[M: PageMap](
+    inout p: Pages[M],
     in tags: Slice[u8],
     leaf: u64,
     key: Key,
 ) -> Result[Taken, TreeError] {
-    let mut b = p.page_mut(leaf)?;
+    let off = p.map.find_mut(inout p.frames, leaf)?;
+    take_in(inout p.frames[off..off +% PAGE_SIZE], in tags, key)
+}
+
+// `take_from_leaf` on the leaf's bytes `b`.
+fn take_in(inout b: Slice[u8], in tags: Slice[u8], key: Key) -> Result[Taken, TreeError] {
     let lay = layout_of(in b)?;
     if !tags_equal(in lay.tags.as_slice(), in tags) {
-        return Result::Err(tree_corrupt(SCHEMA_DIFFERS));
+        return Result::Err(tree_corrupt(Why::SchemaDiffers));
     }
     let found = leaf_search(in b, in lay, key);
     if !search_found(found) {
@@ -528,8 +543,8 @@ fn take_from_leaf[P: Pager](
 // Removes one entry. Returns the (possibly new) root and whether the key
 // existed. An underfull non-root leaf then merges with or borrows from a
 // neighbour, and underfull internal nodes are fixed up to the root.
-pub fn remove[P: Pager](
-    inout p: P,
+pub fn remove[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in tags: Slice[u8],
     root: u64,
@@ -575,8 +590,8 @@ fn pair_of(i: u64, parent_keys: u64) -> (u64, u64) {
 
 // Merges or rebalances the underfull leaf `leaf` (with `n` entries) whose
 // parent path is `path`; returns the root.
-fn rebalance_leaf[P: Pager](
-    inout p: P,
+fn rebalance_leaf[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in tags: Slice[u8],
     root: u64,
@@ -586,7 +601,7 @@ fn rebalance_leaf[P: Pager](
 ) -> Result[u64, TreeError] {
     let depth = path_len(in path);
     if depth == 0 {
-        return Result::Err(tree_corrupt(LEAF_WITHOUT_PARENT));
+        return Result::Err(tree_corrupt(Why::LeafWithoutParent));
     }
     let pid = path_page(in path, depth -% 1);
     let i = path_index(in path, depth -% 1);
@@ -602,14 +617,14 @@ fn rebalance_leaf[P: Pager](
         if prev.some {
             set_sibling_of(inout p, prev.id, next)?;
         }
-        p.free(leaf)?;
+        p.map.free(leaf)?;
         return remove_child_up(inout p, cfg, in tags, root, in path);
     }
     let (li, ri) = pair_of(i, pc);
     let lid = child_of(in p, pid, li)?;
     let rid = child_of(in p, pid, ri)?;
     if sibling_of(in p, lid)? != rid {
-        return Result::Err(tree_corrupt(SIBLING_LINK));
+        return Result::Err(tree_corrupt(Why::SiblingLink));
     }
     let le = decode_entries(in p, lid)?;
     let re = decode_entries(in p, rid)?;
@@ -629,10 +644,10 @@ fn rebalance_leaf[P: Pager](
         // Merge the right leaf into the left one and unlink it.
         let next = sibling_of(in p, rid)?;
         if !build_leaf_at(inout p, lid, in tags, in all, 0, total, cfg.leaf_max)? {
-            return Result::Err(tree_corrupt(MERGED_DOES_NOT_FIT));
+            return Result::Err(tree_corrupt(Why::MergedDoesNotFit));
         }
         set_sibling_of(inout p, lid, next)?;
-        p.free(rid)?;
+        p.map.free(rid)?;
         remove_child_of(inout p, pid, ri)?;
         return fix_internal(inout p, cfg, root, in path, depth -% 1);
     }
@@ -643,25 +658,26 @@ fn rebalance_leaf[P: Pager](
     }
     let sep = key_at(in all, k);
     if !build_leaf_at(inout p, lid, in tags, in all, 0, k, cfg.leaf_max)? {
-        return Result::Err(tree_corrupt(REBALANCED_DOES_NOT_FIT));
+        return Result::Err(tree_corrupt(Why::RebalancedDoesNotFit));
     }
     if !build_leaf_at(inout p, rid, in tags, in all, k, total, cfg.leaf_max)? {
-        return Result::Err(tree_corrupt(REBALANCED_DOES_NOT_FIT));
+        return Result::Err(tree_corrupt(Why::RebalancedDoesNotFit));
     }
     set_key_of(inout p, pid, li, sep)?;
     Result::Ok(root)
 }
 
-fn decode_entries[P: Pager](in p: P, id: u64) -> Result[Entries, TreeError] {
-    let b = p.page(id)?;
+fn decode_entries[M: PageMap](in p: Pages[M], id: u64) -> Result[Entries, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     let dec = leaf_decode(in b)?;
     Result::Ok(dec.entries)
 }
 
 // Removes the freed child named by the last pair of `path` from its parent,
 // freeing parents left without children, then fixes underfull nodes.
-fn remove_child_up[P: Pager](
-    inout p: P,
+fn remove_child_up[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in tags: Slice[u8],
     root: u64,
@@ -675,27 +691,35 @@ fn remove_child_up[P: Pager](
         depth = depth -% 1;
         let pid = path_page(in path, depth);
         let i = path_index(in path, depth);
-        let mut b = p.page_mut(pid)?;
-        if count(in b) > 0 {
-            internal_remove(inout b, i);
+        let off = p.map.find_mut(inout p.frames, pid)?;
+        if count(in p.frames[off..off +% PAGE_SIZE]) > 0 {
+            internal_remove(inout p.frames[off..off +% PAGE_SIZE], i);
             return fix_internal(inout p, cfg, root, in path, depth);
         }
         if pid == root {
             let empty = entries_new(tags.len());
-            if !leaf_build(inout b, pid, in tags, in empty, 0, 0, cfg.leaf_max) {
-                return Result::Err(tree_corrupt(EMPTY_ROOT_DOES_NOT_FIT));
+            if !leaf_build(
+                inout p.frames[off..off +% PAGE_SIZE],
+                pid,
+                in tags,
+                in empty,
+                0,
+                0,
+                cfg.leaf_max,
+            ) {
+                return Result::Err(tree_corrupt(Why::EmptyRootDoesNotFit));
             }
             return Result::Ok(root);
         }
-        p.free(pid)?;
+        p.map.free(pid)?;
     }
     Result::Ok(root)
 }
 
 // Fixes underfull internal nodes from `path[depth]` up: merges with the
 // neighbour under the same parent when the keys fit, else redistributes.
-fn fix_internal[P: Pager](
-    inout p: P,
+fn fix_internal[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     root: u64,
     in path: Slice[u64],
@@ -743,7 +767,7 @@ fn fix_internal[P: Pager](
                 0,
                 nkeys,
             )?;
-            p.free(b)?;
+            p.map.free(b)?;
             remove_child_of(inout p, g, ri)?;
             depth = depth -% 1;
             continue;
@@ -765,27 +789,29 @@ fn fix_internal[P: Pager](
 }
 
 // The parts of the internal neighbour `id`, which must be on level `lvl`.
-fn neighbour_parts[P: Pager](in p: P, id: u64, lvl: u64) -> Result[Parts, TreeError] {
-    let b = p.page(id)?;
+fn neighbour_parts[M: PageMap](in p: Pages[M], id: u64, lvl: u64) -> Result[Parts, TreeError] {
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     if kind(in b) != KIND_INTERNAL || level(in b) != lvl {
-        return Result::Err(tree_corrupt(NEIGHBOUR_LEVEL));
+        return Result::Err(tree_corrupt(Why::NeighbourLevel));
     }
     Result::Ok(internal_parts(in b))
 }
 
 // Replaces a root internal node with one child by that child, repeatedly.
-fn collapse[P: Pager](inout p: P, root_in: u64) -> Result[u64, TreeError] {
+fn collapse[M: PageMap](inout p: Pages[M], root_in: u64) -> Result[u64, TreeError] {
     let mut root = root_in;
     loop {
         let only = {
-            let b = p.page(root)?;
+            let off = p.map.find(root)?;
+            let b = p.frames[off..off +% PAGE_SIZE];
             if can_collapse_root(kind(in b), count(in b)) {
                 internal_child(in b, 0)
             } else {
                 return Result::Ok(root);
             }
         };
-        p.free(root)?;
+        p.map.free(root)?;
         root = only;
     }
 }
@@ -796,7 +822,7 @@ copy struct PrevLeaf {
 }
 
 // The leaf left of the subtree reached by `path`, if any.
-fn prev_leaf[P: Pager](in p: P, in path: Slice[u64]) -> Result[PrevLeaf, TreeError] {
+fn prev_leaf[M: PageMap](in p: Pages[M], in path: Slice[u64]) -> Result[PrevLeaf, TreeError] {
     let mut anchor = ChunkSeq::new[u64]();
     anchor.resize(ANCHOR_WORDS, 0);
     if !prev_leaf_anchor(in path, inout anchor[0..ANCHOR_WORDS]) {
@@ -804,17 +830,18 @@ fn prev_leaf[P: Pager](in p: P, in path: Slice[u64]) -> Result[PrevLeaf, TreeErr
     }
     let mut id = child_of(in p, word(anchor.as_slice(), 0), word(anchor.as_slice(), 1))?;
     for _ in 0..(MAX_DEPTH +% 1) {
-        let b = p.page(id)?;
+        let off = p.map.find(id)?;
+        let b = p.frames[off..off +% PAGE_SIZE];
         let k = kind(in b);
         if k == KIND_LEAF {
             return Result::Ok(PrevLeaf { some: true, id });
         }
         if k != KIND_INTERNAL {
-            return Result::Err(tree_corrupt(UNEXPECTED_KIND));
+            return Result::Err(tree_corrupt(Why::UnexpectedKind));
         }
         id = internal_child(in b, count(in b));
     }
-    Result::Err(tree_corrupt(TOO_DEEP))
+    Result::Err(tree_corrupt(Why::TooDeep))
 }
 
 // ---- visit -----------------------------------------------------------------
@@ -834,17 +861,18 @@ affine struct Node {
 
 // Reads page `id` for a walk over `lo..=hi`; `expect` is the level the
 // parent promised plus one (`NO_LEVEL`: none).
-fn load_node[P: Pager](
-    in p: P,
+fn load_node[M: PageMap](
+    in p: Pages[M],
     id: u64,
     lo: Key,
     hi: Key,
     expect: u64,
     ncols: u64,
 ) -> Result[Node, TreeError] {
-    let b = p.page(id)?;
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
     if expect != NO_LEVEL && (expect -% 1) != level(in b) {
-        return Result::Err(tree_corrupt(CHILD_LEVEL));
+        return Result::Err(tree_corrupt(Why::ChildLevel));
     }
     let k = kind(in b);
     if k == KIND_INTERNAL {
@@ -870,13 +898,13 @@ fn load_node[P: Pager](
             entries: dec.entries,
         });
     }
-    Result::Err(tree_corrupt(UNEXPECTED_KIND))
+    Result::Err(tree_corrupt(Why::UnexpectedKind))
 }
 
 // Visits versions with `lo <= key <= hi` in key order until the visitor
 // returns `false`. `ncols` is the table's column count.
-pub fn visit[P: Pager, V: Visitor](
-    in p: P,
+pub fn visit[M: PageMap, V: Visitor](
+    in p: Pages[M],
     inout v: V,
     ncols: u64,
     root: u64,
@@ -887,8 +915,8 @@ pub fn visit[P: Pager, V: Visitor](
     Result::Ok(true)
 }
 
-fn visit_at[P: Pager, V: Visitor](
-    in p: P,
+fn visit_at[M: PageMap, V: Visitor](
+    in p: Pages[M],
     inout v: V,
     ncols: u64,
     id: u64,
@@ -898,7 +926,7 @@ fn visit_at[P: Pager, V: Visitor](
     depth: u64,
 ) -> Result[bool, TreeError] {
     if tree_depth_exceeded(depth) {
-        return Result::Err(tree_corrupt(TOO_DEEP));
+        return Result::Err(tree_corrupt(Why::TooDeep));
     }
     let node = load_node(in p, id, lo, hi, expect, ncols)?;
     if !node.leaf {
@@ -934,8 +962,8 @@ fn page_stack(root: u64) -> ChunkSeq[PageVisit] {
 }
 
 // Every page of the tree (for dropping a table), appended to `ids`.
-pub fn tree_pages[P: Pager](
-    in p: P,
+pub fn tree_pages[M: PageMap](
+    in p: Pages[M],
     root: u64,
     inout ids: ChunkSeq[u64],
 ) -> Result[bool, TreeError] {
@@ -946,10 +974,11 @@ pub fn tree_pages[P: Pager](
             Option::None => break,
         };
         if tree_depth_exceeded(depth) || pages_limit_exceeded(ids.len()) {
-            return Result::Err(tree_corrupt(TOO_DEEP));
+            return Result::Err(tree_corrupt(Why::TooDeep));
         }
         ids.push(id);
-        let b = p.page(id)?;
+        let off = p.map.find(id)?;
+        let b = p.frames[off..off +% PAGE_SIZE];
         if kind(in b) == KIND_INTERNAL {
             for i in 0..(count(in b) +% 1) {
                 stack.push(PageVisit { id: internal_child(in b, i), depth: depth +% 1 });
@@ -990,8 +1019,8 @@ fn mark_seen(inout seen: ChunkSeq[u64], id: u64) -> bool {
 
 // Validates the whole tree: uniform leaf depth, child levels, every key
 // inside its separators, leaf schemas, and no page reached twice.
-pub fn tree_check[P: Pager](
-    in p: P,
+pub fn tree_check[M: PageMap](
+    in p: Pages[M],
     root: u64,
     in tags: Slice[u8],
 ) -> Result[TreeShape, TreeError] {
@@ -1011,11 +1040,11 @@ pub fn tree_check[P: Pager](
         let prev_next = word(st.links.as_slice(), ((i -% 1) *% LINK_PAIR) +% 1);
         let this = word(st.links.as_slice(), i *% LINK_PAIR);
         if prev_next != this {
-            return Result::Err(tree_corrupt(CHAIN_ORDER));
+            return Result::Err(tree_corrupt(Why::ChainOrder));
         }
     }
     if nlinks > 0 && word(st.links.as_slice(), ((nlinks -% 1) *% LINK_PAIR) +% 1) != 0 {
-        return Result::Err(tree_corrupt(LAST_SIBLING));
+        return Result::Err(tree_corrupt(Why::LastSibling));
     }
     let height = if st.has_depth { st.leaf_depth +% 1 } else { 1 };
     Result::Ok(TreeShape {
@@ -1026,8 +1055,8 @@ pub fn tree_check[P: Pager](
     })
 }
 
-fn check_at[P: Pager](
-    in p: P,
+fn check_at[M: PageMap](
+    in p: Pages[M],
     inout st: CheckState,
     in tags: Slice[u8],
     id: u64,
@@ -1037,13 +1066,13 @@ fn check_at[P: Pager](
     depth: u64,
 ) -> Result[bool, TreeError] {
     if tree_depth_exceeded(depth) {
-        return Result::Err(tree_corrupt(CYCLE_OR_DEEP));
+        return Result::Err(tree_corrupt(Why::CycleOrDeep));
     }
     // The pager vouches for the page before it is marked, so the bitmap only
     // grows to ids that exist and a corrupt child pointer cannot size it.
     let k = kind_of(in p, id)?;
     if !mark_seen(inout st.seen, id) {
-        return Result::Err(tree_corrupt(CYCLE_OR_DEEP));
+        return Result::Err(tree_corrupt(Why::CycleOrDeep));
     }
     if k == KIND_INTERNAL {
         st.internal = st.internal +% 1;
@@ -1064,7 +1093,7 @@ fn check_at[P: Pager](
             if i > 0 {
                 let sepk = key_word(in parts.keys.as_slice(), i -% 1);
                 if key_less(sepk, lo) || (has_hi && key_less_eq(hi, sepk)) {
-                    return Result::Err(tree_corrupt(SEPARATOR_RANGE));
+                    return Result::Err(tree_corrupt(Why::SeparatorRange));
                 }
             }
             let _ = check_at(in p, inout st, in tags, c, clo, has_chi, chi, depth +% 1)?;
@@ -1073,17 +1102,18 @@ fn check_at[P: Pager](
     }
     if k == KIND_LEAF {
         let dec = {
-            let b = p.page(id)?;
+            let off = p.map.find(id)?;
+            let b = p.frames[off..off +% PAGE_SIZE];
             leaf_decode(in b)?
         };
         if !tags_equal(in dec.lay.tags.as_slice(), in tags) {
-            return Result::Err(tree_corrupt(LEAF_SCHEMA));
+            return Result::Err(tree_corrupt(Why::LeafSchema));
         }
         let n = entries_len(in dec.entries);
         for i in 0..n {
             let ek = key_at(in dec.entries, i);
             if key_less(ek, lo) || (has_hi && key_less_eq(hi, ek)) {
-                return Result::Err(tree_corrupt(KEY_RANGE));
+                return Result::Err(tree_corrupt(Why::KeyRange));
             }
         }
         if !st.has_depth {
@@ -1091,10 +1121,10 @@ fn check_at[P: Pager](
             st.leaf_depth = depth;
         }
         if st.leaf_depth != depth {
-            return Result::Err(tree_corrupt(LEAF_DEPTHS));
+            return Result::Err(tree_corrupt(Why::LeafDepths));
         }
         if depth > 0 && n == 0 {
-            return Result::Err(tree_corrupt(EMPTY_NON_ROOT));
+            return Result::Err(tree_corrupt(Why::EmptyNonRoot));
         }
         let next = sibling_of(in p, id)?;
         st.links.push(id);
@@ -1103,5 +1133,5 @@ fn check_at[P: Pager](
         st.versions = st.versions +% n;
         return Result::Ok(true);
     }
-    Result::Err(tree_corrupt(UNEXPECTED_KIND))
+    Result::Err(tree_corrupt(Why::UnexpectedKind))
 }

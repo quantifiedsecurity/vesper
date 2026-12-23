@@ -1,7 +1,10 @@
 // `wasi:cli`, `wasi:clocks`, `wasi:random` and the preopened directories.
 use @vesper/wasmtime::{
     ValueKind,
+    allocate,
     boxed,
+    byte_at,
+    bytes_at,
     element_of,
     field_value,
     host_error,
@@ -12,12 +15,14 @@ use @vesper/wasmtime::{
     release,
     result_is_ok,
     scalar_of,
+    set_bytes,
     set_field_name,
     set_option,
     set_scalar,
     word_at,
     write_word,
 };
+use @vesper/host-process::{secure_random, wall_ns};
 use self::answers::{
     INPUT_STREAM,
     OUTPUT_STREAM,
@@ -31,6 +36,10 @@ use self::answers::{
 };
 use self::reps::{CLOCK_REPS, STDERR_STREAM, STDIN_STREAM, STDOUT_STREAM};
 use self::state::{
+    ARGUMENTS,
+    ARGUMENTS_LENGTH,
+    ENVIRONMENT,
+    ENVIRONMENT_LENGTH,
     EXITED,
     EXIT_OK,
     INSECURE_STATE,
@@ -40,6 +49,8 @@ use self::state::{
     SEED_FIRST,
     SEED_SECOND,
     WALL_NS,
+    elapsed_ns,
+    hosted,
     next_random,
 };
 
@@ -52,8 +63,11 @@ const LOW_BYTE: u64 = 255;
 const CLOCK_RESOLUTION_NS: u64 = 1;
 // The longest timer a pollable can name.
 const MAX_TIMER_MILLIS: u64 = 2147483647;
+const LARGEST_NANOS: u64 = 18446744073709551615;
+const WORD_BYTES: u64 = 8;
+const NAME_AND_VALUE: u64 = 2;
 
-// `get-environment`, `get-arguments` and `get-directories`.
+// `get-directories`, of a run with none.
 pub fn empty_list(
     data: u64,
     context: u64,
@@ -139,8 +153,13 @@ pub fn monotonic_now(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[WasmtimeMemory]] {
-    answer_u64(results, word_at(data +% MONOTONIC_NS));
+) -> u64 eff [Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    let now = if hosted(data) {
+        elapsed_ns(data)
+    } else {
+        word_at(data +% MONOTONIC_NS)
+    };
+    answer_u64(results, now);
     0
 }
 
@@ -175,6 +194,23 @@ fn give_timer(context: u64, results: u64, nanos: u64) -> u64
     give(context, results, POLLABLE, rep)
 }
 
+// A pollable for a timer due at `when` on the run's monotonic clock, which
+// names the millisecond it is due, rounded up.
+fn give_deadline(data: u64, context: u64, results: u64, when: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if when <= elapsed_ns(data) {
+        return give(context, results, POLLABLE, READY);
+    }
+    let part = if when % NANOS_PER_MILLI == 0 { 0 } else { 1 };
+    let due = when / NANOS_PER_MILLI +% part;
+    let kept = if due > MAX_TIMER_MILLIS {
+        MAX_TIMER_MILLIS
+    } else {
+        due
+    };
+    give(context, results, POLLABLE, CLOCK_REPS +% wrapping_u32(kept))
+}
+
 pub fn subscribe_duration(
     data: u64,
     context: u64,
@@ -183,8 +219,18 @@ pub fn subscribe_duration(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    give_timer(context, results, scalar_of(args))
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    let nanos = scalar_of(args);
+    if hosted(data) {
+        let now = elapsed_ns(data);
+        let when = if nanos > LARGEST_NANOS -% now {
+            LARGEST_NANOS
+        } else {
+            now +% nanos
+        };
+        return give_deadline(data, context, results, when);
+    }
+    give_timer(context, results, nanos)
 }
 
 // The monotonic clock stands still, so an instant is as far off as when the
@@ -197,7 +243,10 @@ pub fn subscribe_instant(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if hosted(data) {
+        return give_deadline(data, context, results, scalar_of(args));
+    }
     let now = word_at(data +% MONOTONIC_NS);
     let when = scalar_of(args);
     give_timer(context, results, if when > now { when -% now } else { 0 })
@@ -219,8 +268,13 @@ pub fn wall_now(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    set_datetime(results, word_at(data +% WALL_NS));
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    let now = if hosted(data) {
+        wall_ns()
+    } else {
+        word_at(data +% WALL_NS)
+    };
+    set_datetime(results, now);
     0
 }
 
@@ -252,6 +306,41 @@ fn random_bytes(state: u64, count: u64, results: u64) -> u64
     0
 }
 
+fn no_random_bytes() -> u64 eff [Ffi[Wasmtime]] {
+    host_error("the system gives no random bytes")
+}
+
+// `count` bytes from the system's generator.
+fn system_bytes(count: u64, results: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if count > MOST_RANDOM_BYTES {
+        return host_error("too many random bytes asked for");
+    }
+    let buffer = allocate(count +% 1, 1);
+    if buffer == 0 || !secure_random(buffer, count) {
+        release(buffer);
+        return no_random_bytes();
+    }
+    new_list(results, count);
+    for i in 0..count {
+        set_number(results, i, in ValueKind::U8, widen_u64(widen_u32(byte_at(buffer +% i))));
+    }
+    release(buffer);
+    0
+}
+
+// One number from the system's generator.
+fn system_u64(results: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    let buffer = allocate(1, WORD_BYTES);
+    if buffer == 0 || !secure_random(buffer, WORD_BYTES) {
+        release(buffer);
+        return no_random_bytes();
+    }
+    answer_u64(results, word_at(buffer));
+    release(buffer);
+    0
+}
+
 pub fn secure_bytes(
     data: u64,
     context: u64,
@@ -260,7 +349,10 @@ pub fn secure_bytes(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if hosted(data) {
+        return system_bytes(scalar_of(args), results);
+    }
     random_bytes(data +% SECURE_STATE, scalar_of(args), results)
 }
 
@@ -272,7 +364,10 @@ pub fn insecure_bytes(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if hosted(data) {
+        return system_bytes(scalar_of(args), results);
+    }
     random_bytes(data +% INSECURE_STATE, scalar_of(args), results)
 }
 
@@ -284,7 +379,10 @@ pub fn secure_u64(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if hosted(data) {
+        return system_u64(results);
+    }
     answer_u64(results, next_random(data +% SECURE_STATE));
     0
 }
@@ -297,7 +395,10 @@ pub fn insecure_u64(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    if hosted(data) {
+        return system_u64(results);
+    }
     answer_u64(results, next_random(data +% INSECURE_STATE));
     0
 }
@@ -314,5 +415,76 @@ pub fn insecure_seed(
     new_tuple(results, 2);
     set_number(results, 0, in ValueKind::U64, word_at(data +% SEED_FIRST));
     set_number(results, 1, in ValueKind::U64, word_at(data +% SEED_SECOND));
+    0
+}
+
+// How many NUL-terminated strings `text` holds.
+fn strings_in(in text: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) == 0 {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// Where the string that starts at `from` ends.
+fn end_of_string(in text: Slice[u8], from: u64) -> u64 {
+    let mut end = from;
+    while end < text.len() && text.try_get(end).unwrap_or(0) != 0 {
+        end = end +% 1;
+    }
+    end
+}
+
+// `get-arguments`: none, but in a program's own run.
+pub fn get_arguments(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let saved = bytes_at(word_at(data +% ARGUMENTS), word_at(data +% ARGUMENTS_LENGTH));
+    let text = saved.as_slice();
+    let count = strings_in(in text);
+    new_list(results, count);
+    let mut start: u64 = 0;
+    for i in 0..count {
+        let end = end_of_string(in text, start);
+        set_bytes(element_of(results, i), in ValueKind::Text, in text[start..end]);
+        start = end +% 1;
+    }
+    0
+}
+
+// `get-environment`: nothing, but in a program's own run.
+pub fn get_environment(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let saved = bytes_at(word_at(data +% ENVIRONMENT), word_at(data +% ENVIRONMENT_LENGTH));
+    let text = saved.as_slice();
+    let count = strings_in(in text) / NAME_AND_VALUE;
+    new_list(results, count);
+    let mut start: u64 = 0;
+    for i in 0..count {
+        let name_end = end_of_string(in text, start);
+        let value_start = name_end +% 1;
+        let value_end = end_of_string(in text, value_start);
+        let pair = element_of(results, i);
+        new_tuple(pair, NAME_AND_VALUE);
+        set_bytes(element_of(pair, 0), in ValueKind::Text, in text[start..name_end]);
+        set_bytes(element_of(pair, 1), in ValueKind::Text, in text[value_start..value_end]);
+        start = value_end +% 1;
+    }
     0
 }

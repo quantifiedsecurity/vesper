@@ -214,8 +214,7 @@ impl PreparedQuery {
     /// Chooses an access path for every FROM binding of the optimized plan
     /// with the cost model of `spec/planner-ddl.md`. `data` holds every
     /// table the query reads (its exact statistics are ANALYZE's), `indexes`
-    /// maps index names to `(table, column)` as `Store::indexes` returns
-    /// them, and `params` are the parameter values known at planning (a
+    /// maps index names to `(table, column)`, and `params` are the parameter values known at planning (a
     /// parameter without a value is estimated).
     ///
     /// Only the Vesper port implements access selection; the Rust build

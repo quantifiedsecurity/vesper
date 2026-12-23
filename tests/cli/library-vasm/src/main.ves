@@ -1,0 +1,178 @@
+// Builds the library of tests/fixtures/library_vasm, which holds `.vasm` routines, with the
+// compiler named by $VESPER, links the consumer against the object and runs it: the program exits 0
+// when every routine answers as its contract says.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const LIBRARY_PACKAGE: Str = "/tests/fixtures/library_vasm/library";
+const CONSUMER_PACKAGE: Str = "/tests/fixtures/library_vasm/consumer";
+const LIBRARY_NAME: Str = "vasmlib";
+// The name the consumer's link looks for in `--link-search`.
+const LIBRARY_FILE: Str = "/libvasmlib.a";
+const EXECUTABLE_FILE: Str = "/exe";
+const BUILD_COMMAND: Str = "build";
+const LIBRARY_FLAG: Str = "--lib";
+const LIBRARY_NAME_FLAG: Str = "--lib-name";
+const LINK_SEARCH_FLAG: Str = "--link-search";
+const OUTPUT_FLAG: Str = "-o";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+fn say(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn joined(in head: Str, in tail: Str) -> String {
+    let mut whole = String::new();
+    whole.push_str(in head);
+    whole.push_str(in tail);
+    whole
+}
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// The command of `program` in `dir`, with no arguments yet.
+fn command(in program: Str, in dir: Str) -> Option[CommandSpec] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(())
+        && pass_variable(inout spec, in PATH_VARIABLE)
+        && pass_variable(inout spec, in HOME_VARIABLE);
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    Option::Some(spec)
+}
+
+fn arg(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+// Whether the run exited 0. Writes `what` and the run's error output when it did not.
+fn passed(sink spec: CommandSpec, in what: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let captured = match run(sink spec) {
+        Result::Ok(captured) => captured,
+        Result::Err(_) => return false,
+    };
+    let held = match captured.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    if !held {
+        say(in what.as_bytes());
+        say(in " failed:\n".as_bytes());
+        say(in captured.stderr_bytes.as_slice());
+    }
+    held
+}
+
+fn build_library(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    let package = joined(in repo, in LIBRARY_PACKAGE);
+    let object = joined(in dir, in LIBRARY_FILE);
+    let good = arg(inout spec, in BUILD_COMMAND)
+        && arg(inout spec, in LIBRARY_FLAG)
+        && arg(inout spec, in LIBRARY_NAME_FLAG)
+        && arg(inout spec, in LIBRARY_NAME)
+        && arg(inout spec, in package.as_str())
+        && arg(inout spec, in OUTPUT_FLAG)
+        && arg(inout spec, in object.as_str());
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    passed(sink spec, in "build --lib of the library")
+}
+
+fn build_consumer(in compiler: Str, in repo: Str, in dir: Str, in executable: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    let package = joined(in repo, in CONSUMER_PACKAGE);
+    let good = arg(inout spec, in BUILD_COMMAND)
+        && arg(inout spec, in package.as_str())
+        && arg(inout spec, in LINK_SEARCH_FLAG)
+        && arg(inout spec, in dir)
+        && arg(inout spec, in OUTPUT_FLAG)
+        && arg(inout spec, in executable);
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    passed(sink spec, in "build of the consumer")
+}
+
+fn run_consumer(in dir: Str, in executable: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match command(in executable, in dir) {
+        Option::Some(spec) => passed(sink spec, in "the consumer"),
+        Option::None => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    let executable = joined(in dir.as_str(), in EXECUTABLE_FILE);
+    let good = build_library(in compiler.as_str(), in repo.as_str(), in dir.as_str())
+        && build_consumer(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in dir.as_str(),
+            in executable.as_str(),
+        )
+        && run_consumer(in dir.as_str(), in executable.as_str());
+    let _ = close(sink scratch);
+    if good { EXIT_PASSED } else { EXIT_FAILED }
+}

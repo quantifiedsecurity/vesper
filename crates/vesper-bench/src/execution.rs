@@ -1,4 +1,5 @@
-use crate::{Error, PairedSample, layout_offset_bytes};
+use crate::port::layout_offset_bytes;
+use crate::{Error, PairedSample};
 use std::{fmt, time::Instant};
 
 pub const MAX_OPERATIONS_PER_WINDOW: usize = 65_536;

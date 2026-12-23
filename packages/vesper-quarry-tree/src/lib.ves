@@ -1,10 +1,9 @@
-// @vesper/quarry-tree: the B+Tree of the Quarry table store (the Vesper twin
-// of crates/vesper-quarry/src/store/btree.rs, pages.rs's leaf and internal
-// pages and index.rs; #8711 of #8702).
+// @vesper/quarry-tree: the B+Tree of the Quarry table store: the tree
+// operations, its leaf and internal pages and the secondary index order.
 //
-// Pages are 16 KiB byte slices behind a `Pager`. The tree never owns a page:
-// the transaction store hands it staged pages (`page_mut`), and the tests hand
-// it `MemPager`. Row versions travel as `Entries`, the flat word stream of the
+// Pages are 16 KiB runs of the byte buffer of a `Pages`, found through its
+// `PageMap`: the transaction store hands the tree staged pages, and the tests
+// hand it `mem_pager`. Row versions travel as `Entries`, the flat word stream of the
 // leaf primitives (`leaf.ves`) with one byte pool for the variable-width
 // values.
 //
@@ -34,10 +33,130 @@ pub copy enum Fault {
     TreeBadFree(u64),
 }
 
-// A `StoreError`: the kind and the whole message.
+// Why a tree operation failed; `why_text` is the message.
+pub copy enum Why {
+    MissingPage,
+    TooDeep,
+    ChildLevel,
+    UnexpectedKind,
+    SchemaDiffers,
+    Duplicate,
+    SplitDoesNotFit,
+    EmptyLeafDoesNotFit,
+    LeafWithoutParent,
+    SiblingLink,
+    MergedDoesNotFit,
+    RebalancedDoesNotFit,
+    EmptyRootDoesNotFit,
+    NeighbourLevel,
+    ChainOrder,
+    LastSibling,
+    SeparatorRange,
+    CycleOrDeep,
+    LeafSchema,
+    KeyRange,
+    LeafDepths,
+    EmptyNonRoot,
+    TooLargeToSplit,
+    LeafColumnCount,
+    LeafColumnType,
+    LeafCapacity,
+    NotALeaf,
+    LeafHeapOffset,
+    LeafSibling,
+    LeafDirectory,
+    LeafOccupancy,
+    LeafTombstoneFlag,
+    LeafNonFiniteFloat,
+    LeafBoolean,
+    LeafValueOutsideHeap,
+    LeafNotUtf8,
+    LeafKeyOrder,
+    LeafTombstoneValues,
+    LeafHeapOverlap,
+    LeafFreeSlot,
+    LeafCheck,
+    ColumnBeyondRow,
+    EntryVanished,
+    PageLimit,
+    GroupPageLimit,
+    NotLoaded,
+    BadFree,
+    SnapshotMissing,
+    ReadOnlyMut,
+    ReadOnlyAlloc,
+    ReadOnlyFree,
+    VictimVanished,
+    TableVanished,
+    VersionVanished,
+    NoFailure,
+}
+
+// The message of `why`.
+pub fn why_text(why: Why) -> Str {
+    match why {
+        Why::MissingPage => "B+Tree: missing page",
+        Why::TooDeep => "B+Tree: too deep",
+        Why::ChildLevel => "B+Tree: child level",
+        Why::UnexpectedKind => "B+Tree: unexpected page kind",
+        Why::SchemaDiffers => "B+Tree: leaf schema differs from its table",
+        Why::Duplicate => "B+Tree: duplicate row version",
+        Why::SplitDoesNotFit => "B+Tree: split halves do not fit",
+        Why::EmptyLeafDoesNotFit => "B+Tree: empty leaf does not fit",
+        Why::LeafWithoutParent => "B+Tree: leaf without parent",
+        Why::SiblingLink => "B+Tree: right-sibling link differs from the parent",
+        Why::MergedDoesNotFit => "B+Tree: merged leaf does not fit",
+        Why::RebalancedDoesNotFit => "B+Tree: rebalanced leaves do not fit",
+        Why::EmptyRootDoesNotFit => "B+Tree: empty root leaf does not fit",
+        Why::NeighbourLevel => "B+Tree: internal neighbour level",
+        Why::ChainOrder => "B+Tree: right-sibling chain differs from key order",
+        Why::LastSibling => "B+Tree: last leaf has a right sibling",
+        Why::SeparatorRange => "B+Tree: separator outside its range",
+        Why::CycleOrDeep => "B+Tree: cycle or too deep",
+        Why::LeafSchema => "B+Tree: leaf schema",
+        Why::KeyRange => "B+Tree: key outside its separators",
+        Why::LeafDepths => "B+Tree: leaves at different depths",
+        Why::EmptyNonRoot => "B+Tree: empty non-root leaf",
+        Why::TooLargeToSplit => "row versions too large to split a leaf",
+        Why::LeafColumnCount => "leaf column count",
+        Why::LeafColumnType => "leaf column type",
+        Why::LeafCapacity => "leaf capacity",
+        Why::NotALeaf => "not a leaf",
+        Why::LeafHeapOffset => "leaf heap offset",
+        Why::LeafSibling => "leaf right sibling",
+        Why::LeafDirectory => "leaf directory",
+        Why::LeafOccupancy => "leaf occupancy bitmap",
+        Why::LeafTombstoneFlag => "leaf tombstone flag",
+        Why::LeafNonFiniteFloat => "non-finite float in leaf",
+        Why::LeafBoolean => "leaf boolean",
+        Why::LeafValueOutsideHeap => "leaf value outside the heap",
+        Why::LeafNotUtf8 => "leaf text is not UTF-8",
+        Why::LeafKeyOrder => "leaf keys out of order",
+        Why::LeafTombstoneValues => "tombstone with values",
+        Why::LeafHeapOverlap => "leaf heap values overlap",
+        Why::LeafFreeSlot => "free leaf slot is not zeroed",
+        Why::LeafCheck => "leaf check",
+        Why::ColumnBeyondRow => "index column beyond the row",
+        Why::EntryVanished => "index entry vanished",
+        Why::PageLimit => "page limit reached",
+        Why::GroupPageLimit => "commit group touches too many pages",
+        Why::NotLoaded => "page not loaded",
+        Why::BadFree => "freeing a page twice or out of range",
+        Why::SnapshotMissing => "snapshot pager: page not loaded",
+        Why::ReadOnlyMut => "snapshot pager: read-only, page_mut unsupported",
+        Why::ReadOnlyAlloc => "snapshot pager: read-only, alloc unsupported",
+        Why::ReadOnlyFree => "snapshot pager: read-only, free unsupported",
+        Why::VictimVanished => "vacuum victim vanished",
+        Why::TableVanished => "table vanished",
+        Why::VersionVanished => "collectable version vanished",
+        Why::NoFailure => "",
+    }
+}
+
+// A `StoreError`: the kind and why.
 pub copy struct TreeError {
     pub fault: Fault,
-    pub what: Str,
+    pub why: Why,
 }
 
 // Node size limits. The hard capacities come from the page formats; lower
@@ -57,12 +176,23 @@ pub copy struct TreeShape {
     pub versions: u64,
 }
 
-// Page access for tree code: staged (writable) or read-only. A view lasts
-// until the next call on the pager.
-pub trait Pager {
-    fn page(in self, id: u64) -> Result[Slice[u8], TreeError];
-    fn page_mut(inout self, id: u64) -> Result[Slice[u8], TreeError];
+// The pages tree code works on: their bytes, `PAGE_SIZE` each, and the map
+// from page ids to them. Tree code takes views of `frames`, so reading a page
+// copies nothing.
+pub affine struct Pages[M] {
+    pub frames: ChunkSeq[u8],
+    pub map: M,
+}
+
+// Where the pages of a `Pages` lie: staged (writable) or read-only. An offset
+// lasts until the next call that takes `frames`.
+pub trait PageMap {
+    // The offset in the buffer of page `id`.
+    fn find(in self, id: u64) -> Result[u64, TreeError];
+    // The offset of page `id` for writing. The map may first copy the page to
+    // bytes it appends to `frames`.
+    fn find_mut(inout self, inout frames: ChunkSeq[u8], id: u64) -> Result[u64, TreeError];
     // A fresh zeroed page (from the free-space map or by extending the file).
-    fn alloc(inout self) -> Result[u64, TreeError];
+    fn alloc(inout self, inout frames: ChunkSeq[u8]) -> Result[u64, TreeError];
     fn free(inout self, id: u64) -> Result[bool, TreeError];
 }

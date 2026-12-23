@@ -1,17 +1,15 @@
-// @vesper/quarry-tree::secondary: maintenance of a secondary index tree
-// (`row_prefixes` and `apply` in `src/store/index.rs`). An index holds the key
+// @vesper/quarry-tree::secondary: maintenance of a secondary index tree.
+// An index holds the key
 // `(prefix(v), rowid)` exactly when some stored version of the row has the
 // non-null value `v` in the column. A set of prefixes is an `Entries` of one
 // column, keyed `(prefix, 0)`, in ascending prefix order.
-use self::{Key, Pager, TreeCfg, TreeError};
+use self::{Key, PageMap, Pages, TreeCfg, TreeError, Why};
 use self::entries::{Entries, entries_new, entries_range, is_tomb, key_at, push_entry, word};
 use self::index::prefix;
 use self::leaf::{COL_FIRST, COL_KIND, COL_LENGTH, COL_NULL, COL_VAR, COL_WORDS, HEAD_WORDS};
 use self::pages::corrupt;
 use self::tree::{Visitor, insert, remove, visit};
 
-const COLUMN_BEYOND_ROW: Str = "index column beyond the row";
-const ENTRY_VANISHED: Str = "index entry vanished";
 const NO_TS: u64 = 0;
 const MAX_TS: u64 = 18446744073709551615;
 const PREFIX_WORDS: u64 = 1;
@@ -74,7 +72,7 @@ impl Visitor for RowPrefixes {
             return Result::Ok(true);
         }
         if self.column >= e.ncols {
-            return Result::Err(corrupt(COLUMN_BEYOND_ROW));
+            return Result::Err(corrupt(Why::ColumnBeyondRow));
         }
         let ent = single(in e, i, self.column, 0, NO_TS);
         let kind = word(ent.flat.as_slice(), HEAD_WORDS +% COL_KIND);
@@ -110,8 +108,8 @@ impl Visitor for RowPrefixes {
 
 // Distinct value prefixes, one value each (the first met), over every stored
 // version of `rowid` in the table tree at `root`, ascending.
-pub fn row_prefixes[P: Pager](
-    in p: P,
+pub fn row_prefixes[M: PageMap](
+    in p: Pages[M],
     in tags: Slice[u8],
     root: u64,
     rowid: u64,
@@ -127,8 +125,8 @@ pub fn row_prefixes[P: Pager](
 
 // Brings the index at `root` (one column of type `ty`) from the row's
 // prefixes `before` to `after`; returns the index root.
-pub fn apply[P: Pager](
-    inout p: P,
+pub fn apply[M: PageMap](
+    inout p: Pages[M],
     cfg: TreeCfg,
     in ty: Slice[u8],
     root: u64,
@@ -142,7 +140,7 @@ pub fn apply[P: Pager](
         if !has_prefix(in after, px) {
             let r = remove(inout p, cfg, in ty, at, Key { rowid: px, inv_ts: rowid })?;
             if !r.existed {
-                return Result::Err(corrupt(ENTRY_VANISHED));
+                return Result::Err(corrupt(Why::EntryVanished));
             }
             at = r.root;
         }
@@ -171,7 +169,7 @@ impl Visitor for Fill {
             return Result::Ok(true);
         }
         if self.column >= e.ncols {
-            return Result::Err(corrupt(COLUMN_BEYOND_ROW));
+            return Result::Err(corrupt(Why::ColumnBeyondRow));
         }
         let ent = single(in e, i, self.column, 0, NO_TS);
         match entry_prefix(in ent, in self.tags, self.column) {
@@ -277,8 +275,8 @@ pub fn index_of_fill(in v: Fill) -> Entries {
 }
 
 // The entries of a new index on `column` of the table tree at `root`.
-pub fn index_entries[P: Pager](
-    in p: P,
+pub fn index_entries[M: PageMap](
+    in p: Pages[M],
     in tags: Slice[u8],
     root: u64,
     column: u64,

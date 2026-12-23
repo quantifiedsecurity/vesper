@@ -337,3 +337,146 @@ pub fn format_lifted_closures(in lifted: LiftedClosures, in names: Names) -> Chu
     }
     pack_text(in r#out)
 }
+
+// ---------------------------------------------------------------- Defunctionalized `inout` callback `$sync` lenses & partial prisms (§9.2)
+
+const SYNC_FN_PREFIX: Str = "$sync_";
+
+// Defunctionalized `inout` lent callback specification (`[T-LentAbs]`):
+// threads `(Env_f, Sigma_io)` explicitly through `$sync` so mutated caller
+// projections survive abortable `.error` edges without rollback.
+pub copy struct InoutCallbackSyncSpec {
+    owner: u32,
+    lambda_name: u32,
+    sync_name: u32,
+    // Disjoint `inout` capture slot symbols in deterministic write-back order:
+    inout_cap_start: u64,
+    inout_cap_count: u64,
+    // Read-only `in` capture slot symbols carried in `Env_f`:
+    in_cap_start: u64,
+    in_cap_count: u64,
+}
+
+pub copy enum PrismKind {
+    PrismEnumVariant,
+    PrismBoundedSlice,
+}
+
+// Partial prism descriptor emitted when borrowed matching or `inout` projection
+// traverses an enum variant tag or a bounds-checked slice index (where record
+// `rfl` lens laws do not hold without the tag/index guard proof obligation).
+pub copy struct PartialPrismSpec {
+    kind: PrismKind,
+    carrier_ty: u32,
+    focus_ty: u32,
+    // Variant constructor symbol for `EnumVariant`, or slice length bound symbol for `BoundedSlice`.
+    guard_witness: u32,
+}
+
+pub fn build_sync_name(inout names: Names, lambda_sym: u32) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in SYNC_FN_PREFIX.as_bytes());
+    names.write(lambda_sym, inout bytes);
+    names.intern(in bytes.as_slice())
+}
+
+// Partitions a lifted lent callback's captures into read-only `Env_f` slots
+// and mutable `Sigma_io` write-back projections threaded through `$sync`.
+pub fn plan_inout_callback_sync(
+    inout names: Names,
+    owner: u32,
+    lambda_sym: u32,
+    in cap_syms: Slice[u32],
+    in cap_passes: Slice[u64],
+    inout pool: ChunkSeq[u32],
+) -> InoutCallbackSyncSpec {
+    let sync_name = build_sync_name(inout names, lambda_sym);
+    let count = if cap_syms.len() < cap_passes.len() {
+        cap_syms.len()
+    } else {
+        cap_passes.len()
+    };
+    let inout_start = pool.len();
+    for i in 0..count {
+        if cap_passes.try_get(i).unwrap_or(widen_u64(TyPass::In)) == widen_u64(TyPass::Inout) {
+            pool.push(cap_syms.try_get(i).unwrap_or(0));
+        }
+    }
+    let inout_count = pool.len() -% inout_start;
+    let in_start = pool.len();
+    for i in 0..count {
+        if cap_passes.try_get(i).unwrap_or(widen_u64(TyPass::In)) == widen_u64(TyPass::In) {
+            pool.push(cap_syms.try_get(i).unwrap_or(0));
+        }
+    }
+    let in_count = pool.len() -% in_start;
+    InoutCallbackSyncSpec {
+        owner,
+        lambda_name: lambda_sym,
+        sync_name,
+        inout_cap_start: inout_start,
+        inout_cap_count: inout_count,
+        in_cap_start: in_start,
+        in_cap_count: in_count,
+    }
+}
+
+pub fn make_enum_prism(carrier_ty: u32, focus_ty: u32, variant_sym: u32) -> PartialPrismSpec {
+    PartialPrismSpec {
+        kind: PrismKind::PrismEnumVariant,
+        carrier_ty,
+        focus_ty,
+        guard_witness: variant_sym,
+    }
+}
+
+pub fn make_slice_prism(carrier_ty: u32, elem_ty: u32, bound_sym: u32) -> PartialPrismSpec {
+    PartialPrismSpec {
+        kind: PrismKind::PrismBoundedSlice,
+        carrier_ty,
+        focus_ty: elem_ty,
+        guard_witness: bound_sym,
+    }
+}
+
+test {
+    use @vesper/check-data::names::names_new;
+
+    fn test_inout_callback_sync_partition_and_partial_prisms() -> bool {
+        let mut names = names_new();
+        let owner = names.intern(in "process_frames".as_bytes());
+        let lam = names.intern(in "$lambda_process_frames_1".as_bytes());
+        let s_cfg = names.intern(in "cfg".as_bytes());
+        let s_idx = names.intern(in "broker_index".as_bytes());
+        let s_met = names.intern(in "broker_metrics".as_bytes());
+
+        let mut syms = ChunkSeq::new[u32]();
+        syms.push(s_cfg);
+        syms.push(s_idx);
+        syms.push(s_met);
+        let mut passes = ChunkSeq::new[u64]();
+        passes.push(widen_u64(TyPass::In));
+        passes.push(widen_u64(TyPass::Inout));
+        passes.push(widen_u64(TyPass::Inout));
+
+        let mut pool = ChunkSeq::new[u32]();
+        let spec = plan_inout_callback_sync(
+            inout names,
+            owner,
+            lam,
+            in syms.as_slice(),
+            in passes.as_slice(),
+            inout pool,
+        );
+        let ep = make_enum_prism(10, 11, s_idx);
+        let sp = make_slice_prism(20, 21, s_met);
+
+        spec.inout_cap_count == 2
+            && spec.in_cap_count == 1
+            && pool.try_get(spec.inout_cap_start) == Option::Some(s_idx)
+            && pool.try_get(spec.inout_cap_start +% 1) == Option::Some(s_met)
+            && pool.try_get(spec.in_cap_start) == Option::Some(s_cfg)
+            && ep.kind == PrismKind::PrismEnumVariant
+            && sp.kind == PrismKind::PrismBoundedSlice
+    }
+}

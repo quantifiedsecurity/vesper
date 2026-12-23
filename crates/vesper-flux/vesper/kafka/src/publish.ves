@@ -1,0 +1,825 @@
+// The transactional output sink of the cluster's exactly-once commit.
+//
+// It publishes committed epochs to a topic, one Kafka transaction per epoch:
+// each row and its weight as a CDC record, partitioned by one column, with the
+// epoch, the row's sequence and the circuit's tag as headers. The same
+// transaction commits a *progress* offset per partition (group
+// `<transactional id>.progress`: the next output LSN, and the epoch and circuit
+// tag as metadata). A new sink asks for a producer identity, which fences the
+// old one and aborts its open transaction, then reads the progress offsets and
+// skips what the topic already holds. With a group source, the input offsets
+// at the end of each epoch commit in the same transaction.
+use self::{
+    Connection,
+    CommittedOffsets,
+    GroupOffsets,
+    KafkaError,
+    KafkaProducer,
+    Records,
+    bytes_of,
+    committed_count,
+    committed_metadata,
+    committed_offset,
+    committed_partition,
+    group_offsets_add,
+    group_offsets_new,
+    kafka_abort,
+    kafka_begin,
+    kafka_commit,
+    kafka_fenced,
+    kafka_fetch,
+    kafka_in_transaction,
+    kafka_offsets,
+    kafka_producer_close,
+    kafka_producer_deferred,
+    kafka_producer_group_offsets,
+    kafka_producer_renew,
+    kafka_read_committed,
+    kafka_retry_ms,
+    kafka_send,
+    kafka_send_offsets,
+    kafka_wait_stable,
+    records_add,
+    records_has_value,
+    records_header,
+    records_header_count,
+    records_header_name,
+    records_header_value,
+    records_len,
+    records_new,
+    records_value,
+};
+use @vesper/flux::{
+    CdcErr,
+    kf_cdc_value,
+    kf_output_plan,
+    kf_progress_metadata,
+    kf_recover_progress,
+    kg_decode_record,
+};
+use @vesper/flux-engine::{
+    Circuit,
+    FluxError,
+    Limits,
+    ZSet,
+    checkpoint_budget,
+    circuit_copy,
+    circuit_identity,
+    default_checkpoint_limits,
+    executor,
+    limits_of,
+    output_node,
+    width_of_node,
+    zset_consolidate,
+};
+use self::group::{KafkaGroupSource, kafka_group_mark_published, kafka_group_offsets_after};
+use self::source::same_bytes;
+
+effect alias KafkaEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Fail[KafkaError],
+];
+
+const H_EPOCH: Str = "vesper-flux-epoch";
+const H_SEQ: Str = "vesper-flux-seq";
+const H_CIRCUIT: Str = "vesper-flux-circuit";
+const PROGRESS_SUFFIX: Str = ".progress";
+// Leading fingerprint bytes of an output record's circuit tag.
+const CIRCUIT_TAG_BYTES: u64 = 16;
+// The schema id of output records.
+const OUTPUT_SCHEMA: u64 = 0;
+// Kafka's "no timestamp". A time of 0 would put the records past a topic's
+// time retention at once; without one the broker goes by the segment's age.
+const NO_TIMESTAMP: i64 = -1;
+// Hard caps of the output partitions and records per produce request.
+const MAX_OUTPUT_PARTITIONS: i64 = 1024;
+const MAX_BATCH_RECORDS: u64 = 65536;
+// An output plan's entry: the row index above a bit marking a batch's end.
+const BATCH_END: u64 = 1;
+const ROW_SHIFT: u64 = 1;
+// The words before the cells of a decoded record.
+const WORD_LSN: u64 = 0;
+const WORD_WEIGHT: u64 = 2;
+const WORD_PARTITION: u64 = 3;
+const WORD_SCHEMA: u64 = 4;
+const WORD_FLAGS: u64 = 5;
+const RECORD_HEADER_WORDS: u64 = 6;
+const HEADER_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const MAX_I64: u64 = 9223372036854775807;
+const MAX_U64: u64 = 18446744073709551615;
+
+// Where the next publication stops, leaving its transaction open as a dying
+// process would.
+pub copy enum PublishFault {
+    NoFault,
+    // After the epoch's records were produced.
+    FaultAfterRecords,
+    // After the progress (and input) offsets were added too.
+    FaultAfterOffsets,
+}
+
+pub copy struct SinkStats {
+    // Records published.
+    pub published: u64,
+    // Committed transactions, one per published epoch.
+    pub transactions: u64,
+    // Transactions this incarnation aborted after a failure.
+    pub aborted: u64,
+    // Epochs skipped because the progress offsets show them published.
+    pub already_present: u64,
+    // Producer identities asked for: each fences earlier incarnations.
+    pub inits: u64,
+    pub progress_reads: u64,
+    // Publications that failed.
+    pub failures: u64,
+}
+
+pub struct KafkaSink {
+    producer: KafkaProducer,
+    // The producer has an identity that no failure has made doubtful.
+    live: bool,
+    topic: ChunkSeq[u8],
+    partitions: i64,
+    key_column: u64,
+    max_batch_records: u64,
+    // `<transactional id>.progress`.
+    group: ChunkSeq[u8],
+    // The progress offsets were read: `done` and `next` hold them.
+    known: bool,
+    done: Option[u64],
+    next: ChunkSeq[u64],
+    fault: PublishFault,
+    stats: SinkStats,
+}
+
+// A sink for `circuit`'s output: `partitions` output partitions (1 to 1024), a
+// row going to the partition of its `key_column` value. `transactional_id` is
+// one per output topic and job.
+pub fn kafka_sink_open(
+    sink conn: Connection,
+    in circuit: Circuit,
+    in topic: Slice[u8],
+    partitions: i64,
+    key_column: u64,
+    max_batch_records: u64,
+    in transactional_id: Slice[u8],
+) -> KafkaSink eff [Fail[KafkaError]] {
+    let width = width_of_node(in circuit, output_node(in circuit));
+    if partitions < 1
+        || partitions > MAX_OUTPUT_PARTITIONS
+        || key_column >= width
+        || max_batch_records == 0
+        || max_batch_records > MAX_BATCH_RECORDS
+        || transactional_id.len() == 0
+    {
+        Fail::raise(KafkaError::KafkaSinkConfiguration);
+    }
+    let mut group = bytes_of(in transactional_id);
+    group.extend(in PROGRESS_SUFFIX.as_bytes());
+    KafkaSink {
+        producer: kafka_producer_deferred(sink conn, in transactional_id),
+        live: false,
+        topic: bytes_of(in topic),
+        partitions,
+        key_column,
+        max_batch_records,
+        group,
+        known: false,
+        done: Option::None,
+        next: ChunkSeq::new[u64](),
+        fault: PublishFault::NoFault,
+        stats: SinkStats {
+            published: 0,
+            transactions: 0,
+            aborted: 0,
+            already_present: 0,
+            inits: 0,
+            progress_reads: 0,
+            failures: 0,
+        },
+    }
+}
+
+pub fn kafka_sink_close(inout writer: KafkaSink) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+    kafka_producer_close(inout writer.producer);
+}
+
+pub fn kafka_sink_stats(in writer: KafkaSink) -> SinkStats {
+    writer.stats
+}
+
+// The last epoch the output topic holds, read at the first publication.
+pub fn kafka_sink_published_through(in writer: KafkaSink) -> Option[u64] {
+    writer.done
+}
+
+pub fn kafka_sink_inject_fault(inout writer.{fault}: KafkaSink, at: PublishFault) {
+    writer.fault = at;
+}
+
+// The circuit tag of output records: leading bytes of the circuit's identity.
+fn circuit_tag(in fingerprint: Slice[u8]) -> ChunkSeq[u8] eff [Fail[KafkaError]] {
+    if fingerprint.len() < CIRCUIT_TAG_BYTES {
+        Fail::raise(KafkaError::KafkaSinkConfiguration);
+    }
+    bytes_of(in fingerprint[0..CIRCUIT_TAG_BYTES])
+}
+
+fn identity_tag(in circuit: Circuit) -> ChunkSeq[u8] eff [Fail[KafkaError]] {
+    let limits = default_checkpoint_limits();
+    let identity = handle Fail[FluxError] in {
+        let probe = executor(circuit_copy(in circuit));
+        let mut budget = checkpoint_budget(in probe, limits);
+        circuit_identity(in circuit, limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaFlux { error }),
+    };
+    circuit_tag(in identity.as_slice())
+}
+
+// ---------------------------------------------------------------------
+// publication
+
+fn progress_partitions(partitions: i64) -> ChunkSeq[i64] {
+    let mut held = ChunkSeq::new[i64]();
+    let mut p: i64 = 0;
+    while p < partitions {
+        held.push(p);
+        p = p +% 1;
+    }
+    held
+}
+
+fn take_progress(inout writer: KafkaSink, in found: CommittedOffsets, in tag: Slice[u8])
+    eff [Fail[KafkaError]] {
+    let mut ids = ChunkSeq::new[i64]();
+    let mut offsets = ChunkSeq::new[i64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut metadata = ChunkSeq::new[u8]();
+    for i in 0..committed_count(in found) {
+        ids.push(committed_partition(in found, i));
+        offsets.push(committed_offset(in found, i));
+        let field = committed_metadata(in found, i);
+        metadata.extend(in field.as_slice());
+        ends.push(metadata.len());
+    }
+    let count = wrapping_u64(writer.partitions);
+    let recovered = handle Fail[CdcErr] in {
+        kf_recover_progress(
+            count,
+            in tag,
+            in ids.as_slice(),
+            in offsets.as_slice(),
+            in ends.as_slice(),
+            in metadata.as_slice(),
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaCdc { error }),
+    };
+    // One LSN per partition, then the last epoch if any progress exists.
+    let mut next = ChunkSeq::new[u64]();
+    for i in 0..count {
+        next.push(recovered.try_get(i).unwrap_or(0));
+    }
+    swap(inout writer.next, inout next);
+    writer.done = recovered.try_get(count);
+    writer.known = true;
+}
+
+// Ask for a producer identity (fencing every earlier one), then read the
+// progress offsets.
+fn ensure_producer(inout writer: KafkaSink, in tag: Slice[u8]) eff [KafkaEff] {
+    if writer.live && writer.known {
+        return;
+    }
+    writer.known = false;
+    writer.done = Option::None;
+    kafka_producer_renew(inout writer.producer);
+    writer.live = true;
+    writer.stats.inits = writer.stats.inits +% 1;
+    writer.stats.progress_reads = writer.stats.progress_reads +% 1;
+    let parts = progress_partitions(writer.partitions);
+    let found = kafka_producer_group_offsets(
+        inout writer.producer,
+        in writer.group.as_slice(),
+        in writer.topic.as_slice(),
+        in parts.as_slice(),
+    );
+    take_progress(inout writer, in found, in tag);
+}
+
+// `value` in eight big-endian bytes: collected from the low end, since a
+// shift by a variable amount is refused.
+fn push_be(inout bytes: ChunkSeq[u8], value: u64) {
+    let mut reversed = ChunkSeq::new[u8]();
+    let mut left = value;
+    for _ in 0..HEADER_BYTES {
+        reversed.push(wrapping_u8(left & BYTE_MASK));
+        left = left >> 8;
+    }
+    while reversed.len() > 0 {
+        match reversed.pop() {
+            Option::Some(byte) => bytes.push(byte),
+            Option::None => {},
+        }
+    }
+}
+
+fn output_record(
+    inout records: Records,
+    in row: Slice[i64],
+    weight: i64,
+    partition: u64,
+    lsn: u64,
+    epoch: u64,
+    sequence: u64,
+    in tag: Slice[u8],
+) {
+    let empty = ChunkSeq::new[u8]();
+    let value = kf_cdc_value(lsn, 0, weight, partition, OUTPUT_SCHEMA, 0, in row);
+    records_add(
+        inout records,
+        NO_TIMESTAMP,
+        false,
+        in empty.as_slice(),
+        true,
+        in value.as_slice(),
+    );
+    // Header names in byte order.
+    records_header(inout records, in H_CIRCUIT.as_bytes(), in tag);
+    let mut number = ChunkSeq::new[u8]();
+    push_be(inout number, epoch);
+    records_header(inout records, in H_EPOCH.as_bytes(), in number.as_slice());
+    number.clear();
+    push_be(inout number, sequence);
+    records_header(inout records, in H_SEQ.as_bytes(), in number.as_slice());
+}
+
+fn send_batch(inout writer: KafkaSink, partition: i64, in records: Records) eff [KafkaEff] {
+    let _base = kafka_send(
+        inout writer.producer,
+        in writer.topic.as_slice(),
+        partition,
+        in records,
+    );
+}
+
+// Produce the epoch's rows, partition by partition; the number of records.
+fn produce_rows(
+    inout writer: KafkaSink,
+    epoch: u64,
+    in set: ZSet,
+    in tag: Slice[u8],
+    inout next: ChunkSeq[u64],
+) -> u64 eff [KafkaEff] {
+    let parts = wrapping_u64(writer.partitions);
+    let width = set.width;
+    let plan = handle Fail[CdcErr] in {
+        kf_output_plan(
+            in set.cells.as_slice(),
+            width,
+            writer.key_column,
+            parts,
+            writer.max_batch_records,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaCdc { error }),
+    };
+    let stride = width +% 1;
+    let mut published: u64 = 0;
+    let mut start: u64 = 0;
+    for p in 0..parts {
+        let end = plan.try_get(p).unwrap_or(0);
+        let mut records = records_new();
+        let mut sequence: u64 = 0;
+        for e in start..end {
+            let entry = plan.try_get(parts +% e).unwrap_or(0);
+            let at = (entry >> ROW_SHIFT) *% stride;
+            let cells_end = at +% width;
+            let weight = set.cells.try_get(cells_end).unwrap_or(0);
+            let lsn = next.try_get(p).unwrap_or(0);
+            output_record(
+                inout records,
+                in set.cells.as_slice()[at..cells_end],
+                weight,
+                p,
+                lsn,
+                epoch,
+                sequence,
+                in tag,
+            );
+            if lsn == MAX_U64 {
+                Fail::raise(KafkaError::KafkaFlux { error: FluxError::SumOverflow });
+            }
+            next.try_set(p, lsn +% 1);
+            sequence = sequence +% 1;
+            if entry & BATCH_END != 0 || records_len(in records) == writer.max_batch_records {
+                send_batch(inout writer, wrapping_i64(p), in records);
+                published = published +% records_len(in records);
+                records = records_new();
+            }
+        }
+        if records_len(in records) > 0 {
+            send_batch(inout writer, wrapping_i64(p), in records);
+            published = published +% records_len(in records);
+        }
+        start = end;
+    }
+    published
+}
+
+fn progress_offsets(
+    in writer: KafkaSink,
+    epoch: u64,
+    in tag: Slice[u8],
+    in next: Slice[u64],
+) -> GroupOffsets eff [Fail[KafkaError]] {
+    let metadata = kf_progress_metadata(epoch, in tag);
+    let mut progress = group_offsets_new(in writer.group.as_slice());
+    for p in 0..next.len() {
+        let lsn = next.try_get(p).unwrap_or(0);
+        if lsn > MAX_I64 {
+            Fail::raise(KafkaError::KafkaFlux { error: FluxError::SumOverflow });
+        }
+        group_offsets_add(
+            inout progress,
+            in writer.topic.as_slice(),
+            wrapping_i64(p),
+            wrapping_i64(lsn),
+            in metadata.as_slice(),
+        );
+    }
+    progress
+}
+
+// One epoch in one transaction.
+fn publish_epoch(
+    inout writer: KafkaSink,
+    epoch: u64,
+    in set: ZSet,
+    in tag: Slice[u8],
+    in inputs: Option[GroupOffsets],
+) eff [KafkaEff] {
+    let fault = writer.fault;
+    writer.fault = PublishFault::NoFault;
+    let mut next = ChunkSeq::new[u64]();
+    next.extend(in writer.next.as_slice());
+    kafka_begin(inout writer.producer);
+    let published = produce_rows(inout writer, epoch, in set, in tag, inout next);
+    if fault == PublishFault::FaultAfterRecords {
+        Fail::raise(KafkaError::KafkaInjectedFault);
+    }
+    let progress = progress_offsets(in writer, epoch, in tag, in next.as_slice());
+    kafka_send_offsets(inout writer.producer, in progress);
+    match inputs {
+        Option::Some(offsets) => kafka_send_offsets(inout writer.producer, in offsets),
+        Option::None => {},
+    }
+    if fault == PublishFault::FaultAfterOffsets {
+        Fail::raise(KafkaError::KafkaInjectedFault);
+    }
+    kafka_commit(inout writer.producer);
+    writer.stats.published = writer.stats.published +% published;
+    writer.stats.transactions = writer.stats.transactions +% 1;
+    swap(inout writer.next, inout next);
+    writer.done = Option::Some(epoch);
+}
+
+// Abort what can be aborted, then ask for a new identity next time: a failed
+// produce may have used a sequence number the broker never appended.
+fn give_up(inout writer: KafkaSink, error: KafkaError) eff [KafkaEff] {
+    writer.stats.failures = writer.stats.failures +% 1;
+    let injected = match error {
+        KafkaError::KafkaInjectedFault => true,
+        _ => false,
+    };
+    if writer.live
+        && kafka_in_transaction(in writer.producer)
+        && !kafka_fenced(in writer.producer)
+        && !injected
+    {
+        let aborted: Result[(), KafkaError] = handle Fail[KafkaError] in {
+            kafka_abort(inout writer.producer)
+        } with {
+            return value => Result::Ok(value),
+            raise(failure, _) => Result::Err(failure),
+        };
+        match aborted {
+            Result::Ok(_) => {
+                writer.stats.aborted = writer.stats.aborted +% 1;
+            },
+            Result::Err(_) => {},
+        }
+    }
+    writer.live = false;
+    writer.known = false;
+    writer.done = Option::None;
+    Fail::raise(error);
+}
+
+fn already(inout writer: KafkaSink, epoch: u64) -> bool {
+    let present = match writer.done {
+        Option::Some(done) => epoch <= done,
+        Option::None => false,
+    };
+    if present {
+        writer.stats.already_present = writer.stats.already_present +% 1;
+    }
+    present
+}
+
+// Ensure the producer and publish one epoch, cleaning up after a failure.
+fn publish_one(
+    inout writer: KafkaSink,
+    epoch: u64,
+    in set: ZSet,
+    in tag: Slice[u8],
+    in inputs: Option[GroupOffsets],
+) eff [KafkaEff] {
+    let done: Result[(), KafkaError] = handle Fail[KafkaError] in {
+        publish_epoch(inout writer, epoch, in set, in tag, in inputs)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match done {
+        Result::Ok(_) => {},
+        Result::Err(error) => give_up(inout writer, error),
+    }
+}
+
+fn prepared(inout writer: KafkaSink, in tag: Slice[u8]) eff [KafkaEff] {
+    let ready: Result[(), KafkaError] = handle Fail[KafkaError] in {
+        ensure_producer(inout writer, in tag)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match ready {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            writer.stats.failures = writer.stats.failures +% 1;
+            Fail::raise(error);
+        },
+    }
+}
+
+// Publish every committed epoch the topic does not hold yet. `epochs` and
+// `sets` are the committed outputs in order, `fingerprint` the circuit
+// identity of their commit record. A failure leaves them to the next call.
+pub fn kafka_sink_publish(
+    inout writer: KafkaSink,
+    in fingerprint: Slice[u8],
+    in epochs: Slice[u64],
+    in sets: ChunkSeq[ZSet],
+) eff [KafkaEff] {
+    let tag = circuit_tag(in fingerprint);
+    prepared(inout writer, in tag.as_slice());
+    let none: Option[GroupOffsets] = Option::None;
+    for i in 0..epochs.len() {
+        let epoch = epochs.try_get(i).unwrap_or(0);
+        if !already(inout writer, epoch) {
+            prepared(inout writer, in tag.as_slice());
+            match sets.try_get(i) {
+                Option::Some(set) =>
+                    publish_one(inout writer, epoch, in set, in tag.as_slice(), in none),
+                Option::None => Fail::raise(KafkaError::KafkaSinkConfiguration),
+            }
+        }
+    }
+}
+
+// `kafka_sink_publish`, committing a group source's input offsets inside every
+// epoch's transaction.
+pub fn kafka_sink_publish_group(
+    inout writer: KafkaSink,
+    in fingerprint: Slice[u8],
+    in epochs: Slice[u64],
+    in sets: ChunkSeq[ZSet],
+    inout source: KafkaGroupSource,
+) eff [KafkaEff] {
+    let tag = circuit_tag(in fingerprint);
+    prepared(inout writer, in tag.as_slice());
+    for i in 0..epochs.len() {
+        let epoch = epochs.try_get(i).unwrap_or(0);
+        if !already(inout writer, epoch) {
+            prepared(inout writer, in tag.as_slice());
+            let offsets: Result[Option[GroupOffsets], KafkaError] = handle Fail[KafkaError] in {
+                kafka_group_offsets_after(inout source, epoch)
+            } with {
+                return value => Result::Ok(value),
+                raise(error, _) => Result::Err(error),
+            };
+            match offsets {
+                Result::Ok(inputs) => match sets.try_get(i) {
+                    Option::Some(set) =>
+                        publish_one(inout writer, epoch, in set, in tag.as_slice(), in inputs),
+                    Option::None => Fail::raise(KafkaError::KafkaSinkConfiguration),
+                },
+                Result::Err(error) => give_up(inout writer, error),
+            }
+        }
+        kafka_group_mark_published(inout source, epoch);
+    }
+}
+
+// ---------------------------------------------------------------------
+// reading an output topic back
+
+// The deltas of each epoch an output topic holds, in epoch order.
+pub struct OutputEpochs {
+    pub epochs: ChunkSeq[u64],
+    pub sets: ChunkSeq[ZSet],
+}
+
+// The records read so far: each one's epoch, and its row then weight.
+struct Entries {
+    epochs: ChunkSeq[u64],
+    cells: ChunkSeq[i64],
+}
+
+fn bad_record() -> u64 eff [Fail[KafkaError]] {
+    Fail::raise(KafkaError::KafkaOutputRecord);
+}
+
+fn header_at(in records: Records, k: u64, in name: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[KafkaError]] {
+    for h in 0..records_header_count(in records, k) {
+        let found = records_header_name(in records, k, h);
+        if same_bytes(in found.as_slice(), in name) {
+            return records_header_value(in records, k, h);
+        }
+    }
+    Fail::raise(KafkaError::KafkaOutputRecord);
+}
+
+fn header_number(in records: Records, k: u64, in name: Slice[u8]) -> u64 eff [Fail[KafkaError]] {
+    let bytes = header_at(in records, k, in name);
+    if bytes.len() != HEADER_BYTES {
+        return bad_record();
+    }
+    let mut value: u64 = 0;
+    for i in 0..HEADER_BYTES {
+        value = (value << 8) | widen_u64(bytes.try_get(i).unwrap_or(0));
+    }
+    value
+}
+
+// Read one partition: a gap- and duplicate-free sequence (LSN 0, 1, ... and
+// increasing epoch and sequence) written for one circuit.
+fn read_partition(
+    in records: Records,
+    partition: i64,
+    width: u64,
+    in tag: Slice[u8],
+    inout entries: Entries,
+) eff [Fail[KafkaError]] {
+    let mut started = false;
+    let mut last_epoch: u64 = 0;
+    let mut last_sequence: u64 = 0;
+    for k in 0..records_len(in records) {
+        let epoch = header_number(in records, k, in H_EPOCH.as_bytes());
+        let sequence = header_number(in records, k, in H_SEQ.as_bytes());
+        let found = header_at(in records, k, in H_CIRCUIT.as_bytes());
+        if !records_has_value(in records, k) {
+            Fail::raise(KafkaError::KafkaRecordMissing);
+        }
+        let value = records_value(in records, k);
+        let words = handle Fail[CdcErr] in {
+            kg_decode_record(in value.as_slice(), width)
+        } with {
+            return decoded => decoded,
+            raise(error, _) => Fail::raise(KafkaError::KafkaCdc { error }),
+        };
+        if words.try_get(WORD_PARTITION).unwrap_or(-1) != partition
+            || words.try_get(WORD_SCHEMA).unwrap_or(-1) != 0
+            || words.try_get(WORD_FLAGS).unwrap_or(-1) != 0
+            || words.try_get(WORD_WEIGHT).unwrap_or(0) == 0
+        {
+            Fail::raise(KafkaError::KafkaOutputRecord);
+        }
+        if wrapping_u64(words.try_get(WORD_LSN).unwrap_or(-1)) != k {
+            Fail::raise(KafkaError::KafkaOutputSequence);
+        }
+        if !same_bytes(in found.as_slice(), in tag) {
+            Fail::raise(KafkaError::KafkaOutputCircuit);
+        }
+        let follows = if !started {
+            sequence == 0
+        } else if epoch == last_epoch {
+            sequence == last_sequence +% 1
+        } else {
+            epoch > last_epoch && sequence == 0
+        };
+        if !follows {
+            Fail::raise(KafkaError::KafkaOutputSequence);
+        }
+        started = true;
+        last_epoch = epoch;
+        last_sequence = sequence;
+        entries.epochs.push(epoch);
+        let cells_start = RECORD_HEADER_WORDS;
+        let cells_end = RECORD_HEADER_WORDS +% width;
+        entries.cells.extend(in words.as_slice()[cells_start..cells_end]);
+        entries.cells.push(words.try_get(WORD_WEIGHT).unwrap_or(0));
+    }
+}
+
+// The smallest epoch of the entries above `after`.
+fn next_epoch(in epochs: Slice[u64], after: Option[u64]) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    for i in 0..epochs.len() {
+        let epoch = epochs.try_get(i).unwrap_or(0);
+        let above = match after {
+            Option::Some(a) => epoch > a,
+            Option::None => true,
+        };
+        let lower = match found {
+            Option::Some(f) => epoch < f,
+            Option::None => true,
+        };
+        if above && lower {
+            found = Option::Some(epoch);
+        }
+    }
+    found
+}
+
+fn epoch_set(in entries: Entries, epoch: u64, width: u64, limits: Limits) -> ZSet
+    eff [Fail[KafkaError]] {
+    let stride = width +% 1;
+    let mut cells = ChunkSeq::new[i64]();
+    let mut count: u64 = 0;
+    let mut at: u64 = 0;
+    for i in 0..entries.epochs.len() {
+        let end = at +% stride;
+        if entries.epochs.try_get(i).unwrap_or(0) == epoch {
+            cells.extend(in entries.cells.as_slice()[at..end]);
+            count = count +% 1;
+        }
+        at = end;
+    }
+    let mut relaxed = limits;
+    if relaxed.max_input_entries < count {
+        relaxed.max_input_entries = count;
+    }
+    handle Fail[FluxError] in {
+        zset_consolidate(width, in cells.as_slice(), count, relaxed)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaFlux { error }),
+    }
+}
+
+// Read an output topic back over a read-committed connection.
+pub fn kafka_read_output(
+    inout conn: Connection,
+    in circuit: Circuit,
+    in topic: Slice[u8],
+    partitions: i64,
+) -> OutputEpochs eff [KafkaEff] {
+    if !kafka_read_committed(in conn) {
+        Fail::raise(KafkaError::KafkaNotReadCommitted);
+    }
+    let width = width_of_node(in circuit, output_node(in circuit));
+    let tag = identity_tag(in circuit);
+    let mut entries = Entries { epochs: ChunkSeq::new[u64](), cells: ChunkSeq::new[i64]() };
+    let mut p: i64 = 0;
+    while p < partitions {
+        // Let just-committed transactions' markers land.
+        let timeout = kafka_retry_ms(in conn);
+        if !kafka_wait_stable(inout conn, in topic, p, timeout) {
+            Fail::raise(KafkaError::KafkaOffsets);
+        }
+        let offsets = kafka_offsets(inout conn, in topic, p);
+        if offsets.earliest != 0 {
+            Fail::raise(KafkaError::KafkaOutputTruncated);
+        }
+        let records = kafka_fetch(inout conn, in topic, p, 0, offsets.latest);
+        read_partition(in records, p, width, in tag.as_slice(), inout entries);
+        p = p +% 1;
+    }
+    let mut back = OutputEpochs { epochs: ChunkSeq::new[u64](), sets: ChunkSeq::new[ZSet]() };
+    let mut after: Option[u64] = Option::None;
+    loop {
+        match next_epoch(in entries.epochs.as_slice(), after) {
+            Option::Some(epoch) => {
+                let set = epoch_set(in entries, epoch, width, limits_of(in circuit));
+                back.epochs.push(epoch);
+                back.sets.push(sink set);
+                after = Option::Some(epoch);
+            },
+            Option::None => break,
+        }
+    }
+    back
+}

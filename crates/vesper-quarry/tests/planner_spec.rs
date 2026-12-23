@@ -17,62 +17,79 @@
 //! port has to pass.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use vesper_quarry::device::SimDevice;
-use vesper_quarry::store::{Store, StoreErrorKind, StoreLimits};
 use vesper_quarry::vector::VectorEngine;
-use vesper_quarry::{ErrorKind, Limits, ParamDef, ScalarType, Value};
+use vesper_quarry::{DataSet, ErrorKind, HermeticCatalog, Limits, ParamDef, ScalarType, Value};
 
 const CITIES: [&str; 8] = [
     "ankara", "bergen", "cairo", "delhi", "oslo", "perth", "quito", "rome",
 ];
 
-/// The data set of the specification (section "Conformance data set").
-fn build_store() -> Store<SimDevice> {
-    let (mut s, _) = Store::open(SimDevice::new(), StoreLimits::default()).unwrap();
-    s.execute_ddl(
-        "CREATE TABLE p (id I64 NOT NULL, age I64 NOT NULL, name TEXT NOT NULL, city TEXT); \
-         CREATE TABLE o (id I64 NOT NULL, owner I64 NOT NULL, amount I64 NOT NULL); \
-         CREATE TABLE c (code TEXT NOT NULL, label TEXT NOT NULL)",
-    )
-    .unwrap();
-    let mut t = s.begin().unwrap();
-    for id in 1..=400u64 {
-        let city = if id % 13 == 0 {
-            Value::Null
-        } else {
-            Value::Text(CITIES[(id % 8) as usize].into())
-        };
-        let row = [
-            Value::I64(id as i64),
-            Value::I64(((id * 7) % 80) as i64),
-            Value::Text(format!("p{id}")),
-            city,
-        ];
-        s.insert(&mut t, "p", &row).unwrap();
+/// The catalog, rows and secondary indexes (name to table and column) of the
+/// specification's "Conformance data set".
+struct Spec {
+    catalog: HermeticCatalog,
+    data: DataSet,
+    indexes: BTreeMap<String, (String, String)>,
+}
+
+fn build_spec() -> Spec {
+    let limits = Limits::default();
+    let mut catalog = HermeticCatalog::default();
+    catalog
+        .apply_ddl(
+            "CREATE TABLE p (id I64 NOT NULL, age I64 NOT NULL, name TEXT NOT NULL, city TEXT); \
+             CREATE TABLE o (id I64 NOT NULL, owner I64 NOT NULL, amount I64 NOT NULL); \
+             CREATE TABLE c (code TEXT NOT NULL, label TEXT NOT NULL)",
+            limits,
+        )
+        .unwrap();
+    let mut data = DataSet::new(&catalog);
+    let p: Vec<Vec<Value>> = (1..=400u64)
+        .map(|id| {
+            let city = if id % 13 == 0 {
+                Value::Null
+            } else {
+                Value::Text(CITIES[(id % 8) as usize].into())
+            };
+            vec![
+                Value::I64(id as i64),
+                Value::I64(((id * 7) % 80) as i64),
+                Value::Text(format!("p{id}")),
+                city,
+            ]
+        })
+        .collect();
+    let o: Vec<Vec<Value>> = (1..=600u64)
+        .map(|id| {
+            vec![
+                Value::I64(id as i64),
+                Value::I64(((id * 11) % 400 + 1) as i64),
+                Value::I64(((id * 37) % 1000) as i64),
+            ]
+        })
+        .collect();
+    let c: Vec<Vec<Value>> = CITIES
+        .iter()
+        .map(|&city| vec![Value::Text(city.into()), Value::Text(format!("L-{city}"))])
+        .collect();
+    for (table, rows) in [("p", p), ("o", o), ("c", c)] {
+        data.set_rows(table, &rows, limits).unwrap();
     }
-    for id in 1..=600u64 {
-        let row = [
-            Value::I64(id as i64),
-            Value::I64(((id * 11) % 400 + 1) as i64),
-            Value::I64(((id * 37) % 1000) as i64),
-        ];
-        s.insert(&mut t, "o", &row).unwrap();
-    }
-    for city in CITIES {
-        let row = [Value::Text(city.into()), Value::Text(format!("L-{city}"))];
-        s.insert(&mut t, "c", &row).unwrap();
-    }
-    s.commit(t).unwrap();
-    for (name, table, column) in [
+    let indexes = [
         ("p_id", "p", "id"),
         ("p_age", "p", "age"),
         ("p_city", "p", "city"),
         ("o_owner", "o", "owner"),
         ("o_amount", "o", "amount"),
-    ] {
-        s.create_index(name, table, column).unwrap();
+    ]
+    .into_iter()
+    .map(|(name, table, column)| (name.to_string(), (table.to_string(), column.to_string())))
+    .collect();
+    Spec {
+        catalog,
+        data,
+        indexes,
     }
-    s
 }
 
 struct Case {
@@ -150,7 +167,7 @@ fn parse_cases(text: &str) -> Vec<Case> {
     cases
 }
 
-/// Checks a `plan:` line against the query and the store's indexes.
+/// Checks a `plan:` line against the query and the indexes.
 fn check_plan(case: &Case, indexes: &BTreeMap<String, (String, String)>) {
     let sql = format!(" {} ", case.sql.to_ascii_lowercase());
     for entry in case.plan.split_whitespace() {
@@ -223,7 +240,8 @@ fn render_value(v: &Value) -> String {
     }
 }
 
-fn render(cases: &[Case], s: &Store<SimDevice>) -> String {
+fn render(cases: &[Case], spec: &Spec) -> String {
+    let Spec { catalog, data, .. } = spec;
     let engine = VectorEngine::new();
     let mut out = String::new();
     for case in cases {
@@ -233,25 +251,22 @@ fn render(cases: &[Case], s: &Store<SimDevice>) -> String {
             .iter()
             .map(|(d, v)| (d.name.clone(), v.clone()))
             .collect();
-        let t = s.begin().unwrap();
+        let q = catalog
+            .prepare(&case.sql, &defs, Limits::default())
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name))
+            .optimized();
         // The vectorized executor (hash joins) is the reference; the row
         // executor (nested loops) must agree wherever it fits its budget.
-        let rows = s
-            .query_vectorized(&t, &case.sql, &defs, &binds, Limits::default(), &engine)
+        let rows = q
+            .execute_vectorized(catalog, data, &binds, &engine)
             .unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        match s.query(&t, &case.sql, &defs, &binds, Limits::default()) {
+        match q.execute(catalog, data, &binds) {
             Ok(by_row) => {
                 assert_eq!(by_row.columns, rows.columns, "{}", case.name);
                 assert_eq!(by_row.rows, rows.rows, "{}: executors differ", case.name);
             }
-            Err(e) => assert_eq!(
-                e.kind,
-                StoreErrorKind::Sql(ErrorKind::Limit),
-                "{}: {e}",
-                case.name
-            ),
+            Err(e) => assert_eq!(e.kind, ErrorKind::Limit, "{}: {e}", case.name),
         }
-        s.commit(t).unwrap();
         out.push_str(&format!("== {}\nplan: {}\n", case.name, case.plan));
         let cols: Vec<String> = rows
             .columns
@@ -273,12 +288,11 @@ fn planner_cases_match_golden_results() {
     let dir = fixtures();
     let cases = parse_cases(&std::fs::read_to_string(dir.join("cases.txt")).unwrap());
     assert!(cases.len() >= 20);
-    let s = build_store();
-    let indexes = s.indexes();
+    let spec = build_spec();
     for case in &cases {
-        check_plan(case, &indexes);
+        check_plan(case, &spec.indexes);
     }
-    let rendered = render(&cases, &s);
+    let rendered = render(&cases, &spec);
     let golden_path = dir.join("golden.txt");
     if std::env::var_os("VESPER_BLESS").is_some() {
         std::fs::write(&golden_path, &rendered).unwrap();
@@ -303,54 +317,6 @@ fn planner_cases_match_golden_results() {
             "the port's plans or rows differ from golden.txt"
         );
     }
-}
-
-#[test]
-fn golden_results_equal_filtered_index_lookups() {
-    // The rows a single-table indexed case returns must be exactly what the
-    // index lookups of its access path return after the residual filter,
-    // so "equal results with and without indexes" holds for the golden
-    // file. Checked here for the point and range cases through the store's
-    // lookup API.
-    let s = build_store();
-    let t = s.begin().unwrap();
-    let ids = |rows: Vec<(u64, Vec<Value>)>| -> Vec<Value> {
-        rows.into_iter().map(|(_, r)| r[0].clone()).collect()
-    };
-    let by_query = |sql: &str| -> Vec<Value> {
-        s.query(&t, sql, &[], &BTreeMap::new(), Limits::default())
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect()
-    };
-    assert_eq!(
-        ids(s.lookup(&t, "p_age", &Value::I64(30)).unwrap()),
-        by_query("SELECT id FROM p WHERE age = 30")
-    );
-    assert_eq!(
-        ids(s
-            .lookup_range(&t, "p_id", &Value::I64(395), &Value::I64(i64::MAX))
-            .unwrap()),
-        by_query("SELECT id FROM p WHERE id >= 395")
-    );
-    assert_eq!(
-        ids(s
-            .lookup_range(&t, "o_amount", &Value::I64(990), &Value::I64(i64::MAX))
-            .unwrap()),
-        by_query("SELECT id FROM o WHERE amount >= 990")
-    );
-    let mut probe: Vec<Value> = ids(s.lookup(&t, "o_owner", &Value::I64(17)).unwrap());
-    probe.sort_by_key(|v| match v {
-        Value::I64(x) => *x,
-        _ => 0,
-    });
-    assert_eq!(
-        probe,
-        by_query("SELECT o.id FROM p JOIN o ON o.owner = p.id WHERE p.id = 17")
-    );
-    s.commit(t).unwrap();
 }
 
 /// A literal of `front_end.txt`: `5`, `5u`, `1.5`, `true`, `null`, `'text'`
@@ -563,10 +529,11 @@ fn planner_chooses_the_golden_access_paths() {
     // case's `plan:` line. Only the Vesper port implements it.
     let dir = fixtures();
     let cases = parse_cases(&std::fs::read_to_string(dir.join("cases.txt")).unwrap());
-    let s = build_store();
-    let indexes = s.indexes();
-    let t = s.begin().unwrap();
-    let data = s.dataset(&t, &["c", "o", "p"], Limits::default()).unwrap();
+    let Spec {
+        catalog,
+        data,
+        indexes,
+    } = build_spec();
     let mut wrong = Vec::new();
     for case in &cases {
         let defs: Vec<ParamDef> = case.params.iter().map(|(d, _)| d.clone()).collect();
@@ -575,8 +542,7 @@ fn planner_chooses_the_golden_access_paths() {
             .iter()
             .map(|(d, v)| (d.name.clone(), v.clone()))
             .collect();
-        let q = s
-            .catalog()
+        let q = catalog
             .prepare(&case.sql, &defs, Limits::default())
             .unwrap();
         match q.optimized().access_plan(&data, &indexes, &binds) {
@@ -601,7 +567,6 @@ fn planner_chooses_the_golden_access_paths() {
             }
         }
     }
-    s.commit(t).unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

@@ -2,6 +2,7 @@
 // through their data word.
 use @vesper/wasmtime::{allocate, bytes_at, release, word_at, write_bytes, write_word};
 use @vesper/host-files::{close_file, open_path};
+use @vesper/host-process::{ignore_broken_pipe, monotonic_ns, secure_random, sleep_ms};
 use @vesper/host-types::{O_DIRECTORY, failed};
 
 pub const WALL_NS: u64 = 0;
@@ -12,6 +13,7 @@ pub const INSECURE_STATE: u64 = 24;
 // The two words `insecure-seed` answers.
 pub const SEED_FIRST: u64 = 32;
 pub const SEED_SECOND: u64 = 40;
+const SEED_BYTES: u64 = 16;
 // Each captured stream is its buffer, then the bytes written.
 pub const STDOUT: u64 = 48;
 pub const STDERR: u64 = 64;
@@ -33,7 +35,15 @@ pub const PREOPEN_COUNT: u64 = 152;
 const SLEEP_LIMIT: u64 = 160;
 const SLEPT: u64 = 168;
 const OVERSLEPT: u64 = 176;
-const STATE_WORDS: u64 = 23;
+// 1 when the run is a program's own, the monotonic clock's reading when it became
+// one, and the addresses and lengths of its arguments and environment.
+const HOSTED: u64 = 184;
+const STARTED: u64 = 192;
+pub const ARGUMENTS: u64 = 200;
+pub const ARGUMENTS_LENGTH: u64 = 208;
+pub const ENVIRONMENT: u64 = 216;
+pub const ENVIRONMENT_LENGTH: u64 = 224;
+const STATE_WORDS: u64 = 29;
 pub const NANOS_PER_MILLI: u64 = 1000000;
 pub const WORD: u64 = 8;
 
@@ -196,6 +206,44 @@ pub fn preopen(data: u64, in host: Slice[u8], in guest: Slice[u8], writable: boo
     true
 }
 
+// Makes the run a program's own: the guest reads the system's clocks and random
+// generator, its waits take real time, its standard output and error are the
+// process's, and it reads `arguments` and `environment`. Each holds
+// NUL-terminated strings, the environment a name then its value. False when C
+// has no memory or the system gives no random bytes.
+pub fn run_as_program(data: u64, in arguments: Slice[u8], in environment: Slice[u8]) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    let names = allocate(arguments.len() +% 1, 1);
+    let values = allocate(environment.len() +% 1, 1);
+    write_word(data +% ARGUMENTS, names);
+    write_word(data +% ENVIRONMENT, values);
+    if names == 0 || values == 0 {
+        return false;
+    }
+    write_bytes(names, in arguments);
+    write_bytes(values, in environment);
+    write_word(data +% ARGUMENTS_LENGTH, arguments.len());
+    write_word(data +% ENVIRONMENT_LENGTH, environment.len());
+    // `insecure-seed` answers these two words.
+    if !secure_random(data +% SEED_FIRST, SEED_BYTES) {
+        return false;
+    }
+    ignore_broken_pipe();
+    write_word(data +% STARTED, monotonic_ns());
+    write_word(data +% HOSTED, 1);
+    true
+}
+
+// Whether the run is a program's own.
+pub fn hosted(data: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    word_at(data +% HOSTED) != 0
+}
+
+// The monotonic clock of a program's own run, which starts with it.
+pub fn elapsed_ns(data: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[HostProcess]] {
+    monotonic_ns() -% word_at(data +% STARTED)
+}
+
 pub fn close_descriptor(data: u64, slot: u64) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     let entry = word_at(data +% DESCRIPTORS) +% slot *% DESCRIPTOR_BYTES;
     if word_at(entry +% DESCRIPTOR_KIND) != KIND_FREE {
@@ -252,6 +300,8 @@ fn close_all(data: u64) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
 
 pub fn delete_wasi(data: u64) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     close_all(data);
+    release(word_at(data +% ARGUMENTS));
+    release(word_at(data +% ENVIRONMENT));
     release(word_at(data +% STDOUT));
     release(word_at(data +% STDERR));
     release(word_at(data +% DESCRIPTORS));
@@ -282,10 +332,15 @@ pub fn exit_requested(data: u64) -> Option[bool] eff [Ffi[WasmtimeMemory]] {
     Option::Some(word_at(data +% EXIT_OK) != 0)
 }
 
-// Waits `millis` milliseconds. No time passes and no clock moves: the wait is
+// Waits `millis` milliseconds. A program's own run sleeps. In any other no time
+// passes and no clock moves: the wait is
 // only counted, and false once the guest has asked for more than it may.
-pub fn sleep(data: u64, millis: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+pub fn sleep(data: u64, millis: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[HostProcess]] {
     if millis == 0 {
+        return true;
+    }
+    if hosted(data) {
+        sleep_ms(millis);
         return true;
     }
     // Each wait and the total stay far below the largest number.

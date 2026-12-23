@@ -69,13 +69,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         interval.covered_outcomes,
         interval.total_outcomes
     );
-    let unavailable = evaluate_evidence_requirement(EvidenceRequirement::RetiredInstructions);
-    assert_eq!(unavailable.decision, Decision::Inconclusive);
-    println!(
-        "hardware evidence: {:?}; layout offset {} is generated metadata only",
-        unavailable,
-        layout_offset_bytes(19, 3)
-    );
     // This example checks execution/report invariants; noisy wall time need not
     // reach any particular performance decision, so it does not assert a speedup.
     Ok(())

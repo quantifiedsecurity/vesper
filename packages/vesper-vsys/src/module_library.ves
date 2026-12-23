@@ -1,0 +1,2053 @@
+// The functions of a `sys module`, as the two things a package loader mounts
+// for them: the foreign library the backends call, and a wrapper per function
+// in the module `sys::<name>`. The library takes the module's name, so a
+// function performs `Ffi[<name>]`.
+//
+// A function is mountable when it returns an integer, a float or `Unit`, and
+// each parameter is one of these. An error contract turns the C result into
+// `Result[_, OsError]` in the wrapper. A function without one may also return
+// `c_bool32`, which the wrapper reads as `bool`, `Validated[bool]`, which is
+// `Result[bool, ForeignInvalid]`, or `Validated[E]` of an `enum E`, which is
+// `Result[E, ForeignInvalid]`. A `flags` value is a number both ways. Anything
+// else is refused.
+//
+// - A number (integer, float or `bool`), passed as it is.
+// - An `enum` or `flags` value, passed as its number.
+// - `in s: CStr`, the address of the bytes of a `CStr` of `@vesper/ffi`. It
+//   needs an error contract: the wrapper returns the error before the call
+//   when the bytes do not end in a NUL.
+// - `in s: CWStr`, the same for the UTF-16 units of a `CWStr`.
+// - `in`, `inout` or `out` pointer to an integer, or an `Option` of one.
+// - `in`, `inout` or `out` pointer to a `c struct` (see `module_wire`).
+// - `in`, `inout` or `sink` resource with no `drop` function. One whose carrier
+//   is a pointer-sized word with `invalid = 0` is an `extern type`, which the
+//   library declares and the module exports the name of; its result is an
+//   `Option`, `Validated` or `AssumeValid` of it. Any other integer carrier or
+//   set of invalid values makes the resource a `struct` over the carrier in the
+//   module, whose result is an `Option` of it. Only an `Option` takes an error
+//   contract, whose predicate starts with `ret.is_none()`.
+// - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
+//   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
+//   length where C declares `n`. A length that several slices share, or that a
+//   type narrower than 64 bits holds, needs an error contract: the wrapper
+//   returns the error before the call when the lengths differ or do not fit.
+use self::module_check::reads_result;
+use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
+use self::module_eval::divide;
+use self::module_ir::{
+    SYS_NONE,
+    SysErrorContract,
+    SysExpr,
+    SysExprKind,
+    SysFun,
+    SysInt,
+    SysLengthUnit,
+    SysLink,
+    SysLinkKind,
+    SysMode,
+    SysModuleIr,
+    SysName,
+    SysParameter,
+    SysScalar,
+    SysTypeKind,
+    const_at,
+    enum_at,
+    expr_at,
+    fun_at,
+    no_name,
+    no_span,
+    param_at,
+    resource_at,
+    sentinel_at,
+    struct_at,
+    type_at,
+    variant_at,
+};
+use self::module_target::scalar_name;
+use self::module_wire::{
+    put_module_literal,
+    put_wire_declaration,
+    put_wire_literal,
+    put_wire_name,
+    wire_mountable,
+};
+
+// The zero digest of a library the system provides.
+const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
+
+// The marks a loader replaces with the selected target's triple and ABI.
+// The quoted `link` values of a library header.
+const STATIC_WORD: Str = "\"static\"";
+const DYNAMIC_WORD: Str = "\"dynamic\"";
+const TARGET_MARK: Str = "@TARGET@";
+const ABI_MARK: Str = "@ABI@";
+
+// The names a predicate gives the C result and the OS error code.
+const RESULT_NAME: Str = "ret";
+const ERRNO_NAME: Str = "errno";
+
+// A wrapper's locals: the C result, the code as the library returns it, and
+// the code as `OsError` holds it.
+const RESULT_LOCAL: Str = "ret";
+const WORD_LOCAL: Str = "os_word";
+const CODE_LOCAL: Str = "os_code";
+
+// The least `neg_errno` result that carries an error code.
+const NEG_ERRNO_FLOOR: Str = "-4095";
+
+// A wrapper's local for the length it computes, and the codes it returns for
+// arguments C cannot take: `EINVAL`, and Windows' `ERROR_INVALID_PARAMETER`.
+const COUNT_SUFFIX: Str = "__count";
+const BYTES_SUFFIX: Str = "__len";
+// A wrapper's local `wire struct` of a `c struct` parameter, and the result it
+// holds while it writes the parameters back.
+const WIRE_SUFFIX: Str = "__wire";
+const VALUE_LOCAL: Str = "value__";
+// The one field of a resource held as a `struct`, the local a wrapper reads it
+// into, and the prefix of the function that makes an `Option` of one.
+const CARRIER_FIELD: Str = "raw";
+const CARRIER_SUFFIX: Str = "__raw";
+const OPTION_PREFIX: Str = "option__";
+const EINVAL: Str = "22";
+const ERROR_INVALID_PARAMETER: Str = "87";
+
+// The largest value of each length type narrower than a slice's length.
+const MAX_U8: u64 = 255;
+const MAX_U16: u64 = 65535;
+const MAX_U32: u64 = 4294967295;
+const MAX_I8: u64 = 127;
+const MAX_I16: u64 = 32767;
+const MAX_I32: u64 = 2147483647;
+const NO_LIMIT: u64 = 0;
+
+const BYTE_BITS: u64 = 8;
+const WIDEST_BYTES: u64 = 8;
+// Every bit of the widest carrier. The committed Stage 2 seed builds this
+// package and does not lower `u64::MAX`.
+const WIDEST_MASK: u64 = 18446744073709551615;
+
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+fn put_quoted(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put(inout text_out, "\"");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, "\"");
+}
+
+fn put_number(inout text_out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        let (higher, _digit) = divide(value, DECIMAL);
+        put_number(inout text_out, higher);
+    }
+    let (_higher, digit) = divide(value, DECIMAL);
+    text_out.push(ASCII_ZERO +% wrapping_u8(digit));
+}
+
+pub fn put_integer(inout text_out: ChunkSeq[u8], value: SysInt) {
+    if value.negative {
+        put(inout text_out, "-");
+    }
+    put_number(inout text_out, value.magnitude);
+}
+
+fn named(in ir: SysModuleIr, name: SysName, in text: Str) -> bool {
+    ir.arena[name.start..name.end].eq(in text.as_bytes())
+}
+
+// A type as a library or a wrapper spells it.
+copy enum Spelled {
+    SpInteger(SysScalar),
+    SpFloat32,
+    SpFloat64,
+    SpBool,
+    SpUnit,
+    // A `c_bool32` result, which the wrapper compares with zero.
+    SpCBool,
+    // A `Validated[bool]` result.
+    SpValidBool,
+    // A `flags` result, by the index of its declaration.
+    SpFlags(u64),
+    // A `Validated` result of the `enum` at this index.
+    SpValidEnum(u64),
+    // An `Option`, `Validated` or `AssumeValid` result of the resource at this
+    // index.
+    SpOptionHandle(u64),
+    SpValidHandle(u64),
+    SpAssumedHandle(u64),
+    // An `Option` result of the resource at this index, which is a `struct`
+    // over its integer carrier.
+    SpOptionValue(u64),
+    // Not a type the library takes.
+    SpOther,
+}
+
+fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
+    match spelled {
+        Spelled::SpInteger(scalar) => put(inout text_out, scalar_name(scalar)),
+        Spelled::SpFloat32 => put(inout text_out, "f32"),
+        Spelled::SpFloat64 => put(inout text_out, "f64"),
+        Spelled::SpBool => put(inout text_out, "bool"),
+        Spelled::SpUnit => put(inout text_out, "Unit"),
+        Spelled::SpCBool => put(inout text_out, "bool"),
+        Spelled::SpValidBool => put(inout text_out, "Result[bool, ForeignInvalid]"),
+        // Spelled with their declaration's name (`put_result_type`).
+        Spelled::SpFlags(_)
+        | Spelled::SpValidEnum(_)
+        | Spelled::SpOptionHandle(_)
+        | Spelled::SpValidHandle(_)
+        | Spelled::SpAssumedHandle(_)
+        | Spelled::SpOptionValue(_)
+        | Spelled::SpOther => (),
+    }
+}
+
+// The type of a wrapper's successful result.
+fn put_result_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, spelled: Spelled) {
+    match spelled {
+        Spelled::SpFlags(item) => put_name(inout text_out, in ir, enum_at(in ir, item).name),
+        Spelled::SpValidEnum(item) => {
+            put(inout text_out, "Result[");
+            put_name(inout text_out, in ir, enum_at(in ir, item).name);
+            put(inout text_out, ", ForeignInvalid]");
+        },
+        Spelled::SpValidHandle(item) => {
+            put(inout text_out, "Result[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, ", ForeignInvalid]");
+        },
+        Spelled::SpOptionHandle(item) => {
+            put(inout text_out, "Option[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, "]");
+        },
+        Spelled::SpAssumedHandle(item) =>
+            put_name(inout text_out, in ir, resource_at(in ir, item).name),
+        Spelled::SpOptionValue(item) => {
+            put(inout text_out, "Option[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, "]");
+        },
+        other => put_spelled(inout text_out, other),
+    }
+}
+
+// The library's name for the `enum` it validates results of. Library types are
+// global, so it holds the module's name.
+fn put_wire_enum(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, enum_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The integer an `enum` or `flags` declaration holds, as a wrapper and as the
+// library spell it.
+pub fn carrier(in ir: SysModuleIr, item: u64) -> SysScalar {
+    type_at(in ir, enum_at(in ir, item).ty).scalar
+}
+
+fn library_scalar(scalar: SysScalar) -> SysScalar {
+    match scalar {
+        SysScalar::YcIsize => SysScalar::YcI64,
+        other => other,
+    }
+}
+
+// The library's `enum` of the declaration at `item`. It carries unsigned
+// integers only, so a negative value is written as the same bits.
+fn put_wire_enum_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let declaration = enum_at(in ir, item);
+    let bytes = element_bytes(library_scalar(carrier(in ir, item)));
+    put(inout text_out, "    enum ");
+    put_wire_enum(inout text_out, in ir, item, in module);
+    put(inout text_out, ": u");
+    put_number(inout text_out, bytes *% BYTE_BITS);
+    put(inout text_out, " {");
+    for i in 0..declaration.variants.count {
+        let variant = variant_at(in ir, declaration.variants.start +% i);
+        if i != 0 {
+            put(inout text_out, ",");
+        }
+        put(inout text_out, " ");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, " = ");
+        let value = variant.value;
+        if !value.negative {
+            put_number(inout text_out, value.magnitude);
+        } else if bytes == WIDEST_BYTES {
+            put_number(inout text_out, 0 -% value.magnitude);
+        } else {
+            put_number(
+                inout text_out,
+                wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% value.magnitude,
+            );
+        }
+    }
+    put(inout text_out, " }\n");
+}
+
+// The type the wrapper spells a value of `ty` as.
+fn wrapper_type(in ir: SysModuleIr, ty: u64) -> Spelled {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => Spelled::SpInteger(node.scalar),
+        SysTypeKind::YtFloat32 => Spelled::SpFloat32,
+        SysTypeKind::YtFloat64 => Spelled::SpFloat64,
+        SysTypeKind::YtBool => Spelled::SpBool,
+        // A `BOOL` only an error predicate reads.
+        SysTypeKind::YtCBool32 => Spelled::SpInteger(SysScalar::YcI32),
+        SysTypeKind::YtUnit => Spelled::SpUnit,
+        _ => Spelled::SpOther,
+    }
+}
+
+// The type the wrapper returns for a successful result of type `ty`.
+fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtCBool32 => Spelled::SpCBool,
+        SysTypeKind::YtFlags => Spelled::SpFlags(node.item),
+        SysTypeKind::YtValidated => {
+            let inner = type_at(in ir, node.inner);
+            match inner.kind {
+                SysTypeKind::YtBool => Spelled::SpValidBool,
+                SysTypeKind::YtEnum => Spelled::SpValidEnum(inner.item),
+                SysTypeKind::YtResource if handle_resource(in ir, inner.item) =>
+                    Spelled::SpValidHandle(inner.item),
+                _ => Spelled::SpOther,
+            }
+        },
+        SysTypeKind::YtOption | SysTypeKind::YtAssumeValid => {
+            let inner = type_at(in ir, node.inner);
+            if inner.kind != SysTypeKind::YtResource {
+                Spelled::SpOther
+            } else if node.kind == SysTypeKind::YtOption && value_resource(in ir, inner.item) {
+                Spelled::SpOptionValue(inner.item)
+            } else if !handle_resource(in ir, inner.item) {
+                Spelled::SpOther
+            } else if node.kind == SysTypeKind::YtOption {
+                Spelled::SpOptionHandle(inner.item)
+            } else {
+                Spelled::SpAssumedHandle(inner.item)
+            }
+        },
+        _ => wrapper_type(in ir, ty),
+    }
+}
+
+// The type the library spells a value of `ty` as. The library has no `isize`;
+// pointers are 64 bits where it loads.
+fn library_type(in ir: SysModuleIr, ty: u64) -> Spelled {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtEnum || node.kind == SysTypeKind::YtFlags {
+        return Spelled::SpInteger(library_scalar(carrier(in ir, node.item)));
+    }
+    match wrapper_type(in ir, ty) {
+        Spelled::SpInteger(SysScalar::YcIsize) => Spelled::SpInteger(SysScalar::YcI64),
+        spelled => spelled,
+    }
+}
+
+fn takes(spelled: Spelled) -> bool {
+    match spelled {
+        Spelled::SpOther => false,
+        _ => true,
+    }
+}
+
+fn is_unit(in ir: SysModuleIr, ty: u64) -> bool {
+    type_at(in ir, ty).kind == SysTypeKind::YtUnit
+}
+
+fn is_c_bool(in ir: SysModuleIr, ty: u64) -> bool {
+    type_at(in ir, ty).kind == SysTypeKind::YtCBool32
+}
+
+// Whether a library value of type `from` reads as `to` unchanged.
+fn same_spelling(from: Spelled, to: Spelled) -> bool {
+    match (from, to) {
+        (Spelled::SpInteger(a), Spelled::SpInteger(b)) =>
+            scalar_name(a).as_bytes().eq(in scalar_name(b).as_bytes()),
+        _ => true,
+    }
+}
+
+// Writes the start of the conversion of a `from` value to `to`, and answers
+// whether it needs a closing parenthesis.
+fn put_conversion(inout text_out: ChunkSeq[u8], from: Spelled, to: Spelled) -> bool {
+    if same_spelling(from, to) {
+        return false;
+    }
+    put(inout text_out, "wrapping_");
+    put_spelled(inout text_out, to);
+    put(inout text_out, "(");
+    true
+}
+
+// Whether the library reports the OS error code beside the result.
+fn reads_errno(contract: SysErrorContract) -> bool {
+    contract == SysErrorContract::YeErrno || contract == SysErrorContract::YeWin32Error
+}
+
+// The type of the word C returns: `raw`, else the result.
+fn word_type(fun: SysFun) -> u64 {
+    if fun.raw != SYS_NONE {
+        fun.raw
+    } else {
+        fun.result
+    }
+}
+
+// The library's spelling of the C result.
+fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => Spelled::SpInteger(SysScalar::YcI32),
+        SysErrorContract::YeNegErrno => Spelled::SpInteger(SysScalar::YcI64),
+        // The library validates the word of a `Validated[bool]`.
+        _ => match result_type(in ir, fun.result) {
+            Spelled::SpValidBool => Spelled::SpBool,
+            // The library's `enum` and `extern type`s are spelled by name.
+            Spelled::SpValidEnum(item) => Spelled::SpValidEnum(item),
+            Spelled::SpOptionHandle(item) => Spelled::SpOptionHandle(item),
+            Spelled::SpValidHandle(item) => Spelled::SpValidHandle(item),
+            Spelled::SpAssumedHandle(item) => Spelled::SpAssumedHandle(item),
+            Spelled::SpOptionValue(item) => library_type(in ir, resource_at(in ir, item).ty),
+            _ => library_type(in ir, word_type(fun)),
+        },
+    }
+}
+
+// The spelling of the value a successful call gives.
+fn ok_type(in ir: SysModuleIr, fun: SysFun) -> Spelled {
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => Spelled::SpUnit,
+        SysErrorContract::YeNegErrno => Spelled::SpInteger(SysScalar::YcUsize),
+        _ => result_type(in ir, fun.result),
+    }
+}
+
+// Writes the operator of a binary expression, and answers false for a form a
+// wrapper cannot hold.
+fn put_operator(inout text_out: ChunkSeq[u8], kind: SysExprKind) -> bool {
+    match kind {
+        SysExprKind::YxAdd => put(inout text_out, " + "),
+        SysExprKind::YxSub => put(inout text_out, " - "),
+        SysExprKind::YxMul => put(inout text_out, " * "),
+        SysExprKind::YxBitAnd => put(inout text_out, " & "),
+        SysExprKind::YxBitOr => put(inout text_out, " | "),
+        SysExprKind::YxBitXor => put(inout text_out, " ^ "),
+        SysExprKind::YxEq => put(inout text_out, " == "),
+        SysExprKind::YxNe => put(inout text_out, " != "),
+        SysExprKind::YxLt => put(inout text_out, " < "),
+        SysExprKind::YxLe => put(inout text_out, " <= "),
+        SysExprKind::YxGt => put(inout text_out, " > "),
+        SysExprKind::YxGe => put(inout text_out, " >= "),
+        SysExprKind::YxAnd => put(inout text_out, " && "),
+        SysExprKind::YxOr => put(inout text_out, " || "),
+        _ => return false,
+    }
+    true
+}
+
+fn find_constant(in ir: SysModuleIr, name: SysName) -> Option[SysInt] {
+    for i in 0..ir.consts.len() {
+        let item = const_at(in ir, i);
+        if ir.arena[item.name.start..item.name.end].eq(in ir.arena[name.start..name.end]) {
+            return Option::Some(item.value);
+        }
+    }
+    Option::None
+}
+
+// Writes an error predicate as a wrapper reads it, and answers false for a
+// form the wrapper cannot hold.
+fn put_predicate(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxLiteral => put_number(inout text_out, node.value),
+        SysExprKind::YxIdent => return put_operand(inout text_out, in ir, fun, node),
+        SysExprKind::YxNegate => return put_unary(inout text_out, in ir, fun, node, in "-"),
+        SysExprKind::YxInvert => return put_unary(inout text_out, in ir, fun, node, in "~"),
+        SysExprKind::YxNot => return put_unary(inout text_out, in ir, fun, node, in "!"),
+        _ => {
+            put(inout text_out, "(");
+            if !put_predicate(inout text_out, in ir, fun, node.lhs)
+                || !put_operator(inout text_out, node.kind)
+            {
+                return false;
+            }
+            if !put_predicate(inout text_out, in ir, fun, node.rhs) {
+                return false;
+            }
+            put(inout text_out, ")");
+        },
+    }
+    true
+}
+
+fn put_unary(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    node: SysExpr,
+    in operator: Str,
+) -> bool {
+    put(inout text_out, operator);
+    put(inout text_out, "(");
+    let written = put_predicate(inout text_out, in ir, fun, node.lhs);
+    put(inout text_out, ")");
+    written
+}
+
+// A name in a predicate: the C result, the error code, a constant or a
+// parameter.
+fn put_operand(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    node: SysExpr,
+) -> bool {
+    if named(in ir, node.name, in RESULT_NAME) {
+        if is_c_bool(in ir, word_type(fun)) {
+            put(inout text_out, "(");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " != 0)");
+        } else {
+            put(inout text_out, RESULT_LOCAL);
+        }
+    } else if named(in ir, node.name, in ERRNO_NAME) {
+        put(inout text_out, CODE_LOCAL);
+    } else {
+        match find_constant(in ir, node.name) {
+            Option::Some(value) => put_integer(inout text_out, value),
+            Option::None => if is_value_parameter(in ir, fun, node.name) {
+                put_carrier_local(inout text_out, in ir, node.name);
+            } else {
+                put_name(inout text_out, in ir, node.name);
+            },
+        }
+    }
+    true
+}
+
+// How a wrapper passes one C parameter.
+copy enum Passing {
+    PsNumber,
+    PsEnum,
+    PsFlags,
+    // The length of one or more slices; the wrapper computes it.
+    PsLength,
+    PsSlice,
+    PsCStr,
+    PsCWStr,
+    PsPointer,
+    PsNullablePointer,
+    // A pointer to a `c struct`.
+    PsStruct,
+    // A resource, held as an `extern type`.
+    PsHandle,
+    // A resource, held as a `struct` over its integer carrier.
+    PsValue,
+    PsRefused,
+}
+
+// The integers a slice or a pointer holds: those the library spells, so not
+// `isize`.
+fn element_scalar(in ir: SysModuleIr, ty: u64) -> Option[SysScalar] {
+    let node = type_at(in ir, ty);
+    if node.kind != SysTypeKind::YtInteger || node.scalar == SysScalar::YcIsize {
+        return Option::None;
+    }
+    Option::Some(node.scalar)
+}
+
+pub fn element_bytes(scalar: SysScalar) -> u64 {
+    match scalar {
+        SysScalar::YcU8 | SysScalar::YcI8 => 1,
+        SysScalar::YcU16 | SysScalar::YcI16 => 2,
+        SysScalar::YcU32 | SysScalar::YcI32 => 4,
+        _ => 8,
+    }
+}
+
+// The largest length a parameter of type `ty` holds, or `NO_LIMIT` when it
+// holds every slice's.
+fn length_limit(in ir: SysModuleIr, ty: u64) -> u64 {
+    match type_at(in ir, ty).scalar {
+        SysScalar::YcU8 => MAX_U8,
+        SysScalar::YcU16 => MAX_U16,
+        SysScalar::YcU32 => MAX_U32,
+        SysScalar::YcI8 => MAX_I8,
+        SysScalar::YcI16 => MAX_I16,
+        SysScalar::YcI32 => MAX_I32,
+        _ => NO_LIMIT,
+    }
+}
+
+// The pointer a parameter of type `ty` is, bare or in an `Option`, as the type
+// it points to and whether it may be `NULL`.
+fn pointer_target(in ir: SysModuleIr, ty: u64) -> Option[(u64, bool)] {
+    let mut node = type_at(in ir, ty);
+    let nullable = node.kind == SysTypeKind::YtOption;
+    if nullable {
+        node = type_at(in ir, node.inner);
+    }
+    match node.kind {
+        SysTypeKind::YtPointerConst | SysTypeKind::YtPointerMut | SysTypeKind::YtPointerOut =>
+            Option::Some((node.inner, nullable)),
+        _ => Option::None,
+    }
+}
+
+// Whether a slice of `fun` takes its length from parameter `index`.
+fn counts_a_slice(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if param.length != SysLengthUnit::YnUncoupled
+            && fun.params.start +% param.length_param == index
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
+    let param = param_at(in ir, index);
+    let plain = param.userdata_param == SYS_NONE
+        && param.map_length_param == SYS_NONE
+        && !param.retains
+        && !param.once
+        && !param.map_base;
+    if !plain {
+        return Passing::PsRefused;
+    }
+    let number = param.mode == SysMode::YmUnmoded || param.mode == SysMode::YmIn;
+    let borrowed = param.mode == SysMode::YmIn
+        || param.mode == SysMode::YmInout
+        || param.mode == SysMode::YmOut;
+    let coupled = param.length != SysLengthUnit::YnUncoupled;
+    if counts_a_slice(in ir, fun, index) {
+        let integer = type_at(in ir, param.ty).kind == SysTypeKind::YtInteger;
+        return if number && integer && !coupled && takes(library_type(in ir, param.ty)) {
+            Passing::PsLength
+        } else {
+            Passing::PsRefused
+        };
+    }
+    let declared = type_at(in ir, param.ty);
+    if declared.kind == SysTypeKind::YtResource {
+        let lent = param.mode == SysMode::YmIn
+            || param.mode == SysMode::YmInout
+            || param.mode == SysMode::YmSink;
+        return if !lent || coupled {
+            Passing::PsRefused
+        } else if handle_resource(in ir, declared.item) {
+            Passing::PsHandle
+        } else if value_resource(in ir, declared.item) {
+            Passing::PsValue
+        } else {
+            Passing::PsRefused
+        };
+    }
+    match pointer_target(in ir, param.ty) {
+        Option::Some((target, nullable)) => {
+            let node = type_at(in ir, target);
+            if !borrowed {
+                Passing::PsRefused
+            } else if node.kind == SysTypeKind::YtSlice {
+                if coupled && !nullable && element_scalar(in ir, node.inner).is_some() {
+                    Passing::PsSlice
+                } else {
+                    Passing::PsRefused
+                }
+            } else if node.kind == SysTypeKind::YtStruct {
+                if !coupled && !nullable && wire_mountable(in ir, node.item) {
+                    Passing::PsStruct
+                } else {
+                    Passing::PsRefused
+                }
+            } else if coupled || element_scalar(in ir, target).is_none() {
+                Passing::PsRefused
+            } else if nullable {
+                Passing::PsNullablePointer
+            } else {
+                Passing::PsPointer
+            }
+        },
+        Option::None => {
+            let kind = type_at(in ir, param.ty).kind;
+            if kind == SysTypeKind::YtCStr || kind == SysTypeKind::YtCWStr {
+                if param.mode != SysMode::YmIn || coupled {
+                    Passing::PsRefused
+                } else if kind == SysTypeKind::YtCWStr {
+                    Passing::PsCWStr
+                } else {
+                    Passing::PsCStr
+                }
+            } else if number && !coupled && kind == SysTypeKind::YtEnum {
+                Passing::PsEnum
+            } else if number && !coupled && kind == SysTypeKind::YtFlags {
+                Passing::PsFlags
+            } else if number
+                && !coupled
+                && !is_c_bool(in ir, param.ty)
+                && !is_unit(in ir, param.ty)
+                && takes(library_type(in ir, param.ty))
+            {
+                Passing::PsNumber
+            } else {
+                Passing::PsRefused
+            }
+        },
+    }
+}
+
+// Whether a wrapper reads or writes through `param`: `inout` and `out` both
+// lend the caller's place.
+fn lend(param: SysParameter) -> Str {
+    if param.mode == SysMode::YmIn {
+        "in "
+    } else {
+        "inout "
+    }
+}
+
+// The element type of a slice or pointer parameter.
+fn target_scalar(in ir: SysModuleIr, ty: u64) -> SysScalar {
+    let mut target = match pointer_target(in ir, ty) {
+        Option::Some((target, _)) => target,
+        Option::None => ty,
+    };
+    let node = type_at(in ir, target);
+    if node.kind == SysTypeKind::YtSlice {
+        target = node.inner;
+    }
+    type_at(in ir, target).scalar
+}
+
+// How many slices take their length from parameter `index`.
+fn slice_total(in ir: SysModuleIr, fun: SysFun, index: u64) -> u64 {
+    let mut total: u64 = 0;
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if param.length != SysLengthUnit::YnUncoupled
+            && fun.params.start +% param.length_param == index
+        {
+            total = total +% 1;
+        }
+    }
+    total
+}
+
+fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
+    if fun.zero_first {
+        return false;
+    }
+    // An error contract's wrapper converts neither a `c_bool32` nor a
+    // `Validated` result.
+    if fun.contract != SysErrorContract::YeTotal {
+        match result_type(in ir, fun.result) {
+            Spelled::SpCBool
+            | Spelled::SpValidBool
+            | Spelled::SpValidEnum(_)
+            | Spelled::SpValidHandle(_)
+            | Spelled::SpAssumedHandle(_) => return false,
+            Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) =>
+                return splits_on_none(in ir, fun),
+            _ => (),
+        }
+    }
+    let result = library_result(in ir, fun);
+    if !takes(result) || !takes(ok_type(in ir, fun)) {
+        return false;
+    }
+    if !reads_errno(fun.contract) {
+        return true;
+    }
+    // The library gives the error code beside a result, so a `Unit` call
+    // names the word C returns.
+    let mut predicate = ChunkSeq::new[u8]();
+    match result {
+        Spelled::SpUnit => false,
+        _ => put_predicate(inout predicate, in ir, fun, fun.when),
+    }
+}
+
+fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
+    let plain = fun.group == SYS_NONE
+        && fun.variadic_from == SYS_NONE
+        && fun.slot_expr == SYS_NONE
+        && !fun.optional
+        && contract_mountable(in ir, fun);
+    if !plain {
+        return refuse_name(SysRefusal::YrUnsupportedFunction, fun.span, fun.name);
+    }
+    let total = fun.contract == SysErrorContract::YeTotal;
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        let mountable = match passing(in ir, fun, i) {
+            Passing::PsRefused => false,
+            // A total function has no error to return for slices C cannot
+            // take.
+            Passing::PsLength =>
+                !total
+                    || (slice_total(in ir, fun, i) == 1
+                        && length_limit(in ir, param.ty) == NO_LIMIT),
+            Passing::PsCStr | Passing::PsCWStr => !total,
+            // A refused call would drop a linear resource the wrapper owns.
+            Passing::PsHandle | Passing::PsValue =>
+                !(param.mode == SysMode::YmSink
+                    && linear_handle(in ir, param.ty)
+                    && refuses_calls(in ir, fun)),
+            _ => true,
+        };
+        if !mountable {
+            return refuse_name(SysRefusal::YrUnsupportedFunction, param.span, param.name);
+        }
+    }
+}
+
+// How the library of the module's functions links, else `YlNoLink` when it
+// declares none.
+pub fn library_kind(in ir: SysModuleIr) -> SysLinkKind eff [Fail[ModuleError]] {
+    if ir.funs.is_empty() {
+        return SysLinkKind::YlNoLink;
+    }
+    library_link(in ir).kind
+}
+
+// The one library the functions link with. A `link bundled` one has no name of
+// its own.
+fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
+    if ir.links.len() != 1 {
+        return refuse(SysRefusal::YrUnsupportedLink, no_span());
+    }
+    let none = SysLink {
+        kind: SysLinkKind::YlNoLink,
+        name: no_name(),
+        pkg_config: no_name(),
+        soname: no_name(),
+        span: no_span(),
+    };
+    let link = ir.links.try_get(0).unwrap_or(none);
+    let named = link.kind == SysLinkKind::YlSystem
+        || link.kind == SysLinkKind::YlDynamic
+        || link.kind == SysLinkKind::YlStatic;
+    let bundled = link.kind == SysLinkKind::YlBundled;
+    if !bundled && (!named || link.name.start == link.name.end) {
+        return refuse(SysRefusal::YrUnsupportedLink, link.span);
+    }
+    link
+}
+
+fn linear_handle(in ir: SysModuleIr, ty: u64) -> bool {
+    resource_at(in ir, type_at(in ir, ty).item).modality.linear
+}
+
+// Whether a wrapper returns an error before the call for some arguments.
+fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, i) {
+            Passing::PsCStr | Passing::PsCWStr | Passing::PsLength => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+// Parameter `index` as the library declares it.
+fn put_library_parameter(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    index: u64,
+    in module: Slice[u8],
+) {
+    let param = param_at(in ir, index);
+    let kind = passing(in ir, fun, index);
+    let pointer = match kind {
+        Passing::PsSlice
+        | Passing::PsCStr
+        | Passing::PsCWStr
+        | Passing::PsPointer
+        | Passing::PsNullablePointer
+        | Passing::PsStruct => true,
+        _ => false,
+    };
+    if pointer {
+        put(inout text_out, "nocapture ");
+        put(inout text_out, lend(param));
+    }
+    match kind {
+        Passing::PsHandle => put(inout text_out, handle_mode(param)),
+        _ => (),
+    }
+    put_name(inout text_out, in ir, param.name);
+    put(inout text_out, ": ");
+    match kind {
+        Passing::PsSlice => {
+            put(inout text_out, "CData[");
+            put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+            put(inout text_out, "]");
+        },
+        Passing::PsStruct =>
+            put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
+        Passing::PsHandle =>
+            put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
+        Passing::PsValue =>
+            put_spelled(inout text_out, library_type(in ir, carrier_type(in ir, param.ty))),
+        Passing::PsCStr => put(inout text_out, "CData[u8]"),
+        Passing::PsCWStr => put(inout text_out, "CData[u16]"),
+        Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
+        Passing::PsNullablePointer => {
+            put(inout text_out, "Option[");
+            put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+            put(inout text_out, "]");
+        },
+        _ => put_spelled(inout text_out, library_type(in ir, param.ty)),
+    }
+}
+
+fn put_library_function(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    ");
+    if fun.link_name.start != fun.link_name.end {
+        put(inout text_out, "@link_name(");
+        put_quoted(inout text_out, in ir, fun.link_name);
+        put(inout text_out, ") ");
+    }
+    put(inout text_out, "fn ");
+    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, "(");
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if i != fun.params.start {
+            put(inout text_out, ", ");
+        }
+        put_library_parameter(inout text_out, in ir, fun, i, in module);
+    }
+    put(inout text_out, ") -> ForeignVal[");
+    match library_result(in ir, fun) {
+        Spelled::SpValidEnum(item) => put_wire_enum(inout text_out, in ir, item, in module),
+        Spelled::SpValidHandle(item) => put_handle_name(inout text_out, in ir, item, in module),
+        Spelled::SpOptionHandle(item) => {
+            put(inout text_out, "Option[");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
+        },
+        Spelled::SpAssumedHandle(item) => {
+            put(inout text_out, "NonNull[");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
+        },
+        spelled => put_spelled(inout text_out, spelled),
+    }
+    put(inout text_out, "]");
+    if reads_errno(fun.contract) {
+        put(inout text_out, " errno");
+    }
+    put(inout text_out, ";\n");
+}
+
+// Whether a function returns a `Validated` of the `enum` at `item`.
+fn validates_enum(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        match result_type(in ir, fun_at(in ir, i).result) {
+            Spelled::SpValidEnum(found) => if found == item {
+                return true;
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+// The `c struct` the pointer type `ty` points to.
+fn struct_item(in ir: SysModuleIr, ty: u64) -> u64 {
+    match pointer_target(in ir, ty) {
+        Option::Some((target, _)) => type_at(in ir, target).item,
+        Option::None => SYS_NONE,
+    }
+}
+
+// Whether a function takes a pointer to the `c struct` at `item`.
+fn takes_struct(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsStruct => if struct_item(in ir, param_at(in ir, j).ty) == item {
+                    return true;
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+// Whether C writes parameter `index` through a pointer to a `c struct`.
+fn writes_struct(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    match passing(in ir, fun, index) {
+        Passing::PsStruct => param_at(in ir, index).mode != SysMode::YmIn,
+        _ => false,
+    }
+}
+
+fn writes_structs(in ir: SysModuleIr, fun: SysFun) -> bool {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        if writes_struct(in ir, fun, index) {
+            return true;
+        }
+    }
+    false
+}
+
+fn put_wire_local(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, WIRE_SUFFIX);
+}
+
+// `name = <the module's value of its wire struct>;`
+fn put_write_back(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, param: SysParameter) {
+    put(inout text_out, "    ");
+    put_name(inout text_out, in ir, param.name);
+    put(inout text_out, " = ");
+    let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_wire_local(inout wire, in ir, param.name);
+    put_module_literal(inout text_out, in ir, struct_item(in ir, param.ty), in wire);
+    put(inout text_out, ";\n");
+}
+
+fn put_write_backs(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        if writes_struct(in ir, fun, index) {
+            put_write_back(inout text_out, in ir, param_at(in ir, index));
+        }
+    }
+}
+
+// Binds the wire struct of each `c struct` parameter.
+fn put_wire_locals(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, index) {
+            Passing::PsStruct => (),
+            _ => continue,
+        }
+        let param = param_at(in ir, index);
+        put(
+            inout text_out,
+            if param.mode == SysMode::YmIn {
+                "    let "
+            } else {
+                "    let mut "
+            },
+        );
+        put_wire_local(inout text_out, in ir, param.name);
+        put(inout text_out, " = ");
+        put_wire_literal(
+            inout text_out,
+            in ir,
+            struct_item(in ir, param.ty),
+            param.name,
+            in module,
+        );
+        put(inout text_out, ";\n");
+    }
+}
+
+// The `extern type` the library gives the resource at `item`.
+fn put_handle_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The mode a resource parameter is passed in.
+fn handle_mode(param: SysParameter) -> Str {
+    if param.mode == SysMode::YmSink {
+        "sink "
+    } else {
+        lend(param)
+    }
+}
+
+// Whether the resource at `item` is an `extern type`: a pointer-sized word
+// whose only invalid value is 0, with no `drop` function (#9592).
+fn handle_resource(in ir: SysModuleIr, item: u64) -> bool {
+    let resource = resource_at(in ir, item);
+    let word = match type_at(in ir, resource.ty).scalar {
+        SysScalar::YcUsize | SysScalar::YcU64 | SysScalar::YcIsize | SysScalar::YcI64 => true,
+        _ => false,
+    };
+    word
+        && !resource.mapping
+        && !resource.below
+        && resource.sentinels.count == 1
+        && sentinel_at(in ir, resource.sentinels.start).value.magnitude == 0
+        && resource.drop_fn == SYS_NONE
+}
+
+// Whether the resource at `item` is a `struct` over its integer carrier: one
+// a pointer-sized `extern type` cannot hold, with no `drop` function (#9592).
+fn value_resource(in ir: SysModuleIr, item: u64) -> bool {
+    let resource = resource_at(in ir, item);
+    !resource.mapping
+        && resource.drop_fn == SYS_NONE
+        && type_at(in ir, resource.ty).kind == SysTypeKind::YtInteger
+        && !handle_resource(in ir, item)
+}
+
+// The carrier type of the resource a parameter of type `ty` holds.
+fn carrier_type(in ir: SysModuleIr, ty: u64) -> u64 {
+    resource_at(in ir, type_at(in ir, ty).item).ty
+}
+
+fn put_carrier_local(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, CARRIER_SUFFIX);
+}
+
+// Whether `name` is a parameter of `fun` whose resource is a `struct`.
+fn is_value_parameter(in ir: SysModuleIr, fun: SysFun, name: SysName) -> bool {
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        let node = type_at(in ir, param.ty);
+        if node.kind == SysTypeKind::YtResource
+            && value_resource(in ir, node.item)
+            && ir.arena[param.name.start..param.name.end].eq(in ir.arena[name.start..name.end])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The carrier of each resource held as a `struct`, bound for the call. A
+// `sink` parameter is taken apart, which consumes it.
+fn put_carriers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, index) {
+            Passing::PsValue => (),
+            _ => continue,
+        }
+        let param = param_at(in ir, index);
+        put(inout text_out, "    let ");
+        if param.mode == SysMode::YmSink {
+            put_name(
+                inout text_out,
+                in ir,
+                resource_at(in ir, type_at(in ir, param.ty).item).name,
+            );
+            put(inout text_out, " { ");
+            put(inout text_out, CARRIER_FIELD);
+            put(inout text_out, ": ");
+            put_carrier_local(inout text_out, in ir, param.name);
+            put(inout text_out, " } = ");
+            put_name(inout text_out, in ir, param.name);
+        } else {
+            put_carrier_local(inout text_out, in ir, param.name);
+            put(inout text_out, " = ");
+            put_name(inout text_out, in ir, param.name);
+            put(inout text_out, ".");
+            put(inout text_out, CARRIER_FIELD);
+        }
+        put(inout text_out, ";\n");
+    }
+}
+
+// The value of a sentinel as a literal of the carrier `scalar`, which may be
+// written signed or unsigned.
+fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
+    let bytes = element_bytes(scalar);
+    let mask = if bytes == WIDEST_BYTES {
+        WIDEST_MASK
+    } else {
+        wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% 1
+    };
+    let bits = if value.negative {
+        (0 -% value.magnitude) & mask
+    } else {
+        value.magnitude & mask
+    };
+    let signed = match scalar {
+        SysScalar::YcI8
+        | SysScalar::YcI16
+        | SysScalar::YcI32
+        | SysScalar::YcI64
+        | SysScalar::YcIsize => true,
+        _ => false,
+    };
+    if signed && bits > (mask >> 1) {
+        put(inout text_out, "-");
+        put_number(inout text_out, (0 -% bits) & mask);
+    } else {
+        put_number(inout text_out, bits);
+    }
+}
+
+// Whether the carrier of the resource at `item` is one of its invalid values.
+fn put_invalid_test(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
+    let resource = resource_at(in ir, item);
+    let scalar = type_at(in ir, resource.ty).scalar;
+    for i in 0..resource.sentinels.count {
+        if i != 0 {
+            put(inout text_out, " || ");
+        }
+        put(inout text_out, CARRIER_FIELD);
+        put(inout text_out, if resource.below { " < " } else { " == " });
+        put_sentinel(
+            inout text_out,
+            sentinel_at(in ir, resource.sentinels.start +% i).value,
+            scalar,
+        );
+    }
+}
+
+// Whether a function returns an `Option` of the resource `struct` at `item`.
+fn returns_option(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        match result_type(in ir, fun_at(in ir, i).result) {
+            Spelled::SpOptionValue(found) => if found == item {
+                return true;
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+// The function that makes an `Option` of a resource from the carrier C gives.
+fn put_option_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
+    put(inout text_out, OPTION_PREFIX);
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+}
+
+// The declaration of the resource at `item` in `sys::<module>`: an alias of
+// its `extern type`, or its `struct` and what makes one.
+fn put_resource_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    if handle_resource(in ir, item) {
+        put(inout text_out, "pub type ");
+        put_name(inout text_out, in ir, resource.name);
+        put(inout text_out, " = ");
+        put_handle_name(inout text_out, in ir, item, in module);
+        put(inout text_out, ";\n");
+        return;
+    }
+    if !value_resource(in ir, item) {
+        return;
+    }
+    put(
+        inout text_out,
+        if resource.modality.linear {
+            "pub linear struct "
+        } else {
+            "pub affine struct "
+        },
+    );
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, " {\n    ");
+    put(inout text_out, CARRIER_FIELD);
+    put(inout text_out, ": ");
+    let carrier = wrapper_type(in ir, resource.ty);
+    put_spelled(inout text_out, carrier);
+    put(inout text_out, ",\n}\n");
+    if !returns_option(in ir, item) {
+        return;
+    }
+    put(inout text_out, "fn ");
+    put_option_name(inout text_out, in ir, item);
+    put(inout text_out, "(");
+    put(inout text_out, CARRIER_FIELD);
+    put(inout text_out, ": ");
+    put_spelled(inout text_out, carrier);
+    put(inout text_out, ") -> Option[");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, "] {\n    if ");
+    put_invalid_test(inout text_out, in ir, item);
+    put(inout text_out, " {\n        Option::None\n    } else {\n        Option::Some(");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, " { ");
+    put(inout text_out, CARRIER_FIELD);
+    put(inout text_out, " })\n    }\n}\n");
+}
+
+// Whether a function takes or returns the resource at `item`.
+fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        match result_type(in ir, fun.result) {
+            Spelled::SpOptionHandle(found)
+            | Spelled::SpValidHandle(found)
+            | Spelled::SpAssumedHandle(found)
+            | Spelled::SpOptionValue(found) =>
+                if found == item
+            {
+                return true;
+            },
+            _ => (),
+        }
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            let node = type_at(in ir, param_at(in ir, j).ty);
+            if node.kind == SysTypeKind::YtResource && node.item == item {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `extern type H__module`.
+fn put_handle_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    put(
+        inout text_out,
+        if resource.modality.linear {
+            "    linear "
+        } else {
+            "    affine "
+        },
+    );
+    put(inout text_out, "extern type ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ";\n");
+}
+
+// The predicate of an `Option` result's error contract beside `ret.is_none()`:
+// `SYS_NONE` when it is the whole predicate. `Option::None` when the predicate
+// does not start with it, or reads the result again.
+fn beside_none(in ir: SysModuleIr, when: u64) -> Option[u64] {
+    let node = expr_at(in ir, when);
+    if asks_none(in ir, when) {
+        return Option::Some(SYS_NONE);
+    }
+    if node.kind != SysExprKind::YxAnd
+        || !asks_none(in ir, node.lhs)
+        || reads_result(in ir, node.rhs)
+    {
+        return Option::None;
+    }
+    Option::Some(node.rhs)
+}
+
+// Whether the expression is `ret.is_none()`.
+fn asks_none(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    node.kind == SysExprKind::YxIsNone && named(in ir, node.name, in RESULT_NAME)
+}
+
+// Whether the error contract of a function returning an `Option` of a resource
+// can take the result apart: the error is one of the `None` results.
+fn splits_on_none(in ir: SysModuleIr, fun: SysFun) -> bool {
+    if !reads_errno(fun.contract) {
+        return false;
+    }
+    match beside_none(in ir, fun.when) {
+        Option::Some(rest) => {
+            let mut predicate = ChunkSeq::new[u8]();
+            rest == SYS_NONE || put_predicate(inout predicate, in ir, fun, rest)
+        },
+        Option::None => false,
+    }
+}
+
+// The rest of the body of a wrapper returning `Result[Option[H], OsError]`.
+fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    put(inout text_out, "    match ");
+    put(inout text_out, RESULT_LOCAL);
+    put(inout text_out, " {\n        Option::Some(");
+    put(inout text_out, VALUE_LOCAL);
+    put(inout text_out, ") => Result::Ok(Option::Some(");
+    put(inout text_out, VALUE_LOCAL);
+    put(inout text_out, ")),\n        Option::None => ");
+    let rest = beside_none(in ir, fun.when).unwrap_or(SYS_NONE);
+    if rest != SYS_NONE {
+        put(inout text_out, "if ");
+        let _ = put_predicate(inout text_out, in ir, fun, rest);
+        put(inout text_out, " {\n            ");
+    }
+    put(inout text_out, "Result::Err(OsError { code: ");
+    put(inout text_out, CODE_LOCAL);
+    put(inout text_out, " })");
+    if rest != SYS_NONE {
+        put(inout text_out, "\n        } else {\n            Result::Ok(Option::None)\n        }");
+    }
+    put(inout text_out, ",\n    }\n");
+}
+
+// The library of the module `module`: empty when it declares no function.
+pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[ModuleError]] {
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if ir.funs.is_empty() {
+        return text_out;
+    }
+    let link = library_link(in ir);
+    put(inout text_out, "sys library ");
+    text_out.extend(in module);
+    put(inout text_out, " (\n    target = \"");
+    put(inout text_out, TARGET_MARK);
+    put(inout text_out, "\", abi = \"");
+    put(inout text_out, ABI_MARK);
+    // A bundled library is its module's own C sources, so it takes the module's
+    // name and links as those of a package's objects do.
+    let statically = link.kind == SysLinkKind::YlStatic || link.kind == SysLinkKind::YlBundled;
+    put(inout text_out, "\",\n    link = ");
+    put(
+        inout text_out,
+        if statically {
+            STATIC_WORD
+        } else {
+            DYNAMIC_WORD
+        },
+    );
+    put(inout text_out, ", name = ");
+    if link.kind == SysLinkKind::YlBundled {
+        put(inout text_out, "\"");
+        text_out.extend(in module);
+        put(inout text_out, "\"");
+    } else {
+        put_quoted(inout text_out, in ir, link.name);
+    }
+    put(inout text_out, ",\n    artifact = \"");
+    put(inout text_out, UNPINNED_ARTIFACT);
+    put(inout text_out, "\"\n) {\n");
+    for item in 0..ir.enums.len() {
+        if validates_enum(in ir, item) {
+            put_wire_enum_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for item in 0..ir.resources.len() {
+        if handle_resource(in ir, item) && uses_resource(in ir, item) {
+            put_handle_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for item in 0..ir.structs.len() {
+        if takes_struct(in ir, item) {
+            put_wire_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        check_function(in ir, fun);
+        put_library_function(inout text_out, in ir, fun, in module);
+    }
+    put(inout text_out, "}\n");
+    text_out
+}
+
+// The slice of a checked C string: `in name.field[0..name__len]`.
+fn put_c_string_slice(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    name: SysName,
+    in field: Str,
+) {
+    put(inout text_out, "in ");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, ".");
+    put(inout text_out, field);
+    put(inout text_out, "[0..");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, BYTES_SUFFIX);
+    put(inout text_out, "]");
+}
+
+// The integer a declared type's value holds in Vesper, which has no
+// pointer-sized `repr`.
+pub fn carrier_repr(scalar: SysScalar) -> SysScalar {
+    match scalar {
+        SysScalar::YcUsize => SysScalar::YcU64,
+        SysScalar::YcIsize => SysScalar::YcI64,
+        other => other,
+    }
+}
+
+// `name::fun(args)`, each argument converted to the library's type.
+fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in module: Slice[u8]) {
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, "(");
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if i != fun.params.start {
+            put(inout text_out, ", ");
+        }
+        match passing(in ir, fun, i) {
+            Passing::PsSlice | Passing::PsPointer | Passing::PsNullablePointer => {
+                put(inout text_out, lend(param));
+                put_name(inout text_out, in ir, param.name);
+            },
+            Passing::PsStruct => {
+                put(inout text_out, lend(param));
+                put_wire_local(inout text_out, in ir, param.name);
+            },
+            Passing::PsHandle => {
+                put(inout text_out, handle_mode(param));
+                put_name(inout text_out, in ir, param.name);
+            },
+            Passing::PsValue => {
+                let ty = carrier_type(in ir, param.ty);
+                let from = wrapper_type(in ir, ty);
+                let converted = put_conversion(inout text_out, from, library_type(in ir, ty));
+                put_carrier_local(inout text_out, in ir, param.name);
+                if converted {
+                    put(inout text_out, ")");
+                }
+            },
+            Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
+            Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
+            Passing::PsEnum | Passing::PsFlags => {
+                let node = type_at(in ir, param.ty);
+                let from = Spelled::SpInteger(carrier_repr(carrier(in ir, node.item)));
+                let converted = put_conversion(inout text_out, from, library_type(in ir, param.ty));
+                put_name(inout text_out, in ir, param.name);
+                put(
+                    inout text_out,
+                    if node.kind == SysTypeKind::YtEnum {
+                        ".to_raw()"
+                    } else {
+                        ".bits"
+                    },
+                );
+                if converted {
+                    put(inout text_out, ")");
+                }
+            },
+            _ => {
+                let from = wrapper_type(in ir, param.ty);
+                let to = library_type(in ir, param.ty);
+                let converted = put_conversion(inout text_out, from, to);
+                put_name(inout text_out, in ir, param.name);
+                if converted {
+                    put(inout text_out, ")");
+                }
+            },
+        }
+    }
+    put(inout text_out, ")");
+}
+
+// The count of slice `param`: its elements, or its bytes.
+fn put_count(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, param: SysParameter) {
+    put_name(inout text_out, in ir, param.name);
+    put(inout text_out, ".len()");
+    let bytes = element_bytes(target_scalar(in ir, param.ty));
+    if param.length == SysLengthUnit::YnBytes && bytes != 1 {
+        put(inout text_out, " *% ");
+        put_number(inout text_out, bytes);
+    }
+}
+
+fn put_count_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, COUNT_SUFFIX);
+}
+
+// The body of the `if` whose condition is written: returns the error for
+// arguments C cannot take.
+fn put_refusal(inout text_out: ChunkSeq[u8], fun: SysFun) {
+    put(inout text_out, " {\n        return Result::Err(OsError { code: ");
+    put(
+        inout text_out,
+        if fun.contract == SysErrorContract::YeWin32Error {
+            ERROR_INVALID_PARAMETER
+        } else {
+            EINVAL
+        },
+    );
+    put(inout text_out, " });\n    }\n");
+}
+
+// Binds the length of each `CStr` and `CWStr`, after checking that it ends in
+// a NUL.
+fn put_c_strings(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        let field = match passing(in ir, fun, index) {
+            Passing::PsCStr => ".bytes",
+            Passing::PsCWStr => ".units",
+            _ => continue,
+        };
+        let param = param_at(in ir, index);
+        put(inout text_out, "    let ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, BYTES_SUFFIX);
+        put(inout text_out, " = ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, field);
+        put(inout text_out, ".len();\n    if ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, field);
+        put(inout text_out, ".try_get(");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, BYTES_SUFFIX);
+        put(inout text_out, " -% 1).unwrap_or(1) != 0");
+        put_refusal(inout text_out, fun);
+    }
+}
+
+// Each length the wrapper computes, bound to its C parameter's name, which an
+// error predicate may read.
+fn put_lengths(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    let end = fun.params.start +% fun.params.count;
+    for index in fun.params.start..end {
+        match passing(in ir, fun, index) {
+            Passing::PsLength => (),
+            _ => continue,
+        }
+        let length = param_at(in ir, index);
+        let mut first = true;
+        for i in fun.params.start..end {
+            let slice = param_at(in ir, i);
+            if slice.length == SysLengthUnit::YnUncoupled
+                || fun.params.start +% slice.length_param != index
+            {
+                continue;
+            }
+            if first {
+                put(inout text_out, "    let ");
+                put_count_name(inout text_out, in ir, length.name);
+                put(inout text_out, " = ");
+                put_count(inout text_out, in ir, slice);
+                put(inout text_out, ";\n");
+                first = false;
+            } else {
+                put(inout text_out, "    if ");
+                put_count(inout text_out, in ir, slice);
+                put(inout text_out, " != ");
+                put_count_name(inout text_out, in ir, length.name);
+                put_refusal(inout text_out, fun);
+            }
+        }
+        let limit = length_limit(in ir, length.ty);
+        if limit != NO_LIMIT {
+            put(inout text_out, "    if ");
+            put_count_name(inout text_out, in ir, length.name);
+            put(inout text_out, " > ");
+            put_number(inout text_out, limit);
+            put_refusal(inout text_out, fun);
+        }
+        let ty = wrapper_type(in ir, length.ty);
+        put(inout text_out, "    let ");
+        put_name(inout text_out, in ir, length.name);
+        put(inout text_out, ": ");
+        put_spelled(inout text_out, ty);
+        put(inout text_out, " = ");
+        let converted = put_conversion(inout text_out, Spelled::SpInteger(SysScalar::YcU64), ty);
+        put_count_name(inout text_out, in ir, length.name);
+        if converted {
+            put(inout text_out, ")");
+        }
+        put(inout text_out, ";\n");
+    }
+}
+
+// `E { bits }` of the `flags` word a call returns.
+fn put_flags_value(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, enum_at(in ir, item).name);
+    put(inout text_out, " { bits: ");
+    let from = library_result(in ir, fun);
+    let to = Spelled::SpInteger(carrier_repr(carrier(in ir, item)));
+    let converted = put_conversion(inout text_out, from, to);
+    put_call(inout text_out, in ir, fun, in module);
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, " }");
+}
+
+// The variant of the module's `enum` for the one the library validated.
+fn put_enum_match(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let declaration = enum_at(in ir, item);
+    put(inout text_out, "match ");
+    put_call(inout text_out, in ir, fun, in module);
+    put(inout text_out, " {\n        Result::Ok(word) => Result::Ok(match word {\n");
+    for i in 0..declaration.variants.count {
+        let variant = variant_at(in ir, declaration.variants.start +% i);
+        put(inout text_out, "            ");
+        put_wire_enum(inout text_out, in ir, item, in module);
+        put(inout text_out, "::");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, " => ");
+        put_name(inout text_out, in ir, declaration.name);
+        put(inout text_out, "::");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, ",\n");
+    }
+    put(
+        inout text_out,
+        "        }),\n        Result::Err(invalid) => Result::Err(invalid),\n    }",
+    );
+}
+
+fn put_total_body(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    ");
+    let from = library_result(in ir, fun);
+    let to = ok_type(in ir, fun);
+    let written = writes_structs(in ir, fun);
+    let unit = match to {
+        Spelled::SpUnit => true,
+        _ => false,
+    };
+    if written && !unit {
+        put(inout text_out, "let ");
+        put(inout text_out, VALUE_LOCAL);
+        put(inout text_out, " = ");
+    }
+    match to {
+        Spelled::SpFlags(item) => put_flags_value(inout text_out, in ir, fun, item, in module),
+        Spelled::SpValidEnum(item) => put_enum_match(inout text_out, in ir, fun, item, in module),
+        Spelled::SpCBool => {
+            put_call(inout text_out, in ir, fun, in module);
+            put(inout text_out, " != 0");
+        },
+        Spelled::SpOptionValue(item) => {
+            put_option_name(inout text_out, in ir, item);
+            put(inout text_out, "(");
+            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
+            let converted = put_conversion(inout text_out, from, carrier);
+            put_call(inout text_out, in ir, fun, in module);
+            if converted {
+                put(inout text_out, ")");
+            }
+            put(inout text_out, ")");
+        },
+        _ => {
+            let converted = put_conversion(inout text_out, from, to);
+            put_call(inout text_out, in ir, fun, in module);
+            if converted {
+                put(inout text_out, ")");
+            }
+        },
+    }
+    if written {
+        put(inout text_out, ";\n");
+        put_write_backs(inout text_out, in ir, fun);
+        if !unit {
+            put(inout text_out, "    ");
+            put(inout text_out, VALUE_LOCAL);
+            put(inout text_out, "\n");
+        }
+    } else {
+        put(inout text_out, "\n");
+    }
+}
+
+// The body of a wrapper with an error contract.
+fn put_checked_body(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    // A resource held as a `struct` is made from the word C returns first.
+    let made = match ok_type(in ir, fun) {
+        Spelled::SpOptionValue(item) => Option::Some(item),
+        _ => Option::None,
+    };
+    let result_local = if made.is_some() {
+        CARRIER_FIELD
+    } else {
+        RESULT_LOCAL
+    };
+    put(inout text_out, "    let ");
+    if reads_errno(fun.contract) {
+        put(inout text_out, "(");
+        put(inout text_out, result_local);
+        put(inout text_out, ", ");
+        put(inout text_out, WORD_LOCAL);
+        put(inout text_out, ")");
+    } else {
+        put(inout text_out, result_local);
+    }
+    put(inout text_out, " = ");
+    put_call(inout text_out, in ir, fun, in module);
+    put(inout text_out, ";\n");
+    put_write_backs(inout text_out, in ir, fun);
+    match made {
+        Option::Some(item) => {
+            put(inout text_out, "    let ");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " = ");
+            put_option_name(inout text_out, in ir, item);
+            put(inout text_out, "(");
+            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
+            let from = library_result(in ir, fun);
+            let converted = put_conversion(inout text_out, from, carrier);
+            put(inout text_out, CARRIER_FIELD);
+            if converted {
+                put(inout text_out, ")");
+            }
+            put(inout text_out, ");\n");
+        },
+        Option::None => (),
+    }
+    if reads_errno(fun.contract) {
+        put(inout text_out, "    let ");
+        put(inout text_out, CODE_LOCAL);
+        put(inout text_out, " = wrapping_i32(");
+        put(inout text_out, WORD_LOCAL);
+        put(inout text_out, ");\n");
+    }
+    match ok_type(in ir, fun) {
+        Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) => {
+            put_split_on_none(inout text_out, in ir, fun);
+            return;
+        },
+        _ => (),
+    }
+    put(inout text_out, "    if ");
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => {
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " != 0");
+        },
+        SysErrorContract::YeNegErrno => {
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " < 0 && ");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " >= ");
+            put(inout text_out, NEG_ERRNO_FLOOR);
+        },
+        _ => {
+            let _ = put_predicate(inout text_out, in ir, fun, fun.when);
+        },
+    }
+    put(inout text_out, " {\n        Result::Err(OsError { code: ");
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => put(inout text_out, RESULT_LOCAL),
+        SysErrorContract::YeNegErrno => {
+            put(inout text_out, "wrapping_i32(wrapping_neg_i64(");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, "))");
+        },
+        _ => put(inout text_out, CODE_LOCAL),
+    }
+    put(inout text_out, " })\n    } else {\n        Result::Ok(");
+    match ok_type(in ir, fun) {
+        Spelled::SpUnit => put(inout text_out, "()"),
+        Spelled::SpFlags(item) => {
+            put_name(inout text_out, in ir, enum_at(in ir, item).name);
+            put(inout text_out, " { bits: ");
+            let from = library_result(in ir, fun);
+            let to = Spelled::SpInteger(carrier_repr(carrier(in ir, item)));
+            let converted = put_conversion(inout text_out, from, to);
+            put(inout text_out, RESULT_LOCAL);
+            if converted {
+                put(inout text_out, ")");
+            }
+            put(inout text_out, " }");
+        },
+        to => {
+            let from = library_result(in ir, fun);
+            let converted = put_conversion(inout text_out, from, to);
+            put(inout text_out, RESULT_LOCAL);
+            if converted {
+                put(inout text_out, ")");
+            }
+        },
+    }
+    put(inout text_out, ")\n    }\n");
+}
+
+// Whether a wrapper of `ir` returns `Result[_, OsError]`.
+fn returns_os_errors(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if fun_at(in ir, i).contract != SysErrorContract::YeTotal {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a wrapper of `ir` takes a `CStr`, or with `wide` a `CWStr`.
+fn takes_c_strings(in ir: SysModuleIr, wide: bool) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsCStr => if !wide {
+                    return true;
+                },
+                Passing::PsCWStr => if wide {
+                    return true;
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+// The imports of the `@vesper/ffi` names the wrappers of `ir` use.
+pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
+    if returns_os_errors(in ir) {
+        put(inout text_out, "use @vesper/ffi::OsError;\n");
+    }
+    if takes_c_strings(in ir, false) {
+        put(inout text_out, "use @vesper/ffi::CStr;\n");
+    }
+    if takes_c_strings(in ir, true) {
+        put(inout text_out, "use @vesper/ffi::CWStr;\n");
+    }
+}
+
+// The wrapper of each function, which `sys::<module>` exports. Only for a
+// module whose `library_source` succeeds.
+pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module: Slice[u8]) {
+    for item in 0..ir.resources.len() {
+        if uses_resource(in ir, item) {
+            put_resource_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        let total = fun.contract == SysErrorContract::YeTotal;
+        put(inout text_out, "pub fn ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, "(");
+        let mut written = false;
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            let param = param_at(in ir, j);
+            let kind = passing(in ir, fun, j);
+            match kind {
+                Passing::PsLength => continue,
+                _ => (),
+            }
+            if written {
+                put(inout text_out, ", ");
+            }
+            written = true;
+            match kind {
+                Passing::PsSlice
+                | Passing::PsPointer
+                | Passing::PsStruct
+                | Passing::PsNullablePointer
+                | Passing::PsCStr
+                | Passing::PsCWStr => put(inout text_out, lend(param)),
+                Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
+                _ => (),
+            }
+            put_name(inout text_out, in ir, param.name);
+            put(inout text_out, ": ");
+            match kind {
+                Passing::PsSlice => {
+                    put(inout text_out, "Slice[");
+                    put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                    put(inout text_out, "]");
+                },
+                Passing::PsPointer =>
+                    put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
+                Passing::PsNullablePointer => {
+                    put(inout text_out, "Option[");
+                    put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                    put(inout text_out, "]");
+                },
+                Passing::PsStruct => put_name(
+                    inout text_out,
+                    in ir,
+                    struct_at(in ir, struct_item(in ir, param.ty)).name,
+                ),
+                Passing::PsHandle | Passing::PsValue => put_name(
+                    inout text_out,
+                    in ir,
+                    resource_at(in ir, type_at(in ir, param.ty).item).name,
+                ),
+                Passing::PsCStr => put(inout text_out, "CStr"),
+                Passing::PsCWStr => put(inout text_out, "CWStr"),
+                Passing::PsEnum | Passing::PsFlags => put_name(
+                    inout text_out,
+                    in ir,
+                    enum_at(in ir, type_at(in ir, param.ty).item).name,
+                ),
+                _ => put_spelled(inout text_out, wrapper_type(in ir, param.ty)),
+            }
+        }
+        put(inout text_out, ")");
+        match ok_type(in ir, fun) {
+            Spelled::SpUnit => if !total {
+                put(inout text_out, " -> Result[(), OsError]");
+            },
+            ok => {
+                put(inout text_out, if total { " -> " } else { " -> Result[" });
+                put_result_type(inout text_out, in ir, ok);
+                put(inout text_out, if total { "" } else { ", OsError]" });
+            },
+        }
+        put(inout text_out, " eff [Ffi[");
+        text_out.extend(in module);
+        put(inout text_out, "]] {\n");
+        put_wire_locals(inout text_out, in ir, fun, in module);
+        put_c_strings(inout text_out, in ir, fun);
+        put_lengths(inout text_out, in ir, fun);
+        put_carriers(inout text_out, in ir, fun);
+        if total {
+            put_total_body(inout text_out, in ir, fun, in module);
+        } else {
+            put_checked_body(inout text_out, in ir, fun, in module);
+        }
+        put(inout text_out, "}\n");
+    }
+}

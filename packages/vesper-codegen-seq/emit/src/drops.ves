@@ -77,6 +77,8 @@ const NODE_BOX_INLINE: u64 = 9;
 // A `Shared[A]` handle: the offset of its count word, then the node releasing
 // the block.
 const NODE_SHARED: u64 = 10;
+// An `AtomicBox[T]` cell: the node releasing the box whose address it holds.
+const NODE_ATOMIC_BOX: u64 = 11;
 // The header of a boxed object's block: the vtable's address, ahead of the
 // value (`dyn_trait::BOXED_HEADER`).
 const BOX_HEADER: i64 = 8;
@@ -217,7 +219,7 @@ pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
         if needs {
             skip_drop_tree_words(in words, inout pos);
         }
-    } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE {
+    } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE || tag == NODE_ATOMIC_BOX {
         skip_drop_tree_words(in words, inout pos);
     } else if tag == NODE_SHARED {
         pos = (pos +% 1);
@@ -388,6 +390,21 @@ pub fn emit_drop_tree_words(
             switch_to_block(inout b, done);
         } else if tag != NODE_SCALAR_BOX {
             skip_drop_tree_words(in words, inout pos);
+        }
+    } else if tag == NODE_ATOMIC_BOX {
+        let held = ins_load(inout b, ty_i64(), PLAIN, value, 0);
+        let live = ins_icmp_imm(inout b, cc_ne(), held, 0);
+        let release = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, live, release, done);
+        switch_to_block(inout b, release);
+        emit_drop_tree_words(in words, inout pos, inout b, inout m, held);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        if let Option::Some(id) = box_free_function(inout m) {
+            let fref = m.import_function(inout b, id);
+            let args = vals1(value);
+            ins_call(inout b, fref, in args.as_slice());
         }
     } else if tag == NODE_SHARED {
         let count_at = wrapping_i64(word_at(in words, pos));

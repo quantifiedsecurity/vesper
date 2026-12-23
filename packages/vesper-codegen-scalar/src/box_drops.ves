@@ -27,6 +27,9 @@ const INST_DISARM_BOXES: u64 = 154;
 // A box released through its drop tree: a struct's boxed field, or a box
 // whose payload owns memory.
 const INST_DROP_BOXED: u64 = 157;
+// `INST_DROP_BOXED`'s operands, run if the next instruction leaves: a
+// `Shared` handle's abort release.
+const INST_ARM_DROP_BOXED: u64 = 164;
 // The operand words ahead of an `INST_DROP_BOXED` drop tree.
 const DROP_BOXED_HEADER: u64 = 2;
 
@@ -294,11 +297,14 @@ impl Gen {
             }
             release.id = id;
             let nested = contains_box(inout self.ctx, inner);
-            // A `Shared` release decrements the count, so only its drop tree
-            // can release it: never a plain free, and never on an abort path.
-            let shared = self.is_shared(actual);
+            // A `Shared` release decrements the count and an `AtomicBox`
+            // release reads the cell, so only its drop tree can release
+            // either: never a plain free. On an abort path only a `Shared`
+            // release has an armed drop tree.
+            let counted = self.is_shared(actual);
+            let shared = counted || self.is_atomic_box(actual);
             let mut tree = false;
-            if release.point != Point::Abort
+            if (release.point != Point::Abort || counted)
                 && (shared || projected || nested || type_needs_drop(inout self.ctx, inner))
             {
                 release.tree_at = schedule.trees.len();
@@ -313,7 +319,11 @@ impl Gen {
             if tree {
                 release.tree_len = schedule.trees.len() -% release.tree_at;
                 release.offset = if direct { ABSENT } else { offset };
-                release.kind = INST_DROP_BOXED;
+                release.kind = if release.point == Point::Abort {
+                    INST_ARM_DROP_BOXED
+                } else {
+                    INST_DROP_BOXED
+                };
                 release.source = if place { Source::Place } else { Source::Value };
             } else {
                 release.kind = if release.point == Point::Abort {
@@ -346,6 +356,18 @@ pub fn disarm_boxes(count: u64, inout words: ChunkSeq[u64]) {
     words.push(0);
 }
 
+// The abort releases of instruction `instruction` of `block` that run a drop
+// tree. The emitter keeps them with the armed temporaries, not the boxes.
+pub fn armed_trees(in schedule: Schedule, block: u64, instruction: u64) -> u64 {
+    let mut count = 0;
+    for r in schedule.releases.as_slice() {
+        if r.block == block && r.instruction == instruction && r.kind == INST_ARM_DROP_BOXED {
+            count = inc(count);
+        }
+    }
+    count
+}
+
 pub fn append_releases(
     in schedule: Schedule,
     block: u64,
@@ -360,7 +382,7 @@ pub fn append_releases(
             words.push(r.id);
             words.push(0);
             words.push(ABSENT);
-            if r.kind == INST_DROP_BOXED {
+            if r.kind == INST_DROP_BOXED || r.kind == INST_ARM_DROP_BOXED {
                 // The operands: the value's source, the field offset and
                 // the drop tree.
                 words.push(add(DROP_BOXED_HEADER, r.tree_len));

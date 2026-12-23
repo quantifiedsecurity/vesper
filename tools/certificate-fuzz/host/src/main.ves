@@ -1,0 +1,189 @@
+// `certificate-fuzz-host <component> <batch> [--fresh]` calls the component's
+// `check` export on every case of the batch and prints one line per case. One
+// instance serves many calls, as it does in the WASI build of the CLI, and is
+// replaced after a trap. `--fresh` replaces it after every call.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, read_path, write_stdout};
+use @vesper/certificate-fuzz-wire::{ACCEPTED, Entry, LINE_END, Part, REJECTED, TRAPPED, read_entry};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    TrapKind,
+    ValueKind,
+    call,
+    compile_component,
+    delete_values,
+    element_of,
+    error_message,
+    exported_function,
+    instantiate,
+    new_engine,
+    new_list,
+    new_store,
+    new_values,
+    scalar_of,
+    set_scalar,
+    trap_kind,
+    value_at,
+};
+
+const INTERFACE: Str = "vesper:certificate/kernel@0.1.0";
+const FUNCTION: Str = "check";
+const FRESH_FLAG: Str = "--fresh";
+// Wasmtime's own default, which the runtime native `vesper verify` starts
+// keeps.
+const STACK_BYTES: u64 = 524288;
+const UNLIMITED: i64 = -1;
+const PARAMETERS: u64 = 3;
+const CALLS_PER_INSTANCE: u64 = 500;
+const USAGE_STATUS: i32 = 2;
+const LOAD_STATUS: i32 = 3;
+
+struct Instance {
+    store: u64,
+    context: u64,
+    function: ComponentFunction,
+    calls: u64,
+}
+
+fn start(engine: u64, linker: u64, component: u64) -> Option[Instance]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    let context = Wasmtime::wasmtime_store_context(store);
+    if Wasmtime::wasmtime_context_set_wasi(context, Wasmtime::wasi_config_new()) != 0 {
+        return Option::None;
+    }
+    let instance = match instantiate(linker, context, component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return Option::None,
+    };
+    let function = exported_function(context, in instance, INTERFACE, FUNCTION)?;
+    Option::Some(Instance { store, context, function, calls: 0 })
+}
+
+fn set_list(value: u64, in bytes: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_list(value, bytes.len());
+    let mut at = 0u64;
+    for byte in bytes {
+        set_scalar(element_of(value, at), in ValueKind::U8, widen_u64(byte));
+        at = at +% 1;
+    }
+}
+
+fn line(mark: u8, in note: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.push(mark);
+    text.extend(in note);
+    text.push(LINE_END);
+    write_stdout(in text.as_slice());
+}
+
+fn trap_name(in kind: TrapKind) -> Str {
+    match kind {
+        TrapKind::OutOfFuel => "out of fuel",
+        TrapKind::Interrupt => "interrupt",
+        TrapKind::StackOverflow => "call stack exhausted",
+        TrapKind::Unreachable => "unreachable",
+        TrapKind::MemoryOutOfBounds => "out of bounds memory",
+        TrapKind::Unnamed => "trap",
+    }
+}
+
+fn run(in wasm: Slice[u8], in batch: Slice[u8], fresh: bool) -> i32
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory], Fail[IoError]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: false,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    let component = match compile_component(engine, in wasm) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return LOAD_STATUS,
+    };
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    if Wasmtime::wasmtime_component_linker_add_wasip2(linker) != 0 {
+        return LOAD_STATUS;
+    }
+    let mut live = start(engine, linker, component);
+    let mut pos = 0u64;
+    loop {
+        let entry = match read_entry(in batch, pos) {
+            Option::Some(found) => found,
+            Option::None => break,
+        };
+        pos = entry.next;
+        let mut instance = match live {
+            Option::Some(ready) => ready,
+            Option::None => return LOAD_STATUS,
+        };
+        let args = new_values(PARAMETERS);
+        let m = entry.manifest;
+        let r = entry.receipt;
+        let p = entry.pins;
+        set_list(value_at(args, 0), in batch[m.start..m.end]);
+        set_list(value_at(args, 1), in batch[r.start..r.end]);
+        set_list(value_at(args, 2), in batch[p.start..p.end]);
+        let results = new_values(1);
+        let error = call(instance.context, in instance.function, args, PARAMETERS, results, 1);
+        let mut retire = fresh;
+        if error != 0 {
+            let message = error_message(error);
+            let kind = trap_kind(in message.as_slice());
+            line(TRAPPED, in trap_name(in kind).as_bytes());
+            retire = true;
+        } else if scalar_of(results) != 0 {
+            line(ACCEPTED, in "".as_bytes());
+        } else {
+            line(REJECTED, in "".as_bytes());
+        }
+        delete_values(results, 1);
+        delete_values(args, PARAMETERS);
+        instance.calls = instance.calls +% 1;
+        if retire || instance.calls >= CALLS_PER_INSTANCE {
+            Wasmtime::wasmtime_store_delete(instance.store);
+            live = start(engine, linker, component);
+        } else {
+            live = Option::Some(instance);
+        }
+    }
+    0
+}
+
+fn argument(index: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(index) {
+        Option::Some(found) => found,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let wasm_path = argument(1);
+    let batch_path = argument(2);
+    if wasm_path.is_empty() || batch_path.is_empty() {
+        return USAGE_STATUS;
+    }
+    let mut fresh = false;
+    if arg_count() > 3 {
+        let flag = argument(3);
+        fresh = flag.as_slice().eq(in FRESH_FLAG.as_bytes());
+    }
+    handle Fail[IoError] in {
+        let wasm = read_path(in wasm_path.as_slice());
+        let batch = read_path(in batch_path.as_slice());
+        run(in wasm.as_slice(), in batch.as_slice(), fresh)
+    } with {
+        return status => status,
+        raise(_, _) => LOAD_STATUS,
+    }
+}

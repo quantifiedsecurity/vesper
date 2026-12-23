@@ -3,11 +3,9 @@
 
 Model identifier: `vesper.quarry.wal-model/1`.
 
-Small models, each proved in full. None of them is a theorem about Rust code:
-`crates/vesper-quarry/src/store` implements a page-LSN WAL, deferred-update
-(no-steal) transactions and a pinned frame pool, and its crate tests check the
-same properties on concrete runs (crash enumeration at every device operation
-and WAL frame boundary, isolation anomalies, counted pins).
+Small models, each proved in full. None of them is a theorem about the code:
+`packages/vesper-quarry-store` implements a page-LSN WAL and deferred-update
+(no-steal) transactions, `packages/vesper-quarry-pool` a pinned frame pool.
 
 ## 1. Physical redo with page LSNs
 

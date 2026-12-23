@@ -1,0 +1,215 @@
+// The capability aliases of the packages a manifest or a lock names. A package
+// declares them in its root module, so this reads `src/lib.ves` (else
+// `src/main.ves`) of each root package, in the directory of the given file,
+// and of each package reached from it by `path` dependencies. A package with
+// no local source declares none here.
+use @vesper/ast::{capability_leaf, none as ast_none, push_symbol};
+use @vesper-std/fs::{IoError, not_found, read_path_limit};
+use @vesper/ast::lower::lower_source;
+use @vesper/loom-audit::capabilities::{CapabilityAlias, DependencyPath};
+
+// The longest root module read, the compiler's own source limit.
+const SOURCE_LIMIT: u64 = 768 * 1024;
+const LIBRARY_SOURCE: Str = "src/lib.ves";
+const BINARY_SOURCE: Str = "src/main.ves";
+const CURRENT_DIRECTORY: Str = ".";
+const SEPARATOR: u8 = b'/';
+
+// What reading one source file gave.
+const SOURCE_READ: u64 = 0;
+const SOURCE_ABSENT: u64 = 1;
+const SOURCE_FAILED: u64 = 2;
+
+// A package and the directory it is read from.
+struct Located {
+    name: ChunkSeq[u8],
+    directory: ChunkSeq[u8],
+}
+
+fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The directory of the file at `path`.
+fn directory_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = path.len();
+    while end > 0 {
+        end = end -% 1;
+        if path.try_get(end).unwrap_or(0) == SEPARATOR {
+            return copy_of(in path[0..end]);
+        }
+    }
+    copy_of(in CURRENT_DIRECTORY.as_bytes())
+}
+
+// `path` as seen from `directory`.
+fn joined(in directory: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    if path.try_get(0).unwrap_or(0) == SEPARATOR {
+        return copy_of(in path);
+    }
+    let mut r#out = copy_of(in directory);
+    r#out.push(SEPARATOR);
+    r#out.extend(in path);
+    r#out
+}
+
+// At most one byte more than `SOURCE_LIMIT` of the file at `path`, or its
+// error.
+fn read_bytes(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path, SOURCE_LIMIT +% 1);
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn read_source(in path: Slice[u8], inout data: ChunkSeq[u8], inout message: ChunkSeq[u8]) -> u64
+    eff [Ffi[StdFs]] {
+    match read_bytes(in path, inout data) {
+        Option::Some(e) => {
+            if e.kind == not_found() {
+                return SOURCE_ABSENT;
+            }
+            message.extend(in path);
+            message.extend(in ": cannot read the root module".as_bytes());
+            SOURCE_FAILED
+        },
+        Option::None => {
+            if data.len() <= SOURCE_LIMIT {
+                return SOURCE_READ;
+            }
+            message.extend(in path);
+            message.extend(in ": root module is too large to read its capabilities".as_bytes());
+            SOURCE_FAILED
+        },
+    }
+}
+
+// Appends the public capabilities that `text` declares for `package`.
+fn add_aliases(in package: Slice[u8], in text: Str, inout aliases: ChunkSeq[CapabilityAlias]) {
+    let lowered = lower_source(in text);
+    for i in 0..lowered.ast.type_aliases.len() {
+        if let Option::Some(alias) = lowered.ast.type_aliases.at(i) {
+            let leaf = capability_leaf(in lowered.ast, alias.ty);
+            if leaf == ast_none() {
+                continue;
+            }
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_symbol(in lowered.ast, alias.name, inout name);
+            let mut module: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_symbol(in lowered.ast, leaf, inout module);
+            aliases.push(CapabilityAlias { package: copy_of(in package), name, module });
+        }
+    }
+}
+
+// Reads the root module of `package` and adds its capabilities.
+fn read_package(
+    in package: Located,
+    inout aliases: ChunkSeq[CapabilityAlias],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let library = joined(in package.directory.as_slice(), in LIBRARY_SOURCE.as_bytes());
+    let mut status = read_source(in library.as_slice(), inout data, inout message);
+    if status == SOURCE_ABSENT {
+        let binary = joined(in package.directory.as_slice(), in BINARY_SOURCE.as_bytes());
+        status = read_source(in binary.as_slice(), inout data, inout message);
+    }
+    if status == SOURCE_FAILED {
+        return false;
+    }
+    if status == SOURCE_READ {
+        if let Option::Some(text) = String::from_utf8(in data.as_slice()) {
+            add_aliases(in package.name.as_slice(), in text.as_str(), inout aliases);
+        }
+    }
+    true
+}
+
+fn located(in list: Slice[Located], in name: Slice[u8]) -> bool {
+    for i in 0..list.len() {
+        if let Option::Some(item) = list.try_get(i) {
+            if equal(in item.name.as_slice(), in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds the path dependencies of the package at `index` that are not located.
+fn locate_dependencies(
+    in paths: Slice[DependencyPath],
+    index: u64,
+    inout found: ChunkSeq[Located],
+) {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut directory: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if let Option::Some(package) = found.try_get(index) {
+        name.extend(in package.name.as_slice());
+        directory.extend(in package.directory.as_slice());
+    }
+    for i in 0..paths.len() {
+        if let Option::Some(path) = paths.try_get(i) {
+            if equal(in path.package.as_slice(), in name.as_slice())
+                && !located(in found.as_slice(), in path.dependency.as_slice())
+            {
+                found.push(Located {
+                    name: copy_of(in path.dependency.as_slice()),
+                    directory: joined(in directory.as_slice(), in path.path.as_slice()),
+                });
+            }
+        }
+    }
+}
+
+// The capability aliases seen from the file at `snapshot`, a lock or a
+// manifest, whose root packages are `roots`. False with `message` when a source is there but unreadable.
+pub fn capability_aliases(
+    in snapshot: Slice[u8],
+    in roots: Slice[ChunkSeq[u8]],
+    in paths: Slice[DependencyPath],
+    inout aliases: ChunkSeq[CapabilityAlias],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let mut found: ChunkSeq[Located] = ChunkSeq::new[Located]();
+    let directory = directory_of(in snapshot);
+    for i in 0..roots.len() {
+        if let Option::Some(root) = roots.try_get(i) {
+            found.push(Located {
+                name: copy_of(in root.as_slice()),
+                directory: copy_of(in directory.as_slice()),
+            });
+        }
+    }
+    let mut index: u64 = 0;
+    while index < found.len() {
+        if let Option::Some(package) = found.try_get(index) {
+            if !read_package(in package, inout aliases, inout message) {
+                return false;
+            }
+        }
+        locate_dependencies(in paths, index, inout found);
+        index = index +% 1;
+    }
+    true
+}

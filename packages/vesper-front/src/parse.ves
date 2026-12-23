@@ -200,6 +200,7 @@ use self::words::{
     w_pub,
     w_region,
     w_super,
+    w_sys,
     w_test,
     w_test_case,
     w_tiled,
@@ -1343,6 +1344,8 @@ pub const MUST_INSPECT: Str = "must_inspect";
 pub const REALTIME_ATTRIBUTE: Str = "realtime";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
+// The attribute of a type alias whose `Option` packs into its value (§2.2).
+pub const SENTINEL_PACKED_ATTRIBUTE: Str = "sentinel_packed";
 pub const LINT_ALLOW: Str = "allow";
 pub const LINT_WARN: Str = "warn";
 pub const LINT_DENY: Str = "deny";
@@ -1356,6 +1359,13 @@ fn at_realtime(in p: P, offset: u64) -> bool {
     nth(in p, offset) == k_at()
         && nth(in p, name) == k_lower()
         && tok_is(in p, idx(in p, name), in REALTIME_ATTRIBUTE)
+}
+
+fn at_sentinel_packed(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in SENTINEL_PACKED_ATTRIBUTE)
 }
 
 fn realtime_attr(inout p: P, seen: bool) -> bool {
@@ -1480,7 +1490,10 @@ fn is_type_decl_kind(k: u8) -> bool {
 // `super`.
 fn import_root(in p: P, n: u64) -> bool {
     let k = nth(in p, n);
-    k == k_at() || k == k_self_kw() || at_word(in p, n, w_super())
+    k == k_at()
+        || k == k_self_kw()
+        || at_word(in p, n, w_super())
+        || (at_word(in p, n, w_sys()) && nth(in p, n +% 1) == k_colon_colon())
 }
 
 // The item kinds `pub` may precede in `Parser::declaration`.
@@ -1501,6 +1514,7 @@ fn pub_item_follows(in p: P) -> bool {
         || at_lint_attr(in p, 1)
         || at_inspect(in p, 1)
         || at_realtime(in p, 1)
+        || at_sentinel_packed(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
@@ -1603,7 +1617,7 @@ fn declaration(inout p: P) -> bool {
         return false;
     }
     if at_word(in p, 0, w_use()) && nth(in p, 1) == k_lower() && nth(in p, 2) == k_colon_colon() {
-        err(inout p, in "an import path starts with `@scope/package`, `self` or `super`");
+        err(inout p, in "an import path starts with `@scope/package`, `self`, `super` or `sys`");
         bump(inout p);
         bump(inout p);
         loop {
@@ -1635,6 +1649,7 @@ fn declaration(inout p: P) -> bool {
     let mut has_test_attr = false;
     let mut exported = false;
     let mut inspect = false;
+    let mut packed = false;
     let mut derive_requests: u8 = 0;
     let mut public = false;
     loop {
@@ -1660,6 +1675,15 @@ fn declaration(inout p: P) -> bool {
             continue;
         }
         if lint_attr(inout p) {
+            continue;
+        }
+        if at_sentinel_packed(in p, 0) {
+            if packed {
+                err(inout p, in "duplicate @sentinel_packed attribute");
+            }
+            packed = true;
+            bump(inout p);
+            bump(inout p);
             continue;
         }
         if test_attr(inout p) {
@@ -1702,6 +1726,9 @@ fn declaration(inout p: P) -> bool {
         && !(is_mode_kind(kind(in p)) && (nth(in p, 1) == k_struct() || nth(in p, 1) == k_enum()))
     {
         err(inout p, in "@must_inspect requires a function or result type");
+    }
+    if packed && !at_word(in p, 0, w_type()) {
+        err(inout p, in "@sentinel_packed may only annotate a type alias");
     }
     if has_test_attr && !at(in p, k_fn()) {
         err(inout p, in "@test, @test_case and @case may only annotate a fn declaration");

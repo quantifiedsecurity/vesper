@@ -1,5 +1,5 @@
-// Write commit: `Store::commit_deferred`, `commit_group`, `run_group` and
-// `install` of crates/vesper-quarry/src/store/mod.rs.
+// Write commit: a transaction's writes become one logged group, which is then
+// installed in the page cache.
 use @vesper/quarry::{btree_latch_key, gc_collectable, page_diff_ranges, store_pages_lsn};
 use @vesper/quarry-catalog::{
     Meta,
@@ -30,14 +30,23 @@ use @vesper/quarry-store-log::{
     page_diff,
     page_image,
 };
-use @vesper/quarry-tree::{Fault, Key, TreeCfg, TreeError};
+use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError, Why, why_text};
 use @vesper/quarry-tree::entries::{Entries, entries_new, is_tomb, key_at};
 use @vesper/quarry-tree::leaf::{COL_FIXED, COL_NULL, COL_VAR};
 use @vesper/quarry-tree::secondary::{apply, row_prefixes};
 use @vesper/quarry-tree::tree::{Visitor, insert, remove, visit};
 use @vesper/quarry-txn::{Cell, Ent, FLAG_PUT, OK, TAG_BYTES, TAG_NULL, TAG_TEXT, TAG_U64, Txns};
 use self::core::{Core, FREED_LSN, PAGE_SIZE, core_copy, core_install_group, number_error};
-use self::staging::{FSM_PAGE, META_PAGE, Staging, index_of, staged_count};
+use self::staging::{
+    FSM_PAGE,
+    META_PAGE,
+    Staging,
+    drop_written,
+    index_of,
+    loaded_at,
+    staged_count,
+    written_at,
+};
 use self::store::{
     CHECKPOINT_FILL_DIVISOR,
     Commit,
@@ -202,7 +211,7 @@ fn write_entry(in txns: Txns, in w: Ent, rowid: u64, ts: u64, ncols: u64) -> Ent
 // Applies the transaction's buffered writes to the staged trees; returns the
 // number of versions collected.
 fn apply_writes(
-    inout st: Staging,
+    inout st: Pages[Staging],
     in txns: Txns,
     in writes: ChunkSeq[Ent],
     in snapshots: ChunkSeq[u64],
@@ -217,18 +226,18 @@ fn apply_writes(
         };
         let tid = w.b;
         let rowid = w.c;
-        let t = table_of(in st.meta, tid);
+        let t = table_of(in st.map.meta, tid);
         if t == NOT_FOUND {
-            return Result::Err(TreeError { fault: Fault::TreeCorrupt, what: "table vanished" });
+            return Result::Err(TreeError { fault: Fault::TreeCorrupt, why: Why::TableVanished });
         }
-        let tags = table_tags(in st.meta, t);
+        let tags = table_tags(in st.map.meta, t);
         let ncols = tags.len();
-        let indexes = table_indexes(in st.meta, t);
-        let mut root = meta_table_root(in st.meta, t);
+        let indexes = table_indexes(in st.map.meta, t);
+        let mut root = meta_table_root(in st.map.meta, t);
         let mut before = ChunkSeq::new[Entries]();
         for k in 0..indexes.len() {
             let index = indexes.try_get(k).unwrap_or(0);
-            let column = meta_index_column(in st.meta, index);
+            let column = meta_index_column(in st.map.meta, index);
             let prefixes = row_prefixes(in st, in tags.as_slice(), root, rowid, column)?;
             before.push(sink prefixes);
         }
@@ -250,7 +259,7 @@ fn apply_writes(
             if !r.existed {
                 return Result::Err(TreeError {
                     fault: Fault::TreeCorrupt,
-                    what: "collectable version vanished",
+                    why: Why::VersionVanished,
                 });
             }
             root = r.root;
@@ -258,60 +267,62 @@ fn apply_writes(
         }
         for k in 0..indexes.len() {
             let index = indexes.try_get(k).unwrap_or(0);
-            let column = meta_index_column(in st.meta, index);
+            let column = meta_index_column(in st.map.meta, index);
             let after = row_prefixes(in st, in tags.as_slice(), root, rowid, column)?;
             let mut ty = ChunkSeq::new[u8]();
             ty.push(tags.try_get(column).unwrap_or(0));
-            let iroot = meta_index_root(in st.meta, index);
+            let iroot = meta_index_root(in st.map.meta, index);
             let next = match before.try_get(k) {
                 Option::Some(b) =>
                     apply(inout st, cfg, in ty.as_slice(), iroot, rowid, in b, in after)?,
                 Option::None => iroot,
             };
-            meta_set_index_root(inout st.meta.{index_nums}, index, next);
+            meta_set_index_root(inout st.map.meta.{index_nums}, index, next);
         }
-        meta_set_table_root(inout st.meta.{table_nums}, t, root);
-        let next_rowid = meta_table_next_rowid(in st.meta, t);
+        meta_set_table_root(inout st.map.meta.{table_nums}, t, root);
+        let next_rowid = meta_table_next_rowid(in st.map.meta, t);
         if rowid +% 1 > next_rowid {
-            meta_set_table_next_rowid(inout st.meta.{table_nums}, t, rowid +% 1);
+            meta_set_table_next_rowid(inout st.map.meta.{table_nums}, t, rowid +% 1);
         }
     }
-    st.meta.last_ts = ts;
+    st.map.meta.last_ts = ts;
     Result::Ok(collected)
 }
 
 // Encodes the meta page and the free-space map into the staged pages.
-fn write_fixed_pages(inout st: Staging) -> Result[Result[bool, StoreError], TreeError] {
+fn write_fixed_pages(inout st: Pages[Staging]) -> Result[Result[bool, StoreError], TreeError] {
     let mut page = ChunkSeq::new[u8]();
-    page.extend(in st.page(META_PAGE)?);
-    match meta_encode(in st.meta, inout page) {
+    let meta_at = st.map.find(META_PAGE)?;
+    page.extend(in st.frames[meta_at..meta_at +% PAGE_SIZE]);
+    match meta_encode(in st.map.meta, inout page) {
         Result::Ok(_) => {},
         Result::Err(e) => return Result::Ok(Result::Err(e)),
     }
     copy_into(inout st, META_PAGE, in page)?;
     let mut map = ChunkSeq::new[u8]();
-    map.extend(in st.page(FSM_PAGE)?);
-    fsm_encode_pages(inout map, in st.free);
+    let map_at = st.map.find(FSM_PAGE)?;
+    map.extend(in st.frames[map_at..map_at +% PAGE_SIZE]);
+    fsm_encode_pages(inout map, in st.map.free);
     copy_into(inout st, FSM_PAGE, in map)?;
     Result::Ok(Result::Ok(true))
 }
 
-fn copy_into(inout st: Staging, id: u64, in bytes: ChunkSeq[u8]) -> Result[bool, TreeError] {
-    let dst = st.page_mut(id)?;
-    for i in 0..dst.len() {
-        dst.try_set(i, bytes.try_get(i).unwrap_or(0));
+fn copy_into(inout st: Pages[Staging], id: u64, in bytes: ChunkSeq[u8]) -> Result[bool, TreeError] {
+    let at = st.map.find_mut(inout st.frames, id)?;
+    for i in 0..PAGE_SIZE {
+        st.frames.try_set(at +% i, bytes.try_get(i).unwrap_or(0));
     }
     Result::Ok(true)
 }
 
 // The pages the group read or changed, ascending.
-fn group_pages(in st: Staging) -> ChunkSeq[u64] {
+fn group_pages(in st: Pages[Staging]) -> ChunkSeq[u64] {
     let mut ids = ChunkSeq::new[u64]();
-    for i in 0..st.loaded_ids.len() {
-        let _ = set_insert(inout ids, st.loaded_ids.try_get(i).unwrap_or(0));
+    for i in 0..st.map.loaded_ids.len() {
+        let _ = set_insert(inout ids, st.map.loaded_ids.try_get(i).unwrap_or(0));
     }
-    for i in 0..st.written_ids.len() {
-        let _ = set_insert(inout ids, st.written_ids.try_get(i).unwrap_or(0));
+    for i in 0..st.map.written_ids.len() {
+        let _ = set_insert(inout ids, st.map.written_ids.try_get(i).unwrap_or(0));
     }
     ids
 }
@@ -319,18 +330,19 @@ fn group_pages(in st: Staging) -> ChunkSeq[u64] {
 // The current bytes of page `id` and, when it was in the file before, the
 // original bytes.
 fn group_page(
-    in st: Staging,
+    in st: Pages[Staging],
     id: u64,
     inout now: ChunkSeq[u8],
     inout before: ChunkSeq[u8],
 ) -> bool {
-    let from = index_of(in st.loaded_ids, id);
-    let at = index_of(in st.written_ids, id);
+    let from = index_of(in st.map.loaded_ids, id);
+    let at = index_of(in st.map.written_ids, id);
     if from != NOT_FOUND {
-        before.extend(in st.loaded[from *% PAGE_SIZE..(from +% 1) *% PAGE_SIZE]);
+        before.extend(in st.frames[loaded_at(from)..loaded_at(from +% 1)]);
     }
     if at != NOT_FOUND {
-        now.extend(in st.written[at *% PAGE_SIZE..(at +% 1) *% PAGE_SIZE]);
+        let start = written_at(in st.map, at);
+        now.extend(in st.frames[start..start +% PAGE_SIZE]);
     } else {
         now.extend(in before);
     }
@@ -376,7 +388,7 @@ fn plan_entry(
 }
 
 // Log records for every changed page plus the commit record.
-fn finish(in st: Staging, in imaged: ChunkSeq[u64], txn: u64, ts: u64) -> Finished {
+fn finish(in st: Pages[Staging], in imaged: ChunkSeq[u64], txn: u64, ts: u64) -> Finished {
     let mut fin = finished_new();
     let ids = group_pages(in st);
     for n in 0..ids.len() {
@@ -384,7 +396,7 @@ fn finish(in st: Staging, in imaged: ChunkSeq[u64], txn: u64, ts: u64) -> Finish
         let mut now = ChunkSeq::new[u8]();
         let mut before = ChunkSeq::new[u8]();
         let known = group_page(in st, id, inout now, inout before);
-        let fresh_key = set_contains(in st.free_before, id);
+        let fresh_key = set_contains(in st.map.free_before, id);
         let mut latch = ChunkSeq::new[u8]();
         if known && !fresh_key {
             latch.extend(in before.as_slice());
@@ -417,7 +429,7 @@ fn finish(in st: Staging, in imaged: ChunkSeq[u64], txn: u64, ts: u64) -> Finish
                 fin.images.push(id);
             }
             plan_entry(inout fin, id, record, in latch, in now);
-        } else if set_contains(in st.free, id) && !set_contains(in st.free_before, id) {
+        } else if set_contains(in st.map.free, id) && !set_contains(in st.map.free_before, id) {
             plan_entry(inout fin, id, NOT_FOUND, in latch, in now);
         }
     }
@@ -486,9 +498,9 @@ fn install(
 }
 
 // Copies page `id` into the group's loaded pages.
-fn load(inout core: Core, inout st: Staging, id: u64) -> Result[bool, StoreError]
+fn load(inout core: Core, inout st: Pages[Staging], id: u64) -> Result[bool, StoreError]
     eff [Ffi[QuarryOs]] {
-    if id >= st.meta.page_count {
+    if id >= st.map.meta.page_count {
         return Result::Err(number_error(
             StoreErrorKind::Corrupt,
             in "page ",
@@ -496,20 +508,22 @@ fn load(inout core: Core, inout st: Staging, id: u64) -> Result[bool, StoreError
             in " is beyond the store",
         ));
     }
-    if staged_count(in st) >= st.max_group_pages {
+    if staged_count(in st.map) >= st.map.max_group_pages {
         return Result::Err(limit(in GROUP_LIMIT));
     }
     let copy = core_copy(inout core, id)?;
-    st.loaded.extend(in copy.as_slice());
-    st.loaded_ids.push(id);
+    let loaded = st.map.loaded_ids.len();
+    drop_written(inout st.frames, inout st.map.written_ids, loaded);
+    st.frames.extend(in copy.as_slice());
+    st.map.loaded_ids.push(id);
     Result::Ok(true)
 }
 
 fn group_failure(err: TreeError) -> StoreError {
     match err.fault {
-        Fault::TreeCorrupt => store_error(StoreErrorKind::Corrupt, in err.what),
-        Fault::TreeLimit => limit(in err.what),
-        Fault::TreeMissing(_) => store_error(StoreErrorKind::Corrupt, in err.what),
+        Fault::TreeCorrupt => store_error(StoreErrorKind::Corrupt, in why_text(err.why)),
+        Fault::TreeLimit => limit(in why_text(err.why)),
+        Fault::TreeMissing(_) => store_error(StoreErrorKind::Corrupt, in why_text(err.why)),
         Fault::TreeBadFree(id) => number_error(
             StoreErrorKind::Corrupt,
             in "freeing page ",
@@ -526,7 +540,7 @@ fn group_failure(err: TreeError) -> StoreError {
 pub trait GroupBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError];
@@ -542,7 +556,7 @@ affine struct WriteBody {
 impl GroupBody for WriteBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
@@ -570,23 +584,23 @@ affine struct Built {
 // misses and running it again until it runs through.
 fn build_group[B: GroupBody](
     inout s.{core, free, imaged, limits, meta, txns}: Store,
-    inout st: Staging,
+    inout st: Pages[Staging],
     inout body: B,
     txn: u64,
     ts: u64,
 ) -> Result[Built, StoreError] eff [Ffi[QuarryOs]] {
     let cfg = TreeCfg { fanout: s.limits.btree_fanout, leaf_max: s.limits.leaf_max_versions };
     loop {
-        st.meta = meta_copy(in s.meta);
+        st.map.meta = meta_copy(in s.meta);
         let mut free_copy = ChunkSeq::new[u64]();
         free_copy.extend(in s.free.as_slice());
-        st.free = free_copy;
+        st.map.free = free_copy;
         let mut free_before = ChunkSeq::new[u64]();
         free_before.extend(in s.free.as_slice());
-        st.free_before = free_before;
-        st.written_ids = ChunkSeq::new[u64]();
-        st.written = ChunkSeq::new[u8]();
-        let mut failure = TreeError { fault: Fault::TreeCorrupt, what: "" };
+        st.map.free_before = free_before;
+        let loaded = st.map.loaded_ids.len();
+        drop_written(inout st.frames, inout st.map.written_ids, loaded);
+        let mut failure = TreeError { fault: Fault::TreeCorrupt, why: Why::NoFailure };
         let mut failed = false;
         let mut collected: u64 = 0;
         match body.run(inout st, in s.txns, cfg) {
@@ -610,11 +624,11 @@ fn build_group[B: GroupBody](
         if !failed {
             let fin = finish(in st, in s.imaged, txn, ts);
             let mut free_after = ChunkSeq::new[u64]();
-            free_after.extend(in st.free.as_slice());
+            free_after.extend(in st.map.free.as_slice());
             return Result::Ok(Built {
                 fin,
                 collected,
-                meta: meta_copy(in st.meta),
+                meta: meta_copy(in st.map.meta),
                 free: free_after,
             });
         }
@@ -642,16 +656,17 @@ pub fn run_group[B: GroupBody](
         checkpoint_begin_inner(inout s)?;
     }
     for attempt in 0..GROUP_APPEND_ATTEMPTS {
-        let mut st = Staging {
-            loaded_ids: ChunkSeq::new[u64](),
-            loaded: ChunkSeq::new[u8](),
-            written_ids: ChunkSeq::new[u64](),
-            written: ChunkSeq::new[u8](),
-            meta: meta_copy(in s.meta),
-            free: ChunkSeq::new[u64](),
-            free_before: ChunkSeq::new[u64](),
-            max_pages: s.limits.max_pages,
-            max_group_pages: s.limits.max_group_pages,
+        let mut st = Pages {
+            frames: ChunkSeq::new[u8](),
+            map: Staging {
+                loaded_ids: ChunkSeq::new[u64](),
+                written_ids: ChunkSeq::new[u64](),
+                meta: meta_copy(in s.meta),
+                free: ChunkSeq::new[u64](),
+                free_before: ChunkSeq::new[u64](),
+                max_pages: s.limits.max_pages,
+                max_group_pages: s.limits.max_group_pages,
+            },
         };
         let built = build_group(inout s, inout st, inout body, txn, ts)?;
         let Built { fin, collected, meta, free } = built;

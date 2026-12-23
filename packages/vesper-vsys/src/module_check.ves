@@ -70,7 +70,7 @@ use self::module_names::{
     scalar_named,
 };
 use self::module_parse::parse_declarations;
-use self::module_target::{SysTarget, resolve_scalar};
+use self::module_target::{SysArch, SysTarget, resolve_scalar};
 
 const WORD_BITS: u64 = 64;
 const ALL_ONES: u64 = 18446744073709551615;
@@ -848,7 +848,7 @@ fn check_predicate(
 }
 
 // Whether the predicate names the C result.
-fn reads_result(in ir: SysModuleIr, expr: u64) -> bool {
+pub fn reads_result(in ir: SysModuleIr, expr: u64) -> bool {
     let node = expr_at(in ir, expr);
     match node.kind {
         SysExprKind::YxIdent | SysExprKind::YxIsNone | SysExprKind::YxIsSome =>
@@ -1133,12 +1133,34 @@ fn check_links(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     }
 }
 
+// A wasm32 module links no native host C library.
+fn check_wasm_links(in ir: SysModuleIr, target: SysTarget) eff [Fail[ModuleError]] {
+    if target.arch != SysArch::YaWasm32 {
+        return;
+    }
+    for i in 0..ir.links.len() {
+        let link = match ir.links.try_get(i) {
+            Option::Some(link) => link,
+            Option::None => continue,
+        };
+        match link.kind {
+            SysLinkKind::YlSystem
+            | SysLinkKind::YlDynamic
+            | SysLinkKind::YlStatic
+            | SysLinkKind::YlFramework =>
+                return refuse_name(SysRefusal::YrNativeLinkOnWasm, link.span, link.name),
+            SysLinkKind::YlWasmImport | SysLinkKind::YlBundled | SysLinkKind::YlNoLink => {},
+        }
+    }
+}
+
 // The module `source` declares on `target`, or the first refusal.
 pub fn read_sys_module(in source: Slice[u8], target: SysTarget) -> SysModuleIr
     eff [Fail[ModuleError]] {
     let mut ir = parse_declarations(in source, target);
     check_names(in ir);
     check_links(in ir);
+    check_wasm_links(in ir, target);
     resolve_types(inout ir, target);
     let mut e = new_evaluator(sink ir, target);
     evaluate_declarations(inout e);

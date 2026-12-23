@@ -1,0 +1,274 @@
+// What a refinement predicate says of one integer value, and the value a
+// `@sentinel_packed` alias leaves free for `None` (manuscript 2.2).
+
+use self::{
+    ALIAS_PACKED,
+    ALIAS_UNPACKABLE,
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    ExprNode,
+    LIT_INT,
+    SUBSET_ARITY,
+    SUBSET_BASE_INDEX,
+    SUBSET_BINDER_INDEX,
+    SUBSET_PRED_INDEX,
+    SUBSET_REFINEMENT_TYPE_NAME,
+    TYPE_NAMED,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    type_at,
+};
+use self::contracts::spells;
+use self::lower::fold_integer_suffix_kind;
+
+// The operators a predicate is read through.
+pub const NOT: Str = "!";
+pub const MINUS: Str = "-";
+pub const AND: Str = "&&";
+pub const OR: Str = "||";
+pub const EQUAL: Str = "==";
+pub const DISTINCT: Str = "!=";
+pub const LESS: Str = "<";
+pub const AT_MOST: Str = "<=";
+pub const GREATER: Str = ">";
+pub const AT_LEAST: Str = ">=";
+
+// The deepest predicate expression that is evaluated.
+const PREDICATE_DEPTH: u64 = 64;
+
+// An integer as a sign and a 128-bit magnitude. Zero is never negative.
+pub copy struct RefinedValue {
+    negative: bool,
+    high: u64,
+    bits: u64,
+}
+
+// The value of Boolean expression `id` with `binder` bound to `value`, if it
+// is built from comparisons of the binder and literals.
+pub fn refined_truth(
+    in a: Ast,
+    id: u32,
+    binder: u32,
+    value: RefinedValue,
+    depth: u64,
+) -> Option[bool] {
+    if id == none() || depth >= PREDICATE_DEPTH {
+        return Option::None;
+    }
+    let e = expr_at(in a, id);
+    let next = depth +% 1;
+    if parenthesized(e) {
+        return refined_truth(in a, e.b, binder, value, next);
+    }
+    if e.kind == EX_UNARY && spells(in a, e.a, in NOT) {
+        return match refined_truth(in a, e.b, binder, value, next) {
+            Option::Some(v) => Option::Some(!v),
+            Option::None => Option::None,
+        };
+    }
+    if e.kind != EX_BINARY {
+        return Option::None;
+    }
+    let and = spells(in a, e.a, in AND);
+    if and || spells(in a, e.a, in OR) {
+        let left = refined_truth(in a, e.b, binder, value, next);
+        let right = refined_truth(in a, e.c, binder, value, next);
+        // `false` decides `&&` and `true` decides `||`.
+        let decisive = Option::Some(!and);
+        if left == decisive || right == decisive {
+            return decisive;
+        }
+        return if left == Option::None || right == Option::None {
+            Option::None
+        } else {
+            Option::Some(and)
+        };
+    }
+    let x = match refined_number(in a, e.b, binder, value, next) {
+        Option::Some(x) => x,
+        Option::None => return Option::None,
+    };
+    let y = match refined_number(in a, e.c, binder, value, next) {
+        Option::Some(y) => y,
+        Option::None => return Option::None,
+    };
+    if spells(in a, e.a, in LESS) {
+        Option::Some(refined_less(x, y))
+    } else if spells(in a, e.a, in AT_MOST) {
+        Option::Some(!refined_less(y, x))
+    } else if spells(in a, e.a, in GREATER) {
+        Option::Some(refined_less(y, x))
+    } else if spells(in a, e.a, in AT_LEAST) {
+        Option::Some(!refined_less(x, y))
+    } else if spells(in a, e.a, in EQUAL) {
+        Option::Some(!refined_less(x, y) && !refined_less(y, x))
+    } else if spells(in a, e.a, in DISTINCT) {
+        Option::Some(refined_less(x, y) || refined_less(y, x))
+    } else {
+        Option::None
+    }
+}
+
+// A block that is only its value: a parenthesized expression.
+fn parenthesized(e: ExprNode) -> bool {
+    e.kind == EX_BLOCK && e.a == 0 && e.b != none()
+}
+
+fn refined_number(
+    in a: Ast,
+    id: u32,
+    binder: u32,
+    value: RefinedValue,
+    depth: u64,
+) -> Option[RefinedValue] {
+    if id == none() || depth >= PREDICATE_DEPTH {
+        return Option::None;
+    }
+    let e = expr_at(in a, id);
+    let next = depth +% 1;
+    if parenthesized(e) {
+        return refined_number(in a, e.b, binder, value, next);
+    }
+    if e.kind == EX_NAME && e.a == binder {
+        return Option::Some(value);
+    }
+    // A suffixed literal, such as `100u32`.
+    if fold_integer_suffix_kind(in a, id) != Option::None {
+        return refined_number(in a, e.b, binder, value, next);
+    }
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in a, e.a);
+        return if lit.kind == LIT_INT {
+            Option::Some(RefinedValue { negative: lit.neg, high: lit.hi, bits: lit.bits })
+        } else {
+            Option::None
+        };
+    }
+    if e.kind == EX_UNARY && spells(in a, e.a, in MINUS) {
+        return match refined_number(in a, e.b, binder, value, next) {
+            Option::Some(n) => {
+                let zero = n.high == 0 && n.bits == 0;
+                Option::Some(
+                    RefinedValue { negative: !n.negative && !zero, high: n.high, bits: n.bits },
+                )
+            },
+            Option::None => Option::None,
+        };
+    }
+    Option::None
+}
+
+pub fn refined_less(x: RefinedValue, y: RefinedValue) -> bool {
+    if x.negative != y.negative {
+        return x.negative;
+    }
+    let smaller = x.high < y.high || (x.high == y.high && x.bits < y.bits);
+    let larger = y.high < x.high || (x.high == y.high && y.bits < x.bits);
+    if x.negative { larger } else { smaller }
+}
+
+const U8_LIMIT: u64 = 255;
+const U16_LIMIT: u64 = 65535;
+const U32_LIMIT: u64 = 4294967295;
+const U64_LIMIT: u64 = 18446744073709551615;
+
+// The largest value of the unsigned primitive `name` of at most 64 bits.
+fn unsigned_max(in a: Ast, name: u32) -> Option[u64] {
+    if spells(in a, name, in "u8") {
+        Option::Some(U8_LIMIT)
+    } else if spells(in a, name, in "u16") {
+        Option::Some(U16_LIMIT)
+    } else if spells(in a, name, in "u32") {
+        Option::Some(U32_LIMIT)
+    } else if spells(in a, name, in "u64") {
+        Option::Some(U64_LIMIT)
+    } else {
+        Option::None
+    }
+}
+
+// The canonical witness of refined type `ty`, an unsigned primitive under one
+// predicate: 0 if the predicate excludes it, else the primitive's largest value,
+// else the least value it excludes. None for any other type, or a predicate
+// that admits every value or cannot be evaluated.
+pub fn canonical_witness(in a: Ast, ty: u32) -> Option[u64] {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED
+        || !spells(in a, node.a, in SUBSET_REFINEMENT_TYPE_NAME)
+        || list_len(in a, node.b) != SUBSET_ARITY
+    {
+        return Option::None;
+    }
+    let base = type_at(in a, list_at(in a, node.b, SUBSET_BASE_INDEX));
+    if base.kind != TYPE_NAMED || list_len(in a, base.b) != 0 {
+        return Option::None;
+    }
+    let max = unsigned_max(in a, base.a)?;
+    let binder = type_at(in a, list_at(in a, node.b, SUBSET_BINDER_INDEX)).a;
+    let predicate = type_at(in a, list_at(in a, node.b, SUBSET_PRED_INDEX)).a;
+    if excludes(in a, predicate, binder, 0) {
+        return Option::Some(0);
+    }
+    if excludes(in a, predicate, binder, max) {
+        return Option::Some(max);
+    }
+    // Every other excluded run of values starts at, or next to, a literal the
+    // predicate names.
+    let mut literals = ChunkSeq::new[u64]();
+    named_literals(in a, predicate, inout literals, 0);
+    let mut least: Option[u64] = Option::None;
+    for i in 0..literals.len() {
+        let named = literals.try_get(i).unwrap_or(0);
+        let below = if named == 0 { 0 } else { named -% 1 };
+        let above = if named >= max { max } else { named +% 1 };
+        for candidate in [below, named, above] {
+            if candidate <= max
+                && candidate < least.unwrap_or(max)
+                && excludes(in a, predicate, binder, candidate)
+            {
+                least = Option::Some(candidate);
+            }
+        }
+    }
+    least
+}
+
+fn excludes(in a: Ast, predicate: u32, binder: u32, value: u64) -> bool {
+    let at_value = RefinedValue { negative: false, high: 0, bits: value };
+    refined_truth(in a, predicate, binder, at_value, 0) == Option::Some(false)
+}
+
+// The unsigned literals of at most 64 bits that expression `id` names.
+fn named_literals(in a: Ast, id: u32, inout found: ChunkSeq[u64], depth: u64) {
+    if id == none() || depth >= PREDICATE_DEPTH {
+        return;
+    }
+    let e = expr_at(in a, id);
+    let next = depth +% 1;
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in a, e.a);
+        if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+            found.push(lit.bits);
+        }
+    } else if e.kind == EX_BINARY {
+        named_literals(in a, e.b, inout found, next);
+        named_literals(in a, e.c, inout found, next);
+    } else if e.kind == EX_UNARY || parenthesized(e) {
+        named_literals(in a, e.b, inout found, next);
+    }
+}
+
+// The packing state of an alias of `ty` marked `@sentinel_packed`, and its witness.
+pub fn packed_alias(in a: Ast, ty: u32) -> (u8, u64) {
+    match canonical_witness(in a, ty) {
+        Option::Some(witness) => (ALIAS_PACKED, witness),
+        Option::None => (ALIAS_UNPACKABLE, 0),
+    }
+}

@@ -1,7 +1,5 @@
 // Page headers, PAX leaf layouts and the internal-node parts, over the
-// primitives of `leaf.ves` and `internal.ves` (`store/pages.rs`: `layout_of`,
-// `leaf_decode`, `leaf_build`, `leaf_insert`, `leaf_remove`, `leaf_search`,
-// `internal_parts`).
+// primitives of `leaf.ves` and `internal.ves`.
 use self::page_format::{
     COL_TRIPLE,
     HDR_CAPACITY,
@@ -22,14 +20,8 @@ use self::page_format::{
     LEAF_LEVEL,
     LEAF_MAX_COLS,
 };
-use self::{Fault, Key, PAGE_SIZE, TreeError};
-use self::entries::{
-    Entries,
-    entries_new,
-    stride,
-    var_bytes_of,
-    word,
-};
+use self::{Fault, Key, PAGE_SIZE, TreeError, Why};
+use self::entries::{Entries, entries_new, stride, var_bytes_of, word};
 use self::internal::{
     build as internal_build_page,
     child as internal_child_at,
@@ -41,8 +33,8 @@ use self::internal::{
     set_key as internal_set_key_at,
 };
 use self::leaf::{
-    COL_FIXED,
     COL_FIRST,
+    COL_FIXED,
     COL_KIND,
     COL_LENGTH,
     COL_NULL,
@@ -52,21 +44,21 @@ use self::leaf::{
     ENTRY_ROWID,
     ENTRY_TOMB,
     HEAD_WORDS,
-    LEAF_CHECK_HEAP_OFFSET,
-    LEAF_CHECK_SIBLING,
-    LEAF_CHECK_DIRECTORY,
-    LEAF_CHECK_OCCUPANCY,
-    LEAF_CHECK_TOMBSTONE_FLAG,
-    LEAF_CHECK_NON_FINITE_FLOAT,
-    LEAF_CHECK_BOOLEAN,
-    LEAF_CHECK_VALUE_OUTSIDE_HEAP,
-    LEAF_CHECK_NOT_UTF8,
-    LEAF_CHECK_KEY_ORDER,
-    LEAF_CHECK_TOMBSTONE_VALUES,
-    LEAF_CHECK_HEAP_OVERLAP,
-    LEAF_CHECK_FREE_SLOT,
     LEAF_BAD_NCOLS,
     LEAF_BAD_TYPE,
+    LEAF_CHECK_BOOLEAN,
+    LEAF_CHECK_DIRECTORY,
+    LEAF_CHECK_FREE_SLOT,
+    LEAF_CHECK_HEAP_OFFSET,
+    LEAF_CHECK_HEAP_OVERLAP,
+    LEAF_CHECK_KEY_ORDER,
+    LEAF_CHECK_NON_FINITE_FLOAT,
+    LEAF_CHECK_NOT_UTF8,
+    LEAF_CHECK_OCCUPANCY,
+    LEAF_CHECK_SIBLING,
+    LEAF_CHECK_TOMBSTONE_FLAG,
+    LEAF_CHECK_TOMBSTONE_VALUES,
+    LEAF_CHECK_VALUE_OUTSIDE_HEAP,
     build as leaf_build_page,
     check as leaf_check_page,
     entry_bytes as leaf_entry_bytes,
@@ -85,12 +77,8 @@ const MASK_WORDS: u64 = 256;
 const SEARCH_FOUND_BIT: u64 = 1;
 const VAR_WIDTH: u64 = 4;
 
-const LEAF_COLUMN_COUNT: Str = "leaf column count";
-const LEAF_COLUMN_TYPE: Str = "leaf column type";
-const LEAF_CAPACITY: Str = "leaf capacity";
-
-pub fn corrupt(what: Str) -> TreeError {
-    TreeError { fault: Fault::TreeCorrupt, what }
+pub fn corrupt(why: Why) -> TreeError {
+    TreeError { fault: Fault::TreeCorrupt, why }
 }
 
 fn rd16(in b: Slice[u8], at: u64) -> u64 {
@@ -206,21 +194,21 @@ pub fn entry_bytes(in tags: Slice[u8], var_len: u64) -> u64 {
 // The layout of the leaf `b`.
 pub fn layout_of(in b: Slice[u8]) -> Result[Layout, TreeError] {
     if kind(in b) != KIND_LEAF || level(in b) != LEAF_LEVEL {
-        return Result::Err(corrupt("not a leaf"));
+        return Result::Err(corrupt(Why::NotALeaf));
     }
     let mut tags = ChunkSeq::new[u8]();
     tags.resize(LEAF_MAX_COLS, 0);
     let n = leaf_read_types(in b, inout tags[0..tags.len()]);
     if n == LEAF_BAD_NCOLS {
-        return Result::Err(corrupt(LEAF_COLUMN_COUNT));
+        return Result::Err(corrupt(Why::LeafColumnCount));
     }
     if n == LEAF_BAD_TYPE {
-        return Result::Err(corrupt(LEAF_COLUMN_TYPE));
+        return Result::Err(corrupt(Why::LeafColumnType));
     }
     let c = rd16(in b, HDR_CAPACITY);
     let lay = layout_for(in tags[0..n], c);
     if c == 0 || lay.end > PAGE_SIZE || count(in b) > c {
-        return Result::Err(corrupt(LEAF_CAPACITY));
+        return Result::Err(corrupt(Why::LeafCapacity));
     }
     Result::Ok(lay)
 }
@@ -239,22 +227,22 @@ pub fn search_index(encoded: u64) -> u64 {
 }
 
 // Why `leaf::check` refused a leaf, by status code.
-fn leaf_check_text(status: u64) -> Str {
+fn leaf_check_why(status: u64) -> Why {
     match status {
-        LEAF_CHECK_HEAP_OFFSET => "leaf heap offset",
-        LEAF_CHECK_SIBLING => "leaf right sibling",
-        LEAF_CHECK_DIRECTORY => "leaf directory",
-        LEAF_CHECK_OCCUPANCY => "leaf occupancy bitmap",
-        LEAF_CHECK_TOMBSTONE_FLAG => "leaf tombstone flag",
-        LEAF_CHECK_NON_FINITE_FLOAT => "non-finite float in leaf",
-        LEAF_CHECK_BOOLEAN => "leaf boolean",
-        LEAF_CHECK_VALUE_OUTSIDE_HEAP => "leaf value outside the heap",
-        LEAF_CHECK_NOT_UTF8 => "leaf text is not UTF-8",
-        LEAF_CHECK_KEY_ORDER => "leaf keys out of order",
-        LEAF_CHECK_TOMBSTONE_VALUES => "tombstone with values",
-        LEAF_CHECK_HEAP_OVERLAP => "leaf heap values overlap",
-        LEAF_CHECK_FREE_SLOT => "free leaf slot is not zeroed",
-        _ => "leaf check",
+        LEAF_CHECK_HEAP_OFFSET => Why::LeafHeapOffset,
+        LEAF_CHECK_SIBLING => Why::LeafSibling,
+        LEAF_CHECK_DIRECTORY => Why::LeafDirectory,
+        LEAF_CHECK_OCCUPANCY => Why::LeafOccupancy,
+        LEAF_CHECK_TOMBSTONE_FLAG => Why::LeafTombstoneFlag,
+        LEAF_CHECK_NON_FINITE_FLOAT => Why::LeafNonFiniteFloat,
+        LEAF_CHECK_BOOLEAN => Why::LeafBoolean,
+        LEAF_CHECK_VALUE_OUTSIDE_HEAP => Why::LeafValueOutsideHeap,
+        LEAF_CHECK_NOT_UTF8 => Why::LeafNotUtf8,
+        LEAF_CHECK_KEY_ORDER => Why::LeafKeyOrder,
+        LEAF_CHECK_TOMBSTONE_VALUES => Why::LeafTombstoneValues,
+        LEAF_CHECK_HEAP_OVERLAP => Why::LeafHeapOverlap,
+        LEAF_CHECK_FREE_SLOT => Why::LeafFreeSlot,
+        _ => Why::LeafCheck,
     }
 }
 
@@ -281,7 +269,7 @@ pub fn leaf_decode(in b: Slice[u8]) -> Result[Leaf, TreeError] {
         inout cols[0..cols.len()],
     );
     if status != 0 {
-        return Result::Err(corrupt(leaf_check_text(status)));
+        return Result::Err(corrupt(leaf_check_why(status)));
     }
     let n = count(in b);
     let st = stride(ncols);

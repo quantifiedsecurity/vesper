@@ -35,6 +35,7 @@ use @vesper/ast::{
     type_at,
     type_name,
     TYPE_TUPLE,
+    TYPE_NAMED,
     PARAM_INDEX_SELECTOR_NAME,
     PARAM_INDEX_RANGE_NAME,
 };
@@ -57,6 +58,7 @@ use self::refinements::check_refinements;
 use self::source_proof::{
     RESULT_ARGS,
     box_payload,
+    names_packed_alias,
     nonzero_reserved_ok,
     option_payload,
     prove_and_project,
@@ -66,6 +68,7 @@ use self::source_proof::{
     result_arg,
     same_storage,
 };
+use self::type_alias::{AliasExpansion, expand_type_aliases, has_packed_alias};
 use self::unknown_types::{EX_HANDLE, effect_at};
 
 const MAX_ELEMENTS: u64 = 4096;
@@ -1058,7 +1061,7 @@ fn unrefined_type(in a: Ast, ty: u32) -> u32 {
 fn erase_type(in a: Ast, inout erased.{types}: Ast, ty: u32) {
     let resolved = resolve(in a, ty);
     erase_subset(in a, inout erased, resolved);
-    if resolved != ty && base(in a, resolved) != resolved {
+    if resolved != ty && base(in a, resolved) != resolved && !names_packed_alias(in a, ty) {
         erased.types.set(idx_from_raw[TypeNode](ty), type_at(in a, base(in a, resolved)));
     }
     let payload = option_payload(in a, resolved);
@@ -1151,7 +1154,7 @@ fn expand_aliases(in a: Ast, inout erased: Ast) {
     for i in 0..erased.types.len() {
         let node = n32(i);
         let target = resolve(in erased, node);
-        if target != node {
+        if target != node && !names_packed_alias(in erased, node) {
             erased.types.set(idx_from_raw[TypeNode](node), type_at(in erased, target));
         }
     }
@@ -1213,6 +1216,16 @@ fn erased_surface(in ast: Ast) -> ErasedContracts {
 // without contracts is returned as it is, and one whose obligations the
 // verifier cannot discharge is None.
 pub fn contract_erased(sink ast: Ast) -> Option[Ast] {
+    // No later pass reads a single module's alias names, so the uses of a
+    // packed alias are marked while its declaration is still there.
+    let ast = if has_packed_alias(in ast) {
+        match expand_type_aliases(in ast) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    } else {
+        ast
+    };
     match erased_contracts(in ast) {
         ErasedContracts::NoContracts => Option::Some(ast),
         ErasedContracts::ContractsErased(erased) => Option::Some(erased),

@@ -241,6 +241,8 @@ use self::scalar::{
     VECTOR_SIGNED_SAT_ADD,
     VECTOR_SIGNED_SAT_SUB,
     VECTOR_SPLAT,
+    VECTOR_STACK_LOAD,
+    VECTOR_STACK_STORE,
     VECTOR_STORE,
     VECTOR_SUB,
     VECTOR_SWIZZLE,
@@ -275,6 +277,7 @@ use self::scalar::{
     is_vector_float_unary,
     is_vector_operation,
     is_vector_result,
+    is_vector_stack_operation,
     live_overflow_flag,
     read_record,
     uses_vector_left,
@@ -338,6 +341,10 @@ const VECTOR_REGISTER_MASK: u32 = 0x3ff800ff;
 const VECTOR_LEFT: u32 = 30;
 const VECTOR_RIGHT: u32 = 31;
 const VECTOR_SPILL_CELLS: u64 = 2;
+// Registers that hold vector frame homes. Temporaries keep v0 to v7, which
+// also carry floating arguments.
+const VECTOR_HOME_FIRST: u32 = 19;
+const VECTOR_HOME_END: u32 = 30;
 // x18 is reserved on Darwin. Keep x29 available for a frame pointer.
 const FIRST_CALLEE_REGISTER: u32 = 19;
 const CALLEE_REGISTERS: u64 = 10;
@@ -664,6 +671,14 @@ copy struct HomeCell {
     next_store: u64,
 }
 
+// A vector's frame home at `offset` in the home slot: the register that holds
+// it, and, during the backward pass, the next store to it.
+copy struct VectorHome {
+    offset: u64,
+    register: u32,
+    next_store: u64,
+}
+
 copy struct AddressFold {
     consumer: u64,
     base: u64,
@@ -958,6 +973,7 @@ fn store_width(op: u64) -> u64 {
         STORE_WORD | STACK_STORE_WORD => WORD_BITS,
         STORE_DWORD | STACK_STORE_DWORD | FLOAT_STORE32 | FLOAT_STACK_STORE32 => DWORD_BITS,
         STORE_QWORD | STACK_STORE_QWORD | FLOAT_STORE64 | FLOAT_STACK_STORE64 => QWORD_BITS,
+        VECTOR_STACK_STORE => VECTOR_BITS,
         _ => 0,
     }
 }
@@ -966,10 +982,11 @@ fn is_stack_store(op: u64) -> bool {
     (op >= STACK_STORE_BYTE && op <= STACK_STORE_QWORD)
         || op == FLOAT_STACK_STORE32
         || op == FLOAT_STACK_STORE64
+        || op == VECTOR_STACK_STORE
 }
 
 fn is_stack_load(op: u64) -> bool {
-    op == STACK_LOAD || op == FLOAT_STACK_LOAD
+    op == STACK_LOAD || op == FLOAT_STACK_LOAD || op == VECTOR_STACK_LOAD
 }
 
 fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
@@ -1034,6 +1051,105 @@ fn home_cell(in r: Record, home_slot: u64) -> u32 {
         wrapping_u32(offset / HOME_WORD_BYTES)
     } else {
         UNASSIGNED
+    }
+}
+
+fn vector_home_at(in homes: Slice[VectorHome], index: u64) -> VectorHome {
+    homes.try_get(index).unwrap_or(VectorHome { offset: 0, register: UNASSIGNED, next_store: 0 })
+}
+
+fn vector_home_index(in homes: Slice[VectorHome], offset: u64) -> u64 {
+    for index in 0..homes.len() {
+        if vector_home_at(in homes, index).offset == offset {
+            return index;
+        }
+    }
+    homes.len()
+}
+
+fn vector_home_register(in homes: Slice[VectorHome], in r: Record, home_slot: u64) -> u32 {
+    let (slot, offset) = if is_stack_store(r.op) {
+        (r.right, r.extra)
+    } else {
+        (r.left, r.right)
+    };
+    if slot != home_slot {
+        return UNASSIGNED;
+    }
+    match homes.try_get(vector_home_index(in homes, offset)) {
+        Option::Some(home) => home.register,
+        Option::None => UNASSIGNED,
+    }
+}
+
+// Gives the lowest vector homes, the most used ones, a register each and
+// returns the registers taken. A home that overlaps another or a promoted
+// scalar cell keeps all of them in memory.
+fn assign_vector_homes(inout homes: ChunkSeq[VectorHome], scalar_cells: u32) -> u32 {
+    for k in 1..homes.len() {
+        let x = vector_home_at(in homes.as_slice(), k);
+        let mut j = k;
+        while j != 0 && vector_home_at(in homes.as_slice(), j -% 1).offset > x.offset {
+            let _ = homes.try_set(j, vector_home_at(in homes.as_slice(), j -% 1));
+            j = j -% 1;
+        }
+        let _ = homes.try_set(j, x);
+    }
+    let mut end: u64 = 0;
+    for k in 0..homes.len() {
+        let offset = vector_home_at(in homes.as_slice(), k).offset;
+        if offset % HOME_WORD_BYTES != 0 || offset < end {
+            return 0;
+        }
+        end = offset +% (VECTOR_SPILL_CELLS *% HOME_WORD_BYTES);
+        let cell = offset / HOME_WORD_BYTES;
+        for part in 0..VECTOR_SPILL_CELLS {
+            let at = cell +% part;
+            if at < HOME_REGISTERS && (scalar_cells & sh(1, wrapping_u32(at))) != 0 {
+                return 0;
+            }
+        }
+    }
+    let mut mask: u32 = 0;
+    let mut next = VECTOR_HOME_FIRST;
+    for k in 0..homes.len() {
+        if next == VECTOR_HOME_END {
+            break;
+        }
+        let home = vector_home_at(in homes.as_slice(), k);
+        let _ = homes.try_set(
+            k,
+            VectorHome { offset: home.offset, register: next, next_store: home.next_store },
+        );
+        mask = mask | sh(1, next);
+        next = next +% 1;
+    }
+    mask
+}
+
+// Writes the vector homes to their frame cells before a call, which may change
+// every vector register, or reads them back after it.
+fn preserve_vector_homes(
+    inout r#out: ChunkSeq[u8],
+    in homes: Slice[VectorHome],
+    base: u64,
+    restoring: bool,
+) {
+    for k in 0..homes.len() {
+        let home = vector_home_at(in homes, k);
+        if home.register != UNASSIGNED {
+            // After the call the scratch register may hold its result, and
+            // the link register is dead until the epilogue reloads it.
+            memory_through(
+                inout r#out,
+                restoring,
+                VECTOR_BITS,
+                SP,
+                home.register,
+                base +% home.offset,
+                if restoring { LINK_REGISTER } else { SCRATCH },
+            );
+        }
     }
 }
 
@@ -1756,6 +1872,16 @@ fn operands(in r: Record, returns: u64) -> Option[u64] {
             },
             VECTOR_STORE => if r.extra <= DISP32_MASK {
                 Option::Some(2)
+            } else {
+                Option::None
+            },
+            VECTOR_STACK_LOAD => if r.extra == VECTOR_BITS {
+                Option::Some(0)
+            } else {
+                Option::None
+            },
+            VECTOR_STACK_STORE => if r.extra <= DISP32_MASK {
+                Option::Some(1)
             } else {
                 Option::None
             },
@@ -3627,6 +3753,7 @@ pub fn encode_darwin_function(
 // Retry passes discard the previous layout but reuse its buffers.
 struct EncodingWork {
     home_aliases: ChunkSeq[u64],
+    vector_homes: ChunkSeq[VectorHome],
     call_sites: ChunkSeq[u64],
     spills: ChunkSeq[u64],
     restores: ChunkSeq[u64],
@@ -3651,6 +3778,7 @@ fn encode_target_program(
     let mut probe_slots: u64 = 0;
     let mut work = EncodingWork {
         home_aliases: ChunkSeq::new[u64](),
+        vector_homes: ChunkSeq::new[VectorHome](),
         call_sites: ChunkSeq::new[u64](),
         spills: ChunkSeq::new[u64](),
         restores: ChunkSeq::new[u64](),
@@ -3718,6 +3846,7 @@ fn encode_pass(
         events.enabled,
         events.words,
         home_aliases,
+        vector_homes,
         incoming_bases,
         locations,
         restores,
@@ -3822,6 +3951,7 @@ fn encode_pass(
     let mut unpromotable_homes: u32 = 0;
     let mut home_cells = ChunkSeq::new[HomeCell]();
     work.home_aliases.clear();
+    work.vector_homes.clear();
     let mut normal_returns: u64 = 0;
     if register_home {
         for index in 0..HOME_REGISTERS {
@@ -4024,26 +4154,46 @@ fn encode_pass(
                     {
                         unpromotable_homes = ~0;
                     }
-                    let cell = widen_u64(home_cell(in r, home_slot));
-                    match home_cells.try_get(cell) {
-                        Option::Some(previous) => {
-                            let width = if store { store_width(r.op) } else { r.extra };
-                            let bit = sh(1, wrapping_u32(cell));
-                            if previous.width != 0 && previous.width != width {
-                                unpromotable_homes = unpromotable_homes | bit;
-                            }
-                            home_candidates = home_candidates | bit;
-                            let next_store = if store { value } else { previous.next_store };
-                            if store || previous.width == 0 {
-                                let _ = home_cells.try_set(cell, HomeCell { width, next_store });
-                            }
-                            if !store && last <= next_store {
-                                // Until the next store, the home itself holds this SSA value.
-                                work.home_aliases.push(index);
-                            }
-                        },
-                        Option::None => frame_used = true,
-                    };
+                    if is_vector_stack_operation(r.op) && slot == home_slot {
+                        let known = vector_home_index(in work.vector_homes.as_slice(), offset);
+                        if known == work.vector_homes.len() {
+                            work.vector_homes.push(
+                                VectorHome { offset, register: UNASSIGNED, next_store: values },
+                            );
+                        }
+                        let home = vector_home_at(in work.vector_homes.as_slice(), known);
+                        if store {
+                            let _ = work.vector_homes.try_set(
+                                known,
+                                VectorHome { offset, register: UNASSIGNED, next_store: value },
+                            );
+                        } else if last <= home.next_store {
+                            // Until the next store, the home itself holds this SSA value.
+                            work.home_aliases.push(index);
+                        }
+                    } else {
+                        let cell = widen_u64(home_cell(in r, home_slot));
+                        match home_cells.try_get(cell) {
+                            Option::Some(previous) => {
+                                let width = if store { store_width(r.op) } else { r.extra };
+                                let bit = sh(1, wrapping_u32(cell));
+                                if previous.width != 0 && previous.width != width {
+                                    unpromotable_homes = unpromotable_homes | bit;
+                                }
+                                home_candidates = home_candidates | bit;
+                                let next_store = if store { value } else { previous.next_store };
+                                if store || previous.width == 0 {
+                                    let _ = home_cells
+                                        .try_set(cell, HomeCell { width, next_store });
+                                }
+                                if !store && last <= next_store {
+                                    // Until the next store, the home itself holds this SSA value.
+                                    work.home_aliases.push(index);
+                                }
+                            },
+                            Option::None => frame_used = true,
+                        };
+                    }
                 } else {
                     frame_used = true;
                 }
@@ -4175,12 +4325,26 @@ fn encode_pass(
     let home_range = sh(1, wrapping_u32(home_limit)) -% 1;
     let homes = home_candidates & ~unpromotable_homes & home_range;
     let home_mask = sh(homes, home_first);
+    let vector_home_mask = if unpromotable_homes == ~0 {
+        0
+    } else {
+        assign_vector_homes(inout work.vector_homes, home_candidates)
+    };
+    let mut vector_homes_in_memory = false;
+    for k in 0..work.vector_homes.len() {
+        vector_homes_in_memory = vector_homes_in_memory
+            || vector_home_at(in work.vector_homes.as_slice(), k).register == UNASSIGNED;
+    }
     let spill_mode = match allocation {
         Allocation::Spills | Allocation::SpillsWithRegisterHomes => true,
         _ => false,
     };
     let outgoing_bytes = align_up(outgoing_bytes, STACK_ALIGNMENT);
-    let local_bytes = if frame_used || homes != home_candidates {
+    let local_bytes = if frame_used
+        || homes != home_candidates
+        || vector_homes_in_memory
+        || (has_calls && vector_home_mask != 0)
+    {
         outgoing_bytes +% frame.size
     } else {
         outgoing_bytes
@@ -4413,6 +4577,17 @@ fn encode_pass(
                     location(in work.locations.as_slice(), r.left),
                 );
             }
+            let vector_home_base = outgoing_bytes +% if vector_home_mask != 0 {
+                frame.slots.try_get(home_slot).unwrap_or(FrameSlot { offset: 0, size: 0 }).offset
+            } else {
+                0
+            };
+            preserve_vector_homes(
+                inout r#out,
+                in work.vector_homes.as_slice(),
+                vector_home_base,
+                false,
+            );
             let reg = match emit_call(
                 inout r#out,
                 in words,
@@ -4428,6 +4603,12 @@ fn encode_pass(
                 Option::Some(reg) => reg,
                 Option::None => return ChunkSeq::new[u8](),
             };
+            preserve_vector_homes(
+                inout r#out,
+                in work.vector_homes.as_slice(),
+                vector_home_base,
+                true,
+            );
             if !live {
                 work.locations.push(UNASSIGNED);
                 continue;
@@ -4534,7 +4715,20 @@ fn encode_pass(
                 work.locations.push(UNASSIGNED);
                 continue;
             }
-            let available = VECTOR_REGISTER_MASK & ~vector_used;
+            let home = if r.op == VECTOR_STACK_LOAD {
+                vector_home_register(in work.vector_homes.as_slice(), in r, home_slot)
+            } else {
+                UNASSIGNED
+            };
+            if r.op == VECTOR_STACK_LOAD && index == next_alias {
+                remaining_aliases = remaining_aliases -% 1;
+                next_alias = work.home_aliases.try_get(remaining_aliases -% 1).unwrap_or(count);
+                if home != UNASSIGNED {
+                    work.locations.push(home);
+                    continue;
+                }
+            }
+            let available = VECTOR_REGISTER_MASK & ~vector_used & ~vector_home_mask;
             let assigned = if !live {
                 UNASSIGNED
             } else if available != 0 && last <= next_call {
@@ -4553,7 +4747,12 @@ fn encode_pass(
                 // AAPCS64 preserves only the low halves of its nonvolatile
                 // vector registers. A complete vector live across a call spills.
                 if !spill_mode {
-                    retry = Option::Some(Retry::Allocate(Allocation::Spills));
+                    let next = if vector_home_mask != 0 {
+                        Allocation::SpillsWithRegisterHomes
+                    } else {
+                        Allocation::Spills
+                    };
+                    retry = Option::Some(Retry::Allocate(next));
                     return ChunkSeq::new[u8]();
                 }
                 match allocate_vector_spill(inout work.spills, frame_bytes, value, last) {
@@ -4575,6 +4774,13 @@ fn encode_pass(
                 VECTOR_CONSTANT => vector_constant(inout r#out, dest, r.left, r.right),
                 VECTOR_SPLAT => vector_splat(inout r#out, dest, lhs, r.extra),
                 VECTOR_LOAD => memory(inout r#out, true, VECTOR_BITS, lhs, dest, r.right),
+                VECTOR_STACK_LOAD => if home != UNASSIGNED {
+                    rrr(inout r#out, VECTOR_OR_REG, dest, home, home);
+                } else {
+                    let displacement = outgoing_bytes
+                        +% stack_displacement(in frame, in r).unwrap_or(0);
+                    memory(inout r#out, true, VECTOR_BITS, SP, dest, displacement);
+                },
                 VECTOR_INTEGER_COMPARE => vector_integer_compare(inout r#out, in r, dest, lhs, rhs),
                 VECTOR_INTEGER_MIN_MAX => vector_integer_min_max(inout r#out, in r, dest, lhs, rhs),
                 VECTOR_WIDEN => vector_widen(inout r#out, r.extra, dest, lhs),
@@ -4659,6 +4865,16 @@ fn encode_pass(
                 let address = materialize(inout r#out, left, SPILL_LEFT, frame_bytes);
                 let source = store_source(inout r#out, right, SPILL_RIGHT, frame_bytes);
                 push32(inout r#out, STORE_RELEASE | atomic_address(r.extra, address) | source);
+            } else if r.op == VECTOR_STACK_STORE {
+                let source = materialize_vector(inout r#out, left, VECTOR_LEFT, frame_bytes);
+                let home = vector_home_register(in work.vector_homes.as_slice(), in r, home_slot);
+                if home == UNASSIGNED {
+                    let displacement = outgoing_bytes
+                        +% stack_displacement(in frame, in r).unwrap_or(0);
+                    memory(inout r#out, false, VECTOR_BITS, SP, source, displacement);
+                } else if home != source {
+                    rrr(inout r#out, VECTOR_OR_REG, home, source, source);
+                }
             } else if is_stack_store(r.op) {
                 let source = store_source(inout r#out, left, SPILL_LEFT, frame_bytes);
                 let displacement = outgoing_bytes
@@ -4911,6 +5127,8 @@ fn encode_pass(
                 Allocation::SpillsWithRegisterHomes
             } else if home_mask != 0 {
                 Allocation::StackHomes
+            } else if vector_home_mask != 0 {
+                Allocation::SpillsWithRegisterHomes
             } else {
                 Allocation::Spills
             };

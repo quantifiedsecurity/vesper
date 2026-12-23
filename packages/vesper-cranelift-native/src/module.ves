@@ -391,6 +391,8 @@ pub struct Module {
     unwinds: ChunkSeq[u8],
     // The rows of functions defined from bytes.
     byte_frames: ChunkSeq[FrameRow],
+    // Those functions, in definition order.
+    byte_order: ChunkSeq[u32],
     // (offset in its function, packet kind, target) per record.
     func_relocs: ChunkSeq[u64],
     supplied_relocs: ChunkSeq[u64],
@@ -518,6 +520,7 @@ pub fn copy_module(in m: Module) -> Module {
         code: copy_seq(in m.code),
         unwinds: copy_seq(in m.unwinds),
         byte_frames: copy_seq(in m.byte_frames),
+        byte_order: copy_seq(in m.byte_order),
         func_relocs: copy_seq(in m.func_relocs),
         supplied_relocs: copy_seq(in m.supplied_relocs),
         data_bytes: copy_seq(in m.data_bytes),
@@ -582,6 +585,7 @@ pub fn module_new_target(
         code: ChunkSeq::new[u8](),
         unwinds: ChunkSeq::new[u8](),
         byte_frames: ChunkSeq::new[FrameRow](),
+        byte_order: ChunkSeq::new[u32](),
         func_relocs: ChunkSeq::new[u64](),
         supplied_relocs: ChunkSeq::new[u64](),
         data_bytes: ChunkSeq::new[u8](),
@@ -1947,6 +1951,7 @@ impl Module {
         self.last_traps.truncate(0);
         self.code.extend(in bytes);
         self.funcs[? w(func)] = decl;
+        self.byte_order.push(func);
         true
     }
 
@@ -2027,15 +2032,43 @@ impl Module {
                 return NO_SECTION;
             }
         }
-        // Where each function and data object landed.
+        // Where each function and data object landed. Functions defined from
+        // bytes come last, in definition order: one may run on into the next,
+        // whenever each was declared.
+        let funcs_at = placement.len();
+        let mut from_bytes = ChunkSeq::new[bool]();
+        from_bytes.resize(nfuncs, false);
+        for id in self.byte_order.as_slice() {
+            from_bytes[? w(id)] = true;
+        }
+        let mut index = 0;
         for f in self.funcs.as_slice() {
-            if self.split || f.linkage == LINKAGE_IMPORT {
+            if self.split
+                || f.linkage == LINKAGE_IMPORT
+                || from_bytes.try_get(index).unwrap_or(false)
+            {
                 placement.push(0);
             } else {
                 let code = self.code.as_slice();
                 placement.push(
                     layout.place(SECTION_TEXT, f.alignment, f.code_len, in code, f.code, f.code_len)
                 );
+            }
+            index = index +% 1;
+        }
+        if !self.split {
+            for id in self.byte_order.as_slice() {
+                if let Option::Some(f) = self.funcs.try_get(w(id)) {
+                    let code = self.code.as_slice();
+                    placement[? funcs_at +% w(id)] = layout.place(
+                        SECTION_TEXT,
+                        f.alignment,
+                        f.code_len,
+                        in code,
+                        f.code,
+                        f.code_len,
+                    );
+                }
             }
         }
         let mut section_at = placement.len();

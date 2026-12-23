@@ -1,0 +1,138 @@
+// @vesper/host-process on Windows x86-64. A buffer is the address of memory the
+// caller lays out.
+use @vesper/wasmtime::{allocate, release, word_at};
+
+// 100-nanosecond steps between the years 1601 and 1970.
+const UNIX_EPOCH_FILETIME: u64 = 116444736000000000;
+const NANOS_PER_STEP: u64 = 100;
+const NANOS_PER_SECOND: u64 = 1000000000;
+// The counter's frequency, then its count.
+const COUNTER_WORDS: u64 = 2;
+const WORD: u64 = 8;
+const STD_OUTPUT_HANDLE: i32 = -11;
+const STD_ERROR_HANDLE: i32 = -12;
+// The most bytes one call takes, whose counts are 32 bits.
+const MOST_AT_ONCE: u64 = 1073741824;
+// `WriteFile` leaves the written count in the low half of a word.
+const LOW_HALF: u64 = 4294967295;
+
+// Nothing to do: Windows has no signal for a pipe nobody reads.
+pub fn ignore_broken_pipe() {}
+
+// Nanoseconds since the Unix epoch, 0 when the clock cannot be read.
+pub fn wall_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    let time = allocate(1, WORD);
+    if time == 0 {
+        return 0;
+    }
+    HostProcess::GetSystemTimePreciseAsFileTime(time);
+    let steps = word_at(time);
+    release(time);
+    if steps < UNIX_EPOCH_FILETIME {
+        return 0;
+    }
+    (steps -% UNIX_EPOCH_FILETIME) *% NANOS_PER_STEP
+}
+
+// `ticks` of a counter that counts `frequency` a second, in nanoseconds, the
+// seconds first so that a long uptime stays in range.
+fn counted_ns(ticks: u64, frequency: u64) -> u64 {
+    if frequency == 0 {
+        return 0;
+    }
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let seconds = ticks / frequency;
+            let fraction = (ticks % frequency) * NANOS_PER_SECOND / frequency;
+            seconds * NANOS_PER_SECOND + fraction
+        } with {
+            return value => value,
+            raise(_, _) => 0,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    }
+}
+
+// Nanoseconds of a clock that only runs forward, from a point of its own.
+pub fn monotonic_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    let words = allocate(COUNTER_WORDS, WORD);
+    if words == 0 {
+        return 0;
+    }
+    let mut nanos: u64 = 0;
+    if HostProcess::QueryPerformanceFrequency(words) != 0
+        && HostProcess::QueryPerformanceCounter(words +% WORD) != 0
+    {
+        nanos = counted_ns(word_at(words +% WORD), word_at(words));
+    }
+    release(words);
+    nanos
+}
+
+// Waits `millis` milliseconds.
+pub fn sleep_ms(millis: u64) eff [Ffi[HostProcess]] {
+    let mut left = millis;
+    while left != 0 {
+        let part = if left < MOST_AT_ONCE {
+            left
+        } else {
+            MOST_AT_ONCE
+        };
+        HostProcess::Sleep(wrapping_u32(part));
+        left = left -% part;
+    }
+}
+
+// Fills the `count` bytes at `buffer` from the system's generator. False when it
+// gives none.
+pub fn secure_random(buffer: u64, count: u64) -> bool eff [Ffi[HostProcess]] {
+    let mut done: u64 = 0;
+    while done < count {
+        let left = count -% done;
+        let part = if left < MOST_AT_ONCE {
+            left
+        } else {
+            MOST_AT_ONCE
+        };
+        if HostProcess::random_bytes(buffer +% done, wrapping_u32(part)) == 0 {
+            return false;
+        }
+        done = done +% part;
+    }
+    true
+}
+
+// Writes the `count` bytes at `buffer` to standard error, or to standard output.
+// False when they cannot all be written.
+pub fn write_standard(error: bool, buffer: u64, count: u64) -> bool
+    eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    let which = if error {
+        STD_ERROR_HANDLE
+    } else {
+        STD_OUTPUT_HANDLE
+    };
+    let file = HostProcess::GetStdHandle(which);
+    let written = allocate(1, WORD);
+    if written == 0 {
+        return false;
+    }
+    let mut done: u64 = 0;
+    let mut ok = true;
+    while ok && done < count {
+        let left = count -% done;
+        let part = if left < MOST_AT_ONCE {
+            left
+        } else {
+            MOST_AT_ONCE
+        };
+        if HostProcess::WriteFile(file, buffer +% done, wrapping_u32(part), written, 0) == 0 {
+            ok = false;
+        } else {
+            done = done +% (word_at(written) & LOW_HALF);
+        }
+    }
+    release(written);
+    ok
+}

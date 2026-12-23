@@ -219,6 +219,10 @@ pub const OP_VECTOR_INTEGER_MIN_MAX: u64 = 206;
 pub const OP_VECTOR_SIGNED_DWORDS_TO_FLOAT: u64 = 209;
 // x86-64 only: `SHUFPS` (@vesper/native-backend `VECTOR_SHUFFLE_DWORDS`).
 pub const OP_VECTOR_SHUFFLE_DWORDS: u64 = 213;
+// A vector's frame home, addressed by slot and offset like the integer stack
+// accesses, so the encoder can keep it in a vector register.
+pub const OP_VECTOR_STACK_LOAD: u64 = 214;
+pub const OP_VECTOR_STACK_STORE: u64 = 215;
 
 // The request's layout.
 pub const ARGUMENT_COUNT: u64 = 0;
@@ -842,8 +846,34 @@ pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
     }
 }
 
+// The byte offset of a failure record's tag word. The payload starts after it.
+pub const FAILURE_TAG_OFFSET: u64 = 0;
+
+// Whether `sig` is `(.., record: i64) -> i128, i64`, a failing function's
+// 128-bit result and its failure tag. The result fills both result registers,
+// so machine code carries the tag in the record's tag word instead: the callee
+// stores it before returning and the caller loads it after the call.
+pub fn status_in_record(in f: Func, sig: u32) -> bool {
+    let params = param_count(in f, sig);
+    if params == 0 || return_count(in f, sig) != GP_RESULTS {
+        return false;
+    }
+    let value = return_of(in f, sig, 0);
+    let status = return_of(in f, sig, 1);
+    let record = param_of(in f, sig, n32(params -% 1));
+    value.ty == TY_I128
+        && plain(value)
+        && status.ty == TY_I64
+        && plain(status)
+        && record.ty == TY_I64
+        && plain(record)
+}
+
 // `integer_return_cells`, or ABSENT.
 pub fn integer_return_cells(in f: Func, sig: u32) -> u64 {
+    if status_in_record(in f, sig) {
+        return WIDE_INTEGER_CELLS;
+    }
     let n = return_count(in f, sig);
     if n == 1 {
         let r = return_of(in f, sig, 0);

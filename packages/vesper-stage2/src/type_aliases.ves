@@ -1,6 +1,9 @@
 // Transparent aliases operate on the same type IDs used by Stage 2.
 // Parameter bindings are local to the alias body. An argument has
 // already been resolved in the caller's scope when substituted there.
+//
+// A `@sentinel_packed` alias expands to `Named(brand, [type])`, which only the
+// argument of `Option` keeps: it gives `Option[type, brand]`, a type of its own.
 
 use @vesper/check-data::types::{EffNode, TyKind, Types, Vars, vars_new};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, w};
@@ -15,12 +18,18 @@ pub copy struct TypeAliasRow {
     ty: u32,
     first_param: u64,
     param_count: u64,
+    // The brand name of a `@sentinel_packed` alias, else NONE32.
+    brand: u32,
 }
 
 pub struct Aliases {
     rows: ChunkSeq[TypeAliasRow],
     params: ChunkSeq[u32],
     by_name: ChunkSeq[u32],
+    // Nonzero at the name of each packed alias's brand.
+    brands: ChunkSeq[u32],
+    // The name of `Option`, set where a packed alias is declared.
+    option: u32,
     invalid: bool,
 }
 
@@ -29,18 +38,52 @@ pub fn aliases_new() -> Aliases {
         rows: ChunkSeq::new[TypeAliasRow](),
         params: ChunkSeq::new[u32](),
         by_name: ChunkSeq::new[u32](),
+        brands: ChunkSeq::new[u32](),
+        option: NONE32,
         invalid: false,
     }
 }
 
-pub fn add_alias(inout aliases: Aliases, name: u32, ty: u32, in params: ChunkSeq[u32]) {
+// Records that the alias `name` is packed, its `Option` marked by `brand`.
+pub fn brand_alias(
+    inout aliases.{brands, by_name, option, rows}: Aliases,
+    name: u32,
+    brand: u32,
+    option: u32,
+) {
+    let index = u32_at(in aliases.by_name, w(name));
+    if index == 0 {
+        return;
+    }
+    let row = w(index -% 1);
+    if let Option::Some(alias) = aliases.rows.try_get(row) {
+        let mut branded = alias;
+        branded.brand = brand;
+        let _ = aliases.rows.try_set(row, branded);
+        set_by_symbol(inout aliases.brands, brand, 1);
+        aliases.option = option;
+    }
+}
+
+pub fn add_alias(
+    inout aliases.{by_name, invalid, params, rows}: Aliases,
+    name: u32,
+    ty: u32,
+    in params: ChunkSeq[u32],
+) {
     if u32_at(in aliases.by_name, w(name)) != 0 {
         aliases.invalid = true;
         return;
     }
     let first = aliases.params.len();
     aliases.params.extend(in params.as_slice());
-    aliases.rows.push(TypeAliasRow { name, ty, first_param: first, param_count: params.len() });
+    aliases.rows.push(TypeAliasRow {
+        name,
+        ty,
+        first_param: first,
+        param_count: params.len(),
+        brand: NONE32,
+    });
     set_by_symbol(inout aliases.by_name, name, wrapping_u32(aliases.rows.len()));
 }
 
@@ -49,7 +92,18 @@ pub fn alias_type(in aliases: Aliases, inout types: Types, ty: u32, in bound: Va
         return Option::Some(ty);
     }
     let mut work = MAX_WORK;
-    expand_type(in aliases, inout types, ty, in bound, 0, inout work)
+    let expanded = expand_type(in aliases, inout types, ty, in bound, 0, inout work)?;
+    Option::Some(unbranded(in aliases, in types, expanded))
+}
+
+// `ty` without the brand a packed alias gave it.
+fn unbranded(in aliases: Aliases, in types: Types, ty: u32) -> u32 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named && node.n == 1 && u32_at(in aliases.brands, w(node.name)) != 0 {
+        types.arg(ty, 0)
+    } else {
+        ty
+    }
 }
 
 pub fn aliases_valid(in aliases: Aliases, inout types: Types) -> bool {
@@ -139,6 +193,14 @@ fn expand_type(
                 return Option::None;
             },
         };
+        // Only an alias application and `Option` see an argument's brand.
+        let expanded = if alias.is_some()
+            || (node.kind == TyKind::Named && node.name == aliases.option)
+        {
+            expanded
+        } else {
+            unbranded(in aliases, in types, expanded)
+        };
         changed = changed || arg != expanded;
         args.push(expanded);
         if node.kind == TyKind::Fn {
@@ -160,13 +222,36 @@ fn expand_type(
             }
             return_vector[u8](inout types.work.bytes, sink passes);
             return_vector[u32](inout types.work.ids, sink args);
-            return expand_type(in aliases, inout types, alias.ty, in bindings, next, inout work);
+            let body = expand_type(
+                in aliases,
+                inout types,
+                alias.ty,
+                in bindings,
+                next,
+                inout work,
+            )?;
+            if alias.brand == NONE32 {
+                return Option::Some(body);
+            }
+            let base = unbranded(in aliases, in types, body);
+            return Option::Some(types.named1(alias.brand, base));
         },
         Option::None => {},
     }
+    if node.kind == TyKind::Named && node.name == aliases.option && args.len() == 1 {
+        let payload = u32_at(in args, 0);
+        let base = unbranded(in aliases, in types, payload);
+        if base != payload {
+            let brand = types.named0(types.name(payload));
+            args.clear();
+            args.push(base);
+            args.push(brand);
+            changed = true;
+        }
+    }
     let result = if node.kind == TyKind::Fn {
         match expand_type(in aliases, inout types, node.r, in bound, next, inout work) {
-            Option::Some(t) => t,
+            Option::Some(t) => unbranded(in aliases, in types, t),
             Option::None => {
                 return_vector[u32](inout types.work.ids, sink args);
                 return_vector[u8](inout types.work.bytes, sink passes);
@@ -219,7 +304,8 @@ fn expand_row(
         for j in 0..w(effect.n) {
             let item = u32_at(in types.items, w(effect.a) +% j);
             match expand_type(in aliases, inout types, item, in bound, depth, inout work) {
-                Option::Some(t) => {
+                Option::Some(expanded) => {
+                    let t = unbranded(in aliases, in types, expanded);
                     changed = changed || t != item;
                     args.push(t);
                 },

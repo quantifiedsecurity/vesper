@@ -458,6 +458,78 @@ fn f32_row_wide(in row: Slice[u8], in x: Slice[f32]) -> f32
     }
 }
 
+// `f32_row_vector` for two consecutive rows at once. Reading two rows keeps two
+// streams of memory going, which matters once a matrix outgrows the caches.
+// Returns the bits of the first row's sum in the low half and of the second's
+// in the high half.
+fn f32_pair_vector(in rows: Slice[u8], in x: Slice[f32]) -> u64
+    eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = x.len();
+    let stride = F32_BYTES *% n;
+    let mut low0 = Vec::splat[f32, 4](0.0);
+    let mut high0 = Vec::splat[f32, 4](0.0);
+    let mut low1 = Vec::splat[f32, 4](0.0);
+    let mut high1 = Vec::splat[f32, 4](0.0);
+    for g in u64_zero()..n / LANES {
+        let i = LANES *% g;
+        let at = LANE_GROUP_BYTES *% g;
+        let x_low = Vec::load[f32, 4](in x, i);
+        let x_high = Vec::load[f32, 4](in x, i +% VECTOR_LANES);
+        low0 = Vec::add(low0, Vec::mul(Vec::load[f32, 4](in rows, at), x_low));
+        high0 = Vec::add(high0, Vec::mul(Vec::load[f32, 4](in rows, at +% VECTOR_BYTES), x_high));
+        low1 = Vec::add(low1, Vec::mul(Vec::load[f32, 4](in rows, stride +% at), x_low));
+        high1 = Vec::add(
+            high1,
+            Vec::mul(Vec::load[f32, 4](in rows, stride +% at +% VECTOR_BYTES), x_high),
+        );
+    }
+    let mut tail0: f32 = 0.0;
+    let mut tail1: f32 = 0.0;
+    for i in n / LANES * LANES..n {
+        let v = x[i];
+        let at = F32_BYTES *% i;
+        tail0 = tail0 + from_bits_f32(rows.read_u32_le(at)) * v;
+        tail1 = tail1 + from_bits_f32(rows.read_u32_le(stride +% at)) * v;
+    }
+    let first = Vec::extract(low0, 0)
+        + Vec::extract(low0, 1)
+        + Vec::extract(low0, 2)
+        + Vec::extract(low0, 3)
+        + Vec::extract(high0, 0)
+        + Vec::extract(high0, 1)
+        + Vec::extract(high0, 2)
+        + Vec::extract(high0, 3)
+        + tail0;
+    let second = Vec::extract(low1, 0)
+        + Vec::extract(low1, 1)
+        + Vec::extract(low1, 2)
+        + Vec::extract(low1, 3)
+        + Vec::extract(high1, 0)
+        + Vec::extract(high1, 1)
+        + Vec::extract(high1, 2)
+        + Vec::extract(high1, 3)
+        + tail1;
+    pack_pair(first, second)
+}
+
+fn pack_pair(first: f32, second: f32) -> u64 {
+    widen_u64(to_bits_f32(first)) | bit_shl(widen_u64(to_bits_f32(second)), WORD_BITS)
+}
+
+// The lane kernel's two rows, in vectors where the CPU has them.
+fn f32_pair_wide(in rows: Slice[u8], in x: Slice[f32]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if Isa::supported[Baseline128]() {
+        f32_pair_vector(in rows, in x)
+    } else {
+        let stride = F32_BYTES *% x.len();
+        pack_pair(
+            f32_row_lanes(in rows[0..stride], in x),
+            f32_row_lanes(in rows[stride..2 *% stride], in x),
+        )
+    }
+}
+
 // `row . x`, where `row` holds `x.len()` little-endian FP32 elements.
 pub fn f32_row(kernel: Kernel, in row: Slice[u8], in x: Slice[f32]) -> f32
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
@@ -525,12 +597,15 @@ fn f32_rows_scalar(in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
 fn f32_block(kernel: Kernel, in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if lanes(kernel) {
-        let stride = F32_BYTES *% x.len();
+        // Two rows are half of the block.
+        let half = 2 *% F32_BYTES *% x.len();
+        let front = f32_pair_wide(in rows[0..half], in x);
+        let back = f32_pair_wide(in rows[half..2 *% half], in x);
         RowBlock {
-            r0: f32_row_wide(in rows[0..stride], in x),
-            r1: f32_row_wide(in rows[stride..2 *% stride], in x),
-            r2: f32_row_wide(in rows[2 *% stride..3 *% stride], in x),
-            r3: f32_row_wide(in rows[3 *% stride..4 *% stride], in x),
+            r0: from_bits_f32(wrapping_u32(front)),
+            r1: from_bits_f32(wrapping_u32(bit_shr(front, WORD_BITS))),
+            r2: from_bits_f32(wrapping_u32(back)),
+            r3: from_bits_f32(wrapping_u32(bit_shr(back, WORD_BITS))),
         }
     } else {
         f32_rows_scalar(in rows, in x)

@@ -776,7 +776,7 @@ mod tests {
             let expected = if commit.is_multiple_of(CHECKPOINT_EVERY) {
                 SinkDecision::CommitThenCheckpoint
             } else {
-                SinkDecision::Commit
+                SinkDecision::CommitOnly
             };
             assert_eq!(
                 binding::sk_settle(&cursor, true, CHECKPOINT_EVERY, &mut count),

@@ -12,7 +12,7 @@ use @vesper-test/blackbox::{
     run,
     set_env,
 };
-use @vesper-test/blackbox::scratch::{open, path};
+use @vesper-test/blackbox::scratch::{close, open, path};
 
 const COMPILER_VARIABLE: Str = "VESPER";
 const REPO_VARIABLE: Str = "VESPER_REPO";
@@ -27,8 +27,12 @@ const FIXTURE_DIRECTORY: Str = "/tests/fixtures/sys_modules/";
 const EXECUTABLE_FILE: Str = "/exe";
 const CHECK_COMMAND: Str = "check";
 const RUN_COMMAND: Str = "run";
+const JIT_COMMAND: Str = "jit";
 const BUILD_COMMAND: Str = "build";
 const OUTPUT_FLAG: Str = "-o";
+const LINK_SEARCH_FLAG: Str = "--link-search";
+// Where a fixture keeps the prebuilt archives its modules link.
+const ARCHIVE_DIRECTORY: Str = "/lib";
 const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 
@@ -81,8 +85,31 @@ fn command_matches(
         Result::Err(_) => return false,
     };
     let dir = path(in scratch);
+    let passed = command_matches_in(
+        in compiler,
+        in repo,
+        in command,
+        in fixture,
+        succeeds,
+        in line,
+        in dir.as_str(),
+    );
+    close(sink scratch);
+    passed
+}
+
+// The part of `command_matches` that works in the scratch directory `dir`.
+fn command_matches_in(
+    in compiler: Str,
+    in repo: Str,
+    in command: Str,
+    in fixture: Str,
+    succeeds: bool,
+    in line: Str,
+    in dir: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
-    let mut spec = match prepare(in compiler, in dir.as_str(), limits) {
+    let mut spec = match prepare(in compiler, in dir, limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return false,
     };
@@ -91,7 +118,7 @@ fn command_matches(
     package.push_str(in FIXTURE_DIRECTORY);
     package.push_str(in fixture);
     let mut executable = String::new();
-    executable.push_str(in dir.as_str());
+    executable.push_str(in dir);
     executable.push_str(in EXECUTABLE_FILE);
     let mut good = set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
         == Result::Ok(());
@@ -102,6 +129,11 @@ fn command_matches(
     if command == BUILD_COMMAND {
         good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
         good = good && add_arg(inout spec, in executable.as_str()) == Result::Ok(());
+        let mut archives = String::new();
+        archives.push_str(in package.as_str());
+        archives.push_str(in ARCHIVE_DIRECTORY);
+        good = good && add_arg(inout spec, in LINK_SEARCH_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in archives.as_str()) == Result::Ok(());
     }
     if !good {
         discard(sink spec);
@@ -118,6 +150,66 @@ fn command_matches(
     succeeded == succeeds
         && (holds(in output.stdout_bytes.as_slice(), in line.as_bytes())
             || holds(in output.stderr_bytes.as_slice(), in line.as_bytes()))
+}
+
+// Builds `fixture` and answers whether the executable exits with status 0.
+fn built_runs(in compiler: Str, in repo: Str, in fixture: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let passed = built_runs_in(in compiler, in repo, in fixture, in dir.as_str());
+    close(sink scratch);
+    passed
+}
+
+// The part of `built_runs` that works in the scratch directory `dir`.
+fn built_runs_in(in compiler: Str, in repo: Str, in fixture: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in FIXTURE_DIRECTORY);
+    package.push_str(in fixture);
+    let mut executable = String::new();
+    executable.push_str(in dir);
+    executable.push_str(in EXECUTABLE_FILE);
+    let mut build = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut good = set_env(inout build, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
+        == Result::Ok(());
+    good = good && pass_variable(inout build, in PATH_VARIABLE);
+    good = good && pass_variable(inout build, in HOME_VARIABLE);
+    good = good && add_arg(inout build, in BUILD_COMMAND) == Result::Ok(());
+    good = good && add_arg(inout build, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout build, in OUTPUT_FLAG) == Result::Ok(());
+    good = good && add_arg(inout build, in executable.as_str()) == Result::Ok(());
+    if !good {
+        discard(sink build);
+        return false;
+    }
+    if !exits_cleanly(sink build) {
+        return false;
+    }
+    match prepare(in executable.as_str(), in dir, limits) {
+        Result::Ok(program) => exits_cleanly(sink program),
+        Result::Err(_) => false,
+    }
+}
+
+fn exits_cleanly(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess]] {
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    }
 }
 
 fn expect(
@@ -156,6 +248,31 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "constants", true, in "checked");
     expect(inout failures, in c, in r, in RUN_COMMAND, in "constants", true, in "");
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "constants", true, in "");
+    // Functions of a module, each performing its `Ffi` effect.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "functions", true, in "checked");
+    if !built_runs(in c, in r, in "functions") {
+        failures = failures +% 1;
+        say(in "differs: built functions\n");
+    }
+    // The evaluator calls the library itself and stops at the fixture's last
+    // call, the one that passes a float.
+    let float_call = "frexp: a call passing or returning a float runs in compiled code";
+    expect(inout failures, in c, in r, in RUN_COMMAND, in "functions", false, in float_call);
+    expect(inout failures, in c, in r, in JIT_COMMAND, in "functions", false, in float_call);
+    // The `enum`, `flags` and `c struct` types of a module.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "types", true, in "checked");
+    expect(inout failures, in c, in r, in RUN_COMMAND, in "types", true, in "");
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "types", true, in "");
+    // A `link bundled` module is built from its own C sources.
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "bundled", true, in "");
+    // A `link static` archive links only when Loom.lock records its digest.
+    let unlocked = "/Loom.lock: cannot read the lock";
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_unlocked", false, in unlocked);
+    let mismatch = "vsys_artifact digest mismatch for @vesper-test/sys-archive::sys::native";
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_mismatch", false, in mismatch);
+    // The recorded archive is empty, so the verified build stops at the linker.
+    let linked = "native linker failed";
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_locked", false, in linked);
     // A refused module stops both commands.
     let refusal = "vsys.os 'sys/os.vsys': refused at line 3: E0842";
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "refused", false, in refusal);

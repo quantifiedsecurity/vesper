@@ -14,9 +14,13 @@ pub const MAX_RECORD_SIZE: usize = PAGE_SIZE - HEADER_SIZE - SLOT_SIZE;
 
 // Byte offsets of the header fields (see [`PageHeader`]); each field ends
 // where the next one begins.
+#[cfg(test)]
 pub(crate) const HDR_LSN: usize = 0;
+#[cfg(test)]
 pub(crate) const HDR_PAGE_ID: usize = 8;
+#[cfg(test)]
 pub(crate) const HDR_CHECKSUM: usize = 16;
+#[cfg(test)]
 pub(crate) const HDR_SLOT_COUNT: usize = 20;
 #[cfg(test)]
 pub(crate) const HDR_FREE_SPACE: usize = 22;
@@ -24,6 +28,7 @@ pub(crate) const HDR_FREE_SPACE: usize = 22;
 pub(crate) const HDR_KIND: usize = 24;
 #[cfg(test)]
 pub(crate) const HDR_LEVEL: usize = 25;
+#[cfg(test)]
 pub(crate) const HDR_FLAGS: usize = 26;
 #[cfg(test)]
 pub(crate) const HDR_RIGHT_SIBLING: usize = 28;

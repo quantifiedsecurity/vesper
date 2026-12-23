@@ -1,10 +1,13 @@
-// The @vesper/flux-kafka source and producer against a live broker.
+// The @vesper/flux-kafka sources, producer and sink against a live broker.
 //
-// Arguments: the plaintext bootstrap address (default 127.0.0.1:29092) and an
-// existing scratch directory for the epoch indexes. The exit status is the number of
-// the first failing check, or 0.
+// Arguments: the plaintext bootstrap address (default 127.0.0.1:29092), an
+// existing scratch directory for the epoch indexes, a role (default `all`; or
+// `member-a`, `member-b` and `members-check`, one two-member rebalance) and the
+// run number naming the topics (default the process id). `member-a` creates
+// `ready` in the scratch directory when `member-b` may start. The exit status
+// is the number of the first failing check, or 0.
 use @vesper-std/env::arg;
-use @vesper-std/fs::process_id;
+use @vesper-std/fs::{IoError, create_new, process_id};
 use @vesper/flux::kf_cdc_value;
 use @vesper/flux-engine::{
     COLUMN,
@@ -19,8 +22,11 @@ use @vesper/flux-engine::{
     ZSets,
     cdc_bind,
     cdc_policy,
+    checkpoint_budget,
     circuit_builder,
     circuit_copy,
+    circuit_identity,
+    default_checkpoint_limits,
     default_limits,
     equijoin,
     executor,
@@ -56,6 +62,7 @@ use @vesper/flux-kafka::{
     kafka_fenced,
     kafka_fetch,
     kafka_group_offsets,
+    kafka_now_ms,
     kafka_offsets,
     kafka_prepare,
     kafka_produce,
@@ -73,6 +80,33 @@ use @vesper/flux-kafka::{
     records_new,
     records_value,
 };
+use @vesper/flux-kafka::group::{
+    GroupPoll,
+    KafkaGroupSource,
+    group_config,
+    kafka_group_assignment,
+    kafka_group_close,
+    kafka_group_epochs,
+    kafka_group_join,
+    kafka_group_joins,
+    kafka_group_leave,
+    kafka_group_poll,
+    kafka_group_published,
+    kafka_group_read,
+};
+use @vesper/flux-kafka::publish::{
+    KafkaSink,
+    OutputEpochs,
+    PublishFault,
+    kafka_read_output,
+    kafka_sink_close,
+    kafka_sink_inject_fault,
+    kafka_sink_open,
+    kafka_sink_publish,
+    kafka_sink_publish_group,
+    kafka_sink_published_through,
+    kafka_sink_stats,
+};
 use @vesper/flux-kafka::source::{
     Bindings,
     KafkaSource,
@@ -89,6 +123,7 @@ use @vesper/flux-kafka::source::{
     kafka_source_release,
     kafka_source_stats,
 };
+use @vesper/flux-pulse::{SocketError, tcp_sleep_ms};
 
 effect alias LiveEff = [
     Ffi[PulseSys],
@@ -111,6 +146,8 @@ pub copy enum CheckFailed {
 }
 
 const CIRCUIT_FAILED: u64 = 40;
+// Kafka's "no timestamp", which time retention ignores.
+const NO_TIMESTAMP: i64 = -1;
 const DEFAULT_BOOTSTRAP: Str = "127.0.0.1:29092";
 const SCHEMA: u64 = 7;
 const FIRST_LSN: u64 = 100;
@@ -375,7 +412,7 @@ fn record_value(lsn: u64, weight: i64, partition: u64, a: i64, b: i64) -> ChunkS
 }
 
 fn keyless(inout records: Records, in value: Slice[u8]) {
-    records_add(inout records, 0, false, in "".as_bytes(), true, in value);
+    records_add(inout records, NO_TIMESTAMP, false, in "".as_bytes(), true, in value);
 }
 
 // Produce an epoch's changes, one batch a binding. With `retry`, each batch
@@ -724,6 +761,629 @@ fn send_refused(inout zombie: KafkaProducer, in topic: Slice[u8]) -> bool eff [L
     }
 }
 
+// ---------------------------------------------------------------------
+// the sink
+
+const SINK_PARTITIONS: i64 = 2;
+const SINK_BATCH: u64 = 2;
+
+fn identity_of(in circuit: Circuit) -> ChunkSeq[u8] eff [Fail[CheckFailed]] {
+    handle Fail[FluxError] in {
+        let limits = default_checkpoint_limits();
+        let probe = executor(circuit_copy(in circuit));
+        let mut budget = checkpoint_budget(in probe, limits);
+        circuit_identity(in circuit, limits, inout budget)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+fn set_of(in sets: ChunkSeq[ZSet], index: u64) -> ZSet eff [Fail[CheckFailed]] {
+    match sets.try_get(index) {
+        Option::Some(set) => ZSet { width: set.width, cells: words_of(in set.cells.as_slice()) },
+        Option::None => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+fn words_of(in words: Slice[i64]) -> ChunkSeq[i64] {
+    let mut held = ChunkSeq::new[i64]();
+    held.extend(in words);
+    held
+}
+
+fn same_set(in a: ZSet, in b: ZSet) -> bool {
+    if a.width != b.width || a.cells.len() != b.cells.len() {
+        return false;
+    }
+    for k in 0..a.cells.len() {
+        if a.cells.try_get(k).unwrap_or(0) != b.cells.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The output of the job at every epoch.
+fn outputs_of(in circuit: Circuit) -> ChunkSeq[ZSet] eff [Fail[CheckFailed]] {
+    let mut e = executor(circuit_copy(in circuit));
+    let mut held = ChunkSeq::new[ZSet]();
+    for epoch in 0..EPOCHS {
+        let changes = changes_of(epoch);
+        let inputs = expected_sets(in changes.as_slice());
+        let output = ticked(inout e, in inputs);
+        held.push(sink output);
+    }
+    held
+}
+
+fn epoch_numbers(count: u64) -> ChunkSeq[u64] {
+    let mut held = ChunkSeq::new[u64]();
+    for i in 0..count {
+        held.push(i);
+    }
+    held
+}
+
+// Every epoch with rows is in the topic once, with the job's delta.
+fn same_output(in back: OutputEpochs, in want: ChunkSeq[ZSet]) -> bool eff [Fail[CheckFailed]] {
+    let mut at: u64 = 0;
+    for epoch in 0..want.len() {
+        let set = set_of(in want, epoch);
+        if set.cells.len() == 0 {
+            continue;
+        }
+        if back.epochs.try_get(at).unwrap_or(0) != epoch {
+            return false;
+        }
+        let got = set_of(in back.sets, at);
+        if !same_set(in got, in set) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    at == back.epochs.len()
+}
+
+fn open_sink(
+    in cfg: KafkaConfig,
+    in circuit: Circuit,
+    in output: Slice[u8],
+    in txn: Slice[u8],
+) -> KafkaSink eff [LiveEff] {
+    kafka_sink_open(
+        kafka_connect(in cfg),
+        in circuit,
+        in output,
+        SINK_PARTITIONS,
+        0,
+        SINK_BATCH,
+        in txn,
+    )
+}
+
+// Whether publishing fails with the injected fault.
+fn publish_faults(
+    inout writer: KafkaSink,
+    in fp: Slice[u8],
+    in epochs: Slice[u64],
+    in sets: ChunkSeq[ZSet],
+) -> bool eff [LiveEff] {
+    handle Fail[KafkaError] in {
+        kafka_sink_publish(inout writer, in fp, in epochs, in sets);
+        false
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            KafkaError::KafkaInjectedFault => true,
+            _ => false,
+        },
+    }
+}
+
+fn publish_fenced(
+    inout writer: KafkaSink,
+    in fp: Slice[u8],
+    in epochs: Slice[u64],
+    in sets: ChunkSeq[ZSet],
+) -> bool eff [LiveEff] {
+    handle Fail[KafkaError] in {
+        kafka_sink_publish(inout writer, in fp, in epochs, in sets);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn read_refused(inout conn: Connection, in circuit: Circuit, in topic: Slice[u8]) -> bool
+    eff [LiveEff] {
+    handle Fail[KafkaError] in {
+        let _back = kafka_read_output(inout conn, in circuit, in topic, SINK_PARTITIONS);
+        false
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            KafkaError::KafkaOutputCircuit => true,
+            _ => false,
+        },
+    }
+}
+
+// Committed epochs reach the output topic once each, over restarts, faults
+// inside a transaction and a fenced predecessor.
+fn sink_round_trip(in cfg: KafkaConfig, run: u64) eff [LiveEff] {
+    let circuit = job();
+    let fp = identity_of(in circuit);
+    let output = named(in "out".as_bytes(), run);
+    let txn = named(in "sink".as_bytes(), run);
+    let mut conn = kafka_connect(in cfg);
+    kafka_create_topic(inout conn, in output.as_slice(), SINK_PARTITIONS);
+    let mut want = outputs_of(in circuit);
+    let epochs = epoch_numbers(EPOCHS);
+    let mut total: u64 = 0;
+    for i in 0..EPOCHS {
+        let set = set_of(in want, i);
+        total = total +% zset_len(in set);
+    }
+    let mut first = open_sink(in cfg, in circuit, in output.as_slice(), in txn.as_slice());
+    kafka_sink_publish(inout first, in fp.as_slice(), in epochs.as_slice(), in want);
+    let stats = kafka_sink_stats(in first);
+    expect(stats.published == total && total > 0, 50);
+    expect(stats.transactions == EPOCHS, 51);
+    expect(kafka_sink_published_through(in first).unwrap_or(0) == EPOCHS -% 1, 52);
+    let back = kafka_read_output(inout conn, in circuit, in output.as_slice(), SINK_PARTITIONS);
+    expect(same_output(in back, in want), 53);
+
+    let mut second = open_sink(in cfg, in circuit, in output.as_slice(), in txn.as_slice());
+    kafka_sink_publish(inout second, in fp.as_slice(), in epochs.as_slice(), in want);
+    let again = kafka_sink_stats(in second);
+    expect(again.published == 0 && again.already_present == EPOCHS, 54);
+    let other = other_circuit();
+    expect(read_refused(inout conn, in other, in output.as_slice()), 55);
+
+    // A fault inside each half of a transaction leaves it open; the next
+    // publication fences it and publishes the epoch once.
+    let mut third = open_sink(in cfg, in circuit, in output.as_slice(), in txn.as_slice());
+    let extra = set_of(in want, 0);
+    want.push(sink extra);
+    let more = epoch_numbers(EPOCHS +% 1);
+    kafka_sink_inject_fault(inout third, PublishFault::FaultAfterOffsets);
+    expect(publish_faults(inout third, in fp.as_slice(), in more.as_slice(), in want), 56);
+    kafka_sink_publish(inout third, in fp.as_slice(), in more.as_slice(), in want);
+    let after = kafka_sink_stats(in third);
+    expect(after.inits == 2 && after.failures == 1 && after.transactions == 1, 57);
+    let next = set_of(in want, 1);
+    want.push(sink next);
+    let most = epoch_numbers(EPOCHS +% 2);
+    kafka_sink_inject_fault(inout third, PublishFault::FaultAfterRecords);
+    expect(publish_faults(inout third, in fp.as_slice(), in most.as_slice(), in want), 58);
+    kafka_sink_publish(inout third, in fp.as_slice(), in most.as_slice(), in want);
+    let full = kafka_read_output(inout conn, in circuit, in output.as_slice(), SINK_PARTITIONS);
+    expect(same_output(in full, in want), 59);
+
+    // The older sink was fenced; on its next call it asks for a new identity
+    // and finds the epoch already there.
+    let last = set_of(in want, 2);
+    want.push(sink last);
+    let all = epoch_numbers(EPOCHS +% 3);
+    expect(publish_fenced(inout second, in fp.as_slice(), in all.as_slice(), in want), 60);
+    kafka_sink_publish(inout second, in fp.as_slice(), in all.as_slice(), in want);
+    let end = kafka_read_output(inout conn, in circuit, in output.as_slice(), SINK_PARTITIONS);
+    expect(same_output(in end, in want), 61);
+    kafka_sink_close(inout first);
+    kafka_sink_close(inout second);
+    kafka_sink_close(inout third);
+    kafka_close(inout conn);
+}
+
+// The job's width of output, computed differently: its identity differs.
+fn other_circuit() -> Circuit eff [Fail[CheckFailed]] {
+    handle Fail[FluxError] in {
+        let mut b = circuit_builder(ORIGIN, default_limits());
+        let orders = input(inout b, WIDTH);
+        let mut fields = ChunkSeq::new[i64]();
+        for _ in 0..3 {
+            fields.push(wrapping_i64(COLUMN));
+            fields.push(0);
+        }
+        let widened = map(inout b, orders, in fields.as_slice());
+        finish(in b, widened)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+// ---------------------------------------------------------------------
+// the consumer group
+
+const GROUP_PARTITIONS: i64 = 4;
+const GROUP_SCHEMA: u64 = 1;
+const GROUP_FIRST: u64 = 0;
+const GROUP_WARM: u64 = 5;
+const GROUP_ALL: u64 = 12;
+const HEARTBEAT_MS: u64 = 200;
+const STEP_PAUSE_MS: i32 = 50;
+const REBALANCE_DEADLINE_MS: u64 = 60000;
+const DRAIN_A_MS: u64 = 8000;
+const DRAIN_B_MS: u64 = 10000;
+
+fn group_circuit() -> Circuit eff [Fail[CheckFailed]] {
+    handle Fail[FluxError] in {
+        let mut b = circuit_builder(ORIGIN, default_limits());
+        let rows = input(inout b, WIDTH);
+        finish(in b, rows)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+fn group_policy() -> CdcPolicy {
+    let mut p = cdc_policy(1048576, 4096);
+    let mut i: i64 = 0;
+    while i < GROUP_PARTITIONS {
+        cdc_bind(
+            inout p,
+            SourceBinding {
+                partition_id: wrapping_u32(wrapping_u64(i)),
+                schema_id: 1,
+                input: 0,
+                first_lsn: GROUP_FIRST,
+                weights: WEIGHT_NON_ZERO,
+            },
+        );
+        i = i +% 1;
+    }
+    p
+}
+
+fn group_bindings(in topic: Slice[u8]) -> Bindings {
+    let mut b = bindings_new();
+    let mut p: i64 = 0;
+    while p < GROUP_PARTITIONS {
+        bindings_add(inout b, in topic, p);
+        p = p +% 1;
+    }
+    b
+}
+
+// Rows [partition, n] for n in `from..to`, in every partition.
+fn produce_group(inout conn: Connection, in topic: Slice[u8], from: u64, to: u64) eff [LiveEff] {
+    let mut p: i64 = 0;
+    while p < GROUP_PARTITIONS {
+        let mut batch = records_new();
+        for n in from..to {
+            let mut cells = ChunkSeq::new[i64]();
+            cells.push(p);
+            cells.push(wrapping_i64(n));
+            let value = kf_cdc_value(
+                n,
+                0,
+                1,
+                wrapping_u64(p),
+                GROUP_SCHEMA,
+                0,
+                in cells.as_slice(),
+            );
+            keyless(inout batch, in value.as_slice());
+        }
+        let _base = kafka_produce(inout conn, in topic, p, in batch);
+        p = p +% 1;
+    }
+}
+
+// A member's job: its group source, its sink and the outputs of the epochs it
+// ran.
+struct Member {
+    source: KafkaGroupSource,
+    writer: KafkaSink,
+    engine: Executor,
+    outputs: ChunkSeq[ZSet],
+    fingerprint: ChunkSeq[u8],
+}
+
+fn join_member(
+    in cfg: KafkaConfig,
+    in input_topic: Slice[u8],
+    in output: Slice[u8],
+    in group: Slice[u8],
+    in index: Str,
+) -> Member eff [LiveEff] {
+    let circuit = group_circuit();
+    let mut settings = group_config(in group);
+    settings.heartbeat_ms = HEARTBEAT_MS;
+    let source = kafka_group_join(
+        kafka_connect(in cfg),
+        in circuit,
+        group_policy(),
+        group_bindings(in input_topic),
+        in index,
+        default_source_options(),
+        sink settings,
+    );
+    let txn = join_bytes(in output, in "-txn".as_bytes());
+    let publisher = kafka_sink_open(
+        kafka_connect(in cfg),
+        in circuit,
+        in output,
+        1,
+        0,
+        64,
+        in txn.as_slice(),
+    );
+    Member {
+        source,
+        writer: publisher,
+        engine: engine_of(in circuit),
+        outputs: ChunkSeq::new[ZSet](),
+        fingerprint: identity_of(in circuit),
+    }
+}
+
+fn engine_of(in circuit: Circuit) -> Executor {
+    executor(circuit_copy(in circuit))
+}
+
+// Poll until idle (or rebalancing), run every new epoch and publish. True if
+// a rebalance was waiting.
+fn step(inout m: Member) -> bool eff [LiveEff] {
+    let mut rebalancing = false;
+    loop {
+        match kafka_group_poll(inout m.source) {
+            GroupPoll::GroupEpoch { epoch } => {},
+            GroupPoll::GroupIdle => break,
+            GroupPoll::GroupRebalancing => {
+                rebalancing = true;
+                break;
+            },
+        }
+    }
+    let cut = kafka_group_epochs(in m.source);
+    while m.outputs.len() < cut {
+        let sets = kafka_group_read(inout m.source, m.outputs.len());
+        let output = ticked(inout m.engine, in sets);
+        m.outputs.push(sink output);
+    }
+    if cut > 0 {
+        let epochs = epoch_numbers(cut);
+        kafka_sink_publish_group(
+            inout m.writer,
+            in m.fingerprint.as_slice(),
+            in epochs.as_slice(),
+            in m.outputs,
+            inout m.source,
+        );
+    }
+    rebalancing
+}
+
+fn close_member(inout m: Member) eff [LiveEff] {
+    kafka_group_leave(inout m.source);
+    kafka_group_close(inout m.source);
+    kafka_sink_close(inout m.writer);
+}
+
+fn pause_step() eff [Ffi[FluxClock]] {
+    let _ = handle Fail[SocketError] in {
+        tcp_sleep_ms(STEP_PAUSE_MS);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+}
+
+// Whether the group's offsets sit at the end of every partition.
+fn offsets_at_end(inout conn: Connection, in group: Slice[u8], in topic: Slice[u8]) -> bool
+    eff [LiveEff] {
+    let mut p: i64 = 0;
+    while p < GROUP_PARTITIONS {
+        let mut partitions = ChunkSeq::new[i64]();
+        partitions.push(p);
+        let found = kafka_group_offsets(inout conn, in group, in topic, in partitions.as_slice());
+        let ends = kafka_offsets(inout conn, in topic, p);
+        if committed_count(in found) != 1 || committed_offset(in found, 0) != ends.latest {
+            return false;
+        }
+        p = p +% 1;
+    }
+    true
+}
+
+// The number of times each row [partition, n] is in the outputs, plus one if
+// any other row or weight is there.
+fn tally(inout conn: Connection, in topic: Slice[u8], inout counts: ChunkSeq[u64]) eff [LiveEff] {
+    let circuit = group_circuit();
+    let back = kafka_read_output(inout conn, in circuit, in topic, 1);
+    for i in 0..back.epochs.len() {
+        let set = set_of(in back.sets, i);
+        let mut at: u64 = 0;
+        while at < set.cells.len() {
+            let p = wrapping_u64(set.cells.try_get(at).unwrap_or(0));
+            let n = wrapping_u64(set.cells.try_get(at +% 1).unwrap_or(0));
+            let weight = set.cells.try_get(at +% 2).unwrap_or(0);
+            let slot = p *% GROUP_ALL +% n;
+            expect(weight == 1 && slot < counts.len(), 90);
+            counts.try_set(slot, counts.try_get(slot).unwrap_or(0) +% 1);
+            at = at +% 3;
+        }
+    }
+}
+
+fn exactly_once(in counts: ChunkSeq[u64], upto: u64) -> bool {
+    for slot in 0..counts.len() {
+        let want: u64 = if mod_of(slot, GROUP_ALL) < upto { 1 } else { 0 };
+        if counts.try_get(slot).unwrap_or(0) != want {
+            return false;
+        }
+    }
+    true
+}
+
+fn counters() -> ChunkSeq[u64] {
+    let mut counts = ChunkSeq::new[u64]();
+    for _ in 0..48 {
+        counts.push(0);
+    }
+    counts
+}
+
+// One member: its offsets commit with its output, and a restart replays the
+// indexed epochs and resumes at their end.
+fn group_round_trip(in cfg: KafkaConfig, root: Str, run: u64) eff [LiveEff] {
+    let input_topic = named(in "solo-in".as_bytes(), run);
+    let output = named(in "solo-out".as_bytes(), run);
+    let group = named(in "solo".as_bytes(), run);
+    let mut conn = kafka_connect(in cfg);
+    kafka_create_topic(inout conn, in input_topic.as_slice(), GROUP_PARTITIONS);
+    kafka_create_topic(inout conn, in output.as_slice(), 1);
+    produce_group(inout conn, in input_topic.as_slice(), 0, GROUP_WARM);
+    let index = join_str(root, "/solo.index");
+    let mut m = join_member(
+        in cfg,
+        in input_topic.as_slice(),
+        in output.as_slice(),
+        in group.as_slice(),
+        index.as_str(),
+    );
+    expect(kafka_group_assignment(in m.source).len() == 4, 70);
+    let waiting = step(inout m);
+    let cut = kafka_group_epochs(in m.source);
+    expect(!waiting && cut > 0, 71);
+    expect(offsets_at_end(inout conn, in group.as_slice(), in input_topic.as_slice()), 72);
+    expect(kafka_group_published(in m.source).unwrap_or(0) == cut -% 1, 73);
+    let mut counts = counters();
+    tally(inout conn, in output.as_slice(), inout counts);
+    expect(exactly_once(in counts, GROUP_WARM), 74);
+    let first = kafka_group_read(inout m.source, 0);
+    close_member(inout m);
+
+    let mut again = join_member(
+        in cfg,
+        in input_topic.as_slice(),
+        in output.as_slice(),
+        in group.as_slice(),
+        index.as_str(),
+    );
+    expect(kafka_group_epochs(in again.source) == cut, 75);
+    let replayed = kafka_group_read(inout again.source, 0);
+    let x = zsets_get(in first, 0);
+    let y = zsets_get(in replayed, 0);
+    expect(same_set(in x, in y), 76);
+    produce_group(inout conn, in input_topic.as_slice(), GROUP_WARM, GROUP_ALL);
+    let _waiting = step(inout again);
+    let mut all = counters();
+    tally(inout conn, in output.as_slice(), inout all);
+    expect(exactly_once(in all, GROUP_ALL), 77);
+    expect(offsets_at_end(inout conn, in group.as_slice(), in input_topic.as_slice()), 78);
+    close_member(inout again);
+    kafka_close(inout conn);
+}
+
+// ---------------------------------------------------------------------
+// two members, each in its own process
+
+struct Shared {
+    input_topic: ChunkSeq[u8],
+    out_a: ChunkSeq[u8],
+    out_b: ChunkSeq[u8],
+    group: ChunkSeq[u8],
+}
+
+fn shared(run: u64) -> Shared {
+    Shared {
+        input_topic: named(in "pair-in".as_bytes(), run),
+        out_a: named(in "pair-a".as_bytes(), run),
+        out_b: named(in "pair-b".as_bytes(), run),
+        group: named(in "pair".as_bytes(), run),
+    }
+}
+
+fn marker(root: Str, in name: Str) eff [Ffi[StdFs], Fail[CheckFailed]] {
+    let path = join_str(root, name);
+    handle Fail[IoError] in {
+        create_new(path.as_str(), in "ready".as_bytes())
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: 91 }),
+    }
+}
+
+// The first member: alone it owns every partition; it gives some away at a
+// checkpoint, then both drain the rest.
+fn member_a(in cfg: KafkaConfig, root: Str, run: u64) eff [LiveEff] {
+    let names = shared(run);
+    let mut conn = kafka_connect(in cfg);
+    kafka_create_topic(inout conn, in names.input_topic.as_slice(), GROUP_PARTITIONS);
+    kafka_create_topic(inout conn, in names.out_a.as_slice(), 1);
+    kafka_create_topic(inout conn, in names.out_b.as_slice(), 1);
+    produce_group(inout conn, in names.input_topic.as_slice(), 0, GROUP_WARM);
+    let index = join_str(root, "/a.index");
+    let mut m = join_member(
+        in cfg,
+        in names.input_topic.as_slice(),
+        in names.out_a.as_slice(),
+        in names.group.as_slice(),
+        index.as_str(),
+    );
+    expect(kafka_group_assignment(in m.source).len() == 4, 80);
+    let _waiting = step(inout m);
+    marker(root, "/ready");
+    let start = kafka_now_ms();
+    while kafka_group_joins(in m.source) < 2 {
+        expect(kafka_now_ms() -% start < REBALANCE_DEADLINE_MS, 81);
+        let _rebalancing = step(inout m);
+        pause_step();
+    }
+    let kept = kafka_group_assignment(in m.source).len();
+    expect(kept > 0 && kept < 4, 82);
+    produce_group(inout conn, in names.input_topic.as_slice(), GROUP_WARM, GROUP_ALL);
+    let until = kafka_now_ms() +% DRAIN_A_MS;
+    while kafka_now_ms() < until {
+        let _rebalancing = step(inout m);
+        pause_step();
+    }
+    close_member(inout m);
+    kafka_close(inout conn);
+}
+
+fn member_b(in cfg: KafkaConfig, root: Str, run: u64) eff [LiveEff] {
+    let names = shared(run);
+    let index = join_str(root, "/b.index");
+    let mut m = join_member(
+        in cfg,
+        in names.input_topic.as_slice(),
+        in names.out_b.as_slice(),
+        in names.group.as_slice(),
+        index.as_str(),
+    );
+    let got = kafka_group_assignment(in m.source).len();
+    expect(got > 0 && got < 4, 83);
+    let until = kafka_now_ms() +% DRAIN_B_MS;
+    while kafka_now_ms() < until {
+        let _rebalancing = step(inout m);
+        pause_step();
+    }
+    close_member(inout m);
+}
+
+// Every input row is in exactly one member's output, once.
+fn members_check(in cfg: KafkaConfig, run: u64) eff [LiveEff] {
+    let names = shared(run);
+    let mut conn = kafka_connect(in cfg);
+    let mut counts = counters();
+    tally(inout conn, in names.out_a.as_slice(), inout counts);
+    tally(inout conn, in names.out_b.as_slice(), inout counts);
+    expect(exactly_once(in counts, GROUP_ALL), 84);
+    expect(
+        offsets_at_end(inout conn, in names.group.as_slice(), in names.input_topic.as_slice()),
+        85,
+    );
+    kafka_close(inout conn);
+}
+
 fn join_str(root: Str, in name: Str) -> String {
     let mut text = String::new();
     text.push_str(root);
@@ -731,11 +1391,23 @@ fn join_str(root: Str, in name: Str) -> String {
     text
 }
 
-fn scenarios(in bootstrap: Slice[u8], root: Str, run: u64) eff [LiveEff] {
+// The scenarios of a role: every single-process one, or one side of the
+// two-member rebalance.
+fn scenarios(in bootstrap: Slice[u8], root: Str, run: u64, role: Str) eff [LiveEff] {
     let cfg = kafka_config(in bootstrap);
-    source_round_trip(in cfg, root, run);
-    malformed_records(in cfg, root, run);
-    transactions(in cfg, run);
+    if role == "member-a" {
+        member_a(in cfg, root, run);
+    } else if role == "member-b" {
+        member_b(in cfg, root, run);
+    } else if role == "members-check" {
+        members_check(in cfg, run);
+    } else {
+        source_round_trip(in cfg, root, run);
+        malformed_records(in cfg, root, run);
+        transactions(in cfg, run);
+        sink_round_trip(in cfg, run);
+        group_round_trip(in cfg, root, run);
+    }
 }
 
 effect alias HostEff = [
@@ -751,9 +1423,10 @@ effect alias HostEff = [
 ];
 
 // Kafka errors outside a check.
-fn guarded(in bootstrap: Slice[u8], root: Str, run: u64) eff [HostEff, Fail[CheckFailed]] {
+fn guarded(in bootstrap: Slice[u8], root: Str, run: u64, role: Str)
+    eff [HostEff, Fail[CheckFailed]] {
     handle Fail[KafkaError] in {
-        scenarios(in bootstrap, root, run)
+        scenarios(in bootstrap, root, run, role)
     } with {
         return value => value,
         raise(error, _) => Fail::raise(CheckFailed::Check { number: broken(error) }),
@@ -761,9 +1434,9 @@ fn guarded(in bootstrap: Slice[u8], root: Str, run: u64) eff [HostEff, Fail[Chec
 }
 
 // The number of the first failing check, or 0.
-fn verdict(in bootstrap: Slice[u8], root: Str, run: u64) -> u64 eff [HostEff] {
+fn verdict(in bootstrap: Slice[u8], root: Str, run: u64, role: Str) -> u64 eff [HostEff] {
     handle Fail[CheckFailed] in {
-        guarded(in bootstrap, root, run);
+        guarded(in bootstrap, root, run, role);
         0
     } with {
         return value => value,
@@ -780,8 +1453,26 @@ pub fn main() -> i32 eff [Ffi[StdEnv], HostEff] {
         Option::Some(a) => a,
         Option::None => string_of("target/flux-kafka-live"),
     };
-    let number = verdict(in bootstrap.as_str().as_bytes(), root.as_str(), widen_u64(process_id()));
+    let role = match arg(3) {
+        Option::Some(a) => a,
+        Option::None => string_of("all"),
+    };
+    // The roles of one rebalance share the run number that names its topics.
+    let run = match arg(4) {
+        Option::Some(a) => parse_number(in a.as_str().as_bytes()),
+        Option::None => widen_u64(process_id()),
+    };
+    let number = verdict(in bootstrap.as_str().as_bytes(), root.as_str(), run, role.as_str());
     wrapping_i32(wrapping_i64(number))
+}
+
+fn parse_number(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        let digit = text.try_get(i).unwrap_or(b'0');
+        value = value *% 10 +% widen_u64(digit -% b'0');
+    }
+    value
 }
 
 fn number_of(error: CheckFailed) -> u64 {
@@ -799,6 +1490,16 @@ fn broken(error: KafkaError) -> u64 {
         KafkaError::KafkaIndexIo => 103,
         KafkaError::KafkaCdc { error } => 104,
         KafkaError::KafkaFlux { error } => 105,
+        KafkaError::KafkaOffsets => 107,
+        KafkaError::KafkaOutputRecord => 108,
+        KafkaError::KafkaOutputSequence => 109,
+        KafkaError::KafkaOutputCircuit => 110,
+        KafkaError::KafkaOutputTruncated => 111,
+        KafkaError::KafkaGroupLost => 112,
+        KafkaError::KafkaReplayDiffers => 113,
+        KafkaError::KafkaSourceLimit => 114,
+        KafkaError::KafkaBindingSet => 115,
+        KafkaError::KafkaOffsetOutOfRange => 116,
         _ => 106,
     }
 }

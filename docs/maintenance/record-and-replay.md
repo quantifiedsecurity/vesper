@@ -165,7 +165,10 @@ replay lists edits to the Vesper source: the `file`, a `from` text that occurs
 once, the replacement `to`, and the tests that must then fail (`fails`).
 `aspect acceptance test-goldens` applies each edit, runs the named tests, and
 restores the file. A mutant counts as caught only when the failure is a
-mismatch, not exhausted fuel.
+mismatch, not exhausted fuel. The task kills a build, replay or mutant run that
+does not finish in half an hour and reports it as an error, so a test program
+ends with a failing status when it cannot go on, and never retries without
+a bound.
 
 ## Float replays
 

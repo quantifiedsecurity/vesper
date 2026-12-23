@@ -883,6 +883,60 @@ impl Gen {
         s
     }
 
+    // The graphs of the closure literals and handlers in graph `fi`, and
+    // of those within them, each once.
+    pub fn nested_graphs_of(in self, fi: u64) -> ChunkSeq[u64] {
+        let mut graphs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut next: u64 = 0;
+        let mut graph = fi;
+        loop {
+            let f = self.program.function(graph);
+            let mut hk: u64 = 0;
+            for bi in 0..f.bc {
+                let block = self.program.block(add(f.b0, bi));
+                for ii in 0..block.ic {
+                    let x = add(block.i0, ii);
+                    let op = self.program.inst(x).op;
+                    if op == Op::Closure {
+                        let literal = closure_graph_of(in self.program, in self.ctx.names, x);
+                        self.body_add_graph(literal, inout graphs);
+                    } else if op == Op::Handle {
+                        let r = self.handler_row(graph, hk);
+                        hk = inc(hk);
+                        if r != NONE64 {
+                            let h = self.handler(r);
+                            self.body_add_graph(h.body, inout graphs);
+                            self.body_add_graph(h.ret_graph, inout graphs);
+                            for j in 0..h.op_n {
+                                let clause = self.handler_op(add(h.op_a, j)).graph;
+                                self.body_add_graph(clause, inout graphs);
+                            }
+                        }
+                    }
+                }
+            }
+            if next >= graphs.len() {
+                break;
+            }
+            graph = u64_at(in graphs, next);
+            next = inc(next);
+        }
+        graphs
+    }
+
+    // Append graph `graph` to `graphs` unless it names no graph or is there.
+    fn body_add_graph(in self, graph: u64, inout graphs: ChunkSeq[u64]) {
+        if graph >= self.program.fn_count() {
+            return;
+        }
+        for k in 0..graphs.len() {
+            if u64_at(in graphs, k) == graph {
+                return;
+            }
+        }
+        graphs.push(graph);
+    }
+
     // Whether graph `fi` names local `name` as a handler's alias, free
     // name or move (`register_locals`' memory of an `Op::Handle`).
     pub fn handler_homes(in self, fi: u64) -> ChunkSeq[u64] {
@@ -1014,7 +1068,7 @@ impl Gen {
     ) -> bool {
         let f = self.program.function(fi);
         let mut h = self.body_header(f);
-        if !h.plain || f.bc == 0 || !self.body_no_trailer(f) {
+        if !h.plain || f.bc == 0 || !self.body_trailer_supported(f) {
             return self.handle_refused(HANDLE_NESTED_SHAPE);
         }
         let rl = self.body_lane(h.result);
@@ -1527,6 +1581,8 @@ impl Gen {
         }
         extra.push(r.op_n);
         let tail = if r.stateful { 2 } else { 1 };
+        let outer_saved = self.resume_saved;
+        self.resume_saved = false;
         for j in 0..r.op_n {
             let op = self.handler_op(add(r.op_a, j));
             let params = op.pat_n -% tail;
@@ -1561,6 +1617,12 @@ impl Gen {
             }
             op_base = add(op_base, self.graph_call_count(op.graph));
         }
+        // A saved resumption returns through one slot per operation site, so
+        // no site the body reaches may run again before it returns.
+        if self.resume_saved && self.operates_in_loop(r.body, r, false, 0, in self.fn_env) {
+            return self.handle_refused(HANDLE_NESTED_BLOCKS);
+        }
+        self.resume_saved = outer_saved;
         // The handled body, with this handler in scope.
         self.hstack.push(
             EFFECT_ENTRY
@@ -1602,6 +1664,139 @@ impl Gen {
         let planned = self.body_nested(r.ret_graph, base, in h, inout builtin_calls, inout extra);
         self.bound_cont = outer_cont;
         planned
+    }
+
+    // Whether graph `fi`, or a graph it inlines or nests, calls an operation
+    // of handler `r` where the call can run again: in a block on a cycle of
+    // its own, or anywhere when `again` says the graph does.
+    fn operates_in_loop(
+        in self,
+        fi: u64,
+        r: HandlerRow,
+        again: bool,
+        depth: u64,
+        in env: ChunkSeq[u64],
+    ) -> bool {
+        if fi == NO_GRAPH || fi >= self.program.fn_count() {
+            return false;
+        }
+        let f = self.program.function(fi);
+        let l = layout(in self.program, f);
+        let mut cyclic: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..l.cyclic.len() {
+            grow_set(inout cyclic, u64_at(in l.cyclic, k), 1);
+        }
+        let mut hk: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let looped = again || cyclic.try_get(bi).unwrap_or(0) != 0;
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = self.program.inst(x);
+                if looped
+                    && i.op == Op::Call
+                    && self.calls_operation(n32(self.program.op(i.a)), r)
+                {
+                    return true;
+                }
+                if i.op == Op::Handle {
+                    let at = self.handler_row(fi, hk);
+                    hk = inc(hk);
+                    if at == NONE64 {
+                        continue;
+                    }
+                    let nested = self.handler(at);
+                    if self.operates_in_loop(nested.body, r, looped, depth, in env)
+                        || self.operates_in_loop(nested.ret_graph, r, looped, depth, in env)
+                    {
+                        return true;
+                    }
+                    for j in 0..nested.op_n {
+                        let graph = self.handler_op(add(nested.op_a, j)).graph;
+                        if self.operates_in_loop(graph, r, looped, depth, in env) {
+                            return true;
+                        }
+                    }
+                } else if self.inlined_operates_in_loop(fi, x, r, looped, depth, in env) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // `operates_in_loop` of the graphs the call `x` of graph `fi` expands: the
+    // callee it inlines, or the closures an indirect call may call.
+    fn inlined_operates_in_loop(
+        in self,
+        fi: u64,
+        x: u64,
+        r: HandlerRow,
+        again: bool,
+        depth: u64,
+        in env: ChunkSeq[u64],
+    ) -> bool {
+        if depth >= INLINE_DEPTH {
+            return false;
+        }
+        let callee = self.inline_site(x);
+        if callee != NONE64 {
+            let inner = inner_env(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                fi,
+                in env,
+                x,
+                callee,
+            );
+            return self.operates_in_loop(callee, r, again, inc(depth), in inner);
+        }
+        if self.program.inst(x).op != Op::Indirect {
+            return false;
+        }
+        let targets = indirect_targets(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            fi,
+            in env,
+            x,
+        );
+        let captures = site_captures(
+            in self.program,
+            in self.ctx.names,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            fi,
+            in env,
+            x,
+        );
+        for k in 0..targets.len() {
+            let target = u64_at(in targets, k);
+            if target >= CLOSURE_TARGET {
+                let closure = closure_graph_of(
+                    in self.program,
+                    in self.ctx.names,
+                    target -% inc(CLOSURE_TARGET),
+                );
+                if self.operates_in_loop(closure, r, again, inc(depth), in captures) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether a call of `callee` performs an operation `r` handles.
+    fn calls_operation(in self, callee: u32, r: HandlerRow) -> bool {
+        let operation = self.forwarded_operation(callee);
+        for j in 0..r.op_n {
+            if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether graph `fi` has a block on a cycle (`Layout::cyclic`).
@@ -1943,14 +2138,12 @@ impl Gen {
             }
         }
         let f = self.program.function(self.fi);
+        let tail = self.resume_is_tail(in h, f, self.site_inst);
+        if !tail {
+            self.resume_saved = true;
+        }
         extra.push(self.bound_cont);
-        extra.push(
-            if self.resume_is_tail(in h, f, self.site_inst) {
-                1
-            } else {
-                0
-            }
-        );
+        extra.push(if tail { 1 } else { 0 });
         extra.push(result_lane);
         true
     }

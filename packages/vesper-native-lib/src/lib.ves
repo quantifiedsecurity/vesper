@@ -81,6 +81,7 @@ use @vesper/native-vectorize::vectorize_func;
 use @vesper/native-walk::native_walk_call_words_nested_bytes;
 use @vesper/native-walk::frame::graph_plain;
 use @vesper/place-ir::read_program_sized;
+use self::assembly::{clear_macho_flags, define_library_routines};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use self::coverage::{Plan, emit_definition, start_coverage};
 use self::declare::{
@@ -1472,6 +1473,12 @@ fn plans_of(
             };
             from_instance = true;
             reason = at64(in instance_why, i);
+            // The generic graph's trailer lists what the instance releases,
+            // which its own plan schedules.
+            let row = graph_index(in rows_by_name, sym);
+            if own != NO_INSTANCE_PLAN && row != NO_INSTANCE_PLAN && has_box_schedule(in p, row) {
+                plain = SET;
+            }
             // The instance's entry views (generic.ves), copied after the
             // main graphs' own.
             let row = at64(in instance_view_at, i);
@@ -2067,23 +2074,70 @@ pub fn executable_plans_probe(
     serialized(ok, in bytes, in clif)
 }
 
-pub fn executable_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
-    instance_batch_of(in walk, true, start)
+pub fn executable_instance_batch(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    start: u64,
+) -> ChunkSeq[u8] {
+    instance_batch_of(in req, in walk, true, start)
 }
 
 // `executable_instance_batch` for a library's instances (its roots are the
 // library task's, not an executable's entry).
-pub fn library_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
-    instance_batch_of(in walk, false, start)
+pub fn library_instance_batch(in req: Slice[u8], in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    instance_batch_of(in req, in walk, false, start)
 }
 
-fn instance_batch_of(in walk: Slice[u8], executable: bool, start: u64) -> ChunkSeq[u8] {
+// Where the calls input of request `req` starts and ends, read past the
+// header as `object_of_measured` reads it: the target, the flags, the name,
+// the keep and option words and the exports. False for a short request.
+fn calls_input_span(in req: Slice[u8]) -> (bool, u64, u64) {
+    let mut r = Reader { pos: 0, bad: false };
+    let _triple = r.span(in req);
+    let _flags = r.span(in req);
+    let _name = r.span(in req);
+    let _keep = r.word(in req);
+    let _options = r.word(in req);
+    let exports = r.word(in req);
+    for _ in 0..exports {
+        if r.bad {
+            break;
+        }
+        let _key = r.span(in req);
+        let _symbol = r.span(in req);
+    }
+    let (start, end) = r.span(in req);
+    (!r.bad, start, end)
+}
+
+fn instance_batch_of(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    executable: bool,
+    start: u64,
+) -> ChunkSeq[u8] {
     let from = (WALK_FILE_WORDS *% WORD_BYTES);
     if walk.len() < from {
         return failed(in MALFORMED_WALK.as_bytes());
     }
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
-    let (ok, bytes) = instance_batch(in walk[from..walk.len()], optimize, executable, start);
+    // The calls input from the walk's `rest` on holds the foreign-call and
+    // handler facts, which an instance's plan takes as the whole program's
+    // planning does.
+    let (read, calls_start, calls_end) = calls_input_span(in req);
+    if !read {
+        return failed(in MALFORMED_BATCHES.as_bytes());
+    }
+    let calls_len = calls_end -% calls_start;
+    let rest = walk.try_read_u64_le(0).unwrap_or(0);
+    let facts_start = calls_start +% (if rest > calls_len { calls_len } else { rest });
+    let (ok, bytes) = instance_batch(
+        in walk[from..walk.len()],
+        in req[facts_start..calls_end],
+        optimize,
+        executable,
+        start,
+    );
     if !ok {
         return failed(in MALFORMED_BATCHES.as_bytes());
     }
@@ -2438,7 +2492,17 @@ fn object_of_measured(
     if !fs_log.keep {
         flags.extend(in SKIP_DEFINITION_READBACK.as_bytes());
     }
-    if split_sections {
+    // The `.vasm` files a library request carries. A routine with exported
+    // labels runs on into the next symbol, which a section per function
+    // would part, so such a library has one text section.
+    let (files_start, files_end) = if executable {
+        (0, 0)
+    } else {
+        let trailers = self::exports::library_trailers(in req);
+        (trailers.assembly_start, trailers.assembly_end)
+    };
+    let has_assembly = files_end > files_start;
+    if split_sections && !has_assembly {
         flags.extend(in SPLIT_FUNCTION_SECTIONS.as_bytes());
     }
     let name = r.bytes(in req);
@@ -2480,7 +2544,11 @@ fn object_of_measured(
     }
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
-    d.keep_keys = keep || fs_log.keep || verified || stats.coverage_arity != Option::None;
+    d.keep_keys = keep
+        || fs_log.keep
+        || verified
+        || has_assembly
+        || stats.coverage_arity != Option::None;
     d.select_entry = phase == PHASE_ALL || phase == PHASE_WALK || phase == PHASE_REFUSALS;
     let declare_err = if executable {
         declare_executable(inout m, in req[calls_start..calls_end], in exports, inout d)
@@ -2611,6 +2679,7 @@ fn object_of_measured(
             in main_in,
             publish,
             in batches,
+            in req[files_start..files_end],
             phase == PHASE_PROBE,
             inout fs_log,
             inout stats,
@@ -2693,6 +2762,7 @@ fn object_of_measured(
         in NO_WALK.as_bytes(),
         publish,
         in NO_WALK.as_bytes(),
+        in req[files_start..files_end],
         false,
         inout fs_log,
         inout stats,
@@ -2720,6 +2790,7 @@ fn define_walked(
     in main: Slice[u8],
     publish: bool,
     in batches: Slice[u8],
+    in files: Slice[u8],
     probe: bool,
     inout fs_log: FreestandingLog,
     inout stats: BuildStats,
@@ -2752,9 +2823,21 @@ fn define_walked(
         module_free(sink m);
         return (false, error, clif);
     }
+    // The routines join the functions they call and are called by.
+    if !files.is_empty() {
+        let why = define_library_routines(inout m, in files, in d);
+        if !why.is_empty() {
+            module_free(sink m);
+            return failure(sink why);
+        }
+    }
     match module_finish(sink m) {
         Option::Some(product) => {
-            (true, object_bytes(sink product), clif)
+            let mut bytes = object_bytes(sink product);
+            if !files.is_empty() {
+                clear_macho_flags(inout bytes);
+            }
+            (true, bytes, clif)
         },
         Option::None => {
             let message = new_error_text();

@@ -2,8 +2,7 @@
 //! in CI) compile it and audit every theorem's axioms.
 //!
 //! The theorems are about the Lean models of page-LSN redo, commit groups,
-//! undo under strict record locks and pin conservation, not about this Rust
-//! code; `tests/store_crash.rs` checks the Rust store on concrete crashes.
+//! undo under strict record locks and pin conservation, not about the code.
 
 use std::path::PathBuf;
 

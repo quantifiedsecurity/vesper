@@ -442,6 +442,16 @@ fn moved_of(in s: St, name: u32) -> ChunkSeq[PRef] {
     r#out
 }
 
+// Adds the moved paths of slot `name` that `union` does not have yet.
+fn add_moved(in ar: ChunkSeq[u32], in s: St, name: u32, inout union: ChunkSeq[PRef]) {
+    for i in 0..s.mo.len() {
+        let m = pref_at(in s.mv.as_slice(), i);
+        if u32_at(in s.mo, i) == name && !contains_path(in ar, in union, m) {
+            union.push(m);
+        }
+    }
+}
+
 fn drop_moved(inout s.{mo, mv}: St, name: u32) {
     let mut mo: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut mv: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
@@ -624,6 +634,22 @@ fn load_state(in ex: ChunkSeq[u64], at0: u64, inout ar: ChunkSeq[u32]) -> St {
         at = add(at, 2);
     }
     s
+}
+
+// The exit states of the blocks of `active` after the first. A join loads
+// each state once: loading them again for every slot of a function with many
+// locals and early exits fills the heap.
+fn load_others(
+    in ex: ChunkSeq[u64],
+    in xa: ChunkSeq[u64],
+    in active: ChunkSeq[u64],
+    inout ar: ChunkSeq[u32],
+) -> ChunkSeq[St] {
+    let mut others = ChunkSeq::with_capacity[St](active.len());
+    for k in 1..active.len() {
+        others.push(sink load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout ar));
+    }
+    others
 }
 
 // ----- the plan -----------------------------------------------------------------------
@@ -1370,28 +1396,23 @@ fn entry_slots(
         copy_slots(in first, inout one);
         return one;
     }
+    let others = load_others(in ex, in xa, in active, inout cx.ar);
     for i in 0..first.sn.len() {
         let name = u32_at(in first.sn, i);
         let mut all = true;
-        for k in 1..active.len() {
-            let other = load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout cx.ar);
+        for other in others.as_slice() {
             if slot_of(in other, name) == NONE64 {
                 all = false;
+                break;
             }
         }
         if !all {
             continue;
         }
         let mut union: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
-        for k in 0..active.len() {
-            let other = load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout cx.ar);
-            let moved = moved_of(in other, name);
-            for j in 0..moved.len() {
-                let m = pref_at(in moved.as_slice(), j);
-                if !contains_path(in cx.ar, in union, m) {
-                    union.push(m);
-                }
-            }
+        add_moved(in cx.ar, in first, name, inout union);
+        for other in others.as_slice() {
+            add_moved(in cx.ar, in other, name, inout union);
         }
         put_slot(
             inout s,
@@ -2038,20 +2059,17 @@ fn elaborate_owned(
             );
             if !live_preds.is_empty() {
                 let first = load_state(in ex, u64_at(in xa, u64_at(in live_preds, 0)), inout cx.ar);
+                let others = load_others(in ex, in xa, in live_preds, inout cx.ar);
                 for i in 0..first.vi.len() {
                     let id = u32_at(in first.vi, i);
                     if !live_in(in cx, b, w(id)) {
                         continue;
                     }
                     let mut all = true;
-                    for k in 1..live_preds.len() {
-                        let other = load_state(
-                            in ex,
-                            u64_at(in xa, u64_at(in live_preds, k)),
-                            inout cx.ar,
-                        );
+                    for other in others.as_slice() {
                         if value_at(in other, id) == NONE64 {
                             all = false;
+                            break;
                         }
                     }
                     if all {

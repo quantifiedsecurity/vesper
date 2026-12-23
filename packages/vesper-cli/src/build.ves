@@ -161,7 +161,14 @@ use @vesper/exe-builder::object::{
     park_request_optimized,
     parked_text,
 };
-use @vesper/export-build::{DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse};
+use @vesper/export-build::{
+    DECLINE_NONE,
+    DECLINE_REFUSED,
+    PLAN_ARCHIVE,
+    discover_package_graph,
+    export_reuse,
+    mounted_discovery,
+};
 use @vesper/export-build::native_request::park_alloc_stats;
 use @vesper/export-build::request_isa::{
     feature_flags,
@@ -169,6 +176,9 @@ use @vesper/export-build::request_isa::{
     request_for_host_cpu,
     request_with_flags,
 };
+use @vesper/loom-admission::vsys_artifact::{check_vsys_artifact, static_archive_name};
+use @vesper/loom-calculus::lock_json::solution_from_json;
+use @vesper/manifest-core::vsys_artifacts::{KIND_STATIC, VsysArtifact, vsys_artifacts};
 use @vesper/msvc::{
     MsvcTools,
     apply_compile_environment,
@@ -585,6 +595,14 @@ const WIN_SYS_LEGACY_STDIO: Str = "legacy_stdio_definitions.lib";
 // The Rust static libraries a `.vsys` links by name (their archives embed no
 // system libraries, so a Windows link names them: `needs_rust_sys`).
 const CRYPTO_SYS: Str = "vesper_crypto_sys";
+// Wasmtime's C API (@vesper/wasmtime). Its static library is Rust's too, and
+// names none of what it needs: a Windows link takes the Rust libraries and two
+// more, a macOS link the CoreFoundation framework.
+const WASMTIME_SYS: Str = "wasmtime";
+const WIN_SYS_OLE32: Str = "ole32.lib";
+const WIN_SYS_SHELL32: Str = "shell32.lib";
+const FRAMEWORK_FLAG: Str = "-framework";
+const CORE_FOUNDATION: Str = "CoreFoundation";
 // The Windows linker writes to this process's own streams, not to pipes
 // read after it exits (two captured pipes can fill and hang the link), so
 // its failure message carries no output.
@@ -722,6 +740,130 @@ fn remove(in path: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
         },
         Option::None => EXIT_OK,
     }
+}
+
+// The root package's lock, and how a message about it begins.
+const LOCK_FILE: Str = "/Loom.lock";
+const ARCHIVE_UNREAD: Str = ": cannot read the lock, which must record each `link static` archive";
+const ARCHIVE_LOCK_INVALID: Str = ": invalid lockfile: ";
+const ARCHIVE_NOT_FOUND: Str = "no --link-search directory holds ";
+const ARCHIVE_UNREADABLE: Str = ": cannot read the archive";
+
+fn read_whole(in path: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        (true, read_path(in path))
+    } with {
+        return r => r,
+        raise(_, _) => (false, ChunkSeq::new[u8]()),
+    }
+}
+
+// The `vsys_artifact` rows of the lock of the package at `input`.
+fn lock_rows(
+    in input: Slice[u8],
+    inout rows: ChunkSeq[VsysArtifact],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in input);
+    path.extend(in LOCK_FILE.as_bytes());
+    let (read, bytes) = read_whole(in path.as_slice());
+    message.extend(in path.as_slice());
+    if !read {
+        message.extend(in ARCHIVE_UNREAD.as_bytes());
+        return false;
+    }
+    message.extend(in ARCHIVE_LOCK_INVALID.as_bytes());
+    let (ok, lock) = solution_from_json(in bytes.as_slice());
+    if !ok {
+        message.extend(in lock.as_slice());
+        return false;
+    }
+    if !vsys_artifacts(in lock.as_slice(), inout rows, inout message) {
+        return false;
+    }
+    message.clear();
+    true
+}
+
+// The package name and module of an `archive <name> <package> <module>` line,
+// after its `PLAN_ARCHIVE`.
+fn archive_words(in line: Slice[u8]) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8]) {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut module: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut word: u64 = 0;
+    let start = PLAN_ARCHIVE.len();
+    for i in start..line.len() {
+        let b = byte_of(in line, i);
+        if b == SPACE_BYTE {
+            word = word +% 1;
+        } else if word == 0 {
+            name.push(b);
+        } else if word == 1 {
+            package.push(b);
+        } else {
+            module.push(b);
+        }
+    }
+    (name, package, module)
+}
+
+// Every archive that `plan` names must be in a `--link-search` directory, where
+// the linker takes it from, with the digest that Loom.lock records for it.
+fn verify_archives(
+    in plan: Slice[u8],
+    in o: Options,
+    in input: Slice[u8],
+    in triple: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
+    let mut loaded = false;
+    let mut at: u64 = 0;
+    while at < plan.len() {
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = end +% 1;
+        if !starts_with(in line, PLAN_ARCHIVE) {
+            continue;
+        }
+        if !loaded {
+            if !lock_rows(in input, inout rows, inout message) {
+                return false;
+            }
+            loaded = true;
+        }
+        let (name, package, module) = archive_words(in line);
+        let archive = static_archive_name(in name.as_slice(), in triple);
+        let path = match find_in_link_search(in o, in archive.as_slice()) {
+            Option::Some(path) => path,
+            Option::None => {
+                message.extend(in ARCHIVE_NOT_FOUND.as_bytes());
+                message.extend(in archive.as_slice());
+                return false;
+            },
+        };
+        let (read, bytes) = read_whole(in path.as_slice());
+        if !read {
+            message.extend(in path.as_slice());
+            message.extend(in ARCHIVE_UNREADABLE.as_bytes());
+            return false;
+        }
+        if !check_vsys_artifact(
+            in rows.as_slice(),
+            in package.as_slice(),
+            in module.as_slice(),
+            in triple,
+            KIND_STATIC,
+            in archive.as_slice(),
+            in bytes.as_slice(),
+            inout message,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 // Whether `input` is a package: a directory with a `Loom.toml`.
@@ -1562,6 +1704,7 @@ fn link(
         }
     }
     let mut libraries = false;
+    let mut wasmtime = false;
     at = 0;
     loop {
         if at >= plan.len() {
@@ -1577,6 +1720,9 @@ fn link(
         // `lib <name> <s|d>`: the mode is the last byte after a space.
         let name_at = PLAN_LIB.len();
         let name = line[name_at..line.len() -% PLAN_MODE_BYTES];
+        if eq(in name, in WASMTIME_SYS) {
+            wasmtime = true;
+        }
         let statically = byte_of(in line, line.len() -% 1) == PLAN_STATIC;
         let mut pinned = false;
         for i in 0..pins.len() {
@@ -1615,6 +1761,10 @@ fn link(
         } else {
             arg_bytes(inout command, in flag.as_slice());
         }
+    }
+    if wasmtime && macos {
+        arg_bytes(inout command, in FRAMEWORK_FLAG.as_bytes());
+        arg_bytes(inout command, in CORE_FOUNDATION.as_bytes());
     }
     if libraries && !macos {
         arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
@@ -1892,6 +2042,7 @@ fn link_windows(
     // Each dynamic or static `.vsys` library (`<name>.lib`), skipping `c`/`m`
     // which are already provided by the static MSVC runtime.
     let mut needs_rust_sys = false;
+    let mut needs_wasmtime_sys = false;
     let mut at: u64 = 0;
     loop {
         if at >= plan.len() {
@@ -1907,6 +2058,10 @@ fn link_windows(
         let lib_name = line[name_at..line.len() -% 2];
         if eq(in lib_name, in LIB_C) || eq(in lib_name, in LIB_M) {
             continue;
+        }
+        if eq(in lib_name, in WASMTIME_SYS) {
+            needs_rust_sys = true;
+            needs_wasmtime_sys = true;
         }
         if eq(in lib_name, in STD_HOST) || eq(in lib_name, in CRYPTO_SYS) {
             needs_rust_sys = true;
@@ -1928,6 +2083,10 @@ fn link_windows(
         arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
         arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
         arg_bytes(inout command, in WIN_SYS_LEGACY_STDIO.as_bytes());
+    }
+    if needs_wasmtime_sys {
+        arg_bytes(inout command, in WIN_SYS_OLE32.as_bytes());
+        arg_bytes(inout command, in WIN_SYS_SHELL32.as_bytes());
     }
     for i in 0..package_objects.len() {
         match package_objects.try_get(i) {
@@ -2348,6 +2507,19 @@ fn build_executable(
     }
     let plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
+    let mut refused: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let input = value(in o, slot_input());
+    if !verify_archives(
+        in plan.as_slice(),
+        in o,
+        in input.as_slice(),
+        in triple.as_slice(),
+        inout refused,
+    ) {
+        remove_quietly(in object.as_slice());
+        remove_quietly(in plan_path.as_slice());
+        return error(in refused.as_slice());
+    }
     let pulse_session = is_pulse_session(in plan.as_slice());
     if o.tee && has_vsys_plan(in plan.as_slice()) {
         // Package `.vsys` imports, or `.vsys` imports of a source file,
@@ -2797,7 +2969,7 @@ fn build_lib_at(
     // Step 1: the interface and the binding, and the interface parked at
     // the object's path.
     let graph_mark = stage2_heap_mark();
-    let discovery = discover_package_graph(in input);
+    let discovery = mounted_discovery(discover_package_graph(in input), in triple.as_slice());
     // `--no-opt` turns both optimizers off (`optimize` and `ast_optimize`).
     let optimized = o.optimize && o.ast_optimize;
     let mut reuse = export_reuse(true);

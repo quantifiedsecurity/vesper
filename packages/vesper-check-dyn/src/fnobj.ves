@@ -14,6 +14,7 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     AdtNode,
+    ArgNode,
     ConfNode,
     EffectNode,
     EffectsNode,
@@ -21,6 +22,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     ImplNode,
+    LIT_INT,
     Lit,
     ParamNode,
     StmtNode,
@@ -63,6 +65,7 @@ use self::core::{
     impl_at,
     inc,
     intern_buf,
+    intern_str,
     is_infer,
     item_at,
     la,
@@ -117,12 +120,25 @@ use self::core::{
     variant_at,
     w,
 };
+use self::fnexec::{
+    blank_erased_types,
+    element_call,
+    object_types,
+    recursive_object_type,
+    wrap_closure,
+};
 
 const NONE: u32 = 4294967295;
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_FIELD: u8 = 7;
 const X_INDEX: u8 = 8;
+// The `sink` passing mode.
+const PASS_SINK: u8 = 2;
+// The `inout` passing mode.
+const PASS_INOUT: u8 = 1;
+// The field that pads a one-capture `FnMut` closure struct.
+const PADDING_FIELD: Str = "__pad";
 const HOISTED_PLACE_PREFIX: Str = "$arg";
 const HOISTED_VALUE_PREFIX: Str = "$arg_value";
 
@@ -365,7 +381,7 @@ fn bind(inout ctx: D, pat: u32, ast_ty: u32) {
 
 // `Lowering::span`: the next synthetic span (start..start+1), recorded with the
 // current origin.
-fn span(inout ctx.{next_span, origins, origin_end, origin_start}: D) -> u32 {
+pub fn span(inout ctx.{next_span, origins, origin_end, origin_start}: D) -> u32 {
     let start = ctx.next_span;
     ctx.next_span = start +% 2;
     ctx.origins.push(start);
@@ -374,7 +390,7 @@ fn span(inout ctx.{next_span, origins, origin_end, origin_start}: D) -> u32 {
     n32(start)
 }
 
-fn mk_expr(
+pub fn mk_expr(
     inout ctx.{ast.exprs, next_span, origin_end, origin_start, origins}: D,
     kind: u8,
     a: u32,
@@ -551,11 +567,19 @@ fn put_kind(in ctx: D, kind: u32, inout r#out: ChunkSeq[u8]) -> bool {
 // `erase`: every function-object type in `ast_ty` replaced by its hidden
 // trait's object type; returns `ast_ty` itself when nothing changes.
 fn erase(inout ctx: D, ast_ty: u32) -> u32 {
+    if ctx.executable && boxed_fn_sig(in ctx, ast_ty) != NONE {
+        // The executable form holds the object itself: its enum is an
+        // owned value, and a box would hide its `call`.
+        return erase(inout ctx, la(in ctx, ty(in ctx, ast_ty).b, 0));
+    }
     let sig = fn_sig(in ctx, ast_ty);
     if sig != NONE {
         let kind = fn_kind(in ctx, ast_ty);
         let erased_sig = erase_sig(inout ctx, sig);
         let name = hidden_trait(inout ctx, kind, erased_sig);
+        if ctx.executable {
+            return named(inout ctx, name, 0);
+        }
         let inner = named(inout ctx, name, 0);
         let args = list1(inout ctx, inner);
         return named(inout ctx, ctx.known.dyn_, args);
@@ -1067,10 +1091,13 @@ fn infer(inout ctx: D, expr: u32) -> u32 {
 }
 
 // The parameter types of function `func`, from parameter `skip` on.
-fn param_types(in ctx: D, func: u32, skip: u64, inout r#out: ChunkSeq[u32]) {
+fn param_types(inout ctx: D, func: u32, skip: u64, inout r#out: ChunkSeq[u32]) {
     let fnode = fn_at(in ctx, func);
+    ctx.callee_passes.clear();
     for i in skip..ll(in ctx, fnode.params) {
-        r#out.push(param_at(in ctx, la(in ctx, fnode.params, i)).ty);
+        let param = param_at(in ctx, la(in ctx, fnode.params, i));
+        r#out.push(param.ty);
+        ctx.callee_passes.push(param.pass);
     }
 }
 
@@ -1120,7 +1147,7 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
         }
         let fn_entry = table_get(in ctx.fn_by_name, callee_node.a);
         if fn_entry != 0 {
-            param_types(in ctx, fn_entry -% 1, 0, inout r#out);
+            param_types(inout ctx, fn_entry -% 1, 0, inout r#out);
             return true;
         }
         // `n.rsplit_once("::")`.
@@ -1159,7 +1186,7 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
         if method_fn == NONE {
             return false;
         }
-        param_types(in ctx, method_fn, 0, inout r#out);
+        param_types(inout ctx, method_fn, 0, inout r#out);
         return true;
     }
     if callee_node.kind == 7 {
@@ -1212,7 +1239,7 @@ fn callee_params(inout ctx: D, callee: u32, inout r#out: ChunkSeq[u32]) -> bool 
             return_vector[u32](inout ctx.vectors.ids, sink first_shape);
             method_fn = first;
         }
-        param_types(in ctx, method_fn, 1, inout r#out);
+        param_types(inout ctx, method_fn, 1, inout r#out);
         return true;
     }
     false
@@ -1321,6 +1348,11 @@ fn lower(inout ctx: D, expr: u32, expected: u32) {
                 if sig != NONE {
                     let object_kind = fn_kind(in ctx, object);
                     coerce(inout ctx, arg, object_kind, sig);
+                    if ctx.executable {
+                        let built = ex(in ctx, arg);
+                        set_ex(inout ctx, expr, built);
+                        return;
+                    }
                     if ll(in ctx, node.b) == 0 {
                         let type_args = list1(inout ctx, object);
                         let cur = ex(in ctx, expr);
@@ -1516,6 +1548,7 @@ fn call(inout ctx: D, expr: u32) {
             }
         }
     }
+    let element = ctx.executable && calls_mutable_element(in ctx, callee, callee_object);
     lower(inout ctx, callee, NONE);
     set_origin(inout ctx, call_start, call_end);
     let nargs = ll(in ctx, node.c);
@@ -1543,6 +1576,15 @@ fn call(inout ctx: D, expr: u32) {
         }
     }
     return_vector[u32](inout ctx.vectors.ids, sink params);
+    // Which arguments a `sink` parameter takes: one hoisted out of the
+    // call says so in the executable form.
+    let mut sinks = ChunkSeq::with_capacity[u8](nargs);
+    sinks.resize(nargs, 0);
+    for i in 0..nargs {
+        if known && ctx.callee_passes.try_get(i) == Option::Some(PASS_SINK) {
+            let _ = sinks.try_set(i, 1);
+        }
+    }
     let mut hoisted = take_vector[u32](inout ctx.vectors.ids);
     for i in 0..nargs {
         let arg = arg_at(in ctx, la(in ctx, node.c, i));
@@ -1562,6 +1604,9 @@ fn call(inout ctx: D, expr: u32) {
                 HOISTED_VALUE_PREFIX
             };
             hoist(inout ctx, arg.expr, prefix, false, inout hoisted);
+            if ctx.executable && !place && u8_at(in sinks, i) == 1 {
+                pass_by_sink(inout ctx, la(in ctx, node.c, i));
+            }
             set_origin(inout ctx, call_start, call_end);
             continue;
         }
@@ -1578,6 +1623,9 @@ fn call(inout ctx: D, expr: u32) {
         let start = span(inout ctx);
         set_ex(inout ctx, callee, exn(7, start, inc32(start), moved, ctx.known.call, NONE));
     }
+    if element {
+        element_call(inout ctx, expr);
+    }
     if hoisted.len() > 0 {
         let call_node = ex(in ctx, expr);
         let moved = new_ex(inout ctx, call_node);
@@ -1586,6 +1634,43 @@ fn call(inout ctx: D, expr: u32) {
         set_ex(inout ctx, expr, exn(5, start, inc32(start), stmt_list, moved, NONE));
     }
     return_vector[u32](inout ctx.vectors.ids, sink hoisted);
+}
+
+// Whether the call of `callee` calls a `FnMut` object that is an indexed
+// element, as `seq[i](..)` or `seq[i].call(..)`.
+fn calls_mutable_element(in ctx: D, callee: u32, callee_object: bool) -> bool {
+    let node = ex(in ctx, callee);
+    let receiver = if callee_object && node.kind == X_INDEX {
+        callee
+    } else if node.kind == X_FIELD
+        && node.b == ctx.known.call
+        && ex(in ctx, node.a).kind == X_INDEX
+    {
+        node.a
+    } else {
+        NONE
+    };
+    if receiver == NONE {
+        return false;
+    }
+    let mut object = type_of(in ctx, receiver);
+    if object == NONE {
+        return false;
+    }
+    if boxed_fn_sig(in ctx, object) != NONE {
+        object = la(in ctx, ty(in ctx, object).b, 0);
+    }
+    fn_sig(in ctx, object) != NONE && fn_kind(in ctx, object) == ctx.known.fn_mut
+}
+
+// Writes `sink` on argument `arg`.
+fn pass_by_sink(inout ctx.{ast.args}: D, arg: u32) {
+    let id = idx_from_raw[ArgNode](arg);
+    let mut written = ctx.ast.args
+        .get_or(id, ArgNode { pass: 0, explicit: false, expr: NONE, projections: 0 });
+    written.pass = PASS_SINK;
+    written.explicit = true;
+    let ok = ctx.ast.args.set(id, written);
 }
 
 fn field_name(in ctx: D, name: u32) -> u32 {
@@ -1859,6 +1944,17 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
         ctx.ast.list_word(field);
     }
     return_vector[u32](inout ctx.vectors.ids, sink cap_types);
+    // The native backend refuses `match inout` binding a payload struct of
+    // one field, which a `FnMut` object's dispatch does: pad it.
+    let padded = ctx.executable && pass_of(kind, in ctx) == PASS_INOUT && cap_count == 1;
+    if padded {
+        let pad_name = intern_str(inout ctx, in PADDING_FIELD);
+        let pad_ty = named(inout ctx, ctx.known.i64_, 0);
+        let field = ctx.ast.fields
+            .alloc(FieldNode { name: pad_name, ty: pad_ty, modality: 3, temperature: 0 })
+            .raw();
+        ctx.ast.list_word(field);
+    }
     let field_list = ctx.ast.finish_list(fields_mark);
     let variant = ctx.ast.variants
         .alloc(VariantNode { name: struct_name, fields: field_list, named: true })
@@ -1978,6 +2074,52 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             end: inc32(method_start),
         })
         .raw();
+    let self_ty = named(inout ctx, struct_name, 0);
+    let method_list = list1(inout ctx, method_fn);
+    let conf = if ctx.executable {
+        ctx.ast.impls.alloc(ImplNode { ty: self_ty, generics: 0, methods: method_list }).raw()
+    } else {
+        conformance(inout ctx, trait_name, self_ty, method_list)
+    };
+    ctx.gen_adts.push(adt);
+    ctx.gen_confs.push(conf);
+    ctx.gen_traits.push(trait_name);
+    let field_inits_mark = ctx.ast.list_mark();
+    for i in 0..cap_count {
+        let name = u32_at(in cap_names, i);
+        let field_value = mk_expr(inout ctx, 2, name, NONE);
+        let field_init_word = field_name(in ctx, name);
+        ctx.ast.list_word(field_init_word);
+        ctx.ast.list_word(field_value);
+    }
+    return_vector[u32](inout ctx.vectors.ids, sink cap_names);
+    if padded {
+        let pad_name = intern_str(inout ctx, in PADDING_FIELD);
+        let zero = ctx.ast.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: 0, hi: 0 }).raw();
+        let value = mk_expr(inout ctx, X_LITERAL, zero, NONE);
+        ctx.ast.list_word(pad_name);
+        ctx.ast.list_word(value);
+    }
+    let field_init_list = ctx.ast.finish_list(field_inits_mark);
+    if ctx.executable {
+        let literal_start = span(inout ctx);
+        let literal = new_ex(
+            inout ctx,
+            exn(4, literal_start, inc32(literal_start), struct_name, field_init_list, NONE),
+        );
+        wrap_closure(inout ctx, expr, start, end, trait_name, index, literal);
+        return;
+    }
+    set_ex(inout ctx, expr, exn(4, start, end, struct_name, field_init_list, NONE));
+}
+
+// The conformance of closure struct `self_ty` to hidden trait `trait_name`.
+fn conformance(
+    inout ctx.{ast.confs, ast.trait_refs, next_span, origin_end, origin_start, origins}: D,
+    trait_name: u32,
+    self_ty: u32,
+    method_list: u32,
+) -> u32 {
     let trait_ref_start = span(inout ctx);
     let trait_ref = ctx.ast.trait_refs
         .alloc(TraitRefNode {
@@ -1988,10 +2130,8 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             end: inc32(trait_ref_start),
         })
         .raw();
-    let self_ty = named(inout ctx, struct_name, 0);
-    let method_list = list1(inout ctx, method_fn);
     let conf_start = span(inout ctx);
-    let conf = ctx.ast.confs
+    ctx.ast.confs
         .alloc(ConfNode {
             model: NONE,
             public: false,
@@ -2004,20 +2144,7 @@ fn coerce(inout ctx: D, expr: u32, kind: u32, sig: u32) {
             start: conf_start,
             end: inc32(conf_start),
         })
-        .raw();
-    ctx.gen_adts.push(adt);
-    ctx.gen_confs.push(conf);
-    let field_inits_mark = ctx.ast.list_mark();
-    for i in 0..cap_count {
-        let name = u32_at(in cap_names, i);
-        let field_value = mk_expr(inout ctx, 2, name, NONE);
-        let field_init_word = field_name(in ctx, name);
-        ctx.ast.list_word(field_init_word);
-        ctx.ast.list_word(field_value);
-    }
-    return_vector[u32](inout ctx.vectors.ids, sink cap_names);
-    let field_init_list = ctx.ast.finish_list(field_inits_mark);
-    set_ex(inout ctx, expr, exn(4, start, end, struct_name, field_init_list, NONE));
+        .raw()
 }
 
 fn map_get(in from: ChunkSeq[u32], in to: ChunkSeq[u32], key: u32) -> u32 {
@@ -2232,7 +2359,8 @@ pub fn lower_fn_objects(inout ctx: D) -> bool {
     for i in 0..ctx.gen_adts.len() {
         let adt_item = new_item(inout ctx, 1, u32_at(in ctx.gen_adts, i));
         ctx.ast.m_items.push(adt_item);
-        let conf_item = new_item(inout ctx, 6, u32_at(in ctx.gen_confs, i));
+        let kind: u8 = if ctx.executable { 4 } else { 6 };
+        let conf_item = new_item(inout ctx, kind, u32_at(in ctx.gen_confs, i));
         ctx.ast.m_items.push(conf_item);
     }
     // Every function-object type, in source and generated items alike,
@@ -2240,6 +2368,11 @@ pub fn lower_fn_objects(inout ctx: D) -> bool {
     erase_module(inout ctx);
     if ctx.diags.len() != first_diag {
         return false;
+    }
+    if ctx.executable {
+        blank_erased_types(inout ctx);
+        object_types(inout ctx);
+        return !recursive_object_type(inout ctx);
     }
     // The hidden traits first, in name order.
     let mut order = list_copy(in ctx.trait_names);
@@ -2289,4 +2422,115 @@ pub fn relocate(in ctx: D, start: u64, end: u64) -> (u64, u64) {
     }
     let at = (lo -% 1) *% 3;
     (u64_at(in ctx.origins, inc(at)), u64_at(in ctx.origins, at +% 2))
+}
+
+// ---------------------------------------------------------------- monomorphized enclosing generics (§7.3)
+
+const TYPE_KIND_NAMED: u8 = 1;
+const TYPE_KIND_TUPLE: u8 = 2;
+const TYPE_KIND_FN: u8 = 3;
+const FN_PARAM_STRIDE: u64 = 2;
+
+// Substitutes concrete monomorphized type arguments (`from_syms` -> `to_types`)
+// into an AST type tree (copy-on-write, never mutating shared AST type nodes)
+// so standalone Stage 2 lowers `dyn Fn` / `FnMut` / `FnOnce` closures inside
+// generic functions without tripping Stage 1's syntactic `E0633`.
+pub fn substitute_enclosing_type(
+    inout ctx: D,
+    type_id: u32,
+    in from_syms: Slice[u32],
+    in to_types: Slice[u32],
+) -> u32 {
+    if type_id == NONE {
+        return NONE;
+    }
+    let node = ty(in ctx, type_id);
+    if node.kind == TYPE_KIND_NAMED {
+        let arg_len = ll(in ctx, node.b);
+        if arg_len == 0 {
+            let count = if from_syms.len() < to_types.len() {
+                from_syms.len()
+            } else {
+                to_types.len()
+            };
+            for i in 0..count {
+                if from_syms.try_get(i).unwrap_or(NONE) == node.a {
+                    return to_types.try_get(i).unwrap_or(type_id);
+                }
+            }
+            return type_id;
+        }
+        let mut changed = false;
+        let mut mapped = ChunkSeq::with_capacity[u32](arg_len);
+        for i in 0..arg_len {
+            let orig = la(in ctx, node.b, i);
+            let sub_arg = substitute_enclosing_type(inout ctx, orig, in from_syms, in to_types);
+            if sub_arg != orig {
+                changed = true;
+            }
+            mapped.push(sub_arg);
+        }
+        if !changed {
+            return type_id;
+        }
+        let list_id = mk_list(inout ctx, in mapped);
+        return named(inout ctx, node.a, list_id);
+    }
+    if node.kind == TYPE_KIND_TUPLE {
+        let elem_len = ll(in ctx, node.a);
+        let mut changed = false;
+        let mut mapped = ChunkSeq::with_capacity[u32](elem_len);
+        for i in 0..elem_len {
+            let orig = la(in ctx, node.a, i);
+            let sub_elem = substitute_enclosing_type(inout ctx, orig, in from_syms, in to_types);
+            if sub_elem != orig {
+                changed = true;
+            }
+            mapped.push(sub_elem);
+        }
+        if !changed {
+            return type_id;
+        }
+        let list_id = mk_list(inout ctx, in mapped);
+        return new_type(inout ctx, TYPE_KIND_TUPLE, list_id, 0, 0, 0);
+    }
+    if node.kind == TYPE_KIND_FN {
+        let words = ll(in ctx, node.a);
+        let param_n = words / FN_PARAM_STRIDE;
+        let mut changed = false;
+        let mut mapped = ChunkSeq::with_capacity[u32](words);
+        for i in 0..param_n {
+            let pass_word = la(in ctx, node.a, i *% FN_PARAM_STRIDE);
+            let orig_pty = la(in ctx, node.a, inc(i *% FN_PARAM_STRIDE));
+            let sub_pty = substitute_enclosing_type(inout ctx, orig_pty, in from_syms, in to_types);
+            if sub_pty != orig_pty {
+                changed = true;
+            }
+            mapped.push(pass_word);
+            mapped.push(sub_pty);
+        }
+        let sub_ret = substitute_enclosing_type(inout ctx, node.b, in from_syms, in to_types);
+        if sub_ret != node.b {
+            changed = true;
+        }
+        if !changed {
+            return type_id;
+        }
+        let params_id = mk_list(inout ctx, in mapped);
+        return new_type(inout ctx, TYPE_KIND_FN, params_id, sub_ret, node.c, node.d);
+    }
+    type_id
+}
+
+// Whether all enclosing generic type parameters mentioned by `type_id` are
+// discharged after substituting the monomorphized `from_syms` -> `to_types` map.
+pub fn closure_generics_resolved(
+    inout ctx: D,
+    type_id: u32,
+    in enclosing_generics: ChunkSeq[u32],
+    in from_syms: Slice[u32],
+    in to_types: Slice[u32],
+) -> bool {
+    let specialized = substitute_enclosing_type(inout ctx, type_id, in from_syms, in to_types);
+    !mentions_any(in ctx, specialized, in enclosing_generics)
 }

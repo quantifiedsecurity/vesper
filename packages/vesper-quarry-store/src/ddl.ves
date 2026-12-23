@@ -1,5 +1,5 @@
-// Schema changes: `Store::execute_ddl`, `create_index` and `drop_index` of
-// crates/vesper-quarry/src/store/mod.rs. Each runs as one synced system group
+// Schema changes: `CREATE TABLE` and `DROP TABLE`, and creating and dropping
+// secondary indexes. Each runs as one synced system group
 // and requires that no transaction is active.
 use @vesper/quarry::ddl::{DdlPlan, ddl_plan};
 use @vesper/quarry-catalog::{
@@ -27,7 +27,7 @@ use @vesper/quarry-catalog::{
 };
 use @vesper/quarry-error::{StoreError, StoreErrorKind, store_error};
 use @vesper/quarry-store-log::log_flush;
-use @vesper/quarry-tree::{Fault, Key, TreeCfg, TreeError};
+use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError};
 use @vesper/quarry-tree::entries::entries_len;
 use @vesper/quarry-tree::secondary::index_entries;
 use @vesper/quarry-tree::tree::{insert, new_leaf, tree_pages};
@@ -175,7 +175,7 @@ fn id_overflow(in what: Str) -> StoreError {
 
 // Creates the table of the change at `at`.
 fn create_table(
-    inout st: Staging,
+    inout st: Pages[Staging],
     in words: ChunkSeq[u64],
     in pool: ChunkSeq[u8],
     at: u64,
@@ -188,18 +188,18 @@ fn create_table(
         tags.push(wrapping_u8(plan_word(in words, column +% COLUMN_TYPE) +% TAG_U64));
     }
     let root = new_leaf(inout st, in tags.as_slice(), cfg)?;
-    let id = st.meta.next_table_id;
+    let id = st.map.meta.next_table_id;
     if id == MAX_ID {
         return Result::Ok(Result::Err(id_overflow(in TABLE_IDS)));
     }
-    st.meta.next_table_id = id +% 1;
+    st.map.meta.next_table_id = id +% 1;
     let name = plan_name(in words, in pool, at +% CHANGE_NAME_OFFSET);
-    meta_add_table(inout st.meta, in name.as_slice(), id, root, FIRST_ROW_ID);
+    meta_add_table(inout st.map.meta, in name.as_slice(), id, root, FIRST_ROW_ID);
     for c in 0..columns {
         let column = at +% CREATE_WORDS +% (c *% COLUMN_WORDS);
         let column_name = plan_name(in words, in pool, column);
         meta_add_column(
-            inout st.meta,
+            inout st.map.meta,
             in column_name.as_slice(),
             plan_word(in words, column +% COLUMN_TYPE),
             plan_word(in words, column +% COLUMN_NULLABLE) != 0,
@@ -210,10 +210,10 @@ fn create_table(
 
 // Drops the table `name` and its indexes, freeing their pages.
 fn drop_table_of(
-    inout st: Staging,
+    inout st: Pages[Staging],
     in name: ChunkSeq[u8],
 ) -> Result[Result[bool, StoreError], TreeError] {
-    let t = meta_find_table(in st.meta, in name.as_slice());
+    let t = meta_find_table(in st.map.meta, in name.as_slice());
     if t == NOT_FOUND {
         let mut message = ChunkSeq::new[u8]();
         message.extend(in "catalog and meta page disagree on ".as_bytes());
@@ -224,31 +224,31 @@ fn drop_table_of(
             message,
         }));
     }
-    let root = meta_table_root(in st.meta, t);
-    meta_remove_table(inout st.meta, t);
+    let root = meta_table_root(in st.map.meta, t);
+    meta_remove_table(inout st.map.meta, t);
     let mut ids = ChunkSeq::new[u64]();
     let _ = tree_pages(in st, root, inout ids)?;
-    let order = meta_index_order(in st.meta);
+    let order = meta_index_order(in st.map.meta);
     let mut gone = ChunkSeq::new[ChunkSeq[u8]]();
     for k in 0..order.len() {
         let index = order.try_get(k).unwrap_or(0);
-        let table = meta_index_table(in st.meta, index);
+        let table = meta_index_table(in st.map.meta, index);
         if names_equal(in table, in name) {
-            gone.push(meta_index_name(in st.meta, index));
+            gone.push(meta_index_name(in st.map.meta, index));
         }
     }
     for k in 0..gone.len() {
         match gone.try_get(k) {
             Option::Some(index_name) => {
-                let index = meta_find_index(in st.meta, in index_name.as_slice());
-                let index_root = meta_index_root(in st.meta, index);
-                meta_remove_index(inout st.meta.{index_names, index_nums, index_tables}, index);
+                let index = meta_find_index(in st.map.meta, in index_name.as_slice());
+                let index_root = meta_index_root(in st.map.meta, index);
+                meta_remove_index(inout st.map.meta.{index_names, index_nums, index_tables}, index);
                 let _ = tree_pages(in st, index_root, inout ids)?;
             },
             Option::None => {},
         }
     }
-    let _ = free_all(inout st, in ids)?;
+    let _ = free_all(inout st.map, in ids)?;
     Result::Ok(Result::Ok(true))
 }
 
@@ -262,7 +262,7 @@ affine struct TablesBody {
 impl GroupBody for TablesBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
@@ -280,7 +280,7 @@ impl GroupBody for TablesBody {
             }
             at = at +% change_words(in self.words, at);
         }
-        st.meta.catalog_revision = self.revision;
+        st.map.meta.catalog_revision = self.revision;
         Result::Ok(Result::Ok(0))
     }
 }
@@ -295,16 +295,16 @@ affine struct IndexBody {
 impl GroupBody for IndexBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
-        let t = meta_find_table(in st.meta, in self.table.as_slice());
+        let t = meta_find_table(in st.map.meta, in self.table.as_slice());
         let mut tags = ChunkSeq::new[u8]();
-        for c in 0..meta_column_count(in st.meta, t) {
-            tags.push(wrapping_u8(meta_column_type(in st.meta, t, c) +% TAG_U64));
+        for c in 0..meta_column_count(in st.map.meta, t) {
+            tags.push(wrapping_u8(meta_column_type(in st.map.meta, t, c) +% TAG_U64));
         }
-        let table_root = meta_table_root(in st.meta, t);
+        let table_root = meta_table_root(in st.map.meta, t);
         let found = index_entries(in st, in tags.as_slice(), table_root, self.column)?;
         let mut ty = ChunkSeq::new[u8]();
         ty.push(tags.try_get(self.column).unwrap_or(0));
@@ -312,13 +312,13 @@ impl GroupBody for IndexBody {
         for i in 0..entries_len(in found) {
             root = insert(inout st, cfg, in ty.as_slice(), root, in found, i)?;
         }
-        let id = st.meta.next_table_id;
+        let id = st.map.meta.next_table_id;
         if id == MAX_ID {
             return Result::Ok(Result::Err(id_overflow(in INDEX_IDS)));
         }
-        st.meta.next_table_id = id +% 1;
+        st.map.meta.next_table_id = id +% 1;
         meta_add_index(
-            inout st.meta,
+            inout st.map.meta,
             in self.name.as_slice(),
             id,
             in self.table.as_slice(),
@@ -337,16 +337,16 @@ affine struct DropIndexBody {
 impl GroupBody for DropIndexBody {
     fn run(
         inout self,
-        inout st: Staging,
+        inout st: Pages[Staging],
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
-        let index = meta_find_index(in st.meta, in self.name.as_slice());
-        let root = meta_index_root(in st.meta, index);
-        meta_remove_index(inout st.meta.{index_names, index_nums, index_tables}, index);
+        let index = meta_find_index(in st.map.meta, in self.name.as_slice());
+        let root = meta_index_root(in st.map.meta, index);
+        meta_remove_index(inout st.map.meta.{index_names, index_nums, index_tables}, index);
         let mut ids = ChunkSeq::new[u64]();
         let _ = tree_pages(in st, root, inout ids)?;
-        let _ = free_all(inout st, in ids)?;
+        let _ = free_all(inout st.map, in ids)?;
         Result::Ok(Result::Ok(0))
     }
 }
@@ -392,7 +392,8 @@ pub fn store_execute_ddl(inout s: Store, in sql: Slice[u8]) -> Result[bool, Stor
     body.words.extend(in plan.words.as_slice());
     body.pool.extend(in plan.pool.as_slice());
     system_group(inout s, inout body)?;
-    for t in meta_table_order(in s.meta).as_slice() {
+    let order = meta_table_order(in s.meta);
+    for t in order.as_slice() {
         s.txns.seed_next_row(meta_table_id(in s.meta, t), meta_table_next_rowid(in s.meta, t));
     }
     Result::Ok(true)

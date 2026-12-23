@@ -357,3 +357,256 @@ impl Paths {
         true
     }
 }
+
+// ---------------------------------------------------------------- Age-graded constructor holes (`[T-HoleFill]`, §4.4)
+
+// Boxed heap cells and inline struct fields remain distinct destination sorts
+// so pointer offsets stay uniform without runtime tags.
+pub copy enum HoleSort {
+    HoleInlineField,
+    HoleBoxedCell,
+}
+
+pub copy struct AgeHole {
+    id: u32,
+    root_ty: u32,
+    slot_ty: u32,
+    age: u32,
+    sort: HoleSort,
+    filled: bool,
+}
+
+pub copy enum HoleCheckError {
+    HoleUnknown(u32),
+    HoleAlreadyFilled(u32),
+    HoleSortMismatch(u32),
+    HoleNestedAgeEscape(u32, u32),
+    HoleSealNonZeroAge(u32),
+    HoleSealIncomplete(u32),
+}
+
+// Linear context of open write-once constructor holes (`Hole[S, T, @age k]`).
+pub struct HoleContext {
+    holes: ChunkSeq[AgeHole],
+    current_age: u32,
+    next_id: u32,
+}
+
+pub fn hole_context_new() -> HoleContext {
+    HoleContext { holes: ChunkSeq::new[AgeHole](), current_age: 0, next_id: 0 }
+}
+
+impl HoleContext {
+    // Mints a root destination `Hole[S, S, @age 0]` of the given sort.
+    pub fn alloc_root_hole(inout self, root_ty: u32, sort: HoleSort) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id +% 1;
+        self.holes.push(AgeHole { id, root_ty, slot_ty: root_ty, age: 0, sort, filled: false });
+        id
+    }
+
+    // Consuming an unpacked `ReuseSlot[T]` mints an in-place `Hole[Box[T], T, @age 0]`
+    // over the recycled heap allocation (`HoleSort::HoleBoxedCell`).
+    pub fn reuse_slot_to_box_hole(inout self, box_ty: u32, inner_ty: u32) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id +% 1;
+        self.holes.push(AgeHole {
+            id,
+            root_ty: box_ty,
+            slot_ty: inner_ty,
+            age: 0,
+            sort: HoleSort::HoleBoxedCell,
+            filled: false,
+        });
+        id
+    }
+
+    // Opening a nested destination block increments all outer relative ages by 1.
+    pub fn push_lexical_age(inout self) {
+        self.current_age = self.current_age +% 1;
+        for i in 0..self.holes.len() {
+            if let Option::Some(mut h) = self.holes.try_get(i) {
+                if !h.filled {
+                    h.age = h.age +% 1;
+                    let _ = self.holes.try_set(i, h);
+                }
+            }
+        }
+    }
+
+    // Exiting a nested destination block decrements outer relative ages by 1,
+    // failing if any hole created at the exiting inner age (`age == 0`) was left unfilled.
+    pub fn pop_lexical_age(inout self) -> Result[(), HoleCheckError] {
+        for i in 0..self.holes.len() {
+            if let Option::Some(mut h) = self.holes.try_get(i) {
+                if !h.filled {
+                    if h.age == 0 {
+                        return Result::Err(HoleCheckError::HoleSealIncomplete(h.id));
+                    }
+                    h.age = h.age -% 1;
+                    let _ = self.holes.try_set(i, h);
+                }
+            }
+        }
+        if self.current_age > 0 {
+            self.current_age = self.current_age -% 1;
+        }
+        Result::Ok(())
+    }
+
+    // `[T-HoleFill]`: fills an open constructor hole `hole_id` of expected `sort`
+    // and exposes fresh linear child `OutSlot[tau_i, @(k + 1)]` holes for `child_types`.
+    pub fn fill_ctor_hole(
+        inout self,
+        hole_id: u32,
+        expected_sort: HoleSort,
+        in child_types: Slice[u32],
+        child_sort: HoleSort,
+    ) -> Result[ChunkSeq[u32], HoleCheckError] {
+        let idx = widen_u64(hole_id);
+        let mut parent = match self.holes.try_get(idx) {
+            Option::Some(h) => h,
+            Option::None => return Result::Err(HoleCheckError::HoleUnknown(hole_id)),
+        };
+        if parent.filled {
+            return Result::Err(HoleCheckError::HoleAlreadyFilled(hole_id));
+        }
+        if parent.sort != expected_sort {
+            return Result::Err(HoleCheckError::HoleSortMismatch(hole_id));
+        }
+        parent.filled = true;
+        let _ = self.holes.try_set(idx, parent);
+
+        let mut children = ChunkSeq::with_capacity[u32](child_types.len());
+        let child_age = parent.age +% 1;
+        for i in 0..child_types.len() {
+            let cty = child_types.try_get(i).unwrap_or(0);
+            let cid = self.next_id;
+            self.next_id = self.next_id +% 1;
+            self.holes.push(AgeHole {
+                id: cid,
+                root_ty: parent.root_ty,
+                slot_ty: cty,
+                age: child_age,
+                sort: child_sort,
+                filled: false,
+            });
+            children.push(cid);
+        }
+        Result::Ok(children)
+    }
+
+    // Fills a leaf hole with a complete value whose relative age `value_age` must
+    // not exceed `target.age` (preventing storing an inner hole inside an outer hole).
+    pub fn fill_leaf_hole(
+        inout self,
+        hole_id: u32,
+        expected_sort: HoleSort,
+        value_age: u32,
+    ) -> Result[(), HoleCheckError] {
+        let idx = widen_u64(hole_id);
+        let mut target = match self.holes.try_get(idx) {
+            Option::Some(h) => h,
+            Option::None => return Result::Err(HoleCheckError::HoleUnknown(hole_id)),
+        };
+        if target.filled {
+            return Result::Err(HoleCheckError::HoleAlreadyFilled(hole_id));
+        }
+        if target.sort != expected_sort {
+            return Result::Err(HoleCheckError::HoleSortMismatch(hole_id));
+        }
+        if value_age > target.age {
+            return Result::Err(HoleCheckError::HoleNestedAgeEscape(target.age, value_age));
+        }
+        target.filled = true;
+        let _ = self.holes.try_set(idx, target);
+        Result::Ok(())
+    }
+
+    // `seal(sink h)`: requires lexical age `0` and zero remaining unfilled holes.
+    pub fn seal(in self) -> Result[(), HoleCheckError] {
+        if self.current_age != 0 {
+            return Result::Err(HoleCheckError::HoleSealNonZeroAge(self.current_age));
+        }
+        for i in 0..self.holes.len() {
+            if let Option::Some(h) = self.holes.try_get(i) {
+                if !h.filled {
+                    return Result::Err(HoleCheckError::HoleSealIncomplete(h.id));
+                }
+            }
+        }
+        Result::Ok(())
+    }
+}
+
+test {
+    fn test_age_graded_hole_fill_and_seal() -> bool {
+        let mut ctx = hole_context_new();
+        let root = ctx.reuse_slot_to_box_hole(100, 101);
+        // BoxedCell sort mismatch against InlineField is rejected statically.
+        let sort_rejected = match ctx.fill_leaf_hole(root, HoleSort::HoleInlineField, 0) {
+            Result::Err(e) => match e {
+                HoleCheckError::HoleSortMismatch(_) => true,
+                _ => false
+            },
+            _ => false,
+        };
+        let mut fields = ChunkSeq::new[u32]();
+        fields.push(201);
+        fields.push(202);
+        let kids = match ctx.fill_ctor_hole(
+            root,
+            HoleSort::HoleBoxedCell,
+            in fields.as_slice(),
+            HoleSort::HoleInlineField,
+        ) {
+            Result::Ok(k) => k,
+            Result::Err(_) => return false,
+        };
+        // Sealing while child holes remain open is rejected.
+        let premature_seal_rejected = match ctx.seal() {
+            Result::Err(e) => match e {
+                HoleCheckError::HoleSealIncomplete(_) => true,
+                _ => false
+            },
+            _ => false,
+        };
+        let c0 = kids.try_get(0).unwrap_or(0);
+        let c1 = kids.try_get(1).unwrap_or(0);
+        // Attempting to write an inner value of relative age 3 into a child at age 1 is rejected.
+        let nested_escape_rejected = match ctx.fill_leaf_hole(c0, HoleSort::HoleInlineField, 3) {
+            Result::Err(e) => match e {
+                HoleCheckError::HoleNestedAgeEscape(_, _) => true,
+                _ => false
+            },
+            _ => false,
+        };
+        let f0_ok = match ctx.fill_leaf_hole(c0, HoleSort::HoleInlineField, 1) {
+            Result::Ok(()) => true,
+            Result::Err(_) => false,
+        };
+        let f1_ok = match ctx.fill_leaf_hole(c1, HoleSort::HoleInlineField, 1) {
+            Result::Ok(()) => true,
+            Result::Err(_) => false,
+        };
+        let sealed_ok = match ctx.seal() {
+            Result::Ok(()) => true,
+            Result::Err(_) => false,
+        };
+        // Double-filling an already initialized hole is rejected.
+        let double_fill_rejected = match ctx.fill_leaf_hole(c0, HoleSort::HoleInlineField, 0) {
+            Result::Err(e) => match e {
+                HoleCheckError::HoleAlreadyFilled(_) => true,
+                _ => false
+            },
+            _ => false,
+        };
+        sort_rejected
+            && premature_seal_rejected
+            && nested_escape_rejected
+            && f0_ok
+            && f1_ok
+            && sealed_ok
+            && double_fill_rejected
+    }
+}

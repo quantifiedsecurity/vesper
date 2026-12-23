@@ -1,0 +1,133 @@
+sys module os;
+
+link system "c";
+
+type pid_t = i32;
+
+const MINUS_FIVE: c_int = -5;
+const ENOENT: c_int = 2;
+const EBADF: c_int = 9;
+const EINVAL: c_int = 22;
+const STDERR_FILENO: c_int = 2;
+const F_OK: c_int = 0;
+
+fn getpid() -> pid_t;
+fn abs(x: c_int) -> c_int;
+@link_name("llabs") fn absolute(x: isize) -> isize;
+fn close(fd: c_int) -> Unit @errno(raw = c_int, when = ret == -1);
+fn dup(fd: c_int) -> c_int @errno(when = ret < 0);
+
+// C strings.
+fn strlen(in text: CStr) -> usize @errno(when = ret == 4294967295);
+fn access(in path: CStr, mode: c_int) -> Unit @errno(raw = c_int, when = ret == -1);
+
+// A length after its pointer, and before it in a narrower type.
+fn write(fd: c_int, @len_bytes(count) in buf: *const [u8], count: usize) -> isize
+    @errno(when = ret < 0);
+fn getgroups(size: c_int, @len_elems(size) out list: *out [u32]) -> c_int @errno(when = ret < 0);
+
+// One byte length that two slices of two-byte elements share. `memcmp` never
+// answers below -65535, so the contract only reports lengths that differ.
+fn memcmp(
+    @len_bytes(n) in a: *const [u16],
+    @len_bytes(n) in b: *const [u16],
+    n: usize,
+) -> c_int @errno(when = ret < -65535);
+
+// A truth value as C returns it, and one the boundary validates.
+@link_name("ffs") fn nonzero(x: c_int) -> c_bool32;
+@link_name("toascii") fn truth(x: c_int) -> Validated[bool];
+
+// An `enum` goes to C as its number, and comes back only when it names one.
+enum Status: c_int {
+    Ok = 0,
+    Missing = -1,
+}
+@link_name("abs") fn magnitude(status: Status) -> c_int;
+@link_name("close") fn closed(fd: c_int) -> Validated[Status];
+
+// `flags` are numbers both ways.
+flags Open: c_uint {
+    READ = 1,
+    WRITE = 2,
+}
+@link_name("ffs") fn lowest(open: Open) -> Open;
+@link_name("tolower") fn folded(open: Open) -> Open @errno(when = ret > 100);
+
+// UTF-16 strings, compared by `memcmp` over their bytes.
+@link_name("memcmp") fn compare_wide(in a: CWStr, in b: CWStr, n: usize) -> c_int
+    @errno(when = ret < -65535);
+
+// C structs, lent to C in their C layout. `memcpy` shows that every field, at
+// its offset, survives the trip both ways.
+c struct Pair {
+    low: u16,
+    high: u16,
+}
+
+c struct Mixed {
+    tag: u8,
+    delta: c_short,
+    count: c_uint,
+    ratio: f64,
+    pairs: [Pair; 2],
+    scale: f32,
+    ready: c_bool32,
+    open: Open,
+}
+
+@link_name("memcpy") fn copied(out to: *out Mixed, in from: *const Mixed, n: usize) -> usize;
+@link_name("memcpy") fn overwritten(inout to: *mut Mixed, in from: *const Mixed, n: usize)
+    -> usize @errno(when = ret == 0);
+
+c struct Tagged {
+    status: Status,
+    ready: bool,
+    code: c_int,
+}
+@link_name("memcmp") fn differs(in left: *const Tagged, in right: *const Tagged, n: usize)
+    -> c_int;
+
+c struct Timespec {
+    seconds: c_long,
+    nanos: c_long,
+}
+fn clock_gettime(clock: c_int, out now: *out Timespec) -> Unit
+    @errno(raw = c_int, when = ret != 0);
+
+// Resources: handles the module's functions make and consume. An `affine` one
+// may be dropped, which calls nothing; a `linear` one must reach a `sink`.
+affine extern resource Stream: usize (invalid = 0);
+@link_name("fclose") fn shut(sink stream: Stream) -> c_int;
+@link_name("fopen") fn open_stream(in path: CStr, in mode: CStr) -> Option[Stream]
+    @errno(when = ret.is_none());
+@link_name("fileno") fn stream_number(in stream: Stream) -> c_int;
+@link_name("tmpfile") fn scratch() -> Validated[Stream];
+@link_name("tmpfile") fn assumed_scratch() -> AssumeValid[Stream];
+
+linear extern resource Reader: usize (invalid = 0);
+@link_name("fopen") fn open_reader(in path: CStr, in mode: CStr) -> Option[Reader]
+    @errno(when = ret.is_none() && errno != 0);
+@link_name("fclose") fn close_reader(sink reader: Reader) -> c_int;
+
+// File descriptors. 0 is a descriptor, so these are not `extern type`s: each
+// holds its carrier, and an `Option` is `None` for an invalid value.
+affine extern resource Descriptor: c_int (invalid = -1);
+@link_name("dup") fn duplicate(in descriptor: Descriptor) -> Option[Descriptor];
+@link_name("dup") fn borrow(fd: c_int) -> Option[Descriptor];
+@link_name("fcntl") fn descriptor_flags(inout descriptor: Descriptor, command: c_int) -> c_int;
+
+linear extern resource Pipe: c_int (invalid = < 0);
+@link_name("dup") fn open_pipe(fd: c_int) -> Option[Pipe] @errno(when = ret.is_none());
+@link_name("close") fn close_pipe(sink pipe: Pipe) -> c_int;
+
+// A pointer-sized carrier with two invalid values, as a Win32 handle has:
+// `mmap` answers all ones.
+linear extern resource Region: usize (invalid = [0, -1]);
+fn mmap(address: usize, length: usize, protection: c_int, flags: c_int, fd: c_int, offset: i64)
+    -> Option[Region] @errno(when = ret.is_none() && errno != 0);
+fn munmap(sink region: Region, length: usize) -> c_int;
+
+// Pointers to scalars.
+fn frexp(x: f64, out exponent: *out c_int) -> f64;
+fn time(out seconds: Option[*out c_long]) -> c_long;

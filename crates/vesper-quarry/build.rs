@@ -61,14 +61,4 @@ const DIVERGENT: &[(&str, &str)] = &[
         "let pick_x = lt_bit(x, y) ^ or_bit;",
         "let pick_x = lt_bit(y, x) ^ or_bit;",
     ),
-    // store/pages.rs leaf validation (packages/vesper-quarry-tree/src/leaf.ves: printable ASCII
-    // in leaf text is rejected as invalid UTF-8) is likewise only in
-    // BUILD.bazel's PORT_DIVERGENT; store_ssi
-    // write_skew_on_call_doctors_is_rejected fails.
-    // store/pages.rs (packages/vesper-quarry-tree/src/internal.ves: the B+Tree internal route
-    // always goes left) and store/log.rs (vesper/src/store_log.ves: the
-    // Commit tag rejected as unknown) have their edits only in
-    // BUILD.bazel's PORT_DIVERGENT, which builds each module's edits alone.
-    // Here every edit applies at once, and a store that cannot look up an
-    // index or commit fails the planner_spec and sql tests that must pass.
 ];

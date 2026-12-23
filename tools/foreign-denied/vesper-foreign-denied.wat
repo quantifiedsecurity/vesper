@@ -13,7 +13,7 @@
   (core module $denied
     (memory (export "memory") 1)
     (global $served (mut i32) (i32.const 0))
-    ;; The wire protocol of crates/vesper-loom-sandbox/src/foreign.rs.
+    ;; The wire protocol of packages/vesper-tool-wasi-host/src/foreign.ves.
     (global $reply-bytes i32 (i32.const 9))
     (global $hello-first-word i64 (i64.const 0x100000000))
     (global $no-more-words i64 (i64.const 0))

@@ -1,0 +1,648 @@
+// The executable form of lowered function objects, which `vesper run` and
+// `vesper build` compile. It holds no trait object: each function object
+// type is an enum with one variant per closure written for it, holding
+// that closure's struct, and the enum's `call` matches the variant and
+// calls the struct's inherent `call`.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    AdtNode,
+    ArgNode,
+    FieldNode,
+    FnNode,
+    ImplNode,
+    MATCH_INOUT,
+    ParamNode,
+    PatNode,
+    StmtNode,
+    TYPE_INFER,
+    TypeNode,
+    VariantNode,
+};
+use @vesper/check-data::util::{return_vector, take_vector};
+use self::core::{
+    D,
+    adt_at,
+    buf_decimal,
+    buf_sym,
+    ex,
+    exn,
+    field_at,
+    fn_at,
+    fn_sig,
+    intern_buf,
+    intern_str,
+    item_at,
+    la,
+    list1,
+    ll,
+    mk_list,
+    named,
+    new_effects,
+    new_ex,
+    new_item,
+    new_param,
+    new_pat,
+    new_stmt,
+    param_at,
+    set_ex,
+    trait_at,
+    ty,
+    u32_at,
+    variant_at,
+};
+use self::fnobj::{mk_expr, span};
+
+const NONE: u32 = 4294967295;
+
+// The expression, pattern and item kinds written here (@vesper/ast).
+const X_NAME: u8 = 2;
+const X_BLOCK: u8 = 5;
+const X_CALL: u8 = 6;
+const X_FIELD: u8 = 7;
+const X_INDEX: u8 = 8;
+const X_MATCH: u8 = 14;
+const X_LOOP: u8 = 17;
+const PAT_BIND: u8 = 2;
+const PAT_CTOR: u8 = 5;
+const ITEM_ADT: u8 = 1;
+const ITEM_IMPL: u8 = 4;
+const STMT_LET: u8 = 1;
+const MODE_AFFINE: u8 = 1;
+const MODALITY_ABSENT: u8 = 3;
+const PASS_IN: u8 = 0;
+const PASS_INOUT: u8 = 1;
+const TYPE_KIND_NAMED: u8 = 1;
+const TYPE_KIND_TUPLE: u8 = 2;
+
+// A positional variant field's name.
+const FIRST_FIELD: Str = "0";
+// The variant of the closure with this index.
+const VARIANT_PREFIX: Str = "__V";
+// The only variant of an object type no closure is written for.
+const UNUSED_VARIANT: Str = "__Unused";
+const PATH_SEPARATOR: Str = "::";
+// The matched closure in an enum's `call`.
+const OBJECT_NAME: Str = "__object";
+// The index and element of a `call` on a sequence element.
+const INDEX_NAME: Str = "__index";
+const ELEMENT_NAME: Str = "__element";
+const RESULT_NAME: Str = "__result";
+// The method that reads an element past the end, for the index's error.
+const ABSENT_METHOD: Str = "__absent";
+const ELEMENT_VIEW: Str = "try_get_mut";
+const SOME_PATTERN: Str = "Option::Some";
+const NONE_PATTERN: Str = "Option::None";
+const SEQUENCE_TYPE: Str = "ChunkSeq";
+
+fn new_arg(inout ctx.{ast.args}: D, pass: u8, expr: u32) -> u32 {
+    ctx.ast.args.alloc(ArgNode { pass, explicit: pass != PASS_IN, expr, projections: 0 }).raw()
+}
+
+fn name_expr(
+    inout ctx.{ast.exprs, next_span, origin_end, origin_start, origins}: D,
+    name: u32,
+) -> u32 {
+    mk_expr(inout ctx, X_NAME, name, NONE)
+}
+
+// `receiver.method(args)`, where `args` is a list of arguments.
+fn method_call(
+    inout ctx.{ast.exprs, next_span, origin_end, origin_start, origins}: D,
+    receiver: u32,
+    method: u32,
+    args: u32,
+) -> u32 {
+    let callee = mk_expr(inout ctx, X_FIELD, receiver, method);
+    let start = span(inout ctx);
+    new_ex(inout ctx, exn(X_CALL, start, start +% 1, callee, 0, args))
+}
+
+fn bind_pattern(
+    inout ctx.{ast.pats, next_span, origin_end, origin_start, origins}: D,
+    name: u32,
+) -> u32 {
+    let start = span(inout ctx);
+    new_pat(inout ctx, PAT_BIND, start, start +% 1, name, NONE, NONE)
+}
+
+// The pattern `path(binding)`, or `path` alone when `binding` is NONE.
+fn variant_pattern(
+    inout ctx.{
+        ast.list_spare,
+        ast.lists,
+        ast.names,
+        ast.pats,
+        ast.pool,
+        next_span,
+        origin_end,
+        origin_start,
+        origins
+    }: D,
+    path: u32,
+    binding: u32,
+) -> u32 {
+    let mut fields: u32 = 0;
+    if binding != NONE {
+        let pattern = bind_pattern(inout ctx, binding);
+        let first = intern_str(inout ctx, in FIRST_FIELD);
+        let mark = ctx.ast.list_mark();
+        ctx.ast.list_word(first);
+        ctx.ast.list_word(pattern);
+        fields = ctx.ast.finish_list(mark);
+    }
+    let start = span(inout ctx);
+    new_pat(inout ctx, PAT_CTOR, start, start +% 1, path, fields, 0)
+}
+
+fn path_name(inout ctx.{ast.names, buf}: D, owner: u32, member: u32) -> u32 {
+    ctx.buf.clear();
+    buf_sym(inout ctx, owner);
+    ctx.buf.push_str(in PATH_SEPARATOR);
+    buf_sym(inout ctx, member);
+    intern_buf(inout ctx)
+}
+
+fn variant_name(inout ctx: D, index: u64) -> u32 {
+    ctx.buf.clear();
+    ctx.buf.push_str(in VARIANT_PREFIX);
+    buf_decimal(inout ctx, index);
+    intern_buf(inout ctx)
+}
+
+// Replaces the closure expression `expr` by the variant of `object` that
+// holds `literal`, the struct literal of closure `index`.
+pub fn wrap_closure(
+    inout ctx: D,
+    expr: u32,
+    start: u32,
+    end: u32,
+    object: u32,
+    index: u64,
+    literal: u32,
+) {
+    let variant = variant_name(inout ctx, index);
+    let path = path_name(inout ctx, object, variant);
+    let callee = name_expr(inout ctx, path);
+    let arg = new_arg(inout ctx, PASS_IN, literal);
+    let args = list1(inout ctx, arg);
+    set_ex(inout ctx, expr, exn(X_CALL, start, end, callee, 0, args));
+}
+
+// Whether `expr` is a name or a field of one, so that it can be written
+// twice; answers a copy, or NONE.
+fn copy_place(inout ctx: D, expr: u32) -> u32 {
+    let node = ex(in ctx, expr);
+    if node.kind == X_NAME {
+        return name_expr(inout ctx, node.a);
+    }
+    if node.kind == X_FIELD {
+        let base = copy_place(inout ctx, node.a);
+        if base == NONE {
+            return NONE;
+        }
+        return mk_expr(inout ctx, X_FIELD, base, node.b);
+    }
+    NONE
+}
+
+// A `call` of a `FnMut` object that is a sequence element,
+// `seq[i].call(args)`, mutates the element through its view:
+//
+//     match match seq.try_get_mut(i) {
+//         Option::Some(element) => Option::Some(element.call(args)),
+//         Option::None => Option::None,
+//     } {
+//         Option::Some(result) => result,
+//         Option::None => seq[i].__absent(),
+//     }
+//
+// The index raises past the end as it did, once the view's loan is over.
+pub fn element_call(inout ctx: D, expr: u32) {
+    let call = ex(in ctx, expr);
+    let field = ex(in ctx, call.a);
+    let index = ex(in ctx, field.a);
+    if index.kind != X_INDEX {
+        return;
+    }
+    let viewed = copy_place(inout ctx, index.a);
+    let absent = copy_place(inout ctx, index.a);
+    if viewed == NONE || absent == NONE {
+        return;
+    }
+    let index_name = intern_str(inout ctx, in INDEX_NAME);
+    let element_name = intern_str(inout ctx, in ELEMENT_NAME);
+    let index_pattern = bind_pattern(inout ctx, index_name);
+    let stmt = new_stmt(
+        inout ctx,
+        StmtNode {
+            kind: STMT_LET,
+            pat: index_pattern,
+            ty: ctx.t_infer,
+            value: index.b,
+            mutable: false,
+        },
+    );
+    let view_index = name_expr(inout ctx, index_name);
+    let view_arg = new_arg(inout ctx, PASS_IN, view_index);
+    let view_args = list1(inout ctx, view_arg);
+    let view_method = intern_str(inout ctx, in ELEMENT_VIEW);
+    let view = method_call(inout ctx, viewed, view_method, view_args);
+
+    let some_path = intern_str(inout ctx, in SOME_PATTERN);
+    let none_path = intern_str(inout ctx, in NONE_PATTERN);
+    let element = name_expr(inout ctx, element_name);
+    let called = method_call(inout ctx, element, field.b, call.c);
+    let some_callee = name_expr(inout ctx, some_path);
+    let some_arg = new_arg(inout ctx, PASS_IN, called);
+    let some_args = list1(inout ctx, some_arg);
+    let some_start = span(inout ctx);
+    let answered = new_ex(
+        inout ctx,
+        exn(X_CALL, some_start, some_start +% 1, some_callee, 0, some_args),
+    );
+    let past_view = name_expr(inout ctx, none_path);
+    let through = option_match(inout ctx, view, element_name, answered, past_view);
+
+    let result_name = intern_str(inout ctx, in RESULT_NAME);
+    let result = name_expr(inout ctx, result_name);
+    let absent_index = name_expr(inout ctx, index_name);
+    let past = mk_expr(inout ctx, X_INDEX, absent, absent_index);
+    let absent_method = intern_str(inout ctx, in ABSENT_METHOD);
+    let missing = method_call(inout ctx, past, absent_method, 0);
+    let matched = option_match(inout ctx, through, result_name, result, missing);
+    let stmts = list1(inout ctx, stmt);
+    set_ex(inout ctx, expr, exn(X_BLOCK, call.start, call.end, stmts, matched, NONE));
+}
+
+// `match value { Option::Some(binding) => some, Option::None => none }`.
+fn option_match(
+    inout ctx.{
+        ast.exprs,
+        ast.list_spare,
+        ast.lists,
+        ast.names,
+        ast.pats,
+        ast.pool,
+        next_span,
+        origin_end,
+        origin_start,
+        origins
+    }: D,
+    value: u32,
+    binding: u32,
+    some: u32,
+    none: u32,
+) -> u32 {
+    let some_path = intern_str(inout ctx, in SOME_PATTERN);
+    let some_pattern = variant_pattern(inout ctx, some_path, binding);
+    let none_path = intern_str(inout ctx, in NONE_PATTERN);
+    let none_pattern = variant_pattern(inout ctx, none_path, NONE);
+    let mark = ctx.ast.list_mark();
+    ctx.ast.list_word(some_pattern);
+    ctx.ast.list_word(some);
+    ctx.ast.list_word(none_pattern);
+    ctx.ast.list_word(none);
+    let arms = ctx.ast.finish_list(mark);
+    let start = span(inout ctx);
+    new_ex(inout ctx, exn(X_MATCH, start, start +% 1, value, arms, NONE))
+}
+
+// A method of an object enum.
+fn method_fn(
+    inout ctx.{ast.fns, next_span, origin_end, origin_start, origins}: D,
+    name: u32,
+    params: u32,
+    result: u32,
+    effects: u32,
+    body: u32,
+) -> u32 {
+    let start = span(inout ctx);
+    ctx.ast.fns
+        .alloc(FnNode {
+            name,
+            fip: false,
+            generics: 0,
+            params,
+            result,
+            effects,
+            body,
+            start,
+            end: start +% 1,
+        })
+        .raw()
+}
+
+fn self_param(
+    inout ctx.{ast.params, next_span, origin_end, origin_start, origins, known.self_, t_infer}: D,
+    pass: u8,
+) -> u32 {
+    let start = span(inout ctx);
+    new_param(
+        inout ctx,
+        ParamNode {
+            name: ctx.known.self_,
+            pass,
+            projections: 0,
+            projection_passes: 0,
+            ty: ctx.t_infer,
+            start,
+            end: start +% 1,
+        },
+    )
+}
+
+// `loop {}`, a body that is never reached.
+fn endless(inout ctx.{ast.exprs, next_span, origin_end, origin_start, origins}: D) -> u32 {
+    let block_start = span(inout ctx);
+    let block = new_ex(inout ctx, exn(X_BLOCK, block_start, block_start +% 1, 0, NONE, NONE));
+    mk_expr(inout ctx, X_LOOP, block, NONE)
+}
+
+// The enum and `impl` of the object type whose hidden trait is `trait_node`.
+fn object_type(inout ctx: D, trait_node: u32, inout items: ChunkSeq[u32]) {
+    let declared = trait_at(in ctx, trait_node);
+    let name = declared.name;
+    let signature = fn_at(in ctx, la(in ctx, declared.methods, 0));
+    let receiver = param_at(in ctx, la(in ctx, signature.params, 0)).pass;
+    let param_count = ll(in ctx, signature.params);
+
+    // The enum's `call` takes what the object's does.
+    let params_mark = ctx.ast.list_mark();
+    let own = self_param(inout ctx, receiver);
+    ctx.ast.list_word(own);
+    for i in 1..param_count {
+        let param = param_at(in ctx, la(in ctx, signature.params, i));
+        let start = span(inout ctx);
+        let copied = new_param(
+            inout ctx,
+            ParamNode {
+                name: param.name,
+                pass: param.pass,
+                projections: 0,
+                projection_passes: 0,
+                ty: param.ty,
+                start,
+                end: start +% 1,
+            },
+        );
+        ctx.ast.list_word(copied);
+    }
+    let params = ctx.ast.finish_list(params_mark);
+
+    let mut variants = take_vector[u32](inout ctx.vectors.ids);
+    let mut arms = take_vector[u32](inout ctx.vectors.ids);
+    let object_name = intern_str(inout ctx, in OBJECT_NAME);
+    for index in 0..ctx.gen_adts.len() {
+        if u32_at(in ctx.gen_traits, index) != name {
+            continue;
+        }
+        let closure = adt_at(in ctx, u32_at(in ctx.gen_adts, index)).name;
+        let variant = variant_name(inout ctx, index);
+        let first = intern_str(inout ctx, in FIRST_FIELD);
+        let closure_ty = named(inout ctx, closure, 0);
+        let field = ctx.ast.fields
+            .alloc(FieldNode {
+                name: first,
+                ty: closure_ty,
+                modality: MODALITY_ABSENT,
+                temperature: 0,
+            })
+            .raw();
+        let fields = list1(inout ctx, field);
+        let declared_variant = ctx.ast.variants
+            .alloc(VariantNode { name: variant, fields, named: false })
+            .raw();
+        variants.push(declared_variant);
+
+        let path = path_name(inout ctx, name, variant);
+        let pattern = variant_pattern(inout ctx, path, object_name);
+        let args_mark = ctx.ast.list_mark();
+        for i in 1..param_count {
+            let param = param_at(in ctx, la(in ctx, signature.params, i));
+            let value = name_expr(inout ctx, param.name);
+            let arg = new_arg(inout ctx, param.pass, value);
+            ctx.ast.list_word(arg);
+        }
+        let args = ctx.ast.finish_list(args_mark);
+        let object = name_expr(inout ctx, object_name);
+        let body = method_call(inout ctx, object, ctx.known.call, args);
+        arms.push(pattern);
+        arms.push(body);
+    }
+    if variants.is_empty() {
+        // No value of this type is ever built; the enum needs a variant.
+        let unused_name = intern_str(inout ctx, in UNUSED_VARIANT);
+        let empty = ctx.ast.variants
+            .alloc(VariantNode { name: unused_name, fields: 0, named: false })
+            .raw();
+        variants.push(empty);
+    }
+    let body = if arms.is_empty() {
+        endless(inout ctx)
+    } else {
+        let scrutinee = name_expr(inout ctx, ctx.known.self_);
+        let arm_list = mk_list(inout ctx, in arms);
+        let start = span(inout ctx);
+        let mode = if receiver == PASS_INOUT {
+            MATCH_INOUT
+        } else {
+            NONE
+        };
+        new_ex(inout ctx, exn(X_MATCH, start, start +% 1, scrutinee, arm_list, mode))
+    };
+    let call = method_fn(
+        inout ctx,
+        ctx.known.call,
+        params,
+        signature.result,
+        signature.effects,
+        body,
+    );
+    let mut methods = take_vector[u32](inout ctx.vectors.ids);
+    methods.push(call);
+    if receiver == PASS_INOUT {
+        let absent_param = self_param(inout ctx, PASS_IN);
+        let absent_params = list1(inout ctx, absent_param);
+        let absent_method = intern_str(inout ctx, in ABSENT_METHOD);
+        let pure = new_effects(inout ctx, 0, NONE);
+        let never = endless(inout ctx);
+        let absent = method_fn(
+            inout ctx,
+            absent_method,
+            absent_params,
+            signature.result,
+            pure,
+            never,
+        );
+        methods.push(absent);
+    }
+
+    let variant_list = mk_list(inout ctx, in variants);
+    let adt_start = span(inout ctx);
+    let adt = ctx.ast.adts
+        .alloc(AdtNode {
+            name,
+            mode: MODE_AFFINE,
+            generics: 0,
+            variants: variant_list,
+            is_enum: true,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: adt_start,
+            end: adt_start +% 1,
+        })
+        .raw();
+    let adt_item = new_item(inout ctx, ITEM_ADT, adt);
+    items.push(adt_item);
+    let self_ty = named(inout ctx, name, 0);
+    let method_list = mk_list(inout ctx, in methods);
+    let impl_ = ctx.ast.impls
+        .alloc(ImplNode { ty: self_ty, generics: 0, methods: method_list })
+        .raw();
+    let impl_item = new_item(inout ctx, ITEM_IMPL, impl_);
+    items.push(impl_item);
+    return_vector[u32](inout ctx.vectors.ids, sink methods);
+    return_vector[u32](inout ctx.vectors.ids, sink arms);
+    return_vector[u32](inout ctx.vectors.ids, sink variants);
+}
+
+// Adds the object types' enums to the module's items, in the order the
+// closures and signatures were met.
+pub fn object_types(inout ctx: D) {
+    let mut items = take_vector[u32](inout ctx.vectors.ids);
+    for i in 0..ctx.trait_nodes.len() {
+        let trait_node = u32_at(in ctx.trait_nodes, i);
+        object_type(inout ctx, trait_node, inout items);
+    }
+    for i in 0..items.len() {
+        ctx.ast.m_items.push(u32_at(in items, i));
+    }
+    return_vector[u32](inout ctx.vectors.ids, sink items);
+}
+
+// The `dyn Fn..` types the erasure replaced stay in the type arena,
+// unreferenced. Later stages read every node there, so they are blanked.
+pub fn blank_erased_types(inout ctx: D) {
+    for t in 0..ctx.ast.types.len() {
+        let id = wrapping_u32(t);
+        if fn_sig(in ctx, id) != NONE {
+            let blank = TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 };
+            let ok = ctx.ast.types.set(idx_from_raw[TypeNode](id), blank);
+        }
+    }
+}
+
+fn declared_adt(in ctx: D, name: u32) -> u32 {
+    for i in 0..ctx.ast.m_items.len() {
+        let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
+        if item.kind == ITEM_ADT && adt_at(in ctx, item.node).name == name {
+            return item.node;
+        }
+    }
+    NONE
+}
+
+// Whether a value of `ast_ty` holds, in place, a value of type `target`.
+// A sequence's elements are not in place.
+fn holds(inout ctx: D, ast_ty: u32, target: u32, inout seen: ChunkSeq[u32]) -> bool {
+    let node = ty(in ctx, ast_ty);
+    if node.kind == TYPE_KIND_TUPLE {
+        for i in 0..ll(in ctx, node.a) {
+            if holds(inout ctx, la(in ctx, node.a, i), target, inout seen) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TYPE_KIND_NAMED || node.a == intern_str(inout ctx, in SEQUENCE_TYPE) {
+        return false;
+    }
+    if node.a == target {
+        return true;
+    }
+    for i in 0..ll(in ctx, node.b) {
+        if holds(inout ctx, la(in ctx, node.b, i), target, inout seen) {
+            return true;
+        }
+    }
+    for i in 0..seen.len() {
+        if u32_at(in seen, i) == node.a {
+            return false;
+        }
+    }
+    seen.push(node.a);
+    let found = declared_adt(in ctx, node.a);
+    found != NONE && adt_holds(inout ctx, found, target, inout seen)
+}
+
+fn adt_holds(inout ctx: D, adt: u32, target: u32, inout seen: ChunkSeq[u32]) -> bool {
+    let declared = adt_at(in ctx, adt);
+    for i in 0..ll(in ctx, declared.variants) {
+        let variant = variant_at(in ctx, la(in ctx, declared.variants, i));
+        for j in 0..ll(in ctx, variant.fields) {
+            let field = field_at(in ctx, la(in ctx, variant.fields, j));
+            if holds(inout ctx, field.ty, target, inout seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether an object type holds itself in place, as when a closure captures a
+// function object of its own signature. Such an enum has no size, so the
+// module has no executable form.
+pub fn recursive_object_type(inout ctx: D) -> bool {
+    let mut seen = take_vector[u32](inout ctx.vectors.ids);
+    let mut recursive = false;
+    for i in 0..ctx.trait_names.len() {
+        let name = u32_at(in ctx.trait_names, i);
+        let adt = declared_adt(in ctx, name);
+        seen.clear();
+        if adt != NONE && adt_holds(inout ctx, adt, name, inout seen) {
+            recursive = true;
+            break;
+        }
+    }
+    return_vector[u32](inout ctx.vectors.ids, sink seen);
+    recursive
+}
+
+// The span of a generated node that starts at `generated`: its end is that
+// position, which is past the source and so names one node, and its start is
+// a position inside the module.
+fn anchored(generated: u32, first: u64, source_len: u64) -> (u32, u32) {
+    let offset = widen_u64(generated) -% first;
+    let start = if offset < source_len { offset } else { 0 };
+    (wrapping_u32(start), generated)
+}
+
+// Moves the generated expressions and patterns, those starting at `first` or
+// later, inside the module's `source_len` bytes. The native build finds an
+// expression's type by the module its span starts in, so a span past the
+// module names the next one and the type is not found.
+pub fn anchor_generated_spans(inout ctx: D, first: u64, source_len: u64) {
+    for i in 0..ctx.ast.exprs.len() {
+        let id = wrapping_u32(i);
+        let mut node = ex(in ctx, id);
+        if widen_u64(node.start) >= first {
+            let (start, end) = anchored(node.start, first, source_len);
+            node.start = start;
+            node.end = end;
+            set_ex(inout ctx, id, node);
+        }
+    }
+    for i in 0..ctx.ast.pats.len() {
+        let id = idx_from_raw[PatNode](wrapping_u32(i));
+        let mut node = ctx.ast.pats
+            .get_or(id, PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 });
+        if widen_u64(node.start) >= first {
+            let (start, end) = anchored(node.start, first, source_len);
+            node.start = start;
+            node.end = end;
+            let ok = ctx.ast.pats.set(id, node);
+        }
+    }
+}

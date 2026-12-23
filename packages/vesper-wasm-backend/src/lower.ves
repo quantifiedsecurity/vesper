@@ -10,7 +10,7 @@ use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
-use self::cfg::{Cfg, cfg_of, reaches_header, topological};
+use self::cfg::{Cfg, cfg_of, dominators, natural_loop, reaches_header, topological};
 use self::cps::{CpsEmit, CpsPoint, cps_emit_new, prepare_cps};
 use self::enc::{
     Code,
@@ -3512,7 +3512,55 @@ impl L {
             }
         }
         recycle(inout self.cur_fn.work.words, sink todo);
+        self.closed_loop_bindings(fn_index, header, in cfg, inout fresh);
         fresh
+    }
+
+    // A name bound inside another loop's body is out of scope at `header`
+    // unless its binding dominates the header. That loop's back edge has
+    // reclaimed the storage, so the local must not be read as a root.
+    fn closed_loop_bindings(
+        in self,
+        fn_index: u64,
+        header: u64,
+        in cfg: Cfg,
+        inout closed: ChunkSeq[u32],
+    ) {
+        let row = self.ctx.ir.program.function(fn_index);
+        let above = dominators(in self.ctx.ir, fn_index, in cfg, header);
+        for other in 0..row.bc {
+            if other == header || cfg.header.try_get(other).unwrap_or(0) == 0 {
+                continue;
+            }
+            let body = natural_loop(in self.ctx.ir, fn_index, in cfg, other);
+            if body.try_get(header).unwrap_or(0) != 0 {
+                continue;
+            }
+            for index in 0..row.bc {
+                if body.try_get(index).unwrap_or(0) != 0 && above.try_get(index).unwrap_or(0) == 0 {
+                    self.block_bindings(fn_index, index, inout closed);
+                }
+            }
+        }
+    }
+
+    // The names a block's `let`s and `match` arms bind.
+    fn block_bindings(in self, fn_index: u64, index: u64, inout names: ChunkSeq[u32]) {
+        let row = self.ctx.ir.program.function(fn_index);
+        let block = self.ctx.ir.program.block(add(row.b0, index));
+        for j in 0..block.ic {
+            let inst = self.ctx.ir.program.inst(add(block.i0, j));
+            if inst.op == Op::Bind {
+                self.pattern_bindings(inc(inst.a), inout names);
+            }
+        }
+        if block.term == Term::Match {
+            let mut arm = add(block.ta, MATCH_FIRST_ARM_WORD);
+            for _ in 0..self.ctx.ir.word(inc(block.ta)) {
+                self.pattern_bindings(arm, inout names);
+                arm = inc(pattern_end(in self.ctx.ir.program.ops, arm, 0));
+            }
+        }
     }
 
     // Scalar elements cannot hide heap references. A slice can alias

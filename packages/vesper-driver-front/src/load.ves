@@ -59,14 +59,19 @@ use @vesper/driver::triple::{
     vsys_target_abi,
     vsys_target_index,
 };
+use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::k_lower;
+use @vesper/front::kinds::{k_colon_colon, k_l_bracket, k_lower, k_r_bracket};
 use @vesper/front::lex::{
     lex_sugar_with_limits,
     max_diagnostics,
     max_source_bytes,
     max_tokens,
+    token_count,
     token_end,
+    token_kind,
+    token_start,
+    trivia_kind,
 };
 use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
@@ -77,13 +82,13 @@ use @vesper/verify-source::boolean_contract::{
 };
 use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
 use @vesper/verify-source::trusted_axiom::{Axiom, describe_unpinned};
-use @vesper/vsys::{declares_assembly, error_message, parse_library};
+use @vesper/vsys::{declares_assembly, error_message, library_name, parse_library};
 use @vesper/vsys::lexer::{VsysError, default_limits};
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_dump::describe_refusal;
 use @vesper/vsys::module_error::ModuleError;
 use @vesper/vsys::module_parse::declares_sys_module;
-use @vesper/vsys::module_source::declarations_source;
+use @vesper/vsys::module_source::{SysMount, mount_of};
 use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
 use self::VERIFICATION_FAILED;
 // `include_str` calls, expanded as the loader reads a module.
@@ -738,6 +743,158 @@ fn trusted_pins(in text: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     Option::Some(pins)
 }
 
+// The `Shared` handoff (§14.4): `into_raw` and `from_raw` turn a handle into
+// an address and back, so a package calls them only when it is
+// `SHARED_HANDOFF_PACKAGE` or its `capability_ceiling` lists
+// `RAW_SHARED_CAPABILITY` (`E0825`).
+pub const SHARED_HANDOFF_REFUSAL: Str = "E0825 `Shared::into_raw` and `Shared::from_raw` are restricted to `@vesper-std/sync` and packages whose Loom.toml `capability_ceiling` lists `SyncRaw`";
+const SHARED_HANDOFF_PACKAGE: Str = "@vesper-std/sync";
+const PACKAGE_TABLE: Str = "package";
+const CEILING_KEY_NAME: Str = "capability_ceiling";
+const RAW_SHARED_CAPABILITY: Str = "SyncRaw";
+const SHARED_HEAD: Str = "Shared";
+const INTO_RAW_NAME: Str = "into_raw";
+const FROM_RAW_NAME: Str = "from_raw";
+
+fn shared_handoff_admitted(in name: Slice[u8], in manifest: Slice[u8]) -> bool {
+    if eq(in name, in SHARED_HANDOFF_PACKAGE.as_bytes()) {
+        return true;
+    }
+    let doc = parse(in manifest);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let package = match doc.field(root, in PACKAGE_TABLE) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let ceiling = match doc.field(package, in CEILING_KEY_NAME) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let entries = match doc.array_values(ceiling) {
+        Option::Some(ids) => ids,
+        Option::None => return false,
+    };
+    for id in entries.as_slice() {
+        if let Option::Some(entry) = doc.string_bytes(id) {
+            if eq(in entry.as_slice(), in RAW_SHARED_CAPABILITY.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The first token at or after `i` that is not trivia.
+fn significant(in tokens: Tokens, i: u64) -> u64 {
+    let mut at = i;
+    while at < token_count(in tokens) && trivia_kind(token_kind(in tokens, at)) {
+        at = inc(at);
+    }
+    at
+}
+
+fn token_is(in text: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
+    i < token_count(in tokens)
+        && eq(in text[token_start(in tokens, i)..token_end(in tokens, i)], in word.as_bytes())
+}
+
+// The atomic box's cell (§14.4) holds a box's address, so only the prelude
+// builds, matches or converts one: user code names no `AtomicBox::raw_*`
+// operation and no `AtomicBox::AtomicBox` variant (`E0822`).
+pub const ATOMIC_BOX_CELL_REFUSAL: Str = "E0822 an `AtomicBox` cell is private; use `AtomicBox::new`, `empty`, `take`, `swap`, `is_some` or `into_inner`";
+const ATOMIC_BOX_HEAD: Str = "AtomicBox";
+const ATOMIC_BOX_RAW_PREFIX: Str = "raw_";
+
+// The tokens of `text`, or `None` for a text the lexer rejects, which does
+// not compile.
+fn handle_tokens(in text: Slice[u8]) -> Option[Tokens] {
+    let mut diags = diags_new();
+    let tokens = lex_sugar_with_limits(
+        in text,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected {
+        Option::None
+    } else {
+        Option::Some(tokens)
+    }
+}
+
+// The member token of the path that starts with `head` at token `i`, with or
+// without type arguments on `head`, or the token count.
+fn member_of(in text: Slice[u8], in tokens: Tokens, i: u64, head: Str) -> u64 {
+    if !token_is(in text, in tokens, i, head) {
+        return token_count(in tokens);
+    }
+    let mut at = significant(in tokens, inc(i));
+    if token_kind(in tokens, at) == k_l_bracket() {
+        let mut depth: u64 = 0;
+        while at < token_count(in tokens) {
+            let kind = token_kind(in tokens, at);
+            if kind == k_l_bracket() {
+                depth = inc(depth);
+            } else if kind == k_r_bracket() {
+                depth = depth -% 1;
+            }
+            at = inc(at);
+            if depth == 0 {
+                break;
+            }
+        }
+        at = significant(in tokens, at);
+    }
+    if token_kind(in tokens, at) != k_colon_colon() {
+        return token_count(in tokens);
+    }
+    significant(in tokens, inc(at))
+}
+
+// Whether `text` names `Shared::into_raw` or `Shared::from_raw`.
+pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
+    let tokens = match handle_tokens(in text) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    for i in 0..token_count(in tokens) {
+        let name = member_of(in text, in tokens, i, SHARED_HEAD);
+        if token_is(in text, in tokens, name, INTO_RAW_NAME)
+            || token_is(in text, in tokens, name, FROM_RAW_NAME)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `text` names the private cell of an `AtomicBox`.
+pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
+    let tokens = match handle_tokens(in text) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let prefix = ATOMIC_BOX_RAW_PREFIX.as_bytes();
+    for i in 0..token_count(in tokens) {
+        let name = member_of(in text, in tokens, i, ATOMIC_BOX_HEAD);
+        if name >= token_count(in tokens) {
+            continue;
+        }
+        if token_is(in text, in tokens, name, ATOMIC_BOX_HEAD) {
+            return true;
+        }
+        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
+        if word.len() >= prefix.len() && eq(in word[0..prefix.len()], in prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 // `prepare_for_compilation` admitting the trusted axioms `pins` (the package's
 // `[verify] trusted` list) names. A rejection with something to say after the
 // file's path (an unpinned axiom's digest, a malformed pin) leaves it in
@@ -1384,6 +1541,7 @@ const BAD_ISOLATION: Str = "isolation is \"direct\", \"mpk_opportunistic\" or \"
 const NOT_SYS_MODULE: Str = "expected a file that opens with `sys module`";
 const MODULE_TAKEN: Str = "a source file already declares this module";
 const NO_MODULE_TARGET: Str = "`sys module` files are not read for this target";
+const LIBRARY_TAKEN: Str = "another library with functions already has this name";
 // The words of `LoadedManifest.modules` that hold each range's start.
 const WORD_NAME: u64 = 0;
 const WORD_PATH: u64 = 2;
@@ -1457,28 +1615,75 @@ fn add_sys_module(
     l.mods.push(2);
 }
 
-// The declarations of a `sys module` source, or the text of its refusal.
+// What a `sys module` source mounts, or the text of its refusal.
 enum SysSource {
-    SysDeclarations(ChunkSeq[u8]),
+    SysMounted(SysMount),
     SysRefused(ChunkSeq[u8]),
 }
 
-fn sys_declarations(in text: Slice[u8], target: SysTarget) -> SysSource {
+fn sys_mount(in text: Slice[u8], in name: Slice[u8], target: SysTarget) -> SysSource {
     handle Fail[ModuleError] in {
         let ir = read_sys_module(in text, target);
-        SysSource::SysDeclarations(declarations_source(in ir))
+        SysSource::SysMounted(mount_of(in ir, in name, target))
     } with {
         return v => v,
         raise(error, _) => SysSource::SysRefused(describe_refusal(in text, error)),
     }
 }
 
-// Reads each `[vsys.<name>]` of package `index` for the selected target and
-// mounts its declarations as `sys::<name>`.
+// The package a module belongs to: its index and the range of its name.
+copy struct SysOwner {
+    index: u64,
+    name_start: u64,
+    name_end: u64,
+}
+
+// Whether a `.vsys` library already mounted is named `name`: a library's name
+// is its `Ffi` effect, one per package graph.
+fn library_taken(in l: Ld, in name: Slice[u8]) -> bool {
+    for v in 0..l.vsys.len() / VSYS {
+        let at = v *% VSYS;
+        let text = tx(
+            in l,
+            w(in l.vsys.as_slice(), at +% VSYS_TEXT),
+            w(in l.vsys.as_slice(), at +% VSYS_TEXT_END),
+        );
+        let taken = handle Fail[VsysError] in {
+            let declared = library_name(in text.as_slice());
+            eq(in declared.as_slice(), in name)
+        } with {
+            return v => v,
+            raise(_e, _) => false,
+        };
+        if taken {
+            return true;
+        }
+    }
+    false
+}
+
+// The library the functions of module `name` call, as one of the package's
+// `.vsys` libraries.
+fn add_sys_library(inout l: Ld, owner: SysOwner, in shown_file: Slice[u8], in library: Slice[u8]) {
+    let (ds, de) = keep(inout l, in shown_file);
+    let (ts, te) = keep(inout l, in library);
+    l.vsys.push(owner.name_start);
+    l.vsys.push(owner.name_end);
+    l.vsys.push(ds);
+    l.vsys.push(de);
+    l.vsys.push(ts);
+    l.vsys.push(te);
+    l.vsys.push(l.vt.len() / VT);
+    l.vsys.push(0);
+}
+
+// Reads each `[vsys.<name>]` of package `owner` for the selected target,
+// mounts its declarations as `sys::<name>` and keeps the library its
+// functions call.
 fn mount_sys_modules(
     inout l: Ld,
     in m: LoadedManifest,
-    index: u64,
+    owner: SysOwner,
     first_module: u64,
     in dir: Slice[u8],
     in shown: Slice[u8],
@@ -1550,18 +1755,32 @@ fn mount_sys_modules(
                 continue;
             },
         };
-        match sys_declarations(in text.as_slice(), target) {
-            SysSource::SysDeclarations(source) => {
+        match sys_mount(in text.as_slice(), in name.as_slice(), target) {
+            SysSource::SysMounted(mount) => {
                 let mut file_shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 file_shown.extend(in nshown);
                 push_path(inout file_shown, in ps, l.windows);
                 let shown_file = display(in file_shown.as_slice());
                 add_sys_module(
                     inout l,
-                    index,
+                    owner.index,
                     in name.as_slice(),
                     in shown_file.as_slice(),
-                    in source.as_slice(),
+                    in mount.declarations.as_slice(),
+                );
+                if mount.library.is_empty() {
+                    continue;
+                }
+                if library_taken(in l, in name.as_slice()) {
+                    let why = LIBRARY_TAKEN.as_bytes();
+                    refused_file(inout l, in shown, in field.as_slice(), in ps, in why);
+                    continue;
+                }
+                add_sys_library(
+                    inout l,
+                    owner,
+                    in shown_file.as_slice(),
+                    in mount.library.as_slice(),
                 );
             },
             SysSource::SysRefused(refusal) => {
@@ -2215,6 +2434,7 @@ fn package_with_buffers(
         return NO_PACKAGE;
     }
     let index = np;
+    let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
     if index == ROOT_PACKAGE {
         l.standard_anchor.extend(in dir);
     }
@@ -2382,6 +2602,22 @@ fn package_with_buffers(
                 return 0;
             },
         };
+        if names_atomic_box_cell(in text.as_slice()) {
+            message.clear();
+            message.extend(in path_seq.as_slice());
+            message.extend(in ": ".as_bytes());
+            message.extend(in ATOMIC_BOX_CELL_REFUSAL.as_bytes());
+            fail_with(inout l, in message.as_slice());
+            return 0;
+        }
+        if !handoff && names_shared_handoff(in text.as_slice()) {
+            message.clear();
+            message.extend(in path_seq.as_slice());
+            message.extend(in ": ".as_bytes());
+            message.extend(in SHARED_HANDOFF_REFUSAL.as_bytes());
+            fail_with(inout l, in message.as_slice());
+            return 0;
+        }
         why.clear();
         match prepare_package_source(in text.as_slice(), in pins, inout why) {
             Preparation::OrdinarySource => {},
@@ -2441,12 +2677,13 @@ fn package_with_buffers(
         message.extend(in root_names.as_slice());
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
     }
-    mount_sys_modules(inout l, in lm, index, first_module, in dir, in shown, in nshown.as_slice());
+    let (ns, ne2) = keep(inout l, in name);
+    let owner = SysOwner { index, name_start: ns, name_end: ne2 };
+    mount_sys_modules(inout l, in lm, owner, first_module, in dir, in shown, in nshown.as_slice());
     if l.failed {
         return 0;
     }
     let end_module = l.mods.len() / MODULE;
-    let (ns, ne2) = keep(inout l, in name);
     // `[package] vsys`, then `[package] vasm`.
     let vsys_files = rd(in ms, inout at);
     let nvsys = rd(in ms, inout at);
@@ -3987,6 +4224,8 @@ fn sugar_assembly_input(in l: Ld, in g: Sg) -> ChunkSeq[u8] {
                 put(inout o, w(in g.holes.as_slice(), inc(j *% HOLE)));
             }
         }
+        // No synthetic helper aliases.
+        put(inout o, 0);
     }
     o
 }
@@ -4956,6 +5195,11 @@ fn selected_vsys_target(host: u64, wasm: bool, has_target: bool, in target: Slic
         return REFERENCE_VSYS_TARGET;
     }
     host
+}
+
+// The `.vsys` target that a standalone file's inline libraries are read for.
+pub fn standalone_vsys_target(has_target: bool, in target: Slice[u8]) -> u64 {
+    selected_vsys_target(host_vsys_target(), os() == OS_WASM, has_target, in target)
 }
 
 test {

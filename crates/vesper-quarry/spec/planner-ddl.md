@@ -190,8 +190,7 @@ time the writer mutex was held.
   filtered scan, both for snapshots taken before and after the build.
 - With a 64 KiB log region, writers force a checkpoint during the build.
   The restart or fallback happens and the index is still exact.
-- The existing serializable write-skew and invariant tests
-  (`tests/store_ssi.rs`) stay green while builds and unrelated CREATE and
+- Serializable write-skew and invariant tests of the store stay green while builds and unrelated CREATE and
   DROP statements run concurrently.
 - The crash enumeration covers a build: recovery at every crash point
   yields either no index or an exact one.

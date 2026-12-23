@@ -4,7 +4,7 @@
 //
 // The data design is flat. An input is a row (`in_changed`: the revision
 // its value last changed in). A query instance is a (query, input row)
-// pair; `memo_of` maps it to a memo row or `NONE`. A memo row holds the
+// pair; `memo_of` maps it to its memo row, if it has one. A memo row holds the
 // revision it was last verified in, the revision its value last changed in
 // (the most recent change among what it read, or the old one when an equal
 // value is backdated), the value's fingerprint and its reads, in order, in
@@ -16,7 +16,12 @@
 // actual queries (tests/self_host_lsp_core.rs); a Vesper language server
 // replaces it with the query functions themselves.
 
-pub const NONE: u64 = 18446744073709551615;
+// A memo row's index, so that `memo_of` holds one word a query instance.
+@sentinel_packed
+type MemoRow = {
+    v: u64 | v != u64::MAX
+};
+
 // An edge: an input row, or a query instance.
 pub enum Edge: _ {
     Input = 0,
@@ -71,7 +76,7 @@ pub struct Db {
     // Whether query q's values compare (1) or always count as changed (0,
     // salsa's `no_eq`).
     eq: ChunkSeq[u64],
-    memo_of: ChunkSeq[u64],
+    memo_of: ChunkSeq[Option[MemoRow]],
     m_verified: ChunkSeq[u64],
     m_changed: ChunkSeq[u64],
     m_fingerprint: ChunkSeq[u64],
@@ -127,7 +132,7 @@ pub fn input_new(inout db.{in_changed, in_state, memo_of, nq, revision}: Db) -> 
     db.in_changed.push(db.revision);
     db.in_state.push(0);
     for q in 0..db.nq {
-        db.memo_of.push(NONE);
+        db.memo_of.push(Option::None);
     }
     row
 }
@@ -150,13 +155,13 @@ fn slot(in db: Db, q: u64, f: u64) -> u64 {
     (f *% db.nq) +% q
 }
 
-// The oracle row of (f, q, state), or `NONE`.
-fn lookup(in o: Oracle, f: u64, q: u64, s: u64) -> u64 {
+// The oracle row of (f, q, state), if the oracle records one.
+fn lookup(in o: Oracle, f: u64, q: u64, s: u64) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = o.at.len();
     loop {
         if lo >= hi {
-            return NONE;
+            return Option::None;
         }
         let mid = lo +% ((hi -% lo) >> 1);
         let k = mid *% Key::Words;
@@ -164,7 +169,7 @@ fn lookup(in o: Oracle, f: u64, q: u64, s: u64) -> u64 {
         let mid_query = word_at(in o.keys.as_slice(), k +% Key::Query);
         let mid_state = word_at(in o.keys.as_slice(), k +% Key::State);
         if mid_row == f && mid_query == q && mid_state == s {
-            return mid;
+            return Option::Some(mid);
         }
         let less = mid_row < f
             || (mid_row == f && (mid_query < q || (mid_query == q && mid_state < s)));
@@ -176,10 +181,10 @@ fn lookup(in o: Oracle, f: u64, q: u64, s: u64) -> u64 {
     }
 }
 
-// `execute`: run query q on row f (old memo `m` or `NONE`), fetching what
-// it reads in order, and store the new memo, backdated when its value
-// equals the old one.
-fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
+// `execute`: run query q on row f, which has the memo row `old` if it ran
+// before, fetching what it reads in order, and store the new memo, backdated
+// when its value equals the old one.
+fn execute(inout db: Db, q: u64, f: u64, old: Option[u64]) -> u64 {
     note(inout db, Log::Execute, q, f);
     let recorded = lookup(in db.oracle, f, q, word_at(in db.in_state.as_slice(), f));
     let mut fingerprint: u64 = 0;
@@ -188,45 +193,67 @@ fn execute(inout db: Db, q: u64, f: u64, m: u64) -> u64 {
     // edges: this memo's go to the pool after them.
     let mut first: u64 = 0;
     let mut len: u64 = 0;
-    if recorded == NONE {
-        note(inout db, Log::Missing, q, f);
-    } else {
-        let at = word_at(in db.oracle.at.as_slice(), recorded);
-        fingerprint = word_at(in db.oracle.data.as_slice(), at +% Recorded::Fingerprint);
-        let reads = word_at(in db.oracle.data.as_slice(), at +% Recorded::Reads);
-        first = at +% Recorded::First;
-        len = reads *% Read::Words;
-        for i in 0..reads {
-            let e = (at +% Recorded::First) +% (i *% Read::Words);
-            let tag = word_at(in db.oracle.data.as_slice(), e +% Read::Tag);
-            let read_row = word_at(in db.oracle.data.as_slice(), e +% Read::Row);
-            let read_query = word_at(in db.oracle.data.as_slice(), e +% Read::Query);
-            if tag == Edge::Input {
-                changed = max64(changed, word_at(in db.in_changed.as_slice(), read_row));
-            } else {
-                let read_memo = fetch_memo(inout db, read_query, read_row);
-                changed = max64(changed, word_at(in db.m_changed.as_slice(), read_memo));
+    match recorded {
+        Option::None => note(inout db, Log::Missing, q, f),
+        Option::Some(result) => {
+            let at = word_at(in db.oracle.at.as_slice(), result);
+            fingerprint = word_at(in db.oracle.data.as_slice(), at +% Recorded::Fingerprint);
+            let reads = word_at(in db.oracle.data.as_slice(), at +% Recorded::Reads);
+            first = at +% Recorded::First;
+            len = reads *% Read::Words;
+            for i in 0..reads {
+                let e = (at +% Recorded::First) +% (i *% Read::Words);
+                let tag = word_at(in db.oracle.data.as_slice(), e +% Read::Tag);
+                let read_row = word_at(in db.oracle.data.as_slice(), e +% Read::Row);
+                let read_query = word_at(in db.oracle.data.as_slice(), e +% Read::Query);
+                if tag == Edge::Input {
+                    changed = max64(changed, word_at(in db.in_changed.as_slice(), read_row));
+                } else {
+                    let read_memo = fetch_memo(inout db, read_query, read_row);
+                    changed = max64(changed, word_at(in db.m_changed.as_slice(), read_memo));
+                }
             }
-        }
+        },
     }
     let start = db.edges.len();
     if len != 0 {
         db.edges.extend(in db.oracle.data.as_slice()[first..(first +% len)]);
     }
-    let mut row = m;
-    if m == NONE {
-        row = memo_new(inout db, q, f);
-    } else if word_at(in db.eq.as_slice(), q) == 1
-        && word_at(in db.m_fingerprint.as_slice(), m) == fingerprint
-    {
-        changed = word_at(in db.m_changed.as_slice(), m);
-    }
+    let row = match old {
+        Option::None => memo_new(inout db, q, f),
+        Option::Some(m) => {
+            if word_at(in db.eq.as_slice(), q) == 1
+                && word_at(in db.m_fingerprint.as_slice(), m) == fingerprint
+            {
+                changed = word_at(in db.m_changed.as_slice(), m);
+            }
+            m
+        },
+    };
     set_word(inout db.m_verified, row, db.revision);
     set_word(inout db.m_changed, row, changed);
     set_word(inout db.m_fingerprint, row, fingerprint);
     set_word(inout db.m_edges_at, row, start);
     set_word(inout db.m_edges_len, row, len);
     row
+}
+
+// `row` as `memo_of` holds it. A row index is below the table's length, so
+// it is never `u64::MAX`.
+fn memo_row(row: u64) -> Option[MemoRow] {
+    if row != u64::MAX {
+        Option::Some(row)
+    } else {
+        Option::None
+    }
+}
+
+// The memo row of the query instance in slot `s`, if it has one.
+fn memo_at(in db: Db, s: u64) -> Option[u64] {
+    match db.memo_of.try_get(s) {
+        Option::Some(Option::Some(row)) => Option::Some(row),
+        _ => Option::None,
+    }
 }
 
 // A zeroed memo row for query q on row f, recorded in `memo_of`.
@@ -238,7 +265,7 @@ fn memo_new(inout db: Db, q: u64, f: u64) -> u64 {
     db.m_edges_at.push(0);
     db.m_edges_len.push(0);
     let s = slot(in db, q, f);
-    set_word(inout db.memo_of, s, row);
+    let _ = db.memo_of.try_set(s, memo_row(row));
     row
 }
 
@@ -275,24 +302,24 @@ fn deep_verify(inout db: Db, q: u64, f: u64, m: u64) -> bool {
 // `maybe_changed_after`: whether query q on row f changed after `rev`,
 // verifying (and if need be executing) it first.
 fn changed_after(inout db: Db, q: u64, f: u64, rev: u64) -> bool {
-    let m = word_at(in db.memo_of.as_slice(), slot(in db, q, f));
-    if m == NONE {
-        return true;
-    }
+    let m = match memo_at(in db, slot(in db, q, f)) {
+        Option::Some(row) => row,
+        Option::None => return true,
+    };
     if word_at(in db.m_verified.as_slice(), m) == db.revision {
         return word_at(in db.m_changed.as_slice(), m) > rev;
     }
     if deep_verify(inout db, q, f, m) {
         return word_at(in db.m_changed.as_slice(), m) > rev;
     }
-    let row = execute(inout db, q, f, m);
+    let row = execute(inout db, q, f, Option::Some(m));
     word_at(in db.m_changed.as_slice(), row) > rev
 }
 
 // `fetch`: the memo row of query q on row f, current in this revision.
 fn fetch_memo(inout db: Db, q: u64, f: u64) -> u64 {
-    let m = word_at(in db.memo_of.as_slice(), slot(in db, q, f));
-    if m != NONE {
+    let old = memo_at(in db, slot(in db, q, f));
+    if let Option::Some(m) = old {
         if word_at(in db.m_verified.as_slice(), m) == db.revision {
             return m;
         }
@@ -300,7 +327,7 @@ fn fetch_memo(inout db: Db, q: u64, f: u64) -> u64 {
             return m;
         }
     }
-    execute(inout db, q, f, m)
+    execute(inout db, q, f, old)
 }
 
 // The fingerprint of query q on row f's current value.

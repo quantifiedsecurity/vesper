@@ -1,0 +1,739 @@
+// The Flux sink over Quarry (`@vesper/flux-quarry`) does what the Rust
+// `QuarrySink` of crates/vesper-flux/src/sink.rs did. With no arguments it
+// replays data/sink.script and compares the transcript with data/sink.golden,
+// recorded from the Rust sink. With `SCRIPT [DIR]` it prints the transcript of
+// SCRIPT, over a simulated device or over the files in DIR.
+//
+//   open POOL PAGES WAL TXNS COLS   open and recover the sink on the device
+//   arm OPS                         the device crashes after OPS more
+//                                   operations (simulated device)
+//   powercut lose|keep|subset SEED  the device becomes the medium after a
+//                                   crash (simulated device, sink closed)
+//   save | restore                  keep, or bring back, the medium as synced
+//                                   (simulated device, sink closed)
+//   seed HEX..                      stores each HEX as a record, in one
+//                                   transaction, with no sink (closed)
+//   commit FP AFTER WORKERS GLOBAL N DELTA..
+//                                   FP and GLOBAL are 32 bytes in hex; each
+//                                   DELTA is EPOCH WIDTH ROWS and then ROWS
+//                                   entries of WIDTH cells and a weight
+//   last | outputs | crash
+//   close                           the sink goes away without writing
+//   reset | files                   a new simulated device; or new files in a
+//                                   scratch directory
+//   bench COMMITS ROWS              COMMITS commits of ROWS rows each on the
+//                                   open sink, for timing
+//
+// Each line prints `N NAME ...` then, on the simulated device, its counters
+// while the sink is open, or its files once it is closed. Over files no device
+// lines are printed.
+use @vesper-std/fs::{IoError, create_dir, read_path, remove_dir_all};
+use @vesper-std/process::id;
+use @vesper/flux-quarry::{
+    QuarrySink,
+    QuarrySinkError,
+    SinkBatch,
+    SinkErrorClass,
+    SinkOpening,
+    SinkRecord,
+    quarry_sink_close,
+    quarry_sink_commit,
+    quarry_sink_crash,
+    quarry_sink_empty_batch,
+    quarry_sink_error_class,
+    quarry_sink_error_message,
+    quarry_sink_into_device,
+    quarry_sink_last_commit,
+    quarry_sink_no_record,
+    quarry_sink_open,
+    quarry_sink_outputs,
+    quarry_sink_sim_crashed,
+    quarry_sink_sim_stats,
+    quarry_sink_unopened,
+};
+use @vesper/quarry-device::{
+    CrashChoice,
+    Device,
+    FileId,
+    SimStats,
+    device_len,
+    device_of_fs,
+    device_of_sim,
+    device_read_at,
+    open as fs_open,
+    sim_crash,
+    sim_crash_after,
+    sim_new,
+};
+use @vesper/quarry-durable::{
+    Db,
+    DbLimits,
+    Opening,
+    db_begin,
+    db_checkpoint,
+    db_commit,
+    db_insert,
+    db_into_device,
+    db_open,
+    default_limits,
+};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const DIRECTORY_ARGUMENT: u64 = 1;
+const ARGUMENTS_REPLAY: u64 = 0;
+const ARGUMENTS_SIMULATED: u64 = 1;
+const ARGUMENTS_FILES: u64 = 2;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const DASH: u8 = 45;
+const EQUALS: u8 = 61;
+const SLASH: u8 = 47;
+const QUOTE: u8 = 34;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGEST_BYTES: u64 = 32;
+// The record of `bench`.
+const BENCH_FINGERPRINT: u64 = 7;
+const BENCH_WORKERS: u64 = 2;
+const HEX_PER_BYTE: u64 = 2;
+const HEX_RADIX: u64 = 16;
+const LOWER_A: u8 = 97;
+const DIGIT_NINE: u8 = 57;
+const LETTER_VALUE: u64 = 10;
+// The store's identifier for the transaction that `seed` writes.
+const SEED_STORE: u64 = 99;
+const SCRATCH_PREFIX: Str = "/tmp/vesper-flux-quarry-";
+const SIGN_BIT: u64 = 9223372036854775808;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const USAGE: Str = "usage: vesper-flux-quarry-replay [SCRIPT [DIR]]\n";
+const MISMATCH: Str = "flux-quarry: the transcript differs from data/sink.golden:\n";
+
+// The sink, whether it is open, and the device it is not holding.
+affine struct Probe {
+    store: QuarrySink,
+    open: bool,
+    dev: Device,
+    directory: ChunkSeq[u8],
+    files: bool,
+    // The medium `save` kept.
+    saved: Device,
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_signed(inout text: ChunkSeq[u8], value: i64) {
+    let bits = wrapping_u64(value);
+    if bits >= SIGN_BIT {
+        text.push(DASH);
+        push_number(inout text, 0 -% bits);
+    } else {
+        push_number(inout text, bits);
+    }
+}
+
+fn push_text(inout text: ChunkSeq[u8], in word: Str) {
+    text.extend(in word.as_bytes());
+}
+
+fn push_field(inout text: ChunkSeq[u8], in name: Str, value: u64) {
+    text.push(SPACE);
+    push_text(inout text, in name);
+    text.push(EQUALS);
+    push_number(inout text, value);
+}
+
+fn digest(in bytes: Slice[u8]) -> u64 {
+    let mut hash: u64 = FNV_OFFSET;
+    for b in bytes {
+        hash = (hash ^ widen_u64(b)) *% FNV_PRIME;
+    }
+    hash
+}
+
+fn push_error(inout text: ChunkSeq[u8], error: QuarrySinkError) {
+    push_text(inout text, in " err ");
+    match quarry_sink_error_class(error) {
+        SinkErrorClass::ClassCheckpoint => push_text(inout text, in "Checkpoint"),
+        SinkErrorClass::ClassStorage => push_text(inout text, in "Storage"),
+        SinkErrorClass::ClassLimit => push_text(inout text, in "Limit"),
+        SinkErrorClass::ClassOverflow => {
+            push_text(inout text, in "Overflow");
+            return;
+        },
+    }
+    text.push(OPEN_PAREN);
+    text.push(QUOTE);
+    push_text(inout text, in quarry_sink_error_message(error));
+    text.push(QUOTE);
+    text.push(CLOSE_PAREN);
+}
+
+fn push_record(inout text: ChunkSeq[u8], in record: SinkRecord) {
+    push_field(inout text, in "fp", digest(in record.fingerprint.as_slice()));
+    push_field(inout text, in "after", record.after_epoch);
+    push_field(inout text, in "workers", record.workers);
+    push_field(inout text, in "global", digest(in record.global.as_slice()));
+}
+
+fn push_batch(inout text: ChunkSeq[u8], in batch: SinkBatch) {
+    let mut start: u64 = 0;
+    for i in 0..batch.epochs.len() {
+        let end = batch.ends.try_get(i).unwrap_or(0);
+        text.push(SPACE);
+        push_number(inout text, batch.epochs.try_get(i).unwrap_or(0));
+        text.push(SLASH);
+        push_number(inout text, batch.widths.try_get(i).unwrap_or(0));
+        text.push(COLON);
+        for at in start..end {
+            push_signed(inout text, batch.cells.try_get(at).unwrap_or(0));
+            text.push(COMMA);
+        }
+        start = end;
+    }
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: Slice[ChunkSeq[u8]], i: u64, in want: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(word) => {
+            let bytes = want.as_bytes();
+            if word.len() != bytes.len() {
+                return false;
+            }
+            for at in 0..bytes.len() {
+                if word.try_get(at).unwrap_or(0) != bytes.try_get(at).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Word `i` as a number; `-N` is the two's complement of N.
+fn word_number(in words: Slice[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(word) => {
+            let bytes = word.as_slice();
+            let mut value: u64 = 0;
+            if bytes.len() > 0 && bytes.try_get(0).unwrap_or(0) == DASH {
+                let _ = parse_decimal(in bytes[1..bytes.len()], inout value);
+                0 -% value
+            } else {
+                let _ = parse_decimal(in bytes, inout value);
+                value
+            }
+        },
+        Option::None => 0,
+    }
+}
+
+fn hex_value(b: u8) -> u64 {
+    if b <= DIGIT_NINE {
+        widen_u64(b) -% widen_u64(DIGIT_ZERO)
+    } else {
+        widen_u64(b) -% widen_u64(LOWER_A) +% LETTER_VALUE
+    }
+}
+
+// The bytes word `i` spells in hex.
+fn word_bytes(in words: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    match words.try_get(i) {
+        Option::Some(word) => {
+            let mut at: u64 = 0;
+            while at +% 1 < word.len() {
+                let high = hex_value(word.try_get(at).unwrap_or(0));
+                let low = hex_value(word.try_get(at +% 1).unwrap_or(0));
+                r#out.push(wrapping_u8(high *% HEX_RADIX +% low));
+                at = at +% HEX_PER_BYTE;
+            }
+        },
+        Option::None => (),
+    }
+    r#out
+}
+
+// A copy of the medium as a power cut leaves it, keeping only synced bytes.
+fn synced_copy(in dev: Device) -> Device {
+    device_of_sim(sink sim_crash(in dev.sim, CrashChoice::LoseUnsynced, 0))
+}
+
+// Stores words 1.. as records in one committed transaction, with no sink.
+fn do_seed(inout medium: Device, in words: Slice[ChunkSeq[u8]]) eff [Ffi[QuarryOs]] {
+    let dev = replace(inout medium, device_of_sim(sink sim_new()));
+    let opening = db_open(sink dev, default_limits(), SEED_STORE);
+    let Opening { db, ok, error: _, report: _ } = opening;
+    let mut store = db;
+    if ok {
+        match db_begin(inout store) {
+            Result::Ok(txn) => {
+                for i in 1..words.len() {
+                    let value = word_bytes(in words, i);
+                    let _ = db_insert(inout store, in txn, value.as_slice());
+                }
+                let _ = db_commit(inout store, sink txn);
+                let _ = db_checkpoint(inout store);
+            },
+            Result::Err(_) => (),
+        }
+    }
+    medium = db_into_device(sink store);
+}
+
+fn file_line(inout text: ChunkSeq[u8], in name: Str, in dev: Device, file: FileId)
+    eff [Ffi[QuarryOs]] {
+    text.push(SPACE);
+    push_text(inout text, in name);
+    text.push(EQUALS);
+    let length = match device_len(in dev, file) {
+        Result::Ok(n) => n,
+        Result::Err(_) => {
+            text.push(DASH);
+            return;
+        },
+    };
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    for _ in 0..length {
+        bytes.push(0);
+    }
+    push_number(inout text, length);
+    text.push(COLON);
+    match device_read_at(in dev, file, 0, inout bytes) {
+        Result::Ok(_) => push_number(inout text, digest(in bytes.as_slice())),
+        Result::Err(_) => text.push(DASH),
+    }
+}
+
+fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Ffi[QuarryOs]] {
+    if st.files {
+        return;
+    }
+    if st.open {
+        let stats: SimStats = quarry_sink_sim_stats(in st.store);
+        push_text(inout text, in "  open");
+        push_field(inout text, in "ops", stats.ops);
+        push_field(inout text, in "writes", stats.writes);
+        push_field(inout text, in "syncs", stats.syncs);
+        push_text(inout text, in " crashed=");
+        if quarry_sink_sim_crashed(in st.store) {
+            push_text(inout text, in "true");
+        } else {
+            push_text(inout text, in "false");
+        }
+    } else {
+        push_text(inout text, in "  closed");
+        // A copy of everything written, readable after a crash point.
+        let medium = device_of_sim(sink sim_crash(in st.dev.sim, CrashChoice::KeepUnsynced, 0));
+        file_line(inout text, in "data", in medium, FileId::Data);
+        file_line(inout text, in "wal", in medium, FileId::Wal);
+    }
+    text.push(LINE_FEED);
+}
+
+// A device for a new open: the files, or the simulated one held so far.
+affine struct Taken {
+    ok: bool,
+    dev: Device,
+}
+
+fn take_device(inout st: Probe) -> Taken eff [Ffi[QuarryOs]] {
+    if st.files {
+        return match fs_open(in st.directory.as_slice()) {
+            Result::Ok(fs) => Taken { ok: true, dev: device_of_fs(sink fs) },
+            Result::Err(_) => Taken { ok: false, dev: device_of_sim(sink sim_new()) },
+        };
+    }
+    Taken { ok: true, dev: replace(inout st.dev, device_of_sim(sink sim_new())) }
+}
+
+// Drops the open sink without writing anything; its device stays.
+fn drop_sink(inout st: Probe) eff [Ffi[QuarryOs]] {
+    let old = replace(inout st.store, quarry_sink_unopened());
+    if st.files {
+        quarry_sink_close(sink old);
+    } else {
+        st.dev = quarry_sink_into_device(sink old);
+    }
+    st.open = false;
+}
+
+fn do_open(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
+    eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "open");
+    if st.open {
+        push_text(inout text, in " busy");
+        return;
+    }
+    let limits = DbLimits {
+        pool_frames: word_number(in words, 1),
+        max_pages: word_number(in words, 2),
+        max_wal_bytes: word_number(in words, 3),
+        max_active_txns: word_number(in words, 4),
+    };
+    let Taken { ok: found, dev } = take_device(inout st);
+    if !found {
+        push_text(inout text, in " nodevice");
+        return;
+    }
+    let opening = quarry_sink_open(sink dev, limits, word_number(in words, 5));
+    let SinkOpening { store: opened, ok, error, output_rows, rolled_back } = opening;
+    if ok {
+        st.store = opened;
+        st.open = true;
+        push_text(inout text, in " ok");
+        push_field(inout text, in "rows", output_rows);
+        push_field(inout text, in "rolled", rolled_back);
+        match quarry_sink_last_commit(in st.store) {
+            Result::Ok(Option::Some(record)) => push_record(inout text, in record),
+            _ => push_text(inout text, in " norecord"),
+        }
+    } else {
+        push_error(inout text, error);
+        st.store = opened;
+        drop_sink(inout st);
+    }
+}
+
+fn read_batch(in words: Slice[ChunkSeq[u8]], at: u64) -> SinkBatch {
+    let mut batch = quarry_sink_empty_batch();
+    let mut next = at +% 1;
+    for _ in 0..word_number(in words, at) {
+        let epoch = word_number(in words, next);
+        let width = word_number(in words, next +% 1);
+        let rows = word_number(in words, next +% 2);
+        next = next +% 3;
+        for _ in 0..(rows *% (width +% 1)) {
+            batch.cells.push(wrapping_i64(word_number(in words, next)));
+            next = next +% 1;
+        }
+        batch.epochs.push(epoch);
+        batch.widths.push(width);
+        batch.ends.push(batch.cells.len());
+    }
+    batch
+}
+
+fn do_commit(inout store: QuarrySink, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
+    eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "commit");
+    let record = SinkRecord {
+        fingerprint: word_bytes(in words, 1),
+        after_epoch: word_number(in words, 2),
+        workers: word_number(in words, 3),
+        global: word_bytes(in words, 4),
+    };
+    let batch = read_batch(in words, 5);
+    match quarry_sink_commit(inout store, in record, in batch) {
+        Result::Ok(_) => push_text(inout text, in " ok"),
+        Result::Err(error) => push_error(inout text, error),
+    }
+}
+
+// A new device: simulated, or files in an empty scratch directory.
+fn do_reset(inout st: Probe, inout text: ChunkSeq[u8], files: bool)
+    eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    if files {
+        push_text(inout text, in "files");
+    } else {
+        push_text(inout text, in "reset");
+    }
+    if st.open {
+        drop_sink(inout st);
+    }
+    st.files = files;
+    st.dev = device_of_sim(sink sim_new());
+    st.saved = device_of_sim(sink sim_new());
+    if files {
+        st.directory = scratch_directory();
+        let path = match String::from_utf8(in st.directory.as_slice()) {
+            Option::Some(path) => path,
+            Option::None => return,
+        };
+        clear_directory(in path.as_str());
+    }
+}
+
+fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
+    let mut path = ChunkSeq::new[u8]();
+    push_text(inout path, in SCRATCH_PREFIX);
+    push_number(inout path, id());
+    path
+}
+
+// Empties `path`, or makes it.
+fn clear_directory(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in path);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    handle Fail[IoError] in {
+        create_dir(in path);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// `bench COMMITS ROWS`: one delta of ROWS one-column rows per commit.
+fn do_bench(inout store: QuarrySink, inout text: ChunkSeq[u8], commits: u64, rows: u64)
+    eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "bench");
+    for epoch in 1..(commits +% 1) {
+        let mut batch = quarry_sink_empty_batch();
+        for row in 0..rows {
+            batch.cells.push(wrapping_i64(row));
+            batch.cells.push(1);
+        }
+        batch.epochs.push(epoch);
+        batch.widths.push(1);
+        batch.ends.push(batch.cells.len());
+        let record = SinkRecord {
+            fingerprint: filled(BENCH_FINGERPRINT),
+            after_epoch: epoch,
+            workers: BENCH_WORKERS,
+            global: filled(epoch),
+        };
+        match quarry_sink_commit(inout store, in record, in batch) {
+            Result::Ok(_) => (),
+            Result::Err(error) => {
+                push_error(inout text, error);
+                return;
+            },
+        }
+    }
+    push_text(inout text, in " ok");
+}
+
+fn filled(byte: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    for _ in 0..DIGEST_BYTES {
+        r#out.push(wrapping_u8(byte));
+    }
+    r#out
+}
+
+fn run_line(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
+    eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    if word_is(in words, 0, in "open") {
+        do_open(inout st, inout text, in words);
+    } else if word_is(in words, 0, in "arm") {
+        push_text(inout text, in "arm");
+        if !st.open && !st.files {
+            sim_crash_after(inout st.dev.sim, word_number(in words, 1));
+        }
+    } else if word_is(in words, 0, in "powercut") {
+        push_text(inout text, in "powercut");
+        if !st.open && !st.files {
+            let mut choice = CrashChoice::LoseUnsynced;
+            if word_is(in words, 1, in "keep") {
+                choice = CrashChoice::KeepUnsynced;
+            }
+            if word_is(in words, 1, in "subset") {
+                choice = CrashChoice::Subset;
+            }
+            let medium = sim_crash(in st.dev.sim, choice, word_number(in words, 2));
+            st.dev = device_of_sim(sink medium);
+        }
+    } else if word_is(in words, 0, in "save") {
+        push_text(inout text, in "save");
+        if !st.open && !st.files {
+            st.saved = synced_copy(in st.dev);
+        }
+    } else if word_is(in words, 0, in "restore") {
+        push_text(inout text, in "restore");
+        if !st.open && !st.files {
+            st.dev = synced_copy(in st.saved);
+        }
+    } else if word_is(in words, 0, in "seed") {
+        push_text(inout text, in "seed");
+        if !st.open && !st.files {
+            do_seed(inout st.dev, in words);
+        }
+    } else if word_is(in words, 0, in "reset") || word_is(in words, 0, in "files") {
+        do_reset(inout st, inout text, word_is(in words, 0, in "files"));
+    } else if word_is(in words, 0, in "close") {
+        push_text(inout text, in "close");
+        if st.open {
+            drop_sink(inout st);
+        }
+    } else if !st.open {
+        match words.try_get(0) {
+            Option::Some(name) => text.extend(name.as_slice()),
+            Option::None => (),
+        }
+        push_text(inout text, in " closed");
+    } else if word_is(in words, 0, in "bench") {
+        do_bench(inout st.store, inout text, word_number(in words, 1), word_number(in words, 2));
+    } else if word_is(in words, 0, in "commit") {
+        do_commit(inout st.store, inout text, in words);
+    } else if word_is(in words, 0, in "last") {
+        push_text(inout text, in "last");
+        match quarry_sink_last_commit(in st.store) {
+            Result::Ok(Option::Some(record)) => push_record(inout text, in record),
+            Result::Ok(Option::None) => push_text(inout text, in " none"),
+            Result::Err(error) => push_error(inout text, error),
+        }
+    } else if word_is(in words, 0, in "outputs") {
+        push_text(inout text, in "outputs");
+        match quarry_sink_outputs(inout st.store) {
+            Result::Ok(batch) => push_batch(inout text, in batch),
+            Result::Err(error) => push_error(inout text, error),
+        }
+    } else if word_is(in words, 0, in "crash") {
+        push_text(inout text, in "crash");
+        match quarry_sink_crash(inout st.store) {
+            Result::Ok(_) => push_text(inout text, in " ok"),
+            Result::Err(error) => push_error(inout text, error),
+        }
+    } else {
+        push_text(inout text, in "unknown");
+    }
+}
+
+fn run_script(inout st: Probe, in script: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut line = ChunkSeq::new[u8]();
+    let mut number: u64 = 0;
+    for b in script {
+        if b == LINE_FEED {
+            let words = split_words(in line.as_slice());
+            if words.len() > 0 {
+                number = number +% 1;
+                push_number(inout text, number);
+                text.push(SPACE);
+                run_line(inout st, inout text, in words.as_slice());
+                text.push(LINE_FEED);
+                push_state(inout text, in st);
+            }
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    text
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn fresh_probe(sink directory: ChunkSeq[u8], files: bool) -> Probe {
+    Probe {
+        store: quarry_sink_unopened(),
+        open: false,
+        dev: device_of_sim(sink sim_new()),
+        directory,
+        files,
+        saved: device_of_sim(sink sim_new()),
+    }
+}
+
+// The first line of `got` that is not the same line of `want`.
+fn report_difference(in got: Slice[u8], in want: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut at: u64 = 0;
+    let mut start: u64 = 0;
+    while at < got.len()
+        && at < want.len()
+        && got.try_get(at).unwrap_or(0) == want.try_get(at).unwrap_or(0)
+    {
+        if got.try_get(at).unwrap_or(0) == LINE_FEED {
+            start = at +% 1;
+        }
+        at = at +% 1;
+    }
+    let mut note = ChunkSeq::new[u8]();
+    push_text(inout note, in MISMATCH);
+    let mut end = start;
+    while end < got.len() && got.try_get(end).unwrap_or(0) != LINE_FEED {
+        note.push(got.try_get(end).unwrap_or(0));
+        end = end +% 1;
+    }
+    note.push(LINE_FEED);
+    let _ = print(note.as_slice());
+}
+
+fn replay() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    let script = include_str("data/sink.script").as_bytes();
+    let want = include_str("data/sink.golden").as_bytes();
+    let mut st = fresh_probe(ChunkSeq::new[u8](), false);
+    let got = run_script(inout st, in script);
+    if got.len() == want.len() {
+        let mut same = true;
+        for i in 0..want.len() {
+            if got.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+                same = false;
+            }
+        }
+        if same {
+            return EXIT_OK;
+        }
+    }
+    report_difference(got.as_slice(), in want);
+    EXIT_FAILED
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    let count = argument_count(in args);
+    if count == ARGUMENTS_REPLAY {
+        return replay();
+    }
+    if count != ARGUMENTS_SIMULATED && count != ARGUMENTS_FILES {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    let mut st = fresh_probe(argument(in args, DIRECTORY_ARGUMENT), count == ARGUMENTS_FILES);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            let text = run_script(inout st, in script.as_slice());
+            if print(in text.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

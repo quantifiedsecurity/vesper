@@ -1,0 +1,459 @@
+// Damage to the three inputs of one check. Most changes are small, so that the
+// input still reaches the rules behind the framing and the JSON parser.
+use self::bytes::{DECIMAL_RADIX, DIGEST_BYTES, DIGIT_ZERO, QUOTE};
+use self::rng::{Rng, below, between, byte, chance, coin, next};
+
+const MAX_EDITS: u64 = 3;
+const MAX_RUN: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const TAG_OFFSET: u64 = 32;
+const LENGTH_OFFSET: u64 = 33;
+const HEADER_BYTES: u64 = 41;
+const TAG_LIMIT: u64 = 12;
+const BIT_COUNT: u32 = 8;
+const DIGIT_NINE: u8 = 57;
+const MINUS: u8 = 45;
+const PRINTABLE_FIRST: u8 = 32;
+const PRINTABLE_COUNT: u64 = 95;
+
+fn interesting_byte(inout rng: Rng) -> u8 {
+    let pool: [u8; 14] = [0, 1, 2, 3, 7, 8, 9, 43, 45, 48, 49, 127, 128, 255];
+    let at = below(inout rng, pool.len());
+    let mut picked = 0u8;
+    let mut index = 0u64;
+    for value in pool {
+        if index == at {
+            picked = value;
+        }
+        index = index +% 1;
+    }
+    picked
+}
+
+fn interesting_word(inout rng: Rng, around: u64) -> u64 {
+    let pick = below(inout rng, 10);
+    if pick == 0 {
+        0
+    } else if pick == 1 {
+        1
+    } else if pick == 2 {
+        around +% 1
+    } else if pick == 3 {
+        around -% 1
+    } else if pick == 4 {
+        18446744073709551615
+    } else if pick == 5 {
+        9223372036854775808
+    } else if pick == 6 {
+        4294967296 +% around
+    } else if pick == 7 {
+        64
+    } else if pick == 8 {
+        257
+    } else {
+        next(inout rng)
+    }
+}
+
+fn copy_range(inout r#out: ChunkSeq[u8], in data: Slice[u8], start: u64, end: u64) {
+    if start <= end && end <= data.len() {
+        r#out.extend(in data[start..end]);
+    }
+}
+
+pub fn copy_of(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in data);
+    r#out
+}
+
+// `data` with the bytes `start..end` replaced by `with`.
+pub fn splice(in data: Slice[u8], start: u64, end: u64, in with: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    copy_range(inout r#out, in data, 0, start);
+    r#out.extend(in with);
+    copy_range(inout r#out, in data, end, data.len());
+    r#out
+}
+
+fn random_bytes(inout rng: Rng, count: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for _i in 0..count {
+        r#out.push(byte(inout rng));
+    }
+    r#out
+}
+
+pub fn read_word(in data: Slice[u8], at: u64) -> u64 {
+    data.try_read_u64_le(at).unwrap_or(0)
+}
+
+pub fn write_word(inout data: ChunkSeq[u8], at: u64, value: u64) {
+    let mut rest = value;
+    for i in 0..WORD_BYTES {
+        let _ = data.try_set(at +% i, wrapping_u8(rest));
+        rest = wrapping_shr_u64(rest, BYTE_BITS);
+    }
+}
+
+// The offset of each record that the framing of `receipt` reaches.
+fn record_starts(in receipt: Slice[u8]) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    let mut at = 0u64;
+    while at <= receipt.len() && (receipt.len() -% at) >= HEADER_BYTES {
+        starts.push(at);
+        let size = read_word(in receipt, at +% LENGTH_OFFSET);
+        if size > receipt.len() {
+            break;
+        }
+        at = at +% HEADER_BYTES +% size;
+    }
+    starts
+}
+
+// A change that works on any byte string.
+fn edit_bytes(inout rng: Rng, in data: Slice[u8]) -> ChunkSeq[u8] {
+    let size = data.len();
+    let at = below(inout rng, size);
+    let pick = below(inout rng, 8);
+    let run = between(inout rng, 1, MAX_RUN);
+    let stop = if size == 0 {
+        0
+    } else if (size -% at) < run {
+        size
+    } else {
+        at +% run
+    };
+    if pick == 0 {
+        let mut r#out = copy_of(in data);
+        let bit = wrapping_u32(below(inout rng, widen_u64(BIT_COUNT)));
+        let flipped = r#out.try_get(at).unwrap_or(0) ^ wrapping_u8(wrapping_shl_u64(1, bit));
+        let _ = r#out.try_set(at, flipped);
+        r#out
+    } else if pick == 1 {
+        let mut r#out = copy_of(in data);
+        let _ = r#out.try_set(at, interesting_byte(inout rng));
+        r#out
+    } else if pick == 2 {
+        splice(in data, at, size, in "".as_bytes())
+    } else if pick == 3 {
+        let tail = random_bytes(inout rng, run);
+        splice(in data, size, size, in tail.as_slice())
+    } else if pick == 4 {
+        splice(in data, at, stop, in "".as_bytes())
+    } else if pick == 5 {
+        let extra = random_bytes(inout rng, run);
+        splice(in data, at, at, in extra.as_slice())
+    } else if pick == 6 {
+        let again = copy_of(in data[at..stop]);
+        splice(in data, at, at, in again.as_slice())
+    } else {
+        let extra = random_bytes(inout rng, stop -% at);
+        splice(in data, at, stop, in extra.as_slice())
+    }
+}
+
+fn edit_record(inout rng: Rng, in data: Slice[u8]) -> ChunkSeq[u8] {
+    let starts = record_starts(in data);
+    if starts.is_empty() {
+        return edit_bytes(inout rng, in data);
+    }
+    let count = starts.len();
+    let which = below(inout rng, count);
+    let start = starts.try_get(which).unwrap_or(0);
+    let size = read_word(in data, start +% LENGTH_OFFSET);
+    let following = starts.try_get(which +% 1).unwrap_or(data.len());
+    let payload = start +% HEADER_BYTES;
+    let pick = below(inout rng, 7);
+    if pick == 0 {
+        let mut r#out = copy_of(in data);
+        write_word(inout r#out, start +% LENGTH_OFFSET, interesting_word(inout rng, size));
+        r#out
+    } else if pick == 1 {
+        let mut r#out = copy_of(in data);
+        let _ = r#out.try_set(start +% TAG_OFFSET, wrapping_u8(below(inout rng, TAG_LIMIT)));
+        r#out
+    } else if pick == 2 {
+        // Drop the record.
+        splice(in data, start, following, in "".as_bytes())
+    } else if pick == 3 {
+        let again = copy_of(in data[start..following]);
+        splice(in data, start, start, in again.as_slice())
+    } else if pick == 4 {
+        // Swap it with the record before.
+        if which == 0 {
+            return edit_bytes(inout rng, in data);
+        }
+        let earlier = starts.try_get(which -% 1).unwrap_or(0);
+        let mut r#out = ChunkSeq::new[u8]();
+        copy_range(inout r#out, in data, 0, earlier);
+        copy_range(inout r#out, in data, start, following);
+        copy_range(inout r#out, in data, earlier, start);
+        copy_range(inout r#out, in data, following, data.len());
+        r#out
+    } else if pick == 5 {
+        // A payload is mostly little-endian words and counted strings.
+        let words = (following -% payload) / WORD_BYTES;
+        if words == 0 {
+            return edit_bytes(inout rng, in data);
+        }
+        let at = payload +% (below(inout rng, words) *% WORD_BYTES);
+        let mut r#out = copy_of(in data);
+        write_word(inout r#out, at, interesting_word(inout rng, read_word(in data, at)));
+        r#out
+    } else {
+        // Grow or shrink the payload and keep the framing consistent.
+        let mut body = copy_of(in data[payload..following]);
+        let changed = edit_bytes(inout rng, in body.as_slice());
+        let mut r#out = splice(in data, payload, following, in changed.as_slice());
+        write_word(inout r#out, start +% LENGTH_OFFSET, changed.len());
+        r#out
+    }
+}
+
+pub fn damage_receipt(inout rng: Rng, in receipt: Slice[u8]) -> ChunkSeq[u8] {
+    let mut current = copy_of(in receipt);
+    let edits = between(inout rng, 1, MAX_EDITS);
+    for _i in 0..edits {
+        current = if chance(inout rng, 65) {
+            edit_record(inout rng, in current.as_slice())
+        } else {
+            edit_bytes(inout rng, in current.as_slice())
+        };
+    }
+    current
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= DIGIT_ZERO && b <= DIGIT_NINE
+}
+
+// The positions of the digits outside the hexadecimal keys, which `from` skips.
+fn digit_positions(in text: Slice[u8]) -> ChunkSeq[u64] {
+    let mut positions = ChunkSeq::new[u64]();
+    let mut at = 0u64;
+    let key = "\"key\":\"".as_bytes();
+    while at < text.len() {
+        let end = at +% key.len();
+        if end <= text.len() && text[at..end].eq(in key) {
+            at = end +% DIGEST_BYTES +% DIGEST_BYTES;
+            continue;
+        }
+        if is_digit(text.try_get(at).unwrap_or(0)) {
+            positions.push(at);
+        }
+        at = at +% 1;
+    }
+    positions
+}
+
+// The position of a random digit. None when there is no digit.
+fn some_digit(inout rng: Rng, in text: Slice[u8]) -> Option[u64] {
+    let positions = digit_positions(in text);
+    positions.try_get(below(inout rng, positions.len()))
+}
+
+// The digits of the number that holds the position `at`.
+fn number_at(in text: Slice[u8], at: u64) -> (u64, u64) {
+    let mut start = at;
+    while start > 0 && is_digit(text.try_get(start -% 1).unwrap_or(0)) {
+        start = start -% 1;
+    }
+    let mut end = at;
+    while end < text.len() && is_digit(text.try_get(end).unwrap_or(0)) {
+        end = end +% 1;
+    }
+    (start, end)
+}
+
+fn replacement(inout rng: Rng) -> Str {
+    let pick = below(inout rng, 16);
+    match pick {
+        0 => "0",
+        1 => "1",
+        2 => "-1",
+        3 => "-0",
+        4 => "18446744073709551615",
+        5 => "18446744073709551616",
+        6 => "340282366920938463463374607431768211456",
+        7 => "1e400",
+        8 => "1.5",
+        9 => "1.0",
+        10 => "1e2",
+        11 => "null",
+        12 => "true",
+        13 => "[]",
+        14 => "{}",
+        _ => "\"1\"",
+    }
+}
+
+fn fragment(inout rng: Rng) -> Str {
+    let pick = below(inout rng, 16);
+    match pick {
+        0 => ",",
+        1 => "}",
+        2 => "]",
+        3 => "{",
+        4 => "[",
+        5 => ":",
+        6 => " ",
+        7 => "\n",
+        8 => "\\u0000",
+        9 => "\\",
+        10 => "\"extra\":1,",
+        11 => "\"kind\":\"goal\",",
+        12 => "\"root\":0,",
+        13 => "\"sourceAxioms\":[],",
+        14 => "[0],",
+        _ => "0,",
+    }
+}
+
+fn kind_text(inout rng: Rng) -> Str {
+    let pick = below(inout rng, 11);
+    match pick {
+        0 => "goal",
+        1 => "refutation",
+        2 => "model",
+        3 => "word-refutation",
+        4 => "word-model",
+        5 => "integer",
+        6 => "integer-model",
+        7 => "mixed",
+        8 => "datatype",
+        9 => "datatype-model",
+        _ => "unknown",
+    }
+}
+
+fn one_digit(inout rng: Rng) -> ChunkSeq[u8] {
+    let mut digit = ChunkSeq::new[u8]();
+    digit.push(DIGIT_ZERO +% wrapping_u8(below(inout rng, DECIMAL_RADIX)));
+    digit
+}
+
+fn edit_digit(inout rng: Rng, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let at = match some_digit(inout rng, in text) {
+        Option::Some(found) => found,
+        Option::None => return edit_bytes(inout rng, in text),
+    };
+    let (start, end) = number_at(in text, at);
+    let digit = text.try_get(at).unwrap_or(DIGIT_ZERO);
+    let pick = below(inout rng, 6);
+    if pick == 0 {
+        // The neighbouring value.
+        let value = widen_u64(digit -% DIGIT_ZERO);
+        let step = if coin(inout rng) {
+            1
+        } else {
+            DECIMAL_RADIX -% 1
+        };
+        let mut r#out = copy_of(in text);
+        let _ = r#out.try_set(at, DIGIT_ZERO +% wrapping_u8((value +% step) % DECIMAL_RADIX));
+        r#out
+    } else if pick == 1 {
+        let mut r#out = copy_of(in text);
+        let _ = r#out.try_set(at, DIGIT_ZERO +% wrapping_u8(below(inout rng, DECIMAL_RADIX)));
+        r#out
+    } else if pick == 2 {
+        let extra = one_digit(inout rng);
+        splice(in text, at, at, in extra.as_slice())
+    } else if pick == 3 {
+        let minus = start > 0 && text.try_get(start -% 1) == Option::Some(MINUS);
+        if minus {
+            splice(in text, start -% 1, start, in "".as_bytes())
+        } else {
+            splice(in text, start, start, in "-".as_bytes())
+        }
+    } else {
+        splice(in text, start, end, in replacement(inout rng).as_bytes())
+    }
+}
+
+// The position after each occurrence of `marker`.
+fn ends_of(in text: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    for start in 0..text.len() {
+        let end = start +% marker.len();
+        if end <= text.len() && text[start..end].eq(in marker) {
+            found.push(end);
+        }
+    }
+    found
+}
+
+fn edit_text(inout rng: Rng, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let at = below(inout rng, text.len());
+    let pick = below(inout rng, 10);
+    if pick < 6 {
+        edit_digit(inout rng, in text)
+    } else if pick == 6 {
+        splice(in text, at, at, in fragment(inout rng).as_bytes())
+    } else if pick == 7 {
+        // Rename one kind.
+        let marker = "\"kind\":\"".as_bytes();
+        let found = ends_of(in text, in marker);
+        match found.try_get(below(inout rng, found.len())) {
+            Option::Some(start) => {
+                let mut end = start;
+                while end < text.len() && text.try_get(end) != Option::Some(QUOTE) {
+                    end = end +% 1;
+                }
+                splice(in text, start, end, in kind_text(inout rng).as_bytes())
+            },
+            Option::None => edit_digit(inout rng, in text),
+        }
+    } else if pick == 8 {
+        let mut r#out = copy_of(in text);
+        let printable = PRINTABLE_FIRST +% wrapping_u8(below(inout rng, PRINTABLE_COUNT));
+        let _ = r#out.try_set(at, printable);
+        r#out
+    } else {
+        edit_bytes(inout rng, in text)
+    }
+}
+
+pub fn damage_manifest(inout rng: Rng, in manifest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut current = copy_of(in manifest);
+    // Usually one change: two tend to stop at the parser.
+    let edits = if chance(inout rng, 80) {
+        1
+    } else {
+        between(inout rng, 2, MAX_EDITS)
+    };
+    for _i in 0..edits {
+        current = edit_text(inout rng, in current.as_slice());
+    }
+    current
+}
+
+pub fn damage_pins(inout rng: Rng, in pins: Slice[u8]) -> ChunkSeq[u8] {
+    let pick = below(inout rng, 6);
+    if pick == 0 {
+        ChunkSeq::new[u8]()
+    } else if pick == 1 {
+        let extra = random_bytes(inout rng, 1);
+        splice(in pins, pins.len(), pins.len(), in extra.as_slice())
+    } else if pick == 2 {
+        let extra = random_bytes(inout rng, DIGEST_BYTES);
+        splice(in pins, 0, 0, in extra.as_slice())
+    } else if pick == 3 {
+        let size = if pins.len() < DIGEST_BYTES {
+            pins.len()
+        } else {
+            DIGEST_BYTES
+        };
+        splice(in pins, 0, size, in "".as_bytes())
+    } else if pick == 4 {
+        edit_bytes(inout rng, in pins)
+    } else {
+        let keys = between(inout rng, 1, MAX_EDITS);
+        random_bytes(inout rng, DIGEST_BYTES *% keys)
+    }
+}
+
+pub fn noise(inout rng: Rng, count: u64) -> ChunkSeq[u8] {
+    random_bytes(inout rng, count)
+}

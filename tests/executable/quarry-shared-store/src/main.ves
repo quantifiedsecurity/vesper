@@ -1,0 +1,187 @@
+// Threads insert and commit rows through one `SharedStore`. The exit status is
+// the number of the first check that does not hold, or 0.
+use @vesper/quarry-device::{device_of_sim, sim_new};
+use @vesper/quarry-shared-store::{
+    SharedStore,
+    shared_store_clone,
+    shared_store_commit,
+    shared_store_counts,
+    shared_store_into_inner,
+    shared_store_lock,
+    shared_store_new,
+    shared_store_unlock,
+};
+use @vesper/quarry-store::{
+    Opened,
+    Store,
+    limits_default,
+    store_begin,
+    store_commit,
+    store_execute_ddl,
+    store_insert,
+    store_open,
+    store_scan,
+};
+use @vesper/quarry-txn::{Cell, TAG_TEXT, TAG_U64};
+
+const WORKERS: u64 = 8;
+const COMMITS: u64 = 25;
+// Ids of one thread's rows start this far after the previous thread's.
+const ID_STRIDE: u64 = 1000;
+const WINDOW_NS: u64 = 2000000;
+const STORE_ID: u64 = 1;
+const TABLE: Str = "t";
+const CREATE_TABLE: Str = "CREATE TABLE t (id U64 NOT NULL, note TEXT NOT NULL)";
+const NOTE: Str = "thread";
+const CHECK_OPENED: i32 = 1;
+const CHECK_CREATED: i32 = 2;
+const CHECK_SPAWNED: i32 = 3;
+const CHECK_JOINED: i32 = 4;
+const CHECK_COMMITTED: i32 = 5;
+const CHECK_COUNTED: i32 = 6;
+const CHECK_GROUPED: i32 = 7;
+const CHECK_RETURNED: i32 = 8;
+const CHECK_ROWS: i32 = 9;
+
+struct Job {
+    shared: SharedStore,
+    // The index of the next thread to start.
+    next: Atomic[u64],
+    failures: Atomic[u64],
+}
+
+// Insert one row and commit it durably.
+fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in NOTE.as_bytes());
+    let mut cells = ChunkSeq::new[Cell]();
+    cells.push(Cell { tag: TAG_U64, word: id, off: 0, len: 0 });
+    cells.push(Cell { tag: TAG_TEXT, word: 0, off: 0, len: bytes.len() });
+    let mut guard = shared_store_lock(in shared);
+    let begun = store_begin(inout guard.value.store);
+    let mut txn = match begun {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            shared_store_unlock(in shared, sink guard);
+            return false;
+        },
+    };
+    let inserted = match store_insert(
+        inout guard.value.store,
+        in txn,
+        in TABLE,
+        in cells.as_slice(),
+        in bytes.as_slice(),
+    ) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    shared_store_unlock(in shared, sink guard);
+    if !inserted {
+        return false;
+    }
+    match shared_store_commit(in shared, inout txn) {
+        Result::Ok(commit) => commit.durable,
+        Result::Err(_) => false,
+    }
+}
+
+fn work(in job: Job) eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    let first = job.next.fetch_add(1, MemoryOrder::SeqCst) *% ID_STRIDE;
+    for i in 0..COMMITS {
+        if !commit_row(in job.shared, first +% i) {
+            let _ = job.failures.fetch_add(1, MemoryOrder::SeqCst);
+        }
+    }
+}
+
+fn worker(arg: usize) -> usize eff [Ffi[QuarryOs], Ffi[StdSync]] {
+    let handle: Shared[Job] = Shared::from_raw(arg);
+    match handle {
+        Shared(job) => work(in job),
+    }
+    0
+}
+
+// Commit from every thread through its own handle, and wait for them all.
+fn run_threads(in shared: SharedStore) -> i32 eff [Ffi[StoreThreads]] {
+    let job = Shared::new(
+        Job {
+            shared: shared_store_clone(in shared),
+            next: Atomic::new(0),
+            failures: Atomic::new(0),
+        },
+    );
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    for _ in 0..WORKERS {
+        let mut thread: u64 = 0;
+        let word = Shared::into_raw(sink job.clone());
+        if StoreThreads::pthread_create(inout thread, in none, worker, word) != 0 {
+            return CHECK_SPAWNED;
+        }
+        threads.push(thread);
+    }
+    for i in 0..WORKERS {
+        let mut result: usize = 0;
+        let thread = threads.try_get(i).unwrap_or(0);
+        if StoreThreads::pthread_join(thread, inout result) != 0 {
+            return CHECK_JOINED;
+        }
+    }
+    let failed = match job {
+        Shared(done) => done.failures.load(MemoryOrder::SeqCst),
+    };
+    if failed != 0 { CHECK_COMMITTED } else { 0 }
+}
+
+// The number of rows a fresh transaction sees.
+fn row_count(inout store: Store) -> u64 eff [Ffi[QuarryOs]] {
+    let mut txn = match store_begin(inout store) {
+        Result::Ok(t) => t,
+        Result::Err(_) => return 0,
+    };
+    let count = match store_scan(inout store, in txn, in TABLE) {
+        Result::Ok(rows) => rows.ids.len(),
+        Result::Err(_) => 0,
+    };
+    let _ = store_commit(inout store, inout txn);
+    count
+}
+
+pub fn main() -> i32 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
+    let opened = store_open(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID);
+    let Opened { store, ok, error: _, report: _ } = opened;
+    if !ok {
+        return CHECK_OPENED;
+    }
+    let mut store = store;
+    match store_execute_ddl(inout store, in CREATE_TABLE.as_bytes()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return CHECK_CREATED,
+    }
+    let shared = shared_store_new(sink store, WINDOW_NS);
+    let ran = run_threads(in shared);
+    if ran != 0 {
+        return ran;
+    }
+    let counts = shared_store_counts(in shared);
+    if counts.commits != WORKERS *% COMMITS {
+        return CHECK_COUNTED;
+    }
+    // Table creation aside, concurrent commits share log syncs.
+    if counts.log_syncs >= counts.commits {
+        return CHECK_GROUPED;
+    }
+    match shared_store_into_inner(sink shared) {
+        Result::Ok(back) => {
+            let mut back = back;
+            if row_count(inout back) == WORKERS *% COMMITS {
+                0
+            } else {
+                CHECK_ROWS
+            }
+        },
+        Result::Err(_) => CHECK_RETURNED,
+    }
+}

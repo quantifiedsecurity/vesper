@@ -1,0 +1,244 @@
+// The three checkers, each run as a process: the native Lean oracle and the
+// host of the `check` export answer a whole batch, and the `run` command takes
+// one case at a time, started as `packages/vesper-cli-commands` starts it.
+use @vesper-std/fs::{IoError, write_path};
+use @vesper-std/process::{
+    ProcCommand,
+    arg_bytes,
+    capture,
+    command_path,
+    release,
+    spawn,
+    stderr,
+    stderr_stream,
+    stdio,
+    stdout,
+    stdout_stream,
+};
+use @vesper/certificate-fuzz-wire::{
+    ACCEPTED,
+    Entry,
+    LINE_END,
+    REJECTED,
+    TRAPPED,
+    append_part,
+    read_entry,
+};
+use self::bytes::{DIGEST_BYTES, HEX_RADIX};
+
+// A checker that died on a case, or did not finish it in time, has one of
+// these in place of the line it did not write.
+pub const DIED: u8 = 120;
+pub const TIMED_OUT: u8 = 84;
+// The `run` command took exit status 0 but did not echo the two inputs.
+pub const BAD_ECHO: u8 = 101;
+// The `run` command cannot express pins that are not whole digests.
+pub const NOT_EXPRESSIBLE: u8 = 45;
+
+const HEX_DIGITS: Str = "0123456789abcdef";
+const ACCEPT_STATUS: i64 = 0;
+const REJECT_STATUS: i64 = 1;
+const LINE_BYTES: u64 = 64;
+const STDERR_BYTES: u64 = 1048576;
+const BATCH_TIMEOUT_MILLIS: u64 = 900000;
+const CASE_TIMEOUT_MILLIS: u64 = 300000;
+
+pub struct Finished {
+    pub completed: bool,
+    pub exited: bool,
+    pub code: i64,
+    pub output: ChunkSeq[u8],
+}
+
+fn finish(sink command: ProcCommand, limit: u64, millis: u64) -> Finished eff [Ffi[StdProcess]] {
+    let mut command = command;
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), capture());
+    command.capture_limit(limit +% STDERR_BYTES);
+    let mut child = match spawn(sink command) {
+        Result::Ok(made) => made,
+        Result::Err(_) =>
+            return Finished {
+                completed: false,
+                exited: false,
+                code: 0,
+                output: ChunkSeq::new[u8](),
+            },
+    };
+    let mut completed = false;
+    let mut exited = false;
+    let mut code = 0i64;
+    match child.wait_timeout(millis) {
+        Result::Ok(Option::Some(status)) => {
+            completed = true;
+            exited = status.exited;
+            code = status.code;
+        },
+        _ => {
+            let _ = child.kill_tree();
+        },
+    }
+    let written = stdout(in child);
+    release(sink child);
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in written.as_slice());
+    Finished { completed, exited, code, output }
+}
+
+fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    @vesper/check-data::util::push_decimal(inout text, value);
+    text
+}
+
+fn hex_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    push_hex(inout text, in bytes);
+    text
+}
+
+fn join(in directory: Slice[u8], name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory);
+    path.extend(in "/".as_bytes());
+    path.extend(in name.as_bytes());
+    path
+}
+
+// The first byte of each line.
+fn marks(in output: Slice[u8]) -> ChunkSeq[u8] {
+    let mut found = ChunkSeq::new[u8]();
+    let mut start = 0u64;
+    for at in 0..output.len() {
+        if output.try_get(at) == Option::Some(LINE_END) {
+            found.push(output.try_get(start).unwrap_or(0));
+            start = at +% 1;
+        }
+    }
+    found
+}
+
+fn batch_from(in batch: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    let mut rest = ChunkSeq::new[u8]();
+    rest.extend(in batch[start..batch.len()]);
+    rest
+}
+
+// The answer of the checker `program` to each of the `count` cases of `batch`.
+// A case that stops the process is marked, and the process starts again on the
+// cases after it.
+pub fn answers(
+    in program: Slice[u8],
+    in component: Slice[u8],
+    fresh: bool,
+    in batch: Slice[u8],
+    count: u64,
+    in work: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut all = ChunkSeq::new[u8]();
+    let path = join(in work, "batch.bin");
+    let mut start = 0u64;
+    while all.len() < count {
+        let rest = batch_from(in batch, start);
+        write_path(in path.as_slice(), in rest.as_slice());
+        let mut command = command_path(in program);
+        if !component.is_empty() {
+            arg_bytes(inout command, in component);
+        }
+        arg_bytes(inout command, in path.as_slice());
+        if fresh {
+            arg_bytes(inout command, in "--fresh".as_bytes());
+        }
+        let done = finish(sink command, count *% LINE_BYTES, BATCH_TIMEOUT_MILLIS);
+        let lines = marks(in done.output.as_slice());
+        let before = all.len();
+        for mark in lines {
+            if all.len() < count {
+                all.push(mark);
+            }
+        }
+        if all.len() < count {
+            all.push(if done.completed { DIED } else { TIMED_OUT });
+        }
+        // Skip past the cases now answered.
+        for _i in before..all.len() {
+            match read_entry(in batch, start) {
+                Option::Some(entry) => start = entry.next,
+                Option::None => {},
+            }
+        }
+    }
+    all
+}
+
+fn push_hex(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let alphabet = HEX_DIGITS.as_bytes();
+    for b in bytes {
+        r#out.push(alphabet.try_get(widen_u64(b / HEX_RADIX)).unwrap_or(0));
+        r#out.push(alphabet.try_get(widen_u64(b % HEX_RADIX)).unwrap_or(0));
+    }
+}
+
+// Where the `run` command and its staged inputs are.
+pub struct Runner {
+    pub wasmtime: ChunkSeq[u8],
+    pub component: ChunkSeq[u8],
+    pub stage: ChunkSeq[u8],
+}
+
+pub fn run_command(
+    in runner: Runner,
+    in manifest: Slice[u8],
+    in receipt: Slice[u8],
+    in pins: Slice[u8],
+) -> u8 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if (pins.len() % DIGEST_BYTES) != 0 {
+        return NOT_EXPRESSIBLE;
+    }
+    let manifest_path = join(in runner.stage.as_slice(), "obligations.json");
+    let receipt_path = join(in runner.stage.as_slice(), "receipt.bin");
+    write_path(in manifest_path.as_slice(), in manifest);
+    write_path(in receipt_path.as_slice(), in receipt);
+    let mut command = command_path(in runner.wasmtime.as_slice());
+    arg_bytes(inout command, in "run".as_bytes());
+    arg_bytes(inout command, in "--allow-precompiled".as_bytes());
+    arg_bytes(inout command, in "--dir".as_bytes());
+    let mut preopen = ChunkSeq::new[u8]();
+    preopen.extend(in runner.stage.as_slice());
+    preopen.extend(in "::.".as_bytes());
+    arg_bytes(inout command, in preopen.as_slice());
+    arg_bytes(inout command, in runner.component.as_slice());
+    arg_bytes(inout command, in "--echo-accepted".as_bytes());
+    let manifest_size = decimal(manifest.len());
+    arg_bytes(inout command, in manifest_size.as_slice());
+    let receipt_size = decimal(receipt.len());
+    arg_bytes(inout command, in receipt_size.as_slice());
+    arg_bytes(inout command, in "obligations.json".as_bytes());
+    arg_bytes(inout command, in "receipt.bin".as_bytes());
+    for i in 0..(pins.len() / DIGEST_BYTES) {
+        let start = i *% DIGEST_BYTES;
+        let end = start +% DIGEST_BYTES;
+        let hex = hex_of(in pins[start..end]);
+        arg_bytes(inout command, in "--allow-trusted".as_bytes());
+        arg_bytes(inout command, in hex.as_slice());
+    }
+    let total = manifest.len() +% receipt.len();
+    let done = finish(sink command, total, CASE_TIMEOUT_MILLIS);
+    if !done.completed {
+        return TIMED_OUT;
+    }
+    if done.exited && done.code == ACCEPT_STATUS {
+        let echoed = done.output.as_slice();
+        if echoed.len() == total
+            && echoed[0..manifest.len()].eq(in manifest)
+            && echoed[manifest.len()..total].eq(in receipt)
+        {
+            return ACCEPTED;
+        }
+        return BAD_ECHO;
+    }
+    if done.exited && done.code == REJECT_STATUS && done.output.is_empty() {
+        return REJECTED;
+    }
+    TRAPPED
+}

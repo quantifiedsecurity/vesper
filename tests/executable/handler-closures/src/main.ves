@@ -1,0 +1,103 @@
+//! Handler functions that are passed closures, built natively: a function
+//! generic over its result type, one generic over its effect row, one used at
+//! a single type, and the `Park` handlers of `@vesper-std/sync`. The exit status is the number of the
+//! first case that fails, or 0.
+
+use @vesper-std/sync::{Park, run_with_os_park, run_with_sim_park};
+
+effect Ask {
+    fn ask() -> u64;
+}
+
+const ANSWER: u64 = 40;
+const OFFSET: u64 = 2;
+
+const TYPE_GENERIC_CASE: i32 = 1;
+const ROW_GENERIC_CASE: i32 = 2;
+const OS_PARK_CASE: i32 = 3;
+const OS_PARK_CAPTURE_CASE: i32 = 4;
+const SIM_PARK_CASE: i32 = 5;
+const ONE_INSTANCE_CASE: i32 = 6;
+
+fn asked[T: mod copy](in body: fn() -> T eff [Ask]) -> T {
+    handle Ask in {
+        body()
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    }
+}
+
+fn asked_in_row[e: eff](in body: fn() -> u64 eff [Ask, e]) -> u64 eff [e] {
+    handle Ask in {
+        body()
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    }
+}
+
+// `asked_once` has one instance. It is called from a function of its own, whose
+// program is then made with that instance rather than left to the walk.
+fn asked_once[T: mod copy](in body: fn() -> T eff [Ask]) -> T {
+    handle Ask in {
+        body()
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    }
+}
+
+fn one_instance() -> u64 {
+    asked_once(|| Ask::ask())
+}
+
+fn main() -> i32 eff [Ffi[StdSync]] {
+    let offset = OFFSET;
+    if asked(
+        || {
+            let n = Ask::ask();
+            n +% offset
+        }
+    )
+        != ANSWER +% OFFSET
+    {
+        return TYPE_GENERIC_CASE;
+    }
+    asked(
+        || {
+            let n = Ask::ask();
+        }
+    );
+    if asked_in_row(|| Ask::ask()) != ANSWER {
+        return ROW_GENERIC_CASE;
+    }
+    let first = run_with_os_park(|| Park::alloc_key());
+    let second = run_with_os_park(
+        || {
+            let key = Park::alloc_key();
+            Park::wake_all(key);
+            key
+        }
+    );
+    if first == 0 || second == first {
+        return OS_PARK_CASE;
+    }
+    let captured = run_with_os_park(
+        || {
+            let key = Park::alloc_key();
+            offset +% 1
+        }
+    );
+    if captured != OFFSET +% 1 {
+        return OS_PARK_CAPTURE_CASE;
+    }
+    let (key, stats) = run_with_sim_park(|| Park::alloc_key());
+    if key != 1 || stats.keys_allocated != 1 {
+        return SIM_PARK_CASE;
+    }
+    if one_instance() != ANSWER {
+        return ONE_INSTANCE_CASE;
+    }
+    0
+}

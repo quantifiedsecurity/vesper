@@ -5,12 +5,15 @@ Builds the packages under `tests/wasmtime` with the workspace compiler against a
 the number of the first check that fails. The WASI host's program is given a
 directory tree to guard, with files and symbolic links that try to lead out of
 it, and the sandbox's program an input directory and empty output directories.
+The foreign-call host's guest sends it request frames and prints each reply,
+which must match the file beside its source.
 
 On Linux x86-64 the library is built from the pinned Wasmtime source with stack
 switching on, which the prebuilt C API leaves out, and the WasmFX check runs too,
-as do the checks of a component `vesper build` writes. On macOS AArch64 it is the
-prebuilt release. `scripts/windows/test-wasmtime-bindings.ps1` runs the bindings,
-WASI, sandbox and Nexus host checks on Windows.
+as do the checks of a component `vesper build` writes, the script sandbox's and
+the foreign-call host's among them. On macOS AArch64 it is the prebuilt release.
+`scripts/windows/test-wasmtime-bindings.ps1` runs the bindings, WASI, sandbox and
+Nexus host checks on Windows.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
@@ -32,6 +35,24 @@ _SYNC_GUEST_PACKAGE = "tests/wasmtime/sync-dir-guest"
 _SYNC_PACKAGE = "tests/wasmtime/sync-dir"
 _NEXUS_HOST_PACKAGE = "tests/wasmtime/nexus-host"
 _NEXUS_WASMFX_PACKAGE = "tests/wasmtime/nexus-wasmfx"
+# The script sandbox, and the script its checks run.
+_SANDBOX_PACKAGE = "packages/vesper-tool-script-sandbox"
+_SANDBOX_GUEST_PACKAGE = "tests/wasmtime/script-sandbox-guest"
+# The fuel of a run that ends by itself, and of one that must run out.
+_SANDBOX_FUEL = "100000000"
+_SANDBOX_LOW_FUEL = "100000"
+# The variables the sandbox is started with. The first is granted to the script.
+_SANDBOX_VARIABLES = {"SANDBOX_GRANTED": "granted", "SANDBOX_HIDDEN": "hidden"}
+# The foreign-call host, its guest, and what the guest prints when it may call
+# native libraries, with the library directory written as a placeholder.
+_FOREIGN_PACKAGE = "packages/vesper-tool-wasi-host"
+_FOREIGN_GUEST_PACKAGE = "tests/wasmtime/foreign-host-guest"
+_FOREIGN_EXPECTED = _FOREIGN_GUEST_PACKAGE + "/expected-stdout.txt"
+_LIBRARIES_PLACEHOLDER = "@LIBRARIES@"
+# The variable the guest reads: the host and the guest are given different values.
+_FOREIGN_PROBE = "VESPER_FOREIGN_PROBE"
+# What the host exits with after a trap.
+_FOREIGN_TRAPPED = 134
 
 # The release's source archive, which holds every crate it builds from.
 _SOURCE = "wasmtime-" + WASMTIME_C_API_RELEASE + "-src"
@@ -104,6 +125,70 @@ def _sync_dir(ctx: TaskContext, compiler: str, root: str, work: str, libraries: 
         return False
     return True
 
+def _script_sandbox(ctx: TaskContext, compiler: str, root: str, work: str, libraries: str, environment: dict) -> bool:
+    """Run a script in the sandbox, and give it what the sandbox must refuse."""
+    component = work + "/script-sandbox-guest.wasm"
+    check(ctx, compiler, ["build", "--target", _ECHO_TARGET, root + "/" + _SANDBOX_GUEST_PACKAGE, "-o", component], root)
+    program = work + "/script-sandbox"
+    check(ctx, compiler, ["build", root + "/" + _SANDBOX_PACKAGE, "-o", program, "--link-search", libraries], root)
+    readable = _scratch(ctx, work, "sandbox-read")
+    writable = _scratch(ctx, work, "sandbox-write")
+    ctx.std.fs.write(readable + "/in.txt", "from the host")
+    ctx.std.fs.write(work + "/outside.txt", "outside")
+    started = dict(environment)
+    started.update(_SANDBOX_VARIABLES)
+    grants = ["--allow-read", readable, "--allow-write", writable, "--allow-env", "SANDBOX_GRANTED", "--allow-env", "SANDBOX_UNSET"]
+    # The fuel, the grants and the script's mode, then the exit status and what
+    # standard output must be and standard error must hold.
+    runs = [
+        (_SANDBOX_FUEL, grants, "check", 0, "checked\n", "to standard error"),
+        (_SANDBOX_FUEL, [], "negative", 255, "", ""),
+        (_SANDBOX_LOW_FUEL, [], "spin", 1, "", "all fuel consumed"),
+        (_SANDBOX_FUEL, ["--bogus", "value"], "check", 1, "", "unknown sandbox flag --bogus"),
+        (_SANDBOX_FUEL, ["--allow-env", "A=B"], "check", 1, "", "invalid environment name"),
+        (_SANDBOX_FUEL, ["--allow-read", work + "/absent"], "check", 1, "", "not a directory that can be opened"),
+    ]
+    for fuel, allowed, mode, status, printed, complaint in runs:
+        argv = [component, fuel] + allowed + ["--", "script", mode, readable, writable]
+        output = command(ctx, program, argv, root, started).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if exit_code(output.status) != status or output.stdout != printed or complaint not in output.stderr:
+            ctx.std.io.stderr.write("wasmtime bindings: %s %s answered %d, expected %d\n%s%s" % (_SANDBOX_PACKAGE, mode, exit_code(output.status), status, output.stdout, output.stderr))
+            return False
+    return True
+
+def _foreign_host(ctx: TaskContext, compiler: str, root: str, work: str, libraries: str, environment: dict) -> bool:
+    """Run a component that calls native libraries, and one that may not."""
+    component = work + "/foreign-host-guest.wasm"
+    check(ctx, compiler, ["build", "--target", _ECHO_TARGET, root + "/" + _FOREIGN_GUEST_PACKAGE, "-o", component], root)
+    program = work + "/wasi-host"
+    check(ctx, compiler, ["build", root + "/" + _FOREIGN_PACKAGE, "-o", program, "--link-search", libraries], root)
+    precompiled = work + "/foreign-host-guest.cwasm"
+    check(ctx, program, ["compile", component, "-o", precompiled], root, environment)
+    directory = _scratch(ctx, work, "foreign-host")
+    ctx.std.fs.write(directory + "/data.txt", "file contents\n")
+    started = dict(environment)
+    started[_FOREIGN_PROBE] = "probe"
+    flags = ["run", "--stub-receipt-kernel", "--argv0", "guest", "--dir", directory + "::/work", "--dir", libraries + "::/libraries"]
+    called = ["--allow-native-libraries", "--env", _FOREIGN_PROBE + "=guest"]
+    paths = ["/work/data.txt", "/libraries"]
+    expected = ctx.std.fs.read_to_string(root + "/" + _FOREIGN_EXPECTED).replace(_LIBRARIES_PLACEHOLDER, libraries)
+    # The arguments, then the exit status, what standard output must start with
+    # and what standard error must hold.
+    runs = [
+        (flags + called + [component] + paths, 0, expected, "from the guest, aside\nfrom C, aside\n"),
+        (flags + called + ["--allow-precompiled", precompiled] + paths, 0, expected, ""),
+        (flags + [component] + paths, 0, "hello 000000000100000000\nopen c 01000000", ""),
+        (flags + [component, "receipt"], 0, "receipt rejected\n", ""),
+        (flags + [component, "trap"], _FOREIGN_TRAPPED, "", "wasm trap"),
+        (["run", "--bogus"], 1, "", "unknown option --bogus"),
+    ]
+    for argv, status, printed, complaint in runs:
+        output = command(ctx, program, argv, root, started).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if exit_code(output.status) != status or not output.stdout.startswith(printed) or complaint not in output.stderr:
+            ctx.std.io.stderr.write("wasmtime bindings: %s %s answered %d, expected %d\n%s%s" % (_FOREIGN_PACKAGE, " ".join(argv), exit_code(output.status), status, output.stdout, output.stderr))
+            return False
+    return True
+
 def _test_wasmtime_bindings(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
@@ -133,6 +218,10 @@ def _test_wasmtime_bindings(ctx: TaskContext) -> int:
         if not _echo(ctx, compiler, root, work, libraries, environment):
             return 1
         if not _sync_dir(ctx, compiler, root, work, libraries, environment):
+            return 1
+        if not _script_sandbox(ctx, compiler, root, work, libraries, environment):
+            return 1
+        if not _foreign_host(ctx, compiler, root, work, libraries, environment):
             return 1
     ctx.std.io.stdout.write("wasmtime bindings: every check passed\n")
     return 0

@@ -1,0 +1,131 @@
+"""Fuzz the certificate checker component against its Lean source on Linux x86-64.
+
+A tool to run by hand; no CI job runs it. It builds `checkBytes` from the Lean
+certificate modules as a native program, builds the generator and the component
+host under `tools/certificate-fuzz`, and runs the generator, which gives each
+case to the native checker and to the component's `check` and `run`. Lean's
+`lake` comes from `VESPER_LAKE` or the PATH, Wasmtime from `WASMTIME_BIN` or the
+PATH. See `tools/certificate-fuzz/README.md`.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/wasmtime-c-api.axl", "c_api_libraries", "c_api_loader_variable")
+
+_TOOL = "tools/certificate-fuzz/"
+_COMPONENT = "tools/receipt-component/vesper-receipt-checker.wasm"
+_MAIN_MODULE = "KernelReceiptMain"
+# The checker's own entry point, renamed so that the batch reader can be `main`.
+_MAIN_DECLARATION = "def main : "
+_RENAMED_DECLARATION = "def replayMain : "
+_ORACLE = "certificate-oracle"
+_WORK_PREFIX = "vesper-certificate-fuzz-"
+
+def _lake(ctx: TaskContext) -> str:
+    lake = ctx.std.env.var("VESPER_LAKE") or ctx.std.process.which("lake")
+    if not lake:
+        ctx.std.process.exit(1, "Could not find lake (set VESPER_LAKE or put the lean-toolchain release's lake on PATH)")
+    return lake
+
+def _wasmtime(ctx: TaskContext) -> str:
+    wasmtime = ctx.std.env.var("WASMTIME_BIN") or ctx.std.process.which("wasmtime")
+    if not wasmtime:
+        ctx.std.process.exit(1, "Could not find Wasmtime (set WASMTIME_BIN or put wasmtime on PATH)")
+    return wasmtime
+
+def _oracle(ctx: TaskContext, root: str, work: str) -> str:
+    """Compile the Lean checker, with a batch reader for `main`, to native code."""
+    project = work + "/oracle"
+    ctx.std.fs.create_dir_all(project)
+    ctx.std.fs.copy(root + "/lean-toolchain", project + "/lean-toolchain")
+    libs = {}
+    for entry in json.decode(ctx.std.fs.read_to_string(root + "/scripts/lean-model-plan.json"))["dependencies"]:
+        if entry.get("certificate"):
+            model = entry["model"]
+            path = model + ".lean"
+            ctx.std.fs.create_dir_all((project + "/" + path).rpartition("/")[0])
+            ctx.std.fs.copy(root + "/lean/" + path, project + "/" + path)
+            libs[model.partition("/")[0]] = True
+    main = project + "/" + _MAIN_MODULE + ".lean"
+    source = ctx.std.fs.read_to_string(main)
+    if source.count(_MAIN_DECLARATION) != 1:
+        ctx.std.process.exit(1, "lean/%s.lean no longer declares one `%s`" % (_MAIN_MODULE, _MAIN_DECLARATION))
+    batch = ctx.std.fs.read_to_string(root + "/" + _TOOL + "oracle/Batch.lean")
+    ctx.std.fs.write(main, source.replace(_MAIN_DECLARATION, _RENAMED_DECLARATION) + "\n" + batch)
+    lake = ["name = \"Oracle\"", "version = \"0.1.0\"", "[[lean_exe]]", "name = \"%s\"" % _ORACLE, "root = \"%s\"" % _MAIN_MODULE]
+    for name in sorted(libs):
+        if name != _MAIN_MODULE:
+            lake.extend(["", "[[lean_lib]]", "name = " + json.encode(name)])
+    ctx.std.fs.write(project + "/lakefile.toml", "\n".join(lake) + "\n")
+    check(ctx, _lake(ctx), ["build", _ORACLE], project)
+    return project + "/.lake/build/bin/" + _ORACLE
+
+def _run(ctx: TaskContext) -> int:
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        ctx.std.process.exit(1, "certificate fuzzing runs on Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    compiler = root_path(cwd, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+    component = root_path(cwd, ctx.args.component) if ctx.args.component else root + "/" + _COMPONENT
+    wasmtime = _wasmtime(ctx)
+    build = scratch_dir(ctx, _WORK_PREFIX)
+    libraries = root_path(cwd, ctx.args.libraries) if ctx.args.libraries else c_api_libraries(ctx, build)
+    # The findings outlive the task, so their directory is not a scratch one.
+    if ctx.args.work:
+        work = root_path(cwd, ctx.args.work)
+        ctx.std.fs.create_dir_all(work)
+    else:
+        work = ctx.std.fs.mkdtemp(prefix = _WORK_PREFIX)
+    oracle = _oracle(ctx, root, build)
+    generator = build + "/certificate-fuzz"
+    check(ctx, compiler, ["build", root + "/" + _TOOL + "generator", "-o", generator], root)
+    host = build + "/certificate-fuzz-host"
+    check(ctx, compiler, ["build", root + "/" + _TOOL + "host", "-o", host, "--link-search", libraries], root)
+    precompiled = build + "/checker.cwasm"
+    check(ctx, wasmtime, ["compile", component, "-o", precompiled], root)
+    argv = [
+        "--oracle",
+        oracle,
+        "--host",
+        host,
+        "--component",
+        component,
+        "--wasmtime",
+        wasmtime,
+        "--precompiled",
+        precompiled,
+        "--work",
+        work,
+        "--seed",
+        ctx.args.seed,
+        "--rounds",
+        ctx.args.rounds,
+        "--large",
+        ctx.args.large,
+    ]
+    if ctx.args.only:
+        argv.extend(["--only", ctx.args.only])
+    if ctx.args.fresh:
+        argv.extend(["--fresh", "1"])
+    loader = {c_api_loader_variable(ctx): libraries}
+    status = command(ctx, generator, argv, root, loader).status()
+    ctx.std.io.stdout.write("certificate fuzz: findings and the last batch are under %s\n" % work)
+    return 0 if status.success else exit_code(status)
+
+fuzz_certificates = task(
+    kind = "fuzz-certificates",
+    group = ["verify"],
+    summary = "Fuzz the certificate checker component against native Lean",
+    implementation = _run,
+    args = {
+        "seed": args.string(default = "1", description = "The campaign's seed."),
+        "rounds": args.string(default = "100", description = "Rounds; each builds one case of every kind and class but the large one."),
+        "large": args.string(default = "7", description = "Rounds that also build a large case of every kind, one shape per round."),
+        "only": args.string(default = "", description = "Run one case, given as KIND,CLASS,ROUND."),
+        "fresh": args.boolean(default = False, description = "Give each case a new component instance."),
+        "compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler."),
+        "component": args.string(default = "", description = "A checker component to use instead of the shipped one."),
+        "libraries": args.string(default = "", description = "A directory with a `libwasmtime`, instead of downloading the C API."),
+        "work": args.string(default = "", description = "Where to keep findings, instead of a new temporary directory."),
+    },
+)

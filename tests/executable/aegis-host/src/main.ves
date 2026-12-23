@@ -40,11 +40,14 @@ use @vesper/aegis::host_shell::{
     validate_byte_count,
     validate_len,
 };
+use @vesper-std/process::exit;
 use @vesper/aegis::tee_error::TeeError;
 use @vesper/aegis::what_policy::WP_ATTEST_UNAVAILABLE;
 
 const SCENARIOS: u64 = 11;
 const EXIT_MISMATCH: u64 = 1;
+// The status of a run that stops because an aperture refused a lease a scenario needs.
+const EXIT_REFUSED: i64 = 1;
 const PAGE: u64 = 4096;
 
 fn golden() -> Str {
@@ -309,23 +312,14 @@ fn scenario_6() -> bool {
     ok
 }
 
-// An owner of a grant for a scenario whose own grant failed (it has failed already).
-fn spare_grant(inout a: BounceAperture, inout ok: bool) -> HostBounceGrant {
-    ok = false;
-    let mut slot: u64 = 0;
-    loop {
-        match aperture_grant(inout a, slot) {
-            Result::Ok(g) => return g,
-            Result::Err(_) => {},
-        }
-        slot = slot +% 1;
-    }
-}
-
-fn must_grant(inout a: BounceAperture, slot: u64, inout ok: bool) -> HostBounceGrant {
+// The grant of a free slot. A refusal ends the run as failed: the scenario cannot go on without its
+// lease, and a slot that stays leased is never granted again.
+fn must_grant(inout a: BounceAperture, slot: u64) -> HostBounceGrant eff [Ffi[StdProcess]] {
     match aperture_grant(inout a, slot) {
         Result::Ok(g) => g,
-        Result::Err(_) => spare_grant(inout a, inout ok),
+        Result::Err(_) => loop {
+            exit(EXIT_REFUSED);
+        },
     }
 }
 
@@ -358,19 +352,19 @@ fn scrub_ok(inout a: BounceAperture, sink g: HostBounceGrant) -> bool {
     }
 }
 
-fn scenario_7() -> bool eff [Ffi[Crypto]] {
+fn scenario_7() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut ap = match aperture_new(2, 64) {
         Option::Some(a) => a,
         Option::None => return false,
     };
     let mut ok = true;
-    let g = must_grant(inout ap, 0, inout ok);
+    let g = must_grant(inout ap, 0);
     ok = grant_error_is(inout ap, 0, TeeError::TeBadBounceSlot { slot_idx: 0 }) && ok;
     ok = grant_error_is(inout ap, 9, TeeError::TeBadBounceSlot { slot_idx: 9 }) && ok;
     ok = is_granted(in ap, 0) && ok;
     ok = scrub_ok(inout ap, sink g) && ok;
     ok = !is_granted(in ap, 0) && ok;
-    let dropped = must_grant(inout ap, 1, inout ok);
+    let dropped = must_grant(inout ap, 1);
     give_up(inout ap, sink dropped);
     ok = leaked_grants(in ap) == 1 && ok;
     // A grant of another aperture is refused, not honoured.
@@ -382,7 +376,7 @@ fn scenario_7() -> bool eff [Ffi[Crypto]] {
         Option::Some(r) => r,
         Option::None => return false,
     };
-    let foreign = must_grant(inout other, 0, inout ok);
+    let foreign = must_grant(inout other, 0);
     ok = slice_error_is(
         snapshot_from_host_bounce(in ap, in foreign, host_val(4), inout region),
         TeeError::TeForeignGrant,
@@ -395,13 +389,13 @@ fn scenario_7() -> bool eff [Ffi[Crypto]] {
     let next = host_read(in ap, 1, 0, 2);
     ok = same(in tail.as_slice(), in "ab".as_bytes()) && all_zero(in next.as_slice()) && ok;
     // Another aperture's grant is given back by a scrub and by a flush, and its own aperture takes it.
-    let foreign_scrub = must_grant(inout other, 0, inout ok);
+    let foreign_scrub = must_grant(inout other, 0);
     let back = match abort_and_scrub_bounce(inout ap, sink foreign_scrub) {
         Option::Some(g) => scrub_ok(inout other, sink g),
         Option::None => false,
     };
     ok = back && ok;
-    let foreign_flush = must_grant(inout other, 0, inout ok);
+    let foreign_flush = must_grant(inout other, 0);
     let header = bytes_of(HEADER_LEN, 1);
     let sealed = ciphertext_from_vault_sealed(in header.as_slice(), in "x".as_bytes());
     let refused = match sealed {
@@ -421,7 +415,7 @@ fn scenario_7() -> bool eff [Ffi[Crypto]] {
     };
     ok = refused && ok;
     // Abandoning another aperture's grant counts it nowhere and gives it back to its own.
-    let stray = must_grant(inout other, 0, inout ok);
+    let stray = must_grant(inout other, 0);
     let returned = match abandon_grant(inout ap, sink stray) {
         Option::Some(g) => scrub_ok(inout other, sink g),
         Option::None => false,
@@ -437,7 +431,7 @@ fn slice_error_is(sink r: Result[PrivateSlice, TeeError], want: TeeError) -> boo
     }
 }
 
-fn scenario_8() -> bool eff [Ffi[Crypto]] {
+fn scenario_8() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut ap = match aperture_new(1, 32) {
         Option::Some(a) => a,
         Option::None => return false,
@@ -456,7 +450,7 @@ fn scenario_8() -> bool eff [Ffi[Crypto]] {
         Option::Some(r) => r,
         Option::None => return false,
     };
-    let g = must_grant(inout ap, 0, inout ok);
+    let g = must_grant(inout ap, 0);
     let m11 = match snapshot_from_host_bounce(in ap, in g, host_val(5), inout region) {
         Result::Ok(s) => {
             let copied = private_bytes(in region, s);
@@ -655,7 +649,7 @@ fn bytes_of(len: u64, first: u8) -> ChunkSeq[u8] {
     o
 }
 
-fn scenario_10() -> bool eff [Ffi[Crypto]] {
+fn scenario_10() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut ap = match aperture_new(1, SLOT_CAP) {
         Option::Some(a) => a,
         Option::None => return false,
@@ -663,7 +657,7 @@ fn scenario_10() -> bool eff [Ffi[Crypto]] {
     let mut ok = true;
     let stale = bytes_of(SLOT_CAP, 200);
     host_write(in ap, 0, 0, in stale.as_slice());
-    let g = must_grant(inout ap, 0, inout ok);
+    let g = must_grant(inout ap, 0);
     let header = bytes_of(HEADER_LEN, 1);
     let body = bytes_of(10, 100);
     let sealed = ciphertext_from_vault_sealed(in header.as_slice(), in body.as_slice());
@@ -693,7 +687,7 @@ fn scenario_10() -> bool eff [Ffi[Crypto]] {
     }
     ok = same(in seen.as_slice(), in want.as_slice()) && ok;
     // A frame larger than the slot comes back with its grant.
-    let g = must_grant(inout ap, 0, inout ok);
+    let g = must_grant(inout ap, 0);
     let long = bytes_of(SLOT_CAP, 7);
     let too_big = ciphertext_from_vault_sealed(in header.as_slice(), in long.as_slice());
     let m13 = match too_big {
@@ -746,7 +740,7 @@ fn scenario_11() -> bool eff [Ffi[Crypto]] {
         && all_zero(in region.bytes.as_slice())
 }
 
-fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {
+fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[StdProcess]] {
     let passed = if n == 1 {
         scenario_1()
     } else if n == 2 {
@@ -810,7 +804,7 @@ fn wanted(n: u64) -> u64 {
     found
 }
 
-pub fn main() -> u64 eff [Ffi[Crypto]] {
+pub fn main() -> u64 eff [Ffi[Crypto], Ffi[StdProcess]] {
     for n in 1..(SCENARIOS +% 1) {
         if scenario(n) != wanted(n) {
             return EXIT_MISMATCH;

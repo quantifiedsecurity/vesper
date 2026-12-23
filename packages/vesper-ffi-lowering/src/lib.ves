@@ -97,6 +97,9 @@ pub const P_PINNED: u8 = 6;
 pub const P_CSTR_LIST: u8 = 7;
 // `nocapture in s: CWStr`: NUL-terminated UTF-16 string in `Slice[u16]`.
 pub const P_CWSTR: u8 = 8;
+// `nocapture in buf: CData[T]`: the address of a `Slice[T]`, without its
+// length.
+pub const P_SLICE_DATA: u8 = 9;
 
 // Accesses: `Access` (in, inout), `PointerAccess` (in, out, inout) and
 // `HandleAccess` (in, inout, sink) share these codes.
@@ -1142,6 +1145,11 @@ fn read_param(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -
         let (access_start, access_end) = reader.field(in bytes);
         param.access = access_code(in bytes, access_start, access_end);
         param.elem_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
+    } else if field_is(in bytes, tag_start, tag_end, in "nocapture-slice-data") {
+        param.tag = P_SLICE_DATA;
+        let (access_start, access_end) = reader.field(in bytes);
+        param.access = access_code(in bytes, access_start, access_end);
+        param.elem_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
     } else if field_is(in bytes, tag_start, tag_end, in "nocapture-slice/2") {
         param.tag = P_SLICE;
         let (access_start, access_end) = reader.field(in bytes);
@@ -1915,7 +1923,7 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             } else {
                 PASS_INOUT
             };
-        } else if param.tag == P_SLICE {
+        } else if param.tag == P_SLICE || param.tag == P_SLICE_DATA {
             shape_param.pass = if param.access == A_IN {
                 PASS_IN
             } else {
@@ -1928,7 +1936,8 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             shape_param.slice = true;
             shape_param.ty = elem_ty;
             shape_param.nullable = param.nullable;
-            shape_param.in_place = in_place_element(param);
+            // An address is taken in place whatever the integer element.
+            shape_param.in_place = param.tag == P_SLICE_DATA || in_place_element(param);
         } else if param.tag == P_HANDLE {
             shape_param.pass = handle_pass(param.access);
             shape_param.ty = state.ty_name(param.type_name);
@@ -3153,6 +3162,9 @@ pub const BODY_WIRE_STRUCT: u64 = 3;
 // callback's key (`callback_key`), and the callback's C signature follows
 // the call's other tail words (`callback_words`).
 pub const BODY_PARAM_FUNCTION: u64 = 16;
+// The address of a slice (`P_SLICE_DATA`): the tables of `BODY_PARAM_SLICE`,
+// one C argument.
+pub const BODY_PARAM_SLICE_DATA: u64 = 18;
 // Or-ed into a callback signature word of a float: the width is below it.
 pub const BODY_CARRIER_FLOAT: u64 = 65536;
 // A callback signature's result flag: nothing returned, or a value (then
@@ -3748,8 +3760,14 @@ pub fn body_call(
         } else if p.tag == P_HANDLE {
             words.push(BODY_PARAM_PINNED);
             words.push(0);
-        } else if p.tag == P_SLICE {
-            words.push(BODY_PARAM_SLICE);
+        } else if p.tag == P_SLICE || p.tag == P_SLICE_DATA {
+            words.push(
+                if p.tag == P_SLICE {
+                    BODY_PARAM_SLICE
+                } else {
+                    BODY_PARAM_SLICE_DATA
+                }
+            );
             words.push(element_bytes(in state, lib, p));
             // How a tuple (or an `Option` of one) is marshalled by element.
             let wire = if p.elem_is_struct {
@@ -4019,6 +4037,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             || form == BODY_PARAM_OPTION_POINTER
             || form == BODY_PARAM_STRUCT_POINTER
             || form == BODY_PARAM_PACKED_U32
+            || form == BODY_PARAM_SLICE_DATA
         {
             key.push(BITS_64);
         } else {

@@ -10,6 +10,7 @@ use @vesper/ast::{
     GHOST_INDEX_EXPR_NAME,
     GHOST_LET_OPERATOR,
     GHOST_MEASURE_TYPE_NAME,
+    GHOST_TEST_NAME,
     GHOST_TYPE_NAME,
     MODE_SPEC_TYPE_NAME,
     TYPE_NAMED,
@@ -50,6 +51,103 @@ pub const OWNED: u64 = 2048;
 pub const RESTRICTED: u64 = MODE_PINNED_BIT | MODE_CONTENDED_BIT | MODE_LIFO_BIT;
 pub const UNSEALABLE: u64 = MODE_LIFO_BIT | MODE_CONTENDED_BIT | EXTERNAL | ERASED;
 pub const USAGE: u64 = MODE_COPY_BIT | MODE_AFFINE_BIT | MODE_LINEAR_BIT;
+pub const ALL_AXIS_MASK: u64 = USAGE | RESTRICTED;
+const MAX_BEKIC_STEPS: u64 = 16;
+
+// Lock-free skew-semiring usage grades (manuscript §3.1).
+// Separates exact-once `One` from `Zero` so multi-shot scaling never weakens
+// `linear` obligations into `affine` via Fitch-style context locks.
+pub copy enum SkewUsage {
+    SkewZero,
+    SkewOne,
+    SkewAffine,
+    SkewMany,
+    SkewBottom,
+}
+
+// Invocation multiplicity of a higher-order computation or `@0` presence boundary.
+pub copy enum InvocationMult {
+    MultErasedZero,
+    MultOnce,
+    MultMany,
+}
+
+// Covariant usage sub-moding `available <= expected` without `One <= Zero`.
+pub fn skew_subusage(available: SkewUsage, expected: SkewUsage) -> bool {
+    match (available, expected) {
+        (SkewUsage::SkewZero, SkewUsage::SkewZero)
+        | (SkewUsage::SkewMany, SkewUsage::SkewMany)
+        | (SkewUsage::SkewMany, SkewUsage::SkewAffine)
+        | (SkewUsage::SkewMany, SkewUsage::SkewOne)
+        | (SkewUsage::SkewAffine, SkewUsage::SkewAffine)
+        | (SkewUsage::SkewAffine, SkewUsage::SkewOne)
+        | (SkewUsage::SkewOne, SkewUsage::SkewOne) => true,
+        _ => false,
+    }
+}
+
+// Bidirectional skew-semiring capture scaling across a closure boundary.
+// `@0` (`ErasedZero`) absorbs `Bottom` (`0 * bot = 0`) because ghost bindings
+// erase before code emission; `Many` admits non-`copy` captures only when lent
+// as stationary second-class projections (`[T-LentAbs]`).
+pub fn skew_scale_capture(
+    call_mult: InvocationMult,
+    cap_usage: SkewUsage,
+    is_stationary_loan: bool,
+) -> SkewUsage {
+    match call_mult {
+        InvocationMult::MultErasedZero => SkewUsage::SkewZero,
+        InvocationMult::MultOnce => cap_usage,
+        InvocationMult::MultMany => match cap_usage {
+            SkewUsage::SkewZero => SkewUsage::SkewZero,
+            SkewUsage::SkewMany => SkewUsage::SkewMany,
+            SkewUsage::SkewAffine | SkewUsage::SkewOne => {
+                if is_stationary_loan {
+                    SkewUsage::SkewMany
+                } else {
+                    SkewUsage::SkewBottom
+                }
+            },
+            SkewUsage::SkewBottom => SkewUsage::SkewBottom,
+        },
+    }
+}
+
+// Join-linear monotone lattice evaluation for polymorphic container mode crossing (§3.2):
+// `f(alpha_0..alpha_n) = decl_floor | join_i (field_atten[i] & alpha_i)`.
+pub fn eval_join_linear_mode(
+    decl_floor: u64,
+    in field_atten: Slice[u64],
+    in arg_modes: Slice[u64],
+) -> u64 {
+    let mut acc = decl_floor & ALL_AXIS_MASK;
+    let count = if field_atten.len() < arg_modes.len() {
+        field_atten.len()
+    } else {
+        arg_modes.len()
+    };
+    for i in 0..count {
+        let atten = field_atten.try_get(i).unwrap_or(0) & ALL_AXIS_MASK;
+        let arg = arg_modes.try_get(i).unwrap_or(0) & ALL_AXIS_MASK;
+        acc = acc | (atten & arg);
+    }
+    acc
+}
+
+// Bekic least fixed point for a recursive container `X = decl_floor | (rec_atten & X) | ext_mode`
+// over the finite 4-axis Bi-Heyting product algebra.
+pub fn bekic_mode_lfp(decl_floor: u64, rec_atten: u64, ext_mode: u64) -> u64 {
+    let mut current = (decl_floor | ext_mode) & ALL_AXIS_MASK;
+    let mask_rec = rec_atten & ALL_AXIS_MASK;
+    for _ in 0..MAX_BEKIC_STEPS {
+        let next = ((decl_floor | ext_mode) & ALL_AXIS_MASK) | (mask_rec & current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    current
+}
 
 pub fn symbol(in a: Ast, in text: Str) -> u32 {
     match a.names.lookup(in text) {
@@ -125,6 +223,31 @@ pub fn has_ghost(in a: Ast) -> bool {
         || has_marker(in a, GHOST_EXPR_OPERATOR, EX_UNARY)
 }
 
+// Whether `a` has a `test` block function with ghost code.
+pub fn has_ghost_test(in a: Ast) -> bool {
+    names_type(in a, GHOST_TEST_NAME)
+}
+
+// Whether function `name` is a `test` block function with ghost code.
+pub fn is_ghost_test(in a: Ast, name: u32) -> bool {
+    let marker = symbol(in a, GHOST_TEST_NAME);
+    if marker == none() {
+        return false;
+    }
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+            if b.owner == name {
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(b.trait_ref)) {
+                    if r.name == marker {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn needs_capsule(in a: Ast) -> bool {
     names_type(in a, CAPSULE) || has_marker(in a, SEAL, EX_NAME) || has_marker(in a, OPEN, EX_NAME)
 }
@@ -189,5 +312,49 @@ pub fn annotation(in a: Ast, t: u32) -> u64 {
         Wrapper::Modes =>
             mask(in a, list_at(in a, ty.b, 1)) | annotation(in a, list_at(in a, ty.b, 0)),
         Wrapper::Ghost => annotation(in a, list_at(in a, ty.b, 0)) | ERASED,
+    }
+}
+
+test {
+    fn test_skew_semiring_preserves_exact_once_linearity() -> bool {
+        let linear_not_weakened = !skew_subusage(SkewUsage::SkewOne, SkewUsage::SkewZero)
+            && !skew_subusage(SkewUsage::SkewOne, SkewUsage::SkewAffine)
+            && skew_subusage(SkewUsage::SkewMany, SkewUsage::SkewOne)
+            && skew_subusage(SkewUsage::SkewAffine, SkewUsage::SkewOne);
+        let owned_multi_rejected = skew_scale_capture(
+            InvocationMult::MultMany,
+            SkewUsage::SkewOne,
+            false,
+        )
+            == SkewUsage::SkewBottom;
+        let lent_stationary_admitted = skew_scale_capture(
+            InvocationMult::MultMany,
+            SkewUsage::SkewOne,
+            true,
+        )
+            == SkewUsage::SkewMany;
+        let ghost_absorbs_bottom = skew_scale_capture(
+            InvocationMult::MultErasedZero,
+            SkewUsage::SkewBottom,
+            false,
+        )
+            == SkewUsage::SkewZero;
+        linear_not_weakened
+            && owned_multi_rejected
+            && lent_stationary_admitted
+            && ghost_absorbs_bottom
+    }
+
+    fn test_join_linear_mode_crossing_and_bekic_lfp() -> bool {
+        let mut atten = ChunkSeq::new[u64]();
+        atten.push(ALL_AXIS_MASK);
+        atten.push(0);
+        let mut args = ChunkSeq::new[u64]();
+        args.push(MODE_LINEAR_BIT | MODE_CONTENDED_BIT);
+        args.push(MODE_LIFO_BIT);
+        let crossed = eval_join_linear_mode(0, in atten.as_slice(), in args.as_slice());
+        let lfp = bekic_mode_lfp(MODE_AFFINE_BIT, ALL_AXIS_MASK, MODE_PINNED_BIT);
+        crossed == (MODE_LINEAR_BIT | MODE_CONTENDED_BIT)
+            && lfp == (MODE_AFFINE_BIT | MODE_PINNED_BIT)
     }
 }

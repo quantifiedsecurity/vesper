@@ -1,0 +1,143 @@
+//! Handler clauses over handled bodies that hold sequences: a body left by a
+//! clause that returns without resuming gives its sequences back, and a resumed
+//! body gives them back itself, once. The exit status is the number of the
+//! first case that fails, or 0.
+
+effect Tick {
+    fn tick(x: u64) -> u64;
+}
+
+enum Odd {
+    Value,
+}
+
+const ELEMENTS: u64 = 3;
+const RESUME_BELOW: u64 = 5;
+const STOPPED: u64 = 9;
+
+const ABANDONED_CASE: i32 = 1;
+const RESUMED_BRANCH_CASE: i32 = 2;
+const ABANDONED_BRANCH_CASE: i32 = 3;
+const WORK_AFTER_RESUME_CASE: i32 = 4;
+const ABANDONED_AFTER_RESUME_CASE: i32 = 5;
+const FAILED_AFTER_RESUME_CASE: i32 = 6;
+
+fn sequence(n: u64) -> ChunkSeq[u64] {
+    let mut s = ChunkSeq::new[u64]();
+    for i in 0..n {
+        s.push(i);
+    }
+    s
+}
+
+fn inner(x: u64) -> u64 eff [Tick] {
+    let held = sequence(ELEMENTS);
+    let answer = Tick::tick(x);
+    answer +% held.len()
+}
+
+fn outer(x: u64) -> u64 eff [Tick] {
+    let held = sequence(ELEMENTS);
+    let answer = inner(x);
+    answer +% held.len()
+}
+
+fn abandoned(x: u64) -> u64 {
+    handle Tick in {
+        outer(x)
+    } with {
+        return value => value,
+        tick(_asked, resume) => STOPPED,
+    }
+}
+
+fn resumed_below(x: u64) -> u64 {
+    handle Tick in {
+        outer(x)
+    } with {
+        return value => value,
+        tick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn worked_after_resume(x: u64) -> u64 {
+    handle Tick in {
+        outer(x)
+    } with {
+        return value => value,
+        tick(asked, resume) => {
+            let value = resume(asked);
+            value *% 2
+        },
+    }
+}
+
+fn abandoned_after_resume() -> u64 {
+    handle Tick in {
+        let first = outer(1);
+        let second = outer(RESUME_BELOW);
+        first +% second
+    } with {
+        return value => value,
+        tick(asked, resume) => {
+            let value = if asked < RESUME_BELOW {
+                resume(asked)
+            } else {
+                STOPPED
+            };
+            value *% 2
+        },
+    }
+}
+
+// The clause leaves by a failure once the body it resumed has finished, and so
+// has given its sequences back.
+fn failed_after_resume(x: u64) -> u64 eff [Fail[Odd]] {
+    handle Tick in {
+        outer(x)
+    } with {
+        return value => value,
+        tick(asked, resume) => {
+            let value = resume(asked);
+            if value != 0 {
+                Fail::raise(Odd::Value);
+            }
+            value
+        },
+    }
+}
+
+fn caught_after_resume(x: u64) -> u64 {
+    handle Fail[Odd] in {
+        failed_after_resume(x)
+    } with {
+        return value => value,
+        raise(_, _) => STOPPED,
+    }
+}
+
+fn main() -> i32 {
+    if abandoned(1) != STOPPED {
+        return ABANDONED_CASE;
+    }
+    if resumed_below(1) != 1 +% ELEMENTS +% ELEMENTS {
+        return RESUMED_BRANCH_CASE;
+    }
+    if resumed_below(RESUME_BELOW) != STOPPED {
+        return ABANDONED_BRANCH_CASE;
+    }
+    if worked_after_resume(1) != (1 +% ELEMENTS +% ELEMENTS) *% 2 {
+        return WORK_AFTER_RESUME_CASE;
+    }
+    if abandoned_after_resume() != STOPPED *% 4 {
+        return ABANDONED_AFTER_RESUME_CASE;
+    }
+    if caught_after_resume(1) != STOPPED {
+        return FAILED_AFTER_RESUME_CASE;
+    }
+    0
+}

@@ -1,0 +1,112 @@
+// @vesper/host-process on macOS AArch64. A buffer is the address of memory the
+// caller lays out.
+use @vesper/wasmtime::{allocate, release, word_at, write_word};
+
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 6;
+// `struct timespec`: the seconds, then the nanoseconds.
+const TIMESPEC_BYTES: u64 = 16;
+const TIMESPEC_NANOS: u64 = 8;
+const NANOS_PER_SECOND: u64 = 1000000000;
+const NANOS_PER_MILLI: u64 = 1000000;
+const MILLIS_PER_SECOND: u64 = 1000;
+const WORD: u64 = 8;
+const STDOUT_FILE: i32 = 1;
+const STDERR_FILE: i32 = 2;
+// What a failed C call answers, -1.
+const C_FAILURE: u64 = 18446744073709551615;
+// The `errno` of a call a signal interrupted, and the bits of `errno`.
+const INTERRUPTED: u64 = 4;
+const ERRNO_MASK: u64 = 4294967295;
+// The most bytes one `getentropy` gives.
+const MOST_ENTROPY: u64 = 256;
+const SIGPIPE: i32 = 13;
+const SIG_IGN: u64 = 1;
+
+fn error_number() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    word_at(HostProcess::errno_location()) & ERRNO_MASK
+}
+
+// Makes a write to a pipe nobody reads fail, where it would end the process.
+pub fn ignore_broken_pipe() eff [Ffi[HostProcess]] {
+    let previous = HostProcess::signal(SIGPIPE, SIG_IGN);
+}
+
+// The reading of `clock` in nanoseconds, 0 when it cannot be read.
+fn read_clock(clock: i32) -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    let time = allocate(TIMESPEC_BYTES, WORD);
+    if time == 0 {
+        return 0;
+    }
+    let read = HostProcess::clock_gettime(clock, time);
+    let seconds = word_at(time);
+    let nanos = word_at(time +% TIMESPEC_NANOS);
+    release(time);
+    if read != 0 {
+        return 0;
+    }
+    seconds *% NANOS_PER_SECOND +% nanos
+}
+
+// Nanoseconds since the Unix epoch, 0 when the clock cannot be read.
+pub fn wall_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    read_clock(CLOCK_REALTIME)
+}
+
+// Nanoseconds of a clock that only runs forward, from a point of its own.
+pub fn monotonic_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    read_clock(CLOCK_MONOTONIC)
+}
+
+// Waits `millis` milliseconds, however often a signal interrupts it.
+pub fn sleep_ms(millis: u64) eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    let time = allocate(TIMESPEC_BYTES, WORD);
+    if time == 0 {
+        return;
+    }
+    write_word(time, millis / MILLIS_PER_SECOND);
+    write_word(time +% TIMESPEC_NANOS, (millis % MILLIS_PER_SECOND) *% NANOS_PER_MILLI);
+    // What is left of an interrupted wait is written over the request.
+    while HostProcess::nanosleep(time, time) != 0 {
+        if error_number() != INTERRUPTED {
+            break;
+        }
+    }
+    release(time);
+}
+
+// Fills the `count` bytes at `buffer` from the system's generator. False when it
+// gives none.
+pub fn secure_random(buffer: u64, count: u64) -> bool eff [Ffi[HostProcess]] {
+    let mut done: u64 = 0;
+    while done < count {
+        let left = count -% done;
+        let part = if left < MOST_ENTROPY {
+            left
+        } else {
+            MOST_ENTROPY
+        };
+        if HostProcess::getentropy(buffer +% done, part) != 0 {
+            return false;
+        }
+        done = done +% part;
+    }
+    true
+}
+
+// Writes the `count` bytes at `buffer` to standard error, or to standard output.
+// False when they cannot all be written.
+pub fn write_standard(error: bool, buffer: u64, count: u64) -> bool
+    eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    let file = if error { STDERR_FILE } else { STDOUT_FILE };
+    let mut done: u64 = 0;
+    while done < count {
+        let written = HostProcess::write(file, buffer +% done, count -% done);
+        if written != C_FAILURE {
+            done = done +% written;
+        } else if error_number() != INTERRUPTED {
+            return false;
+        }
+    }
+    true
+}

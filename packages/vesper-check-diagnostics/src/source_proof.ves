@@ -9,6 +9,7 @@
 // guarded by the arm's reach literal. Anything the pass cannot model sets
 // `declined`, and the caller falls back to the enumerating verifier.
 use @vesper/ast::{
+    ALIAS_PACKED,
     Ast,
     ExprNode,
     FnNode,
@@ -68,6 +69,18 @@ use @vesper/ast::generators::{
     STMT_LET,
 };
 use @vesper/ast::lower::fold_integer_suffix_kind;
+use @vesper/ast::refined_values::{
+    AND,
+    AT_LEAST,
+    AT_MOST,
+    DISTINCT,
+    EQUAL,
+    GREATER,
+    LESS,
+    MINUS,
+    NOT,
+    OR,
+};
 use @vesper/check-collect::word32;
 use @vesper/check-collect::codes::I_FN;
 use @vesper/check-data::names::{
@@ -77,6 +90,7 @@ use @vesper/check-data::names::{
     SEQUENCE_IS_EMPTY,
 };
 use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::PACKED_OPTION_ARGS;
 use @vesper/sundance::terms::{
     Context,
     DEFAULT_INPUT_BITS,
@@ -121,17 +135,7 @@ const SET: Str = "=";
 const WRAP_ADD: Str = "wrapping_add";
 const WRAP_SUB: Str = "wrapping_sub";
 const WRAP_MUL: Str = "wrapping_mul";
-pub const NOT: Str = "!";
 const COMPLEMENT: Str = "~";
-pub const MINUS: Str = "-";
-pub const AND: Str = "&&";
-pub const OR: Str = "||";
-pub const EQUAL: Str = "==";
-pub const DISTINCT: Str = "!=";
-pub const LESS: Str = "<";
-pub const AT_MOST: Str = "<=";
-pub const GREATER: Str = ">";
-pub const AT_LEAST: Str = ">=";
 const ADD: Str = "+";
 const SUB: Str = "-";
 const MUL: Str = "*";
@@ -591,15 +595,79 @@ fn sequence_element(in a: Ast, ty: u32) -> u32 {
     none()
 }
 
-// Whether a sequence of `element` is modelled: a scalar or an enum the proof models. An element
-// with a predicate of its own is not, since a write of the plain type would not owe it.
+// Whether a sequence of `element` is modelled: a scalar, an enum or a struct the proof models,
+// or a packed `Option`. An element with a predicate of its own is not, since a write of the plain
+// type would not owe it. A struct and a packed `Option` are types of their own, so every value of
+// one owed its predicate where it was built.
 fn sequence_modelled(in a: Ast, element: u32, depth: u64) -> bool {
     if depth >= PRODUCT_DEPTH || refined_type(in a, element) {
         return false;
     }
+    if packed_option(in a, element) {
+        return true;
+    }
     let plain = base(in a, resolve(in a, element));
+    let node = type_at(in a, plain);
     typed(spelled_shape(in a, type_name(in a, plain)))
         || enum_of_type_at(in a, plain, depth).is_some()
+        || (node.kind == TYPE_NAMED
+            && find_struct(in a, node.a).is_some()
+            && type_shape_at(in a, element, depth +% 1).kind == V_PRODUCT)
+}
+
+// Whether `ty` is `Option` of a `@sentinel_packed` alias, whether or not the aliases are expanded:
+// `check` proves the expanded module, and a package build proves the module as written.
+fn packed_option(in a: Ast, ty: u32) -> bool {
+    let plain = base(in a, resolve(in a, ty));
+    let node = type_at(in a, plain);
+    if node.kind != TYPE_NAMED || !named(in a, node.a, in OPTION_NAME) {
+        return false;
+    }
+    let args = list_len(in a, node.b);
+    if args == widen_u64(PACKED_OPTION_ARGS) {
+        return refined_type(in a, list_at(in a, node.b, 0));
+    }
+    args == 1 && names_packed_alias(in a, list_at(in a, node.b, 0))
+}
+
+// Whether `ty` names a `@sentinel_packed` alias, directly or through aliases
+// without parameters. Such a use keeps the name: the lowering marks an
+// `Option` of it by that name.
+pub fn names_packed_alias(in a: Ast, ty: u32) -> bool {
+    let mut current = ty;
+    for _ in 0..a.type_aliases.len() {
+        let node = type_at(in a, current);
+        if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+            return false;
+        }
+        let mut next = current;
+        for i in 0..a.type_aliases.len() {
+            if let Option::Some(alias) = a.type_aliases.at(i) {
+                if alias.name == node.a && list_len(in a, alias.params) == 0 {
+                    if alias.niche == ALIAS_PACKED {
+                        return true;
+                    }
+                    next = alias.ty;
+                }
+            }
+        }
+        if next == current {
+            return false;
+        }
+        current = next;
+    }
+    false
+}
+
+// Whether `ty` is a sequence of packed `Option`s, whose payload predicate every write owes.
+fn refined_sequence(in a: Ast, ty: u32) -> bool {
+    let element = sequence_element(in a, base(in a, resolve(in a, ty)));
+    element != none() && packed_option(in a, element)
+}
+
+// Whether a field of type `ty` holds a predicate the proof owes.
+fn refined_field(in a: Ast, ty: u32) -> bool {
+    refined_type(in a, ty) || refined_option(in a, ty) || refined_sequence(in a, ty)
 }
 
 // A single-variant struct without generics: the only user type with a
@@ -886,13 +954,18 @@ fn unit_type(in a: Ast, ty: u32) -> bool {
     node.kind == TYPE_TUPLE && list_len(in a, node.a) == 0
 }
 
+// Whether an `Option` type has its one argument, or the two of a packed one.
+fn option_args(count: u64) -> bool {
+    count == 1 || count == widen_u64(PACKED_OPTION_ARGS)
+}
+
 // The payload type of an `Option[T]` type, none for any other type.
 pub fn option_payload(in a: Ast, ty: u32) -> u32 {
     let plain = base(in a, resolve(in a, ty));
     let node = type_at(in a, plain);
     if node.kind == TYPE_NAMED
         && named(in a, node.a, in OPTION_NAME)
-        && list_len(in a, node.b) == 1
+        && option_args(list_len(in a, node.b))
     {
         return list_at(in a, node.b, 0);
     }
@@ -1935,6 +2008,36 @@ fn evaluate(
 
 // `None`: no value, with a placeholder payload that settles to the type's width. A unit
 // variant of a modelled enum is the same kind of value.
+// An integer constant read by name, as its value. Another constant declines.
+fn constant_value(in a: Ast, inout p.{ctx, wires}: Prover, name: u32) -> Val {
+    for i in 0..a.constants.len() {
+        if let Option::Some(constant) = a.constants.try_get(i) {
+            if constant.name != name {
+                continue;
+            }
+            if constant.literal == none() || lit_at(in a, constant.literal).kind != LIT_INT {
+                return unknown();
+            }
+            let declared = type_shape(in a, constant.ty);
+            if !typed(declared) {
+                return unknown();
+            }
+            let spelled = ExprNode {
+                kind: EX_LITERAL,
+                start: constant.start,
+                end: constant.end,
+                a: constant.literal,
+                b: none(),
+                c: none(),
+                d: none(),
+                e: none(),
+            };
+            return fit(inout p, literal_value(in a, spelled), declared);
+        }
+    }
+    unknown()
+}
+
 fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
     if !is_none_name(in a, e.a) {
         return match enum_constructor(in a, e.a) {
@@ -1942,7 +2045,7 @@ fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
                 let built = enum_value(in a, inout p, e, c);
                 known_value(in a, inout p, built, c)
             },
-            Option::None => unknown(),
+            Option::None => constant_value(in a, inout p, e.a),
         };
     }
     let tag = match term_of_bool(inout p, false) {
@@ -4550,10 +4653,7 @@ fn refined_fields(in a: Ast, written: u32, depth: u64) -> bool {
     }
     for i in 0..element_count(in a, ty) {
         let field = element_type(in a, ty, i);
-        if refined_type(in a, field)
-            || refined_option(in a, field)
-            || refined_fields(in a, field, depth +% 1)
-        {
+        if refined_field(in a, field) || refined_fields(in a, field, depth +% 1) {
             return true;
         }
     }
@@ -4572,11 +4672,40 @@ fn struct_refines_fields(in a: Ast, name: u32) -> bool {
     };
     for i in 0..list_len(in a, variant.fields) {
         let field = field_at(in a, variant, i).ty;
-        if refined_type(in a, field) || refined_option(in a, field) {
+        if refined_field(in a, field) {
             return true;
         }
     }
     false
+}
+
+// Whether `ty` is a struct whose only predicates are on packed `Option`s and on tables of them.
+// A packed `Option` is a type of its own, so a value of the struct owes nothing where it is read:
+// a function needs a proof only where it builds or writes one, which `writes_refined_field` and
+// the struct literals find.
+fn packed_fields_only(in a: Ast, written: u32, depth: u64) -> bool {
+    let ty = base(in a, resolve(in a, written));
+    let node = type_at(in a, ty);
+    if depth >= PRODUCT_DEPTH
+        || node.kind != TYPE_NAMED
+        || list_len(in a, node.b) != 0
+        || find_struct(in a, node.a).is_none()
+        || !product_struct(in a, ty)
+    {
+        return false;
+    }
+    for i in 0..element_count(in a, ty) {
+        let field = element_type(in a, ty, i);
+        let owed = if refined_field(in a, field) {
+            !packed_option(in a, field) && !refined_sequence(in a, field)
+        } else {
+            refined_fields(in a, field, depth +% 1) && !packed_fields_only(in a, field, depth +% 1)
+        };
+        if owed {
+            return false;
+        }
+    }
+    true
 }
 
 // Whether an enum has a field with a predicate.
@@ -4589,7 +4718,7 @@ fn enum_refines_fields(in a: Ast, info: EnumInfo) -> bool {
         for f in 0..enum_arity(in a, adt, v) {
             if let Option::Some(field) = enum_field(in a, adt, v, f) {
                 let held = enum_field_ty(in a, info, field.ty);
-                if refined_type(in a, held) || refined_option(in a, held) {
+                if refined_field(in a, held) {
                     return true;
                 }
             }
@@ -5046,6 +5175,14 @@ fn block_value(
         let pat = pat_at(in a, stmt.pat);
         if pat.kind == PAT_TUPLE {
             if !bind_tuple(in a, inout p, inout fr, in entry, stmt, pat, depth) {
+                return unknown();
+            }
+            continue;
+        }
+        // `let _ = e;` runs `e`, which owes what it owes, and binds nothing.
+        if pat.kind == PAT_WILD && type_at(in a, stmt.ty).kind == INFERRED_TYPE {
+            let _ = evaluate(in a, inout p, inout fr, in entry, stmt.value, unknown_shape(), depth);
+            if p.declined {
                 return unknown();
             }
             continue;
@@ -6371,7 +6508,19 @@ fn sequence_store(
     };
     let want = type_shape(in a, element);
     let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, want, depth);
-    !p.declined && settle(in a, inout p, value, element, 0).kind != V_UNKNOWN
+    if p.declined {
+        return false;
+    }
+    let settled = settle(in a, inout p, value, element, 0);
+    if settled.kind == V_UNKNOWN {
+        return false;
+    }
+    if !refined_option(in a, element) {
+        return true;
+    }
+    let site = expr_at(in a, arg.expr);
+    let no_names = ChunkSeq::new[Local]();
+    check_option(in a, inout p, fr.reach, settled, element, in no_names, site.start, site.end)
 }
 
 // `ChunkSeq::new` or `with_capacity`: the element is the call's type argument, or the type of
@@ -6439,6 +6588,12 @@ fn sequence_method(
         if present.kind == V_UNKNOWN
             || item.kind == V_UNKNOWN
             || !assume_fields(in a, inout p, fr.reach, item, element, 0)
+        {
+            return unknown();
+        }
+        let no_names = ChunkSeq::new[Local]();
+        if refined_option(in a, element)
+            && !assume_option(in a, inout p, fr.reach, item, element, in no_names)
         {
             return unknown();
         }
@@ -6624,7 +6779,10 @@ fn apply_function(
         let s = type_shape(in a, before(in a, pm.ty));
         if !supported(s)
             || pm.pass != arg.pass
-            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Out)
+            || (pm.pass != TyPass::In
+                && pm.pass != TyPass::Inout
+                && pm.pass != TyPass::Out
+                && pm.pass != TyPass::Sink)
             || (pm.pass == TyPass::Inout && refined_update(in a, pm.ty))
         {
             return unknown();
@@ -7490,9 +7648,8 @@ pub fn refined_type(in a: Ast, ty: u32) -> bool {
 }
 
 fn refined_signature(in a: Ast, f: FnNode) -> bool {
-    if refined_type(in a, f.result)
-        || refined_option(in a, f.result)
-        || refined_fields(in a, f.result, 0)
+    if refined_field(in a, f.result)
+        || (refined_fields(in a, f.result, 0) && !packed_fields_only(in a, f.result, 0))
     {
         return true;
     }
@@ -7500,10 +7657,10 @@ fn refined_signature(in a: Ast, f: FnNode) -> bool {
         if let Option::Some(pm) = a.params.get(
             idx_from_raw[ParamNode](list_at(in a, f.params, i))
         ) {
-            if refined_type(in a, pm.ty)
-                || refined_option(in a, pm.ty)
-                || refined_fields(in a, before(in a, pm.ty), 0)
+            if refined_field(in a, pm.ty)
+                || refined_field(in a, before(in a, pm.ty))
                 || before(in a, pm.ty) != pm.ty
+                || (refined_fields(in a, pm.ty, 0) && !packed_fields_only(in a, pm.ty, 0))
             {
                 return true;
             }
@@ -7553,7 +7710,7 @@ fn within(f: FnNode, start: u32, end: u32) -> bool {
 fn module_refines_fields(in a: Ast) -> bool {
     for i in 0..a.fields.len() {
         if let Option::Some(f) = a.fields.at(i) {
-            if refined_type(in a, f.ty) || refined_option(in a, f.ty) {
+            if refined_field(in a, f.ty) {
                 return true;
             }
         }
@@ -7575,7 +7732,7 @@ fn declares_refined_fields(in a: Ast, name: u32) -> bool {
                 {
                     for k in 0..list_len(in a, variant.fields) {
                         let field = field_at(in a, variant, k).ty;
-                        if refined_type(in a, field) || refined_option(in a, field) {
+                        if refined_field(in a, field) {
                             return true;
                         }
                     }
@@ -7591,7 +7748,7 @@ fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
     let mut labels = ChunkSeq::new[u32]();
     for i in 0..a.fields.len() {
         if let Option::Some(f) = a.fields.at(i) {
-            if refined_type(in a, f.ty) || refined_option(in a, f.ty) {
+            if refined_field(in a, f.ty) {
                 labels.push(f.name);
             }
         }
@@ -7618,6 +7775,14 @@ fn place_through(in a: Ast, id: u32, in labels: Slice[u32]) -> bool {
         }
     }
     true
+}
+
+// Whether a method only reads its receiver: the reads a sequence has. A method of the same name
+// on a struct writes through that struct's own field labels, where it is found.
+fn reads_receiver(in a: Ast, method: u32) -> bool {
+    named(in a, method, in SEQ_TRY_GET)
+        || named(in a, method, in SEQ_LEN)
+        || named(in a, method, in SEQUENCE_IS_EMPTY)
 }
 
 // Whether `f` could change a refined field of a struct that already exists:
@@ -7656,7 +7821,10 @@ fn writes_refined_field(in a: Ast, f: FnNode) -> bool {
             continue;
         }
         let callee = expr_at(in a, e.a);
-        if callee.kind == EX_FIELD && place_through(in a, callee.a, in labels) {
+        if callee.kind == EX_FIELD
+            && !reads_receiver(in a, callee.b)
+            && place_through(in a, callee.a, in labels)
+        {
             return true;
         }
         for j in 0..list_len(in a, e.c) {
@@ -7697,6 +7865,12 @@ fn relevant(in a: Ast, f: FnNode, injected: bool) -> bool {
         if e.kind != EX_CALL || !within(f, e.start, e.end) {
             continue;
         }
+        // `ChunkSeq::new[Option[Idx]]()` starts a table whose writes owe the predicate.
+        for j in 0..list_len(in a, e.b) {
+            if packed_option(in a, list_at(in a, e.b, j)) {
+                return true;
+            }
+        }
         let callee = expr_at(in a, e.a);
         if callee.kind != EX_NAME {
             continue;
@@ -7724,9 +7898,7 @@ fn relevant(in a: Ast, f: FnNode, injected: bool) -> bool {
     }
     for i in 0..a.stmts.len() {
         if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
-            if stmt.kind == STMT_LET
-                && (refined_type(in a, stmt.ty) || refined_option(in a, stmt.ty))
-            {
+            if stmt.kind == STMT_LET && refined_field(in a, stmt.ty) {
                 let site = expr_at(in a, stmt.value);
                 if within(f, site.start, site.end) {
                     return true;
@@ -7809,8 +7981,9 @@ fn verify_function(
             continue;
         }
         let s = type_shape(in a, before(in a, pm.ty));
+        // A `sink` parameter holds a value from outside, as an `in` one does.
         if !supported(s)
-            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
+            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Sink)
             || (pm.pass == TyPass::Inout && refined_update(in a, pm.ty))
         {
             return unsupported;
@@ -7982,12 +8155,17 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
     if node == none() {
         return;
     }
+    // Every write to a sequence of packed `Option`s owes the payload's predicate.
+    let element = sequence_element(in a, base(in a, node));
+    if element != none() && packed_option(in a, element) {
+        mark_read(in a, inout placed, element);
+    }
     // Only an `Option` spelled here: an alias use would mark the alias's
     // shared payload, which other uses (a struct field) read unproved.
     let plain = type_at(in a, base(in a, node));
     if plain.kind == TYPE_NAMED
         && named(in a, plain.a, in OPTION_NAME)
-        && list_len(in a, plain.b) == 1
+        && option_args(list_len(in a, plain.b))
     {
         mark_placed(inout placed, list_at(in a, plain.b, 0));
     }
@@ -8091,6 +8269,23 @@ pub fn refinements_placed(in a: Ast) -> bool {
         if let Option::Some(stmt) = a.stmts.at(i) {
             if stmt.kind == STMT_LET {
                 mark_read(in a, inout placed, stmt.ty);
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, e.a);
+        if callee.kind == EX_NAME
+            && (named(in a, callee.a, in SEQ_NEW) || named(in a, callee.a, in SEQ_WITH_CAPACITY))
+        {
+            for j in 0..list_len(in a, e.b) {
+                let element = list_at(in a, e.b, j);
+                if packed_option(in a, element) {
+                    mark_read(in a, inout placed, element);
+                }
             }
         }
     }

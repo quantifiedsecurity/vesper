@@ -16,7 +16,6 @@ pub mod device;
 pub mod durable;
 pub mod page;
 pub mod pool;
-pub mod store;
 pub mod vector;
 pub mod wal;
 
@@ -217,13 +216,6 @@ pub(crate) fn identifier(s: &str) -> Result<String> {
     Ok(s.to_ascii_lowercase())
 }
 
-/// One applied DDL statement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DdlChange {
-    Create(String, Vec<ColumnDef>),
-    Drop(String),
-}
-
 /// Ordered, private schema state. Migration replay is atomic and never performs I/O.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HermeticCatalog {
@@ -238,19 +230,7 @@ impl HermeticCatalog {
         &self.tables
     }
     pub fn apply_ddl(&mut self, sql: &str, limits: Limits) -> Result<()> {
-        self.apply_ddl_changes(sql, limits).map(drop)
-    }
-    /// `apply_ddl`, also returning each applied statement in order.
-    pub(crate) fn apply_ddl_changes(
-        &mut self,
-        sql: &str,
-        limits: Limits,
-    ) -> Result<Vec<DdlChange>> {
         port::apply_ddl(self, sql, limits)
-    }
-    /// Rebuilds a catalog persisted by the durable table store.
-    pub(crate) fn from_parts(tables: BTreeMap<String, Vec<ColumnDef>>, revision: u64) -> Self {
-        Self { tables, revision }
     }
     pub fn prepare(&self, sql: &str, params: &[ParamDef], limits: Limits) -> Result<PreparedQuery> {
         port::prepare(self, sql, params, limits)

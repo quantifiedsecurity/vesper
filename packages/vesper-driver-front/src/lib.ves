@@ -49,6 +49,7 @@ use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
     HostSession,
     dh_adopt_inline_imports,
+    dh_adopt_standalone_imports,
     dh_check_libraries,
     dh_close,
     dh_front_begin,
@@ -72,7 +73,16 @@ use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load.
 use self::assemble::{assembled_words, assembled_words_from};
 // The package graph read of the package load.
-use self::load::{GraphRead, read_graph, read_script_graph};
+use self::load::{
+    GraphRead,
+    ATOMIC_BOX_CELL_REFUSAL,
+    SHARED_HANDOFF_REFUSAL,
+    names_atomic_box_cell,
+    names_shared_handoff,
+    read_graph,
+    read_script_graph,
+    standalone_vsys_target,
+};
 // The front-end passes.
 use self::front::{
     FrontParse,
@@ -330,6 +340,19 @@ fn load_with_proofs(
             message.extend(in detail.as_slice());
             return error(in message.as_slice());
         }
+        if names_atomic_box_cell(in source.as_slice()) {
+            let mut message = input;
+            message.extend(in ": ".as_bytes());
+            message.extend(in ATOMIC_BOX_CELL_REFUSAL.as_bytes());
+            return error(in message.as_slice());
+        }
+        // A single file has no manifest to admit the `Shared` handoff.
+        if names_shared_handoff(in source.as_slice()) {
+            let mut message = input;
+            message.extend(in ": ".as_bytes());
+            message.extend(in SHARED_HANDOFF_REFUSAL.as_bytes());
+            return error(in message.as_slice());
+        }
         // Retain obligations from this exact input before erasure. Do
         // not reopen the path during Lean emission.
         let lean = o.command == cmd_emit()
@@ -360,6 +383,9 @@ fn load_with_proofs(
         // `fs::read_to_string` of the file, which the driver has read: its
         // bytes must be UTF-8.
         if utf8(in source.as_slice()) {
+            let target = value(in o, slot_target());
+            let selected = standalone_vsys_target(has(in o, slot_target()), in target.as_slice());
+            dh_adopt_standalone_imports(inout s, in source, selected);
             0
         } else {
             let mut message = input;
@@ -765,13 +791,15 @@ fn drive_front_with_jit(
         // `emit --emit object` and `--emit clif` of a package with `.vsys`
         // imports build from its directory, as `build` does (the request
         // carries the libraries, and the C symbols stay undefined): no
-        // `.vsys` pass, which answers `check`, `run` and `jit`.
-        let checked_jit = package_jit
+        // `.vsys` pass, which answers `check`. `run` and `jit` of the
+        // package lower it as a whole and call the libraries from the
+        // evaluator.
+        let evaluated = package_jit
             && package
-            && c == cmd_jit()
+            && (c == cmd_run() || c == cmd_jit())
             && !o.include_tests
             && !exclusive(in o);
-        if checked_jit || (o.command == cmd_emit() && native_output(in o)) {
+        if evaluated || (o.command == cmd_emit() && native_output(in o)) {
             return FrontEnd::FrontChecked(source, held);
         }
         let result = step(inout s, step_vsys_run());

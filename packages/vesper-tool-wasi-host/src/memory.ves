@@ -1,0 +1,116 @@
+// The host's state lives in C memory, because a host function reaches it
+// through the one word Wasmtime gives back to it. Lists of records and the set
+// of the addresses the guest may call are kept there.
+use @vesper/wasmtime::{allocate, release, word_at, write_word};
+
+pub const WORD: u64 = 8;
+
+// A list is three words: its records, how many there are and how many fit.
+pub const LIST_WORDS: u64 = 3;
+const LIST_LENGTH: u64 = 8;
+const LIST_CAPACITY: u64 = 16;
+const FIRST_CAPACITY: u64 = 8;
+
+pub fn list_length(list: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(list +% LIST_LENGTH)
+}
+
+// The address of the record `index`, each `words` words long.
+pub fn record(list: u64, index: u64, words: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(list) +% index *% words *% WORD
+}
+
+// Appends a zeroed record of `words` words and answers its address, or 0 when
+// C has no memory.
+pub fn append_record(list: u64, words: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
+    let length = list_length(list);
+    let capacity = word_at(list +% LIST_CAPACITY);
+    if length == capacity {
+        let wider = if capacity == 0 {
+            FIRST_CAPACITY
+        } else {
+            capacity *% 2
+        };
+        let moved = allocate(wider *% words, WORD);
+        if moved == 0 {
+            return 0;
+        }
+        let old = word_at(list);
+        if old != 0 {
+            let _ = ForeignNative::move_bytes(moved, old, length *% words *% WORD);
+        }
+        release(old);
+        write_word(list, moved);
+        write_word(list +% LIST_CAPACITY, wider);
+    }
+    write_word(list +% LIST_LENGTH, length +% 1);
+    record(list, length, words)
+}
+
+// A set of nonzero words is three words: its slots, how many are taken and how
+// many there are, a power of two. An empty slot holds 0.
+pub const SET_WORDS: u64 = 3;
+const SET_TAKEN: u64 = 8;
+const SET_SLOTS: u64 = 16;
+const FIRST_SLOTS: u64 = 64;
+const SPREAD: u64 = 11400714819323198485;
+const SPREAD_SHIFT: u32 = 32;
+
+fn slot_of(value: u64, slots: u64) -> u64 {
+    wrapping_shr_u64(value *% SPREAD, SPREAD_SHIFT) & (slots -% 1)
+}
+
+// The slot of `slots` at `address` that holds `value`, or the empty one where
+// it belongs.
+fn find_slot(address: u64, slots: u64, value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let mut at = slot_of(value, slots);
+    loop {
+        let held = word_at(address +% at *% WORD);
+        if held == 0 || held == value {
+            break;
+        }
+        at = (at +% 1) & (slots -% 1);
+    }
+    address +% at *% WORD
+}
+
+pub fn set_holds(set: u64, value: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    let slots = word_at(set +% SET_SLOTS);
+    if value == 0 || slots == 0 {
+        return false;
+    }
+    word_at(find_slot(word_at(set), slots, value)) == value
+}
+
+// Adds `value` to the set. 0 is never held. False when C has no memory.
+pub fn set_add(set: u64, value: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    if value == 0 {
+        return true;
+    }
+    let slots = word_at(set +% SET_SLOTS);
+    let taken = word_at(set +% SET_TAKEN);
+    // At most half the slots are taken.
+    if taken *% 2 >= slots {
+        let wider = if slots == 0 { FIRST_SLOTS } else { slots *% 2 };
+        let moved = allocate(wider, WORD);
+        if moved == 0 {
+            return false;
+        }
+        let old = word_at(set);
+        for i in 0..slots {
+            let held = word_at(old +% i *% WORD);
+            if held != 0 {
+                write_word(find_slot(moved, wider, held), held);
+            }
+        }
+        release(old);
+        write_word(set, moved);
+        write_word(set +% SET_SLOTS, wider);
+    }
+    let slot = find_slot(word_at(set), word_at(set +% SET_SLOTS), value);
+    if word_at(slot) == 0 {
+        write_word(slot, value);
+        write_word(set +% SET_TAKEN, taken +% 1);
+    }
+    true
+}

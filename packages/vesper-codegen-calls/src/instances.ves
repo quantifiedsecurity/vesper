@@ -49,6 +49,8 @@ pub copy struct Syms {
     // The shared prelude's `Shared`, one word like `Box`, or NONE32 in a
     // world without it.
     shared: u32,
+    // The atomic box prelude's `AtomicBox`, likewise.
+    atomic_box: u32,
     dyn_: u32,
     chunk_seq: u32,
     tiled_seq: u32,
@@ -86,6 +88,11 @@ pub fn syms_new(inout names: Names, in world: World) -> Syms {
         box_new: names.intern(in "Box::new".as_bytes()),
         shared: if world.shared_active {
             world.k.shared
+        } else {
+            NONE32
+        },
+        atomic_box: if world.atomic_box_active {
+            world.k.atomic_box
         } else {
             NONE32
         },
@@ -608,6 +615,9 @@ pub fn inline_fail_row(
 // `inline_function_param`: a function with a row of foreign effects and `Fail`
 // instances only (or an empty one) that takes a function value, which the
 // Rust walk expands in its caller with the parameter bound to a tag (#5717).
+// The row may end in a row variable when a parameter is a function: what that
+// row stands for is what the argument does, and the expanded body does it
+// under the caller's handlers.
 pub fn inline_function_param(
     inout types: Types,
     in names: Names,
@@ -617,7 +627,13 @@ pub fn inline_function_param(
     let row = types.row(func.row);
     // A function that returns a closure is expanded too (#6716).
     let returns_function = types.kind(func.result) == TyKind::Fn;
-    if row.tail != 0
+    let mut takes_function = false;
+    for i in 0..func.params.len() {
+        if types.kind(func.param(i).ty) == TyKind::Fn {
+            takes_function = true;
+        }
+    }
+    if (row.tail != 0 && !takes_function)
         || (!returns_function && contains_function(inout types, in world, func.result))
     {
         return false;
@@ -630,15 +646,7 @@ pub fn inline_function_param(
             return false;
         }
     }
-    if returns_function {
-        return true;
-    }
-    for i in 0..func.params.len() {
-        if types.kind(func.param(i).ty) == TyKind::Fn {
-            return true;
-        }
-    }
-    false
+    returns_function || takes_function
 }
 
 // A helper with an ordinary lexical effect needs the caller's handler
@@ -716,6 +724,20 @@ pub fn specialized(
         && !fail_only(inout types, in names, in world, syms, in func)
 }
 
+// Whether every effect of `row` is an unlabelled foreign library's. A function of such a
+// row that takes a function value is expanded in each caller (`inline_function_param`), so
+// it has no instance of its own.
+fn foreign_only(in types: Types, in names: Names, row: u32) -> bool {
+    let effect_row = types.row(row);
+    for i in 0..w(effect_row.n) {
+        let effect = types.effect_at(add(w(effect_row.a), i));
+        if effect.label != 0 || !is_foreign(in names, effect.name) {
+            return false;
+        }
+    }
+    true
+}
+
 // `function_value_instance` of a world function (unsubstituted).
 pub fn function_value_instance(
     inout types: Types,
@@ -733,7 +755,9 @@ pub fn function_value_instance(
     {
         return false;
     }
-    if contains_function(inout types, in world, info.result) {
+    if contains_function(inout types, in world, info.result)
+        || foreign_only(in types, in names, info.row)
+    {
         return false;
     }
     let mut any = false;

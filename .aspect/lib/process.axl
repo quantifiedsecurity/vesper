@@ -1,5 +1,7 @@
 """Shared process and temporary-directory operations for native repository tasks."""
 
+load("@std//time.axl", "monotonic_ns")
+
 def command(ctx: TaskContext, executable: str, argv: list[str], cwd: str, env: dict[str, str] = {}):
     child = ctx.std.process.command(executable).args(argv).current_dir(cwd)
     for name, value in env.items():
@@ -38,6 +40,7 @@ _MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
 _MEMORY_RESERVATION_OPTION = "memory-reservation="
 _ARCH_64BIT = ["x86_64", "aarch64"]
 _POOL_POLL_MS = 25
+_NS_PER_SECOND = 1000000000
 # The file beside a job's `log_path` that holds its stderr, and the scratch
 # directory `run_pool_spooled` keeps both files in.
 _STDERR_LOG_SUFFIX = ".err"
@@ -109,7 +112,7 @@ def wasmtime_memory_args(ctx: TaskContext) -> list[str]:
         return ["-O", _MEMORY_RESERVATION_OPTION + str(_MEMORY_RESERVATION_BYTES)]
     return []
 
-def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: str = "", on_done = None) -> list:
+def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: str = "", on_done = None, time_limit_seconds: int = 0) -> list:
     """Run subprocess jobs concurrently with up to `workers` active slots.
 
     `spawn_fn(index, item, log_path)` must return a spawned child process.
@@ -117,8 +120,11 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
     never exits: a job that can print much needs `spool_dir`. When it is
     non-empty, stdout is expected in `log_path`, and stderr is read from
     `log_path + ".err"` when the job writes it there; otherwise they are read
-    from the child's pipes. Results are returned in the exact original
-    `0..len(items)` order as `struct(status = ..., stdout = ..., stderr = ...)`.
+    from the child's pipes. A job still running after `time_limit_seconds` (no
+    limit when 0) is killed: its `timed_out` is true and its stderr says so. A
+    job read from pipes is only done once every process it started has closed
+    them. Results are returned in the exact original `0..len(items)` order as
+    `struct(status = ..., stdout = ..., stderr = ..., timed_out = ...)`.
     """
     total = len(items)
     if total == 0:
@@ -127,11 +133,11 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
     if limit > total:
         limit = total
     results = [None] * total
-    if limit == 1 and not spool_dir:
+    if limit == 1 and not spool_dir and not time_limit_seconds:
         for idx, item in enumerate(items):
             child = spawn_fn(idx, item, "")
             output = child.wait_with_output()
-            entry = struct(status = output.status, stdout = output.stdout, stderr = output.stderr)
+            entry = struct(status = output.status, stdout = output.stdout, stderr = output.stderr, timed_out = False)
             results[idx] = entry
             if on_done != None:
                 on_done(idx, item, entry, idx + 1, total)
@@ -147,18 +153,27 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
                 break
             log_path = (spool_dir + "/" + str(next_idx) + ".out") if spool_dir else ""
             child = spawn_fn(next_idx, items[next_idx], log_path)
-            active.append((next_idx, child, log_path))
+            active.append((next_idx, child, log_path, monotonic_ns()))
             next_idx += 1
         if not active:
             break
         finished_pos = -1
-        for pos, (_, proc, _) in enumerate(active):
+        timed_out = False
+        for pos, (_, proc, _, _) in enumerate(active):
             if proc.try_wait(timeout_ms = _POOL_POLL_MS if pos == 0 else 0) != None:
                 finished_pos = pos
                 break
+        if finished_pos < 0 and time_limit_seconds:
+            oldest_start = monotonic_ns() - time_limit_seconds * _NS_PER_SECOND
+            for pos, (_, proc, _, started) in enumerate(active):
+                if started <= oldest_start:
+                    proc.kill()
+                    finished_pos = pos
+                    timed_out = True
+                    break
         if finished_pos < 0:
             continue
-        idx, proc, log_path = active.pop(finished_pos)
+        idx, proc, log_path, _ = active.pop(finished_pos)
         output = proc.wait_with_output()
         stdout = ctx.std.fs.try_read_to_string(log_path) if log_path else output.stdout
         if stdout == None:
@@ -170,7 +185,9 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
             ctx.std.fs.remove_file(err_path)
         if log_path and ctx.std.fs.exists(log_path):
             ctx.std.fs.remove_file(log_path)
-        entry = struct(status = output.status, stdout = stdout, stderr = stderr)
+        if timed_out:
+            stderr += "killed: still running after %d seconds\n" % time_limit_seconds
+        entry = struct(status = output.status, stdout = stdout, stderr = stderr, timed_out = timed_out)
         results[idx] = entry
         done += 1
         if on_done != None:
@@ -179,7 +196,7 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
         fail("run_pool exceeded poll bound with %d of %d jobs remaining" % (total - done, total))
     return results
 
-def run_pool_spooled(ctx: TaskContext, items: list, workers: int, command_fn) -> list:
+def run_pool_spooled(ctx: TaskContext, items: list, workers: int, command_fn, time_limit_seconds: int = 0) -> list:
     """`run_pool` for jobs that can print more than a pipe holds.
 
     `command_fn(index, item)` must return a command that is not yet spawned;
@@ -193,6 +210,6 @@ def run_pool_spooled(ctx: TaskContext, items: list, workers: int, command_fn) ->
         child.stderr(ctx.std.fs.create(log_path + _STDERR_LOG_SUFFIX))
         return child.spawn()
 
-    results = run_pool(ctx, items, workers, spawn, spool_dir = spool)
+    results = run_pool(ctx, items, workers, spawn, spool_dir = spool, time_limit_seconds = time_limit_seconds)
     ctx.std.fs.remove_dir_all(spool)
     return results

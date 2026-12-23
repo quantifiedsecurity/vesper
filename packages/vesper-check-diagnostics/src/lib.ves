@@ -189,6 +189,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyKind, TyMode, display};
 use @vesper/check-data::util::{
     add,
+    is_packed_niche,
     n32,
     push_decimal,
     return_vector,
@@ -200,7 +201,14 @@ use @vesper/check-data::util::{
     u8_at,
     w,
 };
-use @vesper/check-data::world::{SpanRow, find_span, profile_vector, sort_span_rows, vector_words};
+use @vesper/check-data::world::{
+    SpanRow,
+    find_span,
+    packed_option_witness,
+    profile_vector,
+    sort_span_rows,
+    vector_words,
+};
 use @vesper/check-dyn::core::D;
 use @vesper/check-dyn::fnobj::relocate;
 use @vesper/check-pact::{
@@ -298,7 +306,7 @@ use self::refinements::check_refinements;
 use self::sentinels::sentinel_faults;
 use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
 use self::source_proof::nonzero_reserved_ok;
-use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
+use self::type_alias::{ALIAS_RELATED, AliasExpansion, expand_type_aliases};
 use self::unknown_types::{
     MAX_LANE_COUNT,
     VECTOR_BAD_LANE,
@@ -327,6 +335,9 @@ use self::linear::{
     FINDING_MATCH_BORROW,
     FINDING_MOVED,
     FINDING_GUARD,
+    FINDING_LENT_MOVE,
+    FINDING_LENT_USE,
+    FINDING_LENT_WRITE,
     FINDING_NESTED_LOAN,
     FINDING_OVERLAP,
     FINDING_SHADOW,
@@ -2459,6 +2470,9 @@ fn maybe_invalid_type_with_buffers(
         if contains32(in explained, node.name) {
             continue;
         }
+        if is_packed_niche(in ck.ctx.names, node.name) {
+            continue;
+        }
         // A lane count the source writes only where its shape is checked.
         if numeric_ok && node.n == 0 && numeric_name(in ck, node.name) {
             continue;
@@ -2482,7 +2496,13 @@ fn maybe_invalid_type_with_buffers(
         let adt = ck.ctx.world.lookup(name);
         if adt != NONE32 {
             let decl = ck.ctx.world.adt(adt);
-            if widen_u64(decl.gn) != widen_u64(node.n) {
+            let branded = packed_option_witness(
+                in ck.ctx.types,
+                in ck.ctx.names,
+                k,
+                wrapping_u32(t),
+            );
+            if widen_u64(decl.gn) != widen_u64(node.n) && branded.is_none() {
                 return true;
             }
             continue;
@@ -3216,6 +3236,61 @@ fn report_param(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind
     row.rel_n = 1;
     if moved {
         let (help_a, help_b) = add_text(inout d, in BORROWED_MOVE_HELP.as_bytes());
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+    }
+    d.rows.push(row);
+}
+
+const LENT_WRITE_START: Str = "cannot mutate '";
+const LENT_WRITE_END: Str = "' in a callback lent `in`";
+const LENT_WRITE_HELP: Str = "A callback lent `in` only reads what it captures; declare the parameter `inout` to let the callback change the caller's values.";
+const LENT_MOVE_START: Str = "cannot move '";
+const LENT_MOVE_END: Str = "' out of a lent callback";
+const LENT_MOVE_HELP: Str = "A lent callback borrows what it captures; exchange the value in place with swap(inout a, inout b) or replace(inout a, v).";
+const LENT_CAPTURE_BINDING: Str = "captured binding declared here";
+const LENT_USE_CODE: Str = "E0310";
+const LENT_USE_START: Str = "the `inout` callback '";
+const LENT_USE_END: Str = "' can only be called or lent on `inout`";
+const LENT_USE_BINDING: Str = "callback parameter declared here";
+
+// A write (E0307) or a move (E0305) of a capture by a callback lent `in`, or
+// a use of an `inout` callback that would keep or share it (E0310).
+fn report_lent(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut code = SHARED_WRITE_CODE;
+    let mut start = LENT_WRITE_START;
+    let mut end = LENT_WRITE_END;
+    let mut label = LENT_CAPTURE_BINDING;
+    let mut help = LENT_WRITE_HELP;
+    if unwind.kind == FINDING_LENT_MOVE {
+        code = BORROWED_MOVE_CODE;
+        start = LENT_MOVE_START;
+        end = LENT_MOVE_END;
+        help = LENT_MOVE_HELP;
+    } else if unwind.kind == FINDING_LENT_USE {
+        code = LENT_USE_CODE;
+        start = LENT_USE_START;
+        end = LENT_USE_END;
+        label = LENT_USE_BINDING;
+        help = "";
+    }
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in start.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in end.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    let (a, b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+    row.rel_n = 1;
+    if unwind.kind != FINDING_LENT_USE {
+        let (help_a, help_b) = add_text(inout d, in help.as_bytes());
         row.has_help = true;
         row.help_a = help_a;
         row.help_b = help_b;
@@ -3970,6 +4045,13 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     }
     if unwind.kind == FINDING_VIEW_SOURCE {
         report_view_source(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_LENT_WRITE
+        || unwind.kind == FINDING_LENT_MOVE
+        || unwind.kind == FINDING_LENT_USE
+    {
+        report_lent(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
@@ -4893,7 +4975,7 @@ fn checked_core(
             AliasExpansion::AliasRejected(rejection) => {
                 let mut row = new_diag(
                     inout d,
-                    in ALIAS_ERROR_CODE.as_bytes(),
+                    in rejection.code.as_bytes(),
                     in rejection.message.as_slice(),
                     rejection.start,
                     rejection.end,
@@ -8244,6 +8326,31 @@ test {
         let source = "struct N { label: String }\nfn main() -> u64 { let base = N { label: String::new() }; let mut i = 0; loop { let x = base.label; i = i +% 1; if i > 2 { break; } } 0 }";
         match checked_fields_deferred(in source) {
             DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
+            _ => false,
+        }
+    }
+
+    // The first `match` moves `ra` into `first`, so what follows may not use
+    // it (#9108): as an argument, or matched again.
+    fn test_use_after_a_matching_move_is_reported() -> bool {
+        let passed = "struct Block { bytes: ChunkSeq[u8] }\nfn total(in result: Result[Block, u64]) -> u64 { 7 }\nfn main() -> u64 { let ra: Result[Block, u64] = Result::Err(1); match ra { Result::Ok(first) => { let n = first.bytes.len(); }, Result::Err(_) => {} } total(in ra) }";
+        let matched = "struct Block { bytes: ChunkSeq[u8] }\nfn main() -> u64 { let ra: Result[Block, u64] = Result::Err(1); match ra { Result::Ok(first) => { let n = first.bytes.len(); }, Result::Err(_) => {} } match ra { Result::Ok(second) => second.bytes.len(), Result::Err(_) => 0 } }";
+        let one_finding = match checked_fields_deferred(in passed) {
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
+            _ => false,
+        };
+        one_finding && match checked_fields_deferred(in matched) {
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
+            _ => false,
+        }
+    }
+
+    // A `match` on a field of an element view lends it (#9108): the view is
+    // still whole afterwards.
+    fn test_matching_a_view_field_moves_nothing() -> bool {
+        let source = "struct Item { key: Option[ChunkSeq[u8]] }\nfn size(in item: Item) -> u64 { 7 }\nfn f(in items: ChunkSeq[Item]) -> u64 { match items.try_get(0) { Option::Some(item) => { match item.key { Option::Some(key) => { let n = key.len(); }, Option::None => {} } size(in item) }, Option::None => 0 } }\nfn main() -> u64 { 0 }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
             _ => false,
         }
     }

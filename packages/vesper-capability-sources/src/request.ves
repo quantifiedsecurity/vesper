@@ -1,0 +1,368 @@
+// The capability strings of the manifests in a solver request, read for alias
+// expansion and rewritten with it. The text is the compact JSON serde_json
+// writes: a resolution request (`root`, `catalog`, `locked`), a solution
+// (`packages`) or an upgrade pair (`baseline`, `candidate`).
+use @vesper/loom-audit::capabilities::{CapabilityRow, DependencyPath, PackageAuthority};
+use @vesper/manifest-core::json_text::{
+    NONE,
+    decode_string,
+    elements,
+    member_start,
+    string_end,
+    value_end,
+};
+
+const QUOTE: u8 = b'"';
+const OBJECT_START: u8 = b'{';
+const OBJECT_END: u8 = b'}';
+const ARRAY_START: u8 = b'[';
+const ARRAY_END: u8 = b']';
+const COMMA: u8 = b',';
+
+const MEMBER_ROOT: Str = "root";
+const MEMBER_CATALOG: Str = "catalog";
+const MEMBER_LOCKED: Str = "locked";
+const MEMBER_BASELINE: Str = "baseline";
+const MEMBER_CANDIDATE: Str = "candidate";
+const MEMBER_PACKAGES: Str = "packages";
+const MEMBER_MANIFEST: Str = "manifest";
+const MEMBER_PACKAGE: Str = "package";
+const MEMBER_NAME: Str = "name";
+const MEMBER_CEILING: Str = "capability_ceiling";
+const MEMBER_DEPENDENCIES: Str = "dependencies";
+const MEMBER_FEATURES: Str = "features";
+const MEMBER_EFFECTS: Str = "effects";
+const MEMBER_ENABLES: Str = "enables_effects";
+const MEMBER_PATH: Str = "path";
+
+// The openings of a manifest's capability arrays. A JSON string cannot hold
+// one, since its quotes would be escaped.
+const CEILING_ARRAY: Str = "\"capability_ceiling\":[";
+const EFFECTS_ARRAY: Str = "\"effects\":[";
+const ENABLES_ARRAY: Str = "\"enables_effects\":[";
+
+fn byte_of(in t: Slice[u8], i: u64) -> u8 {
+    t.try_get(i).unwrap_or(0)
+}
+
+fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_of(in a, i) != byte_of(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The string that starts at `at`, empty when no string does.
+fn string_at(in t: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    if at == NONE || byte_of(in t, at) != QUOTE {
+        return ChunkSeq::new[u8]();
+    }
+    decode_string(in t, at, string_end(in t, at))
+}
+
+// The starts of the key and the value of each member of the object at `obj`.
+fn members(in t: Slice[u8], obj: u64) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if obj == NONE || byte_of(in t, obj) != OBJECT_START {
+        return starts;
+    }
+    let mut j = obj +% 1;
+    while j < t.len() && byte_of(in t, j) != OBJECT_END {
+        if byte_of(in t, j) == COMMA {
+            j = j +% 1;
+        } else {
+            let value = string_end(in t, j) +% 1;
+            starts.push(j);
+            starts.push(value);
+            j = value_end(in t, value);
+        }
+    }
+    starts
+}
+
+// Appends the start of the member `name` of each element of `side`'s
+// `packages`, or of the element itself when `name` is empty.
+fn add_listed(in t: Slice[u8], side: u64, in name: Str, inout starts: ChunkSeq[u64]) {
+    if side == NONE {
+        return;
+    }
+    let list = member_start(in t, side, in MEMBER_PACKAGES);
+    if list == NONE {
+        return;
+    }
+    let spans = elements(in t, list);
+    for i in 0..spans.len() / 2 {
+        let element = spans.try_get(i *% 2).unwrap_or(NONE);
+        if element == NONE {
+            continue;
+        }
+        if name.as_bytes().is_empty() {
+            starts.push(element);
+        } else {
+            let manifest = member_start(in t, element, in name);
+            if manifest != NONE {
+                starts.push(manifest);
+            }
+        }
+    }
+}
+
+// Where each manifest of the text starts, in document order.
+fn manifests(in t: Slice[u8]) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let root = member_start(in t, 0, in MEMBER_ROOT);
+    if root != NONE {
+        starts.push(root);
+    }
+    add_listed(in t, 0, in MEMBER_MANIFEST, inout starts);
+    add_listed(in t, member_start(in t, 0, in MEMBER_CATALOG), in "", inout starts);
+    add_listed(in t, member_start(in t, 0, in MEMBER_LOCKED), in MEMBER_MANIFEST, inout starts);
+    add_listed(in t, member_start(in t, 0, in MEMBER_BASELINE), in MEMBER_MANIFEST, inout starts);
+    add_listed(in t, member_start(in t, 0, in MEMBER_CANDIDATE), in MEMBER_MANIFEST, inout starts);
+    starts
+}
+
+fn name_of(in t: Slice[u8], manifest: u64) -> ChunkSeq[u8] {
+    let package = member_start(in t, manifest, in MEMBER_PACKAGE);
+    if package == NONE {
+        return ChunkSeq::new[u8]();
+    }
+    string_at(in t, member_start(in t, package, in MEMBER_NAME))
+}
+
+// Appends the strings of the array that starts at `arr`.
+fn add_strings(in t: Slice[u8], arr: u64, inout r#out: ChunkSeq[ChunkSeq[u8]]) {
+    if arr == NONE {
+        return;
+    }
+    let spans = elements(in t, arr);
+    for i in 0..spans.len() / 2 {
+        r#out.push(string_at(in t, spans.try_get(i *% 2).unwrap_or(NONE)));
+    }
+}
+
+fn add_dependencies(
+    in t: Slice[u8],
+    manifest: u64,
+    in name: Slice[u8],
+    inout deps: ChunkSeq[ChunkSeq[u8]],
+    inout declared: ChunkSeq[ChunkSeq[u8]],
+    inout paths: ChunkSeq[DependencyPath],
+) {
+    let table = member_start(in t, manifest, in MEMBER_DEPENDENCIES);
+    let starts = members(in t, table);
+    for i in 0..starts.len() / 2 {
+        let key = starts.try_get(i *% 2).unwrap_or(NONE);
+        let value = starts.try_get((i *% 2) +% 1).unwrap_or(NONE);
+        deps.push(string_at(in t, key));
+        add_strings(in t, member_start(in t, value, in MEMBER_EFFECTS), inout declared);
+        let path = string_at(in t, member_start(in t, value, in MEMBER_PATH));
+        if !path.is_empty() {
+            let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            package.extend(in name);
+            paths.push(DependencyPath { package, dependency: string_at(in t, key), path });
+        }
+    }
+}
+
+fn add_manifest(
+    in t: Slice[u8],
+    manifest: u64,
+    inout packages: ChunkSeq[PackageAuthority],
+    inout paths: ChunkSeq[DependencyPath],
+) {
+    let name = name_of(in t, manifest);
+    let mut deps: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut declared: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let package = member_start(in t, manifest, in MEMBER_PACKAGE);
+    if package != NONE {
+        add_strings(in t, member_start(in t, package, in MEMBER_CEILING), inout declared);
+    }
+    add_dependencies(in t, manifest, in name.as_slice(), inout deps, inout declared, inout paths);
+    let features = members(in t, member_start(in t, manifest, in MEMBER_FEATURES));
+    for i in 0..features.len() / 2 {
+        let value = features.try_get((i *% 2) +% 1).unwrap_or(NONE);
+        add_strings(in t, member_start(in t, value, in MEMBER_ENABLES), inout declared);
+    }
+    packages.push(PackageAuthority { name, deps, declared });
+}
+
+// What each manifest of `t` says about its authority, and its `path`
+// dependencies.
+pub fn request_authorities(
+    in t: Slice[u8],
+    inout packages: ChunkSeq[PackageAuthority],
+    inout paths: ChunkSeq[DependencyPath],
+) {
+    let starts = manifests(in t);
+    for i in 0..starts.len() {
+        add_manifest(in t, starts.try_get(i).unwrap_or(NONE), inout packages, inout paths);
+    }
+}
+
+// The name of the root manifest of a request.
+pub fn request_root(in t: Slice[u8]) -> ChunkSeq[u8] {
+    name_of(in t, member_start(in t, 0, in MEMBER_ROOT))
+}
+
+fn add_quoted(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.push(QUOTE);
+    r#out.extend(in text);
+    r#out.push(QUOTE);
+}
+
+fn listed(in list: Slice[ChunkSeq[u8]], in text: Slice[u8]) -> bool {
+    for i in 0..list.len() {
+        if let Option::Some(item) = list.try_get(i) {
+            if equal(in item.as_slice(), in text) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds `element`, a quoted JSON string, to the array text unless it holds it.
+fn add_element(
+    inout r#out: ChunkSeq[u8],
+    inout written: ChunkSeq[ChunkSeq[u8]],
+    in element: Slice[u8],
+) {
+    if listed(in written.as_slice(), in element) {
+        return;
+    }
+    if !written.is_empty() {
+        r#out.push(COMMA);
+    }
+    r#out.extend(in element);
+    let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kept.extend(in element);
+    written.push(sink kept);
+}
+
+// Appends the leaves of `capability` of `package`, and answers whether it is
+// an alias. A leaf is `Ffi[module]`, which needs no escapes.
+fn add_leaves(
+    inout r#out: ChunkSeq[u8],
+    inout written: ChunkSeq[ChunkSeq[u8]],
+    in rows: Slice[CapabilityRow],
+    in package: Slice[u8],
+    in capability: Slice[u8],
+) -> bool {
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(i) {
+            if equal(in row.package.as_slice(), in package)
+                && equal(in row.capability.as_slice(), in capability)
+            {
+                for k in 0..row.leaves.len() {
+                    if let Option::Some(leaf) = row.leaves.try_get(k) {
+                        let mut quoted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        add_quoted(inout quoted, in leaf.as_slice());
+                        add_element(inout r#out, inout written, in quoted.as_slice());
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Appends the array that starts at `arr` with each alias of `package`
+// replaced by its leaves.
+fn add_array(
+    inout r#out: ChunkSeq[u8],
+    in t: Slice[u8],
+    arr: u64,
+    in rows: Slice[CapabilityRow],
+    in package: Slice[u8],
+) {
+    r#out.push(ARRAY_START);
+    let mut written: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let spans = elements(in t, arr);
+    for i in 0..spans.len() / 2 {
+        let a = spans.try_get(i *% 2).unwrap_or(0);
+        let b = spans.try_get((i *% 2) +% 1).unwrap_or(0);
+        let capability = string_at(in t, a);
+        if !add_leaves(inout r#out, inout written, in rows, in package, in capability.as_slice()) {
+            add_element(inout r#out, inout written, in t[a..b]);
+        }
+    }
+    r#out.push(ARRAY_END);
+}
+
+fn opens(in t: Slice[u8], at: u64, in marker: Str) -> bool {
+    let bytes = marker.as_bytes();
+    for i in 0..bytes.len() {
+        if byte_of(in t, at +% i) != byte_of(in bytes, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The length of the capability array opening at `at`, without its bracket, or
+// 0 when none opens there.
+fn array_key(in t: Slice[u8], at: u64) -> u64 {
+    if byte_of(in t, at) != QUOTE {
+        return 0;
+    }
+    if opens(in t, at, in CEILING_ARRAY) {
+        CEILING_ARRAY.len() -% 1
+    } else if opens(in t, at, in EFFECTS_ARRAY) {
+        EFFECTS_ARRAY.len() -% 1
+    } else if opens(in t, at, in ENABLES_ARRAY) {
+        ENABLES_ARRAY.len() -% 1
+    } else {
+        0
+    }
+}
+
+// Appends the manifest at `t[from..to]` with its capability arrays expanded.
+fn add_expanded(
+    inout r#out: ChunkSeq[u8],
+    in t: Slice[u8],
+    from: u64,
+    to: u64,
+    in rows: Slice[CapabilityRow],
+) {
+    let package = name_of(in t, from);
+    let mut at = from;
+    while at < to {
+        let key = array_key(in t, at);
+        if key == 0 {
+            r#out.push(byte_of(in t, at));
+            at = at +% 1;
+        } else {
+            r#out.extend(in t[at..(at +% key)]);
+            let arr = at +% key;
+            add_array(inout r#out, in t, arr, in rows, in package.as_slice());
+            at = value_end(in t, arr);
+        }
+    }
+}
+
+// `t` with every capability string of its manifests that `rows` names as an
+// alias of the package replaced by the alias's leaves.
+pub fn expand_request(in t: Slice[u8], in rows: Slice[CapabilityRow]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let starts = manifests(in t);
+    let mut copied: u64 = 0;
+    for i in 0..starts.len() {
+        let from = starts.try_get(i).unwrap_or(0);
+        if from < copied {
+            continue;
+        }
+        let to = value_end(in t, from);
+        r#out.extend(in t[copied..from]);
+        add_expanded(inout r#out, in t, from, to, in rows);
+        copied = to;
+    }
+    r#out.extend(in t[copied..t.len()]);
+    r#out
+}

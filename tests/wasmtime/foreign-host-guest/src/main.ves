@@ -1,0 +1,510 @@
+// The guest of the foreign-call host test: it sends one request frame after
+// another and prints each reply in hexadecimal. A reply that holds a native
+// address or a process id is reported as what can be told about it instead, so
+// two hosts print the same text.
+//
+// The first argument names a file the guest reads, and the second a directory
+// it searches for a library. `trap` and `receipt` as the first argument end
+// the run another way instead.
+use @vesper-std/env::{arg_bytes, arg_count, var_bytes};
+use @vesper-std/fs::{IoError, read_path, write_stdout};
+use @vesper-std/process::component_receipt_verdict;
+
+const OP_HELLO: u32 = 0;
+const OP_OPEN: u32 = 1;
+const OP_BIND: u32 = 2;
+const OP_CALL: u32 = 3;
+const OP_STDOUT_ASIDE: u32 = 4;
+const OP_REPLAY: u32 = 5;
+const UNKNOWN_OP: u32 = 99;
+const TARGET_SYMBOL: u8 = 0;
+const TARGET_ADDRESS: u8 = 1;
+const NO_BUFFER: u32 = 4294967295;
+const PLAIN: u8 = 0;
+const WRITTEN: u8 = 1;
+const STRING_LIST: u8 = 2;
+const WORD: u8 = 0;
+const CSTR: u8 = 1;
+const CWSTR: u8 = 2;
+// Where a call reply's `raw` and an opened or bound reply's index are.
+const RAW_AT: u64 = 4;
+const INDEX_AT: u64 = 4;
+// Where the path of an open reply's library starts.
+const PATH_AT: u64 = 12;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NEWLINE: u8 = 10;
+const NUL: u8 = 0;
+
+// Words and buffers of a call, in frame form.
+struct Call {
+    words: ChunkSeq[u8],
+    word_count: u32,
+    buffers: ChunkSeq[u8],
+    buffer_count: u32,
+}
+
+fn new_call() -> Call {
+    Call {
+        words: ChunkSeq::new[u8](),
+        word_count: 0,
+        buffers: ChunkSeq::new[u8](),
+        buffer_count: 0,
+    }
+}
+
+fn put32(inout frame: ChunkSeq[u8], value: u32) {
+    let at = frame.len();
+    frame.resize(at +% 4, 0);
+    let _ = frame.try_write_u32_le(at, value);
+}
+
+fn put64(inout frame: ChunkSeq[u8], value: u64) {
+    let at = frame.len();
+    frame.resize(at +% 8, 0);
+    let _ = frame.try_write_u64_le(at, value);
+}
+
+fn put_bytes(inout frame: ChunkSeq[u8], in data: Slice[u8]) {
+    put32(inout frame, wrapping_u32(data.len()));
+    frame.extend(in data);
+}
+
+fn value(inout made.{word_count, words}: Call, word: u64) {
+    put64(inout made.words, word);
+    put32(inout made.words, NO_BUFFER);
+    made.word_count = made.word_count +% 1;
+}
+
+// A word that is the address of the buffer `index`.
+fn pointer(inout made.{word_count, words}: Call, index: u32) {
+    put64(inout made.words, 0);
+    put32(inout made.words, index);
+    made.word_count = made.word_count +% 1;
+}
+
+fn buffer(inout made.{buffer_count, buffers}: Call, flags: u8, in data: Slice[u8]) {
+    made.buffers.push(flags);
+    put_bytes(inout made.buffers, in data);
+    made.buffer_count = made.buffer_count +% 1;
+}
+
+fn request(op: u32) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    put32(inout frame, op);
+    frame
+}
+
+fn call_frame(kind: u8, target: u64, in made: Call, result: u8) -> ChunkSeq[u8] {
+    let mut frame = request(OP_CALL);
+    frame.push(kind);
+    put64(inout frame, target);
+    put32(inout frame, made.word_count);
+    frame.extend(in made.words.as_slice());
+    put32(inout frame, made.buffer_count);
+    frame.extend(in made.buffers.as_slice());
+    frame.push(result);
+    frame
+}
+
+fn exchange(in frame: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let length = RunHost::exchange(in frame);
+    let mut reply = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < length {
+        let mut word = RunHost::next();
+        for _ in 0..8 {
+            if at < length {
+                reply.push(wrapping_u8(word));
+                word = wrapping_shr_u64(word, 8);
+                at = at +% 1;
+            }
+        }
+    }
+    reply
+}
+
+fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in line);
+    text.push(NEWLINE);
+    handle Fail[IoError] in {
+        write_stdout(in text.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => {},
+    }
+}
+
+// `label`, a space and `bytes` in hex.
+fn labeled_hex(in label: Str, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in label.as_bytes());
+    line.extend(in " ".as_bytes());
+    let digits = HEX_DIGITS.as_bytes();
+    for i in 0..bytes.len() {
+        let byte = widen_u64(bytes.try_get(i).unwrap_or(0));
+        line.push(digits.try_get(wrapping_shr_u64(byte, 4)).unwrap_or(NUL));
+        line.push(digits.try_get(byte & 15).unwrap_or(NUL));
+    }
+    line
+}
+
+fn hex(in label: Str, in bytes: Slice[u8]) eff [Ffi[StdFs]] {
+    let line = labeled_hex(in label, in bytes);
+    say(in line.as_slice());
+}
+
+// Sends `frame` and prints the reply.
+fn told(in label: Str, in frame: Slice[u8]) eff [Ffi[StdFs], Ffi[RunHost]] {
+    let reply = exchange(in frame);
+    hex(in label, in reply.as_slice());
+}
+
+fn open_frame(in name: Str, in directory: Str) -> ChunkSeq[u8] {
+    let mut frame = request(OP_OPEN);
+    put_bytes(inout frame, in name.as_bytes());
+    if directory.as_bytes().is_empty() {
+        put32(inout frame, 0);
+    } else {
+        put32(inout frame, 1);
+        put_bytes(inout frame, in directory.as_bytes());
+    }
+    frame
+}
+
+fn bind_frame(library: u32, check: u8, in symbol: Str) -> ChunkSeq[u8] {
+    let mut frame = request(OP_BIND);
+    put32(inout frame, library);
+    frame.push(check);
+    put_bytes(inout frame, in symbol.as_bytes());
+    frame
+}
+
+// Binds `symbol` of the library `library` and answers its index.
+fn bound(library: u32, in symbol: Str) -> u64 eff [Ffi[StdFs], Ffi[RunHost]] {
+    let frame = bind_frame(library, 1, in symbol);
+    let reply = exchange(in frame.as_slice());
+    hex(in symbol, in reply.as_slice());
+    widen_u64(reply.as_slice().try_read_u32_le(INDEX_AT).unwrap_or(0))
+}
+
+fn raw_of(in reply: ChunkSeq[u8]) -> u64 {
+    reply.as_slice().try_read_u64_le(RAW_AT).unwrap_or(0)
+}
+
+fn strings() eff [Ffi[StdFs], Ffi[RunHost]] {
+    let length = bound(0, in "strlen");
+    let mut measure = new_call();
+    pointer(inout measure, 0);
+    buffer(inout measure, PLAIN, in "vesper\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, length, in measure, WORD);
+    told(in "strlen", in frame.as_slice());
+    let again = request(OP_REPLAY);
+    told(in "replay", in again.as_slice());
+    told(in "replay twice", in again.as_slice());
+
+    let fill = bound(0, in "memset");
+    let mut filled = new_call();
+    pointer(inout filled, 0);
+    value(inout filled, 120);
+    value(inout filled, 4);
+    buffer(inout filled, WRITTEN, in "\0\0\0\0\0".as_bytes());
+    buffer(inout filled, WRITTEN, in "".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, fill, in filled, WORD);
+    let reply = exchange(in frame.as_slice());
+    // The result is the buffer's address: print what follows it.
+    hex(in "memset", in reply.as_slice()[12..reply.len()]);
+
+    let find = bound(0, in "strchr");
+    let mut found = new_call();
+    pointer(inout found, 0);
+    value(inout found, 47);
+    buffer(inout found, PLAIN, in "a/b\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, find, in found, CSTR);
+    let reply = exchange(in frame.as_slice());
+    hex(in "strchr", in reply.as_slice()[12..reply.len()]);
+
+    let mut missing = new_call();
+    pointer(inout missing, 0);
+    value(inout missing, 47);
+    buffer(inout missing, PLAIN, in "abc\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, find, in missing, CSTR);
+    told(in "strchr null", in frame.as_slice());
+
+    let variable = bound(0, in "getenv");
+    let mut probe = new_call();
+    pointer(inout probe, 0);
+    buffer(inout probe, PLAIN, in "VESPER_FOREIGN_PROBE\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, variable, in probe, CSTR);
+    let reply = exchange(in frame.as_slice());
+    hex(in "getenv", in reply.as_slice()[12..reply.len()]);
+
+    // `memmove` of nothing answers its destination, read as wide text.
+    let same = bound(0, in "memmove");
+    let mut wide = new_call();
+    pointer(inout wide, 0);
+    pointer(inout wide, 0);
+    value(inout wide, 0);
+    buffer(inout wide, PLAIN, in "A\0B\0\0\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, same, in wide, CWSTR);
+    let reply = exchange(in frame.as_slice());
+    hex(in "wide", in reply.as_slice()[12..reply.len()]);
+
+    let mut odd = new_call();
+    pointer(inout odd, 0);
+    value(inout odd, 47);
+    buffer(inout odd, PLAIN, in "a/\0\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, find, in odd, CWSTR);
+    told(in "odd wide", in frame.as_slice());
+
+    // A list of strings arrives as `char**`; `argz_create` joins it again.
+    let join = bound(0, in "argz_create");
+    let mut listed = new_call();
+    pointer(inout listed, 0);
+    pointer(inout listed, 1);
+    pointer(inout listed, 2);
+    buffer(inout listed, STRING_LIST, in "ab\0c\0\0d\0\0".as_bytes());
+    buffer(inout listed, PLAIN, in "\0\0\0\0\0\0\0\0".as_bytes());
+    buffer(inout listed, WRITTEN, in "\0\0\0\0\0\0\0\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, join, in listed, WORD);
+    told(in "string list", in frame.as_slice());
+    let mut empty = new_call();
+    pointer(inout empty, 0);
+    buffer(inout empty, STRING_LIST, in "".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, length, in empty, WORD);
+    told(in "no list", in frame.as_slice());
+}
+
+// A C format that prints `count` integers, or `x` for none.
+fn integer_format(count: u64) -> ChunkSeq[u8] {
+    let mut format = ChunkSeq::new[u8]();
+    if count == 0 {
+        format.extend(in "x".as_bytes());
+    }
+    for _each in 0..count {
+        format.extend(in "%d".as_bytes());
+    }
+    format.push(0);
+    format
+}
+
+// `snprintf` of `count` integers: three to ten argument words.
+fn many_words() eff [Ffi[StdFs], Ffi[RunHost]] {
+    let print = bound(0, in "snprintf");
+    for count in 0..8 {
+        let mut made = new_call();
+        pointer(inout made, 0);
+        value(inout made, 32);
+        pointer(inout made, 1);
+        for i in 0..count {
+            value(inout made, i +% 1);
+        }
+        buffer(inout made, WRITTEN, in "\0\0\0\0\0\0\0\0".as_bytes());
+        let format = integer_format(count);
+        buffer(inout made, PLAIN, in format.as_slice());
+        let frame = call_frame(TARGET_SYMBOL, print, in made, WORD);
+        told(in "snprintf", in frame.as_slice());
+    }
+}
+
+fn addresses() eff [Ffi[StdFs], Ffi[RunHost]] {
+    let pid = bound(0, in "getpid");
+    let lookup = bound(0, in "dlsym");
+    let nothing = new_call();
+    let frame = call_frame(TARGET_SYMBOL, pid, in nothing, WORD);
+    let first = exchange(in frame.as_slice());
+    let mut named = new_call();
+    value(inout named, 0);
+    pointer(inout named, 0);
+    buffer(inout named, PLAIN, in "getpid\0".as_bytes());
+    let frame = call_frame(TARGET_SYMBOL, lookup, in named, WORD);
+    let address = raw_of(in exchange(in frame.as_slice()));
+    let frame = call_frame(TARGET_ADDRESS, address, in nothing, WORD);
+    let second = exchange(in frame.as_slice());
+    let agree = first.len() == second.len() && raw_of(in first) == raw_of(in second);
+    let verdict = if agree {
+        "indirect call agrees"
+    } else {
+        "indirect call differs"
+    };
+    say(in verdict.as_bytes());
+    let frame = call_frame(TARGET_ADDRESS, 4096, in nothing, WORD);
+    told(in "forged address", in frame.as_slice());
+}
+
+fn refusals() eff [Ffi[StdFs], Ffi[RunHost]] {
+    let absent = open_frame(in "vesper_no_such_library", in "/nonexistent-dir");
+    told(in "no library", in absent.as_slice());
+    let missing = bind_frame(0, 1, in "vesper_no_such_symbol");
+    told(in "no symbol", in missing.as_slice());
+    let unknown = bind_frame(99, 0, in "strlen");
+    told(in "no such library", in unknown.as_slice());
+    let nothing = new_call();
+    let frame = call_frame(TARGET_SYMBOL, 999, in nothing, WORD);
+    told(in "no such symbol", in frame.as_slice());
+    let frame = call_frame(7, 0, in nothing, WORD);
+    told(in "bad target", in frame.as_slice());
+    let frame = call_frame(TARGET_SYMBOL, 0, in nothing, 3);
+    told(in "bad result", in frame.as_slice());
+    let mut outside = new_call();
+    pointer(inout outside, 5);
+    let frame = call_frame(TARGET_SYMBOL, 0, in outside, WORD);
+    told(in "bad buffer", in frame.as_slice());
+    let mut wide = new_call();
+    for i in 0..11 {
+        value(inout wide, i);
+    }
+    let frame = call_frame(TARGET_SYMBOL, 0, in wide, WORD);
+    told(in "too many words", in frame.as_slice());
+    let empty = ChunkSeq::new[u8]();
+    told(in "empty", in empty.as_slice());
+    let mut short = ChunkSeq::new[u8]();
+    short.push(1);
+    told(in "short", in short.as_slice());
+    let other = request(UNKNOWN_OP);
+    told(in "unknown op", in other.as_slice());
+    let bare = request(OP_OPEN);
+    told(in "bare open", in bare.as_slice());
+    let mut trailing = open_frame(in "c", in "");
+    trailing.push(0);
+    told(in "trailing open", in trailing.as_slice());
+    let mut aside = request(OP_STDOUT_ASIDE);
+    aside.push(0);
+    aside.push(0);
+    told(in "trailing aside", in aside.as_slice());
+    told(in "replay after", in request(OP_REPLAY).as_slice());
+}
+
+// What C prints while standard output is aside lands on standard error.
+fn aside() eff [Ffi[StdFs], Ffi[RunHost]] {
+    let put = bound(0, in "puts");
+    let mut early = new_call();
+    pointer(inout early, 0);
+    buffer(inout early, PLAIN, in "from C, aside\0".as_bytes());
+    let mut frame = request(OP_STDOUT_ASIDE);
+    frame.push(1);
+    let on = exchange(in frame.as_slice());
+    let printed = call_frame(TARGET_SYMBOL, put, in early, WORD);
+    let _ = exchange(in printed.as_slice());
+    say(in "from the guest, aside".as_bytes());
+    let mut off = request(OP_STDOUT_ASIDE);
+    off.push(0);
+    let restored = exchange(in off.as_slice());
+    hex(in "aside", in on.as_slice());
+    hex(in "back", in restored.as_slice());
+    let mut late = new_call();
+    pointer(inout late, 0);
+    buffer(inout late, PLAIN, in "from C\0".as_bytes());
+    let printed = call_frame(TARGET_SYMBOL, put, in late, WORD);
+    let _ = exchange(in printed.as_slice());
+}
+
+// Opens the library `wasmtime` from the directory the second argument names,
+// and prints the file the host found.
+fn searched() eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost]] {
+    let directory = match arg_bytes(2) {
+        Option::Some(word) => word,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let mut frame = request(OP_OPEN);
+    put_bytes(inout frame, in "wasmtime".as_bytes());
+    put32(inout frame, 1);
+    put_bytes(inout frame, in directory.as_slice());
+    let reply = exchange(in frame.as_slice());
+    if reply.len() <= PATH_AT {
+        hex(in "not found", in reply.as_slice());
+        return;
+    }
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "found ".as_bytes());
+    let from = PATH_AT;
+    line.extend(in reply.as_slice()[from..reply.len()]);
+    say(in line.as_slice());
+}
+
+// The arguments, the probe variable and the file the first argument names.
+fn surroundings() eff [Ffi[StdFs], Ffi[StdEnv]] {
+    for i in 0..arg_count() {
+        match arg_bytes(i) {
+            Option::Some(word) => hex(in "argument", in word.as_slice()),
+            Option::None => {},
+        }
+    }
+    match var_bytes(in "VESPER_FOREIGN_PROBE") {
+        Option::Some(found) => hex(in "variable", in found.as_slice()),
+        Option::None => say(in "variable unset".as_bytes()),
+    }
+    let path = match arg_bytes(1) {
+        Option::Some(word) => word,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    handle Fail[IoError] in {
+        let bytes = read_path(in path.as_slice());
+        hex(in "file", in bytes.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => say(in "file unreadable".as_bytes()),
+    }
+}
+
+// Whether the first argument is `wanted`.
+fn mode(wanted: Str) -> bool eff [Ffi[StdEnv]] {
+    match arg_bytes(1) {
+        Option::Some(word) => word.as_slice().eq(in wanted.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Asks the receipt kernel about an empty receipt.
+fn receipt() eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let nothing = ChunkSeq::new[u8]();
+    let verdict = match component_receipt_verdict(
+        in nothing.as_slice(),
+        in nothing.as_slice(),
+        in nothing.as_slice(),
+    ) {
+        Option::Some(accepted) => if accepted {
+            "receipt accepted"
+        } else {
+            "receipt rejected"
+        },
+        Option::None => "no receipt kernel",
+    };
+    say(in verdict.as_bytes());
+}
+
+// Recurses until the call stack is exhausted, which traps.
+fn exhaust(depth: u64) -> u64 {
+    exhaust(depth +% 1) +% depth
+}
+
+pub fn main() -> i32 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost]] {
+    if mode("trap") {
+        return wrapping_i32(exhaust(arg_count()));
+    }
+    if mode("receipt") {
+        receipt();
+        return 0;
+    }
+    let hello = request(OP_HELLO);
+    let reply = exchange(in hello.as_slice());
+    hex(in "hello", in reply.as_slice());
+    let first = open_frame(in "c", in "");
+    told(in "open c", in first.as_slice());
+    let allowed = reply.len() == 9 && reply.as_slice().try_get(8) == Option::Some(1);
+    if !allowed {
+        told(in "replay", in request(OP_REPLAY).as_slice());
+        return 3;
+    }
+    told(in "open c again", in first.as_slice());
+    let maths = open_frame(in "m", in "");
+    told(in "open m", in maths.as_slice());
+    surroundings();
+    strings();
+    many_words();
+    addresses();
+    searched();
+    aside();
+    refusals();
+    0
+}

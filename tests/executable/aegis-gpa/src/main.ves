@@ -37,6 +37,7 @@ use @vesper/aegis::gpa_tracker::{
     tracker_check_access,
     tracker_new,
 };
+use @vesper-std/process::exit;
 use @vesper/aegis::policy::AegisVerifyError;
 use @vesper/aegis::tee_error::TeeError;
 
@@ -49,6 +50,8 @@ const OTHER_HOST_BYTE: u8 = 205;
 const BACKEND_CODE: u64 = 119;
 const SCENARIOS: u64 = 7;
 const EXIT_MISMATCH: u64 = 1;
+// The status of a run that stops because a tracker refused an owner a scenario needs.
+const EXIT_REFUSED: i64 = 1;
 
 fn golden() -> Str {
     include_str("data/gpa.golden")
@@ -111,25 +114,19 @@ fn discard(inout t: GpaTracker, sink r: UnacceptedGpaRange) {
     }
 }
 
-// Any owner, for a scenario whose own announcement failed (it has failed already).
-fn spare(inout t: GpaTracker) -> UnacceptedGpaRange {
-    let mut k: u64 = 1;
+// Ends the run as failed. A scenario that lost the owner it needs cannot go on, and no other owner is
+// sure to be on offer.
+fn spare() -> UnacceptedGpaRange eff [Ffi[StdProcess]] {
     loop {
-        match announce(inout t, (MAX_PFN -% k) *% P, 1) {
-            Result::Ok(r) => return r,
-            Result::Err(_) => {},
-        }
-        k = k +% 1;
+        exit(EXIT_REFUSED);
     }
 }
 
-fn must_announce(inout t: GpaTracker, base: u64, n: u64, inout ok: bool) -> UnacceptedGpaRange {
+fn must_announce(inout t: GpaTracker, base: u64, n: u64) -> UnacceptedGpaRange
+    eff [Ffi[StdProcess]] {
     match announce(inout t, base, n) {
         Result::Ok(r) => r,
-        Result::Err(_) => {
-            ok = false;
-            spare(inout t)
-        },
+        Result::Err(_) => spare(),
     }
 }
 
@@ -158,13 +155,13 @@ fn split_or_spare(
     inout t: GpaTracker,
     sink r: UnacceptedGpaRange,
     at: u64,
-    inout ok: bool
-) -> RangePair {
+    inout ok: bool,
+) -> RangePair eff [Ffi[StdProcess]] {
     match range_split(sink r, at) {
         Result::Ok(p) => p,
         Result::Err(f) => {
             ok = false;
-            RangePair { head: failure_range(sink f), tail: spare(inout t) }
+            RangePair { head: failure_range(sink f), tail: spare() }
         },
     }
 }
@@ -172,7 +169,7 @@ fn split_or_spare(
 fn accept_slab(
     inout t: GpaTracker,
     sink r: UnacceptedGpaRange,
-    inout mem: SimulatedGuestMemory
+    inout mem: SimulatedGuestMemory,
 ) -> Option[PrivatePageSlab] {
     match accept(inout t, sink r, inout mem) {
         Result::Ok(s) => Option::Some(s),
@@ -187,7 +184,7 @@ fn slabs_merge_to(
     a: Option[PrivatePageSlab],
     b: Option[PrivatePageSlab],
     base: u64,
-    pages: u64
+    pages: u64,
 ) -> bool {
     match a {
         Option::Some(x) => match b {
@@ -210,13 +207,13 @@ fn scenario_1() -> bool eff [Ffi[Crypto]] {
         inout t,
         BASE +% 1,
         1,
-        TeeError::TeUnalignedOrZeroGpaRange { gpa_base: BASE +% 1, page_count_4k: 1 }
+        TeeError::TeUnalignedOrZeroGpaRange { gpa_base: BASE +% 1, page_count_4k: 1 },
     )
         && announce_error_is(
             inout t,
             BASE,
             0,
-            TeeError::TeUnalignedOrZeroGpaRange { gpa_base: BASE, page_count_4k: 0 }
+            TeeError::TeUnalignedOrZeroGpaRange { gpa_base: BASE, page_count_4k: 0 },
         )
         && announce_error_is(
             inout t,
@@ -226,7 +223,7 @@ fn scenario_1() -> bool eff [Ffi[Crypto]] {
         )
 }
 
-fn scenario_2() -> bool eff [Ffi[Crypto]] {
+fn scenario_2() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut t = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
@@ -234,7 +231,7 @@ fn scenario_2() -> bool eff [Ffi[Crypto]] {
     let mut mem = memory_new();
     let mut ok = true;
     ok = unit_ok(host_write(inout mem, BASE, HOST_BYTE)) && ok;
-    let r = must_announce(inout t, BASE, 8, inout ok);
+    let r = must_announce(inout t, BASE, 8);
     // A read before the acceptance, and an announcement over pending pages.
     ok = u8_error_is(
         guest_read(in mem, in t, BASE),
@@ -312,8 +309,8 @@ fn scenario_2() -> bool eff [Ffi[Crypto]] {
     // The simulated hardware also refuses a second accept.
     ok = option_is(memory_accept_4k(inout mem, BASE), SIM_PAGE_ALREADY_ACCEPTED) && ok;
     // Ranges that are not adjacent come back from a merge.
-    let x = must_announce(inout t, 1048576, 1, inout ok);
-    let y = must_announce(inout t, 2097152, 1, inout ok);
+    let x = must_announce(inout t, 1048576, 1);
+    let y = must_announce(inout t, 2097152, 1);
     match range_merge(sink x, sink y) {
         Result::Ok(m) => {
             ok = false;
@@ -329,7 +326,7 @@ fn scenario_2() -> bool eff [Ffi[Crypto]] {
     ok && leaked_ranges(in t) == 0
 }
 
-fn scenario_3() -> bool eff [Ffi[Crypto]] {
+fn scenario_3() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut t1 = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
@@ -340,11 +337,11 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     };
     let mut mem = memory_new();
     let mut ok = true;
-    let r = must_announce(inout t1, 0, 4, inout ok);
+    let r = must_announce(inout t1, 0, 4);
     let r = match accept(inout t2, sink r, inout mem) {
         Result::Ok(_) => {
             ok = false;
-            spare(inout t1)
+            spare()
         },
         Result::Err(f) => {
             ok = failure_error(in f) == TeeError::TeForeignOwner && ok;
@@ -356,7 +353,7 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     let rest = match accept(inout t1, sink r, inout mem) {
         Result::Ok(_) => {
             ok = false;
-            spare(inout t1)
+            spare()
         },
         Result::Err(f) => {
             ok = failure_error(in f)
@@ -378,12 +375,12 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     ok = ok && finished && accepted_pages(in t1) == 4;
     // Pages before the failure stay pending as they were when the first page fails; the whole range returns.
     ok = !is_pending(in t1, 0) && ok;
-    let whole = must_announce(inout t1, 16 *% P, 4, inout ok);
+    let whole = must_announce(inout t1, 16 *% P, 4);
     memory_fail_at(inout mem, 16 *% P, BACKEND_CODE);
     let back = match accept(inout t1, sink whole, inout mem) {
         Result::Ok(_) => {
             ok = false;
-            spare(inout t1)
+            spare()
         },
         Result::Err(f) => {
             ok = failure_error(in f)
@@ -399,11 +396,11 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     ok = relinquish_ok(inout t1, sink back) && ok;
     ok = !is_pending(in t1, 16 *% P) && ok;
     // A tracker does not relinquish the owner of another one.
-    let foreign = must_announce(inout t1, 48 *% P, 1, inout ok);
+    let foreign = must_announce(inout t1, 48 *% P, 1);
     let foreign = match relinquish(inout t2, sink foreign) {
         Option::None => {
             ok = false;
-            spare(inout t1)
+            spare()
         },
         Option::Some(f) => {
             ok = failure_error(in f) == TeeError::TeForeignOwner && ok;
@@ -412,8 +409,8 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     };
     ok = relinquish_ok(inout t1, sink foreign) && ok;
     // Owners and slabs of different trackers do not merge.
-    let x = must_announce(inout t1, 32 *% P, 1, inout ok);
-    let y = must_announce(inout t2, 33 *% P, 1, inout ok);
+    let x = must_announce(inout t1, 32 *% P, 1);
+    let y = must_announce(inout t2, 33 *% P, 1);
     match range_merge(sink x, sink y) {
         Result::Ok(m) => {
             ok = false;
@@ -426,13 +423,13 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
             ok = relinquish_ok(inout t2, sink second) && ok;
         },
     }
-    let own = must_announce(inout t2, 40 *% P, 1, inout ok);
+    let own = must_announce(inout t2, 40 *% P, 1);
     let own_slab = accept_slab(inout t2, sink own, inout mem);
     let mut t3 = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
     };
-    let other = must_announce(inout t3, 41 *% P, 1, inout ok);
+    let other = must_announce(inout t3, 41 *% P, 1);
     let other_slab = accept_slab(inout t3, sink other, inout mem);
     ok = slabs_error_is(own_slab, other_slab, TeeError::TeForeignOwner) && ok;
     ok
@@ -451,15 +448,15 @@ fn slabs_error_is(a: Option[PrivatePageSlab], b: Option[PrivatePageSlab], want: 
     }
 }
 
-fn scenario_4() -> bool eff [Ffi[Crypto]] {
+fn scenario_4() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut t = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
     };
     let mut ok = true;
-    let lost = must_announce(inout t, 0, 1, inout ok);
+    let lost = must_announce(inout t, 0, 1);
     discard(inout t, sink lost);
-    let r = must_announce(inout t, P, 2, inout ok);
+    let r = must_announce(inout t, P, 2);
     let RangePair { head, tail } = split_or_spare(inout t, sink r, 1, inout ok);
     discard(inout t, sink head);
     ok = relinquish_ok(inout t, sink tail) && ok;
@@ -467,7 +464,7 @@ fn scenario_4() -> bool eff [Ffi[Crypto]] {
 }
 
 // Abandoning an owner of another tracker counts it nowhere and gives it back to its own tracker.
-fn foreign_abandon_is_returned() -> bool eff [Ffi[Crypto]] {
+fn foreign_abandon_is_returned() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut mine = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
@@ -477,7 +474,7 @@ fn foreign_abandon_is_returned() -> bool eff [Ffi[Crypto]] {
         Option::None => return false,
     };
     let mut ok = true;
-    let stray = must_announce(inout theirs, 0, 1, inout ok);
+    let stray = must_announce(inout theirs, 0, 1);
     let returned = match abandon(inout mine, sink stray) {
         Option::Some(r) => {
             let kept = leaked_ranges(in mine) == 0;
@@ -489,7 +486,7 @@ fn foreign_abandon_is_returned() -> bool eff [Ffi[Crypto]] {
     ok && returned && leaked_ranges(in theirs) == 1
 }
 
-fn scenario_5() -> bool eff [Ffi[Crypto]] {
+fn scenario_5() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut t = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
@@ -509,7 +506,7 @@ fn scenario_5() -> bool eff [Ffi[Crypto]] {
     );
     // A pending range is not accepted twice either: the raw API names its first page.
     let mut ok = first && double && unaligned && empty;
-    let pending = must_announce(inout t, 20 *% P, 4, inout ok);
+    let pending = must_announce(inout t, 20 *% P, 4);
     ok = verify_error_is(
         accept_gpa_range(inout t, 22 *% P, 4),
         AegisVerifyError::VeHypervisorGpaDoubleAccept { gpa_page_4k: 22 *% P },
@@ -520,17 +517,17 @@ fn scenario_5() -> bool eff [Ffi[Crypto]] {
 }
 
 // The first overlap is the lower of the accepted and the pending one.
-fn scenario_7() -> bool eff [Ffi[Crypto]] {
+fn scenario_7() -> bool eff [Ffi[Crypto], Ffi[StdProcess]] {
     let mut t = match tracker_new() {
         Option::Some(t) => t,
         Option::None => return false,
     };
     let mut mem = memory_new();
     let mut ok = true;
-    let a = must_announce(inout t, 10 *% P, 3, inout ok);
+    let a = must_announce(inout t, 10 *% P, 3);
     let slab = accept_slab(inout t, sink a, inout mem);
     ok = slab_pages_are(slab, 3) && ok;
-    let p = must_announce(inout t, 14 *% P, 3, inout ok);
+    let p = must_announce(inout t, 14 *% P, 3);
     ok = announce_error_is(
         inout t,
         11 *% P,
@@ -808,7 +805,7 @@ fn scenario_6() -> bool eff [Ffi[Crypto]] {
     ok
 }
 
-fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {
+fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[StdProcess]] {
     let passed = if n == 1 {
         scenario_1()
     } else if n == 2 {
@@ -859,7 +856,7 @@ const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 const NO_SCENARIO: u64 = 99;
 
-pub fn main() -> u64 eff [Ffi[Crypto]] {
+pub fn main() -> u64 eff [Ffi[Crypto], Ffi[StdProcess]] {
     for n in 1..(SCENARIOS +% 1) {
         if scenario(n) != wanted(n) {
             return EXIT_MISMATCH;

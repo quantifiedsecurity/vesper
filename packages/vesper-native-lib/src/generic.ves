@@ -64,6 +64,7 @@ use @vesper/codegen-scalar::{
     codegen_scalar_body_plan_bytes_with_homes_given,
     codegen_scalar_body_plan_prefix_why,
 };
+use @vesper/codegen-scalar::handlers::closure_graph_of;
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS,
     WHY_HEADER_HOIST,
@@ -85,9 +86,6 @@ use super::facts::{
     subst,
 };
 
-// The instance inputs carry no foreign-call facts (codegen-scalar's
-// `NO_FOREIGN`).
-const NO_FOREIGN_FACTS: Str = "";
 // The plan words `instance_plans` reserves for every instance's plan
 // before it plans any: an instance whose words fit frees everything its
 // planning allocated (Stage 2's heap frees nothing by itself, and
@@ -95,6 +93,8 @@ const NO_FOREIGN_FACTS: Str = "";
 const INSTANCE_WORDS_RESERVE: u64 = 1048576;
 // The entry view words `instance_plans` reserves the same way.
 const INSTANCE_VIEWS_RESERVE: u64 = 262144;
+// The nested call words it reserves the same way.
+const INSTANCE_NESTED_RESERVE: u64 = 262144;
 const INSTANCE_RESERVE_LOW_SHARE: u64 = 2;
 // The reason words of an instance whose header hoist the walk keeps: this
 // plus the hoist reason (`HOIST_*`).
@@ -474,8 +474,10 @@ fn instance_plans_from(
     }
     r#out.words.reserve(INSTANCE_WORDS_RESERVE);
     r#out.views.reserve(INSTANCE_VIEWS_RESERVE);
+    r#out.nested.reserve(INSTANCE_NESTED_RESERVE);
     let mut words_room = INSTANCE_WORDS_RESERVE;
     let mut views_room = INSTANCE_VIEWS_RESERVE;
+    let mut nested_room = INSTANCE_NESTED_RESERVE;
     let rows_by_name = graph_rows_by_name(in p, c.names.len());
     let mut fixed_input = InstanceStaticInput {
         declarations: ChunkSeq::new[u8](),
@@ -543,6 +545,12 @@ fn instance_plans_from(
             r#out.views.reserve(INSTANCE_VIEWS_RESERVE);
             views_room = add(r#out.views.len(), INSTANCE_VIEWS_RESERVE);
         }
+        if add(r#out.nested.len(), INSTANCE_NESTED_RESERVE / INSTANCE_RESERVE_LOW_SHARE)
+            > nested_room
+        {
+            r#out.nested.reserve(INSTANCE_NESTED_RESERVE);
+            nested_room = add(r#out.nested.len(), INSTANCE_NESTED_RESERVE);
+        }
         // The instance's name and substituted types go into `c` first, so
         // that `instance_input` mostly looks them up and everything from the
         // mark until the plan's words are copied is scratch. The facts of
@@ -551,6 +559,7 @@ fn instance_plans_from(
             let text = instance_name(in c, p.function(fi).name, in vars);
             let own = c.names.intern(in text.as_slice());
             let ok = mini.name.try_set(0, own);
+            mini_prepare(inout c, in p, in mini);
         } else {
             instance_prepare(inout c, in p, fi, in vars);
         }
@@ -597,13 +606,13 @@ fn instance_plans_from(
         let (plans, whys, homes) = if optimize {
             codegen_scalar_body_plan_bytes_with_homes_given(
                 in input.as_slice(),
-                in NO_FOREIGN_FACTS.as_bytes(),
+                in foreign,
                 in given,
             )
         } else {
             let (plans, whys) = codegen_scalar_body_plan_prefix_why(
                 in input.as_slice(),
-                in NO_FOREIGN_FACTS.as_bytes(),
+                in foreign,
             );
             (plans, whys, ChunkSeq::new[u64]())
         };
@@ -720,11 +729,13 @@ fn instance_plans_from(
             r#out.nested.push(fi);
             r#out.nested.push(nested_words.len());
             r#out.nested.extend(in nested_words.as_slice());
+            if r#out.nested.len() > nested_room {
+                fits = false;
+            }
         }
         return_vector[u64](inout scratch.words, sink nested_words);
         if mark != NO_HEAP_MARK
             && fits
-            && !inlined
             && c.names.len() == names_before
             && c.types.size() == types_before
         {
@@ -739,13 +750,14 @@ fn instance_plans_from(
 // to the batch. The host concatenates the records in discovery order.
 pub fn instance_batch(
     in walk: Slice[u8],
+    in foreign: Slice[u8],
     optimize: bool,
     executable: bool,
     start: u64,
 ) -> (bool, ChunkSeq[u8]) {
     let batch = instance_plans_from(
         in walk,
-        in "".as_bytes(),
+        in foreign,
         0,
         optimize,
         executable,
@@ -928,6 +940,104 @@ fn callees(in p: Program, in rows_by_name: ChunkSeq[u32], fi: u64) -> ChunkSeq[u
     r#out
 }
 
+// The graphs of the closure literals and handlers in graph `fi`, and of
+// those within them, each once.
+fn instance_nested(in p: Program, in names: Names, fi: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut next: u64 = 0;
+    let mut graph = fi;
+    loop {
+        let f = p.function(graph);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let op = p.inst(ii).op;
+                if op != Op::Closure && op != Op::Handle {
+                    continue;
+                }
+                let found = nested_graphs(in p, in names, ii);
+                for j in 0..found.len() {
+                    let x = u64_of(in found.as_slice(), j);
+                    let mut seen = false;
+                    for q in 0..r#out.len() {
+                        if u64_of(in r#out.as_slice(), q) == x {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if !seen {
+                        r#out.push(x);
+                    }
+                }
+            }
+        }
+        if next >= r#out.len() {
+            break;
+        }
+        graph = u64_of(in r#out.as_slice(), next);
+        next = inc(next);
+    }
+    r#out
+}
+
+// The prefix of a handled body's or a clause's graph name (place-ir-lower
+// `nested_name`: the prefix, then the body's span as `<start>_<end>`).
+const HANDLER_GRAPH_PREFIX: Str = "$handler_";
+
+// The graphs the closure literal or handler at instruction `x` names: the
+// literal's body, or the handled body and clauses, whose spans lie within
+// the handler's.
+fn nested_graphs(in p: Program, in names: Names, x: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let inst = p.inst(x);
+    if inst.op == Op::Closure {
+        let fi = closure_graph_of(in p, in names, x);
+        if fi < p.fn_count() {
+            r#out.push(fi);
+        }
+        return r#out;
+    }
+    for fi in 0..p.fn_count() {
+        let name = p.function(fi).name;
+        if !names.has_prefix(name, in HANDLER_GRAPH_PREFIX.as_bytes()) {
+            continue;
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        names.write(name, inout text);
+        let (start, end) = name_span(in text.as_slice());
+        if start >= inst.s0 && end <= inst.s1 {
+            r#out.push(fi);
+        }
+    }
+    r#out
+}
+
+// The radix of a graph name's span and its digits.
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+// The two decimal numbers that end a nested graph's name.
+fn name_span(in text: Slice[u8]) -> (u64, u64) {
+    let mut last: u64 = 0;
+    let mut previous: u64 = 0;
+    let mut reading = false;
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+            if !reading {
+                previous = last;
+                last = 0;
+                reading = true;
+            }
+            last = add(last *% DECIMAL_BASE, widen_u64(b -% DIGIT_ZERO));
+        } else {
+            reading = false;
+        }
+    }
+    (previous, last)
+}
+
 // `mono::instance_name`: `name<K=T,...>`, the arguments in key order.
 fn instance_name(in c: Ctx, base: u32, in vars: IVars) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -973,9 +1083,9 @@ fn put_plain(inout o: ChunkSeq[u64], in p: Program, a: u64, n: u64) {
 
 // Graph `fi` of `p` as program-section words (place-ir
 // `put_program_section`'s per-function words) under the name `name`;
-// with `vars` its header, instruction types and call type arguments
-// substituted and its bounds cleared, as `mono::instantiate` makes it.
-// The fip trailer stays as it is.
+// with `vars` its header, instruction types, call type arguments and the
+// trailer's drop types substituted and its bounds cleared, as
+// `mono::instantiate` makes it.
 fn put_graph(
     inout o: ChunkSeq[u64],
     inout t: Types,
@@ -1062,7 +1172,12 @@ fn put_graph(
         o.push(widen_u64(bk.term));
         put_plain(inout o, in p, bk.ta, bk.tn);
     }
-    put_plain(inout o, in p, f.ta, f.tn);
+    // The trailer names the type of each `Box` it releases.
+    if instance {
+        put_substituted(inout o, inout t, in p, f.ta, f.tn, in vars);
+    } else {
+        put_plain(inout o, in p, f.ta, f.tn);
+    }
 }
 
 // The instance's program as a planner input, and the row of the
@@ -1070,8 +1185,9 @@ fn put_graph(
 // (with the substituted ones), the world, then the program section of the
 // instance's graph and its callees' graphs, in name order (the
 // `BTreeMap` of `instance_program`).
-// What `instance_input` adds to `c`: the instance's name and its graph's
-// substituted types (the words it writes are dropped).
+// What `instance_input` adds to `c`: the instance's name and the substituted
+// types of its graph and of the closure and handler graphs in it (the words
+// it writes are dropped).
 fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
@@ -1079,6 +1195,12 @@ fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
     let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_graph(inout words, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
+    let nested = instance_nested(in p, in c.names, fi);
+    for q in 0..nested.len() {
+        let x = u64_of(in nested.as_slice(), q);
+        let own = p.function(x).name;
+        put_graph(inout words, inout c.types, in p, x, own, in subst_vars, true, in no_renames);
+    }
     return_vector[u64](inout c.types.work.words, sink words);
 }
 
@@ -1133,7 +1255,8 @@ fn instance_input(
     }
     let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    section.push(inc(rows.len()));
+    let nested = instance_nested(in p, in c.names, fi);
+    section.push(add(inc(rows.len()), nested.len()));
     for q in 0..rows.len() {
         if q == row {
             put_graph(
@@ -1162,6 +1285,21 @@ fn instance_input(
     if row == rows.len() {
         put_graph(inout section, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
     }
+    // The closure and handler graphs of the instance follow, their types
+    // substituted as its own are.
+    for q in 0..nested.len() {
+        let x = u64_of(in nested.as_slice(), q);
+        put_graph(
+            inout section,
+            inout c.types,
+            in p,
+            x,
+            p.function(x).name,
+            in subst_vars,
+            true,
+            in no_renames,
+        );
+    }
     // The facts, by output position: the callees as themselves, the
     // instance as its key with its arguments.
     let none_rows = row_vars_none();
@@ -1180,6 +1318,11 @@ fn instance_input(
         if row == rows.len() {
             order.push(fi);
             keys.push(key);
+        }
+        for q in 0..nested.len() {
+            let x = u64_of(in nested.as_slice(), q);
+            order.push(x);
+            keys.push(p.function(x).name);
         }
         put_facts(
             inout section,
@@ -1718,6 +1861,32 @@ fn inline_candidate(
 // `calls.function`'s miss.
 const NONE32: u32 = 4294967295;
 
+// The graph `fi` of a closure literal or a handler in graph `g`, added under
+// that graph's type arguments: the planner expands it from the program. One
+// graph reached under two sets of arguments cannot be named twice in one
+// program.
+fn mini_nested(inout m: Mini, in c: Ctx, in p: Program, fi: u64, g: u64) {
+    let name = p.function(fi).name;
+    let vars = mini_ivars(in m, in c.names, g);
+    let held = mini_find(in m, name);
+    if held == NONE_WORD {
+        let instance: u8 = if vars.len() == 0 { 0 } else { 1 };
+        let ok = mini_add(inout m, fi, name, name, instance, in vars);
+        return;
+    }
+    let other = mini_ivars(in m, in c.names, held);
+    if other.len() != vars.len() {
+        m.failed = true;
+        return;
+    }
+    for j in 0..vars.len() {
+        if other.key(j) != vars.key(j) || other.ty(j) != vars.ty(j) {
+            m.failed = true;
+            return;
+        }
+    }
+}
+
 // The calls of graph `g` to generic callees the walk expands in its caller,
 // renamed to their instances (added to `m` with their own calls scanned
 // after), and to generic-free ones (added as they are, their calls scanned
@@ -1740,6 +1909,13 @@ fn mini_scan(
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
             let inst = p.inst(ii);
+            if inst.op == Op::Closure || inst.op == Op::Handle {
+                let nested = nested_graphs(in p, in c.names, ii);
+                for q in 0..nested.len() {
+                    mini_nested(inout m, in c, in p, u64_of(in nested.as_slice(), q), g);
+                }
+                continue;
+            }
             if inst.op != Op::Call {
                 continue;
             }
@@ -1923,6 +2099,27 @@ fn mini_input_none() -> MiniInput {
     MiniInput { row: 0, src: ChunkSeq::new[u64](), first: ChunkSeq::new[u64]() }
 }
 
+// What `mini_input` adds to `c`: the substituted types of the program's
+// graphs (the words it writes are dropped).
+fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
+    let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
+    for g in 0..m.src.len() {
+        let vars = mini_ivars(in m, in c.names, g).vars();
+        let renames = mini_renames(in m, g);
+        put_graph(
+            inout words,
+            inout c.types,
+            in p,
+            u64_at(in m.src, g),
+            u32_at(in m.name, g),
+            in vars,
+            u64_of8(in m.instance.as_slice(), g) != 0,
+            in renames,
+        );
+    }
+    return_vector[u64](inout c.types.work.words, sink words);
+}
+
 // `instance_input` for a program of its own.
 fn mini_input(
     inout scratch.{ids, words}: WorkVectors,
@@ -2062,7 +2259,7 @@ fn walk_instruction(in p: Program, in mi: MiniInput, x: u64) -> u64 {
 
 // The nested calls entry of a program of its own (`words`, the entry's
 // words after its header) in the walk's instructions, or empty when a site
-// cannot be named there (a closure's).
+// cannot be named there.
 fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, ChunkSeq[u64]) {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut j: u64 = 0;
@@ -2081,11 +2278,20 @@ fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, 
             }
             new_parent = own | NESTED_PARENT_OWN;
         }
-        if x == NONE_WORD || target >= CLOSURE_TARGET {
+        // A closure target names its literal's instruction.
+        let mut named = target;
+        if target >= CLOSURE_TARGET {
+            let literal = walk_instruction(in p, in mi, target -% inc(CLOSURE_TARGET));
+            if literal == NONE_WORD {
+                return (false, r#out);
+            }
+            named = add(CLOSURE_TARGET, inc(literal));
+        }
+        if x == NONE_WORD {
             return (false, r#out);
         }
         r#out.push(x);
-        r#out.push(target);
+        r#out.push(named);
         r#out.push(u64_at_slice(in words, add(j, NESTED_SITE_BOUND)));
         r#out.push(new_parent);
         j = add(j, NESTED_SITE_WORDS);

@@ -5,22 +5,11 @@
 // program that one of the file's `extern` names refers to.
 
 use @vesper-std/fs::{IoError, read_path, write_path};
-use @vesper/asm::{
-    FIXUP_ARM64_BRANCH,
-    FIXUP_ARM64_PAGE,
-    FIXUP_ARM64_PAGE_OFFSET,
-    FIXUP_X86_BRANCH,
-    FIXUP_X86_PCREL,
-};
 use @vesper/cranelift-native::api::{
-    FuncId,
     Module,
     call_conv_default,
     declare_function,
-    define_function_bytes,
-    define_function_unwind,
     func_word,
-    linkage_export,
     linkage_hidden,
     linkage_import,
     module_error_text,
@@ -28,21 +17,12 @@ use @vesper/cranelift-native::api::{
     module_new,
     module_new_error,
     object_bytes,
-    reloc_target_function,
     sig_new,
 };
-use @vesper/cranelift-native::codes::RelocKind;
-use @vesper/cranelift-native::reloc::REL32_ADDEND;
 use @vesper/export-build::{EXTERN_SYMBOL_PREFIX, PLAN_ASSEMBLY, PLAN_BIND, PLAN_OBJECT};
-use @vesper/vasm::{
-    Assembly,
-    Reference,
-    assemble_file,
-    import_named,
-    name_of,
-    symbol_named,
-    triple_target,
-};
+use @vesper/export-build::link_assembly::{Binding, Bindings, plan_bindings};
+use @vesper/native-lib::assembly::{Imports, clear_macho_flags, define_routines, has_target};
+use @vesper/vasm::{Assembly, assemble_file, name_of, triple_target};
 
 const MODULE_NAME: Str = "vasm";
 const OBJECT_INFIX: Str = ".vasm";
@@ -51,71 +31,12 @@ const LINE_END: u8 = 10;
 const SPACE: u8 = 32;
 const DECIMAL: u64 = 10;
 const ASCII_ZERO: u8 = 48;
-// A Mach-O header starts with this word; `ld64` may move apart or drop the
-// code of symbols while the header's flags say each starts a subsection,
-// which the pieces of a routine with exported labels do not.
-const MACHO_MAGIC: u64 = 0xfeedfacf;
-const MACHO_FLAGS_AT: u64 = 24;
-const MACHO_WORD_BYTES: u64 = 4;
 
 const UNREADABLE: Str = "cannot read ";
 const REFUSED_LINE: Str = ": line ";
 const REFUSED_WHY: Str = ": ";
 const NO_OBJECT: Str = "no object for ";
 const UNWRITABLE: Str = "cannot write the object of ";
-
-// What one `extern` name of a file refers to: ranges of `Bindings.text`.
-copy struct Binding {
-    name_start: u64,
-    name_end: u64,
-    function_start: u64,
-    function_end: u64,
-    path_start: u64,
-    path_end: u64,
-}
-
-struct Bindings {
-    text: ChunkSeq[u8],
-    rows: ChunkSeq[Binding],
-}
-
-// The `bind` lines of `plan`: `bind <name> <function> <path>`.
-fn bindings_in(in plan: Slice[u8]) -> Bindings {
-    let mut text = ChunkSeq::new[u8]();
-    let mut rows = ChunkSeq::new[Binding]();
-    let mut at: u64 = 0;
-    while at < plan.len() {
-        let end = find(in plan, at, LINE_END);
-        let line = plan[at..end];
-        at = end +% 1;
-        if !starts_with(in line, in PLAN_BIND) {
-            continue;
-        }
-        let name_at = PLAN_BIND.as_bytes().len();
-        let first = find(in line, name_at, SPACE);
-        let second = find(in line, first +% 1, SPACE);
-        if second >= line.len() {
-            continue;
-        }
-        let name_start = text.len();
-        text.extend(in line[name_at..first]);
-        let function_start = text.len();
-        text.extend(in line[(first +% 1)..second]);
-        let path_start = text.len();
-        text.extend(in line[(second +% 1)..line.len()]);
-        rows.push(
-            Binding {
-                name_start,
-                name_end: function_start,
-                function_start,
-                function_end: path_start,
-                path_start,
-                path_end: text.len(),
-            },
-        );
-    }
-    Bindings { text, rows }
-}
 
 fn text_is(in text: ChunkSeq[u8], start: u64, end: u64, in want: Slice[u8]) -> bool {
     if (end -% start) != want.len() {
@@ -151,7 +72,7 @@ fn bound_symbol(in bindings: Bindings, in path: Slice[u8], in name: Slice[u8]) -
 
 // The functions the `bind` lines of `plan` name, each once.
 pub fn bound_functions(in plan: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
-    let bindings = bindings_in(in plan);
+    let bindings = plan_bindings(in plan);
     let mut functions = ChunkSeq::new[ChunkSeq[u8]]();
     for i in 0..bindings.rows.len() {
         if let Option::Some(row) = bindings.rows.try_get(i) {
@@ -239,61 +160,16 @@ fn refused(sink error: ChunkSeq[u8]) -> AssembledPlan {
     AssembledPlan { ok: false, links: ChunkSeq::new[u8](), error }
 }
 
-fn kind_of(fixup: u64) -> u32 {
-    if fixup == FIXUP_X86_BRANCH {
-        RelocKind::X86CallPltRel4
-    } else if fixup == FIXUP_X86_PCREL {
-        RelocKind::X86PcRel4
-    } else if fixup == FIXUP_ARM64_BRANCH {
-        RelocKind::Arm64Call
-    } else if fixup == FIXUP_ARM64_PAGE {
-        RelocKind::Arm64AdrPrelPgHi21
-    } else {
-        RelocKind::Arm64AddAbsLo12
-    }
-}
-
-// An x86-64 field is relative to its end, four bytes after its start.
-fn addend_of(fixup: u64) -> u64 {
-    if fixup == FIXUP_X86_BRANCH || fixup == FIXUP_X86_PCREL {
-        REL32_ADDEND
-    } else {
-        0
-    }
-}
-
-// Declare each symbol of `target` in order and define its code, which runs
-// on into the next symbol's where its routine has exported labels.
-fn define_symbols(
+// The imports of the file at `path`: each one a `bind` line names refers to
+// the function's symbol.
+fn imports_of(
     inout m: Module,
     in assembly: Assembly,
-    target: u64,
     in bindings: Bindings,
     in path: Slice[u8],
-) -> bool {
+) -> Imports {
     let sig = sig_new(inout m, call_conv_default());
-    let mut ids = ChunkSeq::new[FuncId]();
-    // Each symbol's relocation word, by symbol index.
-    let mut words = ChunkSeq::new[u64]();
-    words.resize(assembly.symbols.len(), 0);
-    for i in 0..assembly.symbols.len() {
-        if let Option::Some(symbol) = assembly.symbols.try_get(i) {
-            if symbol.target == target {
-                let linkage = if symbol.exported {
-                    linkage_export()
-                } else {
-                    linkage_hidden()
-                };
-                let name = name_of(in assembly, symbol.name_start, symbol.name_end);
-                let id = declare_function(inout m, in name.as_slice(), linkage, sig);
-                ids.push(id);
-                let _ = words.try_set(i, func_word(id));
-            }
-        }
-    }
-    // The relocation word of each import a binding names, by import index.
-    let mut import_words = ChunkSeq::new[u64]();
-    let mut import_bound = ChunkSeq::new[bool]();
+    let mut imports = Imports { words: ChunkSeq::new[u64](), bound: ChunkSeq::new[bool]() };
     for i in 0..assembly.imports.len() {
         let mut word: u64 = 0;
         let mut bound = false;
@@ -306,101 +182,10 @@ fn define_symbols(
                 bound = true;
             }
         }
-        import_words.push(word);
-        import_bound.push(bound);
+        imports.words.push(word);
+        imports.bound.push(bound);
     }
-    let mut next: u64 = 0;
-    for i in 0..assembly.symbols.len() {
-        let symbol = match assembly.symbols.try_get(i) {
-            Option::Some(s) => s,
-            Option::None => continue,
-        };
-        if symbol.target != target {
-            continue;
-        }
-        let id = match ids.try_get(next) {
-            Option::Some(x) => x,
-            Option::None => return false,
-        };
-        next = next +% 1;
-        let mut relocs = ChunkSeq::new[u64]();
-        for k in 0..assembly.references.len() {
-            let reference = match assembly.references.try_get(k) {
-                Option::Some(r) => r,
-                Option::None => continue,
-            };
-            if reference.symbol != i {
-                continue;
-            }
-            let name = name_of(in assembly, reference.name_start, reference.name_end);
-            let word = match symbol_named(in assembly, target, in name.as_slice()) {
-                Option::Some(to) => words.try_get(to).unwrap_or(0),
-                Option::None => {
-                    let Option::Some(import) = import_named(in assembly, in name.as_slice()) else {
-                        return false;
-                    };
-                    if !import_bound.try_get(import).unwrap_or(false) {
-                        return false;
-                    }
-                    import_words.try_get(import).unwrap_or(0)
-                },
-            };
-            relocs.push(reference.offset);
-            relocs.push(widen_u64(kind_of(reference.kind)));
-            relocs.push(reloc_target_function());
-            relocs.push(word);
-            relocs.push(addend_of(reference.kind));
-        }
-        if !define_function_bytes(
-            inout m,
-            id,
-            symbol.align,
-            in assembly.code[symbol.code_start..symbol.code_end],
-            in relocs.as_slice(),
-        ) {
-            return false;
-        }
-        for k in 0..assembly.unwinds.len() {
-            if let Option::Some(unwind) = assembly.unwinds.try_get(k) {
-                if unwind.symbol == i
-                    && !define_function_unwind(
-                        inout m,
-                        id,
-                        unwind.begin,
-                        unwind.end,
-                        in assembly.records[unwind.record_start..unwind.record_end],
-                    )
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-fn clear_macho_flags(inout bytes: ChunkSeq[u8]) {
-    let magic = match bytes.as_slice().try_read_u32_le(0) {
-        Option::Some(word) => widen_u64(word),
-        Option::None => 0,
-    };
-    if magic != MACHO_MAGIC {
-        return;
-    }
-    for i in 0..MACHO_WORD_BYTES {
-        let _ = bytes.try_set(MACHO_FLAGS_AT +% i, 0);
-    }
-}
-
-fn has_target(in assembly: Assembly, target: u64) -> bool {
-    for i in 0..assembly.symbols.len() {
-        if let Option::Some(symbol) = assembly.symbols.try_get(i) {
-            if symbol.target == target {
-                return true;
-            }
-        }
-    }
-    false
+    imports
 }
 
 // The object of `assembly`'s symbols of `target`; empty, with the reason in
@@ -420,7 +205,8 @@ fn object_of(
             return ChunkSeq::new[u8]();
         },
     };
-    if !define_symbols(inout m, in assembly, target, in bindings, in path) {
+    let imports = imports_of(inout m, in assembly, in bindings, in path);
+    if !define_routines(inout m, in assembly, target, in imports, linkage_hidden()) {
         error = module_error_text(in m);
         return ChunkSeq::new[u8]();
     }
@@ -455,7 +241,7 @@ fn write_object(in path: Slice[u8], in bytes: Slice[u8]) -> bool eff [Ffi[StdFs]
 
 // Assemble the `.vasm` files of `plan`, writing the objects beside `object`.
 pub fn assemble_plan(in object: Slice[u8], in plan: Slice[u8]) -> AssembledPlan eff [Ffi[StdFs]] {
-    let bindings = bindings_in(in plan);
+    let bindings = plan_bindings(in plan);
     let mut links = ChunkSeq::new[u8]();
     let mut objects: u64 = 0;
     let mut at: u64 = 0;

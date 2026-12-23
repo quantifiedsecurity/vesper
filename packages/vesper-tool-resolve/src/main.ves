@@ -6,6 +6,14 @@
 use @vesper/loom-calculus::{check_upgrade, validate_manifest, validate_solution};
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, error_text, process_id, read_path, replace_compiler_output};
+use @vesper/capability-sources::capability_aliases;
+use @vesper/capability-sources::request::{expand_request, request_authorities, request_root};
+use @vesper/loom-audit::capabilities::{
+    CapabilityAlias,
+    DependencyPath,
+    PackageAuthority,
+    grant_capabilities,
+};
 use @vesper/loom-calculus::lock_json::{catalog_from_json, solution_from_json};
 use @vesper/loom-calculus::lock_words::{
     Encoded,
@@ -1200,6 +1208,42 @@ fn request_text(
     r#out
 }
 
+// The capability aliases that the root package of `request` and its `path`
+// dependencies declare, read from the directory of the manifest.
+fn local_aliases(
+    in manifest_path: Slice[u8],
+    in request: Slice[u8],
+    inout aliases: ChunkSeq[CapabilityAlias],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let mut packages: ChunkSeq[PackageAuthority] = ChunkSeq::new[PackageAuthority]();
+    let mut paths: ChunkSeq[DependencyPath] = ChunkSeq::new[DependencyPath]();
+    request_authorities(in request, inout packages, inout paths);
+    let mut roots: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    roots.push(request_root(in request));
+    capability_aliases(
+        in manifest_path,
+        in roots.as_slice(),
+        in paths.as_slice(),
+        inout aliases,
+        inout message,
+    )
+}
+
+// The text the solver compares: `request` with each capability string that is
+// an alias replaced by the `Ffi[module]` leaves it stands for. The documents
+// the tool writes keep the manifests' own strings.
+fn compared(in request: Slice[u8], in aliases: Slice[CapabilityAlias]) -> ChunkSeq[u8] {
+    if aliases.is_empty() {
+        return copy_bytes(in request);
+    }
+    let mut packages: ChunkSeq[PackageAuthority] = ChunkSeq::new[PackageAuthority]();
+    let mut paths: ChunkSeq[DependencyPath] = ChunkSeq::new[DependencyPath]();
+    request_authorities(in request, inout packages, inout paths);
+    let rows = grant_capabilities(in packages.as_slice(), in aliases);
+    expand_request(in request, in rows.as_slice())
+}
+
 fn invalid_baseline_report(in diagnostics: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout r#out, "{\"status\":\"error\",\"error\":{\"kind\":\"");
@@ -1215,6 +1259,7 @@ fn invalid_baseline_report(in diagnostics: Slice[u8]) -> ChunkSeq[u8] {
 fn read_baseline(
     in path: Slice[u8],
     json: bool,
+    in aliases: Slice[CapabilityAlias],
     inout baseline_json: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
 ) -> u64 eff [Ffi[StdFs]] {
@@ -1232,7 +1277,8 @@ fn read_baseline(
         );
         return EXIT_FAILED;
     }
-    let enc = solution_encoded(in body.as_slice());
+    let expanded = compared(in body.as_slice(), in aliases);
+    let enc = solution_encoded(in expanded.as_slice());
     let l = validate_solution(in enc.words.as_slice(), in enc.text.as_slice());
     let mut c = after_table(in l.r#out);
     let diagnostics = diagnostics_json(in enc, in l.r#out, inout c, in l.pool);
@@ -1326,11 +1372,29 @@ fn execute(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
         );
         return EXIT_FAILED;
     }
+    let no_lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let request = request_text(
+        in root_json.as_slice(),
+        in o.features,
+        in catalog_json.as_slice(),
+        o.max_decisions,
+        in no_lock.as_slice(),
+    );
+    let mut aliases: ChunkSeq[CapabilityAlias] = ChunkSeq::new[CapabilityAlias]();
+    if !local_aliases(
+        in manifest_path.as_slice(),
+        in request.as_slice(),
+        inout aliases,
+        inout message,
+    ) {
+        return EXIT_FAILED;
+    }
     let mut baseline_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if o.has_baseline {
         let status = read_baseline(
             in o.baseline.as_slice(),
             o.json,
+            in aliases.as_slice(),
             inout baseline_json,
             inout message,
         );
@@ -1369,14 +1433,15 @@ fn execute(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
             );
             return EXIT_FAILED;
         }
-        let request = request_text(
+        let locked = request_text(
             in root_json.as_slice(),
             in o.features,
             in catalog_json.as_slice(),
             o.max_decisions,
             in lock_json.as_slice(),
         );
-        let enc = request_encoded(in request.as_slice());
+        let expanded = compared(in locked.as_slice(), in aliases.as_slice());
+        let enc = request_encoded(in expanded.as_slice());
         let s = validate_locked(in enc.words.as_slice(), in enc.text.as_slice());
         let mut c = after_table(in s.r#out);
         if next_word(in s.r#out, inout c) != 0 {
@@ -1391,15 +1456,8 @@ fn execute(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
         }
         return print_solution(in lock_json.as_slice(), o.json, in STATUS_LOCKED);
     }
-    let no_lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let request = request_text(
-        in root_json.as_slice(),
-        in o.features,
-        in catalog_json.as_slice(),
-        o.max_decisions,
-        in no_lock.as_slice(),
-    );
-    let enc = request_encoded(in request.as_slice());
+    let expanded = compared(in request.as_slice(), in aliases.as_slice());
+    let enc = request_encoded(in expanded.as_slice());
     let s = resolve(in enc.words.as_slice(), in enc.text.as_slice());
     let mut c = after_table(in s.r#out);
     if next_word(in s.r#out, inout c) != 0 {
@@ -1430,7 +1488,8 @@ fn execute(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
         put(inout pair, ",\"candidate\":");
         pair.extend(in solution.as_slice());
         pair.push(OBJECT_END);
-        let upgrade_enc = upgrade_encoded(in pair.as_slice());
+        let expanded_pair = compared(in pair.as_slice(), in aliases.as_slice());
+        let upgrade_enc = upgrade_encoded(in expanded_pair.as_slice());
         let l = check_upgrade(in upgrade_enc.words.as_slice(), in upgrade_enc.text.as_slice());
         let upgrade = upgrade_of(in upgrade_enc, in l.r#out, in l.pool.as_slice());
         if !upgrade.allowed {

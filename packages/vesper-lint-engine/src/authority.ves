@@ -6,7 +6,10 @@ use @vesper/ast::{
     EX_CALL,
     EX_NAME,
     TYPE_NAMED,
+    TypeAliasNode,
+    capability_leaf,
     expr_at,
+    ffi_module,
     list_at,
     list_len,
     type_at,
@@ -24,6 +27,9 @@ use @vesper/check-lower-input::lint_surface::{
 };
 
 pub const UNUSED_AUTHORITY: u64 = 401;
+
+// Ends each name that `collect_authority` writes.
+pub const UNUSED_SEPARATOR: u8 = b'\n';
 
 const NO_CAPABILITY: u8 = 0;
 const FS_CAPABILITY: u8 = 1;
@@ -91,7 +97,7 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     true
 }
 
-pub fn capability_name(code: u8) -> Str {
+fn capability_name(code: u8) -> Str {
     match code {
         FS_CAPABILITY => "Fs",
         NET_CAPABILITY => "Net",
@@ -110,7 +116,10 @@ const UNDERSCORE: u8 = 95;
 // Package assembly escapes underscores within components and separates
 // scope, package, optional modules and item with two literal underscores.
 fn effect_item(in name: Slice[u8], in item: Str) -> bool {
-    let suffix = item.as_bytes();
+    qualified_item(in name, in item.as_bytes())
+}
+
+fn qualified_item(in name: Slice[u8], in suffix: Slice[u8]) -> bool {
     if name.len() <= suffix.len() {
         return name.eq(in suffix);
     }
@@ -162,9 +171,8 @@ fn host_capability(in name: Slice[u8]) -> u8 {
     }
 }
 
-// An unused entry contributes one byte to caller-owned storage. Its
-// capacity may be based on the manifest length, since every entry must be
-// spelled in the manifest.
+// Each unused entry adds its name and a separator to caller-owned storage,
+// which is never longer than the manifest that spells them.
 pub fn collect_authority(
     in manifest: Slice[u8],
     in checked: Ast,
@@ -172,20 +180,32 @@ pub fn collect_authority(
 ) -> bool {
     let audit = audit_authority(in manifest, in checked);
     if audit.complete {
-        let start = unused.len();
-        unused.resize(start +% audit.unused.len(), 0);
         for i in 0..audit.unused.len() {
             if let Option::Some(name) = audit.unused.try_get(i) {
-                let _ = unused.try_set(start +% i, host_capability(in name.as_slice()));
+                unused.extend(in name.as_slice());
+                unused.push(UNUSED_SEPARATOR);
             }
         }
     }
     audit.complete
 }
 
+// What the program's effects use: the built-in capabilities by code, and
+// the libraries its `Ffi` effects name.
+struct Used {
+    codes: ChunkSeq[bool],
+    hosts: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn no_use() -> Used {
+    let mut codes = ChunkSeq::new[bool]();
+    codes.resize(widen_u64(MAX_CAPABILITY) +% 1, false);
+    Used { codes, hosts: ChunkSeq::new[ChunkSeq[u8]]() }
+}
+
 // Bridge capabilities are nominal. A concrete opaque library has its own
 // Ffi tag, even if its implementation uses the OS.
-fn record_bridge(in checked: Ast, name: u32, inout used: ChunkSeq[bool]) {
+fn record_bridge(in checked: Ast, name: u32, inout used: Used) {
     let host = lint_name_bytes(in checked, name);
     record_library(in host.as_slice(), inout used);
 }
@@ -193,23 +213,26 @@ fn record_bridge(in checked: Ast, name: u32, inout used: ChunkSeq[bool]) {
 // Bridge rewrites Ffi[Library] to a nominal effect in the checked AST.
 const BRIDGE_PREFIX: Str = "Ffi$";
 
-fn record_lowered_bridge(in tag: Slice[u8], inout used: ChunkSeq[bool]) {
+fn record_lowered_bridge(in tag: Slice[u8], inout used: Used) {
     let prefix = BRIDGE_PREFIX.as_bytes();
     if tag.len() > prefix.len() && tag[0..prefix.len()].eq(in prefix) {
         record_library(in tag[prefix.len()..tag.len()], inout used);
     }
 }
 
-fn record_library(in host: Slice[u8], inout used: ChunkSeq[bool]) {
+fn record_library(in host: Slice[u8], inout used: Used) {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in host);
+    used.hosts.push(sink name);
     if effect_item(in host, in "StdFs") {
-        let _ = used.try_set(widen_u64(FS_CAPABILITY), true);
-        let _ = used.try_set(widen_u64(STD_FS), true);
+        let _ = used.codes.try_set(widen_u64(FS_CAPABILITY), true);
+        let _ = used.codes.try_set(widen_u64(STD_FS), true);
     } else if effect_item(in host, in "StdNet") {
-        let _ = used.try_set(widen_u64(NET_CAPABILITY), true);
-        let _ = used.try_set(widen_u64(STD_NET), true);
+        let _ = used.codes.try_set(widen_u64(NET_CAPABILITY), true);
+        let _ = used.codes.try_set(widen_u64(STD_NET), true);
     } else if effect_item(in host, in "StdEnv") {
-        let _ = used.try_set(widen_u64(ENV_CAPABILITY), true);
-        let _ = used.try_set(widen_u64(STD_ENV), true);
+        let _ = used.codes.try_set(widen_u64(ENV_CAPABILITY), true);
+        let _ = used.codes.try_set(widen_u64(STD_ENV), true);
     }
 }
 
@@ -270,7 +293,7 @@ fn resolve_bridge(
     in checked: Ast,
     root: BridgeParameter,
     in variables: Slice[bool],
-    inout used: ChunkSeq[bool],
+    inout used: Used,
     inout work: u64,
 ) -> bool {
     let mut pending = ChunkSeq::new[BridgeParameter]();
@@ -346,9 +369,8 @@ fn resolve_bridge(
 // local rows over this closed graph, including recursive components. Effect
 // nodes also cover handlers, function types, and concrete row substitutions.
 // A plain type, variable or import named Fs is not a capability reference.
-fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
-    let mut used = ChunkSeq::new[bool]();
-    used.resize(widen_u64(MAX_CAPABILITY) +% 1, false);
+fn authority_closure(in checked: Ast) -> Option[Used] {
+    let mut used = no_use();
     let mut variables = ChunkSeq::new[bool]();
     for i in 0..checked.generics.len() {
         let generic = checked.generics.get(idx_from_raw[GenericNode](wrapping_u32(i)))?;
@@ -376,16 +398,16 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
             if list_len(in checked, effect.args) != 1 {
                 return Option::None;
             }
-            let arg = type_at(in checked, list_at(in checked, effect.args, 0));
-            if arg.kind != TYPE_NAMED || arg.a == none() || list_len(in checked, arg.b) != 0 {
+            let module = ffi_module(in checked, list_at(in checked, effect.args, 0));
+            if module == none() {
                 return Option::None;
             }
-            if variables.try_get(widen_u64(arg.a)).unwrap_or(false) {
+            if variables.try_get(widen_u64(module)).unwrap_or(false) {
                 work = work +% checked.m_items.len();
                 if work > MAX_BRIDGE_WORK {
                     return Option::None;
                 }
-                let slot = bridge_owner(in checked, wrapping_u32(i), arg.a)?;
+                let slot = bridge_owner(in checked, wrapping_u32(i), module)?;
                 if !resolve_bridge(
                     in checked,
                     slot,
@@ -396,15 +418,69 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
                     return Option::None;
                 }
             } else {
-                record_bridge(in checked, arg.a, inout used);
+                record_bridge(in checked, module, inout used);
             }
         }
         record_lowered_bridge(in name.as_slice(), inout used);
         if code != NO_CAPABILITY {
-            let _ = used.try_set(widen_u64(code), true);
+            let _ = used.codes.try_set(widen_u64(code), true);
         }
     }
     Option::Some(used)
+}
+
+// Whether the program uses the library `module`, spelled as the alias that
+// names it spells it.
+fn uses_library(in used: Used, in module: Slice[u8]) -> bool {
+    for i in 0..used.hosts.len() {
+        if let Option::Some(host) = used.hosts.try_get(i) {
+            if host.as_slice().eq(in module) || qualified_item(in host.as_slice(), in module) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The declaration of `name` as a `capability` of the checked module: whether
+// one exists, and whether the program uses a library one of them names.
+copy struct AliasUse {
+    declared: bool,
+    used: bool,
+}
+
+fn alias_use(in checked: Ast, in used: Used, in name: Slice[u8]) -> AliasUse {
+    let mut found = AliasUse { declared: false, used: false };
+    for i in 0..checked.type_aliases.len() {
+        if let Option::Some(alias) = checked.type_aliases.at(i) {
+            let leaf = capability_leaf(in checked, alias.ty);
+            if leaf == none() {
+                continue;
+            }
+            let item = lint_name_bytes(in checked, alias.name);
+            if item.as_slice().eq(in name) || qualified_item(in item.as_slice(), in name) {
+                found.declared = true;
+                let module = lint_name_bytes(in checked, leaf);
+                if uses_library(in used, in module.as_slice()) {
+                    found.used = true;
+                }
+            }
+        }
+    }
+    found
+}
+
+// Whether the ceiling entry `name` grants nothing the program uses. A name
+// that is neither built in nor a `capability` is never reported.
+fn grants_unused(in checked: Ast, in used: Used, in name: Slice[u8]) -> bool {
+    let alias = alias_use(in checked, in used, in name);
+    let code = host_capability(in name);
+    if alias.used
+        || (code != NO_CAPABILITY && used.codes.try_get(widen_u64(code)).unwrap_or(true))
+    {
+        return false;
+    }
+    alias.declared || code != NO_CAPABILITY
 }
 
 pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
@@ -444,8 +520,7 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
             Option::Some(value) => value,
             Option::None => return unavailable(),
         };
-        let code = host_capability(in value.as_slice());
-        if code != NO_CAPABILITY && !used.try_get(widen_u64(code)).unwrap_or(true) {
+        if grants_unused(in checked, in used, in value.as_slice()) {
             unused.push(sink value);
         }
     }
@@ -456,18 +531,17 @@ test {
     use @vesper/ast::{ast_new};
 
     fn test_lowered_bridge_preserves_only_nominal_capabilities() -> bool {
-        let mut used = ChunkSeq::new[bool]();
-        used.resize(widen_u64(MAX_CAPABILITY) +% 1, false);
+        let mut used = no_use();
         record_lowered_bridge(in "Ffi$StdFs".as_bytes(), inout used);
         record_lowered_bridge(in "Ffi$vesper__env__StdEnv".as_bytes(), inout used);
         record_lowered_bridge(in "Ffi$NotStdNet".as_bytes(), inout used);
         record_lowered_bridge(in "NotFfi$StdNet".as_bytes(), inout used);
-        used.try_get(widen_u64(STD_FS)) == Option::Some(true)
-            && used.try_get(widen_u64(FS_CAPABILITY)) == Option::Some(true)
-            && used.try_get(widen_u64(STD_ENV)) == Option::Some(true)
-            && used.try_get(widen_u64(ENV_CAPABILITY)) == Option::Some(true)
-            && used.try_get(widen_u64(STD_NET)) == Option::Some(false)
-            && used.try_get(widen_u64(NET_CAPABILITY)) == Option::Some(false)
+        used.codes.try_get(widen_u64(STD_FS)) == Option::Some(true)
+            && used.codes.try_get(widen_u64(FS_CAPABILITY)) == Option::Some(true)
+            && used.codes.try_get(widen_u64(STD_ENV)) == Option::Some(true)
+            && used.codes.try_get(widen_u64(ENV_CAPABILITY)) == Option::Some(true)
+            && used.codes.try_get(widen_u64(STD_NET)) == Option::Some(false)
+            && used.codes.try_get(widen_u64(NET_CAPABILITY)) == Option::Some(false)
     }
 
     fn test_audit_qualified_authority() -> bool {
@@ -521,9 +595,7 @@ test {
         );
         let mut unused = ChunkSeq::new[u8]();
         collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
-            && unused.len() == 2
-            && unused.try_get(0) == Option::Some(NET_CAPABILITY)
-            && unused.try_get(1) == Option::Some(STD_ENV)
+            && unused.as_slice().eq(in "Net\nFfi[StdEnv]\n".as_bytes())
     }
 
     fn test_closed_generic_bridge_tracks_every_substitution() -> bool {
@@ -533,8 +605,7 @@ test {
         );
         let mut unused = ChunkSeq::new[u8]();
         collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
-            && unused.len() == 1
-            && unused.try_get(0) == Option::Some(ENV_CAPABILITY)
+            && unused.as_slice().eq(in "Env\n".as_bytes())
     }
 
     fn test_exported_bridge_is_open_even_with_known_callers() -> bool {
@@ -544,6 +615,16 @@ test {
         let manifest = "[package]\ncapability_ceiling = ['Net']\n";
         let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
         !audit.complete && audit.unused.len() == 0
+    }
+
+    fn test_audit_judges_a_capability_by_its_libraries() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Disk','Clock','Other']\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "effect Ffi[L] {} copy struct os {} copy struct time {}\npub capability Disk = Ffi[os];\npub capability Clock = Ffi[time];\nfn read() eff [Ffi[os]] {}"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.as_slice().eq(in "Clock\n".as_bytes())
     }
 
     fn test_open_bridge_is_not_a_proof_of_absence() -> bool {

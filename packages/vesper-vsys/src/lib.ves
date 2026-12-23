@@ -306,6 +306,7 @@ fn is_reserved_type(in name: Slice[u8]) -> bool {
         || eq_bytes(in name, in "CStr".as_bytes())
         || eq_bytes(in name, in "CStrList".as_bytes())
         || eq_bytes(in name, in "CSlice".as_bytes())
+        || eq_bytes(in name, in "CData".as_bytes())
         || eq_bytes(in name, in "Pinned".as_bytes())
         || eq_bytes(in name, in "ByteArray".as_bytes())
         || eq_bytes(in name, in "ZeroPad".as_bytes())
@@ -348,7 +349,7 @@ copy struct ExternDef {
 }
 
 // Parameter kinds:
-// 1=Value, 2=Slice, 3=Pointer, 4=Handle, 5=CStr, 6=CWStr, 7=CStrList, 8=Function, 9=Pinned
+// 1=Value, 2=Slice, 3=Pointer, 4=Handle, 5=CStr, 6=CWStr, 7=CStrList, 8=Function, 9=Pinned, 10=SliceData
 // ValueType tags:
 // 1=Unit, 2=Scalar, 3=Float, 4=Bool, 5=Enum, 6=Address, 7=NullableAddress,
 // 8=Handle, 9=NullableHandle, 10=NonNullHandle, 11=OptionCStr, 12=OptionCWStr
@@ -1212,6 +1213,32 @@ fn parse_borrowed_param(inout parser: P, name_start: u64, name_end: u64, access:
         param.kind = 6;
         return param;
     }
+    // `CData[T]`, the address of a slice's first element: one C argument. The
+    // loader of a `sys module` writes it and passes the length on its own.
+    if is_word(in parser, in "CData") {
+        if access == ACCESS_OUT {
+            return err_at(in parser, err_unsupported(), E_CSLICE_OUT);
+        }
+        let _ = bump(inout parser);
+        expect_punct(inout parser, 91);
+        let elem_tok = cur(in parser);
+        let (elem_start, elem_end) = take_word(inout parser);
+        let scalar = parse_scalar(in parser.arena[elem_start..elem_end]);
+        if scalar == 0 || nullable {
+            return fail_vsys(
+                err_unsupported(),
+                elem_tok.span_start,
+                elem_tok.span_end,
+                E_SLICE_ELEMENT,
+            );
+        }
+        param.kind = KIND_SLICE_DATA;
+        param.type_span_start = elem_tok.span_start;
+        param.type_span_end = elem_tok.span_end;
+        param.pointee_scalar = scalar;
+        expect_punct(inout parser, 93);
+        return param;
+    }
     if is_word(in parser, in "CSlice") {
         if access == ACCESS_OUT {
             return err_at(in parser, err_unsupported(), E_CSLICE_OUT);
@@ -2050,6 +2077,17 @@ fn encode_fun(
                     put_bytes(inout encoder, in arena[param.pointee_start..param.pointee_end]);
                 }
             }
+        } else if param.kind == KIND_SLICE_DATA {
+            put_str(inout encoder, in "nocapture-slice-data");
+            put_str(
+                inout encoder,
+                in if param.access == ACCESS_IN {
+                    "in"
+                } else {
+                    "inout"
+                },
+            );
+            put_str(inout encoder, in scalar_name(param.pointee_scalar));
         } else if param.kind == 3 {
             put_str(inout encoder, in "nocapture-pointer");
             let access_name = if param.access == ACCESS_IN {
@@ -2147,6 +2185,8 @@ const TAG_NON_NULL_HANDLE: u8 = 10;
 const LINEARITY_CALLBACK: u8 = 3;
 const KIND_VALUE: u8 = 1;
 const KIND_FUNCTION: u8 = 8;
+const KIND_PINNED: u8 = 9;
+const KIND_SLICE_DATA: u8 = 10;
 const TAG_FLOAT: u8 = 3;
 const TAG_HANDLE: u8 = 8;
 // The float registers `fa0`-`fa7` of RISC-V LP64D.
@@ -3225,7 +3265,7 @@ fn parse_library_impl(
                         pars.push(ParDef {
                             name_start: param_name_start,
                             name_end: param_name_end,
-                            kind: 9,
+                            kind: KIND_PINNED,
                             access,
                             flag: false,
                             val_ty: ValTy { tag: 1, num_kind: 0, name_start: 0, name_end: 0 },
@@ -3679,7 +3719,7 @@ fn parse_library_impl(
                 }
             }
             // A callback's arguments are each one machine word.
-            if func.indirect && param.kind == KIND_SLICE {
+            if func.indirect && (param.kind == KIND_SLICE || param.kind == KIND_SLICE_DATA) {
                 return fail_vsys_with(
                     err_unsupported(),
                     0,

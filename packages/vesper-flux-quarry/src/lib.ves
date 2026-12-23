@@ -1,0 +1,679 @@
+// @vesper/flux-quarry: the exactly-once output sink of Flux's cluster in
+// a Quarry durable store. A commit makes three things visible together: the
+// output deltas of every epoch the checkpoint covers, the source offset and
+// the global checkpoint handle. One record per epoch, one per output row and
+// one commit record are written in one Quarry transaction, so a crash leaves
+// either the old commit record and none of the new outputs, or the new record
+// and all of them.
+//
+// A sink's exits are `quarry_sink_close` and `quarry_sink_into_device`.
+use @vesper/flux::{
+    RECORD_FINGERPRINT_AT,
+    RECORD_FINGERPRINT_END,
+    RECORD_GLOBAL_AT,
+    RECORD_GLOBAL_END,
+    SinkCursor,
+    SinkDecision,
+    SinkErr,
+    SinkScan,
+    SinkWrite,
+    sk_begin,
+    sk_check_commit,
+    sk_decode_record,
+    sk_encode_record,
+    sk_outputs,
+    sk_scan_finish,
+    sk_scan_new,
+    sk_scan_row,
+    sk_settle,
+    sk_write,
+};
+use @vesper/quarry-device::{CrashChoice, Device, SimStats, device_close, device_of_sim, sim_crash};
+use @vesper/quarry-durable::{
+    Db,
+    DbLimits,
+    MAX_VALUE,
+    Opening,
+    RecordId,
+    Rows,
+    Txn,
+    db_abort,
+    db_begin,
+    db_checkpoint,
+    db_commit,
+    db_insert,
+    db_into_device,
+    db_open,
+    db_scan,
+    db_sim_crashed,
+    db_sim_stats,
+    db_unopened,
+    db_update,
+    default_limits,
+};
+use @vesper/quarry-wal::{DbError, DbErrorKind};
+
+// Commits between Quarry checkpoints (which truncate the log).
+pub const CHECKPOINT_EVERY: u64 = 8;
+
+// Why a sink call failed. `SinkRejected` carries the commit checks and the
+// record codecs of `@vesper/flux`; the others are the store's failures.
+pub copy enum QuarrySinkError {
+    SinkRejected(SinkErr),
+    SinkIo,
+    SinkCrashed,
+    SinkCorrupt,
+    SinkFull,
+    SinkStore,
+    SinkUnavailable,
+}
+
+// The kind of error `QuarrySink` of sink.rs reports for a failure.
+pub copy enum SinkErrorClass {
+    ClassCheckpoint,
+    ClassStorage,
+    ClassLimit,
+    ClassOverflow,
+}
+
+pub fn quarry_sink_error_class(error: QuarrySinkError) -> SinkErrorClass {
+    match error {
+        QuarrySinkError::SinkRejected(rejected) => match rejected {
+            SinkErr::AnotherCircuit => SinkErrorClass::ClassCheckpoint,
+            SinkErr::OffsetRegression => SinkErrorClass::ClassCheckpoint,
+            SinkErr::OutputEpoch => SinkErrorClass::ClassCheckpoint,
+            SinkErr::RowBytes => SinkErrorClass::ClassLimit,
+            SinkErr::Overflow => SinkErrorClass::ClassOverflow,
+            _ => SinkErrorClass::ClassStorage,
+        },
+        _ => SinkErrorClass::ClassStorage,
+    }
+}
+
+// What failed, as sink.rs words it. An overflow has no text of its own.
+pub fn quarry_sink_error_message(error: QuarrySinkError) -> Str {
+    match error {
+        QuarrySinkError::SinkRejected(rejected) => match rejected {
+            SinkErr::AnotherCircuit => "sink belongs to another circuit",
+            SinkErr::OffsetRegression => "sink offset regression",
+            SinkErr::OutputEpoch => "sink output epoch",
+            SinkErr::Record => "sink record",
+            SinkErr::Epoch => "sink epoch",
+            SinkErr::Output => "sink output",
+            SinkErr::RowBytes => "sink row bytes",
+            SinkErr::UnknownRecord => "sink record tag",
+            SinkErr::DuplicateRecord => "sink has two commit records",
+            SinkErr::DuplicateEpoch => "sink epoch named twice",
+            SinkErr::MissingRecord => "sink outputs without a record",
+            SinkErr::FutureOutput => "sink output after its record",
+            SinkErr::WidthMismatch => "sink output width",
+            SinkErr::Overflow => "",
+        },
+        QuarrySinkError::SinkIo => "sink io",
+        QuarrySinkError::SinkCrashed => "sink crashed",
+        QuarrySinkError::SinkCorrupt => "sink corrupt",
+        QuarrySinkError::SinkFull => "sink full",
+        QuarrySinkError::SinkStore => "sink",
+        QuarrySinkError::SinkUnavailable => "sink unavailable",
+    }
+}
+
+// The durable commit record: the source offset, the global checkpoint
+// manifest's digest and the execution it belongs to.
+pub affine struct SinkRecord {
+    pub fingerprint: ChunkSeq[u8],
+    // Last input-log epoch covered: the committed source offset.
+    pub after_epoch: u64,
+    // Workers of the checkpoint the record names.
+    pub workers: u64,
+    pub global: ChunkSeq[u8],
+}
+
+// Output deltas in epoch order. Delta `i` is for `epochs[i]`, has `widths[i]`
+// columns and owns the cells before `ends[i]` that no earlier delta owns: each
+// entry is its row followed by its weight.
+pub affine struct SinkBatch {
+    pub epochs: ChunkSeq[u64],
+    pub widths: ChunkSeq[u64],
+    pub ends: ChunkSeq[u64],
+    pub cells: ChunkSeq[i64],
+}
+
+pub affine struct QuarrySink {
+    db: Db,
+    // False once a reopen after a crash has failed.
+    usable: bool,
+    limits: DbLimits,
+    // The most columns a stored output row may have.
+    max_columns: u64,
+    has_record: bool,
+    record_at: RecordId,
+    record: SinkRecord,
+    // Successful commits since the last checkpoint.
+    commits: u64,
+    // Times the store was opened, naming each incarnation's transactions.
+    opens: u64,
+}
+
+// The result of `quarry_sink_open`. The device stays with `sink` when the open
+// failed, so the caller can take it back with `quarry_sink_into_device`.
+pub affine struct SinkOpening {
+    pub store: QuarrySink,
+    pub ok: bool,
+    pub error: QuarrySinkError,
+    pub output_rows: u64,
+    // Transactions Quarry rolled back during recovery.
+    pub rolled_back: u64,
+}
+
+pub fn quarry_sink_no_record() -> SinkRecord {
+    SinkRecord {
+        fingerprint: ChunkSeq::new[u8](),
+        after_epoch: 0,
+        workers: 0,
+        global: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn quarry_sink_empty_batch() -> SinkBatch {
+    SinkBatch {
+        epochs: ChunkSeq::new[u64](),
+        widths: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        cells: ChunkSeq::new[i64](),
+    }
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes.len());
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn copy_record(in record: SinkRecord) -> SinkRecord {
+    SinkRecord {
+        fingerprint: copy_bytes(in record.fingerprint.as_slice()),
+        after_epoch: record.after_epoch,
+        workers: record.workers,
+        global: copy_bytes(in record.global.as_slice()),
+    }
+}
+
+fn store_error(in error: DbError) -> QuarrySinkError {
+    match error.kind {
+        DbErrorKind::DbIo => QuarrySinkError::SinkIo,
+        DbErrorKind::DbCrashed => QuarrySinkError::SinkCrashed,
+        DbErrorKind::DbCorrupt => QuarrySinkError::SinkCorrupt,
+        DbErrorKind::DbLimit => QuarrySinkError::SinkFull,
+        DbErrorKind::DbLogFull => QuarrySinkError::SinkFull,
+        DbErrorKind::DbFull => QuarrySinkError::SinkFull,
+        _ => QuarrySinkError::SinkStore,
+    }
+}
+
+fn check_usable(in s: QuarrySink) -> Result[(), QuarrySinkError] {
+    if s.usable {
+        Result::Ok(())
+    } else {
+        Result::Err(QuarrySinkError::SinkUnavailable)
+    }
+}
+
+// ---- open and recovery ------------------------------------------------------
+
+fn scan_values(in values: Slice[ChunkSeq[u8]], max_columns: u64, inout scan: SinkScan)
+    eff [Fail[SinkErr]] {
+    for i in 0..values.len() {
+        match values.try_get(i) {
+            Option::Some(value) => sk_scan_row(inout scan, value.as_slice(), max_columns),
+            Option::None => (),
+        }
+    }
+}
+
+// The commit record in a scanned store and the number of output records.
+fn recover(
+    in rows: Rows,
+    max_columns: u64,
+    inout record: SinkRecord,
+    inout at: RecordId,
+) -> Result[(bool, u64), SinkErr] {
+    let mut scan = sk_scan_new();
+    let scanned: Result[(), SinkErr] = handle Fail[SinkErr] in {
+        scan_values(in rows.values.as_slice(), max_columns, inout scan)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error)
+    };
+    match scanned {
+        Result::Ok(_) => (),
+        Result::Err(error) => return Result::Err(error),
+    }
+    let finished: Result[(bool, u64, u64), SinkErr] = handle Fail[SinkErr] in {
+        sk_scan_finish(in scan)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error)
+    };
+    let (has_record, index, outputs) = match finished {
+        Result::Ok(found) => found,
+        Result::Err(error) => return Result::Err(error),
+    };
+    if !has_record {
+        return Result::Ok((false, outputs));
+    }
+    match rows.values.try_get(index) {
+        Option::Some(value) => {
+            let bytes = value.as_slice();
+            let decoded: Result[(u64, u64), SinkErr] = handle Fail[SinkErr] in {
+                sk_decode_record(in bytes)
+            } with {
+                return found => Result::Ok(found),
+                raise(error, _) => Result::Err(error)
+            };
+            let (after_epoch, workers) = match decoded {
+                Result::Ok(found) => found,
+                Result::Err(error) => return Result::Err(error),
+            };
+            let fingerprint_at = RECORD_FINGERPRINT_AT;
+            let global_at = RECORD_GLOBAL_AT;
+            record = SinkRecord {
+                fingerprint: copy_bytes(in bytes[fingerprint_at..RECORD_FINGERPRINT_END]),
+                after_epoch,
+                workers,
+                global: copy_bytes(in bytes[global_at..RECORD_GLOBAL_END]),
+            };
+            at = RecordId {
+                page: rows.pages.try_get(index).unwrap_or(0),
+                slot: rows.slots.try_get(index).unwrap_or(0),
+            };
+            Result::Ok((true, outputs))
+        },
+        Option::None => Result::Err(SinkErr::Record),
+    }
+}
+
+// Scans for the single commit record; checks every output record decodes and
+// lies at or before the record's offset. Returns the number of output records.
+fn load(inout s: QuarrySink) -> Result[u64, QuarrySinkError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let rows = match db_scan(inout s.db) {
+        Result::Ok(rows) => rows,
+        Result::Err(error) => return Result::Err(store_error(in error)),
+    };
+    let mut record = quarry_sink_no_record();
+    let mut at = RecordId { page: 0, slot: 0 };
+    match recover(in rows, s.max_columns, inout record, inout at) {
+        Result::Ok((has_record, outputs)) => {
+            s.has_record = has_record;
+            s.record = record;
+            s.record_at = at;
+            Result::Ok(outputs)
+        },
+        Result::Err(error) => Result::Err(QuarrySinkError::SinkRejected(error)),
+    }
+}
+
+fn unopened_sink(sink db: Db, limits: DbLimits, max_columns: u64) -> QuarrySink {
+    QuarrySink {
+        db,
+        usable: true,
+        limits,
+        max_columns,
+        has_record: false,
+        record_at: RecordId { page: 0, slot: 0 },
+        record: quarry_sink_no_record(),
+        commits: 0,
+        opens: 1,
+    }
+}
+
+// A sink with no device of its own, for callers that hold a place for one.
+// Every call on it fails as unavailable.
+pub fn quarry_sink_unopened() -> QuarrySink {
+    let mut store = unopened_sink(sink db_unopened(), default_limits(), 0);
+    store.usable = false;
+    store
+}
+
+// Opens (creating if empty) and recovers the store on `dev`, then reads the
+// commit record. `max_columns` bounds the columns of a stored output row.
+pub fn quarry_sink_open(sink dev: Device, limits: DbLimits, max_columns: u64) -> SinkOpening
+    eff [Ffi[QuarryOs]] {
+    let opening = db_open(sink dev, limits, 1);
+    let Opening { db, ok, error, report } = opening;
+    let mut store = unopened_sink(sink db, limits, max_columns);
+    if !ok {
+        return SinkOpening {
+            store,
+            ok: false,
+            error: store_error(in error),
+            output_rows: 0,
+            rolled_back: 0,
+        };
+    }
+    let rolled_back = report.rolled_back.len();
+    match load(inout store) {
+        Result::Ok(output_rows) => SinkOpening {
+            store,
+            ok: true,
+            error: QuarrySinkError::SinkStore,
+            output_rows,
+            rolled_back,
+        },
+        Result::Err(error) => SinkOpening { store, ok: false, error, output_rows: 0, rolled_back },
+    }
+}
+
+// Gives up the store without writing anything more.
+pub fn quarry_sink_into_device(sink s: QuarrySink) -> Device {
+    let QuarrySink {
+        db,
+        usable: _,
+        limits: _,
+        max_columns: _,
+        has_record: _,
+        record_at: _,
+        record: _,
+        commits: _,
+        opens: _,
+    } = s;
+    db_into_device(sink db)
+}
+
+// Releases the store's files without writing anything more.
+pub fn quarry_sink_close(sink s: QuarrySink) eff [Ffi[QuarryOs]] {
+    device_close(sink quarry_sink_into_device(sink s));
+}
+
+// The simulated device's counters and crash flag, for crash tests.
+pub fn quarry_sink_sim_stats(in s: QuarrySink) -> SimStats {
+    db_sim_stats(in s.db)
+}
+
+pub fn quarry_sink_sim_crashed(in s: QuarrySink) -> bool {
+    db_sim_crashed(in s.db)
+}
+
+// ---- commit -----------------------------------------------------------------
+
+fn check_commit(
+    in s: QuarrySink,
+    in record: SinkRecord,
+    in batch: SinkBatch,
+) -> Result[(), SinkErr] {
+    handle Fail[SinkErr] in {
+        sk_check_commit(
+            s.has_record,
+            s.record.fingerprint.as_slice(),
+            s.record.after_epoch,
+            record.fingerprint.as_slice(),
+            record.after_epoch,
+            batch.epochs.as_slice(),
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error)
+    }
+}
+
+fn encode_record(in record: SinkRecord) -> ChunkSeq[u8] {
+    sk_encode_record(
+        record.fingerprint.as_slice(),
+        record.after_epoch,
+        record.workers,
+        record.global.as_slice(),
+    )
+}
+
+// The next write of the transaction, encoded into `bytes`.
+fn next_write(
+    inout cursor: SinkCursor,
+    replace: bool,
+    in batch: SinkBatch,
+    inout bytes: ChunkSeq[u8],
+) -> Result[SinkWrite, SinkErr] {
+    let delta = cursor.delta;
+    let count = batch.epochs.len();
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    let mut epoch: u64 = 0;
+    let mut width: u64 = 0;
+    if delta < count {
+        if delta > 0 {
+            start = batch.ends.try_get(delta -% 1).unwrap_or(0);
+        }
+        end = batch.ends.try_get(delta).unwrap_or(0);
+        epoch = batch.epochs.try_get(delta).unwrap_or(0);
+        width = batch.widths.try_get(delta).unwrap_or(0);
+    }
+    if start > end || end > batch.cells.len() {
+        return Result::Err(SinkErr::Output);
+    }
+    let cells = batch.cells.as_slice();
+    handle Fail[SinkErr] in {
+        sk_write(
+            inout cursor,
+            count,
+            replace,
+            epoch,
+            width,
+            cells[start..end],
+            MAX_VALUE,
+            inout bytes,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error)
+    }
+}
+
+// Writes the planned records into `txn`. Returns where the commit record is.
+fn write_planned(
+    inout db: Db,
+    // Where the commit record to replace is, when the store has one.
+    previous: Option[RecordId],
+    in txn: Txn,
+    inout cursor: SinkCursor,
+    in record: SinkRecord,
+    in batch: SinkBatch,
+) -> Result[RecordId, QuarrySinkError] eff [Ffi[QuarryOs]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let previous_exists = match previous {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    loop {
+        let action = match next_write(inout cursor, previous_exists, in batch, inout bytes) {
+            Result::Ok(action) => action,
+            Result::Err(error) => return Result::Err(QuarrySinkError::SinkRejected(error)),
+        };
+        match action {
+            SinkWrite::Append => {
+                match db_insert(inout db, in txn, bytes.as_slice()) {
+                    Result::Ok(_) => (),
+                    Result::Err(error) => return Result::Err(store_error(in error)),
+                }
+                bytes.clear();
+            },
+            SinkWrite::ReplaceCommit => {
+                let at = match previous {
+                    Option::Some(at) => at,
+                    Option::None =>
+                        return Result::Err(QuarrySinkError::SinkRejected(SinkErr::Record)),
+                };
+                let encoded = encode_record(in record);
+                match db_update(inout db, in txn, at, encoded.as_slice()) {
+                    Result::Ok(_) => return Result::Ok(at),
+                    Result::Err(error) => return Result::Err(store_error(in error)),
+                }
+            },
+            SinkWrite::InsertCommit => {
+                let encoded = encode_record(in record);
+                match db_insert(inout db, in txn, encoded.as_slice()) {
+                    Result::Ok(id) => return Result::Ok(id),
+                    Result::Err(error) => return Result::Err(store_error(in error)),
+                }
+            },
+        }
+    }
+}
+
+// Atomically publishes `batch` and replaces the commit record. Epochs must be
+// increasing, after the previous record and at most `record.after_epoch`; the
+// new record must not move backwards.
+pub fn quarry_sink_commit(
+    inout s: QuarrySink,
+    in record: SinkRecord,
+    in batch: SinkBatch,
+) -> Result[(), QuarrySinkError] eff [Ffi[QuarryOs]] {
+    match check_commit(in s, in record, in batch) {
+        Result::Ok(_) => (),
+        Result::Err(error) => return Result::Err(QuarrySinkError::SinkRejected(error)),
+    }
+    check_usable(in s)?;
+    let txn = match db_begin(inout s.db) {
+        Result::Ok(txn) => txn,
+        Result::Err(error) => return Result::Err(store_error(in error)),
+    };
+    let mut cursor = sk_begin();
+    let mut previous: Option[RecordId] = Option::None;
+    if s.has_record {
+        previous = Option::Some(s.record_at);
+    }
+    let written = write_planned(inout s.db, previous, in txn, inout cursor, in record, in batch);
+    let mut wrote = false;
+    match written {
+        Result::Ok(_) => {
+            wrote = true;
+        },
+        Result::Err(_) => (),
+    }
+    let mut commits = s.commits;
+    let decision = sk_settle(in cursor, wrote, CHECKPOINT_EVERY, inout commits);
+    let id = match written {
+        Result::Ok(id) => id,
+        Result::Err(error) => {
+            // Keep the first failure even if the rollback fails too.
+            let _ = db_abort(inout s.db, sink txn);
+            return Result::Err(error);
+        },
+    };
+    let mut checkpoint = false;
+    match decision {
+        SinkDecision::Abort => {
+            let _ = db_abort(inout s.db, sink txn);
+            return Result::Err(QuarrySinkError::SinkRejected(SinkErr::Record));
+        },
+        SinkDecision::CommitOnly => (),
+        SinkDecision::CommitThenCheckpoint => {
+            checkpoint = true;
+        },
+    }
+    match db_commit(inout s.db, sink txn) {
+        Result::Ok(_) => (),
+        Result::Err(error) => return Result::Err(store_error(in error)),
+    }
+    s.has_record = true;
+    s.record_at = id;
+    s.record = copy_record(in record);
+    s.commits = commits;
+    if checkpoint {
+        match db_checkpoint(inout s.db) {
+            Result::Ok(_) => (),
+            Result::Err(error) => return Result::Err(store_error(in error)),
+        }
+    }
+    Result::Ok(())
+}
+
+// ---- reads and crash --------------------------------------------------------
+
+// The last durable commit record, if any.
+pub fn quarry_sink_last_commit(in s: QuarrySink) -> Result[Option[SinkRecord], QuarrySinkError] {
+    check_usable(in s)?;
+    if s.has_record {
+        Result::Ok(Option::Some(copy_record(in s.record)))
+    } else {
+        Result::Ok(Option::None)
+    }
+}
+
+// Every committed output delta, in epoch order.
+pub fn quarry_sink_outputs(inout s: QuarrySink) -> Result[SinkBatch, QuarrySinkError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let rows = match db_scan(inout s.db) {
+        Result::Ok(rows) => rows,
+        Result::Err(error) => return Result::Err(store_error(in error)),
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::with_capacity[u64](rows.values.len());
+    for i in 0..rows.values.len() {
+        match rows.values.try_get(i) {
+            Option::Some(value) => bytes.extend(value.as_slice()),
+            Option::None => (),
+        }
+        ends.push(bytes.len());
+    }
+    let mut headers = ChunkSeq::new[u64]();
+    let decoded: Result[ChunkSeq[i64], SinkErr] = handle Fail[SinkErr] in {
+        sk_outputs(bytes.as_slice(), ends.as_slice(), s.max_columns, inout headers)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error)
+    };
+    let cells = match decoded {
+        Result::Ok(cells) => cells,
+        Result::Err(error) => return Result::Err(QuarrySinkError::SinkRejected(error)),
+    };
+    let mut epochs = ChunkSeq::new[u64]();
+    let mut widths = ChunkSeq::new[u64]();
+    let mut bounds = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    while at +% HEADER_WORDS <= headers.len() {
+        epochs.push(headers.try_get(at).unwrap_or(0));
+        widths.push(headers.try_get(at +% HEADER_WIDTH).unwrap_or(0));
+        bounds.push(headers.try_get(at +% HEADER_END).unwrap_or(0));
+        at = at +% HEADER_WORDS;
+    }
+    Result::Ok(SinkBatch { epochs, widths, ends: bounds, cells })
+}
+
+// `sk_outputs` headers: epoch, width and end of cells for each delta.
+const HEADER_WORDS: u64 = 3;
+const HEADER_WIDTH: u64 = 1;
+const HEADER_END: u64 = 2;
+
+// A simulated crash of the process holding the sink: drops the volatile state
+// and recovers from the durable one. On the simulated device only synced bytes
+// survive; over files the OS keeps every completed write.
+pub fn quarry_sink_crash(inout s: QuarrySink) -> Result[(), QuarrySinkError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let db = replace(inout s.db, db_unopened());
+    let mut dev = db_into_device(sink db);
+    if dev.simulated {
+        dev = device_of_sim(sink sim_crash(in dev.sim, CrashChoice::LoseUnsynced, 0));
+    }
+    s.opens = s.opens +% 1;
+    let simulated = dev.simulated;
+    let opening = db_open(sink dev, s.limits, s.opens);
+    let Opening { db: reopened, ok, error, report: _ } = opening;
+    if !ok {
+        // Files are released at once; a simulated device stays with the sink
+        // for `quarry_sink_into_device`.
+        s.usable = false;
+        if simulated {
+            s.db = reopened;
+        } else {
+            device_close(sink db_into_device(sink reopened));
+        }
+        return Result::Err(store_error(in error));
+    }
+    s.db = reopened;
+    s.has_record = false;
+    match load(inout s) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(error),
+    }
+}

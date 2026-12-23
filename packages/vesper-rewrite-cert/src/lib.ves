@@ -1,0 +1,1416 @@
+// @vesper/rewrite-cert: replays `VRWC\x01` Stage 4 rewrite-certificate chains
+// (manuscript §10.1, §10.5). The package links no compiler package, so a check
+// depends only on the certificate's bytes.
+//
+// A chain is the magic `VRWC`, a version byte, a little-endian `u16` step count
+// and that many steps. A step belongs to one of three domains:
+// 1. a bounded integer equation over `u8`, `u32`, `u64` or `i64`, matched
+//    against a fixed rule catalogue with range and totality side conditions;
+// 2. a trace of `@fip` destination-hole ownership: each hole is filled once,
+//    with its own sort, by a value no younger than the hole, and no hole is
+//    open at the seal;
+// 3. an effect-handler refinement: state fusion needs a linear resumption, and
+//    an abortive hop may discard no live linear resource.
+//
+// Terms are written in preorder, so a producer calls the `push_*` functions in
+// the order the checker reads.
+
+use @vesper-std/bytes::{
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+    read_u16_le,
+    read_u32_le,
+    read_u64_le,
+};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+
+pub const MAX_CERT_BYTES: u64 = 1048576;
+pub const MAX_STEPS: u16 = 4096;
+pub const MAX_TERM_DEPTH: u64 = 64;
+pub const MAX_CTOR_HOLE_CHILDREN: u16 = 256;
+
+const MAGIC: Str = "VRWC";
+const WIRE_VERSION: u8 = 1;
+const HEADER_BYTES: u64 = 7;
+const U16_BYTES: u64 = 2;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const U64_BITS: u32 = 64;
+const U8_MAX: i128 = 255;
+const U32_MAX: i128 = 4294967295;
+const U64_MAX: i128 = 18446744073709551615;
+const I64_MIN: i128 = -9223372036854775808;
+const I64_MAX: i128 = 9223372036854775807;
+const U8_MASK: u64 = 255;
+const U32_MASK: u64 = 4294967295;
+const AGE_MAX: u32 = 4294967295;
+const HOLE_ID_MAX: u32 = 4294967295;
+
+const STEP_INT: u8 = 1;
+const STEP_FIP_HOLE: u8 = 2;
+const STEP_HANDLER: u8 = 3;
+
+const TERM_CONST: u8 = 1;
+const TERM_VAR: u8 = 2;
+const TERM_CHECKED: u8 = 3;
+const TERM_WRAPPING: u8 = 4;
+
+const FIP_OPEN_ROOT: u8 = 1;
+const FIP_FILL_CTOR: u8 = 2;
+const FIP_FILL_LEAF: u8 = 3;
+const FIP_SEAL_ALL: u8 = 4;
+
+const HANDLER_TAIL_LINEAR_FUSE: u8 = 1;
+const HANDLER_ABORTIVE_HOPPER: u8 = 2;
+
+const FLAG_SET: u8 = 1;
+const FLAG_CLEAR: u8 = 0;
+
+// Fixed-width integer domain of an equation.
+pub copy enum IntWidth {
+    U8,
+    U32,
+    U64,
+    I64,
+}
+
+pub copy enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+// The equational rule catalogue. A `W` rule rewrites wrapping arithmetic and
+// the others checked arithmetic.
+pub copy enum IntRule {
+    AddZero,
+    ZeroAdd,
+    SubZero,
+    MulOne,
+    OneMul,
+    MulZeroTotal,
+    ZeroMulTotal,
+    SelfSubTotal,
+    WAddZero,
+    WSubZero,
+    WMulOne,
+    WAddComm,
+    WMulComm,
+    WAddAssoc,
+    WMulAssoc,
+    WAddCancelTotal,
+    WMulZeroTotal,
+    WSelfSubTotal,
+    CheckedConstFold,
+    WrappingConstFold,
+}
+
+// A heap-boxed cell and an inline aggregate field are distinct destinations.
+pub copy enum HoleSort {
+    InlineField,
+    BoxedCell,
+}
+
+pub copy enum CertReason {
+    TooLarge,
+    Header,
+    CountRange,
+    StepTag,
+    UnknownDomain,
+    Trailing,
+    Width,
+    Rule,
+    LhsTerm,
+    RhsTerm,
+    ConstRange,
+    NonTotalMulZero,
+    NonTotalZeroMul,
+    NonTotalSelfSub,
+    NonTotalCancel,
+    NonTotalWrappingMulZero,
+    NonTotalWrappingSelfSub,
+    RuleMismatch,
+    TruncatedTrace,
+    EmptyTrace,
+    TruncatedOp,
+    OpAfterSeal,
+    TruncatedRootId,
+    TruncatedRootSort,
+    UnknownRootSort,
+    DuplicateHole,
+    TruncatedCtorId,
+    TruncatedCtorSort,
+    UnknownCtorSort,
+    TruncatedFirstChild,
+    TruncatedChildCount,
+    TruncatedChildSort,
+    UnknownChildSort,
+    Arity,
+    UnknownCtorHole,
+    DoubleCtorFill,
+    SortMismatch,
+    AgeOverflow,
+    ChildIdOverflow,
+    ChildAlias,
+    TruncatedLeafId,
+    TruncatedLeafSort,
+    UnknownLeafSort,
+    TruncatedLeafAge,
+    UnknownLeafHole,
+    DoubleLeafFill,
+    AgeEscape,
+    UnfilledSeal,
+    UnknownOp,
+    MissingSeal,
+    TruncatedHandlerOp,
+    TruncatedLinearFlag,
+    TruncatedStateWords,
+    FusionNotLinear,
+    TruncatedLiveCount,
+    AbandonedResource,
+    UnknownHandlerOp,
+}
+
+// Why a chain is refused, and the zero-based step that refused it. A trailing
+// byte reports the step count.
+pub copy struct CertError {
+    step: u64,
+    reason: CertReason,
+}
+
+pub fn cert_error_step(e: CertError) -> u64 {
+    e.step
+}
+
+pub fn cert_error_reason(e: CertError) -> CertReason {
+    e.reason
+}
+
+pub fn cert_reason_text(reason: CertReason) -> Str {
+    match reason {
+        CertReason::TooLarge => "certificate bundle exceeds 1 MiB size ceiling",
+        CertReason::Header => "missing or malformed VRWCv1 certificate header",
+        CertReason::CountRange => "certificate step count must be in 1..=4096",
+        CertReason::StepTag => "truncated certificate step tag",
+        CertReason::UnknownDomain => "unknown certificate domain tag",
+        CertReason::Trailing => "trailing unverified bytes after certificate chain",
+        CertReason::Width => "invalid integer width tag",
+        CertReason::Rule => "unknown integer rewrite catalog rule",
+        CertReason::LhsTerm => "malformed or overly deep lhs integer term",
+        CertReason::RhsTerm => "malformed or overly deep rhs integer term",
+        CertReason::ConstRange => "integer constant outside width bounds",
+        CertReason::NonTotalMulZero => "non-total subexpression in checked mul-by-zero",
+        CertReason::NonTotalZeroMul => "non-total subexpression in checked zero-mul",
+        CertReason::NonTotalSelfSub => "non-total subexpression in checked self-subtraction",
+        CertReason::NonTotalCancel => "non-total cancelled operand in wrapping add-sub",
+        CertReason::NonTotalWrappingMulZero => "non-total operand in wrapping mul-by-zero",
+        CertReason::NonTotalWrappingSelfSub => "non-total operand in wrapping self-sub",
+        CertReason::RuleMismatch => "rewrite step does not match catalog theorem",
+        CertReason::TruncatedTrace => "truncated @fip hole certificate",
+        CertReason::EmptyTrace => "empty @fip destination hole trace",
+        CertReason::TruncatedOp => "truncated @fip hole operation",
+        CertReason::OpAfterSeal => "operations after destination seal",
+        CertReason::TruncatedRootId => "truncated root hole id",
+        CertReason::TruncatedRootSort => "truncated root hole sort",
+        CertReason::UnknownRootSort => "unknown destination hole sort",
+        CertReason::DuplicateHole => "duplicate destination hole permission",
+        CertReason::TruncatedCtorId => "truncated constructor hole id",
+        CertReason::TruncatedCtorSort => "truncated constructor hole sort",
+        CertReason::UnknownCtorSort => "unknown constructor hole sort",
+        CertReason::TruncatedFirstChild => "truncated first child hole id",
+        CertReason::TruncatedChildCount => "truncated child hole count",
+        CertReason::TruncatedChildSort => "truncated child hole sort",
+        CertReason::UnknownChildSort => "unknown child hole sort",
+        CertReason::Arity => "constructor hole arity exceeds limit",
+        CertReason::UnknownCtorHole => "constructor fill references unknown hole",
+        CertReason::DoubleCtorFill => "double fill of write-once constructor hole",
+        CertReason::SortMismatch => "destination hole sort mismatch",
+        CertReason::AgeOverflow => "destination lexical age overflow",
+        CertReason::ChildIdOverflow => "child hole id overflow",
+        CertReason::ChildAlias => "child destination hole aliases existing slot",
+        CertReason::TruncatedLeafId => "truncated leaf hole id",
+        CertReason::TruncatedLeafSort => "truncated leaf hole sort",
+        CertReason::UnknownLeafSort => "unknown leaf hole sort",
+        CertReason::TruncatedLeafAge => "truncated leaf value age",
+        CertReason::UnknownLeafHole => "leaf fill references unknown hole",
+        CertReason::DoubleLeafFill => "double fill of write-once leaf hole",
+        CertReason::AgeEscape => "inner destination age escapes into outer hole",
+        CertReason::UnfilledSeal => "cannot seal destination with unfilled open holes",
+        CertReason::UnknownOp => "unknown @fip destination hole opcode",
+        CertReason::MissingSeal => "@fip destination trace missing terminal seal",
+        CertReason::TruncatedHandlerOp => "truncated handler refinement opcode",
+        CertReason::TruncatedLinearFlag => "truncated handler linearity flag",
+        CertReason::TruncatedStateWords => "truncated handler state word count",
+        CertReason::FusionNotLinear =>
+            "tail-resumptive state fusion requires a linear continuation",
+        CertReason::TruncatedLiveCount => "truncated abortive live-linear count",
+        CertReason::AbandonedResource =>
+            "abortive handler discard abandons live linear frame resource",
+        CertReason::UnknownHandlerOp => "unknown handler refinement opcode",
+    }
+}
+
+fn width_byte(width: IntWidth) -> u8 {
+    match width {
+        IntWidth::U8 => 0,
+        IntWidth::U32 => 1,
+        IntWidth::U64 => 2,
+        IntWidth::I64 => 3,
+    }
+}
+
+fn width_of(byte: u8) -> Option[IntWidth] {
+    match byte {
+        0 => Option::Some(IntWidth::U8),
+        1 => Option::Some(IntWidth::U32),
+        2 => Option::Some(IntWidth::U64),
+        3 => Option::Some(IntWidth::I64),
+        _ => Option::None,
+    }
+}
+
+fn op_byte(op: ArithOp) -> u8 {
+    match op {
+        ArithOp::Add => 0,
+        ArithOp::Sub => 1,
+        ArithOp::Mul => 2,
+    }
+}
+
+fn op_of(byte: u8) -> Option[ArithOp] {
+    match byte {
+        0 => Option::Some(ArithOp::Add),
+        1 => Option::Some(ArithOp::Sub),
+        2 => Option::Some(ArithOp::Mul),
+        _ => Option::None,
+    }
+}
+
+// The wire number of a rule.
+fn rule_byte(rule: IntRule) -> u8 {
+    match rule {
+        IntRule::AddZero => 1,
+        IntRule::ZeroAdd => 2,
+        IntRule::SubZero => 3,
+        IntRule::MulOne => 4,
+        IntRule::OneMul => 5,
+        IntRule::MulZeroTotal => 6,
+        IntRule::ZeroMulTotal => 7,
+        IntRule::SelfSubTotal => 8,
+        IntRule::WAddZero => 9,
+        IntRule::WSubZero => 10,
+        IntRule::WMulOne => 11,
+        IntRule::WAddComm => 12,
+        IntRule::WMulComm => 13,
+        IntRule::WAddAssoc => 14,
+        IntRule::WMulAssoc => 15,
+        IntRule::WAddCancelTotal => 16,
+        IntRule::WMulZeroTotal => 17,
+        IntRule::WSelfSubTotal => 18,
+        IntRule::CheckedConstFold => 19,
+        IntRule::WrappingConstFold => 20,
+    }
+}
+
+fn rule_of(byte: u8) -> Option[IntRule] {
+    match byte {
+        1 => Option::Some(IntRule::AddZero),
+        2 => Option::Some(IntRule::ZeroAdd),
+        3 => Option::Some(IntRule::SubZero),
+        4 => Option::Some(IntRule::MulOne),
+        5 => Option::Some(IntRule::OneMul),
+        6 => Option::Some(IntRule::MulZeroTotal),
+        7 => Option::Some(IntRule::ZeroMulTotal),
+        8 => Option::Some(IntRule::SelfSubTotal),
+        9 => Option::Some(IntRule::WAddZero),
+        10 => Option::Some(IntRule::WSubZero),
+        11 => Option::Some(IntRule::WMulOne),
+        12 => Option::Some(IntRule::WAddComm),
+        13 => Option::Some(IntRule::WMulComm),
+        14 => Option::Some(IntRule::WAddAssoc),
+        15 => Option::Some(IntRule::WMulAssoc),
+        16 => Option::Some(IntRule::WAddCancelTotal),
+        17 => Option::Some(IntRule::WMulZeroTotal),
+        18 => Option::Some(IntRule::WSelfSubTotal),
+        19 => Option::Some(IntRule::CheckedConstFold),
+        20 => Option::Some(IntRule::WrappingConstFold),
+        _ => Option::None,
+    }
+}
+
+fn sort_byte(sort: HoleSort) -> u8 {
+    match sort {
+        HoleSort::InlineField => 0,
+        HoleSort::BoxedCell => 1,
+    }
+}
+
+fn sort_of(byte: u8) -> Option[HoleSort] {
+    match byte {
+        0 => Option::Some(HoleSort::InlineField),
+        1 => Option::Some(HoleSort::BoxedCell),
+        _ => Option::None,
+    }
+}
+
+// ---------------------------------------------------------------- reading
+
+// A read position. A read that does not fit leaves it unchanged.
+struct Cursor {
+    pos: u64,
+}
+
+fn read_byte(in cert: Slice[u8], inout at: Cursor) -> Option[u8] {
+    match cert.try_get(at.pos) {
+        Option::Some(b) => {
+            at.pos = at.pos +% 1;
+            Option::Some(b)
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn read_short(in cert: Slice[u8], inout at: Cursor) -> Option[u16] {
+    match read_u16_le(in cert, at.pos) {
+        Option::Some(v) => {
+            at.pos = at.pos +% U16_BYTES;
+            Option::Some(v)
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn read_word(in cert: Slice[u8], inout at: Cursor) -> Option[u32] {
+    match read_u32_le(in cert, at.pos) {
+        Option::Some(v) => {
+            at.pos = at.pos +% U32_BYTES;
+            Option::Some(v)
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn read_long(in cert: Slice[u8], inout at: Cursor) -> Option[u64] {
+    match read_u64_le(in cert, at.pos) {
+        Option::Some(v) => {
+            at.pos = at.pos +% U64_BYTES;
+            Option::Some(v)
+        },
+        Option::None => Option::None,
+    }
+}
+
+// ---------------------------------------------------------------- integer terms
+
+// One node of a decoded term: `lhs` and `rhs` index the arena for the two
+// arithmetic tags, `value` holds a constant and `var` a variable's number.
+copy struct Term {
+    tag: u8,
+    op: ArithOp,
+    value: i128,
+    var: u32,
+    lhs: u64,
+    rhs: u64,
+}
+
+fn leaf_term(tag: u8, value: i128, var: u32) -> Term {
+    Term { tag, op: ArithOp::Add, value, var, lhs: 0, rhs: 0 }
+}
+
+fn add_term(inout arena: ChunkSeq[Term], term: Term) -> u64 {
+    let id = arena.len();
+    arena.push(term);
+    id
+}
+
+fn term_at(in arena: ChunkSeq[Term], id: u64) -> Term {
+    arena.try_get(id).unwrap_or(leaf_term(TERM_VAR, 0, 0))
+}
+
+// The arena index of the next term, or `None` if it is malformed or nested
+// deeper than `MAX_TERM_DEPTH`.
+fn read_term(
+    in cert: Slice[u8],
+    inout at: Cursor,
+    inout arena: ChunkSeq[Term],
+    depth: u64,
+) -> Option[u64] {
+    if depth > MAX_TERM_DEPTH {
+        return Option::None;
+    }
+    let tag = match read_byte(in cert, inout at) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    if tag == TERM_CONST {
+        let low = match read_long(in cert, inout at) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let high = match read_long(in cert, inout at) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let bits = widen_u128(low) | wrapping_shl_u128(widen_u128(high), U64_BITS);
+        return Option::Some(add_term(inout arena, leaf_term(TERM_CONST, wrapping_i128(bits), 0)));
+    }
+    if tag == TERM_VAR {
+        let var = match read_word(in cert, inout at) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        return Option::Some(add_term(inout arena, leaf_term(TERM_VAR, 0, var)));
+    }
+    if tag != TERM_CHECKED && tag != TERM_WRAPPING {
+        return Option::None;
+    }
+    let op = match read_byte(in cert, inout at) {
+        Option::Some(b) => match op_of(b) {
+            Option::Some(o) => o,
+            Option::None => return Option::None,
+        },
+        Option::None => return Option::None,
+    };
+    let lhs = match read_term(in cert, inout at, inout arena, depth +% 1) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let rhs = match read_term(in cert, inout at, inout arena, depth +% 1) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some(add_term(inout arena, Term { tag, op, value: 0, var: 0, lhs, rhs }))
+}
+
+fn terms_equal(in arena: ChunkSeq[Term], a: u64, b: u64) -> bool {
+    let x = term_at(in arena, a);
+    let y = term_at(in arena, b);
+    if x.tag != y.tag {
+        return false;
+    }
+    if x.tag == TERM_CONST {
+        return x.value == y.value;
+    }
+    if x.tag == TERM_VAR {
+        return x.var == y.var;
+    }
+    x.op == y.op && terms_equal(in arena, x.lhs, y.lhs) && terms_equal(in arena, x.rhs, y.rhs)
+}
+
+fn is_const(in arena: ChunkSeq[Term], id: u64, value: i128) -> bool {
+    let t = term_at(in arena, id);
+    t.tag == TERM_CONST && t.value == value
+}
+
+fn is_binary(t: Term, tag: u8, op: ArithOp) -> bool {
+    t.tag == tag && t.op == op
+}
+
+fn fits(width: IntWidth, value: i128) -> bool {
+    match width {
+        IntWidth::U8 => value >= 0 && value <= U8_MAX,
+        IntWidth::U32 => value >= 0 && value <= U32_MAX,
+        IntWidth::U64 => value >= 0 && value <= U64_MAX,
+        IntWidth::I64 => value >= I64_MIN && value <= I64_MAX,
+    }
+}
+
+fn constants_fit(in arena: ChunkSeq[Term], id: u64, width: IntWidth) -> bool {
+    let t = term_at(in arena, id);
+    if t.tag == TERM_CONST {
+        return fits(width, t.value);
+    }
+    if t.tag == TERM_VAR {
+        return true;
+    }
+    constants_fit(in arena, t.lhs, width) && constants_fit(in arena, t.rhs, width)
+}
+
+// Whether a term can never abort: constants, variables and wrapping arithmetic
+// over such terms. Checked arithmetic may raise `Fail[ArithOverflow]`.
+fn is_total(in arena: ChunkSeq[Term], id: u64, width: IntWidth) -> bool {
+    let t = term_at(in arena, id);
+    if t.tag == TERM_CONST {
+        return fits(width, t.value);
+    }
+    if t.tag == TERM_VAR {
+        return true;
+    }
+    t.tag == TERM_WRAPPING && is_total(in arena, t.lhs, width) && is_total(in arena, t.rhs, width)
+}
+
+// The exact result of checked arithmetic, or `None` where it overflows.
+fn eval_checked(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] {
+    if !fits(width, a) || !fits(width, b) {
+        return Option::None;
+    }
+    let exact = match op {
+        ArithOp::Add => checked_add_i128(a, b),
+        ArithOp::Sub => checked_sub_i128(a, b),
+        ArithOp::Mul => checked_mul_i128(a, b),
+    };
+    match exact {
+        Option::Some(v) => if fits(width, v) {
+            Option::Some(v)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The result of wrapping arithmetic. The low 64 bits of a sum, difference or
+// product depend only on the low 64 bits of the operands.
+fn eval_wrapping(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] {
+    if !fits(width, a) || !fits(width, b) {
+        return Option::None;
+    }
+    let x = wrapping_u64(a);
+    let y = wrapping_u64(b);
+    let low = match op {
+        ArithOp::Add => x +% y,
+        ArithOp::Sub => x -% y,
+        ArithOp::Mul => x *% y,
+    };
+    let result = match width {
+        IntWidth::U8 => widen_i128(low & U8_MASK),
+        IntWidth::U32 => widen_i128(low & U32_MASK),
+        IntWidth::U64 => widen_i128(low),
+        IntWidth::I64 => widen_i128(wrapping_i64(low)),
+    };
+    Option::Some(result)
+}
+
+fn folds_to(in arena: ChunkSeq[Term], l: Term, rhs: u64, width: IntWidth, tag: u8) -> bool {
+    if l.tag != tag {
+        return false;
+    }
+    let a = term_at(in arena, l.lhs);
+    let b = term_at(in arena, l.rhs);
+    let r = term_at(in arena, rhs);
+    if a.tag != TERM_CONST || b.tag != TERM_CONST || r.tag != TERM_CONST {
+        return false;
+    }
+    let value = if tag == TERM_CHECKED {
+        eval_checked(width, l.op, a.value, b.value)
+    } else {
+        eval_wrapping(width, l.op, a.value, b.value)
+    };
+    match value {
+        Option::Some(v) => v == r.value,
+        Option::None => false,
+    }
+}
+
+// `x op unit => x`, or `unit op x => x` when `unit_first` is set.
+fn drops_unit(in arena: ChunkSeq[Term], l: Term, rhs: u64, unit: i128, unit_first: bool) -> bool {
+    let (kept, dropped) = if unit_first {
+        (l.rhs, l.lhs)
+    } else {
+        (l.lhs, l.rhs)
+    };
+    is_const(in arena, dropped, unit) && terms_equal(in arena, kept, rhs)
+}
+
+fn commutes(in arena: ChunkSeq[Term], l: Term, r: Term, op: ArithOp) -> bool {
+    is_binary(l, TERM_WRAPPING, op)
+        && is_binary(r, TERM_WRAPPING, op)
+        && terms_equal(in arena, l.lhs, r.rhs)
+        && terms_equal(in arena, l.rhs, r.lhs)
+}
+
+// `(a op b) op c => a op (b op c)`.
+fn reassociates(in arena: ChunkSeq[Term], l: Term, r: Term, op: ArithOp) -> bool {
+    if !is_binary(l, TERM_WRAPPING, op) || !is_binary(r, TERM_WRAPPING, op) {
+        return false;
+    }
+    let ab = term_at(in arena, l.lhs);
+    let bc = term_at(in arena, r.rhs);
+    is_binary(ab, TERM_WRAPPING, op)
+        && is_binary(bc, TERM_WRAPPING, op)
+        && terms_equal(in arena, ab.lhs, r.lhs)
+        && terms_equal(in arena, ab.rhs, bc.lhs)
+        && terms_equal(in arena, l.rhs, bc.rhs)
+}
+
+// A rule that discards `discarded` holds only if that term cannot abort.
+fn discards(
+    in arena: ChunkSeq[Term],
+    matched: bool,
+    discarded: u64,
+    width: IntWidth,
+    reason: CertReason,
+) -> Option[CertReason] {
+    if !matched {
+        return Option::Some(CertReason::RuleMismatch);
+    }
+    if !is_total(in arena, discarded, width) {
+        return Option::Some(reason);
+    }
+    Option::None
+}
+
+fn holds(matched: bool) -> Option[CertReason] {
+    if matched {
+        Option::None
+    } else {
+        Option::Some(CertReason::RuleMismatch)
+    }
+}
+
+// Why `lhs => rhs` is not an instance of `rule`, or `None` if it is one.
+fn equation_fault(
+    in arena: ChunkSeq[Term],
+    width: IntWidth,
+    rule: IntRule,
+    lhs: u64,
+    rhs: u64,
+) -> Option[CertReason] {
+    if !constants_fit(in arena, lhs, width) || !constants_fit(in arena, rhs, width) {
+        return Option::Some(CertReason::ConstRange);
+    }
+    let l = term_at(in arena, lhs);
+    let r = term_at(in arena, rhs);
+    let zero_result = is_const(in arena, rhs, 0);
+    match rule {
+        IntRule::AddZero => holds(
+            is_binary(l, TERM_CHECKED, ArithOp::Add) && drops_unit(in arena, l, rhs, 0, false),
+        ),
+        IntRule::ZeroAdd => holds(
+            is_binary(l, TERM_CHECKED, ArithOp::Add) && drops_unit(in arena, l, rhs, 0, true),
+        ),
+        IntRule::SubZero => holds(
+            is_binary(l, TERM_CHECKED, ArithOp::Sub) && drops_unit(in arena, l, rhs, 0, false),
+        ),
+        IntRule::MulOne => holds(
+            is_binary(l, TERM_CHECKED, ArithOp::Mul) && drops_unit(in arena, l, rhs, 1, false),
+        ),
+        IntRule::OneMul => holds(
+            is_binary(l, TERM_CHECKED, ArithOp::Mul) && drops_unit(in arena, l, rhs, 1, true),
+        ),
+        IntRule::MulZeroTotal => discards(
+            in arena,
+            is_binary(l, TERM_CHECKED, ArithOp::Mul) && is_const(in arena, l.rhs, 0) && zero_result,
+            l.lhs,
+            width,
+            CertReason::NonTotalMulZero,
+        ),
+        IntRule::ZeroMulTotal => discards(
+            in arena,
+            is_binary(l, TERM_CHECKED, ArithOp::Mul) && is_const(in arena, l.lhs, 0) && zero_result,
+            l.rhs,
+            width,
+            CertReason::NonTotalZeroMul,
+        ),
+        IntRule::SelfSubTotal => discards(
+            in arena,
+            is_binary(l, TERM_CHECKED, ArithOp::Sub)
+                && terms_equal(in arena, l.lhs, l.rhs)
+                && zero_result,
+            l.lhs,
+            width,
+            CertReason::NonTotalSelfSub,
+        ),
+        IntRule::WAddZero => holds(
+            is_binary(l, TERM_WRAPPING, ArithOp::Add) && drops_unit(in arena, l, rhs, 0, false),
+        ),
+        IntRule::WSubZero => holds(
+            is_binary(l, TERM_WRAPPING, ArithOp::Sub) && drops_unit(in arena, l, rhs, 0, false),
+        ),
+        IntRule::WMulOne => holds(
+            is_binary(l, TERM_WRAPPING, ArithOp::Mul) && drops_unit(in arena, l, rhs, 1, false),
+        ),
+        IntRule::WAddComm => holds(commutes(in arena, l, r, ArithOp::Add)),
+        IntRule::WMulComm => holds(commutes(in arena, l, r, ArithOp::Mul)),
+        IntRule::WAddAssoc => holds(reassociates(in arena, l, r, ArithOp::Add)),
+        IntRule::WMulAssoc => holds(reassociates(in arena, l, r, ArithOp::Mul)),
+        // `(x +% y) -% y => x`.
+        IntRule::WAddCancelTotal => {
+            let sum = term_at(in arena, l.lhs);
+            discards(
+                in arena,
+                is_binary(l, TERM_WRAPPING, ArithOp::Sub)
+                    && is_binary(sum, TERM_WRAPPING, ArithOp::Add)
+                    && terms_equal(in arena, sum.rhs, l.rhs)
+                    && terms_equal(in arena, sum.lhs, rhs),
+                sum.rhs,
+                width,
+                CertReason::NonTotalCancel,
+            )
+        },
+        IntRule::WMulZeroTotal => discards(
+            in arena,
+            is_binary(l, TERM_WRAPPING, ArithOp::Mul)
+                && is_const(in arena, l.rhs, 0)
+                && zero_result,
+            l.lhs,
+            width,
+            CertReason::NonTotalWrappingMulZero,
+        ),
+        IntRule::WSelfSubTotal => discards(
+            in arena,
+            is_binary(l, TERM_WRAPPING, ArithOp::Sub)
+                && terms_equal(in arena, l.lhs, l.rhs)
+                && zero_result,
+            l.lhs,
+            width,
+            CertReason::NonTotalWrappingSelfSub,
+        ),
+        IntRule::CheckedConstFold => holds(folds_to(in arena, l, rhs, width, TERM_CHECKED)),
+        IntRule::WrappingConstFold => holds(folds_to(in arena, l, rhs, width, TERM_WRAPPING)),
+    }
+}
+
+fn integer_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
+    let width = match read_byte(in cert, inout at) {
+        Option::Some(b) => match width_of(b) {
+            Option::Some(w) => w,
+            Option::None => return Option::Some(CertReason::Width),
+        },
+        Option::None => return Option::Some(CertReason::Width),
+    };
+    let rule = match read_byte(in cert, inout at) {
+        Option::Some(b) => match rule_of(b) {
+            Option::Some(r) => r,
+            Option::None => return Option::Some(CertReason::Rule),
+        },
+        Option::None => return Option::Some(CertReason::Rule),
+    };
+    let mut arena = ChunkSeq::new[Term]();
+    let lhs = match read_term(in cert, inout at, inout arena, 0) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::LhsTerm),
+    };
+    let rhs = match read_term(in cert, inout at, inout arena, 0) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::RhsTerm),
+    };
+    equation_fault(in arena, width, rule, lhs, rhs)
+}
+
+// ---------------------------------------------------------------- @fip holes
+
+copy struct Hole {
+    age: u32,
+    sort: HoleSort,
+    filled: bool,
+}
+
+// The holes of one trace, and how many of them are still unfilled.
+struct Holes {
+    table: FlatTable[u32, Hole],
+    open: u64,
+}
+
+fn has_hole(in holes: Holes, id: u32) -> bool {
+    match holes.table.get(id) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn open_hole(inout holes: Holes, id: u32, age: u32, sort: HoleSort) {
+    holes.table.insert(id, Hole { age, sort, filled: false });
+    holes.open = holes.open +% 1;
+}
+
+fn close_hole(inout holes: Holes, id: u32, hole: Hole) {
+    holes.table.insert(id, Hole { age: hole.age, sort: hole.sort, filled: true });
+    holes.open = holes.open -% 1;
+}
+
+fn open_root_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
+    let id = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedRootId),
+    };
+    let sort = match read_byte(in cert, inout at) {
+        Option::Some(b) => match sort_of(b) {
+            Option::Some(s) => s,
+            Option::None => return Option::Some(CertReason::UnknownRootSort),
+        },
+        Option::None => return Option::Some(CertReason::TruncatedRootSort),
+    };
+    if has_hole(in holes, id) {
+        return Option::Some(CertReason::DuplicateHole);
+    }
+    open_hole(inout holes, id, 0, sort);
+    Option::None
+}
+
+// Filling a constructor hole exposes child holes one lexical age deeper.
+fn fill_ctor_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
+    let parent_id = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedCtorId),
+    };
+    let expected = match read_byte(in cert, inout at) {
+        Option::Some(b) => match sort_of(b) {
+            Option::Some(s) => s,
+            Option::None => return Option::Some(CertReason::UnknownCtorSort),
+        },
+        Option::None => return Option::Some(CertReason::TruncatedCtorSort),
+    };
+    let first_child = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedFirstChild),
+    };
+    let count = match read_short(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedChildCount),
+    };
+    let child_sort = match read_byte(in cert, inout at) {
+        Option::Some(b) => match sort_of(b) {
+            Option::Some(s) => s,
+            Option::None => return Option::Some(CertReason::UnknownChildSort),
+        },
+        Option::None => return Option::Some(CertReason::TruncatedChildSort),
+    };
+    if count > MAX_CTOR_HOLE_CHILDREN {
+        return Option::Some(CertReason::Arity);
+    }
+    let parent = match holes.table.get(parent_id) {
+        Option::Some(h) => h,
+        Option::None => return Option::Some(CertReason::UnknownCtorHole),
+    };
+    if parent.filled {
+        return Option::Some(CertReason::DoubleCtorFill);
+    }
+    if parent.sort != expected {
+        return Option::Some(CertReason::SortMismatch);
+    }
+    close_hole(inout holes, parent_id, parent);
+    if parent.age == AGE_MAX {
+        return Option::Some(CertReason::AgeOverflow);
+    }
+    let child_age = parent.age +% 1;
+    let mut offset: u32 = 0;
+    while offset < widen_u32(count) {
+        if first_child > HOLE_ID_MAX -% offset {
+            return Option::Some(CertReason::ChildIdOverflow);
+        }
+        let child = first_child +% offset;
+        if has_hole(in holes, child) {
+            return Option::Some(CertReason::ChildAlias);
+        }
+        open_hole(inout holes, child, child_age, child_sort);
+        offset = offset +% 1;
+    }
+    Option::None
+}
+
+fn fill_leaf_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
+    let id = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedLeafId),
+    };
+    let expected = match read_byte(in cert, inout at) {
+        Option::Some(b) => match sort_of(b) {
+            Option::Some(s) => s,
+            Option::None => return Option::Some(CertReason::UnknownLeafSort),
+        },
+        Option::None => return Option::Some(CertReason::TruncatedLeafSort),
+    };
+    let value_age = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedLeafAge),
+    };
+    let target = match holes.table.get(id) {
+        Option::Some(h) => h,
+        Option::None => return Option::Some(CertReason::UnknownLeafHole),
+    };
+    if target.filled {
+        return Option::Some(CertReason::DoubleLeafFill);
+    }
+    if target.sort != expected {
+        return Option::Some(CertReason::SortMismatch);
+    }
+    if value_age > target.age {
+        return Option::Some(CertReason::AgeEscape);
+    }
+    close_hole(inout holes, id, target);
+    Option::None
+}
+
+fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
+    let count = match read_short(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedTrace),
+    };
+    if count == 0 {
+        return Option::Some(CertReason::EmptyTrace);
+    }
+    let mut holes = Holes { table: flat_table_new[u32, Hole](), open: 0 };
+    let mut sealed = false;
+    let mut done: u16 = 0;
+    while done < count {
+        let tag = match read_byte(in cert, inout at) {
+            Option::Some(b) => b,
+            Option::None => return Option::Some(CertReason::TruncatedOp),
+        };
+        if sealed {
+            return Option::Some(CertReason::OpAfterSeal);
+        }
+        let fault = if tag == FIP_OPEN_ROOT {
+            open_root_fault(in cert, inout at, inout holes)
+        } else if tag == FIP_FILL_CTOR {
+            fill_ctor_fault(in cert, inout at, inout holes)
+        } else if tag == FIP_FILL_LEAF {
+            fill_leaf_fault(in cert, inout at, inout holes)
+        } else if tag == FIP_SEAL_ALL {
+            if holes.open == 0 {
+                sealed = true;
+                Option::None
+            } else {
+                Option::Some(CertReason::UnfilledSeal)
+            }
+        } else {
+            Option::Some(CertReason::UnknownOp)
+        };
+        if let Option::Some(reason) = fault {
+            return Option::Some(reason);
+        }
+        done = done +% 1;
+    }
+    if !sealed {
+        return Option::Some(CertReason::MissingSeal);
+    }
+    Option::None
+}
+
+// ---------------------------------------------------------------- handlers
+
+fn handler_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
+    let tag = match read_byte(in cert, inout at) {
+        Option::Some(b) => b,
+        Option::None => return Option::Some(CertReason::TruncatedHandlerOp),
+    };
+    if tag == HANDLER_TAIL_LINEAR_FUSE {
+        let linear = match read_byte(in cert, inout at) {
+            Option::Some(b) => b,
+            Option::None => return Option::Some(CertReason::TruncatedLinearFlag),
+        };
+        if let Option::None = read_short(in cert, inout at) {
+            return Option::Some(CertReason::TruncatedStateWords);
+        }
+        if linear != FLAG_SET {
+            return Option::Some(CertReason::FusionNotLinear);
+        }
+        return Option::None;
+    }
+    if tag == HANDLER_ABORTIVE_HOPPER {
+        let live = match read_word(in cert, inout at) {
+            Option::Some(v) => v,
+            Option::None => return Option::Some(CertReason::TruncatedLiveCount),
+        };
+        if live != 0 {
+            return Option::Some(CertReason::AbandonedResource);
+        }
+        return Option::None;
+    }
+    Option::Some(CertReason::UnknownHandlerOp)
+}
+
+// ---------------------------------------------------------------- chains
+
+fn has_header(in cert: Slice[u8]) -> bool {
+    if cert.len() < HEADER_BYTES {
+        return false;
+    }
+    let magic = MAGIC.as_bytes();
+    let mut i: u64 = 0;
+    while i < magic.len() {
+        if cert.try_get(i) != magic.try_get(i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    cert.try_get(i) == Option::Some(WIRE_VERSION)
+}
+
+fn refuse(step: u64, reason: CertReason) -> Result[(), CertError] {
+    Result::Err(CertError { step, reason })
+}
+
+// Replays one serialized chain. The chain is accepted only if every step holds
+// and no byte follows the last step.
+pub fn verify_certificates(in cert: Slice[u8]) -> Result[(), CertError] {
+    if cert.len() > MAX_CERT_BYTES {
+        return refuse(0, CertReason::TooLarge);
+    }
+    if !has_header(in cert) {
+        return refuse(0, CertReason::Header);
+    }
+    // The header check leaves room for the step count.
+    let count = read_u16_le(in cert, HEADER_BYTES -% U16_BYTES).unwrap_or(0);
+    if count == 0 || count > MAX_STEPS {
+        return refuse(0, CertReason::CountRange);
+    }
+    let mut at = Cursor { pos: HEADER_BYTES };
+    let mut step: u64 = 0;
+    while step < widen_u64(count) {
+        let tag = match read_byte(in cert, inout at) {
+            Option::Some(b) => b,
+            Option::None => return refuse(step, CertReason::StepTag),
+        };
+        let fault = if tag == STEP_INT {
+            integer_fault(in cert, inout at)
+        } else if tag == STEP_FIP_HOLE {
+            destination_fault(in cert, inout at)
+        } else if tag == STEP_HANDLER {
+            handler_fault(in cert, inout at)
+        } else {
+            Option::Some(CertReason::UnknownDomain)
+        };
+        if let Option::Some(reason) = fault {
+            return refuse(step, reason);
+        }
+        step = step +% 1;
+    }
+    if at.pos != cert.len() {
+        return refuse(step, CertReason::Trailing);
+    }
+    Result::Ok(())
+}
+
+// ---------------------------------------------------------------- writing
+
+// The header of a chain of `steps` steps.
+pub fn cert_new(steps: u16) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in MAGIC.as_bytes());
+    r#out.push(WIRE_VERSION);
+    push_u16_le(inout r#out, steps);
+    r#out
+}
+
+// An equation's header. The left term and then the right term follow.
+pub fn push_int_step(inout r#out: ChunkSeq[u8], width: IntWidth, rule: IntRule) {
+    r#out.push(STEP_INT);
+    r#out.push(width_byte(width));
+    r#out.push(rule_byte(rule));
+}
+
+pub fn push_const(inout r#out: ChunkSeq[u8], value: i128) {
+    let bits = wrapping_u128(value);
+    r#out.push(TERM_CONST);
+    push_u64_le(inout r#out, wrapping_u64(bits));
+    push_u64_le(inout r#out, wrapping_u64(wrapping_shr_u128(bits, U64_BITS)));
+}
+
+pub fn push_var(inout r#out: ChunkSeq[u8], id: u32) {
+    r#out.push(TERM_VAR);
+    push_u32_le(inout r#out, id);
+}
+
+// A checked operation. Its two operands follow.
+pub fn push_checked(inout r#out: ChunkSeq[u8], op: ArithOp) {
+    r#out.push(TERM_CHECKED);
+    r#out.push(op_byte(op));
+}
+
+// A wrapping operation. Its two operands follow.
+pub fn push_wrapping(inout r#out: ChunkSeq[u8], op: ArithOp) {
+    r#out.push(TERM_WRAPPING);
+    r#out.push(op_byte(op));
+}
+
+// A destination trace's header. `ops` operations follow.
+pub fn push_fip_step(inout r#out: ChunkSeq[u8], ops: u16) {
+    r#out.push(STEP_FIP_HOLE);
+    push_u16_le(inout r#out, ops);
+}
+
+pub fn push_open_root(inout r#out: ChunkSeq[u8], hole: u32, sort: HoleSort) {
+    r#out.push(FIP_OPEN_ROOT);
+    push_u32_le(inout r#out, hole);
+    r#out.push(sort_byte(sort));
+}
+
+// Fills `parent` and opens `children` holes numbered from `first_child`.
+pub fn push_fill_ctor(
+    inout r#out: ChunkSeq[u8],
+    parent: u32,
+    expected: HoleSort,
+    first_child: u32,
+    children: u16,
+    child_sort: HoleSort,
+) {
+    r#out.push(FIP_FILL_CTOR);
+    push_u32_le(inout r#out, parent);
+    r#out.push(sort_byte(expected));
+    push_u32_le(inout r#out, first_child);
+    push_u16_le(inout r#out, children);
+    r#out.push(sort_byte(child_sort));
+}
+
+pub fn push_fill_leaf(inout r#out: ChunkSeq[u8], hole: u32, expected: HoleSort, value_age: u32) {
+    r#out.push(FIP_FILL_LEAF);
+    push_u32_le(inout r#out, hole);
+    r#out.push(sort_byte(expected));
+    push_u32_le(inout r#out, value_age);
+}
+
+pub fn push_seal(inout r#out: ChunkSeq[u8]) {
+    r#out.push(FIP_SEAL_ALL);
+}
+
+pub fn push_tail_fuse(inout r#out: ChunkSeq[u8], resumption_is_linear: bool, state_words: u16) {
+    r#out.push(STEP_HANDLER);
+    r#out.push(HANDLER_TAIL_LINEAR_FUSE);
+    r#out.push(
+        if resumption_is_linear {
+            FLAG_SET
+        } else {
+            FLAG_CLEAR
+        }
+    );
+    push_u16_le(inout r#out, state_words);
+}
+
+pub fn push_abortive_hopper(inout r#out: ChunkSeq[u8], live_linear_resources: u32) {
+    r#out.push(STEP_HANDLER);
+    r#out.push(HANDLER_ABORTIVE_HOPPER);
+    push_u32_le(inout r#out, live_linear_resources);
+}
+
+test {
+    // Whether `cert` is refused at `step` for `reason`.
+    fn refused(in cert: ChunkSeq[u8], step: u64, reason: CertReason) -> bool {
+        match verify_certificates(in cert.as_slice()) {
+            Result::Err(e) => cert_error_step(e) == step && cert_error_reason(e) == reason,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn accepted(in cert: ChunkSeq[u8]) -> bool {
+        match verify_certificates(in cert.as_slice()) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    // `(t) * 0 => 0` over `width`, where `t` is `x + 1`, wrapping or checked.
+    fn push_times_zero(inout r#out: ChunkSeq[u8], width: IntWidth, wrapping: bool) {
+        push_int_step(inout r#out, width, IntRule::MulZeroTotal);
+        push_checked(inout r#out, ArithOp::Mul);
+        if wrapping {
+            push_wrapping(inout r#out, ArithOp::Add);
+        } else {
+            push_checked(inout r#out, ArithOp::Add);
+        }
+        push_var(inout r#out, 0);
+        push_const(inout r#out, 1);
+        push_const(inout r#out, 0);
+        push_const(inout r#out, 0);
+    }
+
+    // `a op b => result` by constant folding.
+    fn fold_cert(
+        width: IntWidth,
+        wrapping: bool,
+        op: ArithOp,
+        a: i128,
+        b: i128,
+        result: i128,
+    ) -> ChunkSeq[u8] {
+        let mut cert = cert_new(1);
+        if wrapping {
+            push_int_step(inout cert, width, IntRule::WrappingConstFold);
+            push_wrapping(inout cert, op);
+        } else {
+            push_int_step(inout cert, width, IntRule::CheckedConstFold);
+            push_checked(inout cert, op);
+        }
+        push_const(inout cert, a);
+        push_const(inout cert, b);
+        push_const(inout cert, result);
+        cert
+    }
+
+    fn test_accepts_a_chain_over_all_three_domains() -> bool {
+        let mut cert = cert_new(4);
+        push_times_zero(inout cert, IntWidth::I64, true);
+        push_fip_step(inout cert, 5);
+        push_open_root(inout cert, 0, HoleSort::BoxedCell);
+        push_fill_ctor(inout cert, 0, HoleSort::BoxedCell, 1, 2, HoleSort::InlineField);
+        push_fill_leaf(inout cert, 1, HoleSort::InlineField, 1);
+        push_fill_leaf(inout cert, 2, HoleSort::InlineField, 1);
+        push_seal(inout cert);
+        push_tail_fuse(inout cert, true, 2);
+        push_abortive_hopper(inout cert, 0);
+        accepted(in cert)
+    }
+
+    fn test_refuses_a_fold_that_would_erase_an_overflow() -> bool {
+        let mut cert = cert_new(1);
+        push_times_zero(inout cert, IntWidth::U8, false);
+        refused(in cert, 0, CertReason::NonTotalMulZero)
+    }
+
+    fn test_constant_folds_follow_the_width() -> bool {
+        accepted(in fold_cert(IntWidth::U8, true, ArithOp::Add, 200, 100, 44))
+            && accepted(in fold_cert(IntWidth::U8, false, ArithOp::Add, 200, 55, 255))
+            && refused(
+                in fold_cert(IntWidth::U8, false, ArithOp::Add, 200, 100, 300),
+                0,
+                CertReason::ConstRange,
+            )
+            && refused(
+                in fold_cert(IntWidth::U8, false, ArithOp::Add, 200, 100, 44),
+                0,
+                CertReason::RuleMismatch,
+            )
+            && accepted(in fold_cert(IntWidth::U32, true, ArithOp::Sub, 0, 1, 4294967295))
+            && accepted(
+                in fold_cert(
+                    IntWidth::U64,
+                    true,
+                    ArithOp::Mul,
+                    18446744073709551615,
+                    18446744073709551615,
+                    1,
+                ),
+            )
+            && refused(
+                in fold_cert(
+                    IntWidth::U64,
+                    false,
+                    ArithOp::Mul,
+                    18446744073709551615,
+                    18446744073709551615,
+                    1,
+                ),
+                0,
+                CertReason::RuleMismatch,
+            )
+            && accepted(
+                in fold_cert(
+                    IntWidth::I64,
+                    true,
+                    ArithOp::Add,
+                    9223372036854775807,
+                    1,
+                    -9223372036854775808,
+                ),
+            )
+            && accepted(in fold_cert(IntWidth::I64, false, ArithOp::Mul, -3, 7, -21))
+    }
+
+    fn test_structural_rules_compare_whole_terms() -> bool {
+        // `(x +% y) +% z => x +% (y +% z)`, then the same with `y` and `z` swapped.
+        let mut good = cert_new(1);
+        push_int_step(inout good, IntWidth::U32, IntRule::WAddAssoc);
+        push_wrapping(inout good, ArithOp::Add);
+        push_wrapping(inout good, ArithOp::Add);
+        push_var(inout good, 0);
+        push_var(inout good, 1);
+        push_var(inout good, 2);
+        push_wrapping(inout good, ArithOp::Add);
+        push_var(inout good, 0);
+        push_wrapping(inout good, ArithOp::Add);
+        push_var(inout good, 1);
+        push_var(inout good, 2);
+        let mut bad = cert_new(1);
+        push_int_step(inout bad, IntWidth::U32, IntRule::WAddAssoc);
+        push_wrapping(inout bad, ArithOp::Add);
+        push_wrapping(inout bad, ArithOp::Add);
+        push_var(inout bad, 0);
+        push_var(inout bad, 1);
+        push_var(inout bad, 2);
+        push_wrapping(inout bad, ArithOp::Add);
+        push_var(inout bad, 0);
+        push_wrapping(inout bad, ArithOp::Add);
+        push_var(inout bad, 2);
+        push_var(inout bad, 1);
+        // `(x +% y) -% y => x` discards `y`, so a checked `y` is refused.
+        let mut cancel = cert_new(1);
+        push_int_step(inout cancel, IntWidth::U64, IntRule::WAddCancelTotal);
+        push_wrapping(inout cancel, ArithOp::Sub);
+        push_wrapping(inout cancel, ArithOp::Add);
+        push_var(inout cancel, 0);
+        push_checked(inout cancel, ArithOp::Add);
+        push_var(inout cancel, 1);
+        push_const(inout cancel, 1);
+        push_checked(inout cancel, ArithOp::Add);
+        push_var(inout cancel, 1);
+        push_const(inout cancel, 1);
+        push_var(inout cancel, 0);
+        accepted(in good)
+            && refused(in bad, 0, CertReason::RuleMismatch)
+            && refused(in cancel, 0, CertReason::NonTotalCancel)
+    }
+
+    fn test_refuses_a_value_younger_than_its_hole() -> bool {
+        let mut cert = cert_new(1);
+        push_fip_step(inout cert, 3);
+        push_open_root(inout cert, 0, HoleSort::InlineField);
+        push_fill_leaf(inout cert, 0, HoleSort::InlineField, 2);
+        push_seal(inout cert);
+        refused(in cert, 0, CertReason::AgeEscape)
+    }
+
+    fn test_refuses_an_open_hole_and_a_second_fill() -> bool {
+        let mut open = cert_new(1);
+        push_fip_step(inout open, 2);
+        push_open_root(inout open, 0, HoleSort::InlineField);
+        push_seal(inout open);
+        let mut twice = cert_new(1);
+        push_fip_step(inout twice, 4);
+        push_open_root(inout twice, 0, HoleSort::InlineField);
+        push_fill_leaf(inout twice, 0, HoleSort::InlineField, 0);
+        push_fill_leaf(inout twice, 0, HoleSort::InlineField, 0);
+        push_seal(inout twice);
+        refused(in open, 0, CertReason::UnfilledSeal)
+            && refused(in twice, 0, CertReason::DoubleLeafFill)
+    }
+
+    fn test_refuses_a_hop_over_a_live_resource() -> bool {
+        let mut hop = cert_new(1);
+        push_abortive_hopper(inout hop, 1);
+        let mut fuse = cert_new(1);
+        push_tail_fuse(inout fuse, false, 0);
+        refused(in hop, 0, CertReason::AbandonedResource)
+            && refused(in fuse, 0, CertReason::FusionNotLinear)
+    }
+
+    fn test_refuses_a_malformed_chain() -> bool {
+        let empty = ChunkSeq::new[u8]();
+        let mut trailing = cert_new(1);
+        push_abortive_hopper(inout trailing, 0);
+        trailing.push(0);
+        let mut short = cert_new(2);
+        push_abortive_hopper(inout short, 0);
+        refused(in empty, 0, CertReason::Header)
+            && refused(in cert_new(0), 0, CertReason::CountRange)
+            && refused(in trailing, 1, CertReason::Trailing)
+            && refused(in short, 1, CertReason::StepTag)
+    }
+
+    // A term nested `depth` checked additions deep on the left.
+    fn nested_cert(depth: u64) -> ChunkSeq[u8] {
+        let mut cert = cert_new(1);
+        push_int_step(inout cert, IntWidth::U64, IntRule::AddZero);
+        push_checked(inout cert, ArithOp::Add);
+        let mut i: u64 = 1;
+        while i < depth {
+            push_checked(inout cert, ArithOp::Add);
+            i = i +% 1;
+        }
+        push_var(inout cert, 0);
+        i = 1;
+        while i < depth {
+            push_const(inout cert, 0);
+            i = i +% 1;
+        }
+        push_const(inout cert, 0);
+        push_var(inout cert, 0);
+        cert
+    }
+
+    fn test_bounds_the_term_depth() -> bool {
+        refused(in nested_cert(MAX_TERM_DEPTH), 0, CertReason::RuleMismatch)
+            && refused(in nested_cert(MAX_TERM_DEPTH +% 1), 0, CertReason::LhsTerm)
+    }
+}

@@ -6,12 +6,13 @@
 // optimized library for an explicit triple. The Stage 2 port builder
 // (packages/vesper-port-builder) and @vesper/driver-passes' `build --lib`
 // both build it here.
-use @vesper-std/fs::{IoError, append_path, write_path};
+use @vesper-std/fs::{IoError, append_path, read_path, write_path};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/codegen-export::iface::read_iface;
 use @vesper/codegen-export::native::{NativeExports, native_exports};
 use @vesper/stage2::Lowered;
 use @vesper/stage2::loader::PackageGraph;
+use @vesper/vasm::ASSEMBLY_TRAILER;
 use self::target_os;
 use self::calls_input::{
     CALLS_FEATURES,
@@ -26,6 +27,7 @@ use self::calls_input::{
     stage2_calls_input_tensor,
     stage2_library_calls_input_lowered,
 };
+use self::link_assembly::{Bindings, plan_bindings, plan_files};
 
 // The request's header (`native_export::object` and
 // `native::isa_with_flags` for an optimized build): the ISA flags, with
@@ -62,6 +64,7 @@ const FRONT_END_WHY: Str = "Stage 2's front end failed: ";
 const FEATURES_WHY: Str = "the calls section needs a feature Stage 2 does not write";
 const NO_ROOT_WHY: Str = "the interface exports no root function";
 const UNOPT_HANDLER_WHY: Str = "an unoptimized handler in the comparison with Rust's calls input";
+const UNREAD_ASSEMBLY_WHY: Str = "a `.vasm` file does not read";
 
 // The request's optional last word (`vesper build --lib --alloc-stats`):
 // `SET` asks @vesper/native-lib for the cumulative allocation
@@ -142,6 +145,67 @@ fn request_prefix(
     put_word(inout q, SOURCE_LOCATIONS);
     q.extend(in e.exports.as_slice());
     q
+}
+
+// Whether the path of `row` is `path`.
+fn binds_file(in bindings: Bindings, i: u64, in path: Slice[u8]) -> bool {
+    let Option::Some(row) = bindings.rows.try_get(i) else {
+        return false;
+    };
+    if (row.path_end -% row.path_start) != path.len() {
+        return false;
+    }
+    for k in 0..path.len() {
+        if bindings.text.try_get(row.path_start +% k).unwrap_or(0) != path.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The request's trailer for the `.vasm` files the link lines `links` name
+// (@vesper/vasm `ASSEMBLY_TRAILER`): the tag, the length of the rest, then
+// the file count and, for each file, its target triple, path and source,
+// its binding count and each binding's `extern` name and function. Empty
+// when the lines name no file.
+fn assembly_trailer(in links: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut trailer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let files = plan_files(in links);
+    if files.is_empty() {
+        return trailer;
+    }
+    let bindings = plan_bindings(in links);
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout body, files.len());
+    for i in 0..files.len() {
+        let Option::Some(file) = files.try_get(i) else {
+            continue;
+        };
+        let path = links[file.path_start..file.path_end];
+        put_bytes(inout body, in links[file.triple_start..file.triple_end]);
+        put_bytes(inout body, in path);
+        let source = read_path(in path);
+        put_bytes(inout body, in source.as_slice());
+        let mut bound: u64 = 0;
+        for k in 0..bindings.rows.len() {
+            if binds_file(in bindings, k, in path) {
+                bound = bound +% 1;
+            }
+        }
+        put_word(inout body, bound);
+        for k in 0..bindings.rows.len() {
+            if !binds_file(in bindings, k, in path) {
+                continue;
+            }
+            if let Option::Some(row) = bindings.rows.try_get(k) {
+                put_bytes(inout body, in bindings.text[row.name_start..row.name_end]);
+                put_bytes(inout body, in bindings.text[row.function_start..row.function_end]);
+            }
+        }
+    }
+    put_word(inout trailer, ASSEMBLY_TRAILER);
+    put_bytes(inout trailer, in body.as_slice());
+    trailer
 }
 
 // The request's bytes after the calls wire.
@@ -243,6 +307,10 @@ fn write_request(
     append_words(in path, in calls.tail);
     let tail = request_suffix(in triple, in e, in interface);
     append_path(in path, in tail.as_slice());
+    let assembly = assembly_trailer(in calls.links.as_slice());
+    if !assembly.is_empty() {
+        append_path(in path, in assembly.as_slice());
+    }
 }
 
 // @vesper/native-lib's request for the library at `root`, whose
@@ -409,13 +477,26 @@ fn request_from_calls(
     in interface: Slice[u8],
     in calls: CallsInput,
     optimize: bool,
-) -> (bool, ChunkSeq[u8]) {
+) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let (made, why) = declined_request(in calls);
     if !made {
         return (false, why);
     }
-    let req = request_of(in triple, in exports, in interface, in calls, optimize);
+    let mut req = request_of(in triple, in exports, in interface, in calls, optimize);
+    let assembly = handle Fail[IoError] in {
+        assembly_trailer(in calls.links.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => return (false, unread_assembly()),
+    };
+    req.extend(in assembly.as_slice());
     (true, req)
+}
+
+fn unread_assembly() -> ChunkSeq[u8] {
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    why.extend(in UNREAD_ASSEMBLY_WHY.as_bytes());
+    why
 }
 
 // The interface `interface` (`ExportFiles.native`)'s exported function

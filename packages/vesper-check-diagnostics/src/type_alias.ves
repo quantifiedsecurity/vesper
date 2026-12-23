@@ -15,6 +15,9 @@
 
 use @vesper-std/arena::{arena_new, idx_from_raw};
 use @vesper/ast::{
+    ALIAS_PACKED,
+    ALIAS_PLAIN,
+    ALIAS_UNPACKABLE,
     Ast,
     EX_BINARY,
     EX_LITERAL,
@@ -24,6 +27,10 @@ use @vesper/ast::{
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
     LIT_INT,
+    SUBSET_ARITY,
+    SUBSET_BASE_INDEX,
+    SUBSET_BINDER_INDEX,
+    SUBSET_PRED_INDEX,
     SUBSET_REFINEMENT_TYPE_NAME,
     TYPE_FUNCTION,
     TYPE_INFER,
@@ -46,7 +53,7 @@ use @vesper/ast::{
     variant_at,
 };
 use @vesper/check-collect::name_text;
-use @vesper/check-data::util::{n32, push_decimal, u32_at};
+use @vesper/check-data::util::{n32, packed_niche_name, push_decimal, u32_at};
 use self::alias_sites::{SITE_EFFECTS, SITE_TYPE, collect_sites};
 
 // Rust's `MAX_DEPTH` and `MAX_EXPANDED_NODES`: the deepest type the pass
@@ -66,6 +73,11 @@ const NODE_DONE: u8 = 1;
 // Rust's code for every alias error.
 pub const ALIAS_ERROR_CODE: Str = "E0221";
 pub const ALIAS_RELATED: Str = "alias declared here";
+// The code of a `@sentinel_packed` alias with no canonical witness.
+pub const UNPACKABLE_CODE: Str = "E0227";
+const UNPACKABLE_MESSAGE: Str = "@sentinel_packed requires a refinement of u8, u16, u32 or u64 that excludes a value";
+// The builtin whose argument a packed alias marks.
+const OPTION_NAME: Str = "Option";
 const NO_TOP: u64 = 18446744073709551615;
 
 // What the table of an alias name holds when no alias takes the name: the
@@ -103,10 +115,14 @@ struct Expander {
     // The alias whose body is being expanded (NO_TOP outside one): `top`
     // names the span of a fault, which a nested alias's body shares.
     body: u64,
+    // The `@sentinel_packed` alias each type node expanded from, as its index
+    // plus one, or NO_ALIAS.
+    packed_from: ChunkSeq[u32],
 }
 
 // An E0221 row: its message, its span, and the alias declaration it points at.
 pub struct AliasRejection {
+    code: Str,
     message: ChunkSeq[u8],
     start: u64,
     end: u64,
@@ -129,7 +145,15 @@ fn type_at(in a: Ast, t: u32) -> TypeNode {
 fn alias_at(in a: Ast, k: u64) -> TypeAliasNode {
     a.type_aliases.get_or(
         idx_from_raw[TypeAliasNode](n32(k)),
-        TypeAliasNode { name: none(), params: 0, ty: none(), start: 0, end: 0 },
+        TypeAliasNode {
+            name: none(),
+            params: 0,
+            ty: none(),
+            start: 0,
+            end: 0,
+            niche: ALIAS_PLAIN,
+            witness: 0,
+        },
     )
 }
 
@@ -222,6 +246,7 @@ fn reject(
         return;
     };
     x.fault = Option::Some(AliasRejection {
+        code: ALIAS_ERROR_CODE,
         message: message,
         start: widen_u64(start),
         end: widen_u64(end),
@@ -321,6 +346,77 @@ fn expand(inout a: Ast, inout x: Expander, t: u32, in bound: Slice[u32], depth: 
     mark_done(inout x, t);
 }
 
+fn packed_from(in x: Expander, t: u32) -> u32 {
+    x.packed_from.try_get(widen_u64(t)).unwrap_or(NO_ALIAS)
+}
+
+fn set_packed_from(inout x.{packed_from}: Expander, t: u32, slot: u32) {
+    while x.packed_from.len() <= widen_u64(t) {
+        x.packed_from.push(NO_ALIAS);
+    }
+    let _ = x.packed_from.try_set(widen_u64(t), slot);
+}
+
+pub fn has_packed_alias(in a: Ast) -> bool {
+    for k in 0..a.type_aliases.len() {
+        if alias_at(in a, k).niche == ALIAS_PACKED {
+            return true;
+        }
+    }
+    false
+}
+
+// `Option` of a packed alias takes a second argument naming the witness, which
+// makes it a type of its own with its own layout.
+fn mark_packed_options(inout a: Ast, in x: Expander) {
+    // Interning a name changes the module, so one that packs nothing is left alone.
+    if !has_packed_alias(in a) {
+        return;
+    }
+    let option = a.names.intern(in OPTION_NAME).id();
+    for t in 0..a.types.len() {
+        let node = type_at(in a, n32(t));
+        if node.kind != TYPE_NAMED || node.a != option || list_len(in a, node.b) != 1 {
+            continue;
+        }
+        let payload = list_at(in a, node.b, 0);
+        let slot = packed_from(in x, payload);
+        if slot == NO_ALIAS {
+            continue;
+        }
+        let witness = alias_at(in a, widen_u64(slot) -% 1).witness;
+        let text = packed_niche_name(witness);
+        let name = a.names.intern(in text.as_str()).id();
+        let brand = a.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }).raw();
+        let mark = a.list_mark();
+        a.list_word(payload);
+        a.list_word(brand);
+        let mut marked = node;
+        marked.b = a.finish_list(mark);
+        let _ = a.types.set(idx_from_raw[TypeNode](n32(t)), marked);
+    }
+}
+
+// The E0227 row of the first packed alias with no canonical witness.
+fn unpackable_alias(in a: Ast) -> Option[AliasRejection] {
+    for k in 0..a.type_aliases.len() {
+        let alias = alias_at(in a, k);
+        if alias.niche == ALIAS_UNPACKABLE {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in UNPACKABLE_MESSAGE.as_bytes());
+            return Option::Some(AliasRejection {
+                code: UNPACKABLE_CODE,
+                message,
+                start: widen_u64(alias.start),
+                end: widen_u64(alias.end),
+                related_start: 0,
+                related_end: 0,
+            });
+        }
+    }
+    Option::None
+}
+
 // Node `t` (`node`) applies alias `k`, its arguments expanded already: it
 // becomes the alias's right-hand side with the parameters replaced.
 fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, depth: u64) {
@@ -369,6 +465,12 @@ fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, 
     let _ = x.size.try_set(widen_u64(t), 0);
     let body = type_at(in a, target);
     let _ = a.types.set(idx_from_raw[TypeNode](t), body);
+    let slot = if alias.niche == ALIAS_PACKED {
+        wrapping_u32(k +% 1)
+    } else {
+        packed_from(in x, target)
+    };
+    set_packed_from(inout x, t, slot);
 }
 
 // The number of nodes of type `t` with its shared subtrees counted at every
@@ -1074,6 +1176,7 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         orphan_root: ChunkSeq::new[u32](),
         orphan_owner: ChunkSeq::new[u64](),
         body: NO_TOP,
+        packed_from: ChunkSeq::new[u32](),
     };
     for _ in 0..a.names.len() {
         x.collide.push(0);
@@ -1133,6 +1236,10 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
     if x.failed {
         return answer_of(sink x);
     }
+    if let Option::Some(rejection) = unpackable_alias(in copy) {
+        return AliasExpansion::AliasRejected(rejection);
+    }
+    mark_packed_options(inout copy, in x);
     for k in 0.. copy.type_aliases.len() {
         let alias = alias_at(in copy, k);
         if name_text(in copy, alias.name).as_str() == RESERVED_NONZERO_U64
@@ -1167,10 +1274,6 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
 const RESERVED_NONZERO_U64: Str = "NonZeroU64";
 const RESERVED_U64_SCALAR: Str = "u64";
 const RESERVED_NE_OP: Str = "!=";
-pub const SUBSET_ARITY: u64 = 3;
-pub const SUBSET_BASE_INDEX: u64 = 0;
-pub const SUBSET_BINDER_INDEX: u64 = 1;
-pub const SUBSET_PRED_INDEX: u64 = 2;
 
 fn is_zero_int_lit(in a: Ast, id: u32) -> bool {
     let e = expr_at(in a, id);

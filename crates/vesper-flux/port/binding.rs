@@ -567,7 +567,7 @@ impl Abi for SinkCursor {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SinkDecision {
     Abort,
-    Commit,
+    CommitOnly,
     CommitThenCheckpoint,
 }
 
@@ -578,7 +578,7 @@ impl Abi for SinkDecision {
             SinkDecision::Abort => {
                 out[0] = 0;
             }
-            SinkDecision::Commit => {
+            SinkDecision::CommitOnly => {
                 out[0] = 1;
             }
             SinkDecision::CommitThenCheckpoint => {
@@ -589,7 +589,7 @@ impl Abi for SinkDecision {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => SinkDecision::Abort,
-            1 => SinkDecision::Commit,
+            1 => SinkDecision::CommitOnly,
             2 => SinkDecision::CommitThenCheckpoint,
             tag => panic!("invalid SinkDecision tag {tag} from Vesper"),
         }
@@ -2828,3 +2828,11 @@ pub fn zs_union3(width: u64, a: &[i64], na: u64, b: &[i64], nb: u64, c: &[i64], 
         status => panic!("invalid failure status {status} from vesper_flux_zs_union3"),
     }
 }
+
+pub const RECORD_FINGERPRINT_AT: u64 = 3;
+
+pub const RECORD_FINGERPRINT_END: u64 = 35;
+
+pub const RECORD_GLOBAL_AT: u64 = 47;
+
+pub const RECORD_GLOBAL_END: u64 = 79;

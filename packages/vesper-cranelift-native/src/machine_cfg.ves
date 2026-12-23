@@ -22,6 +22,7 @@ use self::machine::{
     CC_WINDOWS,
     CFG_HOME_BYTES,
     Decls,
+    FAILURE_TAG_OFFSET,
     FLOAT_RETURN_LAYOUT,
     GP_REGISTER_ARGUMENTS,
     GP_RESULTS,
@@ -46,14 +47,15 @@ use self::machine::{
     OP_FLOAT_STACK_LOAD,
     OP_JUMP_LABEL,
     OP_RETURN_PAIR,
-    OP_STACK_ADDRESS,
     OP_STACK_LOAD,
     OP_STACK_SLOT,
     OP_STACK_STORE_QWORD,
+    OP_STORE_QWORD,
     OP_TRAP,
-    OP_VECTOR_LOAD,
-    OP_VECTOR_STORE,
+    OP_VECTOR_STACK_LOAD,
+    OP_VECTOR_STACK_STORE,
     RETURN_VALUE,
+    SIMD_BYTES,
     STACK_PROBE_INTERVAL,
     TRAP_VALUE,
     Target,
@@ -76,6 +78,7 @@ use self::machine::{
     no_layout,
     return_of,
     returns_float,
+    status_in_record,
     vector_type,
     vty,
     windows_argument_cells,
@@ -104,6 +107,11 @@ const LEFT_PATH: u8 = 2;
 // `MAX_WEIGHED_DEPTH` loops.
 const LOOP_WEIGHT_SHIFT: u32 = 3;
 const MAX_WEIGHED_DEPTH: u32 = 6;
+const BYTE_BITS: u64 = 8;
+const VECTOR_HOME_BITS: u64 = SIMD_BYTES * BYTE_BITS;
+// The class of a vector's second cell, so that a vector home starts only where
+// another one started: the encoder gives each of them one register.
+const SECOND_CELL: u32 = 2147483648;
 
 // A lowered program (`IntegerProgram`) and the linear fallback that
 // `integer_program` keeps when it prefers the labeled form.
@@ -413,6 +421,12 @@ fn follow_jumps(
     NONE
 }
 
+// The entry block's last parameter: the failure record of a function that
+// `status_in_record` answers for.
+fn record_param(in f: Func) -> u32 {
+    f.resolve(f.param(f.first_block(), n32(w(f.sig.pn) -% 1)))
+}
+
 // `returned`: (true, low, high or ABSENT) for a matching `return`.
 fn returned(
     inout m.{arity, words, return_cells}: Machine,
@@ -450,6 +464,16 @@ fn returned(
             return (true, low, high);
         }
         return (true, low, ABSENT);
+    }
+    if status_in_record(in f, NONE) {
+        let high = values.hi(first);
+        let status = values.lo(f.resolve(f.arg(terminator, 1)));
+        let record = values.lo(record_param(in f));
+        if high == ABSENT || status == ABSENT || record == ABSENT {
+            return (false, 0, 0);
+        }
+        let stored = m.append(OP_STORE_QWORD, record, status, FAILURE_TAG_OFFSET);
+        return (true, low, high);
     }
     if n == 2 {
         let high = m.outgoing(values.lo(f.resolve(f.arg(terminator, 1))), return_of(in f, NONE, 1));
@@ -598,8 +622,7 @@ fn store_cfg_value(
         return false;
     }
     if vector_type(ty) {
-        let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
-        let stored = m.append(OP_VECTOR_STORE, address, low, 0);
+        let stored = m.append(OP_VECTOR_STACK_STORE, low, slot, offset);
         return true;
     }
     if ty == TY_I128 {
@@ -868,6 +891,21 @@ fn cfg_incoming(
                 break;
             }
             let row = f.inst(i);
+            // A return that stores the failure tag also reads the record.
+            if row.cat == Cat::Return
+                && status_in_record(in f, NONE)
+                && !cfg_operand(
+                    in f,
+                    entry,
+                    group,
+                    record_param(in f),
+                    inout c,
+                    inout needs,
+                    inout seen,
+                )
+            {
+                return false;
+            }
             for a in 0..w(row.an) {
                 if !cfg_operand(
                     in f,
@@ -1012,16 +1050,36 @@ fn by_weight(in f: Func, entry: u32, in c: Cfg, inout work.{ids}: WorkVectors) -
     }
     // Stable by the weight's highest bit, heaviest first.
     let mut ordered = ChunkSeq::with_capacity[u32](c.home_values.len());
+    let mut vectors = take_vector[u32](inout work.ids);
     for r in 0..WORD_BITS {
         for k in 0..c.home_values.len() {
             let value = u32_at(in c.home_values, k);
             let total = u64_at(in weight.as_slice(), w(value)) | 1;
             if widen_u64(leading_zeros_u64(total)) == r {
-                ordered.push(value);
+                // Vector homes come after all the others, so they take none
+                // of the low cells that the encoder keeps in integer registers.
+                if vector_type(f.value_type(value)) {
+                    vectors.push(value);
+                } else {
+                    ordered.push(value);
+                }
             }
         }
     }
+    for k in 0..vectors.len() {
+        ordered.push(u32_at(in vectors, k));
+    }
+    return_vector(inout work.ids, sink vectors);
     ordered
+}
+
+// What cell `j` of a value of type `ty` is reserved for.
+fn cell_class(ty: u32, j: u64) -> u32 {
+    if vector_type(ty) && j != 0 {
+        ty | SECOND_CELL
+    } else {
+        ty
+    }
 }
 
 // Gives each home value a run of frame cells that no other value with an
@@ -1107,7 +1165,7 @@ fn cfg_homes(
                 let mut fits = true;
                 for j in 0..width {
                     let cell = s +% j;
-                    if u32_at(in classes, cell) != ty {
+                    if u32_at(in classes, cell) != cell_class(ty, j) {
                         fits = false;
                         break;
                     }
@@ -1138,7 +1196,7 @@ fn cfg_homes(
                 return false;
             }
             for j in 0..width {
-                classes.push(ty);
+                classes.push(cell_class(ty, j));
                 for k in 0..stride {
                     occupied.push(0);
                 }
@@ -1195,8 +1253,7 @@ fn cfg_reload(
             return false;
         }
         if vector_type(ty) {
-            let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
-            values.set_lo(value, m.append(OP_VECTOR_LOAD, address, 0, 0));
+            values.set_lo(value, m.append(OP_VECTOR_STACK_LOAD, slot, offset, VECTOR_HOME_BITS));
             continue;
         }
         let mut width = INTEGER_CELL_BITS;

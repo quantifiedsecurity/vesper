@@ -389,6 +389,8 @@ pub struct MemorySink {
     record: ChunkSeq[SinkRecord],
     epochs: ChunkSeq[u64],
     outputs: ChunkSeq[ZSet],
+    // Commits taken since the sink was made.
+    commits: u64,
 }
 
 pub fn memory_sink() -> MemorySink {
@@ -396,7 +398,24 @@ pub fn memory_sink() -> MemorySink {
         record: ChunkSeq::new[SinkRecord](),
         epochs: ChunkSeq::new[u64](),
         outputs: ChunkSeq::new[ZSet](),
+        commits: 0,
     }
+}
+
+// A sink holding what a sink of the caller's own reports: its last commit and
+// every committed output, `sets` giving the outputs of `epochs` in order.
+pub fn memory_sink_restored(
+    in record: SinkRecord,
+    in epochs: Slice[u64],
+    in sets: ChunkSeq[ZSet],
+) -> MemorySink {
+    let mut restored = memory_sink();
+    restored.record.push(record_copy(in record));
+    for i in 0..epochs.len() {
+        restored.epochs.push(epochs.try_get(i).unwrap_or(0));
+        restored.outputs.push(set_of(in sets, i));
+    }
+    restored
 }
 
 pub fn sink_output_count(in outbox: MemorySink) -> u64 {
@@ -464,6 +483,7 @@ fn sink_commit(
     }
     outbox.record.clear();
     outbox.record.push(record_copy(in record));
+    outbox.commits = outbox.commits +% 1;
 }
 
 // ---------------------------------------------------------------------
@@ -5253,18 +5273,50 @@ fn empty_run(
 
 // Schedule the workers and the coordinator until the run is done, and give
 // the number of dispatched steps.
-fn drive(in env: Env, inout s: State, in faults: Slice[Fault]) -> u64
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+// A run in progress: `cluster_begin` makes it, `cluster_advance` runs it to
+// its next sink commit and `cluster_finish` reports it. A caller with a sink
+// of its own writes each commit there between two calls of `cluster_advance`,
+// and no fault falls between a commit and that call.
+pub struct ClusterExec {
+    env: Env,
+    state: State,
+    kernel: Kernel,
+    faults: ChunkSeq[Fault],
+    steps: u64,
+    start: u64,
+    width: u64,
+    exchanges: u64,
+    rescale: ChunkSeq[Rescale],
+    // False when the sink already holds every epoch.
+    runs: bool,
+    // The sink's commit count at the last `cluster_advance`.
+    reported: u64,
+}
+
+fn task_kernel(in env: Env, tasks: u64) -> Kernel eff [Fail[ClusterError]] {
     let mut kernel = kernel_new(env.cfg.seed);
-    for _ in 0..(s.coord_id +% 1) {
+    for _ in 0..tasks {
         let spawned = kernel_spawn(inout kernel);
         if spawned.code != 0 {
             Fail::raise(ClusterError::ClusterSimulator);
         }
     }
-    let mut steps: u64 = 0;
+    kernel
+}
+
+// Run until the sink takes a commit, which answers true, or the run is over,
+// which answers false.
+pub fn cluster_advance(inout x: ClusterExec) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
     loop {
-        let next = kernel_next_task(inout kernel);
+        if x.state.outbox.commits != x.reported {
+            x.reported = x.state.outbox.commits;
+            return true;
+        }
+        if !x.runs {
+            return false;
+        }
+        let next = kernel_next_task(inout x.kernel);
         if next.code != 0 {
             Fail::raise(ClusterError::ClusterSimulator);
         }
@@ -5272,35 +5324,35 @@ fn drive(in env: Env, inout s: State, in faults: Slice[Fault]) -> u64
         if task == 0 {
             break;
         }
-        if s.done {
-            let finished = kernel_finish(inout kernel, task, true);
+        if x.state.done {
+            let finished = kernel_finish(inout x.kernel, task, true);
             if finished.code != 0 {
                 Fail::raise(ClusterError::ClusterSimulator);
             }
         } else {
-            steps = checked_add(steps, 1);
-            if steps > env.cfg.max_steps {
+            x.steps = checked_add(x.steps, 1);
+            if x.steps > x.env.cfg.max_steps {
                 Fail::raise(ClusterError::ClusterStepLimit);
             }
-            let now = kernel_now_ns(in kernel);
+            let now = kernel_now_ns(in x.kernel);
             // Task `t` runs worker `t - 1`; the last task the coordinator.
             let index = task -% 1;
-            for i in 0..env.cfg.rescale_requests.len() {
-                match env.cfg.rescale_requests.try_get(i) {
+            for i in 0..x.env.cfg.rescale_requests.len() {
+                match x.env.cfg.rescale_requests.try_get(i) {
                     Option::Some(r) => {
-                        if r.at_step == steps {
-                            s.requests.push(r.workers);
+                        if r.at_step == x.steps {
+                            x.state.requests.push(r.workers);
                         }
                     },
                     Option::None => {},
                 }
             }
             let mut faulted = false;
-            for i in 0..faults.len() {
-                match faults.try_get(i) {
+            for i in 0..x.faults.len() {
+                match x.faults.try_get(i) {
                     Option::Some(f) => {
-                        if f.step == steps {
-                            fault(in env, inout s, f);
+                        if f.step == x.steps {
+                            fault(in x.env, inout x.state, f);
                             faulted = true;
                         }
                     },
@@ -5309,27 +5361,27 @@ fn drive(in env: Env, inout s: State, in faults: Slice[Fault]) -> u64
             }
             let mut acted = faulted;
             if !faulted {
-                if index < s.coord_id {
-                    let mut worker = take_worker(inout s, index);
-                    acted = worker_step(in env, inout s, inout worker, index, now);
-                    put_worker(inout s, index, sink worker);
+                if index < x.state.coord_id {
+                    let mut worker = take_worker(inout x.state, index);
+                    acted = worker_step(in x.env, inout x.state, inout worker, index, now);
+                    put_worker(inout x.state, index, sink worker);
                 } else {
-                    acted = coordinator_step(in env, inout s, now, steps);
+                    acted = coordinator_step(in x.env, inout x.state, now, x.steps);
                 }
             }
             let mut code: u64 = 0;
             if acted {
-                let yielded = kernel_yield_task(inout kernel, task, true);
+                let yielded = kernel_yield_task(inout x.kernel, task, true);
                 code = widen_u64(yielded.code);
             } else {
-                let mut wait = env.cfg.max_link_delay_ns;
-                match net_next_delivery(in s.net, index) {
+                let mut wait = x.env.cfg.max_link_delay_ns;
+                match net_next_delivery(in x.state.net, index) {
                     Option::Some(at) => {
                         wait = if at > now { at -% now } else { 1 };
                     },
                     Option::None => {},
                 }
-                let slept = kernel_sleep(inout kernel, task, true, wait);
+                let slept = kernel_sleep(inout x.kernel, task, true, wait);
                 code = widen_u64(slept.code);
             }
             if code != 0 {
@@ -5337,10 +5389,27 @@ fn drive(in env: Env, inout s: State, in faults: Slice[Fault]) -> u64
             }
         }
     }
-    if !s.done {
+    if !x.state.done {
         refused(Violation::QuiescentEarly);
     }
-    steps
+    false
+}
+
+// The sink's last commit, if any.
+pub fn cluster_committed(in x: ClusterExec) -> Option[SinkRecord] {
+    sink_last(in x.state.outbox)
+}
+
+pub fn cluster_output_count(in x: ClusterExec) -> u64 {
+    sink_output_count(in x.state.outbox)
+}
+
+pub fn cluster_output_epoch(in x: ClusterExec, index: u64) -> u64 {
+    sink_output_epoch(in x.state.outbox, index)
+}
+
+pub fn cluster_output(in x: ClusterExec, index: u64) -> ZSet {
+    sink_output(in x.state.outbox, index)
 }
 
 // Run every epoch of `source` the sink has not committed, with the given
@@ -5355,6 +5424,34 @@ pub fn run_cluster(
     in cfg: ClusterConfig,
     in faults: Slice[Fault],
 ) -> ClusterResult eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+    let mut x = cluster_begin(
+        in circuit,
+        sink source,
+        sink sink_state,
+        in root,
+        durable,
+        in cfg,
+        in faults,
+    );
+    loop {
+        if !cluster_advance(inout x) {
+            break;
+        }
+    }
+    cluster_finish(sink x)
+}
+
+// The start of `run_cluster`: recover from the sink's last commit, rescaling
+// to the configured layout if it differs, and start the workers.
+pub fn cluster_begin(
+    in circuit: Circuit,
+    sink source: EpochSource,
+    sink sink_state: MemorySink,
+    in root: Slice[u8],
+    durable: bool,
+    in cfg: ClusterConfig,
+    in faults: Slice[Fault],
+) -> ClusterExec eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
     check_config(in cfg, in circuit);
     let limits = cfg.checkpoint_limits;
     let probe = executor(circuit_copy(in circuit));
@@ -5405,6 +5502,7 @@ pub fn run_cluster(
     let most = most_of(in cfg);
     let none = ChunkSeq::new[LiveRescale]();
     let coordinator = coordinator_new(in sink_state, false);
+    let reported = sink_state.commits;
     let mut s = State {
         source,
         outbox: sink_state,
@@ -5477,8 +5575,44 @@ pub fn run_cluster(
             rescaled = true;
         }
     }
-    if start >= epochs {
-        // Nothing left to run: the view is what the sink already committed.
+    let runs = start < epochs;
+    if runs {
+        clear_frontier(inout s, start);
+        s.coord = coordinator_new(in s.outbox, false);
+        start_workers(in env, inout s, sink prepared, rescaled);
+    }
+    let tasks = if runs { s.coord_id +% 1 } else { 0 };
+    let kernel = task_kernel(in env, tasks);
+    let mut schedule = ChunkSeq::new[Fault]();
+    for i in 0..faults.len() {
+        match faults.try_get(i) {
+            Option::Some(f) => schedule.push(f),
+            Option::None => {},
+        }
+    }
+    ClusterExec {
+        env,
+        state: s,
+        kernel,
+        faults: schedule,
+        steps: 0,
+        start,
+        width,
+        exchanges,
+        rescale,
+        runs,
+        reported,
+    }
+}
+
+// The report of a run `cluster_advance` has ended.
+pub fn cluster_finish(sink x: ClusterExec) -> ClusterResult
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+    let ClusterExec { env, state, steps, start, width, exchanges, rescale, runs, .. } = x;
+    let mut s = state;
+    if !runs {
+        // Nothing was left to run: the view is what the sink already
+        // committed.
         let view = visible_sum(in env, in s, width);
         let mut run = empty_run(sink view, start, exchanges, sink rescale);
         run.arrangements_written = s.written;
@@ -5491,10 +5625,6 @@ pub fn run_cluster(
         let State { source, outbox, .. } = s;
         return ClusterResult { run, source, outbox };
     }
-    clear_frontier(inout s, start);
-    s.coord = coordinator_new(in s.outbox, false);
-    start_workers(in env, inout s, sink prepared, rescaled);
-    let steps = drive(in env, inout s, in faults);
     // A worker replaced after acknowledging the final checkpoint may still be
     // replaying: deliver the final commit notice, which fast-forwards it.
     let last = last_epoch(in s);
