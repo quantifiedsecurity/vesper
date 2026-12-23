@@ -1,6 +1,7 @@
 // One protection key plus the page-aligned regions tagged with it. The domain is a linear value:
 // `close` unmaps the regions and then frees the key, so a key is never reused while pages carry
 // it, and a domain that is dropped without `close` does not compile.
+use self::sys::isolation_sys::{free, malloc};
 use self::hw::{
     alloc_key,
     copy_in,
@@ -52,7 +53,7 @@ pub linear struct Domain {
 
 // Whether this host can isolate, and with which mechanism. It allocates and frees one key to
 // confirm the kernel supports it.
-pub fn probe() -> Result[Mechanism, UnavailableReason] eff [Ffi[Isolation]] {
+pub fn probe() -> Result[Mechanism, UnavailableReason] eff [Ffi[isolation_sys]] {
     match alloc_key() {
         Result::Err(reason) => Result::Err[Mechanism, UnavailableReason](reason),
         Result::Ok(key) => {
@@ -64,14 +65,14 @@ pub fn probe() -> Result[Mechanism, UnavailableReason] eff [Ffi[Isolation]] {
 
 // Allocate a protection key, or report why isolation is unavailable. The generation is the
 // monotonic clock, so two domains of one process never share one.
-pub fn domain_new() -> Result[Domain, UnavailableReason] eff [Ffi[Isolation]] {
+pub fn domain_new() -> Result[Domain, UnavailableReason] eff [Ffi[isolation_sys]] {
     match alloc_key() {
         Result::Err(reason) => Result::Err[Domain, UnavailableReason](reason),
         Result::Ok(key) =>
             Result::Ok[Domain, UnavailableReason](Domain {
                 key,
                 generation: monotonic_nanos(),
-                token: Isolation::malloc(TOKEN_BYTES),
+                token: malloc(TOKEN_BYTES),
                 mechanism: mechanism(),
                 bases: ChunkSeq::new[u64](),
                 lens: ChunkSeq::new[u64](),
@@ -81,14 +82,14 @@ pub fn domain_new() -> Result[Domain, UnavailableReason] eff [Ffi[Isolation]] {
 }
 
 // Unmap every region, then free the key.
-pub fn domain_close(sink d: Domain) eff [Ffi[Isolation]] {
+pub fn domain_close(sink d: Domain) eff [Ffi[isolation_sys]] {
     let Domain { key, generation: _, token, mechanism: _, bases, lens: _, mapped } = d;
     let n = bases.len();
     for i in 0..n {
         unmap(bases.try_get(i).unwrap_or(0), mapped.try_get(i).unwrap_or(0));
     }
     free_key(key);
-    let _ = Isolation::free(token);
+    let _ = free(token);
 }
 
 // The key as the hardware numbers it, for work that runs without the domain.
@@ -109,7 +110,7 @@ pub fn domain_key(in d: Domain) -> u64 {
 pub fn add_region(
     inout d.{bases, lens, mapped, generation, key, token}: Domain,
     len: u64,
-) -> Result[RegionId, DomainError] eff [Ffi[Isolation]] {
+) -> Result[RegionId, DomainError] eff [Ffi[isolation_sys]] {
     if len == 0 || len > MAX_REGION_BYTES {
         return Result::Err[RegionId, DomainError](DomainError::RegionLength(len));
     }
@@ -169,7 +170,7 @@ pub fn region_read(
     id: RegionId,
     offset: u64,
     inout dst: Slice[u8],
-) -> Result[Unit, DomainError] eff [Ffi[Isolation]] {
+) -> Result[Unit, DomainError] eff [Ffi[isolation_sys]] {
     match bounds(in d, id, offset, dst.len()) {
         Result::Err(e) => Result::Err[Unit, DomainError](e),
         Result::Ok(at) => {
@@ -185,7 +186,7 @@ pub fn region_write(
     id: RegionId,
     offset: u64,
     in data: Slice[u8],
-) -> Result[Unit, DomainError] eff [Ffi[Isolation]] {
+) -> Result[Unit, DomainError] eff [Ffi[isolation_sys]] {
     match bounds(in d, id, offset, data.len()) {
         Result::Err(e) => Result::Err[Unit, DomainError](e),
         Result::Ok(at) => {
@@ -196,13 +197,13 @@ pub fn region_write(
 }
 
 // The current thread's rights to this domain's regions.
-pub fn domain_rights(in d: Domain) -> Rights eff [Ffi[Isolation]] {
+pub fn domain_rights(in d: Domain) -> Rights eff [Ffi[isolation_sys]] {
     rights(read_register(), d.key)
 }
 
 // Remove this thread's `revoke` rights to the domain's key: the register value to restore, or
 // `None` (with the register restored) when the hardware still reports a revoked right.
-pub fn revoke_now(key: i32, revoke: Revoke) -> Option[u64] eff [Ffi[Isolation]] {
+pub fn revoke_now(key: i32, revoke: Revoke) -> Option[u64] eff [Ffi[isolation_sys]] {
     let saved = read_register();
     write_register(revoked(saved, key, revoke));
     let now = rights(read_register(), key);
@@ -215,7 +216,7 @@ pub fn revoke_now(key: i32, revoke: Revoke) -> Option[u64] eff [Ffi[Isolation]] 
 }
 
 // Put back the register value `revoke_now` returned.
-pub fn restore_rights(saved: u64) eff [Ffi[Isolation]] {
+pub fn restore_rights(saved: u64) eff [Ffi[isolation_sys]] {
     write_register(saved);
 }
 
@@ -228,7 +229,7 @@ pub fn with_revoked[C, R, e: eff](
     revoke: Revoke,
     in ctx: C,
     body: fn(in C) -> R eff [e],
-) -> Option[R] eff [Ffi[Isolation] | e] {
+) -> Option[R] eff [Ffi[isolation_sys] | e] {
     match revoke_now(d.key, revoke) {
         Option::None => Option::None,
         Option::Some(saved) => {

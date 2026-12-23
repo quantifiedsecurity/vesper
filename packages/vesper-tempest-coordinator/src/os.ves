@@ -1,6 +1,40 @@
 // The operating system under the swarm: loopback sockets with a 30 s
 // deadline, replica processes
 // started and reaped by process id, and the monotonic clock.
+use self::sys::tempest_os::{
+    AF_INET,
+    CLOCK_MONOTONIC,
+    EINTR,
+    IPPROTO_TCP,
+    MSG_NOSIGNAL,
+    POLLIN,
+    PollItem,
+    SIGKILL,
+    SOCK_CLOEXEC,
+    SOCK_STREAM_CLOEXEC,
+    SockAddr,
+    TCP_NODELAY,
+    TimeSpec,
+    WNOHANG,
+    accept4,
+    bind,
+    clock_gettime,
+    close,
+    getsockname,
+    htonl,
+    htons,
+    kill,
+    listen,
+    ntohs,
+    poll,
+    posix_spawn,
+    recv,
+    send,
+    setsockopt,
+    socket,
+    waitpid,
+};
+use @vesper/ffi::{CStr, OsError, c_str};
 const MILLIS_PER_SECOND: u64 = 1000;
 const NANOS_PER_MILLI: u64 = 1000000;
 // The longest a read, a startup or an exit may take.
@@ -27,8 +61,8 @@ const BYTE_MASK: u32 = 255;
 // The low seven bits of a wait status hold the signal that ended the
 // process; they are zero for a normal exit.
 const SIGNAL_MASK: u32 = 127;
-// EINVAL, the code reported when the foreign call itself was refused.
-const FOREIGN_FAILURE: u32 = 22;
+// EINVAL, the code reported when a string holds a NUL byte.
+const NAME_REFUSED: u32 = 22;
 
 // What went wrong, as text for the report on standard error.
 pub struct SwarmError {
@@ -39,6 +73,11 @@ pub fn error(in text: Str) -> SwarmError {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in text.as_bytes());
     SwarmError { text: bytes }
+}
+
+// The error number `failure` carries.
+fn errno_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
 }
 
 // A failure of `call` with its errno.
@@ -60,22 +99,22 @@ pub fn push_number(inout bytes: ChunkSeq[u8], value: u64) {
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 
-pub fn now_ms() -> u64 eff [Ffi[TempestOs]] {
+pub fn now_ms() -> u64 eff [Ffi[tempest_os]] {
     let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    let _ = TempestOs::clock_gettime(TempestOs::CLOCK_MONOTONIC, inout ts);
+    let _ = clock_gettime(CLOCK_MONOTONIC, inout ts);
     ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
 }
 
-pub fn close_fd(fd: i32) eff [Ffi[TempestOs]] {
+pub fn close_fd(fd: i32) eff [Ffi[tempest_os]] {
     if fd >= 0 {
-        let _ = TempestOs::close(fd);
+        let _ = close(fd);
     }
 }
 
 // Sleep for `millis` without a descriptor to wait on.
-fn sleep_ms(millis: i32) eff [Ffi[TempestOs]] {
+fn sleep_ms(millis: i32) eff [Ffi[tempest_os]] {
     let mut none = PollItem { fd: -1, events: 0, returned: 0 };
-    let _ = TempestOs::poll(inout none, NO_ITEMS, millis);
+    let _ = poll(inout none, NO_ITEMS, millis);
 }
 
 // A listening socket on a loopback port the kernel chose: the descriptor
@@ -85,82 +124,78 @@ pub copy struct Listener {
     pub port: u16,
 }
 
-pub fn listen_loopback() -> Result[Listener, SwarmError] eff [Ffi[TempestOs]] {
-    let (fd, code) = TempestOs::socket(
-        TempestOs::AF_INET,
-        TempestOs::SOCK_STREAM_CLOEXEC,
-        NO_FLAGS,
-    );
-    if fd < 0 {
-        return Result::Err(failed(in "socket", code));
-    }
+pub fn listen_loopback() -> Result[Listener, SwarmError] eff [Ffi[tempest_os]] {
+    let fd = match socket(AF_INET, SOCK_STREAM_CLOEXEC, NO_FLAGS) {
+        Result::Ok(fd) => fd,
+        Result::Err(failure) => return Result::Err(failed(in "socket", errno_of(in failure))),
+    };
     let want = SockAddr {
         family: FAMILY_INET,
-        port: TempestOs::htons(ANY_PORT),
-        address: TempestOs::htonl(LOOPBACK),
+        port: htons(ANY_PORT),
+        address: htonl(LOOPBACK),
         padding: 0,
     };
-    let (bound, bind_code) = TempestOs::bind(fd, in want, SOCKADDR_BYTES);
-    if bound < 0 {
-        close_fd(fd);
-        return Result::Err(failed(in "bind", bind_code));
+    match bind(fd, in want, SOCKADDR_BYTES) {
+        Result::Ok(_) => {}
+        Result::Err(failure) => {
+            close_fd(fd);
+            return Result::Err(failed(in "bind", errno_of(in failure)));
+        }
     }
-    let (listening, listen_code) = TempestOs::listen(fd, LISTEN_BACKLOG);
-    if listening < 0 {
-        close_fd(fd);
-        return Result::Err(failed(in "listen", listen_code));
+    match listen(fd, LISTEN_BACKLOG) {
+        Result::Ok(_) => {}
+        Result::Err(failure) => {
+            close_fd(fd);
+            return Result::Err(failed(in "listen", errno_of(in failure)));
+        }
     }
     let mut have = SockAddr { family: 0, port: 0, address: 0, padding: 0 };
     let mut size = SOCKADDR_BYTES;
-    let (named, name_code) = TempestOs::getsockname(fd, inout have, inout size);
-    if named < 0 {
-        close_fd(fd);
-        return Result::Err(failed(in "getsockname", name_code));
+    match getsockname(fd, inout have, inout size) {
+        Result::Ok(_) => {}
+        Result::Err(failure) => {
+            close_fd(fd);
+            return Result::Err(failed(in "getsockname", errno_of(in failure)));
+        }
     }
-    Result::Ok(Listener { fd, port: TempestOs::ntohs(have.port) })
+    Result::Ok(Listener { fd, port: ntohs(have.port) })
 }
 
 // Whether `fd` is readable within `millis` (end of file counts as readable).
-fn readable(fd: i32, millis: i32) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+fn readable(fd: i32, millis: i32) -> Result[bool, SwarmError] eff [Ffi[tempest_os]] {
     loop {
-        let mut item = PollItem { fd, events: TempestOs::POLLIN, returned: 0 };
-        let (ready, code) = TempestOs::poll(inout item, ONE_ITEM, millis);
-        if ready < 0 {
-            if code == TempestOs::EINTR {
-                continue;
+        let mut item = PollItem { fd, events: POLLIN, returned: 0 };
+        match poll(inout item, ONE_ITEM, millis) {
+            Result::Ok(ready) => return Result::Ok(ready > 0),
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return Result::Err(failed(in "poll", code));
+                }
             }
-            return Result::Err(failed(in "poll", code));
         }
-        return Result::Ok(ready > 0);
     }
 }
 
 // The connection a replica opens to `listener`, or an error once the
 // deadline passes or `pid` ends first (the replica died during startup).
-pub fn accept_from(listener: Listener, pid: i32) -> Result[i32, SwarmError] eff [Ffi[TempestOs]] {
+pub fn accept_from(listener: Listener, pid: i32) -> Result[i32, SwarmError] eff [Ffi[tempest_os]] {
     let start = now_ms();
     loop {
         if readable(listener.fd, POLL_MS)? {
-            let (fd, code) = TempestOs::accept4(
-                listener.fd,
-                NO_POINTER,
-                NO_POINTER,
-                TempestOs::SOCK_CLOEXEC,
-            );
-            if fd < 0 {
-                return Result::Err(failed(in "accept4", code));
-            }
+            let fd = match accept4(listener.fd, NO_POINTER, NO_POINTER, SOCK_CLOEXEC) {
+                Result::Ok(fd) => fd,
+                Result::Err(failure) => {
+                    return Result::Err(failed(in "accept4", errno_of(in failure)));
+                }
+            };
             let enable = ENABLE;
-            let (set, set_code) = TempestOs::setsockopt(
-                fd,
-                TempestOs::IPPROTO_TCP,
-                TempestOs::TCP_NODELAY,
-                in enable,
-                OPTION_BYTES,
-            );
-            if set < 0 {
-                close_fd(fd);
-                return Result::Err(failed(in "setsockopt", set_code));
+            match setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES) {
+                Result::Ok(_) => {}
+                Result::Err(failure) => {
+                    close_fd(fd);
+                    return Result::Err(failed(in "setsockopt", errno_of(in failure)));
+                }
             }
             return Result::Ok(fd);
         }
@@ -178,7 +213,7 @@ pub fn accept_from(listener: Listener, pid: i32) -> Result[i32, SwarmError] eff 
 
 // Exactly `count` bytes from `fd`, or an error on end of file, a failed
 // read or the deadline.
-pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], SwarmError] eff [Ffi[TempestOs]] {
+pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], SwarmError] eff [Ffi[tempest_os]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(count, 0);
     let mut have: u64 = 0;
@@ -186,13 +221,16 @@ pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], SwarmError] eff [
         if !readable(fd, DEADLINE_POLL_MS)? {
             return Result::Err(error(in "read timed out"));
         }
-        let (n, code) = TempestOs::recv(fd, inout bytes[have..count], NO_FLAGS);
-        if n < 0 {
-            if code == TempestOs::EINTR {
-                continue;
+        let n = match recv(fd, inout bytes[have..count], NO_FLAGS) {
+            Result::Ok(n) => n,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                return Result::Err(failed(in "recv", code));
             }
-            return Result::Err(failed(in "recv", code));
-        }
+        };
         if n == 0 {
             return Result::Err(error(in "connection closed"));
         }
@@ -203,19 +241,42 @@ pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], SwarmError] eff [
 
 // All of `data` to `fd`; `MSG_NOSIGNAL` turns a closed peer into an error
 // instead of `SIGPIPE`.
-pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, SwarmError] eff [Ffi[tempest_os]] {
     let mut sent: u64 = 0;
     while sent < data.len() {
-        let (n, code) = TempestOs::send(fd, in data[sent..data.len()], TempestOs::MSG_NOSIGNAL);
-        if n < 0 {
-            if code == TempestOs::EINTR {
-                continue;
+        let n = match send(fd, in data[sent..data.len()], MSG_NOSIGNAL) {
+            Result::Ok(n) => n,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                return Result::Err(failed(in "send", code));
             }
-            return Result::Err(failed(in "send", code));
-        }
+        };
         sent = sent +% wrapping_u64(n);
     }
     Result::Ok(true)
+}
+
+// Each NUL-ended string of `bytes`, `None` when the last one has no NUL.
+fn c_strings(in bytes: Slice[u8]) -> Option[ChunkSeq[CStr]] {
+    let mut strings: ChunkSeq[CStr] = ChunkSeq::new[CStr]();
+    let mut start: u64 = 0;
+    for at in 0..bytes.len() {
+        if bytes.try_get(at).unwrap_or(0) == 0 {
+            match c_str(in bytes[start..at]) {
+                Option::Some(text) => strings.push(sink text),
+                Option::None => return Option::None,
+            }
+            start = at +% 1;
+        }
+    }
+    if start == bytes.len() {
+        Option::Some(strings)
+    } else {
+        Option::None
+    }
 }
 
 // Start `program` with `args` and `environment`: the process id. `args` holds
@@ -225,38 +286,54 @@ pub fn spawn(
     in program: Slice[u8],
     in args: Slice[u8],
     in environment: Slice[u8],
-) -> Result[i32, SwarmError] eff [Ffi[TempestOs]] {
-    let mut pid: i32 = 0;
-    let code = TempestOs::posix_spawn(
-        inout pid,
-        in program,
-        NO_POINTER,
-        NO_POINTER,
-        in args,
-        in environment,
-    );
-    let failure = match code {
-        Result::Ok(e) => wrapping_u32(e),
-        Result::Err(_) => FOREIGN_FAILURE,
-    };
-    if failure != 0 {
-        return Result::Err(failed(in "posix_spawn", failure));
+) -> Result[i32, SwarmError] eff [Ffi[tempest_os]] {
+    match c_str(in program) {
+        Option::Some(path) => match c_strings(in args) {
+            Option::Some(argv) => match c_strings(in environment) {
+                Option::Some(envp) => spawn_strings(in path, in argv, in envp),
+                Option::None => Result::Err(failed(in "posix_spawn", NAME_REFUSED)),
+            },
+            Option::None => Result::Err(failed(in "posix_spawn", NAME_REFUSED)),
+        },
+        Option::None => Result::Err(failed(in "posix_spawn", NAME_REFUSED)),
     }
-    Result::Ok(pid)
+}
+
+fn spawn_strings(
+    in path: CStr,
+    in argv: ChunkSeq[CStr],
+    in envp: ChunkSeq[CStr],
+) -> Result[i32, SwarmError] eff [Ffi[tempest_os]] {
+    let mut pid: i32 = 0;
+    let started = posix_spawn(
+        inout pid,
+        in path,
+        NO_POINTER,
+        NO_POINTER,
+        in argv.as_slice(),
+        in envp.as_slice(),
+    );
+    match started {
+        Result::Ok(_) => Result::Ok(pid),
+        Result::Err(failure) => Result::Err(failed(in "posix_spawn", errno_of(in failure))),
+    }
 }
 
 // The exit code of the process once it has ended; `None` while it runs.
 // A process killed by a signal is an error, as in `Process::wait_for_exit`.
-pub fn try_wait(pid: i32) -> Result[Option[u64], SwarmError] eff [Ffi[TempestOs]] {
+pub fn try_wait(pid: i32) -> Result[Option[u64], SwarmError] eff [Ffi[tempest_os]] {
     loop {
         let mut status: i32 = 0;
-        let (r, code) = TempestOs::waitpid(pid, inout status, TempestOs::WNOHANG);
-        if r < 0 {
-            if code == TempestOs::EINTR {
-                continue;
+        let r = match waitpid(pid, inout status, WNOHANG) {
+            Result::Ok(r) => r,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                return Result::Err(failed(in "waitpid", code));
             }
-            return Result::Err(failed(in "waitpid", code));
-        }
+        };
         if r == 0 {
             return Result::Ok(Option::None);
         }
@@ -271,7 +348,7 @@ pub fn try_wait(pid: i32) -> Result[Option[u64], SwarmError] eff [Ffi[TempestOs]
 }
 
 // Wait up to the deadline for the process to exit: its exit code.
-pub fn wait_for_exit(pid: i32) -> Result[u64, SwarmError] eff [Ffi[TempestOs]] {
+pub fn wait_for_exit(pid: i32) -> Result[u64, SwarmError] eff [Ffi[tempest_os]] {
     let start = now_ms();
     loop {
         match try_wait(pid)? {
@@ -286,10 +363,10 @@ pub fn wait_for_exit(pid: i32) -> Result[u64, SwarmError] eff [Ffi[TempestOs]] {
 }
 
 // Kill and reap a process that may still run (the `Drop` of `Process`).
-pub fn reap(pid: i32) eff [Ffi[TempestOs]] {
+pub fn reap(pid: i32) eff [Ffi[tempest_os]] {
     if pid > 0 {
-        let _ = TempestOs::kill(pid, TempestOs::SIGKILL);
+        let _ = kill(pid, SIGKILL);
         let mut status: i32 = 0;
-        let _ = TempestOs::waitpid(pid, inout status, NO_FLAGS);
+        let _ = waitpid(pid, inout status, NO_FLAGS);
     }
 }

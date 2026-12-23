@@ -379,15 +379,20 @@ use self::lazy::{
     Forced,
     LazyEnum,
     LazyRow,
+    MODE_AFFINE,
+    MODE_COPY,
     NO_SPINE,
     body_name,
     check_spine,
     copy_bounds,
     describe_row,
     expand,
+    force_place,
     force_scrutinee,
     forced_by,
+    forces_a_copy,
     forces_first,
+    forcing_variant,
     push_unreachable_arms,
 };
 use self::merge::{ITEM_ADT, ITEM_IMPL};
@@ -438,9 +443,15 @@ copy struct ConditionalBinding {
     end: u64,
 }
 
+// How a binding holds its value: its own, or through a borrow (§4.3).
+const LOAN_NONE: u8 = 0;
+const LOAN_SHARED: u8 = 1;
+const LOAN_EXCLUSIVE: u8 = 2;
+
 pub copy struct ValueBinding {
     name: u32,
     borrowed: bool,
+    loan: u8,
     ty: u32,
     mutable: bool,
     initializer: u32,
@@ -521,6 +532,8 @@ pub struct L {
     // The enums with lazy variants and all their variants (`lazy.ves`).
     lazy_enums: ChunkSeq[LazyEnum],
     lazy_rows: ChunkSeq[LazyRow],
+    // Where each `match` that forces a lazy value in place starts.
+    lazy_placed: ChunkSeq[u64],
 }
 
 // ---------------------------------------------------------------- helpers
@@ -832,7 +845,46 @@ fn val_declare(
     }
     let c = u32_at(in l.vals, i);
     l.vals.try_set(i, c +% 1);
-    l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer, borrowed });
+    let loan = if borrowed { LOAN_SHARED } else { LOAN_NONE };
+    l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer, borrowed, loan });
+}
+
+// Marks the names bound since `mark` as borrows of kind `loan`.
+fn lend_since(inout l.{vals_trail}: L, mark: u64, loan: u8) {
+    for i in mark..l.vals_trail.len() {
+        if let Option::Some(binding) = l.vals_trail.try_get(i) {
+            let _ = l.vals_trail.try_set(i, ValueBinding { loan, ..binding });
+        }
+    }
+}
+
+fn param_loan(param: ParamNode) -> u8 {
+    if param.pass == TyPass::In {
+        LOAN_SHARED
+    } else if param.pass == TyPass::Inout {
+        LOAN_EXCLUSIVE
+    } else {
+        LOAN_NONE
+    }
+}
+
+// The loan of the binding at the root of `e`, when `e` is a name or a field
+// path, which is a place a `match` can force where it is.
+fn place_loan(in l: L, e: u32) -> Option[u8] {
+    let mut node = ex(in l, e);
+    loop {
+        if node.kind != EX_FIELD {
+            break;
+        }
+        node = ex(in l, node.a);
+    }
+    if node.kind != EX_NAME {
+        return Option::None;
+    }
+    match value_binding_before(in l, node.a, l.vals_trail.len()) {
+        Option::Some((_, binding)) => Option::Some(binding.loan),
+        Option::None => Option::None,
+    }
 }
 
 fn vals_mark(in l: L) -> u64 {
@@ -2648,6 +2700,10 @@ fn declaration(inout l: L) -> u32 {
             }
         }
         expect(inout l, k_r_brace());
+        if delayed {
+            let v = forcing_variant(inout l);
+            push(inout l, v);
+        }
         let vs = list_from(inout l, m);
         let end = l.last;
         let a = l.ast.adts.alloc(AdtNode {
@@ -3068,6 +3124,7 @@ fn reap_decl(inout l: L, owner: u32, generics: u32) {
                 l.ast.params.set(id, p);
             }
             val_declare(inout l, p.name, p.ty, false, none(), p.pass == TyPass::In);
+            lend_since(inout l, l.vals_trail.len() -% 1, param_loan(p));
         }
     }
     let effs = effects(inout l);
@@ -3236,6 +3293,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
                 p.ty
             };
             val_declare(inout l, p.name, ty, false, none(), p.pass == TyPass::In);
+            lend_since(inout l, l.vals_trail.len() -% 1, param_loan(p));
         }
     }
     expect(inout l, k_r_paren());
@@ -4635,12 +4693,14 @@ fn closes(kind: u8) -> bool {
 fn scan_lazy_enums(inout l: L) {
     for i in 0..l.p.sig.len() {
         if significant_kind(in l, i) == k_enum() && significant_kind(in l, inc(i)) == k_upper() {
-            scan_lazy_enum(inout l, inc(i));
+            // A `match` before the declaration reads its mode from here.
+            let copied = i > 0 && significant_kind(in l, i -% 1) == k_copy();
+            scan_lazy_enum(inout l, inc(i), copied);
         }
     }
 }
 
-fn scan_lazy_enum(inout l: L, name_at: u64) {
+fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
     // Past the generics to the body. A value or closed enum has a `:`.
     let mut i = inc(name_at);
     let mut depth: u64 = 0;
@@ -4722,8 +4782,18 @@ fn scan_lazy_enum(inout l: L, name_at: u64) {
             );
         }
     }
-    l.lazy_enums
-        .push(LazyEnum { name: owner, mode: 0, generics: 0, declared: false, boxed: false });
+    let mode = if copied { MODE_COPY } else { MODE_AFFINE };
+    l.lazy_enums.push(
+        LazyEnum {
+            name: owner,
+            mode,
+            generics: 0,
+            declared: false,
+            boxed: false,
+            placed: false,
+            placed_box: false,
+        },
+    );
 }
 
 // Fills in the lazy enum `name` what its force functions take from its
@@ -4732,10 +4802,8 @@ fn declare_lazy_enum(inout l.{lazy_enums}: L, name: u32, mode: u8, generics: u32
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
             if item.name == name {
-                let _ = l.lazy_enums.try_set(
-                    i,
-                    LazyEnum { name, mode, generics, declared: true, boxed: item.boxed },
-                );
+                let _ = l.lazy_enums
+                    .try_set(i, LazyEnum { mode, generics, declared: true, ..item });
             }
         }
     }
@@ -7451,6 +7519,9 @@ fn match_expr(inout l: L) -> u32 {
     let mut forced: Option[Forced] = Option::None;
     let mut first = true;
     let mut box_arm = false;
+    // What the arms' names borrow from, taken before any force call wraps it.
+    let root = place_loan(in l, value);
+    let mut in_place = false;
     let m = mark(in l);
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
@@ -7466,12 +7537,37 @@ fn match_expr(inout l: L) -> u32 {
         if first && !l.lazy_enums.is_empty() {
             forced = forced_by(in l, arm, false);
             if let Option::Some(found) = forced {
-                value = force_scrutinee(inout l, value, found, start);
+                // Forcing writes the value: a place lent `inout` is forced
+                // where it is, a shared borrow is refused, and any other
+                // scrutinee is consumed. A copy value is forced on its copy.
+                let copied = forces_a_copy(in l, found);
+                let exclusive = match root {
+                    Option::Some(loan) => writable || loan == LOAN_EXCLUSIVE,
+                    Option::None => false,
+                };
+                if exclusive && !copied {
+                    in_place = true;
+                } else {
+                    if root == Option::Some(LOAN_SHARED) && !copied {
+                        declaration_error(
+                            inout l,
+                            start,
+                            w(ex(in l, value).end),
+                            in "this `match` forces a lazy value, which writes it: it needs ownership or `inout`, not a shared borrow",
+                        );
+                    }
+                    value = force_scrutinee(inout l, value, found, start);
+                }
             }
         }
         first = false;
         let outer = vals_mark(in l);
         bind_pattern(inout l, arm);
+        if writable || box_arm {
+            lend_since(inout l, outer, LOAN_EXCLUSIVE);
+        } else if root.is_some() && root != Option::Some(LOAN_NONE) {
+            lend_since(inout l, outer, LOAN_SHARED);
+        }
         let guard = if eat(inout l, k_if()) {
             restricted(inout l)
         } else {
@@ -7506,7 +7602,20 @@ fn match_expr(inout l: L) -> u32 {
     } else {
         none()
     };
-    mk(inout l, 14, start, end, value, arms, flag)
+    let matched = mk(inout l, 14, start, end, value, arms, flag);
+    match forced {
+        Option::Some(found) if in_place => {
+            // `{ $lazy_place$E(inout value); match value { .. } }`.
+            l.lazy_placed.push(start);
+            let place = clone_place(inout l, value);
+            let call = force_place(inout l, place, found, start);
+            let statements = mark(in l);
+            push_stmt(inout l, call);
+            let stmts = list_from(inout l, statements);
+            mk(inout l, EX_BLOCK, start, end, stmts, matched, none())
+        },
+        _ => matched,
+    }
 }
 
 fn closure(inout l: L) -> u32 {
@@ -7549,11 +7658,12 @@ fn closure(inout l: L) -> u32 {
     };
     let outer = vals_mark(in l);
     for i in 0..list_len(in l.ast, ps) {
-        let pn = match l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, ps, i))) {
-            Option::Some(p) => p.name,
-            Option::None => none(),
-        };
-        val_insert(inout l, pn);
+        let id = idx_from_raw[ParamNode](list_at(in l.ast, ps, i));
+        if let Option::Some(p) = l.ast.params.get(id) {
+            let bound_at = vals_mark(in l);
+            val_insert(inout l, p.name);
+            lend_since(inout l, bound_at, param_loan(p));
+        }
     }
     // A closure with a return type has a block body.
     let body = if has_return_type {
@@ -9554,6 +9664,7 @@ fn lower_permanent(
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
+        lazy_placed: ChunkSeq::new[u64](),
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -10087,6 +10198,7 @@ fn lower_core_bytes_limited(
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
+        lazy_placed: ChunkSeq::new[u64](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -10211,6 +10323,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
+        lazy_placed: ChunkSeq::new[u64](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -10280,6 +10393,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
+        lazy_placed: ChunkSeq::new[u64](),
     }
 }
 

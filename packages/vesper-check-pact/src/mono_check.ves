@@ -65,6 +65,7 @@ const ST_OK: u8 = 0;
 const ST_ERR: u8 = 1;
 
 const CODE_E0607: u8 = 0;
+const NOT_INFERRED: Str = ", but the type argument cannot be inferred; annotate the arguments";
 const CODE_E0608: u8 = 1;
 const CODE_E0609: u8 = 2;
 const CODE_E0611: u8 = 3;
@@ -1005,6 +1006,8 @@ fn check_one_obligation(
     span_start: u64,
     span_end: u64,
     message_start: u64,
+    // `ty` is a type parameter of the callee that nothing at the use fixes.
+    unfixed: bool,
     inout errors: MonoDiags,
 ) {
     let mut pos_args = take_vector[u32](inout sess.ctx.types.work.ids);
@@ -1019,6 +1022,7 @@ fn check_one_obligation(
         span_start,
         span_end,
         message_start,
+        unfixed,
         inout errors,
         inout pos_args,
     );
@@ -1036,6 +1040,7 @@ fn check_one_obligation_with_buffers(
     span_start: u64,
     span_end: u64,
     message_start: u64,
+    unfixed: bool,
     inout errors: MonoDiags,
     inout pos_args: ChunkSeq[u32],
 ) {
@@ -1074,6 +1079,11 @@ fn check_one_obligation_with_buffers(
     }
     if outcome.status == ST_ERR && outcome.val == 5 {
         errors.msg_bytes.truncate(message_start);
+        return;
+    }
+    if unfixed {
+        put_str(inout errors.msg_bytes, in NOT_INFERRED);
+        push_unique_diag(inout errors, CODE_E0607, span_start, span_end, message_start);
         return;
     }
     let mut trait_text = ChunkSeq::new[u8]();
@@ -1185,6 +1195,7 @@ fn check_type_obligations(
                 fn_span_start,
                 fn_span_end,
                 message_start,
+                false,
                 inout errors,
             );
         }
@@ -1208,6 +1219,29 @@ fn check_type_obligations(
         }
         check_type_obligations(inout sess, in mono, in pool, fn_idx, node.r, inout errors);
     }
+}
+
+// Whether function `fi` has a type parameter named `name`.
+fn has_parameter(in mono: MonoTables, fi: u64, name: u32) -> bool {
+    let start = w(u32_at(in mono.fn_gen_start, fi));
+    let count = w(u32_at(in mono.fn_gen_count, fi));
+    for k in 0..count {
+        if u32_at(in mono.gen_names, add(start, k)) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` is still a type parameter of `callee` at a use in caller `fi`,
+// as when `callee` is taken as a value: it names no type there.
+fn unfixed_parameter(in types: Types, in mono: MonoTables, fi: u64, callee: u64, ty: u32) -> bool {
+    let node = node_at(in types, ty);
+    node.kind == K_NAMED
+        && node.n == 0
+        && find_adt_idx(in mono, node.name) == NONE64
+        && has_parameter(in mono, callee, node.name)
+        && !has_parameter(in mono, fi, node.name)
 }
 
 pub fn check_obligations(
@@ -1290,10 +1324,7 @@ pub fn check_obligations(
                     put_str(inout errors.msg_bytes, ": ");
                     put_sym_bytes(in sess.ctx.names, trait_name, inout errors.msg_bytes);
                     if !closed(in sess.ctx.types, ty) {
-                        put_str(
-                            inout errors.msg_bytes,
-                            ", but the type argument cannot be inferred; annotate the arguments",
-                        );
+                        put_str(inout errors.msg_bytes, in NOT_INFERRED);
                         finish_diag(
                             inout errors,
                             CODE_E0607,
@@ -1303,6 +1334,7 @@ pub fn check_obligations(
                         );
                         continue;
                     }
+                    let unfixed = unfixed_parameter(in sess.ctx.types, in mono, fi, callee, ty);
                     check_one_obligation(
                         inout sess,
                         in mono,
@@ -1314,6 +1346,7 @@ pub fn check_obligations(
                         call_span_start,
                         call_span_end,
                         message_start,
+                        unfixed,
                         inout errors,
                     );
                 }

@@ -1,16 +1,30 @@
 // Linux x86-64 and AArch64. The first seqlock spans the permission check, index
 // selection, hardware instruction and the existing sign-extension helper.
+use self::sys::pmu_atomic::{load_word};
+use @vesper-std/cpu::{aarch64_pmccntr, aarch64_pmevcntr, x86_rdpmc};
 use @vesper/bench-pmu::{
+    GroupRead,
+    MAP_SHARED,
+    PROT_READ,
     PageReading,
     PerfGroup,
-    GroupRead,
+    perf_getpid,
+    perf_group_close,
+    perf_group_disable_and_read,
+    perf_group_enable,
     perf_group_open,
     perf_rdpmc_open_detail,
-    perf_group_enable,
-    perf_group_disable_and_read,
-    perf_group_close,
 };
-use @vesper-std/cpu::{aarch64_pmccntr, aarch64_pmevcntr, x86_rdpmc};
+use self::sys::pmu_mapped::{
+    CLOCK_MONOTONIC,
+    MappedTime,
+    mapped_bcopy,
+    mapped_clock_gettime,
+    mapped_getpagesize,
+    mapped_gettid,
+    mapped_mmap,
+    mapped_munmap,
+};
 pub use self::extended::{
     ExtendedEncoding,
     ExtendedError,
@@ -48,13 +62,13 @@ use @vesper/bench-pmu-events::{
 const PID_SHIFT: u64 = 32;
 const NANOS_PER_SECOND: u64 = 1000000000;
 
-pub fn owner_id() -> u64 eff [Ffi[PerfSys], Ffi[Mapped]] {
-    (wrapping_u64(PerfSys::getpid()) << PID_SHIFT) | wrapping_u64(Mapped::gettid())
+pub fn owner_id() -> u64 eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
+    (wrapping_u64(perf_getpid()) << PID_SHIFT) | wrapping_u64(mapped_gettid())
 }
 
-fn now() -> Option[u64] eff [Ffi[Mapped]] {
-    let mut ts = PerfTime { sec: 0, nsec: 0 };
-    if Mapped::clock_gettime(Mapped::CLOCK_MONOTONIC, inout ts) != 0 {
+fn now() -> Option[u64] eff [Ffi[pmu_mapped]] {
+    let mut ts = MappedTime { sec: 0, nsec: 0 };
+    if mapped_clock_gettime(CLOCK_MONOTONIC, inout ts) != 0 {
         return Option::None;
     }
     Option::Some(ts.sec *% NANOS_PER_SECOND +% ts.nsec)
@@ -65,12 +79,12 @@ pub const ARM_PERF_EVENT_OPEN: i64 = 241;
 const ARM_LONG_AND_USER_ACCESS: u64 = 3;
 const ARM_CYCLE_INDEX: u32 = 32;
 pub fn open_x86_group(origin: u64) -> Result[GroupSession, GroupFailure]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     self::group::open_group(SYS_PERF_EVENT_OPEN, origin)
 }
 
 pub fn open_arm_group(origin: u64) -> Result[GroupSession, GroupFailure]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     self::group::open_group(ARM_PERF_EVENT_OPEN, origin)
 }
 
@@ -99,26 +113,26 @@ linear struct Page {
     length: u64,
 }
 
-fn map_page(fd: i32) -> Option[Page] eff [Ffi[Mapped]] {
-    let size = Mapped::getpagesize();
+fn map_page(fd: i32) -> Option[Page] eff [Ffi[pmu_mapped]] {
+    let size = mapped_getpagesize();
     if size <= 0 || wrapping_u64(size) < HEAD_BYTES {
         return Option::None;
     }
     let length = wrapping_u64(size);
-    let addr = Mapped::mmap(0, length, PerfSys::PROT_READ, PerfSys::MAP_SHARED, fd, 0);
+    let addr = mapped_mmap(0, length, PROT_READ, MAP_SHARED, fd, 0);
     if addr == MAP_FAILED {
         return Option::None;
     }
     Option::Some(Page { addr, length })
 }
 
-fn close_page(sink page: Page) eff [Ffi[Mapped]] {
+fn close_page(sink page: Page) eff [Ffi[pmu_mapped]] {
     let Page { addr, length } = page;
-    let _ = Mapped::munmap(addr, length);
+    let _ = mapped_munmap(addr, length);
 }
 
-fn sequence(in page: Page) -> u32 eff [Ffi[Atomic]] {
-    Atomic::load(page.addr +% LOCK, ACQUIRE)
+fn sequence(in page: Page) -> u32 eff [Ffi[pmu_atomic]] {
+    load_word(page.addr +% LOCK, ACQUIRE)
 }
 
 fn unavailable(status: u32) -> PageReading {
@@ -147,12 +161,13 @@ fn decode(in header: Slice[u8], raw: u64, arm: bool) -> PageReading {
     }
 }
 
-fn prepare(in page: Page, inout header: Slice[u8]) -> Option[u32] eff [Ffi[Mapped], Ffi[Atomic]] {
+fn prepare(in page: Page, inout header: Slice[u8]) -> Option[u32]
+    eff [Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let start = sequence(in page);
     if (start & WRITING) != 0 {
         return Option::None;
     }
-    Mapped::bcopy(page.addr, inout header);
+    mapped_bcopy(page.addr, inout header);
     if sequence(in page) != start {
         return Option::None;
     }
@@ -181,7 +196,7 @@ fn finish_sample(
     Option::Some(decode(in header, raw, arm))
 }
 
-fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let mut attempt: u32 = 0;
     let mut header = ChunkSeq::new[u8]();
     header.resize(HEAD_BYTES, 0);
@@ -207,7 +222,7 @@ fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomi
     unavailable(CONTENDED)
 }
 
-fn sample_arm(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+fn sample_arm(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let mut attempt: u32 = 0;
     let mut header = ChunkSeq::new[u8]();
     header.resize(HEAD_BYTES, 0);
@@ -252,7 +267,7 @@ pub copy struct Sample {
 }
 
 // The caller supplies a unique origin for each open group.
-pub fn start(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn start(origin: u64) -> Option[Counters] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let group = match perf_group_open(SYS_PERF_EVENT_OPEN) {
         Option::Some(g) => g,
         Option::None => return Option::None,
@@ -260,16 +275,16 @@ pub fn start(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
     map_pair(origin, group, true)
 }
 
-pub fn start_arm(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn start_arm(origin: u64) -> Option[Counters] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     open_pair(origin, ARM_PERF_EVENT_OPEN, ARM_LONG_AND_USER_ACCESS)
 }
 
-pub fn start_x86(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn start_x86(origin: u64) -> Option[Counters] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     open_pair(origin, SYS_PERF_EVENT_OPEN, 0)
 }
 
 fn open_pair(origin: u64, syscall: i64, config: u64) -> Option[Counters]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let opened = perf_rdpmc_open_detail(syscall, config);
     if !opened.ok {
         return Option::None;
@@ -278,7 +293,7 @@ fn open_pair(origin: u64, syscall: i64, config: u64) -> Option[Counters]
 }
 
 fn map_pair(origin: u64, group: PerfGroup, enable: bool) -> Option[Counters]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let cycles = match map_page(group.leader_fd) {
         Option::Some(mapping) => mapping,
         Option::None => {
@@ -304,7 +319,7 @@ fn map_pair(origin: u64, group: PerfGroup, enable: bool) -> Option[Counters]
     Option::Some(Counters { state, group, cycles, instructions })
 }
 
-fn read(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+fn read(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     Sample { cycles: sample(in counters.cycles), instructions: sample(in counters.instructions) }
 }
 
@@ -324,7 +339,7 @@ fn begin(inout state: WindowState, owner: u64, pair: Sample, start: Option[u64])
 }
 
 pub fn before_window(inout counters: Counters) -> WindowToken
-    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    eff [Ffi[perf_sys], Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let owner = owner_id();
     let start = now();
     let pair = if start.is_some() && pmu_begin_status(counters.state, owner) == WINDOW_OK {
@@ -357,7 +372,7 @@ fn complete(
 }
 
 pub fn after_window(inout counters: Counters, token: WindowToken) -> WindowDelta
-    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    eff [Ffi[perf_sys], Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let owner = owner_id();
     let pair = if pmu_end_status(counters.state, token, owner) == WINDOW_OK {
         read(in counters)
@@ -367,7 +382,7 @@ pub fn after_window(inout counters: Counters, token: WindowToken) -> WindowDelta
     complete(inout counters.state, token, owner, pair, now())
 }
 
-fn read_arm(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+fn read_arm(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     Sample {
         cycles: sample_arm(in counters.cycles),
         instructions: sample_arm(in counters.instructions),
@@ -375,7 +390,7 @@ fn read_arm(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[Mapped], Ffi[
 }
 
 pub fn arm_before_window(inout counters: Counters) -> WindowToken
-    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    eff [Ffi[perf_sys], Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let owner = owner_id();
     let start = now();
     let pair = if start.is_some() && pmu_begin_status(counters.state, owner) == WINDOW_OK {
@@ -387,7 +402,7 @@ pub fn arm_before_window(inout counters: Counters) -> WindowToken
 }
 
 pub fn arm_after_window(inout counters: Counters, token: WindowToken) -> WindowDelta
-    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    eff [Ffi[perf_sys], Ffi[StdCpu], Ffi[pmu_mapped], Ffi[pmu_atomic]] {
     let owner = owner_id();
     let pair = if pmu_end_status(counters.state, token, owner) == WINDOW_OK {
         read_arm(in counters)
@@ -397,14 +412,14 @@ pub fn arm_after_window(inout counters: Counters, token: WindowToken) -> WindowD
     complete(inout counters.state, token, owner, pair, now())
 }
 
-pub fn close(sink counters: Counters) eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn close(sink counters: Counters) eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let Counters { state, group, cycles, instructions } = counters;
     close_page(sink instructions);
     close_page(sink cycles);
     perf_group_close(group);
 }
 
-pub fn finish(sink counters: Counters) -> GroupRead eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn finish(sink counters: Counters) -> GroupRead eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let Counters { state, group, cycles, instructions } = counters;
     let result = perf_group_disable_and_read(in group);
     close_page(sink instructions);

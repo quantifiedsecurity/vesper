@@ -3481,8 +3481,10 @@ impl Body {
             // is the box's own address), bound (an aggregate copied to
             // fresh storage first), then an owned box freed.
             let copy = w.next();
-            let lane = w.next();
-            let inner = if lane == LANE_PRODUCT {
+            let word = w.next();
+            let place = (word & LANE_PLACE) != 0;
+            let lane = word & ~LANE_PLACE;
+            let inner = if lane == LANE_PRODUCT || place {
                 v
             } else {
                 ins_load(inout b, lane_type(lane), PLAIN, v, 0)
@@ -9117,13 +9119,6 @@ impl Body {
                 return false;
             }
             result
-        } else if kind == INST_VALUE_CALL {
-            let lane = w.next();
-            let result = self.value_call(inout b, inout m, in ops, lane);
-            if is_invalid(result) {
-                return false;
-            }
-            result
         } else if kind == INST_DISPATCH {
             let result = self.dispatch(inout b, inout m, inout w, in ops, n);
             if is_invalid(result) {
@@ -9222,7 +9217,12 @@ impl Body {
             };
             // The trap after a `Never` raise is the call's (`NEVER_CALL`).
             raised
-        } else if kind == INST_INOUT_CALL {
+        } else if kind == INST_INOUT_CALL || kind == INST_VALUE_CALL {
+            // `INST_VALUE_CALL` calls the code address the record `ops[0]`
+            // starts with, with the record and then the arguments, and names
+            // the result's lane where a direct call names its callee. The
+            // arguments are prepared and restored as for a direct call.
+            //
             // A pure callee that borrows scalar locals `inout` (#2563):
             // `ir_temp` of each `in` argument, then in argument order each
             // `in` one read back and each `inout` one's address
@@ -9230,17 +9230,30 @@ impl Body {
             // register's value) with the value stored to it again
             // (`call_function_into`); the call; then each borrowed local
             // loaded back and defined (`restores`).
+            let through_record = kind == INST_VALUE_CALL;
             let call_idx = w.next();
-            if call_idx >= self.callees.len() {
+            if !through_record && call_idx >= self.callees.len() {
                 return false;
             }
-            let word = at64(in self.callees.as_slice(), call_idx);
+            if through_record && n == 0 {
+                return false;
+            }
+            let word = if through_record {
+                0
+            } else {
+                at64(in self.callees.as_slice(), call_idx)
+            };
             let fails = (word & FAIL_CALL) != 0;
             let callee = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
             let mut temps = checkout(inout self.free_ids);
             for k in 0..n {
                 temps.push(temp(inout b, self.value(at64(in ops.as_slice(), k))).id);
             }
+            let record = if through_record {
+                self.value(at64(in ops.as_slice(), 0))
+            } else {
+                Value { id: invalid() }
+            };
             let home = self.home_pointer(inout b, in m, dest);
             let nargs = w.next();
             let mut args = checkout(inout self.free_ids);
@@ -9249,6 +9262,10 @@ impl Body {
             let mut lent_lanes = checkout(inout self.free_words);
             let mut packed_back = checkout(inout self.free_words);
             let mut ti: u64 = 0;
+            if through_record {
+                args.push(record.id);
+                ti = 1;
+            }
             for k in 0..nargs {
                 let tag = w.next();
                 if tag == ARG_INOUT {
@@ -9318,7 +9335,44 @@ impl Body {
             kept_results.clear();
             let mut kept_index = checkout(inout self.free_words);
             let mut kept_kind = checkout(inout self.free_words);
-            if sret_call {
+            if through_record {
+                // The callee type's `Fail`s: a record for them follows the
+                // arguments, and its tag, the code of the one raised, is
+                // raised again as that `Fail`'s position here.
+                let nfail = w.next();
+                let codes_at = w.at;
+                w.at = w.at +% nfail;
+                let mut failure = Value { id: invalid() };
+                if nfail != 0 {
+                    let record_size = w.next();
+                    failure = self.alloc_record(inout b, in m, record_size, false);
+                    args.push(failure.id);
+                }
+                let code = ins_load(inout b, ty_i64(), PLAIN, record, 0);
+                let sig = sig_new(inout m, call_conv_default());
+                for k in 0..args.len() {
+                    let arg = Value { id: at32(in args.as_slice(), k) };
+                    sig_param(inout m, sig, value_type(inout b, arg));
+                }
+                // `call_idx` holds the result's lane.
+                sig_return(inout m, sig, lane_type(call_idx));
+                let imported = import_signature(inout b, in m, sig);
+                let _ = ins_call_indirect(inout b, imported, code, in args.as_slice());
+                result = inst_result(inout b, 0);
+                if nfail != 0 {
+                    let raised = ins_load(inout b, ty_i64(), PLAIN, failure, 0);
+                    let mut tag = ins_iconst(inout b, ty_i64(), 0);
+                    for k in 0..nfail {
+                        let own_code = wrapping_i64(w.arg(codes_at +% k));
+                        let failed = ins_icmp_imm(inout b, cc_eq(), raised, own_code);
+                        let position = ins_iconst(inout b, ty_i64(), wrapping_i64(k +% 1));
+                        tag = ins_select(inout b, failed, position, tag);
+                    }
+                    if !self.reraise(inout b, inout m, inout w, failure, tag) {
+                        return false;
+                    }
+                }
+            } else if sret_call {
                 result = if !is_invalid(home) {
                     home
                 } else {
@@ -11477,38 +11531,6 @@ impl Body {
         result
     }
 
-    // `INST_VALUE_CALL`: the code address the record `ops[0]` starts with,
-    // called with the record and the arguments.
-    fn value_call(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        in ops: ChunkSeq[u64],
-        lane: u64,
-    ) -> Value {
-        if ops.is_empty() {
-            return Value { id: invalid() };
-        }
-        let record = self.value(at64(in ops.as_slice(), 0));
-        let code = ins_load(inout b, ty_i64(), PLAIN, record, 0);
-        let sig = sig_new(inout m, call_conv_default());
-        let mut args = checkout(inout self.free_ids);
-        for k in 0..ops.len() {
-            let arg = if k == 0 {
-                record
-            } else {
-                self.value(at64(in ops.as_slice(), k))
-            };
-            sig_param(inout m, sig, value_type(inout b, arg));
-            args.push(arg.id);
-        }
-        sig_return(inout m, sig, lane_type(lane));
-        let imported = import_signature(inout b, in m, sig);
-        let _ = ins_call_indirect(inout b, imported, code, in args.as_slice());
-        recycle(inout self.free_ids, sink args);
-        inst_result(inout b, 0)
-    }
-
     // `word` as value `value`, in its register too, which the call that
     // reads it loads again.
     fn stand_for(inout self, inout b.{raw}: Builder, value: u64, word: Value) {
@@ -11576,7 +11598,7 @@ impl Body {
                 };
             }
             let code = if kind == RECORD_FUNCTION {
-                self.function_code(inout m, in w, site, own, lanes_at, result)
+                self.function_code(inout m, in w, site, own, lanes_at, result, graph_at)
             } else {
                 self.record_code(
                     inout m,
@@ -11687,6 +11709,7 @@ impl Body {
         own: u64,
         lanes_at: u64,
         result: u64,
+        codes_at: u64,
     ) -> FuncId {
         let mut word = NO_CALLEE;
         for k in 0..self.callees.len() {
@@ -11695,9 +11718,16 @@ impl Body {
                 break;
             }
         }
-        if word == NO_CALLEE
-            || (word & (FAIL_CALL | STATUS_CALL | WORDS_CALL | SRET_CALL | DYN_CALL)) != 0
-        {
+        if word == NO_CALLEE || (word & (WORDS_CALL | SRET_CALL | DYN_CALL)) != 0 {
+            return FuncId { id: invalid() };
+        }
+        // A function that fails takes its failure record after the values,
+        // and says which of its `Fail`s it was by the position in its row,
+        // which the record's tag gives as that `Fail`'s code.
+        let fails = (word & FAIL_CALL) != 0;
+        let status = (word & STATUS_CALL) != 0;
+        let ncodes = w.arg(codes_at);
+        if fails != (ncodes != 0) || (status && !fails) {
             return FuncId { id: invalid() };
         }
         let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
@@ -11705,6 +11735,9 @@ impl Body {
         sig_param(inout m, sig, ty_i64());
         for k in 0..own {
             sig_param(inout m, sig, lane_type(w.arg(lanes_at +% k)));
+        }
+        if fails {
+            sig_param(inout m, sig, ty_i64());
         }
         sig_return(inout m, sig, lane_type(result));
         // Records of one function at one type share their code.
@@ -11731,13 +11764,34 @@ impl Body {
         append_block_params_for_function_params(inout h, entry);
         switch_to_block(inout h, entry);
         let mut words = checkout(inout self.free_ids);
-        for k in 0..own {
+        let passed = if fails { own +% 1 } else { own };
+        for k in 0..passed {
             words.push(block_param(inout h, entry, wrapping_u32(k +% 1)).id);
         }
         let callee = m.import_function(inout h, target);
         let _ = ins_call(inout h, callee, in words.as_slice());
+        let value = inst_result(inout h, 0);
+        if fails {
+            let record = block_param(inout h, entry, wrapping_u32(passed));
+            let tag = if status {
+                inst_result(inout h, 1)
+            } else {
+                ins_load(inout h, ty_i64(), PLAIN, record, 0)
+            };
+            let mut code = ins_iconst(inout h, ty_i64(), 0);
+            for k in 0..ncodes {
+                let failed = ins_icmp_imm(inout h, cc_eq(), tag, wrapping_i64(k +% 1));
+                let own_code = ins_iconst(
+                    inout h,
+                    ty_i64(),
+                    wrapping_i64(w.arg((codes_at +% 1) +% k)),
+                );
+                code = ins_select(inout h, failed, own_code, code);
+            }
+            ins_store(inout h, PLAIN, code, record, 0);
+        }
         words.clear();
-        words.push(inst_result(inout h, 0).id);
+        words.push(value.id);
         ins_return(inout h, in words.as_slice());
         recycle(inout self.free_ids, sink words);
         seal_all_blocks(inout h);

@@ -9,6 +9,7 @@
 use @vesper/ast::{Ast, TypeNode, ast_clone_in_heap, none};
 use @vesper/ast::try_option::desugar_struct_updates;
 use @vesper/check-core-typing::exprs::{Ck, ctor_of};
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, id_at, set_id};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, substitute, vars_new};
 use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, w};
@@ -89,15 +90,12 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
 }
 
 // The struct literal expression of `ck` of each update of `ck.struct_updates`
-// (the first spanning its `start..end`), NONE32 for one with none. One pass
+// (the first spanning its `start..end`), if any. One pass
 // over the expressions: each read copies a record, and a package's checker
 // holds millions.
-fn update_exprs(in ck: Ck) -> ChunkSeq[u32] {
+fn update_exprs(in ck: Ck) -> IdSlots {
     let count = ck.struct_updates.len() / SPAN_WIDTH;
-    let mut found = ChunkSeq::new[u32]();
-    for _ in 0..count {
-        found.push(NONE32);
-    }
+    let mut found = empty_ids(count);
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind != E_STRUCT {
@@ -106,8 +104,8 @@ fn update_exprs(in ck: Ck) -> ChunkSeq[u32] {
         for u in 0..count {
             let start = ck.struct_updates.try_get(u *% SPAN_WIDTH).unwrap_or(0);
             let end = ck.struct_updates.try_get(add(u *% SPAN_WIDTH, 1)).unwrap_or(0);
-            if ex.start == start && ex.end == end && u32_at(in found, u) == NONE32 {
-                let _ = found.try_set(u, wrapping_u32(i));
+            if ex.start == start && ex.end == end && id_at(in found, u).is_none() {
+                set_id(inout found, u, wrapping_u32(i));
             }
         }
     }
@@ -125,11 +123,13 @@ pub fn struct_update_module(in a: Ast, inout ck: Ck, after: u64, inout why: u8) 
     for u in 0..ck.struct_updates.len() / SPAN_WIDTH {
         let start = ck.struct_updates.try_get(u *% SPAN_WIDTH).unwrap_or(0);
         let end = ck.struct_updates.try_get(add(u *% SPAN_WIDTH, 1)).unwrap_or(0);
-        let e = u32_at(in exprs, u);
-        if e == NONE32 {
-            why = WHY_NO_EXPRESSION;
-            return Option::None;
-        }
+        let e = match id_at(in exprs, u) {
+            Option::Some(found) => found,
+            Option::None => {
+                why = WHY_NO_EXPRESSION;
+                return Option::None;
+            },
+        };
         let ty = u32_at(in ck.ex_types, w(e));
         if ty == NONE32 {
             why = WHY_NO_TYPE;

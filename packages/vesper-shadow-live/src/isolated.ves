@@ -1,18 +1,7 @@
 // `run_isolated`: the whole shadow loop in a contained child, with each legacy call running while
 // the domain's regions are write-protected. The parent never calls either side. It reads the
 // child's progress words and, on a divergence, one frame holding both outcomes.
-use self::protocol::{
-    MAX_OUTCOME_BYTES,
-    MAX_PROGRESS_CASES,
-    PROGRESS_DIVERGED,
-    PROGRESS_DONE,
-    PROGRESS_START,
-    ProgressStatus,
-    decode_pair,
-    encode_pair,
-    encode_progress,
-    validate_progress,
-};
+use @vesper/isolation::{exit_now};
 use @vesper/isolation::{
     CallError,
     ChildExit,
@@ -40,6 +29,18 @@ use @vesper/shadow::{
     SplitMix64,
     rng_new,
     same_outcome,
+};
+use self::protocol::{
+    MAX_OUTCOME_BYTES,
+    MAX_PROGRESS_CASES,
+    PROGRESS_DIVERGED,
+    PROGRESS_DONE,
+    PROGRESS_START,
+    ProgressStatus,
+    decode_pair,
+    encode_pair,
+    encode_progress,
+    validate_progress,
 };
 
 // Exit status of a child that could not restrict its rights: the status `contain` reports as a
@@ -104,9 +105,9 @@ pub copy struct IsolatedWork {
     pub boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
     pub generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
     pub legacy: copy fn(in u64, in ChunkSeq[u8]) -> u64
-        eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
+        eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]],
     pub replacement: copy fn(in u64, in ChunkSeq[u8]) -> u64
-        eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
+        eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]],
 }
 
 pub fn isolated_work(
@@ -117,12 +118,12 @@ pub fn isolated_work(
     boundary: copy fn(in u64, in u64) -> ChunkSeq[u8],
     generate: copy fn(in u64, inout SplitMix64) -> ChunkSeq[u8],
     legacy: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
-        Ffi[Isolation],
+        Ffi[isolation_sys],
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
     replacement: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
-        Ffi[Isolation],
+        Ffi[isolation_sys],
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
@@ -142,13 +143,13 @@ pub fn isolated_work(
 
 fn observe(
     side: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
-        Ffi[Isolation],
+        Ffi[isolation_sys],
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
     in ctx: u64,
     in input: ChunkSeq[u8],
-) -> Outcome[u64] eff [Ffi[Isolation]] {
+) -> Outcome[u64] eff [Ffi[isolation_sys]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
             Outcome::Returned[u64](side(in ctx, in input))
@@ -181,7 +182,7 @@ pub fn isolated_input(in w: IsolatedWork, case: u64) -> ChunkSeq[u8] {
 }
 
 fn isolated_body(r: Reporter, in w: IsolatedWork)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let total = w.boundary_len +% w.cases;
     let mut rng = rng_new(w.seed);
     for n in 0..total {
@@ -190,7 +191,7 @@ fn isolated_body(r: Reporter, in w: IsolatedWork)
         match revoke_now(w.key, Revoke::RevokeWrite) {
             Option::None => {
                 // The hardware did not apply the restriction: do not run the legacy side.
-                Isolation::_exit(REFUSED_EXIT);
+                exit_now(REFUSED_EXIT);
             },
             Option::Some(saved) => {
                 let l = observe(w.legacy, in w.ctx, in input);
@@ -248,7 +249,7 @@ pub fn run_isolated(
     in work: IsolatedWork,
     in domain: Domain,
     timeout_ms: u64,
-) -> IsolatedReport eff [Ffi[Isolation]] {
+) -> IsolatedReport eff [Ffi[isolation_sys]] {
     let mut report = empty_report(config.seed);
     let total = work.boundary_len +% work.cases;
     if total < work.boundary_len || total > MAX_PROGRESS_CASES {

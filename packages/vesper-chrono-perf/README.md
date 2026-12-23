@@ -3,8 +3,8 @@
 The Linux `perf_event_open` edge of
 [`@vesper/chrono-capture`](../vesper-chrono-capture): the system call, the data
 and AUX mappings, the ring header and the drains, through direct C library
-imports. The syscall number of each architecture is in
-`perf-linux-x86_64.vsys` and `perf-linux-aarch64.vsys`.
+imports. `sys/perf.vsys` selects the
+syscall number and the ring barrier of each architecture.
 
 `perf_start` opens and maps the event of a child, and `perf_drain_child` copies
 the trace out until the child exits, then releases the mappings and the

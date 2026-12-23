@@ -1,7 +1,36 @@
 // The hardware layer of the isolation domains: the protection-key rights register (PKRU on
 // x86_64, POR_EL0 on AArch64), the keys, the tagged mappings and the clock. Only Linux on x86_64
-// and AArch64 has an implementation (the package's `.vsys` files); `Isolation::ARCH` picks the
+// and AArch64 has an implementation (`sys/isolation.vsys`); `ARCH` picks the
 // register code, so the other architecture's instructions are never reached.
+use super::{address_outcome, int_outcome};
+use self::sys::isolation_sys::{
+    ARCH,
+    AT_HWCAP2,
+    CLOCK_MONOTONIC,
+    CpuidRegs,
+    EINVAL,
+    ENOSPC,
+    ENOSYS,
+    MAP_FAILED,
+    MAP_PRIVATE_ANONYMOUS,
+    SC_PAGESIZE,
+    clock_gettime,
+    cpuid,
+    free,
+    getauxval,
+    malloc,
+    mmap_address,
+    munmap,
+    peek,
+    pkey_alloc,
+    pkey_free,
+    pkey_mprotect,
+    poke,
+    read_rights,
+    serialize,
+    sysconf,
+    write_rights,
+};
 use self::types::{DomainError, Mechanism, OsOperation, Revoke, Rights, UnavailableReason};
 
 const ARCH_X86_64: u32 = 1;
@@ -31,9 +60,7 @@ const WORD_BYTES: u64 = 8;
 const ALL_ONES: u64 = 18446744073709551615;
 const BYTE_BITS: u64 = 8;
 
-fn is_x86() -> bool {
-    Isolation::ARCH == ARCH_X86_64
-}
+fn is_x86() -> bool { ARCH == ARCH_X86_64 }
 
 pub fn mechanism() -> Mechanism {
     if is_x86() {
@@ -44,14 +71,14 @@ pub fn mechanism() -> Mechanism {
 }
 
 // Whether the CPU and kernel offer protection keys (the feature half of `alloc_key`).
-pub fn feature() -> Result[Unit, UnavailableReason] eff [Ffi[Isolation]] {
+pub fn feature() -> Result[Unit, UnavailableReason] eff [Ffi[isolation_sys]] {
     if is_x86() {
         let mut regs = CpuidRegs { eax: 0, ebx: 0, ecx: 0, edx: 0 };
-        Isolation::cpuid(CPUID_MAX_LEAF, 0, inout regs);
+        cpuid(CPUID_MAX_LEAF, 0, inout regs);
         if regs.eax < CPUID_EXTENDED_FEATURES {
             return Result::Err[Unit, UnavailableReason](UnavailableReason::CpuLacksFeature);
         }
-        Isolation::cpuid(CPUID_EXTENDED_FEATURES, 0, inout regs);
+        cpuid(CPUID_EXTENDED_FEATURES, 0, inout regs);
         let ecx = regs.ecx;
         if (bit_shr(ecx, CPUID_ECX_PKU_BIT) & 1) == 0 {
             return Result::Err[Unit, UnavailableReason](UnavailableReason::CpuLacksFeature);
@@ -61,7 +88,7 @@ pub fn feature() -> Result[Unit, UnavailableReason] eff [Ffi[Isolation]] {
         }
         return Result::Ok[Unit, UnavailableReason](());
     }
-    let caps = Isolation::getauxval(Isolation::AT_HWCAP2);
+    let caps = getauxval(AT_HWCAP2);
     if (caps & HWCAP2_POE) == 0 {
         return Result::Err[Unit, UnavailableReason](UnavailableReason::CpuLacksFeature);
     }
@@ -69,37 +96,37 @@ pub fn feature() -> Result[Unit, UnavailableReason] eff [Ffi[Isolation]] {
 }
 
 // A fresh protection key, or why there is none.
-pub fn alloc_key() -> Result[i32, UnavailableReason] eff [Ffi[Isolation]] {
+pub fn alloc_key() -> Result[i32, UnavailableReason] eff [Ffi[isolation_sys]] {
     match feature() {
         Result::Err(reason) => {
             return Result::Err[i32, UnavailableReason](reason);
         },
         Result::Ok(_) => {},
     }
-    let (key, e) = Isolation::pkey_alloc(0, 0);
+    let (key, e) = int_outcome(pkey_alloc(0, 0));
     if key >= 0 {
         return Result::Ok[i32, UnavailableReason](key);
     }
-    if e == Isolation::ENOSYS || e == Isolation::EINVAL {
+    if e == ENOSYS || e == EINVAL {
         return Result::Err[i32, UnavailableReason](UnavailableReason::KernelLacksSupport);
     }
-    if e == Isolation::ENOSPC {
+    if e == ENOSPC {
         return Result::Err[i32, UnavailableReason](UnavailableReason::KeysExhausted);
     }
     Result::Err[i32, UnavailableReason](UnavailableReason::OsError(e))
 }
 
-pub fn free_key(key: i32) eff [Ffi[Isolation]] {
-    let _ = Isolation::pkey_free(key);
+pub fn free_key(key: i32) eff [Ffi[isolation_sys]] {
+    let _ = pkey_free(key);
 }
 
-pub fn read_register() -> u64 eff [Ffi[Isolation]] {
-    Isolation::read_rights()
+pub fn read_register() -> u64 eff [Ffi[isolation_sys]] {
+    read_rights()
 }
 
-pub fn write_register(value: u64) eff [Ffi[Isolation]] {
-    Isolation::write_rights(value);
-    Isolation::serialize();
+pub fn write_register(value: u64) eff [Ffi[isolation_sys]] {
+    write_rights(value);
+    serialize();
 }
 
 // The register value that grants every right to every key: PKRU has disable bits (all clear),
@@ -141,8 +168,8 @@ pub fn rights(value: u64, key: i32) -> Rights {
     Rights { read: (bits & POE_READ) != 0, write: (bits & POE_WRITE) != 0 }
 }
 
-fn page_bytes() -> u64 eff [Ffi[Isolation]] {
-    let page = Isolation::sysconf(Isolation::SC_PAGESIZE);
+fn page_bytes() -> u64 eff [Ffi[isolation_sys]] {
+    let page = sysconf(SC_PAGESIZE);
     if page <= 0 {
         return FALLBACK_PAGE_BYTES;
     }
@@ -155,7 +182,7 @@ pub copy struct Mapped {
 }
 
 // Map a zeroed, page-aligned region of at least `len` bytes tagged with `key`: `(base, mapped)`.
-pub fn map_tagged(len: u64, key: i32) -> Result[Mapped, DomainError] eff [Ffi[Isolation]] {
+pub fn map_tagged(len: u64, key: i32) -> Result[Mapped, DomainError] eff [Ffi[isolation_sys]] {
     let page = page_bytes();
     if page == 0 {
         return Result::Err[Mapped, DomainError](DomainError::UnknownRegion);
@@ -163,20 +190,20 @@ pub fn map_tagged(len: u64, key: i32) -> Result[Mapped, DomainError] eff [Ffi[Is
     // `len` is at most `MAX_REGION_BYTES`, so rounding up cannot wrap.
     let pages = (len +% (page -% 1)) / page;
     let mapped = pages *% page;
-    let (base, e) = Isolation::mmap(
+    let (base, e) = address_outcome(mmap_address(
         0,
         mapped,
         PROT_READ_WRITE,
-        Isolation::MAP_PRIVATE_ANONYMOUS,
+        MAP_PRIVATE_ANONYMOUS,
         -1,
         0,
-    );
-    if base == Isolation::MAP_FAILED {
+    ));
+    if base == MAP_FAILED {
         return Result::Err[Mapped, DomainError](
             DomainError::OsFailure(OsOperation::Mmap, e),
         );
     }
-    let (r, e2) = Isolation::pkey_mprotect(base, mapped, PROT_READ_WRITE, key);
+    let (r, e2) = int_outcome(pkey_mprotect(base, mapped, PROT_READ_WRITE, key));
     if r != 0 {
         unmap(base, mapped);
         return Result::Err[Mapped, DomainError](
@@ -186,12 +213,12 @@ pub fn map_tagged(len: u64, key: i32) -> Result[Mapped, DomainError] eff [Ffi[Is
     Result::Ok[Mapped, DomainError](Mapped { base, mapped })
 }
 
-pub fn unmap(base: u64, mapped: u64) eff [Ffi[Isolation]] {
-    let _ = Isolation::munmap(base, mapped);
+pub fn unmap(base: u64, mapped: u64) eff [Ffi[isolation_sys]] {
+    let _ = munmap(base, mapped);
 }
 
 // Copy bytes into mapped memory at `at`, one word at a time.
-pub fn copy_in(at: u64, in data: Slice[u8]) eff [Ffi[Isolation]] {
+pub fn copy_in(at: u64, in data: Slice[u8]) eff [Ffi[isolation_sys]] {
     let len = data.len();
     let mut done: u64 = 0;
     loop {
@@ -205,13 +232,13 @@ pub fn copy_in(at: u64, in data: Slice[u8]) eff [Ffi[Isolation]] {
             let byte = widen_u64(data.try_get(done +% k).unwrap_or(0));
             word = word | bit_shl(byte, k *% BYTE_BITS);
         }
-        let _ = Isolation::poke(at +% done, in word, n);
+        let _ = poke(at +% done, in word, n);
         done = done +% n;
     }
 }
 
 // Copy mapped memory at `at` out into `dst`, one word at a time.
-pub fn copy_out(at: u64, inout dst: Slice[u8]) eff [Ffi[Isolation]] {
+pub fn copy_out(at: u64, inout dst: Slice[u8]) eff [Ffi[isolation_sys]] {
     let len = dst.len();
     let mut done: u64 = 0;
     loop {
@@ -221,7 +248,7 @@ pub fn copy_out(at: u64, inout dst: Slice[u8]) eff [Ffi[Isolation]] {
         let left = len -% done;
         let n = if left < WORD_BYTES { left } else { WORD_BYTES };
         let mut word: u64 = 0;
-        let _ = Isolation::peek(inout word, at +% done, n);
+        let _ = peek(inout word, at +% done, n);
         for k in 0..n {
             let byte = wrapping_u8(bit_shr(word, k *% BYTE_BITS));
             let _ = dst.try_set(done +% k, byte);
@@ -231,13 +258,13 @@ pub fn copy_out(at: u64, inout dst: Slice[u8]) eff [Ffi[Isolation]] {
 }
 
 // Monotonic nanoseconds, for deadlines and unique domain generations.
-pub fn monotonic_nanos() -> u64 eff [Ffi[Isolation]] {
-    let ts = Isolation::malloc(TIMESPEC_BYTES);
-    let _ = Isolation::clock_gettime(Isolation::CLOCK_MONOTONIC, ts);
+pub fn monotonic_nanos() -> u64 eff [Ffi[isolation_sys]] {
+    let ts = malloc(TIMESPEC_BYTES);
+    let _ = clock_gettime(CLOCK_MONOTONIC, ts);
     let mut secs: u64 = 0;
     let mut nanos: u64 = 0;
-    let _ = Isolation::peek(inout secs, ts, WORD_BYTES);
-    let _ = Isolation::peek(inout nanos, ts +% TIMESPEC_NANOS_AT, WORD_BYTES);
-    let _ = Isolation::free(ts);
+    let _ = peek(inout secs, ts, WORD_BYTES);
+    let _ = peek(inout nanos, ts +% TIMESPEC_NANOS_AT, WORD_BYTES);
+    let _ = free(ts);
     (secs *% NANOS_PER_SECOND) +% nanos
 }

@@ -1,5 +1,26 @@
 // The replica's end of the swarm connection: one loopback socket to the
 // coordinator, with a 30 s deadline.
+use self::sys::replica_os::{
+    AF_INET,
+    EINTR,
+    IPPROTO_TCP,
+    MSG_NOSIGNAL,
+    POLLIN,
+    PollItem,
+    SOCK_STREAM_CLOEXEC,
+    SockAddr,
+    TCP_NODELAY,
+    close,
+    connect,
+    htonl,
+    htons,
+    poll,
+    recv,
+    send,
+    setsockopt,
+    socket,
+};
+use @vesper/ffi::OsError;
 use self::fail::{WorkerError, failed, fault};
 
 // The longest a read may take.
@@ -15,69 +36,69 @@ const ENABLE: i32 = 1;
 const OPTION_BYTES: u32 = 4;
 const PORT_MAX: u64 = 65535;
 
-pub fn close_fd(fd: i32) eff [Ffi[ReplicaOs]] {
+// The error number `failure` carries.
+fn errno_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+pub fn close_fd(fd: i32) eff [Ffi[replica_os]] {
     if fd >= 0 {
-        let _ = ReplicaOs::close(fd);
+        let _ = close(fd);
     }
 }
 
 // A connection to the coordinator's loopback port, with `TCP_NODELAY`.
-pub fn connect_loopback(port: u64) -> Result[i32, WorkerError] eff [Ffi[ReplicaOs]] {
+pub fn connect_loopback(port: u64) -> Result[i32, WorkerError] eff [Ffi[replica_os]] {
     if port > PORT_MAX {
         return Result::Err(fault(in "port out of range"));
     }
-    let (fd, code) = ReplicaOs::socket(
-        ReplicaOs::AF_INET,
-        ReplicaOs::SOCK_STREAM_CLOEXEC,
-        NO_FLAGS,
-    );
-    if fd < 0 {
-        return Result::Err(failed(in "socket", code));
-    }
+    let fd = match socket(AF_INET, SOCK_STREAM_CLOEXEC, NO_FLAGS) {
+        Result::Ok(fd) => fd,
+        Result::Err(failure) => return Result::Err(failed(in "socket", errno_of(in failure))),
+    };
     let peer = SockAddr {
         family: FAMILY_INET,
-        port: ReplicaOs::htons(wrapping_u16(port)),
-        address: ReplicaOs::htonl(LOOPBACK),
+        port: htons(wrapping_u16(port)),
+        address: htonl(LOOPBACK),
         padding: 0,
     };
-    let (joined, join_code) = ReplicaOs::connect(fd, in peer, SOCKADDR_BYTES);
-    if joined < 0 {
-        close_fd(fd);
-        return Result::Err(failed(in "connect", join_code));
+    match connect(fd, in peer, SOCKADDR_BYTES) {
+        Result::Ok(_) => {}
+        Result::Err(failure) => {
+            close_fd(fd);
+            return Result::Err(failed(in "connect", errno_of(in failure)));
+        }
     }
     let enable = ENABLE;
-    let (set, set_code) = ReplicaOs::setsockopt(
-        fd,
-        ReplicaOs::IPPROTO_TCP,
-        ReplicaOs::TCP_NODELAY,
-        in enable,
-        OPTION_BYTES,
-    );
-    if set < 0 {
-        close_fd(fd);
-        return Result::Err(failed(in "setsockopt", set_code));
+    match setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES) {
+        Result::Ok(_) => {}
+        Result::Err(failure) => {
+            close_fd(fd);
+            return Result::Err(failed(in "setsockopt", errno_of(in failure)));
+        }
     }
     Result::Ok(fd)
 }
 
 // Whether `fd` is readable within the deadline (end of file counts).
-fn readable(fd: i32) -> Result[bool, WorkerError] eff [Ffi[ReplicaOs]] {
+fn readable(fd: i32) -> Result[bool, WorkerError] eff [Ffi[replica_os]] {
     loop {
-        let mut item = PollItem { fd, events: ReplicaOs::POLLIN, returned: 0 };
-        let (ready, code) = ReplicaOs::poll(inout item, ONE_ITEM, DEADLINE_POLL_MS);
-        if ready < 0 {
-            if code == ReplicaOs::EINTR {
-                continue;
+        let mut item = PollItem { fd, events: POLLIN, returned: 0 };
+        match poll(inout item, ONE_ITEM, DEADLINE_POLL_MS) {
+            Result::Ok(ready) => return Result::Ok(ready > 0),
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return Result::Err(failed(in "poll", code));
+                }
             }
-            return Result::Err(failed(in "poll", code));
         }
-        return Result::Ok(ready > 0);
     }
 }
 
 // Exactly `count` bytes from `fd`, or an error on end of file, a failed
 // read or the deadline.
-pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], WorkerError] eff [Ffi[ReplicaOs]] {
+pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], WorkerError] eff [Ffi[replica_os]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(count, 0);
     let mut have: u64 = 0;
@@ -85,13 +106,16 @@ pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], WorkerError] eff 
         if !readable(fd)? {
             return Result::Err(fault(in "read timed out"));
         }
-        let (n, code) = ReplicaOs::recv(fd, inout bytes[have..count], NO_FLAGS);
-        if n < 0 {
-            if code == ReplicaOs::EINTR {
-                continue;
+        let n = match recv(fd, inout bytes[have..count], NO_FLAGS) {
+            Result::Ok(n) => n,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                return Result::Err(failed(in "recv", code));
             }
-            return Result::Err(failed(in "recv", code));
-        }
+        };
         if n == 0 {
             return Result::Err(fault(in "connection closed"));
         }
@@ -102,16 +126,19 @@ pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], WorkerError] eff 
 
 // All of `data` to `fd`; `MSG_NOSIGNAL` turns a closed peer into an error
 // instead of `SIGPIPE`.
-pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, WorkerError] eff [Ffi[ReplicaOs]] {
+pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, WorkerError] eff [Ffi[replica_os]] {
     let mut sent: u64 = 0;
     while sent < data.len() {
-        let (n, code) = ReplicaOs::send(fd, in data[sent..data.len()], ReplicaOs::MSG_NOSIGNAL);
-        if n < 0 {
-            if code == ReplicaOs::EINTR {
-                continue;
+        let n = match send(fd, in data[sent..data.len()], MSG_NOSIGNAL) {
+            Result::Ok(n) => n,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                return Result::Err(failed(in "send", code));
             }
-            return Result::Err(failed(in "send", code));
-        }
+        };
         sent = sent +% wrapping_u64(n);
     }
     Result::Ok(true)

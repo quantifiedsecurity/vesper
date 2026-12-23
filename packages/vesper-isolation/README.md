@@ -5,7 +5,7 @@ x86_64 and the Arm Permission Overlay Extension (`POR_EL0`) on Linux AArch64.
 
 - `types`: mechanisms, the reasons a host is unavailable, domain errors and how a child ended.
 - `hw`: the rights register, keys, tagged mappings and the clock. The register and its fence are
-  leaf functions of the backend declared in the per-target `.vsys` file, so one source builds for
+  leaf functions of the backend, which `sys/isolation.vsys` declares per architecture, so one source builds for
   both architectures.
 - `domain`: a protection key plus the page-aligned regions tagged with it. `Domain` is a linear
   value: `domain_close` unmaps the regions and then frees the key. `with_revoked` runs a function

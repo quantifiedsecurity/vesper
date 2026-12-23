@@ -1,5 +1,26 @@
 // The file operations the log needs, on one directory. A `Disk` is either real
 // files (`FsDisk`) or the simulated file system of src/sim.ves (`SimDisk`).
+use self::sys::durable_os::{
+    EEXIST,
+    EINTR,
+    ENOENT,
+    O_APPEND,
+    O_CLOEXEC,
+    O_CREAT,
+    O_DIRECTORY,
+    O_RDONLY,
+    O_WRONLY,
+    close,
+    fsync,
+    ftruncate,
+    mkdir,
+    open,
+    read,
+    rename,
+    unlink,
+    write,
+};
+use @vesper/ffi::{CStr, OsError, c_str};
 use self::error::{StorageError, io_error};
 use self::sim::{
     SimDisk,
@@ -32,30 +53,36 @@ pub fn sim_disk(sink sim: SimDisk) -> Disk {
 }
 
 // Uses (and creates) `dir`, with its parents.
-pub fn new_disk(in dir: Slice[u8]) -> Result[Disk, StorageError] eff [Ffi[DurableOs]] {
-    let mut path = ChunkSeq::new[u8]();
+pub fn new_disk(in dir: Slice[u8]) -> Result[Disk, StorageError] eff [Ffi[durable_os]] {
     for i in 0..dir.len() {
-        let byte = dir.try_get(i).unwrap_or(0);
-        if byte == PATH_SEPARATOR && i > 0 {
-            make_directory(in path.as_slice())?;
+        if dir.try_get(i).unwrap_or(0) == PATH_SEPARATOR && i > 0 {
+            make_directory(in dir[0..i])?;
         }
-        path.push(byte);
     }
-    make_directory(in path.as_slice())?;
+    make_directory(in dir)?;
     let mut copy = ChunkSeq::new[u8]();
     copy.extend(in dir);
     Result::Ok(Disk { dir: copy, simulated: false, sim: new_sim_disk(0) })
 }
 
-fn make_directory(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
-    match DurableOs::mkdir(in path, DIRECTORY_MODE) {
-        Result::Ok((made, code)) => {
-            if made < 0 && code != DurableOs::EEXIST {
-                return Result::Err(io_error(in "mkdir", code));
+// The error number `failure` carries.
+fn errno_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+fn make_directory(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
+    match c_str(in path) {
+        Option::Some(name) => match mkdir(in name, DIRECTORY_MODE) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EEXIST {
+                    return Result::Err(io_error(in "mkdir", code));
+                }
+                Result::Ok(true)
             }
-            Result::Ok(true)
         },
-        Result::Err(_) => Result::Err(io_error(in "mkdir", NAME_REFUSED)),
+        Option::None => Result::Err(io_error(in "mkdir", NAME_REFUSED)),
     }
 }
 
@@ -71,33 +98,31 @@ fn path_of(in disk: Disk, in name: Str) -> ChunkSeq[u8] {
     path
 }
 
-fn open_file(in path: Slice[u8], flags: i32) -> Result[i32, StorageError] eff [Ffi[DurableOs]] {
-    match DurableOs::open(in path, flags | DurableOs::O_CLOEXEC, FILE_MODE) {
-        Result::Ok((fd, code)) => {
-            if fd < 0 {
-                return Result::Err(io_error(in "open", code));
-            }
-            Result::Ok(fd)
+fn open_file(in path: Slice[u8], flags: i32) -> Result[i32, StorageError] eff [Ffi[durable_os]] {
+    match c_str(in path) {
+        Option::Some(name) => match open(in name, flags | O_CLOEXEC, FILE_MODE) {
+            Result::Ok(fd) => Result::Ok(fd),
+            Result::Err(failure) => Result::Err(io_error(in "open", errno_of(in failure))),
         },
-        Result::Err(_) => Result::Err(io_error(in "open", NAME_REFUSED)),
+        Option::None => Result::Err(io_error(in "open", NAME_REFUSED)),
     }
 }
 
-fn close_file(fd: i32) eff [Ffi[DurableOs]] {
-    let _ = DurableOs::close(fd);
+fn close_file(fd: i32) eff [Ffi[durable_os]] {
+    let _ = close(fd);
 }
 
 // The whole file, or `None` if it does not exist.
 pub fn read_file(in disk: Disk, in name: Str) -> Result[Option[ChunkSeq[u8]], StorageError]
-    eff [Ffi[DurableOs]] {
+    eff [Ffi[durable_os]] {
     if disk.simulated {
         return Result::Ok(sim_read(in disk.sim, in name));
     }
     let path = path_of(in disk, in name);
-    let fd = match open_file(in path.as_slice(), DurableOs::O_RDONLY) {
+    let fd = match open_file(in path.as_slice(), O_RDONLY) {
         Result::Ok(fd) => fd,
         Result::Err(e) => {
-            if e.errno == DurableOs::ENOENT {
+            if e.errno == ENOENT {
                 return Result::Ok(Option::None);
             }
             return Result::Err(e);
@@ -107,14 +132,18 @@ pub fn read_file(in disk: Disk, in name: Str) -> Result[Option[ChunkSeq[u8]], St
     let mut chunk = ChunkSeq::new[u8]();
     chunk.resize(CHUNK, 0);
     loop {
-        let (n, code) = DurableOs::read(fd, inout chunk[0..CHUNK]);
-        if n < 0 {
-            if code == DurableOs::EINTR {
-                continue;
+        let answer = read(fd, inout chunk[0..CHUNK]);
+        let n = match answer {
+            Result::Ok(n) => n,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                close_file(fd);
+                return Result::Err(io_error(in "read", code));
             }
-            close_file(fd);
-            return Result::Err(io_error(in "read", code));
-        }
+        };
         if n == 0 {
             break;
         }
@@ -124,29 +153,35 @@ pub fn read_file(in disk: Disk, in name: Str) -> Result[Option[ChunkSeq[u8]], St
     Result::Ok(Option::Some(bytes))
 }
 
-fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
     let mut sent: u64 = 0;
     while sent < data.len() {
-        let (n, code) = DurableOs::write(fd, in data[sent..data.len()]);
-        if n < 0 {
-            if code == DurableOs::EINTR {
-                continue;
+        let answer = write(fd, in data[sent..data.len()]);
+        let n = match answer {
+            Result::Ok(n) => n,
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code == EINTR {
+                    continue;
+                }
+                return Result::Err(io_error(in "write", code));
             }
-            return Result::Err(io_error(in "write", code));
-        }
+        };
         sent = sent +% wrapping_u64(n);
     }
     Result::Ok(true)
 }
 
-fn sync_fd(fd: i32) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+fn sync_fd(fd: i32) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
     loop {
-        let (r, code) = DurableOs::fsync(fd);
-        if r >= 0 {
-            return Result::Ok(true);
-        }
-        if code != DurableOs::EINTR {
-            return Result::Err(io_error(in "fsync", code));
+        match fsync(fd) {
+            Result::Ok(_) => return Result::Ok(true),
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return Result::Err(io_error(in "fsync", code));
+                }
+            }
         }
     }
 }
@@ -156,15 +191,12 @@ pub fn append_file(
     inout disk: Disk,
     in name: Str,
     in bytes: Slice[u8],
-) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
     if disk.simulated {
         return sim_append(inout disk.sim, in name, in bytes);
     }
     let path = path_of(in disk, in name);
-    let fd = open_file(
-        in path.as_slice(),
-        DurableOs::O_WRONLY | DurableOs::O_CREAT | DurableOs::O_APPEND,
-    )?;
+    let fd = open_file(in path.as_slice(), O_WRONLY | O_CREAT | O_APPEND)?;
     let written = write_all(fd, in bytes);
     close_file(fd);
     written
@@ -172,28 +204,28 @@ pub fn append_file(
 
 // Shortens the file to `len` bytes. Not durable until `sync_file`.
 pub fn truncate_file(inout disk: Disk, in name: Str, len: u64) -> Result[bool, StorageError]
-    eff [Ffi[DurableOs]] {
+    eff [Ffi[durable_os]] {
     if disk.simulated {
         return sim_truncate(inout disk.sim, in name, len);
     }
     let path = path_of(in disk, in name);
-    let fd = open_file(in path.as_slice(), DurableOs::O_WRONLY)?;
-    let (r, code) = DurableOs::ftruncate(fd, wrapping_i64(len));
+    let fd = open_file(in path.as_slice(), O_WRONLY)?;
+    let answer = ftruncate(fd, wrapping_i64(len));
     close_file(fd);
-    if r < 0 {
-        return Result::Err(io_error(in "ftruncate", code));
+    match answer {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(failure) => Result::Err(io_error(in "ftruncate", errno_of(in failure))),
     }
-    Result::Ok(true)
 }
 
 // Makes the file's contents and length durable.
 pub fn sync_file(inout disk: Disk, in name: Str) -> Result[bool, StorageError]
-    eff [Ffi[DurableOs]] {
+    eff [Ffi[durable_os]] {
     if disk.simulated {
         return sim_sync(inout disk.sim, in name);
     }
     let path = path_of(in disk, in name);
-    let fd = open_file(in path.as_slice(), DurableOs::O_WRONLY)?;
+    let fd = open_file(in path.as_slice(), O_WRONLY)?;
     let synced = sync_fd(fd);
     close_file(fd);
     synced
@@ -201,38 +233,47 @@ pub fn sync_file(inout disk: Disk, in name: Str) -> Result[bool, StorageError]
 
 // Atomically replaces `to` with `from`. Durable after `sync_dir`.
 pub fn rename_file(inout disk: Disk, in from: Str, in to: Str) -> Result[bool, StorageError]
-    eff [Ffi[DurableOs]] {
+    eff [Ffi[durable_os]] {
     if disk.simulated {
         return sim_rename(inout disk.sim, in from, in to);
     }
     let source = path_of(in disk, in from);
     let target = path_of(in disk, in to);
-    match DurableOs::rename(in source.as_slice(), in target.as_slice()) {
-        Result::Ok((r, code)) => {
-            if r < 0 {
-                return Result::Err(io_error(in "rename", code));
-            }
-            Result::Ok(true)
+    match c_str(in source.as_slice()) {
+        Option::Some(old_name) => match c_str(in target.as_slice()) {
+            Option::Some(new_name) => rename_path(in old_name, in new_name),
+            Option::None => Result::Err(io_error(in "rename", NAME_REFUSED)),
         },
-        Result::Err(_) => Result::Err(io_error(in "rename", NAME_REFUSED)),
+        Option::None => Result::Err(io_error(in "rename", NAME_REFUSED)),
+    }
+}
+
+fn rename_path(in from: CStr, in to: CStr) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
+    match rename(in from, in to) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(failure) => Result::Err(io_error(in "rename", errno_of(in failure))),
     }
 }
 
 // Removes the file if it exists. Durable after `sync_dir`.
 pub fn remove_file(inout disk: Disk, in name: Str) -> Result[bool, StorageError]
-    eff [Ffi[DurableOs]] {
+    eff [Ffi[durable_os]] {
     if disk.simulated {
         return sim_remove(inout disk.sim, in name);
     }
     let path = path_of(in disk, in name);
-    match DurableOs::unlink(in path.as_slice()) {
-        Result::Ok((r, code)) => {
-            if r < 0 && code != DurableOs::ENOENT {
-                return Result::Err(io_error(in "unlink", code));
+    match c_str(in path.as_slice()) {
+        Option::Some(name) => match unlink(in name) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != ENOENT {
+                    return Result::Err(io_error(in "unlink", code));
+                }
+                Result::Ok(true)
             }
-            Result::Ok(true)
         },
-        Result::Err(_) => Result::Err(io_error(in "unlink", NAME_REFUSED)),
+        Option::None => Result::Err(io_error(in "unlink", NAME_REFUSED)),
     }
 }
 
@@ -247,11 +288,11 @@ pub fn sync_dir(
         sim.pending,
         sim.stats.dir_syncs
     }: Disk
-) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
     if disk.simulated {
         return sim_sync_dir(inout disk.sim);
     }
-    let fd = open_file(in disk.dir.as_slice(), DurableOs::O_DIRECTORY)?;
+    let fd = open_file(in disk.dir.as_slice(), O_DIRECTORY)?;
     let synced = sync_fd(fd);
     close_file(fd);
     synced

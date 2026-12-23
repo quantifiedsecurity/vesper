@@ -1,12 +1,40 @@
 // @export abi 3
 //
 // @vesper/chrono-perf for Linux: the syscall number and ring barrier of each
-// architecture are in perf-linux-@ARCH@.vsys.
+// architecture are in sys/perf.vsys.
 // The `perf_event_open` capture of `@vesper/chrono-capture`: the system call,
 // the two mmaps, the ring header and the AUX and data ring drains, through
 // direct C library imports. The caller spawns and reaps the child; this package
 // polls for ring data or exit. Errors come back as `-errno` in an i64.
 // Addresses and descriptors are plain integers the caller owns.
+
+use @vesper/ffi::{CStr, OsError, c_str};
+use self::sys::chrono_perf_sys::{
+    ChildInfo,
+    MAP_FAILED,
+    MAP_SHARED,
+    PERF_EVENT_IOC_DISABLE,
+    PERF_FLAG_FD_CLOEXEC,
+    PROT_READ_WRITE,
+    PerfAttr,
+    SC_PAGESIZE,
+    SYS_PERF_EVENT_OPEN,
+    Word,
+    get_bytes,
+    get_word,
+    linux_close,
+    linux_ioctl,
+    linux_mmap,
+    linux_munmap,
+    linux_open,
+    linux_poll,
+    linux_read,
+    linux_waitid,
+    perf_event_open,
+    put_word,
+    ring_fence,
+    sysconf,
+};
 
 // `struct perf_event_attr`: its size (PERF_ATTR_SIZE_VER5) and the flag bits
 // the capture sets (`disabled`, `exclude_kernel`, `exclude_hv`,
@@ -74,7 +102,7 @@ pub copy enum CaptureStart {
 }
 
 pub fn perf_attach(opened: i64, data_pages: u64, aux_pages: u64) -> CaptureStart
-    eff [Ffi[ChronoPerfSys]] {
+    eff [Ffi[chrono_perf_sys]] {
     if opened < 0 {
         return CaptureStart::OpenFailed(opened);
     }
@@ -96,11 +124,11 @@ pub fn perf_start(
     pid: u64,
     data_pages: u64,
     aux_pages: u64,
-) -> CaptureStart eff [Ffi[ChronoPerfSys]] {
+) -> CaptureStart eff [Ffi[chrono_perf_sys]] {
     perf_attach(perf_open(event_type, config, user_only, pid), data_pages, aux_pages)
 }
 
-pub fn perf_end(stage: Capture) eff [Ffi[ChronoPerfSys]] {
+pub fn perf_end(stage: Capture) eff [Ffi[chrono_perf_sys]] {
     perf_release(stage.rings);
     perf_close(stage.fd);
 }
@@ -131,7 +159,7 @@ const DRAIN_PAUSE_MS: i32 = 1;
 const O_CLOEXEC: i32 = 0o2000000;
 const ATTRIBUTE_BLOCK_BYTES: u64 = 4096;
 
-fn read_attribute(fd: i32, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[ChronoPerfSys]] {
+fn read_attribute(fd: i32, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[chrono_perf_sys]] {
     let mut at: u64 = 0;
     loop {
         if at == bytes.len() {
@@ -141,7 +169,7 @@ fn read_attribute(fd: i32, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[ChronoPer
             bytes.resize(at +% ATTRIBUTE_BLOCK_BYTES, 0);
         }
         let end = bytes.len();
-        let (count, code) = ChronoPerfSys::read(fd, inout bytes[at..end]);
+        let (count, code) = word_outcome(linux_read(fd, inout bytes[at..end]));
         if count < 0 {
             if code == EINTR {
                 continue;
@@ -159,23 +187,30 @@ fn read_attribute(fd: i32, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[ChronoPer
 // Match discovery's optional file semantics. Keep an empty file distinct
 // from a missing or unreadable one and discard partial reads on error.
 pub fn perf_read_attribute(in path: Slice[u8], inout bytes: ChunkSeq[u8]) -> bool
-    eff [Ffi[ChronoPerfSys]] {
+    eff [Ffi[chrono_perf_sys]] {
     bytes.truncate(0);
+    match c_str(in path) {
+        Option::Some(name) => read_named(in name, inout bytes),
+        Option::None => false,
+    }
+}
+
+fn read_named(in name: CStr, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[chrono_perf_sys]] {
     loop {
-        let (fd, code) = match ChronoPerfSys::open(in path, O_CLOEXEC, 0) {
-            Result::Ok(pair) => pair,
-            Result::Err(_) => return false,
-        };
-        if fd >= 0 {
-            let ok = read_attribute(fd, inout bytes);
-            let _ = ChronoPerfSys::close(fd);
-            if !ok {
-                bytes.truncate(0);
-            }
-            return ok;
-        }
-        if code != EINTR {
-            return false;
+        match linux_open(in name, O_CLOEXEC, 0) {
+            Result::Ok(fd) => {
+                let ok = read_attribute(fd, inout bytes);
+                let _ = linux_close(fd);
+                if !ok {
+                    bytes.truncate(0);
+                }
+                return ok;
+            },
+            Result::Err(failure) => {
+                if wrapping_u32(widen_i64(failure.code)) != EINTR {
+                    return false;
+                }
+            },
         }
     }
 }
@@ -183,7 +218,7 @@ pub fn perf_read_attribute(in path: Slice[u8], inout bytes: ChunkSeq[u8]) -> boo
 // Observe this child only. WNOWAIT leaves status and process ownership
 // with the caller even if the last drain fails. A data-only record can
 // report a lost trace, so do not wait solely for AUX bytes.
-pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[ChronoPerfSys]] {
+pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[chrono_perf_sys]] {
     if pid == 0 || pid > MAX_PID {
         return CapturePoll::WaitError(neg_errno(EINVAL));
     }
@@ -210,12 +245,12 @@ pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[ChronoPerfSys
             tail8: 0,
             tail9: 0,
         };
-        let (rc, error) = ChronoPerfSys::waitid(
+        let (rc, error) = int_outcome(linux_waitid(
             P_PID,
             pid,
             inout info,
             WNOHANG | WEXITED | WNOWAIT,
-        );
+        ));
         if rc < 0 {
             if error == EINTR {
                 continue;
@@ -234,7 +269,7 @@ pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[ChronoPerfSys
         let data = read_word(base +% DATA_HEAD, WORD_BYTES)
             != read_word(base +% DATA_TAIL, WORD_BYTES);
         // Keep a malformed or incomplete data record from spinning.
-        let (waited, err) = ChronoPerfSys::poll(0, 0, DRAIN_PAUSE_MS);
+        let (waited, err) = int_outcome(linux_poll(0, 0, DRAIN_PAUSE_MS));
         if waited < 0 && err != EINTR {
             return CapturePoll::WaitError(neg_errno(err));
         }
@@ -255,7 +290,7 @@ const EOVERFLOW: u32 = 75;
 // A loss record can arrive in a snapshot with no AUX bytes. Retain that
 // flag across subsequent drains, including the snapshot after disable.
 fn collect_rings(stage: Capture, pid: u32, inout bytes: ChunkSeq[u8]) -> CaptureResult
-    eff [Ffi[ChronoPerfSys]] {
+    eff [Ffi[chrono_perf_sys]] {
     let mut lost = false;
     loop {
         let (window, done) = match perf_next(stage, pid) {
@@ -283,32 +318,57 @@ fn collect_rings(stage: Capture, pid: u32, inout bytes: ChunkSeq[u8]) -> Capture
 // into `bytes` until the child has exited. The caller releases the child into
 // its program first, and still owns it: it must reap or terminate it.
 pub fn perf_drain_child(stage: Capture, pid: u32, inout bytes: ChunkSeq[u8]) -> CaptureResult
-    eff [Ffi[ChronoPerfSys]] {
+    eff [Ffi[chrono_perf_sys]] {
     bytes.truncate(0);
     let result = collect_rings(stage, pid, inout bytes);
     perf_end(stage);
     result
 }
 
+// A call's answer and error code as the C convention gives them: the value
+// and 0, or a failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// The same for a mapping's address, whose failure value is `MAP_FAILED`.
+fn address_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (MAP_FAILED, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
 fn neg_errno(e: u32) -> i64 {
     wrapping_i64(0 -% widen_u64(e))
 }
 
-fn read_word(address: u64, size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+fn read_word(address: u64, size: u64) -> u64 eff [Ffi[chrono_perf_sys]] {
     let mut w = Word { v: 0 };
-    let _ = ChronoPerfSys::get_word(inout w, address, size);
+    let _ = get_word(inout w, address, size);
     w.v
 }
 
-fn write_u64(address: u64, value: u64) eff [Ffi[ChronoPerfSys]] {
+fn write_u64(address: u64, value: u64) eff [Ffi[chrono_perf_sys]] {
     let w = Word { v: value };
-    let _ = ChronoPerfSys::put_word(address, in w, WORD_BYTES);
+    let _ = put_word(address, in w, WORD_BYTES);
 }
 
 // The ring sizes are powers of two (capture_command checks), so `x % size` is a mask.
 // A little-endian u64 at `at` of the data ring: one read when it lies inside
 // the ring, byte by byte when it straddles the end.
-fn data_u64(base: u64, data_offset: u64, data_size: u64, at: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+fn data_u64(base: u64, data_offset: u64, data_size: u64, at: u64) -> u64
+    eff [Ffi[chrono_perf_sys]] {
     let start = at & (data_size -% 1);
     if (start +% WORD_BYTES) <= data_size {
         return read_word(base +% data_offset +% start, WORD_BYTES);
@@ -328,14 +388,14 @@ fn data_u64(base: u64, data_offset: u64, data_size: u64, at: u64) -> u64 eff [Ff
     v
 }
 
-pub fn perf_page_size() -> u64 eff [Ffi[ChronoPerfSys]] {
-    wrapping_u64(ChronoPerfSys::sysconf(ChronoPerfSys::SC_PAGESIZE))
+pub fn perf_page_size() -> u64 eff [Ffi[chrono_perf_sys]] {
+    wrapping_u64(sysconf(SC_PAGESIZE))
 }
 
 // The trace event of `pid` (disabled until its `exec` when `enable_on_exec`
 // is set by the flags below): the descriptor, or `-errno`.
 pub fn perf_open(event_type: u64, config: u64, user_only: u64, pid: u64) -> i64
-    eff [Ffi[ChronoPerfSys]] {
+    eff [Ffi[chrono_perf_sys]] {
     let mut flags = FLAG_DISABLED | FLAG_ENABLE_ON_EXEC;
     if user_only != 0 {
         let user_mask = FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
@@ -361,14 +421,14 @@ pub fn perf_open(event_type: u64, config: u64, user_only: u64, pid: u64) -> i64
         aux_watermark: 0,
         tail: 0,
     };
-    let (fd, e) = ChronoPerfSys::perf_event_open(
-        ChronoPerfSys::SYS_PERF_EVENT_OPEN,
+    let (fd, e) = word_outcome(perf_event_open(
+        SYS_PERF_EVENT_OPEN,
         in attr,
         wrapping_i64(pid),
         -1,
         -1,
-        ChronoPerfSys::PERF_FLAG_FD_CLOEXEC,
-    );
+        PERF_FLAG_FD_CLOEXEC,
+    ));
     if fd < 0 {
         return neg_errno(e);
     }
@@ -377,37 +437,33 @@ pub fn perf_open(event_type: u64, config: u64, user_only: u64, pid: u64) -> i64
 
 // A shared read-write mapping of `len` bytes at `offset` of `fd`: its
 // address, or `-errno`.
-pub fn perf_map(fd: u64, len: u64, offset: u64) -> i64 eff [Ffi[ChronoPerfSys]] {
-    let (address, e) = ChronoPerfSys::mmap(
+pub fn perf_map(fd: u64, len: u64, offset: u64) -> i64 eff [Ffi[chrono_perf_sys]] {
+    let (address, e) = address_outcome(linux_mmap(
         0,
         len,
-        ChronoPerfSys::PROT_READ_WRITE,
-        ChronoPerfSys::MAP_SHARED,
+        PROT_READ_WRITE,
+        MAP_SHARED,
         wrapping_i32(wrapping_i64(fd)),
         wrapping_i64(offset),
-    );
-    if address == ChronoPerfSys::MAP_FAILED {
+    ));
+    if address == MAP_FAILED {
         return neg_errno(e);
     }
     wrapping_i64(address)
 }
 
-pub fn perf_unmap(address: u64, len: u64) eff [Ffi[ChronoPerfSys]] {
+pub fn perf_unmap(address: u64, len: u64) eff [Ffi[chrono_perf_sys]] {
     if len > 0 {
-        let _ = ChronoPerfSys::munmap(address, len);
+        let _ = linux_munmap(address, len);
     }
 }
 
-pub fn perf_disable(fd: u64) eff [Ffi[ChronoPerfSys]] {
-    let _ = ChronoPerfSys::ioctl(
-        wrapping_i32(wrapping_i64(fd)),
-        ChronoPerfSys::PERF_EVENT_IOC_DISABLE,
-        0,
-    );
+pub fn perf_disable(fd: u64) eff [Ffi[chrono_perf_sys]] {
+    let _ = linux_ioctl(wrapping_i32(wrapping_i64(fd)), PERF_EVENT_IOC_DISABLE, 0);
 }
 
-pub fn perf_close(fd: u64) eff [Ffi[ChronoPerfSys]] {
-    let _ = ChronoPerfSys::close(wrapping_i32(wrapping_i64(fd)));
+pub fn perf_close(fd: u64) eff [Ffi[chrono_perf_sys]] {
+    let _ = linux_close(wrapping_i32(wrapping_i64(fd)));
 }
 
 fn power_of_two(n: u64) -> bool {
@@ -416,7 +472,8 @@ fn power_of_two(n: u64) -> bool {
 
 // Acquire both maps or release the first one on failure. The caller keeps
 // the event fd alive until perf_release, including when child setup fails.
-pub fn perf_setup(fd: u64, data_pages: u64, aux_pages: u64) -> PerfSetup eff [Ffi[ChronoPerfSys]] {
+pub fn perf_setup(fd: u64, data_pages: u64, aux_pages: u64) -> PerfSetup
+    eff [Ffi[chrono_perf_sys]] {
     let page = perf_page_size();
     if !power_of_two(page) || page < (AUX_SIZE +% WORD_BYTES) {
         return PerfSetup::BadGeometry;
@@ -456,16 +513,16 @@ pub fn perf_setup(fd: u64, data_pages: u64, aux_pages: u64) -> PerfSetup eff [Ff
     })
 }
 
-pub fn perf_release(rings: RingMap) eff [Ffi[ChronoPerfSys]] {
+pub fn perf_release(rings: RingMap) eff [Ffi[chrono_perf_sys]] {
     perf_unmap(rings.aux, rings.aux_size);
     perf_unmap(rings.base, (rings.data_offset +% rings.data_size));
 }
 
 // Snapshot the published head once. The host grows its result by exactly
 // count bytes. A producer advancing the head meanwhile is drained next time.
-pub fn perf_snapshot(rings: RingMap) -> AuxWindow eff [Ffi[ChronoPerfSys]] {
+pub fn perf_snapshot(rings: RingMap) -> AuxWindow eff [Ffi[chrono_perf_sys]] {
     let head = read_word(rings.base +% AUX_HEAD, WORD_BYTES);
-    ChronoPerfSys::ring_fence();
+    ring_fence();
     let at = read_word(rings.base +% AUX_TAIL, WORD_BYTES);
     let count = if at < head { (head -% at) } else { 0 };
     let lapped = count > rings.aux_size;
@@ -474,9 +531,9 @@ pub fn perf_snapshot(rings: RingMap) -> AuxWindow eff [Ffi[ChronoPerfSys]] {
 
 // Consume the data ring's records: 1 when one reports a truncated AUX
 // record or lost records.
-fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[chrono_perf_sys]] {
     let head = read_word(base +% DATA_HEAD, WORD_BYTES);
-    ChronoPerfSys::ring_fence();
+    ring_fence();
     let mut at = read_word(base +% DATA_TAIL, WORD_BYTES);
     let mut truncated: u64 = 0;
     loop {
@@ -502,7 +559,7 @@ fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[C
         }
         at = at +% size;
     }
-    ChronoPerfSys::ring_fence();
+    ring_fence();
     write_u64(base +% DATA_TAIL, if at < head { at } else { head });
     truncated
 }
@@ -510,7 +567,7 @@ fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[C
 // A retained AUX window spans at most two contiguous runs. On a short
 // destination reject the request without consuming either ring.
 pub fn perf_drain(rings: RingMap, window: AuxWindow, inout dst: Slice[u8]) -> Option[bool]
-    eff [Ffi[ChronoPerfSys]] {
+    eff [Ffi[chrono_perf_sys]] {
     let count = window.count;
     if count > rings.aux_size || count > window.head || count != dst.len() {
         return Option::None;
@@ -521,13 +578,13 @@ pub fn perf_drain(rings: RingMap, window: AuxWindow, inout dst: Slice[u8]) -> Op
         let room = rings.aux_size -% off;
         let start = rings.aux +% off;
         if count <= room {
-            ChronoPerfSys::get_bytes(start, inout dst);
+            get_bytes(start, inout dst);
         } else {
-            ChronoPerfSys::get_bytes(start, inout dst[0..room]);
-            ChronoPerfSys::get_bytes(rings.aux, inout dst[room..count]);
+            get_bytes(start, inout dst[0..room]);
+            get_bytes(rings.aux, inout dst[room..count]);
         }
     }
-    ChronoPerfSys::ring_fence();
+    ring_fence();
     write_u64(rings.base +% AUX_TAIL, window.head);
     let lost = perf_data_scan(rings.base, rings.data_offset, rings.data_size);
     Option::Some(window.truncated || lost != 0)

@@ -1,0 +1,127 @@
+// A forcing `match` on a place lent `inout`, or written `match inout`, writes
+// the forced value back into the place (§13.4), which stays usable. Forcing
+// takes the value exclusively, so no other borrow of it is live meanwhile.
+
+enum Count {
+    Done,
+    Next(u64, Box[Count]),
+    lazy From(first: u64, until: u64) => if first == until {
+        Count::Done
+    } else {
+        Count::Next(first, Box::new(Count::From(wrapping_add(first, 1), until)))
+    },
+}
+
+enum Stream[T] {
+    Nil,
+    Cons(T, Box[Stream[T]]),
+    lazy One(x: T) => Stream::Cons(x, Box::new(Stream::Nil)),
+}
+
+struct Holder {
+    count: Count,
+}
+
+fn head(inout count: Count) -> u64 {
+    match count {
+        Count::Done => 0,
+        Count::Next(n, _) => n,
+    }
+}
+
+fn head_of_field(inout holder: Holder) -> u64 {
+    match holder.count {
+        Count::Done => 0,
+        Count::Next(n, _) => n,
+    }
+}
+
+fn first[T](inout stream: Stream[T]) -> u64 {
+    match stream {
+        Stream::Nil => 0,
+        Stream::Cons(_, _) => 1,
+    }
+}
+
+fn total(sink count: Count) -> u64 {
+    match count {
+        Count::Done => 0,
+        Count::Next(n, rest) => {
+            let Box(tail) = rest;
+            wrapping_add(n, total(sink tail))
+        },
+    }
+}
+
+// Written through `match inout` after the force.
+fn renumber(inout count: Count, n: u64) {
+    match inout count {
+        Count::Done => {},
+        Count::Next(first, _) => {
+            first = n;
+        },
+    }
+}
+
+fn through_a_parameter() -> u64 {
+    let mut count = Count::From(7, 10);
+    let once = head(inout count);
+    let twice = head(inout count);
+    let all = total(sink count);
+    wrapping_add(wrapping_mul(once, 10000), wrapping_add(wrapping_mul(twice, 100), all))
+}
+
+fn through_a_local() -> u64 {
+    let mut count = Count::From(1, 4);
+    renumber(inout count, 40);
+    total(sink count)
+}
+
+fn through_a_field() -> u64 {
+    let mut holder = Holder { count: Count::From(5, 6) };
+    let once = head_of_field(inout holder);
+    let Holder { count } = holder;
+    wrapping_add(wrapping_mul(once, 100), total(sink count))
+}
+
+fn main() -> u64 {
+    let mut stream = Stream::One(3u64);
+    let generic = first(inout stream);
+    let params = through_a_parameter();
+    let local = through_a_local();
+    let field = through_a_field();
+    wrapping_add(
+        wrapping_mul(params, 1000000),
+        wrapping_add(wrapping_mul(local, 10000), wrapping_add(wrapping_mul(field, 10), generic)),
+    )
+}
+
+test {
+    @test
+    fn forced_where_it_is() -> bool {
+        through_a_parameter() == 70724
+    }
+
+    @test
+    fn written_after_the_force() -> bool {
+        through_a_local() == 45
+    }
+
+    @test
+    fn forced_in_a_field() -> bool {
+        through_a_field() == 505
+    }
+
+    // A second borrow of the cell that forcing writes.
+    @test(expect_error = E0301, message = "overlapping")
+    fn a_second_borrow_while_forcing(inout count: Count) {
+        let _ = observe(inout count, in count);
+    }
+
+    fn observe(inout forced: Count, in seen: Count) -> u64 {
+        match forced {
+            Count::Done => 0,
+            Count::Next(n, _) => n,
+        }
+    }
+}

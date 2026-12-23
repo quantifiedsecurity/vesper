@@ -9,6 +9,7 @@
 // `Debug` text, so each is mapped back to the type id whose `debug_type`
 // spells it.
 
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, grow_ids, id_at, set_id};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::debug_type;
@@ -85,26 +86,21 @@ fn span_key(start: u64, end: u64, inout rows.{wide}: Rows) -> u64 {
 // The debug text of every type id -> the first id that spells it.
 struct DebugMap {
     texts: Names,
-    ids: ChunkSeq[u32],
+    ids: IdSlots,
 }
 
 fn debug_map(in ctx: Ctx) -> DebugMap {
     let mut texts = names_new();
-    let mut ids = ChunkSeq::new[u32]();
+    let mut ids = empty_ids(0);
     let n = ctx.types.nodes.len();
     for id in 0..n {
         let mut text = ChunkSeq::new[u8]();
         debug_type(in ctx.types, in ctx.names, wrapping_u32(id), inout text);
         // `Names` may hold symbols of its own: index by symbol.
         let s = widen_u64(texts.intern(in text.as_slice()));
-        loop {
-            if ids.len() > s {
-                break;
-            }
-            ids.push(NONE32);
-        }
-        if u32_at(in ids, s) == NONE32 {
-            let ok = ids.try_set(s, wrapping_u32(id));
+        grow_ids(inout ids, s +% 1);
+        if id_at(in ids, s).is_none() {
+            set_id(inout ids, s, wrapping_u32(id));
         }
     }
     DebugMap { texts, ids }
@@ -153,19 +149,19 @@ pub fn read_rows(in ctx: Ctx, in text: ChunkSeq[u8]) -> Rows {
                 spelled.push(byte_at(in text.as_slice(), i));
             }
             let sym = map.texts.lookup(in spelled.as_slice());
-            let id = if sym == NONE32 {
-                NONE32
+            let found = if sym == NONE32 {
+                Option::None
             } else {
-                match map.ids.try_get(widen_u64(sym)) {
-                    Option::Some(v) => v,
-                    Option::None => NONE32,
-                }
+                id_at(in map.ids, widen_u64(sym))
             };
-            if id == NONE32 {
-                rows.unknown = rows.unknown +% 1;
-            } else {
-                rows.t_keys.push(key);
-                rows.t_types.push(id);
+            match found {
+                Option::Some(id) => {
+                    rows.t_keys.push(key);
+                    rows.t_types.push(id);
+                },
+                Option::None => {
+                    rows.unknown = rows.unknown +% 1;
+                },
             }
         } else if tag == TAG_PARTIAL || tag == TAG_OVERFLOW {
             let s = number(in text, inout at);

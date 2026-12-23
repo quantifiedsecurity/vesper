@@ -1,6 +1,18 @@
 // Replays data/isolation.golden against @vesper/isolation: every scenario runs and must give the
 // value on its line (see Loom.toml).
 use @vesper/isolation::{
+    ARCH,
+    c_close,
+    c_getpid,
+    c_kill,
+    exit_now,
+    int_outcome,
+    pipe2,
+    poke,
+    usleep,
+    write_word,
+};
+use @vesper/isolation::{
     CallError,
     ChildExit,
     Contained,
@@ -11,10 +23,8 @@ use @vesper/isolation::{
     Reporter,
     Revoke,
     Rights,
-    all_granted,
-    monotonic_nanos,
-    revoked,
     add_region,
+    all_granted,
     contain,
     copy_out,
     decode_reply,
@@ -22,6 +32,7 @@ use @vesper/isolation::{
     domain_key_raw,
     domain_new,
     domain_rights,
+    monotonic_nanos,
     probe,
     protected_call,
     read_register,
@@ -30,6 +41,7 @@ use @vesper/isolation::{
     region_read,
     region_write,
     revoke_now,
+    revoked,
     rights,
     run_child,
     send,
@@ -78,69 +90,69 @@ fn golden() -> Str {
     include_str("data/isolation.golden")
 }
 
-fn pid() -> u64 eff [Ffi[Isolation]] {
-    widen_u64(wrapping_u32(Isolation::getpid()))
+fn pid() -> u64 eff [Ffi[isolation_sys]] {
+    widen_u64(wrapping_u32(c_getpid()))
 }
 
-fn forever() -> i32 eff [Ffi[Isolation]] {
-    Isolation::usleep(SLEEP_FOREVER_MICROS)
+fn forever() -> i32 eff [Ffi[isolation_sys]] {
+    usleep(SLEEP_FOREVER_MICROS)
 }
 
 // --- the children's work ---
 
 fn child_pid(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     send(r, PID_BYTES);
     send(r, pid());
 }
 
 fn child_short_frame(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     send(r, 1);
 }
 
 fn child_abort(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     send(r, 0);
-    let _ = Isolation::kill(Isolation::getpid(), SIGABRT);
+    let _ = c_kill(c_getpid(), SIGABRT);
 }
 
 fn child_spin(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     send(r, 1);
     loop {
-        let _ = Isolation::getpid();
+        let _ = c_getpid();
     }
 }
 
 fn child_close_report(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let _ = Isolation::close(r.fd);
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let _ = c_close(r.fd);
     let _ = forever();
 }
 
 fn child_builtin_fault(r: Reporter, in at: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let empty = ChunkSeq::new[u64]();
     send(r, empty[at]);
 }
 
 fn child_exit_seven(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
-    Isolation::_exit(UNEXPECTED_EXIT);
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
+    exit_now(UNEXPECTED_EXIT);
 }
 
 fn child_cut_report(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let word: u64 = 1;
-    let _ = Isolation::write_word(r.fd, in word, 3);
+    let _ = write_word(r.fd, in word, 3);
 }
 
 fn child_segv(r: Reporter, in unused: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     send(r, 1);
     let one: u64 = 1;
-    let _ = Isolation::poke(BAD_ADDRESS, in one, POKE_BYTES);
+    let _ = poke(BAD_ADDRESS, in one, POKE_BYTES);
     send(r, 2);
 }
 
@@ -154,21 +166,21 @@ fn pattern(count: u64) -> ChunkSeq[u8] {
 
 // A frame of `count` bytes sent with the child's own limit (`SENDER_LIMIT`).
 fn child_frame(r: Reporter, in count: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let bytes = pattern(count);
     send_frame(r, in bytes.as_slice(), SENDER_LIMIT);
 }
 
 // A frame of `count` bytes sent under the same limit the parent decodes with.
 fn child_limited_frame(r: Reporter, in count: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let bytes = pattern(count);
     send_frame(r, in bytes.as_slice(), FRAME_LIMIT);
 }
 
 fn child_probe_descriptor(r: Reporter, in parent_fd: u64)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let closed = Isolation::close(wrapping_i32(parent_fd));
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let closed = c_close(wrapping_i32(parent_fd));
     send(r, if closed < 0 { 1 } else { 0 });
 }
 
@@ -195,7 +207,7 @@ fn is_invalid(r: Result[ChunkSeq[u8], CallError]) -> bool {
     }
 }
 
-fn scenario_pid() -> u64 eff [Ffi[Isolation]] {
+fn scenario_pid() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 0_u64, child_pid) {
         Result::Ok(c) => match decode_reply(in c, FRAME_LIMIT) {
             Result::Ok(bytes) => {
@@ -212,7 +224,7 @@ fn scenario_pid() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_short_frame() -> u64 eff [Ffi[Isolation]] {
+fn scenario_short_frame() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 0_u64, child_short_frame) {
         Result::Ok(c) => if is_invalid(decode_reply(in c, FRAME_LIMIT)) {
             1
@@ -223,7 +235,7 @@ fn scenario_short_frame() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_abort() -> u64 eff [Ffi[Isolation]] {
+fn scenario_abort() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 0_u64, child_abort) {
         Result::Ok(c) => match decode_reply(in c, FRAME_LIMIT) {
             Result::Err(CallError::CallExit(ChildExit::ChildSignaled(sig))) =>
@@ -234,7 +246,7 @@ fn scenario_abort() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_timeout() -> u64 eff [Ffi[Isolation]] {
+fn scenario_timeout() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(SHORT_TIMEOUT_MS, in 0_u64, child_spin) {
         Result::Ok(c) => match c.exit {
             ChildExit::ChildTimedOut => wrapping_add(1, wrapping_mul(10, c.messages.len())),
@@ -244,7 +256,7 @@ fn scenario_timeout() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_early_eof() -> u64 eff [Ffi[Isolation]] {
+fn scenario_early_eof() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(SHORT_TIMEOUT_MS, in 0_u64, child_close_report) {
         Result::Ok(c) => match c.exit {
             ChildExit::ChildTimedOut => 1,
@@ -254,7 +266,7 @@ fn scenario_early_eof() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_builtin_fault() -> u64 eff [Ffi[Isolation]] {
+fn scenario_builtin_fault() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 3_u64, child_builtin_fault) {
         Result::Ok(c) => match c.exit {
             ChildExit::ChildPanicked => 1,
@@ -264,7 +276,7 @@ fn scenario_builtin_fault() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_exit_code() -> u64 eff [Ffi[Isolation]] {
+fn scenario_exit_code() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 0_u64, child_exit_seven) {
         Result::Ok(c) => match c.exit {
             ChildExit::ChildExited(code) => widen_u64(wrapping_u32(code)),
@@ -274,14 +286,14 @@ fn scenario_exit_code() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_truncated_report() -> u64 eff [Ffi[Isolation]] {
+fn scenario_truncated_report() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 0_u64, child_cut_report) {
         Result::Err(DomainError::OsFailure(_, errno)) => widen_u64(errno),
         _ => 0,
     }
 }
 
-fn scenario_segv() -> u64 eff [Ffi[Isolation]] {
+fn scenario_segv() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in 0_u64, child_segv) {
         Result::Ok(c) => match c.exit {
             ChildExit::ChildFault(f) => {
@@ -299,7 +311,7 @@ fn scenario_segv() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_oversize_frame() -> u64 eff [Ffi[Isolation]] {
+fn scenario_oversize_frame() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in wrapping_add(FRAME_LIMIT, 1), child_frame) {
         Result::Ok(c) => if is_invalid(decode_reply(in c, FRAME_LIMIT)) {
             1
@@ -310,7 +322,7 @@ fn scenario_oversize_frame() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_limited_frame() -> u64 eff [Ffi[Isolation]] {
+fn scenario_limited_frame() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in wrapping_add(FRAME_LIMIT, 1), child_limited_frame) {
         Result::Ok(c) =>
             if c.messages.len() == 1 && word_of(in c, 0) == wrapping_add(FRAME_LIMIT, 1)
@@ -323,7 +335,7 @@ fn scenario_limited_frame() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_exact_frame() -> u64 eff [Ffi[Isolation]] {
+fn scenario_exact_frame() -> u64 eff [Ffi[isolation_sys]] {
     match run_child(TIMEOUT_MS, in FRAME_LIMIT, child_frame) {
         Result::Ok(c) => match decode_reply(in c, FRAME_LIMIT) {
             Result::Ok(bytes) => bytes_sum(in bytes),
@@ -333,7 +345,7 @@ fn scenario_exact_frame() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_many_children() -> u64 eff [Ffi[Isolation]] {
+fn scenario_many_children() -> u64 eff [Ffi[isolation_sys]] {
     let mut returned: u64 = 0;
     for _i in 0..CHILDREN {
         match run_child(TIMEOUT_MS, in 0_u64, child_pid) {
@@ -349,12 +361,12 @@ fn scenario_many_children() -> u64 eff [Ffi[Isolation]] {
     returned
 }
 
-fn scenario_descriptors() -> u64 eff [Ffi[Isolation]] {
+fn scenario_descriptors() -> u64 eff [Ffi[isolation_sys]] {
     // Two pipes, so the descriptor probed is above the child's report descriptor.
     let mut first: u64 = 0;
     let mut second: u64 = 0;
-    let (made_first, _e1) = Isolation::pipe2(inout first, 0);
-    let (made_second, _e2) = Isolation::pipe2(inout second, 0);
+    let (made_first, _e1) = int_outcome(pipe2(inout first, 0));
+    let (made_second, _e2) = int_outcome(pipe2(inout second, 0));
     if made_first != 0 || made_second != 0 {
         return 0;
     }
@@ -367,16 +379,16 @@ fn scenario_descriptors() -> u64 eff [Ffi[Isolation]] {
         Result::Ok(c) => word_of(in c, 0),
         Result::Err(_) => 0,
     };
-    let _ = Isolation::close(wrapping_i32(first & 4294967295));
-    let _ = Isolation::close(wrapping_i32(bit_shr(first, 32)));
-    let _ = Isolation::close(probe_fd);
-    let _ = Isolation::close(wrapping_i32(bit_shr(second, 32)));
+    let _ = c_close(wrapping_i32(first & 4294967295));
+    let _ = c_close(wrapping_i32(bit_shr(first, 32)));
+    let _ = c_close(probe_fd);
+    let _ = c_close(wrapping_i32(bit_shr(second, 32)));
     result
 }
 
 // --- scenarios 20 to 25: domains and faults under protection keys ---
 
-fn available() -> bool eff [Ffi[Isolation]] {
+fn available() -> bool eff [Ffi[isolation_sys]] {
     match probe() {
         Result::Ok(_) => true,
         Result::Err(_) => false,
@@ -385,7 +397,7 @@ fn available() -> bool eff [Ffi[Isolation]] {
 
 fn noop(r: Reporter, in unused: u64) eff [Fail[RuntimeError], Fail[ArithOverflow]] {}
 
-fn scenario_unavailable() -> u64 eff [Ffi[Isolation]] {
+fn scenario_unavailable() -> u64 eff [Ffi[isolation_sys]] {
     if available() {
         return 1;
     }
@@ -404,12 +416,12 @@ fn scenario_unavailable() -> u64 eff [Ffi[Isolation]] {
 }
 
 // The rights this thread has to `key`: 1 for read, 2 for write.
-fn rights_now(in key: u64) -> u64 eff [Ffi[Isolation]] {
+fn rights_now(in key: u64) -> u64 eff [Ffi[isolation_sys]] {
     let now = rights(read_register(), wrapping_i32(key));
     wrapping_add(if now.read { 1 } else { 0 }, if now.write { 2 } else { 0 })
 }
 
-fn read_byte(in at: u64) -> u8 eff [Ffi[Isolation]] {
+fn read_byte(in at: u64) -> u8 eff [Ffi[isolation_sys]] {
     let mut one = ChunkSeq::new[u8]();
     one.push(0);
     copy_out(at, inout one.as_slice_mut());
@@ -423,7 +435,7 @@ fn some_id(r: Result[RegionId, DomainError]) -> RegionId {
     }
 }
 
-fn scenario_rights() -> u64 eff [Ffi[Isolation]] {
+fn scenario_rights() -> u64 eff [Ffi[isolation_sys]] {
     match domain_new() {
         Result::Err(_) => SKIPPED,
         Result::Ok(d) => {
@@ -480,7 +492,7 @@ fn scenario_rights() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_bounds() -> u64 eff [Ffi[Isolation]] {
+fn scenario_bounds() -> u64 eff [Ffi[isolation_sys]] {
     match domain_new() {
         Result::Err(_) => SKIPPED,
         Result::Ok(a) => match domain_new() {
@@ -558,26 +570,26 @@ fn scenario_bounds() -> u64 eff [Ffi[Isolation]] {
 
 // The work of a child that is write-protected and then writes where foreign code would.
 fn child_stray_write(r: Reporter, in c: Region)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     send(r, 1);
     match revoke_now(c.key, Revoke::RevokeWrite) {
         Option::None => {
-            Isolation::_exit(101);
+            exit_now(101);
         },
         Option::Some(_) => {},
     }
     let _ = read_byte(c.base);
     send(r, 2);
     let stray: u64 = 170;
-    let _ = Isolation::poke(wrapping_add(c.base, STRAY_OFFSET), in stray, 1);
+    let _ = poke(wrapping_add(c.base, STRAY_OFFSET), in stray, 1);
     send(r, 3);
 }
 
 fn child_read_revoked(r: Reporter, in c: Region)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     match revoke_now(c.key, Revoke::RevokeAccess) {
         Option::None => {
-            Isolation::_exit(101);
+            exit_now(101);
         },
         Option::Some(_) => {},
     }
@@ -586,13 +598,13 @@ fn child_read_revoked(r: Reporter, in c: Region)
 }
 
 fn child_plain_write(r: Reporter, in c: Region)
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let five: u64 = 5;
-    let _ = Isolation::poke(c.base, in five, 1);
+    let _ = poke(c.base, in five, 1);
     send(r, 7);
 }
 
-fn scenario_stray_write() -> u64 eff [Ffi[Isolation]] {
+fn scenario_stray_write() -> u64 eff [Ffi[isolation_sys]] {
     match domain_new() {
         Result::Err(_) => SKIPPED,
         Result::Ok(d) => {
@@ -642,7 +654,7 @@ fn is_pk_fault(c: Contained) -> bool {
     }
 }
 
-fn scenario_read_revoked() -> u64 eff [Ffi[Isolation]] {
+fn scenario_read_revoked() -> u64 eff [Ffi[isolation_sys]] {
     match domain_new() {
         Result::Err(_) => SKIPPED,
         Result::Ok(d) => {
@@ -697,7 +709,7 @@ fn scenario_read_revoked() -> u64 eff [Ffi[Isolation]] {
 
 // A legacy call that only reads the protected region and answers with a byte of it.
 fn legacy_read(in base: u64) -> ChunkSeq[u8]
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut reply = ChunkSeq::new[u8]();
     reply.push(read_byte(base));
     reply.push(2);
@@ -706,13 +718,13 @@ fn legacy_read(in base: u64) -> ChunkSeq[u8]
 
 // A legacy call with a stray write into the protected region.
 fn legacy_stray(in base: u64) -> ChunkSeq[u8]
-    eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     let stray: u64 = 1;
-    let _ = Isolation::poke(base, in stray, 1);
+    let _ = poke(base, in stray, 1);
     pattern(1)
 }
 
-fn scenario_protected_call() -> u64 eff [Ffi[Isolation]] {
+fn scenario_protected_call() -> u64 eff [Ffi[isolation_sys]] {
     match domain_new() {
         Result::Err(_) => SKIPPED,
         Result::Ok(d) => {
@@ -843,17 +855,17 @@ fn check_a_fully_granted_register_grants_everything() -> bool {
     full(rights(granted, KEY)) && full(rights(granted, OTHER_KEY))
 }
 
-fn check_revoking_write_keeps_read() -> bool eff [Ffi[Isolation]] {
+fn check_revoking_write_keeps_read() -> bool eff [Ffi[isolation_sys]] {
     let value = revoked(all_granted(), KEY, Revoke::RevokeWrite);
     let r = rights(value, KEY);
-    let exact = Isolation::ARCH != ARCH_X86_64 || value == PKRU_WRITE_OFF_KEY_1;
+    let exact = ARCH != ARCH_X86_64 || value == PKRU_WRITE_OFF_KEY_1;
     exact && r.read && !r.write && full(rights(value, OTHER_KEY))
 }
 
-fn check_revoking_access_removes_both() -> bool eff [Ffi[Isolation]] {
+fn check_revoking_access_removes_both() -> bool eff [Ffi[isolation_sys]] {
     let value = revoked(all_granted(), KEY, Revoke::RevokeAccess);
     let r = rights(value, KEY);
-    let exact = Isolation::ARCH != ARCH_X86_64 || value == PKRU_ACCESS_OFF_KEY_1;
+    let exact = ARCH != ARCH_X86_64 || value == PKRU_ACCESS_OFF_KEY_1;
     exact && !r.read && !r.write && full(rights(value, OTHER_KEY))
 }
 
@@ -865,7 +877,7 @@ fn check_a_revocation_keeps_the_other_keys_bits() -> bool {
     !a.read && !a.write && b.read && !b.write
 }
 
-fn check_the_clock_is_monotonic_and_set() -> bool eff [Ffi[Isolation]] {
+fn check_the_clock_is_monotonic_and_set() -> bool eff [Ffi[isolation_sys]] {
     let a = monotonic_nanos();
     let b = monotonic_nanos();
     a > 0 && b >= a
@@ -884,7 +896,7 @@ fn scenario_reply_decoding() -> u64 {
     }
 }
 
-fn scenario_rights_arithmetic() -> u64 eff [Ffi[Isolation]] {
+fn scenario_rights_arithmetic() -> u64 eff [Ffi[isolation_sys]] {
     if check_a_fully_granted_register_grants_everything()
         && check_revoking_write_keeps_read()
         && check_revoking_access_removes_both()
@@ -896,7 +908,7 @@ fn scenario_rights_arithmetic() -> u64 eff [Ffi[Isolation]] {
     }
 }
 
-fn scenario_clock() -> u64 eff [Ffi[Isolation]] {
+fn scenario_clock() -> u64 eff [Ffi[isolation_sys]] {
     if check_the_clock_is_monotonic_and_set() {
         1
     } else {
@@ -906,7 +918,7 @@ fn scenario_clock() -> u64 eff [Ffi[Isolation]] {
 
 // --- the golden ---
 
-fn scenario(n: u64) -> u64 eff [Ffi[Isolation]] {
+fn scenario(n: u64) -> u64 eff [Ffi[isolation_sys]] {
     if n == 1 {
         return scenario_pid();
     }
@@ -1010,7 +1022,7 @@ fn line_end(in text: Slice[u8], at: u64) -> u64 {
 }
 
 // Run every scenario of the golden: how many gave another value than its line says.
-fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[Isolation]] {
+fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[isolation_sys]] {
     let mut wrong: u64 = 0;
     let mut rows: u64 = 0;
     let mut at: u64 = 0;
@@ -1034,7 +1046,7 @@ fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[Isolation]] {
     (wrong, rows)
 }
 
-pub fn main() -> u64 eff [Ffi[Isolation]] {
+pub fn main() -> u64 eff [Ffi[isolation_sys]] {
     let text = golden().as_bytes();
     let (wrong, rows) = mismatches(in text);
     if rows < LEAST_SCENARIOS {

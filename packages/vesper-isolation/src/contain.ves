@@ -2,8 +2,42 @@
 // `Reporter`, `protected_call` and `decode_reply`). Linux only. The child reports little-endian
 // `u64` words on a pipe that it holds as descriptor 3; a SIGSEGV or SIGBUS handler writes a
 // four-word fault record there and leaves with `_exit`.
+use super::{int_outcome, word_outcome};
 use self::domain::{Domain, domain_key_raw, probe, revoke_now};
 use self::hw::monotonic_nanos;
+use self::sys::isolation_sys::{
+    EINTR,
+    EPROTO,
+    O_CLOEXEC,
+    POLLIN,
+    SA_FLAGS_AT,
+    SA_FLAGS_BYTES,
+    SA_SIGINFO,
+    SIGACTION_BYTES,
+    SIGBUS,
+    SIGKILL,
+    SIGSEGV,
+    SI_ADDR_AT,
+    SI_CODE_AT,
+    WNOHANG,
+    c_close,
+    c_kill,
+    c_signal,
+    close_range,
+    dup2,
+    exit_now,
+    fork,
+    malloc,
+    peek,
+    pipe2,
+    poke,
+    poll_one,
+    read_bytes,
+    sigaction_raw,
+    usleep,
+    waitpid,
+    write_word,
+};
 use self::types::{CallError, ChildExit, Contained, DomainError, FaultInfo, OsOperation, Revoke};
 
 // `si_code` of a protection-key fault (Linux `SEGV_PKUERR`).
@@ -56,8 +90,8 @@ pub copy struct Reporter {
 }
 
 // Send one value. Values sent before a fault are still delivered.
-pub fn send(r: Reporter, value: u64) eff [Ffi[Isolation]] {
-    let _ = Isolation::write_word(r.fd, in value, MESSAGE_BYTES);
+pub fn send(r: Reporter, value: u64) eff [Ffi[isolation_sys]] {
+    let _ = write_word(r.fd, in value, MESSAGE_BYTES);
 }
 
 fn word_at(in data: Slice[u8], at: u64, n: u64) -> u64 {
@@ -71,7 +105,7 @@ fn word_at(in data: Slice[u8], at: u64, n: u64) -> u64 {
 
 // Write the final length-prefixed frame. An oversized frame sends only its length, so the
 // receiver can reject it without allocating.
-pub fn send_frame(r: Reporter, in data: Slice[u8], max_bytes: u64) eff [Ffi[Isolation]] {
+pub fn send_frame(r: Reporter, in data: Slice[u8], max_bytes: u64) eff [Ffi[isolation_sys]] {
     let len = data.len();
     send(r, len);
     if len > max_bytes {
@@ -94,54 +128,54 @@ pub fn send_frame(r: Reporter, in data: Slice[u8], max_bytes: u64) eff [Ffi[Isol
 }
 
 // The SIGSEGV and SIGBUS handler: async-signal-safe calls only (`memcpy`, `write`, `_exit`).
-fn on_fault(sig: i32, info: u64, _ctx: u64) eff [Ffi[Isolation]] {
+fn on_fault(sig: i32, info: u64, _ctx: u64) eff [Ffi[isolation_sys]] {
     let mut code_word: u64 = 0;
-    let _ = Isolation::peek(inout code_word, info +% Isolation::SI_CODE_AT, MESSAGE_BYTES);
+    let _ = peek(inout code_word, info +% SI_CODE_AT, MESSAGE_BYTES);
     let code = code_word & LOW_32_BITS;
     let mut address: u64 = 0;
-    let _ = Isolation::peek(inout address, info +% Isolation::SI_ADDR_AT, MESSAGE_BYTES);
+    let _ = peek(inout address, info +% SI_ADDR_AT, MESSAGE_BYTES);
     let signal = widen_u64(wrapping_u32(sig));
     let r = Reporter { fd: REPORT_FD };
     send(r, FAULT_TAG);
     send(r, signal);
     send(r, code);
     send(r, address);
-    Isolation::_exit(FAULT_EXIT);
+    exit_now(FAULT_EXIT);
 }
 
 // Install `on_fault` for `sig` with `SA_SIGINFO`, so the handler receives the `siginfo_t`.
-fn install(sig: i32) -> bool eff [Ffi[Isolation]] {
-    if Isolation::signal(sig, on_fault) == SIG_ERR {
+fn install(sig: i32) -> bool eff [Ffi[isolation_sys]] {
+    if c_signal(sig, on_fault) == SIG_ERR {
         return false;
     }
-    let act = Isolation::malloc(Isolation::SIGACTION_BYTES);
-    let (got, _e) = Isolation::sigaction_raw(sig, 0, act);
+    let act = malloc(SIGACTION_BYTES);
+    let (got, _e) = int_outcome(sigaction_raw(sig, 0, act));
     if got != 0 {
         return false;
     }
     let mut flags: u64 = 0;
-    let _ = Isolation::peek(inout flags, act +% Isolation::SA_FLAGS_AT, Isolation::SA_FLAGS_BYTES);
-    let with_info = (flags & (LOW_32_BITS ^ Isolation::SA_SIGINFO)) | Isolation::SA_SIGINFO;
-    let _ = Isolation::poke(act +% Isolation::SA_FLAGS_AT, in with_info, Isolation::SA_FLAGS_BYTES);
-    let (set, _e2) = Isolation::sigaction_raw(sig, act, 0);
+    let _ = peek(inout flags, act +% SA_FLAGS_AT, SA_FLAGS_BYTES);
+    let with_info = (flags & (LOW_32_BITS ^ SA_SIGINFO)) | SA_SIGINFO;
+    let _ = poke(act +% SA_FLAGS_AT, in with_info, SA_FLAGS_BYTES);
+    let (set, _e2) = int_outcome(sigaction_raw(sig, act, 0));
     set == 0
 }
 
-pub fn install_handlers() -> bool eff [Ffi[Isolation]] {
-    install(Isolation::SIGSEGV) && install(Isolation::SIGBUS)
+pub fn install_handlers() -> bool eff [Ffi[isolation_sys]] {
+    install(SIGSEGV) && install(SIGBUS)
 }
 
 // The child half's setup: keep only stdio and the report pipe and install the fault handlers.
 // The exit status of a child that cannot, else `None`.
-fn child_setup(read_fd: i32, write_fd: i32) -> Option[i32] eff [Ffi[Isolation]] {
-    let _ = Isolation::close(read_fd);
-    if write_fd != REPORT_FD && Isolation::dup2(write_fd, REPORT_FD) < 0 {
+fn child_setup(read_fd: i32, write_fd: i32) -> Option[i32] eff [Ffi[isolation_sys]] {
+    let _ = c_close(read_fd);
+    if write_fd != REPORT_FD && dup2(write_fd, REPORT_FD) < 0 {
         return Option::Some(CHILD_SETUP_EXIT);
     }
-    if Isolation::close_range(FIRST_UNUSED_FD, ALL_FDS_END, 0) != 0 {
+    if close_range(FIRST_UNUSED_FD, ALL_FDS_END, 0) != 0 {
         return Option::Some(CHILD_SETUP_EXIT);
     }
-    if !install(Isolation::SIGSEGV) || !install(Isolation::SIGBUS) {
+    if !install(SIGSEGV) || !install(SIGBUS) {
         return Option::Some(CHILD_SETUP_EXIT);
     }
     Option::None
@@ -153,8 +187,8 @@ fn child[C: mod copy](
     read_fd: i32,
     write_fd: i32,
     in ctx: C,
-    body: fn(Reporter, in C) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
-) -> i32 eff [Ffi[Isolation]] {
+    body: fn(Reporter, in C) eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]],
+) -> i32 eff [Ffi[isolation_sys]] {
     if let Option::Some(status) = child_setup(read_fd, write_fd) {
         return status;
     }
@@ -190,7 +224,7 @@ fn signaled(status: u64) -> bool {
     low != 0 && low != STATUS_STOPPED
 }
 
-fn left_nanos(started: u64, timeout_nanos: u64) -> u64 eff [Ffi[Isolation]] {
+fn left_nanos(started: u64, timeout_nanos: u64) -> u64 eff [Ffi[isolation_sys]] {
     let spent = monotonic_nanos() -% started;
     if spent >= timeout_nanos {
         return 0;
@@ -210,7 +244,7 @@ fn clamp_millis(nanos: u64) -> i32 {
 }
 
 fn read_report(read_fd: i32, started: u64, timeout_nanos: u64) -> (ChunkSeq[u8], bool)
-    eff [Ffi[Isolation]] {
+    eff [Ffi[isolation_sys]] {
     let mut bytes = ChunkSeq::new[u8]();
     let mut chunk = ChunkSeq::with_capacity[u8](READ_CHUNK_BYTES);
     chunk.resize(READ_CHUNK_BYTES, 0);
@@ -221,11 +255,10 @@ fn read_report(read_fd: i32, started: u64, timeout_nanos: u64) -> (ChunkSeq[u8],
             timed_out = true;
             break;
         }
-        let mut pollfd = widen_u64(wrapping_u32(read_fd))
-            | bit_shl(Isolation::POLLIN, POLLFD_EVENTS_SHIFT);
-        let (ready, e3) = Isolation::poll_one(inout pollfd, 1, clamp_millis(left));
+        let mut pollfd = widen_u64(wrapping_u32(read_fd)) | bit_shl(POLLIN, POLLFD_EVENTS_SHIFT);
+        let (ready, e3) = int_outcome(poll_one(inout pollfd, 1, clamp_millis(left)));
         if ready < 0 {
-            if e3 == Isolation::EINTR {
+            if e3 == EINTR {
                 continue;
             }
             break;
@@ -233,12 +266,12 @@ fn read_report(read_fd: i32, started: u64, timeout_nanos: u64) -> (ChunkSeq[u8],
         if ready == 0 {
             continue;
         }
-        let (n, e4) = Isolation::read_bytes(read_fd, inout chunk[0..READ_CHUNK_BYTES]);
+        let (n, e4) = word_outcome(read_bytes(read_fd, inout chunk[0..READ_CHUNK_BYTES]));
         if n > 0 {
             for i in 0..wrapping_u64(n) {
                 bytes.push(chunk.try_get(i).unwrap_or(0));
             }
-        } else if n == 0 || e4 != Isolation::EINTR {
+        } else if n == 0 || e4 != EINTR {
             break;
         }
     }
@@ -255,18 +288,18 @@ copy struct Spawned {
 }
 
 // The report pipe and the fork.
-fn spawn() -> Result[Spawned, DomainError] eff [Ffi[Isolation]] {
+fn spawn() -> Result[Spawned, DomainError] eff [Ffi[isolation_sys]] {
     let mut fds: u64 = 0;
-    let (made, e1) = Isolation::pipe2(inout fds, Isolation::O_CLOEXEC);
+    let (made, e1) = int_outcome(pipe2(inout fds, O_CLOEXEC));
     if made != 0 {
         return Result::Err[Spawned, DomainError](os_failure(OsOperation::Pipe2, e1));
     }
     let read_fd = wrapping_i32(fds & LOW_32_BITS);
     let write_fd = wrapping_i32(bit_shr(fds, POLLFD_EVENTS_SHIFT));
-    let (pid, e2) = Isolation::fork();
+    let (pid, e2) = int_outcome(fork());
     if pid < 0 {
-        let _ = Isolation::close(read_fd);
-        let _ = Isolation::close(write_fd);
+        let _ = c_close(read_fd);
+        let _ = c_close(write_fd);
         return Result::Err[Spawned, DomainError](os_failure(OsOperation::Fork, e2));
     }
     Result::Ok[Spawned, DomainError](Spawned { pid, read_fd, write_fd })
@@ -274,27 +307,27 @@ fn spawn() -> Result[Spawned, DomainError] eff [Ffi[Isolation]] {
 
 // The parent half: collect the child's report within `timeout_ms` and reap it.
 fn collect(timeout_ms: u64, spawned: Spawned) -> Result[Contained, DomainError]
-    eff [Ffi[Isolation]] {
+    eff [Ffi[isolation_sys]] {
     let pid = spawned.pid;
     let read_fd = spawned.read_fd;
     let write_fd = spawned.write_fd;
-    let _ = Isolation::close(write_fd);
+    let _ = c_close(write_fd);
     let timeout_nanos = timeout_ms *% NANOS_PER_MILLI;
     let started = monotonic_nanos();
     let (bytes, expired) = read_report(read_fd, started, timeout_nanos);
     let mut timed_out = expired;
-    let _ = Isolation::close(read_fd);
+    let _ = c_close(read_fd);
     let mut status: i32 = 0;
     loop {
         if timed_out {
-            let _ = Isolation::kill(pid, Isolation::SIGKILL);
+            let _ = c_kill(pid, SIGKILL);
         }
-        let flags = if timed_out { 0 } else { Isolation::WNOHANG };
-        let (reaped, e5) = Isolation::waitpid(pid, inout status, flags);
+        let flags = if timed_out { 0 } else { WNOHANG };
+        let (reaped, e5) = int_outcome(waitpid(pid, inout status, flags));
         if reaped == pid {
             break;
         }
-        if reaped < 0 && e5 != Isolation::EINTR {
+        if reaped < 0 && e5 != EINTR {
             return Result::Err[Contained, DomainError](os_failure(OsOperation::Waitpid, e5));
         }
         // A premature close or a read error must not disable the deadline.
@@ -307,14 +340,14 @@ fn collect(timeout_ms: u64, spawned: Spawned) -> Result[Contained, DomainError]
             } else {
                 widen_u64(REAP_INTERVAL_MICROS)
             };
-            let _ = Isolation::usleep(wrapping_u32(nap));
+            let _ = usleep(wrapping_u32(nap));
         }
     }
     let st = widen_u64(wrapping_u32(status));
     let blen = bytes.len();
     if blen % MESSAGE_BYTES != 0 && exited(st) && exit_code(st) == 0 && !timed_out {
         return Result::Err[Contained, DomainError](
-            os_failure(OsOperation::TruncatedReport, Isolation::EPROTO),
+            os_failure(OsOperation::TruncatedReport, EPROTO),
         );
     }
     let count = blen / MESSAGE_BYTES;
@@ -380,14 +413,14 @@ fn collect(timeout_ms: u64, spawned: Spawned) -> Result[Contained, DomainError]
 pub fn run_child[C: mod copy](
     timeout_ms: u64,
     in ctx: C,
-    body: fn(Reporter, in C) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
-) -> Result[Contained, DomainError] eff [Ffi[Isolation]] {
+    body: fn(Reporter, in C) eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]],
+) -> Result[Contained, DomainError] eff [Ffi[isolation_sys]] {
     match spawn() {
         Result::Err(e) => Result::Err[Contained, DomainError](e),
         Result::Ok(spawned) => {
             if spawned.pid == 0 {
                 let rc = child(spawned.read_fd, spawned.write_fd, in ctx, body);
-                Isolation::_exit(rc);
+                exit_now(rc);
                 return Result::Err[Contained, DomainError](os_failure(OsOperation::Fork, 0));
             }
             collect(timeout_ms, spawned)
@@ -404,8 +437,8 @@ pub fn run_child[C: mod copy](
 pub fn contain[C: mod copy](
     timeout_ms: u64,
     in ctx: C,
-    body: fn(Reporter, in C) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]],
-) -> Result[Contained, DomainError] eff [Ffi[Isolation]] {
+    body: fn(Reporter, in C) eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]],
+) -> Result[Contained, DomainError] eff [Ffi[isolation_sys]] {
     match probe() {
         Result::Err(reason) =>
             Result::Err[Contained, DomainError](DomainError::Unavailable(reason)),
@@ -427,11 +460,11 @@ fn protected_child(
     write_fd: i32,
     in g: Guarded,
     legacy: copy fn(in u64) -> ChunkSeq[u8] eff [
-        Ffi[Isolation],
+        Ffi[isolation_sys],
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
-) -> i32 eff [Ffi[Isolation]] {
+) -> i32 eff [Ffi[isolation_sys]] {
     if let Option::Some(status) = child_setup(read_fd, write_fd) {
         return status;
     }
@@ -442,7 +475,7 @@ fn protected_child(
                 Option::None => {
                     // The hardware did not apply the restriction: report a panic instead of
                     // running the call.
-                    Isolation::_exit(PANIC_EXIT);
+                    exit_now(PANIC_EXIT);
                 },
                 Option::Some(_) => {},
             }
@@ -508,11 +541,11 @@ pub fn protected_call(
     max_bytes: u64,
     ctx: u64,
     legacy: copy fn(in u64) -> ChunkSeq[u8] eff [
-        Ffi[Isolation],
+        Ffi[isolation_sys],
         Fail[RuntimeError],
         Fail[ArithOverflow]
     ],
-) -> Result[ChunkSeq[u8], CallError] eff [Ffi[Isolation]] {
+) -> Result[ChunkSeq[u8], CallError] eff [Ffi[isolation_sys]] {
     let guarded = Guarded { key: domain_key_raw(in d), max_bytes, ctx };
     if let Result::Err(reason) = probe() {
         return Result::Err[ChunkSeq[u8], CallError](
@@ -524,7 +557,7 @@ pub fn protected_call(
         Result::Ok(spawned) => {
             if spawned.pid == 0 {
                 let rc = protected_child(spawned.read_fd, spawned.write_fd, in guarded, legacy);
-                Isolation::_exit(rc);
+                exit_now(rc);
                 return Result::Err[ChunkSeq[u8], CallError](
                     CallError::CallSetup(os_failure(OsOperation::Fork, 0)),
                 );

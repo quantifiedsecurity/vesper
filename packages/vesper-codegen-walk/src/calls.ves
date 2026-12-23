@@ -954,6 +954,55 @@ fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Loca
     mask
 }
 
+// The arguments of the call at operands `a` of graph `f` that read a value
+// from a struct field, as a mask. One of `fn` type is a record's address,
+// which an inlined callee takes as it takes a bound function.
+fn field_args(in names: Names, in p: Program, f: FnRow, a: u64) -> u64 {
+    let mut mask: u64 = 0;
+    for j in 0..p.op(inc(a)) {
+        let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
+        if j < BOUND_BITS && field_value(in names, in p, f, p.op(inc(at))) {
+            mask = mask | wrapping_shl_u64(1, n32(j));
+        }
+    }
+    mask
+}
+
+// Whether value `v` of graph `f` is read from a struct field, directly or
+// through a local bound once to such a read.
+fn field_value(in names: Names, in p: Program, f: FnRow, v: u64) -> bool {
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if widen_u64(inst.dest) != v {
+                continue;
+            }
+            if inst.op == Op::Project {
+                return field_name(in names, n32(p.op(inc(inst.a))));
+            }
+            if inst.op != Op::Read {
+                return false;
+            }
+            let path_id = p.op(inc(inst.a));
+            let path = p.path(path_id);
+            if path.n != 0 {
+                return field_name(in names, p.path_name(path_id, path.n -% 1));
+            }
+            let once = bound_once(in p, f, p.op(inst.a));
+            return once != NONE64 && once != v && field_value(in names, in p, f, once);
+        }
+    }
+    false
+}
+
+// Whether `name` names a struct's field rather than a tuple's element, which
+// is its number.
+fn field_name(in names: Names, name: u32) -> bool {
+    let first = names.byte(name, 0);
+    first < ASCII_ZERO || first > ASCII_NINE
+}
+
 // `Codegen::inline_call_word`: the word of a call to a callee with an
 // `inline_fail_row`. Only a callee (a generic one at its instance, `f`) of a
 // supported result can lend whole primitive scalar locals to the nested
@@ -972,6 +1021,7 @@ fn inline_call_word(
     a: u64,
     in locals: Locals,
     bound: u64,
+    fields: u64,
     worker_loop: bool,
 ) -> u64 {
     if !specialized(inout t, in names, in wd, k, in f) {
@@ -1041,11 +1091,11 @@ fn inline_call_word(
             && widen_u64(param.pass) == PASS_IN
             && slice_type(in t, b, param.ty);
         // A function value taken `in` that the caller names statically is
-        // bound to its tag (#5717).
+        // bound to its tag (#5717); one read from a field is its record.
         let function_in = (pass == PASS_IN || pass == PASS_SINK)
             && widen_u64(param.pass) == pass
             && t.node(param.ty).kind == TyKind::Fn
-            && is_bound(bound, j);
+            && (is_bound(bound, j) || is_bound(fields, j));
         if !scalar_in
             && !worker_data
             && !handler_sink
@@ -1238,6 +1288,7 @@ fn plain_call(
     a: u64,
     target: u64,
     bound: u64,
+    fields: u64,
 ) -> u64 {
     // An indirect call of a closure literal (`target` is `CLOSURE_TARGET`
     // plus its instruction + 1) expands the closure's graph.
@@ -1354,6 +1405,7 @@ fn plain_call(
             a,
             in locals,
             bound,
+            fields,
             worker_loop,
         );
     }
@@ -1572,6 +1624,9 @@ fn value_word(
         return NO_CALLEE;
     }
     let fails = fail_only(inout t, in names, in wd, k, in f);
+    if !fails && !capability_only(in t, in names, k, info.row) {
+        return NO_CALLEE;
+    }
     let key = instance_key(inout names, in t, name, in none);
     instance_word(
         inout ls,
@@ -1897,6 +1952,7 @@ fn graph_calls(
                     inc(w(target))
                 },
                 bound,
+                field_args(in names, in p, f, inst.a),
             ));
             n = inc(n);
         }
@@ -1924,6 +1980,11 @@ fn graph_calls(
             o.push(trampoline_of(in t, inout names, in task, handed));
             continue;
         }
+        let fields = if owner < p.fn_count() {
+            field_args(in names, in p, p.function(owner), inst.a)
+        } else {
+            0
+        };
         o.push(plain_call(
             inout ls,
             inout t,
@@ -1941,6 +2002,7 @@ fn graph_calls(
             inst.a,
             nested.try_get(inc(at)).unwrap_or(NO_TARGET),
             nested.try_get(add(at, NESTED_SITE_BOUND)).unwrap_or(0),
+            fields,
         ));
     }
     // Then the callee words of the functions held as values, each after its

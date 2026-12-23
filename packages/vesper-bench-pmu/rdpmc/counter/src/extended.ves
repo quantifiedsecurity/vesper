@@ -1,6 +1,19 @@
 // Extended events can multiplex. Only the leader starts disabled and
 // neither leader nor members are pinned against the cycles group.
-use super::{owner_id, SYS_PERF_EVENT_OPEN, ARM_PERF_EVENT_OPEN};
+use @vesper/bench-pmu::{
+    PerfEventAttr,
+    int_outcome,
+    word_outcome,
+    PERF_IOC_DISABLE,
+    PERF_IOC_ENABLE,
+    PERF_IOC_FLAG_GROUP,
+    PERF_IOC_ID,
+    perf_close,
+    perf_ioctl,
+    perf_ioctl_u64,
+    perf_open_syscall,
+    perf_read,
+};
 use @vesper/bench-pmu-events::{
     GroupHeader,
     WINDOW_OK,
@@ -12,6 +25,7 @@ use @vesper/bench-pmu-events::{
     pmu_end_status,
     pmu_group_delta,
 };
+use super::{ARM_PERF_EVENT_OPEN, SYS_PERF_EVENT_OPEN, owner_id};
 
 const HARDWARE: u32 = 0;
 const CYCLES: u64 = 0;
@@ -82,21 +96,21 @@ fn attribute(event: ExtendedEncoding, leader: bool) -> PerfEventAttr {
     }
 }
 
-fn release(inout fds: ChunkSeq[i32]) eff [Ffi[PerfSys]] {
+fn release(inout fds: ChunkSeq[i32]) eff [Ffi[perf_sys]] {
     while fds.len() > 0 {
         let fd = fds.pop().unwrap_or(NO_GROUP);
-        let _ = PerfSys::close(fd);
+        let _ = perf_close(fd);
     }
 }
 
 // Borrow the owner's ID sequence and form the decoder view here.
 // This keeps the linear group out of the slice method call.
 fn sample(leader: i32, in ids: ChunkSeq[u64]) -> Result[ExtendedSample, ExtendedError]
-    eff [Ffi[PerfSys]] {
+    eff [Ffi[perf_sys]] {
     let n = HEADER_BYTES +% ids.len() *% PAIR_BYTES;
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(n, 0);
-    let (read, errno) = PerfSys::read(leader, inout buf.as_slice_mut());
+    let (read, errno) = word_outcome(perf_read(leader, inout buf.as_slice_mut()));
     if read < 0 {
         return Result::Err(ExtendedError::ReadError(errno));
     }
@@ -120,7 +134,7 @@ fn acquire(
     syscall: i64,
     origin: u64,
     in events: Slice[ExtendedEncoding],
-) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     if events.len() < MIN_EVENTS || events.len() > MAX_EVENTS {
         return Result::Err(ExtendedError::InvalidCount);
     }
@@ -129,14 +143,14 @@ fn acquire(
     let mut leader = NO_GROUP;
     for event in events {
         let attr = attribute(event, leader == NO_GROUP);
-        let (fd, errno) = PerfSys::perf_open_syscall(
+        let (fd, errno) = word_outcome(perf_open_syscall(
             syscall,
             in attr,
             CURRENT_THREAD,
             ANY_CPU,
             leader,
             CLOEXEC,
-        );
+        ));
         if fd < 0 {
             let index = fds.len();
             release(inout fds);
@@ -150,7 +164,7 @@ fn acquire(
     for i in 0..fds.len() {
         let mut id: u64 = 0;
         let fd = fds.try_get(i).unwrap_or(NO_GROUP);
-        let (result, errno) = PerfSys::ioctl_u64(fd, PerfSys::PERF_IOC_ID, inout id);
+        let (result, errno) = int_outcome(perf_ioctl_u64(fd, PERF_IOC_ID, inout id));
         if result != 0 {
             release(inout fds);
             return Result::Err(ExtendedError::QueryId(i, errno));
@@ -176,29 +190,25 @@ fn acquire(
 pub fn open_extended_x86(
     origin: u64,
     in events: Slice[ExtendedEncoding],
-) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     acquire(SYS_PERF_EVENT_OPEN, origin, in events)
 }
 
 pub fn open_extended_arm(
     origin: u64,
     in events: Slice[ExtendedEncoding],
-) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     acquire(ARM_PERF_EVENT_OPEN, origin, in events)
 }
 
-fn disable(leader: i32) -> (i32, u32) eff [Ffi[PerfSys]] {
-    let (status, errno) = PerfSys::ioctl(
-        leader,
-        PerfSys::PERF_IOC_DISABLE,
-        PerfSys::PERF_IOC_FLAG_GROUP,
-    );
+fn disable(leader: i32) -> (i32, u32) eff [Ffi[perf_sys]] {
+    let (status, errno) = int_outcome(perf_ioctl(leader, PERF_IOC_DISABLE, PERF_IOC_FLAG_GROUP));
     (status, errno)
 }
 
 pub fn begin_extended(
     inout group.{fds, ids, state}: ExtendedGroup
-) -> Result[ExtendedToken, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+) -> Result[ExtendedToken, ExtendedError] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let owner = owner_id();
     let status = pmu_begin_status(group.state, owner);
     if status != WINDOW_OK {
@@ -209,11 +219,7 @@ pub fn begin_extended(
         Result::Ok(value) => value,
         Result::Err(error) => return Result::Err(error),
     };
-    let (enabled, errno) = PerfSys::ioctl(
-        leader,
-        PerfSys::PERF_IOC_ENABLE,
-        PerfSys::PERF_IOC_FLAG_GROUP,
-    );
+    let (enabled, errno) = int_outcome(perf_ioctl(leader, PERF_IOC_ENABLE, PERF_IOC_FLAG_GROUP));
     if enabled != 0 {
         let _ = disable(leader);
         return Result::Err(ExtendedError::EnableError(errno));
@@ -225,7 +231,7 @@ pub fn begin_extended(
 pub fn end_extended(
     inout group.{fds, ids, state}: ExtendedGroup,
     in snapshot: ExtendedToken,
-) -> Result[ChunkSeq[u64], ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+) -> Result[ChunkSeq[u64], ExtendedError] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let status = pmu_end_status(group.state, snapshot.token, owner_id());
     if status != WINDOW_OK {
         return Result::Err(ExtendedError::WindowError(status));
@@ -260,7 +266,7 @@ pub fn end_extended(
 
 // A denied open is a hardware skip. Once acquired, every edge must
 // succeed and a repeated completion must fail before touching the fd.
-pub fn probe_extended(arm: bool, origin: u64) -> Option[bool] eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn probe_extended(arm: bool, origin: u64) -> Option[bool] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let mut events = ChunkSeq::new[ExtendedEncoding]();
     events.push(ExtendedEncoding { event_type: HARDWARE, config: CYCLES, config1: 0 });
     events.push(ExtendedEncoding { event_type: HARDWARE, config: INSTRUCTIONS, config1: 0 });
@@ -291,7 +297,7 @@ pub fn probe_extended(arm: bool, origin: u64) -> Option[bool] eff [Ffi[PerfSys],
     Option::Some(ok)
 }
 
-pub fn close_extended(sink group: ExtendedGroup) eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn close_extended(sink group: ExtendedGroup) eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let ExtendedGroup { fds, ids, state } = group;
     let mut descriptors = fds;
     if owner_id() == state.owner {

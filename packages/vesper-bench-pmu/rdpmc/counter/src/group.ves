@@ -1,6 +1,6 @@
 // Linux paired perf reads. Keep owner and generation failures separate
 // from syscall statuses so callers retain the operation and errno.
-use super::owner_id;
+use @vesper/bench-pmu::{PERF_IOC_DISABLE, PERF_IOC_FLAG_GROUP, perf_ioctl};
 use @vesper/bench-pmu::{
     GroupEdge,
     GroupRead,
@@ -21,6 +21,7 @@ use @vesper/bench-pmu-events::{
     pmu_begin_status,
     pmu_end_status,
 };
+use super::owner_id;
 
 pub copy enum GroupFailure {
     OpenFailed(u32, u32),
@@ -41,16 +42,12 @@ pub copy struct GroupToken {
     counts: GroupRead,
 }
 
-fn disable(in group: PerfGroup) eff [Ffi[PerfSys]] {
-    let _ = PerfSys::ioctl(
-        group.leader_fd,
-        PerfSys::PERF_IOC_DISABLE,
-        PerfSys::PERF_IOC_FLAG_GROUP,
-    );
+fn disable(in group: PerfGroup) eff [Ffi[perf_sys]] {
+    let _ = perf_ioctl(group.leader_fd, PERF_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
 }
 
 pub fn open_group(syscall: i64, origin: u64) -> Result[GroupSession, GroupFailure]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let opened = perf_group_open_detail(syscall);
     if !opened.ok {
         return Result::Err(GroupFailure::OpenFailed(opened.operation, opened.errno));
@@ -87,7 +84,7 @@ fn can_begin(in session: GroupSession, owner: u64) -> Option[GroupFailure] {
 }
 
 pub fn begin_group(inout session: GroupSession) -> Result[GroupToken, GroupFailure]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let owner = owner_id();
     if let Option::Some(error) = can_begin(in session, owner) {
         return Result::Err(error);
@@ -104,7 +101,7 @@ pub fn begin_group(inout session: GroupSession) -> Result[GroupToken, GroupFailu
 pub fn end_group(
     inout session.{group, state, poisoned}: GroupSession,
     snapshot: GroupToken,
-) -> Result[GroupRead, GroupFailure] eff [Ffi[PerfSys], Ffi[Mapped]] {
+) -> Result[GroupRead, GroupFailure] eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let owner = owner_id();
     let status = pmu_end_status(session.state, snapshot.token, owner);
     if status != WINDOW_OK {
@@ -122,7 +119,7 @@ pub fn end_group(
     Result::Ok(edge.read)
 }
 
-pub fn close_group(sink session: GroupSession) eff [Ffi[PerfSys], Ffi[Mapped]] {
+pub fn close_group(sink session: GroupSession) eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let GroupSession { group, state, poisoned } = session;
     // A fork child may close its descriptors but cannot stop its parent.
     if owner_id() == state.owner {
@@ -134,7 +131,7 @@ pub fn close_group(sink session: GroupSession) eff [Ffi[PerfSys], Ffi[Mapped]] {
 // Only an unavailable perf_event_open is a skip. A malformed initial
 // read or any failure after acquisition must fail the probe.
 pub fn probe_group(sink opened: Result[GroupSession, GroupFailure]) -> Option[bool]
-    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    eff [Ffi[perf_sys], Ffi[pmu_mapped]] {
     let mut session = match opened {
         Result::Ok(value) => value,
         Result::Err(GroupFailure::OpenFailed(operation, _)) => {

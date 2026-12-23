@@ -36,6 +36,11 @@
 // node follows its children; `lower.ves` therefore reads the lazy enums from
 // the tokens before it lowers any item.
 //
+// A place lent `inout` (and the operand of `match inout`) is forced where it is
+// instead: `{ $lazy_place$E(inout v); match v { .. } }`. `$lazy_place$E` moves
+// the value out, leaving `E::$Forcing`, forces it and writes it back. A shared
+// borrow is refused, since forcing writes the value.
+//
 // The synthesized functions take no effect row, so the checker refuses a body
 // with an effect. Later passes key bodies and types by span, and take a
 // function to hold the nodes within its own, so each added node takes a span no
@@ -91,6 +96,7 @@ use self::lower::{
     named,
     owner_type,
     push,
+    unit,
     w,
 };
 use self::merge::ITEM_ADT;
@@ -101,6 +107,13 @@ const DONE_VARIANT: Str = "$Done";
 // Before a variant's own name, which a bare constructor in the source spells.
 const PENDING_VARIANT_PREFIX: Str = "$";
 const FORCE_BOX_PREFIX: Str = "$lazy_force_box$";
+const PLACE_PREFIX: Str = "$lazy_place$";
+const PLACE_BOX_PREFIX: Str = "$lazy_place_box$";
+const FORCING_VARIANT: Str = "$Forcing";
+const REPLACE_NAME: Str = "replace";
+// `LazyEnum.mode`, as `lower.ves` numbers declaration modes.
+pub const MODE_COPY: u8 = 0;
+pub const MODE_AFFINE: u8 = 1;
 const BOX_NAME: Str = "Box";
 const BOX_NEW_NAME: Str = "Box::new";
 const VALUE_NAME: Str = "$lazy_value";
@@ -146,6 +159,10 @@ pub copy struct LazyEnum {
     declared: bool,
     // Set by the matches that look through a `Box`.
     boxed: bool,
+    // Set by the matches that force a place where it is, without and with a
+    // `Box` around it.
+    placed: bool,
+    placed_box: bool,
 }
 
 // The force a `match` needs: the enum's index, and through a `Box` or not.
@@ -297,6 +314,14 @@ pub fn expand(inout l: L) {
                     at = spans(at.end);
                 }
                 force_function(inout l, item, inout at);
+                if item.placed {
+                    at = spans(at.end);
+                    place_function(inout l, item, inout at);
+                }
+                if item.placed_box {
+                    at = spans(at.end);
+                    place_box_function(inout l, item, inout at);
+                }
                 if item.boxed {
                     at = spans(at.end);
                     force_box_function(inout l, item, inout at);
@@ -361,16 +386,7 @@ pub fn force_scrutinee(inout l: L, value: u32, forced: Forced, start: u64) -> u3
         Option::None => return value,
     };
     if forced.boxed && !item.boxed {
-        let _ = l.lazy_enums.try_set(
-            forced.owner,
-            LazyEnum {
-                name: item.name,
-                mode: item.mode,
-                generics: item.generics,
-                declared: item.declared,
-                boxed: true,
-            },
-        );
+        let _ = l.lazy_enums.try_set(forced.owner, LazyEnum { boxed: true, ..item });
     }
     let prefix = if forced.boxed {
         FORCE_BOX_PREFIX
@@ -388,9 +404,55 @@ pub fn force_scrutinee(inout l: L, value: u32, forced: Forced, start: u64) -> u3
     mk(inout l, EX_CALL, start, end, callee, 0, args)
 }
 
-// Pushes, after the arms pushed since `m`, one for each lazy variant, which the
-// force function never returns, so that the arms the source wrote are
-// exhaustive. A match with a catch-all arm needs none.
+// Whether forcing only ever writes a copy of the value.
+pub fn forces_a_copy(in l: L, forced: Forced) -> bool {
+    match l.lazy_enums.try_get(forced.owner) {
+        Option::Some(item) => item.mode == MODE_COPY,
+        Option::None => false,
+    }
+}
+
+// `$lazy_place$E(inout place)`, which forces the value of the place where it
+// is, for the `match` at `start`.
+pub fn force_place(inout l: L, place: u32, forced: Forced, start: u64) -> u32 {
+    let item = match l.lazy_enums.try_get(forced.owner) {
+        Option::Some(item) => item,
+        Option::None => return place,
+    };
+    let _ = l.lazy_enums.try_set(
+        forced.owner,
+        LazyEnum { placed: true, placed_box: item.placed_box || forced.boxed, ..item },
+    );
+    let prefix = if forced.boxed {
+        PLACE_BOX_PREFIX
+    } else {
+        PLACE_PREFIX
+    };
+    let function = prefixed(inout l, in prefix, item.name);
+    let end = w(expr_at(in l.ast, place).end);
+    let callee = mk(inout l, EX_NAME, start, inc(start), function, none(), none());
+    let arg = inout_arg(inout l, place);
+    let entries = mark(in l);
+    push(inout l, arg);
+    let args = list_from(inout l, entries);
+    mk(inout l, EX_CALL, start, end, callee, 0, args)
+}
+
+// The variant that holds a cell's place while its value is forced out of it.
+pub fn forcing_variant(inout l.{ast.variants, ast.names}: L) -> u32 {
+    let name = l.ast.names.intern(in FORCING_VARIANT).id();
+    l.ast.variants.alloc(VariantNode { name, fields: 0, named: false }).raw()
+}
+
+// `E::$Forcing`.
+fn forcing_path(inout l.{ast.names, buf}: L, owner: u32) -> u32 {
+    let forcing = l.ast.names.intern(in FORCING_VARIANT).id();
+    join_names(inout l, owner, in "::", forcing)
+}
+
+// Pushes, after the arms pushed since `m`, one for each lazy variant and one
+// for `$Forcing`, which a forced value never is, so that the arms the source
+// wrote are exhaustive. A match with a catch-all arm needs none.
 pub fn push_unreachable_arms(inout l: L, m: u64, forced: Forced, start: u64) {
     let Option::Some(item) = l.lazy_enums.try_get(forced.owner) else {
         return;
@@ -419,6 +481,22 @@ pub fn push_unreachable_arms(inout l: L, m: u64, forced: Forced, start: u64) {
             }
         }
     }
+    let mut keyword = spans(start);
+    keyword.end = start +% FORCE_CALL_SPANS;
+    let body = diverge(inout l, inout keyword);
+    let path = forcing_path(inout l, item.name);
+    let forcing = LazyRow {
+        owner: item.name,
+        variant: none(),
+        path,
+        fields: 0,
+        delayed: false,
+        params: 0,
+        spine: NO_SPINE,
+    };
+    let pattern = unreachable_pattern(inout l, forcing, forced.boxed, inout at);
+    push(inout l, pattern);
+    push(inout l, body);
 }
 
 // Refuses the patterns that would look at a value no one forced.
@@ -437,21 +515,32 @@ fn check_match(inout l: L, node: ExprNode) {
     }
     // Only a force call starts where the `match` does.
     let scrutinee = expr_at(in l.ast, node.a);
-    if scrutinee.kind != EX_CALL || scrutinee.start != node.start {
+    let called = scrutinee.kind == EX_CALL && scrutinee.start == node.start;
+    if !called && !placed(in l, w(node.start)) {
         declaration_error(
             inout l,
             w(node.start),
             w(node.end),
             in "only a `match` whose first arm names a variant forces a lazy enum; `if let` does not yet",
         );
-    } else if node.c == MATCH_INOUT {
+    } else if called && node.c == MATCH_INOUT {
         declaration_error(
             inout l,
             w(node.start),
             w(node.end),
-            in "`match inout` cannot force a lazy variant",
+            in "`match inout` forces a lazy value only in a name or a field of one",
         );
     }
+}
+
+// Whether the `match` at `start` forces its scrutinee where it is.
+fn placed(in l: L, start: u64) -> bool {
+    for i in 0..l.lazy_placed.len() {
+        if l.lazy_placed.try_get(i) == Option::Some(start) {
+            return true;
+        }
+    }
+    false
 }
 
 // The pattern at the root of an arm, looking through `Box(..)` and the
@@ -606,7 +695,7 @@ fn force_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
         mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none())
     };
     let entries = mark(in l);
-    param(inout l, value_name, self_ty, at.start, bound);
+    param(inout l, value_name, false, self_ty, at.start, bound);
     let params = list_from(inout l, entries);
     function(inout l, item, force, params, self_ty, body, inout at);
 }
@@ -945,8 +1034,8 @@ fn drive_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
     let scrutinee = read(inout l, value_name, inout at);
     let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
     let entries = mark(in l);
-    param(inout l, value_name, self_ty, at.start, value_bound);
-    param(inout l, pending, pending_ty, at.start, pending_bound);
+    param(inout l, value_name, false, self_ty, at.start, value_bound);
+    param(inout l, pending, false, pending_ty, at.start, pending_bound);
     let params = list_from(inout l, entries);
     function(inout l, item, drive, params, self_ty, body, inout at);
 }
@@ -974,17 +1063,133 @@ fn force_box_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) 
     let scrutinee = read(inout l, value_name, inout at);
     let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
     let entries = mark(in l);
-    param(inout l, value_name, box_ty, at.start, bound);
+    param(inout l, value_name, false, box_ty, at.start, bound);
     let params = list_from(inout l, entries);
     function(inout l, item, force_box, params, box_ty, body, inout at);
 }
 
-// Pushes the parameter `sink name: ty`, bound over `start..bound`.
-fn param(inout l.{ast.params, stk}: L, name: u32, ty: u32, start: u64, bound: u64) {
+// `replace(inout value, sink next)`.
+fn replace_call(inout l: L, value: u32, next: u32, inout at.{start, end}: Spans) -> u32 {
+    let replace_name = l.ast.names.intern(in REPLACE_NAME).id();
+    let callee = read(inout l, replace_name, inout at);
+    let place = read(inout l, value, inout at);
+    let first = inout_arg(inout l, place);
+    let second = sink_arg(inout l, next);
+    let entries = mark(in l);
+    push(inout l, first);
+    push(inout l, second);
+    let args = list_from(inout l, entries);
+    mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, args)
+}
+
+// `match scrutinee { pattern => body, .. }` over the arms pushed since `arms`.
+fn matching(inout l: L, scrutinee: u32, arms: u64, flag: u32, inout at.{start, end}: Spans) -> u32 {
+    let arm_list = list_from(inout l, arms);
+    mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, flag)
+}
+
+// fn $lazy_place$E(inout value: E) {
+//     match replace(inout value, sink E::$Forcing) {
+//         other => match replace(inout value, sink $lazy_force$E(sink other)) {
+//             E::$Forcing => {},
+//             rest => loop {},
+//         },
+//     }
+// }
+//
+// The `inout` loan is the only way to the value while it is forced, so no one
+// sees the `$Forcing` it holds meanwhile. A lazy body has no effect row, so
+// forcing is not abandoned half done: it returns, diverges or traps.
+fn place_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
+    let bound = take(inout at);
+    let name = prefixed(inout l, in PLACE_PREFIX, item.name);
+    let force = prefixed(inout l, in LAZY_FORCE_PREFIX, item.name);
+    let self_ty = owner_type(inout l, item.name, item.generics);
+    let value_name = l.ast.names.intern(in VALUE_NAME).id();
+    let other_name = l.ast.names.intern(in OTHER_NAME).id();
+    let rest_name = l.ast.names.intern(in REST_NAME).id();
+    let path = forcing_path(inout l, item.name);
+
+    let other = read(inout l, other_name, inout at);
+    let forced = call(inout l, force, other, inout at);
+    let put_back = replace_call(inout l, value_name, forced, inout at);
+    let inner = mark(in l);
+    let held = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), path, 0, 0);
+    let statements = mark(in l);
+    let stmts = list_from(inout l, statements);
+    let nothing = mk(inout l, EX_BLOCK, at.start, take(inout at), stmts, none(), none());
+    push(inout l, held);
+    push(inout l, nothing);
+    let rest = bind(inout l, rest_name, inout at);
+    let never = diverge(inout l, inout at);
+    push(inout l, rest);
+    push(inout l, never);
+    let settled = matching(inout l, put_back, inner, none(), inout at);
+
+    let forcing = read(inout l, path, inout at);
+    let taken = replace_call(inout l, value_name, forcing, inout at);
+    let outer = mark(in l);
+    let pattern = bind(inout l, other_name, inout at);
+    push(inout l, pattern);
+    push(inout l, settled);
+    let body = matching(inout l, taken, outer, none(), inout at);
+
+    let entries = mark(in l);
+    param(inout l, value_name, true, self_ty, at.start, bound);
+    let params = list_from(inout l, entries);
+    let result = unit(inout l);
+    function(inout l, item, name, params, result, body, inout at);
+}
+
+// `fn $lazy_place_box$E(inout value: Box[E]) {
+//     match value { Box(inout other) => $lazy_place$E(inout other) } }`
+fn place_box_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
+    let bound = take(inout at);
+    let name = prefixed(inout l, in PLACE_BOX_PREFIX, item.name);
+    let place = prefixed(inout l, in PLACE_PREFIX, item.name);
+    let self_ty = owner_type(inout l, item.name, item.generics);
+    let box_ty = boxed_type(inout l, self_ty);
+    let value_name = l.ast.names.intern(in VALUE_NAME).id();
+    let other_name = l.ast.names.intern(in OTHER_NAME).id();
+    let callee = read(inout l, place, inout at);
+    let content = read(inout l, other_name, inout at);
+    let arg = inout_arg(inout l, content);
+    let args = mark(in l);
+    push(inout l, arg);
+    let arg_list = list_from(inout l, args);
+    let forced = mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, arg_list);
+    let arms = mark(in l);
+    let pattern = box_pattern(inout l, other_name, inout at);
+    push(inout l, pattern);
+    push(inout l, forced);
+    let scrutinee = read(inout l, value_name, inout at);
+    let body = matching(inout l, scrutinee, arms, MATCH_INOUT, inout at);
+    let entries = mark(in l);
+    param(inout l, value_name, true, box_ty, at.start, bound);
+    let params = list_from(inout l, entries);
+    let result = unit(inout l);
+    function(inout l, item, name, params, result, body, inout at);
+}
+
+// Pushes the parameter `name: ty`, `inout` or else `sink`, bound over
+// `start..bound`.
+fn param(
+    inout l.{ast.params, stk}: L,
+    name: u32,
+    exclusive: bool,
+    ty: u32,
+    start: u64,
+    bound: u64,
+) {
+    let pass = if exclusive {
+        TyPass::Inout
+    } else {
+        TyPass::Sink
+    };
     let id = l.ast.params.alloc(
         ParamNode {
             name,
-            pass: TyPass::Sink,
+            pass,
             projections: 0,
             projection_passes: 0,
             ty,
@@ -1047,6 +1252,12 @@ fn sink_arg(inout l.{ast.args}: L, value: u32) -> u32 {
         .raw()
 }
 
+fn inout_arg(inout l.{ast.args}: L, value: u32) -> u32 {
+    l.ast.args
+        .alloc(ArgNode { pass: TyPass::Inout, explicit: true, expr: value, projections: 0 })
+        .raw()
+}
+
 fn read(inout l: L, name: u32, inout at.{start, end}: Spans) -> u32 {
     mk(inout l, EX_NAME, at.start, take(inout at), name, none(), none())
 }
@@ -1063,6 +1274,9 @@ test {
     // @case accepted("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { S::N => 0 } }")
     // @case accepted("enum S { N, C(Box[S]), lazy L(x: !Box[S]) => S::C(x) }")
     // @case accepted("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { _ => 0 } }")
+    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match s { S::N => 0 } }")
+    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match inout s { S::N => 0 } }")
+    // @case accepted("copy enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
     fn accepted(source: Str) -> bool {
         diagnostics(in source) == 0
     }
@@ -1071,8 +1285,11 @@ test {
     // @case refused("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { S::L() => 0, _ => 1 } }")
     // A nested pattern looks at an unforced tag.
     // @case refused("enum S { N, lazy L() => S::N }\nfn f(sink s: Option[S]) -> u64 { match s { Option::Some(S::N) => 0, _ => 1 } }")
+    // Forcing writes the value, which a shared borrow cannot.
+    // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
+    // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: Box[S]) -> u64 { match s { Box(S::N) => 0 } }")
     // Writing through `match inout` would write the temporary.
-    // @case refused("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match inout s { S::N => 0 } }")
+    // @case refused("enum S { N, lazy L() => S::N }\nfn g() -> S { S::L() }\nfn f() -> u64 { match inout g() { S::N => 0 } }")
     // `!` marks a `Box` of the enum, once.
     // @case refused("enum S { N, lazy L(x: !u64) => S::N }")
     // @case refused("enum S { N, lazy L(x: !Box[S], y: !Box[S]) => S::N }")

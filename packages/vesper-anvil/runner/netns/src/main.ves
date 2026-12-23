@@ -43,6 +43,8 @@ use @vesper/bench-pmu::{
     perf_group_enable,
     perf_group_open,
 };
+use @vesper/ffi::{OsError, c_str};
+use self::sys::anvil_netns::{chdir, chmod, chroot, getegid, geteuid, getpid, ioctl, open};
 
 const INNER: Str = "--inside";
 const INNER_POD: Str = "--inside-pod";
@@ -105,18 +107,55 @@ const KVM_DEFAULT_VM: u64 = 0;
 const PERF_EVENT_OPEN_X86_64: i64 = 298;
 const PERF_EVENT_OPEN_AARCH64: i64 = 241;
 
-fn probe_kvm() -> bool eff [Ffi[AnvilNetns], Ffi[StdFs]] {
-    let fd = match AnvilNetns::open(in KVM_DEVICE.as_bytes(), OPEN_RDWR | OPEN_CLOEXEC, 0) {
-        Result::Ok((fd, _)) => fd,
-        Result::Err(_) => return false,
-    };
+// Whether `answer`, from a call on a path, reports success.
+fn succeeded(answer: Result[i32, OsError]) -> bool {
+    match answer {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn change_directory(in path: Str) -> bool eff [Ffi[anvil_netns]] {
+    match c_str(in path.as_bytes()) {
+        Option::Some(name) => succeeded(chdir(in name)),
+        Option::None => false,
+    }
+}
+
+fn change_root(in path: Str) -> bool eff [Ffi[anvil_netns]] {
+    match c_str(in path.as_bytes()) {
+        Option::Some(name) => succeeded(chroot(in name)),
+        Option::None => false,
+    }
+}
+
+fn change_mode(in path: Str, mode: u32) -> bool eff [Ffi[anvil_netns]] {
+    match c_str(in path.as_bytes()) {
+        Option::Some(name) => succeeded(chmod(in name, mode)),
+        Option::None => false,
+    }
+}
+
+// The KVM device, open for reading and writing, or -1.
+fn open_kvm() -> i32 eff [Ffi[anvil_netns]] {
+    match c_str(in KVM_DEVICE.as_bytes()) {
+        Option::Some(name) => match open(in name, OPEN_RDWR | OPEN_CLOEXEC, 0) {
+            Result::Ok(fd) => fd,
+            Result::Err(_) => -1,
+        },
+        Option::None => -1,
+    }
+}
+
+fn probe_kvm() -> bool eff [Ffi[anvil_netns], Ffi[StdFs]] {
+    let fd = open_kvm();
     if fd < 0 {
         return false;
     }
-    let vm = if AnvilNetns::ioctl(fd, KVM_GET_API_VERSION, 0) == KVM_API_VERSION
-        && AnvilNetns::ioctl(fd, KVM_GET_VCPU_MMAP_SIZE, 0) > 0
+    let vm = if ioctl(fd, KVM_GET_API_VERSION, 0) == KVM_API_VERSION
+        && ioctl(fd, KVM_GET_VCPU_MMAP_SIZE, 0) > 0
     {
-        AnvilNetns::ioctl(fd, KVM_CREATE_VM, KVM_DEFAULT_VM)
+        ioctl(fd, KVM_CREATE_VM, KVM_DEFAULT_VM)
     } else {
         -1
     };
@@ -124,7 +163,7 @@ fn probe_kvm() -> bool eff [Ffi[AnvilNetns], Ffi[StdFs]] {
     if vm < 0 {
         return false;
     }
-    let vcpu = AnvilNetns::ioctl(vm, KVM_CREATE_VCPU, BOOT_VCPU_ID);
+    let vcpu = ioctl(vm, KVM_CREATE_VCPU, BOOT_VCPU_ID);
     os_close(vm);
     if vcpu < 0 {
         return false;
@@ -133,7 +172,7 @@ fn probe_kvm() -> bool eff [Ffi[AnvilNetns], Ffi[StdFs]] {
     ready(in KVM_PROBE_READY)
 }
 
-fn probe_pmu() -> bool eff [Ffi[PerfSys], Ffi[StdFs]] {
+fn probe_pmu() -> bool eff [Ffi[perf_sys], Ffi[StdFs]] {
     let host = arch();
     let syscall = if host == arch_x86_64() {
         PERF_EVENT_OPEN_X86_64
@@ -468,15 +507,15 @@ fn root_mount(in operation: Str, in source: Str, in target: Str) -> bool eff [Ff
     run(sink mount) == 0
 }
 
-fn guest_init() -> i64 eff [Ffi[AnvilNetns], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn guest_init() -> i64 eff [Ffi[anvil_netns], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     // Bubblewrap cannot pivot_root away from the initial rootfs. Move a
     // bind mount over it before adding submounts. The namespace root must
     // match the process root for CLONE_NEWUSER to succeed.
     create_dir_all(in GUEST_ROOT);
     if !root_mount(in "--bind", in ROOT, in GUEST_ROOT)
-        || AnvilNetns::chdir(in GUEST_ROOT.as_bytes()) != Result::Ok(0)
+        || !change_directory(in GUEST_ROOT)
         || !root_mount(in "--move", in CURRENT_DIRECTORY, in ROOT)
-        || AnvilNetns::chroot(in CURRENT_DIRECTORY.as_bytes()) != Result::Ok(0)
+        || !change_root(in CURRENT_DIRECTORY)
         || !guest_mount(in "devtmpfs", in "/dev")
         || !guest_mount(in "proc", in "/proc")
         || !guest_mount(in "sysfs", in "/sys")
@@ -496,9 +535,7 @@ fn guest_init() -> i64 eff [Ffi[AnvilNetns], Ffi[StdFs], Ffi[StdProcess], Fail[I
     argument(inout owner, in GUEST_CGROUP);
     argument(inout owner, in "/sys/fs/cgroup/cgroup.procs");
     // The cgroup2 root starts read-only for its owner even after chown.
-    if run(sink owner) != 0
-        || AnvilNetns::chmod(in GUEST_CGROUP.as_bytes(), DELEGATED_DIRECTORY_MODE) != Result::Ok(0)
-    {
+    if run(sink owner) != 0 || !change_mode(in GUEST_CGROUP, DELEGATED_DIRECTORY_MODE) {
         return FAILED_SETUP;
     }
     let mut unpack = guest_user();
@@ -530,11 +567,12 @@ fn guest_init() -> i64 eff [Ffi[AnvilNetns], Ffi[StdFs], Ffi[StdProcess], Fail[I
     run(sink supervisor)
 }
 
-fn inside_pod(aether: bool) -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let uid = widen_u64(AnvilNetns::geteuid());
+fn inside_pod(aether: bool) -> i64
+    eff [Ffi[anvil_netns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let uid = widen_u64(geteuid());
     if uid == 0
         || uid != identity_arg(POD_UID_ARG)
-        || widen_u64(AnvilNetns::getegid()) != identity_arg(POD_GID_ARG)
+        || widen_u64(getegid()) != identity_arg(POD_GID_ARG)
         || !absolute_argument(POD_PROGRAM_ARG)
         || !changed_namespace(identity_arg(OLD_USER_ARG), namespace(in USER_NAMESPACE))
         || !changed_namespace(identity_arg(OLD_NET_ARG), namespace(in NET_NAMESPACE))
@@ -551,9 +589,9 @@ fn inside_pod(aether: bool) -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs]
 }
 
 fn isolate_pod(aether: bool) -> i64
-    eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let uid = widen_u64(AnvilNetns::geteuid());
-    let gid = widen_u64(AnvilNetns::getegid());
+    eff [Ffi[anvil_netns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let uid = widen_u64(geteuid());
+    let gid = widen_u64(getegid());
     let before_user = namespace(in USER_NAMESPACE);
     let before_net = namespace(in NET_NAMESPACE);
     if uid == 0
@@ -585,7 +623,8 @@ fn isolate_pod(aether: bool) -> i64
     run(sink cmd)
 }
 
-fn isolate() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn isolate() -> i64
+    eff [Ffi[anvil_netns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let has_scratch = argument_is(1, in SCRATCH);
     let isolated = !has_scratch || argument_is(PROFILE_ARG, in "isolated");
     let before_user = namespace(in USER_NAMESPACE);
@@ -599,7 +638,7 @@ fn isolate() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProces
     } else {
         0
     };
-    if AnvilNetns::geteuid() == 0
+    if geteuid() == 0
         || before_user == 0
         || (isolated && before_net == 0)
         || (has_scratch
@@ -649,11 +688,8 @@ fn inside_mount(in marker: Str) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProc
     run(sink cmd)
 }
 
-fn main() -> i64 eff [Ffi[AnvilNetns], Ffi[PerfSys], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    if argument_is(0, in GUEST_INIT)
-        && AnvilNetns::getpid() == INIT_PID
-        && AnvilNetns::geteuid() == 0
-    {
+fn main() -> i64 eff [Ffi[anvil_netns], Ffi[perf_sys], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if argument_is(0, in GUEST_INIT) && getpid() == INIT_PID && geteuid() == 0 {
         return handle Fail[IoError] in {
             guest_init()
         } with {

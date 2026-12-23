@@ -82,13 +82,13 @@ variant of the enum forces its scrutinee first. A force takes constant stack
 where one lazy value is another's body, and where a body is a `match` of its
 `!` child: that child is forced before the body runs, with the variants that
 wait for it on a heap list, where Section 13.4 reverses pointers in place. A
-body that forces a lazy value anywhere else recurses. The forced value replaces
-the scrutinee by value, so the match consumes it, and
-`match inout`, `if let`, a match on a borrowed value and a nested pattern of
-such an enum are refused.
-There is no lock on the cell and no overwrite in place. An enum with lazy
-variants cannot be `pub` or derive traits. A body may allocate, where Section
-13.4 admits only an empty or `Div` row.
+body that forces a lazy value anywhere else recurses. An owned scrutinee is
+consumed. A place lent `inout`, and the operand of `match inout`, is forced by
+moving the value out and writing the result back. `if let`, a forcing match
+through a shared borrow and a nested pattern of such an enum are refused.
+There is no lock on the cell: the exclusive loan keeps other code out. An enum
+with lazy variants cannot be `pub` or derive traits. A body may allocate, where
+Section 13.4 admits only an empty or `Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
 
 **Lent closures in Lean.** The extractor models a lent closure's captured
