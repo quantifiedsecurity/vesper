@@ -371,7 +371,19 @@ test('the web edition describes language features directly and preserves code in
     if (before.startsWith('// ')) assert(after.startsWith('// ') && !/[\r\n]/.test(after), before);
   }
   const status = /\b(?:proposed|proposes|proposals?|unimplemented|future work|not yet implemented|design draft)\b/i;
+  const draftOnlyStatus = /\b(?:unimplemented|future work|not yet implemented|design draft)\b/i;
   for (const [file, { source }] of pages) {
+    if (source.includes('<article class="api-article">')) {
+      const rawMatch = draftOnlyStatus.exec(source.replace(/<[^>]*>/g, ' '));
+      assert(!rawMatch, 'Unexpected status language in ' + file + ' near ' + rawMatch?.[0]);
+      const apiProse = source
+        .replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/g, ' ')
+        .replace(/<code\b[^>]*>[\s\S]*?<\/code>/g, ' ')
+        .replace(/<[^>]*>/g, ' ');
+      const match = status.exec(apiProse);
+      assert(!match, 'Unexpected status language in ' + file + ' near ' + match?.[0]);
+      continue;
+    }
     const prose = source.replace(/<[^>]*>/g, ' ');
     const match = status.exec(prose);
     assert(!match, 'Unexpected status language in ' + file + ' near ' + match?.[0]);
@@ -550,6 +562,61 @@ test('standard library API reference covers prelude and all @vesper-std packages
   const indexedNames = new Set(apiIndex.map(rec => rec.name.split('::').pop()));
   for (const symbol of ['Eq', ' clamp', 'CacheBTree', 'FlatTable', 'Mutex', 'defer'].map(s => s.trim())) {
     assert(indexedNames.has(symbol), `Expected ${symbol} in std/api-index.json`);
+  }
+});
+
+test('vesper doc library reference covers all ecosystem, systems, and compiler libraries', async () => {
+  const minLibraryCrates = 350;
+  const minLibraryItems = 30000;
+  const expectedDomainCount = 9;
+  const portal = pages.get('pkgs.html')?.source;
+  assert(portal, 'Missing pkgs.html library portal');
+  assert(portal.includes('data-api-global-search'), 'Missing global library search widget on pkgs.html');
+  assert(portal.includes('data-crate-grid-filter'), 'Missing domain crate grid filter on pkgs.html');
+  const domainSections = [...portal.matchAll(/data-domain-section="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(domainSections.length, expectedDomainCount, 'Expected all 9 architectural library domains on pkgs.html');
+
+  const pkgHtmlPages = [...pages.keys()].filter(file => file.startsWith('pkgs/') && file.endsWith('.html'));
+  assert(pkgHtmlPages.length >= minLibraryCrates, `Expected at least ${minLibraryCrates} library pages, got ${pkgHtmlPages.length}`);
+
+  for (const representative of [
+    'pkgs/warp.html',
+    'pkgs/prism-h3.html',
+    'pkgs/quarry-txn.html',
+    'pkgs/aether-kvm.html',
+    'pkgs/chorus.html',
+    'pkgs/chrono.html',
+    'pkgs/flux.html',
+    'pkgs/nexus.html',
+    'pkgs/aura.html',
+    'pkgs/tensor.html',
+    'pkgs/crypto.html',
+    'pkgs/anvil.html',
+    'pkgs/tempest.html',
+    'pkgs/doc.html',
+    'pkgs/egraph.html',
+    'pkgs/compiler.html',
+  ]) {
+    const page = pages.get(representative);
+    assert(page, `Missing representative library API page ${representative}`);
+    assert(portal.includes(`href="${representative}"`), `pkgs.html does not link to ${representative}`);
+    assert(page.source.includes('<article class="api-article">'), `Missing api-article in ${representative}`);
+    assert(page.ids.has('overview'), `Missing #overview metadata card in ${representative}`);
+    assert(/#L\d+"/.test(page.source), `Missing line-numbered [src] links in ${representative}`);
+  }
+
+  const anyTypestate = pkgHtmlPages.some(file => pages.get(file).source.includes('class="api-typestate"'));
+  assert(anyTypestate, 'Expected linear typestate transition summaries across Vesper libraries');
+
+  const payload = JSON.parse(await readFile(resolve(dist, 'pkgs/api-index.json'), 'utf8'));
+  assert(Array.isArray(payload.pkgs) && payload.pkgs.length === pkgHtmlPages.length, 'pkgs/api-index.json crate table mismatch');
+  assert(Array.isArray(payload.items) && payload.items.length >= minLibraryItems, `Expected at least ${minLibraryItems} indexed library declarations, got ${payload.items?.length}`);
+  for (const [pkgIdx, kindIdx, name, , , sig, , anchor] of payload.items) {
+    const [slug] = payload.pkgs[pkgIdx];
+    const targetPage = pages.get(`pkgs/${slug}.html`);
+    assert(targetPage, `Library API record ${name} points to missing page pkgs/${slug}.html`);
+    assert(anchor && targetPage.ids.has(anchor), `Library API record ${name} points to missing anchor #${anchor} in pkgs/${slug}.html`);
+    assert(payload.kinds[kindIdx] && sig, `Missing kind or signature on library API record ${name}`);
   }
 });
 

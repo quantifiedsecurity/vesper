@@ -617,7 +617,17 @@ const portalSearch = one('[data-api-global-search]');
 if (portalSearch) {
   const filterInput = portalSearch.querySelector('.api-filter-input');
   const pills = [...portalSearch.querySelectorAll('[data-kind-filter]')];
+  const domainPills = [...portalSearch.querySelectorAll('[data-domain-filter]')];
   const liveBox = portalSearch.querySelector('.api-live-results');
+  const emptyDomainNote = portalSearch.querySelector('.api-filter-empty');
+  const domainSections = all('[data-domain-section]');
+  const crateCards = all('[data-crate-card]');
+  const slugToDomain = new Map();
+  for (const card of crateCards) {
+    const href = card.querySelector('.api-crate-title')?.getAttribute('href') || '';
+    const slug = href.split('/').pop()?.replace(/\.html$/, '');
+    if (slug) slugToDomain.set(slug, card.dataset.domain);
+  }
   const indexUrl = new URL(portalSearch.dataset.indexUrl, siteRoot);
   const apiResultLimit = 40;
   const exactApiNameWeight = 32;
@@ -627,17 +637,62 @@ if (portalSearch) {
   let apiRecords;
   let loadingPromise;
   let activeKind = 'all';
+  let activeDomain = 'all';
+
+  function unpackApiIndex(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (!payload || !Array.isArray(payload.items)) return [];
+    const { pkgs, kinds, items } = payload;
+    return items.map(([pkgIdx, kindIdx, name, mode, eff, sig, doc, anchor]) => {
+      const [slug, pkg] = pkgs[pkgIdx];
+      return {
+        name,
+        pkg,
+        slug,
+        domain: slugToDomain.get(slug) || '',
+        kind: kinds[kindIdx],
+        mode,
+        eff,
+        sig,
+        doc,
+        url: `${slug}.html#${anchor}`,
+      };
+    });
+  }
 
   async function ensureApiIndex() {
     if (apiRecords) return apiRecords;
     if (!loadingPromise) {
-      loadingPromise = fetch(indexUrl).then(res => res.ok ? res.json() : []);
+      loadingPromise = fetch(indexUrl)
+        .then(res => res.ok ? res.json() : [])
+        .then(unpackApiIndex);
     }
     apiRecords = await loadingPromise;
     return apiRecords;
   }
 
+  function applyCrateGridFilter() {
+    if (!domainSections.length) return;
+    const query = filterInput.value.trim().toLowerCase();
+    const words = query ? query.split(/\s+/) : [];
+    let totalVisibleCards = 0;
+    for (const sec of domainSections) {
+      const domOk = activeDomain === 'all' || sec.dataset.domainSection === activeDomain;
+      let secVisible = 0;
+      for (const card of sec.querySelectorAll('[data-crate-card]')) {
+        const textOk = words.every(word => card.dataset.search.includes(word));
+        const show = domOk && textOk;
+        card.hidden = !show;
+        if (show) secVisible++;
+      }
+      sec.hidden = secVisible === 0;
+      totalVisibleCards += secVisible;
+    }
+    if (emptyDomainNote) emptyDomainNote.hidden = totalVisibleCards > 0;
+  }
+
   async function renderGlobalResults() {
+    applyCrateGridFilter();
     const query = filterInput.value.trim().toLowerCase();
     if (!query && activeKind === 'all') {
       liveBox.hidden = true;
@@ -646,17 +701,18 @@ if (portalSearch) {
     }
     liveBox.hidden = false;
     if (!apiRecords) {
-      liveBox.replaceChildren(element('div', 'api-result-meta', 'Loading standard library index…'));
+      liveBox.replaceChildren(element('div', 'api-result-meta', 'Loading Vesper API declaration index…'));
       await ensureApiIndex();
     }
     const words = query ? query.split(/\s+/) : [];
     const scored = [];
     for (const rec of apiRecords) {
       if (activeKind !== 'all' && rec.kind !== activeKind) continue;
+      if (activeDomain !== 'all' && rec.domain && rec.domain !== activeDomain) continue;
       const lowerName = rec.name.toLowerCase();
       const shortName = lowerName.split('::').pop();
       const lowerSig = (rec.sig || '').toLowerCase();
-      const lowerBlob = [lowerName, rec.pkg, rec.mod, rec.mode, rec.eff, lowerSig, rec.doc].join(' ').toLowerCase();
+      const lowerBlob = [lowerName, rec.pkg, rec.mod || '', rec.mode, rec.eff, lowerSig, rec.doc].join(' ').toLowerCase();
       if (!words.every(word => lowerBlob.includes(word))) continue;
       let score = 1;
       if (query) {
@@ -670,7 +726,7 @@ if (portalSearch) {
     scored.sort((a, b) => b.score - a.score || a.rec.name.localeCompare(b.rec.name));
     liveBox.replaceChildren();
     const headerText = scored.length === 0
-      ? 'No matching standard library declarations.'
+      ? 'No matching API declarations.'
       : `Showing ${Math.min(scored.length, apiResultLimit)} of ${scored.length} matching declarations`;
     liveBox.append(element('div', 'api-result-meta', headerText));
     for (const { rec } of scored.slice(0, apiResultLimit)) {
@@ -699,6 +755,13 @@ if (portalSearch) {
     pill.addEventListener('click', () => {
       activeKind = pill.dataset.kindFilter;
       for (const other of pills) other.setAttribute('aria-pressed', String(other === pill));
+      renderGlobalResults();
+    });
+  }
+  for (const dPill of domainPills) {
+    dPill.addEventListener('click', () => {
+      activeDomain = dPill.dataset.domainFilter;
+      for (const other of domainPills) other.setAttribute('aria-pressed', String(other === dPill));
       renderGlobalResults();
     });
   }

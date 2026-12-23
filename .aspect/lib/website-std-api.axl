@@ -1,4 +1,4 @@
-"""Generate browsable rustdoc-style API reference pages for Vesper preludes and @vesper-std."""
+"""Generate browsable rustdoc / vesper-doc API reference pages for preludes, @vesper-std, and all Vesper libraries."""
 
 load("./loom-manifest.axl", "read_loom_manifest")
 
@@ -6,14 +6,22 @@ STD_INDEX_PAGE = "std.html"
 STD_DIR = "std/"
 API_INDEX_JSON = "std/api-index.json"
 
-_MAX_DIR_WALK = 2048
-_MAX_SCAN_LINES = 65536
-_INDENT_STEP = 4
-_CODE_INDENT = "    "
-_SUMMARY_CHARS = 160
-_SEARCH_TEXT_CAP = 320
+PKGS_INDEX_PAGE = "pkgs.html"
+PKGS_DIR = "pkgs/"
+PKGS_API_INDEX_JSON = "pkgs/api-index.json"
 
-_CATEGORIES = [
+_MAX_DIR_WALK = 4096
+_MAX_SCAN_LINES = 65536
+_CODE_INDENT = "    "
+_SUMMARY_CHARS = 165
+_SIG_INDEX_CAP = 180
+_DOC_INDEX_CAP = 120
+_SEARCH_TEXT_CAP = 320
+_COMPACT_INDEX_THRESHOLD = 240
+_MAX_DEP_CHIPS = 14
+_MAX_TYPESTATE_LINKS = 8
+
+_STD_CATEGORIES = [
     (
         "core-lang",
         "Prelude, Core & Verification",
@@ -37,6 +45,63 @@ _CATEGORIES = [
         "Concurrency, OS, CLI & Targets",
         "Capability-gated filesystems, environment variables, child processes, blocking sync primitives, CPU intrinsics, scripts, tests, and WebAssembly memory.",
         ["sync", "fs", "env", "process", "terminal", "cpu", "cli", "script", "test", "wasm"],
+    ),
+]
+
+_LIB_DOMAINS = [
+    (
+        "net-rpc",
+        "Networking, HTTP & Distributed Protocols",
+        "Networking",
+        "Warp transport stack (TCP, UDP, TLS, BBR, QUIC streams, AF_XDP), Prism HTTP/1.1, HTTP/2, HTTP/3, HPACK and routing, and Chorus typed session channels.",
+    ),
+    (
+        "storage-data",
+        "Storage Engines, Consensus & Data",
+        "Storage & Data",
+        "Quarry transactional storage (page pool, WAL, B-tree, SSI transactions, catalog), Flux query execution, Tempest consensus, Beacon Arrow analytics, and CAS stores.",
+    ),
+    (
+        "vm-kernel",
+        "Virtualization, Hypervisors & OS Boundaries",
+        "VM & Kernel",
+        "Aether microVM hypervisor (KVM, WHPX, Virtio block/net/vsock/MMIO, snapshots, seccomp, guest memory), verified eBPF programs, .vsys contracts, and WASI/host isolation.",
+    ),
+    (
+        "runtime-replay",
+        "Async Runtime, Fibers & Time-Travel Replay",
+        "Runtime & Replay",
+        "Pulse and Resonance schedulers, stack-switching fibers and unwind ABIs, Chrono deterministic lineage/region/activation replay and watchpoints, and SimPulse simulation hosts.",
+    ),
+    (
+        "compute-ui",
+        "Tensors, SIMD, GPU & User Interfaces",
+        "Compute & UI",
+        "Shaped Tensor kernels, Forge and GPU compute pipelines, SIMD and Silicon vectorization, Kinetic and Sundance engines, Aura GTK/SwiftUI interfaces, and Chroma/Shot rendering.",
+    ),
+    (
+        "crypto-schema",
+        "Cryptography, Serialization & Schemas",
+        "Crypto & Schema",
+        "Crypto, Vault, and Aegis security primitives, typed Serde and JSON codecs, SemVer, proof/audit certificates, and locked OpenAPI, AsyncAPI, Protobuf, and JSON Schema compilers.",
+    ),
+    (
+        "wasm-component",
+        "WebAssembly & Component Model",
+        "WebAssembly",
+        "Nexus Wasmtime and WasmFX host bindings, WIT component model generators, deterministic ring/WIT replay harnesses, and WebAssembly code generation backends.",
+    ),
+    (
+        "tooling-lsp",
+        "Package Manager, Testing, LSP & Developer Tools",
+        "Tooling & LSP",
+        "Loom dependency solver, TUF trust and quorum auditing, Anvil property testing, Crucible benchmarks, LSP server, vesper doc engine, formatter, linter, browser Tour, and CLI tools.",
+    ),
+    (
+        "compiler-verify",
+        "Self-Hosted Compiler, Checkers, Codegen & Proofs",
+        "Compiler & Proofs",
+        "Stage 1 and Stage 2 compiler front-ends, modal/region/effect/Pact/FIP/tensor checkers, Place IR and e-graph optimizer, Cranelift and freestanding backends, and Lean 4 proof extraction.",
     ),
 ]
 
@@ -70,6 +135,7 @@ _PACKAGE_SUMMARIES = {
 }
 
 _KIND_ORDER = ["struct", "enum", "trait", "model", "effect", "sugar", "fn", "const", "type", "reexport"]
+_INDEXED_KINDS = ["struct", "enum", "trait", "model", "effect", "sugar", "fn", "method", "const", "type"]
 
 _KIND_LABELS = {
     "struct": ("Structs", "struct"),
@@ -123,32 +189,102 @@ def _leading_ident(text):
             break
     return "".join(out)
 
+def _contains_ident(text, ident):
+    if ident not in text:
+        return False
+    n = len(text)
+    m = len(ident)
+    chars = text.elems()
+    for i in range(n - m + 1):
+        if text[i:i + m] == ident:
+            before_ok = i == 0 or not _is_ident_char(chars[i - 1])
+            after_ok = (i + m == n) or not _is_ident_char(chars[i + m])
+            if before_ok and after_ok:
+                return True
+    return False
+
+def _has_banned_word(text):
+    low = text.lower()
+    for banned in _BANNED_STATUS_WORDS:
+        if banned in low:
+            return True
+    return False
+
 def _clean_doc_line(raw):
-    # Strip internal migration notes like `(self-hosting SH2 lane 1, #1127)` and guard against banned words.
     text = raw
     if "(self-hosting " in text:
         before, _, after = text.partition("(self-hosting ")
         _, closed, tail = after.partition(")")
         if closed:
             text = before.rstrip() + tail
-    low = text.lower()
-    for banned in _BANNED_STATUS_WORDS:
-        if banned in low:
-            return ""
+    if _has_banned_word(text):
+        return ""
     return text
 
+def _strip_markdown_links(line):
+    # Convert `[label](target)` to `label` without recursion or while.
+    cur = line
+    for _ in range(32):
+        if "](" not in cur or "[" not in cur:
+            break
+        before_mid, sep, after_mid = cur.partition("](")
+        if not sep or "[" not in before_mid or ")" not in after_mid:
+            break
+        prefix, _, label = before_mid.rpartition("[")
+        _, _, suffix = after_mid.partition(")")
+        cur = prefix + label + suffix
+    return cur
+
+def _rel_href(from_dir, to_page_path):
+    if not from_dir:
+        return to_page_path
+    if to_page_path.startswith(from_dir):
+        return to_page_path.removeprefix(from_dir)
+    return "../" + to_page_path
+
+def _resolve_rel_repo_path(base_repo_path, rel_dep_path):
+    combined = (base_repo_path + "/" + rel_dep_path.replace("\\", "/")).split("/")
+    stack = []
+    for part in combined:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if stack:
+                stack.pop()
+        else:
+            stack.append(part)
+    return "/".join(stack)
+
+def _classify_lib_domain(slug, manifest_name):
+    if manifest_name.startswith("@vesper-codegen/"):
+        return "crypto-schema"
+    head = slug.partition("-")[0]
+    if head in ["warp", "prism", "chorus"]:
+        return "net-rpc"
+    if head in ["quarry", "flux", "cas", "tempest", "beacon"]:
+        return "storage-data"
+    if head in ["aether", "ebpf", "isolation", "vsys", "vm", "host", "wasi", "msvc"]:
+        return "vm-kernel"
+    if head in ["chrono", "pulse", "simpulse", "sim", "fiber", "resonance", "alloc", "seq", "shadow"]:
+        return "runtime-replay"
+    if head in ["tensor", "gpu", "simd", "silicon", "forge", "kinetic", "sundance", "chroma", "shot", "aura"]:
+        return "compute-ui"
+    if head in ["crypto", "vault", "aegis", "cert", "audit", "serde", "schema", "json", "semver", "manifest"]:
+        return "crypto-schema"
+    if head in ["nexus", "wasm", "wasmtime", "wit"]:
+        return "wasm-component"
+    if head in ["loom", "anvil", "crucible", "bench", "test", "doc", "lint", "fmt", "lsp", "cli", "tool", "vesperw", "migrate", "highlight", "editor", "tour"]:
+        return "tooling-lsp"
+    return "compiler-verify"
+
 def _brace_delta(line):
-    """Net `{` minus `}` outside strings, character literals, and `//` line comments."""
     delta = 0
     in_str = False
     in_chr = False
     escaped = False
     chars = list(line.elems())
     n = len(chars)
-    skip_until = 0
     for i in range(n):
-        if i < skip_until:
-            continue
         ch = chars[i]
         nxt = chars[i + 1] if i + 1 < n else ""
         if in_str:
@@ -227,8 +363,67 @@ def _read_version(loom_text):
                 return rhs.strip().strip('"').strip("'")
     return "0.1.0"
 
+def _read_loom_comment_summary(loom_text):
+    chunks = []
+    for raw in loom_text.replace("\r\n", "\n").split("\n"):
+        s = raw.strip()
+        if s.startswith("[dependencies]"):
+            break
+        if s.startswith("#"):
+            txt = _clean_doc_line(s[1:].strip())
+            if txt and not txt.startswith("Design ") and not txt.startswith("Self-hosting"):
+                chunks.append(txt)
+                if txt.endswith("."):
+                    break
+    return " ".join(chunks).strip()
+
+def _read_readme_summary(fs, readme_path):
+    if not fs.exists(readme_path):
+        return ("", [])
+    lines = fs.read_to_string(readme_path).replace("\r\n", "\n").split("\n")
+    in_fence = False
+    paras = []
+    cur = []
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            if cur:
+                paras.append(" ".join(cur).strip())
+                cur = []
+            continue
+        if in_fence:
+            continue
+        if not s:
+            if cur:
+                paras.append(" ".join(cur).strip())
+                cur = []
+                if len(paras) >= 2:
+                    break
+            continue
+        if s.startswith("#") or s.startswith("|") or s.startswith("- ") or s.startswith("* "):
+            if cur:
+                paras.append(" ".join(cur).strip())
+                cur = []
+            continue
+        cleaned = _clean_doc_line(_strip_markdown_links(s))
+        if cleaned:
+            cur.append(cleaned)
+    if cur and len(paras) < 2:
+        paras.append(" ".join(cur).strip())
+    if not paras:
+        return ("", [])
+    plain_first = paras[0].replace("`", "").replace("**", "").strip()
+    if len(plain_first) > _SUMMARY_CHARS:
+        plain_first = plain_first[:_SUMMARY_CHARS - 1].rstrip() + "…"
+    doc_lines = []
+    for p in paras[:2]:
+        if doc_lines:
+            doc_lines.append("")
+        doc_lines.append(p.replace("**", ""))
+    return (plain_first, doc_lines)
+
 def _extract_eff_badges(sig):
-    # Find ` eff [` in signature header.
     flat = " ".join([part.strip() for part in sig.split("\n")])
     if " eff [" not in flat:
         return []
@@ -249,7 +444,6 @@ def _extract_eff_badges(sig):
     inside = "".join(buf).strip()
     if not inside:
         return []
-    # Split top-level commas inside eff [...]
     items = []
     cur = []
     bdepth = 0
@@ -288,7 +482,6 @@ def _receiver_badge(sig):
     return "assoc fn"
 
 def _parse_impl_header(header):
-    """Parse `impl [G] Trait for SelfTy where ...` or `impl [G] SelfTy where ...`."""
     rest = header.strip().removeprefix("impl").strip()
     generics = ""
     if rest.startswith("["):
@@ -309,7 +502,6 @@ def _parse_impl_header(header):
     body = rest.partition(" where ")[0].strip()
     if body.endswith("{"):
         body = body[:-1].strip()
-    # Split top-level ` for ` outside `[...]` and `(...)`
     trait_name = ""
     self_ty = body
     bdepth = 0
@@ -418,7 +610,6 @@ def _format_struct_signature(header_lines, body_lines, is_prelude, is_copy):
     return head + "\n" + "\n".join(chosen) + "\n}"
 
 def _parse_item_header(raw_after_pub):
-    """Classify a declaration after stripping attributes and optional `pub `."""
     s = raw_after_pub.strip()
     mode = ""
     for m in ["copy", "affine", "linear", "ghost"]:
@@ -426,7 +617,6 @@ def _parse_item_header(raw_after_pub):
             mode = m
             s = s[len(m) + 1:].lstrip()
             break
-    # Optional layout qualifiers `tiled(...)` or `wire`
     layout = ""
     if s.startswith("tiled("):
         _, rp, after = s.partition(")")
@@ -440,26 +630,19 @@ def _parse_item_header(raw_after_pub):
         s = s[5:].lstrip()
 
     if s.startswith("struct "):
-        name = _leading_ident(s[7:])
-        return struct(kind = "struct", name = name, mode = mode or "affine", extra = layout)
+        return struct(kind = "struct", name = _leading_ident(s[7:]), mode = mode or "affine", extra = layout)
     if s.startswith("enum "):
-        name = _leading_ident(s[5:])
-        return struct(kind = "enum", name = name, mode = mode or "affine", extra = "")
+        return struct(kind = "enum", name = _leading_ident(s[5:]), mode = mode or "affine", extra = "")
     if s.startswith("quotient "):
-        name = _leading_ident(s[9:])
-        return struct(kind = "struct", name = name, mode = mode or "copy", extra = "quotient")
+        return struct(kind = "struct", name = _leading_ident(s[9:]), mode = mode or "copy", extra = "quotient")
     if s.startswith("trait "):
-        name = _leading_ident(s[6:])
-        return struct(kind = "trait", name = name, mode = "", extra = "")
+        return struct(kind = "trait", name = _leading_ident(s[6:]), mode = "", extra = "")
     if s.startswith("model "):
-        name = _leading_ident(s[6:])
-        return struct(kind = "model", name = name, mode = "", extra = "")
+        return struct(kind = "model", name = _leading_ident(s[6:]), mode = "", extra = "")
     if s.startswith("effect alias "):
-        name = _leading_ident(s[13:])
-        return struct(kind = "effect", name = name, mode = "alias", extra = "")
+        return struct(kind = "effect", name = _leading_ident(s[13:]), mode = "alias", extra = "")
     if s.startswith("effect "):
-        name = _leading_ident(s[7:])
-        return struct(kind = "effect", name = name, mode = "linear" if mode == "linear" else "effect", extra = "")
+        return struct(kind = "effect", name = _leading_ident(s[7:]), mode = "linear" if mode == "linear" else "effect", extra = "")
     if s.startswith("sugar "):
         rest = s[6:]
         name = _leading_ident(rest)
@@ -468,23 +651,17 @@ def _parse_item_header(raw_after_pub):
             cat = "infix"
         return struct(kind = "sugar", name = name, mode = cat or "rule", extra = "")
     if s.startswith("gen fn "):
-        name = _leading_ident(s[7:])
-        return struct(kind = "fn", name = name, mode = "linear gen" if mode == "linear" else "gen", extra = "")
+        return struct(kind = "fn", name = _leading_ident(s[7:]), mode = "linear gen" if mode == "linear" else "gen", extra = "")
     if s.startswith("fn "):
-        name = _leading_ident(s[3:])
-        return struct(kind = "fn", name = name, mode = mode, extra = "")
+        return struct(kind = "fn", name = _leading_ident(s[3:]), mode = mode, extra = "")
     if s.startswith("const "):
-        name = _leading_ident(s[6:])
-        return struct(kind = "const", name = name, mode = "copy", extra = "")
+        return struct(kind = "const", name = _leading_ident(s[6:]), mode = "copy", extra = "")
     if s.startswith("type "):
-        name = _leading_ident(s[5:])
-        return struct(kind = "type", name = name, mode = mode, extra = "type")
+        return struct(kind = "type", name = _leading_ident(s[5:]), mode = mode, extra = "type")
     if s.startswith("capability "):
-        name = _leading_ident(s[11:])
-        return struct(kind = "type", name = name, mode = "", extra = "capability")
+        return struct(kind = "type", name = _leading_ident(s[11:]), mode = "", extra = "capability")
     if s.startswith("use "):
-        target = s[4:].rstrip(";").strip()
-        return struct(kind = "reexport", name = target, mode = "", extra = "")
+        return struct(kind = "reexport", name = s[4:].rstrip(";").strip(), mode = "", extra = "")
     return None
 
 def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = False):
@@ -492,7 +669,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
     lines = source_text.replace("\r\n", "\n").split("\n")
     n = len(lines)
 
-    # 1. Extract leading module doc comments at top of file.
     module_docs = []
     idx = 0
     first_block = []
@@ -500,26 +676,24 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
         s = lines[k].strip()
         if s.startswith("//") and not s.startswith("// @verify"):
             cleaned = _clean_doc_line(s[2:].removeprefix(" "))
-            first_block.append(cleaned)
+            if cleaned:
+                first_block.append(cleaned)
             idx = k + 1
         else:
             break
     if first_block:
         next_line = lines[idx].strip() if idx < n else ""
-        # Keep top comment block as module docs if followed by blank line, `use`, or starts with `@vesper-std/` / `The `.
         if (not next_line or next_line.startswith("use ") or
-            first_block[0].startswith("@vesper-std/") or
+            first_block[0].startswith("@vesper") or
             first_block[0].startswith("The ") or
             is_prelude):
             module_docs.extend(first_block)
-            # Also absorb immediately following comment paragraphs separated by blank lines before any code!
             cursor = idx
             for _ in range(_MAX_SCAN_LINES):
                 if cursor >= n:
                     break
                 cur_s = lines[cursor].strip()
                 if not cur_s:
-                    # Peek ahead to see if another comment paragraph follows before an item
                     p = cursor + 1
                     para = []
                     for _ in range(256):
@@ -527,7 +701,9 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                             break
                         ps = lines[p].strip()
                         if ps.startswith("//") and not ps.startswith("// @verify"):
-                            para.append(_clean_doc_line(ps[2:].removeprefix(" ")))
+                            cl = _clean_doc_line(ps[2:].removeprefix(" "))
+                            if cl:
+                                para.append(cl)
                             p += 1
                         else:
                             break
@@ -565,7 +741,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
             line_no += 1
             continue
 
-        # Skip `test { ... }` blocks completely.
         if indent == 0 and (stripped == "test {" or stripped.startswith("test {")):
             depth = _brace_delta(raw)
             line_no += 1
@@ -602,7 +777,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
             line_no += 1
             continue
 
-        # Top-level `impl` block!
         if indent == 0 and (stripped.startswith("impl ") or stripped.startswith("impl[")):
             start_line = line_no + 1
             header_parts = [_strip_line_comment(stripped)]
@@ -629,7 +803,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                         break
                     m_raw = lines[line_no]
                     m_strip = m_raw.strip()
-                    m_indent = len(m_raw) - len(m_raw.lstrip(" "))
                     if depth == 1:
                         if not m_strip:
                             m_docs = []
@@ -670,7 +843,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                             sig_lines = [_strip_line_comment(m_raw.strip())]
                             m_depth = _brace_delta(m_raw)
                             line_no += 1
-                            # Collect multi-line method signature until `{` or `;`
                             for _ in range(64):
                                 if "{" in sig_lines[-1] or sig_lines[-1].endswith(";") or line_no >= n:
                                     break
@@ -678,7 +850,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                                 sig_lines.append("    " + _strip_line_comment(s_raw.strip()))
                                 m_depth += _brace_delta(s_raw)
                                 line_no += 1
-                            # Skip method body until we return to impl block depth 1
                             for _ in range(_MAX_SCAN_LINES):
                                 if m_depth <= 0 or line_no >= n:
                                     break
@@ -723,7 +894,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
             attr_buf = []
             continue
 
-        # Top-level declaration: check inline leading attributes like `@fip pub fn` or `@derive(...)`
         work = stripped
         inline_attrs = list(attr_buf)
         for pfx in ["@fip ", "@realtime ", "@must_inspect ", "@trusted ", "@proof "]:
@@ -743,7 +913,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                 has_semi = head_lines[0].rstrip().endswith(";")
                 line_no += 1
 
-                # Advance until `{` or `;` to finish the signature header
                 for _ in range(128):
                     if has_open_brace or has_semi or line_no >= n:
                         break
@@ -757,7 +926,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                         has_semi = True
                     line_no += 1
 
-                # Collect body lines inside `{ ... }` when needed (structs, enums, traits, effects, sugar, models)
                 body_lines = []
                 if has_open_brace and depth > 0:
                     for _ in range(_MAX_SCAN_LINES):
@@ -769,11 +937,9 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                             body_lines.append(b_raw.rstrip())
                         line_no += 1
 
-                # Build clean display signature by kind
                 sig_text = ""
                 if meta.kind == "fn":
-                    joined_head = "\n".join(head_lines)
-                    sig_text = joined_head.partition("{")[0].rstrip()
+                    sig_text = "\n".join(head_lines).partition("{")[0].rstrip()
                 elif meta.kind in ["const", "type", "reexport"]:
                     sig_text = "\n".join(head_lines).strip()
                 elif meta.kind == "sugar":
@@ -802,17 +968,13 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                             h_prefix += " {"
                         sig_text = h_prefix + "\n" + "\n".join(clean_body) + "\n}"
                 else:
-                    # model or quotient: show header + method signatures
                     sig_methods = []
                     for bl in body_lines:
                         bs = bl.strip()
                         if bs.startswith("fn ") or bs.startswith("pub fn ") or bs.startswith("@respects "):
                             sig_methods.append("    " + bs.partition("{")[0].rstrip() + ";")
                     h_prefix = "\n".join(head_lines).partition("{")[0].rstrip()
-                    if sig_methods:
-                        sig_text = h_prefix + " {\n" + "\n".join(sig_methods) + "\n}"
-                    else:
-                        sig_text = h_prefix
+                    sig_text = h_prefix + " {\n" + "\n".join(sig_methods) + "\n}" if sig_methods else h_prefix
 
                 if attr_buf:
                     sig_text = "\n".join(attr_buf) + "\n" + sig_text
@@ -836,7 +998,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
                 attr_buf = []
                 continue
 
-        # Any non-public item: skip balanced braces so internal functions/structs don't leak or desync depth!
         depth = _brace_delta(raw)
         line_no += 1
         if depth > 0:
@@ -858,7 +1019,6 @@ def parse_vesper_module(source_text, module_name, rel_repo_path, is_prelude = Fa
     )
 
 def _discover_ves_files(fs, base_dir):
-    """Sorted relative `.ves` paths under `base_dir` without recursion or `while`."""
     if not fs.exists(base_dir):
         return []
     found = []
@@ -890,7 +1050,7 @@ def _unique_id(used, candidate):
     if base not in used:
         used[base] = 1
         return base
-    for step in range(2, 1024):
+    for step in range(2, 4096):
         actual = "%s-%d" % (base, step)
         if actual not in used:
             used[actual] = 1
@@ -905,7 +1065,7 @@ def _first_sentence(doc_lines, fallback = ""):
             if chunks:
                 break
             continue
-        if s.startswith("- ") or s.startswith(_CODE_INDENT):
+        if s.startswith("- ") or line.startswith(_CODE_INDENT):
             if chunks:
                 break
             continue
@@ -922,8 +1082,7 @@ def _first_sentence(doc_lines, fallback = ""):
         return trimmed + "…"
     return joined
 
-def _render_inline_text(raw, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix):
-    """Render inline prose with backtick `code` spans linked to local item, std symbol, glossary, or `current_anchor`."""
+def _render_inline_text(raw, current_anchor, local_symbols, global_pages, from_dir, vocab_names, glossary_prefix):
     parts = raw.split("`")
     if len(parts) == 1:
         return _escape_html(raw)
@@ -945,10 +1104,10 @@ def _render_inline_text(raw, current_anchor, local_symbols, global_symbols, voca
                 target = "#" + local_symbols[code_val]
             elif lookup_key in local_symbols:
                 target = "#" + local_symbols[lookup_key]
-            elif code_val in global_symbols:
-                target = global_symbols[code_val]
-            elif lookup_key in global_symbols:
-                target = global_symbols[lookup_key]
+            elif code_val in global_pages:
+                target = _rel_href(from_dir, global_pages[code_val])
+            elif lookup_key in global_pages:
+                target = _rel_href(from_dir, global_pages[lookup_key])
             elif vocab_names and code_val in vocab_names:
                 target = "%sglossary.html#%s" % (glossary_prefix, vocab_names[code_val])
             elif vocab_names and lookup_key in vocab_names:
@@ -958,7 +1117,7 @@ def _render_inline_text(raw, current_anchor, local_symbols, global_symbols, voca
             out.append('<a href="%s"><code>%s</code></a>' % (_escape_html(target), _escape_html(code_val)))
     return "".join(out)
 
-def _render_doc_block(doc_lines, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix):
+def _render_doc_block(doc_lines, current_anchor, local_symbols, global_pages, from_dir, vocab_names, glossary_prefix):
     if not doc_lines:
         return ""
     blocks = []
@@ -970,10 +1129,10 @@ def _render_doc_block(doc_lines, current_anchor, local_symbols, global_symbols, 
         if para:
             text = " ".join(para).strip()
             if text:
-                blocks.append("<p>%s</p>" % _render_inline_text(text, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix))
+                blocks.append("<p>%s</p>" % _render_inline_text(text, current_anchor, local_symbols, global_pages, from_dir, vocab_names, glossary_prefix))
             para.clear()
         if bullets:
-            lis = "".join(["<li>%s</li>" % _render_inline_text(b, current_anchor, local_symbols, global_symbols, vocab_names, glossary_prefix) for b in bullets])
+            lis = "".join(["<li>%s</li>" % _render_inline_text(b, current_anchor, local_symbols, global_pages, from_dir, vocab_names, glossary_prefix) for b in bullets])
             blocks.append("<ul>%s</ul>" % lis)
             bullets.clear()
         if code_lines:
@@ -1014,9 +1173,7 @@ def _render_badges(item):
     elif item.kind == "effect":
         lbl = "linear effect" if item.mode == "linear" else ("effect alias" if item.mode == "alias" else "effect")
         badges.append('<span class="api-badge api-mode-%s">%s</span>' % ("linear" if item.mode == "linear" else "affine", lbl))
-    elif item.kind == "sugar" and item.mode:
-        badges.append('<span class="api-badge api-mode-sugar">%s</span>' % _escape_html(item.mode))
-    elif item.kind == "fn" and item.mode:
+    elif item.kind in ["sugar", "fn"] and item.mode:
         badges.append('<span class="api-badge api-mode-sugar">%s</span>' % _escape_html(item.mode))
     if item.extra:
         badges.append('<span class="api-badge api-mode-extra">%s</span>' % _escape_html(item.extra))
@@ -1037,8 +1194,22 @@ def _render_verify_box(verify_clauses):
     rows = "".join(['<pre class="api-verify-line"><code>%s</code></pre>' % _escape_html(c) for c in verify_clauses])
     return '<div class="api-verify"><span class="api-verify-title">Verified contract</span>%s</div>' % rows
 
+def _render_typestate_box(transitions):
+    if not transitions:
+        return ""
+    producers, inouts, consumers = transitions
+    if not producers and not inouts and not consumers:
+        return ""
+    rows = []
+    for label, group in [("Minted by", producers), ("In-place (inout)", inouts), ("Consumed by (sink)", consumers)]:
+        if group:
+            links = " ".join(['<a class="api-dep-chip" href="#%s"><code>%s</code></a>' % (_escape_html(aid), _escape_html(lbl)) for lbl, aid in group[:_MAX_TYPESTATE_LINKS]])
+            rows.append('<div class="api-typestate-row"><span class="api-typestate-label">%s</span><div class="api-cap-list">%s</div></div>' % (label, links))
+    return '<div class="api-typestate"><span class="api-verify-title">Linear typestate transitions</span>%s</div>' % "".join(rows)
+
 def _load_all_packages(fs, root):
-    packages = []
+    std_packages = []
+    lib_packages = []
 
     # 1. Built-in compiler preludes (`std/prelude.html`)
     prelude_mods = []
@@ -1060,28 +1231,34 @@ def _load_all_packages(fs, root):
             repo_rel,
             True,
         ))
-    packages.append(struct(
+    std_packages.append(struct(
+        key = "std/prelude",
+        is_std = True,
+        dir_prefix = STD_DIR,
+        page_path = STD_DIR + "prelude.html",
+        domain = "std",
         slug = "prelude",
         full_name = "vesper::prelude",
-        short_name = "prelude",
+        display_name = "vesper::prelude",
         version = "2026",
         caps = [],
         vsys = [],
-        deps = [],
+        raw_deps = {},
         repo_path = "packages/vesper-preludes/preludes",
         summary = _PACKAGE_SUMMARIES["prelude"],
+        readme_docs = [],
         modules = prelude_mods,
     ))
 
     # 2. All 25 `@vesper-std/<pkg>` packages
     std_root = root + "/packages/vesper-std"
-    pkg_names = []
+    std_names = []
     for entry in fs.read_dir(std_root):
         bname = entry.path.replace("\\", "/").rsplit("/", 1)[-1]
         if entry.is_dir and not bname.startswith(".") and bname != "tests":
             if fs.exists(std_root + "/" + bname + "/Loom.toml"):
-                pkg_names.append(bname)
-    for slug in sorted(pkg_names):
+                std_names.append(bname)
+    for slug in sorted(std_names):
         pkg_dir = std_root + "/" + slug
         loom_path = pkg_dir + "/Loom.toml"
         loom_text = fs.read_to_string(loom_path)
@@ -1099,25 +1276,106 @@ def _load_all_packages(fs, root):
                 repo_rel,
                 False,
             ))
-        # Sort `root` (`lib.ves`) first, then submodules alphabetically
         ordered_mods = [m for m in mods if m.name == "root"] + [m for m in mods if m.name != "root"]
-        dep_slugs = []
-        for dep_name in sorted(manifest.deps.keys()):
-            if dep_name.startswith("@vesper-std/"):
-                dep_slugs.append(dep_name.removeprefix("@vesper-std/"))
-        packages.append(struct(
+        full_name = manifest.name or ("@vesper-std/" + slug)
+        std_packages.append(struct(
+            key = "std/" + slug,
+            is_std = True,
+            dir_prefix = STD_DIR,
+            page_path = STD_DIR + slug + ".html",
+            domain = "std",
             slug = slug,
-            full_name = manifest.name or ("@vesper-std/" + slug),
-            short_name = slug,
+            full_name = full_name,
+            display_name = full_name,
             version = ver,
             caps = caps,
-            vsys = manifest.vsys,
-            deps = dep_slugs,
+            vsys = manifest.vsys + manifest.modules,
+            raw_deps = manifest.deps,
             repo_path = "packages/vesper-std/" + slug,
             summary = _PACKAGE_SUMMARIES.get(slug, "Vesper standard library package."),
+            readme_docs = [],
             modules = ordered_mods,
         ))
-    return packages
+
+    # 3. All Vesper ecosystem, platform, runtime, compute, schema, tooling, and compiler libraries (`packages/vesper-*`)
+    pkgs_root = root + "/packages"
+    folder_names = []
+    for entry in fs.read_dir(pkgs_root):
+        bname = entry.path.replace("\\", "/").rsplit("/", 1)[-1]
+        if entry.is_dir and not bname.startswith(".") and bname not in ["vesper-std", "vesper-preludes"]:
+            if fs.exists(pkgs_root + "/" + bname + "/Loom.toml"):
+                folder_names.append(bname)
+
+    for folder in sorted(folder_names):
+        pkg_dir = pkgs_root + "/" + folder
+        loom_path = pkg_dir + "/Loom.toml"
+        loom_text = fs.read_to_string(loom_path)
+        manifest = read_loom_manifest(loom_text, loom_path)
+        manifest_name = manifest.name or ("@vesper/" + folder.removeprefix("vesper-"))
+        slug = folder.removeprefix("vesper-")
+        src_dir = pkg_dir + "/src"
+        has_lib = fs.exists(src_dir + "/lib.ves")
+
+        # Skip internal 1-file `@vesper-test/*` binary test/probe runners (keep real libraries like Anvil, Tempest, Warp cache/retry, Golden, Live, Replay).
+        if manifest_name.startswith("@vesper-test/") and not has_lib and not slug.startswith("tempest"):
+            continue
+
+        all_pub = folder == "vesper-compiler"
+        mods = []
+        for rel in _discover_ves_files(fs, src_dir):
+            mod_name = "root" if rel == "lib.ves" else rel.removesuffix(".ves").replace("/", "::")
+            repo_rel = "packages/%s/src/%s" % (folder, rel)
+            mods.append(parse_vesper_module(
+                fs.read_to_string(src_dir + "/" + rel),
+                mod_name,
+                repo_rel,
+                all_pub,
+            ))
+        item_total = sum([len(m.items) + len(m.impls) for m in mods])
+        if item_total == 0:
+            continue
+
+        ordered_mods = [m for m in mods if m.name == "root"] + [m for m in mods if m.name != "root"]
+        caps = _read_capability_ceiling(loom_text)
+        ver = _read_version(loom_text)
+        domain = _classify_lib_domain(slug, manifest_name)
+
+        readme_sum, readme_docs = _read_readme_summary(fs, pkg_dir + "/README.md")
+        loom_sum = _read_loom_comment_summary(loom_text)
+        mod_sum = ""
+        for m in ordered_mods:
+            if m.docs:
+                mod_sum = _first_sentence(m.docs, "").replace("`", "")
+                if mod_sum:
+                    break
+        mod_list = ", ".join([m.name for m in ordered_mods[:4] if m.name != "root"])
+        fallback_sum = "Checked Vesper library %s (%s)." % (manifest_name, mod_list if mod_list else "root module")
+        summary = readme_sum or loom_sum or mod_sum or fallback_sum
+
+        # Disambiguate display title when platform variants share a manifest name (e.g. `@vesper/aether-entropy`).
+        expected_tail = manifest_name.partition("/")[2]
+        display_name = manifest_name if slug == expected_tail else "%s (%s)" % (manifest_name, slug)
+
+        lib_packages.append(struct(
+            key = "pkgs/" + slug,
+            is_std = False,
+            dir_prefix = PKGS_DIR,
+            page_path = PKGS_DIR + slug + ".html",
+            domain = domain,
+            slug = slug,
+            full_name = manifest_name,
+            display_name = display_name,
+            version = ver,
+            caps = caps,
+            vsys = manifest.vsys + manifest.modules,
+            raw_deps = manifest.deps,
+            repo_path = "packages/" + folder,
+            summary = summary,
+            readme_docs = readme_docs,
+            modules = ordered_mods,
+        ))
+
+    return (std_packages, lib_packages)
 
 def _render_cap_pills(caps, anchor):
     if not caps:
@@ -1129,22 +1387,46 @@ def _render_cap_pills(caps, anchor):
     return "".join(out)
 
 def build_std_api(fs, root, template, vocab):
-    """Build `std.html`, `std/<pkg>.html`, `std/api-index.json`, and search topics."""
+    """Build `std.html`, `std/*.html`, `pkgs.html`, `pkgs/*.html`, API JSON indexes, and search entries."""
     github_base = _between(template, 'data-icon="github" href="', '"').rstrip("/")
     blob_base = github_base + "/blob/main/"
     tree_base = github_base + "/tree/main/"
 
-    packages = _load_all_packages(fs, root)
-    pkg_by_slug = {p.slug: p for p in packages}
+    std_packages, lib_packages = _load_all_packages(fs, root)
+    all_packages = std_packages + lib_packages
+    pkg_by_key = {p.key: p for p in all_packages}
+    by_repo_path = {p.repo_path: p for p in all_packages}
+    by_manifest_name = {}
+    for p in all_packages:
+        if p.full_name not in by_manifest_name:
+            by_manifest_name[p.full_name] = p
 
-    # Pass 1: Assign deterministic unique HTML anchor IDs for every item and method in every package,
-    # and populate global cross-crate symbol maps!
+    # Resolve workspace dependencies and reverse dependencies (`Used by`) across all 394 crates!
+    deps_by_key = {p.key: [] for p in all_packages}
+    rev_deps_by_key = {p.key: [] for p in all_packages}
+    for p in all_packages:
+        resolved = []
+        seen_dep = {}
+        for dep_name in sorted(p.raw_deps.keys()):
+            dep_rel = p.raw_deps[dep_name]
+            target_pkg = None
+            if dep_rel:
+                norm_repo = _resolve_rel_repo_path(p.repo_path, dep_rel)
+                target_pkg = by_repo_path.get(norm_repo)
+            if not target_pkg:
+                target_pkg = by_manifest_name.get(dep_name)
+            if target_pkg and target_pkg.key != p.key and target_pkg.key not in seen_dep:
+                seen_dep[target_pkg.key] = 1
+                resolved.append(target_pkg.key)
+                rev_deps_by_key[target_pkg.key].append(p.key)
+        deps_by_key[p.key] = resolved
+
+    # Pass 1: Assign deterministic unique HTML anchor IDs and populate cross-workspace global symbol table
     pkg_anchors = {}
     pkg_local_map = {}
-    global_from_std_dir = {}
-    global_from_root = {}
+    global_symbol_pages = {}
 
-    for pkg in packages:
+    for pkg in all_packages:
         used = {
             "topics": 1,
             "main": 1,
@@ -1181,9 +1463,10 @@ def build_std_api(fs, root, template, vocab):
                 anchors[("item", mod.name, idx)] = aid
                 if it.name not in local_map or it.kind in ["struct", "enum", "trait", "effect"]:
                     local_map[it.name] = aid
-                if it.kind in ["struct", "enum", "trait", "effect", "sugar"] or it.name not in global_from_std_dir:
-                    global_from_std_dir[it.name] = "%s.html#%s" % (pkg.slug, aid)
-                    global_from_root[it.name] = "%s%s.html#%s" % (STD_DIR, pkg.slug, aid)
+                # Standard library types take priority in unqualified cross-crate links, followed by library nominal types
+                if pkg.is_std or (it.kind in ["struct", "enum", "trait", "effect", "sugar"] and it.name not in global_symbol_pages):
+                    if it.name not in global_symbol_pages or pkg.is_std:
+                        global_symbol_pages[it.name] = "%s#%s" % (pkg.page_path, aid)
             for i_idx in range(len(mod.impls)):
                 imp = mod.impls[i_idx]
                 imp_id = _unique_id(used, "impl-%s-%s" % (imp.base_type or "type", imp.trait_ref or "inherent"))
@@ -1196,31 +1479,59 @@ def build_std_api(fs, root, template, vocab):
                     local_map[qualified] = mid
                     if m.name not in local_map:
                         local_map[m.name] = mid
-        pkg_anchors[pkg.slug] = anchors
-        pkg_local_map[pkg.slug] = local_map
+        pkg_anchors[pkg.key] = anchors
+        pkg_local_map[pkg.key] = local_map
 
-    # Pass 2: Render each `std/<pkg>.html` article + collect `api-index.json` records & `search.json` entries!
+    # Pass 2: Render every `std/<pkg>.html` and `pkgs/<slug>.html` page + populate search indexes
     articles_by_page = {}
-    api_records = []
+    std_api_records = []
+    lib_pkg_table = [[p.slug, p.display_name] for p in lib_packages]
+    lib_pkg_idx_by_key = {lib_packages[i].key: i for i in range(len(lib_packages))}
+    kind_idx_map = {_INDEXED_KINDS[i]: i for i in range(len(_INDEXED_KINDS))}
+    lib_compact_items = []
     search_topics = []
     pkg_counts = {}
 
-    for pkg in packages:
-        page_path = STD_DIR + pkg.slug + ".html"
-        anchors = pkg_anchors[pkg.slug]
-        local_map = pkg_local_map[pkg.slug]
+    domain_titles = {d[0]: d[1] for d in _LIB_DOMAINS}
 
-        # Group items by kind and attach `impl` blocks to local structs/enums
+    for pkg in all_packages:
+        page_path = pkg.page_path
+        anchors = pkg_anchors[pkg.key]
+        local_map = pkg_local_map[pkg.key]
+
         by_kind = {k: [] for k in _KIND_ORDER}
         type_keys = {}
+        linear_edges = {}
+        total_decl_items = 0
+
         for mod in pkg.modules:
             for idx in range(len(mod.items)):
                 it = mod.items[idx]
                 aid = anchors[("item", mod.name, idx)]
                 entry = struct(item = it, id = aid, mod = mod)
                 by_kind[it.kind].append(entry)
+                total_decl_items += 1
                 if it.kind in ["struct", "enum"] and it.name not in type_keys:
                     type_keys[it.name] = []
+                if it.kind in ["struct", "enum"] and it.mode == "linear" and it.name not in linear_edges:
+                    linear_edges[it.name] = ([], [], [])
+
+        # Collect linear typestate edges across crate functions and methods (`vesper doc` §19.3)
+        if linear_edges:
+            for entry in by_kind["fn"]:
+                fn_it = entry.item
+                fn_flat = " ".join([s.strip() for s in fn_it.sig.split("\n")])
+                param_part = fn_flat.partition("(")[2].rpartition(")")[0]
+                ret_part = fn_flat.partition("->")[2].partition(" eff ")[0].partition(" where ")[0]
+                qual_fn = fn_it.name if entry.mod.name == "root" else "%s::%s" % (entry.mod.name, fn_it.name)
+                for lname, (prods, inouts, cons) in linear_edges.items():
+                    if _contains_ident(param_part, lname):
+                        if "inout " in param_part and "sink " not in param_part:
+                            inouts.append((qual_fn, entry.id))
+                        elif "in " not in param_part or "sink " in param_part:
+                            cons.append((qual_fn, entry.id))
+                    elif _contains_ident(ret_part, lname):
+                        prods.append((qual_fn, entry.id))
 
         foreign_impls = []
         method_total = 0
@@ -1236,18 +1547,46 @@ def build_std_api(fs, root, template, vocab):
                     method_total += 1
                     m_summary = _first_sentence(m.docs, "Method on %s." % imp.self_ty)
                     qual_title = "%s::%s" % (imp.base_type, m.name)
-                    api_records.append({
-                        "name": qual_title,
-                        "pkg": pkg.full_name,
-                        "slug": pkg.slug,
-                        "mod": mod.name,
-                        "kind": "method",
-                        "mode": m.receiver,
-                        "sig": " ".join([s.strip() for s in m.sig.split("\n")]),
-                        "eff": ", ".join(m.effs) if m.effs else "pure",
-                        "doc": m_summary.replace("`", ""),
-                        "url": "%s.html#%s" % (pkg.slug, mid),
-                    })
+                    flat_msig = " ".join([s.strip() for s in m.sig.split("\n")])
+                    eff_str = ", ".join(m.effs) if m.effs else "pure"
+                    clean_mdoc = m_summary.replace("`", "")
+
+                    if linear_edges and imp.base_type in linear_edges:
+                        prods, inouts, cons = linear_edges[imp.base_type]
+                        if m.receiver == "inout self":
+                            inouts.append((qual_title, mid))
+                        elif m.receiver in ["sink self", "self"]:
+                            cons.append((qual_title, mid))
+                        elif m.receiver == "assoc fn":
+                            ret_part = flat_msig.partition("->")[2].partition(" eff ")[0]
+                            if _contains_ident(ret_part, imp.base_type):
+                                prods.append((qual_title, mid))
+
+                    if pkg.is_std:
+                        std_api_records.append({
+                            "name": qual_title,
+                            "pkg": pkg.full_name,
+                            "slug": pkg.slug,
+                            "mod": mod.name,
+                            "kind": "method",
+                            "mode": m.receiver,
+                            "sig": flat_msig,
+                            "eff": eff_str,
+                            "doc": clean_mdoc,
+                            "url": "%s.html#%s" % (pkg.slug, mid),
+                        })
+                    else:
+                        lib_compact_items.append([
+                            lib_pkg_idx_by_key[pkg.key],
+                            kind_idx_map["method"],
+                            qual_title,
+                            m.receiver,
+                            eff_str,
+                            flat_msig[:_SIG_INDEX_CAP],
+                            clean_mdoc[:_DOC_INDEX_CAP],
+                            mid,
+                        ])
+
                 wrapped_imp = struct(imp = imp, id = imp_id, methods = m_entries)
                 if imp.base_type in type_keys:
                     type_keys[imp.base_type].append(wrapped_imp)
@@ -1256,51 +1595,84 @@ def build_std_api(fs, root, template, vocab):
 
         counts = {k: len(by_kind[k]) for k in _KIND_ORDER}
         counts["method"] = method_total
-        pkg_counts[pkg.slug] = counts
+        pkg_counts[pkg.key] = counts
 
-        # Build crate switcher pills / breadcrumbs + metadata header
+        # Breadcrumbs & header
         parts = []
-        parts.append('<div class="api-breadcrumbs"><a href="../%s">Std API</a> <span>/</span> <strong>%s</strong> <span class="api-ver">v%s</span><a class="api-src" href="%s">package src</a></div>' % (
-            STD_INDEX_PAGE,
-            _escape_html(pkg.full_name),
+        portal_href = "../" + (STD_INDEX_PAGE if pkg.is_std else PKGS_INDEX_PAGE)
+        portal_label = "Std API" if pkg.is_std else "Libraries"
+        domain_crumb = ""
+        if not pkg.is_std:
+            domain_crumb = ' <span>/</span> <a href="../%s#%s">%s</a>' % (
+                PKGS_INDEX_PAGE,
+                pkg.domain,
+                _escape_html(domain_titles[pkg.domain]),
+            )
+        parts.append('<div class="api-breadcrumbs"><a href="%s">%s</a>%s <span>/</span> <strong>%s</strong> <span class="api-ver">v%s</span><a class="api-src" href="%s">package src</a></div>' % (
+            portal_href,
+            portal_label,
+            domain_crumb,
+            _escape_html(pkg.display_name),
             _escape_html(pkg.version),
             _escape_html(tree_base + pkg.repo_path),
         ))
-        parts.append("<h1>%s</h1>" % _escape_html(pkg.full_name))
+        parts.append("<h1>%s</h1>" % _escape_html(pkg.display_name))
         parts.append('<p class="lead">%s</p>' % _escape_html(pkg.summary))
 
-        # Package metadata bar: capability ceiling, .vsys, dependencies, sibling quick-jump
+        # Package metadata card: capability ceiling, .vsys authorities, dependencies, and reverse dependencies (`Used by`)
         meta_rows = []
         meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">Capability ceiling</span><div class="api-cap-list">%s</div></div>' % _render_cap_pills(pkg.caps, "overview"))
         if pkg.vsys:
             vsys_links = ", ".join(['<a href="%s"><code>%s</code></a>' % (_escape_html(tree_base + pkg.repo_path), _escape_html(v)) for v in pkg.vsys])
             meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">System ABI (.vsys)</span><div>%s</div></div>' % vsys_links)
-        if pkg.deps:
-            dep_links = " ".join(['<a class="api-dep-chip" href="%s.html"><code>@vesper-std/%s</code></a>' % (_escape_html(d), _escape_html(d)) for d in pkg.deps if d in pkg_by_slug])
-            if dep_links:
-                meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">Dependencies</span><div class="api-cap-list">%s</div></div>' % dep_links)
+
+        dep_keys = deps_by_key[pkg.key]
+        if dep_keys:
+            dep_chips = []
+            for dk in dep_keys:
+                dp = pkg_by_key[dk]
+                href = _rel_href(pkg.dir_prefix, dp.page_path)
+                dep_chips.append('<a class="api-dep-chip" href="%s"><code>%s</code></a>' % (_escape_html(href), _escape_html(dp.display_name)))
+            meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">Dependencies (%d)</span><div class="api-cap-list">%s</div></div>' % (len(dep_keys), " ".join(dep_chips)))
+
+        rdep_keys = rev_deps_by_key[pkg.key]
+        if rdep_keys:
+            rdep_chips = []
+            for rk in rdep_keys[:_MAX_DEP_CHIPS]:
+                rp = pkg_by_key[rk]
+                href = _rel_href(pkg.dir_prefix, rp.page_path)
+                rdep_chips.append('<a class="api-dep-chip" href="%s"><code>%s</code></a>' % (_escape_html(href), _escape_html(rp.display_name)))
+            extra_note = ""
+            if len(rdep_keys) > _MAX_DEP_CHIPS:
+                extra_note = ' <a class="api-more-note" href="../%s">+%d more libraries</a>' % (PKGS_INDEX_PAGE, len(rdep_keys) - _MAX_DEP_CHIPS)
+            meta_rows.append('<div class="api-meta-row"><span class="api-meta-label">Used by (%d)</span><div class="api-cap-list">%s%s</div></div>' % (len(rdep_keys), " ".join(rdep_chips), extra_note))
+
         parts.append('<div class="api-meta-card" id="overview">%s</div>' % "".join(meta_rows))
 
-        # Render root module overview docs (`src/lib.ves`) when present
+        # Render root module overview docs (`src/lib.ves`) or package `README.md` overview
+        wrote_overview_doc = False
         for mod in pkg.modules:
             if mod.name == "root" and mod.docs:
-                parts.append(_render_doc_block(mod.docs, "overview", local_map, global_from_std_dir, vocab.names, "../"))
+                parts.append(_render_doc_block(mod.docs, "overview", local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../"))
+                wrote_overview_doc = True
+        if not wrote_overview_doc and pkg.readme_docs:
+            parts.append(_render_doc_block(pkg.readme_docs, "overview", local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../"))
 
         # Interactive in-package filter bar & kind pills
         pills = ['<button type="button" class="api-pill" data-kind-filter="all" aria-pressed="true">All</button>']
         for k in ["struct", "enum", "trait", "model", "effect", "sugar", "fn", "const", "type"]:
             if counts[k] > 0:
-                label_title, badge_short = _KIND_LABELS[k]
+                label_title, _ = _KIND_LABELS[k]
                 pills.append('<button type="button" class="api-pill" data-kind-filter="%s" aria-pressed="false">%s <span>%d</span></button>' % (k, label_title.split(" ")[0], counts[k]))
         parts.append(
             '<div class="api-filter-box" data-api-page-filter>' +
-            '<input type="search" class="api-filter-input" placeholder="Filter items in %s by name, type, mode (linear, inout, sink), or eff [...] (press /)" aria-label="Filter items in package">' % _escape_html(pkg.full_name) +
+            '<input type="search" class="api-filter-input" placeholder="Filter items in %s by name, type, mode (linear, inout, sink), or eff [...] (press /)" aria-label="Filter items in package">' % _escape_html(pkg.display_name) +
             '<div class="api-pills">%s</div>' % "".join(pills) +
             '<p class="api-filter-empty" hidden>No matching items in this package.</p>' +
             '</div>'
         )
 
-        # Submodules summary table (if >1 module or non-root module)
+        # Submodules summary table
         submods = [m for m in pkg.modules if m.name != "root"]
         if submods:
             mod_rows = []
@@ -1310,22 +1682,30 @@ def build_std_api(fs, root, template, vocab):
                 mod_rows.append(
                     '<div class="api-summary-row" id="%s" data-api-entry data-kind="mod" data-search="%s">' % (mid, _escape_html((m.name + " " + msum).lower())) +
                     '<div class="api-summary-name"><span class="api-kind api-kind-mod">mod</span><a href="%s"><code>%s</code></a></div>' % (_escape_html(blob_base + m.file), _escape_html(m.name)) +
-                    '<div class="api-summary-desc">%s</div></div>' % _render_inline_text(msum, mid, local_map, global_from_std_dir, vocab.names, "../")
+                    '<div class="api-summary-desc">%s</div></div>' % _render_inline_text(msum, mid, local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../")
                 )
             parts.append('<h2 id="modules">Modules</h2><div class="api-summary-table">%s</div>' % "".join(mod_rows))
 
-        # Rustdoc Summary Tables + Detailed Sections per item kind!
-        # First emit compact jump summary tables for fast top-level scanning, then full item cards!
+        # Package Index summary table (on huge crates > 240 items, summarize nominal types/traits/effects/sugars + jump rows to functions/constants)
+        compact_summary = total_decl_items > _COMPACT_INDEX_THRESHOLD
         summary_groups = []
         for k in _KIND_ORDER:
             entries = by_kind[k]
             if not entries:
                 continue
-            _, short_k = _KIND_LABELS[k]
+            sec_title, short_k = _KIND_LABELS[k]
+            if compact_summary and k in ["fn", "const", "reexport"]:
+                sec_jump = "functions" if k == "fn" else ("constants" if k == "const" else "reexports")
+                summary_groups.append(
+                    '<div class="api-summary-row" data-api-entry data-kind="%s" data-search="%s">' % (_escape_html(k), _escape_html(sec_title.lower())) +
+                    '<div class="api-summary-name"><span class="api-kind api-kind-%s">%s</span><a href="#%s"><code>%s (%d)</code></a></div>' % (_escape_html(k), _escape_html(short_k), sec_jump, _escape_html(sec_title), len(entries)) +
+                    '<div class="api-summary-desc">Jump to all %d %s in this package, or use the live filter above.</div></div>' % (len(entries), _escape_html(sec_title.lower()))
+                )
+                continue
             for entry in entries:
                 it = entry.item
                 qual = it.name if entry.mod.name == "root" or it.kind == "reexport" else "%s::%s" % (entry.mod.name, it.name)
-                isum = _first_sentence(it.docs, "%s in %s." % (short_k.capitalize(), pkg.full_name))
+                isum = _first_sentence(it.docs, "%s in %s." % (short_k.capitalize(), pkg.display_name))
                 summary_groups.append(
                     '<div class="api-summary-row" data-api-entry data-kind="%s" data-search="%s">' % (
                         _escape_html(it.kind),
@@ -1338,12 +1718,11 @@ def build_std_api(fs, root, template, vocab):
                         _escape_html(qual),
                         _render_badges(it),
                     ) +
-                    '<div class="api-summary-desc">%s</div></div>' % _render_inline_text(isum, entry.id, local_map, global_from_std_dir, vocab.names, "../")
+                    '<div class="api-summary-desc">%s</div></div>' % _render_inline_text(isum, entry.id, local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../")
                 )
         if summary_groups:
             parts.append('<h2 id="summary">Package Index</h2><div class="api-summary-table">%s</div>' % "".join(summary_groups))
 
-        # Full Detailed Sections by Kind
         section_ids = {
             "struct": "structs",
             "enum": "enums",
@@ -1368,35 +1747,52 @@ def build_std_api(fs, root, template, vocab):
             for entry in entries:
                 it = entry.item
                 qual = it.name if entry.mod.name == "root" or it.kind == "reexport" else "%s::%s" % (entry.mod.name, it.name)
-                page_topic_names.append(qual)
+                if not _has_banned_word(qual):
+                    page_topic_names.append(qual)
                 src_href = "%s%s#L%d" % (blob_base, it.file, it.line)
                 flat_sig = " ".join([s.strip() for s in it.sig.split("\n")])
-                isum = _first_sentence(it.docs, "%s in %s." % (sec_title[:-1] if sec_title.endswith("s") else sec_title, pkg.full_name))
+                isum = _first_sentence(it.docs, "%s in %s." % (sec_title[:-1] if sec_title.endswith("s") else sec_title, pkg.display_name))
+                clean_idoc = isum.replace("`", "")
+                eff_str = ", ".join(it.effs) if it.effs else ("pure" if it.kind == "fn" else "")
 
-                # Record in `std/api-index.json` and global `search.json`!
                 if it.kind != "reexport":
-                    api_records.append({
-                        "name": qual,
-                        "pkg": pkg.full_name,
-                        "slug": pkg.slug,
-                        "mod": entry.mod.name,
-                        "kind": it.kind,
-                        "mode": it.mode,
-                        "sig": flat_sig,
-                        "eff": ", ".join(it.effs) if it.effs else ("pure" if it.kind == "fn" else ""),
-                        "doc": isum.replace("`", ""),
-                        "url": "%s.html#%s" % (pkg.slug, entry.id),
-                    })
-                    if it.kind in ["struct", "enum", "trait", "model", "effect", "sugar", "fn"]:
-                        search_topics.append({
-                            "title": "%s (%s)" % (qual, pkg.full_name),
-                            "section": "Std API · " + pkg.full_name,
-                            "text": (isum.replace("`", "") + " " + flat_sig)[:_SEARCH_TEXT_CAP],
-                            "url": "%s#%s" % (page_path, entry.id),
-                            "aliases": [it.name, qual],
+                    if pkg.is_std:
+                        std_api_records.append({
+                            "name": qual,
+                            "pkg": pkg.full_name,
+                            "slug": pkg.slug,
+                            "mod": entry.mod.name,
+                            "kind": it.kind,
+                            "mode": it.mode,
+                            "sig": flat_sig,
+                            "eff": eff_str,
+                            "doc": clean_idoc,
+                            "url": "%s.html#%s" % (pkg.slug, entry.id),
                         })
+                        if it.kind in ["struct", "enum", "trait", "model", "effect", "sugar", "fn"] and not _has_banned_word(qual) and not _has_banned_word(flat_sig):
+                            search_topics.append({
+                                "title": "%s (%s)" % (qual, pkg.full_name),
+                                "section": "Std API · " + pkg.full_name,
+                                "text": (clean_idoc + " " + flat_sig)[:_SEARCH_TEXT_CAP],
+                                "url": "%s#%s" % (page_path, entry.id),
+                                "aliases": [it.name, qual],
+                            })
+                    elif it.kind in kind_idx_map:
+                        lib_compact_items.append([
+                            lib_pkg_idx_by_key[pkg.key],
+                            kind_idx_map[it.kind],
+                            qual,
+                            it.mode,
+                            eff_str,
+                            flat_sig[:_SIG_INDEX_CAP],
+                            clean_idoc[:_DOC_INDEX_CAP],
+                            entry.id,
+                        ])
 
-                # Attached impl blocks for structs and enums!
+                typestate_html = ""
+                if it.kind in ["struct", "enum"] and it.mode == "linear" and it.name in linear_edges:
+                    typestate_html = _render_typestate_box(linear_edges[it.name])
+
                 attached_html = ""
                 if it.kind in ["struct", "enum"] and it.name in type_keys and type_keys[it.name]:
                     impl_blocks = []
@@ -1432,7 +1828,7 @@ def build_std_api(fs, root, template, vocab):
                                     ) +
                                     '<pre class="api-sig"><code>%s</code></pre>' % _escape_html(m.sig) +
                                     _render_verify_box(m.verify) +
-                                    _render_doc_block(m.docs, wm.id, local_map, global_from_std_dir, vocab.names, "../") +
+                                    _render_doc_block(m.docs, wm.id, local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../") +
                                     '</div>'
                                 )
                             impl_label = "Trait Implementation" if imp.trait_ref else "Implementations"
@@ -1446,7 +1842,6 @@ def build_std_api(fs, root, template, vocab):
                                 ) +
                                 '<div class="api-methods">%s</div></details>' % "".join(m_cards)
                             )
-                    # Clear so duplicate struct names in platform submodules don't render impls twice
                     type_keys[it.name] = []
                     attached_html = '<div class="api-impls">%s</div>' % "".join(impl_blocks)
 
@@ -1465,13 +1860,13 @@ def build_std_api(fs, root, template, vocab):
                     '</div>' +
                     '<pre class="api-sig"><code>%s</code></pre>' % _escape_html(it.sig) +
                     _render_verify_box(it.verify) +
-                    _render_doc_block(it.docs, entry.id, local_map, global_from_std_dir, vocab.names, "../") +
+                    typestate_html +
+                    _render_doc_block(it.docs, entry.id, local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../") +
                     attached_html +
                     '</section>'
                 )
             parts.append('<h2 id="%s" data-api-section="%s">%s</h2>%s' % (sec_id, k, sec_title, "".join(cards)))
 
-        # Implementations on Built-in / External Types (e.g., `impl Option[T]`, `impl Str`, `impl String`, `impl (T0, T1)`)
         if foreign_impls:
             f_cards = []
             for w_imp in foreign_impls:
@@ -1496,7 +1891,7 @@ def build_std_api(fs, root, template, vocab):
                         ) +
                         '<pre class="api-sig"><code>%s</code></pre>' % _escape_html(m.sig) +
                         _render_verify_box(m.verify) +
-                        _render_doc_block(m.docs, wm.id, local_map, global_from_std_dir, vocab.names, "../") +
+                        _render_doc_block(m.docs, wm.id, local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../") +
                         '</div>'
                     )
                 f_cards.append(
@@ -1509,39 +1904,97 @@ def build_std_api(fs, root, template, vocab):
                         _escape_html(imp.header),
                         _escape_html(imp_src),
                     ) +
-                    _render_doc_block(imp.docs, w_imp.id, local_map, global_from_std_dir, vocab.names, "../") +
+                    _render_doc_block(imp.docs, w_imp.id, local_map, global_symbol_pages, pkg.dir_prefix, vocab.names, "../") +
                     '<div class="api-methods">%s</div></section>' % "".join(m_cards)
                 )
-            parts.append('<h2 id="builtin-impls">Built-in Type Implementations</h2>%s' % "".join(f_cards))
+            parts.append('<h2 id="builtin-impls">Built-in &amp; Cross-Crate Implementations</h2>%s' % "".join(f_cards))
 
         articles_by_page[page_path] = "\n".join(parts)
+        sec_label = "Std API package" if pkg.is_std else ("Library · " + domain_titles[pkg.domain])
         search_topics.append({
-            "title": pkg.full_name,
-            "section": "Std API package",
-            "text": pkg.summary + " " + " ".join(page_topic_names[:32]),
+            "title": pkg.display_name,
+            "section": sec_label,
+            "text": pkg.summary + " " + " ".join(page_topic_names[:24]),
             "url": page_path,
-            "aliases": [pkg.slug, pkg.full_name],
+            "aliases": [pkg.slug, pkg.full_name, pkg.display_name],
         })
 
-    # Pass 3: Render the master `std.html` Standard Library API Portal!
-    total_pkgs = len(packages)
-    total_items = len(api_records)
-    portal = []
-    portal.append("<h1>Standard library API reference</h1>")
-    portal.append('<p class="lead">Browse checked public types, traits, algebraic effects, hygienic <a href="glossary.html#sugar"><code>sugar</code></a> declarations, capability ceilings, and method signatures across Vesper’s built-in prelude and all %d <a href="%s"><code>@vesper-std</code></a> packages (%d indexed items).</p>' % (
-        total_pkgs - 1,
-        _escape_html(tree_base + "packages/vesper-std"),
-        total_items,
-    ))
+    # Pass 3A: Render `std.html` (Standard Library API Portal)
+    std_by_slug = {p.slug: p for p in std_packages}
+    total_std_pkgs = len(std_packages)
+    total_std_items = len(std_api_records)
+    total_lib_pkgs = len(lib_packages)
+    total_lib_items = len(lib_compact_items)
 
-    # Instant cross-crate Rustdoc search & signature filter widget
-    portal.append(
+    std_portal = []
+    std_portal.append("<h1>Standard library API reference</h1>")
+    std_portal.append('<p class="lead">Browse checked public types, traits, algebraic effects, hygienic <a href="glossary.html#sugar"><code>sugar</code></a> declarations, capability ceilings, and method signatures across Vesper’s built-in prelude and all %d <a href="%s"><code>@vesper-std</code></a> packages (%d indexed items). For networking, storage, virtualization, runtime, UI, schema, and compiler packages, explore all %d crates in the <a href="%s">Vesper libraries API reference</a>.</p>' % (
+        total_std_pkgs - 1,
+        _escape_html(tree_base + "packages/vesper-std"),
+        total_std_items,
+        total_lib_pkgs,
+        PKGS_INDEX_PAGE,
+    ))
+    std_portal.append(
         '<div class="api-portal-search" id="api-search" data-api-global-search data-index-url="%s">' % API_INDEX_JSON +
         '<div class="api-search-row">' +
-        '<input type="search" class="api-filter-input" placeholder="Search all %d stdlib items by name, signature (Option -> Result, Slice[u8], inout, sink), or eff [Park] (press /)" aria-label="Search all Vesper standard library APIs">' % total_items +
+        '<input type="search" class="api-filter-input" placeholder="Search all %d stdlib items by name, signature (Option -> Result, Slice[u8], inout, sink), or eff [Park] (press /)" aria-label="Search all Vesper standard library APIs">' % total_std_items +
         '</div>' +
         '<div class="api-pills">' +
-        '<button type="button" class="api-pill" data-kind-filter="all" aria-pressed="true">All <span>%d</span></button>' % total_items +
+        '<button type="button" class="api-pill" data-kind-filter="all" aria-pressed="true">All <span>%d</span></button>' % total_std_items +
+        '<button type="button" class="api-pill" data-kind-filter="struct" aria-pressed="false">Structs</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="enum" aria-pressed="false">Enums</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="trait" aria-pressed="false">Traits</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="effect" aria-pressed="false">Effects</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="sugar" aria-pressed="false">Sugar</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="fn" aria-pressed="false">Functions</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="method" aria-pressed="false">Methods</button>' +
+        '<button type="button" class="api-pill" data-kind-filter="const" aria-pressed="false">Constants</button>' +
+        '</div><div class="api-live-results" hidden></div></div>'
+    )
+
+    for cat_id, cat_title, cat_desc, slugs in _STD_CATEGORIES:
+        cards = []
+        for slug in slugs:
+            if slug not in std_by_slug:
+                continue
+            pkg = std_by_slug[slug]
+            cards.append(_render_crate_card(pkg, pkg_counts[pkg.key], pkg_anchors[pkg.key]))
+        std_portal.append('<h2 id="%s">%s</h2><p>%s</p><div class="api-crate-grid">%s</div>' % (
+            cat_id,
+            _escape_html(cat_title),
+            _escape_html(cat_desc),
+            "".join(cards),
+        ))
+    articles_by_page[STD_INDEX_PAGE] = "\n".join(std_portal)
+
+    # Pass 3B: Render `pkgs.html` (All Vesper Libraries API Portal — 368 crates across 9 architectural domains!)
+    libs_by_domain = {d[0]: [] for d in _LIB_DOMAINS}
+    for pkg in lib_packages:
+        libs_by_domain[pkg.domain].append(pkg)
+
+    pkg_portal = []
+    pkg_portal.append("<h1>Vesper libraries API reference</h1>")
+    pkg_portal.append('<p class="lead">Browse checked <a href="pkgs/doc.html"><code>vesper doc</code></a> API documentation across all %d Vesper platform, networking, storage, hypervisor, async runtime, compute, UI, cryptography, schema, WebAssembly, tooling, and compiler libraries (%d public declarations), alongside the <a href="%s">Standard library API reference</a>.</p>' % (
+        total_lib_pkgs,
+        total_lib_items,
+        STD_INDEX_PAGE,
+    ))
+
+    domain_pills = ['<button type="button" class="api-pill" data-domain-filter="all" aria-pressed="true">All domains <span>%d</span></button>' % total_lib_pkgs]
+    for dom_id, _, dom_short, _ in _LIB_DOMAINS:
+        d_count = len(libs_by_domain[dom_id])
+        if d_count > 0:
+            domain_pills.append('<button type="button" class="api-pill" data-domain-filter="%s" aria-pressed="false">%s <span>%d</span></button>' % (dom_id, _escape_html(dom_short), d_count))
+
+    pkg_portal.append(
+        '<div class="api-portal-search" id="api-search" data-api-global-search data-index-url="%s" data-crate-grid-filter>' % PKGS_API_INDEX_JSON +
+        '<div class="api-search-row">' +
+        '<input type="search" class="api-filter-input" placeholder="Filter %d libraries or search all %d declarations by name, signature (Warp, Quarry, Aether, Chorus, inout, sink), or eff [...] (press /)" aria-label="Search all Vesper libraries and declarations">' % (total_lib_pkgs, total_lib_items) +
+        '</div>' +
+        '<div class="api-pills api-domain-pills">%s</div>' % "".join(domain_pills) +
+        '<div class="api-pills">' +
+        '<button type="button" class="api-pill" data-kind-filter="all" aria-pressed="true">All declarations <span>%d</span></button>' % total_lib_items +
         '<button type="button" class="api-pill" data-kind-filter="struct" aria-pressed="false">Structs</button>' +
         '<button type="button" class="api-pill" data-kind-filter="enum" aria-pressed="false">Enums</button>' +
         '<button type="button" class="api-pill" data-kind-filter="trait" aria-pressed="false">Traits</button>' +
@@ -1552,59 +2005,33 @@ def build_std_api(fs, root, template, vocab):
         '<button type="button" class="api-pill" data-kind-filter="const" aria-pressed="false">Constants</button>' +
         '</div>' +
         '<div class="api-live-results" hidden></div>' +
+        '<p class="api-filter-empty" hidden>No matching libraries in the selected domain.</p>' +
         '</div>'
     )
 
-    for cat_id, cat_title, cat_desc, slugs in _CATEGORIES:
-        cards = []
-        for slug in slugs:
-            if slug not in pkg_by_slug:
-                continue
-            pkg = pkg_by_slug[slug]
-            c = pkg_counts[slug]
-            stat_parts = []
-            for k, lbl in [("struct", "structs"), ("enum", "enums"), ("trait", "traits"), ("effect", "effects"), ("sugar", "sugars"), ("fn", "fns"), ("method", "methods"), ("const", "consts")]:
-                val = c.get(k, 0)
-                if val > 0:
-                    stat_parts.append("%d %s" % (val, lbl[:-1] if val == 1 and lbl.endswith("s") else lbl))
-            stats_line = " · ".join(stat_parts) if stat_parts else "declarations"
-
-            submod_chips = []
-            for m in pkg.modules:
-                if m.name != "root" and len(submod_chips) < 8:
-                    mid = pkg_anchors[slug][("mod", m.name)]
-                    submod_chips.append('<a class="api-mod-chip" href="%s%s.html#%s"><code>%s</code></a>' % (STD_DIR, slug, mid, _escape_html(m.name)))
-            mods_row = ('<div class="api-card-mods">%s</div>' % "".join(submod_chips)) if submod_chips else ""
-
-            cap_badges = '<span class="api-cap api-cap-pure">pure []</span>' if not pkg.caps else "".join([
-                '<a class="%s" href="%s%s.html#overview"><code>%s</code></a>' % (
-                    "api-cap-ffi" if "Ffi[" in cap else "api-cap",
-                    STD_DIR,
-                    slug,
-                    _escape_html(cap),
-                )
-                for cap in pkg.caps
-            ])
-
-            cards.append(
-                '<div class="api-crate-card">' +
-                '<div class="api-crate-top">' +
-                '<a class="api-crate-title" href="%s%s.html"><code>%s</code></a>' % (STD_DIR, slug, _escape_html(pkg.full_name)) +
-                '<div class="api-cap-list">%s</div>' % cap_badges +
-                '</div>' +
-                '<p class="api-crate-desc">%s</p>' % _escape_html(pkg.summary) +
-                mods_row +
-                '<div class="api-crate-foot"><span>%s</span><a href="%s%s.html">Browse API →</a></div>' % (_escape_html(stats_line), STD_DIR, slug) +
-                '</div>'
+    for dom_id, dom_title, _, dom_desc in _LIB_DOMAINS:
+        dom_pkgs = libs_by_domain[dom_id]
+        if not dom_pkgs:
+            continue
+        cards = [_render_crate_card(pkg, pkg_counts[pkg.key], pkg_anchors[pkg.key]) for pkg in dom_pkgs]
+        pkg_portal.append(
+            '<section class="api-domain-section" data-domain-section="%s">' % dom_id +
+            '<h2 id="%s">%s</h2><p>%s</p><div class="api-crate-grid">%s</div></section>' % (
+                dom_id,
+                _escape_html(dom_title),
+                _escape_html(dom_desc),
+                "".join(cards),
             )
-        portal.append('<h2 id="%s">%s</h2><p>%s</p><div class="api-crate-grid">%s</div>' % (
-            cat_id,
-            _escape_html(cat_title),
-            _escape_html(cat_desc),
-            "".join(cards),
-        ))
+        )
+    articles_by_page[PKGS_INDEX_PAGE] = "\n".join(pkg_portal)
 
-    articles_by_page[STD_INDEX_PAGE] = "\n".join(portal)
+    search_topics.insert(0, {
+        "title": "Vesper libraries API reference",
+        "section": "Vesper documentation",
+        "text": "Browsable vesper doc API reference across all Vesper networking, storage, virtualization, async runtime, compute, UI, cryptography, schema, WebAssembly, tooling, and compiler libraries.",
+        "url": PKGS_INDEX_PAGE,
+        "aliases": ["libraries", "packages", "vesper doc", "crates", "warp", "prism", "quarry", "aether", "chorus", "chrono", "flux", "nexus"],
+    })
     search_topics.insert(0, {
         "title": "Standard library API reference",
         "section": "Vesper documentation",
@@ -1613,26 +2040,91 @@ def build_std_api(fs, root, template, vocab):
         "aliases": ["std", "rustdoc", "api reference", "@vesper-std"],
     })
 
-    std_nav = [(STD_DIR + p.slug + ".html", p.full_name, p.caps) for p in packages]
-    titles = {STD_INDEX_PAGE: "Std API"}
-    for p in packages:
-        titles[STD_DIR + p.slug + ".html"] = p.full_name
+    std_pages = [STD_INDEX_PAGE] + [p.page_path for p in std_packages]
+    pkg_pages = [PKGS_INDEX_PAGE] + [p.page_path for p in lib_packages]
+
+    titles = {
+        STD_INDEX_PAGE: "Std API",
+        PKGS_INDEX_PAGE: "Libraries",
+    }
+    pkg_repo_paths = {}
+    page_domains = {}
+    for p in all_packages:
+        titles[p.page_path] = p.display_name
+        pkg_repo_paths[p.page_path] = p.repo_path
+        page_domains[p.page_path] = p.domain
+
+    std_nav = [(p.page_path, p.display_name, p.caps) for p in std_packages]
+    domain_nav = {
+        dom_id: [(p.page_path, p.slug, p.caps) for p in libs_by_domain[dom_id]]
+        for dom_id, _, _, _ in _LIB_DOMAINS
+    }
+
+    pkgs_api_payload = {
+        "pkgs": lib_pkg_table,
+        "kinds": _INDEXED_KINDS,
+        "items": lib_compact_items,
+    }
+
     return struct(
         articles = articles_by_page,
-        pages = [STD_INDEX_PAGE] + [STD_DIR + p.slug + ".html" for p in packages],
+        pages = std_pages,
+        pkg_pages = pkg_pages,
+        all_pages = std_pages + pkg_pages,
         titles = titles,
         std_nav = std_nav,
-        pkg_repo_paths = {STD_DIR + p.slug + ".html": p.repo_path for p in packages},
-        api_records = api_records,
+        domain_nav = domain_nav,
+        page_domains = page_domains,
+        pkg_repo_paths = pkg_repo_paths,
+        api_records = std_api_records,
+        pkgs_api_payload = pkgs_api_payload,
         search_topics = search_topics,
-        global_symbols = global_from_root,
+        global_symbols = global_symbol_pages,
+    )
+
+def _render_crate_card(pkg, counts, anchors):
+    stat_parts = []
+    for k, lbl in [("struct", "structs"), ("enum", "enums"), ("trait", "traits"), ("effect", "effects"), ("sugar", "sugars"), ("fn", "fns"), ("method", "methods"), ("const", "consts")]:
+        val = counts.get(k, 0)
+        if val > 0:
+            stat_parts.append("%d %s" % (val, lbl[:-1] if val == 1 and lbl.endswith("s") else lbl))
+    stats_line = " · ".join(stat_parts) if stat_parts else "declarations"
+
+    submod_chips = []
+    for m in pkg.modules:
+        if m.name != "root" and len(submod_chips) < 6:
+            mid = anchors[("mod", m.name)]
+            submod_chips.append('<a class="api-mod-chip" href="%s#%s"><code>%s</code></a>' % (_escape_html(pkg.page_path), mid, _escape_html(m.name)))
+    mods_row = ('<div class="api-card-mods">%s</div>' % "".join(submod_chips)) if submod_chips else ""
+
+    cap_badges = '<span class="api-cap api-cap-pure">pure []</span>' if not pkg.caps else "".join([
+        '<a class="%s" href="%s#overview"><code>%s</code></a>' % (
+            "api-cap-ffi" if "Ffi[" in cap else "api-cap",
+            _escape_html(pkg.page_path),
+            _escape_html(cap),
+        )
+        for cap in pkg.caps
+    ])
+    card_search = (pkg.display_name + " " + pkg.slug + " " + " ".join(pkg.caps) + " " + pkg.summary).lower()
+
+    return (
+        '<div class="api-crate-card" data-crate-card data-domain="%s" data-search="%s">' % (_escape_html(pkg.domain), _escape_html(card_search)) +
+        '<div class="api-crate-top">' +
+        '<a class="api-crate-title" href="%s"><code>%s</code></a>' % (_escape_html(pkg.page_path), _escape_html(pkg.display_name)) +
+        '<div class="api-cap-list">%s</div>' % cap_badges +
+        '</div>' +
+        '<p class="api-crate-desc">%s</p>' % _escape_html(pkg.summary) +
+        mods_row +
+        '<div class="api-crate-foot"><span>%s</span><a href="%s">Browse API →</a></div>' % (_escape_html(stats_line), _escape_html(pkg.page_path)) +
+        '</div>'
     )
 
 def render_std_sidebar(std_nav, current_page):
-    """Build a dedicated rustdoc crate-switcher sidebar with root-relative links."""
+    """Build a dedicated rustdoc crate-switcher sidebar for `std.html` and `std/<pkg>.html`."""
     parts = [
         '<div class="mobile-links">' +
         '<a href="std.html" data-icon="library">Std API</a>' +
+        '<a href="pkgs.html" data-icon="package">Libraries</a>' +
         '<a href="examples.html" data-icon="code">Examples</a>' +
         '<a href="playground.html" data-icon="play">Playground</a>' +
         '</div>',
@@ -1641,11 +2133,46 @@ def render_std_sidebar(std_nav, current_page):
         '<a href="std.html" data-icon="grid"%s>All @vesper-std crates</a>' % (
             ' aria-current="page"' if current_page == STD_INDEX_PAGE else ""
         ),
-        '<h2>Crates &amp; Prelude</h2>',
+        '<a href="pkgs.html" data-icon="layers">All Vesper libraries</a>',
+        '<h2>Standard Library</h2>',
     ]
     for page_rel, full_name, caps in std_nav:
         cur = ' aria-current="page"' if page_rel == current_page else ""
         icon = "bolt" if page_rel.endswith("/prelude.html") else ("cpu" if any(["Ffi[" in c for c in caps]) else "package")
         label = "vesper::prelude" if full_name == "vesper::prelude" else full_name.removeprefix("@vesper-std/")
         parts.append('<a href="%s" data-icon="%s"%s>%s</a>' % (_escape_html(page_rel), icon, cur, _escape_html(label)))
+    return "\n      ".join(parts)
+
+def render_pkg_sidebar(domain_nav, current_domain, current_page):
+    """Build a domain-scoped crate-switcher sidebar for `pkgs.html` and `pkgs/<slug>.html`."""
+    parts = [
+        '<div class="mobile-links">' +
+        '<a href="std.html" data-icon="library">Std API</a>' +
+        '<a href="pkgs.html" data-icon="package">Libraries</a>' +
+        '<a href="examples.html" data-icon="code">Examples</a>' +
+        '<a href="playground.html" data-icon="play">Playground</a>' +
+        '</div>',
+        '<h2>API Reference</h2>',
+        '<a href="index.html" data-icon="left">Back to language docs</a>',
+        '<a href="pkgs.html" data-icon="layers"%s>All Vesper libraries</a>' % (
+            ' aria-current="page"' if current_page == PKGS_INDEX_PAGE else ""
+        ),
+        '<a href="std.html" data-icon="library">Standard library (@vesper-std)</a>',
+        '<h2>Library Domains</h2>',
+    ]
+    for dom_id, dom_title, dom_short, _ in _LIB_DOMAINS:
+        count = len(domain_nav.get(dom_id, []))
+        if count > 0:
+            parts.append('<a href="pkgs.html#%s" data-icon="folder">%s (%d)</a>' % (dom_id, _escape_html(dom_short), count))
+
+    if current_domain and current_domain in domain_nav:
+        dom_heading = current_domain
+        for dom_id, _, dom_short, _ in _LIB_DOMAINS:
+            if dom_id == current_domain:
+                dom_heading = dom_short
+        parts.append("<h2>%s Crates</h2>" % _escape_html(dom_heading))
+        for page_rel, slug, caps in domain_nav[current_domain]:
+            cur = ' aria-current="page"' if page_rel == current_page else ""
+            icon = "cpu" if any(["Ffi[" in c for c in caps]) else "package"
+            parts.append('<a href="%s" data-icon="%s"%s>%s</a>' % (_escape_html(page_rel), icon, cur, _escape_html(slug)))
     return "\n      ".join(parts)

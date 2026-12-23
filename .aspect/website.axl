@@ -2,7 +2,7 @@
 
 load("./lib/process.axl", "capture", "check", "root_path")
 load("./lib/website-links.axl", "GLOSSARY", "RULE", "link_terms", "rule_id", "vocabulary")
-load("./lib/website-std-api.axl", "API_INDEX_JSON", "STD_DIR", "STD_INDEX_PAGE", "build_std_api", "render_std_sidebar")
+load("./lib/website-std-api.axl", "API_INDEX_JSON", "PKGS_API_INDEX_JSON", "PKGS_DIR", "PKGS_INDEX_PAGE", "STD_DIR", "STD_INDEX_PAGE", "build_std_api", "render_pkg_sidebar", "render_std_sidebar")
 
 _DOMAIN = "https://vesper-lang.org/"
 _HOME = "index.html"
@@ -83,8 +83,10 @@ def _page(template, nav, page, article, extra_style = ""):
     opening = '<article class="spec">' if page.startswith(_DOCS) else "<article>"
     return before + opening + article + "</article>" + after
 
-def _std_pager(std_api, page):
-    order = std_api.pages
+def _api_pager(std_api, page):
+    is_pkg = page == PKGS_INDEX_PAGE or page.startswith(PKGS_DIR)
+    order = std_api.pkg_pages if is_pkg else std_api.pages
+    sub_dir = PKGS_DIR if is_pkg else STD_DIR
     if page not in order:
         return ""
     current = order.index(page)
@@ -93,37 +95,44 @@ def _std_pager(std_api, page):
         if current + offset >= 0 and current + offset < len(order):
             url = order[current + offset]
             title = std_api.titles[url]
-            if page.startswith(STD_DIR):
-                target = url.removeprefix(STD_DIR) if url.startswith(STD_DIR) else "../" + url
+            if page.startswith(sub_dir):
+                target = url.removeprefix(sub_dir) if url.startswith(sub_dir) else "../" + url
             else:
                 target = url
             links.append('<a rel="%s" data-icon="%s" href="%s">%s</a>' % (rel, icon, target, title))
     return "".join(links)
 
-def _std_page(template, std_api, page):
+def _api_page(template, std_api, page):
+    is_pkg = page == PKGS_INDEX_PAGE or page.startswith(PKGS_DIR)
+    in_subdir = page.startswith(STD_DIR) or page.startswith(PKGS_DIR)
+    active_tab = PKGS_INDEX_PAGE if is_pkg else STD_INDEX_PAGE
     before, _, rest = template.partition("<article>")
     after = rest.partition("</article>")[2]
     article = std_api.articles[page]
     title = _between(article, "<h1>", "</h1>")
     description = _plain(_between(article, '<p class="lead">', '</p>')).replace('"', "&quot;")
-    page_title = "%s · Vesper Std API" % title if page.startswith(STD_DIR) else "%s · Vesper" % title
-    before = before.replace("<title>Vesper documentation</title>", "<title>%s</title>" % page_title)
+    suffix = "Vesper Libraries" if page.startswith(PKGS_DIR) else ("Vesper Std API" if page.startswith(STD_DIR) else "Vesper")
+    before = before.replace("<title>Vesper documentation</title>", "<title>%s · %s</title>" % (title, suffix))
     old_description = _between(before, 'name="description" content="', '"')
     before = before.replace(old_description, description).replace(_DOMAIN, _DOMAIN + page)
     before = before.replace(_CURRENT, "")
-    before = before.replace('<a href="%s">' % STD_INDEX_PAGE, '<a href="%s"%s>' % (STD_INDEX_PAGE, _CURRENT), 1)
+    before = before.replace('<a href="%s">' % active_tab, '<a href="%s"%s>' % (active_tab, _CURRENT), 1)
     nav_prefix, _, nav_tail = before.partition('<nav id="topics"')
     _, _, nav_after = nav_tail.partition("</nav>")
-    before = nav_prefix + '<nav id="topics" aria-label="Standard library crates">\n      ' + render_std_sidebar(std_api.std_nav, page) + "\n    </nav>" + nav_after
-    if page.startswith(STD_DIR):
+    sidebar_html = render_pkg_sidebar(std_api.domain_nav, std_api.page_domains.get(page, ""), page) if is_pkg else render_std_sidebar(std_api.std_nav, page)
+    sidebar_label = "Vesper library crates" if is_pkg else "Standard library crates"
+    before = nav_prefix + '<nav id="topics" aria-label="%s">\n      ' % sidebar_label + sidebar_html + "\n    </nav>" + nav_after
+    if in_subdir:
         for attr in ['href="', 'src="']:
             before = before.replace(attr, attr + "../").replace(attr + "../" + "https:", attr + "https:").replace(attr + "../#", attr + "#")
         repo_path = std_api.pkg_repo_paths[page]
         after = after.replace("edit/main/website/index.html", "tree/main/" + repo_path).replace("Edit this page", "Browse package source")
+    elif is_pkg:
+        after = after.replace("edit/main/website/index.html", "tree/main/packages").replace("Edit this page", "Browse packages source")
     else:
         after = after.replace("edit/main/website/index.html", "tree/main/packages/vesper-std").replace("Edit this page", "Browse std source")
     pager = '<nav class="pager" aria-label="Page navigation">'
-    after = after.replace(pager, pager + _std_pager(std_api, page))
+    after = after.replace(pager, pager + _api_pager(std_api, page))
     return before + '<article class="api-article">' + article + "</article>" + after
 
 def _topics(page, article, vocab):
@@ -328,7 +337,7 @@ def _build(ctx: TaskContext) -> int:
     out = site + "/dist"
     if fs.exists(out):
         fs.remove_dir_all(out)
-    for directory in ["fonts", "examples", "tour", "docs", "std"]:
+    for directory in ["fonts", "examples", "tour", "docs", "std", "pkgs"]:
         fs.create_dir_all(out + "/" + directory)
     for file in _ASSETS:
         fs.copy(site + "/" + file, out + "/" + file)
@@ -350,17 +359,18 @@ def _build(ctx: TaskContext) -> int:
             article = _chapter_article(chapters[page], article, destinations, vocab, exercises)
         fs.write(out + "/" + page, _page(template, nav, page, article, style if page in chapters else ""))
         guides.extend(_topics(page, article, vocab))
-    for std_page in std_api.pages:
-        fs.write(out + "/" + std_page, _std_page(template, std_api, std_page))
+    for api_page in std_api.all_pages:
+        fs.write(out + "/" + api_page, _api_page(template, std_api, api_page))
     fs.write(out + "/" + API_INDEX_JSON, json.encode(std_api.api_records))
+    fs.write(out + "/" + PKGS_API_INDEX_JSON, json.encode(std_api.pkgs_api_payload))
     fs.write(out + "/" + _REFERENCE, _page(template, nav, _REFERENCE, _reference_examples(reference, exercises), style))
     all_search = guides + topics + std_api.search_topics
     fs.write(out + "/search.json", json.encode(all_search))
     fs.write(out + "/definitions.json", json.encode(vocab.names))
     _redirects(fs, site, out)
-    urls = ["  <url><loc>%s%s</loc></url>" % (_DOMAIN, page.removesuffix(_HOME)) for page in pages + std_api.pages + [_REFERENCE, "vesper-specification.pdf"]]
+    urls = ["  <url><loc>%s%s</loc></url>" % (_DOMAIN, page.removesuffix(_HOME)) for page in pages + std_api.all_pages + [_REFERENCE, "vesper-specification.pdf"]]
     fs.write(out + "/sitemap.xml", '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + "\n".join(urls) + "\n</urlset>\n")
-    ctx.std.io.stdout.write("Built %d pages and %d search entries in website/dist\n" % (len(pages) + len(std_api.pages) + 1, len(all_search)))
+    ctx.std.io.stdout.write("Built %d pages and %d search entries in website/dist\n" % (len(pages) + len(std_api.all_pages) + 1, len(all_search)))
     return 0
 
 build = task(
