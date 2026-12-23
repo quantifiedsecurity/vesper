@@ -5,6 +5,7 @@ load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/ignis-scene.axl", "check_scene_frames")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
 load("./lib/slang.axl", "slang_compiler")
+load("./lib/warp-keys.axl", "build_warp_keys")
 
 _PACKAGE = "packages/vesper-anvil"
 _RUNNER = _PACKAGE + "/runner"
@@ -678,15 +679,19 @@ def _stage_native_consumer(ctx, root, work, source, suite, binding, executable):
 
 def _prepare_kafka_project(ctx, root, work):
     stage = _stage_native_consumer(ctx, root, work, _KAFKA_SOURCE + "/consumer", "fencing", "kafka", "kafka-wire")
+    _broker_certificate(ctx, work, stage.consumer + "/test-ca.pem")
+    return stage.project
+
+def _broker_certificate(ctx, work, certificate):
+    """Write the broker's key store to `work` and its self-signed certificate to `certificate`."""
     capture(ctx, "/usr/bin/openssl", [
         "req", "-days", "1", "-newkey", "rsa:2048", "-noenc", "-x509", "-subj", "/CN=localhost",
         "-addext", "subjectAltName=DNS:localhost", "-keyout", work + "/key.pem",
-        "-out", stage.consumer + "/test-ca.pem",
+        "-out", certificate,
     ], work)
     ctx.std.fs.write(work + "/broker.pem",
                      ctx.std.fs.read_to_string(work + "/key.pem") +
-                     ctx.std.fs.read_to_string(stage.consumer + "/test-ca.pem"))
-    return stage.project
+                     ctx.std.fs.read_to_string(certificate))
 
 def _kafka_broker_config(work, data = None):
     return """process.roles=broker,controller
@@ -718,13 +723,8 @@ def _stop_kafka(ctx, child, server_log, reports):
         ctx.std.fs.create_dir_all(reports)
         ctx.std.fs.write(reports + "/kafka-broker.log", ctx.std.fs.read_to_string(server_log))
 
-def _run_kafka_namespace(ctx):
-    raw = ctx.std.env.var(_KAFKA_NAMESPACE_STATE)
-    _require(raw != None, "Run aspect ci test-kafka-anvil to prepare the Kafka namespace")
-    state = json.decode(raw)
-    work = state["work"]
-    home = ctx.std.env.var("VESPER_KAFKA_HOME")
-    _require(home != None, "Run aspect ci install-kafka before the Anvil Kafka suite")
+def _start_kafka(ctx, home, work, reports):
+    """Format and start a broker in `work`, and wait until it accepts clients. It stops when the task ends."""
     properties = work + "/server.properties"
     ctx.std.fs.write(properties, _kafka_broker_config(work))
     broker_logs = work + "/logs"
@@ -733,18 +733,28 @@ def _run_kafka_namespace(ctx):
     check(ctx, home + "/bin/kafka-storage.sh", ["format", "-t", _KAFKA_CLUSTER_ID, "-c", properties], work, env)
     broker = command(ctx, home + "/bin/kafka-server-start.sh", [properties], work, env).stdout("null").stderr("null").spawn()
     server_log = broker_logs + "/server.log"
-    ctx.defer(lambda: _stop_kafka(ctx, broker, server_log, state["reports"]))
+    ctx.defer(lambda: _stop_kafka(ctx, broker, server_log, reports))
     for _ in range(_KAFKA_READY_POLLS):
         if broker.try_wait(timeout_ms = _KAFKA_POLL_MS) != None:
             fail("Kafka exited before readiness. See " + server_log)
         if ctx.std.fs.exists(server_log) and "Kafka Server started" in ctx.std.fs.read_to_string(server_log):
-            report = state["reports"] + "/kafka-fencing.xml" if state["reports"] else ""
-            status = command(ctx, work + "/vesper-anvil", [_STRICT, state["project"], state["compiler"]], work, {
-                "ANVIL_JUNIT": report,
-                "ROLE": "CI",
-            }).status()
-            return exit_code(status)
+            return
     fail("Kafka did not become ready. See " + server_log)
+
+def _run_kafka_namespace(ctx):
+    raw = ctx.std.env.var(_KAFKA_NAMESPACE_STATE)
+    _require(raw != None, "Run aspect ci test-kafka-anvil to prepare the Kafka namespace")
+    state = json.decode(raw)
+    work = state["work"]
+    home = ctx.std.env.var("VESPER_KAFKA_HOME")
+    _require(home != None, "Run aspect ci install-kafka before the Anvil Kafka suite")
+    _start_kafka(ctx, home, work, state["reports"])
+    report = state["reports"] + "/kafka-fencing.xml" if state["reports"] else ""
+    status = command(ctx, work + "/vesper-anvil", [_STRICT, state["project"], state["compiler"]], work, {
+        "ANVIL_JUNIT": report,
+        "ROLE": "CI",
+    }).status()
+    return exit_code(status)
 
 kafka_anvil_namespace = task(
     kind = "kafka-anvil-namespace",
@@ -785,6 +795,43 @@ test_kafka_anvil = task(
     summary = "Run a Vesper Anvil fencing suite against the pinned Kafka broker",
     implementation = _run_kafka_anvil,
     args = {"tool_args": args.trailing_var_args(description = _KAFKA_USAGE)},
+)
+
+_FLUX_KAFKA_LIVE = "crates/vesper-flux/vesper/tests/kafka-live"
+_FLUX_KAFKA_LIVE_USAGE = "aspect ci test-flux-kafka-live -- [--compiler COMPILER] [--junit-dir DIR]"
+_CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
+
+def _run_flux_kafka_live(ctx):
+    options = _options(ctx, _FLUX_KAFKA_LIVE_USAGE, False)
+    if options == None:
+        return 0
+    _require(ctx.std.env.os() == "linux", "The Flux Kafka live test requires Linux")
+    home = ctx.std.env.var("VESPER_KAFKA_HOME")
+    _require(home != None, "Run aspect ci install-kafka before the Flux Kafka live test")
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    work = scratch_dir(ctx, "vesper-flux-kafka-")
+    native = work + "/native"
+    ctx.std.fs.create_dir_all(native)
+    ctx.std.fs.create_dir_all(work + "/indexes")
+    build_warp_keys(ctx, root, native)
+    crypto = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0]
+    program = work + "/flux-kafka-live"
+    check(ctx, compiler, ["build", root + "/" + _FLUX_KAFKA_LIVE, "-o", program,
+                          "--link-search", crypto, "--link-search", native], root)
+    _broker_certificate(ctx, work, work + "/test-ca.pem")
+    _start_kafka(ctx, home, work, options.junit_dir or "")
+    bootstrap = "127.0.0.1:%d" % _KAFKA_REPLICATION_PORT
+    status = command(ctx, program, [bootstrap, work + "/indexes"], work).status()
+    _require(status.success, "The Flux Kafka live test failed at check %d" % exit_code(status))
+    return 0
+
+test_flux_kafka_live = task(
+    kind = "test-flux-kafka-live",
+    group = ["ci"],
+    summary = "Run the Vesper Flux Kafka source and producer against the pinned Kafka broker",
+    implementation = _run_flux_kafka_live,
+    args = {"tool_args": args.trailing_var_args(description = _FLUX_KAFKA_LIVE_USAGE)},
 )
 
 _KAFKA_OCI_USAGE = "aspect ci test-kafka-anvil-oci -- [--compiler COMPILER] [--junit-dir DIR]"

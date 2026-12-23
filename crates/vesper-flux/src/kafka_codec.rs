@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 fn fail(e: KwErr, what: &str) -> Fail {
     match e {
-        KwErr::Malformed => MALFORMED,
+        KwErr::KwMalformed => MALFORMED,
         KwErr::Overflow => Fail::Local(Error::Overflow),
         KwErr::Proto(_) => MALFORMED,
         KwErr::Code { code, .. } => Fail::Code(code as i16, what.to_string()),
@@ -21,7 +21,7 @@ fn fail(e: KwErr, what: &str) -> Fail {
 fn port_error(e: channel::vesper__flux_2wire__KwErr) -> KwErr {
     use channel::vesper__flux_2wire__KwErr as E;
     match e {
-        E::InvalidFrame => KwErr::Malformed,
+        E::InvalidFrame => KwErr::KwMalformed,
         E::WireOverflow => KwErr::Overflow,
         E::WireProtocol(i) => KwErr::Proto(i),
         E::BrokerCode { code, at, len } => KwErr::Code { code, at, len },

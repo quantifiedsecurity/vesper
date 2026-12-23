@@ -179,7 +179,7 @@ pub enum ClErr {
     Workers,
     RescaleSchedule,
     Overflow,
-    Truncated,
+    ClTruncated,
     ChannelSchema,
     StateLimit,
     Noncanonical,
@@ -206,7 +206,7 @@ impl Abi for ClErr {
             ClErr::Overflow => {
                 out[0] = 2;
             }
-            ClErr::Truncated => {
+            ClErr::ClTruncated => {
                 out[0] = 3;
             }
             ClErr::ChannelSchema => {
@@ -249,7 +249,7 @@ impl Abi for ClErr {
             0 => ClErr::Workers,
             1 => ClErr::RescaleSchedule,
             2 => ClErr::Overflow,
-            3 => ClErr::Truncated,
+            3 => ClErr::ClTruncated,
             4 => ClErr::ChannelSchema,
             5 => ClErr::StateLimit,
             6 => ClErr::Noncanonical,
@@ -271,7 +271,7 @@ pub enum CpErr {
     Work,
     Overflow,
     Bytes,
-    Truncated,
+    CpTruncated,
     Checksum,
     Version,
     Identity,
@@ -310,7 +310,7 @@ impl Abi for CpErr {
             CpErr::Bytes => {
                 out[0] = 2;
             }
-            CpErr::Truncated => {
+            CpErr::CpTruncated => {
                 out[0] = 3;
             }
             CpErr::Checksum => {
@@ -389,7 +389,7 @@ impl Abi for CpErr {
             0 => CpErr::Work,
             1 => CpErr::Overflow,
             2 => CpErr::Bytes,
-            3 => CpErr::Truncated,
+            3 => CpErr::CpTruncated,
             4 => CpErr::Checksum,
             5 => CpErr::Version,
             6 => CpErr::Identity,
@@ -422,7 +422,7 @@ impl Abi for CpErr {
 pub enum FrErr {
     Regression,
     Holds,
-    Exhausted,
+    FrExhausted,
     Stale,
 }
 
@@ -436,7 +436,7 @@ impl Abi for FrErr {
             FrErr::Holds => {
                 out[0] = 1;
             }
-            FrErr::Exhausted => {
+            FrErr::FrExhausted => {
                 out[0] = 2;
             }
             FrErr::Stale => {
@@ -448,7 +448,7 @@ impl Abi for FrErr {
         match words[0] {
             0 => FrErr::Regression,
             1 => FrErr::Holds,
-            2 => FrErr::Exhausted,
+            2 => FrErr::FrExhausted,
             3 => FrErr::Stale,
             tag => panic!("invalid FrErr tag {tag} from Vesper"),
         }
@@ -457,7 +457,7 @@ impl Abi for FrErr {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KwErr {
-    Malformed,
+    KwMalformed,
     Overflow,
     Proto(u64),
     Code { code: i64, at: u64, len: i64 },
@@ -467,7 +467,7 @@ impl Abi for KwErr {
     const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
         match self {
-            KwErr::Malformed => {
+            KwErr::KwMalformed => {
                 out[0] = 0;
             }
             KwErr::Overflow => {
@@ -487,7 +487,7 @@ impl Abi for KwErr {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => KwErr::Malformed,
+            0 => KwErr::KwMalformed,
             1 => KwErr::Overflow,
             2 => KwErr::Proto(Abi::get(&words[1..])),
             3 => KwErr::Code { code: Abi::get(&words[1..]), at: Abi::get(&words[2..]), len: Abi::get(&words[3..]) },

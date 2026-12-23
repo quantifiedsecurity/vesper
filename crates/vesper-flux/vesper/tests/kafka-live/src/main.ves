@@ -1,0 +1,810 @@
+// The @vesper/flux-kafka source and producer against a live broker.
+//
+// Arguments: the plaintext bootstrap address (default 127.0.0.1:29092) and an
+// existing scratch directory for the epoch indexes. The exit status is the number of
+// the first failing check, or 0.
+use @vesper-std/env::arg;
+use @vesper-std/fs::process_id;
+use @vesper/flux::kf_cdc_value;
+use @vesper/flux-engine::{
+    COLUMN,
+    CdcPolicy,
+    Circuit,
+    CircuitNode,
+    Executor,
+    FluxError,
+    SourceBinding,
+    WEIGHT_NON_ZERO,
+    ZSet,
+    ZSets,
+    cdc_bind,
+    cdc_policy,
+    circuit_builder,
+    circuit_copy,
+    default_limits,
+    equijoin,
+    executor,
+    finish,
+    input,
+    map,
+    tick,
+    zset_consolidate,
+    zset_len,
+    zsets_get,
+    zsets_new,
+    zsets_push,
+};
+use @vesper/flux-kafka::{
+    Connection,
+    KafkaConfig,
+    KafkaError,
+    KafkaProducer,
+    Records,
+    committed_count,
+    committed_metadata,
+    committed_offset,
+    group_offsets_add,
+    group_offsets_new,
+    kafka_abort,
+    kafka_begin,
+    kafka_close,
+    kafka_commit,
+    kafka_config,
+    kafka_connect,
+    kafka_create_topic,
+    kafka_deliver_once,
+    kafka_fenced,
+    kafka_fetch,
+    kafka_group_offsets,
+    kafka_offsets,
+    kafka_prepare,
+    kafka_produce,
+    kafka_producer_close,
+    kafka_producer_epoch,
+    kafka_send,
+    kafka_send_offsets,
+    kafka_transactional,
+    kafka_wait_stable,
+    records_add,
+    records_header_count,
+    records_header_name,
+    records_header_value,
+    records_len,
+    records_new,
+    records_value,
+};
+use @vesper/flux-kafka::source::{
+    Bindings,
+    KafkaSource,
+    bindings_add,
+    bindings_new,
+    default_source_options,
+    kafka_source_close,
+    kafka_source_committed,
+    kafka_source_epochs,
+    kafka_source_len,
+    kafka_source_open,
+    kafka_source_poll,
+    kafka_source_read,
+    kafka_source_release,
+    kafka_source_stats,
+};
+
+effect alias LiveEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Ffi[StdFs],
+    Ffi[QuarryOs],
+    Ffi[Blake3],
+    Fail[KafkaError],
+    Fail[CheckFailed],
+];
+
+pub copy enum CheckFailed {
+    Check {
+        number: u64,
+    },
+}
+
+const CIRCUIT_FAILED: u64 = 40;
+const DEFAULT_BOOTSTRAP: Str = "127.0.0.1:29092";
+const SCHEMA: u64 = 7;
+const FIRST_LSN: u64 = 100;
+const BINDINGS: u64 = 4;
+const EPOCHS: u64 = 8;
+const ORDERS_PER_EPOCH: u64 = 6;
+const CUSTOMERS: u64 = 11;
+const ORIGIN: u64 = 1;
+const WIDTH: u64 = 2;
+
+fn expect(holds: bool, number: u64) eff [Fail[CheckFailed]] {
+    if !holds {
+        Fail::raise(CheckFailed::Check { number });
+    }
+}
+
+fn join_bytes(in a: Slice[u8], in b: Slice[u8]) -> ChunkSeq[u8] {
+    let mut held = ChunkSeq::new[u8]();
+    held.extend(in a);
+    held.extend(in b);
+    held
+}
+
+fn digits(value: u64) -> ChunkSeq[u8] {
+    let mut reversed = ChunkSeq::new[u8]();
+    let mut left = value;
+    loop {
+        let mut quotient: u64 = 0;
+        let mut rest = left;
+        while rest >= 10000000 {
+            rest = rest -% 10000000;
+            quotient = quotient +% 1000000;
+        }
+        while rest >= 10 {
+            rest = rest -% 10;
+            quotient = quotient +% 1;
+        }
+        reversed.push(b'0' +% wrapping_u8(rest));
+        left = quotient;
+        if left == 0 {
+            break;
+        }
+    }
+    let mut held = ChunkSeq::new[u8]();
+    while reversed.len() > 0 {
+        match reversed.pop() {
+            Option::Some(d) => held.push(d),
+            Option::None => {},
+        }
+    }
+    held
+}
+
+// A topic name unique to this run.
+fn topic(in name: Str, run: u64) -> ChunkSeq[u8] {
+    let prefix = join_bytes(in "flux-live-".as_bytes(), in name.as_bytes());
+    let dash = join_bytes(in prefix.as_slice(), in "-".as_bytes());
+    let number = digits(run);
+    join_bytes(in dash.as_slice(), in number.as_slice())
+}
+
+// ---------------------------------------------------------------------
+// the job: orders join customers join regions
+
+fn job() -> Circuit eff [Fail[CheckFailed]] {
+    handle Fail[FluxError] in {
+        build_job()
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+fn build_job() -> Circuit eff [Fail[FluxError]] {
+    let mut b = circuit_builder(ORIGIN, default_limits());
+    let orders = input(inout b, WIDTH);
+    let customers = input(inout b, WIDTH);
+    let regions = input(inout b, WIDTH);
+    let joined = equijoin(inout b, orders, customers, 0, 0);
+    let regional = equijoin(inout b, joined, regions, 3, 0);
+    let mut fields = ChunkSeq::new[i64]();
+    fields.push(wrapping_i64(COLUMN));
+    fields.push(0);
+    fields.push(wrapping_i64(COLUMN));
+    fields.push(1);
+    fields.push(wrapping_i64(COLUMN));
+    fields.push(5);
+    let selected = map(inout b, regional, in fields.as_slice());
+    finish(in b, selected)
+}
+
+fn policy() -> CdcPolicy {
+    let mut p = cdc_policy(1048576, 4096);
+    for i in 0..BINDINGS {
+        cdc_bind(
+            inout p,
+            SourceBinding {
+                partition_id: wrapping_u32(i),
+                schema_id: 7,
+                input: input_of(i),
+                first_lsn: FIRST_LSN,
+                weights: WEIGHT_NON_ZERO,
+            },
+        );
+    }
+    p
+}
+
+struct Names {
+    orders: ChunkSeq[u8],
+    customers: ChunkSeq[u8],
+    regions: ChunkSeq[u8],
+}
+
+fn names(in suffix: Str, run: u64) -> Names {
+    let orders = join_bytes(in suffix.as_bytes(), in "-orders".as_bytes());
+    let customers = join_bytes(in suffix.as_bytes(), in "-customers".as_bytes());
+    let regions = join_bytes(in suffix.as_bytes(), in "-regions".as_bytes());
+    Names {
+        orders: named(in orders.as_slice(), run),
+        customers: named(in customers.as_slice(), run),
+        regions: named(in regions.as_slice(), run),
+    }
+}
+
+fn named(in name: Slice[u8], run: u64) -> ChunkSeq[u8] {
+    let prefix = join_bytes(in "flux-live-".as_bytes(), in name);
+    let dash = join_bytes(in prefix.as_slice(), in "-".as_bytes());
+    let number = digits(run);
+    join_bytes(in dash.as_slice(), in number.as_slice())
+}
+
+fn bindings(in n: Names) -> Bindings {
+    let mut b = bindings_new();
+    bindings_add(inout b, in n.orders.as_slice(), 0);
+    bindings_add(inout b, in n.orders.as_slice(), 1);
+    bindings_add(inout b, in n.customers.as_slice(), 0);
+    bindings_add(inout b, in n.regions.as_slice(), 0);
+    b
+}
+
+// ---------------------------------------------------------------------
+// the workload: the changes of each input, per epoch, as [cells.., weight]
+
+fn row(inout changes: ChunkSeq[i64], binding: u64, a: i64, b: i64, weight: i64) {
+    changes.push(wrapping_i64(binding));
+    changes.push(a);
+    changes.push(b);
+    changes.push(weight);
+}
+
+fn mod_of(value: u64, by: u64) -> u64 {
+    let mut left = value;
+    while left >= by {
+        left = left -% by;
+    }
+    left
+}
+
+// The changes of `epoch`, each with its binding.
+fn changes_of(epoch: u64) -> ChunkSeq[i64] {
+    let mut held = ChunkSeq::new[i64]();
+    for i in 0..ORDERS_PER_EPOCH {
+        let customer = mod_of(epoch *% 5 +% i, CUSTOMERS);
+        row(
+            inout held,
+            mod_of(customer, 2),
+            wrapping_i64(customer),
+            wrapping_i64(epoch *% 10 +% i),
+            1,
+        );
+    }
+    if epoch >= 2 {
+        let customer = mod_of((epoch -% 2) *% 5, CUSTOMERS);
+        row(
+            inout held,
+            mod_of(customer, 2),
+            wrapping_i64(customer),
+            wrapping_i64((epoch -% 2) *% 10),
+            -1,
+        );
+    }
+    if epoch < 2 {
+        for c in 0..CUSTOMERS {
+            row(inout held, 2, wrapping_i64(c), wrapping_i64(mod_of(c +% epoch, 3)), 1);
+        }
+    }
+    if epoch == 4 {
+        row(inout held, 2, 1, 2, -1);
+        row(inout held, 2, 1, 0, 1);
+    }
+    if epoch == 0 {
+        for r in 0..3 {
+            row(inout held, 3, wrapping_i64(r), wrapping_i64(r *% 10), 1);
+        }
+    }
+    if epoch == 5 {
+        row(inout held, 3, 2, 20, -1);
+        row(inout held, 3, 2, 25, 1);
+    }
+    held
+}
+
+// Which circuit input a binding feeds.
+fn input_of(binding: u64) -> u64 {
+    if binding < 2 { 0 } else { binding -% 1 }
+}
+
+// The three input sets an epoch's changes make.
+fn expected_sets(in changes: Slice[i64]) -> ZSets eff [Fail[CheckFailed]] {
+    handle Fail[FluxError] in {
+        sets_of(in changes)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+fn sets_of(in changes: Slice[i64]) -> ZSets eff [Fail[FluxError]] {
+    let mut sets = zsets_new();
+    for which in 0..3 {
+        let mut cells = ChunkSeq::new[i64]();
+        let mut entries: u64 = 0;
+        let mut at: u64 = 0;
+        while at < changes.len() {
+            let binding = wrapping_u64(changes.try_get(at).unwrap_or(0));
+            if input_of(binding) == which {
+                cells.push(changes.try_get(at +% 1).unwrap_or(0));
+                cells.push(changes.try_get(at +% 2).unwrap_or(0));
+                cells.push(changes.try_get(at +% 3).unwrap_or(0));
+                entries = entries +% 1;
+            }
+            at = at +% 4;
+        }
+        let set = zset_consolidate(WIDTH, in cells.as_slice(), entries, default_limits());
+        zsets_push(inout sets, in set);
+    }
+    sets
+}
+
+fn same_sets(in a: ZSets, in b: ZSets) -> bool {
+    for i in 0..3 {
+        let x = zsets_get(in a, i);
+        let y = zsets_get(in b, i);
+        if x.width != y.width || x.cells.len() != y.cells.len() {
+            return false;
+        }
+        for k in 0..x.cells.len() {
+            if x.cells.try_get(k).unwrap_or(0) != y.cells.try_get(k).unwrap_or(0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn record_value(lsn: u64, weight: i64, partition: u64, a: i64, b: i64) -> ChunkSeq[u8] {
+    let mut cells = ChunkSeq::new[i64]();
+    cells.push(a);
+    cells.push(b);
+    kf_cdc_value(lsn, 0, weight, partition, SCHEMA, 0, in cells.as_slice())
+}
+
+fn keyless(inout records: Records, in value: Slice[u8]) {
+    records_add(inout records, 0, false, in "".as_bytes(), true, in value);
+}
+
+// Produce an epoch's changes, one batch a binding. With `retry`, each batch
+// sends its first record again.
+fn produce_epoch(
+    inout conn: Connection,
+    in n: Names,
+    in changes: Slice[i64],
+    inout next: ChunkSeq[u64],
+    retry: bool,
+) eff [LiveEff] {
+    for binding in 0..BINDINGS {
+        let mut batch = records_new();
+        let mut first = ChunkSeq::new[u8]();
+        let mut at: u64 = 0;
+        while at < changes.len() {
+            if wrapping_u64(changes.try_get(at).unwrap_or(0)) == binding {
+                let lsn = next.try_get(binding).unwrap_or(0);
+                let value = record_value(
+                    lsn,
+                    changes.try_get(at +% 3).unwrap_or(0),
+                    binding,
+                    changes.try_get(at +% 1).unwrap_or(0),
+                    changes.try_get(at +% 2).unwrap_or(0),
+                );
+                next.try_set(binding, lsn +% 1);
+                if first.len() == 0 {
+                    first.extend(in value.as_slice());
+                    keyless(inout batch, in value.as_slice());
+                    if retry {
+                        keyless(inout batch, in first.as_slice());
+                    }
+                } else {
+                    keyless(inout batch, in value.as_slice());
+                }
+            }
+            at = at +% 4;
+        }
+        if records_len(in batch) == 0 {
+            continue;
+        }
+        let topic = if binding < 2 {
+            join_bytes(in n.orders.as_slice(), in "".as_bytes())
+        } else if binding == 2 {
+            join_bytes(in n.customers.as_slice(), in "".as_bytes())
+        } else {
+            join_bytes(in n.regions.as_slice(), in "".as_bytes())
+        };
+        let partition: i64 = if binding == 1 { 1 } else { 0 };
+        let _base = kafka_produce(inout conn, in topic.as_slice(), partition, in batch);
+    }
+}
+
+fn create_topics(inout conn: Connection, in n: Names) eff [LiveEff] {
+    kafka_create_topic(inout conn, in n.orders.as_slice(), 2);
+    kafka_create_topic(inout conn, in n.customers.as_slice(), 1);
+    kafka_create_topic(inout conn, in n.regions.as_slice(), 1);
+}
+
+fn fresh_lsns() -> ChunkSeq[u64] {
+    let mut next = ChunkSeq::new[u64]();
+    for _ in 0..BINDINGS {
+        next.push(FIRST_LSN);
+    }
+    next
+}
+
+fn open_source(
+    in cfg: KafkaConfig,
+    in circuit: Circuit,
+    in n: Names,
+    in index: Str,
+    in dead: Slice[u8],
+) -> KafkaSource eff [LiveEff] {
+    kafka_source_open(
+        kafka_connect(in cfg),
+        in circuit,
+        policy(),
+        bindings(in n),
+        in index,
+        default_source_options(),
+        in dead,
+    )
+}
+
+// ---------------------------------------------------------------------
+// scenarios
+
+// Epochs cut from live partitions hold exactly the produced changes, retries
+// dropped; a reopened source replays them; the circuit run over them matches
+// the reference; committed records are released.
+fn source_round_trip(in cfg: KafkaConfig, root: Str, run: u64) eff [LiveEff] {
+    let circuit = job();
+    let n = names(in "trip", run);
+    let mut conn = kafka_connect(in cfg);
+    create_topics(inout conn, in n);
+    let index = join_str(root, "/trip.index");
+    let mut source = open_source(in cfg, in circuit, in n, index.as_str(), in "".as_bytes());
+    let mut next = fresh_lsns();
+    for epoch in 0..EPOCHS {
+        let changes = changes_of(epoch);
+        produce_epoch(inout conn, in n, in changes.as_slice(), inout next, epoch != 3);
+        match kafka_source_poll(inout source) {
+            Option::Some(e) => expect(e == epoch, 3),
+            Option::None => expect(false, 4),
+        }
+    }
+    expect(kafka_source_poll(inout source).is_none(), 5);
+    let stats = kafka_source_stats(in source);
+    expect(stats.duplicates > 0, 6);
+    expect(kafka_source_len(in source) == EPOCHS, 7);
+    for epoch in 0..EPOCHS {
+        let got = kafka_source_read(inout source, epoch);
+        let changes = changes_of(epoch);
+        let want = expected_sets(in changes.as_slice());
+        expect(same_sets(in got, in want), 8);
+    }
+    kafka_source_close(inout source);
+    // A new process reads the same index and fetches the epochs again.
+    let mut again = open_source(in cfg, in circuit, in n, index.as_str(), in "".as_bytes());
+    expect(kafka_source_len(in again) == EPOCHS, 9);
+    let all = kafka_source_epochs(inout again, 0);
+    expect(all.len() == EPOCHS, 10);
+    for epoch in 0..EPOCHS {
+        let changes = changes_of(epoch);
+        let want = expected_sets(in changes.as_slice());
+        match all.try_get(epoch) {
+            Option::Some(got) => expect(same_sets(in got, in want), 11),
+            Option::None => expect(false, 11),
+        }
+    }
+    check_outputs(in circuit, in all);
+    // Positions after epoch 3 are what a restart resumes from, and releasing
+    // them deletes the records before.
+    let positions = kafka_source_committed(in again, Option::Some(3));
+    expect(positions.len() == BINDINGS, 13);
+    let before = kafka_offsets(inout conn, in n.customers.as_slice(), 0);
+    kafka_source_release(inout again, 3);
+    let after = kafka_offsets(inout conn, in n.customers.as_slice(), 0);
+    expect(after.earliest > before.earliest, 14);
+    let replay = kafka_source_read(inout again, 5);
+    let changes = changes_of(5);
+    let want = expected_sets(in changes.as_slice());
+    expect(same_sets(in replay, in want), 15);
+    kafka_source_close(inout again);
+    kafka_close(inout conn);
+}
+
+// The circuit over the source's epochs matches the circuit over the changes.
+fn check_outputs(in circuit: Circuit, in all: ChunkSeq[ZSets]) eff [Fail[CheckFailed]] {
+    let mut live = executor(circuit_copy(in circuit));
+    let mut reference = executor(circuit_copy(in circuit));
+    for epoch in 0..EPOCHS {
+        let changes = changes_of(epoch);
+        let want = expected_sets(in changes.as_slice());
+        let mut deltas = zsets_new();
+        match all.try_get(epoch) {
+            Option::Some(got) => {
+                for i in 0..3 {
+                    let set = zsets_get(in got, i);
+                    zsets_push(inout deltas, in set);
+                }
+            },
+            Option::None => Fail::raise(CheckFailed::Check { number: 12 }),
+        }
+        let a = ticked(inout live, in deltas);
+        let b = ticked(inout reference, in want);
+        expect(a.cells.len() == b.cells.len() && zset_len(in a) == zset_len(in b), 12);
+    }
+}
+
+fn ticked(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[CheckFailed]] {
+    handle Fail[FluxError] in {
+        tick(inout e, in deltas)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(CheckFailed::Check { number: CIRCUIT_FAILED }),
+    }
+}
+
+// A record that fails its checks fails the epoch, or goes to the dead-letter
+// topic with the reason and its position; a gap in LSNs fails.
+fn malformed_records(in cfg: KafkaConfig, root: Str, run: u64) eff [LiveEff] {
+    let circuit = job();
+    let n = names(in "bad", run);
+    let dead = named(in "dead".as_bytes(), run);
+    let mut conn = kafka_connect(in cfg);
+    create_topics(inout conn, in n);
+    kafka_create_topic(inout conn, in dead.as_slice(), 1);
+    let mut next = fresh_lsns();
+    let changes = changes_of(0);
+    produce_epoch(inout conn, in n, in changes.as_slice(), inout next, false);
+    let mut bad = records_new();
+    keyless(inout bad, in "short".as_bytes());
+    let _base = kafka_produce(inout conn, in n.customers.as_slice(), 0, in bad);
+    let strict_index = join_str(root, "/strict.index");
+    let mut strict = open_source(in cfg, in circuit, in n, strict_index.as_str(), in "".as_bytes());
+    expect(poll_fails(inout strict), 16);
+    kafka_source_close(inout strict);
+    let lax_index = join_str(root, "/lax.index");
+    let mut lax = open_source(in cfg, in circuit, in n, lax_index.as_str(), in dead.as_slice());
+    expect(kafka_source_poll(inout lax).is_some(), 17);
+    let got = kafka_source_read(inout lax, 0);
+    let want = expected_sets(in changes.as_slice());
+    expect(same_sets(in got, in want), 18);
+    expect(kafka_source_stats(in lax).dead_lettered == 1, 19);
+    let ends = kafka_offsets(inout conn, in dead.as_slice(), 0);
+    expect(ends.latest == 1, 20);
+    let letters = kafka_fetch(inout conn, in dead.as_slice(), 0, 0, 1);
+    expect(records_len(in letters) == 1, 21);
+    let value = records_value(in letters, 0);
+    expect(value.len() == 5, 22);
+    expect(records_header_count(in letters, 0) == 2, 23);
+    let reason = records_header_value(in letters, 0, 0);
+    expect(reason.len() == 20, 24);
+    let name = records_header_name(in letters, 0, 1);
+    expect(name.len() == 18, 25);
+    kafka_source_close(inout lax);
+    // A gap: the next LSN is skipped.
+    let mut skipped = records_new();
+    let value = record_value(next.try_get(2).unwrap_or(0) +% 1, 1, 2, 9, 9);
+    keyless(inout skipped, in value.as_slice());
+    let _gap = kafka_produce(inout conn, in n.customers.as_slice(), 0, in skipped);
+    let gap_index = join_str(root, "/gap.index");
+    let mut gapped = open_source(in cfg, in circuit, in n, gap_index.as_str(), in dead.as_slice());
+    expect(poll_fails(inout gapped), 26);
+    kafka_source_close(inout gapped);
+    kafka_close(inout conn);
+}
+
+fn poll_fails(inout source: KafkaSource) -> bool eff [LiveEff] {
+    handle Fail[KafkaError] in {
+        let _epoch = kafka_source_poll(inout source);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+// A new producer with the same transactional id fences the old one, whose
+// delayed request is refused; an abort leaves nothing visible; a commit
+// carries its group offsets.
+fn transactions(in cfg: KafkaConfig, run: u64) eff [LiveEff] {
+    let fenced = named(in "fence".as_bytes(), run);
+    let id = named(in "zombie".as_bytes(), run);
+    let group = named(in "progress".as_bytes(), run);
+    let mut conn = kafka_connect(in cfg);
+    kafka_create_topic(inout conn, in fenced.as_slice(), 1);
+    let mut zombie = kafka_transactional(kafka_connect(in cfg), in id.as_slice());
+    kafka_begin(inout zombie);
+    let first = two_values(1, 2);
+    let _a = kafka_send(inout zombie, in fenced.as_slice(), 0, in first);
+    let held_record = one_value(3);
+    let delayed = kafka_prepare(inout zombie, in fenced.as_slice(), 0, in held_record);
+    let open = kafka_offsets(inout conn, in fenced.as_slice(), 0);
+    expect(open.latest == 0, 27);
+    let mut heir = kafka_transactional(kafka_connect(in cfg), in id.as_slice());
+    expect(kafka_producer_epoch(in heir) > kafka_producer_epoch(in zombie), 28);
+    expect(once_refused(inout conn, in zombie, in fenced.as_slice(), in delayed.as_slice()), 29);
+    expect(send_refused(inout zombie, in fenced.as_slice()), 30);
+    expect(kafka_fenced(in zombie), 31);
+    kafka_begin(inout heir);
+    let second = one_value(5);
+    let _b = kafka_send(inout heir, in fenced.as_slice(), 0, in second);
+    let third = one_value(6);
+    let _c = kafka_send(inout heir, in fenced.as_slice(), 0, in third);
+    let mut offsets = group_offsets_new(in group.as_slice());
+    group_offsets_add(inout offsets, in fenced.as_slice(), 0, 2, in "two".as_bytes());
+    kafka_send_offsets(inout heir, in offsets);
+    kafka_commit(inout heir);
+    expect(kafka_wait_stable(inout conn, in fenced.as_slice(), 0, 10000), 32);
+    let end = kafka_offsets(inout conn, in fenced.as_slice(), 0);
+    let seen = kafka_fetch(inout conn, in fenced.as_slice(), 0, 0, end.latest);
+    expect(records_len(in seen) == 2, 33);
+    let value = records_value(in seen, 0);
+    expect(value.len() == 4 && value.try_get(0).unwrap_or(0) == 5, 34);
+    let mut partitions = ChunkSeq::new[i64]();
+    partitions.push(0);
+    let committed = kafka_group_offsets(
+        inout conn,
+        in group.as_slice(),
+        in fenced.as_slice(),
+        in partitions.as_slice(),
+    );
+    expect(committed_count(in committed) == 1, 35);
+    expect(committed_offset(in committed, 0) == 2, 36);
+    let note = committed_metadata(in committed, 0);
+    expect(note.len() == 3, 37);
+    kafka_begin(inout heir);
+    let seventh = one_value(7);
+    let _d = kafka_send(inout heir, in fenced.as_slice(), 0, in seventh);
+    kafka_abort(inout heir);
+    expect(kafka_wait_stable(inout conn, in fenced.as_slice(), 0, 10000), 38);
+    let last = kafka_offsets(inout conn, in fenced.as_slice(), 0);
+    let visible = kafka_fetch(inout conn, in fenced.as_slice(), 0, 0, last.latest);
+    expect(records_len(in visible) == 2, 39);
+    kafka_producer_close(inout zombie);
+    kafka_producer_close(inout heir);
+    kafka_close(inout conn);
+}
+
+fn one_value(byte: u8) -> Records {
+    let mut records = records_new();
+    let mut value = ChunkSeq::new[u8]();
+    for _ in 0..4 {
+        value.push(byte);
+    }
+    keyless(inout records, in value.as_slice());
+    records
+}
+
+fn two_values(a: u8, b: u8) -> Records {
+    let mut records = one_value(a);
+    let mut value = ChunkSeq::new[u8]();
+    for _ in 0..4 {
+        value.push(b);
+    }
+    keyless(inout records, in value.as_slice());
+    records
+}
+
+fn once_refused(
+    inout conn: Connection,
+    in zombie: KafkaProducer,
+    in topic: Slice[u8],
+    in batch: Slice[u8],
+) -> bool eff [LiveEff] {
+    handle Fail[KafkaError] in {
+        let _base = kafka_deliver_once(inout conn, in zombie, in topic, 0, in batch);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn send_refused(inout zombie: KafkaProducer, in topic: Slice[u8]) -> bool eff [LiveEff] {
+    let record = one_value(4);
+    handle Fail[KafkaError] in {
+        let _base = kafka_send(inout zombie, in topic, 0, in record);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn join_str(root: Str, in name: Str) -> String {
+    let mut text = String::new();
+    text.push_str(root);
+    text.push_str(name);
+    text
+}
+
+fn scenarios(in bootstrap: Slice[u8], root: Str, run: u64) eff [LiveEff] {
+    let cfg = kafka_config(in bootstrap);
+    source_round_trip(in cfg, root, run);
+    malformed_records(in cfg, root, run);
+    transactions(in cfg, run);
+}
+
+effect alias HostEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Ffi[StdFs],
+    Ffi[QuarryOs],
+    Ffi[Blake3],
+];
+
+// Kafka errors outside a check.
+fn guarded(in bootstrap: Slice[u8], root: Str, run: u64) eff [HostEff, Fail[CheckFailed]] {
+    handle Fail[KafkaError] in {
+        scenarios(in bootstrap, root, run)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(CheckFailed::Check { number: broken(error) }),
+    }
+}
+
+// The number of the first failing check, or 0.
+fn verdict(in bootstrap: Slice[u8], root: Str, run: u64) -> u64 eff [HostEff] {
+    handle Fail[CheckFailed] in {
+        guarded(in bootstrap, root, run);
+        0
+    } with {
+        return value => value,
+        raise(error, _) => number_of(error),
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], HostEff] {
+    let bootstrap = match arg(1) {
+        Option::Some(a) => a,
+        Option::None => string_of(DEFAULT_BOOTSTRAP),
+    };
+    let root = match arg(2) {
+        Option::Some(a) => a,
+        Option::None => string_of("target/flux-kafka-live"),
+    };
+    let number = verdict(in bootstrap.as_str().as_bytes(), root.as_str(), widen_u64(process_id()));
+    wrapping_i32(wrapping_i64(number))
+}
+
+fn number_of(error: CheckFailed) -> u64 {
+    match error {
+        CheckFailed::Check { number } => number,
+    }
+}
+
+// The exit status of an operation that failed outside a check.
+fn broken(error: KafkaError) -> u64 {
+    match error {
+        KafkaError::KafkaConfiguration => 100,
+        KafkaError::KafkaChannel { error } => 101,
+        KafkaError::KafkaWire { error } => 102,
+        KafkaError::KafkaIndexIo => 103,
+        KafkaError::KafkaCdc { error } => 104,
+        KafkaError::KafkaFlux { error } => 105,
+        _ => 106,
+    }
+}
+
+fn string_of(in text: Str) -> String {
+    let mut held = String::new();
+    held.push_str(text);
+    held
+}

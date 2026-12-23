@@ -55,7 +55,7 @@ pub(crate) fn frontier_error(e: FrErr) -> Error {
     match e {
         FrErr::Regression => Error::WatermarkRegression,
         FrErr::Holds => Error::Limit("frontier holds"),
-        FrErr::Exhausted => Error::IdentityExhausted,
+        FrErr::FrExhausted => Error::IdentityExhausted,
         FrErr::Stale => Error::StaleTicket,
     }
 }
@@ -418,7 +418,7 @@ fn cp_error(e: CpErr) -> Error {
         CpErr::Work => Error::Limit("work"),
         CpErr::Overflow => Error::Overflow,
         CpErr::Bytes => Error::Limit("checkpoint bytes"),
-        CpErr::Truncated => Error::Checkpoint("truncated"),
+        CpErr::CpTruncated => Error::Checkpoint("truncated"),
         CpErr::Checksum => Error::Checkpoint("checksum"),
         CpErr::Version => Error::Checkpoint("version"),
         CpErr::Identity => Error::Checkpoint("identity"),
@@ -995,7 +995,7 @@ fn cl_error(e: ClErr) -> Error {
         ClErr::Workers => Error::Limit("workers"),
         ClErr::RescaleSchedule => Error::Cluster("live rescale schedule"),
         ClErr::Overflow => Error::Overflow,
-        ClErr::Truncated => Error::Checkpoint("truncated"),
+        ClErr::ClTruncated => Error::Checkpoint("truncated"),
         ClErr::ChannelSchema => Error::Checkpoint("channel schema"),
         ClErr::StateLimit => Error::Limit("checkpoint state"),
         ClErr::Noncanonical => Error::Checkpoint("noncanonical rows"),

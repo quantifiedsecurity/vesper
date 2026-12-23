@@ -1,0 +1,1319 @@
+// The Kafka connection of a Flux job over the @vesper/flux-channel cluster
+// client: topics, offsets, record batches, group offsets, and the idempotent
+// and transactional producer. `source` (module source) is the replayable
+// epoch source that reads CDC records from partitions.
+use @vesper/flux-auth::Mechanism;
+use @vesper/flux::CdcErr;
+use @vesper/flux-channel::{
+    ChannelError,
+    Cluster,
+    Refusal,
+    batch_of,
+    cluster_close,
+    cluster_delete_records,
+    cluster_deliver,
+    cluster_fetch,
+    cluster_finish_transaction,
+    cluster_init_producer,
+    cluster_leaders,
+    cluster_list_offset,
+    cluster_new,
+    cluster_offset_commit,
+    cluster_offset_fetch,
+    cluster_partitions,
+    cluster_produce,
+    cluster_reachable,
+    cluster_register_offsets,
+    cluster_register_partition,
+    cluster_request_topic,
+    cluster_secure,
+    payload_of,
+    pem_anchors,
+    refusal_new,
+    routes_bootstrap,
+    routes_new,
+    transaction_begin,
+    transaction_fenced,
+    transaction_prepare,
+};
+use @vesper/flux-client::{
+    Client,
+    Fetched,
+    IndexError,
+    Producer,
+    fetched_end,
+    fetched_headers,
+    fetched_high_watermark,
+    fetched_last_stable,
+    fetched_log_start,
+    fetched_payload,
+    fetched_records,
+    producer_epoch,
+    producer_id,
+};
+use @vesper/flux-engine::FluxError;
+use @vesper/flux-pulse::{SocketError, tcp_now_ms, tcp_sleep_ms};
+use @vesper/flux-wire::KwErr;
+use @vesper/flux-wire::kafka_api::resp_offset_fetch;
+
+// The codec of produced batches, as a batch's attributes number them.
+pub const CODEC_NONE: i64 = 0;
+pub const CODEC_GZIP: i64 = 1;
+pub const CODEC_SNAPPY: i64 = 2;
+pub const CODEC_LZ4: i64 = 3;
+pub const CODEC_ZSTD: i64 = 4;
+
+// ListOffsets' timestamps for the latest and the earliest offset.
+const LATEST_TIMESTAMP: i64 = -1;
+const EARLIEST_TIMESTAMP: i64 = -2;
+// A null key or value in packed records.
+const NULL_LENGTH: i64 = -1;
+
+const DEFAULT_RETRY_MS: u64 = 20000;
+const DEFAULT_TIMEOUT_MS: u64 = 30000;
+const DEFAULT_FETCH_BYTES: u64 = 1048576;
+const DEFAULT_TRANSACTION_MS: u64 = 60000;
+const MIN_FETCH_BYTES: u64 = 1024;
+const MAX_I32: u64 = 2147483647;
+// A response may be this many fetch sizes long, and at least this long.
+const RESPONSE_FETCHES: u64 = 4;
+const MIN_RESPONSE_BYTES: u64 = 16777216;
+// The partitions a created topic may have.
+const MAX_TOPIC_PARTITIONS: i64 = 10000;
+// How often `kafka_wait_stable` asks for the offsets again.
+const STABLE_POLL_MS: u64 = 20;
+// The most PBKDF2 iterations a SCRAM challenge may ask for. Kafka brokers
+// accept 4,096 to 16,384.
+const MAX_SCRAM_ROUNDS: u64 = 100000;
+// The words of one record of a decoded Fetch, one header, and one committed
+// offset of a group.
+const FETCH_WORDS: u64 = 7;
+const HEADER_WORDS: u64 = 4;
+const OFFSET_WORDS: u64 = 4;
+// The words of one packed record: timestamp, key length, value length and
+// header count.
+const META_WORDS: u64 = 4;
+const META_KEY: u64 = 1;
+const META_VALUE: u64 = 2;
+const META_HEADERS: u64 = 3;
+
+pub copy enum KafkaError {
+    KafkaConfiguration,
+    // No certificate in the PEM bundle.
+    KafkaAnchors,
+    KafkaPartitionCount,
+    KafkaOffsets,
+    KafkaOffsetOutOfRange,
+    KafkaRecordsMissing,
+    KafkaTransactionalId,
+    KafkaSourceLimit,
+    KafkaBindingSet,
+    KafkaEpochLimit,
+    KafkaIndexIo,
+    KafkaReplayDiffers,
+    // A CDC record without a value.
+    KafkaRecordMissing,
+    KafkaChannel {
+        error: ChannelError,
+    },
+    KafkaWire {
+        error: KwErr,
+    },
+    KafkaClock {
+        error: SocketError,
+    },
+    KafkaIndex {
+        error: IndexError,
+    },
+    KafkaFlux {
+        error: FluxError,
+    },
+    KafkaCdc {
+        error: CdcErr,
+    },
+}
+
+effect alias KafkaEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Fail[KafkaError],
+];
+
+pub fn bytes_of(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut held = ChunkSeq::with_capacity[u8](data.len());
+    held.extend(in data);
+    held
+}
+
+// ---------------------------------------------------------------------
+// configuration
+
+pub struct KafkaConfig {
+    bootstrap: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    client_id: ChunkSeq[u8],
+    mechanism: Option[Mechanism],
+    user: ChunkSeq[u8],
+    password: ChunkSeq[u8],
+    secure: bool,
+    ca_pem: ChunkSeq[u8],
+    server_name: ChunkSeq[u8],
+    pub retry_ms: u64,
+    pub request_timeout_ms: u64,
+    pub fetch_bytes: u64,
+    pub compression: i64,
+    pub read_committed: bool,
+    pub transaction_timeout_ms: u64,
+}
+
+// One bootstrap broker (`host:port`) and the Kafka defaults.
+pub fn kafka_config(in bootstrap: Slice[u8]) -> KafkaConfig {
+    let mut cfg = KafkaConfig {
+        bootstrap: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        client_id: bytes_of(in "vesper-flux".as_bytes()),
+        mechanism: Option::None,
+        user: ChunkSeq::new[u8](),
+        password: ChunkSeq::new[u8](),
+        secure: false,
+        ca_pem: ChunkSeq::new[u8](),
+        server_name: ChunkSeq::new[u8](),
+        retry_ms: DEFAULT_RETRY_MS,
+        request_timeout_ms: DEFAULT_TIMEOUT_MS,
+        fetch_bytes: DEFAULT_FETCH_BYTES,
+        compression: CODEC_NONE,
+        read_committed: true,
+        transaction_timeout_ms: DEFAULT_TRANSACTION_MS,
+    };
+    kafka_add_broker(inout cfg, in bootstrap);
+    cfg
+}
+
+pub fn kafka_add_broker(inout cfg: KafkaConfig, in address: Slice[u8]) {
+    cfg.bootstrap.extend(in address);
+    cfg.ends.push(cfg.bootstrap.len());
+}
+
+pub fn kafka_client_id(inout cfg.{client_id}: KafkaConfig, in id: Slice[u8]) {
+    cfg.client_id = bytes_of(in id);
+}
+
+// TLS for every connection. The broker certificate must chain to one of the
+// PEM certificates and name `server_name` (empty: the broker's host).
+pub fn kafka_use_tls(
+    inout cfg.{secure, ca_pem, server_name}: KafkaConfig,
+    in ca_pem: Slice[u8],
+    in server_name: Slice[u8],
+) {
+    cfg.secure = true;
+    cfg.ca_pem = bytes_of(in ca_pem);
+    cfg.server_name = bytes_of(in server_name);
+}
+
+pub fn kafka_use_sasl(
+    inout cfg.{mechanism, user, password}: KafkaConfig,
+    mechanism: Mechanism,
+    in user: Slice[u8],
+    in password: Slice[u8],
+) {
+    cfg.mechanism = Option::Some(mechanism);
+    cfg.user = bytes_of(in user);
+    cfg.password = bytes_of(in password);
+}
+
+// ---------------------------------------------------------------------
+// connections
+
+// One client of a Kafka cluster. Every call blocks until the broker answered
+// or the retry deadline passed.
+pub struct Connection {
+    cluster: Cluster,
+    routes: Client,
+    refusal: Refusal,
+    retry_ms: u64,
+    max_decoded: u64,
+    fetch_bytes: i64,
+    pub compression: i64,
+    pub read_committed: bool,
+    transaction_timeout_ms: u64,
+}
+
+fn bootstrap_routes(inout routes: Client, in cfg: KafkaConfig) {
+    let mut start: u64 = 0;
+    for i in 0..cfg.ends.len() {
+        let end = cfg.ends.try_get(i).unwrap_or(0);
+        let _node = routes_bootstrap(inout routes, in cfg.bootstrap.as_slice()[start..end], 0);
+        start = end;
+    }
+}
+
+fn check_config(in cfg: KafkaConfig) eff [Fail[KafkaError]] {
+    if cfg.ends.len() == 0
+        || cfg.fetch_bytes < MIN_FETCH_BYTES
+        || cfg.fetch_bytes > MAX_I32
+        || cfg.request_timeout_ms == 0
+        || cfg.request_timeout_ms > MAX_I32
+        || cfg.transaction_timeout_ms > MAX_I32
+    {
+        Fail::raise(KafkaError::KafkaConfiguration);
+    }
+    if cfg.secure && pem_anchors(in cfg.ca_pem.as_slice()) == 0 {
+        Fail::raise(KafkaError::KafkaAnchors);
+    }
+}
+
+// Connect (and authenticate) to a bootstrap broker.
+pub fn kafka_connect(in cfg: KafkaConfig) -> Connection eff [KafkaEff] {
+    check_config(in cfg);
+    let mut max_response = cfg.fetch_bytes *% RESPONSE_FETCHES;
+    if max_response < MIN_RESPONSE_BYTES {
+        max_response = MIN_RESPONSE_BYTES;
+    }
+    let mut cluster = cluster_new(
+        in cfg.client_id.as_slice(),
+        wrapping_i32(wrapping_i64(cfg.request_timeout_ms)),
+        cfg.mechanism,
+        in cfg.user.as_slice(),
+        in cfg.password.as_slice(),
+        MAX_SCRAM_ROUNDS,
+        max_response,
+    );
+    if cfg.secure {
+        cluster_secure(inout cluster, in cfg.ca_pem.as_slice(), in cfg.server_name.as_slice());
+    }
+    let mut routes = routes_new();
+    bootstrap_routes(inout routes, in cfg);
+    let retry_ms = cfg.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_reachable(inout cluster, inout routes, retry_ms)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            cluster_close(inout cluster);
+            Fail::raise(KafkaError::KafkaChannel { error });
+        },
+    }
+    Connection {
+        cluster,
+        routes,
+        refusal: refusal_new(),
+        retry_ms,
+        max_decoded: max_response,
+        fetch_bytes: wrapping_i64(cfg.fetch_bytes),
+        compression: cfg.compression,
+        read_committed: cfg.read_committed,
+        transaction_timeout_ms: cfg.transaction_timeout_ms,
+    }
+}
+
+pub fn kafka_close(inout conn: Connection) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+    cluster_close(inout conn.cluster);
+}
+
+// Create a topic with replication factor 1 and wait for its leaders.
+pub fn kafka_create_topic(inout conn: Connection, in topic: Slice[u8], partitions: i64)
+    eff [KafkaEff] {
+    if partitions < 1 || partitions > MAX_TOPIC_PARTITIONS {
+        Fail::raise(KafkaError::KafkaPartitionCount);
+    }
+    let retry_ms = conn.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_request_topic(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            partitions,
+            inout conn.refusal,
+            retry_ms,
+        );
+        cluster_leaders(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            wrapping_u64(partitions),
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+pub fn kafka_partitions(inout conn: Connection, in topic: Slice[u8]) -> u64 eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let result: Result[u64, ChannelError] = handle Fail[ChannelError] in {
+        cluster_partitions(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+fn list_offset(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+    timestamp: i64,
+    committed: bool,
+) -> i64 eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+        cluster_list_offset(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            partition,
+            timestamp,
+            committed,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// The earliest retained and the end offset of a partition: the last stable
+// offset when reading committed, else the high watermark.
+pub copy struct PartitionOffsets {
+    pub earliest: i64,
+    pub latest: i64,
+}
+
+pub fn kafka_offsets(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+) -> PartitionOffsets eff [KafkaEff] {
+    let committed = conn.read_committed;
+    let earliest = list_offset(inout conn, in topic, partition, EARLIEST_TIMESTAMP, committed);
+    let latest = list_offset(inout conn, in topic, partition, LATEST_TIMESTAMP, committed);
+    if earliest < 0 || latest < earliest {
+        Fail::raise(KafkaError::KafkaOffsets);
+    }
+    PartitionOffsets { earliest, latest }
+}
+
+fn now_ms() -> u64 eff [Ffi[FluxClock], Fail[KafkaError]] {
+    let result: Result[u64, SocketError] = handle Fail[SocketError] in {
+        tcp_now_ms()
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaClock { error }),
+    }
+}
+
+fn pause(millis: u64) eff [Ffi[FluxClock], Fail[KafkaError]] {
+    let result: Result[(), SocketError] = handle Fail[SocketError] in {
+        tcp_sleep_ms(millis)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaClock { error }),
+    }
+}
+
+// Wait until no transaction is open on the partition: its last stable offset
+// reaches the high watermark. Whether it did within `timeout_ms`.
+pub fn kafka_wait_stable(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+    timeout_ms: u64,
+) -> bool eff [KafkaEff] {
+    let start = now_ms();
+    loop {
+        let stable = list_offset(inout conn, in topic, partition, LATEST_TIMESTAMP, true);
+        let high = list_offset(inout conn, in topic, partition, LATEST_TIMESTAMP, false);
+        if stable >= high {
+            return true;
+        }
+        if now_ms() -% start >= timeout_ms {
+            return false;
+        }
+        pause(STABLE_POLL_MS);
+    }
+}
+
+// Delete every record below `offset`.
+pub fn kafka_delete_before(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+) eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_delete_records(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            partition,
+            offset,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// ---------------------------------------------------------------------
+// records
+
+// Records packed as the batch encoder reads them. A fetched set also holds
+// the offset of every record.
+pub struct Records {
+    data: ChunkSeq[u8],
+    meta: ChunkSeq[i64],
+    sizes: ChunkSeq[i64],
+    offsets: ChunkSeq[i64],
+    // Where each record's bytes start in `data` and its header lengths in
+    // `sizes`.
+    starts: ChunkSeq[u64],
+    size_starts: ChunkSeq[u64],
+}
+
+pub fn records_new() -> Records {
+    Records {
+        data: ChunkSeq::new[u8](),
+        meta: ChunkSeq::new[i64](),
+        sizes: ChunkSeq::new[i64](),
+        offsets: ChunkSeq::new[i64](),
+        starts: ChunkSeq::new[u64](),
+        size_starts: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn records_len(in r: Records) -> u64 {
+    r.starts.len()
+}
+
+// Append a record. A key or value that is absent is null on the wire.
+pub fn records_add(
+    inout r: Records,
+    timestamp: i64,
+    has_key: bool,
+    in key: Slice[u8],
+    has_value: bool,
+    in value: Slice[u8],
+) {
+    r.starts.push(r.data.len());
+    r.size_starts.push(r.sizes.len());
+    r.meta.push(timestamp);
+    if has_key {
+        r.meta.push(wrapping_i64(key.len()));
+        r.data.extend(in key);
+    } else {
+        r.meta.push(NULL_LENGTH);
+    }
+    if has_value {
+        r.meta.push(wrapping_i64(value.len()));
+        r.data.extend(in value);
+    } else {
+        r.meta.push(NULL_LENGTH);
+    }
+    r.meta.push(0);
+}
+
+// Add a header to the last record appended.
+pub fn records_header(inout r: Records, in name: Slice[u8], in value: Slice[u8]) {
+    if r.meta.len() < META_WORDS {
+        return;
+    }
+    let at = r.meta.len() -% 1;
+    r.meta.try_set(at, r.meta.try_get(at).unwrap_or(0) +% 1);
+    r.sizes.push(wrapping_i64(name.len()));
+    r.sizes.push(wrapping_i64(value.len()));
+    r.data.extend(in name);
+    r.data.extend(in value);
+}
+
+fn meta_of(in r: Records, index: u64, field: u64) -> i64 {
+    r.meta.try_get(index *% META_WORDS +% field).unwrap_or(0)
+}
+
+pub fn records_timestamp(in r: Records, index: u64) -> i64 {
+    meta_of(in r, index, 0)
+}
+
+pub fn records_offset(in r: Records, index: u64) -> i64 {
+    r.offsets.try_get(index).unwrap_or(0)
+}
+
+fn field_length(in r: Records, index: u64, field: u64) -> u64 {
+    let length = meta_of(in r, index, field);
+    if length < 0 { 0 } else { wrapping_u64(length) }
+}
+
+fn data_from(in r: Records, start: u64, len: u64) -> ChunkSeq[u8] {
+    bytes_of(in r.data.as_slice()[start..start +% len])
+}
+
+pub fn records_has_key(in r: Records, index: u64) -> bool {
+    meta_of(in r, index, META_KEY) >= 0
+}
+
+pub fn records_key(in r: Records, index: u64) -> ChunkSeq[u8] {
+    let start = r.starts.try_get(index).unwrap_or(0);
+    data_from(in r, start, field_length(in r, index, META_KEY))
+}
+
+pub fn records_has_value(in r: Records, index: u64) -> bool {
+    meta_of(in r, index, META_VALUE) >= 0
+}
+
+fn value_start(in r: Records, index: u64) -> u64 {
+    r.starts.try_get(index).unwrap_or(0) +% field_length(in r, index, META_KEY)
+}
+
+pub fn records_value(in r: Records, index: u64) -> ChunkSeq[u8] {
+    data_from(in r, value_start(in r, index), field_length(in r, index, META_VALUE))
+}
+
+pub fn records_header_count(in r: Records, index: u64) -> u64 {
+    field_length(in r, index, META_HEADERS)
+}
+
+fn header_start(in r: Records, index: u64, header: u64) -> u64 {
+    let mut at = value_start(in r, index) +% field_length(in r, index, META_VALUE);
+    let first = r.size_starts.try_get(index).unwrap_or(0);
+    for i in 0..header {
+        let size = first +% i +% i;
+        at = at
+            +% wrapping_u64(r.sizes.try_get(size).unwrap_or(0))
+            +% wrapping_u64(r.sizes.try_get(size +% 1).unwrap_or(0));
+    }
+    at
+}
+
+fn header_size(in r: Records, index: u64, header: u64, part: u64) -> u64 {
+    let at = r.size_starts.try_get(index).unwrap_or(0) +% header +% header +% part;
+    wrapping_u64(r.sizes.try_get(at).unwrap_or(0))
+}
+
+pub fn records_header_name(in r: Records, index: u64, header: u64) -> ChunkSeq[u8] {
+    data_from(in r, header_start(in r, index, header), header_size(in r, index, header, 0))
+}
+
+pub fn records_header_value(in r: Records, index: u64, header: u64) -> ChunkSeq[u8] {
+    let start = header_start(in r, index, header) +% header_size(in r, index, header, 0);
+    data_from(in r, start, header_size(in r, index, header, 1))
+}
+
+// Append a copy of record `index` of `from`.
+pub fn records_copy(inout into: Records, in from: Records, index: u64) {
+    let key = records_key(in from, index);
+    let value = records_value(in from, index);
+    records_add(
+        inout into,
+        records_timestamp(in from, index),
+        records_has_key(in from, index),
+        in key.as_slice(),
+        records_has_value(in from, index),
+        in value.as_slice(),
+    );
+    for h in 0..records_header_count(in from, index) {
+        let name = records_header_name(in from, index, h);
+        let content = records_header_value(in from, index, h);
+        records_header(inout into, in name.as_slice(), in content.as_slice());
+    }
+}
+
+// The smallest and largest timestamp of the records (0 and 0 when empty).
+fn timestamps(in r: Records) -> (i64, i64) {
+    let mut low: i64 = 0;
+    let mut high: i64 = 0;
+    for i in 0..records_len(in r) {
+        let at = records_timestamp(in r, i);
+        if i == 0 || at < low {
+            low = at;
+        }
+        if i == 0 || at > high {
+            high = at;
+        }
+    }
+    (low, high)
+}
+
+// ---------------------------------------------------------------------
+// fetch and produce
+
+fn item64(in words: Slice[i64], at: u64) -> i64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+fn place(value: i64) -> u64 {
+    if value < 0 { 0 } else { wrapping_u64(value) }
+}
+
+// Append the records of a decoded Fetch with offsets in `from..to`.
+fn take_records(inout into: Records, in f: Fetched, from: i64, to: i64) {
+    let words = fetched_records(in f);
+    let headers = fetched_headers(in f);
+    let payload = fetched_payload(in f);
+    let body = payload.as_slice();
+    let mut at: u64 = 0;
+    let mut header: u64 = 0;
+    while at < words.len() {
+        let offset = item64(in words.as_slice(), at);
+        let count = place(item64(in words.as_slice(), at +% 6));
+        if offset >= to {
+            return;
+        }
+        if offset >= from {
+            let key_at = place(item64(in words.as_slice(), at +% 2));
+            let key_len = item64(in words.as_slice(), at +% 3);
+            let value_at = place(item64(in words.as_slice(), at +% 4));
+            let value_len = item64(in words.as_slice(), at +% 5);
+            let key_end = if key_len < 0 {
+                key_at
+            } else {
+                key_at +% wrapping_u64(key_len)
+            };
+            let value_end = if value_len < 0 {
+                value_at
+            } else {
+                value_at +% wrapping_u64(value_len)
+            };
+            records_add(
+                inout into,
+                item64(in words.as_slice(), at +% 1),
+                key_len >= 0,
+                in body[key_at..key_end],
+                value_len >= 0,
+                in body[value_at..value_end],
+            );
+            into.offsets.push(offset);
+            for h in 0..count {
+                let first = (header +% h) *% HEADER_WORDS;
+                let name_at = headers.try_get(first).unwrap_or(0);
+                let name_len = headers.try_get(first +% 1).unwrap_or(0);
+                let content_at = headers.try_get(first +% 2).unwrap_or(0);
+                let content_len = headers.try_get(first +% 3).unwrap_or(0);
+                records_header(
+                    inout into,
+                    in body[name_at..name_at +% name_len],
+                    in body[content_at..content_at +% content_len],
+                );
+            }
+        }
+        header = header +% count;
+        at = at +% FETCH_WORDS;
+    }
+}
+
+fn fetch_once(inout conn: Connection, in topic: Slice[u8], partition: i64, offset: i64) -> Fetched
+    eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let max_bytes = conn.fetch_bytes;
+    let max_decoded = conn.max_decoded;
+    let committed = conn.read_committed;
+    let result: Result[Fetched, ChannelError] = handle Fail[ChannelError] in {
+        cluster_fetch(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            partition,
+            offset,
+            max_bytes,
+            committed,
+            max_decoded,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// Every record with offset in `from..to` that the isolation level shows, in
+// offset order.
+pub fn kafka_fetch(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+    from: i64,
+    to: i64,
+) -> Records eff [KafkaEff] {
+    let mut found = records_new();
+    let mut at = from;
+    while at < to {
+        let reply = fetch_once(inout conn, in topic, partition, at);
+        if fetched_log_start(in reply) > at {
+            Fail::raise(KafkaError::KafkaOffsetOutOfRange);
+        }
+        take_records(inout found, in reply, at, to);
+        let mut next = at;
+        match fetched_end(in reply) {
+            Option::Some(end) => next = end,
+            Option::None => {},
+        }
+        if next > at {
+            at = next;
+        } else {
+            let visible = if conn.read_committed {
+                fetched_last_stable(in reply)
+            } else {
+                fetched_high_watermark(in reply)
+            };
+            if visible < to {
+                Fail::raise(KafkaError::KafkaRecordsMissing);
+            }
+            // Offsets in `at..to` hold no batch that shows.
+            break;
+        }
+    }
+    found
+}
+
+fn batch_bytes(in records: Records, codec: i64) -> ChunkSeq[u8] eff [Fail[KafkaError]] {
+    let (low, high) = timestamps(in records);
+    let result: Result[ChunkSeq[u8], KwErr] = handle Fail[KwErr] in {
+        batch_of(
+            in records.data.as_slice(),
+            in records.meta.as_slice(),
+            in records.sizes.as_slice(),
+            codec,
+            low,
+            high,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaWire { error }),
+    }
+}
+
+fn produce_batch(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+    has_txn: bool,
+    in txn: Slice[u8],
+    in batch: Slice[u8],
+    retry_ms: u64,
+) -> i64 eff [KafkaEff] {
+    let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+        cluster_produce(
+            inout conn.cluster,
+            inout conn.routes,
+            in topic,
+            partition,
+            has_txn,
+            in txn,
+            in batch,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// Append records as one batch without a producer id (acks from all replicas,
+// with client retries): at-least-once, a lost response can duplicate the
+// batch. The base offset.
+pub fn kafka_produce(
+    inout conn: Connection,
+    in topic: Slice[u8],
+    partition: i64,
+    in records: Records,
+) -> i64 eff [KafkaEff] {
+    let batch = batch_bytes(in records, conn.compression);
+    let retry_ms = conn.retry_ms;
+    produce_batch(
+        inout conn,
+        in topic,
+        partition,
+        false,
+        in "".as_bytes(),
+        in batch.as_slice(),
+        retry_ms,
+    )
+}
+
+// ---------------------------------------------------------------------
+// group offsets
+
+// The offsets a consumer group committed for some partitions of a topic.
+pub struct CommittedOffsets {
+    partitions: ChunkSeq[i64],
+    offsets: ChunkSeq[i64],
+    metadata: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+pub fn committed_count(in c: CommittedOffsets) -> u64 {
+    c.partitions.len()
+}
+
+pub fn committed_partition(in c: CommittedOffsets, index: u64) -> i64 {
+    c.partitions.try_get(index).unwrap_or(0)
+}
+
+pub fn committed_offset(in c: CommittedOffsets, index: u64) -> i64 {
+    c.offsets.try_get(index).unwrap_or(0)
+}
+
+pub fn committed_metadata(in c: CommittedOffsets, index: u64) -> ChunkSeq[u8] {
+    let start = if index == 0 {
+        0
+    } else {
+        c.ends.try_get(index -% 1).unwrap_or(0)
+    };
+    let end = c.ends.try_get(index).unwrap_or(start);
+    bytes_of(in c.metadata.as_slice()[start..end])
+}
+
+fn committed_offsets(in body: Slice[u8]) -> CommittedOffsets eff [Fail[KafkaError]] {
+    let result: Result[ChunkSeq[i64], KwErr] = handle Fail[KwErr] in {
+        resp_offset_fetch(in body)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let words = match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaWire { error }),
+    };
+    let mut held = CommittedOffsets {
+        partitions: ChunkSeq::new[i64](),
+        offsets: ChunkSeq::new[i64](),
+        metadata: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+    };
+    let mut at: u64 = 0;
+    while at < words.len() {
+        held.partitions.push(item64(in words.as_slice(), at));
+        held.offsets.push(item64(in words.as_slice(), at +% 1));
+        let start = place(item64(in words.as_slice(), at +% 2));
+        let length = item64(in words.as_slice(), at +% 3);
+        if length > 0 {
+            held.metadata.extend(in body[start..start +% wrapping_u64(length)]);
+        }
+        held.ends.push(held.metadata.len());
+        at = at +% OFFSET_WORDS;
+    }
+    held
+}
+
+// The group's committed offsets (stable: waits out pending transactional
+// commits).
+pub fn kafka_group_offsets(
+    inout conn: Connection,
+    in group: Slice[u8],
+    in topic: Slice[u8],
+    in partitions: Slice[i64],
+) -> CommittedOffsets eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+        cluster_offset_fetch(
+            inout conn.cluster,
+            inout conn.routes,
+            in group,
+            in topic,
+            in partitions,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let body = match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    };
+    committed_offsets(in body.as_slice())
+}
+
+// Offsets to commit for a consumer group. A group nobody joins has
+// generation -1 and no member.
+pub struct GroupOffsets {
+    group: ChunkSeq[u8],
+    generation: i64,
+    member: ChunkSeq[u8],
+    has_instance: bool,
+    instance: ChunkSeq[u8],
+    data: ChunkSeq[u8],
+    lengths: ChunkSeq[u64],
+    numbers: ChunkSeq[i64],
+}
+
+// The generation of offsets committed outside a group generation.
+pub const NO_GENERATION: i64 = -1;
+
+pub fn group_offsets_new(in group: Slice[u8]) -> GroupOffsets {
+    GroupOffsets {
+        group: bytes_of(in group),
+        generation: NO_GENERATION,
+        member: ChunkSeq::new[u8](),
+        has_instance: false,
+        instance: ChunkSeq::new[u8](),
+        data: ChunkSeq::new[u8](),
+        lengths: ChunkSeq::new[u64](),
+        numbers: ChunkSeq::new[i64](),
+    }
+}
+
+pub fn group_offsets_member(
+    inout o.{generation, member}: GroupOffsets,
+    generation: i64,
+    in member: Slice[u8],
+) {
+    o.generation = generation;
+    o.member = bytes_of(in member);
+}
+
+pub fn group_offsets_instance(inout o.{has_instance, instance}: GroupOffsets, in id: Slice[u8]) {
+    o.has_instance = true;
+    o.instance = bytes_of(in id);
+}
+
+pub fn group_offsets_add(
+    inout o: GroupOffsets,
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    in metadata: Slice[u8],
+) {
+    o.data.extend(in topic);
+    o.data.extend(in metadata);
+    o.lengths.push(topic.len());
+    o.lengths.push(metadata.len());
+    o.numbers.push(partition);
+    o.numbers.push(offset);
+}
+
+// ---------------------------------------------------------------------
+// the idempotent and transactional producer
+
+// Every batch carries the producer id, epoch and per-partition sequence
+// number, so the broker appends it at most once however often it is resent.
+// A transactional producer also groups batches and offset commits into
+// transactions; creating one with a transactional id fences every earlier
+// producer with that id.
+pub struct KafkaProducer {
+    conn: Connection,
+    state: Producer,
+    transactional: bool,
+    txn: ChunkSeq[u8],
+}
+
+fn init_producer(inout conn: Connection, transactional: bool, in txn: Slice[u8]) -> Producer
+    eff [KafkaEff] {
+    let retry_ms = conn.retry_ms;
+    let timeout = wrapping_i64(conn.transaction_timeout_ms);
+    let result: Result[Producer, ChannelError] = handle Fail[ChannelError] in {
+        cluster_init_producer(
+            inout conn.cluster,
+            inout conn.routes,
+            transactional,
+            in txn,
+            timeout,
+            inout conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// An idempotent producer (no transactions) over `conn`.
+pub fn kafka_idempotent(sink conn: Connection) -> KafkaProducer eff [KafkaEff] {
+    let mut held = conn;
+    let state = init_producer(inout held, false, in "".as_bytes());
+    KafkaProducer { conn: held, state, transactional: false, txn: ChunkSeq::new[u8]() }
+}
+
+// A transactional producer. Fences every earlier producer with `id` and
+// aborts the transaction it left open.
+pub fn kafka_transactional(sink conn: Connection, in id: Slice[u8]) -> KafkaProducer
+    eff [KafkaEff] {
+    if id.len() == 0 {
+        Fail::raise(KafkaError::KafkaTransactionalId);
+    }
+    let mut held = conn;
+    let state = init_producer(inout held, true, in id);
+    KafkaProducer { conn: held, state, transactional: true, txn: bytes_of(in id) }
+}
+
+pub fn kafka_producer_close(inout p: KafkaProducer) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+    kafka_close(inout p.conn);
+}
+
+pub fn kafka_producer_id(in p: KafkaProducer) -> i64 {
+    producer_id(in p.state)
+}
+
+pub fn kafka_producer_epoch(in p: KafkaProducer) -> i64 {
+    producer_epoch(in p.state)
+}
+
+// Whether the broker reported this producer fenced (it can do nothing more).
+pub fn kafka_fenced(in p: KafkaProducer) -> bool {
+    transaction_fenced(in p.state)
+}
+
+pub fn kafka_begin(inout p: KafkaProducer) eff [Fail[KafkaError]] {
+    let result: Result[(), KwErr] = handle Fail[KwErr] in {
+        transaction_begin(inout p.state)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaWire { error }),
+    }
+}
+
+fn register_partition(inout p: KafkaProducer, in topic: Slice[u8], partition: i64) eff [KafkaEff] {
+    let retry_ms = p.conn.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_register_partition(
+            inout p.conn.cluster,
+            inout p.conn.routes,
+            inout p.state,
+            in topic,
+            partition,
+            inout p.conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// Encode the next batch for a partition, registering the partition with the
+// open transaction first. The sequence advances: the batch must then be
+// delivered (and may be retried byte for byte).
+pub fn kafka_prepare(
+    inout p: KafkaProducer,
+    in topic: Slice[u8],
+    partition: i64,
+    in records: Records,
+) -> ChunkSeq[u8] eff [KafkaEff] {
+    register_partition(inout p, in topic, partition);
+    let codec = p.conn.compression;
+    let (low, high) = timestamps(in records);
+    let count = wrapping_i64(records_len(in records));
+    let result: Result[ChunkSeq[u8], KwErr] = handle Fail[KwErr] in {
+        let payload = payload_of(
+            in records.data.as_slice(),
+            in records.meta.as_slice(),
+            in records.sizes.as_slice(),
+            codec,
+            low,
+        );
+        transaction_prepare(
+            inout p.state,
+            in topic,
+            partition,
+            in payload.as_slice(),
+            codec,
+            count,
+            low,
+            high,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaWire { error }),
+    }
+}
+
+// Deliver a prepared batch, retrying the identical bytes: the broker
+// deduplicates by (producer id, epoch, sequence). The base offset, or -1
+// when the broker already held it.
+pub fn kafka_deliver(
+    inout p: KafkaProducer,
+    in topic: Slice[u8],
+    partition: i64,
+    in batch: Slice[u8],
+) -> i64 eff [KafkaEff] {
+    let retry_ms = p.conn.retry_ms;
+    let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+        cluster_deliver(
+            inout p.conn.cluster,
+            inout p.conn.routes,
+            in topic,
+            partition,
+            inout p.state,
+            in batch,
+            inout p.conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+// Append `records` as one batch; the base offset.
+pub fn kafka_send(
+    inout p: KafkaProducer,
+    in topic: Slice[u8],
+    partition: i64,
+    in records: Records,
+) -> i64 eff [KafkaEff] {
+    let batch = kafka_prepare(inout p, in topic, partition, in records);
+    kafka_deliver(inout p, in topic, partition, in batch.as_slice())
+}
+
+// Send a prepared batch once, without retries, over `conn`: a delayed or
+// duplicated in-flight request of the producer `p`.
+pub fn kafka_deliver_once(
+    inout conn: Connection,
+    in p: KafkaProducer,
+    in topic: Slice[u8],
+    partition: i64,
+    in batch: Slice[u8],
+) -> i64 eff [KafkaEff] {
+    produce_batch(
+        inout conn,
+        in topic,
+        partition,
+        p.transactional,
+        in p.txn.as_slice(),
+        in batch,
+        0,
+    )
+}
+
+// Commit consumer-group offsets as part of the open transaction.
+pub fn kafka_send_offsets(inout p: KafkaProducer, in o: GroupOffsets) eff [KafkaEff] {
+    let retry_ms = p.conn.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_register_offsets(
+            inout p.conn.cluster,
+            inout p.conn.routes,
+            inout p.state,
+            in o.group.as_slice(),
+            inout p.conn.refusal,
+            retry_ms,
+        );
+        cluster_offset_commit(
+            inout p.conn.cluster,
+            inout p.conn.routes,
+            inout p.state,
+            in o.group.as_slice(),
+            o.generation,
+            in o.member.as_slice(),
+            o.has_instance,
+            in o.instance.as_slice(),
+            in o.data.as_slice(),
+            in o.lengths.as_slice(),
+            in o.numbers.as_slice(),
+            inout p.conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+fn finish(inout p: KafkaProducer, commit: bool) eff [KafkaEff] {
+    let retry_ms = p.conn.retry_ms;
+    let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        cluster_finish_transaction(
+            inout p.conn.cluster,
+            inout p.conn.routes,
+            inout p.state,
+            commit,
+            inout p.conn.refusal,
+            retry_ms,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaChannel { error }),
+    }
+}
+
+pub fn kafka_commit(inout p: KafkaProducer) eff [KafkaEff] {
+    finish(inout p, true);
+}
+
+pub fn kafka_abort(inout p: KafkaProducer) eff [KafkaEff] {
+    finish(inout p, false);
+}

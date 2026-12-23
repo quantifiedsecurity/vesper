@@ -1,0 +1,1066 @@
+// A replayable epoch source over Kafka partitions.
+//
+// It reads CDC records (a 32-byte header followed by the input's row of
+// little-endian i64 cells) from partitions, each bound to one binding of a
+// CDC policy. `kafka_source_poll` cuts an epoch: it fetches what lies between
+// the end of the last epoch and each partition's last stable offset (at most
+// `max_records_per_epoch` a partition), decodes and checks it, and appends the
+// new end offsets and next LSNs to a durable epoch index file (one
+// checksummed, synced frame per epoch) before the epoch is visible. Epoch `e`
+// therefore always means the same offset ranges, so a cluster can replay it.
+//
+// LSNs must be consecutive per binding: a lower one is a producer retry and
+// is dropped, a gap is an error. A malformed record is an error, or is copied
+// to the dead-letter topic (key `topic/partition/offset`) and skipped.
+use self::{
+    Connection,
+    KafkaError,
+    Records,
+    bytes_of,
+    kafka_close,
+    kafka_delete_before,
+    kafka_fetch,
+    kafka_offsets,
+    kafka_produce,
+    records_add,
+    records_has_key,
+    records_has_value,
+    records_header,
+    records_header_count,
+    records_header_name,
+    records_header_value,
+    records_len,
+    records_new,
+    records_offset,
+    records_timestamp,
+    records_value,
+};
+use @vesper-std/fs::{IoError, create_new, exists};
+use @vesper-std/hash::blake3::{blake3_new, digest_bytes};
+use @vesper/flux::{CdcErr, kg_decode_record};
+use @vesper/flux-channel::{
+    source_log_accept,
+    source_log_cut,
+    source_log_epochs,
+    source_log_frame,
+    source_log_header,
+    source_log_keep,
+    source_log_open,
+    source_log_position,
+};
+use @vesper/flux-client::{
+    IndexError,
+    Position,
+    SourceIndex,
+    position_lsn,
+    position_new,
+    position_offset,
+};
+use @vesper/flux-engine::{
+    CdcHeader,
+    CdcPolicy,
+    Circuit,
+    FluxError,
+    Limits,
+    WEIGHT_UNIT,
+    ZSets,
+    cdc_binding,
+    cdc_binding_count,
+    cdc_route,
+    cdc_validate,
+    input_widths,
+    limits_of,
+    zset_consolidate,
+    zset_len,
+    zsets_count,
+    zsets_get,
+    zsets_new,
+    zsets_push,
+};
+use @vesper/quarry-os::{
+    os_close,
+    os_is_separator,
+    os_length,
+    os_open_directory,
+    os_open_file,
+    os_read,
+    os_seek,
+    os_separator,
+    os_set_len,
+    os_sync,
+    os_syncs_directories,
+    os_write,
+};
+
+effect alias KafkaEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Fail[KafkaError],
+];
+
+// The hash domain of a source's binding fingerprint.
+const SOURCE_DOMAIN: Str = "vesper.flux.kafka-source/1";
+const DEFAULT_EPOCH_RECORDS: u64 = 512;
+const DEFAULT_MAX_EPOCHS: u64 = 1048576;
+const DEFAULT_CACHE_EPOCHS: u64 = 16;
+// The most records one epoch may take from a partition.
+const MAX_RECORDS_PER_EPOCH: u64 = 65536;
+const DIGEST_BYTES: u64 = 32;
+const BYTE_MASK: u64 = 255;
+const U16_BYTES: u64 = 2;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+// The words before the cells of a decoded record: LSN, event time, weight,
+// partition, schema and flags.
+const RECORD_HEADER_WORDS: u64 = 6;
+const WORD_LSN: u64 = 0;
+const WORD_WEIGHT: u64 = 2;
+const WORD_PARTITION: u64 = 3;
+const WORD_SCHEMA: u64 = 4;
+const WORD_FLAGS: u64 = 5;
+const MAX_U64: u64 = 18446744073709551615;
+// The digits of the largest u64.
+const DECIMAL_DIGITS: u64 = 20;
+// Why a record is malformed.
+const RECORD_FINE: u64 = 0;
+const NO_VALUE: u64 = 1;
+const WRONG_LENGTH: u64 = 2;
+const WRONG_PARTITION: u64 = 3;
+const WRONG_SCHEMA: u64 = 4;
+const RESERVED_FLAGS: u64 = 5;
+const WRONG_WEIGHT: u64 = 6;
+
+// The Kafka partition of each binding, in the policy's order.
+pub struct Bindings {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    partitions: ChunkSeq[i64],
+}
+
+pub fn bindings_new() -> Bindings {
+    Bindings {
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        partitions: ChunkSeq::new[i64](),
+    }
+}
+
+pub fn bindings_add(inout b: Bindings, in topic: Slice[u8], partition: i64) {
+    b.names.extend(in topic);
+    b.ends.push(b.names.len());
+    b.partitions.push(partition);
+}
+
+pub fn bindings_count(in b: Bindings) -> u64 {
+    b.partitions.len()
+}
+
+pub fn bindings_topic(in b: Bindings, index: u64) -> ChunkSeq[u8] {
+    let start = if index == 0 {
+        0
+    } else {
+        b.ends.try_get(index -% 1).unwrap_or(0)
+    };
+    let end = b.ends.try_get(index).unwrap_or(start);
+    bytes_of(in b.names.as_slice()[start..end])
+}
+
+pub fn bindings_partition(in b: Bindings, index: u64) -> i64 {
+    b.partitions.try_get(index).unwrap_or(0)
+}
+
+pub copy struct SourceOptions {
+    pub max_records_per_epoch: u64,
+    pub max_epochs: u64,
+    // Decoded epochs kept in memory.
+    pub cache_epochs: u64,
+}
+
+pub fn default_source_options() -> SourceOptions {
+    SourceOptions {
+        max_records_per_epoch: DEFAULT_EPOCH_RECORDS,
+        max_epochs: DEFAULT_MAX_EPOCHS,
+        cache_epochs: DEFAULT_CACHE_EPOCHS,
+    }
+}
+
+pub copy struct SourceStats {
+    // Records fetched and decoded, replays included.
+    pub fetched: u64,
+    // Records dropped as producer retries.
+    pub duplicates: u64,
+    // Epochs decoded from the broker rather than served from the cache.
+    pub decoded: u64,
+    // Malformed records copied to the dead-letter topic.
+    pub dead_lettered: u64,
+}
+
+pub struct KafkaSource {
+    conn: Connection,
+    policy: CdcPolicy,
+    bindings: Bindings,
+    widths: ChunkSeq[u64],
+    limits: Limits,
+    options: SourceOptions,
+    // Empty: a malformed record is an error.
+    dead_letter: ChunkSeq[u8],
+    index: SourceIndex,
+    file: i64,
+    // Bytes of a torn final append cut off when the index was opened.
+    torn: u64,
+    cached: ChunkSeq[u64],
+    cache: ChunkSeq[ZSets],
+    stats: SourceStats,
+}
+
+// ---------------------------------------------------------------------
+// the index file
+
+fn index_failed(error: IndexError) -> KafkaError {
+    KafkaError::KafkaIndex { error }
+}
+
+fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
+    let mut left = value;
+    for _ in 0..width {
+        bytes.push(wrapping_u8(left & BYTE_MASK));
+        left = left >> 8;
+    }
+}
+
+// The fingerprint of the bindings, the input widths they feed included.
+fn fingerprint(in policy: CdcPolicy, in bindings: Bindings, in widths: Slice[u64]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in SOURCE_DOMAIN.as_bytes());
+    for i in 0..widths.len() {
+        push_le(inout bytes, widths.try_get(i).unwrap_or(0), U64_BYTES);
+    }
+    for i in 0..bindings_count(in bindings) {
+        let binding = cdc_binding(in policy, i);
+        let topic = bindings_topic(in bindings, i);
+        push_le(inout bytes, topic.len(), U64_BYTES);
+        bytes.extend(in topic.as_slice());
+        push_le(inout bytes, wrapping_u64(bindings_partition(in bindings, i)), U32_BYTES);
+        push_le(inout bytes, widen_u64(binding.partition_id), U32_BYTES);
+        push_le(inout bytes, widen_u64(binding.schema_id), U16_BYTES);
+        push_le(inout bytes, binding.input, U64_BYTES);
+        push_le(inout bytes, binding.first_lsn, U64_BYTES);
+        bytes.push(if binding.weights == WEIGHT_UNIT { 1 } else { 0 });
+    }
+    let mut hasher = blake3_new();
+    hasher.update(in bytes.as_slice());
+    let mut digest = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    digest_bytes(hasher.finalize(), inout digest);
+    digest
+}
+
+fn read_all(file: i64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    let length = match os_length(file) {
+        Result::Ok(value) => value,
+        Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+    };
+    match os_seek(file, 0) {
+        Result::Ok(_) => {},
+        Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, 0);
+    let mut got: u64 = 0;
+    while got < length {
+        let n = match os_read(file, inout bytes[got..length]) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if n == 0 {
+            Fail::raise(KafkaError::KafkaIndexIo);
+        }
+        got = got +% n;
+    }
+    bytes
+}
+
+fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    match os_seek(file, at) {
+        Result::Ok(_) => {},
+        Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+    }
+    let mut done: u64 = 0;
+    while done < data.len() {
+        match os_write(file, in data[done..data.len()]) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    Fail::raise(KafkaError::KafkaIndexIo);
+                }
+                done = done +% n;
+            },
+            Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+        }
+    }
+}
+
+fn synced(file: i64) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    match os_sync(file) {
+        Result::Ok(_) => {},
+        Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+    }
+}
+
+// Make the new file's name durable, where directories are flushed.
+fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    if !os_syncs_directories() {
+        return;
+    }
+    let mut end: u64 = 0;
+    let mut found = false;
+    for i in 0..path.len() {
+        if os_is_separator(path.try_get(i).unwrap_or(0)) {
+            end = i;
+            found = true;
+        }
+    }
+    let mut parent = ChunkSeq::new[u8]();
+    if !found {
+        parent.push(b'.');
+    } else if end == 0 {
+        parent.push(os_separator());
+    } else {
+        parent.extend(in path[0..end]);
+    }
+    let directory = match os_open_directory(in parent.as_slice()) {
+        Result::Ok(handle) => handle,
+        Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+    };
+    let done = match os_sync(directory) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    os_close(directory);
+    if !done {
+        Fail::raise(KafkaError::KafkaIndexIo);
+    }
+}
+
+fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[KafkaError]] {
+    handle Fail[IoError] in {
+        create_new(path, in header)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(KafkaError::KafkaIndexIo),
+    }
+}
+
+fn opened(in path: Slice[u8]) -> i64 eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    match os_open_file(in path) {
+        Result::Ok(file) => file,
+        Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+    }
+}
+
+fn recovered(in bytes: Slice[u8], in fp: Slice[u8], count: u64, max_epochs: u64) -> SourceIndex
+    eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        source_log_open(in bytes, in fp, count, max_epochs)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn header_bytes(in fp: Slice[u8], in initial: Slice[Position]) -> ChunkSeq[u8]
+    eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        source_log_header(in fp, in initial)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+// The binding's position before `epoch`, the end of the epoch before it.
+fn position_of(in index: SourceIndex, epoch: u64, binding: u64) -> Position eff [Fail[KafkaError]] {
+    handle Fail[IndexError] in {
+        source_log_position(in index, epoch, binding)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+fn positions_before(in index: SourceIndex, epoch: u64, count: u64) -> ChunkSeq[Position]
+    eff [Fail[KafkaError]] {
+    let mut held = ChunkSeq::new[Position]();
+    for i in 0..count {
+        held.push(position_of(in index, epoch, i));
+    }
+    held
+}
+
+// ---------------------------------------------------------------------
+// opening
+
+fn check_bindings(in bindings: Bindings) eff [Fail[KafkaError]] {
+    for i in 0..bindings_count(in bindings) {
+        if bindings_partition(in bindings, i) < 0 {
+            Fail::raise(KafkaError::KafkaBindingSet);
+        }
+        let topic = bindings_topic(in bindings, i);
+        for j in 0..i {
+            let other = bindings_topic(in bindings, j);
+            if bindings_partition(in bindings, j) == bindings_partition(in bindings, i)
+                && same_bytes(in topic.as_slice(), in other.as_slice())
+            {
+                Fail::raise(KafkaError::KafkaBindingSet);
+            }
+        }
+    }
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_circuit(in circuit: Circuit, in policy: CdcPolicy) eff [Fail[KafkaError]] {
+    handle Fail[FluxError] in {
+        cdc_validate(in circuit, in policy)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(KafkaError::KafkaFlux { error }),
+    }
+}
+
+// Each binding's earliest retained offset and first LSN.
+fn starting_positions(
+    inout conn: Connection,
+    in policy: CdcPolicy,
+    in bindings: Bindings,
+) -> ChunkSeq[Position] eff [KafkaEff] {
+    let mut held = ChunkSeq::new[Position]();
+    for i in 0..bindings_count(in bindings) {
+        let topic = bindings_topic(in bindings, i);
+        let offsets = kafka_offsets(
+            inout conn,
+            in topic.as_slice(),
+            bindings_partition(in bindings, i),
+        );
+        held.push(position_new(offsets.earliest, cdc_binding(in policy, i).first_lsn));
+    }
+    held
+}
+
+// Open the source. A missing index is created, starting every binding at its
+// partition's earliest retained offset and first LSN; an existing one is
+// checked (a torn final append is cut off) and must match the bindings.
+// `dead_letter` names the topic that takes malformed records; empty for none.
+pub fn kafka_source_open(
+    sink conn: Connection,
+    in circuit: Circuit,
+    sink policy: CdcPolicy,
+    sink bindings: Bindings,
+    in index: Str,
+    options: SourceOptions,
+    in dead_letter: Slice[u8],
+) -> KafkaSource eff [KafkaEff, Ffi[StdFs], Ffi[QuarryOs]] {
+    let mut link = conn;
+    check_circuit(in circuit, in policy);
+    let limits = limits_of(in circuit);
+    let count = bindings_count(in bindings);
+    if count != cdc_binding_count(in policy)
+        || options.max_records_per_epoch == 0
+        || options.max_records_per_epoch > MAX_RECORDS_PER_EPOCH
+        || options.max_records_per_epoch > limits.max_input_entries
+        || options.max_epochs == 0
+    {
+        Fail::raise(KafkaError::KafkaSourceLimit);
+    }
+    check_bindings(in bindings);
+    let widths = input_widths(in circuit);
+    let fp = fingerprint(in policy, in bindings, in widths.as_slice());
+    let mut torn: u64 = 0;
+    let mut file: i64 = -1;
+    let log = if exists(index) {
+        file = opened(in index.as_bytes());
+        let bytes = read_all(file);
+        let found = recovered(in bytes.as_slice(), in fp.as_slice(), count, options.max_epochs);
+        let keep = source_log_keep(in found);
+        if keep < bytes.len() {
+            torn = bytes.len() -% keep;
+            match os_set_len(file, keep) {
+                Result::Ok(_) => {},
+                Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
+            }
+            synced(file);
+        }
+        found
+    } else {
+        let initial = starting_positions(inout link, in policy, in bindings);
+        let head = header_bytes(in fp.as_slice(), in initial.as_slice());
+        create_file(index, in head.as_slice());
+        file = opened(in index.as_bytes());
+        synced(file);
+        sync_directory(in index.as_bytes());
+        recovered(in head.as_slice(), in fp.as_slice(), count, options.max_epochs)
+    };
+    KafkaSource {
+        conn: link,
+        policy,
+        bindings,
+        widths,
+        limits,
+        options,
+        dead_letter: bytes_of(in dead_letter),
+        index: log,
+        file,
+        torn,
+        cached: ChunkSeq::new[u64](),
+        cache: ChunkSeq::new[ZSets](),
+        stats: SourceStats { fetched: 0, duplicates: 0, decoded: 0, dead_lettered: 0 },
+    }
+}
+
+pub fn kafka_source_close(inout source: KafkaSource)
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Ffi[QuarryOs]] {
+    os_close(source.file);
+    kafka_close(inout source.conn);
+}
+
+pub fn kafka_source_stats(in source: KafkaSource) -> SourceStats {
+    source.stats
+}
+
+pub fn kafka_source_torn(in source: KafkaSource) -> u64 {
+    source.torn
+}
+
+pub fn kafka_source_len(in source: KafkaSource) -> u64 {
+    source_log_epochs(in source.index)
+}
+
+// ---------------------------------------------------------------------
+// decoding
+
+fn charge(inout budget: u64, amount: u64) eff [Fail[KafkaError]] {
+    if budget < amount {
+        Fail::raise(KafkaError::KafkaFlux { error: FluxError::WorkLimit });
+    }
+    budget = budget -% amount;
+}
+
+fn word_of(in words: Slice[i64], at: u64) -> i64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+// The words of record `k`, and why it is malformed for binding `i`.
+fn check_record(
+    in policy: CdcPolicy,
+    in found: Records,
+    k: u64,
+    width: u64,
+    i: u64,
+    inout words: ChunkSeq[i64],
+) -> u64 {
+    words.clear();
+    if !records_has_value(in found, k) {
+        return NO_VALUE;
+    }
+    let value = records_value(in found, k);
+    let parsed: Result[ChunkSeq[i64], CdcErr] = handle Fail[CdcErr] in {
+        kg_decode_record(in value.as_slice(), width)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match parsed {
+        Result::Ok(decoded) => words.extend(in decoded.as_slice()),
+        Result::Err(_) => return WRONG_LENGTH,
+    }
+    let header = header_of(in words.as_slice());
+    let routed: Result[u64, FluxError] = handle Fail[FluxError] in {
+        cdc_route(in policy, header)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match routed {
+        Result::Ok(binding) => if binding == i {
+            RECORD_FINE
+        } else {
+            WRONG_PARTITION
+        },
+        Result::Err(error) => match error {
+            FluxError::CdcSchemaId => WRONG_SCHEMA,
+            FluxError::CdcReservedFlags => RESERVED_FLAGS,
+            FluxError::CdcBadWeight => WRONG_WEIGHT,
+            _ => WRONG_PARTITION,
+        },
+    }
+}
+
+fn header_of(in words: Slice[i64]) -> CdcHeader {
+    CdcHeader {
+        source_lsn: wrapping_u64(word_of(in words, WORD_LSN)),
+        event_ts_ms: word_of(in words, 1),
+        z_weight: word_of(in words, WORD_WEIGHT),
+        partition_id: wrapping_u32(wrapping_u64(word_of(in words, WORD_PARTITION))),
+        schema_id: wrapping_u16(wrapping_u64(word_of(in words, WORD_SCHEMA))),
+        flags: wrapping_u16(wrapping_u64(word_of(in words, WORD_FLAGS))),
+    }
+}
+
+fn malformed(reason: u64) -> KafkaError {
+    if reason == NO_VALUE {
+        KafkaError::KafkaRecordMissing
+    } else if reason == WRONG_LENGTH {
+        KafkaError::KafkaCdc { error: CdcErr::RecordLength }
+    } else if reason == WRONG_SCHEMA {
+        KafkaError::KafkaCdc { error: CdcErr::Schema }
+    } else if reason == RESERVED_FLAGS {
+        KafkaError::KafkaCdc { error: CdcErr::Flags }
+    } else if reason == WRONG_WEIGHT {
+        KafkaError::KafkaCdc { error: CdcErr::Weight }
+    } else {
+        KafkaError::KafkaCdc { error: CdcErr::Partition }
+    }
+}
+
+// The dead-letter header text of a malformed record.
+fn reason_text(reason: u64) -> Str {
+    if reason == NO_VALUE {
+        "Cdc(\"record without value\")"
+    } else if reason == WRONG_LENGTH {
+        "Cdc(\"record length\")"
+    } else if reason == WRONG_SCHEMA {
+        "Cdc(\"schema\")"
+    } else if reason == RESERVED_FLAGS {
+        "Cdc(\"reserved flags\")"
+    } else if reason == WRONG_WEIGHT {
+        "Cdc(\"weight\")"
+    } else {
+        "Cdc(\"partition\")"
+    }
+}
+
+// Append `value` in decimal, counting how often each power of ten fits: `/`
+// and `%` raise.
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    let mut powers = ChunkSeq::new[u64]();
+    let mut power: u64 = 1;
+    for _ in 0..DECIMAL_DIGITS {
+        powers.push(power);
+        power = power *% 10;
+    }
+    let mut left = value;
+    let mut started = false;
+    while powers.len() > 0 {
+        let unit = match powers.pop() {
+            Option::Some(p) => p,
+            Option::None => 1,
+        };
+        let mut digit: u8 = 0;
+        while left >= unit {
+            left = left -% unit;
+            digit = digit +% 1;
+        }
+        if digit != 0 || started || unit == 1 {
+            text.push(b'0' +% digit);
+            started = true;
+        }
+    }
+}
+
+// The dead-letter copy of record `k` of a binding.
+fn dead_copy(
+    inout dead: Records,
+    in found: Records,
+    k: u64,
+    in topic: Slice[u8],
+    partition: i64,
+    reason: u64,
+) {
+    let mut position = ChunkSeq::new[u8]();
+    position.extend(in topic);
+    position.push(b'/');
+    push_decimal(inout position, wrapping_u64(partition));
+    position.push(b'/');
+    push_decimal(inout position, wrapping_u64(records_offset(in found, k)));
+    let value = records_value(in found, k);
+    records_add(
+        inout dead,
+        records_timestamp(in found, k),
+        true,
+        in position.as_slice(),
+        records_has_value(in found, k),
+        in value.as_slice(),
+    );
+    for h in 0..records_header_count(in found, k) {
+        let name = records_header_name(in found, k, h);
+        let content = records_header_value(in found, k, h);
+        records_header(inout dead, in name.as_slice(), in content.as_slice());
+    }
+    records_header(
+        inout dead,
+        in "vesper-flux-error".as_bytes(),
+        in reason_text(reason).as_bytes(),
+    );
+    records_header(inout dead, in "vesper-flux-source".as_bytes(), in position.as_slice());
+}
+
+struct Decoded {
+    sets: ZSets,
+    lsns: ChunkSeq[u64],
+    dead: Records,
+}
+
+// The rows of one input, from the flat list of `[input, cells, weight]`.
+fn input_rows(
+    in rows: Slice[i64],
+    in widths: Slice[u64],
+    input: u64,
+    limits: Limits,
+    inout sets: ZSets,
+) eff [Fail[KafkaError]] {
+    let mut cells = ChunkSeq::new[i64]();
+    let mut entries: u64 = 0;
+    let mut at: u64 = 0;
+    while at < rows.len() {
+        let owner = wrapping_u64(word_of(in rows, at));
+        let width = widths.try_get(owner).unwrap_or(0);
+        let end = at +% width +% 2;
+        if owner == input {
+            cells.extend(in rows[at +% 1..end]);
+            entries = entries +% 1;
+        }
+        at = end;
+    }
+    // The bound holds for the consolidated set, not for the rows read.
+    let mut relaxed = limits;
+    if relaxed.max_input_entries < entries {
+        relaxed.max_input_entries = entries;
+    }
+    let width = widths.try_get(input).unwrap_or(0);
+    let result = handle Fail[FluxError] in {
+        let set = zset_consolidate(width, in cells.as_slice(), entries, relaxed);
+        let length = zset_len(in set);
+        if length > limits.max_input_entries {
+            Fail::raise(FluxError::EntryLimit);
+        }
+        zsets_push(inout sets, in set);
+        true
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => {},
+        Result::Err(error) => Fail::raise(KafkaError::KafkaFlux { error }),
+    }
+}
+
+// Fetch and decode what every binding holds between `start` and `ends`.
+fn decode(inout source: KafkaSource, in start: Slice[Position], in ends: Slice[i64]) -> Decoded
+    eff [KafkaEff] {
+    let count = bindings_count(in source.bindings);
+    let mut budget = source.limits.max_work;
+    let mut lsns = ChunkSeq::new[u64]();
+    let mut dead = records_new();
+    let mut rows = ChunkSeq::new[i64]();
+    let mut words = ChunkSeq::new[i64]();
+    let mut fetched: u64 = 0;
+    let mut duplicates: u64 = 0;
+    for i in 0..count {
+        let binding = cdc_binding(in source.policy, i);
+        let width = source.widths.try_get(binding.input).unwrap_or(0);
+        let topic = bindings_topic(in source.bindings, i);
+        let partition = bindings_partition(in source.bindings, i);
+        let from = match start.try_get(i) {
+            Option::Some(p) => p,
+            Option::None => position_new(0, 0),
+        };
+        let mut next = position_lsn(in from);
+        let to = ends.try_get(i).unwrap_or(0);
+        let found = kafka_fetch(
+            inout source.conn,
+            in topic.as_slice(),
+            partition,
+            position_offset(in from),
+            to,
+        );
+        for k in 0..records_len(in found) {
+            fetched = fetched +% 1;
+            charge(inout budget, 1);
+            let reason = check_record(in source.policy, in found, k, width, i, inout words);
+            if reason != RECORD_FINE {
+                if source.dead_letter.len() == 0 {
+                    Fail::raise(malformed(reason));
+                }
+                dead_copy(inout dead, in found, k, in topic.as_slice(), partition, reason);
+            } else {
+                let lsn = wrapping_u64(word_of(in words.as_slice(), WORD_LSN));
+                if lsn < next {
+                    duplicates = duplicates +% 1;
+                } else {
+                    if lsn != next {
+                        Fail::raise(KafkaError::KafkaCdc { error: CdcErr::Offset });
+                    }
+                    if next == MAX_U64 {
+                        Fail::raise(KafkaError::KafkaFlux { error: FluxError::SumOverflow });
+                    }
+                    next = next +% 1;
+                    charge(inout budget, width +% 1);
+                    rows.push(wrapping_i64(binding.input));
+                    let cells_end = RECORD_HEADER_WORDS +% width;
+                    let cells_start = RECORD_HEADER_WORDS;
+                    rows.extend(in words.as_slice()[cells_start..cells_end]);
+                    rows.push(word_of(in words.as_slice(), WORD_WEIGHT));
+                }
+            }
+        }
+        lsns.push(next);
+    }
+    source.stats.fetched = source.stats.fetched +% fetched;
+    source.stats.duplicates = source.stats.duplicates +% duplicates;
+    source.stats.decoded = source.stats.decoded +% 1;
+    let mut sets = zsets_new();
+    for input in 0..source.widths.len() {
+        input_rows(
+            in rows.as_slice(),
+            in source.widths.as_slice(),
+            input,
+            source.limits,
+            inout sets,
+        );
+    }
+    Decoded { sets, lsns, dead }
+}
+
+// ---------------------------------------------------------------------
+// epochs
+
+fn sets_copy(in sets: ZSets) -> ZSets {
+    let mut held = zsets_new();
+    for i in 0..zsets_count(in sets) {
+        let set = zsets_get(in sets, i);
+        zsets_push(inout held, in set);
+    }
+    held
+}
+
+// Keep the newest decoded epochs.
+fn remember(inout source: KafkaSource, epoch: u64, in sets: ZSets) {
+    let mut keys = ChunkSeq::new[u64]();
+    let mut kept = ChunkSeq::new[ZSets]();
+    let limit = if source.options.cache_epochs == 0 {
+        1
+    } else {
+        source.options.cache_epochs
+    };
+    let held = source.cached.len();
+    let drop = if held +% 1 > limit {
+        held +% 1 -% limit
+    } else {
+        0
+    };
+    for i in drop..held {
+        keys.push(source.cached.try_get(i).unwrap_or(0));
+        match source.cache.try_get(i) {
+            Option::Some(s) => kept.push(sets_copy(in s)),
+            Option::None => kept.push(zsets_new()),
+        }
+    }
+    keys.push(epoch);
+    kept.push(sets_copy(in sets));
+    swap(inout source.cached, inout keys);
+    swap(inout source.cache, inout kept);
+}
+
+fn append_frame(inout source: KafkaSource, in ends: Slice[Position])
+    eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    let frame = handle Fail[IndexError] in {
+        source_log_frame(in source.index, in ends)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    };
+    write_at(source.file, source_log_keep(in source.index), in frame.as_slice());
+    synced(source.file);
+    handle Fail[IndexError] in {
+        source_log_accept(inout source.index, in frame.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    };
+}
+
+// The ends of the next epoch, empty when no partition has new records.
+fn cut(inout source: KafkaSource) -> ChunkSeq[Position] eff [KafkaEff] {
+    let mut earliest = ChunkSeq::new[i64]();
+    let mut latest = ChunkSeq::new[i64]();
+    for i in 0..bindings_count(in source.bindings) {
+        let topic = bindings_topic(in source.bindings, i);
+        let partition = bindings_partition(in source.bindings, i);
+        let offsets = kafka_offsets(inout source.conn, in topic.as_slice(), partition);
+        earliest.push(offsets.earliest);
+        latest.push(offsets.latest);
+    }
+    let cap = wrapping_i64(source.options.max_records_per_epoch);
+    handle Fail[IndexError] in {
+        source_log_cut(in source.index, in earliest.as_slice(), in latest.as_slice(), cap)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(index_failed(error)),
+    }
+}
+
+// Cut the next epoch from whatever the partitions hold now: none when no
+// partition has new records. The epoch's records are decoded and checked, and
+// its boundary is durable, before this returns.
+pub fn kafka_source_poll(inout source: KafkaSource) -> Option[u64] eff [KafkaEff, Ffi[QuarryOs]] {
+    let epoch = source_log_epochs(in source.index);
+    if epoch >= source.options.max_epochs {
+        Fail::raise(KafkaError::KafkaEpochLimit);
+    }
+    let count = bindings_count(in source.bindings);
+    let start = positions_before(in source.index, epoch, count);
+    let ends = cut(inout source);
+    if ends.len() == 0 {
+        return Option::None;
+    }
+    let mut offsets = ChunkSeq::new[i64]();
+    for i in 0..ends.len() {
+        match ends.try_get(i) {
+            Option::Some(p) => offsets.push(position_offset(in p)),
+            Option::None => {},
+        }
+    }
+    let decoded = decode(inout source, in start.as_slice(), in offsets.as_slice());
+    // Malformed records reach the dead-letter topic before the epoch is
+    // durable: a crash in between copies them again, and the key names the
+    // source position, so copies are recognisable.
+    let lost = records_len(in decoded.dead);
+    if lost > 0 {
+        let topic = bytes_of(in source.dead_letter.as_slice());
+        let _base = kafka_produce(inout source.conn, in topic.as_slice(), 0, in decoded.dead);
+        source.stats.dead_lettered = source.stats.dead_lettered +% lost;
+    }
+    let mut frame = ChunkSeq::new[Position]();
+    for i in 0..count {
+        frame.push(position_new(
+            offsets.try_get(i).unwrap_or(0),
+            decoded.lsns.try_get(i).unwrap_or(0),
+        ));
+    }
+    append_frame(inout source, in frame.as_slice());
+    remember(inout source, epoch, in decoded.sets);
+    Option::Some(epoch)
+}
+
+fn cached_at(in source: KafkaSource, epoch: u64) -> Option[u64] {
+    for i in 0..source.cached.len() {
+        if source.cached.try_get(i).unwrap_or(0) == epoch {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// The inputs of an epoch: from the cache, or fetched again from the broker.
+pub fn kafka_source_read(inout source: KafkaSource, epoch: u64) -> ZSets eff [KafkaEff] {
+    if let Option::Some(at) = cached_at(in source, epoch) {
+        match source.cache.try_get(at) {
+            Option::Some(sets) => return sets_copy(in sets),
+            Option::None => {},
+        }
+    }
+    if epoch == MAX_U64 {
+        Fail::raise(KafkaError::KafkaEpochLimit);
+    }
+    let count = bindings_count(in source.bindings);
+    let start = positions_before(in source.index, epoch, count);
+    let end = positions_before(in source.index, epoch +% 1, count);
+    let mut offsets = ChunkSeq::new[i64]();
+    for i in 0..end.len() {
+        match end.try_get(i) {
+            Option::Some(p) => offsets.push(position_offset(in p)),
+            Option::None => {},
+        }
+    }
+    let decoded = decode(inout source, in start.as_slice(), in offsets.as_slice());
+    for i in 0..end.len() {
+        match end.try_get(i) {
+            Option::Some(p) => {
+                if decoded.lsns.try_get(i).unwrap_or(0) != position_lsn(in p) {
+                    // The partition no longer holds what the epoch was cut
+                    // from.
+                    Fail::raise(KafkaError::KafkaReplayDiffers);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    remember(inout source, epoch, in decoded.sets);
+    decoded.sets
+}
+
+// Every indexed epoch from `from` on, for a cluster run. Earlier epochs are
+// left empty: the run resumes after them.
+pub fn kafka_source_epochs(inout source: KafkaSource, from: u64) -> ChunkSeq[ZSets] eff [KafkaEff] {
+    let total = source_log_epochs(in source.index);
+    let mut held = ChunkSeq::new[ZSets]();
+    for epoch in 0..total {
+        if epoch < from {
+            held.push(zsets_new());
+        } else {
+            let sets = kafka_source_read(inout source, epoch);
+            held.push(sink sets);
+        }
+    }
+    held
+}
+
+// The offset and next LSN of every binding after `committed` (the initial
+// ones without a commit): what a restarted job resumes from.
+pub fn kafka_source_committed(in source: KafkaSource, committed: Option[u64]) -> ChunkSeq[Position]
+    eff [Fail[KafkaError]] {
+    let epoch = match committed {
+        Option::Some(after) => {
+            if after == MAX_U64 {
+                Fail::raise(KafkaError::KafkaEpochLimit);
+            }
+            after +% 1
+        },
+        Option::None => 0,
+    };
+    positions_before(in source.index, epoch, bindings_count(in source.bindings))
+}
+
+// Delete the records below the committed positions: a restart never reads
+// them again. Uncommitted epochs keep their records.
+pub fn kafka_source_release(inout source: KafkaSource, after: u64) eff [KafkaEff] {
+    let positions = kafka_source_committed(in source, Option::Some(after));
+    for i in 0..positions.len() {
+        match positions.try_get(i) {
+            Option::Some(p) => {
+                let topic = bindings_topic(in source.bindings, i);
+                let partition = bindings_partition(in source.bindings, i);
+                kafka_delete_before(
+                    inout source.conn,
+                    in topic.as_slice(),
+                    partition,
+                    position_offset(in p),
+                );
+            },
+            Option::None => {},
+        }
+    }
+}

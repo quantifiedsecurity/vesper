@@ -1123,6 +1123,60 @@ fn check_policy(
     }
 }
 
+// Check a source's bindings and batch limits against a circuit.
+pub fn cdc_validate(in c: Circuit, in policy: CdcPolicy) eff [Fail[FluxError]] {
+    check_policy(
+        in c,
+        policy.max_batch_bytes,
+        policy.max_records,
+        in policy.bindings.as_slice(),
+        BINDING_NEXT,
+    );
+}
+
+pub fn cdc_binding_count(in policy: CdcPolicy) -> u64 {
+    rows_in(policy.bindings.len(), BINDING_NEXT -% 1)
+}
+
+pub fn cdc_binding(in policy: CdcPolicy, index: u64) -> SourceBinding {
+    let words = policy.bindings.as_slice();
+    let mut at: u64 = 0;
+    for _ in 0..index {
+        at = at +% BINDING_NEXT;
+    }
+    SourceBinding {
+        partition_id: wrapping_u32(item(in words, at +% BINDING_PARTITION)),
+        schema_id: wrapping_u16(item(in words, at +% BINDING_SCHEMA)),
+        input: item(in words, at +% BINDING_INPUT),
+        first_lsn: item(in words, at +% BINDING_FIRST_LSN),
+        weights: item(in words, at +% BINDING_WEIGHTS),
+    }
+}
+
+// The binding one record's header belongs to, once its schema, flags and
+// weight are allowed there.
+pub fn cdc_route(in policy: CdcPolicy, header: CdcHeader) -> u64 eff [Fail[FluxError]] {
+    let count = cdc_binding_count(in policy);
+    for i in 0..count {
+        let binding = cdc_binding(in policy, i);
+        if binding.partition_id == header.partition_id {
+            if header.schema_id != binding.schema_id {
+                Fail::raise(FluxError::CdcSchemaId);
+            }
+            if header.flags != 0 {
+                Fail::raise(FluxError::CdcReservedFlags);
+            }
+            if header.z_weight == 0
+                || (binding.weights == WEIGHT_UNIT && header.z_weight != 1 && header.z_weight != -1)
+            {
+                Fail::raise(FluxError::CdcBadWeight);
+            }
+            return i;
+        }
+    }
+    Fail::raise(FluxError::CdcUnknownPartition)
+}
+
 // Bind the sources, once, before the first tick.
 pub fn bind_sources(inout e: Executor, in policy: CdcPolicy) eff [Fail[FluxError]] {
     if e.ticks != 0 || e.source.len() > 0 {
@@ -1368,7 +1422,7 @@ fn image_error(error: CpErr) -> FluxError {
         CpErr::Work => FluxError::WorkLimit,
         CpErr::Overflow => FluxError::SumOverflow,
         CpErr::Bytes => FluxError::ImageByteLimit,
-        CpErr::Truncated => FluxError::ImageTruncated,
+        CpErr::CpTruncated => FluxError::ImageTruncated,
         CpErr::Checksum => FluxError::ImageChecksum,
         CpErr::Version => FluxError::ImageVersion,
         CpErr::Identity => FluxError::ImageIdentity,
