@@ -27,7 +27,7 @@ use @vesper/fiber-abi::{
     park_entry,
 };
 use @vesper/fiber-unwind::{
-    ABI_SYSV_X86_64,
+    ABI_AARCH64,
     Backtrace,
     ERROR_BAD_CFA,
     ERROR_UNREADABLE,
@@ -60,7 +60,7 @@ use @vesper/fiber-unwind::{
     table_new,
     unwind,
 };
-use @vesper/native-backend::x86_64_eh_frame;
+use @vesper/native-backend::{aarch64_eh_frame, x86_64_eh_frame};
 
 const EFFECT: u32 = 7;
 const HANDLERS: u64 = 2;
@@ -69,9 +69,10 @@ const BYTE_RADIX: u64 = 256;
 const FRAMES: u64 = 3;
 const MAX_FRAMES: u64 = 16;
 const LIMITED_FRAMES: u64 = 2;
-// A switch frame and one word more.
-const TRUNCATED_BYTES: u64 = 72;
-// The bytes of each planted frame: its return address and 56 bytes.
+// The switch frame of a parked fiber.
+const SYSV_SWITCH_BYTES: u64 = 64;
+const ARM_SWITCH_BYTES: u64 = 192;
+// The bytes of each planted frame, with its return address.
 const FRAME_BYTES: u64 = 64;
 
 // Words of the fiber's data frame (planted.vasm).
@@ -86,7 +87,7 @@ const SECOND_AT: u64 = 56;
 const DATA_BYTES: u64 = 64;
 
 // What planted.vasm gives each frame's registers: a base plus 1 to 6, in the
-// order rbp, rbx, r12, r13, r14, r15.
+// order rbp, rbx, r12, r13, r14, r15, or x29, x19, x20, x21, x22, x23.
 const LEAF_SECRET: u64 = 2210985942062202880;
 const MID_SECRET: u64 = 944911496817672192;
 const ENTRY_SECRET: u64 = 1028791039877447680;
@@ -95,6 +96,8 @@ const SECRETS: u64 = 6;
 const RBP: u64 = 6;
 const RBX: u64 = 3;
 const R12: u64 = 12;
+const X29: u64 = 29;
+const X19: u64 = 19;
 
 const RESUME_WORD: u64 = 1000;
 const FIRST_WORD: u64 = 9223372036854775809;
@@ -103,8 +106,9 @@ const WRONG_ABI: u64 = 9;
 
 // The planted frame's call-frame instructions: `def_cfa_offset 64`, then an
 // `offset` for rbp, rbx and r12 to r15, factored by -8.
-const PROGRAM: [u8; 14] = [14, 64, 134, 3, 131, 4, 140, 5, 141, 6, 142, 7, 143, 8];
-const PROGRAM_BYTES: u64 = 14;
+const SYSV_PROGRAM: [u8; 14] = [14, 64, 134, 3, 131, 4, 140, 5, 141, 6, 142, 7, 143, 8];
+// The same for x29, x30 and x19 to x23.
+const ARM_PROGRAM: [u8; 16] = [14, 64, 157, 8, 158, 7, 147, 6, 148, 5, 149, 4, 150, 3, 151, 2];
 
 const EXIT_MISMATCH: u64 = 1;
 
@@ -177,8 +181,31 @@ fn routine_bytes(in starts: ChunkSeq[u64], start: u64, end: u64) -> u64 {
     length
 }
 
-fn planted_table() -> Table eff [Ffi[Planted]] {
+fn frame_program(abi: u64) -> ChunkSeq[u8] {
+    let mut program = ChunkSeq::new[u8]();
+    if abi == ABI_AARCH64 {
+        for byte in ARM_PROGRAM {
+            program.push(byte);
+        }
+    } else {
+        for byte in SYSV_PROGRAM {
+            program.push(byte);
+        }
+    }
+    program
+}
+
+fn switch_bytes(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        ARM_SWITCH_BYTES
+    } else {
+        SYSV_SWITCH_BYTES
+    }
+}
+
+fn planted_table(abi: u64) -> Table eff [Ffi[Planted]] {
     let starts = routines();
+    let program = frame_program(abi);
     let mut words = ChunkSeq::new[u64]();
     let mut functions = ChunkSeq::new[Function]();
     for i in 0..starts.len() {
@@ -187,14 +214,14 @@ fn planted_table() -> Table eff [Ffi[Planted]] {
         words.push(start);
         words.push(length);
         words.push(0);
-        words.push(PROGRAM_BYTES);
+        words.push(program.len());
         functions.push(function(start, length));
     }
-    let mut program = ChunkSeq::new[u8]();
-    for i in 0..PROGRAM_BYTES {
-        program.push(PROGRAM[i]);
-    }
-    let frame = x86_64_eh_frame(in words.as_slice(), in program.as_slice());
+    let frame = if abi == ABI_AARCH64 {
+        aarch64_eh_frame(in words.as_slice(), in program.as_slice())
+    } else {
+        x86_64_eh_frame(in words.as_slice(), in program.as_slice())
+    };
     match table_new(0, in frame.as_slice(), in functions.as_slice()) {
         Result::Ok(table) => table,
         Result::Err(_) => table_empty(),
@@ -209,8 +236,10 @@ fn register_at(in trace: Backtrace, frame: u64, number: u64) -> u64 {
 }
 
 // The DWARF number of secret `index`.
-fn secret_register(index: u64) -> u64 {
-    if index == 0 {
+fn secret_register(abi: u64, index: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        if index == 0 { X29 } else { X19 +% index -% 1 }
+    } else if index == 0 {
         RBP
     } else if index == 1 {
         RBX
@@ -219,17 +248,17 @@ fn secret_register(index: u64) -> u64 {
     }
 }
 
-fn secrets_hold(in trace: Backtrace, frame: u64, secret: u64) -> bool {
+fn secrets_hold(abi: u64, in trace: Backtrace, frame: u64, secret: u64) -> bool {
     let mut held = true;
     for index in 0..SECRETS {
-        if register_at(in trace, frame, secret_register(index)) != secret +% index +% 1 {
+        if register_at(in trace, frame, secret_register(abi, index)) != secret +% index +% 1 {
             held = false;
         }
     }
     held
 }
 
-fn same_frames(in left: Backtrace, in right: Backtrace) -> bool {
+fn same_frames(abi: u64, in left: Backtrace, in right: Backtrace) -> bool {
     if backtrace_length(in left) != backtrace_length(in right) {
         return false;
     }
@@ -244,7 +273,7 @@ fn same_frames(in left: Backtrace, in right: Backtrace) -> bool {
             same = false;
         }
         for index in 0..SECRETS {
-            let number = secret_register(index);
+            let number = secret_register(abi, index);
             if register_at(in left, i, number) != register_at(in right, i, number) {
                 same = false;
             }
@@ -277,7 +306,7 @@ fn same_stacks(in left: Stack, in right: Stack) -> bool {
     true
 }
 
-fn walk_frames(inout report: ChunkSeq[u8], in fibers: Fibers, handle: u64, in trace: Backtrace)
+fn walk_frames(abi: u64, inout report: ChunkSeq[u8], in fibers: Fibers, handle: u64, in trace: Backtrace)
     eff [Ffi[FiberSys], Ffi[Planted]] {
     line(inout report, in "frames", backtrace_length(in trace));
     line(inout report, in "stopped-without-cfi", flag(backtrace_stop(in trace) == STOP_NO_CFI));
@@ -313,9 +342,9 @@ fn walk_frames(inout report: ChunkSeq[u8], in fibers: Fibers, handle: u64, in tr
     line(inout report, in "stack-pointers", flag(stack_pointers));
     line(inout report, in "frames-nest", flag(nested));
     line(inout report, in "frame-sizes", flag(sized));
-    line(inout report, in "leaf-registers", flag(secrets_hold(in trace, 0, LEAF_SECRET)));
-    line(inout report, in "mid-registers", flag(secrets_hold(in trace, 1, MID_SECRET)));
-    line(inout report, in "entry-registers", flag(secrets_hold(in trace, 2, ENTRY_SECRET)));
+    line(inout report, in "leaf-registers", flag(secrets_hold(abi, in trace, 0, LEAF_SECRET)));
+    line(inout report, in "mid-registers", flag(secrets_hold(abi, in trace, 1, MID_SECRET)));
+    line(inout report, in "entry-registers", flag(secrets_hold(abi, in trace, 2, ENTRY_SECRET)));
 }
 
 // The error kind of a walk, or 0.
@@ -326,15 +355,15 @@ fn failure(in stack: Stack, abi: u64, in table: Table) -> u64 {
     }
 }
 
-fn limits(inout report: ChunkSeq[u8], in stack: Stack, in table: Table, in live: Backtrace) {
+fn limits(abi: u64, inout report: ChunkSeq[u8], in stack: Stack, in table: Table, in live: Backtrace) {
     let length = stack_length(in stack);
     let image = stack_prefix(in stack, length);
-    match unwind(in image, ABI_SYSV_X86_64, in table, MAX_FRAMES) {
+    match unwind(in image, abi, in table, MAX_FRAMES) {
         Result::Ok(trace) =>
-            line(inout report, in "image-same", flag(same_frames(in live, in trace))),
+            line(inout report, in "image-same", flag(same_frames(abi, in live, in trace))),
         Result::Err(error) => line(inout report, in "image-error", error_kind(error)),
     }
-    match unwind(in stack, ABI_SYSV_X86_64, in table, LIMITED_FRAMES) {
+    match unwind(in stack, abi, in table, LIMITED_FRAMES) {
         Result::Ok(trace) => {
             line(inout report, in "limited-frames", backtrace_length(in trace));
             line(
@@ -345,8 +374,9 @@ fn limits(inout report: ChunkSeq[u8], in stack: Stack, in table: Table, in live:
         },
         Result::Err(error) => line(inout report, in "limited-error", error_kind(error)),
     }
-    let short = stack_prefix(in stack, TRUNCATED_BYTES);
-    let kind = failure(in short, ABI_SYSV_X86_64, in table);
+    // The switch frame and one word more.
+    let short = stack_prefix(in stack, switch_bytes(abi) +% WORD_BYTES);
+    let kind = failure(in short, abi, in table);
     line(
         inout report,
         in "truncated-refused",
@@ -358,7 +388,7 @@ fn limits(inout report: ChunkSeq[u8], in stack: Stack, in table: Table, in live:
         flag(failure(in stack, WRONG_ABI, in table) == ERROR_WRONG_ABI),
     );
     let empty = table_empty();
-    match unwind(in stack, ABI_SYSV_X86_64, in empty, MAX_FRAMES) {
+    match unwind(in stack, abi, in empty, MAX_FRAMES) {
         Result::Ok(trace) => {
             line(inout report, in "no-table-frames", backtrace_length(in trace));
             line(
@@ -417,7 +447,7 @@ fn bad_tables(inout report: ChunkSeq[u8]) {
     );
 }
 
-fn deep(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
+fn deep(abi: u64, inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
     eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
     let fiber = planted(inout fibers, evidence, false);
     line(inout report, in "parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
@@ -425,10 +455,10 @@ fn deep(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in tabl
         Option::Some(found) => found,
         Option::None => return,
     };
-    match unwind(in stack, ABI_SYSV_X86_64, in table, MAX_FRAMES) {
+    match unwind(in stack, abi, in table, MAX_FRAMES) {
         Result::Ok(trace) => {
-            walk_frames(inout report, in fibers, fiber, in trace);
-            limits(inout report, in stack, in table, in trace);
+            walk_frames(abi, inout report, in fibers, fiber, in trace);
+            limits(abi, inout report, in stack, in table, in trace);
         },
         Result::Err(error) => line(inout report, in "walk-error", error_kind(error)),
     }
@@ -443,14 +473,14 @@ fn deep(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in tabl
 
 /// The leaf's frame of a parked fiber: where it resumes and its frame address,
 /// checked against its switch frame and the word that ends the walk.
-fn leaf_frame(inout report: ChunkSeq[u8], in stack: Stack, in table: Table) -> (u64, u64) {
-    match unwind(in stack, ABI_SYSV_X86_64, in table, 1) {
+fn leaf_frame(abi: u64, inout report: ChunkSeq[u8], in stack: Stack, in table: Table) -> (u64, u64) {
+    match unwind(in stack, abi, in table, 1) {
         Result::Ok(trace) => {
             let frame = backtrace_frame(in trace, 0);
             line(
                 inout report,
                 in "above-switch-frame",
-                flag(frame_sp(frame) == stack_saved_sp(in stack) +% 64),
+                flag(frame_sp(frame) == stack_saved_sp(in stack) +% switch_bytes(abi)),
             );
             (frame_pc(frame), frame_cfa(frame))
         },
@@ -463,7 +493,7 @@ fn leaf_frame(inout report: ChunkSeq[u8], in stack: Stack, in table: Table) -> (
 
 // Parks on the inner handler, then on the outer one, from two call sites of the
 // same frame.
-fn nested(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
+fn nested(abi: u64, inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
     eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
     let fiber = planted(inout fibers, evidence, true);
     line(inout report, in "nested-parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
@@ -471,7 +501,7 @@ fn nested(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in ta
         Option::Some(found) => found,
         Option::None => return,
     };
-    let (first_pc, first_cfa) = leaf_frame(inout report, in first, in table);
+    let (first_pc, first_cfa) = leaf_frame(abi, inout report, in first, in table);
     let wrong = fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, 0);
     line(inout report, in "outer-rejected", flag(wrong == KIND_FAULT));
     let kept = match fiber_stack(in fibers, fiber) {
@@ -485,7 +515,7 @@ fn nested(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in ta
         Option::Some(found) => found,
         Option::None => return,
     };
-    let (second_pc, second_cfa) = leaf_frame(inout report, in second, in table);
+    let (second_pc, second_cfa) = leaf_frame(abi, inout report, in second, in table);
     line(inout report, in "two-call-sites", flag(first_pc != second_pc));
     line(inout report, in "same-frame", flag(first_cfa == second_cfa));
     let outer = fiber_resume(inout fibers, fiber, RESUME_VALUE, SECOND_WORD, 0);
@@ -509,9 +539,10 @@ fn run() -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[StdFs], Fail[
         effects.push(EFFECT);
     }
     let evidence = evidence_new(inout fibers, in effects.as_slice());
-    let table = planted_table();
-    deep(inout fibers, inout report, evidence, in table);
-    nested(inout fibers, inout report, evidence, in table);
+    let abi = Planted::planted_abi();
+    let table = planted_table(abi);
+    deep(abi, inout fibers, inout report, evidence, in table);
+    nested(abi, inout fibers, inout report, evidence, in table);
     bad_tables(inout report);
     write_stdout(in report.as_slice());
     let expected = include_str("data/unwind.golden");

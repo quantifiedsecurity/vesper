@@ -30,10 +30,20 @@
 // recorded from the Rust compiler and the Vesper compiler does not give it yet (an
 // expected decline, #7324). Such a row must still differ; when the compiler
 // starts to answer it, the replay says so and fails, and the token goes.
-use @vesper-std/env::{os, os_windows, var};
+//
+// The recordings describe x86-64 Linux. On an AArch64 Linux host a row that names no
+// `--target`, and a row that builds or runs a program there, builds for the host: the host's
+// target triple and ELF machine are read as the recorded ones. A row that only emits code for a
+// named target is replayed as recorded. A result token `h<arch>-<os>` keeps a row to the hosts
+// it describes, such as the instruction set flags of a CPU; the row recorded on each
+// other host stands beside it.
+use @vesper-std/env::{os, os_linux, os_name, os_windows, var};
 use @vesper-std/fs::{
     FileId,
     IoError,
+    arch,
+    arch_aarch64,
+    arch_name,
     create_dir_all,
     create_dir_all_path,
     file_readonly,
@@ -108,6 +118,8 @@ const STDIN_TIMEOUT_MS: u64 = 10000;
 const OUTCOME_MATCHED: u64 = 0;
 const OUTCOME_DIFFERED: u64 = 1;
 const OUTCOME_FAILED: u64 = 2;
+// The row describes another host.
+const OUTCOME_OTHER_HOST: u64 = 3;
 const NUL: u8 = 0;
 const LINE_FEED: u8 = 10;
 const SLASH: u8 = 47;
@@ -137,6 +149,7 @@ const PRESERVE_MARK: u8 = 112;
 const READ_ONLY_MARK: u8 = 114;
 const ENTRIES_MARK: u8 = 101;
 const DEADLINE_MARK: u8 = 116;
+const HOST_MARK: u8 = 104;
 const READ_ONLY_MODE: u32 = 0o444;
 const ID_ONLY: u64 = 0;
 const BACKSLASH: u8 = 92;
@@ -180,6 +193,18 @@ const ELF_MAGIC_FIRST: u8 = 127;
 const ELF_MAGIC_REST: Str = "ELF";
 const MACHO_MAGIC_FIRST: u8 = 207;
 const MACHO_MAGIC_REST: [u8; 3] = [250, 237, 254];
+// Where an ELF header holds `e_machine`, and the low byte of the two machines a replay runs on.
+const ELF_MACHINE_AT: u64 = 18;
+const ELF_MACHINE_X86_64: u8 = 62;
+const ELF_MACHINE_AARCH64: u8 = 183;
+// The host the recordings describe and an AArch64 one, as a target triple and in the banner.
+const RECORDED_TRIPLE: Str = "x86_64-unknown-linux-gnu";
+const AARCH64_TRIPLE: Str = "aarch64-unknown-linux-gnu";
+const RECORDED_BANNER: Str = "target: x86_64-linux (";
+const AARCH64_BANNER: Str = "target: aarch64-linux (";
+const TARGET_FLAG: Str = "--target";
+const BUILD_COMMAND: Str = "build";
+const LIBRARY_FLAG: Str = "--lib";
 const SOURCE_SUFFIX: Str = ".ves";
 const PAD_MARK: Str = "pad";
 const HOME_DIRECTORY: Str = "/.home/";
@@ -538,6 +563,93 @@ fn home_of(in start: Slice[u8], in dir: Str) -> String {
     home
 }
 
+// `data` with each `from` written as `to`.
+fn replaced(in data: Slice[u8], in from: Slice[u8], in to: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while i < data.len() {
+        if starts_with_at(in data, i, in from) {
+            buf.extend(in to);
+            i = i +% from.len();
+        } else {
+            buf.push(byte(in data, i));
+            i = i +% 1;
+        }
+    }
+    buf
+}
+
+// `data` with an AArch64 host's target triple and banner written as the recorded host's.
+fn in_recorded_terms(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let triples = replaced(in data, in AARCH64_TRIPLE.as_bytes(), in RECORDED_TRIPLE.as_bytes());
+    replaced(in triples.as_slice(), in AARCH64_BANNER.as_bytes(), in RECORDED_BANNER.as_bytes())
+}
+
+// Whether two texts are equal; `host_terms` reads an AArch64 host's names as the recorded ones.
+fn same_text(in got: Slice[u8], in recorded: Slice[u8], host_terms: bool) -> bool {
+    if got.eq(in recorded) {
+        return true;
+    }
+    if !host_terms {
+        return false;
+    }
+    let left = in_recorded_terms(in got);
+    let right = in_recorded_terms(in recorded);
+    left.as_slice().eq(in right.as_slice())
+}
+
+fn on_aarch64_linux() -> bool {
+    os() == os_linux() && arch() == arch_aarch64()
+}
+
+// Whether one of the arguments is `wanted`.
+fn has_argument(in argv: Slice[u8], in wanted: Str) -> bool {
+    let mut at: u64 = 0;
+    while at < argv.len() {
+        let (a, b) = next_text(in argv, inout at);
+        if argv[a..b].eq(in wanted.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the arguments build a program, which the host's linker links.
+fn builds_program(in argv: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let (a, b) = next_text(in argv, inout at);
+    argv[a..b].eq(in BUILD_COMMAND.as_bytes()) && !has_argument(in argv, in LIBRARY_FLAG)
+}
+
+// The arguments with the recorded host's target triple written as the AArch64 one.
+fn for_aarch64(in argv: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < argv.len() {
+        let (a, b) = next_text(in argv, inout at);
+        if argv[a..b].eq(in RECORDED_TRIPLE.as_bytes()) {
+            buf.extend(in AARCH64_TRIPLE.as_bytes());
+        } else {
+            buf.extend(in argv[a..b]);
+        }
+        buf.push(NUL);
+    }
+    buf
+}
+
+// Whether the row describes this host: it has no `h<arch>-<os>` token, or the token names it.
+fn describes_host(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let (a, b) = marked_result(in text, in ix, c, HOST_MARK);
+    if a >= b {
+        return true;
+    }
+    let mut host = String::new();
+    host.push_str(in arch_name());
+    host.push_str(in "-");
+    host.push_str(in os_name());
+    text[(a +% 1)..b].eq(in host.as_bytes())
+}
+
 // The black box command for `program` in `dir`, with the recorded arguments
 // (all of them, or all but the first when that names the program).
 fn command(
@@ -763,6 +875,7 @@ fn same_output(
     in repo: Str,
     in digest: Slice[u8],
     status_only: bool,
+    host_terms: bool,
     report: bool,
 ) -> bool eff [Ffi[StdFs]] {
     let (a, b) = result_at(in text, in ix, c, RESULT_STATUS);
@@ -775,12 +888,19 @@ fn same_output(
     let (ma, mb) = marked_result(in text, in ix, c, MASK_MARK);
     if ma < mb {
         let key = decode_bytes(in text[ma..mb]);
+        // The mask covers the digits of `x86_64`, so the host is named in recorded terms first.
+        if host_terms {
+            got_out = in_recorded_terms(in got_out.as_slice());
+            got_err = in_recorded_terms(in got_err.as_slice());
+        }
         got_out = mask_digits(in got_out.as_slice(), in key.as_slice());
         got_err = mask_digits(in got_err.as_slice(), in key.as_slice());
     }
     let status_same = wrapping_u64(status) == decode_word(in text[a..b]);
-    let out_same = status_only || got_out.as_slice().eq(in expected_out.as_slice());
-    let err_same = status_only || got_err.as_slice().eq(in expected_err.as_slice());
+    let out_same = status_only
+        || same_text(in got_out.as_slice(), in expected_out.as_slice(), host_terms);
+    let err_same = status_only
+        || same_text(in got_err.as_slice(), in expected_err.as_slice(), host_terms);
     if report && !(status_same && out_same && err_same) {
         report_difference(
             status_same,
@@ -953,16 +1073,20 @@ fn output_file_matches(
     in dir: Str,
     in repo: Str,
     in digest: Slice[u8],
+    host_terms: bool,
 ) -> bool {
     if kind == KIND_HASH {
         return hash_text(in got).as_slice().eq(in recorded);
     }
     if kind == KIND_TEXT {
         let seen = normalise(in got, in dir, in repo, in digest);
-        return seen.as_slice().eq(in recorded);
+        return same_text(in seen.as_slice(), in recorded, host_terms);
     }
     if kind == KIND_DIGITS {
-        let seen = normalise(in got, in dir, in repo, in digest);
+        let mut seen = normalise(in got, in dir, in repo, in digest);
+        if host_terms {
+            seen = in_recorded_terms(in seen.as_slice());
+        }
         let masked = mask_digits(in seen.as_slice(), in EVERY_DIGIT.as_bytes());
         return masked.as_slice().eq(in recorded);
     }
@@ -970,7 +1094,18 @@ fn output_file_matches(
     if got.len() < head || recorded.len() < head {
         return false;
     }
-    if !got[0..head].eq(in recorded[0..head]) {
+    // The host's object file names its own machine where the recorded one names x86-64.
+    let host_object = host_terms
+        && head == ELF_HEAD_BYTES
+        && byte(in recorded, ELF_MACHINE_AT) == ELF_MACHINE_X86_64
+        && byte(in got, ELF_MACHINE_AT) == ELF_MACHINE_AARCH64;
+    let same_head = if host_object {
+        got[0..ELF_MACHINE_AT].eq(in recorded[0..ELF_MACHINE_AT])
+            && got[(ELF_MACHINE_AT +% 1)..head].eq(in recorded[(ELF_MACHINE_AT +% 1)..head])
+    } else {
+        got[0..head].eq(in recorded[0..head])
+    };
+    if !same_head {
         return false;
     }
     let mut at = head;
@@ -1183,6 +1318,7 @@ fn outputs_match(
     in text: Slice[u8],
     in ix: Index,
     c: Call,
+    host_terms: bool,
     report: bool,
 ) -> bool eff [Ffi[StdFs]] {
     let (a, b) = marked_result(in text, in ix, c, OUTPUTS_MARK);
@@ -1233,6 +1369,7 @@ fn outputs_match(
                         in dir,
                         in repo,
                         in digest,
+                        host_terms,
                     ),
             Option::None => false,
         };
@@ -1262,6 +1399,7 @@ fn note_output(in rel: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
+// Replays one row in `scratch`. `runs` says that the row belongs to a session that runs a program.
 fn replay_in(
     in scratch: ScratchDir,
     in compiler: Str,
@@ -1269,8 +1407,12 @@ fn replay_in(
     in text: Slice[u8],
     in ix: Index,
     c: Call,
+    runs: bool,
     report: bool,
 ) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !describes_host(in text, in ix, c) {
+        return OUTCOME_OTHER_HOST;
+    }
     let directory = path(in scratch);
     let (a, b) = arg(in text, in ix, c, ARG_FILES);
     let files = decode_bytes(in text[a..b]);
@@ -1279,7 +1421,17 @@ fn replay_in(
         return OUTCOME_FAILED;
     }
     let (v, w) = arg(in text, in ix, c, ARG_ARGV);
-    let argv = decode_bytes(in text[v..w]);
+    let mut argv = decode_bytes(in text[v..w]);
+    let mut host_terms = false;
+    if on_aarch64_linux() {
+        host_terms = !has_argument(in argv.as_slice(), in TARGET_FLAG);
+        if (runs || builds_program(in argv.as_slice()))
+            && has_argument(in argv.as_slice(), in RECORDED_TRIPLE)
+        {
+            argv = for_aarch64(in argv.as_slice());
+            host_terms = true;
+        }
+    }
     let (x, y) = arg(in text, in ix, c, ARG_STDIN);
     let stdin = decode_bytes(in text[x..y]);
     let (p, q) = arg(in text, in ix, c, ARG_CWD);
@@ -1383,6 +1535,7 @@ fn replay_in(
                 in repo,
                 in digest.as_slice(),
                 named,
+                host_terms,
                 report,
             );
             if same
@@ -1394,6 +1547,7 @@ fn replay_in(
                     in text,
                     in ix,
                     c,
+                    host_terms,
                     report,
                 )
             {
@@ -1418,7 +1572,7 @@ fn replay_row_reporting(
 ) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     match open(in scratch_parent().as_str()) {
         Result::Ok(scratch) => {
-            let outcome = replay_in(in scratch, in compiler, in repo, in text, in ix, c, report);
+            let outcome = replay_in(in scratch, in compiler, in repo, in text, in ix, c, false, report);
             close(sink scratch);
             outcome
         },
@@ -1434,7 +1588,7 @@ pub fn replay_row(
     in ix: Index,
     c: Call,
 ) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    replay_row_reporting(in compiler, in repo, in text, in ix, c, true) == OUTCOME_MATCHED
+    agrees(replay_row_reporting(in compiler, in repo, in text, in ix, c, true))
 }
 
 // Says on standard error which row (counted from 0) differed.
@@ -1511,6 +1665,19 @@ fn chains(in text: Slice[u8], in ix: Index) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     (ids, steps)
 }
 
+// Whether a row of the session `id` runs a program other than the compiler.
+fn session_runs(in text: Slice[u8], in ix: Index, in ids: Slice[u64], id: u64) -> bool {
+    for i in 0..ids.len() {
+        if ids.try_get(i).unwrap_or(0) == id {
+            let (a, b) = name(in text, call(in ix, i));
+            if text[a..b].eq(in EXEC_NAME.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Replays the rows of one session, or the one row of a row that is not, and adds each
 // row's number and outcome to `rows` and `outcomes`. A row that is not the first
 // of its session is left to the first.
@@ -1556,6 +1723,7 @@ fn replay_unit(
         }
         return;
     }
+    let runs = session_runs(in text, in ix, in ids, id);
     match open(in scratch_parent().as_str()) {
         Result::Ok(scratch) => {
             let mut next = SESSION_FIRST_STEP;
@@ -1584,6 +1752,7 @@ fn replay_unit(
                     in text,
                     in ix,
                     call(in ix, found),
+                    runs,
                     report,
                 ));
                 next = next +% 1;
@@ -1602,6 +1771,11 @@ fn replay_unit(
             outcomes.push(OUTCOME_FAILED);
         },
     }
+}
+
+// Whether the row was replayed with the recorded answer, or describes another host.
+fn agrees(outcome: u64) -> bool {
+    outcome == OUTCOME_MATCHED || outcome == OUTCOME_OTHER_HOST
 }
 
 fn replay_rows(
@@ -1721,7 +1895,7 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
         let i = rows.try_get(k).unwrap_or(0);
         let issue = declined_issue(in text, in ix, call(in ix, i));
         let outcome = outcomes.try_get(k).unwrap_or(OUTCOME_FAILED);
-        if outcome == OUTCOME_FAILED || (issue == 0 && outcome != OUTCOME_MATCHED) {
+        if outcome == OUTCOME_FAILED || (issue == 0 && !agrees(outcome)) {
             report_row(i);
             all_match = false;
         } else if issue != 0 && outcome == OUTCOME_MATCHED {
@@ -1788,7 +1962,7 @@ pub fn replay_range(in compiler: Str, in repo: Str, in text: Slice[u8], from: u6
     let (_, outcomes) = replay_rows(in compiler, in repo, in text, in ix, from, to, true);
     let mut all_match = true;
     for k in 0..outcomes.len() {
-        all_match = all_match && outcomes.try_get(k).unwrap_or(OUTCOME_FAILED) == OUTCOME_MATCHED;
+        all_match = all_match && agrees(outcomes.try_get(k).unwrap_or(OUTCOME_FAILED));
     }
     all_match
 }
@@ -1845,5 +2019,61 @@ fn note_unnamed(in fixture: Slice[u8]) eff [Ffi[StdFs]] {
     } with {
         return _ => (),
         raise(_, _) => (),
+    }
+}
+
+test {
+    // An ELF header up to `e_machine` that names `machine`.
+    fn object_head(machine: u8) -> ChunkSeq[u8] {
+        let mut head = ChunkSeq::new[u8]();
+        head.push(ELF_MAGIC_FIRST);
+        head.extend(in ELF_MAGIC_REST.as_bytes());
+        head.resize(ELF_HEAD_BYTES, 0);
+        let _ = head.try_set(ELF_MACHINE_AT, machine);
+        head
+    }
+
+    // The machine reads as the recorded one only on the host's own objects, and only from x86-64.
+    // @case same(62, 62, false, true)
+    // @case host(62, 183, true, true)
+    // @case other_target(62, 183, false, false)
+    // @case recorded_aarch64(183, 62, true, false)
+    // @case other_machine(62, 243, true, false)
+    fn test_object_machine(recorded: u8, got: u8, host_terms: bool, expected: bool) -> bool {
+        let left = object_head(recorded);
+        let right = object_head(got);
+        let matched = output_file_matches(
+            in left.as_slice(),
+            NUL,
+            in right.as_slice(),
+            in "/scratch",
+            in "/repo",
+            in "".as_bytes(),
+            host_terms,
+        );
+        matched == expected
+    }
+
+    // @case triple("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", true, true)
+    // @case banner("target: aarch64-linux (a)", "target: x86_64-linux (a)", true, true)
+    // @case as_recorded("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", false, false)
+    // @case other_text("aarch64-apple-darwin", "x86_64-apple-darwin", true, false)
+    fn test_same_text(in got: Str, in recorded: Str, host_terms: bool, expected: bool) -> bool {
+        same_text(in got.as_bytes(), in recorded.as_bytes(), host_terms) == expected
+    }
+
+    // Only a whole argument is the target: a path that holds the triple stays.
+    fn test_for_aarch64() -> bool {
+        let argv = "build\0--target\0x86_64-unknown-linux-gnu\0$S/x86_64-unknown-linux-gnu.o\0";
+        let wanted = "build\0--target\0aarch64-unknown-linux-gnu\0$S/x86_64-unknown-linux-gnu.o\0";
+        let built = for_aarch64(in argv.as_bytes());
+        built.as_slice().eq(in wanted.as_bytes())
+    }
+
+    // @case program("build\0a.ves\0", true)
+    // @case library("build\0--lib\0a.ves\0", false)
+    // @case object("emit\0a.ves\0", false)
+    fn test_builds_program(in argv: Str, expected: bool) -> bool {
+        builds_program(in argv.as_bytes()) == expected
     }
 }

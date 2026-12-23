@@ -59,12 +59,15 @@ use @vesper-test/golden::{
     call_count,
     decode_bytes,
     decode_word,
+    decode_words,
     index,
     matches,
     name,
     push_bytes,
     push_word,
     push_words,
+    result_at,
+    returned,
     words_arg,
 };
 
@@ -1230,6 +1233,36 @@ fn check_svf_render_reference(in text: Slice[u8], in ix: Index, c: Call) -> bool
     matches(in text, in ix, c, did_return, in got.as_slice())
 }
 
+// `f32` bits: those above the infinity's, without the sign, are a NaN's.
+const MAGNITUDE_BITS: u64 = 0x7fffffff;
+const INFINITY_BITS: u64 = 0x7f800000;
+
+fn is_nan(bits: u64) -> bool {
+    (bits & MAGNITUDE_BITS) > INFINITY_BITS
+}
+
+// The result tokens of `svf_tick`: the filter's state, then the samples it wrote.
+const RESULT_STATE: u64 = 0;
+const RESULT_LANES: u64 = 1;
+
+// Whether result token `k` holds these `f32` bits. Any NaN stands for any other: an operation that
+// makes a NaN gives it the sign bit on x86-64, where the calls were recorded, and not on AArch64.
+fn same_samples(in text: Slice[u8], in ix: Index, c: Call, k: u64, in got: Slice[u32]) -> bool {
+    let (a, b) = result_at(in text, in ix, c, k);
+    let want = decode_words(in text[a..b]);
+    if want.len() != got.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        let expected = word_at(in want.as_slice(), i);
+        let found = widen_u64(got.try_get(i).unwrap_or(0));
+        if found != expected && !(is_nan(found) && is_nan(expected)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_svf_tick(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[RuntimeError]] {
     let mut at: u64 = ARG_FIRST_PLAIN;
     let a0 = arg_word(in text, in ix, c, at);
@@ -1241,14 +1274,10 @@ fn check_svf_tick(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[R
     let a3 = wrapping_u32(arg_word(in text, in ix, c, at));
     at = wrapping_add(at, 1);
     let mut a4 = items_u32(in text, in ix, c, at);
-    let mut got = ChunkSeq::new[u8]();
     svf_tick(a0, inout a1.as_slice_mut(), in a2.as_slice(), a3, inout a4.as_slice_mut());
-    push_separator(inout got);
-    put_items_u32(inout got, in a1.as_slice());
-    push_separator(inout got);
-    put_items_u32(inout got, in a4.as_slice());
-    let did_return = true;
-    matches(in text, in ix, c, did_return, in got.as_slice())
+    returned(in text, c)
+        && same_samples(in text, in ix, c, RESULT_STATE, in a1.as_slice())
+        && same_samples(in text, in ix, c, RESULT_LANES, in a4.as_slice())
 }
 
 fn check_tile_next(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[RuntimeError]] {

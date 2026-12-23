@@ -4,7 +4,8 @@ The task runs packages that read `data/*.calls` or `data/*.golden` answers
 and command-line drivers under `tests/cli` that check live behavior, including those with `data/*.live` markers. It
 builds executable replays and uses `vesper test` for unit replays. For
 each entry in `mutants.json` it edits one source, checks that the named
-tests fail and restores the original.
+tests fail and restores the original. An entry with an `arch` edits a source that only that
+architecture builds, and is skipped elsewhere.
 
 A build, replay or mutant run that does not finish in half an hour is killed and
 fails the task: a mutant that hangs a replay gives no verdict.
@@ -15,11 +16,14 @@ through Loom.toml (the replayed library and the golden library), the Rust of a
 native library it links, the sandbox program it runs, or this task.
 The command-line replays always run: they cost seconds and test the compiler.
 Without `BASE_SHA` (the scheduled run, a local run) every replay runs.
+
+`VESPER_GOLDEN_BINARY` names a compiler to use in place of the one Bazel ships. The
+`vesper-<tool>` programs it starts are built when they are not beside it.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-manifest.axl", "read_loom_manifest")
-load("./lib/process.axl", "capture", "command", "memory_capped_workers", "run_pool_spooled", "scratch_dir")
+load("./lib/process.axl", "capture", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir")
 load("./lib/warp-keys.axl", "WARP_KEYS_DIRECTORY", "build_warp_keys")
 load("./lib/loom-step.axl", "LOOM_STEP_PACKAGE", "build_loom_step")
 load("./lib/wasmtime-c-api.axl", "c_api_golden_host")
@@ -27,11 +31,42 @@ load("./lib/wasmtime-c-api.axl", "c_api_golden_host")
 _GOLDEN_EXTENSIONS = ["*.calls", "*.golden", "*.live"]
 _GOLDEN_DIRECTORY = "/data/"
 _MUTANTS = "/mutants.json"
+# The key of a mutant that edits a source of one architecture.
+_MUTANT_ARCH = "arch"
 # Fuel of one replayed test: the largest replay so far (silicon) runs in under
 # 100 million steps, and the Vesper suite's usual budget is 200 million.
 _TEST_FUEL = "400000000"
 # Replays that need more than `_TEST_FUEL`.
 _PACKAGE_FUEL = {"tests/goldens/aura": "2000000000", "tests/goldens/warp-streams": "2000000000"}
+# The compiler under test, when it is not the one Bazel ships.
+_BINARY_VARIABLE = "VESPER_GOLDEN_BINARY"
+# The tools `vesper <tool>` starts, which the command-line replays call: `_VESPER_TOOLS` of
+# BUILD.bazel without `script-sandbox`, which no replay starts and which links the Wasmtime C API.
+_COMMAND_TOOLS = [
+    "attest",
+    "audit",
+    "bench",
+    "cas",
+    "fuzz",
+    "grammar",
+    "highlight",
+    "json",
+    "migrate",
+    "publish",
+    "refute",
+    "replay",
+    "resolve",
+    "sbom",
+    "semver",
+    "shot",
+    "simd",
+    "tee",
+    "top",
+    "traceparent",
+]
+_CRYPTO_LINKED_TOOLS = ["attest", "publish"]
+_TOOL_PACKAGE_PREFIX = "packages/vesper-tool-"
+_TOOL_BINARY_PREFIX = "vesper-"
 # The variable the command-line replay packages read the compiler under test from.
 _COMPILER_VARIABLE = "VESPER"
 _REPOSITORY_VARIABLE = "VESPER_REPO"
@@ -255,6 +290,37 @@ def _build_native_stubs(ctx: TaskContext, root: str, packages: list[str]) -> (st
 def _links_crypto(package: str) -> bool:
     return package.startswith(_CRYPTO_LINKED_PREFIXES)
 
+# The compiler to replay with. `vesper <tool>` starts the program beside the compiler, so when
+# `binary` stands alone its missing tools are built and joined to a copy of it. A tool that does
+# not build is reported here, and the rows that call it differ.
+def _with_tools(ctx: TaskContext, root: str, binary: str, workers: int) -> str:
+    source, _, name = binary.rpartition("/")
+    suffix = ".exe" if name.endswith(".exe") else ""
+    beside = {tool: source + "/" + _TOOL_BINARY_PREFIX + tool + suffix for tool in _COMMAND_TOOLS}
+    missing = [tool for tool in _COMMAND_TOOLS if not ctx.std.fs.exists(beside[tool])]
+    if not missing:
+        return binary
+    ctx.std.io.stdout.write("golden replay: building %d tool(s) that %s lacks\n" % (len(missing), source))
+    crypto_dir = ""
+    if any([tool in _CRYPTO_LINKED_TOOLS for tool in missing]):
+        crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0]
+    stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(stage))
+    for path in [binary] + [beside[tool] for tool in _COMMAND_TOOLS if tool not in missing]:
+        ctx.std.fs.copy(path, stage + "/" + path.rpartition("/")[2])
+
+    def build(_idx, tool):
+        argv = ["build", _TOOL_PACKAGE_PREFIX + tool, "-o", stage + "/" + _TOOL_BINARY_PREFIX + tool + suffix]
+        if tool in _CRYPTO_LINKED_TOOLS:
+            argv += [_LINK_SEARCH_FLAG, crypto_dir]
+        return command(ctx, binary, argv, root)
+
+    for tool, built in zip(missing, _run_limited(ctx, missing, workers, build)):
+        if not built.status.success:
+            ctx.std.io.stderr.write(built.stderr)
+            ctx.std.io.stderr.write("golden replay: %s%s did not build\n" % (_TOOL_BINARY_PREFIX, tool))
+    return stage + "/" + name
+
 def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str, warp_keys_dir: str) -> list[str]:
     argv = ["build", package, "-o", output]
     if crypto_dir and _links_crypto(package):
@@ -331,7 +397,14 @@ def _load_mutants(ctx: TaskContext, root: str, package: str) -> list:
     path = root + "/" + package + _MUTANTS
     if not ctx.std.fs.exists(path):
         return []
-    return json.decode(ctx.std.fs.read_to_string(path))
+    host = ctx.std.env.arch()
+    mutants = []
+    for mutant in json.decode(ctx.std.fs.read_to_string(path)):
+        if mutant.get(_MUTANT_ARCH, host) == host:
+            mutants.append(mutant)
+        else:
+            ctx.std.io.stdout.write("%s: mutant %s skipped, it edits a source of %s\n" % (package, mutant["name"], mutant[_MUTANT_ARCH]))
+    return mutants
 
 def _mutant_conflicts(file_a: str, closure_a: list[str], file_b: str, closure_b: list[str]) -> bool:
     return file_a == file_b or _path_in_dirs(file_a, closure_b) or _path_in_dirs(file_b, closure_a)
@@ -476,8 +549,11 @@ def _test_goldens(ctx: TaskContext) -> int:
         for skipped in [p for p in packages if p in _SANDBOX_REPLAYS]:
             ctx.std.io.stdout.write("golden replay: %s skipped, its goldens describe Linux x86-64\n" % skipped)
         packages = [p for p in packages if p not in _SANDBOX_REPLAYS]
-    vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
     workers = memory_capped_workers(ctx, root, _REPLAY_MIB_PER_WORKER, _REPLAY_RESERVE_MIB)
+    given = ctx.std.env.var(_BINARY_VARIABLE)
+    vesper = root_path(root, given) if given else executable(ctx, root, VESPER)
+    if given and any([p.startswith(_COMMAND_LINE_PREFIX) for p in packages]):
+        vesper = _with_tools(ctx, root, vesper, workers)
     errors = []
 
     exe_packages = [p for p in packages if _is_executable(p)]

@@ -1,7 +1,7 @@
 //! The CPU instructions behind @vesper-std/cpu: instructions with no
-//! Cranelift instruction. Each routine is a leaf function. A contract has
-//! routines for one architecture only, so a build that reaches the other
-//! architecture's operation fails.
+//! Cranelift instruction. Each routine is a leaf function. Most
+//! contracts have routines for one architecture only, so a build that reaches
+//! the other architecture's operation fails.
 //!
 //! The counter reads trap when the operating system has not enabled
 //! user-space access: RDPMC needs CR4.PCE, and PMCCNTR_EL0 and PMEVCNTR_EL0
@@ -15,7 +15,8 @@ layout CpuidRegs (size = 16, align = 8) {
     cd @ 0x08 : u64,
 }
 
-// The word `rdrand` or `rndr` produced.
+// The word `rdrand` or `rndr` produced, or the feature word that tells whether
+// the CPU has that instruction.
 layout RandomWord (size = 8, align = 8) {
     word @ 0x00 : u64,
 }
@@ -47,6 +48,16 @@ contract vesper_cpu_dmb_ish() -> Unit;
 contract vesper_cpu_dsb_sy() -> Unit;
 contract vesper_cpu_rdpor() -> u64;
 contract vesper_cpu_wrpor(in value : u64) -> Unit;
+// These two have routines for both architectures.
+// The number of the bit of `features` that tells whether the CPU has `rdrand`
+// or `rndr`. The x86-64 routine reads `features` from the CPU and AArch64's is
+// `hwcap2`, the operating system's word.
+contract vesper_cpu_random_feature(
+    in    hwcap2   : u64,
+    inout features : ptr[mut RandomWord],
+) -> u32;
+// 1 when `random` holds a random word, else 0.
+contract vesper_cpu_random64(inout random : ptr[mut RandomWord]) -> u32;
 
 // ---------------------------------------------------------- x86-64
 
@@ -159,6 +170,68 @@ routine vesper_cpu_rdrand64 {
 
 @target(arch = x86_64, abi = win64)
 routine vesper_cpu_rdrand64 {
+    inout random : ptr[mut RandomWord] = rcx
+    clobbers : [flags]
+} {
+@begin:
+    rax, flags                  <- rdrand.u64
+    [random.rcx + 0x0]          <= mov.u64  rax
+    eax                         <- mov.u32  0
+    eax, flags                  <- adc.u32  eax, 0
+ >>                             -- ret
+}
+
+// CPUID.01H:ECX bit 30 is RDRAND.
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_random_feature {
+    in hwcap2 : u64 = rdi
+    inout features : ptr[mut RandomWord] = rsi
+    clobbers : [rcx, rdx, r8]
+} {
+@begin:
+    r8                          <- mov.u64  rbx
+    eax                         <- mov.u32  1
+    ecx                         <- mov.u32  0
+ !! eax, ebx, ecx, edx          <- cpuid
+    [features.rsi + 0x0]        <= mov.u64  rcx
+    rbx                         <- mov.u64  r8
+    eax                         <- mov.u32  30
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_random_feature {
+    in hwcap2 : u64 = rcx
+    inout features : ptr[mut RandomWord] = rdx
+    clobbers : [rcx, rdx, r8, r9]
+} {
+@begin:
+    r8                          <- mov.u64  rbx
+    r9                          <- mov.u64  features.rdx
+    eax                         <- mov.u32  1
+    ecx                         <- mov.u32  0
+ !! eax, ebx, ecx, edx          <- cpuid
+    [r9 + 0x0]                  <= mov.u64  rcx
+    rbx                         <- mov.u64  r8
+    eax                         <- mov.u32  30
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_random64 {
+    inout random : ptr[mut RandomWord] = rdi
+    clobbers : [flags]
+} {
+@begin:
+    rax, flags                  <- rdrand.u64
+    [random.rdi + 0x0]          <= mov.u64  rax
+    eax                         <- mov.u32  0
+    eax, flags                  <- adc.u32  eax, 0
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_random64 {
     inout random : ptr[mut RandomWord] = rcx
     clobbers : [flags]
 } {
@@ -523,6 +596,35 @@ routine vesper_cpu_pmevcntr {
 // `rndr` sets `Z` when the generator had no word ready.
 @target(arch = aarch64, abi = aapcs64)
 routine vesper_cpu_rndr {
+    inout random : ptr[mut RandomWord] = x0
+    clobbers : [x1, flags]
+} {
+@begin:
+    x1, flags                   <- mrs.u64  rndr
+ >>                             -- b.eq     @none
+    [random.x0]                 <= str.u64  x1
+    x0                          <- mov.u64  #1
+ >>                             -- ret
+@none:
+    x0                          <- mov.u64  #0
+ >>                             -- ret
+}
+
+// Bit 16 of Linux's `AT_HWCAP2` is `HWCAP2_RNG`.
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_random_feature {
+    in hwcap2 : u64 = x0
+    inout features : ptr[mut RandomWord] = x1
+    clobbers : []
+} {
+@begin:
+    [features.x1]               <= str.u64  hwcap2.x0
+    x0                          <- mov.u64  #16
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_random64 {
     inout random : ptr[mut RandomWord] = x0
     clobbers : [x1, flags]
 } {

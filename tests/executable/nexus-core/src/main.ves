@@ -210,10 +210,37 @@ fn patch_memory(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bo
     }
 }
 
+// The bits every quiet NaN has, and the sign bit, for an `f32` and an `f64`.
+const F32_NAN: u64 = 0x7fc00000;
+const F32_SIGN: u64 = 0x80000000;
+const F64_NAN: u64 = 0x7ff8000000000000;
+const F64_SIGN: u64 = 0x8000000000000000;
+const F32_BITS: u32 = 32;
+const F32_MASK: u64 = 0xffffffff;
+
+// Whether a run may answer `got` where `recorded` is a canonical NaN. WebAssembly leaves the sign
+// of a NaN an operation makes, and which operand's NaN it passes on, to the CPU: x86-64 and
+// AArch64 choose differently.
+fn same_nan(got: u64, recorded: u64, nan: u64, sign: u64) -> bool {
+    recorded | sign == nan | sign && got & nan == nan
+}
+
+fn same_lane(got: u64, recorded: u64) -> bool {
+    got == recorded || same_nan(got, recorded, F32_NAN, F32_SIGN)
+}
+
+// Whether two result words are the same value: a scalar, or half of a vector.
+fn same_value(got: u64, recorded: u64) -> bool {
+    got == recorded
+        || same_nan(got, recorded, F64_NAN, F64_SIGN)
+        || same_lane(got & F32_MASK, recorded & F32_MASK)
+            && same_lane(got >> F32_BITS, recorded >> F32_BITS)
+}
+
 // Whether a run, the memory it left and the result words are the recorded ones.
 fn run_matches(in text: Slice[u8], in ix: Index, c: Call, run: WasmRun, image: u64) -> bool {
     run.status == answer(in text, in ix, c, RESULT_STATUS)
-        && run.value == answer(in text, in ix, c, RESULT_VALUE)
+        && same_value(run.value, answer(in text, in ix, c, RESULT_VALUE))
         && run.consumed == answer(in text, in ix, c, RESULT_CONSUMED)
         && image == answer(in text, in ix, c, RESULT_RUN_IMAGE)
 }
@@ -224,9 +251,9 @@ fn words_match(in text: Slice[u8], in ix: Index, c: Call, k: u64, in got: Slice[
     expected.as_slice().len() == got.len() && all_equal(in expected.as_slice(), in got)
 }
 
-fn all_equal(in a: Slice[u64], in b: Slice[u64]) -> bool {
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+fn all_equal(in expected: Slice[u64], in got: Slice[u64]) -> bool {
+    for i in 0..expected.len() {
+        if !same_value(got.try_get(i).unwrap_or(0), expected.try_get(i).unwrap_or(0)) {
             return false;
         }
     }
@@ -596,7 +623,7 @@ fn replay_import(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> b
 // Whether a call that answers one word answered as recorded.
 fn value_matches(in text: Slice[u8], in ix: Index, c: Call, found: Result[u64, u64]) -> bool {
     match found {
-        Result::Ok(v) => returned(in text, c) && v == answer(in text, in ix, c, RESULT_ANSWER),
+        Result::Ok(v) => returned(in text, c) && same_value(v, answer(in text, in ix, c, RESULT_ANSWER)),
         Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, RESULT_ANSWER),
     }
 }

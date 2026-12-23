@@ -164,7 +164,9 @@ and field `pub`.
 
 A replay that no change can fail proves nothing. `mutants.json` beside a
 replay lists edits to the Vesper source: the `file`, a `from` text that occurs
-once, the replacement `to`, and the tests that must then fail (`fails`).
+once, the replacement `to`, and the tests that must then fail (`fails`). An edit to a file that one
+architecture builds, such as `stat-linux-x86_64.vsys`, names it in `arch` (`x86_64` or `aarch64`),
+and other hosts skip it.
 `aspect acceptance test-goldens` applies each edit, runs the named tests, and
 restores the file. A mutant counts as caught only when the failure is a
 mismatch, not exhausted fuel. The task kills a build, replay or mutant run that
@@ -322,13 +324,12 @@ asserts on what it says. The packages `tests/cli/tools-1` to `tools-12` replay t
 tool with `$VESPER build $R/packages/vesper-tool-<name>`, and each case is one `exec` row in a
 directory of its own, holding the case's files, whose status, output and written files are the
 answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
-The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
-banner, so the tool replays run on x86_64 Linux.
+The rows of `top` mask the digits of the host banner.
 
 The verified-codegen replay
 checks the RV64 ELF header on every host. On Linux it also runs the binary
 when `qemu-riscv64` or `qemu-riscv64-static` is available on `PATH`.
-On x86-64 Linux it builds and runs the multi-module token runner and the
+On x86-64 and AArch64 Linux it builds and runs the multi-module token runner and the
 tagged-stream fixture with the default optimizations and with `--no-opt`.
 The token runner checks both boolean payloads after a lookahead call
 reuses the outgoing area and a second call consumes the next token.
@@ -381,14 +382,14 @@ a package entry and checks that rejecting an entry with parameters
 leaves no executable.
 
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
-x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
+the Linux host ("Replaying on AArch64 Linux") with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
 no run row). It also links the object of `box_fail_exit` with its allocation counter and runs it.
 `tests/cli/stage2-exe-2` holds the other command-line cases of that test: the `build` argument errors,
 `run` options and refusals, `emit` of objects for several `main` shapes, split optimizer flags
 and bare-metal triples, `check --json` on a package with thousands of names, `migrate --usage-modes`,
 single-file builds, and `build --lib` with its interface and binding.
-`tests/cli/stage2-exe-3` replays the native corpus on x86_64 Linux: each source is emitted as an object, linked with `tests/fixtures/stage2_executable/entry.c` (which prints the result words of `main`) and run; a source whose Rust object needs the handler runtime is built with `vesper build` and run instead. The recorded object keeps its ELF header and the names `main` and `fmod`; the other symbol names belong to the backend that emitted them. The sources under `tests/fixtures/regions` and `verified_codegen` that need region operations are not recorded.
+`tests/cli/stage2-exe-3` replays the native corpus on Linux: each source is emitted as an object, linked with `tests/fixtures/stage2_executable/entry.c` (which prints the result words of `main`) and run; a source whose Rust object needs the handler runtime is built with `vesper build` and run instead. The recorded object keeps its ELF header and the names `main` and `fmod`; the other symbol names belong to the backend that emitted them. The sources under `tests/fixtures/regions` and `verified_codegen` that need region operations are not recorded.
 `tests/cli/stage2-exe-4` replays the script launcher (`vesper [--aot|--jit] SCRIPT.ves`, `run`, loom fences, dependency and lock forms), `vesper jit` of source files and `vesper resolve --embed` (each run twice, with the rewritten script recorded). The sandbox tier and the standard-import scripts need a host and an environment that a row cannot hold and are not recorded.
 `tests/cli/stage2-exe-5` replays `vesper ebpf check --load` (the rejected and malformed inputs; an accepted program prints a line about the running kernel, which depends on the host), `vesper verify --extract` where Lean is missing or the source is refused, and `vesper sim-host` over its request streams (read from standard input).
 `tests/cli/stage2-exe-6` replays the `option_required_surface` fixture through every optimizer flag (emit an object, link it with the C compiler, run it) and as one `--no-opt` build; object outputs record only the `main` and `fmod` symbol names because the backend names the other symbols itself.
@@ -525,6 +526,29 @@ These packages are built into executables rather than run by `vesper test`,
 because a unit test has no environment, file or process host. The task builds
 and runs every package under `tests/cli/` with `VESPER` and `VESPER_REPO`
 set.
+
+### Replaying on AArch64 Linux
+
+The rows describe x86-64 Linux: programs are built for `x86_64-unknown-linux-gnu`, and outputs name
+that target. On an AArch64 Linux host, `@vesper-test/cli` runs the same rows for the host:
+
+- A row that builds a program, or belongs to a session with an `exec` row, has the argument
+  `x86_64-unknown-linux-gnu` replaced by `aarch64-unknown-linux-gnu`. The program is then linked and
+  run natively, and must give the recorded status and output.
+- In those rows, and in rows that pass no `--target`, the AArch64 target triple, the `target:` line
+  of the banner and the machine field of an ELF header are read as the recorded x86-64 ones.
+- Any other row that passes `--target` is compared as recorded.
+
+Some answers depend on the CPU: the instruction set flags in `vesper simd --json`, the frame sizes in
+`vesper doc --wcsd-stack`, and the sign of the NaN that `inf - inf` gives. Such a row ends with a
+result token `h<arch>-<os>` (`hx86_64-linux` or `haarch64-linux`) and runs only on that host. Record
+one row for each of the two; in a session, the second is the next step.
+
+A row cannot hold an object file or an archive that a later build links, because it would fit one
+machine. Compile it from its C source in earlier `exec` rows of the session.
+
+Bazel ships no compiler for AArch64 Linux. Set `VESPER_GOLDEN_BINARY` to a compiler built there; the
+task builds the `vesper-<tool>` programs that are not beside it.
 
 ### Expected declines
 
