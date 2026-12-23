@@ -58,6 +58,9 @@ copy struct Var {
     moved: bool,
     // Held by a live closure, so no other code may name it.
     hidden: bool,
+    // The receiver of a `push` whose argument is being written, so that
+    // argument neither writes it nor binds a view of it.
+    lent: bool,
     block: u64,
 }
 
@@ -89,40 +92,33 @@ struct Gen {
     boxed: bool,
 }
 
-fn w(inout g: Gen, s: Str) {
+fn w(inout g.{text}: Gen, s: Str) {
     g.text.extend(in s.as_bytes());
 }
 
-fn num(inout g: Gen, n: u64) {
+fn num(inout g.{text}: Gen, n: u64) {
     write_u64(inout g.text, n);
 }
 
-fn name(inout g: Gen, id: u64) {
+fn name(inout g.{text}: Gen, id: u64) {
     w(inout g, "v");
     num(inout g, id);
 }
 
-fn fresh(inout g: Gen) -> u64 {
+fn fresh(inout g.{next_id}: Gen) -> u64 {
     g.next_id = g.next_id +% 1;
     g.next_id
 }
 
-fn declare(inout g: Gen, id: u64, ty: u64, mutable: bool) {
-    g.vars.push(Var {
-        id: id,
-        ty: ty,
-        mutable: mutable,
-        moved: false,
-        hidden: false,
-        block: g.block,
-    });
+fn declare(inout g.{vars, block}: Gen, id: u64, ty: u64, mutable: bool) {
+    g.vars.push(Var { id, ty, mutable, moved: false, hidden: false, lent: false, block: g.block });
 }
 
-fn roll(inout g: Gen, n: u64) -> u64 {
+fn roll(inout g.{rng}: Gen, n: u64) -> u64 {
     below(inout g.rng, n)
 }
 
-fn odds(inout g: Gen, percent: u64) -> bool {
+fn odds(inout g.{rng}: Gen, percent: u64) -> bool {
     chance(inout g.rng, percent)
 }
 
@@ -137,13 +133,18 @@ fn usable(
     v.ty == ty
         && !v.moved
         && !v.hidden
-        && (!need_mutable || v.mutable)
+        && (!need_mutable || (v.mutable && !v.lent))
         && (!here_only || v.block == block)
         && (!fixed_only || !v.mutable)
 }
 
 // The index of a random usable variable of type `ty`.
-fn find(inout g: Gen, ty: u64, need_mutable: bool, here_only: bool) -> Option[u64] {
+fn find(
+    inout g.{block, fixed_only, rng, vars}: Gen,
+    ty: u64,
+    need_mutable: bool,
+    here_only: bool,
+) -> Option[u64] {
     let mut count: u64 = 0;
     for v in g.vars {
         if usable(v, ty, need_mutable, here_only, g.block, g.fixed_only) {
@@ -167,33 +168,46 @@ fn find(inout g: Gen, ty: u64, need_mutable: bool, here_only: bool) -> Option[u6
     Option::None
 }
 
-fn var_at(inout g: Gen, index: u64) -> Var {
+fn var_at(in g: Gen, index: u64) -> Var {
     match g.vars.try_get(index) {
         Option::Some(v) => v,
-        Option::None =>
-            Var { id: 0, ty: T_U64, mutable: false, moved: true, hidden: true, block: 0 },
+        Option::None => Var {
+            id: 0,
+            ty: T_U64,
+            mutable: false,
+            moved: true,
+            hidden: true,
+            lent: false,
+            block: 0,
+        },
     }
 }
 
 fn set_moved(inout g: Gen, index: u64) {
-    let mut v = var_at(inout g, index);
+    let mut v = var_at(in g, index);
     v.moved = true;
     g.vars.try_set(index, v);
 }
 
 fn set_hidden(inout g: Gen, index: u64, hidden: bool) {
-    let mut v = var_at(inout g, index);
+    let mut v = var_at(in g, index);
     v.hidden = hidden;
     g.vars.try_set(index, v);
 }
 
+fn set_lent(inout g: Gen, index: u64, lent: bool) {
+    let mut v = var_at(in g, index);
+    v.lent = lent;
+    g.vars.try_set(index, v);
+}
+
 fn use_var(inout g: Gen, index: u64) {
-    let v = var_at(inout g, index);
+    let v = var_at(in g, index);
     name(inout g, v.id);
 }
 
 // Writes one of the items of a comma-separated list.
-fn one_of(inout g: Gen, list: Str) {
+fn one_of(inout g.{rng, text}: Gen, list: Str) {
     let bytes = list.as_bytes();
     let mut count: u64 = 1;
     for i in 0..bytes.len() {
@@ -218,7 +232,7 @@ fn one_of(inout g: Gen, list: Str) {
 }
 
 // Writes `first` with the given chance, else `second`.
-fn either(inout g: Gen, percent: u64, first: Str, second: Str) {
+fn either(inout g.{rng, text}: Gen, percent: u64, first: Str, second: Str) {
     if odds(inout g, percent) {
         w(inout g, first);
     } else {
@@ -226,7 +240,7 @@ fn either(inout g: Gen, percent: u64, first: Str, second: Str) {
     }
 }
 
-fn literal_u64(inout g: Gen) {
+fn literal_u64(inout g.{rng, text}: Gen) {
     let pick = roll(inout g, 4);
     if pick == 0 {
         let small = roll(inout g, 10);
@@ -246,7 +260,7 @@ fn literal_u64(inout g: Gen) {
     w(inout g, "u64");
 }
 
-fn literal_i64(inout g: Gen) {
+fn literal_i64(inout g.{rng, text}: Gen) {
     if odds(inout g, 40) {
         w(inout g, "-");
     }
@@ -292,7 +306,7 @@ fn lane_cast(inout g: Gen, lane: u64, depth: u64) {
     w(inout g, ")");
 }
 
-fn lane_args(inout g: Gen, lane: u64) {
+fn lane_args(inout g.{text}: Gen, lane: u64) {
     w(inout g, "[");
     w(inout g, lane_type(lane));
     w(inout g, ", ");
@@ -516,6 +530,9 @@ fn owned_read(inout g: Gen) -> bool {
     if form == 1 {
         match find(inout g, T_SEQ, false, false) {
             Option::Some(i) => {
+                if var_at(in g, i).lent {
+                    return false;
+                }
                 let view = fresh(inout g);
                 w(inout g, "({ let ");
                 name(inout g, view);
@@ -859,12 +876,12 @@ fn bool_expr(inout g: Gen, depth: u64) {
     }
 }
 
-fn open_block(inout g: Gen) -> u64 {
+fn open_block(inout g.{block, vars}: Gen) -> u64 {
     g.block = g.block +% 1;
     g.vars.len()
 }
 
-fn close_block(inout g: Gen, mark: u64) {
+fn close_block(inout g.{block, vars}: Gen, mark: u64) {
     g.block = g.block -% 1;
     g.vars.truncate(mark);
 }
@@ -1123,7 +1140,7 @@ fn assign_scalar(inout g: Gen) {
 }
 
 // The function's accumulator is its first variable.
-fn mix(inout g: Gen, open: Str) {
+fn mix(inout g.{text}: Gen, open: Str) {
     w(inout g, "v0 = v0 *% ");
     num(inout g, MIX_MULTIPLIER);
     w(inout g, " +% ");
@@ -1135,7 +1152,8 @@ fn for_loop(inout g: Gen) {
     let bound = 1 +% roll(inout g, 5);
     w(inout g, "for ");
     name(inout g, index);
-    w(inout g, " in 0..");
+    // A range of `u64`: an unsuffixed one can infer `i64`.
+    w(inout g, " in 0u64..");
     num(inout g, bound);
     w(inout g, " ");
     g.loops = g.loops +% 1;
@@ -1209,7 +1227,9 @@ fn push_seq(inout g: Gen) {
         Option::Some(i) => {
             use_var(inout g, i);
             w(inout g, ".push(");
+            set_lent(inout g, i, true);
             u64_expr(inout g, MAX_DEPTH);
+            set_lent(inout g, i, false);
             w(inout g, ");\n");
         },
         Option::None => new_seq(inout g),
@@ -1386,7 +1406,7 @@ fn new_closure(inout g: Gen) {
 fn writer_closure(inout g: Gen) {
     match find(inout g, T_U64, true, false) {
         Option::Some(i) => {
-            if var_at(inout g, i).id == 0 {
+            if var_at(in g, i).id == 0 {
                 new_closure(inout g);
                 return;
             }
@@ -1569,7 +1589,7 @@ fn statement(inout g: Gen) {
     }
 }
 
-fn effect_name(inout g: Gen, effects: u64, bit: u64, label: Str, first: bool) -> bool {
+fn effect_name(inout g.{text}: Gen, effects: u64, bit: u64, label: Str, first: bool) -> bool {
     if (effects & bit) == 0 {
         return first;
     }
@@ -1580,7 +1600,7 @@ fn effect_name(inout g: Gen, effects: u64, bit: u64, label: Str, first: bool) ->
     false
 }
 
-fn effect_row(inout g: Gen, effects: u64) {
+fn effect_row(inout g.{text}: Gen, effects: u64) {
     if effects == 0 {
         return;
     }
@@ -1594,7 +1614,23 @@ fn effect_row(inout g: Gen, effects: u64) {
     w(inout g, "]");
 }
 
-fn reset_function(inout g: Gen, effects: u64) {
+fn reset_function(
+    inout g.{
+        block,
+        effects,
+        fixed_only,
+        handles,
+        in_closure,
+        loops,
+        may_return,
+        next_id,
+        nodes,
+        option_body,
+        scalar_only,
+        vars
+    }: Gen,
+    effects: u64,
+) {
     g.vars.truncate(0);
     g.next_id = 0;
     g.block = 0;
@@ -1659,10 +1695,10 @@ fn helper_function(inout g: Gen, index: u64) {
             "v0\n}\n\n"
         },
     );
-    g.helpers.push(Helper { effects: effects, option: option });
+    g.helpers.push(Helper { effects, option });
 }
 
-fn owned_preamble(inout g: Gen) {
+fn owned_preamble(inout g.{text}: Gen) {
     w(inout g, "struct Owner {\n    n: u64,\n    b: Box[u64],\n    rows: ChunkSeq[u64],\n}\n\n");
     w(
         inout g,
@@ -1704,7 +1740,7 @@ fn owned_preamble(inout g: Gen) {
     );
 }
 
-fn preamble(inout g: Gen) {
+fn preamble(inout g.{boxed, text}: Gen) {
     w(
         inout g,
         "copy enum Shape {\n    Dot,\n    Line(u64),\n    Rect(u32, u8),\n    At(Point),\n}\n\n",
