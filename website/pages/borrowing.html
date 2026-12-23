@@ -268,3 +268,60 @@ fn main() -&gt; u64 {
     }
 }
 </code></pre>
+<p><code>ChunkSeq::finish</code> accepts a sequence of <code>linear</code> elements only where the checker proves it is statically empty (such as the <code>Option::None</code> branch of <code>pop</code> above); calling it on a potentially non-empty linear sequence is rejected with <code>E0402</code>.</p>
+
+<h2 id="mixed-projections">Mixed field-branch projections, checked assignment, and open slices</h2>
+<p>When a single parameter mutates one field of a struct while reading another field of that <em>same</em> struct, attach per-branch modes inside one projection brace—unmarked branches default to shared <code>in</code> access (<a href="#mixed-borrow-example"><code>b.{inout work, cap}: Budget</code></a>). Pair mixed projections with effect-free checked slice assignment (<a href="#mixed-borrow-example"><code>lanes[? i] = val</code></a>, returning <code>bool</code> without raising <code>Fail</code>) and open-ended slice intervals (<a href="#mixed-borrow-example"><code>lanes[1..]</code></a>, <a href="#mixed-projections"><code>lanes[..k]</code></a>, and <a href="#mixed-projections"><code>lanes[..]</code></a>):</p>
+<pre data-file="mixed_borrows_and_open_slices.ves" id="mixed-borrow-example" data-output="42"><code>copy struct Budget {
+    work: u64,
+    cap: u64,
+}
+
+fn charge(b.{inout work, cap}: Budget, in window: Slice[u64]) {
+    for i in 0..window.len() {
+        let next = b.work +% (window[? i] ?? 0);
+        b.work = if next &gt; b.cap { b.cap } else { next };
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut lanes = ChunkSeq::new[u64]();
+    for v in [99, 12, 18, 9] {
+        lanes.push(v);
+    }
+    let _ = (lanes[? 3] = 12);
+    let mut budget = Budget { work: 0, cap: 50 };
+    charge(budget.{inout work, cap}, in lanes[1..]);
+    budget.work
+}
+</code></pre>
+
+<h2 id="borrowed-box">Borrowed matching across Box trees</h2>
+<p>Inspecting or updating a recursive heap tree does not require consuming and rebuilding its <code>Box</code> nodes. Matching an <code>in</code> or <code>inout</code> non-copy scrutinee descends directly through <code>Box(child)</code> patterns in place—borrowing child payloads read-only or mutably while leaving every heap allocation untouched:</p>
+<pre data-file="borrowed_box_match.ves" id="borrowed-box-example" data-output="42"><code>affine enum Chain {
+    Tip(Box[i64]),
+    Step(i64, Box[Chain]),
+}
+
+fn bump_tip(inout c: Chain, delta: i64) {
+    match c {
+        Chain::Tip(Box(inout v)) =&gt; {
+            v +%= delta;
+        },
+        Chain::Step(_, Box(inout next)) =&gt; bump_tip(inout next, delta),
+    }
+}
+
+fn eval_chain(in c: Chain) -&gt; i64 {
+    match c {
+        Chain::Tip(Box(v)) =&gt; v,
+        Chain::Step(w, Box(next)) =&gt; w +% eval_chain(in next),
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut path = Chain::Step(12, Box::new(Chain::Tip(Box::new(25))));
+    bump_tip(inout path, 5);
+    eval_chain(in path)
+}
+</code></pre>

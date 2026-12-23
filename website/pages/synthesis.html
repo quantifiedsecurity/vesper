@@ -866,3 +866,143 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Hygienic <code>tag</code>, <code>stmt</code>, and <code>expr</code> sugars expand before ownership and <code>@fip</code> verification, giving domain DSLs full static guarantees.</figcaption>
 </figure>
+
+<h2 id="lazy-realtime-queue">11. Constant-stack lazy queue with realtime budgets: lazy variants + Pulse work/span + @realtime</h2>
+<p>Our eleventh architecture combines <strong>first-order <code>lazy</code> enum constructors</strong> (building an $O(1)$-append catenable queue without heap closure thunks and forcing its <a href="#lazy-queue-example"><code>!Box[LazyBatch]</code></a> spine in constant stack space via Schorr-Waite pointer reversal) with a <strong><code>Pulse @&lt;= (8, 4)</code> work/span budget</strong> and a <strong><code>@realtime(stack_budget_bytes = 2048, period_us = 500)</code> call-tree stack ceiling</strong>:</p>
+<pre data-file="lazy_realtime_queue.ves" id="lazy-queue-example" data-output="42"><code>affine enum LazyBatch {
+    Empty,
+    Item(u64, Box[LazyBatch]),
+    lazy Concat(left: !Box[LazyBatch], right: Box[LazyBatch]) =&gt; match left {
+        Box(LazyBatch::Empty) =&gt; match right {
+            Box(r) =&gt; r,
+        },
+        Box(LazyBatch::Item(head, tail)) =&gt;
+            LazyBatch::Item(head, Box::new(LazyBatch::Concat(sink tail, sink right))),
+    },
+}
+
+@realtime(stack_budget_bytes = 2048, period_us = 500) fn accumulate_tick(
+    acc: u64,
+    sample: u64,
+) -&gt; u64 eff [Pulse @&lt;= (8, 4), Realtime] {
+    acc +% sample
+}
+
+fn unit_batch(v: u64) -&gt; Box[LazyBatch] {
+    Box::new(LazyBatch::Item(v, Box::new(LazyBatch::Empty)))
+}
+
+fn drain_batches(sink q: LazyBatch, acc: u64) -&gt; u64 {
+    match q {
+        LazyBatch::Empty =&gt; acc,
+        LazyBatch::Item(v, Box(rest)) =&gt; drain_batches(sink rest, accumulate_tick(acc, v)),
+    }
+}
+
+fn main() -&gt; u64 {
+    let q12 = LazyBatch::Concat(unit_batch(9), unit_batch(15));
+    let q123 = LazyBatch::Concat(Box::new(sink q12), unit_batch(18));
+    drain_batches(sink q123, 0)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 140" role="img" aria-label="Lazy catenable batch forcing feeding a @realtime stack-budgeted Pulse work/span tick accumulator">
+    <rect x="14" y="20" width="210" height="100" rx="7" class="d-amber" />
+    <text x="119" y="44" text-anchor="middle" class="d-title">1. O(1) lazy Concat</text>
+    <text x="119" y="68" text-anchor="middle" class="d-mono-sm d-ink-amber">Concat(!Box(9, 15), 18)</text>
+    <text x="119" y="90" text-anchor="middle" class="d-muted">no GC · no closure thunk</text>
+    <line x1="224" y1="70" x2="254" y2="70" class="d-line-teal" />
+    <polygon points="254,70 246,66 246,74" class="d-head-teal" />
+    <rect x="256" y="20" width="194" height="100" rx="7" class="d-teal" />
+    <text x="353" y="44" text-anchor="middle" class="d-title">2. Schorr-Waite force</text>
+    <text x="353" y="68" text-anchor="middle" class="d-mono-sm d-ink-teal">O(1) stack → 9, 15, 18</text>
+    <text x="353" y="90" text-anchor="middle" class="d-muted">in-place Box cell reuse</text>
+    <line x1="450" y1="70" x2="480" y2="70" class="d-line-accent" />
+    <polygon points="480,70 472,66 472,74" class="d-head-accent" />
+    <rect x="482" y="20" width="184" height="100" rx="7" class="d-accent" />
+    <text x="574" y="44" text-anchor="middle" class="d-title">3. @realtime tick</text>
+    <text x="574" y="68" text-anchor="middle" class="d-mono-sm d-ink-accent">Pulse @&lt;= (8, 4)</text>
+    <text x="574" y="90" text-anchor="middle" class="d-mono-sm">stack &lt;= 2048 B → 42</text>
+  </svg>
+  <figcaption>Demand-driven <code>lazy</code> forcing streams items in order to a stack-budgeted <code>@realtime</code> consumer.</figcaption>
+</figure>
+
+<h2 id="repr-opcode-auditor">12. Wire frame opcode auditor: closed repr enums + mixed field projections + lent inout callbacks</h2>
+<p>Our twelfth architecture synthesizes four zero-allocation wire-processing primitives: an <strong>exhaustive closed representation enum</strong> (<a href="#opcode-auditor-example"><code>copy enum FrameOp: repr u8</code></a> validated at ingress with <code>from_raw</code> and serialized back with <code>to_raw</code>), a <strong>mixed field-branch projection</strong> (<a href="#opcode-auditor-example"><code>ledger.{inout balance, ceiling}</code></a> mutating one field while reading its sibling cap), <strong>saturating arithmetic</strong> (<code>+|</code>), and a <strong>second-class lent <code>inout</code> callback</strong> (<a href="docs/chapter-04.html#ch-4-2"><code>[T-LentAbs]</code></a>) mutating two independent caller accumulators in place:</p>
+<pre data-file="repr_opcode_auditor.ves" id="opcode-auditor-example" data-output="42"><code>copy enum FrameOp: repr u8 {
+    Nop = 0_u8,
+    Credit = 1_u8,
+    Commit = 2_u8,
+}
+
+copy struct Ledger {
+    balance: u64,
+    ceiling: u64,
+}
+
+fn apply_credit(l.{inout balance, ceiling}: Ledger, delta: u64) {
+    let candidate = l.balance +| delta;
+    l.balance = if candidate &gt; l.ceiling {
+        l.ceiling
+    } else {
+        candidate
+    };
+}
+
+fn decode_delta(raw_op: u8, arg: u64) -&gt; u64 {
+    match FrameOp::from_raw(raw_op) {
+        Option::Some(op) =&gt; match op {
+            FrameOp::Nop =&gt; 0,
+            FrameOp::Credit =&gt; arg,
+            FrameOp::Commit =&gt; op.to_raw() :&gt; u64,
+        },
+        Option::None =&gt; 0,
+    }
+}
+
+fn scan_frames(in ops: Slice[u8], inout on_delta: fn(u64)) {
+    for i in 0..ops.len() {
+        let raw_op = ops[? i] ?? 255_u8;
+        on_delta(decode_delta(raw_op, 18 +% i));
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut ledger = Ledger { balance: 0, ceiling: 100 };
+    let mut staged: u64 = 0;
+    let mut non_zero_ops: u64 = 0;
+    let mut stream = ChunkSeq::new[u8]();
+    for op_byte in [1_u8, 0_u8, 1_u8, 2_u8] {
+        stream.push(op_byte);
+    }
+    scan_frames(in stream.as_slice(), |delta| {
+        if delta &gt; 0 {
+            staged +%= delta;
+            non_zero_ops +%= 1;
+        }
+    });
+    apply_credit(ledger.{inout balance, ceiling}, staged -% 1);
+    ledger.balance +% non_zero_ops
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 140" role="img" aria-label="Wire frame scanner decoding closed repr u8 opcodes into an inout lent callback with mixed field-branch projections">
+    <rect x="14" y="20" width="202" height="100" rx="7" class="d-blue" />
+    <text x="115" y="44" text-anchor="middle" class="d-title">1. repr u8 ingress</text>
+    <text x="115" y="68" text-anchor="middle" class="d-mono-sm d-ink-blue">FrameOp::from_raw(b)</text>
+    <text x="115" y="90" text-anchor="middle" class="d-muted">exhaustive 3-arm match</text>
+    <line x1="216" y1="70" x2="246" y2="70" class="d-line-teal" />
+    <polygon points="246,70 238,66 238,74" class="d-head-teal" />
+    <rect x="248" y="20" width="198" height="100" rx="7" class="d-teal" />
+    <text x="347" y="44" text-anchor="middle" class="d-title">2. inout callback</text>
+    <text x="347" y="68" text-anchor="middle" class="d-mono-sm d-ink-teal">|op, arg| [T-LentAbs]</text>
+    <text x="347" y="90" text-anchor="middle" class="d-muted">mutates ledger + commits</text>
+    <line x1="446" y1="70" x2="476" y2="70" class="d-line-accent" />
+    <polygon points="476,70 468,66 468,74" class="d-head-accent" />
+    <rect x="478" y="20" width="188" height="100" rx="7" class="d-accent" />
+    <text x="572" y="44" text-anchor="middle" class="d-title">3. Mixed projection</text>
+    <text x="572" y="68" text-anchor="middle" class="d-mono-sm d-ink-accent">.{inout balance, ceiling}</text>
+    <text x="572" y="90" text-anchor="middle" class="d-mono-sm">40 +% 2 = 42</text>
+  </svg>
+  <figcaption>Closed <code>repr</code> opcodes, lent <code>inout</code> closures, and mixed field projections compose into an allocation-free binary frame auditor.</figcaption>
+</figure>

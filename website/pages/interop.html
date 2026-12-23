@@ -29,8 +29,95 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 
-<h2 id="vsys">Declarative .vsys contracts and wire struct layouts</h2>
-<p>In Vesper, calling into C or operating-system libraries never executes arbitrary build scripts or grants hidden ambient authority. Instead, a package includes a pure declarative <code>.vsys</code> descriptor validated by the compiler:</p>
+<h2 id="vsys">Declarative .vsys v2 sys modules</h2>
+<p>In Vesper, calling into C or operating-system interfaces never runs arbitrary build scripts or grants hidden ambient authority. A package registers a <strong><code>.vsys</code> v2</strong> interface under <code>[vsys.&lt;name&gt;]</code> in <a href="packages.html#manifest"><code>Loom.toml</code></a>, and the compiler mounts its generated types, constants, safe wrappers, and dynamic-loader tables directly at <code>self::sys::&lt;name&gt;</code> under the lexical capability <a href="#vsys-v2-example"><code>eff [Ffi[os]]</code></a>:</p>
+<pre data-file="sys/os.vsys" id="vsys-v2-example"><code>sys module os;
+
+link system "c";
+
+flags OpenFlags: u32 {
+    READ = 1,
+    WRITE = 2,
+}
+
+c struct Timespec {
+    tv_sec: i64,
+    tv_nsec: c_long,
+}
+
+affine portable contended extern resource OwnedFd: i32 (invalid = -1)
+    drop close_raw;
+linear extern resource DirStream: usize (invalid = 0);
+linear portable contended extern mapping RingPage (invalid = -1);
+
+callback SignalFn(signum: c_int);
+
+dynload OptionalUring {
+    fn io_uring_queue_init(entries: u32, ring: *mut u8, flags: u32) -&gt; c_int;
+    @optional fn io_uring_register_ring_fd(ring: *mut u8) -&gt; c_int;
+}
+
+fn close_raw(sink fd: OwnedFd) -&gt; Unit @direct_errno;
+fn open(in path: CStr, flags: OpenFlags, ..., mode: u32)
+    -&gt; Option[OwnedFd] @errno(when = ret.is_none());
+fn write(in fd: OwnedFd, @len_bytes(n) in buf: *const [u8], n: usize)
+    -&gt; isize @errno(when = ret &lt; 0);
+fn getenv(in name: CStr) -&gt; Option[CStr]
+    @errno(zero_first, when = ret.is_none() &amp;&amp; errno != 0);
+fn execv(in path: CStr, in argv: CStrArray) -&gt; c_int @errno(when = ret &lt; 0);
+
+@link_name("readdir")
+fn next_dir_entry(inout dir: DirStream) -&gt; usize
+    @errno(zero_first, when = ret == 0 &amp;&amp; errno != 0);
+fn closedir(sink dir: DirStream) -&gt; c_int;
+
+fn mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, off: i64)
+    -&gt; Option[RingPage[bytes = len]] @errno(when = ret.is_none());
+fn munmap(@map_base @map_len_bytes(len) sink page: RingPage, len: usize)
+    -&gt; Unit @errno(raw = i32, when = ret == -1);
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 184" role="img" aria-label=".vsys v2 sys module pipeline from Loom.toml [vsys.os] and C11 header probes to mounted sys::os Vesper wrappers and pub capability aliases">
+    <rect x="14" y="16" width="202" height="152" rx="8" class="d-panel" />
+    <text x="30" y="38" class="d-title">1. Package contract</text>
+    <rect x="28" y="50" width="174" height="32" rx="5" class="d-blue" />
+    <text x="115" y="70" text-anchor="middle" class="d-mono-sm d-ink-blue">[vsys.os] sys/os.vsys</text>
+    <rect x="28" y="90" width="174" height="32" rx="5" class="d-amber" />
+    <text x="115" y="110" text-anchor="middle" class="d-mono-sm d-ink-amber">Loom.lock vsys_artifact</text>
+    <rect x="28" y="130" width="174" height="26" rx="5" class="d-box" />
+    <text x="115" y="147" text-anchor="middle" class="d-mono-sm">vsys verify-headers</text>
+    <line x1="216" y1="92" x2="248" y2="92" class="d-line-teal" />
+    <polygon points="248,92 240,88 240,96" class="d-head-teal" />
+    <rect x="250" y="16" width="226" height="152" rx="8" class="d-panel" />
+    <text x="266" y="38" class="d-title">2. Mounted self::sys::os</text>
+    <rect x="264" y="50" width="198" height="30" rx="5" class="d-teal" />
+    <text x="363" y="69" text-anchor="middle" class="d-mono-sm d-ink-teal">Slice[T] → @len_bytes(n)</text>
+    <rect x="264" y="88" width="198" height="30" rx="5" class="d-teal" />
+    <text x="363" y="107" text-anchor="middle" class="d-mono-sm d-ink-teal">@errno → Result[T, OsError]</text>
+    <rect x="264" y="126" width="198" height="30" rx="5" class="d-purple" />
+    <text x="363" y="145" text-anchor="middle" class="d-mono-sm d-ink-purple">OwnedFd · RingPage · dynload</text>
+    <line x1="476" y1="92" x2="508" y2="92" class="d-line-accent" />
+    <polygon points="508,92 500,88 500,96" class="d-head-accent" />
+    <rect x="510" y="16" width="156" height="152" rx="8" class="d-accent" />
+    <text x="588" y="42" text-anchor="middle" class="d-title">3. Domain alias</text>
+    <text x="588" y="72" text-anchor="middle" class="d-mono-sm d-ink-accent">pub capability</text>
+    <text x="588" y="92" text-anchor="middle" class="d-mono-sm d-ink-accent">Fs = Ffi[os];</text>
+    <text x="588" y="122" text-anchor="middle" class="d-muted">audited leaves in</text>
+    <text x="588" y="142" text-anchor="middle" class="d-mono-sm">vesper audit</text>
+  </svg>
+  <figcaption>A <code>sys module</code> generates safe <code>self::sys::&lt;name&gt;</code> wrappers, verifies C header layouts offline with <code>vesper vsys verify-headers</code>, and surfaces domain authority through <code>pub capability</code>.</figcaption>
+</figure>
+<p>Every feature of <code>.vsys</code> v2 turns an implicit C convention into a checked Vesper contract:</p>
+<ul>
+  <li><strong>Target-aware C layouts and link modes:</strong> <code>link</code> supports <code>system</code>, <code>dynamic</code> (with optional <code>soname</code>), <code>static</code> (verified against <code>vsys_artifact</code> BLAKE3 archive digests in <code>Loom.lock</code>), <code>bundled</code> (compiled from manifest <a href="packages.html#vsys-modules"><code>c_sources</code></a>), and <code>wasm_import</code> for WebAssembly Component Model interfaces. Platform scalars (<code>c_char</code>, <code>c_int</code>, <code>c_long</code>, <code>c_wchar</code>, <code>c_bool32</code>), <code>c struct</code> / <code>c union</code> / <code>opaque c struct</code> layouts (with automatic <a href="#vsys"><code>zeroed()</code></a> constructors whenever fields admit zero bytes, plus <a href="#vsys"><code>@packed</code></a>, <a href="#vsys"><code>@align</code></a>, <a href="#vsys"><code>@size</code></a>, <a href="#vsys"><code>@offset</code></a>, <a href="#vsys"><code>sizeof(...)</code></a>, and <a href="#vsys"><code>offsetof(...)</code></a>), <code>flags</code> bitmasks, and <a href="#vsys"><code>@cfg(os = ..., arch = ...)</code></a> blocks adapt cleanly per target.</li>
+  <li><strong>Coupled slices, NUL-safe strings, variadics, and <code>@errno</code> contracts:</strong> Parameters annotated with <code>@len_bytes(n)</code> or <code>@len_elems(n)</code> accept a single Vesper <code>Slice[T]</code> and supply <a href="#vsys-v2-example"><code>n</code></a> automatically—failing cleanly before entering C if shared slice lengths disagree or overflow a narrower integer width. String wrappers validate <code>CStr</code>, UTF-16 <code>CWStr</code>, and <code>CStrArray</code> (<code>Slice[CStr]</code>) inputs and copy <code>Option[CStr]</code> / <code>Option[CWStr]</code> results. Trailing <code>@errno(when = ...)</code> and <code>@direct_errno</code> contracts lower failures into <code>Result[T, OsError]</code> (adding <code>zero_first</code> to clear <code>errno</code> before calls such as <a href="#vsys-v2-example"><code>readdir</code></a> or <a href="#vsys-v2-example"><code>getenv</code></a> where <code>NULL</code> also marks end-of-stream), <code>Validated[E]</code> rejects unknown enum/boolean bit patterns, and variadic signatures (<code>...</code>) widen promoted arguments per target ABI.</li>
+  <li><strong>Typed resources, mappings, and pinned buffers:</strong> <code>extern resource</code> handles support pointer or integer carriers with custom invalid sentinels (<code>invalid = -1</code>, <code>[0, -1]</code>, or <code>&lt; 0</code>); <code>linear</code> resources require an explicit <code>sink</code> consumer, whereas <code>affine</code> resources with <code>drop close_fn</code> invoke their finalizer automatically on scope exit. <code>extern mapping</code> exposes bounds- and alignment-checked volatile/atomic byte-offset operations plus <code>@map_base</code> / <code>@map_len_bytes</code> unmapping, while <code>@retains</code> pointers take a linear <code>PinnedBuf[T]</code> from <a href="pkgs/ffi.html"><code>@vesper/ffi</code></a> so buffers cannot move or resize while hardware or C holds their address.</li>
+  <li><strong>Callbacks, function pointers, <code>dynload</code> tables, and COM interfaces:</strong> <code>callback</code> parameters generate C-ABI trampolines for top-level Vesper functions and forwarded function parameters under <code>Ffi</code>/<code>Fail</code> rows (distinguishing call-scoped <code>nocapture</code> from cross-thread <a href="#vsys"><code>retain</code></a> callbacks, which may hold owned <code>Box[T]</code> state while rejecting per-thread or linear captures with <code>E0832</code>), <code>fnptr</code> types expose a typed <a href="#vsys"><code>.call(...)</code></a> method, <code>dynload</code> blocks generate a <code>copy struct</code> of symbol pointers populated via <a href="#vsys"><code>load_with</code></a> (returning <code>MissingSymbol</code> on absent required symbols and <code>Option</code> for <a href="#vsys-v2-example"><code>@optional</code></a> entries), and <a href="#vsys"><code>@abi("system") interface</code></a> blocks bind COM/Direct3D vtable slots by <a href="#vsys"><code>@slot(N)</code></a> and <a href="#vsys"><code>iid</code></a>.</li>
+  <li><strong>Offline C11 header verification:</strong> Running <code>vesper vsys verify-headers</code> generates a C11 <code>_Static_assert</code> probe for every <code>[vsys.&lt;name&gt;]</code> table declaring <code>headers</code> (honoring <a href="#vsys-v2-example"><code>@link_name</code></a> and <a href="#vsys"><code>@vesper_only</code></a>) and checks constant values, field offsets, struct sizes, signedness, and function signatures with <code>-fsyntax-only</code>—without running a single foreign binary during builds.</li>
+</ul>
+
+<h2 id="wire-library">Zero-padding wire struct layouts and low-level sys library ABI</h2>
+<p>Beneath <code>sys module</code> wrappers, Vesper Bridge lowers foreign calls to target-pinned <code>sys library</code> descriptors and zero-implicit-padding <code>wire struct</code> records for network, storage, and DMA frames:</p>
 <pre data-file="codec.vsys" id="vsys-example"><code>sys library Codec (
     target = "x86_64-unknown-linux-gnu",
     abi = "sysv64",
@@ -75,26 +162,20 @@ fn main() -&gt; u64 {
     <text x="598" y="53" text-anchor="middle" class="d-mono-sm">16..20 ZeroPad[4]</text>
     <text x="598" y="69" text-anchor="middle" class="d-muted">explicit pad</text>
     <rect x="20" y="96" width="640" height="68" rx="7" class="d-panel" />
-    <text x="36" y="118" class="d-title">Declarative .vsys boundary (pinned sysv64 ABI + BLAKE3 digest)</text>
+    <text x="36" y="118" class="d-title">Lowered sys library boundary (pinned sysv64 ABI + ForeignVal ingress)</text>
     <text x="36" y="144" class="d-mono-sm d-ink-accent">open_decoder → linear DecoderHandle → decode_block(in h, nocapture in/out) → close_decoder(sink h)  [eff Ffi[Codec]]</text>
   </svg>
-  <figcaption>A <code>.vsys</code> descriptor pins exact field offsets in <code>wire struct</code> layouts, enforces <code>nocapture</code> slice loans, and tracks foreign calls in the <code>eff</code> row.</figcaption>
+  <figcaption>A <code>wire struct</code> forbids implicit compiler padding, requiring explicit-endian scalars, <code>ByteArray[N]</code>, and <code>ZeroPad[N]</code> fields while checking raw return words through <a href="#vsys-example"><code>ForeignVal</code></a>.</figcaption>
 </figure>
-<p>Every element of a <code>.vsys</code> contract enforces an explicit boundary invariant:</p>
-<ul>
-  <li><strong>Pinned target ABIs and artifacts:</strong> Each descriptor names an exact target/convention pair (<code>sysv64</code>, <code>aapcs64</code>, <code>darwin64</code>, or <code>win64</code>) and a 64-digit <code>blake3:</code> artifact digest, and surfaces all calls in Vesper under <a href="#vsys-example"><code>eff [Ffi[Codec]]</code></a>—bounded by the package’s <a href="packages.html#manifest"><code>capability_ceiling</code></a>.</li>
-  <li><strong>Zero-implicit-padding <code>wire struct</code>:</strong> Wire records permit fixed-width native scalars, explicit-endian fields (<code>u16be</code>, <code>u32le</code>, <code>i64be</code>), <code>ByteArray[N]</code>, <code>ZeroPad[N]</code>, and nested wire structs. Implicit compiler padding, <code>bool</code> pointees, and recursive layouts are rejected at compile time, and C11 layout probes verify <a href="#vsys"><code>sizeof</code></a>, <a href="#vsys"><code>_Alignof</code></a>, and <a href="#vsys"><code>offsetof</code></a> against the C header.</li>
-  <li><strong>Non-capturing borrows and linear handles:</strong> Slice and pointer borrows require <code>nocapture</code> paired with <code>in</code>, <code>inout</code>, or <code>out</code> (where <code>CSlice[T]</code> lowers to a pointer plus element count, and nullable single pointers use <code>Option[T]</code>). Opaque foreign resources declared as <code>linear extern type</code> must provide a consuming <code>sink</code> finalizer so handles can never leak or suffer double-free bugs.</li>
-</ul>
 
-<h2 id="targets">Library exports, WebAssembly WIT, freestanding, and eBPF</h2>
+<h2 id="targets">Library export ABIs, structured .vasm assembly, WIT, and eBPF</h2>
 <p>Vesper compiles checked modules across host, embedded, kernel, and sandboxed component boundaries:</p>
 <ul>
-  <li><strong>Typed library ABI exports (<a href="cli.html#run"><code>vesper build --lib</code></a>):</strong> Public functions and <code>@export</code> directives generate a stable C/native library ABI alongside machine-readable interface descriptors (<a href="#targets"><code>--interface</code></a>) and safe wrapper bindings (<a href="#targets"><code>--rust-binding</code></a>).</li>
-  <li><strong>WebAssembly and WIT components:</strong> Compiles bare core WebAssembly modules (such as the zero-import browser compiler powering this site!) as well as canonical-ABI WebAssembly Component Model worlds with typed WIT interfaces and WASI sandboxing.</li>
-  <li><strong>Freestanding, <code>.vasm</code>, and verified eBPF:</strong> Emits freestanding bare-metal ELF images (such as <a href="#targets"><code>riscv64imac-unknown-none-elf</code></a> and <a href="#targets"><code>aarch64-unknown-none</code></a>), checks low-level <code>.vasm</code> assembly blocks, and compiles verified eBPF packet/tracing programs with acyclic BTF and CO-RE relocation checks.</li>
-  <li><strong>Checked GPU shaders and work graphs:</strong> Top-level <code>@hlsl_sm69(...)</code> and <code>@work_graph_pso(...)</code> declarations validate compute shader entry points, root-record layouts, and pipeline state bindings alongside dimension-checked <code>Tensor</code> host code.</li>
-  <li><strong>Deterministic wire grammars:</strong> The toolchain’s canonical grammar engine (<a href="cli.html#verify"><code>vesper-grammar</code></a>) validates and encodes bounded ULEB128 frames, disjoint-FIRST choices, explicit-presence Protobuf, DER, Cap’n Proto, and Arrow IPC column buffers without allocation hazards or backtracking blowups.</li>
+  <li><strong>Typed library export ABIs (<a href="cli.html#run"><code>vesper build --lib</code></a>):</strong> Public functions and root-module <code>@export(abi 3)</code> / <code>@export(abi 4)</code> attributes generate C-ABI library objects, machine-readable interface descriptors (<a href="#targets"><code>--interface</code></a>), and safe Rust bindings (<a href="#targets"><code>--rust-binding</code></a>)—including zero-copy <code>#[repr(C)]</code> <code>copy</code> struct and slice mirrors in ABI v3 and bidirectional owned <code>&lt;Type&gt;Tree</code> / lent handle views in ABI v4.</li>
+  <li><strong>Structured <code>.vasm</code> assembly and native objects:</strong> Listing <code>vasm = [...]</code> under <code>[package]</code> assembles hermetic <code>.vasm</code> routines directly through <a href="pkgs/asm.html"><code>@vesper/asm</code></a> (for <code>x86_64</code> System V / Win64, including Windows <code>.pdata</code>/<code>.xdata</code> unwind metadata, and AArch64 <code>aapcs64</code>), verifying register clobbers, hazard sigils, <code>: wire self::path::Name</code> struct field offsets, and <a href="#targets"><code>@const_time</code></a> instruction rules (powering <a href="std/cpu.html"><code>@vesper-std/cpu</code></a>). Packages may also list per-target C/assembly files under <a href="packages.html#vsys-modules"><code>objects = [...]</code></a>.</li>
+  <li><strong>WebAssembly and WIT world components:</strong> Compiles bare core WebAssembly modules (such as the zero-import browser compiler powering this site!) as well as canonical-ABI WebAssembly Component Model worlds (<a href="#targets"><code>wasm32-wasip2</code></a>). Setting <a href="#targets"><code>VESPER_WASM_WORLD</code></a> and <a href="#targets"><code>VESPER_WASM_WORLD_IMPORTS</code></a> emits a single-export WIT world component that imports only the host interfaces called via <code>link wasm_import</code> (including WIT resource methods and drops via <code>@link_name</code> such as <a href="#targets"><code>[method]descriptor.read</code></a> and <a href="#targets"><code>[resource-drop]descriptor</code></a>).</li>
+  <li><strong>Freestanding and verified eBPF:</strong> Emits freestanding bare-metal ELF images (such as <a href="#targets"><code>riscv64imac-unknown-none-elf</code></a> and <a href="#targets"><code>aarch64-unknown-none</code></a>) and compiles verified eBPF packet/tracing programs with acyclic BTF and CO-RE relocation checks.</li>
+  <li><strong>Checked GPU shaders and deterministic wire grammars:</strong> Top-level <code>@hlsl_sm69(...)</code> and <code>@work_graph_pso(...)</code> declarations validate compute shaders alongside dimension-checked <code>Tensor</code> host code, while <a href="cli.html#verify"><code>vesper-grammar</code></a> encodes and validates non-malleable Protobuf, DER, Cap’n Proto, and Arrow IPC buffers.</li>
 </ul>
 
 <h2 id="chorus">Chorus choreographies and linear session projection</h2>

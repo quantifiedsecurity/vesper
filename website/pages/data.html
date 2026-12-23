@@ -54,7 +54,7 @@ fn same_port_prefix(a: EndpointKey, b: EndpointKey) -&gt; bool {
     a != b &amp;&amp; pa == pb
 }
 </code></pre>
-<p>For low-level tagged representations, Vesper also supports closed representation enums (<a href="#derive-example"><code>enum Name: repr u64</code></a>) with explicit <a href="#derive-example"><code>@sentinel(value)</code></a> niche variants.</p>
+<p>For closed wire discriminants and single-word tagged payloads, see <a href="#repr-enums">closed representation enums</a> (<a href="#repr-enum-example"><code>enum Opcode: repr u8</code></a>) and explicit <code>@sentinel</code> niche variants below.</p>
 
 <h2 id="enums">Algebraic enums: unit, tuple, and struct variants</h2>
 <p>An <code>enum</code> unites distinct states under one type, where each variant carries only the data valid in that state—unit variants carry nothing, tuple variants carry positional payloads, and brace variants carry named fields:</p>
@@ -99,7 +99,35 @@ fn main() -&gt; i64 {
   </svg>
   <figcaption>Excluding <a href="#sentinel-packed"><code>u64::MAX</code></a> via refinement gives <code>@sentinel_packed</code> a verified niche for <code>None</code>, cutting <a href="#sentinel-packed"><code>Option[MemoRow]</code></a> from 16 bytes to 8 bytes.</figcaption>
 </figure>
-<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>.</p>
+<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>. Native sequences store narrow <code>@sentinel_packed</code> options at their underlying 1-, 2-, or 4-byte alias stride rather than padding every element to 8 bytes.</p>
+
+<h2 id="repr-enums">Closed representation enums and @sentinel single-word payloads</h2>
+<p>While open scalar value enums (<code>enum WireKind: _</code>) act as named integer constants that require a wildcard arm when matched as integers, a <strong>closed representation enum</strong> (<code>enum Name: repr T</code> over an integer kind <code>T</code>) defines a distinct, exhaustively matched algebraic type with checked boundary conversions:</p>
+<ul>
+  <li><strong>Exhaustive wire discriminants:</strong> Unit variants list explicit discriminants of type <code>T</code>, expose <code>to_raw(self) -&gt; T</code> and <code>Name::from_raw(raw: T) -&gt; Option[Name]</code>, and check exhaustiveness across all declared variants with no catch-all arm.</li>
+  <li><strong>Untagged single-word payload niches (<code>@sentinel</code>):</strong> A second form pairs one payload variant <a href="#repr-enums"><code>Occupied(ValidTicket)</code></a> with one or more <a href="#repr-enums"><code>@sentinel(0_u64) Empty</code></a> unit variants, verifying that the refined payload type excludes every sentinel bit pattern (<code>E0225</code>) so the entire enum occupies a single machine word with <code>to_raw</code> extraction.</li>
+</ul>
+<pre data-file="closed_repr_enum.ves" id="repr-enum-example" data-output="42"><code>copy enum Opcode: repr u8 {
+    Ping = 1_u8,
+    Data = 40_u8,
+    Fin = 255_u8,
+}
+
+fn dispatch_wire(raw: u8) -&gt; u64 {
+    match Opcode::from_raw(raw) {
+        Option::Some(op) =&gt; match op {
+            Opcode::Ping =&gt; 1,
+            Opcode::Data =&gt; (op.to_raw() :&gt; u64) +% 2,
+            Opcode::Fin =&gt; 0,
+        },
+        Option::None =&gt; 0,
+    }
+}
+
+fn main() -&gt; u64 {
+    dispatch_wire(40_u8)
+}
+</code></pre>
 
 <h2 id="methods">Inherent methods and receiver modes</h2>
 <p>Attach methods to a struct or enum inside an <code>impl</code> block. Just like free parameters, the method receiver states its exact access contract: <code>in self</code> reads, <code>inout self</code> mutates in place, and <code>sink self</code> consumes ownership.</p>
@@ -209,7 +237,108 @@ fn main() -&gt; i64 {
   </svg>
   <figcaption>Under <code>@fip</code>, each destructured <code>Box</code> pattern supplies an exact reuse token for <a href="#fip-example"><code>Box::new</code></a>, turning recursive tree mirroring into in-place pointer swaps.</figcaption>
 </figure>
-<p>If you add an extra <code>Box::new(...)</code> inside <a href="#fip-example"><code>mirror</code></a> that has no matching consumed <code>Box</code> token on that branch, the <code>@fip</code> checker rejects the function at compile time.</p>
+<p>If you add an extra <code>Box::new(...)</code> inside <a href="#fip-example"><code>mirror</code></a> that has no matching consumed <code>Box</code> token on that branch, the <code>@fip</code> checker rejects the function at compile time. Native drops of arbitrarily deep recursive lists and trees also run in $O(1)$ stack space via an iterative heap worklist rather than recursive C stack frames.</p>
+
+<h2 id="lazy-variants">First-order lazy enum constructors and constant-stack forcing</h2>
+<p>Persistent catenable lists, amortized queues, and demand-driven streams traditionally rely on garbage-collected heap closure thunks. In Vesper, an enum can declare first-order <code>lazy</code> constructors (<a href="docs/reference.html#ch-13-4">Chapter 13.4</a>): callers match only strict constructors (<a href="#lazy-example"><code>Nil</code></a> and <a href="#lazy-example"><code>Cons</code></a>), while any match through a <code>Box</code> automatically forces deferred variants in $O(1)$ stack space via Schorr-Waite pointer reversal along the <a href="#lazy-example"><code>!Box[...]</code></a> spine and overwrites the <code>Box</code> cell in place:</p>
+<pre data-file="lazy_catenable_list.ves" id="lazy-example" data-output="42"><code>affine enum StreamList {
+    Nil,
+    Cons(u64, Box[StreamList]),
+    lazy Append(left: !Box[StreamList], right: Box[StreamList]) =&gt; match left {
+        Box(StreamList::Nil) =&gt; match right {
+            Box(r) =&gt; r,
+        },
+        Box(StreamList::Cons(head, tail)) =&gt;
+            StreamList::Cons(head, Box::new(StreamList::Append(sink tail, sink right))),
+    },
+}
+
+fn singleton(v: u64) -&gt; Box[StreamList] {
+    Box::new(StreamList::Cons(v, Box::new(StreamList::Nil)))
+}
+
+fn sum_stream(sink s: StreamList, acc: u64) -&gt; u64 {
+    match s {
+        StreamList::Nil =&gt; acc,
+        StreamList::Cons(head, Box(tail)) =&gt; sum_stream(sink tail, acc +% head),
+    }
+}
+
+fn main() -&gt; u64 {
+    let ab = StreamList::Append(singleton(10), singleton(14));
+    let abc = StreamList::Append(Box::new(sink ab), singleton(18));
+    sum_stream(sink abc, 0)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 136" role="img" aria-label="Schorr-Waite O(1)-stack forcing of lazy Append chain overwriting Box cell in place into strict Cons head">
+    <rect x="16" y="20" width="246" height="96" rx="8" class="d-amber" />
+    <text x="139" y="42" text-anchor="middle" class="d-title">Unforced Spine (!Box)</text>
+    <text x="139" y="66" text-anchor="middle" class="d-mono-sm d-ink-amber">Append(!Box(Append(10, 14)), 18)</text>
+    <text x="139" y="88" text-anchor="middle" class="d-muted">O(1) append · no closure thunk</text>
+    <line x1="262" y1="68" x2="394" y2="68" class="d-line-teal" />
+    <polygon points="394,68 386,64 386,72" class="d-head-teal" />
+    <text x="328" y="53" text-anchor="middle" class="d-mono-sm d-ink-teal">Schorr-Waite force</text>
+    <text x="328" y="86" text-anchor="middle" class="d-muted">O(1) stack · reuse-always</text>
+    <rect x="398" y="20" width="266" height="96" rx="8" class="d-teal" />
+    <text x="531" y="42" text-anchor="middle" class="d-title">In-Place Strict Head</text>
+    <text x="531" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">Cons(10, Box(Append(14, 18)))</text>
+    <text x="531" y="88" text-anchor="middle" class="d-muted">caller matches Nil | Cons only</text>
+  </svg>
+  <figcaption>Forcing a <code>lazy</code> constructor reverses pointers along the <a href="#lazy-example"><code>!Box</code></a> spine in constant stack space and updates the heap cell in place.</figcaption>
+</figure>
+
+<h2 id="destination-holes">First-class linear destination holes and fallible construction</h2>
+<p>Difference lists, splay-tree partitions, and breadth-first tree builders construct top-down parent nodes before their child fields exist. A <strong>destination hole</strong> (<code>Hole[T]</code>, <a href="docs/chapter-04.html#ch-4-4">Chapter 4.4</a>) represents one unwritten slot as an unforgeable (<code>E0413</code>), age-graded <code>linear</code> value:</p>
+<ul>
+  <li><code>open_hole</code> (or <code>reuse_hole</code> inside <code>@fip</code> functions) opens a block with a root <code>Hole[T]</code> that cannot escape the block’s return type or effect row.</li>
+  <li><code>fill_ctor</code> writes a variant, struct, tuple, or <code>Box</code> tag into a hole and splits it into a tuple of child holes (such as <a href="#holes-example"><code>(head, tail)</code></a> for <a href="#holes-example"><code>List::Cons</code></a> and <a href="#holes-example"><code>(next,)</code></a> for <code>Box</code>), while <code>fill_leaf</code> moves a finished value into a slot.</li>
+  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>), dropping already-initialized non-linear fields cleanly while making it impossible to return <code>Ok</code> with an unfilled slot.</li>
+</ul>
+<pre data-file="destination_holes.ves" id="holes-example"><code>enum List {
+    Nil,
+    Cons(i64, Box[List]),
+}
+
+fn append_one(sink end: Hole[List], x: i64) -&gt; Hole[List] eff [Alloc] {
+    let (head, tail) = fill_ctor(sink end, List::Cons);
+    fill_leaf(sink head, x);
+    let (next,) = fill_ctor(sink tail, Box);
+    next
+}
+
+fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -&gt; Result[(), Abandoned[i64]]
+    eff [Alloc] {
+    if x &gt;= n {
+        fill_ctor(sink end, List::Nil);
+        Result::Ok(())
+    } else if x &gt;= limit {
+        Result::Err(abandon(sink end, x))
+    } else {
+        let next = append_one(sink end, x);
+        append_below(sink next, x +% 1, n, limit)
+    }
+}
+
+fn range_below(n: i64, limit: i64) -&gt; Result[List, i64] eff [Alloc] {
+    try_open_hole[List, i64](|sink d| append_below(sink d, 0, n, limit))
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 144" role="img" aria-label="Linear destination hole splitting through fill_ctor versus clean teardown through abandon">
+    <rect x="14" y="16" width="322" height="112" rx="8" class="d-teal" />
+    <text x="30" y="38" class="d-title">Ok path: single-pass tail cursor</text>
+    <text x="30" y="64" class="d-mono-sm d-ink-teal">d: Hole[List] → fill_ctor(Cons)</text>
+    <text x="30" y="86" class="d-mono-sm">fill_leaf(head, x) · fill_ctor(Box) → next</text>
+    <text x="30" y="108" class="d-muted">fill_ctor(Nil) closes last hole → Ok(List)</text>
+    <rect x="348" y="16" width="318" height="112" rx="8" class="d-amber" />
+    <text x="364" y="38" class="d-title">Err path: linear Abandoned[E] token</text>
+    <text x="364" y="64" class="d-mono-sm d-ink-amber">abandon(sink end, x) → Abandoned[i64]</text>
+    <text x="364" y="86" class="d-mono-sm">written prefixes dropped once</text>
+    <text x="364" y="108" class="d-muted">unfilled slot skipped → Err(x)</text>
+  </svg>
+  <figcaption><code>Hole[T]</code> threads an unwritten tail slot forward in $O(1)$ without reversing an accumulator list, while <code>abandon</code> discharges linear hole obligations safely on failure.</figcaption>
+</figure>
 
 <h2 id="layouts">Tiled layouts, portable SIMD vectors, and shaped tensors</h2>
 <p>For data-parallel workloads, Vesper provides first-class layout and vector primitives checked by the compiler:</p>

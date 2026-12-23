@@ -102,8 +102,14 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 
-<h2 id="closures">Closures and higher-order callbacks</h2>
-<p>Write a closure with vertical bars around its parameters, such as <a href="#lent-closure-example"><code>|in x| x &gt;= threshold</code></a>. Vesper distinguishes <em>lent</em> callbacks—borrowed for a single call with zero heap allocation—from <em>owned</em> function values whose capture mode appears after <code>fn</code> (such as <a href="#compose-example"><code>fn @copy(i64) -&gt; i64</code></a>):</p>
+<h2 id="closures">Closures, second-class lent callbacks, and callable fields</h2>
+<p>Write a closure with vertical bars around its parameters (with optional parameter passing modes: <a href="#lent-closure-example"><code>|in x|</code></a>, <a href="#closures"><code>|inout x|</code></a>, or <a href="#closures"><code>|sink x|</code></a>). Under rule <a href="docs/chapter-04.html#ch-4-2"><code>[T-LentAbs]</code></a>, the pass mode on a higher-order function parameter governs how the callback may capture caller state—with zero heap allocation for lent callbacks:</p>
+<ul>
+  <li><strong><code>in f: fn(A) -&gt; R</code> (default):</strong> Borrows caller bindings read-only for the duration of the call and may be invoked any number of times.</li>
+  <li><strong><code>inout f: fn(A) -&gt; R</code>:</strong> Captures disjoint mutable caller places (<code>inout</code>) alongside shared reads (<code>in</code>) across sequential invocations, reserving sibling call-argument loans (<code>E0301</code>) and preserving writes on abort edges (<code>E0402</code>).</li>
+  <li><strong><code>sink f: fn(A) -&gt; R</code>:</strong> Takes an owned first-class closure (<code>affine</code> invoked at most once, <code>linear</code> invoked on every normal path, or <code>fn @copy(...)</code> invoked arbitrarily). Generic stream adapters (<a href="#closures"><code>Map[S, F]</code></a>, <a href="#closures"><code>Filter[S, P]</code></a>) box a closure’s capture set directly into type parameter <a href="#closures"><code>F</code></a> without vtables while rejecting scope escape (<code>E0324</code>).</li>
+  <li><strong>Callable struct fields and arrays:</strong> Struct fields and indexed arrays holding function types compile to static code descriptors and invoke directly as <a href="#lent-mut-example"><code>(d.op)(x)</code></a> or <a href="#closures"><code>handlers[(idx)](x)</code></a>:</li>
+</ul>
 <pre data-file="lent_filter.ves" id="lent-closure-example" data-output="42"><code>fn sum_matching(in values: Slice[i64], accept: fn(in i64) -&gt; bool) -&gt; i64 {
     let mut acc = 0;
     for i in 0..values.len() {
@@ -124,6 +130,56 @@ fn main() -&gt; i64 {
     sum_matching(in readings.as_slice(), |in x| x &gt;= floor)
 }
 </code></pre>
+<p>When an iterator or frame scanner needs to accumulate into multiple caller locals in place without returning tuple state, declare the callback parameter <code>inout</code>:</p>
+<pre data-file="lent_callbacks.ves" id="lent-mut-example" data-output="42"><code>copy struct Dispatch {
+    op: fn(u64) -&gt; u64,
+}
+
+fn double_val(x: u64) -&gt; u64 {
+    x *% 2
+}
+
+fn for_each_mut(in items: Slice[u64], inout step: fn(u64)) {
+    for i in 0..items.len() {
+        step(items[? i] ?? 0);
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut sum: u64 = 0;
+    let mut hits: u64 = 0;
+    let floor: u64 = 5;
+    let mut buf = ChunkSeq::new[u64]();
+    for v in [3, 9, 11] {
+        buf.push(v);
+    }
+    for_each_mut(in buf.as_slice(), |v| {
+        if v &gt;= floor {
+            sum +%= v;
+            hits +%= 1;
+        }
+    });
+    let d = Dispatch { op: double_val };
+    (d.op)(sum) +% hits
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Comparison of in, inout, and sink higher-order callback capture modes">
+    <rect x="14" y="14" width="208" height="104" rx="7" class="d-box" />
+    <text x="118" y="38" text-anchor="middle" class="d-mono-sm">in f: fn(A) -&gt; R</text>
+    <text x="118" y="62" text-anchor="middle" class="d-muted">shared read captures</text>
+    <text x="118" y="84" text-anchor="middle" class="d-mono-sm">0 heap alloc · N calls</text>
+    <rect x="236" y="14" width="208" height="104" rx="7" class="d-teal" />
+    <text x="340" y="38" text-anchor="middle" class="d-mono-sm d-ink-teal">inout f: fn(A) -&gt; R</text>
+    <text x="340" y="62" text-anchor="middle" class="d-muted">disjoint mut + read loans</text>
+    <text x="340" y="84" text-anchor="middle" class="d-mono-sm d-ink-teal">0 heap alloc · sequential</text>
+    <rect x="458" y="14" width="208" height="104" rx="7" class="d-accent" />
+    <text x="562" y="38" text-anchor="middle" class="d-mono-sm d-ink-accent">sink f: fn(A) -&gt; R</text>
+    <text x="562" y="62" text-anchor="middle" class="d-muted">owned environment</text>
+    <text x="562" y="84" text-anchor="middle" class="d-mono-sm d-ink-accent">@copy / affine / linear</text>
+  </svg>
+  <figcaption>Parameter pass modes extend directly to callbacks under <a href="docs/chapter-04.html#ch-4-2"><code>[T-LentAbs]</code></a>, keeping mutable iteration zero-allocation.</figcaption>
+</figure>
 
 <h2 id="calls">Composing effectful closures</h2>
 <p>When a closure performs checked arithmetic or invokes an effect, its arrow type carries the same <code>eff</code> row as a named function. Returning an owned <code>@copy</code> closure lets you assemble reusable transformation pipelines and handle their effects once at the outer boundary:</p>
