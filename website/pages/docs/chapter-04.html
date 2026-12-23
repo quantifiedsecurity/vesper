@@ -53,6 +53,22 @@ fn main() -&gt; i64 {
 <p>If a helper changes a borrowed count from eight to five and then fails, the caller sees five. The <a href="../borrowing.html#access"><code>inout</code></a> parameter gives the helper access to the original storage. If the value is copyable and you need to keep eight on failure, give the helper a temporary copy. Replace the original only after success.</p>
 <p>A helper can let an error escape across that borrow when the required type is the same before and after the call. At every point where an error could escape, the value must be complete and satisfy that type’s conditions. The caller loses earlier assumptions about the changed part, such as “the count is eight.” If the call changes the required type, the helper must keep errors from escaping, for example by <a href="chapter-05.html#ch-5-1">handling it locally</a>.</p>
 <p>On failure, a value handed over with <a href="../ownership.html#consume"><code>sink</code></a> stays consumed. An <a href="#ch-4-4"><code>out</code></a> destination still counts as empty.</p>
+<figure class="diagram">
+  <svg viewBox="0 0 680 144" role="img" aria-label="Two-phase reservation allowing s.push(s.len()) after len releases its read versus rejecting s.extend(in s[..])">
+    <text x="20" y="22" class="d-title">Two-phase method reservation timeline</text>
+    <text x="20" y="56" class="d-mono-sm d-ink-teal">s.push(s.len()) ✓</text>
+    <rect x="180" y="38" width="150" height="28" rx="4" class="d-blue" />
+    <text x="255" y="56" text-anchor="middle" class="d-mono-sm d-ink-blue">1. reserve s · read len()</text>
+    <line x1="330" y1="52" x2="364" y2="52" class="d-line-teal" />
+    <polygon points="364,52 356,48 356,56" class="d-head-teal" />
+    <rect x="366" y="38" width="294" height="28" rx="4" class="d-teal" />
+    <text x="513" y="56" text-anchor="middle" class="d-mono-sm d-ink-teal">2. read ended → activate exclusive push(3)</text>
+    <text x="20" y="106" class="d-mono-sm d-ink-err">s.extend(in s[..]) ✗</text>
+    <rect x="180" y="88" width="480" height="28" rx="4" class="d-err" />
+    <text x="420" y="106" text-anchor="middle" class="d-mono-sm d-ink-err">in s[..] slice stays live during extend reallocation → E0301 conflict</text>
+  </svg>
+  <figcaption>A short read that finishes before mutation activates is safe; a borrowed view held into the mutating body is rejected.</figcaption>
+</figure>
 <p class="exercise">Change the second argument to read the start of the range. Which field would the function then need to read and change through separate borrows?</p>
 <pre data-file="move-start.ves" data-editable data-output="20"><code>copy struct Range {
     start: i64,
@@ -122,6 +138,20 @@ fn main() -&gt; i64 {
 <p>Each input frame can use up to 64 bytes of temporary memory. At the limit of 32 frames, the total fits the <a href="chapter-05.html#ch-5-3">budget</a> of 2,048 bytes. With 33 frames the same calculation gives 2,112 bytes, so the function could no longer guarantee it has enough temporary memory.</p>
 <p>The function splits the <a href="#ch-4-4">empty destination</a> between two workers. One fills the first 64 bytes of the 4,096-byte packet and the other fills the rest. After both workers finish, the function uses the <a href="chapter-03.html#ch-3-4">ghost permission</a> for this device slot exactly once. It records that the packet count <a href="#ch-4-5">increased by one</a> and returns a receipt for the same slot.</p>
 <p>If the second worker starts one byte earlier, both workers can write the last byte of the header. Starting one byte later leaves a gap. The checker verifies both that <a href="#ch-4-3">the writes stay separate</a> and that <a href="#ch-4-4">they fill the entire destination</a>.</p>
+<figure class="diagram">
+  <svg viewBox="0 0 680 134" role="img" aria-label="4096-byte uninitialized DMA packet split at byte 64 between Worker 1 filling 0..64 and Worker 2 filling 64..4096">
+    <text x="20" y="22" class="d-title">out pkt: [u8; 4096] — exact parallel partition ([T-OutSplitSlice])</text>
+    <rect x="20" y="36" width="176" height="48" rx="5" class="d-accent" />
+    <text x="108" y="57" text-anchor="middle" class="d-mono-sm d-ink-accent">Worker 1: out pkt[0..64]</text>
+    <text x="108" y="74" text-anchor="middle" class="d-muted">64-byte header</text>
+    <rect x="200" y="36" width="460" height="48" rx="5" class="d-teal" />
+    <text x="430" y="57" text-anchor="middle" class="d-mono-sm d-ink-teal">Worker 2: out pkt[64..4096]</text>
+    <text x="430" y="74" text-anchor="middle" class="d-muted">4,032-byte payload · 0 overlap · 0 uninitialized gap</text>
+    <text x="198" y="108" text-anchor="middle" class="d-mono-sm d-ink-amber">↑ split boundary = 64</text>
+    <text x="504" y="108" text-anchor="middle" class="d-mono-sm d-ink-teal">join → consume @0 DmaSlotPerm → DmaStagedReceipt</text>
+  </svg>
+  <figcaption>Splitting an <code>out</code> slice lets parallel workers initialize one contiguous packet directly in place before consuming the zero-byte slot permission.</figcaption>
+</figure>
 <p class="exercise">This calculation returns the temporary bytes needed or minus one if they exceed the budget. Try 31 frames, then 33.</p>
 <pre data-file="frame-budget.ves" data-editable data-output="2048"><code>fn main() -&gt; i64 {
     let frames = 32;
