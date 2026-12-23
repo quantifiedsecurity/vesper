@@ -1,0 +1,489 @@
+// The signed and cosigned checkpoint of the vectors: written again byte for
+// byte, accepted under its policy and refused when the policy, the note or
+// the signatures do not match.
+use self::report::{
+    BAD_CHECKPOINT,
+    BAD_POLICY,
+    BAD_SIGNATURE,
+    NO_LOG_SIGNATURE,
+    OK,
+    ORIGIN_MISMATCH,
+    Report,
+    WITNESS_QUORUM,
+    byte,
+    check,
+    code_of,
+    copy_of,
+    digest_of,
+    next_line,
+    same,
+    word,
+};
+use @vesper/loom-tlog::{
+    KeyKind,
+    MemoryLog,
+    Policy,
+    TlogError,
+    add_witness,
+    append,
+    cosign_checkpoint,
+    digest_eq,
+    new_log,
+    new_policy,
+    open_checkpoint,
+    seed_vkey,
+    sign_checkpoint,
+    sign_note,
+};
+use @vesper/loom-tlog::base64::base64_decode;
+
+const ORIGIN: Str = "tlog.example/test";
+const CHECKPOINT_SIZE: u64 = 700;
+const NEWLINE: u8 = 10;
+const SEED_BYTES: u64 = 32;
+const PAST_MAX_OPERATORS: u64 = 65;
+// The first byte of each signer's seed; the others count up from it.
+const LOG_SEED: u8 = 1;
+const WITNESS_SEEDS: u8 = 80;
+const WITNESS_SEED_STEP: u8 = 40;
+const WITNESS_TIME: u64 = 1700000000;
+const DIGIT_0: u8 = 48;
+
+// The keys and the checkpoint note of the vector file.
+struct Signed {
+    log_vkey: ChunkSeq[u8],
+    w0: ChunkSeq[u8],
+    w1: ChunkSeq[u8],
+    w2: ChunkSeq[u8],
+    note: ChunkSeq[u8],
+    root: ChunkSeq[u8],
+}
+
+fn read_signed(in vectors: Slice[u8]) -> Signed {
+    let mut signed = Signed {
+        log_vkey: ChunkSeq::new[u8](),
+        w0: ChunkSeq::new[u8](),
+        w1: ChunkSeq::new[u8](),
+        w2: ChunkSeq::new[u8](),
+        note: ChunkSeq::new[u8](),
+        root: ChunkSeq::new[u8](),
+    };
+    let mut at: u64 = 0;
+    while at < vectors.len() {
+        let line = next_line(in vectors, inout at);
+        let kind = word(in line.as_slice(), 0);
+        if same(in kind.as_slice(), in "vkey".as_bytes()) {
+            let who = word(in line.as_slice(), 1);
+            let value = word(in line.as_slice(), 2);
+            if same(in who.as_slice(), in "log".as_bytes()) {
+                signed.log_vkey = value;
+            } else if same(in who.as_slice(), in "w0".as_bytes()) {
+                signed.w0 = value;
+            } else if same(in who.as_slice(), in "w1".as_bytes()) {
+                signed.w1 = value;
+            } else {
+                signed.w2 = value;
+            }
+        } else if same(in kind.as_slice(), in "note".as_bytes()) {
+            let text = word(in line.as_slice(), 1);
+            let mut note = ChunkSeq::new[u8]();
+            let _ = base64_decode(in text.as_slice(), inout note);
+            signed.note = note;
+        } else if same(in kind.as_slice(), in "root".as_bytes()) {
+            let size = word(in line.as_slice(), 1);
+            if same(in size.as_slice(), in "700".as_bytes()) {
+                signed.root = word(in line.as_slice(), 2);
+            }
+        }
+    }
+    signed
+}
+
+fn seed_of(first: u8) -> ChunkSeq[u8] {
+    let mut seed = ChunkSeq::with_capacity[u8](SEED_BYTES);
+    for i in 0..SEED_BYTES {
+        seed.push(wrapping_u8(widen_u64(first) +% i));
+    }
+    seed
+}
+
+fn witness_name(n: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "witness.example/".as_bytes());
+    name.push(wrapping_u8(widen_u64(b'a') +% n));
+    name
+}
+
+fn witness_seed(n: u64) -> ChunkSeq[u8] {
+    seed_of(wrapping_u8(widen_u64(WITNESS_SEEDS) +% n *% widen_u64(WITNESS_SEED_STEP)))
+}
+
+fn entry(n: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "entry ".as_bytes());
+    push_decimal(inout r#out, n);
+    r#out
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_decimal(inout r#out, value / 10);
+    }
+    r#out.push(DIGIT_0 +% wrapping_u8(value % 10));
+}
+
+fn checkpoint_log() -> MemoryLog eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut log = new_log();
+    for i in 0..CHECKPOINT_SIZE {
+        let data = entry(i);
+        append(inout log, in data.as_slice());
+    }
+    log
+}
+
+fn log_note(in log: MemoryLog) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlogError]] {
+    let seed = seed_of(LOG_SEED);
+    sign_checkpoint(
+        in log,
+        CHECKPOINT_SIZE,
+        in ORIGIN.as_bytes(),
+        in ORIGIN.as_bytes(),
+        in seed.as_slice(),
+    )
+}
+
+fn cosign(inout note: ChunkSeq[u8], n: u64) eff [Ffi[Crypto], Fail[TlogError]] {
+    let name = witness_name(n);
+    let seed = witness_seed(n);
+    cosign_checkpoint(inout note, in name.as_slice(), in seed.as_slice(), WITNESS_TIME +% n);
+}
+
+// The note written here from the same entries and seeds is the recorded one.
+fn writes_the_note(in signed: Signed) -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let log = checkpoint_log();
+        let mut note = log_note(in log);
+        cosign(inout note, 0);
+        cosign(inout note, 1);
+        cosign(inout note, 2);
+        let seed = seed_of(LOG_SEED);
+        let vkey = seed_vkey(in ORIGIN.as_bytes(), KeyKind::Log, in seed.as_slice());
+        same(in note.as_slice(), in signed.note.as_slice())
+            && same(in vkey.as_slice(), in signed.log_vkey.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// The policy of the recorded log: witness `w<n>` in operator group `g<n>`.
+fn policy(in signed: Signed, g0: Str, g1: Str, g2: Str, threshold: u64) -> Policy
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut policy = new_policy(in ORIGIN.as_bytes(), in signed.log_vkey.as_slice(), threshold);
+    add_witness(inout policy, in signed.w0.as_slice(), in g0.as_bytes());
+    add_witness(inout policy, in signed.w1.as_slice(), in g1.as_bytes());
+    add_witness(inout policy, in signed.w2.as_slice(), in g2.as_bytes());
+    policy
+}
+
+fn open_status(in note: Slice[u8], in signed: Signed, threshold: u64) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let p = policy(in signed, "one", "two", "three", threshold);
+        open_checkpoint(in note, in p);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+// Witnesses of one operator group count once.
+fn grouped_status(in signed: Signed, g0: Str, g1: Str, g2: Str, threshold: u64) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let p = policy(in signed, g0, g1, g2, threshold);
+        open_checkpoint(in signed.note.as_slice(), in p);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn opens_with_size_and_root(in signed: Signed) -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let p = policy(in signed, "one", "two", "three", 3);
+        let checkpoint = open_checkpoint(in signed.note.as_slice(), in p);
+        checkpoint.size == CHECKPOINT_SIZE
+            && digest_eq(checkpoint.root, digest_of(in signed.root.as_slice()))
+            && same(in checkpoint.origin.as_slice(), in ORIGIN.as_bytes())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// The note with the byte at `at` replaced.
+fn changed(in note: Slice[u8], at: u64, value: u8) -> ChunkSeq[u8] {
+    let mut r#out = copy_of(in note);
+    let _ = r#out.try_set(at, value);
+    r#out
+}
+
+// Where line `n` of `text` starts.
+fn line_start(in text: Slice[u8], n: u64) -> u64 {
+    let mut at: u64 = 0;
+    for _ in 0..n {
+        let _line = next_line(in text, inout at);
+    }
+    at
+}
+
+// The recorded note without its lines `first..last`.
+fn without_lines(in note: Slice[u8], first: u64, last: u64) -> ChunkSeq[u8] {
+    let from = line_start(in note, first);
+    let to = line_start(in note, last);
+    let mut r#out = copy_of(in note[0..from]);
+    r#out.extend(in note[to..note.len()]);
+    r#out
+}
+
+// The lines of the note: origin, size, root, blank, the log's signature and
+// the three cosignatures.
+const LOG_LINE: u64 = 4;
+const FIRST_WITNESS_LINE: u64 = 5;
+
+fn signature_checks(inout report: Report, in signed: Signed) eff [Ffi[Crypto], Ffi[StdFs]] {
+    let note = signed.note.as_slice();
+    let unsigned = without_lines(in note, LOG_LINE, FIRST_WITNESS_LINE);
+    check(
+        inout report,
+        open_status(in unsigned.as_slice(), in signed, 3) == NO_LOG_SIGNATURE,
+        in "no log signature",
+    );
+    let two = without_lines(in note, FIRST_WITNESS_LINE, FIRST_WITNESS_LINE +% 1);
+    check(
+        inout report,
+        open_status(in two.as_slice(), in signed, 2) == OK,
+        in "two cosignatures of two",
+    );
+    check(
+        inout report,
+        open_status(in two.as_slice(), in signed, 3) == WITNESS_QUORUM,
+        in "two cosignatures of three",
+    );
+    let size_at = line_start(in note, 1);
+    let smaller = changed(in note, size_at, b'6');
+    check(
+        inout report,
+        open_status(in smaller.as_slice(), in signed, 3) == BAD_SIGNATURE,
+        in "changed size",
+    );
+    let origin = changed(in note, 0, b'x');
+    check(
+        inout report,
+        open_status(in origin.as_slice(), in signed, 3) == ORIGIN_MISMATCH,
+        in "changed origin",
+    );
+    // A character inside the base64 of the first cosignature, past its key id.
+    let inside = line_start(in note, FIRST_WITNESS_LINE +% 1) -% 8;
+    let other = if byte(in note, inside) == b'A' {
+        b'B'
+    } else {
+        b'A'
+    };
+    let forged = changed(in note, inside, other);
+    check(
+        inout report,
+        open_status(in forged.as_slice(), in signed, 1) == BAD_SIGNATURE,
+        in "forged cosignature",
+    );
+    check(
+        inout report,
+        grouped_status(in signed, "one", "one", "two", 2) == OK,
+        in "two groups of two",
+    );
+    check(
+        inout report,
+        grouped_status(in signed, "one", "one", "two", 3) == WITNESS_QUORUM,
+        in "two groups of three",
+    );
+    check(
+        inout report,
+        grouped_status(in signed, "one", "one", "one", 2) == WITNESS_QUORUM,
+        in "one group of two",
+    );
+}
+
+fn repeated_line(in signed: Signed) -> u64 eff [Ffi[Crypto]] {
+    let note = signed.note.as_slice();
+    let from = line_start(in note, FIRST_WITNESS_LINE);
+    let to = line_start(in note, FIRST_WITNESS_LINE +% 1);
+    let mut r#out = copy_of(in note[0..to]);
+    r#out.extend(in note[from..to]);
+    open_status(in r#out.as_slice(), in signed, 2)
+}
+
+fn policy_status(in origin: Str, in vkey: Slice[u8], threshold: u64) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        new_policy(in origin.as_bytes(), in vkey, threshold);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn witness_status(in signed: Signed, in first: Slice[u8], in second: Slice[u8], group: Str) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut p = new_policy(in ORIGIN.as_bytes(), in signed.log_vkey.as_slice(), 1);
+        add_witness(inout p, in first, in "one".as_bytes());
+        add_witness(inout p, in second, in group.as_bytes());
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn log_as_witness() -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let seed = seed_of(LOG_SEED);
+        let log_vkey = seed_vkey(in ORIGIN.as_bytes(), KeyKind::Log, in seed.as_slice());
+        let witness = seed_vkey(in ORIGIN.as_bytes(), KeyKind::Witness, in seed.as_slice());
+        let mut p = new_policy(in ORIGIN.as_bytes(), in log_vkey.as_slice(), 1);
+        add_witness(inout p, in witness.as_slice(), in "one".as_bytes());
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn policy_checks(inout report: Report, in signed: Signed) eff [Ffi[Crypto], Ffi[StdFs]] {
+    let log = signed.log_vkey.as_slice();
+    check(inout report, policy_status(in ORIGIN, in log, 1) == OK, in "policy");
+    check(inout report, policy_status(in ORIGIN, in log, 0) == BAD_POLICY, in "no threshold");
+    check(
+        inout report,
+        policy_status(in ORIGIN, in log, PAST_MAX_OPERATORS) == BAD_POLICY,
+        in "threshold past the witnesses a policy holds",
+    );
+    check(inout report, policy_status(in "", in log, 1) == BAD_POLICY, in "empty origin");
+    check(
+        inout report,
+        policy_status(in "a\nb", in log, 1) == BAD_POLICY,
+        in "origin of two lines",
+    );
+    check(
+        inout report,
+        policy_status(in ORIGIN, in signed.w0.as_slice(), 1) == BAD_POLICY,
+        in "witness key as the log key",
+    );
+    let w0 = signed.w0.as_slice();
+    let w1 = signed.w1.as_slice();
+    check(inout report, witness_status(in signed, in w0, in w1, "two") == OK, in "two witnesses");
+    check(
+        inout report,
+        witness_status(in signed, in w0, in w0, "two") == BAD_POLICY,
+        in "witness twice",
+    );
+    check(
+        inout report,
+        witness_status(in signed, in w0, in w1, "") == BAD_POLICY,
+        in "empty group",
+    );
+    check(
+        inout report,
+        witness_status(in signed, in w0, in log, "two") == BAD_POLICY,
+        in "log key as a witness key",
+    );
+    check(inout report, log_as_witness() == BAD_POLICY, in "log's public key as a witness");
+}
+
+// The status of a note of `text` signed by the log, under a policy that asks
+// for no cosignature of this text.
+fn text_status(in signed: Signed, in text: Str) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let seed = seed_of(LOG_SEED);
+        let note = sign_note(in text.as_bytes(), in ORIGIN.as_bytes(), in seed.as_slice());
+        let p = policy(in signed, "one", "two", "three", 1);
+        open_checkpoint(in note.as_slice(), in p);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+// A checkpoint the parser takes reaches the witness count, which it fails here.
+fn text_checks(inout report: Report, in signed: Signed) eff [Ffi[Crypto], Ffi[StdFs]] {
+    check(
+        inout report,
+        text_status(
+            in signed,
+            in "tlog.example/test\n700\nxw5zSZqcGcWQ2YSUvQUOs6ZGvzjJ96OX3OWj/t47JAc=\n",
+        )
+            == WITNESS_QUORUM,
+        in "checkpoint text",
+    );
+    check(
+        inout report,
+        text_status(
+            in signed,
+            in "tlog.example/test\n700\nxw5zSZqcGcWQ2YSUvQUOs6ZGvzjJ96OX3OWj/t47JAc=\nextension\n",
+        )
+            == WITNESS_QUORUM,
+        in "extension line",
+    );
+    check(
+        inout report,
+        text_status(
+            in signed,
+            in "tlog.example/test\n0700\nxw5zSZqcGcWQ2YSUvQUOs6ZGvzjJ96OX3OWj/t47JAc=\n",
+        )
+            == BAD_CHECKPOINT,
+        in "leading zero",
+    );
+    check(
+        inout report,
+        text_status(
+            in signed,
+            in "tlog.example/test\n18446744073709551617\nxw5zSZqcGcWQ2YSUvQUOs6ZGvzjJ96OX3OWj/t47JAc=\n",
+        )
+            == BAD_CHECKPOINT,
+        in "size past 64 bits",
+    );
+    check(
+        inout report,
+        text_status(in signed, in "tlog.example/test\n700\nxw5zSZqcGcWQ2YSUvQUOs6ZGvzg=\n")
+            == BAD_CHECKPOINT,
+        in "short root",
+    );
+    check(
+        inout report,
+        text_status(in signed, in "tlog.example/test\n700\n") == BAD_CHECKPOINT,
+        in "no root",
+    );
+    check(
+        inout report,
+        text_status(
+            in signed,
+            in "tlog.example/test\n700\nxw5zSZqcGcWQ2YSUvQUOs6ZGvzjJ96OX3OWj/t47JAc=\n\nmore\n",
+        )
+            == BAD_CHECKPOINT,
+        in "empty extension line",
+    );
+}
+
+pub fn checkpoint_checks(inout report: Report, in vectors: Slice[u8])
+    eff [Ffi[Crypto], Ffi[StdFs]] {
+    let signed = read_signed(in vectors);
+    check(inout report, writes_the_note(in signed), in "writes the recorded note");
+    check(inout report, opens_with_size_and_root(in signed), in "opens the recorded note");
+    signature_checks(inout report, in signed);
+    check(inout report, repeated_line(in signed) == WITNESS_QUORUM, in "repeated cosignature");
+    policy_checks(inout report, in signed);
+    text_checks(inout report, in signed);
+}

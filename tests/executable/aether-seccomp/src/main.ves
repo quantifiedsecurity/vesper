@@ -58,6 +58,16 @@ use @vesper/aether-seccomp::{
     vmm_started,
     vmm_wait,
 };
+use self::sys::seccomp_threads::{
+    ThreadName,
+    Timespec,
+    exit_now,
+    fork,
+    ppoll,
+    pthread_create,
+    pthread_getname_np,
+    waitpid,
+};
 
 // The rows of the golden, so an emptied one cannot pass.
 const ROWS: u64 = 72;
@@ -324,14 +334,14 @@ fn host_arch() -> SeccompArch eff [Ffi[vmm_sys]] {
     seccomp_host_arch().unwrap_or(SeccompArch::SeccompX86_64)
 }
 
-fn vmm(job: u64) -> u64 eff [Ffi[vmm_sys], Ffi[Threads]] {
+fn vmm(job: u64) -> u64 eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     match vmm_enter(job) {
         Option::Some(work) => {
             if work == Work::ProbeKvm {
                 let kvm = seccomp_probe(SeccompProbe::ProbeIoctl(KVM_RUN));
                 vmm_finish(job, if kvm == NEGATIVE_EBADF { 1 } else { 0 });
             } else if work == Work::Abort {
-                Threads::_exit(RAN_UNFILTERED);
+                exit_now(RAN_UNFILTERED);
             } else if work == Work::CallGetpid {
                 let _ = seccomp_probe(SeccompProbe::ProbeGetpid);
                 vmm_finish(job, 1);
@@ -339,7 +349,7 @@ fn vmm(job: u64) -> u64 eff [Ffi[vmm_sys], Ffi[Threads]] {
                 // `ppoll` on nothing: a wait the profile allows.
                 let mut nothing: u64 = 0;
                 let pause = Timespec { seconds: 0, nanoseconds: SLEEP_NANOSECONDS };
-                let _ = Threads::ppoll(inout nothing, 0, in pause, 0);
+                let _ = ppoll(inout nothing, 0, in pause, 0);
                 vmm_finish(job, 1);
             }
         }
@@ -354,13 +364,13 @@ struct Started {
 }
 
 fn start(label: Str, in program: ChunkSeq[u64], work: u64) -> Result[Started, VmmSpawnError]
-    eff [Ffi[vmm_sys], Ffi[Threads]] {
+    eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     let job = match vmm_job(label, in program.as_slice(), work) {
         Result::Ok(job) => job,
         Result::Err(e) => return Result::Err(e),
     };
     let mut handle: u64 = 0;
-    if Threads::pthread_create(inout handle, 0, vmm, vmm_job_address(in job)) != 0 {
+    if pthread_create(inout handle, 0, vmm, vmm_job_address(in job)) != 0 {
         vmm_job_discard(sink job);
         return Result::Err(VmmSpawnError::VmmSpawnLost);
     }
@@ -395,11 +405,11 @@ fn died(sink started: Started) -> bool eff [Ffi[vmm_sys]] {
 
 // A thread that outlasts a short wait, under its name cut to the kernel's
 // length.
-fn outlasts(sink started: Started) -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
+fn outlasts(sink started: Started) -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     let Started { thread, handle } = started;
     let mut running = thread;
     let mut label = ThreadName { low: 0, high: 0 };
-    let named = Threads::pthread_getname_np(handle, inout label, 16) == 0
+    let named = pthread_getname_np(handle, inout label, 16) == 0
         && label.low == SLEEPER_LOW
         && label.high == SLEEPER_HIGH;
     let alive = vmm_alive(in running) && running.thread_id() != 0;
@@ -419,7 +429,7 @@ fn outlasts(sink started: Started) -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
 const SLEEPER_LOW: u64 = 0x65656c732d6d6d76;
 const SLEEPER_HIGH: u64 = 0x007469772d726570;
 
-fn refused_installs_run_nothing() -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
+fn refused_installs_run_nothing() -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     // A program that does not end in a return: the kernel refuses it.
     let mut unfinished = ChunkSeq::new[u64]();
     unfinished.push(0);
@@ -438,7 +448,7 @@ fn refused_installs_run_nothing() -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
     thread && own
 }
 
-fn threads_run_under_their_profile() -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
+fn threads_run_under_their_profile() -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     let profile = vmm_profile(host_arch(), SeccompAction::ActionKillThread);
     let program = compiled(in profile);
     let allowed = match start("vmm-ok", in program, Work::ProbeKvm) {
@@ -458,11 +468,11 @@ fn threads_run_under_their_profile() -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
 }
 
 // Runs a child and returns its wait status.
-fn child_status(kill_process: bool) -> Option[i32] eff [Ffi[vmm_sys], Ffi[Threads]] {
-    let (child, _) = Threads::fork();
-    if child < 0 {
-        return Option::None;
-    }
+fn child_status(kill_process: bool) -> Option[i32] eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
+    let child = match fork() {
+        Result::Ok(child) => child,
+        Result::Err(_) => return Option::None,
+    };
     if child == 0 {
         if kill_process {
             let profile = vmm_profile(host_arch(), SeccompAction::ActionKillProcess);
@@ -471,30 +481,33 @@ fn child_status(kill_process: bool) -> Option[i32] eff [Ffi[vmm_sys], Ffi[Thread
                 Result::Ok(started) => {
                     let _ = died(sink started);
                 }
-                Result::Err(_) => Threads::_exit(1),
+                Result::Err(_) => exit_now(1),
             }
             // Only reached if the process outlived the denied call.
-            Threads::_exit(2);
+            exit_now(2);
         }
-        Threads::_exit(child_install());
+        exit_now(child_install());
     }
     let mut status: i32 = 0;
-    let (waited, _) = Threads::waitpid(child, inout status, 0);
-    if waited != child {
-        return Option::None;
+    match waitpid(child, inout status, 0) {
+        Result::Ok(waited) => if waited == child {
+            Option::Some(status)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
     }
-    Option::Some(status)
 }
 
 // Whether this kernel lets a process install a filter at all.
-fn can_install() -> bool eff [Ffi[vmm_sys], Ffi[Threads]] {
+fn can_install() -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     match child_status(false) {
         Option::Some(status) => status != 2 << EXIT_SHIFT,
         Option::None => false,
     }
 }
 
-fn live() -> u64 eff [Ffi[vmm_sys], Ffi[Threads]] {
+fn live() -> u64 eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     if !can_install() {
         return 0;
     }
@@ -523,7 +536,7 @@ fn live() -> u64 eff [Ffi[vmm_sys], Ffi[Threads]] {
     0
 }
 
-pub fn main() -> u64 eff [Ffi[vmm_sys], Ffi[Threads]] {
+pub fn main() -> u64 eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     if !replay_all() {
         return 1;
     }

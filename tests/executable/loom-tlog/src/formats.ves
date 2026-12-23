@@ -1,0 +1,353 @@
+// Base64, verifier keys, the signed note of Go's note package documentation
+// and the Certificate Transparency test tree.
+use self::report::{
+    BAD_NOTE,
+    BAD_VERIFIER_KEY,
+    OK,
+    OUT_OF_RANGE,
+    Report,
+    check,
+    code_of,
+    copy_of,
+    digest_of,
+    same,
+    unhex,
+};
+use @vesper/crypto::{CryptoError, ed25519_public, ed25519_sign, ed25519_verify};
+use @vesper/loom-tlog::{
+    KeyKind,
+    TlogError,
+    append,
+    digest_eq,
+    format_vkey,
+    log_entry_bundle,
+    log_root,
+    log_tile,
+    new_log,
+    parse_vkey,
+    tile_of,
+};
+use @vesper/loom-tlog::base64::{base64_decode, base64_encode};
+use @vesper/loom-tlog::note::{note_signatures, note_text_length};
+
+const GO_VKEY: Str = "PeterNeumann+c74f20a3+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW";
+// The key type byte and the 32-byte seed of that key.
+const GO_SIGNER_KEY: Str = "AYEKFALVFGyNhPJEMzD1QIDr+Y7hfZx09iUvxdXHKDFz";
+const GO_NOTE: Str = "If you think cryptography is the answer to your problem,\nthen you don't know what your problem is.\n\n— PeterNeumann x08go/ZJkuBS9UG/SffcvIAQxVBtiFupLLr8pAcElZInNIuGUgYN1FFYC2pZSNXgKvqfqdngotpRZb6KE6RyyBwJnAM=\n";
+const SEED_BYTES: u64 = 32;
+const SIGNATURE_BYTES: u64 = 64;
+// An entry longer than its two-byte length holds.
+const OVERLONG_ENTRY: u64 = 65536;
+
+fn encodes(in plain: Str, in encoded: Str) -> bool {
+    let mut r#out = ChunkSeq::new[u8]();
+    base64_encode(in plain.as_bytes(), inout r#out);
+    let mut back = ChunkSeq::new[u8]();
+    let ok = base64_decode(in encoded.as_bytes(), inout back);
+    ok
+        && same(in r#out.as_slice(), in encoded.as_bytes())
+        && same(in back.as_slice(), in plain.as_bytes())
+}
+
+fn refuses(in text: Str) -> bool {
+    let mut r#out = ChunkSeq::new[u8]();
+    !base64_decode(in text.as_bytes(), inout r#out)
+}
+
+fn base64_checks(inout report: Report) eff [Ffi[StdFs]] {
+    check(inout report, encodes(in "", in ""), in "base64 empty");
+    check(inout report, encodes(in "f", in "Zg=="), in "base64 one byte");
+    check(inout report, encodes(in "fo", in "Zm8="), in "base64 two bytes");
+    check(inout report, encodes(in "foo", in "Zm9v"), in "base64 three bytes");
+    check(inout report, encodes(in "foobar", in "Zm9vYmFy"), in "base64 six bytes");
+    check(inout report, refuses(in "Zg="), in "base64 short");
+    check(inout report, refuses(in "Zh=="), in "base64 one spare bit");
+    check(inout report, refuses(in "Zm9="), in "base64 two spare bits");
+    check(inout report, refuses(in "Z==="), in "base64 three pads");
+    check(inout report, refuses(in "Zg==Zm9v"), in "base64 pad inside");
+    check(inout report, refuses(in "Zm=v"), in "base64 digit after pad");
+    check(inout report, refuses(in "Zm9 "), in "base64 space");
+}
+
+fn vkey_status(in text: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        parse_vkey(in text);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+// The vkey parsed and written again.
+fn vkey_round_trip(in text: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let key = parse_vkey(in text);
+        let written = format_vkey(in key.name.as_slice(), key.kind, in key.public.as_slice());
+        same(in written.as_slice(), in text)
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn go_note_verifies() -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let note = GO_NOTE.as_bytes();
+        let key = parse_vkey(in GO_VKEY.as_bytes());
+        let length = note_text_length(in note);
+        let lines = note_signatures(in note, length);
+        match lines.try_get(0) {
+            Option::Some(line) =>
+                lines.len() == 1
+                    && line.id == key.id
+                    && line.signature.len() == SIGNATURE_BYTES
+                    && ed25519_verify(
+                        in key.public.as_slice(),
+                        in note[0..length],
+                        in line.signature.as_slice(),
+                    ),
+            Option::None => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Signing the note's text with the documented key gives its signature.
+fn go_note_signs() -> bool eff [Ffi[Crypto]] {
+    let mut key = ChunkSeq::new[u8]();
+    if !base64_decode(in GO_SIGNER_KEY.as_bytes(), inout key) || key.len() != SEED_BYTES +% 1 {
+        return false;
+    }
+    let mut seed = ChunkSeq::new[u8]();
+    let bytes = key.as_slice();
+    seed.extend(in bytes[1..bytes.len()]);
+    let mut signature = ChunkSeq::with_capacity[u8](SIGNATURE_BYTES);
+    signature.resize(SIGNATURE_BYTES, 0);
+    let signed = handle Fail[CryptoError] in {
+        ed25519_sign(
+            in seed.as_slice(),
+            in text_of_go_note().as_slice(),
+            inout signature.as_slice_mut(),
+        );
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    let mut expected = ChunkSeq::new[u8]();
+    handle Fail[TlogError] in {
+        let note = GO_NOTE.as_bytes();
+        let lines = note_signatures(in note, note_text_length(in note));
+        if let Option::Some(line) = lines.try_get(0) {
+            expected.extend(in line.signature.as_slice());
+        }
+    } with {
+        return _ => {},
+        raise(_, _) => {},
+    };
+    signed && same(in signature.as_slice(), in expected.as_slice())
+}
+
+fn text_of_go_note() -> ChunkSeq[u8] {
+    let note = GO_NOTE.as_bytes();
+    let length = handle Fail[TlogError] in {
+        note_text_length(in note)
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    };
+    copy_of(in note[0..length])
+}
+
+fn note_status(in note: Str) -> u64 {
+    handle Fail[TlogError] in {
+        let bytes = note.as_bytes();
+        note_signatures(in bytes, note_text_length(in bytes));
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn note_checks(inout report: Report) eff [Ffi[Crypto], Ffi[StdFs]] {
+    check(inout report, go_note_verifies(), in "Go note verifies");
+    check(inout report, go_note_signs(), in "Go note signature");
+    check(inout report, vkey_round_trip(in GO_VKEY.as_bytes()), in "vkey round trip");
+    let wrong_id = "PeterNeumann+c74f20a4+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW";
+    check(
+        inout report,
+        vkey_status(in wrong_id.as_bytes()) == BAD_VERIFIER_KEY,
+        in "vkey with another id",
+    );
+    let other_name = "PeterNeumanm+c74f20a3+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW";
+    check(
+        inout report,
+        vkey_status(in other_name.as_bytes()) == BAD_VERIFIER_KEY,
+        in "vkey with another name",
+    );
+    check(
+        inout report,
+        vkey_status(in "PeterNeumann+c74f20a3".as_bytes()) == BAD_VERIFIER_KEY,
+        in "vkey without a key",
+    );
+    check(inout report, note_status(in "text\n\n") == BAD_NOTE, in "note without signatures");
+    check(
+        inout report,
+        note_status(in "text\n— a AAAAAAAA\n") == BAD_NOTE,
+        in "note without a blank line",
+    );
+    check(
+        inout report,
+        note_status(in "text\n\n— a AAAAAAAA") == BAD_NOTE,
+        in "note without a last newline",
+    );
+    check(
+        inout report,
+        note_status(in "te\rxt\n\n— a AAAAAAAA\n") == BAD_NOTE,
+        in "note with a control byte",
+    );
+    check(
+        inout report,
+        note_status(in "text\n\n- a AAAAAAAA\n") == BAD_NOTE,
+        in "note line without a dash",
+    );
+    check(inout report, note_status(in "text\n\n— a AAAA\n") == BAD_NOTE, in "note line too short");
+    check(
+        inout report,
+        note_status(in "text\n\n— AAAAAAAA\n") == BAD_NOTE,
+        in "note line without a name",
+    );
+    check(
+        inout report,
+        note_status(in "text\n\n— a AAAAAAAA\n") == OK,
+        in "note with an unread signature",
+    );
+}
+
+fn leaf_of(in hex: Str) -> ChunkSeq[u8] {
+    unhex(in hex.as_bytes())
+}
+
+// The leaves and roots of the Certificate Transparency reference test tree.
+fn reference_tree() -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut log = new_log();
+        append(inout log, in leaf_of(in "").as_slice());
+        append(inout log, in leaf_of(in "00").as_slice());
+        append(inout log, in leaf_of(in "10").as_slice());
+        append(inout log, in leaf_of(in "2021").as_slice());
+        append(inout log, in leaf_of(in "3031").as_slice());
+        append(inout log, in leaf_of(in "40414243").as_slice());
+        append(inout log, in leaf_of(in "5051525354555657").as_slice());
+        append(inout log, in leaf_of(in "606162636465666768696a6b6c6d6e6f").as_slice());
+        root_is(in log, 0, in "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            && root_is(
+                in log,
+                1,
+                in "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+            )
+            && root_is(
+                in log,
+                2,
+                in "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+            )
+            && root_is(
+                in log,
+                3,
+                in "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+            )
+            && root_is(
+                in log,
+                4,
+                in "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+            )
+            && root_is(
+                in log,
+                5,
+                in "4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+            )
+            && root_is(
+                in log,
+                6,
+                in "76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+            )
+            && root_is(
+                in log,
+                7,
+                in "ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c",
+            )
+            && root_is(
+                in log,
+                8,
+                in "5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+            )
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn root_is(in log: @vesper/loom-tlog::MemoryLog, size: u64, in hex: Str) -> bool
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    digest_eq(log_root(in log, size), digest_of(in hex.as_bytes()))
+}
+
+fn append_status(length: u64) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut entry = ChunkSeq::new[u8]();
+        entry.resize(length, 0);
+        let mut log = new_log();
+        append(inout log, in entry.as_slice());
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+// Two entries as a bundle, and the tiles a short log does not have.
+fn bundle_and_missing() -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut log = new_log();
+        append(inout log, in "ab".as_bytes());
+        append(inout log, in "c".as_bytes());
+        let bundle = log_entry_bundle(in log, 0, 2);
+        let expected = unhex(in "00026162000163".as_bytes());
+        let id = tile_of(2, 0, 0);
+        let tile = log_tile(in log, id);
+        same(in bundle.as_slice(), in expected.as_slice())
+            && id.width == 2
+            && tile.len() == 64
+            && tile_of(2, 1, 0).width == 0
+            && tile_of(2, 0, 1).width == 0
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn wide_tile_status() -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut log = new_log();
+        append(inout log, in "ab".as_bytes());
+        log_tile(in log, tile_of(2, 0, 0));
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+pub fn format_checks(inout report: Report) eff [Ffi[Crypto], Ffi[StdFs]] {
+    base64_checks(inout report);
+    note_checks(inout report);
+    check(inout report, reference_tree(), in "reference tree roots");
+    check(inout report, append_status(OVERLONG_ENTRY) == OUT_OF_RANGE, in "overlong entry");
+    check(inout report, append_status(OVERLONG_ENTRY -% 1) == OK, in "longest entry");
+    check(inout report, bundle_and_missing(), in "entry bundle and tile widths");
+    check(inout report, wide_tile_status() == OUT_OF_RANGE, in "tile past the log");
+}

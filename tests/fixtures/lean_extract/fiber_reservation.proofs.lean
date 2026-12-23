@@ -1,9 +1,11 @@
 namespace VesperProofs.FirstFrame.Reservation
 
 /-! The reservation a fiber's stack takes, read from `stack_plan` and
-`reserve_stack` of @vesper/fiber-abi and from `guard_bytes` and `reserve` of
-@vesper/fiber-stack on Linux and macOS. From low to high it holds the context's
-page, a guard page and the stack; the context is at the start of the mapping. -/
+`reserve_stack` of @vesper/fiber-abi and from `guard_bytes`, `reserve` and the
+two helpers that pair a call's answer with its error code, `address_outcome` and
+`int_outcome`, of @vesper/fiber-stack on Linux and macOS. From low to high it
+holds the context's page, a guard page and the stack; the context is at the
+start of the mapping. -/
 
 structure Plan where
   total : Nat
@@ -23,7 +25,7 @@ def layout (size page : Nat) : Option Plan := do
   return ⟨page + page + len, len⟩
 
 def extract (src : List (List String)) : Option (Nat → Nat → Option Plan) := do
-  let [plan, reserveStack, guardBytes, reserve] := src | none
+  let [plan, reserveStack, guardBytes, reserve, addressOutcome, intOutcome] := src | none
   guard (plan ==
     ["fn", "stack_plan(stack_bytes:", "u64,", "page:", "u64)", "->", "Result[Stack,", "u64]",
      "{", "if", "page", "<", "CONTEXT_BYTES", "||", "page", ">", "MAX_BYTES", "||", "(page", "&",
@@ -47,18 +49,24 @@ def extract (src : List (List String)) : Option (Nat → Nat → Option Plan) :=
   guard (reserve ==
     ["pub", "fn", "reserve(at:", "u64,", "map_len:", "u64,", "page:", "u64,", "len:", "u64)",
      "->", "(u64,", "u64)", "eff", "[Ffi[FiberSys]]", "{", "let", "exact", "=", "if", "at", "==",
-     "0", "{", "0i32", "}", "else", "{", "FiberSys::MAP_EXACT_FLAG", "};", "let", "(map,",
-     "errno)", "=", "FiberSys::mmap(", "at,", "map_len,", "FiberSys::PROT_NONE,",
-     "FiberSys::MAP_STACK_FLAGS", "|", "exact,", "FiberSys::NO_FD,", "0,", ");", "if", "map",
-     "==", "FiberSys::MAP_FAILED", "{", "let", "failure", "=", "if", "widen_u64(errno)", "==",
-     "FiberSys::EEXIST", "{", "ADDRESS_IN_USE", "}", "else", "{", "NO_MEMORY", "};", "return",
-     "(0,", "failure);", "}", "if", "at", "!=", "0", "&&", "map", "!=", "at", "{",
+     "0", "{", "0i32", "}", "else", "{", "MAP_EXACT_FLAG", "};", "let", "(map,", "errno)", "=",
+     "address_outcome(mmap(", "at,", "map_len,", "PROT_NONE,", "MAP_STACK_FLAGS", "|", "exact,",
+     "NO_FD,", "0,", "));", "if", "map", "==", "MAP_FAILED", "{", "let", "failure", "=", "if",
+     "widen_u64(errno)", "==", "EEXIST", "{", "ADDRESS_IN_USE", "}", "else", "{", "NO_MEMORY",
+     "};", "return", "(0,", "failure);", "}", "if", "at", "!=", "0", "&&", "map", "!=", "at", "{",
      "release(map,", "map_len);", "return", "(0,", "ADDRESS_IN_USE);", "}", "let",
-     "(context_page,", "_)", "=", "FiberSys::mprotect(map,", "page,",
-     "FiberSys::PROT_READ_WRITE);", "let", "(usable,", "_)", "=", "FiberSys::mprotect(map", "+%",
-     "map_len", "-%", "len,", "len,", "FiberSys::PROT_READ_WRITE);", "if", "context_page", "!=",
-     "0", "||", "usable", "!=", "0", "{", "release(map,", "map_len);", "return", "(0,",
-     "NO_MEMORY);", "}", "(map,", "RESERVED)"])
+     "(context_page,", "_)", "=", "int_outcome(mprotect(map,", "page,", "PROT_READ_WRITE));",
+     "let", "(usable,", "_)", "=", "int_outcome(mprotect(map", "+%", "map_len", "-%", "len,",
+     "len,", "PROT_READ_WRITE));", "if", "context_page", "!=", "0", "||", "usable", "!=", "0",
+     "{", "release(map,", "map_len);", "return", "(0,", "NO_MEMORY);", "}", "(map,", "RESERVED)"])
+  guard (addressOutcome ==
+    ["fn", "address_outcome(outcome:", "Result[u64,", "OsError])", "->", "(u64,", "u32)", "{",
+     "match", "outcome", "{", "Result::Ok(value)", "=>", "(value,", "0),", "Result::Err(failure)",
+     "=>", "(MAP_FAILED,", "wrapping_u32(widen_i64(failure.code))),", "}"])
+  guard (intOutcome ==
+    ["fn", "int_outcome(outcome:", "Result[i32,", "OsError])", "->", "(i32,", "u32)", "{",
+     "match", "outcome", "{", "Result::Ok(value)", "=>", "(value,", "0),", "Result::Err(failure)",
+     "=>", "(-1,", "wrapping_u32(widen_i64(failure.code))),", "}"])
   return layout
 
 theorem decoded : extract stack_source = some layout := by

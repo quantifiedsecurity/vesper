@@ -38,7 +38,8 @@ writes when built natively and as a component.
 
 Some checks state their own expectations instead of replaying an answer: `src/package_lint.ves`
 writes small packages in the scratch directory and reads the report of `vesper lint --json` on
-them and on two files of the repository's packages.
+them and on two files of the repository's packages. `src/package_check.ves` writes small packages
+that hold a generator and reads what `vesper check` answers for them.
 
 ## Native objects
 

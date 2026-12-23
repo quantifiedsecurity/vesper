@@ -1,0 +1,103 @@
+// Answers the requests of one function `u8 -> bool` the way `vesper tool-facts fuzz-serve` does,
+// then exits without answering. Of `--fuel N`, the last argument, it answers N - 1 evaluations
+// first: each one fails a `vesper fuzz` run, or refutes the contract of a source whose
+// name says `refute`.
+use @vesper-std/bytes::ascii::{DIGIT_ZERO, NEWLINE};
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/num::DECIMAL_BASE;
+use @vesper-std/process::{read_wait, stdin_handle};
+use @vesper/tool-kit::{EXIT_FAILED, EXIT_OK, print};
+
+const WAIT_FOREVER: i64 = -1;
+const REFUTE_MARK: Str = "refute";
+const TARGET_REQUEST: Str = "\"op\":\"target\"";
+const TAIL_REQUEST: Str = "\"op\":\"tail\"";
+const EVAL_REQUEST: Str = "\"op\":\"eval\"";
+const READY: Str = "{\"ready\":true}\n";
+const TARGET: Str = "{\"carriers\":[\"u8\"],\"result\":\"bool\",\"effectful\":false}\n";
+const TAIL: Str = "{\"tail\":\"-> bool\"}\n";
+const FAILURE: Str = "{\"err\":\"boom\"}\n";
+const REFUTATION: Str = "{\"ok\":\"false\",\"bool\":false}\n";
+
+fn last_argument() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(arg_count() -% 1) {
+        Option::Some(a) => a,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn number(in digits: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..digits.len() {
+        let digit = digits.try_get(i).unwrap_or(DIGIT_ZERO);
+        value = value *% DECIMAL_BASE +% widen_u64(digit -% DIGIT_ZERO);
+    }
+    value
+}
+
+fn refuting() -> bool eff [Ffi[StdEnv]] {
+    for i in 1..arg_count() {
+        if let Option::Some(a) = arg_bytes(i) {
+            if find(in a.as_slice(), in REFUTE_MARK.as_bytes()) != Option::None {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The next request line in `line`; false at the end of the requests.
+fn request(inout line: ChunkSeq[u8]) -> bool eff [Ffi[StdProcess]] {
+    let input = stdin_handle();
+    line.clear();
+    loop {
+        let at = line.len();
+        line.resize(at +% 1, 0);
+        match read_wait(input, inout line[at..line.len()], WAIT_FOREVER) {
+            Result::Ok(n) => {
+                if n <= 0 {
+                    return false;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+        if line.try_get(at) == Option::Some(NEWLINE) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has(in line: Slice[u8], in mark: Str) -> bool {
+    find(in line, in mark.as_bytes()) != Option::None
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let digits = last_argument();
+    let mut left = number(in digits.as_slice()) -% 1;
+    let evaluation = if refuting() { REFUTATION } else { FAILURE };
+    if !print(in READY.as_bytes()) {
+        return EXIT_FAILED;
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    loop {
+        if !request(inout line) {
+            return EXIT_OK;
+        }
+        let answer = if has(in line.as_slice(), in TARGET_REQUEST) {
+            TARGET
+        } else if has(in line.as_slice(), in TAIL_REQUEST) {
+            TAIL
+        } else if has(in line.as_slice(), in EVAL_REQUEST) && left > 0 {
+            left = left -% 1;
+            evaluation
+        } else {
+            return EXIT_OK;
+        };
+        if !print(in answer.as_bytes()) {
+            return EXIT_FAILED;
+        }
+    }
+    EXIT_OK
+}

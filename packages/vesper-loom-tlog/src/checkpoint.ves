@@ -1,0 +1,380 @@
+// Checkpoints (C2SP tlog-checkpoint), the keys that must sign them, and the
+// proofs checked against them.
+use self::base64::base64_decode;
+use @vesper-std/sugar::ensure;
+use @vesper/crypto::{CryptoError, ed25519_verify};
+use @vesper/loom-quorum::{
+    MAX_LABEL_LEN,
+    MAX_OPERATORS,
+    QuorumDecision,
+    QuorumRegistry,
+    ReceiptOutcome,
+    RegisterResult,
+    evaluate_quorum,
+    new_registry,
+    register_operator,
+    submit_receipt,
+};
+use self::digest::{Digest, digest_from, leaf_hash};
+use self::errors::TlogError;
+use self::merkle::{check_consistency, check_inclusion};
+use self::note::{
+    KeyKind,
+    NoteSignature,
+    PUBLIC_KEY_BYTES,
+    SIGNATURE_BYTES,
+    VerifierKey,
+    note_signatures,
+    note_text_length,
+    parse_vkey,
+};
+use self::tiles::{MAX_TREE_SIZE, TileSet, consistency_ranges, inclusion_ranges, proof_of};
+
+const NEWLINE: u8 = 10;
+const PLUS: u8 = 43;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DECIMAL: u64 = 10;
+const DELETE: u8 = 127;
+const SPACE: u8 = 32;
+// The hex digits of a key id in a verifier key.
+const KEY_ID_DIGITS: u64 = 8;
+const TIME_BYTES: u64 = 8;
+// The lines every checkpoint has: origin, size and root.
+const COSIGNATURE_HEADER: Str = "cosignature/v1\ntime ";
+// The receipts one checkpoint gives the quorum all name this derivation and
+// the digest of its root line.
+const QUORUM_SUBJECT: Str = "tlog checkpoint";
+
+// A witness: its key, `<name>+<id>` for the quorum, and who runs it.
+struct Witness {
+    key: VerifierKey,
+    label: ChunkSeq[u8],
+    group: ChunkSeq[u8],
+}
+
+// What a checkpoint must carry to be accepted.
+pub struct Policy {
+    origin: ChunkSeq[u8],
+    log: VerifierKey,
+    witnesses: ChunkSeq[Witness],
+    threshold: u64,
+}
+
+// An accepted checkpoint: the log, its number of entries and its root.
+pub struct Checkpoint {
+    pub origin: ChunkSeq[u8],
+    pub size: u64,
+    pub root: Digest,
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn copy_of(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in s);
+    r#out
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte(in a, i) != byte(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_origin(in origin: Slice[u8]) -> bool {
+    if origin.is_empty() {
+        return false;
+    }
+    for i in 0..origin.len() {
+        let c = byte(in origin, i);
+        if c < SPACE || c == DELETE {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_log_key(kind: KeyKind) -> bool {
+    match kind {
+        KeyKind::Log => true,
+        KeyKind::Witness => false,
+    }
+}
+
+// A policy for the log whose checkpoints begin with `origin` and are signed by
+// `log_vkey`, asking cosignatures of `threshold` operator groups.
+pub fn new_policy(in origin: Slice[u8], in log_vkey: Slice[u8], threshold: u64) -> Policy
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let log = parse_vkey(in log_vkey);
+    ensure is_log_key(log.kind)
+        && valid_origin(in origin)
+        && threshold > 0
+        && threshold <= MAX_OPERATORS else TlogError::BadPolicy;
+    Policy { origin: copy_of(in origin), log, witnesses: ChunkSeq::new[Witness](), threshold }
+}
+
+// Whether `public` already signs for the log or for a witness of `policy`.
+fn key_taken(in policy: Policy, in public: Slice[u8]) -> bool {
+    if same(in public, in policy.log.public.as_slice()) {
+        return true;
+    }
+    for i in 0..policy.witnesses.len() {
+        if let Option::Some(other) = policy.witnesses.try_get(i) {
+            if same(in public, in other.key.public.as_slice()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds a witness run by `operator_group`. A public key serves once: not as two
+// witnesses, and not as both the log and a witness.
+pub fn add_witness(inout policy: Policy, in vkey: Slice[u8], in operator_group: Slice[u8])
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let key = parse_vkey(in vkey);
+    if is_log_key(key.kind)
+        || operator_group.is_empty()
+        || operator_group.len() > MAX_LABEL_LEN
+        || policy.witnesses.len() >= MAX_OPERATORS
+        || key_taken(in policy, in key.public.as_slice())
+    {
+        Fail::raise(TlogError::BadPolicy);
+    }
+    match String::from_utf8(in operator_group) {
+        Option::Some(_) => {},
+        Option::None => Fail::raise(TlogError::BadPolicy),
+    }
+    let label = copy_of(in vkey[0..key.name.len() +% 1 +% KEY_ID_DIGITS]);
+    let group = copy_of(in operator_group);
+    policy.witnesses.push(Witness { key, label, group });
+}
+
+fn text_of(in bytes: Slice[u8]) -> String eff [Fail[TlogError]] {
+    match String::from_utf8(in bytes) {
+        Option::Some(s) => s,
+        Option::None => Fail::raise(TlogError::BadPolicy),
+    }
+}
+
+// Where the line that starts at `from` ends; `text.len()` without a newline.
+fn line_end(in text: Slice[u8], from: u64) -> u64 {
+    let mut i = from;
+    while i < text.len() && byte(in text, i) != NEWLINE {
+        i = i +% 1;
+    }
+    i
+}
+
+// A tree size: ASCII decimal without a leading zero.
+fn parse_size(in digits: Slice[u8]) -> u64 eff [Fail[TlogError]] {
+    if digits.is_empty() || (digits.len() > 1 && byte(in digits, 0) == DIGIT_0) {
+        Fail::raise(TlogError::BadCheckpoint);
+    }
+    let mut value: u64 = 0;
+    for i in 0..digits.len() {
+        let c = byte(in digits, i);
+        if c < DIGIT_0 || c > DIGIT_9 || value > MAX_TREE_SIZE / DECIMAL {
+            Fail::raise(TlogError::BadCheckpoint);
+        }
+        value = value *% DECIMAL +% widen_u64(c -% DIGIT_0);
+    }
+    if value > MAX_TREE_SIZE {
+        Fail::raise(TlogError::BadCheckpoint);
+    }
+    value
+}
+
+// Reads the text of a note as a checkpoint: origin, size and base64 root, each
+// on a line, then any non-empty extension lines. It checks no signature.
+fn parse_checkpoint(in text: Slice[u8]) -> Checkpoint eff [Fail[TlogError]] {
+    let origin_end = line_end(in text, 0);
+    let size_start = origin_end +% 1;
+    if origin_end == 0 || size_start >= text.len() {
+        Fail::raise(TlogError::BadCheckpoint);
+    }
+    let size_end = line_end(in text, size_start);
+    let root_start = size_end +% 1;
+    if root_start >= text.len() {
+        Fail::raise(TlogError::BadCheckpoint);
+    }
+    let root_end = line_end(in text, root_start);
+    if root_end >= text.len() {
+        Fail::raise(TlogError::BadCheckpoint);
+    }
+    let size = parse_size(in text[size_start..size_end]);
+    let mut bytes = ChunkSeq::new[u8]();
+    ensure base64_decode(in text[root_start..root_end], inout bytes) else TlogError::BadCheckpoint;
+    let root = match digest_from(in bytes.as_slice()) {
+        Option::Some(d) => d,
+        Option::None => Fail::raise(TlogError::BadCheckpoint),
+    };
+    let mut at = root_end +% 1;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        if end == at {
+            Fail::raise(TlogError::BadCheckpoint);
+        }
+        at = end +% 1;
+    }
+    Checkpoint { origin: copy_of(in text[0..origin_end]), size, root }
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout r#out, value / DECIMAL);
+    }
+    r#out.push(DIGIT_0 +% wrapping_u8(value % DECIMAL));
+}
+
+// What a `cosignature/v1` witness signs at `time`, in Unix seconds, for the
+// checkpoint whose note text is `text`.
+pub fn cosignature_message(time: u64, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in COSIGNATURE_HEADER.as_bytes());
+    push_decimal(inout message, time);
+    message.push(NEWLINE);
+    message.extend(in text);
+    message
+}
+
+fn verified(in public: Slice[u8], in message: Slice[u8], in signature: Slice[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    public.len() == PUBLIC_KEY_BYTES && ed25519_verify(in public, in message, in signature)
+}
+
+fn names_key(in note: Slice[u8], in line: NoteSignature, in key: VerifierKey) -> bool {
+    line.id == key.id && same(in note[line.name_start..line.name_end], in key.name.as_slice())
+}
+
+// A registry of the witnesses of `policy`, in which each operator group counts
+// once.
+fn witness_registry(in policy: Policy) -> QuorumRegistry eff [Fail[TlogError]] {
+    let mut registry = new_registry();
+    for i in 0..policy.witnesses.len() {
+        if let Option::Some(witness) = policy.witnesses.try_get(i) {
+            let label = text_of(in witness.label.as_slice());
+            let group = text_of(in witness.group.as_slice());
+            match register_operator(inout registry, in label, in label, in group) {
+                RegisterResult::Ok => {},
+                RegisterResult::Err(_) => Fail::raise(TlogError::BadPolicy),
+            }
+        }
+    }
+    registry
+}
+
+// Accepts a checkpoint note: its origin is the policy's, the log's key signed
+// it, and witnesses of at least `threshold` operator groups cosigned it. A
+// signature line of an unknown key is ignored; a wrong signature of a known key
+// refuses the whole note.
+pub fn open_checkpoint(in note: Slice[u8], in policy: Policy) -> Checkpoint
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let length = note_text_length(in note);
+    let text = note[0..length];
+    let lines = note_signatures(in note, length);
+    let checkpoint = parse_checkpoint(in text);
+    ensure same(
+        in checkpoint.origin.as_slice(),
+        in policy.origin.as_slice(),
+    ) else TlogError::OriginMismatch;
+    let mut registry = witness_registry(in policy);
+    let subject = text_of(in text);
+    let mut signed_by_log = false;
+    for i in 0..lines.len() {
+        if let Option::Some(line) = lines.try_get(i) {
+            if names_key(in note, in line, in policy.log) {
+                if line.signature.len() != SIGNATURE_BYTES
+                    || !verified(
+                        in policy.log.public.as_slice(),
+                        in text,
+                        in line.signature.as_slice(),
+                    )
+                {
+                    Fail::raise(TlogError::BadSignature);
+                }
+                signed_by_log = true;
+            }
+            for w in 0..policy.witnesses.len() {
+                if let Option::Some(witness) = policy.witnesses.try_get(w) {
+                    if names_key(in note, in line, in witness.key) {
+                        if line.signature.len() != TIME_BYTES +% SIGNATURE_BYTES {
+                            Fail::raise(TlogError::BadSignature);
+                        }
+                        let time = line.signature.as_slice().try_read_u64_be(0).unwrap_or(0);
+                        let message = cosignature_message(time, in text);
+                        let payload = line.signature.as_slice();
+                        let skip = TIME_BYTES;
+                        ensure verified(
+                            in witness.key.public.as_slice(),
+                            in message.as_slice(),
+                            in payload[skip..payload.len()],
+                        ) else TlogError::BadSignature;
+                        let label = text_of(in witness.label.as_slice());
+                        match submit_receipt(
+                            inout registry,
+                            in QUORUM_SUBJECT,
+                            in label,
+                            in label,
+                            in QUORUM_SUBJECT,
+                            time,
+                        ) {
+                            ReceiptOutcome::Accepted => {},
+                            ReceiptOutcome::DuplicateIgnored => {},
+                            _ => Fail::raise(TlogError::WitnessQuorum),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ensure signed_by_log else TlogError::NoLogSignature;
+    match evaluate_quorum(in registry, in QUORUM_SUBJECT, policy.threshold) {
+        QuorumDecision::Reached { .. } => {},
+        _ => Fail::raise(TlogError::WitnessQuorum),
+    }
+    checkpoint
+}
+
+// Raises unless the entry `leaf` is number `index` of the tree of
+// `checkpoint`. `tiles` holds what `inclusion_tiles(index, checkpoint.size)`
+// names.
+pub fn verify_inclusion(
+    in checkpoint: Checkpoint,
+    index: u64,
+    in leaf: Slice[u8],
+    in tiles: TileSet,
+) eff [Ffi[Crypto], Fail[TlogError]] {
+    let ranges = inclusion_ranges(index, checkpoint.size);
+    let proof = proof_of(in tiles, in ranges.as_slice());
+    check_inclusion(
+        index,
+        checkpoint.size,
+        leaf_hash(in leaf),
+        in proof.as_slice(),
+        checkpoint.root,
+    );
+}
+
+// Raises unless the tree of `checkpoint` extends the tree of `old_size`
+// entries and root `old_root`, the last one the caller trusted. `tiles` holds
+// what `consistency_tiles(old_size, checkpoint.size)` names.
+pub fn verify_consistency(
+    old_size: u64,
+    old_root: Digest,
+    in checkpoint: Checkpoint,
+    in tiles: TileSet,
+) eff [Ffi[Crypto], Fail[TlogError]] {
+    let ranges = consistency_ranges(old_size, checkpoint.size);
+    let proof = proof_of(in tiles, in ranges.as_slice());
+    check_consistency(old_size, checkpoint.size, old_root, checkpoint.root, in proof.as_slice());
+}

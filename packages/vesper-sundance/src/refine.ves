@@ -74,7 +74,9 @@ pub const WHY_QUALIFIER_LIMIT: u64 = 5;
 // Inference still changed after `Limits::max_rounds` rounds.
 pub const WHY_ROUND_LIMIT: u64 = 6;
 
-pub const DEFAULT_PROOF_BUDGET: u64 = 131072;
+// A relation chain over three free 64-bit words (`i <= j` and `j < n` imply
+// `i <= j + 1`) needs this much search.
+pub const DEFAULT_PROOF_BUDGET: u64 = 1048576;
 pub const DEFAULT_MAX_APPLICATIONS: u64 = 32;
 pub const DEFAULT_MAX_QUALIFIERS: u64 = 64;
 // Every round that changes anything retires a candidate, so inference over
@@ -1142,7 +1144,7 @@ test {
     }
 
     // 0 when inference converges on `i <= n` and the exit facts hold, else the
-    // step that failed.
+    // step that failed (9 when a term cannot be built).
     fn counter_inference() -> u64 {
         let limits = default_limits();
         let fs = functions();
@@ -1153,7 +1155,7 @@ test {
         }
         while next_round(inout inf, in limits) {
             let Option::Some(mut ctx) = start() else {
-                return false;
+                return 9;
             };
             let n = word(inout ctx);
             let i = word(inout ctx);
@@ -1163,14 +1165,14 @@ test {
             }
             let guard = rel(inout ctx, Op::TermLt, in i, in n);
             let Option::Some(guard_wire) = holds(inout ctx, in guard) else {
-                return false;
+                return 9;
             };
             if !assume_literal(inout ctx, guard_wire) {
                 return 3;
             }
             let one = num(in ctx, 1);
             let Option::Some(next) = binary(inout ctx, Op::TermAdd, in i, in one) else {
-                return false;
+                return 9;
             };
             let post = counter_state(in next, in n);
             retire_unproved(inout inf, inout ctx, in fs, in c, in post, in limits);
@@ -1181,7 +1183,7 @@ test {
         // At exit `!(i < n)` plus the invariant forces `i == n`; the
         // candidate set cannot prove a false exit value.
         let Option::Some(mut ctx) = start() else {
-            return false;
+            return 9;
         };
         let n = word(inout ctx);
         let i = word(inout ctx);
@@ -1191,10 +1193,10 @@ test {
         }
         let guard = rel(inout ctx, Op::TermLt, in i, in n);
         let Option::Some(not_guard) = logical_not(in guard) else {
-            return false;
+            return 9;
         };
         let Option::Some(not_guard_wire) = holds(inout ctx, in not_guard) else {
-            return false;
+            return 9;
         };
         if !assume_literal(inout ctx, not_guard_wire) {
             return 6;
@@ -1202,7 +1204,7 @@ test {
         let at_bound = rel(inout ctx, Op::TermEq, in i, in n);
         let one = num(in ctx, 1);
         let Option::Some(past) = binary(inout ctx, Op::TermWrapAdd, in n, in one) else {
-            return false;
+            return 9;
         };
         let beyond = rel(inout ctx, Op::TermEq, in i, in past);
         if !admits(check(inout ctx, in fs, in at_bound, in limits)) {
@@ -1283,6 +1285,50 @@ test {
         // Only where x <= 3 does x <= 5 follow; everywhere it can fail.
         admits(check_under(inout ctx, in fs, reach, in goal, in limits))
             && !admits(check_under(inout ctx, in fs, truth(in ctx), in goal, in limits))
+    }
+
+    fn given(inout ctx: Context, in t: Term) -> bool {
+        match holds(inout ctx, in t) {
+            Option::Some(wire) => assume_literal(inout ctx, wire),
+            Option::None => false,
+        }
+    }
+
+    // `i <= j` and `j < n` imply `i <= j + 1`: an adder under a relation
+    // chain, over three free words.
+    fn adder_chain(width: u64) -> bool {
+        let limits = default_limits();
+        let fs = functions();
+        let Option::Some(mut ctx) = start() else {
+            return false;
+        };
+        let Option::Some(i) = fresh(inout ctx, KIND_UNSIGNED, width) else {
+            return false;
+        };
+        let Option::Some(j) = fresh(inout ctx, KIND_UNSIGNED, width) else {
+            return false;
+        };
+        let Option::Some(n) = fresh(inout ctx, KIND_UNSIGNED, width) else {
+            return false;
+        };
+        let Option::Some(one) = constant(in ctx, KIND_UNSIGNED, width, 1) else {
+            return false;
+        };
+        let Option::Some(up) = binary(inout ctx, Op::TermAdd, in j, in one) else {
+            return false;
+        };
+        let first = rel(inout ctx, Op::TermLe, in i, in j);
+        let second = rel(inout ctx, Op::TermLt, in j, in n);
+        let goal = rel(inout ctx, Op::TermLe, in i, in up);
+        let wrong = rel(inout ctx, Op::TermLt, in i, in j);
+        given(inout ctx, in first)
+            && given(inout ctx, in second)
+            && admits(check(inout ctx, in fs, in goal, in limits))
+            && check(inout ctx, in fs, in wrong, in limits).verdict == INVALID
+    }
+
+    fn test_adder_chain_decides_over_u32_and_u64() -> bool {
+        adder_chain(32) && adder_chain(64)
     }
 
     fn test_alive_shape_follows_retirement() -> bool {

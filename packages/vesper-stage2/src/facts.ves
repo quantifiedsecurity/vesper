@@ -1239,11 +1239,21 @@ fn zero_literal(x: Ex) -> bool {
     x.kind == X_LITERAL && x.a == Lit::Int && x.b == 0 && x.c == 0
 }
 
+// The facts that hold once condition `id` has evaluated to `truth`.
 fn refine_condition(in tables: FactTables, inout fw: Fw, in a: Ast, id: u64, truth: bool) {
+    let e = ex(in a, id);
+    // A true `&&` and a false `||` decide both operands.
+    if e.kind == X_BINARY
+        && ((truth && spells(in tables, n32(e.a), "&&"))
+            || (!truth && spells(in tables, n32(e.a), "||")))
+    {
+        refine_earlier(in tables, inout fw, in a, e.b, e.c, truth);
+        refine_condition(in tables, inout fw, in a, e.c, truth);
+        return;
+    }
     if pure_condition(in tables, in a, id) {
         refine_pure(in tables, inout fw, in a, id, truth);
     }
-    let e = ex(in a, id);
     if e.kind != X_BINARY {
         return;
     }
@@ -1274,6 +1284,39 @@ fn refine_condition(in tables: FactTables, inout fw: Fw, in a: Ast, id: u64, tru
         },
         Option::None => {},
     }
+}
+
+// Refine by `earlier`, an operand that `later` ran after: a binding `later`
+// writes keeps the state that write left.
+fn refine_earlier(
+    in tables: FactTables,
+    inout fw: Fw,
+    in a: Ast,
+    earlier: u64,
+    later: u64,
+    truth: bool,
+) {
+    if pure_condition(in tables, in a, later) {
+        refine_condition(in tables, inout fw, in a, earlier, truth);
+        return;
+    }
+    let mut written = take_vector[u32](inout fw.work.ids);
+    let mut children = take_vector[u64](inout fw.work.words);
+    let _calls = visit_written(in a, later, false, inout written, inout children);
+    return_vector[u64](inout fw.work.words, sink children);
+    let after = copy_env(in fw.env);
+    refine_condition(in tables, inout fw, in a, earlier, truth);
+    for i in 0..after.len() {
+        match after.try_get(i) {
+            Option::Some(b) => {
+                if contains_name(in written, b.name) {
+                    put_binding(inout fw, i, b);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    return_vector[u32](inout fw.work.ids, sink written);
 }
 
 fn comparison_code(in tables: FactTables, op: u32) -> u8 {
@@ -2172,6 +2215,7 @@ fn summary_value(
 fn visit_written(
     in a: Ast,
     id: u64,
+    by_value: bool,
     inout written: ChunkSeq[u32],
     inout child: ChunkSeq[u64],
 ) -> bool {
@@ -2189,7 +2233,9 @@ fn visit_written(
             note_written(inout written, n32(callee.a));
         }
         for i in 0..e.n {
-            note_written(inout written, place_root(in a, call_arg(in a, e, i)));
+            if by_value || call_pass(in a, e, i) == TyPass::Inout {
+                note_written(inout written, place_root(in a, call_arg(in a, e, i)));
+            }
         }
     }
     let mark = child.len();
@@ -2197,7 +2243,7 @@ fn visit_written(
     let end = child.len();
     for i in mark..end {
         let child_id = u64_at(in child, i);
-        if visit_written(in a, child_id, inout written, inout child) {
+        if visit_written(in a, child_id, by_value, inout written, inout child) {
             calls = true;
         }
     }
@@ -2344,7 +2390,7 @@ pub fn loop_break_values(
 fn havoc(inout fw: Fw, in a: Ast, body: u64) {
     let mut written = take_vector[u32](inout fw.work.ids);
     let mut children = take_vector[u64](inout fw.work.words);
-    let calls = visit_written(in a, body, inout written, inout children);
+    let calls = visit_written(in a, body, true, inout written, inout children);
     return_vector[u64](inout fw.work.words, sink children);
     for i in 0..fw.env.len() {
         match fw.env.try_get(i) {
@@ -2674,6 +2720,8 @@ fn ev_binary(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
         if dead {
             fw.dead = fw.dead +% 1;
         }
+        // The right operand runs only after a true `&&` or a false `||` left one.
+        refine_condition(in tables, inout fw, in a, e.b, and);
         let _r = ev(in tables, inout fw, in a, e.c);
         if dead {
             fw.dead = fw.dead -% 1;

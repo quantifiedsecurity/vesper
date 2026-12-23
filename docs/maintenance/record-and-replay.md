@@ -402,6 +402,7 @@ the hash of the history file.
 `tests/cli/std-driver` is not a recording: it runs the sample I/O driver (`src/driver.ves`) over `@vesper-std/fs`, `process` and `env` on the sources under `data/tree`, with the test program itself as the compiler the driver spawns, and compares the report with `data/report.golden`. The Platforms macOS and Windows jobs run it too.
 
 `tests/cli/fuzz-serve` covers the compiler session of vesper-fuzz and vesper-refute (`vesper tool-facts fuzz-serve`): it feeds each `data/*.jsonl` campaign to `$VESPER` on standard input and compares the replies byte for byte with the `.golden` file of the same name. A change that moves a reply, such as a new coverage edge numbering, is re-recorded by running the same command with the changed compiler.
+`tests/cli/fuzz-lost` covers a compiler session that stops answering: it builds vesper-fuzz, vesper-refute and a stand-in service (`stub`) with `$VESPER`, and checks that a service lost before any counterexample is a tool error (exit 2) and that one lost while shrinking keeps the counterexample already found. It is not a recording.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C

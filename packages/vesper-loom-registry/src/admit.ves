@@ -1,0 +1,247 @@
+// `[L-RegAdmit]`: whether a candidate record may satisfy a dependency edge.
+// Routing (`route`) has chosen the registry whose index the record came from.
+use self::record::{Record, RecordFeature, same_bytes};
+use @vesper/loom-calculus::loader::version_matches;
+
+// The feature every dependency edge selects when the release declares it.
+const DEFAULT_FEATURE: Str = "default";
+// The capability heads `forbid_unsafe_ffi` refuses.
+const FFI_HEAD: Str = "Ffi";
+const UNSAFE_FFI_HEAD: Str = "UnsafeFfi";
+const LEFT_BRACKET: u8 = 91;
+
+// What the consuming package asks of one dependency edge.
+pub struct Edge {
+    // The package, `@scope/name`.
+    pub name: ChunkSeq[u8],
+    // The version requirement.
+    pub req: ChunkSeq[u8],
+    // The capabilities the edge grants.
+    pub granted: ChunkSeq[ChunkSeq[u8]],
+    // The features the edge selects.
+    pub features: ChunkSeq[ChunkSeq[u8]],
+    // The consuming package's `capability_ceiling`.
+    pub ceiling: ChunkSeq[ChunkSeq[u8]],
+    pub forbid_unsafe_ffi: bool,
+    // Whether the lockfile already selects this version of this package.
+    pub locked: bool,
+}
+
+// What was verified about the record outside this package.
+pub struct Evidence {
+    // `countersigned` accepted the record under the registry's key.
+    pub countersigned: bool,
+    // The record's leaf is in a witnessed checkpoint at `tlog_seq`.
+    pub logged: bool,
+    // The digests TUF metadata vouches for, for this package and version.
+    pub tuf_source_id: ChunkSeq[u8],
+    pub tuf_interface_id: ChunkSeq[u8],
+}
+
+pub copy enum Refusal {
+    // The record is for another package.
+    WrongPackage,
+    // Its version does not satisfy the requirement.
+    VersionMismatch,
+    // Withdrawn for security: never admitted.
+    Tombstoned,
+    // Withdrawn: admitted only when the lockfile already selects it.
+    Yanked,
+    BadCountersignature,
+    NotLogged,
+    // TUF metadata names another source or interface digest.
+    TufMismatch,
+    // The edge selects a feature the release does not have.
+    UnknownFeature,
+    // The release or a selected feature needs a capability that the edge
+    // does not grant or the consumer's ceiling does not hold.
+    CapabilityExceeded,
+    // The consumer forbids unsafe FFI and the release does not.
+    UnsafeFfi,
+}
+
+pub struct Rejection {
+    pub reason: Refusal,
+    // The feature or capability at fault, or empty.
+    pub detail: ChunkSeq[u8],
+}
+
+pub enum Admission {
+    Admitted,
+    Rejected(Rejection),
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn reject(reason: Refusal) -> Admission {
+    Admission::Rejected(Rejection { reason, detail: ChunkSeq::new[u8]() })
+}
+
+fn reject_with(reason: Refusal, in detail: Slice[u8]) -> Admission {
+    Admission::Rejected(Rejection { reason, detail: copy_bytes(in detail) })
+}
+
+pub fn holds(in list: Slice[ChunkSeq[u8]], in text: Slice[u8]) -> bool {
+    for i in 0..list.len() {
+        if let Option::Some(item) = list.try_get(i) {
+            if same_bytes(in item.as_slice(), in text) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the capability's head, the text before any `[`, is `Ffi` or
+// `UnsafeFfi`.
+fn foreign(in capability: Slice[u8]) -> bool {
+    let mut head: u64 = 0;
+    while head < capability.len() {
+        match capability.try_get(head) {
+            Option::Some(b) => {
+                if b == LEFT_BRACKET {
+                    break;
+                }
+            },
+            Option::None => {},
+        }
+        head = head +% 1;
+    }
+    let text = capability[0..head];
+    same_bytes(in text, in FFI_HEAD.as_bytes())
+        || same_bytes(in text, in UNSAFE_FFI_HEAD.as_bytes())
+}
+
+fn feature_named(in features: Slice[RecordFeature], in name: Slice[u8]) -> u64 {
+    for i in 0..features.len() {
+        if let Option::Some(feature) = features.try_get(i) {
+            if same_bytes(in feature.name.as_slice(), in name) {
+                return i;
+            }
+        }
+    }
+    features.len()
+}
+
+// Adds `name` to the queue of features to visit, once.
+fn request(inout queue: ChunkSeq[ChunkSeq[u8]], in name: Slice[u8]) {
+    if !holds(in queue.as_slice(), in name) {
+        queue.push(copy_bytes(in name));
+    }
+}
+
+// The features `edge` selects in `record`, with those they enable. `None`
+// with `missing` naming it when one is not declared.
+fn selected_features(
+    in record: Record,
+    in edge: Edge,
+    inout missing: ChunkSeq[u8],
+) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let declared = record.features.len();
+    let mut queue: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    if feature_named(in record.features.as_slice(), in DEFAULT_FEATURE.as_bytes()) < declared {
+        request(inout queue, in DEFAULT_FEATURE.as_bytes());
+    }
+    for i in 0..edge.features.len() {
+        if let Option::Some(name) = edge.features.try_get(i) {
+            request(inout queue, in name.as_slice());
+        }
+    }
+    let mut next: u64 = 0;
+    while next < queue.len() {
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if let Option::Some(queued) = queue.try_get(next) {
+            name.extend(in queued.as_slice());
+        }
+        let at = feature_named(in record.features.as_slice(), in name.as_slice());
+        if let Option::Some(feature) = record.features.try_get(at) {
+            for i in 0..feature.features.len() {
+                if let Option::Some(sub) = feature.features.try_get(i) {
+                    request(inout queue, in sub.as_slice());
+                }
+            }
+        } else {
+            missing.extend(in name.as_slice());
+            return Option::None;
+        }
+        next = next +% 1;
+    }
+    Option::Some(queue)
+}
+
+// Every capability of the release with `features` selected.
+fn needed(in record: Record, in features: Slice[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..record.capability_ceiling.len() {
+        if let Option::Some(capability) = record.capability_ceiling.try_get(i) {
+            request(inout r#out, in capability.as_slice());
+        }
+    }
+    for f in 0..features.len() {
+        if let Option::Some(name) = features.try_get(f) {
+            let at = feature_named(in record.features.as_slice(), in name.as_slice());
+            if let Option::Some(feature) = record.features.try_get(at) {
+                for i in 0..feature.enables_effects.len() {
+                    if let Option::Some(capability) = feature.enables_effects.try_get(i) {
+                        request(inout r#out, in capability.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    r#out
+}
+
+// The capability checks of the release with `features` selected.
+fn admit_features(in record: Record, in edge: Edge, in features: Slice[ChunkSeq[u8]]) -> Admission {
+    let capabilities = needed(in record, in features);
+    for i in 0..capabilities.len() {
+        if let Option::Some(capability) = capabilities.try_get(i) {
+            let text = capability.as_slice();
+            if !holds(in edge.granted.as_slice(), in text)
+                || !holds(in edge.ceiling.as_slice(), in text)
+            {
+                return reject_with(Refusal::CapabilityExceeded, in text);
+            }
+        }
+    }
+    if edge.forbid_unsafe_ffi && !record.forbid_unsafe_ffi {
+        return reject(Refusal::UnsafeFfi);
+    }
+    Admission::Admitted
+}
+
+pub fn admit(in record: Record, in edge: Edge, in evidence: Evidence) -> Admission {
+    if !same_bytes(in record.name.as_slice(), in edge.name.as_slice()) {
+        return reject(Refusal::WrongPackage);
+    }
+    if !version_matches(in edge.req.as_slice(), in record.vers.as_slice()) {
+        return reject(Refusal::VersionMismatch);
+    }
+    if record.tombstone {
+        return reject(Refusal::Tombstoned);
+    }
+    if record.yanked && !edge.locked {
+        return reject(Refusal::Yanked);
+    }
+    if !evidence.countersigned {
+        return reject(Refusal::BadCountersignature);
+    }
+    if !evidence.logged {
+        return reject(Refusal::NotLogged);
+    }
+    if !same_bytes(in record.source_id.as_slice(), in evidence.tuf_source_id.as_slice())
+        || !same_bytes(in record.interface_id.as_slice(), in evidence.tuf_interface_id.as_slice())
+    {
+        return reject(Refusal::TufMismatch);
+    }
+    let mut missing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match selected_features(in record, in edge, inout missing) {
+        Option::Some(features) => admit_features(in record, in edge, in features.as_slice()),
+        Option::None => reject_with(Refusal::UnknownFeature, in missing.as_slice()),
+    }
+}

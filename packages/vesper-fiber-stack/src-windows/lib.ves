@@ -3,13 +3,51 @@
 //! An overflow hits the guard page, and Windows dispatches it in the reserve,
 //! where the fault report runs.
 
+pub use self::sys::fiber_sys::{calloc, copy_in, free, load, store};
+use @vesper/ffi::OsError;
+use self::sys::fiber_sys::{
+    ACCESS_VIOLATION,
+    ARRAY_BOUNDS_EXCEEDED,
+    DATATYPE_MISALIGNMENT,
+    ERROR_INVALID_ADDRESS,
+    FLOAT_DIVIDE_BY_ZERO,
+    FLOAT_INVALID_OPERATION,
+    GUARD_PAGE_VIOLATION,
+    ILLEGAL_INSTRUCTION,
+    INTEGER_DIVIDE_BY_ZERO,
+    INTEGER_OVERFLOW,
+    IN_PAGE_ERROR,
+    MEM_COMMIT,
+    MEM_RELEASE,
+    MEM_RESERVE,
+    PAGE_BYTES,
+    PAGE_GUARD,
+    PAGE_NOACCESS,
+    PAGE_READWRITE,
+    PRIVILEGED_INSTRUCTION,
+    STACK_OVERFLOW,
+    STD_ERROR_HANDLE,
+    add_atom_a,
+    add_vectored_exception_handler,
+    find_atom_a,
+    get_current_process,
+    get_current_thread_stack_limits,
+    get_std_handle,
+    read_memory,
+    rtl_zero_memory,
+    virtual_alloc,
+    virtual_free,
+    virtual_query,
+    write_file,
+};
+
 /// What `reserve` reports: the reservation was made, the requested address is
 /// taken, or the system has no memory for it.
 pub const RESERVED: u64 = 0;
 pub const ADDRESS_IN_USE: u64 = 1;
 pub const NO_MEMORY: u64 = 2;
 
-pub fn page_bytes() -> u64 { FiberSys::PAGE_BYTES }
+pub fn page_bytes() -> u64 { PAGE_BYTES }
 
 /// Committed room below the guard page that exception dispatch and the fault
 /// report run in after an overflow.
@@ -41,14 +79,9 @@ pub const AT_FIBER_ID: u64 = 24;
 /// reported taken.
 pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
     install_fault_report();
-    let (map, errno) = FiberSys::VirtualAlloc(
-        at,
-        map_len,
-        FiberSys::MEM_RESERVE,
-        FiberSys::PAGE_NOACCESS,
-    );
+    let (map, errno) = size_outcome(virtual_alloc(at, map_len, MEM_RESERVE, PAGE_NOACCESS));
     if map == 0 {
-        let failure = if widen_u64(errno) == FiberSys::ERROR_INVALID_ADDRESS {
+        let failure = if widen_u64(errno) == ERROR_INVALID_ADDRESS {
             ADDRESS_IN_USE
         } else {
             NO_MEMORY
@@ -59,31 +92,21 @@ pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ff
         release(map, map_len);
         return (0, ADDRESS_IN_USE);
     }
-    let (context_page, _) = FiberSys::VirtualAlloc(
-        map,
-        page,
-        FiberSys::MEM_COMMIT,
-        FiberSys::PAGE_READWRITE,
-    );
+    let (context_page, _) = size_outcome(virtual_alloc(map, page, MEM_COMMIT, PAGE_READWRITE));
     let usable_at = map +% map_len -% len;
-    let (overflow, _) = FiberSys::VirtualAlloc(
+    let (overflow, _) = size_outcome(virtual_alloc(
         map +% page,
         usable_at -% page -% map -% page,
-        FiberSys::MEM_COMMIT,
-        FiberSys::PAGE_READWRITE,
-    );
-    let (guard, _) = FiberSys::VirtualAlloc(
+        MEM_COMMIT,
+        PAGE_READWRITE,
+    ));
+    let (guard, _) = size_outcome(virtual_alloc(
         usable_at -% page,
         page,
-        FiberSys::MEM_COMMIT,
-        FiberSys::PAGE_READWRITE | FiberSys::PAGE_GUARD,
-    );
-    let (usable, _) = FiberSys::VirtualAlloc(
-        usable_at,
-        len,
-        FiberSys::MEM_COMMIT,
-        FiberSys::PAGE_READWRITE,
-    );
+        MEM_COMMIT,
+        PAGE_READWRITE | PAGE_GUARD,
+    ));
+    let (usable, _) = size_outcome(virtual_alloc(usable_at, len, MEM_COMMIT, PAGE_READWRITE));
     if context_page == 0 || overflow == 0 || guard == 0 || usable == 0 {
         release(map, map_len);
         return (0, NO_MEMORY);
@@ -93,12 +116,12 @@ pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ff
 
 pub fn release(map: u64, map_len: u64) eff [Ffi[FiberSys]] {
     // A release takes the whole reservation, and no length.
-    let _ = FiberSys::VirtualFree(map, 0, FiberSys::MEM_RELEASE);
+    let _ = virtual_free(map, 0, MEM_RELEASE);
 }
 
 /// Write zeros over the `len` writable bytes at `address`.
 pub fn zero(address: u64, len: u64) eff [Ffi[FiberSys]] {
-    FiberSys::RtlZeroMemory(address, len);
+    rtl_zero_memory(address, len);
 }
 
 /// Zero the `len` bytes at `address`, whole writable pages of a reservation.
@@ -109,7 +132,7 @@ pub fn scrub(address: u64, len: u64) -> bool eff [Ffi[FiberSys]] {
 
 /// Copy the `bytes.len()` bytes at `address` into `bytes`.
 pub fn copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[FiberSys]] {
-    let _ = FiberSys::read_memory(FiberSys::GetCurrentProcess(), address, inout bytes, 0);
+    let _ = read_memory(get_current_process(), address, inout bytes, 0);
 }
 
 // The fault report. Windows dispatches a hardware fault on the stack it
@@ -137,51 +160,51 @@ const ADDRESS_HEX_DIGITS: u64 = 16;
 
 fn install_fault_report() eff [Ffi[FiberSys]] {
     let name = REPORT_ATOM.as_bytes();
-    if FiberSys::FindAtomA(in name) == 0 {
-        let _ = FiberSys::AddAtomA(in name);
-        let _ = FiberSys::AddVectoredExceptionHandler(FIRST_HANDLER, report_fault);
+    if find_atom_a(in name) == 0 {
+        let _ = add_atom_a(in name);
+        let _ = add_vectored_exception_handler(FIRST_HANDLER, report_fault);
     }
 }
 
 fn load_word(address: u64) -> u64 eff [Ffi[FiberSys]] {
     let mut word = 0u64;
-    let _ = FiberSys::load(inout word, address, WORD_BYTES);
+    let _ = load(inout word, address, WORD_BYTES);
     word
 }
 
 // Whether `code` is a hardware fault. Software exceptions, breakpoints and
 // debugger notifications pass through untouched.
 fn is_fault(code: u64) -> bool {
-    code == FiberSys::ACCESS_VIOLATION
-        || code == FiberSys::ARRAY_BOUNDS_EXCEEDED
-        || code == FiberSys::DATATYPE_MISALIGNMENT
-        || code == FiberSys::FLOAT_DIVIDE_BY_ZERO
-        || code == FiberSys::FLOAT_INVALID_OPERATION
-        || code == FiberSys::ILLEGAL_INSTRUCTION
-        || code == FiberSys::IN_PAGE_ERROR
-        || code == FiberSys::INTEGER_DIVIDE_BY_ZERO
-        || code == FiberSys::INTEGER_OVERFLOW
-        || code == FiberSys::PRIVILEGED_INSTRUCTION
-        || code == FiberSys::STACK_OVERFLOW
-        || code == FiberSys::GUARD_PAGE_VIOLATION
+    code == ACCESS_VIOLATION
+        || code == ARRAY_BOUNDS_EXCEEDED
+        || code == DATATYPE_MISALIGNMENT
+        || code == FLOAT_DIVIDE_BY_ZERO
+        || code == FLOAT_INVALID_OPERATION
+        || code == ILLEGAL_INSTRUCTION
+        || code == IN_PAGE_ERROR
+        || code == INTEGER_DIVIDE_BY_ZERO
+        || code == INTEGER_OVERFLOW
+        || code == PRIVILEGED_INSTRUCTION
+        || code == STACK_OVERFLOW
+        || code == GUARD_PAGE_VIOLATION
 }
 
 // The context page of the fiber whose stack this runs on, or 0.
 fn running_context() -> u64 eff [Ffi[FiberSys]] {
     let mut low = 0u64;
     let mut high = 0u64;
-    FiberSys::GetCurrentThreadStackLimits(inout low, inout high);
+    get_current_thread_stack_limits(inout low, inout high);
     let mut region = ChunkSeq::new[u8]();
     for _ in 0..REGION_BYTES {
         region.push(0);
     }
-    if FiberSys::VirtualQuery(low, inout region.as_slice_mut()) == 0 {
+    if virtual_query(low, inout region.as_slice_mut()) == 0 {
         return 0;
     }
     // A thread's own stack starts in reserved memory, which must not be read.
     let low_byte = widen_u64(region.try_get(REGION_STATE_AT).unwrap_or(0));
     let next_byte = widen_u64(region.try_get(REGION_STATE_AT +% 1).unwrap_or(0));
-    if (low_byte | (next_byte << 8)) != widen_u64(FiberSys::MEM_COMMIT) {
+    if (low_byte | (next_byte << 8)) != widen_u64(MEM_COMMIT) {
         return 0;
     }
     if load_word(low +% AT_MAGIC_VERSION) == CONTEXT_MAGIC_VERSION {
@@ -238,7 +261,7 @@ fn report_fault(exception: u64) -> i32 eff [Ffi[FiberSys]] {
         return CONTINUE_SEARCH;
     }
     let poisoned = state -% (state & HALF_MASK) +% STATE_POISONED;
-    let _ = FiberSys::store(context +% AT_STATE, in poisoned, WORD_BYTES);
+    let _ = store(context +% AT_STATE, in poisoned, WORD_BYTES);
     let mut line = ChunkSeq::new[u8]();
     line.extend(in "vesper fiber ".as_bytes());
     push_decimal(inout line, load_word(context +% AT_FIBER_ID));
@@ -248,11 +271,15 @@ fn report_fault(exception: u64) -> i32 eff [Ffi[FiberSys]] {
     push_hex(inout line, load_word(record +% RECORD_ADDRESS_AT), ADDRESS_HEX_DIGITS);
     line.extend(in "; the fiber is poisoned and the fault is not recovered\n".as_bytes());
     let mut written = 0u32;
-    let _ = FiberSys::WriteFile(
-        FiberSys::GetStdHandle(FiberSys::STD_ERROR_HANDLE),
-        in line.as_slice(),
-        inout written,
-        0,
-    );
+    let _ = write_file(get_std_handle(STD_ERROR_HANDLE), in line.as_slice(), inout written, 0);
     CONTINUE_SEARCH
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn size_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
 }

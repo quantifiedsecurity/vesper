@@ -19,7 +19,7 @@ use @vesper/bounds-hoist::hoists::{
     VIEW_STEPS_SHIFT,
     view_tail_words,
 };
-use @vesper/check-data::input::Reader;
+use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
@@ -31,6 +31,8 @@ use super::blocks::layout;
 use super::body::{
     CALL_ARGS,
     CALL_ARG_WORDS,
+    DATA_HEADER_WORDS,
+    DATA_PAIR_WORDS,
     FIELDS_SLOT,
     Header,
     JUMP_ARGUMENTS,
@@ -44,9 +46,11 @@ use super::body::{
     OWNED_SLOT_SIZE,
     PASS_IN,
     PASS_SINK,
+    PLACE_DOT,
     READ_PASS,
     STRING_HEADER_BYTES,
     STRING_SLOT_TREE_WORDS,
+    WRITE_VALUE,
     closure_captured_in,
     grow_set,
     inline_callee_in,
@@ -686,8 +690,33 @@ impl Gen {
                             );
                         }
                     }
+                } else if op == Op::Data || op == Op::Write {
+                    n = add(n, self.stored_call_count(fi, x, depth, in env));
                 }
             }
+        }
+        n
+    }
+
+    // The calls of the graphs of the closures instruction `x` stores in
+    // struct fields, listed as the instruction's (`stored_closures`).
+    fn stored_call_count(in self, fi: u64, x: u64, depth: u64, in env: ChunkSeq[u64]) -> u64 {
+        if depth >= INLINE_DEPTH {
+            return 0;
+        }
+        let targets = stored_closures(
+            in self.program,
+            in self.ctx,
+            self.ops.assign,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            fi,
+            in env,
+            x,
+        );
+        let mut n: u64 = 0;
+        for k in 0..targets.len() {
+            n = add(n, self.closure_call_count(u64_at(in targets, k)));
         }
         n
     }
@@ -881,6 +910,9 @@ impl Gen {
                     n = inc(n);
                     grow_set(inout s.bases, off, n);
                     n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
+                } else if op == Op::Data || op == Op::Write {
+                    grow_set(inout s.bases, off, n);
+                    n = add(n, self.stored_call_count(fi, x, 0, in self.fn_env));
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
@@ -3097,7 +3129,8 @@ pub fn inner_env(
 // `inline_rows` of the program and `env` binds `fi`'s function parameters.
 fn graph_call_insts(
     in program: Program,
-    in names: Names,
+    in ctx: Ctx,
+    assign: u32,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -3120,7 +3153,8 @@ fn graph_call_insts(
             if op == Op::Indirect {
                 indirect_call_insts(
                     in program,
-                    in names,
+                    in ctx,
+                    assign,
                     in handlers,
                     in inline,
                     in fns,
@@ -3134,12 +3168,21 @@ fn graph_call_insts(
             } else if op == Op::Call {
                 let at = r#out.len() / NESTED_SITE_WORDS;
                 r#out.push(x);
-                r#out.push(foreign_target(in program, in names, in inline, in fns, fi, in env, x));
+                r#out.push(foreign_target(
+                    in program,
+                    in ctx.names,
+                    in inline,
+                    in fns,
+                    fi,
+                    in env,
+                    x,
+                ));
                 r#out.push(site_bound(in program, in inline, in fns, fi, in env, x));
                 r#out.push(parent);
                 inline_call_insts(
                     in program,
-                    in names,
+                    in ctx,
+                    assign,
                     in handlers,
                     in inline,
                     in fns,
@@ -3150,12 +3193,28 @@ fn graph_call_insts(
                     inc(at),
                     inout r#out,
                 );
+            } else if op == Op::Data || op == Op::Write {
+                stored_call_insts(
+                    in program,
+                    in ctx,
+                    assign,
+                    in handlers,
+                    in inline,
+                    in fns,
+                    fi,
+                    x,
+                    depth,
+                    in env,
+                    parent,
+                    inout r#out,
+                );
             } else if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
                 handle_call_insts(
                     in program,
-                    in names,
+                    in ctx,
+                    assign,
                     in handlers,
                     in inline,
                     in fns,
@@ -3175,7 +3234,8 @@ fn graph_call_insts(
 // (`native::graph_calls`), under the functions its captures bind.
 fn indirect_call_insts(
     in program: Program,
-    in names: Names,
+    in ctx: Ctx,
+    assign: u32,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -3195,11 +3255,20 @@ fn indirect_call_insts(
         r#out.push(site_bound(in program, in inline, in fns, fi, in env, x));
         r#out.push(parent);
         if target >= CLOSURE_TARGET && depth < INLINE_DEPTH {
-            let closure = closure_graph_of(in program, in names, target -% inc(CLOSURE_TARGET));
-            let captures = site_captures(in program, in names, in inline, in fns, fi, in env, x);
+            let closure = closure_graph_of(in program, in ctx.names, target -% inc(CLOSURE_TARGET));
+            let captures = site_captures(
+                in program,
+                in ctx.names,
+                in inline,
+                in fns,
+                fi,
+                in env,
+                x,
+            );
             graph_call_insts(
                 in program,
-                in names,
+                in ctx,
+                assign,
                 in handlers,
                 in inline,
                 in fns,
@@ -3210,6 +3279,122 @@ fn indirect_call_insts(
                 inout r#out,
             );
         }
+    }
+}
+
+// The closures instruction `x` of graph `fi` stores in struct fields, at the
+// struct's build or in a write of a field. Each runs from a record, and the
+// calls of its graph are listed as the instruction's.
+pub fn stored_closures(
+    in program: Program,
+    in ctx: Ctx,
+    assign: u32,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64,
+) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let i = program.inst(x);
+    if i.op == Op::Data {
+        let node = ctx.types.node(i.ty);
+        if node.kind != TyKind::Named {
+            return found;
+        }
+        let adt = ctx.world.lookup(node.name);
+        if adt == NONE32 || ctx.world.adt(adt).is_enum {
+            return found;
+        }
+        for k in 0..program.op(inc(i.a)) {
+            let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+            let value = program.op(inc(pair));
+            add_closure(in program, in inline, in fns, fi, in env, value, inout found);
+        }
+    } else if i.op == Op::Write
+        && n32(program.op(inc(i.a))) == assign
+        && field_place(in ctx.names, n32(program.op(i.a)))
+    {
+        let value = program.op(add(i.a, WRITE_VALUE));
+        add_closure(in program, in inline, in fns, fi, in env, value, inout found);
+    }
+    found
+}
+
+// Appends to `found` the closure value `value` of graph `fi` is, when it
+// statically is one.
+fn add_closure(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    value: u64,
+    inout found: ChunkSeq[u64],
+) {
+    let target = static_function_in(in program, in inline, in fns, fi, in env, value);
+    if target >= CLOSURE_TARGET {
+        found.push(target);
+    }
+}
+
+// Whether the place named `place` ends in a struct's field: a part after a
+// dot that is not a tuple element's number.
+fn field_place(in names: Names, place: u32) -> bool {
+    let n = names.size(place);
+    let mut k = n;
+    loop {
+        if k == 0 {
+            return false;
+        }
+        k = k -% 1;
+        if names.byte(place, k) == PLACE_DOT {
+            break;
+        }
+    }
+    if inc(k) >= n {
+        return false;
+    }
+    let first = names.byte(place, inc(k));
+    first < ASCII_ZERO || first > ASCII_NINE
+}
+
+// The calls of the graphs of the closures instruction `x` of graph `fi`
+// stores (`stored_closures`), in the order of its values.
+fn stored_call_insts(
+    in program: Program,
+    in ctx: Ctx,
+    assign: u32,
+    in handlers: HandlerFacts,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    fi: u64,
+    x: u64,
+    depth: u64,
+    in env: ChunkSeq[u64],
+    parent: u64,
+    inout r#out: ChunkSeq[u64],
+) {
+    if depth >= INLINE_DEPTH {
+        return;
+    }
+    let targets = stored_closures(in program, in ctx, assign, in inline, in fns, fi, in env, x);
+    for k in 0..targets.len() {
+        let target = u64_at(in targets, k);
+        let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        graph_call_insts(
+            in program,
+            in ctx,
+            assign,
+            in handlers,
+            in inline,
+            in fns,
+            closure_graph_of(in program, in ctx.names, target -% inc(CLOSURE_TARGET)),
+            inc(depth),
+            in none,
+            parent,
+            inout r#out,
+        );
     }
 }
 
@@ -3244,7 +3429,8 @@ pub fn record_closures(
 // them.
 fn inline_call_insts(
     in program: Program,
-    in names: Names,
+    in ctx: Ctx,
+    assign: u32,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -3267,11 +3453,12 @@ fn inline_call_insts(
             let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
             graph_call_insts(
                 in program,
-                in names,
+                in ctx,
+                assign,
                 in handlers,
                 in inline,
                 in fns,
-                closure_graph_of(in program, in names, target -% inc(CLOSURE_TARGET)),
+                closure_graph_of(in program, in ctx.names, target -% inc(CLOSURE_TARGET)),
                 inc(depth),
                 in none,
                 0,
@@ -3283,7 +3470,8 @@ fn inline_call_insts(
     let inner = inner_env(in program, in inline, in fns, fi, in env, x, callee);
     graph_call_insts(
         in program,
-        in names,
+        in ctx,
+        assign,
         in handlers,
         in inline,
         in fns,
@@ -3299,7 +3487,8 @@ fn inline_call_insts(
 // `return` clause and operation clauses, in that order.
 fn handle_call_insts(
     in program: Program,
-    in names: Names,
+    in ctx: Ctx,
+    assign: u32,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -3315,7 +3504,8 @@ fn handle_call_insts(
     let h = handlers.row_at(r);
     graph_call_insts(
         in program,
-        in names,
+        in ctx,
+        assign,
         in handlers,
         in inline,
         in fns,
@@ -3327,7 +3517,8 @@ fn handle_call_insts(
     );
     graph_call_insts(
         in program,
-        in names,
+        in ctx,
+        assign,
         in handlers,
         in inline,
         in fns,
@@ -3340,7 +3531,8 @@ fn handle_call_insts(
     for j in 0..h.op_n {
         graph_call_insts(
             in program,
-            in names,
+            in ctx,
+            assign,
             in handlers,
             in inline,
             in fns,
@@ -3361,7 +3553,8 @@ fn handle_call_insts(
 // and the calls input names the instructions of the program as read.
 pub fn nested_call_insts(
     in program: Program,
-    in names: Names,
+    in ctx: Ctx,
+    assign: u32,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -3381,7 +3574,8 @@ pub fn nested_call_insts(
                 hk = inc(hk);
                 handle_call_insts(
                     in program,
-                    in names,
+                    in ctx,
+                    assign,
                     in handlers,
                     in inline,
                     in fns,
@@ -3391,10 +3585,26 @@ pub fn nested_call_insts(
                     0,
                     inout r#out,
                 );
+            } else if op == Op::Data || op == Op::Write {
+                stored_call_insts(
+                    in program,
+                    in ctx,
+                    assign,
+                    in handlers,
+                    in inline,
+                    in fns,
+                    fi,
+                    x,
+                    0,
+                    in none,
+                    0,
+                    inout r#out,
+                );
             } else if op == Op::Call {
                 inline_call_insts(
                     in program,
-                    in names,
+                    in ctx,
+                    assign,
                     in handlers,
                     in inline,
                     in fns,
@@ -3411,7 +3621,8 @@ pub fn nested_call_insts(
                 // expands.
                 indirect_call_insts(
                     in program,
-                    in names,
+                    in ctx,
+                    assign,
                     in handlers,
                     in inline,
                     in fns,

@@ -1633,7 +1633,7 @@ def parseReturn (bodies : List (List String)) : Option ReturnPath := do
     "let" :: "_" :: "=" :: "swap_stacks(ctx" :: "+%" :: "AT_SCHEDULER_SP," :: "read_word(ctx" ::
     "+%" :: "AT_SAVED_SP)," :: "ctx" :: "+%" :: "AT_RESUME);" :: "let" :: "mut" :: "after" ::
     "=" :: "record;" :: "if" :: "record.retired" :: "!=" :: "0" :: "{" ::
-    "FiberSys::free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
+    "free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
     "read_half(ctx" :: "+%" :: "AT_STATE)" :: "==" :: "STATE_PARKED" :: "{" :: "after.phase" ::
     "=" :: "PHASE_PARKED;" :: "after.parks" :: "=" :: "after.parks" :: "+%" :: "1;" :: "let" ::
     "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::

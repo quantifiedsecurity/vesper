@@ -1,0 +1,350 @@
+// Scope routing, [L-RegAdmit] and the solver catalog.
+use self::check::{Report, check, check_bytes};
+use @vesper/loom-calculus::lock_json::catalog_from_json;
+use @vesper/loom-registry::{
+    Admission,
+    Edge,
+    Evidence,
+    IndexFault,
+    Record,
+    Refusal,
+    Registry,
+    RouteFault,
+    admit,
+    catalog_json,
+    latest,
+    parse_index,
+    parse_record,
+    route,
+};
+use self::fixture::{edited, record_line, replaced};
+
+const NEWLINE: u8 = 10;
+// The position of each registry in `registries`.
+const DEFAULT_AT: u64 = 0;
+const PRIVATE_AT: u64 = 1;
+
+fn bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn list_of(in first: Str, in second: Str) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    if !first.as_bytes().is_empty() {
+        r#out.push(bytes(in first));
+    }
+    if !second.as_bytes().is_empty() {
+        r#out.push(bytes(in second));
+    }
+    r#out
+}
+
+// A default registry for the other scopes and a private one for `@acme`.
+fn registries() -> ChunkSeq[Registry] {
+    let mut r#out: ChunkSeq[Registry] = ChunkSeq::new[Registry]();
+    let public = Registry { name: bytes(in "default"), scopes: list_of(in "", in "") };
+    r#out.push(sink public);
+    let private = Registry { name: bytes(in "acme"), scopes: list_of(in "@acme", in "") };
+    r#out.push(sink private);
+    r#out
+}
+
+fn routed(
+    in all: Slice[Registry],
+    in package: Str,
+    in named: Str,
+    want: Result[u64, RouteFault],
+) -> bool {
+    match route(in all, in package.as_bytes(), in named.as_bytes()) {
+        Result::Ok(at) => match want {
+            Result::Ok(expected) => at == expected,
+            Result::Err(_) => false,
+        },
+        Result::Err(fault) => match want {
+            Result::Ok(_) => false,
+            Result::Err(expected) => fault == expected,
+        },
+    }
+}
+
+fn route_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let configured = registries();
+    let slice = configured.as_slice();
+    check(
+        inout report,
+        routed(in slice, in "@vesper/http", in "", Result::Ok(DEFAULT_AT)),
+        in "default route",
+    );
+    check(
+        inout report,
+        routed(in slice, in "@acme/http", in "", Result::Ok(PRIVATE_AT)),
+        in "scoped route",
+    );
+    check(
+        inout report,
+        routed(in slice, in "@acme/http", in "default", Result::Err(RouteFault::ScopeNotServed)),
+        in "a scope is not asked of another registry",
+    );
+    check(
+        inout report,
+        routed(in slice, in "@vesper/http", in "acme", Result::Err(RouteFault::ScopeNotServed)),
+        in "a scoped registry serves only its scopes",
+    );
+    check(
+        inout report,
+        routed(in slice, in "@vesper/http", in "other", Result::Err(RouteFault::UnknownRegistry)),
+        in "unknown registry",
+    );
+    check(
+        inout report,
+        routed(in slice, in "http", in "", Result::Err(RouteFault::BadName)),
+        in "bad name",
+    );
+    let first = PRIVATE_AT;
+    let private_only = slice[first..configured.len()];
+    check(
+        inout report,
+        routed(in private_only, in "@vesper/http", in "", Result::Err(RouteFault::NoDefault)),
+        in "no default",
+    );
+}
+
+// An edge on the recorded release that grants `granted` and `more`.
+fn edge(in granted: Str, in more: Str) -> Edge {
+    Edge {
+        name: bytes(in "@vesper-io/uring-reactor"),
+        req: bytes(in "^0.9.0"),
+        granted: list_of(in granted, in more),
+        features: list_of(in "", in ""),
+        ceiling: list_of(in "Fail", in "Storage"),
+        forbid_unsafe_ffi: true,
+        locked: false,
+    }
+}
+
+fn evidence(in record: Record) -> Evidence {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in record.source_id.as_slice());
+    let mut interface = ChunkSeq::new[u8]();
+    interface.extend(in record.interface_id.as_slice());
+    Evidence {
+        countersigned: true,
+        logged: true,
+        tuf_source_id: source,
+        tuf_interface_id: interface,
+    }
+}
+
+// Whether `line` is refused for `want` on `asked`, or admitted for `None`.
+fn judged(in line: Slice[u8], in asked: Edge, want: Option[Refusal]) -> bool {
+    match parse_record(in line) {
+        Result::Ok(record) => match admit(in record, in asked, in evidence(in record)) {
+            Admission::Admitted => match want {
+                Option::Some(_) => false,
+                Option::None => true,
+            },
+            Admission::Rejected(rejection) => match want {
+                Option::Some(reason) => rejection.reason == reason,
+                Option::None => false,
+            },
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn admit_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let line = record_line();
+    let good = edge(in "Fail", in "Storage");
+    check(inout report, judged(in line.as_slice(), in good, Option::None), in "admitted");
+    let narrow = edge(in "Fail", in "");
+    check(
+        inout report,
+        judged(in line.as_slice(), in narrow, Option::Some(Refusal::CapabilityExceeded)),
+        in "capability not granted",
+    );
+    let mut low = edge(in "Fail", in "Storage");
+    low.ceiling = list_of(in "Fail", in "");
+    check(
+        inout report,
+        judged(in line.as_slice(), in low, Option::Some(Refusal::CapabilityExceeded)),
+        in "capability over the consumer's ceiling",
+    );
+    let mut other = edge(in "Fail", in "Storage");
+    other.name = bytes(in "@vesper-io/other");
+    check(
+        inout report,
+        judged(in line.as_slice(), in other, Option::Some(Refusal::WrongPackage)),
+        in "wrong package",
+    );
+    let mut later = edge(in "Fail", in "Storage");
+    later.req = bytes(in "^1.0.0");
+    check(
+        inout report,
+        judged(in line.as_slice(), in later, Option::Some(Refusal::VersionMismatch)),
+        in "version",
+    );
+    let mut asks = edge(in "Fail", in "Storage");
+    asks.features = list_of(in "io_uring", in "");
+    check(inout report, judged(in line.as_slice(), in asks, Option::None), in "selected feature");
+    let mut unknown = edge(in "Fail", in "Storage");
+    unknown.features = list_of(in "epoll", in "");
+    check(
+        inout report,
+        judged(in line.as_slice(), in unknown, Option::Some(Refusal::UnknownFeature)),
+        in "unknown feature",
+    );
+    let unsafe_line = edited(in "\"forbid_unsafe_ffi\": true", in "\"forbid_unsafe_ffi\": false");
+    check(
+        inout report,
+        judged(in unsafe_line.as_slice(), in good, Option::Some(Refusal::UnsafeFfi)),
+        in "unsafe FFI",
+    );
+    let dead = edited(in "\"tombstone\": false", in "\"tombstone\": true");
+    check(
+        inout report,
+        judged(in dead.as_slice(), in good, Option::Some(Refusal::Tombstoned)),
+        in "tombstoned",
+    );
+    let yanked = edited(in "\"yanked\": false", in "\"yanked\": true");
+    check(
+        inout report,
+        judged(in yanked.as_slice(), in good, Option::Some(Refusal::Yanked)),
+        in "yanked",
+    );
+    let mut locked = edge(in "Fail", in "Storage");
+    locked.locked = true;
+    check(inout report, judged(in yanked.as_slice(), in locked, Option::None), in "yanked, locked");
+    evidence_tests(inout report);
+}
+
+// Each missing piece of evidence refuses the recorded release by itself.
+fn evidence_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let line = record_line();
+    let good = edge(in "Fail", in "Storage");
+    match parse_record(in line.as_slice()) {
+        Result::Ok(record) => {
+            let mut unsigned = evidence(in record);
+            unsigned.countersigned = false;
+            check(
+                inout report,
+                refusal(in record, in good, in unsigned, Refusal::BadCountersignature),
+                in "countersignature",
+            );
+            let mut unlogged = evidence(in record);
+            unlogged.logged = false;
+            check(
+                inout report,
+                refusal(in record, in good, in unlogged, Refusal::NotLogged),
+                in "not logged",
+            );
+            let mut moved = evidence(in record);
+            moved.tuf_source_id = bytes(in "b3v1:source:blob:00");
+            check(
+                inout report,
+                refusal(in record, in good, in moved, Refusal::TufMismatch),
+                in "TUF digest",
+            );
+        },
+        Result::Err(_) => check(inout report, false, in "recorded line decodes"),
+    }
+}
+
+fn refusal(in record: Record, in asked: Edge, in seen: Evidence, want: Refusal) -> bool {
+    match admit(in record, in asked, in seen) {
+        Admission::Admitted => false,
+        Admission::Rejected(rejection) => rejection.reason == want,
+    }
+}
+
+// An index of `first` and `second`.
+fn index_of(in first: Slice[u8], in second: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in first);
+    r#out.push(NEWLINE);
+    r#out.extend(in second);
+    r#out.push(NEWLINE);
+    r#out
+}
+
+// The catalog of the two-line index, or empty when it cannot be built.
+fn catalog_of(in index: Slice[u8], in locked: Slice[u64]) -> ChunkSeq[u8] {
+    match parse_index(in index) {
+        Result::Ok(records) => match catalog_json(in records.as_slice(), in locked) {
+            Result::Ok(json) => json,
+            Result::Err(_) => ChunkSeq::new[u8](),
+        },
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+fn faulted(in index: Slice[u8], want: IndexFault) -> bool {
+    match parse_index(in index) {
+        Result::Ok(records) => match latest(in records.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(fault) => fault == want,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Whether the solver's reader accepts `json`.
+fn solver_reads(in json: Slice[u8]) -> bool {
+    let (ok, _) = catalog_from_json(in json);
+    ok
+}
+
+// The first `count` positions of an index.
+fn positions(count: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        r#out.push(i);
+    }
+    r#out
+}
+
+fn catalog_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let line = record_line();
+    let yanked = edited(in "\"yanked\": false", in "\"yanked\": true");
+    let later = replaced(
+        in yanked.as_slice(),
+        in "\"tlog_seq\": 184920".as_bytes(),
+        in "\"tlog_seq\": 184921".as_bytes(),
+    );
+    let nothing = positions(0);
+    let empty = "{\"schema_version\":1,\"packages\":[]}".as_bytes();
+    let withdrawn = index_of(in line.as_slice(), in later.as_slice());
+    let none = catalog_of(in withdrawn.as_slice(), in nothing.as_slice());
+    check_bytes(inout report, in none.as_slice(), in empty, in "a later yank hides the release");
+    let first = positions(1);
+    let kept = catalog_of(in withdrawn.as_slice(), in first.as_slice());
+    check(
+        inout report,
+        kept.len() > empty.len() && solver_reads(in kept.as_slice()),
+        in "a locked release stays in the catalog",
+    );
+    let next = edited(in "\"0.9.2\"", in "\"0.9.3\"");
+    let both = index_of(in line.as_slice(), in next.as_slice());
+    let two = catalog_of(in both.as_slice(), in nothing.as_slice());
+    check(inout report, solver_reads(in two.as_slice()), in "the solver reads the catalog");
+    let changed = edited(in "\"edition\": \"2026\"", in "\"edition\": \"2027\"");
+    let rewritten = index_of(in line.as_slice(), in changed.as_slice());
+    check(
+        inout report,
+        faulted(in rewritten.as_slice(), IndexFault::Rewritten),
+        in "a rewritten release",
+    );
+    let shared = index_of(in line.as_slice(), in yanked.as_slice());
+    check(
+        inout report,
+        faulted(in shared.as_slice(), IndexFault::SharedPosition),
+        in "a shared log position",
+    );
+}
+
+pub fn policy_tests(inout report: Report) eff [Ffi[StdFs]] {
+    route_tests(inout report);
+    admit_tests(inout report);
+    catalog_tests(inout report);
+}

@@ -65,6 +65,14 @@ pub struct Session {
     proof: Proof,
     ready: bool,
     accepts_clause: bool,
+    // The circuit inputs that occur in some clause, in decision order. A
+    // decision goes to the first unassigned one, which keeps the search on
+    // the words of the query instead of on whichever gate clause comes first.
+    // Empty means the plain clause scan.
+    input_order: ChunkSeq[u64],
+    // The caller checks the proof with the kernel itself, so the search
+    // returns it cut down to the steps the refutation uses and unchecked.
+    caller_checks: bool,
 }
 
 pub fn begin(
@@ -126,6 +134,8 @@ fn begin_bounded(
         proof,
         ready: true,
         accepts_clause: false,
+        input_order: ChunkSeq::new[u64](),
+        caller_checks: false,
     })
 }
 
@@ -225,38 +235,104 @@ fn append_assumption(
     true
 }
 
+// The learned clauses the final step rests on, directly or through other
+// learned clauses. Steps only cite earlier ones, so one backward pass finds
+// them.
+fn used_steps(in session: Session, steps: u64) -> Option[ChunkSeq[bool]] {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(steps, false);
+    if steps != 0 {
+        let _ = used.try_set(steps -% 1, true);
+    }
+    let mut step = steps;
+    while step != 0 {
+        step = step -% 1;
+        if used.try_get(step).unwrap_or(false) {
+            for i in at(in session.proof.hint_offsets.as_slice(), step)..at(
+                in session.proof.hint_offsets.as_slice(),
+                step +% 1,
+            ) {
+                let index = at(in session.proof.hints.as_slice(), i);
+                if session.derived.try_get(index).unwrap_or(false) {
+                    let ordinal = session.ordinals.try_get(index).unwrap_or(steps);
+                    if ordinal >= step {
+                        return Option::None;
+                    }
+                    let _ = used.try_set(ordinal, true);
+                }
+            }
+        }
+    }
+    Option::Some(used)
+}
+
+// The proof the search found. It is checked here, unless the caller does
+// that: then it is returned cut down to the steps the refutation uses.
 fn replay(in session: Session) -> Option[Proof] {
     let count = session.assumption_offsets.len() -% 1;
-    let mut hints = ChunkSeq::new[u64]();
-    for i in 0..session.proof.hints.len() {
-        let index = at(in session.proof.hints.as_slice(), i);
-        let Option::Some(ordinal) = session.ordinals.try_get(index) else {
-            return Option::None;
-        };
-        hints.push(
-            if session.derived.try_get(index).unwrap_or(false) {
-                count +% ordinal
-            } else {
-                ordinal
-            }
-        );
+    let steps = session.proof.offsets.len() -% 1;
+    let used = if session.caller_checks {
+        used_steps(in session, steps)?
+    } else {
+        let mut all = ChunkSeq::new[bool]();
+        all.resize(steps, true);
+        all
+    };
+    let mut mapped = ChunkSeq::new[u64]();
+    mapped.resize(steps, 0);
+    let mut kept: u64 = 0;
+    let mut trimmed = Proof {
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        hints: ChunkSeq::new[u64](),
+        hint_offsets: ChunkSeq::new[u64](),
+    };
+    trimmed.offsets.push(0);
+    trimmed.hint_offsets.push(0);
+    for step in 0..steps {
+        if !used.try_get(step).unwrap_or(false) {
+            continue;
+        }
+        let _ = mapped.try_set(step, kept);
+        kept = kept +% 1;
+        for j in at(in session.proof.offsets.as_slice(), step)..at(
+            in session.proof.offsets.as_slice(),
+            step +% 1,
+        ) {
+            trimmed.literals.push(at(in session.proof.literals.as_slice(), j));
+        }
+        trimmed.offsets.push(trimmed.literals.len());
+        for i in at(in session.proof.hint_offsets.as_slice(), step)..at(
+            in session.proof.hint_offsets.as_slice(),
+            step +% 1,
+        ) {
+            let index = at(in session.proof.hints.as_slice(), i);
+            let Option::Some(ordinal) = session.ordinals.try_get(index) else {
+                return Option::None;
+            };
+            trimmed.hints.push(
+                if session.derived.try_get(index).unwrap_or(false) {
+                    count +% mapped.try_get(ordinal).unwrap_or(0)
+                } else {
+                    ordinal
+                }
+            );
+        }
+        trimmed.hint_offsets.push(trimmed.hints.len());
     }
-    if !check_refutation(
-        in session.assumptions,
-        in session.assumption_offsets,
-        in session.proof.literals,
-        in session.proof.offsets,
-        in hints,
-        in session.proof.hint_offsets,
-    ) {
+    if !session.caller_checks
+        && !check_refutation(
+            in session.assumptions,
+            in session.assumption_offsets,
+            in trimmed.literals,
+            in trimmed.offsets,
+            in trimmed.hints,
+            in trimmed.hint_offsets,
+        )
+    {
         return Option::None;
     }
-    Option::Some(Proof {
-        literals: copy(in session.proof.literals),
-        offsets: copy(in session.proof.offsets),
-        hints,
-        hint_offsets: copy(in session.proof.hint_offsets),
-    })
+    Option::Some(trimmed)
 }
 
 // `search` for the formula of a circuit, which is wider than `begin` admits.
@@ -300,6 +376,61 @@ pub fn search_seeded(
         Option::Some(value) => value,
         Option::None => return empty(INVALID),
     };
+    solve_seeded(inout session, budget, seed)
+}
+
+// The order in which `search_inputs_first` decides the input variables. Word
+// bits are numbered least significant first, so `Descending` starts at the top
+// bit, where a comparator propagates most, and `Ascending` at the bottom,
+// where an adder's carry chain starts.
+pub enum InputOrder {
+    Descending,
+    Ascending,
+}
+
+fn occurring_inputs(in literals: ChunkSeq[u64], inputs: u64, order: InputOrder) -> ChunkSeq[u64] {
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(inputs +% 1, false);
+    for i in 0..literals.len() {
+        let variable = at(in literals.as_slice(), i) / LITERAL_RADIX;
+        if variable != 0 && variable <= inputs {
+            let _ = seen.try_set(variable, true);
+        }
+    }
+    let ascending = match order {
+        InputOrder::Ascending => true,
+        InputOrder::Descending => false,
+    };
+    let mut ordered = ChunkSeq::new[u64]();
+    for step in 0..inputs {
+        let variable = if ascending { step +% 1 } else { inputs -% step };
+        if seen.try_get(variable).unwrap_or(false) {
+            ordered.push(variable);
+        }
+    }
+    ordered
+}
+
+// `search_seeded` for a circuit CNF whose first `inputs` variables are the
+// circuit's inputs, deciding those first. The returned proof is unchecked:
+// the caller checks it with the kernel before trusting UNSAT.
+pub fn search_inputs_first(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    variables: u64,
+    budget: u64,
+    seed: u64,
+    inputs: u64,
+    order: InputOrder,
+) -> Result {
+    let mut session = match begin(in input, in input_offsets, variables) {
+        Option::Some(value) => value,
+        Option::None => return empty(INVALID),
+    };
+    session.caller_checks = true;
+    if inputs <= variables {
+        session.input_order = occurring_inputs(in session.literals, inputs, order);
+    }
     solve_seeded(inout session, budget, seed)
 }
 
@@ -493,7 +624,18 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
             continue;
         }
         let mut chosen: u64 = 0;
-        let count = session.offsets.len() -% 1;
+        for i in 0..session.input_order.len() {
+            let variable = at(in session.input_order.as_slice(), i);
+            if value(in session.trail, variable) == Option::None {
+                chosen = variable;
+                break;
+            }
+        }
+        let count = if chosen == 0 {
+            session.offsets.len() -% 1
+        } else {
+            0
+        };
         for offset in 0..count {
             let clause = if (seed / LITERAL_RADIX) % LITERAL_RADIX == 0 {
                 offset

@@ -68,8 +68,10 @@ const TOKEN_APPLIED: Str = "Abandoned[";
 const FILL_PREFIX: Str = "hole__";
 // The prefix of the operations the evaluator supplies (holes.ves).
 const INTRINSIC_PREFIX: Str = "hole_intrinsic__";
-const OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root();\n    body(sink Hole { hole_address: hole_address });\n    hole_intrinsic__take[T](hole_address)\n}\n";
-const TRY_OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root();\n    let outcome = body(sink Hole { hole_address: hole_address });\n    match outcome {\n        Result::Ok(()) => Result::Ok(hole_intrinsic__take[T](hole_address)),\n        Result::Err(token) => {\n            let Abandoned { hole_error } = token;\n            Result::Err(hole_error)\n        },\n    }\n}\n";
+const OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root[T]();\n    body(sink Hole { hole_address: hole_address });\n    hole_intrinsic__take[T](hole_address)\n}\n";
+// On `Err` the root is released as far as it was written: a slot nothing was
+// written to is blank, and a blank owns nothing.
+const TRY_OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root[T]();\n    let outcome = body(sink Hole { hole_address: hole_address });\n    match outcome {\n        Result::Ok(()) => Result::Ok(hole_intrinsic__take[T](hole_address)),\n        Result::Err(token) => {\n            let Abandoned { hole_error } = token;\n            hole_intrinsic__release[T](hole_address);\n            Result::Err(hole_error)\n        },\n    }\n}\n";
 const FILL_CTOR_ARGS: u64 = 2;
 const PATH_COLON: u8 = 58;
 const PATH_UNDERSCORE: u8 = 95;
@@ -375,8 +377,9 @@ fn put_generics(inout declared: String, inout applied: String, in a: Ast, generi
 }
 
 // The fields of constructor `ctor` of the module, with its ADT: a struct by
-// its name, or an enum's variant by `Enum::Variant`.
-fn constructor_of(in a: Ast, in spelling: Str) -> Option[(AdtNode, u32)] {
+// its name, or an enum's variant by `Enum::Variant`, and the variant's
+// position in its declaration.
+fn constructor_of(in a: Ast, in spelling: Str) -> Option[(AdtNode, u32, u64)] {
     let ctor = spelling.as_bytes();
     let mut cut = ctor.len();
     for i in 0..ctor.len() {
@@ -402,14 +405,14 @@ fn constructor_of(in a: Ast, in spelling: Str) -> Option[(AdtNode, u32)] {
                 VariantNode { name: none(), fields: 0, named: false },
             );
             if !adt.is_enum && cut == ctor.len() {
-                return Option::Some((adt, variant.fields));
+                return Option::Some((adt, variant.fields, 0));
             }
             let tail = cut +% 2;
             if adt.is_enum
                 && tail <= ctor.len()
                 && same_name(in a, variant.name, in ctor[tail..ctor.len()])
             {
-                return Option::Some((adt, variant.fields));
+                return Option::Some((adt, variant.fields, v));
             }
         }
         return Option::None;
@@ -508,6 +511,7 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: boo
     let mut named = false;
     // The block of an enum's constructor starts with its tag.
     let mut tag_slots: u64 = 0;
+    let mut position: u64 = 0;
     if is_box {
         declared.push_str(in "[T]");
         applied.push_str(in "[T]");
@@ -515,7 +519,8 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: boo
         values.push_str(in "hole_intrinsic__blank[T]()");
         count = 1;
     } else {
-        let (adt, list) = constructor_of(in a, in ctor)?;
+        let (adt, list, at) = constructor_of(in a, in ctor)?;
+        position = at;
         if adt.is_enum {
             tag_slots = 1;
         }
@@ -603,10 +608,14 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: boo
             if i != 0 {
                 text.push_str(in ", ");
             }
-            text.push_str(in "Hole { hole_address: hole_intrinsic__field(hole_address, ");
+            text.push_str(in "Hole { hole_address: hole_intrinsic__field[");
+            text.push_str(in type_name.as_str());
+            text.push_str(in "](hole_address, ");
             put_decimal(inout text, i);
             text.push_str(in ", ");
             put_decimal(inout text, tag_slots);
+            text.push_str(in ", ");
+            put_decimal(inout text, position);
             text.push_str(in ") }");
         }
         if count == 1 {

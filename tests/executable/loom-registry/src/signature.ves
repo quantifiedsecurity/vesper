@@ -1,0 +1,119 @@
+// The countersignature, under a key made for the test.
+use self::check::{Report, check};
+use @vesper/crypto::{CryptoError, ed25519_public, ed25519_sign};
+use @vesper/loom-registry::{countersig_message, countersigned, parse_record};
+use self::fixture::{record_line, replaced};
+
+const SEED_BYTES: u64 = 32;
+const PUBLIC_BYTES: u64 = 32;
+const SIGNATURE_BYTES: u64 = 64;
+const TEST_SEED_BYTE: u8 = 7;
+const LOW_NIBBLE: u8 = 15;
+const HEX_BITS: u8 = 4;
+const HEX_LETTER_BASE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const LOWER_A: u8 = 97;
+
+fn filled(length: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for _ in 0..length {
+        r#out.push(byte);
+    }
+    r#out
+}
+
+fn digit(value: u8) -> u8 {
+    if value < HEX_LETTER_BASE {
+        DIGIT_0 +% value
+    } else {
+        LOWER_A +% (value -% HEX_LETTER_BASE)
+    }
+}
+
+fn hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        r#out.push(digit(byte >> HEX_BITS));
+        r#out.push(digit(byte & LOW_NIBBLE));
+    }
+    r#out
+}
+
+// Whether the record on `line` is countersigned under `public`.
+fn accepted(in line: Slice[u8], in public: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    match parse_record(in line) {
+        Result::Ok(record) => countersigned(in record, in public),
+        Result::Err(_) => false,
+    }
+}
+
+// The public key of `seed`; false when the library refuses the seed.
+fn derive_public(in seed: Slice[u8], inout public: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        ed25519_public(in seed, inout public.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn sign(in seed: Slice[u8], in message: Slice[u8], inout signature: ChunkSeq[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        ed25519_sign(in seed, in message, inout signature.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+pub fn signature_tests(inout report: Report) eff [Ffi[StdFs], Ffi[Crypto]] {
+    let seed = filled(SEED_BYTES, TEST_SEED_BYTE);
+    let mut public = filled(PUBLIC_BYTES, 0);
+    check(inout report, derive_public(in seed.as_slice(), inout public), in "the test key derives");
+    let unsigned = record_line();
+    let mut signature = filled(SIGNATURE_BYTES, 0);
+    match parse_record(in unsigned.as_slice()) {
+        Result::Ok(record) => {
+            check(
+                inout report,
+                !countersigned(in record, in public.as_slice()),
+                in "a zero signature is refused",
+            );
+            let message = countersig_message(in record);
+            let made = sign(in seed.as_slice(), in message.as_slice(), inout signature);
+            check(inout report, made, in "the test key signs");
+        },
+        Result::Err(_) => check(inout report, false, in "recorded line decodes"),
+    }
+    let zeros = filled(SIGNATURE_BYTES, 0);
+    let from = hex(in zeros.as_slice());
+    let to = hex(in signature.as_slice());
+    let line = replaced(in unsigned.as_slice(), in from.as_slice(), in to.as_slice());
+    check(inout report, accepted(in line.as_slice(), in public.as_slice()), in "signature");
+    let yanked = replaced(
+        in line.as_slice(),
+        in "\"yanked\": false".as_bytes(),
+        in "\"yanked\": true".as_bytes(),
+    );
+    check(
+        inout report,
+        accepted(in yanked.as_slice(), in public.as_slice()),
+        in "a yank keeps the signature",
+    );
+    let changed = replaced(
+        in line.as_slice(),
+        in "[\"Fail\", \"Storage\"]".as_bytes(),
+        in "[\"Fail\"]".as_bytes(),
+    );
+    check(
+        inout report,
+        !accepted(in changed.as_slice(), in public.as_slice()),
+        in "a narrowed ceiling breaks the signature",
+    );
+    let other = filled(PUBLIC_BYTES, 0);
+    check(inout report, !accepted(in line.as_slice(), in other.as_slice()), in "another key");
+}

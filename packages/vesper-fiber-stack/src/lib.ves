@@ -1,6 +1,27 @@
 //! The memory of a native fiber on Linux and macOS. A reservation is, from low
 //! to high, one page for the context, a guard page and the stack.
 
+pub use self::sys::fiber_sys::{calloc, copy_in, free, load, store};
+use @vesper/ffi::OsError;
+use self::sys::fiber_sys::{
+    DISCARD_ADVICE,
+    EEXIST,
+    MAP_EXACT_FLAG,
+    MAP_FAILED,
+    MAP_STACK_FLAGS,
+    NO_FD,
+    PAGE_SIZE_NAME,
+    PROT_NONE,
+    PROT_READ_WRITE,
+    c_copy_out,
+    madvise,
+    memset,
+    mmap,
+    mprotect,
+    munmap,
+    sysconf,
+};
+
 /// What `reserve` reports: the reservation was made, the requested address is
 /// taken, or the system has no memory for it.
 pub const RESERVED: u64 = 0;
@@ -8,7 +29,7 @@ pub const ADDRESS_IN_USE: u64 = 1;
 pub const NO_MEMORY: u64 = 2;
 
 pub fn page_bytes() -> u64 eff [Ffi[FiberSys]] {
-    FiberSys::sysconf(FiberSys::PAGE_SIZE_NAME)
+    sysconf(PAGE_SIZE_NAME)
 }
 
 /// The bytes between the context page and the stack: the guard page.
@@ -30,21 +51,17 @@ pub const AT_FIBER_ID: u64 = 24;
 /// and the `len` bytes above the second writable. Answers the reservation's
 /// address, which is 0 unless the second word is `RESERVED`.
 pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
-    let exact = if at == 0 {
-        0i32
-    } else {
-        FiberSys::MAP_EXACT_FLAG
-    };
-    let (map, errno) = FiberSys::mmap(
+    let exact = if at == 0 { 0i32 } else { MAP_EXACT_FLAG };
+    let (map, errno) = address_outcome(mmap(
         at,
         map_len,
-        FiberSys::PROT_NONE,
-        FiberSys::MAP_STACK_FLAGS | exact,
-        FiberSys::NO_FD,
+        PROT_NONE,
+        MAP_STACK_FLAGS | exact,
+        NO_FD,
         0,
-    );
-    if map == FiberSys::MAP_FAILED {
-        let failure = if widen_u64(errno) == FiberSys::EEXIST {
+    ));
+    if map == MAP_FAILED {
+        let failure = if widen_u64(errno) == EEXIST {
             ADDRESS_IN_USE
         } else {
             NO_MEMORY
@@ -55,8 +72,8 @@ pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ff
         release(map, map_len);
         return (0, ADDRESS_IN_USE);
     }
-    let (context_page, _) = FiberSys::mprotect(map, page, FiberSys::PROT_READ_WRITE);
-    let (usable, _) = FiberSys::mprotect(map +% map_len -% len, len, FiberSys::PROT_READ_WRITE);
+    let (context_page, _) = int_outcome(mprotect(map, page, PROT_READ_WRITE));
+    let (usable, _) = int_outcome(mprotect(map +% map_len -% len, len, PROT_READ_WRITE));
     if context_page != 0 || usable != 0 {
         release(map, map_len);
         return (0, NO_MEMORY);
@@ -65,13 +82,13 @@ pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ff
 }
 
 pub fn release(map: u64, map_len: u64) eff [Ffi[FiberSys]] {
-    let _ = FiberSys::munmap(map, map_len);
+    let _ = munmap(map, map_len);
 }
 
 /// Write zeros over the `len` writable bytes at `address`. The pages stay
 /// resident.
 pub fn zero(address: u64, len: u64) eff [Ffi[FiberSys]] {
-    let _ = FiberSys::memset(address, 0i32, len);
+    let _ = memset(address, 0i32, len);
 }
 
 /// Zero the `len` bytes at `address`, whole writable pages of a reservation,
@@ -80,15 +97,33 @@ pub fn zero(address: u64, len: u64) eff [Ffi[FiberSys]] {
 pub fn scrub(address: u64, len: u64) -> bool eff [Ffi[FiberSys]] {
     // Linux takes private anonymous pages back and hands out zero pages. macOS
     // keeps what they hold, so there they are written.
-    if FiberSys::DISCARD_ADVICE == 0i32 {
+    if DISCARD_ADVICE == 0i32 {
         zero(address, len);
         true
     } else {
-        FiberSys::madvise(address, len, FiberSys::DISCARD_ADVICE) == 0i32
+        madvise(address, len, DISCARD_ADVICE) == 0i32
     }
 }
 
 /// Copy the `bytes.len()` bytes at `address` into `bytes`.
 pub fn copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[FiberSys]] {
-    let _ = FiberSys::copy_out(address, inout bytes);
+    let _ = c_copy_out(address, inout bytes);
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn address_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (MAP_FAILED, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

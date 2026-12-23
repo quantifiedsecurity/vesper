@@ -78,7 +78,7 @@ Four normative guarantees govern Continuation Fission across all five compiler s
 + *Uncompromised Normal-Path Linearity:* Defining a `reap` clause on a `linear struct` *never* relaxes its usage mode to `affine`. Falling off the end of a block without an explicit terminal consumer (`tx.commit()`, `IoUring::await_read()`) remains a hard compile-time error; `reap` is reachable exclusively along typed abort edges (`k.reap()`).
 + *Co-Owned `escrow` Custody Without `'static` Heap Copies:* Passing `escrow buf[0..4096]` loans disjoint read/write custody of `buf` to an external hardware or kernel queue bound to a linear ticket `h : T[@buf]`. While `h` is live, the Place Capability Graph forbids all CPU `in`, `inout`, `out`, and `sink` accesses to `buf[0..4096]`.
 + *$O(1)$ Non-Blocking Unwind via Split `EscrowCell` Detachment:* Synchronous `reap` clauses (`eff []`, such as rolling back an in-memory `WriteTxn`) execute inline during unwind. Asynchronous `reap` clauses (`eff [IoReap]`, such as awaiting a cancelled `io_uring` CQE or `ibv_wr_local_inv` work completion) detach *only* the minimal `EscrowCell` sub-frame into the worker shard's reaper ring while immediately recycling the 64 KiB CPU fiber stack.
-+ *Pomonoid Quarantine Admission Control:* Every potential abort edge crossing an asynchronous `escrow` loan contributes its exact detached byte footprint to `EscrowMem`, enabling Bitwuzla to prove statically that worst-case cancellation storms never exhaust fixed `ShardSlab` or `VirtualArena` budgets.
++ *Pomonoid Quarantine Admission Control:* Every potential abort edge crossing an asynchronous `escrow` loan contributes its exact detached byte footprint to `EscrowMem`, enabling Sundance to prove statically that worst-case cancellation storms never exhaust fixed `ShardSlab` or `VirtualArena` budgets.
 
 == 6.2 LL(2) Surface Grammar Extensions: `escrow` and `reap`
 <ch-fission-2>
@@ -187,7 +187,7 @@ Unbounded background cleanup under a timeout storm is a classic availability haz
 
 - *Sequential High-Water Quarantine (`EscrowMem`):* Across sequential statements `e_1; e_2` where `e_1`'s `escrow` tickets are claimed prior to `e_2`, detached quarantine memory composes via $max(g_1, g_2)$, whereas simultaneously live nested `escrow` tickets sum additively ($g_1 + g_2$):
   $ upright("EscrowMem")(upright("let ") h_1 = upright("prep")(upright("escrow ") b_1) upright(" in let ") h_2 = upright("prep")(upright("escrow ") b_2) upright(" in ") e_(upright("abort"))) = upright("sizeof")(b_1) + upright("sizeof")(b_2) $
-- *Compile-Time Slab Admission Proof:* When a worker loop runs inside `Pulse::with_escrow_pool[MAX_BYTES]`, Stage 3 verifies via Bitwuzla (`QF_UFBV`) that `max_concurrent_fibers * per_fiber_escrow_mem <= MAX_BYTES`, guaranteeing zero dynamic heap fallback and zero `ENOMEM` stalls during mass connection disconnects.
+- *Compile-Time Slab Admission Proof:* When a worker loop runs inside `Pulse::with_escrow_pool[MAX_BYTES]`, Stage 3 verifies via Sundance (`QF_UFBV`) that `max_concurrent_fibers * per_fiber_escrow_mem <= MAX_BYTES`, guaranteeing zero dynamic heap fallback and zero `ENOMEM` stalls during mass connection disconnects.
 
 == 6.5 End-to-End Showcase: Cancel-Safe `io_uring`, WAL Rollback, and RDMA Quarantine
 <ch-fission-5>

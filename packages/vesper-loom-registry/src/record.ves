@@ -1,0 +1,606 @@
+// One line of a sparse index (`/index/@scope/name/records.ndjson`): the
+// record of one release, its strict decoding, and the two byte strings
+// derived from it: what the registry's countersignature covers, and the
+// transparency-log leaf.
+use @vesper/loom-calculus::check::name_valid;
+use @vesper/loom-calculus::manifest_toml::{json_str, put_dec};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-calculus::semver_text::version_result;
+
+pub const MAX_RECORD_BYTES: u64 = 65536;
+pub const MAX_INDEX_BYTES: u64 = 4194304;
+// The record format this client reads.
+pub const RECORD_VERSION: u64 = 1;
+// What a countersignature's text starts with; 128 hex digits follow.
+pub const COUNTERSIG_PREFIX: Str = "ed25519:vesper.registry.countersig.v1:";
+// The domain the countersignature is made in: this text, one zero byte,
+// then `signed_bytes`.
+pub const COUNTERSIG_DOMAIN: Str = "vesper.registry.countersig.v1";
+
+const SOURCE_ID_PREFIX: Str = "b3v1:source:blob:";
+const INTERFACE_ID_PREFIX: Str = "b3v1:interface:blob:";
+const ARTIFACT_ID_PREFIX: Str = "b3v1:artifact:blob:";
+const MIF_PREFIX: Str = "mif:blake3:";
+const DIGEST_HEX_DIGITS: u64 = 64;
+const SIGNATURE_HEX_DIGITS: u64 = 128;
+
+const MAX_JSON_DEPTH: u64 = 8;
+const MAX_JSON_NODES: u64 = 8192;
+const MAX_JSON_STRING: u64 = 4096;
+
+const KEY_CEILING: Str = "capability_ceiling";
+const KEY_DEPS: Str = "deps";
+const KEY_EDITION: Str = "edition";
+const KEY_FEATURES: Str = "features";
+const KEY_FORBID_FFI: Str = "forbid_unsafe_ffi";
+const KEY_INTERFACE_ID: Str = "interface_id";
+const KEY_INTERFACE_MIF: Str = "interface_mif";
+const KEY_NAME: Str = "name";
+const KEY_OLEAN_ID: Str = "olean_id";
+const KEY_PUBLISHER: Str = "publisher_oidc";
+const KEY_COUNTERSIG: Str = "registry_countersig";
+const KEY_SOURCE_ID: Str = "source_id";
+const KEY_TLOG_SEQ: Str = "tlog_seq";
+const KEY_TOMBSTONE: Str = "tombstone";
+const KEY_FORMAT: Str = "v";
+const KEY_VERSION: Str = "vers";
+const KEY_YANKED: Str = "yanked";
+
+const KEY_EFFECTS: Str = "effects";
+const KEY_OPTIONAL: Str = "optional";
+const KEY_REQ: Str = "req";
+const KEY_ENABLES: Str = "enables_effects";
+const KEY_SYS_DEPS: Str = "sys_deps";
+const KEY_ISSUER: Str = "issuer";
+const KEY_REPOSITORY: Str = "repository";
+const KEY_WORKFLOW: Str = "workflow_ref";
+
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const LINE_FEED: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+
+// Which keys of the record a canonical rendering leaves out.
+copy enum Omit {
+    // The signature itself, and what changes after it is made.
+    Unsigned,
+    // The position in the log, which the leaf cannot contain.
+    LogPosition,
+}
+
+pub struct RecordDep {
+    pub name: ChunkSeq[u8],
+    pub req: ChunkSeq[u8],
+    pub optional: bool,
+    pub features: ChunkSeq[ChunkSeq[u8]],
+    pub effects: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub struct RecordFeature {
+    pub name: ChunkSeq[u8],
+    pub deps: ChunkSeq[ChunkSeq[u8]],
+    pub enables_effects: ChunkSeq[ChunkSeq[u8]],
+    pub features: ChunkSeq[ChunkSeq[u8]],
+    pub sys_deps: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub struct Record {
+    pub name: ChunkSeq[u8],
+    pub vers: ChunkSeq[u8],
+    pub edition: ChunkSeq[u8],
+    pub capability_ceiling: ChunkSeq[ChunkSeq[u8]],
+    pub deps: ChunkSeq[RecordDep],
+    pub features: ChunkSeq[RecordFeature],
+    pub forbid_unsafe_ffi: bool,
+    pub source_id: ChunkSeq[u8],
+    pub interface_id: ChunkSeq[u8],
+    pub interface_mif: ChunkSeq[u8],
+    // Empty when the release has no proof bundle.
+    pub olean_id: ChunkSeq[u8],
+    pub publisher_issuer: ChunkSeq[u8],
+    // Empty for a publisher that signed in without a CI repository.
+    pub publisher_repository: ChunkSeq[u8],
+    pub publisher_workflow: ChunkSeq[u8],
+    pub countersig: ChunkSeq[u8],
+    pub tlog_seq: u64,
+    pub yanked: bool,
+    pub tombstone: bool,
+    // The canonical JSON the countersignature covers.
+    pub signed: ChunkSeq[u8],
+    // The canonical JSON that is the transparency-log leaf.
+    pub leaf: ChunkSeq[u8],
+}
+
+pub copy enum RecordFault {
+    // The line or the index is over its size limit.
+    RecordTooLarge,
+    // Not a JSON object, or a repeated key.
+    RecordSyntax,
+    // `v` is not `RECORD_VERSION`.
+    RecordFormat,
+    // A required member is absent.
+    RecordMissing,
+    // A member has the wrong JSON type.
+    RecordType,
+    // A member the format does not have.
+    RecordUnknown,
+    // A name, version, digest or signature is not well formed.
+    RecordInvalid,
+}
+
+pub struct RecordError {
+    pub fault: RecordFault,
+    // The member at fault, or empty when the whole line is.
+    pub member: ChunkSeq[u8],
+    // The line of the index, counted from 1; 0 for a single record.
+    pub line: u64,
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn copy_text(in text: Str) -> ChunkSeq[u8] {
+    copy_bytes(in text.as_bytes())
+}
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+pub fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fault(kind: RecordFault, in member: Str) -> RecordError {
+    RecordError { fault: kind, member: copy_text(in member), line: 0 }
+}
+
+fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+fn text_is(in doc: SeedDoc, i: u64, in want: Str) -> bool {
+    let n = node(in doc, i);
+    same_bytes(in doc.st[n.a..n.b], in want.as_bytes())
+}
+
+// The value of member `name` of the object `obj`, or `SEED_NONE`.
+fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
+    let mut key = node(in doc, obj).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        if text_is(in doc, key, in name) {
+            return value;
+        }
+        key = node(in doc, value).next;
+    }
+    SEED_NONE
+}
+
+// 1 when the object `obj` has the member `name`, else 0.
+fn held(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
+    if member(in doc, obj, in name) == SEED_NONE {
+        0
+    } else {
+        1
+    }
+}
+
+// The member `name` of `obj`, which must be there with kind `kind`.
+fn required(in doc: SeedDoc, obj: u64, in name: Str, kind: u64) -> Result[u64, RecordError] {
+    let at = member(in doc, obj, in name);
+    if at == SEED_NONE {
+        return Result::Err(fault(RecordFault::RecordMissing, in name));
+    }
+    if node(in doc, at).kind != kind {
+        return Result::Err(fault(RecordFault::RecordType, in name));
+    }
+    Result::Ok(at)
+}
+
+fn text_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
+    let n = node(in doc, i);
+    copy_bytes(in doc.st[n.a..n.b])
+}
+
+fn text_member(in doc: SeedDoc, obj: u64, in name: Str) -> Result[ChunkSeq[u8], RecordError] {
+    let at = required(in doc, obj, in name, SKind::Text)?;
+    Result::Ok(text_of(in doc, at))
+}
+
+// A text member that may be absent, which reads as empty.
+fn optional_text(in doc: SeedDoc, obj: u64, in name: Str) -> Result[ChunkSeq[u8], RecordError] {
+    if member(in doc, obj, in name) == SEED_NONE {
+        return Result::Ok(ChunkSeq::new[u8]());
+    }
+    text_member(in doc, obj, in name)
+}
+
+fn bool_member(in doc: SeedDoc, obj: u64, in name: Str) -> Result[bool, RecordError] {
+    let at = member(in doc, obj, in name);
+    if at == SEED_NONE {
+        return Result::Err(fault(RecordFault::RecordMissing, in name));
+    }
+    let kind = node(in doc, at).kind;
+    if kind == SKind::True {
+        Result::Ok(true)
+    } else if kind == SKind::False {
+        Result::Ok(false)
+    } else {
+        Result::Err(fault(RecordFault::RecordType, in name))
+    }
+}
+
+fn unsigned_member(in doc: SeedDoc, obj: u64, in name: Str) -> Result[u64, RecordError] {
+    let at = required(in doc, obj, in name, SKind::Unsigned)?;
+    Result::Ok(node(in doc, at).a)
+}
+
+// The strings of the array member `name`.
+fn strings_member(
+    in doc: SeedDoc,
+    obj: u64,
+    in name: Str,
+) -> Result[ChunkSeq[ChunkSeq[u8]], RecordError] {
+    let at = required(in doc, obj, in name, SKind::Array)?;
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut item = node(in doc, at).first;
+    while item != SEED_NONE {
+        if node(in doc, item).kind != SKind::Text {
+            return Result::Err(fault(RecordFault::RecordType, in name));
+        }
+        r#out.push(text_of(in doc, item));
+        item = node(in doc, item).next;
+    }
+    Result::Ok(r#out)
+}
+
+fn decode_dep(in doc: SeedDoc, at: u64) -> Result[RecordDep, RecordError] {
+    if node(in doc, at).kind != SKind::Object {
+        return Result::Err(fault(RecordFault::RecordType, in KEY_DEPS));
+    }
+    let name = text_member(in doc, at, in KEY_NAME)?;
+    let req = text_member(in doc, at, in KEY_REQ)?;
+    let optional = bool_member(in doc, at, in KEY_OPTIONAL)?;
+    let features = strings_member(in doc, at, in KEY_FEATURES)?;
+    let effects = strings_member(in doc, at, in KEY_EFFECTS)?;
+    // The five members above are all of them.
+    if node(in doc, at).a != 5 {
+        return Result::Err(fault(RecordFault::RecordUnknown, in KEY_DEPS));
+    }
+    Result::Ok(RecordDep { name, req, optional, features, effects })
+}
+
+fn decode_deps(in doc: SeedDoc, root: u64) -> Result[ChunkSeq[RecordDep], RecordError] {
+    let at = required(in doc, root, in KEY_DEPS, SKind::Array)?;
+    let mut r#out: ChunkSeq[RecordDep] = ChunkSeq::new[RecordDep]();
+    let mut item = node(in doc, at).first;
+    while item != SEED_NONE {
+        let dep = decode_dep(in doc, item)?;
+        r#out.push(sink dep);
+        item = node(in doc, item).next;
+    }
+    Result::Ok(r#out)
+}
+
+// The strings of a feature's member, empty when it is absent.
+fn feature_list(
+    in doc: SeedDoc,
+    at: u64,
+    in name: Str,
+) -> Result[ChunkSeq[ChunkSeq[u8]], RecordError] {
+    if member(in doc, at, in name) == SEED_NONE {
+        return Result::Ok(ChunkSeq::new[ChunkSeq[u8]]());
+    }
+    strings_member(in doc, at, in name)
+}
+
+fn decode_feature(in doc: SeedDoc, key: u64, at: u64) -> Result[RecordFeature, RecordError] {
+    if node(in doc, at).kind != SKind::Object {
+        return Result::Err(fault(RecordFault::RecordType, in KEY_FEATURES));
+    }
+    let known = held(in doc, at, in KEY_DEPS)
+        +% held(in doc, at, in KEY_ENABLES)
+        +% held(in doc, at, in KEY_FEATURES)
+        +% held(in doc, at, in KEY_SYS_DEPS);
+    if node(in doc, at).a != known {
+        return Result::Err(fault(RecordFault::RecordUnknown, in KEY_FEATURES));
+    }
+    let deps = feature_list(in doc, at, in KEY_DEPS)?;
+    let enables_effects = feature_list(in doc, at, in KEY_ENABLES)?;
+    let features = feature_list(in doc, at, in KEY_FEATURES)?;
+    let sys_deps = feature_list(in doc, at, in KEY_SYS_DEPS)?;
+    Result::Ok(
+        RecordFeature { name: text_of(in doc, key), deps, enables_effects, features, sys_deps },
+    )
+}
+
+fn decode_features(in doc: SeedDoc, root: u64) -> Result[ChunkSeq[RecordFeature], RecordError] {
+    let at = required(in doc, root, in KEY_FEATURES, SKind::Object)?;
+    let mut r#out: ChunkSeq[RecordFeature] = ChunkSeq::new[RecordFeature]();
+    let mut key = node(in doc, at).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        let feature = decode_feature(in doc, key, value)?;
+        r#out.push(sink feature);
+        key = node(in doc, value).next;
+    }
+    Result::Ok(r#out)
+}
+
+fn is_hex_after(in text: Slice[u8], in prefix: Str, digits: u64) -> bool {
+    let head = prefix.len();
+    if text.len() != head +% digits || !same_bytes(in text[0..head], in prefix.as_bytes()) {
+        return false;
+    }
+    for i in head..text.len() {
+        let b = byte_at(in text, i);
+        if !((b >= DIGIT_0 && b <= DIGIT_9) || (b >= LOWER_A && b <= LOWER_F)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `bytes` is a package name, `@scope/name` or `std/name`.
+pub fn package_name_ok(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => name_valid(in text.as_str()),
+        Option::None => false,
+    }
+}
+
+fn check_values(in r: Record) -> Result[bool, RecordError] {
+    if !package_name_ok(in r.name.as_slice()) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_NAME));
+    }
+    let (version_ok, _, _) = version_result(in r.vers.as_slice(), 0, r.vers.len());
+    if !version_ok {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_VERSION));
+    }
+    for i in 0..r.deps.len() {
+        if let Option::Some(dep) = r.deps.try_get(i) {
+            if !package_name_ok(in dep.name.as_slice()) {
+                return Result::Err(fault(RecordFault::RecordInvalid, in KEY_DEPS));
+            }
+        }
+    }
+    if !is_hex_after(in r.source_id.as_slice(), in SOURCE_ID_PREFIX, DIGEST_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_SOURCE_ID));
+    }
+    if !is_hex_after(in r.interface_id.as_slice(), in INTERFACE_ID_PREFIX, DIGEST_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_INTERFACE_ID));
+    }
+    if !is_hex_after(in r.interface_mif.as_slice(), in MIF_PREFIX, DIGEST_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_INTERFACE_MIF));
+    }
+    if !r.olean_id.is_empty()
+        && !is_hex_after(in r.olean_id.as_slice(), in ARTIFACT_ID_PREFIX, DIGEST_HEX_DIGITS)
+    {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_OLEAN_ID));
+    }
+    if !is_hex_after(in r.countersig.as_slice(), in COUNTERSIG_PREFIX, SIGNATURE_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_COUNTERSIG));
+    }
+    Result::Ok(true)
+}
+
+fn omitted(in doc: SeedDoc, key: u64, omit: Omit) -> bool {
+    if text_is(in doc, key, in KEY_TLOG_SEQ) {
+        return true;
+    }
+    match omit {
+        Omit::Unsigned =>
+            text_is(in doc, key, in KEY_COUNTERSIG)
+                || text_is(in doc, key, in KEY_YANKED)
+                || text_is(in doc, key, in KEY_TOMBSTONE),
+        Omit::LogPosition => false,
+    }
+}
+
+// Writes node `at` as compact JSON. The reader keeps object members in key
+// order, so the text depends only on the values. False for a value the
+// canonical form has no spelling for: null, a negative number or a fraction.
+fn render(in doc: SeedDoc, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    let n = node(in doc, at);
+    if n.kind == SKind::True {
+        r#out.extend(in "true".as_bytes());
+    } else if n.kind == SKind::False {
+        r#out.extend(in "false".as_bytes());
+    } else if n.kind == SKind::Unsigned {
+        put_dec(inout r#out, n.a);
+    } else if n.kind == SKind::Text {
+        json_str(inout r#out, in doc.st.as_slice(), n.a, n.b);
+    } else if n.kind == SKind::Array {
+        r#out.push(OPEN_BRACKET);
+        let mut item = n.first;
+        let mut first = true;
+        while item != SEED_NONE {
+            if !first {
+                r#out.push(COMMA);
+            }
+            first = false;
+            if !render(in doc, item, inout r#out) {
+                return false;
+            }
+            item = node(in doc, item).next;
+        }
+        r#out.push(CLOSE_BRACKET);
+    } else if n.kind == SKind::Object {
+        r#out.push(OPEN_BRACE);
+        let mut key = n.first;
+        let mut first = true;
+        while key != SEED_NONE {
+            let value = node(in doc, key).next;
+            if !first {
+                r#out.push(COMMA);
+            }
+            first = false;
+            if !render(in doc, key, inout r#out) {
+                return false;
+            }
+            r#out.push(COLON);
+            if !render(in doc, value, inout r#out) {
+                return false;
+            }
+            key = node(in doc, value).next;
+        }
+        r#out.push(CLOSE_BRACE);
+    } else {
+        return false;
+    }
+    true
+}
+
+// The record's object without the keys `omit` names.
+fn render_record(in doc: SeedDoc, omit: Omit) -> Result[ChunkSeq[u8], RecordError] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(OPEN_BRACE);
+    let mut key = node(in doc, 0).first;
+    let mut first = true;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        if !omitted(in doc, key, omit) {
+            if !first {
+                r#out.push(COMMA);
+            }
+            first = false;
+            let key_ok = render(in doc, key, inout r#out);
+            r#out.push(COLON);
+            if !key_ok || !render(in doc, value, inout r#out) {
+                return Result::Err(fault(RecordFault::RecordType, in ""));
+            }
+        }
+        key = node(in doc, value).next;
+    }
+    r#out.push(CLOSE_BRACE);
+    Result::Ok(r#out)
+}
+
+fn top_level_known(in doc: SeedDoc) -> bool {
+    let known = held(in doc, 0, in KEY_CEILING)
+        +% held(in doc, 0, in KEY_DEPS)
+        +% held(in doc, 0, in KEY_EDITION)
+        +% held(in doc, 0, in KEY_FEATURES)
+        +% held(in doc, 0, in KEY_FORBID_FFI)
+        +% held(in doc, 0, in KEY_INTERFACE_ID)
+        +% held(in doc, 0, in KEY_INTERFACE_MIF)
+        +% held(in doc, 0, in KEY_NAME)
+        +% held(in doc, 0, in KEY_OLEAN_ID)
+        +% held(in doc, 0, in KEY_PUBLISHER)
+        +% held(in doc, 0, in KEY_COUNTERSIG)
+        +% held(in doc, 0, in KEY_SOURCE_ID)
+        +% held(in doc, 0, in KEY_TLOG_SEQ)
+        +% held(in doc, 0, in KEY_TOMBSTONE)
+        +% held(in doc, 0, in KEY_FORMAT)
+        +% held(in doc, 0, in KEY_VERSION)
+        +% held(in doc, 0, in KEY_YANKED);
+    node(in doc, 0).a == known
+}
+
+// Decodes one index line. Every member is checked, and a member the format
+// does not have is an error, so nothing the countersignature covers goes
+// unread.
+pub fn parse_record(in line: Slice[u8]) -> Result[Record, RecordError] {
+    if line.len() > MAX_RECORD_BYTES {
+        return Result::Err(fault(RecordFault::RecordTooLarge, in ""));
+    }
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in line, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Result::Err(fault(RecordFault::RecordSyntax, in ""));
+    }
+    let format = unsigned_member(in doc, 0, in KEY_FORMAT)?;
+    if format != RECORD_VERSION {
+        return Result::Err(fault(RecordFault::RecordFormat, in KEY_FORMAT));
+    }
+    if !top_level_known(in doc) {
+        return Result::Err(fault(RecordFault::RecordUnknown, in ""));
+    }
+    let publisher = required(in doc, 0, in KEY_PUBLISHER, SKind::Object)?;
+    let record = Record {
+        name: text_member(in doc, 0, in KEY_NAME)?,
+        vers: text_member(in doc, 0, in KEY_VERSION)?,
+        edition: text_member(in doc, 0, in KEY_EDITION)?,
+        capability_ceiling: strings_member(in doc, 0, in KEY_CEILING)?,
+        deps: decode_deps(in doc, 0)?,
+        features: decode_features(in doc, 0)?,
+        forbid_unsafe_ffi: bool_member(in doc, 0, in KEY_FORBID_FFI)?,
+        source_id: text_member(in doc, 0, in KEY_SOURCE_ID)?,
+        interface_id: text_member(in doc, 0, in KEY_INTERFACE_ID)?,
+        interface_mif: text_member(in doc, 0, in KEY_INTERFACE_MIF)?,
+        olean_id: optional_text(in doc, 0, in KEY_OLEAN_ID)?,
+        publisher_issuer: text_member(in doc, publisher, in KEY_ISSUER)?,
+        publisher_repository: optional_text(in doc, publisher, in KEY_REPOSITORY)?,
+        publisher_workflow: optional_text(in doc, publisher, in KEY_WORKFLOW)?,
+        countersig: text_member(in doc, 0, in KEY_COUNTERSIG)?,
+        tlog_seq: unsigned_member(in doc, 0, in KEY_TLOG_SEQ)?,
+        yanked: bool_member(in doc, 0, in KEY_YANKED)?,
+        tombstone: bool_member(in doc, 0, in KEY_TOMBSTONE)?,
+        signed: render_record(in doc, Omit::Unsigned)?,
+        leaf: render_record(in doc, Omit::LogPosition)?,
+    };
+    let _ = check_values(in record)?;
+    Result::Ok(record)
+}
+
+// Names the index line an error is on.
+fn at_line(inout error.{line}: RecordError, line: u64) {
+    error.line = line;
+}
+
+// Decodes a whole `records.ndjson`: one record per line, a final newline
+// allowed, no empty lines.
+pub fn parse_index(in bytes: Slice[u8]) -> Result[ChunkSeq[Record], RecordError] {
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Result::Err(fault(RecordFault::RecordTooLarge, in ""));
+    }
+    let mut r#out: ChunkSeq[Record] = ChunkSeq::new[Record]();
+    let mut start: u64 = 0;
+    let mut line: u64 = 0;
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && byte_at(in bytes, end) != LINE_FEED {
+            end = end +% 1;
+        }
+        line = line +% 1;
+        match parse_record(in bytes[start..end]) {
+            Result::Ok(record) => r#out.push(sink record),
+            Result::Err(error) => {
+                let mut located = error;
+                at_line(inout located, line);
+                return Result::Err(located);
+            },
+        }
+        start = end +% 1;
+    }
+    Result::Ok(r#out)
+}

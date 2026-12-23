@@ -2,9 +2,10 @@
 // functions and methods, and to functions that call themselves, including a
 // closure that writes a variable of its caller's, and functions held in
 // structs, with and without captures, when the struct is built or assigned to
-// later, among them named functions that call others, pass sequences and take `inout`
-// and struct arguments, or declare `Fail` effects. The exit status is the number of the first check that does not hold,
-// or 0.
+// later, among them named functions that call others, pass sequences, take
+// `inout` and struct arguments or declare `Fail` effects, and closures that
+// call functions or declare `Fail` effects. The exit status is the number of
+// the first check that does not hold, or 0.
 const CHECK_SINK: i32 = 1;
 const CHECK_GENERIC: i32 = 2;
 const CHECK_WRITTEN: i32 = 3;
@@ -55,6 +56,17 @@ const CHECK_HELD_FAILING_SEQUENCE: i32 = 47;
 const CHECK_HELD_FAILING_RECURSIVE: i32 = 48;
 const CHECK_HELD_FAILING_ASSIGNED: i32 = 49;
 const CHECK_HELD_TWO_FAILS: i32 = 50;
+const CHECK_PASSED_INOUT_SEQUENCE: i32 = 51;
+const CHECK_PASSED_FAILING_INOUT: i32 = 52;
+const CHECK_HELD_FAILING_CLOSURE: i32 = 53;
+const CHECK_HELD_QUIET_UNDER_FAIL: i32 = 54;
+const CHECK_HELD_CLOSURE_TWO_FAILS: i32 = 55;
+const CHECK_ASSIGNED_FAILING_CLOSURE: i32 = 56;
+const CHECK_HELD_CALLING_CLOSURES: i32 = 57;
+const CHECK_HELD_CALLING_IN_LOOP: i32 = 58;
+const CHECK_HELD_CALLING_ITS_BUILDER: i32 = 59;
+const CHECK_HELD_CALLING_AND_CALLED: i32 = 60;
+const CHECK_HELD_CALLING_FAILING: i32 = 61;
 
 struct Pair {
     a: u64,
@@ -709,6 +721,197 @@ fn held_failing() -> i32 {
     0
 }
 
+// Named functions passed to a function that lends them its caller's sequence.
+fn grown_by(
+    side: fn(in u64, inout ChunkSeq[u8]) -> u64,
+    in by: u64,
+    inout bytes: ChunkSeq[u8],
+) -> u64 {
+    side(in by, inout bytes)
+}
+
+fn push_below(in x: u64, inout bytes: ChunkSeq[u8]) -> u64 eff [Fail[Fault]] {
+    bytes.push(1u8);
+    if x >= 7 {
+        Fail::raise(Fault { code: x });
+    }
+    bytes.len()
+}
+
+fn pushed(
+    side: fn(in u64, inout ChunkSeq[u8]) -> u64 eff [Fail[Fault]],
+    in x: u64,
+    inout bytes: ChunkSeq[u8],
+) -> u64 {
+    handle Fail[Fault] in {
+        side(in x, inout bytes)
+    } with {
+        return v => v,
+        raise(e, _) => e.code +% 1000,
+    }
+}
+
+fn passed_inout() -> i32 {
+    let mut bytes = ones(2);
+    if grown_by(grow_bytes, in 3, inout bytes) != 5 || bytes.len() != 5 {
+        return CHECK_PASSED_INOUT_SEQUENCE;
+    }
+    for _ in 0..1000 {
+        if grown_by(grow_bytes, in 0, inout bytes) != 100 || bytes.len() != 100 {
+            return CHECK_PASSED_INOUT_SEQUENCE;
+        }
+    }
+    if pushed(push_below, in 3, inout bytes) != 101 {
+        return CHECK_PASSED_FAILING_INOUT;
+    }
+    if pushed(push_below, in 9, inout bytes) != 1009 || bytes.len() != 102 {
+        return CHECK_PASSED_FAILING_INOUT;
+    }
+    0
+}
+
+// Closures that declare `Fail` effects, held in fields, and functions that
+// declare fewer than the field does.
+copy struct Guarded {
+    copy check: copy fn(in u64) -> u64 eff [Fail[Fault]],
+}
+
+fn plus_five(in x: u64) -> u64 {
+    x +% 5
+}
+
+fn held_failing_closures() -> i32 {
+    let limit: u64 = 7;
+    let base: u64 = 100;
+    let guarded = Guarded {
+        check: |in x: u64| -> u64 eff [Fail[Fault]] {
+            if x >= limit {
+                Fail::raise(Fault { code: x +% base });
+            }
+            x
+        },
+    };
+    let mut total: u64 = 0;
+    for i in 0..1000 {
+        total = total +% observed(guarded.check, in i % 9);
+    }
+    if total != 248196 {
+        return CHECK_HELD_FAILING_CLOSURE;
+    }
+    if observed(guarded.check, in 3) != 3 || observed(guarded.check, in 9) != 1109 {
+        return CHECK_HELD_FAILING_CLOSURE;
+    }
+    let quiet = Guarded { check: |in x: u64| x +% limit };
+    let named = Guarded { check: plus_five };
+    if observed(quiet.check, in 2) != 9 || observed(named.check, in 2) != 7 {
+        return CHECK_HELD_QUIET_UNDER_FAIL;
+    }
+    let second = Either {
+        check: |in x: u64| -> u64 eff [Fail[Worse]] {
+            if x >= 5 {
+                Fail::raise(Worse { code: x });
+            }
+            x
+        },
+    };
+    if either(in second, in 6) != 7006 || either(in second, in 2) != 2 {
+        return CHECK_HELD_CLOSURE_TWO_FAILS;
+    }
+    let mut later = Guarded { check: plus_five };
+    later.check = |in x: u64| -> u64 eff [Fail[Fault]] {
+        if x >= limit {
+            Fail::raise(Fault { code: x });
+        }
+        x
+    };
+    if observed(later.check, in 8) != 1008 || observed(later.check, in 6) != 6 {
+        return CHECK_ASSIGNED_FAILING_CLOSURE;
+    }
+    0
+}
+
+// Closures held in two fields, among other values.
+copy struct Trio {
+    copy first: copy fn(in u64) -> u64,
+    base: u64,
+    copy second: copy fn(in u64) -> u64,
+}
+
+fn thrice(v: u64) -> u64 {
+    v *% 3
+}
+
+fn refused_above(x: u64) -> u64 eff [Fail[Fault]] {
+    if x > 4 {
+        Fail::raise(Fault { code: x });
+    }
+    x
+}
+
+// The sum of 1 to `n`, each step through a closure that calls this function.
+fn summed_down(n: u64) -> u64 {
+    let step = Gate {
+        run: |in x: u64| -> u64 {
+            if x == 0 { 0 } else { summed_down(x -% 1) +% x }
+        },
+    };
+    (step.run)(in n)
+}
+
+// Held closures that call functions.
+fn held_calling_closures() -> i32 {
+    let k: u64 = 5;
+    let trio = Trio {
+        first: |in x: u64| -> u64 {
+            thrice(x) +% k
+        },
+        base: thrice(k),
+        second: |in x: u64| -> u64 {
+            thrice(thrice(x))
+        },
+    };
+    if (trio.first)(in 1) != 8 || (trio.second)(in 2) != 18 || trio.base != 15 {
+        return CHECK_HELD_CALLING_CLOSURES;
+    }
+    let mut total: u64 = 0;
+    for i in 0..4 {
+        let step = Gate {
+            run: |in x: u64| -> u64 {
+                thrice(x) +% i
+            },
+        };
+        total = total +% (step.run)(in i);
+    }
+    if total != 24 {
+        return CHECK_HELD_CALLING_IN_LOOP;
+    }
+    if summed_down(5) != 15 {
+        return CHECK_HELD_CALLING_ITS_BUILDER;
+    }
+    let shared = |in x: u64| -> u64 {
+        thrice(x) +% k
+    };
+    let mut step = Gate { run: shared };
+    if shared(in 1) != 8 || (step.run)(in 2) != 11 {
+        return CHECK_HELD_CALLING_AND_CALLED;
+    }
+    step.run = |in x: u64| -> u64 {
+        x +% thrice(k)
+    };
+    if (step.run)(in 2) != 17 {
+        return CHECK_HELD_CALLING_AND_CALLED;
+    }
+    let guarded = Guarded {
+        check: |in x: u64| -> u64 eff [Fail[Fault]] {
+            refused_above(x)
+        },
+    };
+    if observed(guarded.check, in 3) != 3 || observed(guarded.check, in 9) != 1009 {
+        return CHECK_HELD_CALLING_FAILING;
+    }
+    0
+}
+
 fn main() -> i32 {
     let zero: u64 = 0;
     let offset: u64 = 100;
@@ -769,6 +972,18 @@ fn main() -> i32 {
     let failing = held_failing();
     if failing != 0 {
         return failing;
+    }
+    let passed = passed_inout();
+    if passed != 0 {
+        return passed;
+    }
+    let guarded = held_failing_closures();
+    if guarded != 0 {
+        return guarded;
+    }
+    let calling = held_calling_closures();
+    if calling != 0 {
+        return calling;
     }
     assigned()
 }

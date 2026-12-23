@@ -152,7 +152,7 @@ def read (blocks : List (List String)) : Option Program := do
     "match" :: "reserved" :: "{" :: "Result::Ok(stack)" :: "=>" :: "stack," ::
     "Result::Err(error)" :: "=>" :: "{" :: "fibers.error" :: "=" :: "error;" :: "return" ::
     "0;" :: "}," :: "};" :: "let" :: "mut" :: "data" :: "=" :: "0u64;" :: "if" :: "data_bytes" ::
-    "!=" :: "0" :: "{" :: "data" :: "=" :: "FiberSys::calloc(1," :: "data_bytes);" :: "if" ::
+    "!=" :: "0" :: "{" :: "data" :: "=" :: "calloc(1," :: "data_bytes);" :: "if" ::
     "data" :: "==" :: "0" :: "{" :: "release(stack.map," :: "stack.map_len);" ::
     "fibers.error" :: "=" :: "ERROR_OUT_OF_MEMORY;" :: "return" :: "0;" :: "}" :: "}" :: "let" ::
     "mut" :: "vector" :: "=" :: "evidence_at(in" :: "fibers," :: "vector_index);" ::
@@ -194,7 +194,7 @@ def read (blocks : List (List String)) : Option Program := do
     "AT_GENERATION)" :: "+%" :: "1);" :: "let" :: "_" :: "=" :: "swap_stacks(ctx" :: "+%" ::
     dst :: "read_word(ctx" :: "+%" :: src :: "ctx" :: "+%" :: "AT_RESUME);" :: "let" :: "mut" ::
     "after" :: "=" :: "record;" :: "if" :: "record.retired" :: "!=" :: "0" :: "{" ::
-    "FiberSys::free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
+    "free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
     "read_half(ctx" :: "+%" :: "AT_STATE)" :: "==" :: "STATE_PARKED" :: "{" :: "after.phase" ::
     "=" :: "PHASE_PARKED;" :: "after.parks" :: "=" :: "after.parks" :: "+%" :: "1;" :: "let" ::
     "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::

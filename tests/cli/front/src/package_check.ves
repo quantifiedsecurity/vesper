@@ -1,0 +1,130 @@
+// `vesper check` of packages written in the scratch directory that hold a
+// generator: the checker reads the whole package, the loops that consume the
+// generator included.
+use @vesper-std/fs::{IoError, create_dir_all, write};
+
+use self::run::{Context, problem, spawn};
+use self::text::{contains, join, join3, owned};
+
+const SCRATCH_DIRECTORY: Str = "package-check";
+const SOURCE_DIRECTORY: Str = "src";
+const ROOT_SOURCE: Str = "src/main.ves";
+const MANIFEST: Str = "Loom.toml";
+const CHECK_MANIFEST: Str = "[package]\nname = \"@test/generator-check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+
+// A generator with a borrowed parameter: the build expands it at the loops
+// that consume it.
+const BORROWED: Str = "gen fn items(in values: ChunkSeq[u64]) -> u64 {\n    for at in 0..values.len() {\n        if let Option::Some(value) = values.try_get(at) {\n            yield value;\n        }\n    }\n}\n";
+const INDEXED: Str = "gen fn items(in values: ChunkSeq[u64]) -> u64 {\n    yield values[0];\n}\n";
+const MISTYPED_BODY: Str = "gen fn items(in values: ChunkSeq[u64]) -> u64 {\n    let wrong: bool = values.len();\n    yield values.len();\n}\n";
+// A generator whose item type the checker has to find before it can lower it.
+const DEFERRED: Str = "struct Pair { a: u64, b: u64 }\nfn pair() -> Pair { Pair { a: 1, b: 2 } }\ngen fn items() {\n    let found = pair();\n    yield found.a;\n}\n";
+const CONSUME: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    let mut total: u64 = 0;\n    for item in items(values) {\n        total = item;\n    }\n    total\n}\n";
+const CONSUME_DIVIDING: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    let mut total: u64 = 0;\n    for item in items(values) {\n        total = 6 / item;\n    }\n    total\n}\n";
+const CONSUME_MUTATING: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    for item in items(values) {\n        values.push(item);\n    }\n    0\n}\n";
+const MISTYPED: Str = "fn main() -> u64 {\n    let wrong: bool = 1u64;\n    0\n}\n";
+
+const TYPE_MISMATCH: Str = "E0200";
+const UNHANDLED_EFFECT: Str = "E0401";
+const BORROWED_SOURCE_CHANGED: Str = "E0301";
+const CHECKED: Str = "checked ";
+const NO_CODE: Str = "";
+
+struct Case {
+    name: Str,
+    generator: Str,
+    consumer: Str,
+    // The diagnostic `check` reports, or `NO_CODE` for a package it passes.
+    code: Str,
+}
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn check(inout context: Context, in directory: Str, in case: Case)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let package = under(in directory, in case.name);
+    create_dir_all(in under(in package.as_str(), in SOURCE_DIRECTORY).as_str());
+    let manifest = under(in package.as_str(), in MANIFEST);
+    write(in manifest.as_str(), in CHECK_MANIFEST.as_bytes());
+    let root = under(in package.as_str(), in ROOT_SOURCE);
+    let source = join(in case.generator, in case.consumer);
+    write(in root.as_str(), in source.as_bytes());
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "check"));
+    args.push(owned(in package.as_str()));
+    match spawn(
+        in context.vesper.as_str(),
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) => {
+            let passes = case.code.as_bytes().eq(in NO_CODE.as_bytes());
+            let needle = if passes { CHECKED } else { case.code };
+            let found = contains(in answer.stdout.as_slice(), in needle.as_bytes())
+                || contains(in answer.stderr.as_slice(), in needle.as_bytes());
+            if !found || (answer.code == 0) != passes {
+                problem(
+                    inout context,
+                    in join3(in "check of ", in case.name, in ": unexpected answer").as_str(),
+                );
+            }
+        },
+        Option::None => problem(
+            inout context,
+            in join(in "cannot run `vesper check` on ", in case.name).as_str(),
+        ),
+    }
+}
+
+pub fn check_package_generators(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case { name: "borrowed", generator: BORROWED, consumer: CONSUME, code: NO_CODE });
+    cases.push(Case {
+        name: "borrowed-beside-error",
+        generator: BORROWED,
+        consumer: MISTYPED,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "borrowed-consumer",
+        generator: BORROWED,
+        consumer: CONSUME_DIVIDING,
+        code: UNHANDLED_EFFECT,
+    });
+    cases.push(Case {
+        name: "borrowed-body",
+        generator: INDEXED,
+        consumer: CONSUME,
+        code: UNHANDLED_EFFECT,
+    });
+    cases.push(Case {
+        name: "borrowed-mistyped-body",
+        generator: MISTYPED_BODY,
+        consumer: CONSUME,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "borrowed-source-changed",
+        generator: BORROWED,
+        consumer: CONSUME_MUTATING,
+        code: BORROWED_SOURCE_CHANGED,
+    });
+    cases.push(Case {
+        name: "deferred-beside-error",
+        generator: DEFERRED,
+        consumer: MISTYPED,
+        code: TYPE_MISMATCH,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            check(inout context, in directory.as_str(), in case);
+        }
+    }
+}

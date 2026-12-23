@@ -55,21 +55,31 @@ fn valid_database(in literals: ChunkSeq[u64], in offsets: ChunkSeq[u64]) -> bool
     true
 }
 
-// Locate the assignment that falsifies this literal. Unassigned or true
+// The trail index of each assigned variable, plus one; zero when unassigned.
+fn trail_positions(in trail: Trail) -> ChunkSeq[u64] {
+    let mut positions = ChunkSeq::new[u64]();
+    for i in 0..len(in trail) {
+        let variable = literal(in trail, i).unwrap_or(0) / LITERAL_RADIX;
+        if variable >= positions.len() {
+            positions.resize(variable +% 1, 0);
+        }
+        let _ = positions.try_set(variable, i +% 1);
+    }
+    positions
+}
+
+// The index of the assignment that falsifies this literal. Unassigned or true
 // literals are rejected rather than being treated as conflict evidence.
-fn assignment(in trail: Trail, lit: u64) -> Option[u64] {
-    let Option::Some(actual) = value(in trail, lit / LITERAL_RADIX) else {
-        return Option::None;
-    };
+fn position_of(in trail: Trail, in positions: ChunkSeq[u64], lit: u64) -> Option[u64] {
+    let actual = value(in trail, lit / LITERAL_RADIX)?;
     if actual == (lit % LITERAL_RADIX == 0) {
         return Option::None;
     }
-    for i in 0..len(in trail) {
-        if literal(in trail, i).unwrap_or(0) == negate(lit) {
-            return Option::Some(i);
-        }
+    let index = at(in positions.as_slice(), lit / LITERAL_RADIX);
+    if index == 0 {
+        return Option::None;
     }
-    Option::None
+    Option::Some(index -% 1)
 }
 
 // Discover a deterministic RUP hint chain, checking it in the certificate
@@ -130,6 +140,24 @@ pub fn rup_hints(
     }
 }
 
+// A membership table over `count` literals with none of them present.
+fn no_literals(count: u64) -> ChunkSeq[bool] {
+    let mut present = ChunkSeq::new[bool]();
+    present.resize(count, false);
+    present
+}
+
+fn reverse(inout xs: ChunkSeq[u64]) {
+    let count = xs.len();
+    for i in 0..(count / 2) {
+        let j = count -% 1 -% i;
+        let front = at(in xs.as_slice(), i);
+        let back = at(in xs.as_slice(), j);
+        let _ = xs.try_set(i, back);
+        let _ = xs.try_set(j, front);
+    }
+}
+
 // Return a non-tautological clause with exactly one literal at the current
 // decision level and its second-highest level as the backtrack target.
 // Malformed trails/reasons, root conflicts, and exhausted budgets fail closed.
@@ -147,85 +175,111 @@ pub fn analyze(
         return Option::None;
     }
     let mut remaining = budget;
-    let mut clause = ChunkSeq::new[u64]();
+    let positions = trail_positions(in trail);
+    // Membership in the clause, by literal. `list` keeps the literals in the
+    // order they arrived and still holds the ones resolved away since.
+    let mut present = no_literals((positions.len() *% LITERAL_RADIX) +% LITERAL_RADIX);
+    let mut list = ChunkSeq::new[u64]();
+    // How many of them were assigned at the current decision level.
+    let mut current: u64 = 0;
+    let top = level(in trail);
+    // The reasons of the literals resolved away, in resolution order until
+    // they are turned around into the hint chain.
+    let mut hints = ChunkSeq::new[u64]();
     for i in at(in offsets.as_slice(), conflict)..at(in offsets.as_slice(), conflict +% 1) {
         let lit = at(in literals.as_slice(), i);
-        if assignment(in trail, lit) == Option::None {
+        let Option::Some(index) = position_of(in trail, in positions, lit) else {
             return Option::None;
-        }
-        if !contains(in clause, lit) {
-            clause.push(lit);
-        }
-    }
-    loop {
-        let mut current: u64 = 0;
-        let mut latest = len(in trail);
-        let mut backtrack: u64 = 0;
-        for i in 0..clause.len() {
-            let Option::Some(index) = assignment(in trail, at(in clause.as_slice(), i)) else {
-                return Option::None;
-            };
-            let assigned_level = assignment_level(in trail, index).unwrap_or(0);
-            if assigned_level == level(in trail) {
+        };
+        if !present.try_get(lit).unwrap_or(true) {
+            let _ = present.try_set(lit, true);
+            list.push(lit);
+            if assignment_level(in trail, index).unwrap_or(0) == top {
                 current = current +% 1;
-                if latest == len(in trail) || index > latest {
-                    latest = index;
-                }
-            } else if assigned_level > backtrack {
-                backtrack = assigned_level;
             }
         }
-        if current == 1 {
-            let Option::Some(hints) = rup_hints(
-                in literals,
-                in offsets,
-                in clause,
-                inout remaining,
-            ) else {
-                return Option::None;
-            };
-            return Option::Some(Learned { clause, hints, backtrack });
-        }
+    }
+    // Walks the trail backwards: the latest current-level assignment whose
+    // falsified literal is still in the clause is resolved next.
+    let mut cursor = len(in trail);
+    while current != 1 {
         if current == 0 || remaining == 0 {
             return Option::None;
         }
         remaining = remaining -% 1;
-        let assigned = literal(in trail, latest).unwrap_or(0);
-        let Option::Some(source) = reason(in trail, latest) else {
+        let mut found = false;
+        while cursor != 0 && !found {
+            cursor = cursor -% 1;
+            let candidate = literal(in trail, cursor).unwrap_or(0);
+            found = present.try_get(negate(candidate)).unwrap_or(false)
+                && assignment_level(in trail, cursor).unwrap_or(0) == top;
+        }
+        if !found {
+            return Option::None;
+        }
+        let assigned = literal(in trail, cursor).unwrap_or(0);
+        let Option::Some(source) = reason(in trail, cursor) else {
             return Option::None;
         };
         if source >= (offsets.len() -% 1) {
             return Option::None;
         }
-        let mut next = ChunkSeq::new[u64]();
-        for i in 0..clause.len() {
-            let lit = at(in clause.as_slice(), i);
-            if lit != negate(assigned) {
-                next.push(lit);
-            }
-        }
+        hints.push(source);
+        let _ = present.try_set(negate(assigned), false);
+        current = current -% 1;
         let mut pivot_found = false;
         for i in at(in offsets.as_slice(), source)..at(in offsets.as_slice(), source +% 1) {
             let lit = at(in literals.as_slice(), i);
             if lit == assigned {
                 pivot_found = true;
-            } else {
-                let Option::Some(earlier) = assignment(in trail, lit) else {
-                    return Option::None;
-                };
-                if earlier >= latest || contains(in next, negate(lit)) {
-                    return Option::None;
-                }
-                if !contains(in next, lit) {
-                    next.push(lit);
+                continue;
+            }
+            let Option::Some(earlier) = position_of(in trail, in positions, lit) else {
+                return Option::None;
+            };
+            if earlier >= cursor || present.try_get(negate(lit)).unwrap_or(false) {
+                return Option::None;
+            }
+            if !present.try_get(lit).unwrap_or(true) {
+                let _ = present.try_set(lit, true);
+                list.push(lit);
+                if assignment_level(in trail, earlier).unwrap_or(0) == top {
+                    current = current +% 1;
                 }
             }
         }
         if !pivot_found {
             return Option::None;
         }
-        clause = next;
     }
+    let mut clause = ChunkSeq::new[u64]();
+    let mut backtrack: u64 = 0;
+    for i in 0..list.len() {
+        let lit = at(in list.as_slice(), i);
+        if !present.try_get(lit).unwrap_or(false) {
+            continue;
+        }
+        clause.push(lit);
+        let Option::Some(index) = position_of(in trail, in positions, lit) else {
+            return Option::None;
+        };
+        let assigned_level = assignment_level(in trail, index).unwrap_or(0);
+        if assigned_level != top && assigned_level > backtrack {
+            backtrack = assigned_level;
+        }
+    }
+    // Propagating the negated clause replays the resolution: each resolved
+    // literal's reason becomes unit in trail order, and the conflict clause
+    // is falsified last. The chain costs one unit per clause it names.
+    if remaining <= hints.len() {
+        return Option::None;
+    }
+    reverse(inout hints);
+    hints.push(conflict);
+    if !check_rup(in literals, in offsets, in clause, in hints) {
+        return Option::None;
+    }
+    Option::Some(Learned { clause, hints, backtrack })
 }
 
 test {

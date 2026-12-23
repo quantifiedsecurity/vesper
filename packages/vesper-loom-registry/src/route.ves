@@ -1,0 +1,118 @@
+// Which configured registry serves a package (manuscript section 11.3): a
+// registry that lists a scope serves it alone, so a private scope is never
+// asked of another index.
+use self::record::{package_name_ok, same_bytes};
+
+// The registry that serves every scope no registry lists.
+pub const DEFAULT_REGISTRY: Str = "default";
+
+const AT_SIGN: u8 = 64;
+const SLASH: u8 = 47;
+
+// One `[registries.<name>]` table, as far as routing needs it.
+pub struct Registry {
+    pub name: ChunkSeq[u8],
+    // Each `@scope` it serves; empty for a registry that serves the rest.
+    pub scopes: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub copy enum RouteFault {
+    // Not a package name.
+    BadName,
+    // Two registries list the scope.
+    ScopeListedTwice,
+    // The dependency names a registry that is not configured.
+    UnknownRegistry,
+    // The dependency names a registry that does not serve the scope.
+    ScopeNotServed,
+    // No registry lists the scope and there is no default one.
+    NoDefault,
+}
+
+// The scope of a package name: what comes before the slash, `@` included.
+pub fn scope_end(in package: Slice[u8]) -> u64 {
+    let mut i: u64 = 0;
+    while i < package.len() {
+        match package.try_get(i) {
+            Option::Some(b) => {
+                if b == SLASH {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    package.len()
+}
+
+fn lists(in registry: Registry, in scope: Slice[u8]) -> bool {
+    for i in 0..registry.scopes.len() {
+        if let Option::Some(listed) = registry.scopes.try_get(i) {
+            if same_bytes(in listed.as_slice(), in scope) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The position in `registries` of the one that serves `package`. `named` is
+// the dependency's `registry` key, or empty.
+pub fn route(
+    in registries: Slice[Registry],
+    in package: Slice[u8],
+    in named: Slice[u8],
+) -> Result[u64, RouteFault] {
+    if !package_name_ok(in package) {
+        return Result::Err(RouteFault::BadName);
+    }
+    let scope = package[0..scope_end(in package)];
+    let none = registries.len();
+    let mut pinned = none;
+    let mut chosen = none;
+    let mut fallback = none;
+    for i in 0..registries.len() {
+        if let Option::Some(registry) = registries.try_get(i) {
+            if lists(in registry, in scope) {
+                if pinned != none {
+                    return Result::Err(RouteFault::ScopeListedTwice);
+                }
+                pinned = i;
+            }
+            if same_bytes(in registry.name.as_slice(), in named) {
+                chosen = i;
+            }
+            if same_bytes(in registry.name.as_slice(), in DEFAULT_REGISTRY.as_bytes()) {
+                fallback = i;
+            }
+        }
+    }
+    if !named.is_empty() {
+        if chosen == none {
+            return Result::Err(RouteFault::UnknownRegistry);
+        }
+        if pinned != none && pinned != chosen {
+            return Result::Err(RouteFault::ScopeNotServed);
+        }
+        if let Option::Some(registry) = registries.try_get(chosen) {
+            if pinned == none && !registry.scopes.is_empty() {
+                return Result::Err(RouteFault::ScopeNotServed);
+            }
+        }
+        return Result::Ok(chosen);
+    }
+    if pinned != none {
+        return Result::Ok(pinned);
+    }
+    if fallback == none {
+        return Result::Err(RouteFault::NoDefault);
+    }
+    // A default that lists scopes serves only those.
+    if let Option::Some(registry) = registries.try_get(fallback) {
+        if !registry.scopes.is_empty() {
+            return Result::Err(RouteFault::NoDefault);
+        }
+    }
+    Result::Ok(fallback)
+}

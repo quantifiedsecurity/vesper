@@ -1,0 +1,90 @@
+// SHA-256 digests and the Merkle tree hashes of RFC 6962.
+use self::errors::TlogError;
+use @vesper/crypto::{CryptoError, HashAlg, hash};
+
+pub const DIGEST_BYTES: u64 = 32;
+
+// The domain separation bytes of RFC 6962, section 2.1.
+const LEAF_PREFIX: u8 = 0;
+const NODE_PREFIX: u8 = 1;
+const WORD_BYTES: u64 = 8;
+
+// A SHA-256 digest as four big-endian words.
+pub copy struct Digest {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+fn word(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_be(at).unwrap_or(0)
+}
+
+// The digest whose 32 bytes are `bytes`, or `None` for another length.
+pub fn digest_from(in bytes: Slice[u8]) -> Option[Digest] {
+    if bytes.len() != DIGEST_BYTES {
+        return Option::None;
+    }
+    Option::Some(Digest {
+        a: word(in bytes, 0),
+        b: word(in bytes, WORD_BYTES),
+        c: word(in bytes, 2 *% WORD_BYTES),
+        d: word(in bytes, 3 *% WORD_BYTES),
+    })
+}
+
+fn push_word(inout r#out: ChunkSeq[u8], value: u64) {
+    let at = r#out.len();
+    r#out.resize(at +% WORD_BYTES, 0);
+    let _ = r#out.try_write_u64_be(at, value);
+}
+
+// Appends the 32 bytes of `d` to `out`.
+pub fn digest_into(d: Digest, inout r#out: ChunkSeq[u8]) {
+    push_word(inout r#out, d.a);
+    push_word(inout r#out, d.b);
+    push_word(inout r#out, d.c);
+    push_word(inout r#out, d.d);
+}
+
+pub fn digest_eq(x: Digest, y: Digest) -> bool {
+    x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d
+}
+
+// SHA-256 of `data`.
+pub fn sha256(in data: Slice[u8]) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let bytes = handle Fail[CryptoError] in {
+        hash(HashAlg::Sha256, in data)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    match digest_from(in bytes.as_slice()) {
+        Option::Some(d) => d,
+        Option::None => Fail::raise(TlogError::Crypto),
+    }
+}
+
+// The hash of the empty tree.
+pub fn empty_root() -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let nothing = ChunkSeq::new[u8]();
+    sha256(in nothing.as_slice())
+}
+
+// The hash of the leaf that holds `data`.
+pub fn leaf_hash(in data: Slice[u8]) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut input = ChunkSeq::with_capacity[u8](data.len() +% 1);
+    input.push(LEAF_PREFIX);
+    input.extend(in data);
+    sha256(in input.as_slice())
+}
+
+// The hash of the node over the subtrees hashed `left` and `right`.
+pub fn node_hash(left: Digest, right: Digest) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut input = ChunkSeq::with_capacity[u8](2 *% DIGEST_BYTES +% 1);
+    input.push(NODE_PREFIX);
+    digest_into(left, inout input);
+    digest_into(right, inout input);
+    sha256(in input.as_slice())
+}

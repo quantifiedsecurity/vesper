@@ -502,7 +502,7 @@ const RECORD_FUNCTION: u64 = 1;
 // captured value, or for a written one the address of the caller's copy,
 // this many bytes apart: the widest scalar.
 const RECORD_STRIDE: u64 = 16;
-const RECORD_ALIGN_SHIFT: u8 = 4;
+const RECORD_ALIGN_SHIFT: u32 = 4;
 // The name of the code a record holds, before a hash of its graph, and the
 // byte appended while the name is taken (`_`).
 const RECORD_CODE_PREFIX: Str = "__vesper_fn_value_";
@@ -654,7 +654,7 @@ const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
 // `s[lo..hi]` of a `String` or `Str`: `str_sub_str`.
 const SEQ_STR_SUB_STR: u64 = 65;
-// `swap` of two `ChunkSeq` places (#4621): the plan's place tags, and the
+// `swap` of two handle or struct places (#4621): the plan's place tags, and the
 // local a field place has none of.
 const SEQ_SWAP: u64 = 66;
 const SWAP_OPERANDS: u64 = 2;
@@ -673,7 +673,7 @@ const SEQ_POP_MEMORY: u64 = 68;
 
 // `String::clear`: the length word set to zero.
 const SEQ_STR_CLEAR: u64 = 69;
-// `replace` of a `ChunkSeq` place: the plan's place tag and local or root.
+// `replace` of a `ChunkSeq` or `Box` place: the plan's place tag and local or root.
 const SEQ_REPLACE: u64 = 70;
 // `sum_be16` of a byte slice or sequence: the view's bytes summed as
 // big-endian 16-bit words (`sum_be16`).
@@ -773,6 +773,18 @@ const RUNTIME_EMPTY_HEADER: u64 = 2;
 // The body allocates a `Box` (#3987): `vesper_box_alloc`, which the walk
 // imports in a JIT and defines in a hosted object.
 const RUNTIME_BOX: u64 = 8;
+// A `hole_intrinsic__*` call (manuscript 4.4), and its operations: copies of
+// src/body.ves's.
+const INST_HOLE: u64 = 169;
+const HOLE_ROOT: u64 = 1;
+const HOLE_WRITE: u64 = 2;
+const HOLE_TAKE_PRODUCT: u64 = 3;
+const HOLE_TAKE_WORD: u64 = 4;
+const HOLE_FIELD: u64 = 5;
+const HOLE_FIELD_BOX: u64 = 6;
+const HOLE_BLANK_PRODUCT: u64 = 7;
+const HOLE_BLANK_WORD: u64 = 8;
+const HOLE_RELEASE: u64 = 9;
 // The body is a tail-modulo-cons loop (§4.4): the result pointer is a cursor
 // and a self call with a boxed constructor jumps back to the entry.
 const RUNTIME_TMC: u64 = 32;
@@ -2557,6 +2569,9 @@ pub struct Body {
     // returns (#2425)
     record: Value,
     fail_lane: u64,
+    // The tag a `Fail` exit stores in place of its instance's position, in a
+    // function value's record code; empty in a function.
+    fail_codes: ChunkSeq[u64],
     // The `Box[dyn]` a failure exit inside the current instruction drops
     // (`ABORT_DROP`), an invalid value otherwise.
     abort_drop: Value,
@@ -5586,7 +5601,12 @@ impl Body {
     // The tag of instance `index`, stored in the record unless the status
     // goes back in a register.
     fn fail_tag(in self, inout b.{raw}: Builder, index: u64) -> Value {
-        let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(index +% 1));
+        let code = if self.fail_codes.is_empty() {
+            index +% 1
+        } else {
+            at64(in self.fail_codes.as_slice(), index)
+        };
+        let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(code));
         if !self.status {
             ins_store(inout b, PLAIN, tag, self.record, 0);
         }
@@ -7331,8 +7351,8 @@ impl Body {
         ins_iconst(inout b, ty_i64(), 0)
     }
 
-    // `seq_place_primitive` of `swap(inout a, inout b)` on two sequence
-    // handles (#4621): the places' addresses, each handle loaded, then
+    // `seq_place_primitive` of `swap(inout a, inout b)` on two one-word places
+    // (#4621): the places' addresses, each word loaded, then
     // stored into the other place, a local kept in a register restored from
     // its place afterwards. Invalid for a local with no home.
     fn seq_swap(inout self, inout b.{raw}: Builder, in m: Module, inout w: Words) -> Value {
@@ -10245,6 +10265,70 @@ impl Body {
                 self.store_block(inout b, value, ptr, store);
             }
             ptr
+        } else if kind == INST_HOLE {
+            let code = w.next();
+            let arg = w.next();
+            if code == HOLE_ROOT {
+                let ptr = self.box_alloc(inout b, inout m, arg);
+                if is_invalid(ptr) {
+                    return false;
+                }
+                // Every word starts blank: a failed block drops the value
+                // as far as it was written. A scalar narrower than a word is
+                // read back as one.
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                let mut at: u64 = 0;
+                while at < arg {
+                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(at));
+                    at = at +% WORD_BYTES_64;
+                }
+                ptr
+            } else if code == HOLE_WRITE {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let value = self.value(at64(in ops.as_slice(), 1));
+                self.store_block(inout b, value, address, arg);
+                ins_iconst(inout b, ty_i64(), 0)
+            } else if code == HOLE_TAKE_PRODUCT {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let to = self.zeroed(inout b, in m, arg);
+                self.copy_words(inout b, address, to, arg);
+                if !self.box_free(inout b, inout m, address) {
+                    return false;
+                }
+                to
+            } else if code == HOLE_TAKE_WORD {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let loaded = ins_load(inout b, lane_type(arg), PLAIN, address, 0);
+                if !self.box_free(inout b, inout m, address) {
+                    return false;
+                }
+                body_coerce(inout b, loaded, post, self.optimize)
+            } else if code == HOLE_FIELD {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                ins_iadd_imm(inout b, address, wrapping_i64(arg))
+            } else if code == HOLE_FIELD_BOX {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                ins_load(inout b, ty_i64(), PLAIN, address, 0)
+            } else if code == HOLE_RELEASE {
+                // `arg` words of drop tree release the slot's block.
+                if arg != 0 {
+                    let address = self.value(at64(in ops.as_slice(), 0));
+                    self.ensure_runtime(inout m);
+                    emit_drop_tree_words(
+                        in w.args.as_slice(),
+                        inout w.at,
+                        inout b,
+                        inout m,
+                        address,
+                    );
+                }
+                ins_iconst(inout b, ty_i64(), 0)
+            } else if code == HOLE_BLANK_PRODUCT {
+                self.zeroed(inout b, in m, arg)
+            } else {
+                let zero = zero_of(inout b, arg);
+                body_coerce(inout b, zero, post, self.optimize)
+            }
         } else if kind == INST_SHARED {
             let code = w.next();
             let count_at = wrapping_i64(w.next());
@@ -11568,6 +11652,12 @@ impl Body {
             let graph_at = w.at;
             let len = w.arg(graph_at);
             w.at = (graph_at +% 1) +% len;
+            // A closure's `Fail` tags follow its graph.
+            let codes_at = w.at;
+            if kind == RECORD_CLOSURE {
+                let ncodes = w.next();
+                w.at = w.at +% ncodes;
+            }
             let tag = self.value(value);
             let stride = if held { FN_FIELD_STRIDE } else { RECORD_STRIDE };
             let size = if held {
@@ -11609,6 +11699,7 @@ impl Body {
                     lanes_at,
                     result,
                     graph_at,
+                    codes_at,
                     stride,
                 )
             };
@@ -11814,6 +11905,7 @@ impl Body {
         lanes_at: u64,
         result: u64,
         graph_at: u64,
+        codes_at: u64,
         stride: u64,
     ) -> FuncId {
         let sig = sig_new(inout m, call_conv_default());
@@ -11821,10 +11913,15 @@ impl Body {
         for k in 0..own {
             sig_param(inout m, sig, lane_type(w.arg((lanes_at +% captured) +% k)));
         }
+        // A closure with `Fail`s takes its failure record after the values.
+        let ncodes = w.arg(codes_at);
+        if ncodes != 0 {
+            sig_param(inout m, sig, ty_i64());
+        }
         sig_return(inout m, sig, lane_type(result));
         let end = (graph_at +% 1) +% w.arg(graph_at);
         let mut hash = FNV_OFFSET;
-        for k in names_at..end {
+        for k in names_at..((codes_at +% 1) +% ncodes) {
             hash = (hash ^ w.arg(k)) *% FNV_PRIME;
         }
         // Another record's code may hash the same: each gets its own name.
@@ -11853,14 +11950,19 @@ impl Body {
         let data = block_param(inout h, entry, 0);
         let mut callees: ChunkSeq[u64] = ChunkSeq::new[u64]();
         callees.extend(in self.callees.as_slice());
+        let failure = if ncodes != 0 {
+            block_param(inout h, entry, wrapping_u32(own +% 1))
+        } else {
+            Value { id: invalid() }
+        };
         let mut s = new_body(
             self.optimize,
             false,
             self.locations,
             sink callees,
             ChunkSeq::new[u64](),
-            Value { id: invalid() },
-            0,
+            failure,
+            result,
             invalid(),
             ChunkSeq::new[u64](),
             0,
@@ -11869,6 +11971,9 @@ impl Body {
             session_emit_none(),
         );
         s.blocks.push(h.current_block().id);
+        for k in 0..ncodes {
+            s.fail_codes.push(w.arg((codes_at +% 1) +% k));
+        }
         for k in 0..captured {
             let name = w.arg(names_at +% k);
             let ty = lane_type(w.arg(lanes_at +% k));
@@ -13566,6 +13671,7 @@ fn new_body(
         vtables,
         record,
         fail_lane,
+        fail_codes: ChunkSeq::new[u64](),
         abort_drop: Value { id: invalid() },
         abort_boxes: ChunkSeq::new[u32](),
         abort_temps: ChunkSeq::new[u64](),

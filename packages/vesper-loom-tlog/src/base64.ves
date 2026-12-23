@@ -1,0 +1,139 @@
+// Standard padded base64 (RFC 4648), decoded strictly: one spelling per value.
+
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const PLUS: u8 = 43;
+const SLASH: u8 = 47;
+const PAD: u8 = 61;
+const LOWER_BASE: u8 = 26;
+const DIGIT_BASE: u8 = 52;
+const PLUS_VALUE: u8 = 62;
+const SLASH_VALUE: u8 = 63;
+// The value `sextet` gives a byte outside the alphabet.
+const NOT_A_DIGIT: u8 = 64;
+
+// Three bytes are spelled as four digits of six bits each.
+const QUAD: u64 = 4;
+const TRIPLE: u64 = 3;
+const SEXTET_BITS: u32 = 6;
+// Where the digits and the bytes of a 24-bit group start.
+const FIRST_DIGIT_SHIFT: u32 = 18;
+const SECOND_DIGIT_SHIFT: u32 = 12;
+const FIRST_BYTE_SHIFT: u32 = 16;
+const SECOND_BYTE_SHIFT: u32 = 8;
+const SEXTET_MASK: u32 = 63;
+const BYTE_MASK: u32 = 255;
+
+fn digit(v: u8) -> u8 {
+    if v < LOWER_BASE {
+        UPPER_A +% v
+    } else if v < DIGIT_BASE {
+        LOWER_A +% (v -% LOWER_BASE)
+    } else if v < PLUS_VALUE {
+        DIGIT_0 +% (v -% DIGIT_BASE)
+    } else if v == PLUS_VALUE {
+        PLUS
+    } else {
+        SLASH
+    }
+}
+
+fn sextet(c: u8) -> u8 {
+    if c >= UPPER_A && c <= UPPER_Z {
+        c -% UPPER_A
+    } else if c >= LOWER_A && c <= LOWER_Z {
+        c -% LOWER_A +% LOWER_BASE
+    } else if c >= DIGIT_0 && c <= DIGIT_9 {
+        c -% DIGIT_0 +% DIGIT_BASE
+    } else if c == PLUS {
+        PLUS_VALUE
+    } else if c == SLASH {
+        SLASH_VALUE
+    } else {
+        NOT_A_DIGIT
+    }
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Appends the base64 spelling of `data` to `out`.
+pub fn base64_encode(in data: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let n = data.len();
+    let mut at: u64 = 0;
+    while at < n {
+        let left = n -% at;
+        let mut word = widen_u32(byte(in data, at)) << FIRST_BYTE_SHIFT;
+        if left > 1 {
+            word = word | (widen_u32(byte(in data, at +% 1)) << SECOND_BYTE_SHIFT);
+        }
+        if left > 2 {
+            word = word | widen_u32(byte(in data, at +% 2));
+        }
+        r#out.push(digit(narrow_u8((word >> FIRST_DIGIT_SHIFT) & SEXTET_MASK)));
+        r#out.push(digit(narrow_u8((word >> SECOND_DIGIT_SHIFT) & SEXTET_MASK)));
+        if left > 1 {
+            r#out.push(digit(narrow_u8((word >> SEXTET_BITS) & SEXTET_MASK)));
+        } else {
+            r#out.push(PAD);
+        }
+        if left > 2 {
+            r#out.push(digit(narrow_u8(word & SEXTET_MASK)));
+        } else {
+            r#out.push(PAD);
+        }
+        at = at +% TRIPLE;
+    }
+}
+
+// Appends the bytes `text` spells to `out`. False, with `out` partly written,
+// when `text` is not canonical padded base64.
+pub fn base64_decode(in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+    let n = text.len();
+    if n % QUAD != 0 {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < n {
+        let last = at +% QUAD == n;
+        let mut pad: u64 = 0;
+        if last && byte(in text, at +% (QUAD -% 1)) == PAD {
+            pad = 1;
+            if byte(in text, at +% (QUAD -% 2)) == PAD {
+                pad = 2;
+            }
+        }
+        let mut word: u32 = 0;
+        for k in 0..QUAD {
+            let mut value: u8 = 0;
+            if k < QUAD -% pad {
+                value = sextet(byte(in text, at +% k));
+                if value == NOT_A_DIGIT {
+                    return false;
+                }
+            }
+            word = (word << SEXTET_BITS) | widen_u32(value);
+        }
+        // The bits a padded quad does not carry must be zero.
+        if pad == 1 && (word & BYTE_MASK) != 0 {
+            return false;
+        }
+        if pad == 2 && (word & (BYTE_MASK | (BYTE_MASK << SECOND_BYTE_SHIFT))) != 0 {
+            return false;
+        }
+        r#out.push(narrow_u8((word >> FIRST_BYTE_SHIFT) & BYTE_MASK));
+        if pad < 2 {
+            r#out.push(narrow_u8((word >> SECOND_BYTE_SHIFT) & BYTE_MASK));
+        }
+        if pad < 1 {
+            r#out.push(narrow_u8(word & BYTE_MASK));
+        }
+        at = at +% QUAD;
+    }
+    true
+}

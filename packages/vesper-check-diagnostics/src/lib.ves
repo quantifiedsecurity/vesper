@@ -80,6 +80,7 @@ use @vesper/ast::contracts::{
     problem_code,
     problem_message,
 };
+use @vesper/ast::generators::{generator_shells, has_push_shells, push_shells_viewable};
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
     RegionError,
@@ -293,6 +294,7 @@ use self::generators::{
     ShellLowering,
     constructor_refusal,
     drain_key_surplus,
+    lower_package_shells,
     lowered_standalone,
     lowered_standalone_with_limit,
     marked_receivers_supported,
@@ -637,6 +639,9 @@ const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (the reference checker's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
+// A package that holds a push-style generator and in which this checker finds
+// nothing, or cannot view: the Stage 2 typer answers for it.
+const REASON_PUSH_GENERATOR: Str = "push-generator";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 const REASON_REGION_ARGUMENT: Str = "region-argument";
@@ -8603,6 +8608,27 @@ fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFiel
 // builtin `Eq`/`Ord`/`Hash` prelude is merged in behind its items when it
 // asks for it (`builtins_of` over the parse of a file), then the chain runs.
 fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
+    // A generator left deferred has no typed body, so lower it before any check.
+    if !generator_shells(in a).is_empty() {
+        let pushed = has_push_shells(in a);
+        if pushed && !push_shells_viewable(in a) {
+            return reason_text(in REASON_PUSH_GENERATOR);
+        }
+        let reason = match lower_package_shells(in source, ast_clone_in_heap(in a)) {
+            ShellLowering::Lowered(lowered) => checked_package(in source, in lowered, inout d),
+            ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        };
+        // The view of a push-style generator leaves some of its rules to the
+        // Stage 2 typer (`view_push_shells`), so with nothing found, decline
+        // for that to answer.
+        if pushed && d.rows.is_empty() {
+            d.world_pending.clear();
+            d.unported = false;
+            d.unhandled = false;
+            return reason_text(in REASON_PUSH_GENERATOR);
+        }
+        return reason;
+    }
     if let Option::Some(expanded) = expanded_for_prelude(in source, in a) {
         return checked_package(in source, in expanded, inout d);
     }

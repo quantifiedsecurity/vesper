@@ -1,7 +1,7 @@
 // `vesper-fuzz` and `vesper-refute` from the command line to the exit status
 // (crates/vesper-tools/src/fuzz.rs `fuzz` and `refute`): every line printed
 // and every error text is what the Rust tools print.
-use @vesper-std/bytes::ascii::{NEWLINE, SPACE};
+use @vesper-std/bytes::ascii::{CLOSE_PAREN, NEWLINE, SPACE};
 use @vesper-std/fs::is_dir_path;
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start};
 use @vesper-std/hash::blake3::{blake3, digest_byte};
@@ -33,7 +33,7 @@ use self::campaign::{
     tapes_get,
 };
 use self::carrier::{Value, carrier_of, draw_args, literals, push_call_args, zero};
-use self::compiler::{Compiler, finish, locate, not_found_text, start};
+use self::compiler::{Compiler, finish, is_lost, locate, lost_text, not_found_text, start};
 use self::files::{io_message, join_path, list_dir, make_dir, read_file, write_file};
 use self::options::{FUZZ_HELP, Options, Parse, REFUTE_HELP, decimal, options_new, parse};
 use self::regress::write_regression;
@@ -67,6 +67,13 @@ const NOT_UTF8: Str = "stream did not contain valid UTF-8";
 const BOOL_TYPE: Str = "bool";
 // The longest header `TapeError::UnknownHeader` keeps.
 const HEADER_CHARS: u64 = 64;
+// The status of a session whose compiler service stopped answering before
+// any counterexample.
+const EXIT_SERVICE_LOST: u64 = 2;
+const FUZZ_PREFIX: Str = "fuzz: ";
+const REFUTE_PREFIX: Str = "verify --refute: ";
+const SERVICE_LOST: Str = "the compiler service failed, which says nothing about the target (";
+const SHRINK_CUT_SHORT: Str = "shrinking stopped early: the compiler service failed (";
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
@@ -99,7 +106,34 @@ fn copy_words(in words: Slice[u64]) -> ChunkSeq[u64] {
     r#out
 }
 
-fn setup_failed(in f: Failure, inout error: ChunkSeq[u8]) -> u64 {
+// The error of a session whose compiler service failed before any
+// counterexample: a tool error, which says nothing about the target.
+fn service_lost(in c: Compiler, refute: bool, inout error: ChunkSeq[u8]) -> u64 {
+    error.clear();
+    put(inout error, in if refute { REFUTE_PREFIX } else { FUZZ_PREFIX });
+    put(inout error, in SERVICE_LOST);
+    let why = lost_text(in c);
+    put_bytes(inout error, in why.as_slice());
+    error.push(CLOSE_PAREN);
+    EXIT_SERVICE_LOST
+}
+
+// A counterexample stands when the service fails after finding it; only its
+// shrinking is cut short, which this says.
+fn push_cut_short(in c: Compiler, inout r#out: ChunkSeq[u8]) {
+    if is_lost(in c) {
+        put(inout r#out, in SHRINK_CUT_SHORT);
+        let why = lost_text(in c);
+        put_bytes(inout r#out, in why.as_slice());
+        r#out.push(CLOSE_PAREN);
+        r#out.push(NEWLINE);
+    }
+}
+
+fn setup_failed(in c: Compiler, in f: Failure, refute: bool, inout error: ChunkSeq[u8]) -> u64 {
+    if is_lost(in c) {
+        return service_lost(in c, refute, inout error);
+    }
     error.extend(in f.text.as_slice());
     if f.panicked { EXIT_PANIC } else { EXIT_FAILED }
 }
@@ -251,6 +285,14 @@ fn settle(
     let shrunk = shrink(inout c, in plan, in tape, inout args_out);
     if shrunk.ok {
         Settled { tape: shrunk.tape, kind: shrunk.kind, detail: shrunk.detail, runs: shrunk.runs }
+    } else if is_lost(in c) {
+        // The service went before the failure could be shrunk.
+        Settled {
+            tape: copy_words(in tape),
+            kind: copy_bytes(in kind),
+            detail: copy_bytes(in detail),
+            runs: 0,
+        }
     } else {
         Settled {
             tape: copy_words(in tape),
@@ -408,18 +450,27 @@ fn replay_tape(
         },
     };
     let fate = replay(inout c, in plan, in tape.as_slice(), inout args_out);
+    if is_lost(in c) {
+        let _ = service_lost(in c, false, inout error);
+        return false;
+    }
     if fate.verdict != Verdict::Fail {
         return true;
     }
     let shrunk = shrink(inout c, in plan, in tape.as_slice(), inout args_out);
-    if !shrunk.ok {
+    if shrunk.ok {
+        found.tape = shrunk.tape;
+        found.kind = shrunk.kind;
+        found.detail = shrunk.detail;
+    } else if is_lost(in c) {
+        found.tape = tape;
+        found.kind = fate.kind;
+        found.detail = fate.detail;
+    } else {
         put_error_corpus(in path, in shrunk.verdict.as_slice(), inout error);
         return false;
     }
     found.has = true;
-    found.tape = shrunk.tape;
-    found.kind = shrunk.kind;
-    found.detail = shrunk.detail;
     found.at.extend(in "corpus ".as_bytes());
     found.at.extend(in path);
     true
@@ -612,7 +663,7 @@ fn fuzz_session(
     let t = match target(inout c, in o.target.as_slice(), in "fuzz target") {
         Result::Ok(t) => t,
         Result::Err(f) => {
-            return setup_failed(in f, inout error);
+            return setup_failed(in c, in f, false, inout error);
         },
     };
     if t.tape && !tape_options(in o, inout error) {
@@ -630,14 +681,14 @@ fn fuzz_session(
     let tail = match signature_tail(inout c, in o.target.as_slice()) {
         Result::Ok(tail) => tail,
         Result::Err(f) => {
-            return setup_failed(in f, inout error);
+            return setup_failed(in c, in f, false, inout error);
         },
     };
     if o.has_differential {
         let s = match target(inout c, in o.differential.as_slice(), in "differential shadow") {
             Result::Ok(s) => s,
             Result::Err(f) => {
-                return setup_failed(in f, inout error);
+                return setup_failed(in c, in f, false, inout error);
             },
         };
         if !same_signature(in s, in t) {
@@ -669,6 +720,9 @@ fn fuzz_session(
             in tail.as_slice(),
             in zeros.as_slice(),
         );
+        if is_lost(in c) {
+            return service_lost(in c, false, inout error);
+        }
         if probe.call.status == CallStatus::Panicked {
             error.extend(in probe.call.text.as_slice());
             return EXIT_PANIC;
@@ -702,7 +756,7 @@ fn fuzz_session(
                 push_coverage(inout r#out, cov, in "".as_bytes(), false, o.fuel);
             },
             Result::Err(f) => {
-                return setup_failed(in f, inout error);
+                return setup_failed(in c, in f, false, inout error);
             },
         }
         if o.has_differential {
@@ -720,7 +774,7 @@ fn fuzz_session(
                     );
                 },
                 Result::Err(f) => {
-                    return setup_failed(in f, inout error);
+                    return setup_failed(in c, in f, false, inout error);
                 },
             }
         }
@@ -766,10 +820,17 @@ fn fuzz_session(
             inout error,
         ))
     {
-        return EXIT_FAILED;
+        return if is_lost(in c) {
+            EXIT_SERVICE_LOST
+        } else {
+            EXIT_FAILED
+        };
     }
     if !found.has {
         let report = campaign(inout c, in plan, inout args_out);
+        if is_lost(in c) && !report.found {
+            return service_lost(in c, false, inout error);
+        }
         if report.found {
             let settled = settle(
                 inout c,
@@ -876,6 +937,7 @@ fn fuzz_session(
     put(inout r#out, in "\ntape: ");
     push_tape_inline(inout r#out, in found.tape.as_slice());
     r#out.push(NEWLINE);
+    push_cut_short(in c, inout r#out);
     if (o.has_regressions)
         && (!fuzz_regression(
             inout c,
@@ -914,7 +976,7 @@ fn refute_regression(
     let tail = match signature_tail(inout c, in o.target.as_slice()) {
         Result::Ok(tail) => tail,
         Result::Err(f) => {
-            let _ = setup_failed(in f, inout error);
+            let _ = setup_failed(in c, in f, true, inout error);
             return false;
         },
     };
@@ -987,7 +1049,7 @@ fn refute_session(
     let contract = match target(inout c, in o.target.as_slice(), in "contract") {
         Result::Ok(t) => t,
         Result::Err(f) => {
-            return setup_failed(in f, inout error);
+            return setup_failed(in c, in f, true, inout error);
         },
     };
     if contract.tape {
@@ -1007,7 +1069,7 @@ fn refute_session(
         let p = match target(inout c, in o.requires.as_slice(), in "precondition") {
             Result::Ok(p) => p,
             Result::Err(f) => {
-                return setup_failed(in f, inout error);
+                return setup_failed(in c, in f, true, inout error);
             },
         };
         if p.tape || !same_carriers(in p, in contract) || !returns_bool(in p) {
@@ -1032,7 +1094,7 @@ fn refute_session(
                 push_coverage(inout r#out, cov, in "".as_bytes(), false, o.fuel);
             },
             Result::Err(f) => {
-                return setup_failed(in f, inout error);
+                return setup_failed(in c, in f, true, inout error);
             },
         }
     }
@@ -1058,6 +1120,9 @@ fn refute_session(
     };
     let mut args_out: ChunkSeq[Value] = ChunkSeq::new[Value]();
     let report = campaign(inout c, in plan, inout args_out);
+    if is_lost(in c) && !report.found {
+        return service_lost(in c, true, inout error);
+    }
     if !report.found {
         put(inout r#out, in "refute ");
         put_bytes(inout r#out, in o.target.as_slice());
@@ -1083,16 +1148,26 @@ fn refute_session(
     if !same(in settled.kind.as_slice(), in refuted_kind().as_bytes()) {
         return crashed(in o, in settled, inout error);
     }
-    // Re-establish the refutation from the saved tape alone.
-    let fate = replay(inout c, in plan, in settled.tape.as_slice(), inout args_out);
-    if fate.verdict == Verdict::Invalid {
-        return unreproducible(in o, in settled, true, fate.invalid, inout error);
+    // Re-establish the refutation from the saved tape alone, unless the
+    // service is gone: it answered the failing run.
+    if !is_lost(in c) {
+        let fate = replay(inout c, in plan, in settled.tape.as_slice(), inout args_out);
+        if !is_lost(in c) {
+            if fate.verdict == Verdict::Invalid {
+                return unreproducible(in o, in settled, true, fate.invalid, inout error);
+            }
+            if fate.verdict == Verdict::Pass {
+                return unreproducible(in o, in settled, false, 0, inout error);
+            }
+            if !same(in fate.kind.as_slice(), in refuted_kind().as_bytes()) {
+                return crashed(in o, in settled, inout error);
+            }
+        }
     }
-    if fate.verdict == Verdict::Pass {
-        return unreproducible(in o, in settled, false, 0, inout error);
-    }
-    if !same(in fate.kind.as_slice(), in refuted_kind().as_bytes()) {
-        return crashed(in o, in settled, inout error);
+    // The last run may not be the settled one: draw its arguments again.
+    match args_of(in contract.carriers.as_slice(), in settled.tape.as_slice()) {
+        Option::Some(args) => args_out = args,
+        Option::None => return unreproducible(in o, in settled, false, 0, inout error),
     }
 
     put(inout r#out, in "refute ");
@@ -1108,6 +1183,7 @@ fn refute_session(
     put(inout r#out, in " run(s))\ntape: ");
     push_tape_inline(inout r#out, in settled.tape.as_slice());
     r#out.push(NEWLINE);
+    push_cut_short(in c, inout r#out);
     if (o.has_regressions)
         && (!refute_regression(
             inout c,
@@ -1196,7 +1272,10 @@ pub fn tool_main(refute: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProce
     if (!r#out.is_empty()) && (!print(in r#out.as_slice())) {
         status = EXIT_PANIC;
     }
-    if status == EXIT_FAILED || (status == EXIT_PANIC && !error.is_empty()) {
+    if status == EXIT_FAILED
+        || status == EXIT_SERVICE_LOST
+        || (status == EXIT_PANIC && !error.is_empty())
+    {
         report_error(in error.as_slice());
     }
     status

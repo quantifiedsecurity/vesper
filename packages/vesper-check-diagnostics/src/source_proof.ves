@@ -1,11 +1,10 @@
 // Symbolic proofs of scalar source contracts. Where `source_contracts` runs a
 // body on every byte input, this pass runs it once on fresh symbolic words
 // and asks the certified solver (`@vesper/sundance::terms`) to prove each
-// obligation, as `src/check/refinements.rs` does with Bitwuzla: callee
-// preconditions, strong-update postconditions, refined results and refined
-// immutable locals. Calls are modular, so a callee contributes only its
-// signature. Checked arithmetic is assumed defined on the path that
-// continues, as in Rust, and every fact learned on one arm of a branch is
+// obligation: callee preconditions, strong-update postconditions, refined
+// results and refined immutable locals. Calls are modular, so a callee
+// contributes only its signature. Checked arithmetic is assumed defined on
+// the path that continues, and every fact learned on one arm of a branch is
 // guarded by the arm's reach literal. Anything the pass cannot model sets
 // `declined`, and the caller falls back to the enumerating verifier.
 use @vesper/ast::{
@@ -48,6 +47,7 @@ use @vesper/ast::{
     OUT_STORAGE,
 };
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/sort::keyed::sort_pairs;
 use @vesper/ast::{EX_TUPLE, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR, MATCH_INOUT};
 use @vesper/ast::contracts::qualified_symbol;
 use @vesper/ast::generators::{
@@ -91,6 +91,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::PACKED_OPTION_ARGS;
+use @vesper/sundance::refine::DEFAULT_PROOF_BUDGET;
 use @vesper/sundance::terms::{
     Context,
     DEFAULT_INPUT_BITS,
@@ -322,9 +323,6 @@ const METHOD_FETCH_SUB: Str = "fetch_sub";
 const METHOD_FETCH_AND: Str = "fetch_and";
 const METHOD_FETCH_OR: Str = "fetch_or";
 const METHOD_FETCH_XOR: Str = "fetch_xor";
-// The solver's default budget leaves relational queries over two free words
-// undecided (`i < n` implies `i + 1 <= n`); this is the pipeline's default.
-const PROVER_PROOF_BUDGET: u64 = 131072;
 const LOOP_MAX_WRITTEN: u64 = 6;
 const LOOP_MAX_QUALIFIERS: u64 = 128;
 // The state a loop invariant speaks about: the written locals, the next
@@ -4451,7 +4449,7 @@ fn check(
         reach,
         in goal,
         MAX_QUERY_GATES,
-        PROVER_PROOF_BUDGET,
+        DEFAULT_PROOF_BUDGET,
     );
     if verdict == PROVED {
         return true;
@@ -7719,38 +7717,60 @@ fn module_refines_fields(in a: Ast) -> bool {
     false
 }
 
-// Whether a declaration named `name`, generic or not, has a field with a
+// A set of names, indexed by symbol.
+struct Names {
+    held: ChunkSeq[bool],
+}
+
+fn no_names() -> Names {
+    Names { held: ChunkSeq::new[bool]() }
+}
+
+fn add_name(inout set: Names, name: u32) {
+    // An unnamed payload field is no name, and nothing asks for it.
+    if name == none() {
+        return;
+    }
+    let at = widen_u64(name);
+    if at >= set.held.len() {
+        set.held.resize(at +% 1, false);
+    }
+    let _ = set.held.try_set(at, true);
+}
+
+fn has_name(in set: Names, name: u32) -> bool {
+    set.held.try_get(widen_u64(name)).unwrap_or(false)
+}
+
+// The names of the declarations, generic or not, that have a field with a
 // predicate. `struct_refines_fields` sees only the structs the prover models.
-fn declares_refined_fields(in a: Ast, name: u32) -> bool {
+fn refined_field_owners(in a: Ast) -> Names {
+    let mut owners = no_names();
     for i in 0..a.adts.len() {
         if let Option::Some(adt) = a.adts.at(i) {
-            if adt.name != name {
-                continue;
-            }
             for j in 0..list_len(in a, adt.variants) {
                 if let Option::Some(variant) = a.variants
                     .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, j)))
                 {
                     for k in 0..list_len(in a, variant.fields) {
-                        let field = field_at(in a, variant, k).ty;
-                        if refined_field(in a, field) {
-                            return true;
+                        if refined_field(in a, field_at(in a, variant, k).ty) {
+                            add_name(inout owners, adt.name);
                         }
                     }
                 }
             }
         }
     }
-    false
+    owners
 }
 
 // The labels of the struct fields that carry a predicate.
-fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
-    let mut labels = ChunkSeq::new[u32]();
+fn refined_field_labels(in a: Ast) -> Names {
+    let mut labels = no_names();
     for i in 0..a.fields.len() {
         if let Option::Some(f) = a.fields.at(i) {
             if refined_field(in a, f.ty) {
-                labels.push(f.name);
+                add_name(inout labels, f.name);
             }
         }
     }
@@ -7758,15 +7778,13 @@ fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
 }
 
 // Whether the place `id` runs through a field of one of `labels`.
-fn place_through(in a: Ast, id: u32, in labels: Slice[u32]) -> bool {
+fn place_through(in a: Ast, id: u32, in labels: Names) -> bool {
     let mut at = id;
     for _ in 0..PLACE_DEPTH {
         let e = expr_at(in a, at);
         if e.kind == EX_FIELD {
-            for i in 0..labels.len() {
-                if labels.try_get(i) == Option::Some(e.b) {
-                    return true;
-                }
+            if has_name(in labels, e.b) {
+                return true;
             }
             at = e.a;
         } else if e.kind == EX_INDEX {
@@ -7790,128 +7808,216 @@ fn reads_receiver(in a: Ast, method: u32) -> bool {
         || named(in a, method, in OPTION_OR_METHOD)
 }
 
-// Whether `f` could change a refined field of a struct that already exists:
-// it assigns through one, or lends a place through one to a callee or as a
-// method receiver. Building a struct is `EX_STRUCT`, handled by the caller.
-fn writes_refined_field(in a: Ast, f: FnNode) -> bool {
+// The functions with a contract of their own.
+struct Contracts {
+    // Per function.
+    functions: ChunkSeq[bool],
+    // By name: some function of that name has one.
+    names: Names,
+}
+
+fn contracts_of(in a: Ast) -> Contracts {
+    let mut functions = ChunkSeq::new[bool]();
+    let mut names = no_names();
+    for i in 0..a.fns.len() {
+        let mut held = false;
+        if let Option::Some(f) = a.fns.at(i) {
+            held = refined_signature(in a, f);
+            if held {
+                add_name(inout names, f.name);
+            }
+        }
+        functions.push(held);
+    }
+    Contracts { functions, names }
+}
+
+// Source spans, for asking whether one of them lies inside a function.
+struct Spans {
+    starts: ChunkSeq[u32],
+    // After `order_spans`, at `i`: the least end of the spans from `i` on.
+    ends: ChunkSeq[u32],
+}
+
+fn no_spans() -> Spans {
+    Spans { starts: ChunkSeq::new[u32](), ends: ChunkSeq::new[u32]() }
+}
+
+fn add_span(inout spans: Spans, start: u32, end: u32) {
+    spans.starts.push(start);
+    spans.ends.push(end);
+}
+
+// Sorts by start, so that `any_within` is a binary search.
+fn order_spans(inout spans.{starts, ends}: Spans) {
+    sort_pairs(inout spans.starts.as_slice_mut(), inout spans.ends.as_slice_mut());
+    let mut least = none();
+    let mut i = spans.ends.len();
+    while i > 0 {
+        i = i -% 1;
+        let end = spans.ends.try_get(i).unwrap_or(none());
+        if end < least {
+            least = end;
+        }
+        let _ = spans.ends.try_set(i, least);
+    }
+}
+
+// Whether a span of `spans` is `within` `f`.
+fn any_within(in spans: Spans, f: FnNode) -> bool {
+    let mut low = 0u64;
+    let mut high = spans.starts.len();
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        if spans.starts.try_get(middle).unwrap_or(none()) < f.start {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    match spans.ends.try_get(low) {
+        Option::Some(end) => end <= f.end,
+        Option::None => false,
+    }
+}
+
+// The places that could change a refined field of a struct that already exists:
+// an assignment through one, or a place through one lent to a callee or as a
+// method receiver. Building a struct is `EX_STRUCT`, found by `owing_spans`.
+fn writing_spans(in a: Ast, in owners: Names) -> Spans {
+    let mut spans = no_spans();
     let labels = refined_field_labels(in a);
-    if labels.is_empty() {
-        return false;
+    if labels.held.is_empty() {
+        return spans;
     }
     // A pattern that names the struct can bind a field by `inout`
     // (`match inout o { Some(S { field: v }) => v = 0 }`): the write is to a
     // plain name, so it is stepped and declined.
     for i in 0..a.pats.len() {
         let pt = pat_at(in a, wrapping_u32(i));
-        if pt.kind == PAT_CONSTRUCTOR
-            && within(f, pt.start, pt.end)
-            && declares_refined_fields(in a, pt.a)
-        {
-            return true;
+        if pt.kind == PAT_CONSTRUCTOR && has_name(in owners, pt.a) {
+            add_span(inout spans, pt.start, pt.end);
         }
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        if !within(f, e.start, e.end) {
-            continue;
+        if writes_through(in a, e, in labels) {
+            add_span(inout spans, e.start, e.end);
         }
-        if e.kind == EX_ASSIGN && place_through(in a, e.b, in labels) {
-            return true;
-        }
-        // `match inout n.field { v => v = 0 }` binds the field place itself.
-        if e.kind == EX_MATCH && place_through(in a, e.a, in labels) {
-            return true;
-        }
-        if e.kind != EX_CALL {
-            continue;
-        }
-        let callee = expr_at(in a, e.a);
-        if callee.kind == EX_FIELD
-            && !reads_receiver(in a, callee.b)
-            && place_through(in a, callee.a, in labels)
-        {
-            return true;
-        }
-        for j in 0..list_len(in a, e.c) {
-            if let Option::Some(arg) = arg_at(in a, e, j) {
-                if arg.pass != TyPass::In && place_through(in a, arg.expr, in labels) {
-                    return true;
-                }
+    }
+    order_spans(inout spans);
+    spans
+}
+
+fn writes_through(in a: Ast, e: ExprNode, in labels: Names) -> bool {
+    if e.kind == EX_ASSIGN {
+        return place_through(in a, e.b, in labels);
+    }
+    // `match inout n.field { v => v = 0 }` binds the field place itself.
+    if e.kind == EX_MATCH {
+        return place_through(in a, e.a, in labels);
+    }
+    if e.kind != EX_CALL {
+        return false;
+    }
+    let callee = expr_at(in a, e.a);
+    if callee.kind == EX_FIELD
+        && !reads_receiver(in a, callee.b)
+        && place_through(in a, callee.a, in labels)
+    {
+        return true;
+    }
+    for j in 0..list_len(in a, e.c) {
+        if let Option::Some(arg) = arg_at(in a, e, j) {
+            if arg.pass != TyPass::In && place_through(in a, arg.expr, in labels) {
+                return true;
             }
         }
     }
     false
 }
 
-// Rust verifies a function that has a contract of its own, calls one, or
-// binds a refined local. The others are not stepped at all.
-fn relevant(in a: Ast, f: FnNode, injected: bool) -> bool {
-    // Erasure drops a refined field's predicate everywhere, so every function
-    // that could build or change one is stepped (and declines what the prover
-    // cannot model). A function that builds one names its struct literal; one
-    // that changes one writes through the field. A builtin the checker injected
-    // names no program type, so it does neither.
-    if refined_signature(in a, f) || (!injected && writes_refined_field(in a, f)) {
+// Whether the call `e` owes a predicate of its caller.
+fn calls_owing(in a: Ast, e: ExprNode, in contracted: Names) -> bool {
+    // `ChunkSeq::new[Option[Idx]]()` starts a table whose writes owe the predicate.
+    for j in 0..list_len(in a, e.b) {
+        if packed_option(in a, list_at(in a, e.b, j)) {
+            return true;
+        }
+    }
+    let callee = expr_at(in a, e.a);
+    if callee.kind != EX_NAME {
+        return false;
+    }
+    if has_name(in contracted, callee.a) {
         return true;
     }
+    // `parallel_for` calls its body at the caller's boundary.
+    if named(in a, callee.a, in PARALLEL_FOR) && list_len(in a, e.c) == PARALLEL_FOR_ARGS {
+        if let Option::Some(task) = arg_at(in a, e, PARALLEL_FOR_BODY) {
+            let body = expr_at(in a, task.expr);
+            return body.kind == EX_NAME && has_name(in contracted, body.a);
+        }
+    }
+    false
+}
+
+// The struct literals, refined enum constructions, calls and refined locals that make the
+// function around them owe a predicate.
+fn owing_spans(in a: Ast, in owners: Names, in contracted: Names) -> Spans {
+    let mut spans = no_spans();
     let refined_enums = declares_refined_enum(in a);
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        if e.kind == EX_STRUCT && within(f, e.start, e.end) && declares_refined_fields(in a, e.a) {
-            return true;
-        }
-        if refined_enums
-            && (e.kind == EX_STRUCT || e.kind == EX_NAME)
-            && within(f, e.start, e.end)
-            && refined_enum_variant(in a, e.a)
+        if (e.kind == EX_STRUCT && has_name(in owners, e.a))
+            || (refined_enums
+                && (e.kind == EX_STRUCT || e.kind == EX_NAME)
+                && refined_enum_variant(in a, e.a))
+            || (e.kind == EX_CALL && calls_owing(in a, e, in contracted))
         {
-            return true;
-        }
-        if e.kind != EX_CALL || !within(f, e.start, e.end) {
-            continue;
-        }
-        // `ChunkSeq::new[Option[Idx]]()` starts a table whose writes owe the predicate.
-        for j in 0..list_len(in a, e.b) {
-            if packed_option(in a, list_at(in a, e.b, j)) {
-                return true;
-            }
-        }
-        let callee = expr_at(in a, e.a);
-        if callee.kind != EX_NAME {
-            continue;
-        }
-        for j in 0..a.fns.len() {
-            if let Option::Some(g) = a.fns.at(j) {
-                if g.name == callee.a && refined_signature(in a, g) {
-                    return true;
-                }
-            }
-        }
-        // `parallel_for` calls its body at the caller's boundary.
-        if named(in a, callee.a, in PARALLEL_FOR) && list_len(in a, e.c) == PARALLEL_FOR_ARGS {
-            if let Option::Some(task) = arg_at(in a, e, PARALLEL_FOR_BODY) {
-                let body = expr_at(in a, task.expr);
-                for j in 0..a.fns.len() {
-                    if let Option::Some(g) = a.fns.at(j) {
-                        if body.kind == EX_NAME && g.name == body.a && refined_signature(in a, g) {
-                            return true;
-                        }
-                    }
-                }
-            }
+            add_span(inout spans, e.start, e.end);
         }
     }
     for i in 0..a.stmts.len() {
         if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
             if stmt.kind == STMT_LET && refined_field(in a, stmt.ty) {
                 let site = expr_at(in a, stmt.value);
-                if within(f, site.start, site.end) {
-                    return true;
-                }
+                add_span(inout spans, site.start, site.end);
             }
         }
     }
-    false
+    order_spans(inout spans);
+    spans
+}
+
+// Per function: whether Rust verifies it, which is one that has a contract of its own, calls
+// one, or binds a refined local. The others are not stepped at all. The module is read once
+// for all of them: a scan per function is quadratic, and a package graph holds thousands.
+fn stepped_functions(
+    in a: Ast,
+    in contracts: Contracts,
+    in injected: Slice[bool],
+) -> ChunkSeq[bool] {
+    // Erasure drops a refined field's predicate everywhere, so every function
+    // that could build or change one is stepped (and declines what the prover
+    // cannot model). A function that builds one names its struct literal; one
+    // that changes one writes through the field. A builtin the checker injected
+    // names no program type, so it does neither.
+    let owners = refined_field_owners(in a);
+    let writing = writing_spans(in a, in owners);
+    let owing = owing_spans(in a, in owners, in contracts.names);
+    let mut stepped = ChunkSeq::new[bool]();
+    for i in 0..a.fns.len() {
+        let relevant = match a.fns.at(i) {
+            Option::Some(f) =>
+                contracts.functions.try_get(i).unwrap_or(false)
+                    || (!injected.try_get(i).unwrap_or(false) && any_within(in writing, f))
+                    || any_within(in owing, f),
+            Option::None => false,
+        };
+        stepped.push(relevant);
+    }
+    stepped
 }
 
 fn verify_function(
@@ -8425,9 +8531,11 @@ fn prove_with_arithmetic(
     // only a direct call is checked against a contract. A local destination
     // and an `out` argument to a plain function are modelled here.
     let injected = builtin_flags(in a, builtin_from, user_end);
-    if unmodelled_destinations(in a, in injected.as_slice())
-        || contracted_reference(in a)
-        || method_contract(in a)
+    let contracts = contracts_of(in a);
+    let relevant = stepped_functions(in a, in contracts, in injected.as_slice());
+    if unmodelled_destinations(in a, in relevant.as_slice())
+        || contracted_reference(in a, in contracts.names)
+        || method_contract(in a, in contracts.functions.as_slice())
         || incomplete_alias(in a)
     {
         return Decision::ContractUnsupported;
@@ -8438,7 +8546,7 @@ fn prove_with_arithmetic(
             Option::Some(v) => v,
             Option::None => return Decision::ContractUnsupported,
         };
-        if !relevant(in a, f, injected.try_get(i).unwrap_or(false)) {
+        if !relevant.try_get(i).unwrap_or(false) {
             continue;
         }
         match verify_function(in a, f, builtin_from, user_end, inout proofs) {
@@ -8455,13 +8563,13 @@ fn prove_with_arithmetic(
     Decision::ContractVerified
 }
 
-fn unmodelled_destinations(in a: Ast, in injected: Slice[bool]) -> bool {
+fn unmodelled_destinations(in a: Ast, in relevant: Slice[bool]) -> bool {
     for i in 0..a.fns.len() {
         let f = match a.fns.at(i) {
             Option::Some(v) => v,
             Option::None => return true,
         };
-        if !relevant(in a, f, injected.try_get(i).unwrap_or(false)) {
+        if !relevant.try_get(i).unwrap_or(false) {
             continue;
         }
         for j in 0..list_len(in a, f.params) {
@@ -8478,7 +8586,7 @@ fn unmodelled_destinations(in a: Ast, in injected: Slice[bool]) -> bool {
 }
 
 // A function with a source contract named anywhere but at a call's callee.
-fn contracted_reference(in a: Ast) -> bool {
+fn contracted_reference(in a: Ast, in contracted: Names) -> bool {
     let mut callee = ChunkSeq::new[bool]();
     callee.resize(a.exprs.len(), false);
     for i in 0..a.exprs.len() {
@@ -8499,15 +8607,11 @@ fn contracted_reference(in a: Ast) -> bool {
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        if e.kind != EX_NAME || callee.try_get(i).unwrap_or(false) {
-            continue;
-        }
-        for j in 0..a.fns.len() {
-            if let Option::Some(g) = a.fns.at(j) {
-                if g.name == e.a && refined_signature(in a, g) {
-                    return true;
-                }
-            }
+        if e.kind == EX_NAME
+            && !callee.try_get(i).unwrap_or(false)
+            && has_name(in contracted, e.a)
+        {
+            return true;
         }
     }
     false
@@ -8570,15 +8674,12 @@ fn incomplete_alias(in a: Ast) -> bool {
     false
 }
 
-fn method_contract(in a: Ast) -> bool {
+fn method_contract(in a: Ast, in contracted: Slice[bool]) -> bool {
     for i in 0..a.impls.len() {
         if let Option::Some(im) = a.impls.at(i) {
             for j in 0..list_len(in a, im.methods) {
-                let slot = idx_from_raw[FnNode](list_at(in a, im.methods, j));
-                if let Option::Some(f) = a.fns.get(slot) {
-                    if refined_signature(in a, f) {
-                        return true;
-                    }
+                if contracted.try_get(widen_u64(list_at(in a, im.methods, j))).unwrap_or(false) {
+                    return true;
                 }
             }
         }
@@ -8595,6 +8696,31 @@ test {
             Decision::ContractVerified => true,
             _ => false,
         }
+    }
+
+    // The functions the symbolic pass steps, one bit each in source order, with the function
+    // at `injected_at` taken as one the checker injected.
+    fn stepped_bits(in src: Str, injected_at: u64) -> u64 {
+        let a = lower_source(in src).ast;
+        let mut injected = ChunkSeq::new[bool]();
+        injected.resize(a.fns.len(), false);
+        let _ = injected.try_set(injected_at, true);
+        let contracts = contracts_of(in a);
+        let stepped = stepped_functions(in a, in contracts, in injected.as_slice());
+        let mut bits = 0u64;
+        for i in 0..stepped.len() {
+            if stepped.try_get(i).unwrap_or(false) {
+                bits = bits | wrapping_shl_u64(1, i);
+            }
+        }
+        bits
+    }
+
+    fn test_only_functions_that_owe_a_predicate_are_stepped() -> bool {
+        // In order: contracted, plain, caller, writer (of a refined field's label), builder,
+        // binder of a refined local, quiet.
+        let src = "struct Slot { n: { n: u8 | n < 3 } } struct Other { n: u8 } fn contracted(x: { v: u8 | v < 3 }) {} fn plain() {} fn caller() { contracted(1) } fn writer(inout o: Other) { o.n = 2 } fn builder() { let s = Slot { n: 1 }; } fn local() { let y: { v: u8 | v < 3 } = 1; } fn quiet() {}";
+        stepped_bits(in src, 100) == 0b0111101 && stepped_bits(in src, 3) == 0b0110101
     }
 
     fn test_exclusive_loans_resolve_to_disjoint_slots() -> bool {

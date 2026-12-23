@@ -1,0 +1,328 @@
+// Every root, proof and tile path of the vectors, computed through the tiles
+// of a log of 70,000 entries, and the refusals of wrong proofs.
+use self::report::{
+    BAD_PROOF,
+    BAD_TILE,
+    MISSING_TILE,
+    OK,
+    OUT_OF_RANGE,
+    Report,
+    byte,
+    check,
+    code_of,
+    copy_of,
+    digest_of,
+    next_line,
+    number,
+    same,
+    word,
+};
+use @vesper/loom-tlog::{
+    Checkpoint,
+    Digest,
+    MemoryLog,
+    TileId,
+    TileSet,
+    TlogError,
+    add_tile,
+    append,
+    consistency_ranges,
+    consistency_tiles,
+    digest_eq,
+    inclusion_ranges,
+    inclusion_tiles,
+    log_root,
+    log_tile,
+    new_log,
+    new_tile_set,
+    proof_of,
+    tile_path,
+    verify_consistency,
+    verify_inclusion,
+};
+
+const LOG_SIZE: u64 = 70000;
+const COMMA: u8 = 44;
+const DASH: u8 = 45;
+const DIGIT_0: u8 = 48;
+const HASH_HEX: u64 = 64;
+
+fn entry(n: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "entry ".as_bytes());
+    push_decimal(inout r#out, n);
+    r#out
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_decimal(inout r#out, value / 10);
+    }
+    r#out.push(DIGIT_0 +% wrapping_u8(value % 10));
+}
+
+fn big_log() -> MemoryLog eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut log = new_log();
+    for i in 0..LOG_SIZE {
+        let data = entry(i);
+        append(inout log, in data.as_slice());
+    }
+    log
+}
+
+fn fetch(in log: MemoryLog, in ids: Slice[TileId]) -> TileSet eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut set = new_tile_set();
+    for i in 0..ids.len() {
+        if let Option::Some(id) = ids.try_get(i) {
+            let bytes = log_tile(in log, id);
+            add_tile(inout set, id, in bytes.as_slice());
+        }
+    }
+    set
+}
+
+// Whether `proof` is the comma-separated hashes of `text`, `-` for none.
+fn matches(in proof: Slice[Digest], in text: Slice[u8]) -> bool {
+    if text.len() == 1 && byte(in text, 0) == DASH {
+        return proof.is_empty();
+    }
+    let mut at: u64 = 0;
+    for i in 0..proof.len() {
+        if at +% HASH_HEX > text.len() {
+            return false;
+        }
+        let expected = digest_of(in text[at..at +% HASH_HEX]);
+        let got = proof.try_get(i).unwrap_or(Digest { a: 0, b: 0, c: 0, d: 0 });
+        if !digest_eq(got, expected) {
+            return false;
+        }
+        at = at +% HASH_HEX +% 1;
+    }
+    at == text.len() +% 1
+}
+
+fn origin() -> ChunkSeq[u8] {
+    copy_of(in "tlog.example/test".as_bytes())
+}
+
+// The checkpoint of the first `size` entries.
+fn checkpoint_at(in log: MemoryLog, size: u64) -> Checkpoint eff [Ffi[Crypto], Fail[TlogError]] {
+    Checkpoint { origin: origin(), size, root: log_root(in log, size) }
+}
+
+fn inclusion_status(in log: MemoryLog, index: u64, size: u64, claimed: u64, named: u64) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let ids = inclusion_tiles(index, size);
+        let tiles = fetch(in log, in ids.as_slice());
+        let data = entry(named);
+        verify_inclusion(in checkpoint_at(in log, size), claimed, in data.as_slice(), in tiles);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn includes(in log: MemoryLog, index: u64, size: u64, in expected: Slice[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let ids = inclusion_tiles(index, size);
+        let tiles = fetch(in log, in ids.as_slice());
+        let ranges = inclusion_ranges(index, size);
+        let proof = proof_of(in tiles, in ranges.as_slice());
+        matches(in proof.as_slice(), in expected)
+            && inclusion_status(in log, index, size, index, index) == OK
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn consistency_status(in log: MemoryLog, old_size: u64, new_size: u64, root_of: u64) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let ids = consistency_tiles(old_size, new_size);
+        let tiles = fetch(in log, in ids.as_slice());
+        let old_root = log_root(in log, root_of);
+        verify_consistency(old_size, old_root, in checkpoint_at(in log, new_size), in tiles);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn consistent(in log: MemoryLog, old_size: u64, new_size: u64, in expected: Slice[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let ids = consistency_tiles(old_size, new_size);
+        let tiles = fetch(in log, in ids.as_slice());
+        let ranges = consistency_ranges(old_size, new_size);
+        let proof = proof_of(in tiles, in ranges.as_slice());
+        matches(in proof.as_slice(), in expected)
+            && consistency_status(in log, old_size, new_size, old_size) == OK
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn root_matches(in log: MemoryLog, size: u64, in expected: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        digest_eq(log_root(in log, size), digest_of(in expected))
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn path_matches(level: u64, index: u64, width: u64, in expected: Slice[u8]) -> bool {
+    let path = tile_path(TileId { level, index, width });
+    same(in path.as_slice(), in expected)
+}
+
+fn vector_checks(inout report: Report, in log: MemoryLog, in vectors: Slice[u8])
+    eff [Ffi[Crypto], Ffi[StdFs]] {
+    let mut at: u64 = 0;
+    let mut roots: u64 = 0;
+    let mut proofs: u64 = 0;
+    let mut paths: u64 = 0;
+    while at < vectors.len() {
+        let line = next_line(in vectors, inout at);
+        let kind = word(in line.as_slice(), 0);
+        let first = word(in line.as_slice(), 1);
+        let second = word(in line.as_slice(), 2);
+        let third = word(in line.as_slice(), 3);
+        let a = number(in first.as_slice());
+        let b = number(in second.as_slice());
+        if same(in kind.as_slice(), in "root".as_bytes()) {
+            roots = roots +% 1;
+            check(inout report, root_matches(in log, a, in second.as_slice()), in "root");
+        } else if same(in kind.as_slice(), in "incl".as_bytes()) {
+            proofs = proofs +% 1;
+            check(inout report, includes(in log, a, b, in third.as_slice()), in "inclusion");
+        } else if same(in kind.as_slice(), in "cons".as_bytes()) {
+            proofs = proofs +% 1;
+            check(inout report, consistent(in log, a, b, in third.as_slice()), in "consistency");
+        } else if same(in kind.as_slice(), in "path".as_bytes()) {
+            paths = paths +% 1;
+            let width = number(in third.as_slice());
+            let expected = word(in line.as_slice(), 4);
+            check(inout report, path_matches(a, b, width, in expected.as_slice()), in "tile path");
+        }
+    }
+    check(inout report, roots == 14 && proofs == 37 && paths == 10, in "every vector read");
+}
+
+// A tile with one byte flipped no longer leads to the root.
+fn corrupted_tile(in log: MemoryLog) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let ids = inclusion_tiles(255, 700);
+        let mut set = new_tile_set();
+        for i in 0..ids.len() {
+            if let Option::Some(id) = ids.try_get(i) {
+                let mut bytes = log_tile(in log, id);
+                let old = bytes.try_get(0).unwrap_or(0);
+                let _ = bytes.try_set(0, old ^ 1);
+                add_tile(inout set, id, in bytes.as_slice());
+            }
+        }
+        let data = entry(255);
+        verify_inclusion(in checkpoint_at(in log, 700), 255, in data.as_slice(), in set);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn no_tiles(in log: MemoryLog) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let set = new_tile_set();
+        let data = entry(3);
+        verify_inclusion(in checkpoint_at(in log, 700), 3, in data.as_slice(), in set);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+// The first tile alone, cut short of the hashes the proof reads.
+fn narrow_tile(in log: MemoryLog) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut set = new_tile_set();
+        let id = TileId { level: 0, index: 0, width: 2 };
+        let bytes = log_tile(in log, id);
+        add_tile(inout set, id, in bytes.as_slice());
+        let data = entry(0);
+        verify_inclusion(in checkpoint_at(in log, 8), 0, in data.as_slice(), in set);
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn short_tile_bytes() -> u64 {
+    handle Fail[TlogError] in {
+        let mut set = new_tile_set();
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(31, 0);
+        add_tile(inout set, TileId { level: 0, index: 0, width: 1 }, in bytes.as_slice());
+        OK
+    } with {
+        return value => value,
+        raise(error, _) => code_of(error),
+    }
+}
+
+fn refusal_checks(inout report: Report, in log: MemoryLog) eff [Ffi[Crypto], Ffi[StdFs]] {
+    check(inout report, inclusion_status(in log, 3, 700, 3, 4) == BAD_PROOF, in "another entry");
+    check(inout report, inclusion_status(in log, 3, 700, 2, 3) == BAD_PROOF, in "another index");
+    check(
+        inout report,
+        inclusion_status(in log, 3, 700, 700, 3) == OUT_OF_RANGE,
+        in "index past the tree",
+    );
+    check(inout report, consistency_status(in log, 7, 13, 6) == BAD_PROOF, in "another old root");
+    check(
+        inout report,
+        consistency_status(in log, 8, 13, 7) == BAD_PROOF,
+        in "another old subtree root",
+    );
+    check(
+        inout report,
+        consistency_status(in log, 13, 13, 12) == BAD_PROOF,
+        in "another root at one size",
+    );
+    check(inout report, consistency_status(in log, 13, 13, 13) == OK, in "the same tree");
+    check(inout report, consistency_status(in log, 0, 13, 0) == OK, in "from the empty tree");
+    check(inout report, consistency_status(in log, 0, 13, 1) == BAD_PROOF, in "a wrong empty root");
+    check(
+        inout report,
+        consistency_status(in log, 14, 13, 13) == OUT_OF_RANGE,
+        in "a smaller tree",
+    );
+    check(inout report, corrupted_tile(in log) == BAD_PROOF, in "corrupted tile");
+    check(inout report, no_tiles(in log) == MISSING_TILE, in "no tiles");
+    check(inout report, narrow_tile(in log) == MISSING_TILE, in "narrow tile");
+    check(inout report, short_tile_bytes() == BAD_TILE, in "short tile");
+}
+
+pub fn proof_checks(inout report: Report, in vectors: Slice[u8]) eff [Ffi[Crypto], Ffi[StdFs]] {
+    let built = handle Fail[TlogError] in {
+        Option::Some(big_log())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    };
+    match built {
+        Option::Some(log) => {
+            vector_checks(inout report, in log, in vectors);
+            refusal_checks(inout report, in log);
+        },
+        Option::None => check(inout report, false, in "building the log"),
+    }
+}

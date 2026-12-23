@@ -1,0 +1,259 @@
+// The append side of a log, held in memory: what a test registry serves.
+use self::checkpoint::cosignature_message;
+use @vesper-std/sugar::ensure;
+use @vesper/crypto::{CryptoError, ed25519_public, ed25519_sign};
+use self::base64::base64_encode;
+use self::digest::{Digest, digest_into, empty_root, leaf_hash, node_hash};
+use self::errors::TlogError;
+use self::note::{
+    KeyKind,
+    PUBLIC_KEY_BYTES,
+    SIGNATURE_BYTES,
+    format_vkey,
+    key_id,
+    note_text_length,
+    push_signature_line,
+    valid_key_name,
+};
+use self::tiles::{
+    MAX_TILE_LEVEL,
+    TILE_HEIGHT,
+    TILE_WIDTH,
+    TileId,
+    fold_pairs,
+    power_of_two,
+    split_point,
+};
+
+// An entry's length is two bytes in an entry bundle.
+pub const MAX_ENTRY_BYTES: u64 = 65535;
+const NEWLINE: u8 = 10;
+const DECIMAL: u64 = 10;
+const DIGIT_0: u8 = 48;
+const TIME_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+pub struct MemoryLog {
+    // The leaf hash of every entry.
+    leaves: ChunkSeq[Digest],
+    // The entries one after another, and where each ends.
+    bytes: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+pub fn new_log() -> MemoryLog {
+    MemoryLog {
+        leaves: ChunkSeq::new[Digest](),
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn log_size(in log: MemoryLog) -> u64 {
+    log.leaves.len()
+}
+
+// Adds an entry and answers its number.
+pub fn append(inout log: MemoryLog, in entry: Slice[u8]) -> u64 eff [Ffi[Crypto], Fail[TlogError]] {
+    if entry.len() > MAX_ENTRY_BYTES {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let number = log.leaves.len();
+    log.leaves.push(leaf_hash(in entry));
+    log.bytes.extend(in entry);
+    log.ends.push(log.bytes.len());
+    number
+}
+
+// The root of the subtree over `count` leaves from `start` on, `count` a power
+// of two.
+fn whole_subtree(in log: MemoryLog, start: u64, count: u64) -> Digest
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut row = ChunkSeq::with_capacity[Digest](count);
+    for i in 0..count {
+        match log.leaves.try_get(start +% i) {
+            Option::Some(d) => row.push(d),
+            Option::None => Fail::raise(TlogError::OutOfRange),
+        }
+    }
+    fold_pairs(sink row)
+}
+
+fn subtree(in log: MemoryLog, start: u64, end: u64) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let count = end -% start;
+    if (count & (count -% 1)) == 0 {
+        return whole_subtree(in log, start, count);
+    }
+    let mid = start +% split_point(count);
+    let left = subtree(in log, start, mid);
+    let right = subtree(in log, mid, end);
+    node_hash(left, right)
+}
+
+// The root of the first `size` entries.
+pub fn log_root(in log: MemoryLog, size: u64) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    if size > log.leaves.len() {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    if size == 0 {
+        return empty_root();
+    }
+    subtree(in log, 0, size)
+}
+
+// The bytes of a tile. The log must have all its hashes.
+pub fn log_tile(in log: MemoryLog, id: TileId) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlogError]] {
+    if id.level > MAX_TILE_LEVEL {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let span = power_of_two(id.level *% TILE_HEIGHT);
+    if id.width == 0
+        || id.width > TILE_WIDTH
+        || id.index *% TILE_WIDTH +% id.width
+            > wrapping_shr_u64(log.leaves.len(), wrapping_u32(id.level *% TILE_HEIGHT))
+    {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    for k in 0..id.width {
+        let start = (id.index *% TILE_WIDTH +% k) *% span;
+        digest_into(whole_subtree(in log, start, span), inout r#out);
+    }
+    r#out
+}
+
+// The entry bundle of `width` entries from entry `index * 256` on: each entry
+// after its two-byte big-endian length.
+pub fn log_entry_bundle(in log: MemoryLog, index: u64, width: u64) -> ChunkSeq[u8]
+    eff [Fail[TlogError]] {
+    if width == 0 || width > TILE_WIDTH || index *% TILE_WIDTH +% width > log.leaves.len() {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    for k in 0..width {
+        let number = index *% TILE_WIDTH +% k;
+        let start = if number == 0 {
+            0
+        } else {
+            log.ends.try_get(number -% 1).unwrap_or(0)
+        };
+        let end = log.ends.try_get(number).unwrap_or(0);
+        let length = end -% start;
+        r#out.push(wrapping_u8(length >> BYTE_BITS));
+        r#out.push(wrapping_u8(length));
+        let entries = log.bytes.as_slice();
+        r#out.extend(in entries[start..end]);
+    }
+    r#out
+}
+
+fn public_of(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut public = ChunkSeq::with_capacity[u8](PUBLIC_KEY_BYTES);
+    public.resize(PUBLIC_KEY_BYTES, 0);
+    handle Fail[CryptoError] in {
+        ed25519_public(in seed, inout public.as_slice_mut())
+    } with {
+        return _ => {},
+        raise(_, _) => public.clear(),
+    };
+    if public.len() != PUBLIC_KEY_BYTES {
+        Fail::raise(TlogError::Crypto);
+    }
+    public
+}
+
+fn signature_of(in seed: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut signature = ChunkSeq::with_capacity[u8](SIGNATURE_BYTES);
+    signature.resize(SIGNATURE_BYTES, 0);
+    handle Fail[CryptoError] in {
+        ed25519_sign(in seed, in message, inout signature.as_slice_mut())
+    } with {
+        return _ => {},
+        raise(_, _) => signature.clear(),
+    };
+    if signature.len() != SIGNATURE_BYTES {
+        Fail::raise(TlogError::Crypto);
+    }
+    signature
+}
+
+// The verifier key string of the key with the 32-byte `seed`.
+pub fn seed_vkey(in name: Slice[u8], kind: KeyKind, in seed: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let public = public_of(in seed);
+    format_vkey(in name, kind, in public.as_slice())
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout r#out, value / DECIMAL);
+    }
+    r#out.push(DIGIT_0 +% wrapping_u8(value % DECIMAL));
+}
+
+fn ends_in_newline(in text: Slice[u8]) -> bool {
+    text.len() > 0 && text.try_get(text.len() -% 1).unwrap_or(0) == NEWLINE
+}
+
+// A signed note of `text`, which ends with a newline, under the log key `name`
+// with `seed`.
+pub fn sign_note(in text: Slice[u8], in name: Slice[u8], in seed: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    ensure valid_key_name(in name) else TlogError::BadVerifierKey;
+    ensure ends_in_newline(in text) else TlogError::BadNote;
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in text);
+    let signature = signature_of(in seed, in text);
+    let public = public_of(in seed);
+    let id = key_id(in name, KeyKind::Log, in public.as_slice());
+    note.push(NEWLINE);
+    push_signature_line(inout note, in name, id, in signature.as_slice());
+    note
+}
+
+// The checkpoint note of the first `size` entries of `log`, signed by the log
+// key `name` with `seed`.
+pub fn sign_checkpoint(
+    in log: MemoryLog,
+    size: u64,
+    in origin: Slice[u8],
+    in name: Slice[u8],
+    in seed: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in origin);
+    text.push(NEWLINE);
+    push_decimal(inout text, size);
+    text.push(NEWLINE);
+    let mut root = ChunkSeq::new[u8]();
+    digest_into(log_root(in log, size), inout root);
+    base64_encode(in root.as_slice(), inout text);
+    text.push(NEWLINE);
+    sign_note(in text.as_slice(), in name, in seed)
+}
+
+fn message_to_cosign(time: u64, in note: Slice[u8]) -> ChunkSeq[u8] eff [Fail[TlogError]] {
+    let length = note_text_length(in note);
+    cosignature_message(time, in note[0..length])
+}
+
+// Appends the cosignature of the witness `name` with `seed`, made at `time` in
+// Unix seconds, to a signed checkpoint note.
+pub fn cosign_checkpoint(
+    inout note: ChunkSeq[u8],
+    in name: Slice[u8],
+    in seed: Slice[u8],
+    time: u64,
+) eff [Ffi[Crypto], Fail[TlogError]] {
+    ensure valid_key_name(in name) else TlogError::BadVerifierKey;
+    let message = message_to_cosign(time, in note.as_slice());
+    let signature = signature_of(in seed, in message.as_slice());
+    let public = public_of(in seed);
+    let id = key_id(in name, KeyKind::Witness, in public.as_slice());
+    let mut payload = ChunkSeq::with_capacity[u8](TIME_BYTES +% SIGNATURE_BYTES);
+    payload.resize(TIME_BYTES, 0);
+    let _ = payload.try_write_u64_be(0, time);
+    payload.extend(in signature.as_slice());
+    push_signature_line(inout note, in name, id, in payload.as_slice());
+}

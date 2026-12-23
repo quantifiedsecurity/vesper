@@ -1564,11 +1564,18 @@ fn zero_literal(x: Ex) -> bool {
     x.kind == E_INT && x.mag == 0 && x.hi == 0
 }
 
+// The facts that hold once condition `id` has evaluated to `truth`.
 fn refine_condition(in ck: Ck, inout fw: Fw, id: u32, truth: bool) {
+    let e = ck.ex(id);
+    // A true `&&` and a false `||` decide both operands.
+    if e.kind == E_BINARY && ((e.y == B_AND && truth) || (e.y == B_OR && !truth)) {
+        refine_earlier(in ck, inout fw, e.x, e.z, truth);
+        refine_condition(in ck, inout fw, e.z, truth);
+        return;
+    }
     if pure_condition(in ck, id) {
         refine_pure(in ck, inout fw, id, truth);
     }
-    let e = ck.ex(id);
     if e.kind != E_BINARY {
         return;
     }
@@ -1598,6 +1605,30 @@ fn refine_condition(in ck: Ck, inout fw: Fw, id: u32, truth: bool) {
         },
         Option::None => {},
     }
+}
+
+// Refine by `earlier`, an operand that `later` ran after: a binding `later`
+// writes keeps the state that write left.
+fn refine_earlier(in ck: Ck, inout fw: Fw, earlier: u32, later: u32, truth: bool) {
+    if pure_condition(in ck, later) {
+        refine_condition(in ck, inout fw, earlier, truth);
+        return;
+    }
+    let mut written = take_vector[u32](inout fw.buffers);
+    let _calls = visit_written(in ck, later, false, inout written, inout fw.buffers);
+    let after = copy_env(in fw.env);
+    refine_condition(in ck, inout fw, earlier, truth);
+    for i in 0..after.len() {
+        match after.try_get(i) {
+            Option::Some(b) => {
+                if contains_name(in written, b.name) {
+                    put_binding(inout fw, i, b);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    return_vector[u32](inout fw.buffers, sink written);
 }
 
 fn comparison_code(op: u32) -> u8 {
@@ -1741,6 +1772,7 @@ fn simple_pattern(in ck: Ck, pat: u32) -> bool {
 fn visit_written(
     in ck: Ck,
     id: u32,
+    by_value: bool,
     inout written: ChunkSeq[u32],
     inout buffers: ChunkSeq[ChunkSeq[u32]],
 ) -> bool {
@@ -1758,13 +1790,16 @@ fn visit_written(
             note_written(inout written, callee.x);
         }
         for i in 0..w(e.n) {
-            note_written(inout written, place_root(in ck, arg_at(in ck, e, i).expr));
+            let arg = arg_at(in ck, e, i);
+            if by_value || arg.pass == P_INOUT {
+                note_written(inout written, place_root(in ck, arg.expr));
+            }
         }
     }
     let mut child = take_vector[u32](inout buffers);
     children(in ck, e, inout child);
     for i in 0..child.len() {
-        if visit_written(in ck, u32_at(in child, i), inout written, inout buffers) {
+        if visit_written(in ck, u32_at(in child, i), by_value, inout written, inout buffers) {
             calls = true;
         }
     }
@@ -1842,7 +1877,7 @@ pub fn children(in ck: Ck, e: Ex, inout r#out: ChunkSeq[u32]) {
 // `havoc`: forget the facts of every binding the body may write.
 fn havoc(in ck: Ck, inout fw: Fw, body: u32) {
     let mut written = take_vector[u32](inout fw.buffers);
-    let calls = visit_written(in ck, body, inout written, inout fw.buffers);
+    let calls = visit_written(in ck, body, true, inout written, inout fw.buffers);
     for i in 0..fw.env.len() {
         match fw.env.try_get(i) {
             Option::Some(b) => {
@@ -2129,6 +2164,8 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         if dead {
             fw.dead = fw.dead +% 1;
         }
+        // The right operand runs only after a true `&&` or a false `||` left one.
+        refine_condition(in ck, inout fw, e.x, and);
         let _r = ev(in ck, inout fw, e.z);
         if dead {
             fw.dead = fw.dead -% 1;

@@ -1,0 +1,395 @@
+// The tiles of C2SP tlog-tiles: which of them a proof needs, their paths, and
+// the proofs built from their hashes.
+//
+// Tile `index` of level `level` holds the hashes of up to 256 consecutive
+// subtrees of 256^level leaves, so hash `k` of it covers the leaves from
+// `(index * 256 + k) * 256^level`. Only whole subtrees are stored.
+use self::digest::{DIGEST_BYTES, Digest, digest_from, node_hash};
+use self::errors::TlogError;
+
+pub const TILE_HEIGHT: u64 = 8;
+pub const TILE_WIDTH: u64 = 256;
+// The largest tree this package handles, far above any log.
+pub const MAX_TREE_SIZE: u64 = 4611686018427387904;
+// The levels a tree of `MAX_TREE_SIZE` entries can have.
+pub const MAX_TILE_LEVEL: u64 = 7;
+
+// The decimal digits of one element of a tile's path.
+const INDEX_GROUP: u64 = 1000;
+const DECIMAL: u64 = 10;
+const DIGIT_0: u8 = 48;
+const SLASH: u8 = 47;
+const LETTER_X: u8 = 120;
+
+// The leaves `start..end` of one node of a tree.
+pub copy struct Range {
+    pub start: u64,
+    pub end: u64,
+}
+
+// A whole subtree of `2^height` leaves that starts at leaf `start`.
+copy struct Perfect {
+    start: u64,
+    height: u64,
+}
+
+// A tile: `width` hashes, 256 when it is full.
+pub copy struct TileId {
+    pub level: u64,
+    pub index: u64,
+    pub width: u64,
+}
+
+copy struct TileSlot {
+    level: u64,
+    index: u64,
+    width: u64,
+    // Where its first hash is in `TileSet.hashes`.
+    first: u64,
+}
+
+// The tiles a caller has fetched.
+pub struct TileSet {
+    slots: ChunkSeq[TileSlot],
+    hashes: ChunkSeq[Digest],
+}
+
+pub fn new_tile_set() -> TileSet {
+    TileSet { slots: ChunkSeq::new[TileSlot](), hashes: ChunkSeq::new[Digest]() }
+}
+
+// The largest power of two below `n`, for `n` of at least 2.
+pub fn split_point(n: u64) -> u64 {
+    let mut k: u64 = 1;
+    while k < n -% k {
+        k = k << 1;
+    }
+    k
+}
+
+// The height of a subtree of `n` leaves, `n` a power of two.
+fn height_of(n: u64) -> u64 {
+    let mut height: u64 = 0;
+    let mut left = n;
+    while left > 1 {
+        left = left >> 1;
+        height = height +% 1;
+    }
+    height
+}
+
+// The whole subtrees that make up `range`, left to right.
+fn pieces_into(range: Range, inout r#out: ChunkSeq[Perfect]) {
+    let mut start = range.start;
+    while start < range.end {
+        let n = range.end -% start;
+        let take = if (n & (n -% 1)) == 0 {
+            n
+        } else {
+            split_point(n)
+        };
+        r#out.push(Perfect { start, height: height_of(take) });
+        start = start +% take;
+    }
+}
+
+// `value >> bits`, for `bits` below 64.
+fn shifted_right(value: u64, bits: u64) -> u64 {
+    wrapping_shr_u64(value, wrapping_u32(bits))
+}
+
+// `2^bits`, for `bits` below 64.
+pub fn power_of_two(bits: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(bits))
+}
+
+// The hashes of the tree of `size` entries at `level`.
+pub fn level_length(size: u64, level: u64) -> u64 {
+    shifted_right(size, level *% TILE_HEIGHT)
+}
+
+// The tile `index` of `level` as the tree of `size` entries has it: its width
+// is 0 when that tree has no such tile.
+pub fn tile_of(size: u64, level: u64, index: u64) -> TileId {
+    let total = level_length(size, level);
+    let before = index *% TILE_WIDTH;
+    let width = if total <= before {
+        0
+    } else if total -% before < TILE_WIDTH {
+        total -% before
+    } else {
+        TILE_WIDTH
+    };
+    TileId { level, index, width }
+}
+
+fn push_tile(inout r#out: ChunkSeq[TileId], id: TileId) {
+    for i in 0..r#out.len() {
+        if let Option::Some(have) = r#out.try_get(i) {
+            if have.level == id.level && have.index == id.index {
+                return;
+            }
+        }
+    }
+    r#out.push(id);
+}
+
+fn tiles_for(size: u64, in ranges: Slice[Range]) -> ChunkSeq[TileId] {
+    let mut pieces = ChunkSeq::new[Perfect]();
+    for i in 0..ranges.len() {
+        if let Option::Some(range) = ranges.try_get(i) {
+            pieces_into(range, inout pieces);
+        }
+    }
+    let mut r#out = ChunkSeq::new[TileId]();
+    for i in 0..pieces.len() {
+        if let Option::Some(piece) = pieces.try_get(i) {
+            let level = piece.height / TILE_HEIGHT;
+            let first = shifted_right(piece.start, level *% TILE_HEIGHT);
+            push_tile(inout r#out, tile_of(size, level, first / TILE_WIDTH));
+        }
+    }
+    r#out
+}
+
+fn reversed(in ranges: Slice[Range]) -> ChunkSeq[Range] {
+    let mut r#out = ChunkSeq::new[Range]();
+    let n = ranges.len();
+    for i in 0..n {
+        if let Option::Some(range) = ranges.try_get(n -% 1 -% i) {
+            r#out.push(range);
+        }
+    }
+    r#out
+}
+
+// The nodes of the inclusion proof of entry `index` in the tree of `size`
+// entries, from the leaf up (PATH of RFC 6962).
+pub fn inclusion_ranges(index: u64, size: u64) -> ChunkSeq[Range] eff [Fail[TlogError]] {
+    if index >= size || size > MAX_TREE_SIZE {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let mut down = ChunkSeq::new[Range]();
+    let mut start: u64 = 0;
+    let mut end = size;
+    while end -% start > 1 {
+        let mid = start +% split_point(end -% start);
+        if index < mid {
+            down.push(Range { start: mid, end });
+            end = mid;
+        } else {
+            down.push(Range { start, end: mid });
+            start = mid;
+        }
+    }
+    reversed(in down.as_slice())
+}
+
+// The nodes of the consistency proof between the trees of `old_size` and
+// `new_size` entries (PROOF of RFC 6962). Empty when one size is 0 or the
+// sizes are equal.
+pub fn consistency_ranges(old_size: u64, new_size: u64) -> ChunkSeq[Range] eff [Fail[TlogError]] {
+    if old_size > new_size || new_size > MAX_TREE_SIZE {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let mut down = ChunkSeq::new[Range]();
+    if old_size == 0 || old_size == new_size {
+        return down;
+    }
+    let mut start: u64 = 0;
+    let mut end = new_size;
+    let mut leftmost = true;
+    while old_size != end {
+        let mid = start +% split_point(end -% start);
+        if old_size <= mid {
+            down.push(Range { start: mid, end });
+            end = mid;
+        } else {
+            down.push(Range { start, end: mid });
+            start = mid;
+            leftmost = false;
+        }
+    }
+    if !leftmost {
+        down.push(Range { start, end });
+    }
+    reversed(in down.as_slice())
+}
+
+// The tiles `verify_inclusion` needs for entry `index` of the tree of `size`
+// entries.
+pub fn inclusion_tiles(index: u64, size: u64) -> ChunkSeq[TileId] eff [Fail[TlogError]] {
+    let ranges = inclusion_ranges(index, size);
+    tiles_for(size, in ranges.as_slice())
+}
+
+// The tiles of the tree of `new_size` entries that `verify_consistency` needs.
+pub fn consistency_tiles(old_size: u64, new_size: u64) -> ChunkSeq[TileId] eff [Fail[TlogError]] {
+    let ranges = consistency_ranges(old_size, new_size);
+    tiles_for(new_size, in ranges.as_slice())
+}
+
+fn push_digit(inout r#out: ChunkSeq[u8], value: u64) {
+    r#out.push(DIGIT_0 +% wrapping_u8(value % DECIMAL));
+}
+
+fn push_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_number(inout r#out, value / DECIMAL);
+    }
+    push_digit(inout r#out, value);
+}
+
+// The three digits of one path element.
+fn push_group(inout r#out: ChunkSeq[u8], group: u64) {
+    push_digit(inout r#out, group / (DECIMAL *% DECIMAL));
+    push_digit(inout r#out, group / DECIMAL);
+    push_digit(inout r#out, group);
+}
+
+// The elements before the last one of a path, each after an `x`.
+fn push_leading(inout r#out: ChunkSeq[u8], rest: u64) {
+    if rest >= INDEX_GROUP {
+        push_leading(inout r#out, rest / INDEX_GROUP);
+    }
+    r#out.push(LETTER_X);
+    push_group(inout r#out, rest % INDEX_GROUP);
+    r#out.push(SLASH);
+}
+
+// `index` as path elements of three digits, each but the last after an `x`.
+fn push_index(inout r#out: ChunkSeq[u8], index: u64) {
+    if index >= INDEX_GROUP {
+        push_leading(inout r#out, index / INDEX_GROUP);
+    }
+    push_group(inout r#out, index % INDEX_GROUP);
+}
+
+fn push_tail(inout r#out: ChunkSeq[u8], index: u64, width: u64) {
+    push_index(inout r#out, index);
+    if width < TILE_WIDTH {
+        r#out.extend(in ".p/".as_bytes());
+        push_number(inout r#out, width);
+    }
+}
+
+// The path of a tile relative to the log's URL: `tile/<L>/<N>[.p/<W>]`.
+pub fn tile_path(id: TileId) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "tile/".as_bytes());
+    push_number(inout r#out, id.level);
+    r#out.push(SLASH);
+    push_tail(inout r#out, id.index, id.width);
+    r#out
+}
+
+// The path of the entry bundle beside the level 0 tile of the same index and
+// width: `tile/entries/<N>[.p/<W>]`.
+pub fn entry_bundle_path(index: u64, width: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "tile/entries/".as_bytes());
+    push_tail(inout r#out, index, width);
+    r#out
+}
+
+// Adds the bytes fetched for `id`. A full tile serves where a partial one of
+// the same index was asked for, so `id.width` is what the bytes hold.
+pub fn add_tile(inout set: TileSet, id: TileId, in bytes: Slice[u8]) eff [Fail[TlogError]] {
+    if id.level > MAX_TILE_LEVEL
+        || id.index >= MAX_TREE_SIZE / TILE_WIDTH
+        || id.width == 0
+        || id.width > TILE_WIDTH
+        || bytes.len() != id.width *% DIGEST_BYTES
+    {
+        Fail::raise(TlogError::BadTile);
+    }
+    let first = set.hashes.len();
+    for k in 0..id.width {
+        let at = k *% DIGEST_BYTES;
+        match digest_from(in bytes[at..at +% DIGEST_BYTES]) {
+            Option::Some(d) => set.hashes.push(d),
+            Option::None => Fail::raise(TlogError::BadTile),
+        }
+    }
+    set.slots.push(TileSlot { level: id.level, index: id.index, width: id.width, first });
+}
+
+// Where `TileSet.hashes` holds the `count` hashes of `level` from hash number
+// `number` on, which lie in one tile.
+fn find_run(in set: TileSet, level: u64, number: u64, count: u64) -> u64 eff [Fail[TlogError]] {
+    let index = number / TILE_WIDTH;
+    let offset = number % TILE_WIDTH;
+    for i in 0..set.slots.len() {
+        if let Option::Some(slot) = set.slots.try_get(i) {
+            if slot.level == level && slot.index == index && offset +% count <= slot.width {
+                return slot.first +% offset;
+            }
+        }
+    }
+    Fail::raise(TlogError::MissingTile)
+}
+
+// The hash of a whole subtree, from the hashes of one tile.
+fn perfect_hash(in set: TileSet, piece: Perfect) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let level = piece.height / TILE_HEIGHT;
+    let count = power_of_two(piece.height % TILE_HEIGHT);
+    let at = find_run(in set, level, shifted_right(piece.start, level *% TILE_HEIGHT), count);
+    let mut row = ChunkSeq::with_capacity[Digest](count);
+    for k in 0..count {
+        match set.hashes.try_get(at +% k) {
+            Option::Some(d) => row.push(d),
+            Option::None => Fail::raise(TlogError::MissingTile),
+        }
+    }
+    fold_pairs(sink row)
+}
+
+// The root of a row of a power of two of sibling subtree hashes.
+pub fn fold_pairs(sink row: ChunkSeq[Digest]) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut current = row;
+    while current.len() > 1 {
+        let mut above = ChunkSeq::with_capacity[Digest](current.len() / 2);
+        let mut i: u64 = 0;
+        while i +% 1 < current.len() {
+            match (current.try_get(i), current.try_get(i +% 1)) {
+                (Option::Some(left), Option::Some(right)) => above.push(node_hash(left, right)),
+                _ => Fail::raise(TlogError::BadProof),
+            }
+            i = i +% 2;
+        }
+        current = above;
+    }
+    match current.try_get(0) {
+        Option::Some(d) => d,
+        Option::None => Fail::raise(TlogError::BadProof),
+    }
+}
+
+// The hash of one node, which may reach the right edge of its tree.
+fn range_hash(in set: TileSet, range: Range) -> Digest eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut pieces = ChunkSeq::new[Perfect]();
+    pieces_into(range, inout pieces);
+    let n = pieces.len();
+    let mut current = match pieces.try_get(n -% 1) {
+        Option::Some(piece) => perfect_hash(in set, piece),
+        Option::None => Fail::raise(TlogError::OutOfRange),
+    };
+    for i in 1..n {
+        if let Option::Some(piece) = pieces.try_get(n -% 1 -% i) {
+            current = node_hash(perfect_hash(in set, piece), current);
+        }
+    }
+    current
+}
+
+// The hashes of the nodes `ranges`, read from `set`.
+pub fn proof_of(in set: TileSet, in ranges: Slice[Range]) -> ChunkSeq[Digest]
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut proof = ChunkSeq::new[Digest]();
+    for i in 0..ranges.len() {
+        if let Option::Some(range) = ranges.try_get(i) {
+            proof.push(range_hash(in set, range));
+        }
+    }
+    proof
+}

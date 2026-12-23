@@ -1,0 +1,112 @@
+// Verification of RFC 6962 inclusion and consistency proofs, by the algorithms
+// of RFC 9162 sections 2.1.3.2 and 2.1.4.2.
+use @vesper-std/sugar::ensure;
+use self::digest::{Digest, digest_eq, empty_root, node_hash};
+use self::errors::TlogError;
+
+fn hash_at(in proof: Slice[Digest], i: u64) -> Digest eff [Fail[TlogError]] {
+    match proof.try_get(i) {
+        Option::Some(d) => d,
+        Option::None => Fail::raise(TlogError::BadProof),
+    }
+}
+
+// Raises `BadProof` unless `proof` shows that the leaf hashed `leaf` is entry
+// `index` of the tree of `size` entries whose root is `root`.
+pub fn check_inclusion(index: u64, size: u64, leaf: Digest, in proof: Slice[Digest], root: Digest)
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    if index >= size {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    let mut first = index;
+    let mut last = size -% 1;
+    let mut current = leaf;
+    for i in 0..proof.len() {
+        if last == 0 {
+            Fail::raise(TlogError::BadProof);
+        }
+        let sibling = hash_at(in proof, i);
+        if (first & 1) == 1 || first == last {
+            current = node_hash(sibling, current);
+            while (first & 1) == 0 && first != 0 {
+                first = first >> 1;
+                last = last >> 1;
+            }
+        } else {
+            current = node_hash(current, sibling);
+        }
+        first = first >> 1;
+        last = last >> 1;
+    }
+    if last != 0 || !digest_eq(current, root) {
+        Fail::raise(TlogError::BadProof);
+    }
+}
+
+// Raises `BadProof` unless `proof` shows that the tree of `new_size` entries
+// and root `new_root` starts with the tree of `old_size` entries and root
+// `old_root`. Two trees of one size need one root and an empty proof, and every
+// tree starts with the empty tree.
+pub fn check_consistency(
+    old_size: u64,
+    new_size: u64,
+    old_root: Digest,
+    new_root: Digest,
+    in proof: Slice[Digest],
+) eff [Ffi[Crypto], Fail[TlogError]] {
+    if old_size > new_size {
+        Fail::raise(TlogError::OutOfRange);
+    }
+    if old_size == 0 || old_size == new_size {
+        let expected = if old_size == 0 {
+            empty_root()
+        } else {
+            new_root
+        };
+        ensure proof.is_empty() && digest_eq(old_root, expected) else TlogError::BadProof;
+        if new_size == 0 && !digest_eq(new_root, expected) {
+            Fail::raise(TlogError::BadProof);
+        }
+        return;
+    }
+    if proof.is_empty() {
+        Fail::raise(TlogError::BadProof);
+    }
+    // An old tree that is a whole subtree of the new one is not repeated in
+    // the proof: its own root starts it.
+    let mut start: u64 = 0;
+    let mut seed = old_root;
+    if (old_size & (old_size -% 1)) != 0 {
+        seed = hash_at(in proof, 0);
+        start = 1;
+    }
+    let mut first = old_size -% 1;
+    let mut last = new_size -% 1;
+    while (first & 1) == 1 {
+        first = first >> 1;
+        last = last >> 1;
+    }
+    let mut old_hash = seed;
+    let mut new_hash = seed;
+    for i in start..proof.len() {
+        if last == 0 {
+            Fail::raise(TlogError::BadProof);
+        }
+        let sibling = hash_at(in proof, i);
+        if (first & 1) == 1 || first == last {
+            old_hash = node_hash(sibling, old_hash);
+            new_hash = node_hash(sibling, new_hash);
+            while (first & 1) == 0 && first != 0 {
+                first = first >> 1;
+                last = last >> 1;
+            }
+        } else {
+            new_hash = node_hash(new_hash, sibling);
+        }
+        first = first >> 1;
+        last = last >> 1;
+    }
+    if last != 0 || !digest_eq(old_hash, old_root) || !digest_eq(new_hash, new_root) {
+        Fail::raise(TlogError::BadProof);
+    }
+}

@@ -1,0 +1,184 @@
+// The catalog `vesper resolve` reads, built from index records: each release
+// is written as the manifest the solver would have read from its source.
+use self::record::{Record, RecordDep, RecordFeature, same_bytes};
+use @vesper/loom-calculus::manifest_toml::json_str;
+
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+
+pub copy enum IndexFault {
+    // Two records of one version differ in what the registry signed.
+    Rewritten,
+    // Two records share a position in the log.
+    SharedPosition,
+}
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// The positions in `records` of the latest revision of each release: a
+// release is published once, and a later line only withdraws it.
+pub fn latest(in records: Slice[Record]) -> Result[ChunkSeq[u64], IndexFault] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..records.len() {
+        if let Option::Some(record) = records.try_get(i) {
+            let mut newest = true;
+            for j in 0..records.len() {
+                if i == j {
+                    continue;
+                }
+                if let Option::Some(other) = records.try_get(j) {
+                    if !same_bytes(in record.name.as_slice(), in other.name.as_slice())
+                        || !same_bytes(in record.vers.as_slice(), in other.vers.as_slice())
+                    {
+                        continue;
+                    }
+                    if !same_bytes(in record.signed.as_slice(), in other.signed.as_slice()) {
+                        return Result::Err(IndexFault::Rewritten);
+                    }
+                    if other.tlog_seq == record.tlog_seq {
+                        return Result::Err(IndexFault::SharedPosition);
+                    }
+                    if other.tlog_seq > record.tlog_seq {
+                        newest = false;
+                    }
+                }
+            }
+            if newest {
+                r#out.push(i);
+            }
+        }
+    }
+    Result::Ok(r#out)
+}
+
+fn text(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    json_str(inout r#out, in bytes, 0, bytes.len());
+}
+
+fn strings(inout r#out: ChunkSeq[u8], in items: Slice[ChunkSeq[u8]]) {
+    r#out.push(OPEN_BRACKET);
+    for i in 0..items.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        if let Option::Some(item) = items.try_get(i) {
+            text(inout r#out, in item.as_slice());
+        }
+    }
+    r#out.push(CLOSE_BRACKET);
+}
+
+fn dependency(inout r#out: ChunkSeq[u8], in dep: RecordDep) {
+    text(inout r#out, in dep.name.as_slice());
+    put(inout r#out, ":{\"version\":");
+    text(inout r#out, in dep.req.as_slice());
+    put(inout r#out, ",\"effects\":");
+    strings(inout r#out, in dep.effects.as_slice());
+    put(inout r#out, ",\"optional\":");
+    put(inout r#out, if dep.optional { "true" } else { "false" });
+    put(inout r#out, ",\"features\":");
+    strings(inout r#out, in dep.features.as_slice());
+    r#out.push(CLOSE_BRACE);
+}
+
+fn feature(inout r#out: ChunkSeq[u8], in entry: RecordFeature) {
+    text(inout r#out, in entry.name.as_slice());
+    put(inout r#out, ":{\"enables_effects\":");
+    strings(inout r#out, in entry.enables_effects.as_slice());
+    put(inout r#out, ",\"deps\":");
+    strings(inout r#out, in entry.deps.as_slice());
+    put(inout r#out, ",\"features\":");
+    strings(inout r#out, in entry.features.as_slice());
+    put(inout r#out, ",\"sys_deps\":");
+    strings(inout r#out, in entry.sys_deps.as_slice());
+    r#out.push(CLOSE_BRACE);
+}
+
+fn manifest(inout r#out: ChunkSeq[u8], in record: Record) {
+    put(inout r#out, "{\"package\":{\"name\":");
+    text(inout r#out, in record.name.as_slice());
+    put(inout r#out, ",\"version\":");
+    text(inout r#out, in record.vers.as_slice());
+    put(inout r#out, ",\"edition\":");
+    text(inout r#out, in record.edition.as_slice());
+    put(inout r#out, ",\"capability_ceiling\":");
+    strings(inout r#out, in record.capability_ceiling.as_slice());
+    put(inout r#out, ",\"forbid_unsafe_ffi\":");
+    put(
+        inout r#out,
+        if record.forbid_unsafe_ffi {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    put(inout r#out, "},\"features\":{");
+    for i in 0..record.features.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        if let Option::Some(entry) = record.features.try_get(i) {
+            feature(inout r#out, in entry);
+        }
+    }
+    put(inout r#out, "},\"dependencies\":{");
+    for i in 0..record.deps.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        if let Option::Some(dep) = record.deps.try_get(i) {
+            dependency(inout r#out, in dep);
+        }
+    }
+    put(inout r#out, "}}");
+}
+
+// The catalog of the releases a resolution may select: the latest revision
+// of each, without tombstoned ones and without yanked ones. `locked` holds
+// the positions in `records` of releases the lockfile selects, which stay
+// selectable when yanked.
+pub fn catalog_json(
+    in records: Slice[Record],
+    in locked: Slice[u64],
+) -> Result[ChunkSeq[u8], IndexFault] {
+    let chosen = latest(in records)?;
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"schema_version\":1,\"packages\":[");
+    let mut first = true;
+    for i in 0..chosen.len() {
+        let at = match chosen.try_get(i) {
+            Option::Some(at) => at,
+            Option::None => records.len(),
+        };
+        if let Option::Some(record) = records.try_get(at) {
+            let mut kept = false;
+            for j in 0..locked.len() {
+                if let Option::Some(position) = locked.try_get(j) {
+                    if let Option::Some(pinned) = records.try_get(position) {
+                        if same_bytes(in pinned.name.as_slice(), in record.name.as_slice())
+                            && same_bytes(in pinned.vers.as_slice(), in record.vers.as_slice())
+                        {
+                            kept = true;
+                        }
+                    }
+                }
+            }
+            if record.tombstone || (record.yanked && !kept) {
+                continue;
+            }
+            if !first {
+                r#out.push(COMMA);
+            }
+            first = false;
+            manifest(inout r#out, in record);
+        }
+    }
+    put(inout r#out, "]}");
+    Result::Ok(r#out)
+}

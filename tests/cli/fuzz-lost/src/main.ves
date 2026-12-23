@@ -1,0 +1,186 @@
+// vesper-fuzz and vesper-refute against a compiler service that stops answering
+// (../stub): $VESPER builds the stub and the two tools, and $VESPER_REPO names the
+// repository.
+use @vesper-std/env::var;
+use @vesper-std/sugar::guard;
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
+use @vesper-test/live::{build_tool, check, check_output, contains, run_words, succeeded};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const SCRATCH_PARENT: Str = "/tmp";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const FUZZ_TOOL: Str = "/bin/vesper-fuzz";
+const REFUTE_TOOL: Str = "/bin/vesper-refute";
+const STUB_BUILD: Str = "build tests/cli/fuzz-lost/stub -o ";
+const STUB: Str = "/stub";
+// The environment word that points the tools at the stub.
+const STUB_IS_COMPILER: Str = "VESPER_COMPILER=";
+
+// The tools' exit statuses: a counterexample, and a service that failed
+// before there was one.
+const STATUS_COUNTEREXAMPLE: i64 = 1;
+const STATUS_SERVICE_LOST: i64 = 2;
+
+// The stub answers `--fuel` minus one evaluations before it exits.
+const FUZZ_LOST_AT_ONCE: Str = "tests/cli/fuzz-lost/data/target.ves --target below --fuel 1";
+const FUZZ_LOST_SHRINKING: Str = "tests/cli/fuzz-lost/data/target.ves --target below --fuel 2";
+const REFUTE_LOST_AT_ONCE: Str = "tests/cli/fuzz-lost/data/refute.ves --contract below --fuel 1";
+const REFUTE_LOST_SHRINKING: Str = "tests/cli/fuzz-lost/data/refute.ves --contract below --fuel 2";
+
+const FUZZ_TOOL_ERROR: Str = "vesper: fuzz: the compiler service failed";
+const REFUTE_TOOL_ERROR: Str = "vesper: verify --refute: the compiler service failed";
+const COUNTEREXAMPLE: Str = "counterexample";
+const TAPE: Str = "tape:";
+const NOT_FOUND: Str = "found within budget";
+const CUT_SHORT: Str = "shrinking stopped early: the compiler service failed";
+const BOOM: Str = "failure [evaluator: boom]: boom";
+
+fn exited(in output: Captured, expected: i64) -> bool {
+    match output.completion {
+        Completion::Exited(status) => status.exited && status.code == expected,
+        _ => false,
+    }
+}
+
+fn joined(in left: Str, in right: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in left);
+    text.push_str(in right);
+    text
+}
+
+fn printed(in output: Captured, in text: Str) -> bool {
+    contains(in output.stdout_bytes.as_slice(), in text.as_bytes())
+}
+
+fn complained(in output: Captured, in text: Str) -> bool {
+    contains(in output.stderr_bytes.as_slice(), in text.as_bytes())
+}
+
+// A service lost before any failing run: the tool error on standard error and
+// nothing that reads as a result.
+fn lost_at_once(in tool: Str, in repo: Str, in words: Str, in env: Str, in error: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    guard let Option::Some(output) = run_words(
+        in tool,
+        in repo,
+        in words,
+        in env,
+        in "".as_bytes(),
+    ) else {
+        return check(false, in words);
+    };
+    let ok = exited(in output, STATUS_SERVICE_LOST)
+        && complained(in output, in error)
+        && !printed(in output, in COUNTEREXAMPLE)
+        && !printed(in output, in TAPE)
+        && !printed(in output, in NOT_FOUND);
+    check_output(ok, in words, in output)
+}
+
+// A service lost while shrinking: the failing run is still reported.
+fn lost_shrinking(in tool: Str, in repo: Str, in words: Str, in env: Str, in failure: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    guard let Option::Some(output) = run_words(
+        in tool,
+        in repo,
+        in words,
+        in env,
+        in "".as_bytes(),
+    ) else {
+        return check(false, in words);
+    };
+    let ok = exited(in output, STATUS_COUNTEREXAMPLE)
+        && printed(in output, in COUNTEREXAMPLE)
+        && printed(in output, in failure)
+        && printed(in output, in TAPE)
+        && printed(in output, in CUT_SHORT);
+    check_output(ok, in words, in output)
+}
+
+// The number of failed checks, with the stub and the tools built into `dir`.
+fn checks(in compiler: Str, in repo: Str, in dir: Str) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let stub = joined(in dir, in STUB);
+    let build = joined(in STUB_BUILD, in stub.as_str());
+    let built = match run_words(in compiler, in repo, in build.as_str(), in "", in "".as_bytes()) {
+        Option::Some(output) => check_output(succeeded(in output), in build.as_str(), in output),
+        Option::None => check(false, in build.as_str()),
+    };
+    if !built
+        || !check(build_tool(in compiler, in repo, in dir, in "fuzz"), in "build vesper-fuzz")
+        || !check(build_tool(in compiler, in repo, in dir, in "refute"), in "build vesper-refute")
+    {
+        return EXIT_FAILED;
+    }
+    let env = joined(in STUB_IS_COMPILER, in stub.as_str());
+    let fuzz = joined(in dir, in FUZZ_TOOL);
+    let refute = joined(in dir, in REFUTE_TOOL);
+    let mut failures: u64 = 0;
+    if !lost_at_once(
+        in fuzz.as_str(),
+        in repo,
+        in FUZZ_LOST_AT_ONCE,
+        in env.as_str(),
+        in FUZZ_TOOL_ERROR,
+    ) {
+        failures = failures +% 1;
+    }
+    if !lost_shrinking(
+        in fuzz.as_str(),
+        in repo,
+        in FUZZ_LOST_SHRINKING,
+        in env.as_str(),
+        in BOOM,
+    ) {
+        failures = failures +% 1;
+    }
+    if !lost_at_once(
+        in refute.as_str(),
+        in repo,
+        in REFUTE_LOST_AT_ONCE,
+        in env.as_str(),
+        in REFUTE_TOOL_ERROR,
+    ) {
+        failures = failures +% 1;
+    }
+    if !lost_shrinking(
+        in refute.as_str(),
+        in repo,
+        in REFUTE_LOST_SHRINKING,
+        in env.as_str(),
+        in "is false",
+    ) {
+        failures = failures +% 1;
+    }
+    failures
+}
+
+// The exit status of the checks run in `scratch`, which this removes.
+fn checked_in(in compiler: Str, in repo: Str, sink scratch: ScratchDir) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let dir = path(in scratch);
+    let failures = checks(in compiler, in repo, in dir.as_str());
+    let _ = close(sink scratch);
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    guard let Option::Some(compiler) = var(in COMPILER_VARIABLE) else {
+        return EXIT_FAILED;
+    };
+    guard let Option::Some(repo) = var(in REPO_VARIABLE) else {
+        return EXIT_FAILED;
+    };
+    match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => checked_in(in compiler.as_str(), in repo.as_str(), sink scratch),
+        Result::Err(_) => EXIT_FAILED,
+    }
+}

@@ -1,12 +1,14 @@
-//! Inference for copy expressions and noncapturing projection callbacks.
-use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types};
-use @vesper/check-data::names::Names;
+//! Inference for the types of closures that no context types.
+use @vesper/check-data::types::{EffNode, RESULT_NAME, TyKind, TyMode, TyPass, Types};
+use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, w};
+use @vesper/check-data::world::mode_of;
 use @vesper/place-ir-lower::ast::{Ast, Ex, X_CALL, X_FIELD};
 use @vesper/place-ir::codes::Lit;
 use self::float_math::detfloat_context;
 use self::handler_rows::is_capability_effect;
 use self::tables::int_kind;
+use self::traits::fn_of;
 use self::typecheck::{
     CLOSURE_EFFECTS,
     CLOSURE_INFER_MODE,
@@ -22,13 +24,19 @@ use self::typecheck::{
     X_MATCH,
     X_NAME,
     X_RETURN,
+    X_TUPLE,
     X_UNARY,
     call_arg_expr,
     call_arg_is_shared,
     effect_with_label,
     find_constant,
+    is_op,
+    join_method_sym,
     lookup_var,
+    span_ty,
+    stream_mode_bounds,
 };
+use self::vector_types::array_element;
 
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_MUL: Str = "wrapping_mul";
@@ -40,6 +48,14 @@ const WRAPPING_REM: Str = "wrapping_rem";
 const WRAPPING_PREFIX: Str = "wrapping_";
 const WIDEN_PREFIX: Str = "widen_";
 const COPY_BODY_DEPTH: u64 = 16;
+// The sequence, `Option` and `Result` methods that cannot fail.
+const LEN_METHOD: Str = "len";
+const TRY_GET_METHOD: Str = "try_get";
+const UNWRAP_OR_METHOD: Str = "unwrap_or";
+const IS_SOME_METHOD: Str = "is_some";
+const IS_NONE_METHOD: Str = "is_none";
+const IS_OK_METHOD: Str = "is_ok";
+const IS_ERR_METHOD: Str = "is_err";
 const STATEMENT_WORDS: u64 = 3;
 const STATEMENT_VALUE: u64 = 2;
 
@@ -345,6 +361,172 @@ pub fn inferred_copy_body(in tc: Tc, in a: Ast, e: Ex) -> bool {
     }
     let (width, _) = int_kind(in tc.types, in tc.world, result);
     copy_body(in tc, in a, e, e.c, boolean || width != 0, COPY_BODY_DEPTH)
+}
+
+// A closure that reads a value owning memory is not a copy expression, but its
+// row is still empty when nothing in its body can fail or perform. Whether to
+// type such a body: a method's receiver has no type yet, so every method
+// passes here and `inferred_total_body` decides once the body is typed.
+pub fn total_body_candidate(inout tc: Tc, in a: Ast, e: Ex) -> bool {
+    // A scope arm is typed by the scope that takes it.
+    if tc.pulse_child.is_some() {
+        return false;
+    }
+    let row = tc.types.row(n32(a.x(add(e.x, CLOSURE_EFFECTS))));
+    let mode = wrapping_u8(a.x(add(e.x, CLOSURE_MODE_FLAGS)) & CLOSURE_MODE_MASK);
+    if row.n != 0 || row.tail != 0 || (mode != CLOSURE_INFER_MODE && mode != TyMode::Copy) {
+        return false;
+    }
+    for i in 0..e.n {
+        let parameter = a.param(add(e.b, i));
+        if parameter.pass != TyPass::In
+            || parameter.proj_count != 0
+            || tc.types.kind(parameter.ty) == TyKind::Infer
+        {
+            return false;
+        }
+    }
+    total_body(inout tc, in a, e, e.c, false, COPY_BODY_DEPTH)
+}
+
+// Whether the typed closure `e` of result `result` has an empty row and hands
+// back a copy value, so that nothing it captured leaves with the result.
+pub fn inferred_total_body(inout tc: Tc, in a: Ast, e: Ex, result: u32) -> bool {
+    if tc.types.kind(result) == TyKind::Infer || !total_body_candidate(inout tc, in a, e) {
+        return false;
+    }
+    let bounds = stream_mode_bounds(in tc, in a);
+    mode_of(in tc.types, in tc.names, in tc.world, result, in bounds) == TyMode::Copy
+        && total_body(inout tc, in a, e, e.c, true, COPY_BODY_DEPTH)
+}
+
+// Whether no expression under `id` can fail or perform. Method calls are
+// resolved by their receiver's type, which `typed` says is recorded.
+fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64) -> bool {
+    if id == NONE64 {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let e = a.ex(id);
+    let next = depth -% 1;
+    if e.kind == X_NAME || e.kind == X_LITERAL {
+        return true;
+    }
+    if e.kind == X_FIELD {
+        return total_body(inout tc, in a, closure, e.a, typed, next);
+    }
+    if e.kind == X_TUPLE {
+        for i in 0..e.n {
+            if !total_body(inout tc, in a, closure, a.x(add(e.a, i)), typed, next) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if e.kind == X_BLOCK {
+        for i in 0..e.n {
+            let (_, _, value) = block_statement(in a, e, i);
+            if !total_body(inout tc, in a, closure, value, typed, next) {
+                return false;
+            }
+        }
+        return total_body(inout tc, in a, closure, e.b, typed, next);
+    }
+    if e.kind == X_RETURN {
+        return total_body(inout tc, in a, closure, e.a, typed, next);
+    }
+    if e.kind == X_IF {
+        // A guarded match arm's other branch continues to the next arm.
+        return total_body(inout tc, in a, closure, e.a, typed, next)
+            && total_body(inout tc, in a, closure, e.b, typed, next)
+            && (a.guarded_arm(id) || total_body(inout tc, in a, closure, e.c, typed, next));
+    }
+    if e.kind == X_MATCH {
+        for arm in 0..e.n {
+            if !total_body(inout tc, in a, closure, a.match_body(e, arm), typed, next) {
+                return false;
+            }
+        }
+        return total_body(inout tc, in a, closure, e.a, typed, next);
+    }
+    if e.kind == X_UNARY {
+        let op = n32(e.a);
+        let total = tc.names.has_prefix(op, in WIDEN_PREFIX.as_bytes())
+            || tc.names.spells(op, in "!".as_bytes())
+            || (tc.names.spells(op, in "-".as_bytes()) && a.ex(e.b).kind == X_LITERAL);
+        return total && total_body(inout tc, in a, closure, e.b, typed, next);
+    }
+    if e.kind == X_BINARY {
+        let op = n32(e.a);
+        let total = total_operator(in tc.names, op)
+            || (division(in tc.names, op) && nonzero_literal(in tc, in a, e.c));
+        return total
+            && total_body(inout tc, in a, closure, e.b, typed, next)
+            && total_body(inout tc, in a, closure, e.c, typed, next);
+    }
+    if e.kind != X_CALL || e.m != 0 {
+        return false;
+    }
+    for i in 0..e.n {
+        if !call_arg_is_shared(in a, e, i)
+            || !total_body(inout tc, in a, closure, call_arg_expr(in a, e, i), typed, next)
+        {
+            return false;
+        }
+    }
+    let callee = a.ex(e.a);
+    if callee.kind == X_NAME {
+        let symbol = n32(callee.a);
+        return closure_local(in tc, in a, closure, symbol) == NONE32
+            && pure_callee(in tc, in a, symbol, e.n, true);
+    }
+    callee.kind == X_FIELD
+        && total_body(inout tc, in a, closure, callee.a, typed, next)
+        && (!typed || total_method(inout tc, in a, callee.a, n32(callee.b), e.n))
+}
+
+// Whether the method `method` of the typed `receiver`, taking `count`
+// arguments, cannot fail or perform.
+fn total_method(inout tc: Tc, in a: Ast, receiver: u64, method: u32, count: u64) -> bool {
+    let value = a.ex(receiver);
+    let ty = span_ty(in tc, value.s0, value.s1);
+    if ty == NONE32 {
+        return false;
+    }
+    let name = tc.types.name(ty);
+    let symbol = join_method_sym(inout tc.names, name, method);
+    match fn_of(in a, symbol) {
+        Option::Some(f) =>
+            f.effects == tc.types.empty_row
+                && f.param_count == add(count, 1)
+                && a.param(f.param_start).pass == TyPass::In,
+        Option::None => total_builtin_method(in tc, ty, method),
+    }
+}
+
+fn total_builtin_method(in tc: Tc, ty: u32, method: u32) -> bool {
+    let name = tc.types.name(ty);
+    if name == tc.world.k.chunk_seq
+        || name == tc.world.k.slice
+        || name == tc.world.k.str_
+        || name == tc.world.k.string
+        || array_element(in tc, ty) != NONE32
+    {
+        return is_op(in tc, method, in LEN_METHOD)
+            || is_op(in tc, method, in SEQUENCE_IS_EMPTY)
+            || is_op(in tc, method, in TRY_GET_METHOD);
+    }
+    if name == tc.world.k.option {
+        return is_op(in tc, method, in UNWRAP_OR_METHOD)
+            || is_op(in tc, method, in IS_SOME_METHOD)
+            || is_op(in tc, method, in IS_NONE_METHOD);
+    }
+    tc.names.spells(name, in RESULT_NAME.as_bytes())
+        && (is_op(in tc, method, in UNWRAP_OR_METHOD)
+            || is_op(in tc, method, in IS_OK_METHOD)
+            || is_op(in tc, method, in IS_ERR_METHOD))
 }
 
 pub fn declared_regions(inout types: Types, aliases: u32, region: u32, row_id: u32) -> u32 {

@@ -3094,10 +3094,10 @@ pub const BODY_CALL_OTHER: u64 = 0;
 pub const BODY_CALL_DIRECT: u64 = 1;
 // A callback type's call, through the pointer its first argument holds.
 pub const BODY_CALL_INDIRECT: u64 = 2;
-// A direct call of a symbol the runtimes import (`runtime_import`) with a C
-// signature other than their word signature: made through the runtime's
-// declaration of the symbol, called with the C signature. After the
-// words come the runtime's parameter count and whether it returns.
+// A direct call of a symbol the backend imports too (`body_runtime_params`)
+// with a C signature other than its word signature: made through the word
+// declaration of the symbol, called with the C signature. After the words
+// come that declaration's parameter count and whether it returns.
 pub const BODY_CALL_SHARED: u64 = 3;
 // A `vstd_cpu_` function (`cpu::code_for`): a local leaf the object
 // defines from machine code, called directly. After the words come the code
@@ -3292,30 +3292,15 @@ fn mentions(in text: Slice[u8], in part: Slice[u8]) -> bool {
     false
 }
 
-// Whether a direct call of C symbol `symbol` is one the body plans make:
-// not a `vstd_cpu_` function (`cpu::code_for`), nor one the native
-// runtime shares with foreign imports (`runtime_import`), which the
-// walk calls through its shared declaration.
-fn body_symbol_plain(in symbol: Slice[u8]) -> bool {
-    !has_prefix(in symbol)
-        && !symbol.eq(in "write".as_bytes())
-        && !symbol.eq(in "memcpy".as_bytes())
-        && !symbol.eq(in "memmove".as_bytes())
-        && !symbol.eq(in "memset".as_bytes())
-        && !symbol.eq(in "malloc".as_bytes())
-        && !symbol.eq(in "calloc".as_bytes())
-        && !symbol.eq(in "realloc".as_bytes())
-        && !symbol.eq(in "free".as_bytes())
-        && !symbol.eq(in "exit".as_bytes())
-}
-
-// The parameter count `runtime_import` gives `symbol`, or NONE64 for a symbol
-// the runtimes do not import.
+// The parameter count of the native backend's own import of `symbol` (its
+// runtimes and C string arguments), or NONE64 for a symbol it does not
+// import.
 fn body_runtime_params(in symbol: Slice[u8]) -> u64 {
     if symbol.eq(in "write".as_bytes())
         || symbol.eq(in "memcpy".as_bytes())
         || symbol.eq(in "memmove".as_bytes())
         || symbol.eq(in "memset".as_bytes())
+        || symbol.eq(in "memchr".as_bytes())
     {
         RUNTIME_WIDE_PARAMS
     } else if symbol.eq(in "calloc".as_bytes()) || symbol.eq(in "realloc".as_bytes()) {
@@ -3323,6 +3308,7 @@ fn body_runtime_params(in symbol: Slice[u8]) -> u64 {
     } else if symbol.eq(in "malloc".as_bytes())
         || symbol.eq(in "free".as_bytes())
         || symbol.eq(in "exit".as_bytes())
+        || symbol.eq(in "strlen".as_bytes())
     {
         1
     } else {
@@ -3330,16 +3316,15 @@ fn body_runtime_params(in symbol: Slice[u8]) -> u64 {
     }
 }
 
-// Whether the runtimes import `symbol` with a word result.
+// Whether the backend imports `symbol` with a word result.
 fn body_runtime_returns(in symbol: Slice[u8]) -> bool {
     !symbol.eq(in "free".as_bytes()) && !symbol.eq(in "exit".as_bytes())
 }
 
 // Whether `words` (a direct call's, the OS error word not yet pushed or
-// pushed) have the word signature the sequence runtime imports `symbol`
-// with (`runtime_import`): its parameters and result all 64-bit words.
-// False for a symbol the runtime does not import or a `@vesper-std/cpu`
-// one.
+// pushed) have the word signature the backend imports `symbol` with: its
+// parameters and result all 64-bit words. False for a symbol the backend
+// does not import or a `@vesper-std/cpu` one.
 fn body_runtime_words(
     in symbol: Slice[u8],
     in words: Slice[u64],
@@ -3375,8 +3360,8 @@ fn body_runtime_words(
     true
 }
 
-// `runtime_import`'s parameter counts: `write` and the `mem*` functions
-// take three words, `calloc` and `realloc` two.
+// The backend's parameter counts: `write` and the `mem*` functions take
+// three words, `calloc` and `realloc` two.
 const RUNTIME_WIDE_PARAMS: u64 = 3;
 const RUNTIME_PAIR_PARAMS: u64 = 2;
 
@@ -3937,17 +3922,17 @@ pub fn body_call(
         words.push(os_error);
     }
     words.extend(in enums.as_slice());
-    // A symbol the runtime also imports is plain when the call's C
-    // signature is the runtime's word signature: the walk then
-    // calls the one declaration directly, whichever declares it first.
+    // A symbol the backend also imports is a direct call of the one
+    // declaration when the call's C signature is the backend's word
+    // signature, whichever declares it first.
     if !func.indirect {
         let symbol = state.text[state.start(link).. state.end(link)];
         let shared = body_runtime_params(in symbol);
         if shared != NONE64 {
-            // A runtime symbol whose C signature is not the runtime's word
-            // signature is called through the runtime's declaration
-            // (`foreign_import`): the words, the shared parameter count and
-            // whether it returns.
+            // Otherwise the object declares the symbol with the word
+            // signature and the call goes through its address with the C
+            // signature: the words, the shared parameter count and whether
+            // it returns.
             if plain
                 && !body_runtime_words(in symbol, in words[row_start..words.len()], inout enums)
             {
@@ -3973,8 +3958,6 @@ pub fn body_call(
             } else {
                 plain = false;
             }
-        } else if !body_symbol_plain(in symbol) {
-            plain = false;
         }
     }
     if !plain {

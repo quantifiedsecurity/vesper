@@ -1,0 +1,311 @@
+// Verifier keys and the signature lines of C2SP signed-note.
+use @vesper-std/sugar::ensure;
+use @vesper-std/unicode::utf8::{INVALID_BASE, byte_len, code_point, decode_at};
+use self::base64::{base64_decode, base64_encode};
+use self::digest::{digest_into, sha256};
+use self::errors::TlogError;
+
+pub const PUBLIC_KEY_BYTES: u64 = 32;
+pub const SIGNATURE_BYTES: u64 = 64;
+pub const KEY_ID_BYTES: u64 = 4;
+pub const MAX_KEY_NAME_BYTES: u64 = 200;
+pub const MAX_NOTE_BYTES: u64 = 65536;
+// A note with more signature lines than this is refused. signed-note asks a
+// verifier to take at least 16.
+pub const MAX_SIGNATURES: u64 = 128;
+
+// The signature type bytes of signed-note for the two keys this package reads.
+const LOG_KEY_TYPE: u8 = 1;
+const WITNESS_KEY_TYPE: u8 = 4;
+
+pub copy enum KeyKind {
+    // An Ed25519 signature of the note text: the log's own key.
+    Log,
+    // A tlog-cosignature `cosignature/v1` Ed25519 key: a witness.
+    Witness,
+}
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const PLUS: u8 = 43;
+const DELETE: u8 = 127;
+const HEX_DIGITS: u64 = 8;
+const HEX_RADIX: u32 = 16;
+const HEX_SHIFT: u32 = 4;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const HEX_ALPHA: u8 = 10;
+const BYTE_BITS: u32 = 8;
+const KEY_ID_BITS: u32 = 32;
+// The em dash and space that start a signature line.
+const LINE_PREFIX: Str = "— ";
+
+// A key a signature line can name.
+pub struct VerifierKey {
+    pub name: ChunkSeq[u8],
+    pub id: u32,
+    pub kind: KeyKind,
+    pub public: ChunkSeq[u8],
+}
+
+// One signature line: `id` and `signature` are its decoded base64.
+pub struct NoteSignature {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub id: u32,
+    pub signature: ChunkSeq[u8],
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Whether `name` can name a key: printable ASCII, no space and no `+`. This is
+// narrower than signed-note, which also allows names outside ASCII.
+pub fn valid_key_name(in name: Slice[u8]) -> bool {
+    if name.is_empty() || name.len() > MAX_KEY_NAME_BYTES {
+        return false;
+    }
+    for i in 0..name.len() {
+        let c = byte(in name, i);
+        if c <= SPACE || c >= DELETE || c == PLUS {
+            return false;
+        }
+    }
+    true
+}
+
+// The key id: the first four bytes of SHA-256(name || "\n" || type || key).
+pub fn key_id(in name: Slice[u8], kind: KeyKind, in public: Slice[u8]) -> u32
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut input = ChunkSeq::new[u8]();
+    input.extend(in name);
+    input.push(NEWLINE);
+    input.push(kind_byte(kind));
+    input.extend(in public);
+    let digest = sha256(in input.as_slice());
+    let mut bytes = ChunkSeq::new[u8]();
+    digest_into(digest, inout bytes);
+    read_id(in bytes.as_slice())
+}
+
+fn kind_byte(kind: KeyKind) -> u8 {
+    match kind {
+        KeyKind::Log => LOG_KEY_TYPE,
+        KeyKind::Witness => WITNESS_KEY_TYPE,
+    }
+}
+
+fn kind_of(tag: u8) -> KeyKind eff [Fail[TlogError]] {
+    if tag == LOG_KEY_TYPE {
+        return KeyKind::Log;
+    }
+    if tag != WITNESS_KEY_TYPE {
+        Fail::raise(TlogError::BadVerifierKey);
+    }
+    KeyKind::Witness
+}
+
+// The big-endian id at the start of `bytes`.
+pub fn read_id(in bytes: Slice[u8]) -> u32 {
+    bytes.try_read_u32_be(0).unwrap_or(0)
+}
+
+fn hex_value(c: u8) -> u32 {
+    if c >= DIGIT_0 && c <= DIGIT_9 {
+        widen_u32(c -% DIGIT_0)
+    } else if c >= LOWER_A && c <= LOWER_F {
+        widen_u32(c -% LOWER_A +% HEX_ALPHA)
+    } else {
+        HEX_RADIX
+    }
+}
+
+fn hex_char(v: u32) -> u8 {
+    let n = wrapping_u8(v);
+    if n < HEX_ALPHA {
+        DIGIT_0 +% n
+    } else {
+        LOWER_A +% (n -% HEX_ALPHA)
+    }
+}
+
+// Reads `<name>+<8 hex id>+<base64(type || 32-byte key)>`, the verifier key
+// encoding of signed-note, and checks the id against the name and key.
+pub fn parse_vkey(in text: Slice[u8]) -> VerifierKey eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut plus: u64 = 0;
+    while plus < text.len() && byte(in text, plus) != PLUS {
+        plus = plus +% 1;
+    }
+    let id_start = plus +% 1;
+    let id_end = id_start +% HEX_DIGITS;
+    if id_end >= text.len() || byte(in text, id_end) != PLUS || !valid_key_name(in text[0..plus]) {
+        Fail::raise(TlogError::BadVerifierKey);
+    }
+    let mut id: u32 = 0;
+    for i in id_start..id_end {
+        let v = hex_value(byte(in text, i));
+        if v == HEX_RADIX {
+            Fail::raise(TlogError::BadVerifierKey);
+        }
+        id = (id << HEX_SHIFT) | v;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    ensure base64_decode(in text[id_end +% 1..text.len()], inout data)
+        && data.len() == PUBLIC_KEY_BYTES +% 1 else TlogError::BadVerifierKey;
+    let tag = data.try_get(0).unwrap_or(0);
+    let kind = kind_of(tag);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in text[0..plus]);
+    let mut public = ChunkSeq::new[u8]();
+    let decoded = data.as_slice();
+    public.extend(in decoded[1..decoded.len()]);
+    if key_id(in name.as_slice(), kind, in public.as_slice()) != id {
+        Fail::raise(TlogError::BadVerifierKey);
+    }
+    VerifierKey { name, id, kind, public }
+}
+
+// The verifier key string of `public` under `name`.
+pub fn format_vkey(in name: Slice[u8], kind: KeyKind, in public: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    ensure valid_key_name(in name)
+        && public.len() == PUBLIC_KEY_BYTES else TlogError::BadVerifierKey;
+    let id = key_id(in name, kind, in public);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in name);
+    r#out.push(PLUS);
+    let mut shift = KEY_ID_BITS;
+    while shift > 0 {
+        shift = shift -% HEX_SHIFT;
+        r#out.push(hex_char(wrapping_shr_u32(id, shift) & (HEX_RADIX -% 1)));
+    }
+    r#out.push(PLUS);
+    let data = typed_key(kind, in public);
+    base64_encode(in data.as_slice(), inout r#out);
+    r#out
+}
+
+// The signature type byte and the key, as a verifier key spells them.
+fn typed_key(kind: KeyKind, in public: Slice[u8]) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.push(kind_byte(kind));
+    data.extend(in public);
+    data
+}
+
+// Whether `text` is valid UTF-8 without ASCII control characters other than
+// newline.
+fn clean_text(in text: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < text.len() {
+        let c = byte(in text, i);
+        if (c < SPACE && c != NEWLINE) || c == DELETE {
+            return false;
+        }
+        let decoded = decode_at(in text, i);
+        if code_point(decoded) >= INVALID_BASE {
+            return false;
+        }
+        i = i +% byte_len(decoded);
+    }
+    true
+}
+
+// The length of the text of `note`: everything up to and including the newline
+// before the last empty line, which the signature lines follow.
+pub fn note_text_length(in note: Slice[u8]) -> u64 eff [Fail[TlogError]] {
+    let n = note.len();
+    if n < 2 || n > MAX_NOTE_BYTES || byte(in note, n -% 1) != NEWLINE {
+        Fail::raise(TlogError::BadNote);
+    }
+    let mut i = n -% 1;
+    while i > 0 {
+        i = i -% 1;
+        if byte(in note, i) == NEWLINE && byte(in note, i +% 1) == NEWLINE {
+            let length = i +% 1;
+            if length +% 1 == n || !clean_text(in note[0..length]) {
+                Fail::raise(TlogError::BadNote);
+            }
+            return length;
+        }
+    }
+    Fail::raise(TlogError::BadNote)
+}
+
+fn parse_line(in note: Slice[u8], start: u64, end: u64) -> NoteSignature eff [Fail[TlogError]] {
+    let prefix = LINE_PREFIX.as_bytes();
+    let name_start = start +% prefix.len();
+    if name_start >= end {
+        Fail::raise(TlogError::BadNote);
+    }
+    for i in 0..prefix.len() {
+        if byte(in note, start +% i) != byte(in prefix, i) {
+            Fail::raise(TlogError::BadNote);
+        }
+    }
+    let mut space = name_start;
+    while space < end && byte(in note, space) != SPACE {
+        space = space +% 1;
+    }
+    if space == name_start || space >= end {
+        Fail::raise(TlogError::BadNote);
+    }
+    let mut data = ChunkSeq::new[u8]();
+    ensure base64_decode(in note[space +% 1..end], inout data)
+        && data.len() > KEY_ID_BYTES else TlogError::BadNote;
+    let mut signature = ChunkSeq::new[u8]();
+    let payload = data.as_slice();
+    let skip = KEY_ID_BYTES;
+    signature.extend(in payload[skip..payload.len()]);
+    NoteSignature { name_start, name_end: space, id: read_id(in data.as_slice()), signature }
+}
+
+// The signature lines of `note`, whose text is `text_length` bytes.
+pub fn note_signatures(in note: Slice[u8], text_length: u64) -> ChunkSeq[NoteSignature]
+    eff [Fail[TlogError]] {
+    let mut lines = ChunkSeq::new[NoteSignature]();
+    let mut start = text_length +% 1;
+    while start < note.len() {
+        let mut end = start;
+        while end < note.len() && byte(in note, end) != NEWLINE {
+            end = end +% 1;
+        }
+        if lines.len() >= MAX_SIGNATURES {
+            Fail::raise(TlogError::BadNote);
+        }
+        lines.push(parse_line(in note, start, end));
+        start = end +% 1;
+    }
+    lines
+}
+
+// The key id in four big-endian bytes and then the signature.
+fn line_payload(id: u32, in signature: Slice[u8]) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut shift = KEY_ID_BITS;
+    while shift > 0 {
+        shift = shift -% BYTE_BITS;
+        data.push(wrapping_u8(wrapping_shr_u32(id, shift)));
+    }
+    data.extend(in signature);
+    data
+}
+
+// Appends the signature line of `name`, whose decoded payload after the key id
+// is `signature`, to `note`.
+pub fn push_signature_line(
+    inout note: ChunkSeq[u8],
+    in name: Slice[u8],
+    id: u32,
+    in signature: Slice[u8],
+) {
+    note.extend(in LINE_PREFIX.as_bytes());
+    note.extend(in name);
+    note.push(SPACE);
+    let data = line_payload(id, in signature);
+    base64_encode(in data.as_slice(), inout note);
+    note.push(NEWLINE);
+}

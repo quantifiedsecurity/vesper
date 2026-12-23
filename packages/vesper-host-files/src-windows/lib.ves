@@ -4,6 +4,7 @@
 // resolves a path beneath a directory, so @vesper/host-types walks it, and each
 // component is opened relative to the directory's handle. A name holds no `\`,
 // which Windows splits a path at, and no `:`, which names a stream of a file.
+use @vesper/ffi::{OsError};
 use @vesper/host-types::{
     ACCESS_DENIED,
     BAD_DESCRIPTOR,
@@ -12,8 +13,8 @@ use @vesper/host-types::{
     ENTRY_END,
     ENTRY_FAILED,
     ENTRY_FOUND,
-    Entry,
     EXISTS,
+    Entry,
     ILLEGAL_SEQUENCE,
     INVALID_ARGUMENT,
     IS_DIRECTORY,
@@ -79,6 +80,22 @@ use self::nt::{
     unknown_change,
 };
 use self::status::{errno_of_code, errno_of_status};
+use self::sys::host_files::{
+    INVALID_HANDLE_VALUE,
+    c_read_file,
+    close_handle,
+    create_file_w,
+    create_symbolic_link_w,
+    device_io_control,
+    duplicate_handle,
+    flush_file_buffers,
+    get_file_information_by_handle,
+    get_file_information_by_handle_ex,
+    get_final_path_name_by_handle_w,
+    get_system_time_as_file_time,
+    set_file_information_by_handle,
+    write_file,
+};
 use self::text::{MALFORMED, unit_at, utf16_of, utf8_of, write_unit};
 
 // `GetCurrentProcess`'s pseudo handle, `INVALID_HANDLE_VALUE` too, -1.
@@ -297,12 +314,12 @@ fn tag_of(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     if information == 0 {
         return 0;
     }
-    let (read, _) = HostFiles::GetFileInformationByHandleEx(
+    let (read, _) = bool_outcome(get_file_information_by_handle_ex(
         file,
         ATTRIBUTE_TAG_INFORMATION,
         information,
         wrapping_u32(TAG_BYTES),
-    );
+    ));
     let tag = if read == 0 {
         0
     } else {
@@ -340,7 +357,7 @@ pub fn stat_of(file: u64) -> Metadata eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] 
     if buffer == 0 {
         return no_metadata(NO_MEMORY);
     }
-    let (read, code) = HostFiles::GetFileInformationByHandle(file, buffer);
+    let (read, code) = bool_outcome(get_file_information_by_handle(file, buffer));
     if read == 0 {
         release(buffer);
         return no_metadata(errno_of_code(code));
@@ -396,7 +413,7 @@ fn no_target(errno: u64) -> Target {
 // Reads the reparse point of `file` into `buffer`.
 fn target_in(file: u64, buffer: u64, returned: u64) -> Target
     eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
-    let (read, code) = HostFiles::DeviceIoControl(
+    let (read, code) = bool_outcome(device_io_control(
         file,
         FSCTL_GET_REPARSE_POINT,
         0,
@@ -405,7 +422,7 @@ fn target_in(file: u64, buffer: u64, returned: u64) -> Target
         wrapping_u32(REPARSE_BYTES),
         returned,
         0,
-    );
+    ));
     if read == 0 {
         return no_target(errno_of_code(code));
     }
@@ -690,7 +707,7 @@ pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi
         release(wide);
         return 0 -% ILLEGAL_SEQUENCE;
     }
-    let (file, code) = HostFiles::CreateFileW(
+    let (file, code) = handle_outcome(create_file_w(
         wide,
         access_of(flags),
         SHARE_ALL,
@@ -698,7 +715,7 @@ pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS,
         0,
-    );
+    ));
     release(wide);
     if file == INVALID_HANDLE {
         return refusal(code);
@@ -711,7 +728,7 @@ pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi
 }
 
 pub fn close_file(file: u64) eff [Ffi[HostFiles]] {
-    let _ = HostFiles::CloseHandle(file);
+    let _ = close_handle(file);
 }
 
 pub fn duplicate(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
@@ -719,7 +736,7 @@ pub fn duplicate(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     if copy == 0 {
         return 0 -% NO_MEMORY;
     }
-    let (made, code) = HostFiles::DuplicateHandle(
+    let (made, code) = bool_outcome(duplicate_handle(
         CURRENT_PROCESS,
         file,
         CURRENT_PROCESS,
@@ -727,7 +744,7 @@ pub fn duplicate(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
         0,
         0,
         DUPLICATE_SAME_ACCESS,
-    );
+    ));
     let result = if made == 0 {
         refusal(code)
     } else {
@@ -891,8 +908,8 @@ fn rename_open(file: u64, directory: u64, in name: Slice[u8]) -> u64
 fn lies_within(ancestor: u64, directory: u64, first: u64, second: u64) -> bool
     eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     let room = wrapping_u32(PATH_UNITS);
-    let (outer, _) = HostFiles::GetFinalPathNameByHandleW(ancestor, first, room, 0);
-    let (inner, _) = HostFiles::GetFinalPathNameByHandleW(directory, second, room, 0);
+    let (outer, _) = count_outcome(get_final_path_name_by_handle_w(ancestor, first, room, 0));
+    let (inner, _) = count_outcome(get_final_path_name_by_handle_w(directory, second, room, 0));
     let length = widen_u64(outer);
     if outer == 0 || widen_u64(inner) < length || widen_u64(inner) >= PATH_UNITS {
         return false;
@@ -1011,12 +1028,12 @@ pub fn hard_link(old_directory: u64, old_name: u64, new_directory: u64, new_name
 // `0 -% errno`.
 fn path_in(directory: u64, in name: Slice[u8], path: u64) -> u64
     eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
-    let (found, code) = HostFiles::GetFinalPathNameByHandleW(
+    let (found, code) = count_outcome(get_final_path_name_by_handle_w(
         directory,
         path,
         wrapping_u32(PATH_UNITS),
         0,
-    );
+    ));
     if found == 0 {
         return refusal(code);
     }
@@ -1032,7 +1049,11 @@ fn path_in(directory: u64, in name: Slice[u8], path: u64) -> u64
 }
 
 fn create_link(path: u64, target: u64, flags: u32) -> u64 eff [Ffi[HostFiles]] {
-    let (made, code) = HostFiles::CreateSymbolicLinkW(path, target, flags | LINK_UNPRIVILEGED);
+    let (made, code) = byte_outcome(create_symbolic_link_w(
+        path,
+        target,
+        flags | LINK_UNPRIVILEGED,
+    ));
     if made != 0 {
         return 0;
     }
@@ -1040,7 +1061,7 @@ fn create_link(path: u64, target: u64, flags: u32) -> u64 eff [Ffi[HostFiles]] {
         return refusal(code);
     }
     // A system that does not know the unprivileged flag.
-    let (plain, plain_code) = HostFiles::CreateSymbolicLinkW(path, target, flags);
+    let (plain, plain_code) = byte_outcome(create_symbolic_link_w(path, target, flags));
     if plain == 0 {
         return refusal(plain_code);
     }
@@ -1145,7 +1166,7 @@ fn file_time(spec: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
         if now == 0 {
             return 0 -% NO_MEMORY;
         }
-        HostFiles::GetSystemTimeAsFileTime(now);
+        get_system_time_as_file_time(now);
         let ticks = word_at(now);
         release(now);
         return ticks;
@@ -1171,12 +1192,12 @@ fn set_times(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemo
     }
     write_word(information +% BASIC_ACCESS_TIME, access);
     write_word(information +% BASIC_WRITE_TIME, modification);
-    let (set, code) = HostFiles::SetFileInformationByHandle(
+    let (set, code) = bool_outcome(set_file_information_by_handle(
         file,
         BASIC_INFORMATION,
         information,
         BASIC_BYTES,
-    );
+    ));
     let result = checked(set, code);
     release(information);
     result
@@ -1224,12 +1245,12 @@ pub fn truncate(file: u64, size: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMe
         return 0 -% NO_MEMORY;
     }
     write_word(information, size);
-    let (set, code) = HostFiles::SetFileInformationByHandle(
+    let (set, code) = bool_outcome(set_file_information_by_handle(
         file,
         END_OF_FILE_INFORMATION,
         information,
         wrapping_u32(WORD),
-    );
+    ));
     let result = checked(set, code);
     release(information);
     result
@@ -1238,7 +1259,7 @@ pub fn truncate(file: u64, size: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMe
 // Windows flushes only a handle it can write through; one opened to read, a
 // directory's too, has nothing of its own to flush, as on Unix.
 pub fn sync_all(file: u64) -> u64 eff [Ffi[HostFiles]] {
-    let (flushed, code) = HostFiles::FlushFileBuffers(file);
+    let (flushed, code) = bool_outcome(flush_file_buffers(file));
     if code == ERROR_ACCESS_DENIED {
         return 0;
     }
@@ -1298,12 +1319,12 @@ pub fn next_entry(reader: u64) -> Entry eff [Ffi[HostFiles], Ffi[WasmtimeMemory]
         } else {
             DIRECTORY_INFORMATION
         };
-        let (read, code) = HostFiles::GetFileInformationByHandleEx(
+        let (read, code) = bool_outcome(get_file_information_by_handle_ex(
             word_at(reader +% READER_FILE),
             class,
             records,
             wrapping_u32(RECORDS_BYTES),
-        );
+        ));
         if read == 0 {
             let ended = code == ERROR_NO_MORE_FILES || code == ERROR_FILE_NOT_FOUND;
             return end_of_entries(if ended { ENTRY_END } else { ENTRY_FAILED });
@@ -1378,13 +1399,13 @@ pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
     if block == 0 {
         return 0 -% NO_MEMORY;
     }
-    let (read, code) = HostFiles::ReadFile(
+    let (read, code) = bool_outcome(c_read_file(
         file,
         buffer,
         transfer_length(length),
         block,
         block +% OVERLAPPED_AT,
-    );
+    ));
     let result = moved(read, code, block);
     release(block);
     result
@@ -1396,13 +1417,13 @@ pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
     if block == 0 {
         return 0 -% NO_MEMORY;
     }
-    let (written, code) = HostFiles::WriteFile(
+    let (written, code) = bool_outcome(write_file(
         file,
         buffer,
         transfer_length(length),
         block,
         block +% OVERLAPPED_AT,
-    );
+    ));
     let result = moved(written, code, block);
     release(block);
     result
@@ -1412,4 +1433,40 @@ pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
 pub fn write_at_end(file: u64, buffer: u64, length: u64) -> u64
     eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     write_at(file, buffer, length, AT_END)
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn byte_outcome(outcome: Result[u8, OsError]) -> (u8, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn count_outcome(outcome: Result[u32, OsError]) -> (u32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn handle_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (INVALID_HANDLE_VALUE, wrapping_u32(widen_i64(failure.code))),
+    }
 }

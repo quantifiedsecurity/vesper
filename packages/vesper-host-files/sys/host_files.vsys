@@ -1,0 +1,182 @@
+// The file system calls behind `wasi:filesystem` for a sandbox host.
+//
+// Linux x86-64 reaches files with `syscall`, since the C library has no
+// `openat2`. macOS AArch64 uses the C library, whose `stat` and directory
+// records carry 64-bit inode numbers under their plain names. On Windows a
+// path is opened relative to a directory's handle with `NtCreateFile`, from
+// ntdll, and the rest are kernel32's: the library is named `ntdll` so that the
+// link asks for ntdll.lib, and every Windows link already holds kernel32.lib.
+// Pointers are addresses of memory the caller lays out.
+sys module host_files capability HostFiles;
+
+@cfg(all(os = "linux", arch = "x86_64")) {
+    link system "c";
+
+    fn syscall(number: u64, first: u64, second: u64, third: u64, fourth: u64) -> u64;
+
+    // `linkat` takes one argument more.
+    @link_name("syscall")
+    fn syscall_five(
+        number: u64,
+        first: u64,
+        second: u64,
+        third: u64,
+        fourth: u64,
+        fifth: u64,
+    ) -> u64;
+    @link_name("__errno_location")
+    fn errno_location() -> u64;
+    fn strlen(address: u64) -> u64;
+}
+
+@cfg(all(os = "macos", arch = "aarch64")) {
+    link system "c";
+
+    fn openat(directory: i32, path: u64, flags: i32, ..., mode: i64) -> i32;
+    @link_name("close")
+    fn c_close(file: i32) -> i32;
+    fn dup(file: i32) -> i32;
+    fn fstat(file: i32, found: u64) -> i32;
+    fn fstatat(directory: i32, path: u64, found: u64, flags: i32) -> i32;
+    fn mkdirat(directory: i32, path: u64, mode: u32) -> i32;
+    fn unlinkat(directory: i32, path: u64, flags: i32) -> i32;
+    fn renameat(old_directory: i32, old_path: u64, new_directory: i32, new_path: u64) -> i32;
+    fn linkat(
+        old_directory: i32,
+        old_path: u64,
+        new_directory: i32,
+        new_path: u64,
+        flags: i32,
+    ) -> i32;
+    fn symlinkat(target: u64, directory: i32, path: u64) -> i32;
+    fn readlinkat(directory: i32, path: u64, buffer: u64, length: u64) -> i64;
+    fn utimensat(directory: i32, path: u64, times: u64, flags: i32) -> i32;
+    fn futimens(file: i32, times: u64) -> i32;
+    fn ftruncate(file: i32, size: i64) -> i32;
+    fn fsync(file: i32) -> i32;
+    fn fcntl(file: i32, command: i32) -> i32;
+    fn pread(file: i32, buffer: u64, length: u64, offset: i64) -> i64;
+    fn pwrite(file: i32, buffer: u64, length: u64, offset: i64) -> i64;
+    fn lseek(file: i32, offset: i64, whence: i32) -> i64;
+    @link_name("write")
+    fn c_write(file: i32, buffer: u64, length: u64) -> i64;
+    fn fdopendir(file: i32) -> u64;
+    fn readdir(directory: u64) -> u64;
+    fn closedir(directory: u64) -> i32;
+    @link_name("__error")
+    fn errno_location() -> u64;
+}
+
+@cfg(all(os = "windows", arch = "x86_64")) {
+    link system "ntdll";
+
+    // What `CreateFileW` answers when it fails, -1.
+    const INVALID_HANDLE_VALUE: u64 = 18446744073709551615;
+    @link_name("NtCreateFile")
+    fn nt_create_file(
+        handle_value: u64,
+        access: u32,
+        attributes: u64,
+        status: u64,
+        allocation: u64,
+        file_attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: u64,
+        ea_length: u32,
+    ) -> u32;
+    @link_name("NtSetInformationFile")
+    fn nt_set_information_file(
+        file: u64,
+        status: u64,
+        information: u64,
+        length: u32,
+        class: u32,
+    ) -> u32;
+    @link_name("CreateFileW")
+    fn create_file_w(
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> u64 @win32_error(when = ret == INVALID_HANDLE_VALUE);
+    @link_name("CloseHandle")
+    fn close_handle(handle_value: u64) -> i32;
+    @link_name("DuplicateHandle")
+    fn duplicate_handle(
+        source_process: u64,
+        source: u64,
+        target_process: u64,
+        target: u64,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetFileInformationByHandle")
+    fn get_file_information_by_handle(
+        file: u64,
+        information: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetFileInformationByHandleEx")
+    fn get_file_information_by_handle_ex(
+        file: u64,
+        class: u32,
+        information: u64,
+        length: u32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("SetFileInformationByHandle")
+    fn set_file_information_by_handle(
+        file: u64,
+        class: u32,
+        information: u64,
+        length: u32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("ReadFile")
+    fn c_read_file(
+        file: u64,
+        buffer: u64,
+        length: u32,
+        count: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("WriteFile")
+    fn write_file(
+        file: u64,
+        buffer: u64,
+        length: u32,
+        count: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("FlushFileBuffers")
+    fn flush_file_buffers(file: u64) -> i32 @win32_error(when = ret == 0);
+    @link_name("DeviceIoControl")
+    fn device_io_control(
+        device: u64,
+        code: u32,
+        input: u64,
+        input_length: u32,
+        output: u64,
+        output_length: u32,
+        returned: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetFinalPathNameByHandleW")
+    fn get_final_path_name_by_handle_w(
+        file: u64,
+        path: u64,
+        length: u32,
+        flags: u32,
+    ) -> u32 @win32_error(when = ret == 0);
+    @link_name("CreateSymbolicLinkW")
+    fn create_symbolic_link_w(
+        link: u64,
+        target: u64,
+        flags: u32,
+    ) -> u8 @win32_error(when = ret == 0);
+    @link_name("GetSystemTimeAsFileTime")
+    fn get_system_time_as_file_time(time: u64);
+}

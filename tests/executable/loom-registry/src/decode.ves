@@ -1,0 +1,107 @@
+// Index decoding: the recorded canonical bytes and every refusal.
+use self::check::{Report, check, check_bytes};
+use @vesper/loom-registry::{RecordFault, parse_index, parse_record};
+use self::fixture::{edited, golden_line, record_line};
+
+const SIGNED_LINE: u64 = 1;
+const LEAF_LINE: u64 = 2;
+const NEWLINE: u8 = 10;
+// The `tlog_seq` of the recorded line.
+const RECORDED_POSITION: u64 = 184920;
+
+// Whether `line` is refused for `want`.
+fn refused(in line: Slice[u8], want: RecordFault) -> bool {
+    match parse_record(in line) {
+        Result::Ok(_) => false,
+        Result::Err(error) => error.fault == want,
+    }
+}
+
+fn canonical_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let line = record_line();
+    let signed = golden_line(SIGNED_LINE);
+    let leaf = golden_line(LEAF_LINE);
+    match parse_record(in line.as_slice()) {
+        Result::Ok(record) => {
+            check_bytes(
+                inout report,
+                in record.signed.as_slice(),
+                in signed.as_slice(),
+                in "signed",
+            );
+            check_bytes(inout report, in record.leaf.as_slice(), in leaf.as_slice(), in "leaf");
+            let read = record.tlog_seq == RECORDED_POSITION
+                && record.deps.len() == 1
+                && record.features.len() == 2;
+            check(inout report, read, in "members read");
+        },
+        Result::Err(_) => check(inout report, false, in "recorded line decodes"),
+    }
+}
+
+fn refusal_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let array = "[1]".as_bytes();
+    check(inout report, refused(in array, RecordFault::RecordSyntax), in "not an object");
+    let repeated = edited(in "\"v\": 1", in "\"v\": 1, \"v\": 1");
+    check(
+        inout report,
+        refused(in repeated.as_slice(), RecordFault::RecordSyntax),
+        in "repeated key",
+    );
+    let format = edited(in "\"v\": 1", in "\"v\": 2");
+    check(inout report, refused(in format.as_slice(), RecordFault::RecordFormat), in "format");
+    let extra = edited(in "\"v\": 1", in "\"v\": 1, \"extra\": 1");
+    check(inout report, refused(in extra.as_slice(), RecordFault::RecordUnknown), in "unknown key");
+    let dep = edited(in "\"optional\": false", in "\"optional\": false, \"extra\": 1");
+    check(
+        inout report,
+        refused(in dep.as_slice(), RecordFault::RecordUnknown),
+        in "unknown dep key",
+    );
+    let feature = edited(in "\"enables_effects\"", in "\"extra\": [], \"enables_effects\"");
+    check(
+        inout report,
+        refused(in feature.as_slice(), RecordFault::RecordUnknown),
+        in "unknown feature key",
+    );
+    let missing = edited(in "\"yanked\": false, ", in "");
+    check(inout report, refused(in missing.as_slice(), RecordFault::RecordMissing), in "missing");
+    let kind = edited(in "\"tlog_seq\": 184920", in "\"tlog_seq\": \"184920\"");
+    check(inout report, refused(in kind.as_slice(), RecordFault::RecordType), in "type");
+    let name = edited(in "@vesper-io/uring-reactor\"", in "uring-reactor\"");
+    check(inout report, refused(in name.as_slice(), RecordFault::RecordInvalid), in "name");
+    let version = edited(in "\"0.9.2\"", in "\"0.9\"");
+    check(inout report, refused(in version.as_slice(), RecordFault::RecordInvalid), in "version");
+    let digest = edited(in "b3v1:source:blob:1", in "b3v1:source:blob:A");
+    check(inout report, refused(in digest.as_slice(), RecordFault::RecordInvalid), in "digest");
+    let signature = edited(in "countersig.v1:0", in "countersig.v2:0");
+    check(
+        inout report,
+        refused(in signature.as_slice(), RecordFault::RecordInvalid),
+        in "countersignature spelling",
+    );
+}
+
+fn index_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let line = record_line();
+    let mut two = ChunkSeq::new[u8]();
+    two.extend(in line.as_slice());
+    two.push(NEWLINE);
+    two.extend(in line.as_slice());
+    two.push(NEWLINE);
+    match parse_index(in two.as_slice()) {
+        Result::Ok(records) => check(inout report, records.len() == 2, in "two records"),
+        Result::Err(_) => check(inout report, false, in "an index decodes"),
+    }
+    two.push(NEWLINE);
+    match parse_index(in two.as_slice()) {
+        Result::Ok(_) => check(inout report, false, in "an empty line is refused"),
+        Result::Err(error) => check(inout report, error.line == 3, in "error line"),
+    }
+}
+
+pub fn decode_tests(inout report: Report) eff [Ffi[StdFs]] {
+    canonical_tests(inout report);
+    refusal_tests(inout report);
+    index_tests(inout report);
+}

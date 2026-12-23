@@ -233,6 +233,21 @@ pub linear struct Compiler {
     pending: ChunkSeq[u8],
     request: ChunkSeq[u8],
     start: u64,
+    // Why the service stopped answering requests; empty while it answers.
+    lost: ChunkSeq[u8],
+}
+
+// Whether the service failed a request, so that nothing it was asked says
+// anything about the target.
+pub fn is_lost(in c: Compiler) -> bool {
+    !c.lost.is_empty()
+}
+
+// Why the service was lost.
+pub fn lost_text(in c: Compiler) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in c.lost.as_slice());
+    text
 }
 
 // One line of the service, or why there is none.
@@ -373,8 +388,18 @@ pub struct Answer {
 
 // One request and its answer line. A request the compiler could not read is
 // an `error` member of the line; a panic in the compiler is `Panicked` with
-// its message, as Rust's `ask` panics with it.
-pub fn ask(inout c.{child, pending, start, stream}: Compiler, in request: Slice[u8]) -> Answer
+// its message, as Rust's `ask` panics with it. A `Broken` answer also marks
+// the service lost.
+pub fn ask(inout c.{child, lost, pending, start, stream}: Compiler, in request: Slice[u8]) -> Answer
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let answer = exchange(inout c, in request);
+    if answer.kind == Reply::Broken && c.lost.is_empty() {
+        c.lost.extend(in answer.text.as_slice());
+    }
+    answer
+}
+
+fn exchange(inout c.{child, pending, start, stream}: Compiler, in request: Slice[u8]) -> Answer
     eff [Ffi[StdFs], Ffi[StdProcess]] {
     let sent = send(inout c, in request);
     if !sent.ok {
@@ -441,6 +466,7 @@ pub fn start(
                 pending: ChunkSeq::new[u8](),
                 request: digits,
                 start: 0,
+                lost: ChunkSeq::new[u8](),
             };
             let ready = receive(inout service);
             if !ready.ok {
@@ -472,7 +498,7 @@ pub fn start(
 
 // Close the request stream (which ends the service's loop) and wait for it.
 pub fn finish(sink c: Compiler) eff [Ffi[StdProcess]] {
-    let Compiler { child, stream, pending, request, start } = c;
+    let Compiler { child, stream, pending, request, start, lost } = c;
     let mut child = child;
     child.close_input();
     let _ = child.wait();

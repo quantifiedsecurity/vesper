@@ -1890,19 +1890,8 @@ fn element_bottom(inout l: L, e: u64) -> u64 {
             if element_interval(in l, l.ast.ex(ex.b)) {
                 break;
             }
-            if cur != e {
-                let base = l.ast.ex(ex.a);
-                let ty = span_type(in l, base.s0, base.s1);
-                if is_sequence_owner(in l.ctx, ty) || is_slice_type(in l.ctx, ty) {
-                    let mut path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
-                    // Indexing a subslice also lends the underlying element.
-                    // The range itself is still a view, not an element.
-                    let slice = base.kind == X_INDEX && element_interval(in l, l.ast.ex(base.b));
-                    if slice || place(inout l, ex.a, inout path, false) != NONE32 {
-                        found = cur;
-                    }
-                    return_vector[u32](inout l.ctx.types.work.ids, sink path);
-                }
+            if cur != e && indexes_element(inout l, ex) {
+                found = cur;
             }
             cur = ex.a;
         } else {
@@ -1910,6 +1899,44 @@ fn element_bottom(inout l: L, e: u64) -> u64 {
         }
     }
     found
+}
+
+// Whether the `Index` `ex`, of one element, reads it from a sequence or slice
+// place, which can lend it.
+fn indexes_element(inout l: L, ex: Ex) -> bool {
+    let base = l.ast.ex(ex.a);
+    let ty = span_type(in l, base.s0, base.s1);
+    if !is_sequence_owner(in l.ctx, ty) && !is_slice_type(in l.ctx, ty) {
+        return false;
+    }
+    // Indexing a subslice also lends the underlying element. The range itself
+    // is still a view, not an element.
+    if base.kind == X_INDEX && element_interval(in l, l.ast.ex(base.b)) {
+        return true;
+    }
+    let mut path: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
+    let placed = place(inout l, ex.a, inout path, false) != NONE32;
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    placed
+}
+
+// The element `Index` the argument `e`, passed as `pass`, borrows through, or
+// NONE64. Native code also lends a whole element passed `inout`, `xs[i]`
+// itself, so that the callee writes the sequence's element, not a copy.
+fn argument_bottom(inout l: L, e: u64, pass: u8) -> u64 {
+    let site = element_bottom(inout l, e);
+    if site != NONE64 || pass != TyPass::Inout || !l.native_scalar_handlers {
+        return site;
+    }
+    let ex = l.ast.ex(e);
+    if ex.kind == X_INDEX
+        && !element_interval(in l, l.ast.ex(ex.b))
+        && indexes_element(inout l, ex)
+    {
+        e
+    } else {
+        NONE64
+    }
 }
 
 // Whether the elements of the sequence indexed at `site` are copy.
@@ -1964,7 +1991,7 @@ fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
         let mode = l.ast.x(pair_at);
         let pass = call_arg_mode_pass(mode);
         if call_arg_mode_explicit(mode) && pass != TyPass::Sink {
-            let site = element_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)));
+            let site = argument_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)), pass);
             if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
                 return (site, pass);
             }
@@ -2004,7 +2031,7 @@ fn element_sites(inout l: L, ex: Ex, anchor: u64) -> ChunkSeq[u64] {
         let mode = l.ast.x(pair_at);
         let pass = call_arg_mode_pass(mode);
         if call_arg_mode_explicit(mode) && pass != TyPass::Sink {
-            let site = element_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)));
+            let site = argument_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)), pass);
             if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
                 sites.push(site);
             }
