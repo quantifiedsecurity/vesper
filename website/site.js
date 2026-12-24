@@ -1,5 +1,6 @@
 import { createRunner } from './tour-client.js';
 import { bindFormatting } from './editor-format.js';
+import { attachDebugger } from './debugger-ui.js';
 
 const paths = {
   menu: 'M3 6h18M3 12h18M3 18h18',
@@ -42,6 +43,7 @@ const paths = {
   compass: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.2 5.8-2.4 6-6 2.4 2.4-6Z',
   gauge: 'M12 14l4-4M4.9 19.1a10 10 0 1 1 14.2 0M12 4v2M6 8l1.5 1.5M18 8l-1.5 1.5',
   link: 'M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11.2 4.7M14 11a5 5 0 0 0-7.1 0L4.1 13.8a5 5 0 0 0 7.1 7.1l1.6-1.6',
+  debug: 'M12 7a4 4 0 0 1 4 4v4a4 4 0 0 1-8 0v-4a4 4 0 0 1 4-4Zm-2.5-1.5a2.5 2.5 0 0 1 5 0M4 11h4m8 0h4M5 7l3 2m11-2-3 2M5 17l3-2m11 2-3-2',
 };
 
 function icon(name) {
@@ -426,6 +428,10 @@ function wireExample(pre) {
   const result = element('output');
   let revision = 0;
   let cancelFormat;
+  let editorView;
+  let refreshPre;
+  let debuggerHook;
+  let runButton;
   result.hidden = true;
   block.append(pre);
   if (editable) {
@@ -435,6 +441,7 @@ function wireExample(pre) {
     editor.setAttribute('aria-label', interactive ? 'Edit ' + file : 'Vesper source code');
     editor.value = original;
     const { view, paint, clear } = createEditorView(editor);
+    editorView = view;
     view.hidden = interactive;
     pre.hidden = !interactive;
     block.append(view);
@@ -445,11 +452,13 @@ function wireExample(pre) {
       code.textContent = source();
       redraw.get(code)?.();
     };
+    refreshPre = refresh;
     const changed = () => {
       revision++;
       result.hidden = true;
       reset.hidden = interactive && source() === original;
       if (!view.hidden) paint();
+      debuggerHook?.notifySourceChanged();
     };
     cancelFormat = addFormatting(view, editor, file, changed);
     reset.onclick = () => {
@@ -466,6 +475,7 @@ function wireExample(pre) {
       const edit = button('edit', 'Edit ' + file, 'Edit');
       edit.onclick = () => {
         const editing = view.hidden;
+        if (editing) debuggerHook?.closeDebugger();
         view.hidden = !editing;
         pre.hidden = editing;
         edit.replaceChildren(icon(editing ? 'check' : 'edit'), editing ? 'Done' : 'Edit');
@@ -489,6 +499,7 @@ function wireExample(pre) {
   if (expected !== undefined) {
     const run = button('play', 'Run ' + file, 'Run');
     run.className = 'run';
+    runButton = run;
     controls.append(run);
     editor.onkeydown = event => {
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -512,6 +523,12 @@ function wireExample(pre) {
   }
   const copy = button('copy', 'Copy code');
   controls.append(copy);
+  if (file?.endsWith('.ves')) {
+    debuggerHook = attachDebugger({
+      block, pre, controls, runButton, copyButton: copy,
+      source, file, expected, editable, editorView, refreshPre, request, icon,
+    });
+  }
   copy.onclick = async () => {
     const status = one('#copy-status');
     try {

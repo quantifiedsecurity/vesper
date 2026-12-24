@@ -8,6 +8,7 @@ import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
 import { createRunner, formatMode } from '../tour-client.js';
 import { bindFormatting, formattedOffset } from '../editor-format.js';
+import { traceProgram } from '../vesper-trace.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
@@ -622,3 +623,81 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));
 test('browser compiler agrees with the tour regression corpus', () => compareTour(wasm));
+
+test('debugger traces every runnable listing to its documented output and inspects check-only listings', async () => {
+  for (const asset of [
+    'debugger-ui.js', 'vesper-trace.js', 'vesper-parse.js',
+    'vesper-sugar.js', 'vesper-runtime.js', 'vesper-heap.js', 'vesper-builtins.js',
+  ]) {
+    await access(resolve(dist, asset));
+  }
+  const siteJs = await readFile(resolve(dist, 'site.js'), 'utf8');
+  const siteCss = await readFile(resolve(dist, 'site.css'), 'utf8');
+  assert(siteJs.includes('./debugger-ui.js') && siteJs.includes('attachDebugger'));
+  assert(siteCss.includes('.ves-debugger') && siteCss.includes('.dbg-seq-strip'));
+
+  const failures = [];
+  let tracedCount = 0;
+  let inspectedCount = 0;
+  for (const file of pages.keys()) {
+    if (file === referenceFile) continue;
+    for (const { name, expected, program } of listings(file)) {
+      const result = traceProgram(program);
+      if (expected !== undefined) {
+        tracedCount++;
+        if (!result.ok || result.mode !== 'trace' || !result.steps.length || result.output !== expected) {
+          failures.push({ file, name, expected, actual: result.ok ? result.output : result.error });
+        }
+      } else {
+        inspectedCount++;
+        if (!result.ok || !result.declarations) {
+          failures.push({ file, name, expected: 'inspect', actual: result.error });
+        }
+      }
+    }
+  }
+  assert.deepEqual(failures, []);
+  assert(tracedCount >= 170, `Expected >= 170 traced runnable listings, got ${tracedCount}`);
+  assert(inspectedCount >= 20, `Expected >= 20 inspected declaration listings, got ${inspectedCount}`);
+});
+
+test('memory inspector tracks linear moves, disjoint projections, @fip reuse, lazy WHNF, regions, and handlers', () => {
+  const findListing = (page, name) => listings(page).find(x => x.name === name).program;
+
+  // 1. Disjoint slice borrows on ChunkSeq (`disjoint_slices.ves`)
+  const slicesTrace = traceProgram(findListing('borrowing.html', 'disjoint_slices.ves'));
+  assert.equal(slicesTrace.output, '42');
+  assert(slicesTrace.steps.some(st => st.heap.some(h => h.kind === 'ChunkSeq' && h.slices.length === 2)));
+
+  // 2. Disjoint field projections (`deep_projections.ves`)
+  const projTrace = traceProgram(findListing('borrowing.html', 'deep_projections.ves'));
+  assert.equal(projTrace.output, '142');
+  assert(projTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.locks?.['hdr.seq'] === 'inout' && b.locks?.['stats.sent'] === 'inout'))));
+
+  // 3. `out` uninit -> initialized destination & linear `sink` move (`frame_fill.ves`)
+  const outTrace = traceProgram(findListing('functions.html', 'frame_fill.ves'));
+  assert.equal(outTrace.output, '142');
+  assert(outTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.name === 'hdr' && b.status === 'uninit'))));
+  assert(outTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.name === 'hdr' && b.status === 'live'))));
+
+  // 4. `@fip` in-place Box cell reuse (`fip_tree.ves`)
+  const fipTrace = traceProgram(findListing('data.html', 'fip_tree.ves'));
+  assert.equal(fipTrace.output, '42');
+  assert(fipTrace.steps.some(st => st.heap.some(h => h.kind === 'Box' && h.reusedCount > 0)));
+
+  // 5. In-place `lazy` WHNF forcing (`lazy_catenable_list.ves`)
+  const lazyTrace = traceProgram(findListing('data.html', 'lazy_catenable_list.ves'));
+  assert.equal(lazyTrace.output, '42');
+  assert(lazyTrace.steps.some(st => st.kind === 'lazy'));
+
+  // 6. Scoped region bump arena, checkpoint & rewind (`region_commit_order.ves`)
+  const regTrace = traceProgram(findListing('regions.html', 'region_commit_order.ves'));
+  assert.equal(regTrace.output, '32');
+  assert(regTrace.steps.some(st => st.regions.some(r => r.slots.some(s => s.status === 'rewound'))));
+
+  // 7. Stateful & non-tail algebraic effect handlers (`stateful_entropy.ves`, `resumable_ask.ves`)
+  const effTrace = traceProgram(findListing('effects.html', 'stateful_entropy.ves'));
+  assert.equal(effTrace.output, '42');
+  assert(effTrace.steps.some(st => st.handlers.some(h => h.hasState && h.opsHandled > 0)));
+  assert.equal(traceProgram(findListing('effects.html', 'resumable_ask.ves')).output, '42');
+});

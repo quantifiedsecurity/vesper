@@ -1,0 +1,438 @@
+// Built-in types, associated constructors, methods, and intrinsics for the
+// Vesper debugger & memory inspector.
+import {
+  intBounds, wrapInt, clampInt, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
+  f64ToBits, f64FromBits, rotateLeft, rotateRight, countOnes,
+  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual,
+} from './vesper-runtime.js';
+import { allocBox, execRegionMethod } from './vesper-heap.js';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function makeByteSlice(bytesArray) {
+  const items = Array.from(bytesArray, b => mkInt(BigInt(b), 'u8'));
+  return {
+    tag: 'slice',
+    heapId: null,
+    start: 0,
+    end: items.length,
+    items,
+    getItems: () => items,
+    setItem: (idx, v) => { items[idx] = v; },
+  };
+}
+
+function getBackingSlice(recv, tracer) {
+  if (recv.tag === 'seq') {
+    const cell = tracer.heap.get(recv.heapId);
+    return { items: cell.items, start: 0, end: cell.items.length, heapId: cell.id, setItem: (i, v) => { cell.items[i] = v; } };
+  }
+  if (recv.tag === 'slice') {
+    const items = recv.getItems ? recv.getItems() : recv.items;
+    return { items, start: recv.start, end: recv.end, heapId: recv.heapId, setItem: (i, v) => recv.setItem?.(recv.start + i, v) };
+  }
+  if (recv.tag === 'array') {
+    return { items: recv.items, start: 0, end: recv.items.length, heapId: null, setItem: (i, v) => { recv.items[i] = v; } };
+  }
+  if (recv.tag === 'bstr') {
+    const bytes = Uint8Array.from(recv.val, ch => ch.charCodeAt(0) & 0xff);
+    return getBackingSlice(makeByteSlice(bytes), tracer);
+  }
+  if (recv.tag === 'str') {
+    return getBackingSlice(makeByteSlice(encoder.encode(recv.val)), tracer);
+  }
+  return null;
+}
+
+export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
+  if (path === 'Box::new') {
+    const val = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    return allocBox(tracer, val);
+  }
+  if (path === 'ChunkSeq::new') {
+    const id = ++tracer.nextHeapId;
+    tracer.heap.set(id, {
+      id, kind: 'ChunkSeq', addr: `0x${(0x2000 + id * 0x20).toString(16)}`,
+      items: [], cap: 4, alive: true, note: '',
+    });
+    return { tag: 'seq', heapId: id };
+  }
+  if (path === 'ChunkSeq::finish') {
+    const seq = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const cell = tracer.heap.get(seq.heapId);
+    return {
+      tag: 'slice', heapId: seq.heapId, start: 0, end: cell.items.length,
+      getItems: () => cell.items, setItem: (i, v) => { cell.items[i] = v; },
+    };
+  }
+  if (path === 'String::new') return mkStr('');
+  if (path === 'Atomic::new' || path === 'AtomicBox::new' || path === 'Shared::new') {
+    const kind = path.startsWith('Shared') ? 'Shared' : 'Atomic';
+    const val = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const id = ++tracer.nextHeapId;
+    tracer.heap.set(id, {
+      id, kind, addr: `0x${(0x3000 + id * 0x10).toString(16)}`,
+      value: deepCloneValue(val), alive: true, note: '',
+    });
+    return { tag: kind.toLowerCase(), heapId: id };
+  }
+  if (path === 'Option::Some' || path === 'Some') {
+    return someVal(tracer.evalArgValue(argExprs[0], frame, 'sink'));
+  }
+  if (path === 'Option::None' || path === 'None') return noneVal();
+  if (path === 'Result::Ok' || path === 'Ok') {
+    return okVal(tracer.evalArgValue(argExprs[0], frame, 'sink'));
+  }
+  if (path === 'Result::Err' || path === 'Err') {
+    return errVal(tracer.evalArgValue(argExprs[0], frame, 'sink'));
+  }
+  if (path === 'f64::from_bits') {
+    const bits = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkFloat(f64FromBits(bits.val), 'f64');
+  }
+  if (path === 'Vec::splat') {
+    const v = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return { tag: 'array', items: [v, v, v, v].map(deepCloneValue) };
+  }
+
+  // `EnumName::from_raw(raw)` for `repr` enums
+  if (path.endsWith('::from_raw')) {
+    const enumName = path.slice(0, -'::from_raw'.length);
+    const enumDecl = tracer.enums.get(enumName);
+    if (enumDecl) {
+      const raw = BigInt(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const found = enumDecl.variants.find(v => v.discVal === raw);
+      if (!found) return noneVal();
+      return someVal({ tag: 'enum', enumName, variant: found.name, shape: 'unit', fields: {}, rawDisc: raw });
+    }
+  }
+
+  // Place exchange & intrinsics
+  if (path === 'swap') {
+    const pA = tracer.resolvePlace(argExprs[0], frame);
+    const pB = tracer.resolvePlace(argExprs[1], frame);
+    const a = pA.get();
+    const b = pB.get();
+    pA.set(b);
+    pB.set(a);
+    tracer.lastHeapNote = 'Exchanged place values in place without reallocation';
+    return mkUnit();
+  }
+  if (path === 'replace') {
+    const slot = tracer.resolvePlace(argExprs[0], frame);
+    const fresh = tracer.evalArgValue(argExprs[1], frame, 'sink');
+    const old = slot.get();
+    slot.set(fresh);
+    tracer.lastHeapNote = 'Replaced destination slot handle in place';
+    return old;
+  }
+  if (path === 'parallel_for') {
+    const ctx = tracer.evalArgValue(argExprs[0], frame, 'in');
+    const lanes = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+    const fnVal = tracer.evalArgValue(argExprs[2], frame, 'val');
+    for (let lane = 0; lane < lanes; lane++) {
+      tracer.invokeCallable(fnVal, [
+        { mode: 'in', value: ctx },
+        { mode: 'val', value: mkInt(BigInt(lane), 'u64') },
+      ], frame.line);
+    }
+    return mkUnit();
+  }
+  if (path === 'guarded_fix') {
+    let acc = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const ticks = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+    const stepFn = tracer.evalArgValue(argExprs[2], frame, 'val');
+    for (let t = 0; t < ticks; t++) {
+      acc = tracer.invokeCallable(stepFn, [{ mode: 'val', value: acc }], frame.line);
+    }
+    return acc;
+  }
+  if (path === 'force_tick') return tracer.evalArgValue(argExprs[0], frame, 'val');
+
+  if (path === 'wrapping_add' || path === 'wrapping_sub' || path === 'wrapping_mul') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const b = tracer.evalArgValue(argExprs[1], frame, 'val');
+    const ty = a.ty || b.ty || 'i64';
+    const res = path === 'wrapping_add' ? a.val + b.val : path === 'wrapping_sub' ? a.val - b.val : a.val * b.val;
+    return mkInt(wrapInt(res, ty), ty);
+  }
+  if (path === 'wrapping_u8') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkInt(wrapInt(a.val, 'u8'), 'u8');
+  }
+  if (path === 'saturating_i64') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkInt(clampInt(a.val, 'i64'), 'i64');
+  }
+  if (path === 'checked_add_u64') {
+    const a = BigInt(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+    const b = BigInt(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+    const { min, max } = intBounds('u64');
+    const s = a + b;
+    return s >= min && s <= max ? someVal(mkInt(s, 'u64')) : noneVal();
+  }
+  if (path === 'mul_wide') {
+    const a = BigInt.asUintN(64, BigInt(tracer.evalArgValue(argExprs[0], frame, 'val').val));
+    const b = BigInt.asUintN(64, BigInt(tracer.evalArgValue(argExprs[1], frame, 'val').val));
+    const prod = a * b;
+    return { tag: 'tuple', items: [mkInt(BigInt.asUintN(64, prod), 'u64'), mkInt(BigInt.asUintN(64, prod >> 64n), 'u64')] };
+  }
+  if (path === 'widen_u128') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkInt(BigInt.asUintN(64, BigInt(a.val)), 'u128');
+  }
+  if (path === 'widen_f64') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkFloat(Number(a.val), 'f64');
+  }
+  if (path === 'rotate_left' || path === 'rotate_right') {
+    const v = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const sh = tracer.evalArgValue(argExprs[1], frame, 'val');
+    return path === 'rotate_left' ? rotateLeft(v.val, sh.val, v.ty || 'u64') : rotateRight(v.val, sh.val, v.ty || 'u64');
+  }
+  if (path === 'count_ones_u64') {
+    const v = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return countOnes(v.val, 'u64');
+  }
+  if (path === 'to_bits_f64') {
+    const v = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkInt(f64ToBits(v.val), 'u64');
+  }
+  if (path === 'fma') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const b = tracer.evalArgValue(argExprs[1], frame, 'val');
+    const c = tracer.evalArgValue(argExprs[2], frame, 'val');
+    return mkFloat(Number(a.val) * Number(b.val) + Number(c.val), a.ty || 'f64');
+  }
+  if (path === 'sqrt') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkFloat(Math.sqrt(Number(a.val)), a.ty || 'f64');
+  }
+  if (path === 'try_open_hole' || path === 'open_hole') {
+    const id = ++tracer.nextHeapId;
+    tracer.heap.set(id, { id, kind: 'Hole', addr: `0x${(0x4000 + id * 0x10).toString(16)}`, value: mkStr('unfilled'), alive: true, note: 'destination hole' });
+    const h = { tag: 'hole', heapId: id };
+    return path === 'try_open_hole' ? okVal(h) : h;
+  }
+  if (path === 'fill_leaf') {
+    const h = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const v = tracer.evalArgValue(argExprs[1], frame, 'sink');
+    const cell = tracer.heap.get(h.heapId);
+    if (cell) { cell.value = v; cell.note = 'filled'; }
+    return v;
+  }
+  if (path === 'abandon') {
+    const h = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const cell = tracer.heap.get(h.heapId);
+    if (cell) { cell.alive = false; cell.note = 'abandoned cleanly'; }
+    return mkUnit();
+  }
+  return undefined;
+}
+
+export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExprs, frame) {
+  if (recvVal.tag === 'region_token') {
+    const evalArgs = argExprs.map((a, idx) => {
+      const mode = (method === 'rewind' || method === 'commit' || method === 'take') && idx === 0 ? 'sink' : 'val';
+      return tracer.evalArgValue(a, frame, mode);
+    });
+    return execRegionMethod(tracer, recvVal, method, evalArgs);
+  }
+
+  // `repr` enum `.to_raw()`
+  if (method === 'to_raw' && recvVal.tag === 'enum') {
+    const enumDecl = tracer.enums.get(recvVal.enumName);
+    const ty = enumDecl?.reprType || 'u8';
+    const raw = recvVal.rawDisc ?? enumDecl?.discMap?.get(recvVal.variant) ?? 0n;
+    return mkInt(raw, ty === '_' ? 'i64' : ty);
+  }
+
+  // Option / Result helpers
+  if (recvVal.tag === 'enum' && (recvVal.enumName === 'Option' || recvVal.enumName === 'Result')) {
+    if (method === 'unwrap_or') {
+      const fb = tracer.evalArgValue(argExprs[0], frame, 'val');
+      return (recvVal.variant === 'Some' || recvVal.variant === 'Ok') ? deepCloneValue(recvVal.fields['0']) : fb;
+    }
+    if (method === 'unwrap') return deepCloneValue(recvVal.fields['0']);
+    if (method === 'is_some' || method === 'is_ok') return mkBool(recvVal.variant === 'Some' || recvVal.variant === 'Ok');
+    if (method === 'is_none' || method === 'is_err') return mkBool(recvVal.variant === 'None' || recvVal.variant === 'Err');
+  }
+
+  // Atomic methods
+  if (recvVal.tag === 'atomic' || recvVal.tag === 'shared') {
+    const cell = tracer.heap.get(recvVal.heapId);
+    if (method === 'load') return deepCloneValue(cell.value);
+    if (method === 'store') {
+      cell.value = deepCloneValue(tracer.evalArgValue(argExprs[0], frame, 'val'));
+      return mkUnit();
+    }
+    if (method === 'fetch_add' || method === 'fetch_or' || method === 'fetch_and' || method === 'fetch_sub') {
+      const arg = tracer.evalArgValue(argExprs[0], frame, 'val');
+      const old = deepCloneValue(cell.value);
+      const ty = old.ty || arg.ty || 'u64';
+      const nxt = method === 'fetch_add' ? old.val + arg.val
+        : method === 'fetch_sub' ? old.val - arg.val
+        : method === 'fetch_or' ? (old.val | arg.val)
+        : (old.val & arg.val);
+      cell.value = mkInt(wrapInt(nxt, ty), ty);
+      return old;
+    }
+    if (method === 'compare_exchange') {
+      const expected = tracer.evalArgValue(argExprs[0], frame, 'val');
+      const desired = tracer.evalArgValue(argExprs[1], frame, 'val');
+      if (valuesEqual(cell.value, expected)) {
+        cell.value = deepCloneValue(desired);
+        return okVal(deepCloneValue(expected));
+      }
+      return errVal(deepCloneValue(cell.value));
+    }
+  }
+
+  // String / Byte-string methods
+  if (recvVal.tag === 'str' || recvVal.tag === 'bstr') {
+    if (method === 'len') {
+      const len = recvVal.tag === 'bstr' ? recvVal.val.length : encoder.encode(recvVal.val).length;
+      return mkInt(BigInt(len), 'u64');
+    }
+    if (method === 'as_str') return recvVal;
+    if (method === 'as_bytes' || method === 'as_slice') {
+      const bytes = recvVal.tag === 'bstr'
+        ? Uint8Array.from(recvVal.val, c => c.charCodeAt(0) & 0xff)
+        : encoder.encode(recvVal.val);
+      return makeByteSlice(bytes);
+    }
+    if (method === 'push_str' && recvPlace) {
+      const arg = tracer.evalArgValue(argExprs[0], frame, 'in');
+      recvPlace.set(mkStr(recvVal.val + arg.val));
+      return mkUnit();
+    }
+    if (method === 'push_char' && recvPlace) {
+      const ch = tracer.evalArgValue(argExprs[0], frame, 'val');
+      recvPlace.set(mkStr(recvVal.val + String.fromCodePoint(Number(ch.val))));
+      return mkUnit();
+    }
+    if (method === 'next_char') {
+      const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const bytes = encoder.encode(recvVal.val);
+      if (off >= bytes.length) return noneVal();
+      const b0 = bytes[off];
+      const width = b0 < 0x80 ? 1 : (b0 & 0xe0) === 0xc0 ? 2 : (b0 & 0xf0) === 0xe0 ? 3 : 4;
+      const sliceStr = decoder.decode(bytes.slice(off, off + width));
+      const cp = sliceStr.codePointAt(0) || 0;
+      return someVal({ tag: 'tuple', items: [mkChar(cp), mkInt(BigInt(off + width), 'u64')] });
+    }
+  }
+
+  // ChunkSeq / Slice / Array methods
+  if (recvVal.tag === 'seq') {
+    const cell = tracer.heap.get(recvVal.heapId);
+    if (method === 'push') {
+      const v = tracer.evalArgValue(argExprs[0], frame, 'sink');
+      cell.items.push(deepCloneValue(v));
+      if (cell.items.length > cell.cap) cell.cap = Math.max(cell.items.length, cell.cap * 2);
+      return mkUnit();
+    }
+    if (method === 'pop') {
+      return cell.items.length ? someVal(cell.items.pop()) : noneVal();
+    }
+    if (method === 'resize') {
+      const targetLen = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const fill = tracer.evalArgValue(argExprs[1], frame, 'val');
+      while (cell.items.length < targetLen) cell.items.push(deepCloneValue(fill));
+      if (cell.items.length > targetLen) cell.items.length = targetLen;
+      if (targetLen > cell.cap) cell.cap = targetLen;
+      return mkUnit();
+    }
+    if (method === 'as_slice') {
+      return {
+        tag: 'slice', heapId: cell.id, start: 0, end: cell.items.length,
+        getItems: () => cell.items, setItem: (i, v) => { cell.items[i] = v; },
+      };
+    }
+  }
+
+  const backing = getBackingSlice(recvVal, tracer);
+  if (backing) {
+    const len = backing.end - backing.start;
+    if (method === 'len') return mkInt(BigInt(len), 'u64');
+    if (method === 'as_slice') {
+      return {
+        tag: 'slice', heapId: backing.heapId, start: backing.start, end: backing.end,
+        getItems: () => backing.items, setItem: (i, v) => backing.items[i] = v,
+      };
+    }
+    if (method === 'subslice') {
+      const s = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const e = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+      return {
+        tag: 'slice', heapId: backing.heapId,
+        start: backing.start + s,
+        end: Math.min(backing.end, backing.start + e),
+        getItems: () => backing.items,
+        setItem: (i, v) => { backing.items[i] = v; },
+      };
+    }
+    if (method === 'try_get') {
+      const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      if (idx < 0 || idx >= len) return noneVal();
+      return someVal(deepCloneValue(backing.items[backing.start + idx]));
+    }
+    if (method === 'try_set') {
+      const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const val = tracer.evalArgValue(argExprs[1], frame, 'sink');
+      if (idx < 0 || idx >= len) return mkBool(false);
+      backing.items[backing.start + idx] = deepCloneValue(val);
+      return mkBool(true);
+    }
+    if (method === 'next_char') {
+      const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      if (off < 0 || off >= len) return noneVal();
+      const bytes = Uint8Array.from(backing.items.slice(backing.start + off, backing.end), x => Number(x.val) & 0xff);
+      const b0 = bytes[0];
+      const width = b0 < 0x80 ? 1 : (b0 & 0xe0) === 0xc0 ? 2 : (b0 & 0xf0) === 0xe0 ? 3 : 4;
+      if (width > bytes.length) return noneVal();
+      const cp = decoder.decode(bytes.slice(0, width)).codePointAt(0) || 0;
+      return someVal({ tag: 'tuple', items: [mkChar(cp), mkInt(BigInt(off + width), 'u64')] });
+    }
+    // Endian u16/u32 reads & writes
+    if (method === 'try_read_u16_be' || method === 'try_read_u16_le') {
+      const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      if (off < 0 || off + 2 > len) return noneVal();
+      const b0 = BigInt(backing.items[backing.start + off].val) & 0xffn;
+      const b1 = BigInt(backing.items[backing.start + off + 1].val) & 0xffn;
+      const v = method.endsWith('_be') ? ((b0 << 8n) | b1) : ((b1 << 8n) | b0);
+      return someVal(mkInt(v, 'u16'));
+    }
+    if (method === 'try_read_u32_be' || method === 'try_read_u32_le') {
+      const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      if (off < 0 || off + 4 > len) return noneVal();
+      const bs = [0, 1, 2, 3].map(k => BigInt(backing.items[backing.start + off + k].val) & 0xffn);
+      const v = method.endsWith('_be')
+        ? ((bs[0] << 24n) | (bs[1] << 16n) | (bs[2] << 8n) | bs[3])
+        : ((bs[3] << 24n) | (bs[2] << 16n) | (bs[1] << 8n) | bs[0]);
+      return someVal(mkInt(v, 'u32'));
+    }
+    if (method === 'try_write_u16_be' || method === 'try_write_u16_le') {
+      const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const val = BigInt(tracer.evalArgValue(argExprs[1], frame, 'val').val) & 0xffffn;
+      if (off < 0 || off + 2 > len) return mkBool(false);
+      const hi = mkInt((val >> 8n) & 0xffn, 'u8');
+      const lo = mkInt(val & 0xffn, 'u8');
+      backing.items[backing.start + off] = method.endsWith('_be') ? hi : lo;
+      backing.items[backing.start + off + 1] = method.endsWith('_be') ? lo : hi;
+      return mkBool(true);
+    }
+    if (method === 'try_write_u32_be' || method === 'try_write_u32_le') {
+      const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const val = BigInt(tracer.evalArgValue(argExprs[1], frame, 'val').val) & 0xffff_ffffn;
+      if (off < 0 || off + 4 > len) return mkBool(false);
+      const bytes = [24n, 16n, 8n, 0n].map(sh => mkInt((val >> sh) & 0xffn, 'u8'));
+      if (method.endsWith('_le')) bytes.reverse();
+      for (let k = 0; k < 4; k++) backing.items[backing.start + off + k] = bytes[k];
+      return mkBool(true);
+    }
+  }
+
+  return undefined;
+}
