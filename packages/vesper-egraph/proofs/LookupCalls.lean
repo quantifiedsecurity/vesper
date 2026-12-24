@@ -250,7 +250,7 @@ inductive HeaderMode
 def headerInput (mode : HeaderMode) (p : P) :=
   match mode with
   | .restricted => { p with no_struct := true }
-  | .delimited => if p.surface then { p with no_struct := false } else p
+  | .delimited => { p with no_struct := false }
 
 def exitHeader (p : P) (out : Ex × P) := (out.1,{ out.2 with no_struct := p.no_struct })
 
@@ -271,10 +271,7 @@ theorem header_caller (mode : HeaderMode) (labels : LabelPass) (skip : Skipping)
     (p : P) (body : InnerExpr) (report : ReportLimit) :
     headerCaller mode labels skip n p body report =
       exitHeader p (exprCaller labels skip n (headerInput mode p) (.expr body) report) := by
-  cases mode
-  · rfl
-  · simp only [headerCaller, openx, headerInput, Id.run, pure]
-    split <;> rfl
+  cases mode <;> rfl
 
 theorem header_fuel (mode : HeaderMode) (n : Nat) (p : P)
     (body : InnerExpr) (report : ReportLimit) :
@@ -284,7 +281,7 @@ theorem header_fuel (mode : HeaderMode) (n : Nat) (p : P)
   cases mode
   · rfl
   · simp only [headerFuel, «parse_dexpr$fuel», headerInput]
-    split <;> rfl
+    rfl
 
 theorem header_total (mode : HeaderMode) (labels : LabelPass) (skip : Skipping)
     (p : P) (body : InnerExpr) (report : ReportLimit) :
@@ -305,10 +302,7 @@ theorem header_total (mode : HeaderMode) (labels : LabelPass) (skip : Skipping)
       rfl
   · change parsed.2.depth = p.depth
     rw [(wrapper_depth result).1]
-    cases mode
-    · rfl
-    · simp only [headerInput]
-      split <;> rfl
+    cases mode <;> rfl
 
 theorem binary_entry (labels : LabelPass) (skip : Skipping) (p : P) (min : UInt64)
     (body : InnerBinary) (report : ReportLimit) :

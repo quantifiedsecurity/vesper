@@ -1250,9 +1250,9 @@ def parseGuard (packet complete post offload worker bind : List String) : Option
     containsSublist post ["let", "key", "=", "iocp_posted_key(id.bits);"] &&
     containsSublist offload ["write_word(o.job", "+%", "JOB_KEY,", "iocp_posted_key(r.id.bits));"] &&
     containsSublist worker ["let", "key", "=", "read_word(job", "+%", "JOB_KEY);", "let", "_", "=",
-      "PulseSys::PostQueuedCompletionStatus(port,", "0,", "key,", "overlapped);"]
+      "post_queued_completion_status(port,", "0,", "key,", "overlapped);"]
   let bindsKernelKey := containsSublist bind
-    ["PulseSys::CreateIoCompletionPort(file,", "d.port,", "KEY_KERNEL,", "0);"]
+    ["size_outcome(create_io_completion_port(file,", "d.port,", "KEY_KERNEL,", "0));"]
   return ⟨keyKernel, postedShift, kernelWaits, postedWaits, dropsUnmatched, postsIdKey,
     bindsKernelKey⟩
 
