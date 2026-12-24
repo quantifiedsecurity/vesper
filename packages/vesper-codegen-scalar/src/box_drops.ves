@@ -7,11 +7,12 @@
 use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::default_type;
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
-use @vesper/library-ir::drops::{AbortDrop, BoxPath, box_paths, fail_exit_drops};
+use @vesper/library-ir::drops::{AbortDrop, BoxPath, Lending, box_paths, fail_exit_drops};
 use @vesper/place-ir::{FnRow, Program};
-use @vesper/place-ir::codes::{PARAM_DROP, drop_kind};
+use @vesper/place-ir::codes::{OPTIONAL_DROP, Op, drop_kind};
 use super::Gen;
 use super::body::Header;
+use super::handlers::closure_graph_of;
 
 const SLOT_TABLES: u64 = 2;
 const TRAILER_TABLES: u64 = 5;
@@ -49,7 +50,7 @@ enum Source: _ {
     Place = 1,
 }
 
-// `DropKind::OtherFields`, which only a `PARAM_DROP` release may name here:
+// `DropKind::OtherFields`, which only a `OPTIONAL_DROP` release may name here:
 // it is left.
 const OTHER_FIELDS: u64 = 2;
 
@@ -79,8 +80,8 @@ pub copy struct Release {
     tree_len: u64,
     offset: u64,
     source: u64,
-    // Planned only for a type parameter's value (`PARAM_DROP`): skipped
-    // where the instance cannot release it.
+    // One the backend may leave (`OPTIONAL_DROP`): skipped
+    // where this body cannot release it.
     optional: bool,
 }
 
@@ -109,9 +110,9 @@ pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
     valid && any
 }
 
-// Whether every release of graph `f` is of a type parameter's value: a graph
+// Whether every release of graph `f` is one the backend may leave: a graph
 // expanded in a caller, which runs none of its releases, leaves those.
-pub fn only_param_releases(in p: Program, f: FnRow) -> bool {
+pub fn only_optional_releases(in p: Program, f: FnRow) -> bool {
     let (valid, _, schedule) = decode_releases(in p, f, true);
     if !valid {
         return false;
@@ -180,12 +181,12 @@ fn scan_releases(
                     return false;
                 }
                 let marked = p.op(at);
-                let optional = marked >= PARAM_DROP;
+                let optional = marked >= OPTIONAL_DROP;
                 let kind = drop_kind(marked);
                 let id = p.op(inc(at));
                 let mut field_path = ABSENT;
                 let mut path_n: u64 = 0;
-                // Only a type parameter's value is left unreleased: the
+                // Only a drop the backend may leave is left unreleased: the
                 // program builder's own such drop refuses the body.
                 if kind == OTHER_FIELDS && optional {
                     at = add(at, OTHER_WORDS);
@@ -293,6 +294,36 @@ impl Gen {
         schedule.releases = kept;
     }
 
+    // How the closure literal whose graph is being planned holds what it
+    // captures, as its call tells: a `sink` function parameter owns it, an
+    // `in` one borrows it. `Unknown` for every other graph.
+    fn capture_lending(inout self) -> u8 {
+        for owner in 0..self.program.fn_count() {
+            let f = self.program.function(owner);
+            for bi in 0..f.bc {
+                let row = self.program.block(add(f.b0, bi));
+                for ii in 0..row.ic {
+                    let x = add(row.i0, ii);
+                    let i = self.program.inst(x);
+                    if i.op != Op::Closure
+                        || closure_graph_of(in self.program, in self.ctx.names, x) != self.fi
+                    {
+                        continue;
+                    }
+                    let made = widen_u64(i.dest);
+                    if self.body_sunk_value(f, made) {
+                        return Lending::Owned;
+                    }
+                    if self.body_lent_value(f, made) {
+                        return Lending::Lent;
+                    }
+                    return Lending::Unknown;
+                }
+            }
+        }
+        Lending::Unknown
+    }
+
     fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: Schedule) -> bool {
         if f.tn != 0 && !self.program.trailer_plain(f) {
             let (valid, _, decoded) = decode_releases(in self.program, f, true);
@@ -312,13 +343,15 @@ impl Gen {
             && (!h.fails.is_empty() || self.nested_depth != 0)
             && (leaf || !schedule.releases.is_empty())
         {
-            // A function that released nothing but type parameters' values
-            // before its failure exits are planned may leave those too.
+            // A function whose releases may all be left may leave those
+            // before its failure exits too.
             let strict = leaf || has_required(in schedule);
             let mut drops = ChunkSeq::new[AbortDrop]();
+            let lending = self.capture_lending();
             if fail_exit_drops(
                 in self.program,
                 self.fi,
+                lending,
                 inout self.ctx.names,
                 inout self.ctx.types,
                 in self.ctx.world,
@@ -413,15 +446,17 @@ impl Gen {
         if actual != declared {
             return Fate::Refused;
         }
-        // A whole sequence local with an owned slot already releases
-        // its elements through that slot's validated drop tree.
-        if place
-            && !projected
-            && self.body_seq_type(actual)
-            && self.body_box_elem(actual)
-            && self.body_drop_bit(u64_at(in h.lname, id)) != 0
-        {
-            return Fate::Skipped;
+        // A sequence local or field of a local with an owned slot already
+        // releases its elements through that slot's validated drop tree. A
+        // field of an `inout` parameter is only released where a write
+        // replaces it, and the write frees it through the same tree.
+        if place && self.body_seq_type(actual) && contains_box(inout self.ctx, actual) {
+            let root = u64_at(in h.lname, id);
+            if self.body_drop_bit(root) != 0
+                || (projected && self.body_inout_root(in h, root))
+            {
+                return Fate::Skipped;
+            }
         }
         // A whole struct or enum is released through its drop tree.
         let whole_value = !self.is_box(actual);
@@ -447,8 +482,7 @@ impl Gen {
                 } else {
                     Option::None
                 };
-                if release.point == Point::Abort
-                    || (projected && direct)
+                if (projected && direct)
                     || !self.body_held_boxes_tree(actual, field, inout schedule.trees)
                 {
                     return Fate::Refused;
@@ -464,11 +498,11 @@ impl Gen {
             let nested = contains_box(inout self.ctx, inner);
             // A `Shared` release decrements the count and an `AtomicBox`
             // release reads the cell, so only its drop tree can release
-            // either: never a plain free. On an abort path only a
-            // `Shared` release has an armed drop tree.
+            // either: never a plain free. No armed release has a drop tree
+            // for an `AtomicBox`.
             let counted = self.is_shared(actual);
             let shared = counted || self.is_atomic_box(actual);
-            if (release.point != Point::Abort || counted)
+            if (release.point != Point::Abort || counted || !shared)
                 && (shared || projected || nested || type_needs_drop(inout self.ctx, inner))
             {
                 release.tree_at = schedule.trees.len();
@@ -506,6 +540,22 @@ impl Gen {
         schedule.releases[? slot] = release;
         Fate::Kept
     }
+}
+
+// Whether a release of `schedule` drops the whole of value `value` through a
+// drop tree, which frees the sequences it holds too.
+pub fn releases_whole(in schedule: Schedule, value: u64) -> bool {
+    for release in schedule.releases.as_slice() {
+        if release.id == value
+            && release.tree_len != 0
+            && release.source == Source::Value
+            && release.path_n == 0
+            && release.point != Point::Abort
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether `schedule` has a release that no instance may leave.

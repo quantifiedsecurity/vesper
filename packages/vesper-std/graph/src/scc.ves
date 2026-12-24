@@ -295,3 +295,170 @@ test {
         first && second && result.count() == 2 && result.size(left) == 2 && result.size(right) == 2
     }
 }
+
+test {
+    use self::graph_builder;
+    use self::dom::dominators;
+    use self::reach::{postorder, reachable_from, reaches};
+    use self::topo::toposort;
+
+    // Graphs of a few nodes, so that a drawn edge list joins and cycles them.
+    const NODES: u32 = 7;
+
+    fn graph_of(in edges: ChunkSeq[(u8, u8)]) -> Graph {
+        let mut builder = graph_builder(NODES);
+        for i in 0..edges.len() {
+            if let Option::Some((a, b)) = edges.try_get(i) {
+                builder.add_edge(widen_u32(a) % NODES, widen_u32(b) % NODES);
+            }
+        }
+        builder.build()
+    }
+
+    // Whether a path that enters no node equal to `banned` leads from `a` to
+    // `b`, by relaxing every edge once per node.
+    fn path_avoiding(in g: Graph, a: u32, b: u32, banned: u32) -> bool {
+        if a == banned {
+            return false;
+        }
+        let mut seen = filled_bool(widen_u64(NODES), false);
+        seen.try_set(widen_u64(a), true);
+        for _ in 0..NODES {
+            for v in 0..NODES {
+                if !get_bool(in seen.as_slice(), widen_u64(v)) {
+                    continue;
+                }
+                for i in 0..g.succ_len(v) {
+                    let w = g.succ_at(v, i);
+                    if w != banned {
+                        seen.try_set(widen_u64(w), true);
+                    }
+                }
+            }
+        }
+        get_bool(in seen.as_slice(), widen_u64(b))
+    }
+
+    // Two nodes share a component exactly when each reaches the other, and
+    // the components come out with every edge leading to an earlier one.
+    @fuzz_prop(cases = 150)
+    fn prop_components_are_mutual_reachability(in edges: ChunkSeq[(u8, u8)]) -> bool {
+        let g = graph_of(in edges);
+        let s = scc(in g);
+        for a in 0..NODES {
+            for b in 0..NODES {
+                let there = path_avoiding(in g, a, b, NODES);
+                let back = path_avoiding(in g, b, a, NODES);
+                if reaches(in g, a, b) != there {
+                    return false;
+                }
+                if (s.component(a) == s.component(b)) != (there && back) {
+                    return false;
+                }
+                if g.has_edge(a, b) && s.component(b) > s.component(a) {
+                    return false;
+                }
+            }
+        }
+        let mut members: u64 = 0;
+        for c in 0..s.count() {
+            let component = wrapping_u32(c);
+            for i in 0..s.size(component) {
+                if s.component(s.member(component, i)) != component {
+                    return false;
+                }
+                members = members +% 1;
+            }
+        }
+        members == widen_u64(NODES)
+    }
+
+    // `a` dominates `b` when no path from the root reaches `b` around `a`.
+    @fuzz_prop(cases = 150)
+    fn prop_dominators_cut_every_path(in edges: ChunkSeq[(u8, u8)]) -> bool {
+        let g = graph_of(in edges);
+        let root: u32 = 0;
+        let tree = dominators(in g, root);
+        let live = reachable_from(in g, root);
+        for b in 0..NODES {
+            let reached = get_bool(in live.as_slice(), widen_u64(b));
+            if reached != path_avoiding(in g, root, b, NODES) {
+                return false;
+            }
+            if !reached {
+                continue;
+            }
+            for a in 0..NODES {
+                let cuts = a == b || !path_avoiding(in g, root, b, a);
+                if tree.dominates(a, b) != cuts {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // A graph is acyclic exactly when no edge leads back to its start. The
+    // order then puts every edge forward; else the cycle follows edges.
+    @fuzz_prop(cases = 150)
+    fn prop_toposort_orders_or_finds_a_cycle(in edges: ChunkSeq[(u8, u8)]) -> bool {
+        let g = graph_of(in edges);
+        let sorted = toposort(in g);
+        let mut cyclic = false;
+        for a in 0..NODES {
+            for i in 0..g.succ_len(a) {
+                cyclic = cyclic || path_avoiding(in g, g.succ_at(a, i), a, NODES);
+            }
+        }
+        if sorted.is_dag() == cyclic {
+            return false;
+        }
+        if cyclic {
+            let count = sorted.cycle_len();
+            for i in 0..count {
+                let next = if (i +% 1) == count { 0 } else { i +% 1 };
+                if !g.has_edge(sorted.cycle_at(i), sorted.cycle_at(next)) {
+                    return false;
+                }
+            }
+            return count != 0;
+        }
+        let mut place = filled32(widen_u64(NODES), UNVISITED);
+        for i in 0..sorted.order_len() {
+            place.try_set(widen_u64(sorted.order_at(i)), wrapping_u32(i));
+        }
+        for a in 0..NODES {
+            let from = get32(in place.as_slice(), widen_u64(a), UNVISITED);
+            for i in 0..g.succ_len(a) {
+                let to = get32(in place.as_slice(), widen_u64(g.succ_at(a, i)), UNVISITED);
+                if from >= to {
+                    return false;
+                }
+            }
+        }
+        sorted.order_len() == widen_u64(NODES)
+    }
+
+    // A postorder visits the reachable nodes once each, the root last.
+    @fuzz_prop
+    fn prop_postorder_visits_what_is_reachable(in edges: ChunkSeq[(u8, u8)]) -> bool {
+        let g = graph_of(in edges);
+        let root: u32 = 0;
+        let order = postorder(in g, root);
+        let mut seen = filled_bool(widen_u64(NODES), false);
+        for i in 0..order.len() {
+            let v = widen_u64(order.try_get(i).unwrap_or(NODES));
+            if get_bool(in seen.as_slice(), v) {
+                return false;
+            }
+            seen.try_set(v, true);
+        }
+        let live = reachable_from(in g, root);
+        for v in 0..widen_u64(NODES) {
+            if get_bool(in seen.as_slice(), v) != get_bool(in live.as_slice(), v) {
+                return false;
+            }
+        }
+        order.try_get(order.len() -% 1) == Option::Some(root)
+    }
+}

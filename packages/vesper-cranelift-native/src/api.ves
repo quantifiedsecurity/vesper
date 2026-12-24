@@ -32,10 +32,7 @@ use self::builder::{
 };
 use self::clif_apply::EDIT_APPLIED;
 use self::clif_fork::{
-    FORK_BEGIN_MARK,
-    FORK_END_MARK,
-    FORK_MID_MARK,
-    FORK_SERIAL_MARK,
+    FORK_MARK_NAMESPACE,
     ForkNames,
     SCOPE_JOIN_SYMBOL,
     SCOPE_SPAWN_SYMBOL,
@@ -72,7 +69,14 @@ use self::codes::{
 use self::func::{AbiParam, Func, NONE, n32, w};
 use self::isa::{Config, config, missing_binary_format};
 use self::machine_cfg::{TARGET_PSHUFB, TARGET_X86};
-use self::module::{Module as NativeModule, binds_locally, copy_module, module_new_target};
+use self::module::{
+    Encoder,
+    FORMAT_ELF,
+    Module as NativeModule,
+    binds_locally,
+    copy_module,
+    module_new_target,
+};
 use self::types::{TY_I64, lane_bits};
 pub use self::module::{Data};
 
@@ -614,6 +618,14 @@ pub fn isa_triple_arch(in m: Module) -> u32 {
     } else {
         arch_aarch64()
     }
+}
+
+// Whether the module's target runs on Linux: an ELF object for a hosted
+// AArch64, x86_64 or RV64 machine. No other target this backend writes ELF for
+// has an operating system.
+pub fn isa_triple_linux(in m: Module) -> bool {
+    m.config.format == FORMAT_ELF
+        && (m.config.bare == BareTarget::Hosted || m.config.bare == BareTarget::Rv64Linux)
 }
 
 pub fn has_x86_pshufb_lowering(in m: Module) -> bool {
@@ -1846,23 +1858,25 @@ pub fn outline_cold(inout b: Builder, inout m.{raw}: Module, in edits: Slice[u64
     n32(b.helpers.len())
 }
 
-// The mark functions `m` declares. `begin` is `NONE` while no function has
-// a scope.
-fn fork_names(in m.{raw}: Module) -> ForkNames {
-    ForkNames {
-        begin: m.raw.find(in FORK_BEGIN_MARK.as_bytes(), true),
-        mid: m.raw.find(in FORK_MID_MARK.as_bytes(), true),
-        end: m.raw.find(in FORK_END_MARK.as_bytes(), true),
-        serial: m.raw.find(in FORK_SERIAL_MARK.as_bytes(), true),
-        spawn: NONE,
-        join: NONE,
-    }
+// Whether `b` has scopes for `fork_scopes` to split.
+pub fn has_fork_marks(in b: Builder) -> bool {
+    has_marks(in b.raw.f)
 }
 
-// Whether `b` has scopes for `fork_scopes` to split.
-pub fn has_fork_marks(in b: Builder, in m.{raw}: Module) -> bool {
-    let names = fork_names(in m);
-    names.begin != NONE && has_marks(in b.raw.f, names)
+// A reference to call the mark `mark` of clif_fork.ves by, with the signature
+// `sig` of `b`. A mark is no function of the module.
+pub fn import_fork_mark(inout b.{raw}: Builder, mark: u32, sig: SigRef) -> FuncRef {
+    FuncRef { id: b.raw.import_named(FORK_MARK_NAMESPACE, mark, sig.id) }
+}
+
+// Whether `b` or one of its cold helpers calls a mark.
+fn any_fork_marks(in b: Builder) -> bool {
+    for h in b.helpers.as_slice() {
+        if has_marks(in h) {
+            return true;
+        }
+    }
+    has_marks(in b.raw.f)
 }
 
 // Splits the arms of `Pulse::scope` marked in `b` onto threads when `split`
@@ -1870,14 +1884,14 @@ pub fn has_fork_marks(in b: Builder, in m.{raw}: Module) -> bool {
 // the cold helpers, after them. A module that declares the spawn function
 // must define it and the join function. False on failure.
 pub fn fork_scopes(inout b: Builder, inout m.{config.cc, raw}: Module, split: bool) -> bool {
-    let mut names = fork_names(in m);
-    if names.begin == NONE {
+    if !any_fork_marks(in b) {
         return true;
     }
     if !builder_finalize(inout b) {
         return false;
     }
-    let marked = has_marks(in b.raw.f, names);
+    let mut names = ForkNames { spawn: NONE, join: NONE };
+    let marked = has_marks(in b.raw.f);
     if split && marked {
         let spawn = sig_new(inout m, call_conv_default());
         sig_param(inout m, spawn, ty_i64());
@@ -1970,10 +1984,74 @@ pub fn take_cold_helper(inout b.{helpers}: Builder) -> Option[Builder] {
     guard let Option::Some(f) = b.helpers.pop() else {
         return Option::None;
     };
+    Option::Some(builder_of(sink f))
+}
+
+// A finalized function with no helpers, in a builder of its own.
+fn builder_of(sink f: Func) -> Builder {
     let mut raw = self::builder::new_builder(f.sig, in f.abi.as_slice());
     raw.f = f;
     raw.finalized = true;
-    Option::Some(Builder { raw, helpers: ChunkSeq::new[Func]() })
+    Builder { raw, helpers: ChunkSeq::new[Func]() }
+}
+
+// The function of `b`, sealed and finalized if it is not yet, in a builder of
+// its own without `b`'s helpers, so that a lane which only borrows `b` can
+// change it. None when the builder has an error.
+pub fn builder_finished_copy(in b: Builder) -> Option[Builder] {
+    if builder_error_len(in b) != 0 {
+        return Option::None;
+    }
+    if b.raw.is_finalized() {
+        return Option::Some(builder_of(b.raw.f.copied()));
+    }
+    let mut own = Builder { raw: b.raw.copied(), helpers: ChunkSeq::new[Func]() };
+    seal_all_blocks(inout own);
+    if builder_finalize(inout own) {
+        Option::Some(own)
+    } else {
+        Option::None
+    }
+}
+
+// The encoder packets of a builder's function and its helpers.
+pub struct Packets {
+    function: ChunkSeq[u8],
+    helpers: ChunkSeq[ChunkSeq[u8]],
+}
+
+// What `encode_ahead` reads of `m`: its declarations as they stand.
+pub fn module_encoder(in m: Module) -> Encoder {
+    m.raw.encoder()
+}
+
+// Encodes the finalized `b` and its helpers without a module, for
+// `keep_packets`. Every symbol they name must be declared.
+pub fn encode_ahead(in encoder: Encoder, in b: Builder) -> Packets {
+    let mut helpers = ChunkSeq::with_capacity[ChunkSeq[u8]](b.helpers.len());
+    for i in 0..b.helpers.len() {
+        if let Option::Some(f) = b.helpers.try_get(i) {
+            helpers.push(sink encoder.packet(in f));
+        }
+    }
+    Packets { function: encoder.packet(in b.raw.f), helpers }
+}
+
+// Defining `b` uses `packets` in place of encoding it again. No edit may
+// come between.
+pub fn keep_packets(inout b.{helpers, raw.f.packet}: Builder, sink packets: Packets) {
+    let Packets { function, helpers } = packets;
+    let mut rest = helpers;
+    b.raw.f.packet = function;
+    let mut i = b.helpers.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(packet) = rest.pop() {
+            if let Option::Some(f) = b.helpers.try_get_mut(i) {
+                f.packet = packet;
+            }
+        }
+    }
 }
 
 pub fn cold_helper_func(in b: Builder) -> FuncId {

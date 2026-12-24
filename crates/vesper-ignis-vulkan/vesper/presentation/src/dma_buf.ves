@@ -3,6 +3,7 @@
 // keeps the allocation alive after the texture is destroyed, and the image is
 // not reused, so no release fence is needed from the compositor.
 
+pub use self::sys::ignis_host::{c_close};
 use @vesper/ignis-vulkan-device::cmem::{
     Block,
     addr,
@@ -86,7 +87,35 @@ use self::layout::{
     TILING_LINEAR,
     VK_ERROR_FORMAT_NOT_SUPPORTED,
 };
-use self::xcb::RTLD_NOW;
+use self::sys::ignis_host::{
+    dlclose,
+    dlopen,
+    dup,
+    load_gtk_build,
+    load_gtk_get,
+    load_gtk_new,
+    load_gtk_set_object,
+    load_gtk_set_plane_fd,
+    load_gtk_set_plane_word,
+    load_gtk_set_word,
+    load_gtk_unref,
+    lookup,
+};
+use self::sys::ignis_wsi::{
+    load_vkGetMemoryFdKHR,
+    vkAllocateMemory,
+    vkBindImageMemory,
+    vkCmdPipelineBarrier2,
+    vkCreateImage,
+    vkCreateImageView,
+    vkDestroyImage,
+    vkDestroyImageView,
+    vkFreeMemory,
+    vkGetImageMemoryRequirements,
+    vkGetImageSubresourceLayout,
+    vkGetPhysicalDeviceImageFormatProperties2,
+};
+use self::xcb::{RTLD_NOW, c_name};
 
 // `DRM_FORMAT_ABGR8888`: little-endian R, G, B, A bytes ("AB24").
 pub const DRM_FORMAT_ABGR8888: u32 = 0x34324241;
@@ -172,7 +201,7 @@ fn check_exportable(in d: Device, inout s: Block, width: u32, height: u32, usage
     );
     put32(inout s, ImageBlock::ExternalProperties, Stype::ExternalImageFormatProperties);
     flush(in s);
-    let rc = IgnisWsi::vkGetPhysicalDeviceImageFormatProperties2(
+    let rc = vkGetPhysicalDeviceImageFormatProperties2(
         d.physical,
         addr(in s, info),
         addr(in s, ImageBlock::Properties),
@@ -225,7 +254,7 @@ fn create_image(in d: Device, inout s: Block, inout made: Made, width: u32, heig
     }
     flush(in s);
     check(
-        IgnisWsi::vkCreateImage(d.device, addr(in s, info), 0, addr(in s, ImageBlock::Handle)),
+        vkCreateImage(d.device, addr(in s, info), 0, addr(in s, ImageBlock::Handle)),
         PresentCall::CreateImage,
     );
     pull(inout s);
@@ -243,11 +272,7 @@ fn allocate_memory(in d: Device, inout s: Block, inout made: Made)
         Fail[RuntimeError],
         Fail[ArithOverflow],
     ] {
-    IgnisWsi::vkGetImageMemoryRequirements(
-        d.device,
-        made.image,
-        addr(in s, ImageBlock::Requirements),
-    );
+    vkGetImageMemoryRequirements(d.device, made.image, addr(in s, ImageBlock::Requirements));
     pull(inout s);
     let need = get64(in s, ImageBlock::Requirements + MemoryRequirements::Size);
     let bits = get32(in s, ImageBlock::Requirements + MemoryRequirements::MemoryTypeBits);
@@ -273,20 +298,12 @@ fn allocate_memory(in d: Device, inout s: Block, inout made: Made)
     put32(inout s, ImageBlock::Export + Chained::HandleTypes, HANDLE_DMA_BUF);
     flush(in s);
     check(
-        IgnisWsi::vkAllocateMemory(
-            d.device,
-            addr(in s, allocate),
-            0,
-            addr(in s, ImageBlock::MemoryOut),
-        ),
+        vkAllocateMemory(d.device, addr(in s, allocate), 0, addr(in s, ImageBlock::MemoryOut)),
         PresentCall::AllocateMemory,
     );
     pull(inout s);
     made.memory = get64(in s, ImageBlock::MemoryOut);
-    check(
-        IgnisWsi::vkBindImageMemory(d.device, made.image, made.memory, 0),
-        PresentCall::BindImageMemory,
-    );
+    check(vkBindImageMemory(d.device, made.image, made.memory, 0), PresentCall::BindImageMemory);
 }
 
 fn create_view(in d: Device, inout s: Block, inout made: Made)
@@ -301,7 +318,7 @@ fn create_view(in d: Device, inout s: Block, inout made: Made)
     put32(inout s, view + ImageViewCreateInfo::LayerCount, 1);
     flush(in s);
     check(
-        IgnisWsi::vkCreateImageView(d.device, addr(in s, view), 0, addr(in s, ImageBlock::ViewOut)),
+        vkCreateImageView(d.device, addr(in s, view), 0, addr(in s, ImageBlock::ViewOut)),
         PresentCall::CreateImageView,
     );
     pull(inout s);
@@ -362,9 +379,9 @@ pub fn export_texture_create(in d: Device, width: u32, height: u32, attachment: 
     let mut made = Made { image: 0, memory: 0, view: 0 };
     let status = make(in d, inout made, width, height, usage);
     if status.kind != Kind::Ok {
-        IgnisWsi::vkDestroyImageView(d.device, made.view, 0);
-        IgnisWsi::vkDestroyImage(d.device, made.image, 0);
-        IgnisWsi::vkFreeMemory(d.device, made.memory, 0);
+        vkDestroyImageView(d.device, made.view, 0);
+        vkDestroyImage(d.device, made.image, 0);
+        vkFreeMemory(d.device, made.memory, 0);
         raise_error(status.kind, status.detail, status.code);
     }
     texture_adopt_exportable(
@@ -403,7 +420,7 @@ pub fn record_export_release(command: u64, image: u64, family: u32) -> VkError
             put32(inout s, dependency + DependencyInfo::ImageBarrierCount, 1);
             put64(inout s, dependency + DependencyInfo::ImageBarriers, addr(in s, at));
             flush(in s);
-            IgnisWsi::vkCmdPipelineBarrier2(command, addr(in s, dependency));
+            vkCmdPipelineBarrier2(command, addr(in s, dependency));
             release(in s);
             status_ok()
         } with {
@@ -433,12 +450,9 @@ fn export_plane(in d: Device, image: u64, memory: u64) -> Plane eff [Ffi[IgnisWs
         handle Fail[ArithOverflow] in {
             handle Fail[VkError] in {
                 let mut s = block_new(PlaneBlock::Bytes);
-                let get = match IgnisWsi::load_vkGetMemoryFdKHR(
-                    d.device,
-                    in "vkGetMemoryFdKHR".as_bytes(),
-                ) {
-                    Result::Ok(f) => f,
-                    Result::Err(_) => {
+                let get = match load_vkGetMemoryFdKHR(d.device, in c_name("vkGetMemoryFdKHR")) {
+                    Result::Ok(Option::Some(f)) => f,
+                    _ => {
                         release(in s);
                         return plane_failed(
                             present_error(PresentKind::Unsupported, Reason::DmaBufExport, 0),
@@ -447,7 +461,7 @@ fn export_plane(in d: Device, image: u64, memory: u64) -> Plane eff [Ffi[IgnisWs
                 };
                 put32(inout s, PlaneBlock::Subresource + Subresource::Aspect, ASPECT_COLOR);
                 flush(in s);
-                IgnisWsi::vkGetImageSubresourceLayout(
+                vkGetImageSubresourceLayout(
                     d.device,
                     image,
                     addr(in s, PlaneBlock::Subresource),
@@ -465,12 +479,7 @@ fn export_plane(in d: Device, image: u64, memory: u64) -> Plane eff [Ffi[IgnisWs
                 put64(inout s, info + MemoryGetFd::Memory, memory);
                 put32(inout s, info + MemoryGetFd::HandleType, HANDLE_DMA_BUF);
                 flush(in s);
-                let rc = IgnisWsi::vkGetMemoryFdKHR(
-                    get,
-                    d.device,
-                    addr(in s, info),
-                    addr(in s, PlaneBlock::FdOut),
-                );
+                let rc = get.call(d.device, addr(in s, info), addr(in s, PlaneBlock::FdOut));
                 pull(inout s);
                 let fd = wrapping_i32(widen_i64(get32(in s, PlaneBlock::FdOut)));
                 release(in s);
@@ -548,11 +557,11 @@ pub fn frame_stride(in f: DmaBufFrame) -> u32 {
 
 pub fn frame_close(sink f: DmaBufFrame) eff [Ffi[IgnisHost]] {
     let DmaBufFrame { fd, width, height, offset, stride } = f;
-    let _ = IgnisHost::close(fd);
+    let _ = c_close(fd);
 }
 
 fn has_symbol(library: u64, name: Str) -> bool eff [Ffi[IgnisHost]] {
-    match IgnisHost::lookup(library, in name.as_bytes()) {
+    match lookup(library, in c_name(name)) {
         Result::Ok(address) => address != 0,
         Result::Err(_) => false,
     }
@@ -578,45 +587,45 @@ fn has_gtk(library: u64) -> bool eff [Ffi[IgnisHost]] {
 }
 
 fn set_word(library: u64, object: u64, name: Str, value: u32) eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_gtk_set_word(library, in name.as_bytes()) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::GtkSetWord(f, object, value);
+    match load_gtk_set_word(library, in c_name(name)) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(object, value);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
 }
 
 fn set_object(library: u64, object: u64, name: Str, value: u64) eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_gtk_set_object(library, in name.as_bytes()) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::GtkSetObject(f, object, value);
+    match load_gtk_set_object(library, in c_name(name)) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(object, value);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
 }
 
 fn set_plane_word(library: u64, object: u64, name: Str, value: u32) eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_gtk_set_plane_word(library, in name.as_bytes()) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::GtkSetPlaneWord(f, object, PLANE, value);
+    match load_gtk_set_plane_word(library, in c_name(name)) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(object, PLANE, value);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
 }
 
 fn unref(library: u64, object: u64) eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_gtk_unref(library, in "g_object_unref".as_bytes()) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::GtkUnref(f, object);
+    match load_gtk_unref(library, in c_name("g_object_unref")) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(object);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
 }
 
 fn get_object(library: u64, object: u64, name: Str) -> u64 eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_gtk_get(library, in name.as_bytes()) {
-        Result::Ok(f) => IgnisHost::GtkGet(f, object),
-        Result::Err(_) => 0,
+    match load_gtk_get(library, in c_name(name)) {
+        Result::Ok(Option::Some(f)) => f.call(object),
+        _ => 0,
     }
 }
 
@@ -636,12 +645,9 @@ copy struct Picture {
 // the texture owns `fd` and closes it through `close`; on failure the caller
 // still does.
 fn build_picture(library: u64, p: Picture) -> VkError eff [Ffi[IgnisHost]] {
-    let builder = match IgnisHost::load_gtk_new(
-        library,
-        in "gdk_dmabuf_texture_builder_new".as_bytes(),
-    ) {
-        Result::Ok(f) => IgnisHost::GtkNew(f),
-        Result::Err(_) => 0,
+    let builder = match load_gtk_new(library, in c_name("gdk_dmabuf_texture_builder_new")) {
+        Result::Ok(Option::Some(f)) => f.call(),
+        _ => 0,
     };
     if builder == 0 {
         return present_error(PresentKind::Unsupported, Reason::GtkBuilder, 0);
@@ -653,23 +659,17 @@ fn build_picture(library: u64, p: Picture) -> VkError eff [Ffi[IgnisHost]] {
     set_word(library, builder, "gdk_dmabuf_texture_builder_set_fourcc", DRM_FORMAT_ABGR8888);
     set_object(library, builder, "gdk_dmabuf_texture_builder_set_modifier", DRM_FORMAT_MOD_LINEAR);
     set_word(library, builder, "gdk_dmabuf_texture_builder_set_n_planes", PLANE_COUNT);
-    match IgnisHost::load_gtk_set_plane_fd(
-        library,
-        in "gdk_dmabuf_texture_builder_set_fd".as_bytes(),
-    ) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::GtkSetPlaneFd(f, builder, PLANE, p.fd);
+    match load_gtk_set_plane_fd(library, in c_name("gdk_dmabuf_texture_builder_set_fd")) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(builder, PLANE, p.fd);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
     set_plane_word(library, builder, "gdk_dmabuf_texture_builder_set_stride", p.stride);
     set_plane_word(library, builder, "gdk_dmabuf_texture_builder_set_offset", p.offset);
-    let texture = match IgnisHost::load_gtk_build(
-        library,
-        in "gdk_dmabuf_texture_builder_build".as_bytes(),
-    ) {
-        Result::Ok(f) => IgnisHost::GtkBuild(f, builder, p.close, wrapping_u64(widen_i64(p.fd)), 0),
-        Result::Err(_) => 0,
+    let texture = match load_gtk_build(library, in c_name("gdk_dmabuf_texture_builder_build")) {
+        Result::Ok(Option::Some(f)) => f.call(builder, p.close, wrapping_u64(widen_i64(p.fd)), 0),
+        _ => 0,
     };
     unref(library, builder);
     if texture == 0 {
@@ -689,37 +689,37 @@ fn build_picture(library: u64, p: Picture) -> VkError eff [Ffi[IgnisHost]] {
 pub fn frame_set_picture(sink f: DmaBufFrame, picture: u64) -> VkError eff [Ffi[IgnisHost]] {
     let DmaBufFrame { fd, width, height, offset, stride } = f;
     if picture == 0 || width == 0 || height == 0 || stride == 0 {
-        let _ = IgnisHost::close(fd);
+        let _ = c_close(fd);
         return present_error(Kind::InvalidDesc, Reason::Picture, 0);
     }
-    let library = match IgnisHost::dlopen(in GTK_LIBRARY.as_bytes(), RTLD_NOW) {
+    let library = match dlopen(in c_name(GTK_LIBRARY), RTLD_NOW) {
         Result::Ok(library) => library,
         Result::Err(_) => 0,
     };
-    let close = match IgnisHost::lookup(RTLD_DEFAULT, in "close".as_bytes()) {
+    let close = match lookup(RTLD_DEFAULT, in c_name("close")) {
         Result::Ok(address) => address,
         Result::Err(_) => 0,
     };
     if library == 0 || close == 0 || !has_gtk(library) {
         if library != 0 {
-            let _ = IgnisHost::dlclose(library);
+            let _ = dlclose(library);
         }
-        let _ = IgnisHost::close(fd);
+        let _ = c_close(fd);
         return present_error(PresentKind::Io, Reason::GtkLibrary, 0);
     }
     // GTK reads descriptor 0 as an unset plane, unlike the kernel.
     let mut plane_fd = fd;
     if fd == 0 {
-        plane_fd = IgnisHost::dup(fd);
-        let _ = IgnisHost::close(fd);
+        plane_fd = dup(fd);
+        let _ = c_close(fd);
     }
     let status = build_picture(
         library,
         Picture { picture, fd: plane_fd, width, height, offset, stride, close },
     );
     if status.kind != Kind::Ok {
-        let _ = IgnisHost::close(plane_fd);
+        let _ = c_close(plane_fd);
     }
-    let _ = IgnisHost::dlclose(library);
+    let _ = dlclose(library);
     status
 }

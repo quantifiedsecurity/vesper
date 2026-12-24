@@ -477,6 +477,7 @@ theorem graph_local_step (search : LocalSearch) (seed : Seeds)
 abbrev productLane : UInt64 := 5
 abbrev localKindMask : UInt64 := 65535
 abbrev dropSlotFlag : UInt64 := 262144
+abbrev ownedParamFlag : UInt64 := 1048576
 abbrev SpillResult := Unit × Body × SessionBuilder
 abbrev SpillAction := Body → SessionBuilder → Ty → UInt64 → SpillResult
 abbrev DropTail := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
@@ -502,7 +503,11 @@ def commitSpill (body : Body) (b : SessionBuilder) (r : NestedLocalRow) (slot : 
     saddr := body.saddr.setIfInBounds slot.toNat (at32 state.addresses r.key) },
     commitRaw b out.2.2)
 
-def dropNeeded (r : NestedLocalRow) (fresh : Bool) := fresh && (r.kind &&& dropSlotFlag != 0)
+def dropNeeded (r : NestedLocalRow) (fresh : Bool) :=
+  (r.kind &&& dropSlotFlag != 0) && (fresh || r.kind &&& ownedParamFlag != 0)
+
+-- The test of the drop slot takes two more steps when the slot flag is set.
+def dropSteps (r : NestedLocalRow) := if r.kind &&& dropSlotFlag != 0 then 4 else 2
 
 def toDrop (tail : DropTail) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool) (out : SpillResult) :=
   tail r.index r.stop r.kind r.size r.treeStart r.treeLength slot r.ptr out.2.2 r.names out.2.1 r.rest
@@ -521,15 +526,19 @@ theorem spill_path (spill : SpillAction) (tail : DropTail) (r : NestedLocalRow)
   cases lane : r.lane != productLane <;>
     cases register : at64 body.sreg slot == 0 <;>
     cases addr : at32 body.saddr slot == invalid <;>
+    cases flag : r.kind &&& (262144 : UInt64) != 0 <;>
+    cases owned : r.kind &&& (1048576 : UInt64) != 0 <;>
     cases fresh <;>
     simp only [productLane] at lane <;>
     simp only [throughSlot,openGraphLocals9,toDrop,spillLocal,appendLocal,needsSpill,
-      productLane,localKindMask,dropNeeded,dropSlotFlag,lane,register,addr,Bool.false_eq_true,ite_true,ite_false] <;> rfl
+      productLane,localKindMask,dropNeeded,dropSlotFlag,ownedParamFlag,flag,owned,lane,register,addr,
+      Bool.and_true,Bool.and_false,Bool.true_and,Bool.false_and,Bool.or_true,Bool.or_false,
+      Bool.true_or,Bool.false_or,Bool.false_eq_true,ite_true,ite_false] <;> rfl
 
 noncomputable def dropFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (out : SpillResult) : Option LocalAnswer :=
-  «$block_Body::graph_locals_36$fuel» k r.index r.stop r.kind r.size r.treeStart r.treeLength slot
-    r.ptr out.2.2 r.names out.2.1 r.rest (dropNeeded r fresh)
+  «$block_Body::graph_locals_51$fuel» (k+2) r.index r.stop r.kind r.size r.treeStart r.treeLength
+    slot fresh r.ptr out.2.2 r.names out.2.1 r.rest
 
 noncomputable def spillFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (body : Body)
     (b : SessionBuilder) : Option SpillResult :=
@@ -566,14 +575,25 @@ theorem spill_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
 
 theorem drop_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (body : Body) (b : SessionBuilder) :
-    «$block_Body::graph_locals_33$fuel» (k+2) r.index r.stop r.kind r.size r.treeStart
-      r.treeLength slot fresh r.ptr b r.names body r.rest =
-        dropFuel k r slot fresh ((),body,b) := by
-  cases fresh <;> rw [«$block_Body::graph_locals_33$fuel»]
-  · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_35$fuel»]
+    «$block_Body::graph_locals_51$fuel» (m := Option) (k+dropSteps r) r.index r.stop r.kind r.size
+      r.treeStart r.treeLength slot fresh r.ptr b r.names body r.rest =
+        «$block_Body::graph_locals_36$fuel» k r.index r.stop r.kind r.size r.treeStart
+          r.treeLength slot r.ptr b r.names body r.rest (dropNeeded r fresh) := by
+  unfold dropSteps dropNeeded
+  cases owned : r.kind &&& dropSlotFlag != 0
+  · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_51$fuel»]
+    rw [show (r.kind &&& (262144 : UInt64) != 0) = false from owned,ite_eq_right Bool.false_ne_true,
+      «$block_Body::graph_locals_35$fuel»]
     rfl
-  · rw [ite_eq_left rfl,«$block_Body::graph_locals_34$fuel»]
-    rfl
+  · rw [ite_eq_left rfl,«$block_Body::graph_locals_51$fuel»]
+    rw [show (r.kind &&& (262144 : UInt64) != 0) = true from owned,ite_eq_left rfl,
+      «$block_Body::graph_locals_33$fuel»]
+    cases fresh
+    · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_53$fuel»,
+        «$block_Body::graph_locals_54$fuel»]
+      rfl
+    · rw [ite_eq_left rfl,«$block_Body::graph_locals_52$fuel»,«$block_Body::graph_locals_54$fuel»]
+      rfl
 
 theorem spill_report (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (body : Body) (b : SessionBuilder) :
@@ -589,9 +609,9 @@ theorem spill_report (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Boo
     | some out =>
       obtain ⟨_,state,next⟩ := out
       simp only [Option.bind_eq_bind,Option.bind_some,Option.map_some]
-      exact drop_test k r slot fresh _ _
+      rfl
   · rw [«$block_Body::graph_locals_32$fuel»]
-    exact drop_test k r slot fresh _ _
+    rfl
 
 theorem graph_local_spill (search : LocalSearch) (seed : Seeds)
     (i stop : UInt64) (more : i < stop) (ptr : Ty) (names : U) (w : Words)
@@ -694,9 +714,19 @@ def finishLocal (body : Body) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool
 
 def finishDepth (r : NestedLocalRow) (fresh : Bool) :=
   if dropNeeded r fresh then
-    if r.kind &&& fieldsSlotFlag != 0 then 3 + treeDepth r.treeLength.toNat + 3
-    else 6
-  else 4
+    if r.kind &&& fieldsSlotFlag != 0 then 3 + treeDepth r.treeLength.toNat + 5
+    else 8
+  else if r.kind &&& dropSlotFlag != 0 then 6 else 4
+
+theorem drop_finish (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (body : Body) (b : SessionBuilder) (rest : Nat)
+    (depth : finishDepth r fresh + 2 = rest + dropSteps r) :
+    dropFuel (k+finishDepth r fresh) r slot fresh ((),body,b) =
+      «$block_Body::graph_locals_36$fuel» (k+rest) r.index r.stop r.kind r.size r.treeStart
+        r.treeLength slot r.ptr b r.names body r.rest (dropNeeded r fresh) := by
+  unfold dropFuel
+  rw [Nat.add_assoc,depth,← Nat.add_assoc]
+  exact drop_test (k+rest) r slot fresh body b
 
 def finishAt (seed : TreeStep) (tail : NextLocal) (k : Nat) :=
   let next := openGraphLocals39 tail
@@ -711,24 +741,32 @@ theorem finish_local (seed : TreeStep) (tail : NextLocal) (k : Nat) (r : NestedL
     dropFuel (k+finishDepth r fresh) r slot fresh ((),body,b) =
       «$block_Body::graph_locals_1$fuel» k (r.index+1) r.stop r.ptr b r.names out r.rest := by
   intro out
-  unfold toDrop finishAt dropFuel
+  unfold toDrop finishAt
   dsimp only
-  unfold out finishLocal finishDepth
+  unfold out finishLocal
   cases drop : dropNeeded r fresh
   · constructor
     · rfl
-    · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_36$fuel»,
+    · rw [drop_finish k r slot fresh body b 4 (by
+          unfold finishDepth dropSteps; rw [drop]
+          cases r.kind &&& dropSlotFlag != 0 <;> rfl),drop,
+        «$block_Body::graph_locals_36$fuel»,
         ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_38$fuel»,
         «$block_Body::graph_locals_39$fuel»,«$block_Body::graph_locals_47$fuel»]
       rfl
   · simp only [ite_true]
+    have flag : (r.kind &&& dropSlotFlag != 0) = true := by
+      simp only [dropNeeded,Bool.and_eq_true] at drop
+      exact drop.1
     cases fields : r.kind &&& fieldsSlotFlag != 0
     · constructor
       · unfold openGraphLocals36
         dsimp only
         rw [fields]
         rfl
-      · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_36$fuel»,ite_eq_left rfl,
+      · rw [ite_eq_right Bool.false_ne_true,drop_finish k r slot fresh body b 6 (by
+            unfold finishDepth dropSteps; rw [drop,fields,flag]; rfl),drop,
+          «$block_Body::graph_locals_36$fuel»,ite_eq_left rfl,
           «$block_Body::graph_locals_37$fuel»]
         dsimp only
         rw [fields,ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_41$fuel»,
@@ -741,7 +779,9 @@ theorem finish_local (seed : TreeStep) (tail : NextLocal) (k : Nat) (r : NestedL
         rw [fields]
         exact (tree_exact seed (openGraphLocals42 (openGraphLocals39 tail)) r
           (registerFields body r slot) b 0 r.treeLength.toNat k (by simp)).1
-      · rw [← Nat.add_assoc,← Nat.add_assoc,«$block_Body::graph_locals_36$fuel»,ite_eq_left rfl,
+      · rw [drop_finish k r slot fresh body b (3+treeDepth r.treeLength.toNat+3) (by
+            unfold finishDepth dropSteps; rw [drop,fields,flag]; simp only [ite_true]),drop,
+          ← Nat.add_assoc,← Nat.add_assoc,«$block_Body::graph_locals_36$fuel»,ite_eq_left rfl,
           «$block_Body::graph_locals_37$fuel»]
         dsimp only
         rw [fields,ite_eq_left rfl,«$block_Body::graph_locals_40$fuel»]

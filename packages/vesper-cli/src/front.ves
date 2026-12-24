@@ -19,6 +19,7 @@ use @vesper/driver::{
     Args,
     Options,
     cmd_build,
+    cmd_check,
     cmd_emit,
     cmd_jit,
     cmd_run,
@@ -45,6 +46,7 @@ use @vesper/driver-front::{
     emit_hir,
     emit_ir_lowered,
     error,
+    fail_code,
     front_stats,
     is_failure,
     open_compile,
@@ -142,7 +144,7 @@ const MAIN_INVALID: Str = "executable main must take no arguments and return an 
 const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
-const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
+const BACKEND_NOT_YET: Str = "this command's backend is not yet supported by vesper";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
 // of @vesper/driver-passes).
@@ -758,24 +760,91 @@ fn stage2_front(
 }
 
 fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
+    // The compiler loader installs width intrinsics and sugar policy metadata
+    // absent from the driver's merged module. Load the whole package afresh.
     let path = value(in o, slot_input());
+    let typed = typer_accepts(in s, in o, in path.as_slice(), code);
+    if typed != 0 {
+        return typed;
+    }
+    if dh_report_checked_package(in s, in path.as_slice()) {
+        0
+    } else {
+        pass_failed(in s, code)
+    }
+}
+
+// Whether the command's backend is the Stage 2 compiler, which expands a
+// push-style generator at the loops that consume it.
+fn builds_natively(in o: Options) -> bool {
+    o.command == cmd_build()
+        || (o.command == cmd_emit()
+            && (is(in o, slot_format(), in FORMAT_OBJECT)
+                || is(in o, slot_format(), in FORMAT_CLIF)))
+}
+
+// The source file the command reads, written as the one module of a scratch
+// package; None when it cannot be. The caller removes it (`package_remove`).
+fn scratch_package_of_input(in o: Options) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    let scratch = scratch_directory();
+    handle Fail[IoError] in {
+        let source = read_path(in input.as_slice());
+        package_new(in scratch.as_slice(), in source.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// The Stage 2 typer's answer for the source file the checker declined with
+// `code`: 0 when it accepts it.
+fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
+    guard let Option::Some(root) = scratch_package_of_input(in o) else {
+        return pass_failed(in s, code);
+    };
+    let typed = typer_accepts(in s, in o, in root.as_slice(), code);
+    package_remove(in root.as_slice());
+    typed
+}
+
+// `run` and `jit` of a source file the typer has to accept: as `jit` of its
+// package, whose evaluator takes the program the Stage 2 compiler lowers.
+fn jit_typed_source(in s: HostSession, in o: Options) -> i64
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    let triple = emit_host_triple();
+    if triple.is_empty() {
+        return error(in "unsupported host target for Stage 2 JIT".as_bytes());
+    }
+    guard let Option::Some(root) = scratch_package_of_input(in o) else {
+        return pass_failed(in s, fail_code());
+    };
+    let entry = value(in o, slot_entry());
+    let (ok, text) = jit_package(
+        in root.as_slice(),
+        in triple.as_slice(),
+        in entry.as_slice(),
+        o.ast_optimize,
+        o.optimize,
+        in o,
+    );
+    package_remove(in root.as_slice());
+    evaluation_result(ok, sink text)
+}
+
+// 0 when the Stage 2 typer accepts the package at `path`; else the exit code
+// after its diagnostics, or after the checker's decline `code` when the
+// compiler cannot answer.
+fn typer_accepts(in s: HostSession, in o: Options, in path: Slice[u8], code: i64) -> i64
+    eff [Ffi[StdFs]] {
     let target = value(in o, slot_target());
     guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
         return pass_failed(in s, code);
     };
-    match stage2_front(
-        in path.as_slice(),
-        in os.as_slice(),
-        in target.as_slice(),
-        dh_has_vsys(in s),
-    ) {
+    match stage2_front(in path, in os.as_slice(), in target.as_slice(), dh_has_vsys(in s)) {
         Stage2Front::Stage2Errors(why) => error(in why.as_slice()),
         Stage2Front::Stage2Declined => pass_failed(in s, code),
-        Stage2Front::Stage2Clean => if dh_report_checked_package(in s, in path.as_slice()) {
-            0
-        } else {
-            pass_failed(in s, code)
-        },
+        Stage2Front::Stage2Clean => 0,
     }
 }
 
@@ -900,6 +969,36 @@ pub fn front_command() -> u64
                         held,
                         inout ui,
                     )
+                },
+                FrontEnd::FrontTyped(source, held) =>
+                    if o.command == cmd_run() || o.command == cmd_jit()
+                {
+                    jit_typed_source(in s, in o)
+                } else {
+                    let typed = typer_accepts_source(in s, in o, fail_code());
+                    if typed != 0 {
+                        typed
+                    } else if o.command == cmd_check() {
+                        let input = value(in o, slot_input());
+                        if dh_report_checked_package(in s, in input.as_slice()) {
+                            0
+                        } else {
+                            pass_failed(in s, fail_code())
+                        }
+                    } else if stage2_wasm || has(in o, slot_codegen()) || !builds_natively(in o) {
+                        // These lower a generator into a frame, which cannot
+                        // hold what it borrows.
+                        error(in BACKEND_NOT_YET.as_bytes())
+                    } else {
+                        checked_command(
+                            inout s,
+                            in o,
+                            in source.as_slice(),
+                            in stats.proofs.as_slice(),
+                            held,
+                            inout ui,
+                        )
+                    }
                 },
             };
             dh_close(in s);

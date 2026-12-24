@@ -77,8 +77,9 @@ abbrev missingDepth : Nat := 7
 
 theorem finish_missing (s : Ssa) (f : Func) (sentinel dest old : UInt32)
     (start stop scratch : UInt64) (same : Bool) :
-    ∃ q, ∀ k ≥ q, «$block_Ssa::finish_predecessors_lookup_3$fuel» (m := Option)
-      k start old same false scratch stop dest f s sentinel = some (missingLookup s f sentinel dest start) := by
+    ∃ q, ∀ k ≥ q, «$block_Ssa::finish_predecessors_lookup_41$fuel» (m := Option)
+      k start (toPhi ⟨old,same,false⟩) scratch stop dest f s sentinel =
+      some (missingLookup s f sentinel dest start) := by
   let g := insertDest f dest
   let z := missingValue f sentinel dest
   obtain ⟨p,zero⟩ := emit_zero g («Func::value_type» g sentinel) dest
@@ -91,18 +92,18 @@ theorem finish_missing (s : Ssa) (f : Func) (sentinel dest old : UInt32)
   cases test : !«Func::is_inserted» f dest <;>
     cases mark : scratch != 0 <;>
     simp only [test,Bool.false_eq_true,ite_false,ite_true] at made <;>
-    simp only [«$block_Ssa::finish_predecessors_lookup_3$fuel»,
-      «$block_Ssa::finish_predecessors_lookup_14$fuel»,
-      «$block_Ssa::finish_predecessors_lookup_15$fuel»,
-      «$block_Ssa::finish_predecessors_lookup_16$fuel»,
+    simp only [«$block_Ssa::finish_predecessors_lookup_41$fuel»,
+      «$block_Ssa::finish_predecessors_lookup_43$fuel»,
+      «$block_Ssa::finish_predecessors_lookup_44$fuel»,
+      «$block_Ssa::finish_predecessors_lookup_45$fuel»,
       «$block_Ssa::finish_predecessors_lookup_17$fuel»,
       «$block_Ssa::finish_predecessors_lookup_20$fuel»,
       «$block_Ssa::finish_predecessors_lookup_21$fuel»,
-      «$block_Ssa::finish_predecessors_lookup_22$fuel»,
+      «$block_Ssa::finish_predecessors_lookup_47$fuel»,
       «$block_Ssa::finish_predecessors_lookup_19$fuel»,
-      mark,test,Bool.not_false,Bool.false_eq_true,ite_false,ite_true,made,Option.bind_eq_bind,Option.bind_some] <;>
+      toPhi,mark,test,Bool.not_false,Bool.false_eq_true,ite_false,ite_true,made,Option.bind_eq_bind,Option.bind_some] <;>
     simp only [missingLookup,z,missingValue,insertDest,test,Bool.false_eq_true,ite_false,ite_true] at finish ⊢ <;>
-    exact finish m (by omega)
+    exact finish _ (by omega)
 
 theorem tally_self (s : Ssa) (f : Func) (sentinel : UInt32) (start i stop : UInt64)
     (a : PredTally) (n : Nat) (left : stop.toNat - i.toNat = n)

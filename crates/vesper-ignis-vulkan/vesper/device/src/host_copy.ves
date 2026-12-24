@@ -3,7 +3,19 @@
 
 use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format, copy_texel_bytes, vk_format};
 use @vesper/ignis-vulkan::translate::{IMAGE_GENERAL, IMAGE_UNDEFINED};
-use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, put_bytes, release};
+use self::cmem::{
+    Block,
+    addr,
+    block_new,
+    c_name,
+    flush,
+    get64,
+    pull,
+    put32,
+    put64,
+    put_bytes,
+    release,
+};
 use self::device::{Device, FLAG_HOST_IMAGE_COPY, has_flag};
 use self::error::{
     Call,
@@ -40,6 +52,13 @@ use self::objects::{
     texture_set_layout,
     texture_usage,
 };
+use self::sys::ignis_vk::{
+    load_vkCopyImageToMemoryEXT,
+    load_vkCopyMemoryToImageEXT,
+    load_vkTransitionImageLayoutEXT,
+    vkGetPhysicalDeviceFormatProperties2,
+};
+use self::sys::libc::bcopy;
 
 const TRANSITION_COMMAND: Str = "vkTransitionImageLayoutEXT";
 const UPLOAD_COMMAND: Str = "vkCopyMemoryToImageEXT";
@@ -57,7 +76,7 @@ fn require_support(in d: Device)
     put64(inout s, Header::PNext, addr(in s, extended));
     put32(inout s, extended, St::FormatProperties3);
     flush(in s);
-    IgnisVk::vkGetPhysicalDeviceFormatProperties2(d.physical, format, s.base);
+    vkGetPhysicalDeviceFormatProperties2(d.physical, format, s.base);
     pull(inout s);
     let features = get64(in s, extended + FormatProperties3::OptimalTilingFeatures);
     release(in s);
@@ -81,12 +100,12 @@ fn matches_extent(width: u32, height: u32, bytes: u64) -> bool {
 
 fn transition_to_general(in d: Device, image: u64)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let transition = match IgnisVk::load_vkTransitionImageLayoutEXT(
+    let transition = match load_vkTransitionImageLayoutEXT(
         d.device,
-        in TRANSITION_COMMAND.as_bytes(),
+        in c_name(TRANSITION_COMMAND),
     ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::TransitionImageLayout, 0),
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::TransitionImageLayout, 0),
     };
     let range: u64 = HostImageLayoutTransitionInfo::SubresourceRange;
     let mut s = block_new(HostImageLayoutTransitionInfo::Bytes);
@@ -98,7 +117,7 @@ fn transition_to_general(in d: Device, image: u64)
     put32(inout s, range + ImageSubresourceRange::LevelCount, 1);
     put32(inout s, range + ImageSubresourceRange::LayerCount, 1);
     flush(in s);
-    let rc = IgnisVk::vkTransitionImageLayoutEXT(transition, d.device, 1, s.base);
+    let rc = transition.call(d.device, 1, s.base);
     release(in s);
     check(rc, Call::TransitionImageLayout);
 }
@@ -133,9 +152,9 @@ fn texel_offset() -> u64 eff [Fail[ArithOverflow]] {
 fn write_texels(in d: Device, image: u64, width: u32, height: u32, in pixels: Slice[u8])
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     transition_to_general(in d, image);
-    let copy = match IgnisVk::load_vkCopyMemoryToImageEXT(d.device, in UPLOAD_COMMAND.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::CopyMemoryToImage, 0),
+    let copy = match load_vkCopyMemoryToImageEXT(d.device, in c_name(UPLOAD_COMMAND)) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::CopyMemoryToImage, 0),
     };
     let mut s = copy_block(
         St::CopyMemoryToImageInfo,
@@ -147,7 +166,7 @@ fn write_texels(in d: Device, image: u64, width: u32, height: u32, in pixels: Sl
     );
     put_bytes(inout s, texel_offset(), in pixels);
     flush(in s);
-    let rc = IgnisVk::vkCopyMemoryToImageEXT(copy, d.device, s.base);
+    let rc = copy.call(d.device, s.base);
     release(in s);
     check(rc, Call::CopyMemoryToImage);
 }
@@ -211,12 +230,9 @@ fn readable(in t: GpuTexture) -> bool {
 
 fn read_texels(in d: Device, image: u64, width: u32, height: u32, inout pixels: Slice[u8])
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let copy = match IgnisVk::load_vkCopyImageToMemoryEXT(
-        d.device,
-        in DOWNLOAD_COMMAND.as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::CopyImageToMemory, 0),
+    let copy = match load_vkCopyImageToMemoryEXT(d.device, in c_name(DOWNLOAD_COMMAND)) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::CopyImageToMemory, 0),
     };
     let s = copy_block(
         St::CopyImageToMemoryInfo,
@@ -227,9 +243,9 @@ fn read_texels(in d: Device, image: u64, width: u32, height: u32, inout pixels: 
         pixels.len(),
     );
     flush(in s);
-    let rc = IgnisVk::vkCopyImageToMemoryEXT(copy, d.device, s.base);
+    let rc = copy.call(d.device, s.base);
     if rc >= 0 {
-        LibC::bcopy(addr(in s, texel_offset()), inout pixels);
+        bcopy(addr(in s, texel_offset()), inout pixels);
     }
     release(in s);
     check(rc, Call::CopyImageToMemory);

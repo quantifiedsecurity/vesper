@@ -1,7 +1,53 @@
 // Window-system integration on Linux LP64. The reusable command and
 // compute objects belong to @vesper/gpu-compute.
+use @vesper/gpu-compute::runtime::{bcopy, calloc, dlclose, dlopen, free, memcpy, usleep};
+use @vesper/ffi::{CStr, c_str};
 use @vesper/gpu-compute::runtime::{Dev, RTLD_NOW, wait_idle};
+use self::sys::display::{
+    load_xcb,
+    x_close_display,
+    x_create_simple_window,
+    x_default_root_window,
+    x_destroy_image,
+    x_destroy_window,
+    x_get_image,
+    x_get_pixel,
+    x_map_window,
+    x_open_display,
+    x_sync,
+};
+use self::sys::wsi::{
+    vkAcquireNextImageKHR,
+    vkCmdBlitImage,
+    vkCmdCopyBufferToImage,
+    vkCmdCopyImageToBuffer,
+    vkCmdPipelineBarrier,
+    vkCreateFence,
+    vkCreateSwapchainKHR,
+    vkCreateWaylandSurfaceKHR,
+    vkCreateXcbSurfaceKHR,
+    vkCreateXlibSurfaceKHR,
+    vkDestroyFence,
+    vkDestroySurfaceKHR,
+    vkDestroySwapchainKHR,
+    vkGetPhysicalDeviceFormatProperties,
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
+    vkGetPhysicalDeviceSurfaceFormatsKHR,
+    vkGetPhysicalDeviceSurfaceSupportKHR,
+    vkGetSwapchainImagesKHR,
+    vkQueuePresentKHR,
+    vkResetFences,
+    vkWaitForFences,
+};
 use super::wayland::{Viewport, connect};
+
+// `name` as a C string. No entry point or library name holds a NUL.
+pub fn c_name(name: Str) -> CStr {
+    match c_str(in name.as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => loop {},
+    }
+}
 
 pub const EDGE: u32 = 64;
 pub const PIXEL_BYTES: u64 = 4;
@@ -166,24 +212,23 @@ pub fn params(stype: u32) -> ChunkSeq[u8] {
 pub fn read32(base: u64, at: u64) -> u32 eff [Ffi[LibC]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(PIXEL_BYTES, 0);
-    LibC::bcopy(base +% at, inout bytes.as_slice_mut());
+    bcopy(base +% at, inout bytes.as_slice_mut());
     bytes.try_read_u32_le(0).unwrap_or(0)
 }
 
 pub fn read64(base: u64, at: u64) -> u64 eff [Ffi[LibC]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(STRIDE, 0);
-    LibC::bcopy(base +% at, inout bytes.as_slice_mut());
+    bcopy(base +% at, inout bytes.as_slice_mut());
     bytes.try_read_u64_le(0).unwrap_or(0)
 }
 
 fn formats(in d: Dev, in w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     let count = w.base +% OUTPUT;
     let formats = w.base +% LIST;
-    if Wsi::vkGetPhysicalDeviceSurfaceFormatsKHR(d.physical, w.surface, count, 0) != SUCCESS
+    if vkGetPhysicalDeviceSurfaceFormatsKHR(d.physical, w.surface, count, 0) != SUCCESS
         || read32(count, 0) > MAX_ENTRIES
-        || Wsi::vkGetPhysicalDeviceSurfaceFormatsKHR(d.physical, w.surface, count, formats)
-            != SUCCESS
+        || vkGetPhysicalDeviceSurfaceFormatsKHR(d.physical, w.surface, count, formats) != SUCCESS
     {
         return false;
     }
@@ -214,16 +259,11 @@ fn fits_extent(base: u64, width: u32, height: u32) -> bool eff [Ffi[LibC]] {
 fn make_chain(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
     let p = w.base;
     let result = p +% OUTPUT;
-    if Wsi::vkGetPhysicalDeviceSurfaceSupportKHR(
-        d.physical,
-        wrapping_u32(d.family),
-        w.surface,
-        result,
-    )
+    if vkGetPhysicalDeviceSurfaceSupportKHR(d.physical, wrapping_u32(d.family), w.surface, result)
         != SUCCESS
         || read32(result, 0) == 0
         || !formats(in d, in w)
-        || Wsi::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, w.surface, p) != SUCCESS
+        || vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, w.surface, p) != SUCCESS
     {
         return false;
     }
@@ -251,8 +291,8 @@ fn make_chain(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[Wsi],
     info.try_write_u32_le(Chain::Alpha, OPAQUE);
     info.try_write_u32_le(Chain::Mode, FIFO);
     info.try_write_u32_le(Chain::Clipped, 1);
-    LibC::memcpy(p, in info.as_slice());
-    if Wsi::vkCreateSwapchainKHR(d.device, p, 0, result) != SUCCESS {
+    memcpy(p, in info.as_slice());
+    if vkCreateSwapchainKHR(d.device, p, 0, result) != SUCCESS {
         return false;
     }
     w.chain = read64(result, 0);
@@ -262,49 +302,39 @@ fn make_chain(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[Wsi],
 // Xlib owns the connection for the lifetime of the display. Never
 // disconnect the borrowed XCB handle or take over its event queue.
 fn xcb_connection(display: u64) -> u64 eff [Ffi[Vk], Ffi[Display]] {
-    let bridge = match Vk::dlopen(in XCB_BRIDGE.as_bytes(), RTLD_NOW) {
+    let bridge = match dlopen(in c_name(XCB_BRIDGE), RTLD_NOW) {
         Result::Ok(lib) => lib,
         Result::Err(_) => return 0,
     };
     if bridge == 0 {
         return 0;
     }
-    let connection = match Display::load_xcb(bridge, in XCB_CONNECTION.as_bytes()) {
-        Result::Ok(get) => Display::XcbConnection(get, display),
-        Result::Err(_) => 0,
+    let connection = match load_xcb(bridge, in c_name(XCB_CONNECTION)) {
+        Result::Ok(Option::Some(get)) => get.call(display),
+        _ => 0,
     };
-    Vk::dlclose(bridge);
+    dlclose(bridge);
     connection
 }
 
 pub fn acquire(in d: Dev, inout w: Window, graphics: bool, xcb: bool) -> bool
     eff [Ffi[Wsi], Ffi[LibC], Ffi[Display], Ffi[Vk]] {
-    w.base = LibC::calloc(TOTAL, 1);
+    w.base = calloc(TOTAL, 1);
     if w.base == 0 {
         return false;
     }
-    w.display = Display::XOpenDisplay(0);
+    w.display = x_open_display(0);
     if w.display == 0 {
         return false;
     }
     let display = w.display;
-    let root = Display::XDefaultRootWindow(display);
-    w.window = Display::XCreateSimpleWindow(
-        display,
-        root,
-        0,
-        0,
-        EDGE,
-        EDGE,
-        0,
-        0,
-        WINDOW_BACKGROUND,
-    );
+    let root = x_default_root_window(display);
+    w.window = x_create_simple_window(display, root, 0, 0, EDGE, EDGE, 0, 0, WINDOW_BACKGROUND);
     if w.window == 0 {
         return false;
     }
-    let _ = Display::XMapWindow(display, w.window);
-    let _ = Display::XSync(display, 0);
+    let _ = x_map_window(display, w.window);
+    let _ = x_sync(display, 0);
     let mut create = params(if xcb { XCB_SURFACE } else { XLIB_SURFACE });
     if xcb {
         let connection = xcb_connection(display);
@@ -318,11 +348,11 @@ pub fn acquire(in d: Dev, inout w: Window, graphics: bool, xcb: bool) -> bool
         create.try_write_u64_le(Surface::DisplayPointer, display);
         create.try_write_u64_le(Surface::Window, w.window);
     }
-    LibC::memcpy(w.base, in create.as_slice());
+    memcpy(w.base, in create.as_slice());
     let result = if xcb {
-        Wsi::vkCreateXcbSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT)
+        vkCreateXcbSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT)
     } else {
-        Wsi::vkCreateXlibSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT)
+        vkCreateXlibSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT)
     };
     if result != SUCCESS {
         return false;
@@ -338,15 +368,15 @@ pub fn acquire_wayland(
     height: u32,
 ) -> bool eff [Ffi[Vk], Ffi[Wayland], Ffi[Wsi], Ffi[LibC]] {
     // The constructor requires one null new_id argument in zeroed memory.
-    w.base = LibC::calloc(TOTAL, 1);
+    w.base = calloc(TOTAL, 1);
     if w.base == 0 || !connect(inout view, w.base) {
         return false;
     }
     let mut create = params(WAYLAND_SURFACE);
     create.try_write_u64_le(Surface::DisplayPointer, view.display);
     create.try_write_u64_le(Surface::Window, view.surface);
-    LibC::memcpy(w.base, in create.as_slice());
-    if Wsi::vkCreateWaylandSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT) != SUCCESS {
+    memcpy(w.base, in create.as_slice());
+    if vkCreateWaylandSurfaceKHR(d.instance, w.base, 0, w.base +% OUTPUT) != SUCCESS {
         return false;
     }
     w.width = width;
@@ -362,14 +392,14 @@ fn acquire_surface(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[
         return false;
     }
     let fence = params(FENCE);
-    LibC::memcpy(p, in fence.as_slice());
-    if Wsi::vkCreateFence(d.device, p, 0, result) != SUCCESS {
+    memcpy(p, in fence.as_slice());
+    if vkCreateFence(d.device, p, 0, result) != SUCCESS {
         return false;
     }
     w.fence = read64(result, 0);
     // Validation records the acquisition only of an image the application has
     // asked about, so ask before the first one.
-    if Wsi::vkGetSwapchainImagesKHR(d.device, w.chain, result, 0) != SUCCESS {
+    if vkGetSwapchainImagesKHR(d.device, w.chain, result, 0) != SUCCESS {
         return false;
     }
     next_image(in d, inout w)
@@ -383,22 +413,22 @@ pub fn next_image(in d: Dev, inout w.{image, index, base, chain, fence}: Window)
     let result = p +% OUTPUT;
     let mut args = params(0);
     args.try_write_u64_le(0, w.fence);
-    LibC::memcpy(result, in args.as_slice());
-    if Wsi::vkResetFences(d.device, 1, result) != SUCCESS {
+    memcpy(result, in args.as_slice());
+    if vkResetFences(d.device, 1, result) != SUCCESS {
         return false;
     }
-    let rc = Wsi::vkAcquireNextImageKHR(d.device, w.chain, TIMEOUT_NS, 0, w.fence, p);
+    let rc = vkAcquireNextImageKHR(d.device, w.chain, TIMEOUT_NS, 0, w.fence, p);
     if rc != SUCCESS && rc != SUBOPTIMAL {
         return false;
     }
     w.index = read32(p, 0);
-    if Wsi::vkWaitForFences(d.device, 1, result, 1, TIMEOUT_NS) != SUCCESS {
+    if vkWaitForFences(d.device, 1, result, 1, TIMEOUT_NS) != SUCCESS {
         return false;
     }
     let images = p +% LIST;
-    if Wsi::vkGetSwapchainImagesKHR(d.device, w.chain, result, 0) != SUCCESS
+    if vkGetSwapchainImagesKHR(d.device, w.chain, result, 0) != SUCCESS
         || read32(result, 0) > MAX_ENTRIES
-        || Wsi::vkGetSwapchainImagesKHR(d.device, w.chain, result, images) != SUCCESS
+        || vkGetSwapchainImagesKHR(d.device, w.chain, result, images) != SUCCESS
         || w.index >= read32(result, 0)
     {
         return false;
@@ -436,11 +466,11 @@ pub fn transfer(in w: Window, cmd: u64, buffer: u64) eff [Ffi[LibC], Ffi[Wsi]] {
     info.try_write_u32_le(MEMORY, MEMORY_BARRIER);
     info.try_write_u32_le(MEMORY +% Barrier::Source, SHADER_WRITE);
     info.try_write_u32_le(MEMORY +% Barrier::Destination, TRANSFER_READ);
-    LibC::memcpy(w.base, in info.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, COMPUTE, TRANSFER, 0, 1, w.base +% MEMORY, 0, 0, 1, w.base);
+    memcpy(w.base, in info.as_slice());
+    vkCmdPipelineBarrier(cmd, COMPUTE, TRANSFER, 0, 1, w.base +% MEMORY, 0, 0, 1, w.base);
     let region = copy_region(COLOR, 0, EDGE, EDGE);
-    LibC::memcpy(w.base, in region.as_slice());
-    Wsi::vkCmdCopyBufferToImage(cmd, buffer, w.image, TRANSFER_LAYOUT, 1, w.base);
+    memcpy(w.base, in region.as_slice());
+    vkCmdCopyBufferToImage(cmd, buffer, w.image, TRANSFER_LAYOUT, 1, w.base);
     finish_transfer(in w, cmd);
 }
 
@@ -450,8 +480,8 @@ fn finish_transfer(in w: Window, cmd: u64) eff [Ffi[LibC], Ffi[Wsi]] {
     info.try_write_u32_le(Barrier::Destination, 0);
     info.try_write_u32_le(Barrier::Old, TRANSFER_LAYOUT);
     info.try_write_u32_le(Barrier::New, DISPLAY_LAYOUT);
-    LibC::memcpy(w.base, in info.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, w.base);
+    memcpy(w.base, in info.as_slice());
+    vkCmdPipelineBarrier(cmd, TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, w.base);
 }
 
 const BLIT_SOURCE: u32 = 0x400;
@@ -470,11 +500,11 @@ enum Blit: _ {
 }
 
 pub fn supports_blit(in d: Dev, in w: Window, source: u32) -> bool eff [Ffi[LibC], Ffi[Wsi]] {
-    Wsi::vkGetPhysicalDeviceFormatProperties(d.physical, source, w.base);
+    vkGetPhysicalDeviceFormatProperties(d.physical, source, w.base);
     if (read32(w.base, OPTIMAL_FEATURES) & BLIT_SOURCE) == 0 {
         return false;
     }
-    Wsi::vkGetPhysicalDeviceFormatProperties(d.physical, BGRA8_UNORM, w.base);
+    vkGetPhysicalDeviceFormatProperties(d.physical, BGRA8_UNORM, w.base);
     (read32(w.base, OPTIMAL_FEATURES) & BLIT_DESTINATION) != 0
 }
 
@@ -493,13 +523,13 @@ pub fn blit(in w: Window, cmd: u64, source: u64, width: u32, height: u32)
     let mut info = barrier(w.image, COLOR);
     info.try_write_u32_le(Barrier::Destination, TRANSFER_WRITE);
     info.try_write_u32_le(Barrier::New, TRANSFER_LAYOUT);
-    LibC::memcpy(w.base, in info.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, TOP, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
+    memcpy(w.base, in info.as_slice());
+    vkCmdPipelineBarrier(cmd, TOP, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
     let mut region = params(0);
     extent(inout region, 0, width, height);
     extent(inout region, Blit::Destination, w.width, w.height);
-    LibC::memcpy(w.base, in region.as_slice());
-    Wsi::vkCmdBlitImage(cmd, source, SOURCE_LAYOUT, w.image, TRANSFER_LAYOUT, 1, w.base, NEAREST);
+    memcpy(w.base, in region.as_slice());
+    vkCmdBlitImage(cmd, source, SOURCE_LAYOUT, w.image, TRANSFER_LAYOUT, 1, w.base, NEAREST);
     finish_transfer(in w, cmd);
 }
 
@@ -510,31 +540,31 @@ pub fn readback(in w: Window, cmd: u64, buffer: u64, depth: u64, bytes: u64)
     color.try_write_u32_le(Barrier::Destination, TRANSFER_READ);
     color.try_write_u32_le(Barrier::Old, COLOR_LAYOUT);
     color.try_write_u32_le(Barrier::New, SOURCE_LAYOUT);
-    LibC::memcpy(w.base, in color.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, COLOR_OUTPUT, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
+    memcpy(w.base, in color.as_slice());
+    vkCmdPipelineBarrier(cmd, COLOR_OUTPUT, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
     let region = copy_region(COLOR, 0, EDGE, EDGE);
-    LibC::memcpy(w.base, in region.as_slice());
-    Wsi::vkCmdCopyImageToBuffer(cmd, w.image, SOURCE_LAYOUT, buffer, 1, w.base);
+    memcpy(w.base, in region.as_slice());
+    vkCmdCopyImageToBuffer(cmd, w.image, SOURCE_LAYOUT, buffer, 1, w.base);
     color.try_write_u32_le(Barrier::Source, TRANSFER_READ);
     color.try_write_u32_le(Barrier::Destination, 0);
     color.try_write_u32_le(Barrier::Old, SOURCE_LAYOUT);
     color.try_write_u32_le(Barrier::New, DISPLAY_LAYOUT);
-    LibC::memcpy(w.base, in color.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, w.base);
+    memcpy(w.base, in color.as_slice());
+    vkCmdPipelineBarrier(cmd, TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, w.base);
     if depth != 0 {
         let mut planes = barrier(depth, DEPTH | STENCIL);
         planes.try_write_u32_le(Barrier::Source, DEPTH_WRITE);
         planes.try_write_u32_le(Barrier::Destination, TRANSFER_READ);
         planes.try_write_u32_le(Barrier::Old, DEPTH_LAYOUT);
         planes.try_write_u32_le(Barrier::New, SOURCE_LAYOUT);
-        LibC::memcpy(w.base, in planes.as_slice());
-        Wsi::vkCmdPipelineBarrier(cmd, EARLY_AND_LATE_TESTS, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
+        memcpy(w.base, in planes.as_slice());
+        vkCmdPipelineBarrier(cmd, EARLY_AND_LATE_TESTS, TRANSFER, 0, 0, 0, 0, 0, 1, w.base);
         let z = copy_region(DEPTH, bytes, EDGE, EDGE);
-        LibC::memcpy(w.base, in z.as_slice());
-        Wsi::vkCmdCopyImageToBuffer(cmd, depth, SOURCE_LAYOUT, buffer, 1, w.base);
+        memcpy(w.base, in z.as_slice());
+        vkCmdCopyImageToBuffer(cmd, depth, SOURCE_LAYOUT, buffer, 1, w.base);
         let s = copy_region(STENCIL, bytes +% bytes, EDGE, EDGE);
-        LibC::memcpy(w.base, in s.as_slice());
-        Wsi::vkCmdCopyImageToBuffer(cmd, depth, SOURCE_LAYOUT, buffer, 1, w.base);
+        memcpy(w.base, in s.as_slice());
+        vkCmdCopyImageToBuffer(cmd, depth, SOURCE_LAYOUT, buffer, 1, w.base);
     }
 }
 
@@ -546,8 +576,8 @@ pub fn begin_storage(base: u64, image: u64, cmd: u64) eff [Ffi[LibC], Ffi[Wsi]] 
     let mut info = barrier(image, COLOR);
     info.try_write_u32_le(Barrier::Destination, SHADER_WRITE);
     info.try_write_u32_le(Barrier::New, GENERAL_LAYOUT);
-    LibC::memcpy(base, in info.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, TOP, COMPUTE, 0, 0, 0, 0, 0, 1, base);
+    memcpy(base, in info.as_slice());
+    vkCmdPipelineBarrier(cmd, TOP, COMPUTE, 0, 0, 0, 0, 0, 1, base);
 }
 
 pub fn copy_storage(base: u64, image: u64, cmd: u64, buffer: u64, width: u32, height: u32)
@@ -557,11 +587,11 @@ pub fn copy_storage(base: u64, image: u64, cmd: u64, buffer: u64, width: u32, he
     info.try_write_u32_le(Barrier::Destination, TRANSFER_READ);
     info.try_write_u32_le(Barrier::Old, GENERAL_LAYOUT);
     info.try_write_u32_le(Barrier::New, SOURCE_LAYOUT);
-    LibC::memcpy(base, in info.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, COMPUTE, TRANSFER, 0, 0, 0, 0, 0, 1, base);
+    memcpy(base, in info.as_slice());
+    vkCmdPipelineBarrier(cmd, COMPUTE, TRANSFER, 0, 0, 0, 0, 0, 1, base);
     let region = copy_region(COLOR, 0, width, height);
-    LibC::memcpy(base, in region.as_slice());
-    Wsi::vkCmdCopyImageToBuffer(cmd, image, SOURCE_LAYOUT, buffer, 1, base);
+    memcpy(base, in region.as_slice());
+    vkCmdCopyImageToBuffer(cmd, image, SOURCE_LAYOUT, buffer, 1, base);
 }
 
 // Transfer ownership after the final readback. These single-use images
@@ -579,8 +609,8 @@ pub fn release_plane(base: u64, image: u64, cmd: u64, family: u32, foreign: bool
     info.try_write_u32_le(Barrier::New, GENERAL_LAYOUT);
     info.try_write_u32_le(Barrier::From, family);
     info.try_write_u32_le(Barrier::To, target);
-    LibC::memcpy(base, in info.as_slice());
-    Wsi::vkCmdPipelineBarrier(cmd, COMPUTE | TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, base);
+    memcpy(base, in info.as_slice());
+    vkCmdPipelineBarrier(cmd, COMPUTE | TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, base);
 }
 
 pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC]] {
@@ -594,12 +624,12 @@ pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC]] 
     info.try_write_u32_le(Show::Count, 1);
     info.try_write_u64_le(Show::Chains, chain);
     info.try_write_u64_le(Show::Indices, index);
-    LibC::memcpy(w.base, in info.as_slice());
+    memcpy(w.base, in info.as_slice());
     let mut args = params(0);
     args.try_write_u64_le(0, w.chain);
     args.try_write_u32_le(LIST -% OUTPUT, w.index);
-    LibC::memcpy(chain, in args.as_slice());
-    let rc = Wsi::vkQueuePresentKHR(d.queue, w.base);
+    memcpy(chain, in args.as_slice());
+    let rc = vkQueuePresentKHR(d.queue, w.base);
     rc == SUCCESS || rc == SUBOPTIMAL
 }
 
@@ -609,25 +639,16 @@ pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC]] 
 fn visible(in w: Window) -> bool eff [Ffi[Display], Ffi[LibC]] {
     for _poll in 0..MAX_READBACK_POLLS {
         let center = wrapping_i32(wrapping_i64(widen_u64(EDGE) >> 1));
-        let sample = Display::XGetImage(
-            w.display,
-            w.window,
-            center,
-            center,
-            1,
-            1,
-            ALL_PLANES,
-            Z_PIXMAP,
-        );
+        let sample = x_get_image(w.display, w.window, center, center, 1, 1, ALL_PLANES, Z_PIXMAP);
         if sample == 0 {
             return false;
         }
-        let color = Display::XGetPixel(sample, 0, 0);
-        let _ = Display::XDestroyImage(sample);
+        let color = x_get_pixel(sample, 0, 0);
+        let _ = x_destroy_image(sample);
         if color != WINDOW_BACKGROUND {
             return true;
         }
-        let _ = LibC::usleep(READBACK_RETRY_US);
+        let _ = usleep(READBACK_RETRY_US);
     }
     false
 }
@@ -638,11 +659,11 @@ pub fn matches(in w: Window, in pam: Slice[u8], in pixels: Slice[u8]) -> bool
     if pam.len() != header.len() +% pixels.len() || !pam[0..header.len()].eq(in header) {
         return false;
     }
-    let _ = Display::XSync(w.display, 0);
+    let _ = x_sync(w.display, 0);
     if !visible(in w) {
         return false;
     }
-    let image = Display::XGetImage(w.display, w.window, 0, 0, EDGE, EDGE, ALL_PLANES, Z_PIXMAP);
+    let image = x_get_image(w.display, w.window, 0, 0, EDGE, EDGE, ALL_PLANES, Z_PIXMAP);
     if image == 0 {
         return false;
     }
@@ -655,7 +676,7 @@ pub fn matches(in w: Window, in pam: Slice[u8], in pixels: Slice[u8]) -> bool
             let g = widen_u64(pam.try_get(offset +% 1).unwrap_or(0));
             let b = widen_u64(pam.try_get(offset +% 2).unwrap_or(0));
             let rgb = wrapping_shl_u64(r, RED_SHIFT) | wrapping_shl_u64(g, GREEN_SHIFT) | b;
-            let shown = Display::XGetPixel(
+            let shown = x_get_pixel(
                 image,
                 wrapping_i32(wrapping_i64(x)),
                 wrapping_i32(wrapping_i64(y)),
@@ -668,7 +689,7 @@ pub fn matches(in w: Window, in pam: Slice[u8], in pixels: Slice[u8]) -> bool
             at = at +% PIXEL_BYTES;
         }
     }
-    let _ = Display::XDestroyImage(image);
+    let _ = x_destroy_image(image);
     ok
 }
 
@@ -690,7 +711,7 @@ fn check_scene(image: u64, in rgba: Slice[u8], width: u64, height: u64) -> bool 
             let g = widen_u64(rgba.try_get(at +% 1).unwrap_or(0));
             let b = widen_u64(rgba.try_get(at +% 2).unwrap_or(0));
             let rgb = wrapping_shl_u64(r, RED_SHIFT) | wrapping_shl_u64(g, GREEN_SHIFT) | b;
-            let shown = Display::XGetPixel(
+            let shown = x_get_pixel(
                 image,
                 wrapping_i32(wrapping_i64(x)),
                 wrapping_i32(wrapping_i64(y)),
@@ -710,39 +731,39 @@ pub fn scene_matches(in w: Window, in rgba: Slice[u8], width: u64, height: u64) 
     if rgba.len() != width *% height *% PIXEL_BYTES {
         return false;
     }
-    let _ = Display::XSync(w.display, 0);
+    let _ = x_sync(w.display, 0);
     for _poll in 0..MAX_READBACK_POLLS {
-        let image = Display::XGetImage(w.display, w.window, 0, 0, EDGE, EDGE, ALL_PLANES, Z_PIXMAP);
+        let image = x_get_image(w.display, w.window, 0, 0, EDGE, EDGE, ALL_PLANES, Z_PIXMAP);
         if image == 0 {
             return false;
         }
         let ok = check_scene(image, in rgba, width, height);
-        let _ = Display::XDestroyImage(image);
+        let _ = x_destroy_image(image);
         if ok {
             return true;
         }
         // Presentation is asynchronous. Give the compositor time to publish
         // the frame before spending another round trip on the previous one.
-        let _ = LibC::usleep(READBACK_RETRY_US);
+        let _ = usleep(READBACK_RETRY_US);
     }
     false
 }
 
 pub fn release(in d: Dev, in w: Window) eff [Ffi[Display], Ffi[Wsi], Ffi[LibC]] {
     if w.fence != 0 {
-        Wsi::vkDestroyFence(d.device, w.fence, 0);
+        vkDestroyFence(d.device, w.fence, 0);
     }
     if w.chain != 0 {
-        Wsi::vkDestroySwapchainKHR(d.device, w.chain, 0);
+        vkDestroySwapchainKHR(d.device, w.chain, 0);
     }
     if w.surface != 0 {
-        Wsi::vkDestroySurfaceKHR(d.instance, w.surface, 0);
+        vkDestroySurfaceKHR(d.instance, w.surface, 0);
     }
     if w.window != 0 {
-        let _ = Display::XDestroyWindow(w.display, w.window);
+        let _ = x_destroy_window(w.display, w.window);
     }
     if w.display != 0 {
-        let _ = Display::XCloseDisplay(w.display);
+        let _ = x_close_display(w.display);
     }
-    LibC::free(w.base);
+    free(w.base);
 }

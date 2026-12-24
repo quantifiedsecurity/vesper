@@ -89,6 +89,7 @@ use @vesper/ffi-lowering::{
 };
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW, LINK_INTO, LINK_RAW};
 use self::buffers::{W, check_buffers, w_new};
 use self::callbacks::{callbacks_supported, scalar_call};
 use self::generated::{append_generated, append_open_type, buffer_names};
@@ -2137,6 +2138,9 @@ test {
     const WORKER_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn run(nocapture entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; }";
     const ATOMIC_ABI: Str = "sys library Atomic ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"atomic\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { fn load(addr: u64, order: i32) -> ForeignVal[u32]; }";
 
+    // What `worker_reason` answers for a refusal, which is no decline code.
+    const WORKER_REFUSED: u64 = DECLINE_BUFFER_TYPES + 1;
+
     fn worker_reason(in source: Str, in descriptor: Str) -> u64 {
         let mut text = ChunkSeq::new[u8]();
         text.extend(in descriptor.as_bytes());
@@ -2146,6 +2150,7 @@ test {
         match bridge_lower(in texts, in source, sink lowered.ast) {
             BridgeLowered::BridgeModule(_) => DECLINE_NONE,
             BridgeLowered::BridgeDeclined(code) => code,
+            BridgeLowered::BridgeRefused(_) => WORKER_REFUSED,
         }
     }
 
@@ -2293,7 +2298,7 @@ test {
 
     fn test_bridge_worker_rejects_closure_in_body() -> bool {
         worker_reason(
-            in "fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
             == DECLINE_CALLBACK
@@ -2301,7 +2306,7 @@ test {
 
     fn test_bridge_worker_rejects_copied_string() -> bool {
         worker_reason(
-            in "fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
             == DECLINE_CALLBACK
@@ -2309,7 +2314,7 @@ test {
 
     fn test_bridge_worker_rejects_unresolved_call() -> bool {
         worker_reason(
-            in "fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
             == DECLINE_CALLBACK
@@ -2341,10 +2346,19 @@ test {
 
     fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
         worker_reason(
-            in "fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
             == DECLINE_CALLBACK
+    }
+
+    // With nothing per thread in the module, any body may run on a new thread.
+    fn test_bridge_worker_admits_any_body_without_thread_storage() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let f = |x| x; let b = ChunkSeq::new[u64](); f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI,
+        )
+            == DECLINE_NONE
     }
 
     fn test_bridge_worker_rejects_non_scalar_annotation() -> bool {
@@ -2508,6 +2522,35 @@ pub enum BridgeLowered {
     BridgeDeclined(u64),
     // A use of foreign memory the rules of buffers.ves refuse: why.
     BridgeRefused(ChunkSeq[u8]),
+}
+
+// Why a library function named like a carrier read is refused: the checker
+// charges a call of one no effect, so it must be the reserved import.
+fn misnamed_carrier_read(in state: S) -> Option[ChunkSeq[u8]] {
+    for i in 0.. state.funs.len() {
+        let fun = state.fun(i);
+        let name = state.text[state.start(fun.sym).. state.end(fun.sym)];
+        let reserved = if starts_with_text(in name, CARRIER_RAW) {
+            LINK_RAW
+        } else if starts_with_text(in name, CARRIER_INTO) {
+            LINK_INTO
+        } else {
+            continue;
+        };
+        if fun.link == NONE || !state.spells(fun.link, in reserved.as_bytes()) {
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in "a library function named `".as_bytes());
+            why.extend(in name);
+            why.extend(in "` is reserved for the resources of a `sys module`".as_bytes());
+            return Option::Some(why);
+        }
+    }
+    Option::None
+}
+
+fn starts_with_text(in text: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    p.len() <= text.len() && text[0..p.len()].eq(in p)
 }
 
 // What the foreign-memory rules (buffers.ves) answer for a lowered module.
@@ -2733,6 +2776,9 @@ pub fn bridge_lower(
         return BridgeLowered::BridgeDeclined(reason);
     }
     let mut state = built;
+    if let Option::Some(why) = misnamed_carrier_read(in state) {
+        return BridgeLowered::BridgeRefused(why);
+    }
     let items = collision_items(in ast, inout state);
     if check_collisions(inout state, in items).msg != NONE {
         return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);

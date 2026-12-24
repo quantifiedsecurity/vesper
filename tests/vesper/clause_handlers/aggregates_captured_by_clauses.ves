@@ -1,0 +1,113 @@
+// A stateful clause captures its own copy of a `copy` struct, enum, tuple or
+// array from around its handler, whole or taken apart by a pattern.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+copy struct Step {
+    by: u64,
+    twice: bool,
+}
+
+copy enum Scale {
+    Times(u64),
+    Same,
+}
+
+struct Held {
+    items: ChunkSeq[u64],
+    scale: u64,
+}
+
+effect Ask {
+    fn ask(x: u64) -> u64;
+}
+
+fn with_struct(step: Step) -> u64 {
+    handle Ask state calls = 1u64 in {
+        Ask::ask(1) +% Ask::ask(2)
+    } with {
+        return (r, calls) => r +% calls *% 100,
+        ask(x, calls, k) => {
+            let by = if step.twice { step.by *% 2 } else { step.by };
+            k(x +% by, calls +% 1)
+        },
+    }
+}
+
+fn with_enum(scale: Scale) -> u64 {
+    handle Ask state calls = 0u64 in {
+        Ask::ask(3) +% Ask::ask(4)
+    } with {
+        return (r, calls) => r +% calls *% 100,
+        ask(x, calls, k) => match scale {
+            Scale::Times(n) => k(x *% n, calls +% 1),
+            Scale::Same => k(x, calls +% 1),
+        },
+    }
+}
+
+fn with_tuple_and_array(a: u64) -> u64 {
+    let pair = (a, true);
+    let row = [a, 5u64, 6u64];
+    handle Ask state calls = 0u64 in {
+        Ask::ask(1) +% Ask::ask(2)
+    } with {
+        return (r, calls) => r +% calls *% 100,
+        ask(x, calls, k) => {
+            let (n, _) = pair;
+            k(x +% n +% row[1], calls +% 1)
+        },
+    }
+}
+
+fn with_parts(sink held: Held, found: Option[u64]) -> u64 {
+    let Held { items, scale } = held;
+    let mut total = 0u64;
+    match found {
+        Option::Some(add) => {
+            for item in items {
+                total = total
+                    +% (
+                        handle Ask state calls = 0u64 in {
+                            Ask::ask(1)
+                        } with {
+                            return (r, calls) => r +% calls,
+                            ask(x, calls, k) => k(x +% item *% scale +% add, calls +% 100),
+                        }
+                    );
+            }
+        },
+        Option::None => {},
+    }
+    total
+}
+
+fn held_of(scale: u64) -> Held {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(2);
+    items.push(3);
+    Held { items, scale }
+}
+
+test {
+    @test
+    fn structs() -> bool {
+        with_struct(Step { by: 3, twice: true }) == 315
+            && with_struct(Step { by: 3, twice: false }) == 309
+    }
+
+    @test
+    fn enums() -> bool {
+        with_enum(Scale::Times(10)) == 270 && with_enum(Scale::Same) == 207
+    }
+
+    @test
+    fn tuples_and_arrays() -> bool {
+        with_tuple_and_array(7) == 227
+    }
+
+    @test
+    fn parts_of_a_pattern() -> bool {
+        with_parts(held_of(10), Option::Some(4)) == 260
+            && with_parts(held_of(10), Option::None) == 0
+    }
+}

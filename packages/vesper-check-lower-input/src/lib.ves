@@ -113,6 +113,7 @@ use @vesper/check-collect::{
     name_text,
     region_active,
     typing_declined_why,
+    uses_tensor_types,
 };
 use @vesper/check-collect::trace::trace_prelude;
 use @vesper/check-core-typing::exprs::{Ck, check_exprs_from, ck_new, free_typing_garbage, op_index};
@@ -155,9 +156,11 @@ use @vesper/check-diagnostics::{
     source_params,
     struct_update_lowering_module,
     telemetry_injected_module,
+    typed_answers,
     use_spans,
     view_args_first_module,
     view_args_lowering_module,
+    with_module,
 };
 use @vesper/check-diagnostics::gate_diagnostic::OUT_CODE;
 use @vesper/check-diagnostics::ghost::project;
@@ -166,7 +169,7 @@ use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::output_probe;
 use @vesper/check-diagnostics::pact_ast::INSTANCE_INFIX;
 use @vesper/check-diagnostics::source_contracts::{Decision, erase_contracts, verify_contracts};
-use @vesper/front::measure::{MEASURE_TOKEN_WORDS, measure_tokens};
+use @vesper/front::measure::{MEASURE_TOKEN_WORDS, loop_measure_tokens, measure_tokens};
 use @vesper/check-diagnostics::linear::{
     FailUnwind,
     linear_proof,
@@ -570,8 +573,12 @@ fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> C
 pub const MEASURE_LEAN_SECTION_MAGIC: u64 = 0x4d454153_5552455f;
 pub const MEASURE_TEXT: u64 = 0;
 pub const MEASURE_PARAMETER: u64 = 1;
+// The section of the loops' measures (`loop_measure_words`).
+pub const LOOP_MEASURE_LEAN_SECTION_MAGIC: u64 = 0x4d454153_4c4f4f50;
 const MEMBER_SEPARATOR: Str = "::";
 const MEASURE_KEYWORD: Str = "decreases";
+// The byte the verifier writes over an erased clause.
+const BLANK: u8 = 32;
 
 fn mentions_measure(in bytes: Slice[u8]) -> bool {
     let keyword = MEASURE_KEYWORD.as_bytes();
@@ -626,6 +633,120 @@ fn function_name(in a: Ast, owner: u32, name: u32) -> ChunkSeq[u8] {
     }
     qualified.extend(in name_text(in a, name).as_bytes());
     qualified
+}
+
+// A measure's token count, then each token's tag and spelling, read from the
+// `MEASURE_TOKEN_WORDS` triples of `tokens`.
+fn put_measure_tokens(
+    in declaration: Slice[u8],
+    in tokens: Slice[u64],
+    inout words: ChunkSeq[u64],
+) {
+    let total = tokens.len() / MEASURE_TOKEN_WORDS;
+    words.push(total);
+    for t in 0..total {
+        let base = t *% MEASURE_TOKEN_WORDS;
+        let parameter = word_at(in tokens, base) != 0;
+        let from = word_at(in tokens, base +% 1);
+        let to = word_at(in tokens, base +% 2);
+        let spelling = declaration[from..to];
+        if parameter {
+            words.push(MEASURE_PARAMETER);
+            put_pact_bytes(inout words, in spelling);
+        } else {
+            words.push(MEASURE_TEXT);
+            put_pact_bytes(inout words, in unsuffixed(in spelling));
+        }
+    }
+}
+
+// Writes the tokens whose count is `found[at]` and returns the position after
+// them.
+fn put_counted_tokens(
+    in declaration: Slice[u8],
+    in found: Slice[u64],
+    at: u64,
+    inout words: ChunkSeq[u64],
+) -> u64 {
+    let first = at +% 1;
+    let next = first +% word_at(in found, at) *% MEASURE_TOKEN_WORDS;
+    put_measure_tokens(in declaration, in found[first..next], inout words);
+    next
+}
+
+// Whether `erased` is `original` with some bytes blanked, so an offset in one
+// is the same place in the other.
+fn blanked_from(in erased: Slice[u8], in original: Slice[u8]) -> bool {
+    if erased.len() != original.len() {
+        return false;
+    }
+    for i in 0..erased.len() {
+        let byte = erased.try_get(i).unwrap_or(0);
+        if byte != BLANK && byte != original.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The loops' measures of `text`, the source that is lowered, read from
+// `original`, the same source before the verifier blanked its loop clauses.
+// Per function with a measured loop, its name, its number of loops and of
+// measured loops, and per measured loop its position, its measure, its number
+// of invariant conjuncts and each conjunct. Empty
+// when no loop writes one, or `text` is not `original` blanked; the section
+// ends the extractor's input.
+pub fn loop_measure_words(in original: Str, in text: Str) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let bytes = original.as_bytes();
+    if !mentions_measure(in bytes) || !blanked_from(in text.as_bytes(), in bytes) {
+        return words;
+    }
+    // The lowering reads the blanked text: it does not take the loop clauses.
+    let a = lower_source(in text).ast;
+    let owners = method_owners(in a);
+    words.push(LOOP_MEASURE_LEAN_SECTION_MAGIC);
+    words.push(0);
+    let mut count: u64 = 0;
+    for i in 0..a.fns.len() {
+        let Option::Some(fun) = a.fns.at(i) else {
+            continue;
+        };
+        let start = widen_u64(fun.start);
+        let end = widen_u64(fun.end);
+        if start >= end || end > bytes.len() || !mentions_measure(in bytes[start..end]) {
+            continue;
+        }
+        let declaration = bytes[start..end];
+        let found = loop_measure_tokens(in declaration);
+        if found.is_empty() {
+            continue;
+        }
+        count = count +% 1;
+        let name = function_name(in a, owners.try_get(i).unwrap_or(none()), fun.name);
+        put_pact_bytes(inout words, in name.as_slice());
+        let all = found.as_slice();
+        words.push(word_at(in all, 0));
+        let measured = word_at(in all, 1);
+        words.push(measured);
+        let mut at: u64 = 2;
+        for _ in 0..measured {
+            words.push(word_at(in all, at));
+            at = at +% 1;
+            let after = put_counted_tokens(in declaration, in all, at, inout words);
+            let conjuncts = word_at(in all, after);
+            words.push(conjuncts);
+            at = after +% 1;
+            for _ in 0..conjuncts {
+                at = put_counted_tokens(in declaration, in all, at, inout words);
+            }
+        }
+    }
+    if count == 0 {
+        return ChunkSeq::new[u64]();
+    }
+    let _ = words.try_set(1, count);
+    words
 }
 
 // Whether `a` holds instances of the function called `name`. Such a function
@@ -684,22 +805,7 @@ fn append_measures(in source: Str, in a: Ast, inout words: ChunkSeq[u64]) {
                 0
             }
         );
-        let total = tokens.len() / MEASURE_TOKEN_WORDS;
-        words.push(total);
-        for t in 0..total {
-            let base = t *% MEASURE_TOKEN_WORDS;
-            let parameter = word_at(in tokens.as_slice(), base) != 0;
-            let from = word_at(in tokens.as_slice(), base +% 1);
-            let to = word_at(in tokens.as_slice(), base +% 2);
-            let spelling = declaration[from..to];
-            if parameter {
-                words.push(MEASURE_PARAMETER);
-                put_pact_bytes(inout words, in spelling);
-            } else {
-                words.push(MEASURE_TEXT);
-                put_pact_bytes(inout words, in unsuffixed(in spelling));
-            }
-        }
+        put_measure_tokens(in declaration, in tokens.as_slice(), inout words);
     }
     if count == 0 {
         words.resize(section, 0);
@@ -750,9 +856,7 @@ pub fn pact_lowering_module(in source: Str, in a: Ast) -> Option[InjectedModule]
 
 // `m` with its module replaced by `module` (the optimizer's rewrite of it).
 pub fn pact_with_module(sink m: InjectedModule, sink module: Ast) -> InjectedModule {
-    let mut r = m;
-    r.module = module;
-    r
+    with_module(sink m, sink module)
 }
 
 // Keep the optimized input and its checked Pact context together. The
@@ -2608,7 +2712,7 @@ fn check_lowered(inout t: Typed, with_program: bool, check_local_returns: bool) 
     l.ctx.tmap = identity(l.ctx.types.nodes.len());
     let tail_buf = le_bytes(in tail, 0);
     let mut tail_reader = Reader { pos: 0 };
-    let diags = standalone_ir_check(inout tail_reader, in tail_buf.as_slice(), inout l.ctx);
+    let diags = standalone_ir_check(inout tail_reader, in tail_buf.as_slice(), sink l.ctx);
     if with_program {
         r#out.push(PRODUCED);
     }
@@ -2945,7 +3049,7 @@ fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
         return Option::None;
     }
     let w = checked_collected_of(in m.module);
-    let (answers, answer_texts) = injected_answers(in m, in typing);
+    let (answers, answer_texts) = typed_answers(in m, in typing);
     // The front end found the module clean: the rows it dropped (coverage rows
     // of generated code, `generated_coverage`) are not diagnostics.
     typed_from_in(
@@ -3747,7 +3851,7 @@ pub fn checked_complete_packed(in source: Str) -> ChunkSeq[u64] {
     pack_text(in r#out)
 }
 
-// `checked_all` for the differential (the answer the Rust-free CLI's `check`
+// `checked_all` for the differential (the answer the CLI's `check`
 // gives), laid out as `post_checks_packed`.
 pub fn checked_all_packed(in source: Str) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
@@ -4608,6 +4712,23 @@ pub fn expression_type_rows_why(
 }
 
 fn expression_type_rows_plain(
+    in source: Str,
+    in a: Ast,
+    in spans: Slice[u64],
+    inout why: u64,
+) -> Option[TypeRows] {
+    // A tensor module (a `wire struct` or a tensor name) is typed as
+    // `tensor_types` lowers it, as the package check types it. The module's own
+    // expressions keep their spans.
+    if uses_tensor_types(in a) {
+        if let TensorStage::TensorLowered(low) = elaborate_module(in a) {
+            return expression_type_rows_typed(in source, in low.ast, in spans, inout why);
+        }
+    }
+    expression_type_rows_typed(in source, in a, in spans, inout why)
+}
+
+fn expression_type_rows_typed(
     in source: Str,
     in a: Ast,
     in spans: Slice[u64],

@@ -41,6 +41,11 @@ const INTERNAL_FIRST_CHILD_OFF: u64 = 16;
 const INTERNAL_HEADER_SIZE: u64 = 24;
 const INTERNAL_KEY_LEN_SIZE: u64 = 4;
 const INTERNAL_CHILD_SIZE: u64 = 8;
+// The longest key that an internal page can hold beside its two children.
+const MAX_KEY_SIZE: u64 = PAGE_SIZE
+    - INTERNAL_HEADER_SIZE
+    - INTERNAL_KEY_LEN_SIZE
+    - INTERNAL_CHILD_SIZE;
 
 const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
@@ -95,7 +100,8 @@ struct InternalEntry {
 
 enum InsertOutcome {
     Replaced(u64),
-    Split(u64, ChunkSeq[u8], u64),
+    // The first page, then each further page with the least key it holds.
+    Split(u64, ChunkSeq[InternalEntry]),
     TooLarge,
 }
 
@@ -136,7 +142,9 @@ pub fn open_store(in bytes: Slice[u8]) -> Option[PageFileStore] {
         (Option::None, Option::None) => return Option::None,
     };
     let mut pages = ChunkSeq::new[u8]();
-    pages.extend(in bytes);
+    // Pages past the committed ones belong to no table, and `alloc_page` adds
+    // its page at the end.
+    pages.extend(in bytes[0..page_offset(chosen.next_page_id)]);
     Option::Some(PageFileStore {
         pages,
         generation: chosen.generation,
@@ -182,6 +190,8 @@ pub fn get(in store: PageFileStore, table: LoomTable, in key: Slice[u8]) -> Opti
     Option::None
 }
 
+// Sets `key` to `value` in `table`. Returns `false` and changes nothing when
+// the entry does not fit in one page or `key` is longer than `MAX_KEY_SIZE`.
 pub fn put(
     inout store: PageFileStore,
     table: LoomTable,
@@ -189,7 +199,7 @@ pub fn put(
     in value: Slice[u8],
 ) -> bool {
     let entry_size = LEAF_ENTRY_HEADER_SIZE +% (key.len() +% value.len());
-    if (NODE_HEADER_SIZE +% entry_size) > PAGE_SIZE {
+    if (NODE_HEADER_SIZE +% entry_size) > PAGE_SIZE || key.len() > MAX_KEY_SIZE {
         return false;
     }
     let root = table_root(in store, table);
@@ -205,11 +215,21 @@ pub fn put(
             set_table_root(inout store, table, new_root);
             true
         },
-        InsertOutcome::Split(left, sep, right) => {
-            let mut entries = ChunkSeq::new[InternalEntry]();
-            entries.push(InternalEntry { key: sep, child: right });
-            let new_root = write_internal_page(inout store, left, in entries.as_slice());
-            set_table_root(inout store, table, new_root);
+        InsertOutcome::Split(first, rest) => {
+            // The entries may need more than one page, which grows the tree again.
+            let mut root_page = first;
+            let mut siblings = rest;
+            while !siblings.is_empty() {
+                let mut pages = ChunkSeq::new[InternalEntry]();
+                root_page = write_internal_pages(
+                    inout store,
+                    root_page,
+                    in siblings.as_slice(),
+                    inout pages,
+                );
+                siblings = pages;
+            }
+            set_table_root(inout store, table, root_page);
             true
         },
         InsertOutcome::TooLarge => false,
@@ -316,16 +336,13 @@ fn cow_insert(
             let new_page = write_internal_page(inout store, new_first, in entries.as_slice());
             InsertOutcome::Replaced(new_page)
         },
-        InsertOutcome::Split(left_child, sep_key, right_child) => {
+        InsertOutcome::Split(left_child, siblings) => {
             let new_first = if slot == 0 { left_child } else { first_child };
             let mut merged = ChunkSeq::new[InternalEntry]();
             let mut idx: u64 = 0;
             for entry in entries {
                 if idx == slot {
-                    merged.push(InternalEntry {
-                        key: copy_slice(in sep_key.as_slice()),
-                        child: right_child,
-                    });
+                    push_internal_entries(inout merged, in siblings.as_slice());
                 }
                 let child = if slot > 0 && idx == (slot -% 1) {
                     left_child
@@ -336,43 +353,27 @@ fn cow_insert(
                 idx = idx +% 1;
             }
             if slot == entries.len() {
-                merged.push(InternalEntry { key: sep_key, child: right_child });
+                push_internal_entries(inout merged, in siblings.as_slice());
             }
-            if internal_encoded_size(in merged.as_slice()) <= PAGE_SIZE {
-                let new_page = write_internal_page(inout store, new_first, in merged.as_slice());
-                return InsertOutcome::Replaced(new_page);
-            }
-            let mid = merged.len() / 2;
-            let mut left_entries = ChunkSeq::new[InternalEntry]();
-            let mut right_entries = ChunkSeq::new[InternalEntry]();
-            let mut promoted_key = ChunkSeq::new[u8]();
-            let mut right_first: u64 = NO_PAGE;
-            let mut j: u64 = 0;
-            for entry in merged {
-                if j < mid {
-                    left_entries.push(InternalEntry {
-                        key: copy_slice(in entry.key.as_slice()),
-                        child: entry.child,
-                    });
-                } else if j == mid {
-                    promoted_key = copy_slice(in entry.key.as_slice());
-                    right_first = entry.child;
-                } else {
-                    right_entries.push(InternalEntry {
-                        key: copy_slice(in entry.key.as_slice()),
-                        child: entry.child,
-                    });
-                }
-                j = j +% 1;
-            }
-            let left_page = write_internal_page(inout store, new_first, in left_entries.as_slice());
-            let right_page = write_internal_page(
+            let mut rest = ChunkSeq::new[InternalEntry]();
+            let first = write_internal_pages(
                 inout store,
-                right_first,
-                in right_entries.as_slice(),
+                new_first,
+                in merged.as_slice(),
+                inout rest,
             );
-            InsertOutcome::Split(left_page, promoted_key, right_page)
+            if rest.is_empty() {
+                InsertOutcome::Replaced(first)
+            } else {
+                InsertOutcome::Split(first, rest)
+            }
         },
+    }
+}
+
+fn push_internal_entries(inout r#out: ChunkSeq[InternalEntry], in entries: Slice[InternalEntry]) {
+    for entry in entries {
+        r#out.push(InternalEntry { key: copy_slice(in entry.key.as_slice()), child: entry.child });
     }
 }
 
@@ -409,35 +410,64 @@ fn cow_insert_leaf(
     if !inserted {
         merged.push(LeafEntry { key: copy_slice(in key), val: copy_slice(in value) });
     }
-    if leaf_encoded_size(in merged.as_slice()) <= PAGE_SIZE {
-        let new_page = write_leaf_page(inout store, in merged.as_slice());
-        return InsertOutcome::Replaced(new_page);
+    let mut rest = ChunkSeq::new[InternalEntry]();
+    let first = write_leaf_pages(inout store, in merged.as_slice(), inout rest);
+    if rest.is_empty() {
+        InsertOutcome::Replaced(first)
+    } else {
+        InsertOutcome::Split(first, rest)
     }
-    let mid = merged.len() / 2;
-    let mut left_entries = ChunkSeq::new[LeafEntry]();
-    let mut right_entries = ChunkSeq::new[LeafEntry]();
-    let mut sep_key = ChunkSeq::new[u8]();
+}
+
+// Writes `entries` to as many leaf pages as they need. Returns the first page
+// and appends each further page to `rest` with the least key it holds.
+fn write_leaf_pages(
+    inout store.{next_page_id, pages}: PageFileStore,
+    in entries: Slice[LeafEntry],
+    inout rest: ChunkSeq[InternalEntry],
+) -> u64 {
+    if leaf_encoded_size(in entries) <= PAGE_SIZE {
+        return write_leaf_page(inout store, in entries);
+    }
+    // One entry fits in a page, so both sides are smaller than `entries`.
+    let cut = leaf_cut(in entries);
+    let first = write_leaf_pages(inout store, in entries[0..cut], inout rest);
+    let slot = rest.len();
+    rest.push(InternalEntry { key: leaf_key(in entries, cut), child: NO_PAGE });
+    let right = write_leaf_pages(inout store, in entries[cut..entries.len()], inout rest);
+    rest.try_set(slot, InternalEntry { key: leaf_key(in entries, cut), child: right });
+    first
+}
+
+// Where to cut leaf entries so that the larger side is as small as it can be.
+fn leaf_cut(in entries: Slice[LeafEntry]) -> u64 {
+    let total = leaf_encoded_size(in entries) -% NODE_HEADER_SIZE;
+    let mut before: u64 = 0;
+    let mut cut: u64 = 1;
+    let mut best = total;
     let mut i: u64 = 0;
-    for entry in merged {
-        if i < mid {
-            left_entries.push(LeafEntry {
-                key: copy_slice(in entry.key.as_slice()),
-                val: copy_slice(in entry.val.as_slice()),
-            });
-        } else {
-            if i == mid {
-                sep_key = copy_slice(in entry.key.as_slice());
-            }
-            right_entries.push(LeafEntry {
-                key: copy_slice(in entry.key.as_slice()),
-                val: copy_slice(in entry.val.as_slice()),
-            });
+    for entry in entries {
+        let after = total -% before;
+        let larger = if before > after { before } else { after };
+        if i > 0 && larger < best {
+            best = larger;
+            cut = i;
+        }
+        before = before +% (LEAF_ENTRY_HEADER_SIZE +% (entry.key.len() +% entry.val.len()));
+        i = i +% 1;
+    }
+    cut
+}
+
+fn leaf_key(in entries: Slice[LeafEntry], index: u64) -> ChunkSeq[u8] {
+    let mut i: u64 = 0;
+    for entry in entries {
+        if i == index {
+            return copy_slice(in entry.key.as_slice());
         }
         i = i +% 1;
     }
-    let left_page = write_leaf_page(inout store, in left_entries.as_slice());
-    let right_page = write_leaf_page(inout store, in right_entries.as_slice());
-    InsertOutcome::Split(left_page, sep_key, right_page)
+    ChunkSeq::new[u8]()
 }
 
 fn cow_delete(
@@ -625,6 +655,65 @@ fn internal_encoded_size(in entries: Slice[InternalEntry]) -> u64 {
         size = size +% (INTERNAL_KEY_LEN_SIZE +% (entry.key.len() +% INTERNAL_CHILD_SIZE));
     }
     size
+}
+
+// Writes `first_child` and `entries` to as many internal pages as they need.
+// Returns the first page and appends each further page to `rest` with the
+// least key below it. The key between two pages moves up into `rest`.
+fn write_internal_pages(
+    inout store.{next_page_id, pages}: PageFileStore,
+    first_child: u64,
+    in entries: Slice[InternalEntry],
+    inout rest: ChunkSeq[InternalEntry],
+) -> u64 {
+    if internal_encoded_size(in entries) <= PAGE_SIZE {
+        return write_internal_page(inout store, first_child, in entries);
+    }
+    let cut = internal_cut(in entries);
+    let first = write_internal_pages(inout store, first_child, in entries[0..cut], inout rest);
+    let slot = rest.len();
+    rest.push(InternalEntry { key: internal_key(in entries, cut), child: NO_PAGE });
+    let right = write_internal_pages(
+        inout store,
+        child_at(in entries, cut),
+        in entries[(cut +% 1)..entries.len()],
+        inout rest,
+    );
+    rest.try_set(slot, InternalEntry { key: internal_key(in entries, cut), child: right });
+    first
+}
+
+// Which internal entry to move up so that the larger side is as small as it
+// can be.
+fn internal_cut(in entries: Slice[InternalEntry]) -> u64 {
+    let total = internal_encoded_size(in entries) -% INTERNAL_HEADER_SIZE;
+    let mut before: u64 = 0;
+    let mut cut: u64 = 0;
+    let mut best = total;
+    let mut i: u64 = 0;
+    for entry in entries {
+        let size = INTERNAL_KEY_LEN_SIZE +% (entry.key.len() +% INTERNAL_CHILD_SIZE);
+        let after = total -% (before +% size);
+        let larger = if before > after { before } else { after };
+        if larger < best {
+            best = larger;
+            cut = i;
+        }
+        before = before +% size;
+        i = i +% 1;
+    }
+    cut
+}
+
+fn internal_key(in entries: Slice[InternalEntry], index: u64) -> ChunkSeq[u8] {
+    let mut i: u64 = 0;
+    for entry in entries {
+        if i == index {
+            return copy_slice(in entry.key.as_slice());
+        }
+        i = i +% 1;
+    }
+    ChunkSeq::new[u8]()
 }
 
 fn write_leaf_page(
@@ -875,6 +964,8 @@ fn write_u64_at(inout bytes: ChunkSeq[u8], off: u64, value: u64) {
 test {
     const SPLIT_ENTRY_COUNT: u64 = 4;
     const LARGE_VAL_BYTES: u64 = 1200;
+    // The longest key and value together that one page holds.
+    const LARGEST_VAL_BYTES: u64 = PAGE_SIZE - NODE_HEADER_SIZE - LEAF_ENTRY_HEADER_SIZE;
 
     fn test_four_tables_crud_and_reopen() -> bool {
         let mut store = new_store();
@@ -994,6 +1085,192 @@ test {
             && has_value(in recovered, LoomTable::Derivations, in "k", in "v1")
     }
 
+    // A half of the entries of a full leaf can be larger than a page when one
+    // of them is large.
+    fn test_a_large_entry_splits_its_leaf_by_size() -> bool {
+        let mut store = new_store();
+        for i in 0..SPLIT_ENTRY_COUNT {
+            let val = if i == 0 {
+                make_val(i, LARGE_VAL_BYTES)
+            } else {
+                make_val(i, 0)
+            };
+            if !put(
+                inout store,
+                LoomTable::Derivations,
+                in make_key(i).as_slice(),
+                in val.as_slice(),
+            ) {
+                return false;
+            }
+        }
+        let largest = LARGEST_VAL_BYTES -% make_key(0).len();
+        if !put(
+            inout store,
+            LoomTable::Derivations,
+            in make_key(SPLIT_ENTRY_COUNT).as_slice(),
+            in make_val(SPLIT_ENTRY_COUNT, largest).as_slice(),
+        ) {
+            return false;
+        }
+        // Between two entries that fill half a page, a full page of its own.
+        if !put(
+            inout store,
+            LoomTable::Derivations,
+            in make_key(1).as_slice(),
+            in make_val(1, largest).as_slice(),
+        ) {
+            return false;
+        }
+        let first = get(in store, LoomTable::Derivations, in make_key(0).as_slice());
+        let second = get(in store, LoomTable::Derivations, in make_key(1).as_slice());
+        let last = get(
+            in store,
+            LoomTable::Derivations,
+            in make_key(SPLIT_ENTRY_COUNT).as_slice(),
+        );
+        holds(in first, Option::Some(ModelEntry { seed: 0, len: LARGE_VAL_BYTES }))
+            && holds(in second, Option::Some(ModelEntry { seed: 1, len: largest }))
+            && holds(in last, Option::Some(ModelEntry { seed: SPLIT_ENTRY_COUNT, len: largest }))
+    }
+
+    fn test_a_key_too_long_for_an_internal_page_is_refused() -> bool {
+        let mut store = new_store();
+        let longest = make_val(0, MAX_KEY_SIZE);
+        let longer = make_val(0, MAX_KEY_SIZE +% 1);
+        put(inout store, LoomTable::MifCache, in longest.as_slice(), in "v".as_bytes())
+            && !put(inout store, LoomTable::MifCache, in longer.as_slice(), in "v".as_bytes())
+    }
+
+    // Reopening drops the pages written after the last commit.
+    fn test_reopening_drops_uncommitted_pages() -> bool {
+        let mut store = new_store();
+        put(inout store, LoomTable::MifCache, in "k".as_bytes(), in "v1".as_bytes());
+        commit(inout store);
+        let committed = page_count(in store) *% PAGE_SIZE;
+        put(inout store, LoomTable::MifCache, in "k".as_bytes(), in "v2".as_bytes());
+        match open_store(in snapshot_bytes(in store).as_slice()) {
+            Option::Some(reopened) => {
+                snapshot_bytes(in reopened).len() == committed
+                    && has_value(in reopened, LoomTable::MifCache, in "k", in "v1")
+            },
+            Option::None => false,
+        }
+    }
+
+    // One step on a store: a key is a byte repeated, and sizes are in units
+    // that make pages overflow within a few steps.
+    @derive(Arbitrary)
+    copy enum StoreEdit {
+        Put(u8, u8, u8),
+        Delete(u8),
+        Commit,
+        Reopen,
+    }
+
+    const MODEL_KEYS: u64 = 32;
+    const KEY_LEN_UNIT: u64 = 97;
+    const VAL_LEN_UNIT: u64 = 16;
+
+    // Key `index`. Its length depends on the index alone.
+    fn model_key(index: u64) -> ChunkSeq[u8] {
+        make_val(index, 1 +% (index % 5) *% KEY_LEN_UNIT)
+    }
+
+    copy struct ModelEntry {
+        seed: u64,
+        len: u64,
+    }
+
+    fn copied(in model: ChunkSeq[Option[ModelEntry]]) -> ChunkSeq[Option[ModelEntry]] {
+        let mut copy = ChunkSeq::new[Option[ModelEntry]]();
+        copy.extend(in model.as_slice());
+        copy
+    }
+
+    fn holds(in found: Option[ChunkSeq[u8]], expected: Option[ModelEntry]) -> bool {
+        match found {
+            Option::Some(val) => match expected {
+                Option::Some(entry) =>
+                    val.as_slice().eq(in make_val(entry.seed, entry.len).as_slice()),
+                Option::None => false,
+            },
+            Option::None => expected.is_none(),
+        }
+    }
+
+    fn matches_model(in store: PageFileStore, in model: ChunkSeq[Option[ModelEntry]]) -> bool {
+        for index in 0..MODEL_KEYS {
+            let found = get(in store, LoomTable::OleanCerts, in model_key(index).as_slice());
+            if !holds(in found, model.try_get(index).unwrap_or(Option::None)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Any edits leave a store with the entries of a plain table, and reopening
+    // it goes back to the last commit.
+    @fuzz_prop
+    fn prop_a_store_matches_a_table(in edits: ChunkSeq[StoreEdit]) -> bool {
+        let mut store = new_store();
+        let mut model = ChunkSeq::new[Option[ModelEntry]]();
+        model.resize(MODEL_KEYS, Option::None);
+        let mut committed = copied(in model);
+        for i in 0..edits.len() {
+            match edits.try_get(i) {
+                Option::Some(StoreEdit::Put(key, seed, size)) => {
+                    let index = widen_u64(key) % MODEL_KEYS;
+                    let entry = ModelEntry {
+                        seed: widen_u64(seed),
+                        len: widen_u64(size) *% VAL_LEN_UNIT,
+                    };
+                    let name = model_key(index);
+                    let fits = NODE_HEADER_SIZE +% LEAF_ENTRY_HEADER_SIZE +% name.len() +% entry.len
+                        <= PAGE_SIZE;
+                    if put(
+                        inout store,
+                        LoomTable::OleanCerts,
+                        in name.as_slice(),
+                        in make_val(entry.seed, entry.len).as_slice(),
+                    )
+                        != fits
+                    {
+                        return false;
+                    }
+                    if fits {
+                        model.try_set(index, Option::Some(entry));
+                    }
+                },
+                Option::Some(StoreEdit::Delete(key)) => {
+                    let index = widen_u64(key) % MODEL_KEYS;
+                    let held = model.try_get(index).unwrap_or(Option::None).is_some();
+                    if delete(inout store, LoomTable::OleanCerts, in model_key(index).as_slice())
+                        != held
+                    {
+                        return false;
+                    }
+                    model.try_set(index, Option::None);
+                },
+                Option::Some(StoreEdit::Commit) => {
+                    commit(inout store);
+                    committed = copied(in model);
+                },
+                Option::Some(StoreEdit::Reopen) => {
+                    match open_store(in snapshot_bytes(in store).as_slice()) {
+                        Option::Some(reopened) => {
+                            store = reopened;
+                            model = copied(in committed);
+                        },
+                        Option::None => return false,
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        matches_model(in store, in model)
+    }
+
     fn has_value(in store: PageFileStore, table: LoomTable, in key: Str, in expected: Str) -> bool {
         match get(in store, table, in key.as_bytes()) {
             Option::Some(actual) => actual.as_slice().eq(in expected.as_bytes()),
@@ -1011,12 +1288,7 @@ test {
 
     fn make_val(seed: u64, len: u64) -> ChunkSeq[u8] {
         let mut val = ChunkSeq::new[u8]();
-        let fill = wrapping_u8(wrapping_add(65, seed % 26));
-        let mut i: u64 = 0;
-        while i < len {
-            val.push(fill);
-            i = wrapping_add(i, 1);
-        }
+        val.resize(len, wrapping_u8(wrapping_add(65, seed % 26)));
         val
     }
 }

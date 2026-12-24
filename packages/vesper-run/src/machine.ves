@@ -49,9 +49,10 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{Adt, constructor};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/ffi-lowering::{S, s_new};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, PATTERN_HEAD_WORDS, Program, pattern_end};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use @vesper/serde::dragon::{Shortest, put_shortest, shortest, shortest_f32, shortest_len};
+use self::OUT_OF_FUEL;
 use self::arith::{
     B_ADD,
     B_AND,
@@ -681,6 +682,7 @@ pub struct M {
     const_vals: ChunkSeq[Val],
     // well-known symbols
     ok_sym: u32,
+    shared_sym: u32,
     err_sym: u32,
     zero_sym: u32,
     dot_sym: u32,
@@ -865,6 +867,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         const_state: ChunkSeq::new[u8](),
         const_vals: ChunkSeq::new[Val](),
         ok_sym: 0,
+        shared_sym: 0,
         err_sym: 0,
         zero_sym: 0,
         dot_sym: 0,
@@ -1395,7 +1398,7 @@ fn install(inout machine: M) {
         state = get(inout machine, machine.program.op(add(inst.a, HO_STATE_VALUE)));
         for i in 0..STATE_INIT_STEPS {
             if machine.fuel == 0 {
-                fail(inout machine, "execution fuel exhausted");
+                fail(inout machine, OUT_OF_FUEL);
             }
             machine.fuel = machine.fuel -% 1;
         }
@@ -3032,6 +3035,7 @@ pub fn load(
         message,
         none_sym,
         ok_sym,
+        shared_sym,
         overflow_sym,
         params,
         raise_sym,
@@ -3045,6 +3049,7 @@ pub fn load(
     entry_index: u64,
 ) {
     machine.ok_sym = machine.ctx.names.intern(in "Ok".as_bytes());
+    machine.shared_sym = machine.ctx.names.intern(in "Shared".as_bytes());
     machine.err_sym = machine.ctx.names.intern(in "Err".as_bytes());
     machine.zero_sym = machine.ctx.names.intern(in "0".as_bytes());
     machine.some_sym = machine.ctx.names.intern(in "Some".as_bytes());
@@ -3147,29 +3152,7 @@ fn fn_index(in machine: M, sym: u32) -> u64 {
 
 // The end of the pattern at operand `at`.
 fn pat_end(in machine: M, at: u64) -> u64 {
-    let kind = machine.program.op(at);
-    let body_at = add(at, 3);
-    if kind == widen_u64(Pat::Bind) {
-        inc(body_at)
-    } else if kind == widen_u64(Pat::Literal) {
-        add(body_at, 3)
-    } else if kind == widen_u64(Pat::Tuple) {
-        let n = machine.program.op(body_at);
-        let mut sub_at = inc(body_at);
-        for i in 0..n {
-            sub_at = pat_end(in machine, sub_at);
-        }
-        sub_at
-    } else if kind == widen_u64(Pat::Constructor) {
-        let n = machine.program.op(add(body_at, 2));
-        let mut sub_at = add(body_at, 3);
-        for i in 0..n {
-            sub_at = pat_end(in machine, inc(sub_at));
-        }
-        sub_at
-    } else {
-        body_at
-    }
+    pattern_end(in machine.program, at)
 }
 
 // Declines a literal the machine has no value for: a byte string in a
@@ -3189,11 +3172,25 @@ fn scan_literal(inout machine.{ctx.names, declined, message, program}: M, at: u6
     }
 }
 
+// Declines a range whose end at `at` is no integer literal.
+fn scan_range_end(inout machine: M, at: u64) {
+    let literal = machine.program.op(add(at, PATTERN_HEAD_WORDS));
+    if machine.program.op(at) != widen_u64(Pat::Literal)
+        || (literal != widen_u64(Lit::Int) && literal != widen_u64(Lit::WideInt))
+    {
+        decline(inout machine, "a range that does not end at integers", NONE32);
+    }
+}
+
 fn scan_pattern(inout machine: M, at: u64) {
     let kind = machine.program.op(at);
     let body_at = add(at, 3);
     if kind == widen_u64(Pat::Literal) {
         scan_literal(inout machine, body_at, false);
+    } else if kind == widen_u64(Pat::Range) {
+        let first_at = inc(body_at);
+        scan_range_end(inout machine, first_at);
+        scan_range_end(inout machine, pat_end(in machine, first_at));
     } else if kind == widen_u64(Pat::Tuple) {
         let n = machine.program.op(body_at);
         let mut sub_at = inc(body_at);
@@ -3360,6 +3357,10 @@ pub fn scan(inout machine: M) {
             },
         };
         work = fn_info.pending_next;
+        if atomic_code(in machine, func_index) == AT_SHARED_REFUSED {
+            decline(inout machine, "a call of ", fn_info.name);
+            return;
+        }
         let fn_row = machine.program.function(func_index);
         // Header types: parameters, result, effects aside, values.
         let mut cursor = fn_row.ha;
@@ -4333,6 +4334,34 @@ fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
     false
 }
 
+// Whether integer `value` is below the integer literal words `at` (kind, lo,
+// hi), or equal to it.
+fn below_literal(in machine: M, at: u64, value: Val, or_equal: bool) -> bool {
+    let lo = machine.program.op(inc(at));
+    let hi = machine.program.op(add(at, 2));
+    let literal = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
+    let literal_negative = machine.program.op(at) == widen_u64(Lit::Int) && (hi >> 63) == 1;
+    let negative = exact_negative(in machine, value);
+    if negative != literal_negative {
+        return negative;
+    }
+    let pattern = exact_pattern(in machine, value);
+    pattern < literal || (or_equal && pattern == literal)
+}
+
+// Whether integer `value` is in the range whose words after its head start at
+// `body_at` (`RANGE_BODY_WORDS`).
+fn range_matches(in machine: M, body_at: u64, value: Val) -> bool {
+    if !is_wide_kind(value.tag) && value.tag > K_I32 {
+        return false;
+    }
+    let inclusive = machine.program.op(body_at) != 0;
+    let first_at = inc(body_at);
+    let last_at = pat_end(in machine, first_at);
+    !below_literal(in machine, add(first_at, PATTERN_HEAD_WORDS), value, false)
+        && below_literal(in machine, add(last_at, PATTERN_HEAD_WORDS), value, inclusive)
+}
+
 fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
     let kind = machine.program.op(at);
     let body_at = add(at, 3);
@@ -4344,6 +4373,9 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
             probe_pattern(inout machine, at, body_at, value);
         }
         return literal_matches(in machine, body_at, value);
+    }
+    if kind == widen_u64(Pat::Range) {
+        return range_matches(in machine, body_at, value);
     }
     if kind == widen_u64(Pat::Tuple) {
         if value.tag != T_TUPLE {
@@ -5812,6 +5844,33 @@ pub const AT_HOLE_TAKE: u64 = 12;
 pub const AT_HOLE_FIELD: u64 = 13;
 pub const AT_HOLE_BLANK: u64 = 14;
 pub const AT_HOLE_RELEASE: u64 = 15;
+pub const AT_HOLE_CELL: u64 = 16;
+pub const AT_HOLE_MOVE: u64 = 17;
+pub const AT_HOLE_BOX: u64 = 18;
+
+// The operations of a `Shared[A]` handle (preludes/shared.ves). A handle is
+// the index of the block's row in `heap`, which is only ever appended to, so
+// clones share the row and an address stays good for the whole run.
+pub const AT_SHARED_NEW: u64 = 32;
+pub const AT_SHARED_CLONE: u64 = 33;
+pub const AT_SHARED_PTR_EQ: u64 = 34;
+// An operation the evaluator refuses: it drops no handles, so it has no count
+// to give, and it starts no C threads to carry a raw handle to.
+pub const AT_SHARED_REFUSED: u64 = 35;
+
+fn shared_call(inout machine: M, code: u64) {
+    let handle = val_at(in machine.arg_vals, 0);
+    machine.ret_value = if code == AT_SHARED_NEW {
+        let kid_start = machine.kids.len();
+        push_kid(inout machine, machine.zero_sym, handle);
+        make(inout machine, T_DATA, machine.shared_sym, kid_start)
+    } else if code == AT_SHARED_PTR_EQ {
+        bool_val(handle.payload == val_at(in machine.arg_vals, 1).payload)
+    } else {
+        handle
+    };
+    machine.control = C_RET;
+}
 
 fn hole_call(inout machine: M, code: u64) {
     let result = if code == AT_HOLE_RELEASE {
@@ -5825,13 +5884,23 @@ fn hole_call(inout machine: M, code: u64) {
         // A field that waits for its hole holds unit: the evaluator refuses
         // to move an undefined value, and nothing reads the field before then.
         unit()
+    } else if code == AT_HOLE_CELL {
+        // A `Box` is data whose one kid is its cell.
+        let boxed = val_at(in machine.arg_vals, 0);
+        if boxed.tag != T_DATA {
+            fail(inout machine, "unbox of a value that is no box");
+            return;
+        }
+        u64_val(agg(in machine, boxed).kid_start)
     } else {
         let address = val_at(in machine.arg_vals, 0).payload;
         if code == AT_HOLE_WRITE {
             let written = machine.kids.try_set(address, val_at(in machine.arg_vals, 1));
             unit()
-        } else if code == AT_HOLE_TAKE {
+        } else if code == AT_HOLE_TAKE || code == AT_HOLE_MOVE {
             kid(in machine, address)
+        } else if code == AT_HOLE_BOX {
+            make(inout machine, T_DATA, machine.ctx.world.k.box_, address)
         } else {
             let value = kid(in machine, address);
             if value.tag != T_DATA {
@@ -5865,6 +5934,10 @@ fn atomic_code(in machine: M, func_index: u64) -> u64 {
 // receiver observes. The old value (or the operation's result) returns
 // into the suspended caller.
 fn atomic_call(inout machine: M, code: u64) {
+    if code >= AT_SHARED_NEW {
+        shared_call(inout machine, code);
+        return;
+    }
     if code >= AT_HOLE_ROOT {
         hole_call(inout machine, code);
         return;
@@ -7041,7 +7114,7 @@ pub fn entry_step(inout machine: M) -> bool {
         return true;
     }
     if machine.fuel == 0 {
-        fail(inout machine, "execution fuel exhausted");
+        fail(inout machine, OUT_OF_FUEL);
         return true;
     }
     machine.fuel = machine.fuel -% 1;
@@ -8896,7 +8969,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
     }
     for i in 0..steps {
         if machine.fuel == 0 {
-            fail(inout machine, "execution fuel exhausted");
+            fail(inout machine, OUT_OF_FUEL);
             return;
         }
         machine.fuel = machine.fuel -% 1;

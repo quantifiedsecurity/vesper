@@ -2017,7 +2017,7 @@ pub enum vesper__warp_2tls__space__SpaceError {
     UnsupportedPacket,
     WrongSpace,
     TrailingPacket,
-    Number { error: vesper__warp__PnErr },
+    PacketNumber { error: vesper__warp__PnErr },
     Tracking { error: vesper__warp__AckErr },
     SpaceFrame { error: vesper__warp__FrameErr },
 }
@@ -2055,7 +2055,7 @@ impl Abi for vesper__warp_2tls__space__SpaceError {
             vesper__warp_2tls__space__SpaceError::TrailingPacket => {
                 out[0] = 8;
             }
-            vesper__warp_2tls__space__SpaceError::Number { error: f0 } => {
+            vesper__warp_2tls__space__SpaceError::PacketNumber { error: f0 } => {
                 out[0] = 9;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -2080,7 +2080,7 @@ impl Abi for vesper__warp_2tls__space__SpaceError {
             6 => vesper__warp_2tls__space__SpaceError::UnsupportedPacket,
             7 => vesper__warp_2tls__space__SpaceError::WrongSpace,
             8 => vesper__warp_2tls__space__SpaceError::TrailingPacket,
-            9 => vesper__warp_2tls__space__SpaceError::Number { error: Abi::get(&words[1..]) },
+            9 => vesper__warp_2tls__space__SpaceError::PacketNumber { error: Abi::get(&words[1..]) },
             10 => vesper__warp_2tls__space__SpaceError::Tracking { error: Abi::get(&words[1..]) },
             11 => vesper__warp_2tls__space__SpaceError::SpaceFrame { error: Abi::get(&words[1..]) },
             tag => panic!("invalid vesper__warp_2tls__space__SpaceError tag {tag} from Vesper"),

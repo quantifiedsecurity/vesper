@@ -1,0 +1,100 @@
+# The extractor numbers a function's loop blocks in order, so a change early in a
+# function renumbers the blocks after it, and proofs and dependency lists cite
+# blocks by number. Each fresh block is matched to a recorded one by what it
+# computes and takes the recorded number. A one-to-one renaming of definitions
+# changes no meaning: Lean checks the proofs against the renamed extraction.
+
+_BLOCK_MARK = "$block_"
+_DEFINITION = "def «" + _BLOCK_MARK
+_FUEL_SUFFIX = "$fuel"
+_NAME_END = "»"
+_NAME_PUNCTUATION = "_:"
+# Where a fuel definition's body starts, and the arguments its calls add.
+_FUEL_BODY = " | (_root_.«Nat».«succ» «$fuel») => "
+_FUEL_ARGUMENTS = ["(«m» := «m») ", "«$fuel» "]
+# Locals the extractor numbers, which move with the blocks.
+_NUMBERED_LOCALS = ["$value", "$state", "$slot", "$loop"]
+_NUMERALS = "0123456789"
+
+def _split_name(name):
+    function, _, number = name.removesuffix(_FUEL_SUFFIX).rpartition("_")
+    return function, number
+
+def _shape(line):
+    # A block's body without any number, and the blocks it calls in order.
+    body = line.partition(_FUEL_BODY)[2]
+    for argument in _FUEL_ARGUMENTS:
+        body = body.replace(argument, "")
+    pieces = body.split(_BLOCK_MARK)
+    calls = []
+    shape = [pieces[0]]
+    for piece in pieces[1:]:
+        name, end, rest = piece.partition(_NAME_END)
+        calls.append(_split_name(name))
+        shape.append(end + rest)
+    body = _BLOCK_MARK.join(shape)
+    for local in _NUMBERED_LOCALS:
+        parts = body.split(local)
+        body = local.join([parts[0]] + [part.lstrip(_NUMERALS) for part in parts[1:]])
+    return body, calls
+
+def block_keys(text):
+    # {function: {number: [shape hash, hash of the shape and its callees']}},
+    # read from the fuel definitions.
+    shapes = {}
+    for line in text.split("\n"):
+        head = line.lstrip().removeprefix("noncomputable ")
+        if not head.startswith(_DEFINITION):
+            continue
+        name = head.removeprefix(_DEFINITION).partition(_NAME_END)[0]
+        if name.endswith(_FUEL_SUFFIX):
+            shapes[_split_name(name)] = _shape(line)
+    keys = {}
+    for (function, number), (body, calls) in shapes.items():
+        own = hash(body)
+        callees = [str(hash(shapes[call][0])) if call in shapes else "" for call in calls]
+        keys.setdefault(function, {})[number] = [own, hash(str(own) + ",".join(callees))]
+    return keys
+
+def block_renames(recorded, fresh):
+    # ({(function, fresh number): new number}, recorded blocks left unmatched).
+    renames = {}
+    lost = []
+    for function, blocks in fresh.items():
+        wanted = recorded.get(function, {})
+        free = {number: True for number in wanted}
+        rest = sorted(blocks.keys(), key = int)
+        # Match on a block with its callees first, then on the block alone.
+        for depth in [1, 0]:
+            candidates = {}
+            for number in sorted(free.keys(), key = int):
+                candidates.setdefault(wanted[number][depth], []).append(number)
+            unmatched = []
+            for number in rest:
+                found = candidates.get(blocks[number][depth], [])
+                if found:
+                    renames[(function, number)] = found.pop(0)
+                    free.pop(renames[(function, number)])
+                else:
+                    unmatched.append(number)
+            rest = unmatched
+        lost.extend([_BLOCK_MARK + function + "_" + number for number in sorted(free.keys(), key = int)])
+        # A block with no recorded partner takes a number above every other.
+        following = max([int(number) for number in list(wanted.keys()) + list(blocks.keys())] + [0]) + 1
+        for number in rest:
+            renames[(function, number)] = str(following)
+            following += 1
+    return renames, lost
+
+def rename_blocks(text, renames):
+    pieces = text.split(_BLOCK_MARK)
+    renamed = [pieces[0]]
+    for piece in pieces[1:]:
+        end = 0
+        for char in piece.elems():
+            if not (char.isalnum() or char in _NAME_PUNCTUATION):
+                break
+            end += 1
+        function, _, number = piece[:end].rpartition("_")
+        renamed.append(function + "_" + renames.get((function, number), number) + piece[end:])
+    return _BLOCK_MARK.join(renamed)

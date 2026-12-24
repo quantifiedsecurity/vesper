@@ -21,8 +21,8 @@ use self::{
 pub const START: u64 = 0;
 const ROOT: u64 = 1;
 const TIMESTAMP: u64 = 2;
-const SNAPSHOT: u64 = 3;
-const ROLE: u64 = 4;
+pub const SNAPSHOT: u64 = 3;
+pub const ROLE: u64 = 4;
 const ARTIFACT: u64 = 5;
 
 pub const REQUEST_METADATA: u64 = 1;
@@ -127,8 +127,67 @@ fn next_root(
     REQUEST_METADATA
 }
 
+// Appends the request for one file the snapshot lists: its version when the
+// repository is consistent, then its percent-encoded name.
+fn queue_file(in name: Slice[u8], version: u64, consistent: bool, inout pending: ChunkSeq[u8]) {
+    // Percent encoding produces a single flat, NUL-free filename even for
+    // roles containing slashes. The staging sink refuses collisions.
+    if consistent {
+        prefix(inout pending, version);
+    }
+    let encoded = tuf_percent_encode_role(in name);
+    pending.extend(in encoded.as_slice());
+    pending.push(NAME_END);
+}
+
+// Appends the request for the delegated role `role`; false when the snapshot
+// does not list its file.
+pub fn queue_role(
+    in snapshot: ChunkSeq[u8],
+    in role: Slice[u8],
+    consistent: bool,
+    inout pending: ChunkSeq[u8],
+) -> bool {
+    let mut data = fields(META_HEAD_WORDS, snapshot.len());
+    if tuf_parse_meta_role(in snapshot, inout data.nums, inout data.blob) != META_OK {
+        return false;
+    }
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.extend(in role);
+    wanted.extend(in JSON_SUFFIX.as_bytes());
+    let mut at = word(in data.nums.as_slice(), EXPIRES_LEN)
+        +% word(in data.nums.as_slice(), PAYLOAD_LEN);
+    for i in 0..word(in data.nums.as_slice(), ENTRY_COUNT) {
+        let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
+        let end = at +% word(in data.nums.as_slice(), slot);
+        if same_bytes(in data.blob[at..end], in wanted.as_slice()) {
+            queue_file(
+                in wanted.as_slice(),
+                word(in data.nums.as_slice(), slot +% META_VERSION),
+                consistent,
+                inout pending,
+            );
+            return true;
+        }
+        at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
+    }
+    false
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
 fn metadata(
-    inout plan.{phase, roles, consistent}: FetchPlan,
+    inout plan.{phase, roles, consistent, on_demand}: FetchPlan,
     in doc: ChunkSeq[u8],
     inout pending: ChunkSeq[u8],
     inout path: ChunkSeq[u8],
@@ -168,16 +227,17 @@ fn metadata(
             targets = true;
         }
         // Root updates were already requested by version. A snapshot
-        // entry cannot choose a root or require a second download.
-        if !same(in data.blob[at..end], in ROOT_FILE) {
-            // Percent encoding produces a single flat, NUL-free filename even
-            // for roles containing slashes. The staging sink refuses collisions.
-            if plan.consistent {
-                prefix(inout pending, word(in data.nums.as_slice(), slot +% META_VERSION));
-            }
-            let name = tuf_percent_encode_role(in data.blob[at..end]);
-            pending.extend(in name.as_slice());
-            pending.push(NAME_END);
+        // entry cannot choose a root or require a second download. On demand,
+        // delegated roles are asked for as the search reaches them.
+        if !same(in data.blob[at..end], in ROOT_FILE)
+            && (!plan.on_demand || same(in data.blob[at..end], in TARGETS_FILE))
+        {
+            queue_file(
+                in data.blob[at..end],
+                word(in data.nums.as_slice(), slot +% META_VERSION),
+                plan.consistent,
+                inout pending,
+            );
         }
         at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
     }
@@ -314,6 +374,7 @@ pub fn fetch_next(
         files_left,
         max_bytes,
         metadata_left,
+        on_demand,
         phase,
         roles,
         root_version,

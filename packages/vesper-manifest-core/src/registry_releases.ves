@@ -1,0 +1,332 @@
+// The `releases` rows of a catalog that `vesper fetch` wrote from
+// registries: what each registry vouched for about a package taken from it.
+// A lockfile carries the rows of the packages it selects, with the
+// capabilities each selection holds when it holds any, and `--locked` refuses a catalog that
+// states something else (manuscript section 11.3).
+use self::{put_string};
+use self::json_text::{NONE, decode_string, elements, member_start, string_end, value_end};
+
+const COMMA: u8 = 44;
+const ARRAY_START: u8 = 91;
+const ARRAY_END: u8 = 93;
+const OBJECT_END: u8 = 125;
+const SPAN_WIDTH: u64 = 2;
+// The JSON of an empty array.
+const EMPTY_ARRAY_BYTES: u64 = 2;
+
+// A release row's members that `--locked` compares, one per index; the log
+// position and the metadata version move when a registry publishes.
+const PINNED_FIELDS: u64 = 8;
+
+fn pinned_field(i: u64) -> Str {
+    if i == 0 {
+        "name"
+    } else if i == 1 {
+        "version"
+    } else if i == 2 {
+        "source_id"
+    } else if i == 3 {
+        "interface_id"
+    } else if i == 4 {
+        "interface_mif"
+    } else if i == 5 {
+        "registry"
+    } else if i == 6 {
+        "countersig"
+    } else {
+        "effective_capabilities"
+    }
+}
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+fn same_span(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The elements of the array member `name` of the object at `obj`, as
+// `[a, b)` pairs; none when the member is absent.
+fn list(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u64] {
+    let at = member_start(in t, obj, in name);
+    if at == NONE {
+        return ChunkSeq::new[u64]();
+    }
+    elements(in t, at)
+}
+
+fn count(in spans: Slice[u64]) -> u64 {
+    spans.len() / SPAN_WIDTH
+}
+
+// The text of the member `name`, as written; empty when absent.
+fn written(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let at = member_start(in t, obj, in name);
+    if at != NONE {
+        r#out.extend(in t[at..value_end(in t, at)]);
+    }
+    r#out
+}
+
+fn text_at(in t: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    decode_string(in t, at, string_end(in t, at))
+}
+
+fn text(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
+    let at = member_start(in t, obj, in name);
+    if at == NONE {
+        return ChunkSeq::new[u8]();
+    }
+    text_at(in t, at)
+}
+
+// Where the catalog's row for `name` at `version` starts, or `NONE`.
+fn row_of(in t: Slice[u8], in rows: Slice[u64], in name: Slice[u8], in version: Slice[u8]) -> u64 {
+    for i in 0..count(in rows) {
+        let at = word(in rows, i *% SPAN_WIDTH);
+        if same_span(in text(in t, at, in "name").as_slice(), in name)
+            && same_span(in text(in t, at, in "version").as_slice(), in version)
+        {
+            return at;
+        }
+    }
+    NONE
+}
+
+fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let p = a.try_get(i).unwrap_or(0);
+        let q = b.try_get(i).unwrap_or(0);
+        if p != q {
+            return p < q;
+        }
+    }
+    a.len() < b.len()
+}
+
+// Appends the strings of the array at `arr` to `names`.
+fn add_strings(inout names: ChunkSeq[ChunkSeq[u8]], in t: Slice[u8], arr: u64) {
+    if arr == NONE {
+        return;
+    }
+    let spans = elements(in t, arr);
+    for i in 0..count(in spans.as_slice()) {
+        names.push(text_at(in t, word(in spans.as_slice(), i *% SPAN_WIDTH)));
+    }
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// The first name in byte order that comes after `floor`, or after nothing.
+fn next_name(in names: Slice[ChunkSeq[u8]], in floor: Slice[u8], started: bool) -> u64 {
+    let mut best = names.len();
+    for i in 0..names.len() {
+        if let Option::Some(name) = names.try_get(i) {
+            if started && !bytes_less(in floor, in name.as_slice()) {
+                continue;
+            }
+            let lower = match names.try_get(best) {
+                Option::Some(held) => bytes_less(in name.as_slice(), in held.as_slice()),
+                Option::None => true,
+            };
+            if lower {
+                best = i;
+            }
+        }
+    }
+    best
+}
+
+// `names` as a JSON array of each once, in byte order.
+fn set_json(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(ARRAY_START);
+    let mut floor: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut started = false;
+    loop {
+        let at = next_name(in names, in floor.as_slice(), started);
+        if at >= names.len() {
+            break;
+        }
+        if let Option::Some(name) = names.try_get(at) {
+            if started {
+                r#out.push(COMMA);
+            }
+            put_string(inout r#out, in name.as_slice());
+            floor = copy_of(in name.as_slice());
+            started = true;
+        }
+    }
+    r#out.push(ARRAY_END);
+    r#out
+}
+
+// The effects a selection holds: its package's ceiling and what each enabled
+// feature enables, as a JSON array.
+fn capabilities(in t: Slice[u8], selection: u64) -> ChunkSeq[u8] {
+    let manifest = member_start(in t, selection, in "manifest");
+    let package = member_start(in t, manifest, in "package");
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    add_strings(inout names, in t, member_start(in t, package, in "capability_ceiling"));
+    let table = member_start(in t, manifest, in "features");
+    let enabled = list(in t, selection, in "features");
+    for i in 0..count(in enabled.as_slice()) {
+        let feature = text_at(in t, word(in enabled.as_slice(), i *% SPAN_WIDTH));
+        if let Option::Some(key) = String::from_utf8(in feature.as_slice()) {
+            if table != NONE {
+                let entry = member_start(in t, table, in key.as_str());
+                if entry != NONE {
+                    add_strings(inout names, in t, member_start(in t, entry, in "enables_effects"));
+                }
+            }
+        }
+    }
+    set_json(in names.as_slice())
+}
+
+// The rows of the packages `solution` selects, as a JSON array; empty text
+// when the catalog vouches for none of them. The root package is not taken
+// from a registry.
+fn selected_rows(in catalog: Slice[u8], in solution: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let rows = list(in catalog, 0, in "releases");
+    if rows.is_empty() {
+        return r#out;
+    }
+    let roots = list(in solution, 0, in "roots");
+    let root = text(in solution, word(in roots.as_slice(), 0), in "name");
+    let selections = list(in solution, 0, in "packages");
+    for i in 0..count(in selections.as_slice()) {
+        let selection = word(in selections.as_slice(), i *% SPAN_WIDTH);
+        let manifest = member_start(in solution, selection, in "manifest");
+        let package = member_start(in solution, manifest, in "package");
+        let name = text(in solution, package, in "name");
+        if same_span(in name.as_slice(), in root.as_slice()) {
+            continue;
+        }
+        let version = text(in solution, package, in "version");
+        let at = row_of(in catalog, in rows.as_slice(), in name.as_slice(), in version.as_slice());
+        if at == NONE {
+            continue;
+        }
+        if r#out.is_empty() {
+            r#out.push(ARRAY_START);
+        } else {
+            r#out.push(COMMA);
+        }
+        // The row up to its closing brace, then the capabilities.
+        let end = value_end(in catalog, at) -% 1;
+        r#out.extend(in catalog[at..end]);
+        // The canonical form of a lockfile leaves an empty set out.
+        let held = capabilities(in solution, selection);
+        if held.len() > EMPTY_ARRAY_BYTES {
+            put(inout r#out, ",\"effective_capabilities\":");
+            r#out.extend(in held.as_slice());
+        }
+        r#out.push(OBJECT_END);
+    }
+    if !r#out.is_empty() {
+        r#out.push(ARRAY_END);
+    }
+    r#out
+}
+
+// Gives the solution the `releases` member of the packages it selects.
+pub fn add_releases(in catalog: Slice[u8], inout solution: ChunkSeq[u8]) {
+    let rows = selected_rows(in catalog, in solution.as_slice());
+    if rows.is_empty() {
+        return;
+    }
+    // The solution is one object: the member goes before its closing brace.
+    let end = solution.len() -% 1;
+    solution.truncate(end);
+    put(inout solution, ",\"releases\":");
+    solution.extend(in rows.as_slice());
+    solution.push(OBJECT_END);
+}
+
+fn differs(in want: Slice[u8], want_at: u64, in have: Slice[u8], have_at: u64) -> u64 {
+    for i in 0..PINNED_FIELDS {
+        let expected = written(in want, want_at, in pinned_field(i));
+        let found = written(in have, have_at, in pinned_field(i));
+        if !same_span(in expected.as_slice(), in found.as_slice()) {
+            return i;
+        }
+    }
+    PINNED_FIELDS
+}
+
+// Whether the lockfile states what the catalog states about the registry
+// packages it selects. Otherwise `message` names the first difference.
+pub fn locked_releases(
+    in catalog: Slice[u8],
+    in lock: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool {
+    let want = selected_rows(in catalog, in lock);
+    let want_rows = if want.is_empty() {
+        ChunkSeq::new[u64]()
+    } else {
+        elements(in want.as_slice(), 0)
+    };
+    let have_rows = list(in lock, 0, in "releases");
+    for i in 0..count(in want_rows.as_slice()) {
+        let at = word(in want_rows.as_slice(), i *% SPAN_WIDTH);
+        let name = text(in want.as_slice(), at, in "name");
+        let version = text(in want.as_slice(), at, in "version");
+        let held = row_of(
+            in lock,
+            in have_rows.as_slice(),
+            in name.as_slice(),
+            in version.as_slice(),
+        );
+        let field = if held == NONE {
+            NONE
+        } else {
+            differs(in want.as_slice(), at, in lock, held)
+        };
+        if field != PINNED_FIELDS {
+            message.clear();
+            put(inout message, "lock validation failed: ");
+            message.extend(in name.as_slice());
+            put(inout message, " ");
+            message.extend(in version.as_slice());
+            if field == NONE {
+                put(inout message, " has no release row in the lockfile");
+            } else {
+                put(inout message, ": the lockfile's ");
+                put(inout message, in pinned_field(field));
+                put(inout message, " is not the catalog's");
+            }
+            return false;
+        }
+    }
+    if count(in have_rows.as_slice()) != count(in want_rows.as_slice()) {
+        message.clear();
+        put(
+            inout message,
+            "lock validation failed: the lockfile has a release row the catalog lacks",
+        );
+        return false;
+    }
+    true
+}

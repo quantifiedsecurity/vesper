@@ -555,6 +555,8 @@ pub fn read_optional_pact_decls(
 // The written `decreases` measures (`append_measures` of
 // @vesper/check-lower-input).
 pub const MEASURE_LEAN_SECTION_MAGIC: u64 = 0x4d454153_5552455f;
+// The section of the loops' measures.
+pub const LOOP_MEASURE_LEAN_SECTION_MAGIC: u64 = 0x4d454153_4c4f4f50;
 pub const MEASURE_PARAMETER: u64 = 1;
 
 pub copy struct MeasureToken {
@@ -570,13 +572,40 @@ pub copy struct Measure {
     count: u64,
 }
 
+// The measure of one loop: the `ordinal`th of the `loops` loops of `func`
+// in source order.
+pub copy struct LoopMeasure {
+    func: u32,
+    loops: u64,
+    ordinal: u64,
+    // tokens[start..start+count]
+    start: u64,
+    count: u64,
+    // checks[first_check..first_check+check_count], the invariant's conjuncts
+    first_check: u64,
+    check_count: u64,
+}
+
+// One conjunct of a loop invariant: tokens[start..start+count].
+pub copy struct LoopCheck {
+    start: u64,
+    count: u64,
+}
+
 pub struct Measures {
     list: ChunkSeq[Measure],
+    loop_list: ChunkSeq[LoopMeasure],
+    checks: ChunkSeq[LoopCheck],
     tokens: ChunkSeq[MeasureToken],
 }
 
 pub fn empty_measures() -> Measures {
-    Measures { list: ChunkSeq::new[Measure](), tokens: ChunkSeq::new[MeasureToken]() }
+    Measures {
+        list: ChunkSeq::new[Measure](),
+        loop_list: ChunkSeq::new[LoopMeasure](),
+        checks: ChunkSeq::new[LoopCheck](),
+        tokens: ChunkSeq::new[MeasureToken](),
+    }
 }
 
 impl Measures {
@@ -606,6 +635,21 @@ impl Measures {
         }
     }
 
+    // The measured loops of `func`.
+    pub fn loops_of(in self, func: u32) -> ChunkSeq[LoopMeasure] {
+        let mut found = ChunkSeq::new[LoopMeasure]();
+        for measure in self.loop_list {
+            if measure.func == func {
+                found.push(measure);
+            }
+        }
+        found
+    }
+
+    pub fn check(in self, i: u64) -> LoopCheck {
+        self.checks.try_get(i).unwrap_or(LoopCheck { start: 0, count: 0 })
+    }
+
     pub fn token(in self, i: u64) -> MeasureToken {
         self.tokens.try_get(i).unwrap_or(MeasureToken { parameter: false, text: 0 })
     }
@@ -613,25 +657,90 @@ impl Measures {
 
 pub fn read_measures(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -> Measures {
     let mut r#out = empty_measures();
-    if add(reader.pos, PACT_WORD_BYTES) > bytes.len()
-        || le_word_at(in bytes, reader.pos) != MEASURE_LEAN_SECTION_MAGIC
-    {
-        return r#out;
-    }
-    let _ = reader.word(in bytes);
-    let count = reader.word(in bytes);
-    for _ in 0..count {
-        let func = read_pact_sym(inout reader, in bytes, inout names);
-        // A specialized function need not be extracted under this name.
-        let specialized = reader.word(in bytes) != 0;
-        let start = r#out.tokens.len();
-        let total = reader.word(in bytes);
-        for _ in 0..total {
-            let parameter = reader.word(in bytes) == MEASURE_PARAMETER;
-            let text = read_pact_sym(inout reader, in bytes, inout names);
-            r#out.tokens.push(MeasureToken { parameter, text });
+    if next_section_is(in reader, in bytes, MEASURE_LEAN_SECTION_MAGIC) {
+        let _ = reader.word(in bytes);
+        let count = reader.word(in bytes);
+        for _ in 0..count {
+            let func = read_pact_sym(inout reader, in bytes, inout names);
+            // A specialized function need not be extracted under this name.
+            let specialized = reader.word(in bytes) != 0;
+            let start = r#out.tokens.len();
+            let total = read_measure_tokens(
+                inout reader,
+                in bytes,
+                inout names,
+                inout r#out.tokens,
+            );
+            r#out.list.push(Measure { func, specialized, start, count: total });
         }
-        r#out.list.push(Measure { func, specialized, start, count: total });
     }
     r#out
+}
+
+// The section of the loops' measures, which ends the input.
+pub fn read_loop_measures(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout names: Names,
+    inout measures.{loop_list, checks, tokens}: Measures,
+) {
+    if next_section_is(in reader, in bytes, LOOP_MEASURE_LEAN_SECTION_MAGIC) {
+        let _ = reader.word(in bytes);
+        let count = reader.word(in bytes);
+        for _ in 0..count {
+            let func = read_pact_sym(inout reader, in bytes, inout names);
+            let loops = reader.word(in bytes);
+            let measured = reader.word(in bytes);
+            for _ in 0..measured {
+                let ordinal = reader.word(in bytes);
+                let start = measures.tokens.len();
+                let total = read_measure_tokens(
+                    inout reader,
+                    in bytes,
+                    inout names,
+                    inout measures.tokens,
+                );
+                let first_check = measures.checks.len();
+                let check_count = reader.word(in bytes);
+                for _ in 0..check_count {
+                    let at = measures.tokens.len();
+                    let count = read_measure_tokens(
+                        inout reader,
+                        in bytes,
+                        inout names,
+                        inout measures.tokens,
+                    );
+                    measures.checks.push(LoopCheck { start: at, count });
+                }
+                measures.loop_list.push(LoopMeasure {
+                    func,
+                    loops,
+                    ordinal,
+                    start,
+                    count: total,
+                    first_check,
+                    check_count,
+                });
+            }
+        }
+    }
+}
+
+fn next_section_is(in reader: Reader, in bytes: Slice[u8], magic: u64) -> bool {
+    add(reader.pos, PACT_WORD_BYTES) <= bytes.len() && le_word_at(in bytes, reader.pos) == magic
+}
+
+fn read_measure_tokens(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout names: Names,
+    inout tokens: ChunkSeq[MeasureToken],
+) -> u64 {
+    let total = reader.word(in bytes);
+    for _ in 0..total {
+        let parameter = reader.word(in bytes) == MEASURE_PARAMETER;
+        let text = read_pact_sym(inout reader, in bytes, inout names);
+        tokens.push(MeasureToken { parameter, text });
+    }
+    total
 }

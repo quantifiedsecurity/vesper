@@ -9,6 +9,7 @@ use @vesper/codegen-control-emit::{
 };
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
+use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::elem_bits;
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-seq::{
@@ -38,12 +39,15 @@ use @vesper/codegen-seq-emit::common::{
     NO_VALUE_WORD,
     alloc,
     copy_bytes,
+    load_tag,
     runtime_call,
     seq_move,
     seq_set_len_if,
     seq_set_word,
     seq_store_narrow,
+    store_tag,
     zero,
+    zero_bytes,
 };
 use @vesper/codegen-seq-emit::drops::{
     NODE_BOX,
@@ -103,6 +107,7 @@ use @vesper/cranelift-native::api::{
     ext_sext,
     ext_uext,
     import_data,
+    import_fork_mark,
     import_function,
     import_signature,
     ins_atomic_load,
@@ -531,6 +536,9 @@ const INST_VECTOR: u64 = 138;
 // The request words the plan holds before the constants: the intrinsic, the
 // element, the lane count and the constant count.
 const VECTOR_HEADER_WORDS: u64 = 4;
+// The `Scalable` code of a vector of fixed width, in `INST_VECTOR` and
+// `SEQ_VECTOR`.
+const VECTOR_FIXED: u64 = 0;
 const VECTOR_CONSTANT_COUNT: u64 = 3;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
@@ -584,6 +592,9 @@ const AW_STORE: u64 = 0;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
 const INDEX_UNCHECKED: u64 = 2;
+// The kind word of an `INST_INDEX` of a struct element answered in place
+// (the planner's `element_in_place`).
+const ELEMENT_IN_PLACE: u64 = 1;
 const INDEX_NARROW_TRAPS: u64 = 3;
 const INDEX_NARROW_RAISES: u64 = 4;
 const INDEX_TRAP: u32 = 2;
@@ -662,6 +673,8 @@ const OPTION_RESULT_WORDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
 // A narrow element view's local (`SWAP_VIEW`): the local, then its stride.
 const SWAP_VIEW: u64 = 2;
+// A scalar local, read and written as its own variable.
+const SWAP_SCALAR: u64 = 3;
 const NARROW_ADDRESS: u64 = 1;
 const NARROW_STRIDE: u64 = 2;
 const NARROW_WORDS: u64 = 3;
@@ -675,6 +688,10 @@ const SEQ_POP_MEMORY: u64 = 68;
 const SEQ_STR_CLEAR: u64 = 69;
 // `replace` of a `ChunkSeq` or `Box` place: the plan's place tag and local or root.
 const SEQ_REPLACE: u64 = 70;
+// `swap` and `replace` of scalars (`codegen_scalar::body`): the lane and kind,
+// then each place's tag and local or root.
+const SEQ_SWAP_SCALARS: u64 = 92;
+const SEQ_REPLACE_SCALAR: u64 = 93;
 // `sum_be16` of a byte slice or sequence: the view's bytes summed as
 // big-endian 16-bit words (`sum_be16`).
 const SEQ_SUM_BE16: u64 = 71;
@@ -785,6 +802,9 @@ const HOLE_FIELD_BOX: u64 = 6;
 const HOLE_BLANK_PRODUCT: u64 = 7;
 const HOLE_BLANK_WORD: u64 = 8;
 const HOLE_RELEASE: u64 = 9;
+const HOLE_SAME: u64 = 10;
+const HOLE_MOVE_PRODUCT: u64 = 11;
+const HOLE_MOVE_WORD: u64 = 12;
 // The body is a tail-modulo-cons loop (§4.4): the result pointer is a cursor
 // and a self call with a boxed constructor jumps back to the entry.
 const RUNTIME_TMC: u64 = 32;
@@ -1217,6 +1237,14 @@ const PNODE_PLACE: u64 = 11;
 // The payload variant of a packed sentinel enum (@vesper/codegen-scalar
 // `PNODE_PAYLOAD`).
 const PNODE_PAYLOAD: u64 = 12;
+// An integer range (@vesper/codegen-scalar `PNODE_RANGE`): its flags, then the
+// low and high words of its first and last values.
+const PNODE_RANGE: u64 = 13;
+const RANGE_SIGNED: u64 = 1;
+const RANGE_EXCLUSIVE: u64 = 2;
+const RANGE_WIDE: u64 = 4;
+// A 128-bit literal (@vesper/codegen-scalar `PNODE_WIDE`).
+const PNODE_WIDE: u64 = 14;
 // Set in a field's or a box's lane word when its binding is a place: the
 // pattern hands over the address rather than the loaded value.
 const LANE_PLACE: u64 = 256;
@@ -2019,6 +2047,12 @@ fn register_words(size: u64) -> u64 {
 
 fn var_at(in s: ChunkSeq[u32], i: u64) -> Var {
     Var { id: at32(in s.as_slice(), i) }
+}
+
+// Where `swap` and `replace` find a scalar: a local, or a field's address.
+copy enum ScalarPlace {
+    ScalarLocal(u64),
+    ScalarField(Value),
 }
 
 fn lane_type(lane: u64) -> Ty {
@@ -2959,15 +2993,7 @@ impl Body {
     fn store_block(inout self, inout b: Builder, value: Value, ptr: Value, store: u64) {
         if store >= STORE_AGGREGATE {
             let bytes = store -% STORE_AGGREGATE;
-            let mut off: u64 = 0;
-            loop {
-                if off >= bytes {
-                    break;
-                }
-                let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
-                ins_store(inout b, PLAIN, word, ptr, wrapping_i32(off));
-                off = off +% widen_u64(WORD_BYTES);
-            }
+            copy_bytes(inout b, value, ptr, bytes);
         } else {
             let stored = body_coerce(inout b, value, store, self.optimize);
             ins_store(inout b, PLAIN, stored, ptr, 0);
@@ -3518,15 +3544,7 @@ impl Body {
             };
             let bound = if copy != 0 {
                 let to = self.zeroed(inout b, in m, copy);
-                let mut off: u64 = 0;
-                loop {
-                    if off >= copy {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, inner, wrapping_i32(off));
-                    ins_store(inout b, PLAIN, word, to, wrapping_i32(off));
-                    off = off +% widen_u64(WORD_BYTES);
-                }
+                copy_bytes(inout b, inner, to, copy);
                 to
             } else {
                 inner
@@ -3588,6 +3606,28 @@ impl Body {
         if node == PNODE_INT {
             let lit = w.next();
             return ins_icmp_imm(inout b, cc_eq(), v, wrapping_i64(lit));
+        }
+        if node == PNODE_WIDE {
+            let lo = w.next();
+            let hi = w.next();
+            let lit = wide_const(inout b, lo, hi);
+            return ins_icmp(inout b, cc_eq(), v, lit);
+        }
+        if node == PNODE_RANGE {
+            let flags = w.next();
+            let signed = (flags & RANGE_SIGNED) != 0;
+            let wide = (flags & RANGE_WIDE) != 0;
+            let not_below = if signed { cc_sge() } else { cc_uge() };
+            let not_above = if (flags & RANGE_EXCLUSIVE) != 0 {
+                if signed { cc_slt() } else { cc_ult() }
+            } else if signed {
+                cc_sle()
+            } else {
+                cc_ule()
+            };
+            let from_first = range_end(inout b, inout w, v, not_below, wide);
+            let to_last = range_end(inout b, inout w, v, not_above, wide);
+            return ins_band(inout b, from_first, to_last);
         }
         if node == PNODE_TAG || node == PNODE_NICHE || node == PNODE_PAYLOAD {
             // An enum constructor: its tag word compared, then (with
@@ -3808,15 +3848,7 @@ impl Body {
         let bytes = if wide { WIDE_BYTES } else { WORD_BYTES };
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, address_type, slot, 0);
-        let mut offset: u32 = 0;
-        loop {
-            if offset >= bytes {
-                break;
-            }
-            let zero = ins_iconst(inout b, ty_i64(), 0);
-            ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
-            offset = offset +% WORD_BYTES;
-        }
+        zero_bytes(inout b, ptr, 0, widen_u64(bytes));
         let stored = body_coerce(inout b, value, at64(in self.kinds.as_slice(), l), self.optimize);
         ins_store(inout b, PLAIN, stored, ptr, 0);
         let pointer_ty = value_type(inout b, ptr);
@@ -3998,15 +4030,7 @@ impl Body {
                     use_var(inout b, t)
                 };
                 let copy = self.storage(inout b, in m, widen_u64(VIEW_BYTES));
-                let mut offset: u64 = 0;
-                loop {
-                    if offset >= widen_u64(VIEW_BYTES) {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
-                    ins_store(inout b, PLAIN, word, copy, wrapping_i32(offset));
-                    offset = offset +% WORD_BYTES_64;
-                }
+                copy_bytes(inout b, from, copy, widen_u64(VIEW_BYTES));
                 copy
             } else if source == FOREIGN_SOURCE_HANDLE_TEMP {
                 // `expr` of a `sink` handle's temporary copies it too; the
@@ -4049,15 +4073,7 @@ impl Body {
                 }
                 let from = self.use_local(inout b, l);
                 let copy = self.storage(inout b, in m, size);
-                let mut offset: u64 = 0;
-                loop {
-                    if offset >= size {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
-                    ins_store(inout b, PLAIN, word, copy, wrapping_i32(offset));
-                    offset = offset +% WORD_BYTES_64;
-                }
+                copy_bytes(inout b, from, copy, size);
                 if source == FOREIGN_SOURCE_STRUCT_IN {
                     copy
                 } else {
@@ -4282,9 +4298,9 @@ impl Body {
                 // copy, an `inout` one is the place itself and the copy is
                 // dead.
                 let copy = self.storage(inout b, in m, size);
-                self.copy_words(inout b, value, copy, size);
+                copy_bytes(inout b, value, copy, size);
                 let place = if writes != 0 { value } else { copy };
-                let tag = ins_load(inout b, ty_i64(), PLAIN, place, 0);
+                let tag = load_tag(inout b, PLAIN, place);
                 let is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
                 let payload = ins_iadd_imm(inout b, place, wrapping_i64(offset));
                 let buffer = self.zeroed_word(inout b, in m);
@@ -4356,11 +4372,11 @@ impl Body {
                 // storage of its own: an `in` argument is that copy, an
                 // `inout` one is the place itself and the copy is dead.
                 let copy = self.storage(inout b, in m, size);
-                self.copy_words(inout b, value, copy, size);
+                copy_bytes(inout b, value, copy, size);
                 let place = if writes != 0 { value } else { copy };
                 let mut is_some = Value { id: invalid() };
                 let payload = if nullable != 0 {
-                    let tag = ins_load(inout b, ty_i64(), PLAIN, place, 0);
+                    let tag = load_tag(inout b, PLAIN, place);
                     is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
                     ins_iadd_imm(inout b, place, wrapping_i64(some_offset))
                 } else {
@@ -4466,7 +4482,7 @@ impl Body {
                     let copy = self.storage(inout b, in m, FOREIGN_ENUM_BYTES);
                     let word = ins_load(inout b, ty_i64(), PLAIN, value, 0);
                     ins_store(inout b, PLAIN, word, copy, 0);
-                    let tag = ins_load(inout b, ty_i64(), PLAIN, copy, 0);
+                    let tag = load_tag(inout b, PLAIN, copy);
                     let mut discriminant = ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()));
                     for ordinal in 1..count {
                         let hit = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(ordinal));
@@ -4650,7 +4666,7 @@ impl Body {
                 ty_i64(),
                 wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_ERR)),
             );
-            ins_store(inout b, PLAIN, tag, slot, 0);
+            store_tag(inout b, tag, slot);
             ins_store(
                 inout b,
                 PLAIN,
@@ -4808,7 +4824,7 @@ impl Body {
             let some_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(some));
             let none_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none));
             let tag = ins_select(inout b, present, some_tag, none_tag);
-            ins_store(inout b, PLAIN, tag, ptr, 0);
+            store_tag(inout b, tag, ptr);
             ins_store(inout b, PLAIN, word, ptr, wrapping_i32(some_offset));
             ptr
         } else if result == FOREIGN_RESULT_SCALAR {
@@ -4852,15 +4868,7 @@ impl Body {
             if kind >= PAIR_AGGREGATE {
                 // `copy_bytes` of the aggregate value (an `Option`).
                 let bytes = kind -% PAIR_AGGREGATE;
-                let mut off: u64 = 0;
-                loop {
-                    if off >= bytes {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
-                    ins_store(inout b, PLAIN, word, at, wrapping_i32(off));
-                    off = off +% WORD_BYTES_64;
-                }
+                copy_bytes(inout b, value, at, bytes);
             } else {
                 let v = coerce(inout b, value, kind, self.optimize);
                 ins_store(inout b, PLAIN, v, at, 0);
@@ -4886,7 +4894,7 @@ impl Body {
                 ty_i64(),
                 wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK)),
             );
-            ins_store(inout b, PLAIN, tag, slot, 0);
+            store_tag(inout b, tag, slot);
             let at = ins_iadd_imm(
                 inout b,
                 slot,
@@ -4900,15 +4908,7 @@ impl Body {
                 ins_store(inout b, PLAIN, narrowed, at, 0);
             } else {
                 // `copy_bytes` of the aggregate payload.
-                let mut off: u64 = 0;
-                loop {
-                    if off >= copied {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
-                    ins_store(inout b, PLAIN, word, at, wrapping_i32(off));
-                    off = off +% WORD_BYTES_64;
-                }
+                copy_bytes(inout b, value, at, copied);
             }
             ins_jump0(inout b, join);
             switch_to_block(inout b, join);
@@ -5052,7 +5052,7 @@ impl Body {
             wrapping_i64(at64(in refusal.as_slice(), REFUSAL_ERR)),
         );
         let tag = ins_select(inout b, valid, ok_tag, err_tag);
-        ins_store(inout b, PLAIN, tag, ptr, 0);
+        store_tag(inout b, tag, ptr);
         let payload = ins_select(inout b, valid, ok, word);
         ins_store(
             inout b,
@@ -5260,20 +5260,6 @@ impl Body {
         }
     }
 
-    // `Codegen::copy_bytes` of `size` bytes (whole words) from `from` to
-    // `to`: a load and a store per word.
-    fn copy_words(in self, inout b.{raw}: Builder, from: Value, to: Value, size: u64) {
-        let mut off: u64 = 0;
-        loop {
-            if off >= size {
-                break;
-            }
-            let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(off));
-            ins_store(inout b, PLAIN, word, to, wrapping_i32(off));
-            off = off +% widen_u64(WORD_BYTES);
-        }
-    }
-
     // Storage of at least a word, zeroed a word at a time on either path
     // (`Codegen::alloc`).
     fn zeroed(in self, inout b.{raw}: Builder, in m: Module, size: u64) -> Value {
@@ -5284,15 +5270,7 @@ impl Body {
         };
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-        let mut offset: u32 = 0;
-        loop {
-            if offset >= bytes {
-                break;
-            }
-            let zero = ins_iconst(inout b, ty_i64(), 0);
-            ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
-            offset = offset +% WORD_BYTES;
-        }
+        zero_bytes(inout b, ptr, 0, widen_u64(bytes));
         ptr
     }
 
@@ -5352,15 +5330,7 @@ impl Body {
         }
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
-        let mut offset: u64 = 0;
-        loop {
-            if offset >= size {
-                break;
-            }
-            let word = ins_load(inout b, ty_i64(), PLAIN, error, wrapping_i32(offset));
-            ins_store(inout b, PLAIN, word, payload, wrapping_i32(offset));
-            offset = offset +% widen_u64(WORD_BYTES);
-        }
+        copy_bytes(inout b, error, payload, size);
         self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
@@ -5672,19 +5642,11 @@ impl Body {
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
         if !self.optimize || tag == NO_TAG {
-            let mut offset: u32 = 0;
-            loop {
-                if offset >= bytes {
-                    break;
-                }
-                let zero = ins_iconst(inout b, ty_i64(), 0);
-                ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
-                offset = offset +% WORD_BYTES;
-            }
+            zero_bytes(inout b, ptr, 0, widen_u64(bytes));
         }
         if tag != NO_TAG {
             let t = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
-            ins_store(inout b, PLAIN, t, ptr, 0);
+            store_tag(inout b, t, ptr);
         }
         if index >= HANDLER_BASE {
             let depth = index -% HANDLER_BASE;
@@ -5713,15 +5675,7 @@ impl Body {
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
         if !status_call {
-            let mut offset: u32 = 0;
-            loop {
-                if offset >= bytes {
-                    break;
-                }
-                let zero = ins_iconst(inout b, ty_i64(), 0);
-                ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
-                offset = offset +% WORD_BYTES;
-            }
+            zero_bytes(inout b, ptr, 0, widen_u64(bytes));
         }
         ptr
     }
@@ -5961,8 +5915,12 @@ impl Body {
         if is_invalid(address) {
             return address;
         }
-        // A struct element is copied to fresh storage.
+        // A struct element is copied to fresh storage, unless every use only
+        // reads it.
         if lane == LANE_PRODUCT {
+            if kind == ELEMENT_IN_PLACE {
+                return address;
+            }
             return fresh_copy(inout b, in m, address, stride);
         }
         let element = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
@@ -5989,7 +5947,7 @@ impl Body {
         }
         let write_op = w.next();
         if lane == LANE_PRODUCT {
-            copy_words(inout b, value, address, stride);
+            copy_bytes(inout b, value, address, stride);
         } else if write_op == AW_STORE {
             // `store` coerces to the element's kind.
             let stored = body_coerce(inout b, value, kind, self.optimize);
@@ -6123,15 +6081,7 @@ impl Body {
         // `str_value`: `Codegen::alloc(24)`, then the three words.
         let slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-        let mut offset: u32 = 0;
-        loop {
-            if offset >= VIEW_BYTES {
-                break;
-            }
-            let z = ins_iconst(inout b, ty_i64(), 0);
-            ins_store(inout b, PLAIN, z, ptr, wrapping_i32(offset));
-            offset = offset +% WORD_BYTES;
-        }
+        zero_bytes(inout b, ptr, 0, widen_u64(VIEW_BYTES));
         ins_store(inout b, PLAIN, len, ptr, STR_LEN);
         ins_store(inout b, PLAIN, zero, ptr, STR_CAP);
         ins_store(inout b, PLAIN, data, ptr, STR_DATA);
@@ -6214,6 +6164,25 @@ impl Body {
         }
         if form == SEQ_SWAP {
             return self.seq_swap(inout b, in m, inout w);
+        }
+        if form == SEQ_SWAP_SCALARS {
+            let ty = lane_type(w.next());
+            let kind = w.next();
+            let a = self.scalar_place(inout b, inout w);
+            let other = self.scalar_place(inout b, inout w);
+            let old = self.load_scalar(inout b, a, ty);
+            let new = self.load_scalar(inout b, other, ty);
+            self.store_scalar(inout b, a, new, kind);
+            self.store_scalar(inout b, other, old, kind);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        if form == SEQ_REPLACE_SCALAR {
+            let ty = lane_type(w.next());
+            let kind = w.next();
+            let place = self.scalar_place(inout b, inout w);
+            let old = self.load_scalar(inout b, place, ty);
+            self.store_scalar(inout b, place, y, kind);
+            return old;
         }
         if form == SEQ_REPLACE || form == SEQ_REPLACE_PRODUCT {
             let size = if form == SEQ_REPLACE_PRODUCT {
@@ -6330,15 +6299,7 @@ impl Body {
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
             let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-            let mut offset: u32 = 0;
-            loop {
-                if offset >= VIEW_BYTES {
-                    break;
-                }
-                let z = ins_iconst(inout b, ty_i64(), 0);
-                ins_store(inout b, PLAIN, z, ptr, wrapping_i32(offset));
-                offset = offset +% WORD_BYTES;
-            }
+            zero_bytes(inout b, ptr, 0, widen_u64(VIEW_BYTES));
             ins_store(inout b, PLAIN, handle, ptr, VIEW_HANDLE);
             ins_store(inout b, PLAIN, zero, ptr, VIEW_START);
             ins_store(inout b, PLAIN, len, ptr, VIEW_LEN);
@@ -6515,6 +6476,7 @@ impl Body {
             let chunk = w.next() != 0;
             let elem = wrapping_u32(w.next());
             let lanes = wrapping_u32(w.next());
+            let scalable = w.next();
             let store = w.next() != 0;
             let check = w.next();
             let masked = check == VECTOR_MASKED;
@@ -6555,6 +6517,21 @@ impl Body {
             } else {
                 z
             };
+            if scalable != VECTOR_FIXED {
+                return scalable_slice_io(
+                    scalable,
+                    elem,
+                    lanes,
+                    inout b,
+                    inout m,
+                    store,
+                    base,
+                    y,
+                    len,
+                    predicate,
+                    payload,
+                );
+            }
             let (base, y, stride) = if from_bytes {
                 (ins_iadd(inout b, base, y), zero, widen_u64(width))
             } else {
@@ -6698,15 +6675,7 @@ impl Body {
             let (handle, start, len) = self.chunk_view(inout b, x);
             let slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
             let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-            let mut offset: u32 = 0;
-            loop {
-                if offset >= VIEW_BYTES {
-                    break;
-                }
-                let z = ins_iconst(inout b, ty_i64(), 0);
-                ins_store(inout b, PLAIN, z, ptr, wrapping_i32(offset));
-                offset = offset +% WORD_BYTES;
-            }
+            zero_bytes(inout b, ptr, 0, widen_u64(VIEW_BYTES));
             ins_store(inout b, PLAIN, handle, ptr, VIEW_HANDLE);
             ins_store(inout b, PLAIN, start, ptr, VIEW_START);
             ins_store(inout b, PLAIN, len, ptr, VIEW_LEN);
@@ -7155,17 +7124,9 @@ impl Body {
         ins_brif0(inout b, present, some, none);
         switch_to_block(inout b, none);
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none_tag));
-        ins_store(inout b, PLAIN, tag, r#out, 0);
+        store_tag(inout b, tag, r#out);
         if self.optimize {
-            let mut off = widen_u64(WORD_BYTES);
-            loop {
-                if off >= size {
-                    break;
-                }
-                let zero = ins_iconst(inout b, ty_i64(), 0);
-                ins_store(inout b, PLAIN, zero, r#out, wrapping_i32(off));
-                off = off +% widen_u64(WORD_BYTES);
-            }
+            zero_bytes(inout b, r#out, widen_u64(WORD_BYTES), size);
         }
         let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, done, in empty.as_slice());
@@ -7178,7 +7139,7 @@ impl Body {
     // join's words defined (each coerced to its kind), then the walk's
     // zero; or the `Some` tag and payload stored, and the storage.
     fn option_close(
-        inout self,
+        inout self.{call_args, values, optimize, registers},
         inout b.{raw}: Builder,
         inout w: Words,
         in o: OptionEdges,
@@ -7201,7 +7162,7 @@ impl Body {
         }
         let r#out = o.r#out;
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(o.some_tag));
-        ins_store(inout b, PLAIN, tag, r#out, 0);
+        store_tag(inout b, tag, r#out);
         if self.optimize {
             let mut off = widen_u64(WORD_BYTES);
             loop {
@@ -7218,7 +7179,7 @@ impl Body {
         let slot = ins_iadd_imm(inout b, r#out, wrapping_i64(o.payload));
         if o.store == PUSH_KIND_PRODUCT {
             // A struct or enum payload: its words copied in (`store`).
-            self.copy_words(inout b, value, slot, o.end -% o.payload);
+            copy_bytes(inout b, value, slot, o.end -% o.payload);
         } else {
             let stored = body_coerce(inout b, value, o.store, self.optimize);
             ins_store(inout b, PLAIN, stored, slot, 0);
@@ -7251,7 +7212,7 @@ impl Body {
                 let word = ins_load(inout b, ty_i64(), PLAIN, v, 0);
                 seq_store_narrow(inout b, addr, word, wrapping_i64(stride));
             } else {
-                self.copy_words(inout b, v, addr, stride);
+                copy_bytes(inout b, v, addr, stride);
             }
             return;
         }
@@ -7386,9 +7347,9 @@ impl Body {
             // then three `copy_bytes`.
             let slot = create_stack_slot(inout b, wrapping_u32(size), SLOT_ALIGN_SHIFT);
             let old = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-            self.copy_words(inout b, pa, old, size);
-            self.copy_words(inout b, pb, pa, size);
-            self.copy_words(inout b, old, pb, size);
+            copy_bytes(inout b, pa, old, size);
+            copy_bytes(inout b, pb, pa, size);
+            copy_bytes(inout b, old, pb, size);
             return ins_iconst(inout b, ty_i64(), 0);
         }
         let old = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
@@ -7419,6 +7380,41 @@ impl Body {
         (use_var(inout b, Var { id: address }), l)
     }
 
+    // The next place of `SEQ_SWAP_SCALARS` or `SEQ_REPLACE_SCALAR`.
+    fn scalar_place(inout self, inout b.{raw}: Builder, inout w: Words) -> ScalarPlace {
+        let tag = w.next();
+        let l = w.next();
+        if tag == SWAP_SCALAR {
+            ScalarPlace::ScalarLocal(l)
+        } else {
+            ScalarPlace::ScalarField(self.place(inout b, inout w, l))
+        }
+    }
+
+    fn load_scalar(inout self, inout b.{raw}: Builder, place: ScalarPlace, ty: Ty) -> Value {
+        match place {
+            ScalarPlace::ScalarLocal(l) => self.use_local(inout b, l),
+            ScalarPlace::ScalarField(address) => ins_load(inout b, ty, PLAIN, address, 0),
+        }
+    }
+
+    fn store_scalar(
+        inout self,
+        inout b.{raw}: Builder,
+        place: ScalarPlace,
+        value: Value,
+        kind: u64,
+    ) {
+        let value = body_coerce(inout b, value, kind, self.optimize);
+        match place {
+            ScalarPlace::ScalarLocal(l) => {
+                self.def_local(inout b, l, value);
+                self.store_local(inout b, l, value);
+            },
+            ScalarPlace::ScalarField(address) => ins_store(inout b, PLAIN, value, address, 0),
+        }
+    }
+
     // `seq_place_primitive` returns the old value before installing its
     // replacement. An aggregate result owns a fresh copy of the old bytes.
     fn seq_replace(
@@ -7440,7 +7436,7 @@ impl Body {
         let mut value = value;
         if size != 0 {
             let copy = self.storage(inout b, in m, size);
-            self.copy_words(inout b, value, copy, size);
+            copy_bytes(inout b, value, copy, size);
             value = copy;
         }
         let mut local = NO_SWAP_LOCAL;
@@ -7456,8 +7452,8 @@ impl Body {
         };
         if size != 0 {
             let old = self.uninit_storage(inout b, in m, size);
-            self.copy_words(inout b, pa, old, size);
-            self.copy_words(inout b, value, pa, size);
+            copy_bytes(inout b, pa, old, size);
+            copy_bytes(inout b, value, pa, size);
             return old;
         }
         let ty = value_type(inout b, value);
@@ -8100,7 +8096,7 @@ impl Body {
             return copy;
         }
         let copy = self.storage(inout b, in m, stride);
-        self.copy_words(inout b, addr, copy, stride);
+        copy_bytes(inout b, addr, copy, stride);
         copy
     }
 
@@ -8317,13 +8313,13 @@ impl Body {
         inout self.{call_args},
         inout b.{raw}: Builder,
         inout m: Module,
-        name: Str,
+        mark: u32,
         site: u64,
     ) {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
-        let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
-        let reference = m.import_function(inout b, id);
+        let signature = import_signature(inout b, in m, sig);
+        let reference = import_fork_mark(inout b, mark, signature);
         let number = ins_iconst(inout b, ty_i64(), wrapping_i64(site));
         self.call_args.clear();
         self.call_args.push(number.id);
@@ -8535,7 +8531,7 @@ impl Body {
                         at +% FIELD_SLOT_STORAGE,
                     )),
                 };
-                copy_bytes(inout b, x, storage, wrapping_u32(size));
+                copy_bytes(inout b, x, storage, size);
                 self.def_local(inout b, local, storage);
             } else if local != NO_LOCAL {
                 self.def_local(inout b, local, x);
@@ -8568,7 +8564,9 @@ impl Body {
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_VECTOR {
             // `numeric::VECTOR`'s request: the intrinsic, element, lane count
-            // and constants from the plan, then the operands' values.
+            // and constants from the plan, then the operands' values. The
+            // plan's `Scalable` code comes first.
+            let scalable = w.next();
             let mut request = checkout(inout self.free_words);
             for _ in 0..VECTOR_HEADER_WORDS {
                 request.push(w.next());
@@ -8580,14 +8578,23 @@ impl Body {
             for k in 0..n {
                 request.push(widen_u64(self.value(at64(in ops.as_slice(), k)).id));
             }
-            let lanes_op = vector_lane_op(
-                in request.as_slice(),
-                inout b,
-                in m,
-                inout self.vector_batch,
-                inout self.call_args,
-                inout self.vector_mask,
-            );
+            let lanes_op = if scalable == VECTOR_FIXED {
+                vector_lane_op(
+                    in request.as_slice(),
+                    inout b,
+                    in m,
+                    inout self.vector_batch,
+                    inout self.call_args,
+                    inout self.vector_mask,
+                )
+            } else {
+                match scalable_lane_op(scalable, in request.as_slice(), inout b, inout m) {
+                    Option::Some(value) => value,
+                    Option::None => {
+                        return false;
+                    },
+                }
+            };
             recycle(inout self.free_words, sink request);
             if is_invalid(lanes_op) {
                 return false;
@@ -8671,7 +8678,7 @@ impl Body {
                         )),
                     };
                     let value = use_var(inout b, var_at(in self.locals, local));
-                    copy_bytes(inout b, value, storage, wrapping_u32(size));
+                    copy_bytes(inout b, value, storage, size);
                     self.def_local(inout b, local, storage);
                 }
             }
@@ -8684,6 +8691,13 @@ impl Body {
             let temp_kind = w.next();
             let stated = w.next();
             let free_old = w.next();
+            let mut drop_tree = checkout(inout self.free_words);
+            if free_old == WRITE_DROP_TREE {
+                let tree_len = w.next();
+                for _ in 0..tree_len {
+                    drop_tree.push(w.next());
+                }
+            }
             // Assigning a whole drop slot frees what it held
             // (`seq_drop_overwrite`).
             let dropped = self.drop_slot_of(local);
@@ -8691,9 +8705,10 @@ impl Body {
                 self.drop_free(inout b, inout m, dropped);
             }
             // An `inout` sequence parameter frees the handle its address
-            // holds (`drop_replaced`), unless an inlined call binds it to the
-            // caller's drop slot, which the free above already covered.
-            if free_old == WRITE_FREE_OLD && dropped == NO_LOCAL {
+            // holds (`drop_replaced`), and first the elements that own
+            // something, unless an inlined call binds it to the caller's drop
+            // slot, which the free above already covered.
+            if (free_old == WRITE_FREE_OLD || free_old == WRITE_DROP_TREE) && dropped == NO_LOCAL {
                 self.ensure_runtime(inout m);
                 // The handle is read through the slot's address alone, as
                 // `drop_replaced` does: reading the local's variable too
@@ -8705,8 +8720,20 @@ impl Body {
                     let pointer = use_var(inout b, Var { id: address });
                     ins_load(inout b, ty_i64(), PLAIN, pointer, 0)
                 };
-                seq_free(inout self.call_args, inout b, inout m, held);
+                if free_old == WRITE_FREE_OLD {
+                    seq_free(inout self.call_args, inout b, inout m, held);
+                } else {
+                    let mut pos: u64 = 0;
+                    emit_drop_tree_words(
+                        in drop_tree.as_slice(),
+                        inout pos,
+                        inout b,
+                        inout m,
+                        held,
+                    );
+                }
             }
+            recycle(inout self.free_words, sink drop_tree);
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
             self.def_local(inout b, local, value);
@@ -8792,7 +8819,7 @@ impl Body {
                     if store >= STORE_AGGREGATE {
                         let size = store -% STORE_AGGREGATE;
                         let copy = self.zeroed(inout b, in m, size);
-                        self.copy_words(inout b, read, copy, size);
+                        copy_bytes(inout b, read, copy, size);
                         copy
                     } else {
                         read
@@ -8803,7 +8830,7 @@ impl Body {
                     field = ins_iadd_imm(inout b, field, wrapping_i64(w.arg(offsets +% k)));
                 }
                 if store >= STORE_AGGREGATE {
-                    self.copy_words(inout b, value, field, store -% STORE_AGGREGATE);
+                    copy_bytes(inout b, value, field, store -% STORE_AGGREGATE);
                 } else {
                     let stored = body_coerce(inout b, value, store, self.optimize);
                     ins_store(inout b, PLAIN, stored, field, 0);
@@ -9100,7 +9127,7 @@ impl Body {
             // receive the destination pointer. Publish its joined value
             // before the caller treats its home as initialized.
             if stored != 0 && !is_invalid(home) {
-                copy_words(inout b, result, home, stored);
+                copy_bytes(inout b, result, home, stored);
                 home
             } else {
                 result
@@ -9227,15 +9254,7 @@ impl Body {
             // (`Codegen::expr` of a name), a word at a time.
             let error = if scalar_kind == AGGREGATE_ERROR {
                 let copy = self.storage(inout b, in m, size);
-                let mut offset: u64 = 0;
-                loop {
-                    if offset >= size {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, read_back, wrapping_i32(offset));
-                    ins_store(inout b, PLAIN, word, copy, wrapping_i32(offset));
-                    offset = offset +% widen_u64(WORD_BYTES);
-                }
+                copy_bytes(inout b, read_back, copy, size);
                 copy
             } else {
                 read_back
@@ -9612,8 +9631,16 @@ impl Body {
         } else if kind == INST_ICONST {
             ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()))
         } else if kind == INST_ISA_SUPPORTED {
-            let enabled = isa_profile_enabled(in m, wrapping_u32(w.next()));
-            ins_iconst(inout b, ty_i64(), if enabled { 1 } else { 0 })
+            // A scalable profile is asked of the running CPU; a fixed one is
+            // what the object is built for.
+            let profile = wrapping_u32(w.next());
+            match scalable_supported(inout b, inout m, profile) {
+                Option::Some(flag) => flag,
+                Option::None => {
+                    let enabled = isa_profile_enabled(in m, profile);
+                    ins_iconst(inout b, ty_i64(), if enabled { 1 } else { 0 })
+                },
+            }
         } else if kind == INST_F64CONST {
             ins_f64const(inout b, w.next())
         } else if kind == INST_FLOAT_UNARY {
@@ -9643,10 +9670,10 @@ impl Body {
             let rv = temp(inout b, y);
             let lhs_from = use_var(inout b, lv);
             let lhs = self.storage(inout b, in m, size);
-            copy_words(inout b, lhs_from, lhs, size);
+            copy_bytes(inout b, lhs_from, lhs, size);
             let rhs_from = use_var(inout b, rv);
             let rhs = self.storage(inout b, in m, size);
-            copy_words(inout b, rhs_from, rhs, size);
+            copy_bytes(inout b, rhs_from, rhs, size);
             let shape = w.next();
             let eq = emit_equal(inout self.call_args, inout b, inout w, shape, lhs, rhs);
             let flag = if negated {
@@ -9680,10 +9707,10 @@ impl Body {
             let rv = temp(inout b, y);
             let lhs_from = use_var(inout b, lv);
             let lhs = self.storage(inout b, in m, size0);
-            copy_words(inout b, lhs_from, lhs, size0);
+            copy_bytes(inout b, lhs_from, lhs, size0);
             let rhs_from = use_var(inout b, rv);
             let rhs = self.storage(inout b, in m, size1);
-            copy_words(inout b, rhs_from, rhs, size1);
+            copy_bytes(inout b, rhs_from, rhs, size1);
             let order = emit_str_order(inout b, lhs, rhs);
             let flag = ins_icmp_imm(inout b, cc, order, 0);
             ins_uextend(inout b, ty_i64(), flag)
@@ -10189,7 +10216,7 @@ impl Body {
             let tag = w.next();
             if tag != NO_TAG {
                 let word = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
-                ins_store(inout b, PLAIN, word, ptr, 0);
+                store_tag(inout b, word, ptr);
             }
             for k in 0..n {
                 let offset = w.next();
@@ -10207,21 +10234,7 @@ impl Body {
                 let value = if store >= STORE_AGGREGATE && !self.optimize {
                     let fsize = store -% STORE_AGGREGATE;
                     let copy = self.storage(inout b, in m, fsize);
-                    let mut foff: u64 = 0;
-                    loop {
-                        if foff >= fsize {
-                            break;
-                        }
-                        let word = ins_load(
-                            inout b,
-                            ty_i64(),
-                            PLAIN,
-                            read_value,
-                            wrapping_i32(foff),
-                        );
-                        ins_store(inout b, PLAIN, word, copy, wrapping_i32(foff));
-                        foff = foff +% widen_u64(WORD_BYTES);
-                    }
+                    copy_bytes(inout b, read_value, copy, fsize);
                     copy
                 } else {
                     read_value
@@ -10229,15 +10242,7 @@ impl Body {
                 let field = ins_iadd_imm(inout b, ptr, wrapping_i64(offset));
                 if store >= STORE_AGGREGATE {
                     let fsize = store -% STORE_AGGREGATE;
-                    let mut foff: u64 = 0;
-                    loop {
-                        if foff >= fsize {
-                            break;
-                        }
-                        let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(foff));
-                        ins_store(inout b, PLAIN, word, field, wrapping_i32(foff));
-                        foff = foff +% widen_u64(WORD_BYTES);
-                    }
+                    copy_bytes(inout b, value, field, fsize);
                 } else {
                     let stored = body_coerce(inout b, value, store, self.optimize);
                     ins_store(inout b, PLAIN, stored, field, 0);
@@ -10308,7 +10313,7 @@ impl Body {
             } else if code == HOLE_TAKE_PRODUCT {
                 let address = self.value(at64(in ops.as_slice(), 0));
                 let to = self.zeroed(inout b, in m, arg);
-                self.copy_words(inout b, address, to, arg);
+                copy_bytes(inout b, address, to, arg);
                 if !self.box_free(inout b, inout m, address) {
                     return false;
                 }
@@ -10319,6 +10324,17 @@ impl Body {
                 if !self.box_free(inout b, inout m, address) {
                     return false;
                 }
+                body_coerce(inout b, loaded, post, self.optimize)
+            } else if code == HOLE_SAME {
+                self.value(at64(in ops.as_slice(), 0))
+            } else if code == HOLE_MOVE_PRODUCT {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let to = self.zeroed(inout b, in m, arg);
+                copy_bytes(inout b, address, to, arg);
+                to
+            } else if code == HOLE_MOVE_WORD {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let loaded = ins_load(inout b, lane_type(arg), PLAIN, address, 0);
                 body_coerce(inout b, loaded, post, self.optimize)
             } else if code == HOLE_FIELD {
                 let address = self.value(at64(in ops.as_slice(), 0));
@@ -10402,7 +10418,7 @@ impl Body {
             let t = temp(inout b, self.value(at64(in ops.as_slice(), 0)));
             let receiver = self.storage(inout b, in m, receiver_size);
             let receiver_value = body_operand(inout b, t, receiver_read, self.optimize);
-            self.copy_words(inout b, receiver_value, receiver, receiver_size);
+            copy_bytes(inout b, receiver_value, receiver, receiver_size);
             let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
             ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_DATA)
         } else if kind == INST_MUL_WIDE {
@@ -10475,15 +10491,7 @@ impl Body {
             let data = ins_iadd_imm(inout b, ptr, wrapping_i64(BOXED_HEADER));
             if store >= STORE_AGGREGATE {
                 let bytes = store -% STORE_AGGREGATE;
-                let mut off: u64 = 0;
-                loop {
-                    if off >= bytes {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
-                    ins_store(inout b, PLAIN, word, data, wrapping_i32(off));
-                    off = off +% widen_u64(WORD_BYTES);
-                }
+                copy_bytes(inout b, value, data, bytes);
             } else {
                 let stored = body_coerce(inout b, value, store, self.optimize);
                 ins_store(inout b, PLAIN, stored, data, 0);
@@ -10522,7 +10530,7 @@ impl Body {
                 receiver_read,
                 self.optimize,
             );
-            self.copy_words(inout b, receiver_value, receiver, receiver_size);
+            copy_bytes(inout b, receiver_value, receiver, receiver_size);
             let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
             let data = ins_load(inout b, ty_i64(), mem_trusted(), handle, ATOMIC_HEADER_DATA);
             let cell_ty = atomic_cell_ty(bits);
@@ -10580,7 +10588,7 @@ impl Body {
             let base = use_var(inout b, base_var);
             let from = ins_iadd_imm(inout b, base, wrapping_i64(off));
             let to = self.zeroed(inout b, in m, size);
-            self.copy_words(inout b, from, to, size);
+            copy_bytes(inout b, from, to, size);
             to
         } else if kind == INST_PROJECT {
             let off = w.next();
@@ -10678,7 +10686,7 @@ impl Body {
                 let t = temp(inout b, x);
                 let read = use_var(inout b, t);
                 let copy = self.uninit_storage(inout b, in m, size);
-                self.copy_words(inout b, read, copy, size);
+                copy_bytes(inout b, read, copy, size);
                 copy
             };
             self.load_leaves(inout b, inout w, from);
@@ -10732,7 +10740,7 @@ impl Body {
                 from = ins_iadd_imm(inout b, from, wrapping_i64(off));
             }
             let to = self.zeroed(inout b, in m, size);
-            self.copy_words(inout b, from, to, size);
+            copy_bytes(inout b, from, to, size);
             if kind == INST_READ_FIELD_COPY_MOVED {
                 // `seq_drop_field_moved`: the moved field's address again,
                 // its words zeroed.
@@ -10742,15 +10750,7 @@ impl Body {
                     at = ins_iadd_imm(inout b, at, wrapping_i64(w.arg(next)));
                     next = next +% 1;
                 }
-                let mut off: u64 = 0;
-                loop {
-                    if off >= size {
-                        break;
-                    }
-                    let z = zero(inout b);
-                    seq_set_word(inout b, at, wrapping_i32(off), z);
-                    off = off +% widen_u64(WORD_BYTES);
-                }
+                zero_bytes(inout b, at, 0, size);
             }
             to
         } else if kind == INST_SEQ {
@@ -10769,15 +10769,7 @@ impl Body {
                 from
             } else {
                 let to = self.storage(inout b, in m, size);
-                let mut off: u64 = 0;
-                loop {
-                    if off >= size {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(off));
-                    ins_store(inout b, PLAIN, word, to, wrapping_i32(off));
-                    off = off +% widen_u64(WORD_BYTES);
-                }
+                copy_bytes(inout b, from, to, size);
                 to
             };
             if kind == INST_READ_COPY_MOVED {
@@ -10789,15 +10781,7 @@ impl Body {
                 let done = create_block(inout b);
                 ins_brif0(inout b, bound, clear, done);
                 switch_to_block(inout b, clear);
-                let mut off: u64 = 0;
-                loop {
-                    if off >= size {
-                        break;
-                    }
-                    let zero = ins_iconst(inout b, ty_i64(), 0);
-                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(off));
-                    off = off +% widen_u64(WORD_BYTES);
-                }
+                zero_bytes(inout b, ptr, 0, size);
                 let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 ins_jump(inout b, done, in no_args.as_slice());
                 switch_to_block(inout b, done);
@@ -11395,7 +11379,7 @@ impl Body {
                 src
             } else {
                 let ptr = alloc(inout b, in m, wrapping_u32(size));
-                copy_bytes(inout b, src, ptr, wrapping_u32(size));
+                copy_bytes(inout b, src, ptr, size);
                 ptr
             };
             let ty = value_type(inout b, v);
@@ -11461,7 +11445,7 @@ impl Body {
             ti = ti +% 1;
             let from = use_var(inout b, tv);
             let to = self.storage(inout b, in m, copied);
-            copy_words(inout b, from, to, copied);
+            copy_bytes(inout b, from, to, copied);
             args.push(to.id);
             return true;
         }
@@ -11476,7 +11460,7 @@ impl Body {
                 args.push(address.id);
             } else {
                 let to = self.storage(inout b, in m, copied);
-                copy_words(inout b, address, to, copied);
+                copy_bytes(inout b, address, to, copied);
                 args.push(to.id);
             }
             return true;
@@ -13308,15 +13292,7 @@ impl Body {
                 self.value(i)
             };
             let to = self.result_address(inout b);
-            let mut offset: u64 = 0;
-            loop {
-                if offset >= size {
-                    break;
-                }
-                let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
-                ins_store(inout b, PLAIN, word, to, wrapping_i32(offset));
-                offset = offset +% widen_u64(WORD_BYTES);
-            }
+            copy_bytes(inout b, from, to, size);
         }
         // The walk's zero, then a register result's words loaded from
         // its buffer (`Codegen::return_value`).
@@ -13369,7 +13345,7 @@ impl Body {
         offsets: u64,
     ) {
         self.call_args.clear();
-        self.call_args.push(ins_load(inout b, ty_i64(), mem_trusted(), from, 0).id);
+        self.call_args.push(load_tag(inout b, mem_trusted(), from).id);
         for k in offsets..w.at {
             let at = ins_iadd_imm(inout b, from, wrapping_i64(w.arg(k)));
             self.call_args.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
@@ -13615,6 +13591,17 @@ impl Body {
         }
         false
     }
+}
+
+// Whether `v` stands in relation `cc` to a range's next end, two words.
+fn range_end(inout b: Builder, inout w: Words, v: Value, cc: u32, wide: bool) -> Value {
+    let lo = w.next();
+    let hi = w.next();
+    if wide {
+        let end = wide_const(inout b, lo, hi);
+        return ins_icmp(inout b, cc, v, end);
+    }
+    ins_icmp_imm(inout b, cc, v, wrapping_i64(lo))
 }
 
 // `seq::aot_runtime::defined`.
@@ -14341,22 +14328,8 @@ fn fresh_copy(inout b.{raw}: Builder, in m: Module, from: Value, size: u64) -> V
     };
     let slot = create_stack_slot(inout b, bytes_size, SLOT_ALIGN_SHIFT);
     let copy = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-    copy_words(inout b, from, copy, size);
+    copy_bytes(inout b, from, copy, size);
     copy
-}
-
-// `Codegen::copy_bytes` of `size` bytes from `from` to `to`, a word at a
-// time.
-fn copy_words(inout b.{raw}: Builder, from: Value, to: Value, size: u64) {
-    let mut at: u64 = 0;
-    loop {
-        if at >= size {
-            break;
-        }
-        let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(at));
-        ins_store(inout b, PLAIN, word, to, wrapping_i32(at));
-        at = at +% widen_u64(WORD_BYTES);
-    }
 }
 
 // A fixed-width write's store: `value` narrowed to `bytes` bytes,
@@ -14415,8 +14388,8 @@ fn emit_equal(
         if nv == 0 {
             return ins_iconst(inout b, ty_i8(), 0);
         }
-        let at = ins_load(inout b, ty_i64(), PLAIN, a, 0);
-        let bt = ins_load(inout b, ty_i64(), PLAIN, bv, 0);
+        let at = load_tag(inout b, PLAIN, a);
+        let bt = load_tag(inout b, PLAIN, bv);
         let tags_eq = ins_icmp(inout b, cc_eq(), at, bt);
         let done = create_block(inout b);
         let joined = append_block_param(inout b, done, ty_i8());

@@ -495,3 +495,72 @@ test {
         fnv1a64(in input.as_bytes()) == expected
     }
 }
+
+test {
+    fn is_text(in bytes: Slice[u8], in text: Str) -> bool {
+        bytes.eq(in text.as_bytes())
+    }
+
+    // The formatters and the parsers are inverse in every radix, also with
+    // padding and with upper case digits.
+    @fuzz_prop
+    fn prop_radix_text_round_trips(x: u64, raw_radix: u8, padding: u8) -> bool {
+        let radix = MIN_RADIX +% (widen_u64(raw_radix) % ((MAX_RADIX -% MIN_RADIX) +% 1));
+        let mut text = ChunkSeq::new[u8]();
+        write_u64_radix(inout text, x, radix, widen_u64(padding));
+        let mut upper = ChunkSeq::new[u8]();
+        for i in 0..text.len() {
+            let b = byte_or_zero(in text.as_slice(), i);
+            let small = b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z;
+            upper.push(
+                if small {
+                    (b -% ASCII_LOWER_A) +% ASCII_UPPER_A
+                } else {
+                    b
+                }
+            );
+        }
+        let mut string = String::new();
+        append_radix(inout string, x, radix, widen_u64(padding));
+        text.len() >= widen_u64(padding)
+            && is_text(in text.as_slice(), in string.as_str())
+            && parse_u64_radix(in text.as_slice(), radix) == Result::Ok(x)
+            && parse_u64_radix(in upper.as_slice(), radix) == Result::Ok(x)
+    }
+
+    @fuzz_prop
+    fn prop_signed_text_round_trips(x: i64) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        write_i64(inout text, x);
+        parse_i64(in text.as_slice()) == Result::Ok(x)
+    }
+
+    // What the decimal parser accepts, it accepts with the value the digits
+    // spell; one digit more or less is told apart from an overflow.
+    @fuzz_prop
+    fn prop_parse_reads_every_digit(in digits: ChunkSeq[u8], x: u64) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        write_u64(inout text, x);
+        for i in 0..digits.len() {
+            text.push(ASCII_ZERO +% (digits.try_get(i).unwrap_or(0) % 10));
+        }
+        let mut value: Option[u64] = Option::Some(0);
+        for i in 0..text.len() {
+            let d = widen_u64(byte_or_zero(in text.as_slice(), i) -% ASCII_ZERO);
+            value = match value {
+                Option::Some(v) => if v > (U64_MAX -% d) / 10 {
+                    Option::None
+                } else {
+                    Option::Some((v *% 10) +% d)
+                },
+                Option::None => Option::None,
+            };
+        }
+        match value {
+            Option::Some(v) => parse_u64(in text.as_slice()) == Result::Ok(v),
+            Option::None => {
+                parse_u64(in text.as_slice()) == Result::Err(ParseIntError::OutOfRange)
+            },
+        }
+    }
+}

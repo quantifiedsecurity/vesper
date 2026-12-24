@@ -26,9 +26,17 @@ pub copy struct MoveRow {
     path: u32,
 }
 
+// A path moved out of a binding that a later one of the same name shadows.
+pub copy struct HiddenMove {
+    start: u64,
+    end: u64,
+    moved: MoveRow,
+}
+
 pub struct Binds {
     rows: ChunkSeq[BindRow],
     moves: ChunkSeq[MoveRow],
+    hidden: ChunkSeq[HiddenMove],
 }
 
 pub struct FipState {
@@ -47,7 +55,11 @@ const NO_SLOT: SlotRow = SlotRow { ty: 0, start: 0, end: 0 };
 const NONE64: u64 = 18446744073709551615;
 
 pub fn binds_new() -> Binds {
-    Binds { rows: ChunkSeq::new[BindRow](), moves: ChunkSeq::new[MoveRow]() }
+    Binds {
+        rows: ChunkSeq::new[BindRow](),
+        moves: ChunkSeq::new[MoveRow](),
+        hidden: ChunkSeq::new[HiddenMove](),
+    }
 }
 
 pub fn state_new(diverged: bool) -> FipState {
@@ -59,7 +71,9 @@ pub fn copy_binds(in binds: Binds) -> Binds {
     rows.extend(in binds.rows.as_slice());
     let mut moves: ChunkSeq[MoveRow] = ChunkSeq::with_capacity[MoveRow](binds.moves.len());
     moves.extend(in binds.moves.as_slice());
-    Binds { rows, moves }
+    let mut hidden: ChunkSeq[HiddenMove] = ChunkSeq::with_capacity[HiddenMove](binds.hidden.len());
+    hidden.extend(in binds.hidden.as_slice());
+    Binds { rows, moves, hidden }
 }
 
 // `state.clone()`.
@@ -184,6 +198,7 @@ impl Binds {
     pub fn insert(inout self, in names: Names, row: BindRow) {
         let at = self.find(row.name);
         if at != NONE64 {
+            self.hide_moves(self.row(at));
             let ok = self.rows.try_set(at, row);
             self.drop_moves(row.name);
             return;
@@ -208,7 +223,19 @@ impl Binds {
         self.rows = next;
     }
 
-    // Inserts `name` as it is in `from` (row and moved paths).
+    // Keeps what `row`'s binding has moved for when the scope of the one
+    // shadowing it closes (`restore`).
+    fn hide_moves(inout self, row: BindRow) {
+        for i in 0..self.moves.len() {
+            let moved = self.mv(i);
+            if moved.name == row.name {
+                self.hidden.push(HiddenMove { start: row.start, end: row.end, moved });
+            }
+        }
+    }
+
+    // Inserts `name` as it is in `from` (row and moved paths), with the paths
+    // moved out of that binding before another shadowed it.
     pub fn restore(inout self, in names: Names, in from: Binds, name: u32) {
         let at = from.find(name);
         if at == NONE64 {
@@ -219,6 +246,14 @@ impl Binds {
             let moved = from.mv(i);
             if moved.name == name {
                 self.moves.push(moved);
+            }
+        }
+        let row = from.row(at);
+        for i in 0..self.hidden.len() {
+            if let Option::Some(kept) = self.hidden.try_get(i) {
+                if kept.moved.name == name && kept.start == row.start && kept.end == row.end {
+                    self.mark_moved(name, kept.moved.path);
+                }
             }
         }
     }

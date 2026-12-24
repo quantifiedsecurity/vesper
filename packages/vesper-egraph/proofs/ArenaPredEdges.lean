@@ -163,12 +163,12 @@ def finishTally (s : Ssa) (f : Func) (sentinel dest : UInt32) (start stop : UInt
   else if z.same then (z.value,restored,linkAlias (removedParam f sentinel) sentinel z.value)
   else (sentinel,restored,sendPreds s f dest start 0 stop.toNat)
 
-abbrev conflictDepth : Nat := 7
+abbrev conflictDepth : Nat := 9
 
 theorem finish_tally (s : Ssa) (f : Func) (sentinel dest : UInt32) (start stop scratch : UInt64)
     (z : PredTally) :
-    ∃ q, ∀ k ≥ q, «$block_Ssa::finish_predecessors_lookup_3$fuel» (m := Option)
-      k start z.value z.same z.seen scratch stop dest f s sentinel =
+    ∃ q, ∀ k ≥ q, «$block_Ssa::finish_predecessors_lookup_41$fuel» (m := Option)
+      k start (toPhi z) scratch stop dest f s sentinel =
       some (finishTally s f sentinel dest start stop z) := by
   cases z with
   | mk v same seen =>
@@ -180,29 +180,29 @@ theorem finish_tally (s : Ssa) (f : Func) (sentinel dest : UInt32) (start stop s
       intro k hk
       obtain ⟨m,rfl⟩ := Nat.exists_eq_add_of_le' (show conflictDepth ≤ k by omega)
       cases mark : scratch != 0 <;>
-        simp only [«$block_Ssa::finish_predecessors_lookup_3$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_14$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_15$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_16$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_18$fuel»,
+        simp only [«$block_Ssa::finish_predecessors_lookup_41$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_43$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_44$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_45$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_46$fuel»,
           «$block_Ssa::finish_predecessors_lookup_19$fuel»,
           «$block_Ssa::finish_predecessors_lookup_24$fuel»,
           «$block_Ssa::finish_predecessors_lookup_25$fuel»,
-          mark,Bool.not_true,Bool.false_eq_true,ite_false,ite_true] <;>
-        exact run m (by omega)
+          toPhi,mark,Bool.not_true,Bool.false_eq_true,ite_false,ite_true] <;>
+        exact run _ (by omega)
     · obtain ⟨q,run⟩ := finish_same s f start v sentinel
       refine ⟨q+commonDepth,?_⟩
       intro k hk
       obtain ⟨m,rfl⟩ := Nat.exists_eq_add_of_le' (show commonDepth ≤ k by omega)
       cases mark : scratch != 0 <;>
-        simp only [«$block_Ssa::finish_predecessors_lookup_3$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_14$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_15$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_16$fuel»,
-          «$block_Ssa::finish_predecessors_lookup_18$fuel»,
+        simp only [«$block_Ssa::finish_predecessors_lookup_41$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_43$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_44$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_45$fuel»,
+          «$block_Ssa::finish_predecessors_lookup_46$fuel»,
           «$block_Ssa::finish_predecessors_lookup_19$fuel»,
-          mark,Bool.not_true,Bool.false_eq_true,ite_false,ite_true] <;>
-        exact run m (by omega)
+          toPhi,mark,Bool.not_true,Bool.false_eq_true,ite_false,ite_true] <;>
+        exact run _ (by omega)
 
 def lookupResult (s : Ssa) (f : Func) (sentinel dest : UInt32) :=
   let start := predStart s dest

@@ -525,6 +525,9 @@ struct SysModuleSpec {
     sources: ChunkSeq[ChunkSeq[u8]],
     // Whether a package that depends on this one may import the module.
     public: bool,
+    // Whether the workspace builds the module's `link static` archive, so
+    // Loom.lock records no digest for it.
+    workspace_archive: bool,
 }
 
 // The `c_sources` of the `[vsys.<name>]` table `name`, which may come before
@@ -540,6 +543,7 @@ struct ModuleSources {
 struct MountedModule {
     pkg: u64,
     public: bool,
+    workspace_archive: bool,
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
     source: ChunkSeq[u8],
@@ -656,6 +660,8 @@ const MANIFEST_PATH_KEY: Str = "path";
 const MANIFEST_SOURCES_KEY: Str = "c_sources";
 const MANIFEST_VISIBILITY_KEY: Str = "visibility";
 const MANIFEST_PUBLIC: Str = "pub";
+const MANIFEST_WORKSPACE_ARCHIVE_KEY: Str = "workspace_archive";
+const MANIFEST_TRUE: Str = "true";
 const CLOSE_BRACKET: u8 = 93;
 const EQUALS_BYTE: u8 = 61;
 
@@ -687,7 +693,41 @@ fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in pa
     let mut path_copy = ChunkSeq::new[u8]();
     path_copy.extend(in path);
     let sources = ChunkSeq::new[ChunkSeq[u8]]();
-    modules.push(SysModuleSpec { name: name_copy, path: path_copy, sources, public: false });
+    modules.push(
+        SysModuleSpec {
+            name: name_copy,
+            path: path_copy,
+            sources,
+            public: false,
+            workspace_archive: false,
+        },
+    );
+}
+
+// Whether the boolean value that starts at `from`, the `=` behind it, is `true`.
+fn is_true_value(in text: Slice[u8], from: u64, end: u64) -> bool {
+    let (start, stop) = trim_range(in text, from, end);
+    let wanted = MANIFEST_TRUE.len();
+    (start +% wanted) <= stop
+        && eq_bytes(in text[start..(start +% wanted)], in MANIFEST_TRUE.as_bytes())
+}
+
+// Whether the inline table of `text[start..end]` sets the boolean `wanted`.
+fn inline_flag(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> bool {
+    let key = wanted.len();
+    let mut at = start;
+    loop {
+        if (at +% key) > end {
+            return false;
+        }
+        if eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
+            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
+            if equals < end && is_true_value(in text, equals +% 1, end) {
+                return true;
+            }
+        }
+        at = at +% 1;
+    }
 }
 
 // Reads the `c_sources` list that starts at `from`, the `=` behind it, for the
@@ -751,6 +791,7 @@ fn attach_sources(
                     path: copy_bytes_seq(in module.path),
                     sources,
                     public: module.public,
+                    workspace_archive: module.workspace_archive,
                 },
             );
         }
@@ -758,29 +799,37 @@ fn attach_sources(
     r#out
 }
 
-// `modules` with each one `public` names importable by dependents.
+fn names_module(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> bool {
+    for name in names {
+        if eq_bytes(in name.as_slice(), in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// `modules` with each one `public` names importable by dependents, and each
+// one `workspace` names marked as linking an archive the workspace builds.
 fn publish_modules(
     sink modules: ChunkSeq[SysModuleSpec],
     in public: Slice[ChunkSeq[u8]],
+    in workspace: Slice[ChunkSeq[u8]],
 ) -> ChunkSeq[SysModuleSpec] {
-    if public.is_empty() {
+    if public.is_empty() && workspace.is_empty() {
         return modules;
     }
     let mut published = ChunkSeq::with_capacity[SysModuleSpec](modules.len());
     for i in 0..modules.len() {
         if let Option::Some(m) = modules.try_get(i) {
-            let mut exported = false;
-            for name in public {
-                if eq_bytes(in name.as_slice(), in m.name.as_slice()) {
-                    exported = true;
-                }
-            }
+            let exported = names_module(in public, in m.name.as_slice());
+            let built = names_module(in workspace, in m.name.as_slice());
             published.push(
                 SysModuleSpec {
                     name: copy_bytes_seq(in m.name),
                     path: copy_bytes_seq(in m.path),
                     sources: joined_paths(in "".as_bytes(), in m.sources.as_slice()),
                     public: exported,
+                    workspace_archive: built,
                 },
             );
         }
@@ -800,6 +849,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut module_sources = ChunkSeq::new[ModuleSources]();
     let mut module_name = ChunkSeq::new[u8]();
     let mut public_modules = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut workspace_modules = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -894,6 +944,11 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                         exported.extend(in text[ka..kz]);
                         public_modules.push(sink exported);
                     }
+                    if inline_flag(in text, eq +% 1, lz, MANIFEST_WORKSPACE_ARCHIVE_KEY) {
+                        let mut built = ChunkSeq::new[u8]();
+                        built.extend(in text[ka..kz]);
+                        workspace_modules.push(sink built);
+                    }
                 } else if eq_bytes(in text[ka..kz], in MANIFEST_PATH_KEY.as_bytes()) {
                     let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
                     if ok {
@@ -910,6 +965,10 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
                     if ok && eq_bytes(in text[a..z], in MANIFEST_PUBLIC.as_bytes()) {
                         public_modules.push(sink copy_bytes_seq(in module_name));
+                    }
+                } else if eq_bytes(in text[ka..kz], in MANIFEST_WORKSPACE_ARCHIVE_KEY.as_bytes()) {
+                    if is_true_value(in text, eq +% 1, lz) {
+                        workspace_modules.push(sink copy_bytes_seq(in module_name));
                     }
                 }
             }
@@ -943,7 +1002,11 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
         }
     }
     let mounted = attach_sources(in modules.as_slice(), in module_sources.as_slice());
-    let modules = publish_modules(sink mounted, in public_modules.as_slice());
+    let modules = publish_modules(
+        sink mounted,
+        in public_modules.as_slice(),
+        in workspace_modules.as_slice(),
+    );
     Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules }
 }
 
@@ -1118,6 +1181,7 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
                     path: copy_bytes_seq(in m.path),
                     sources: joined_paths(in "".as_bytes(), in m.sources.as_slice()),
                     public: m.public,
+                    workspace_archive: m.workspace_archive,
                 },
             );
         }
@@ -1173,6 +1237,7 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
         MountedModule {
             pkg,
             public: spec.public,
+            workspace_archive: spec.workspace_archive,
             name: copy_bytes_seq(in spec.name),
             path: copy_bytes_seq(in spec.path),
             source: mount.declarations,
@@ -1300,6 +1365,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
             MountedModule {
                 pkg: module.pkg,
                 public: module.public,
+                workspace_archive: module.workspace_archive,
                 name: copy_bytes_seq(in module.name),
                 path: copy_bytes_seq(in module.path),
                 source: copy_bytes_seq(in module.source),
@@ -1695,6 +1761,7 @@ fn load_pkg_graph(
                     path: join_path(in norm.as_slice(), in m.path.as_slice()),
                     sources: joined_paths(in norm.as_slice(), in m.sources.as_slice()),
                     public: m.public,
+                    workspace_archive: m.workspace_archive,
                 },
             );
         }
@@ -4262,6 +4329,7 @@ pub struct MountedLink {
     pub library: ChunkSeq[u8],
     pub link: SysLinkKind,
     pub sources: ChunkSeq[ChunkSeq[u8]],
+    pub workspace_archive: bool,
 }
 
 // Each mounted module that declares functions, in mount order.
@@ -4283,6 +4351,7 @@ pub fn mounted_links(in graph: PackageGraph) -> ChunkSeq[MountedLink] {
                 library: copy_bytes_seq(in module.library),
                 link: module.link,
                 sources: joined_paths(in "".as_bytes(), in module.sources.as_slice()),
+                workspace_archive: module.workspace_archive,
             },
         );
     }

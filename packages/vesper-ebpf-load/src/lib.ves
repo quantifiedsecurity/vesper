@@ -28,8 +28,10 @@ use @vesper/ebpf::prog::{
 };
 use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type, prog_kernel_type};
 use @vesper/ebpf::text::{put, put_bytes, put_debug_str, put_i64, put_u64};
+use @vesper/ffi::PinnedBuf;
 use self::btf::{ProgBtf, program_btf};
 use self::prepare::{PREPARE_INVALID, prepare, prepare_kfuncs};
+use self::sys::os::{IS_LINUX, SYS_BPF, bpf_syscall, libc_close};
 pub use self::runtime::{
     BPF_MAP_LOOKUP_ELEM,
     BPF_MAP_UPDATE_ELEM,
@@ -250,14 +252,16 @@ fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) -> Fault {
 // `-errno`. The attribute block is pinned for the call, so the kernel
 // gets `(attr, size)`.
 fn bpf(cmd: i64, sink a: ChunkSeq[u8]) -> i64 eff [Ffi[EbpfSys]] {
-    let mut pinned = Pinned { data: a };
-    let (r, errno) = EbpfSys::syscall(EbpfSys::SYS_BPF, cmd, inout pinned);
-    let Pinned { data: _attr } = pinned;
-    if r < 0 { 0 -% widen_i64(errno) } else { r }
+    let mut attr = a;
+    let end = attr.len();
+    match bpf_syscall(SYS_BPF, cmd, inout attr[0..end]) {
+        Result::Ok(r) => r,
+        Result::Err(error) => 0 -% widen_i64(error.code),
+    }
 }
 
 fn close_fd(fd: i64) eff [Ffi[EbpfSys]] {
-    let _closed = EbpfSys::close(wrapping_i32(fd));
+    let _closed = libc_close(wrapping_i32(fd));
 }
 
 fn close_all(in fds: Slice[i64]) eff [Ffi[EbpfSys]] {
@@ -268,7 +272,7 @@ fn close_all(in fds: Slice[i64]) eff [Ffi[EbpfSys]] {
 
 // Close every descriptor owned by `loaded` (maps first, then the program).
 pub fn close(sink loaded: Loaded) eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return;
     }
     close_all(in loaded.map_fds.as_slice());
@@ -304,7 +308,7 @@ fn map_def(in prog: Prog, m: u64) -> MapDef {
 
 // `create_map`: the map's descriptor, or the fault.
 pub fn create_map(in def: MapDef) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
     let mut a = attr_new();
@@ -407,22 +411,22 @@ fn fill_prog_load_attr(inout a: ChunkSeq[u8], in img: Image, in addrs: ProgLoadA
 fn prog_load(in img: Image, sink log: ChunkSeq[u8]) -> Attempt eff [Ffi[EbpfSys]] {
     let mut insns: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.insns.len());
     insns.extend(in img.insns.as_slice());
-    let pinned_insns = Pinned { data: insns };
+    let pinned_insns = PinnedBuf::pin(sink insns);
     let mut license: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.license.len());
     license.extend(in img.license.as_slice());
-    let pinned_license = Pinned { data: license };
+    let pinned_license = PinnedBuf::pin(sink license);
     let log_len = log.len();
     // the kernel writes the log through its address
-    let mut pinned_log = Pinned { data: log };
+    let mut pinned_log = PinnedBuf::pin(sink log);
     let mut func_info: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.func_info.len());
     func_info.extend(in img.func_info.as_slice());
-    let pinned_func_info = Pinned { data: func_info };
+    let pinned_func_info = PinnedBuf::pin(sink func_info);
     let mut line_info: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.line_info.len());
     line_info.extend(in img.line_info.as_slice());
-    let pinned_line_info = Pinned { data: line_info };
+    let pinned_line_info = PinnedBuf::pin(sink line_info);
     let mut core_relos: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.core_relos.len());
     core_relos.extend(in img.core_relos.as_slice());
-    let pinned_core_relos = Pinned { data: core_relos };
+    let pinned_core_relos = PinnedBuf::pin(sink core_relos);
     let addrs = ProgLoadAddrs {
         insns_addr: pinned_insns.address(),
         license_addr: pinned_license.address(),
@@ -438,12 +442,12 @@ fn prog_load(in img: Image, sink log: ChunkSeq[u8]) -> Attempt eff [Ffi[EbpfSys]
     let mut a = attr_new();
     fill_prog_load_attr(inout a, in img, in addrs);
     let r = bpf(BPF_PROG_LOAD, sink a);
-    let Pinned { data: _core_relos } = pinned_core_relos;
-    let Pinned { data: _func_info } = pinned_func_info;
-    let Pinned { data: _line_info } = pinned_line_info;
-    let Pinned { data: _insns } = pinned_insns;
-    let Pinned { data: _license } = pinned_license;
-    let Pinned { data: back } = pinned_log;
+    let _core_relos = pinned_core_relos.into_seq();
+    let _func_info = pinned_func_info.into_seq();
+    let _line_info = pinned_line_info.into_seq();
+    let _insns = pinned_insns.into_seq();
+    let _license = pinned_license.into_seq();
+    let back = pinned_log.into_seq();
     Attempt { r, log: back }
 }
 
@@ -451,7 +455,7 @@ fn prog_load(in img: Image, sink log: ChunkSeq[u8]) -> Attempt eff [Ffi[EbpfSys]
 // load with ENOSPC); on rejection, retry with a log for the verifier reason.
 // Returns the accepted program descriptor without closing it.
 fn load_image_fd(in img: Image) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
     let first = prog_load(in img, ChunkSeq::new[u8]()).r;
@@ -537,15 +541,15 @@ fn image(
 // `load_btf`: `BPF_BTF_LOAD` of the blob, with a log buffer for a
 // rejection; the descriptor goes in `fd`.
 pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return unavailable_linux_fault();
     }
     let mut copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](blob.len());
     copy.extend(in blob);
-    let pinned_blob = Pinned { data: copy };
+    let pinned_blob = PinnedBuf::pin(sink copy);
     let mut buffer: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](BTF_LOG_SIZE);
     buffer.resize(BTF_LOG_SIZE, 0);
-    let mut pinned_log = Pinned { data: buffer };
+    let mut pinned_log = PinnedBuf::pin(sink buffer);
     let mut a = attr_new();
     put_address(inout a, BTF_BLOB_AT, pinned_blob.address());
     put_address(inout a, BTF_LOG_BUF_AT, pinned_log.address());
@@ -553,8 +557,8 @@ pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
     put_u32(inout a, BTF_LOG_SIZE_AT, BTF_LOG_SIZE);
     put_u32(inout a, BTF_LOG_LEVEL_AT, LOG_LEVEL_REASON);
     let r = bpf(BPF_BTF_LOAD, sink a);
-    let Pinned { data: _blob } = pinned_blob;
-    let Pinned { data: log } = pinned_log;
+    let _blob = pinned_blob.into_seq();
+    let log = pinned_log.into_seq();
     if r >= 0 {
         fd = r;
         return no_fault();
@@ -578,7 +582,7 @@ pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
 // `kernel::probe`: whether the host lets this process use `bpf()` for XDP
 // programs.
 pub fn probe() -> Fault eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return unavailable_linux_fault();
     }
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -847,7 +851,7 @@ fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[Eb
 // program, and return owned descriptors without closing them. Call `close`
 // when done.
 pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[StdFs]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
     let probed = probe();
@@ -878,7 +882,7 @@ pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[S
 // `Loaded::map_fds` is empty because ownership stays with the caller.
 pub fn load_using(in prog: Prog, in existing_map_fds: Slice[i64]) -> Result[Loaded, Fault]
     eff [Ffi[EbpfSys], Ffi[StdFs]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
     let probed = probe();
@@ -921,7 +925,7 @@ pub fn load_with_ext(
     in line_info: Slice[u8],
     in core_relos: Slice[u8],
 ) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[StdFs]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
     let ext_fault = check_ext_record_sizes(in btf_blob, in func_info, in line_info, in core_relos);
@@ -967,7 +971,7 @@ fn has_callbacks(in prog: Prog) -> bool {
 // `ebpf_kernel_load` of `prog` once @vesper/ebpf-check accepted it.
 pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
     let mut r#out = Outcome { print: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() };
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         put(
             inout r#out.print,
             "kernel: unavailable (eBPF loading needs Linux); only the pre-flight verifier ran\n",

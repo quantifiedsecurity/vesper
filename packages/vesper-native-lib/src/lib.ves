@@ -24,6 +24,7 @@ use @vesper/cranelift-native::api::{
     Builder,
     FuncId,
     Module,
+    Packets,
     SigId,
     append_block_params_for_function_params,
     apply_edits,
@@ -31,6 +32,7 @@ use @vesper/cranelift-native::api::{
     arch_x86_64,
     block_param,
     builder_finalize,
+    builder_finished_copy,
     builder_free,
     builder_new,
     compact_module,
@@ -38,6 +40,7 @@ use @vesper/cranelift-native::api::{
     create_stack_slot,
     declare_var,
     def_var,
+    encode_ahead,
     fork_scopes,
     function_ready,
     function_tables,
@@ -47,6 +50,8 @@ use @vesper/cranelift-native::api::{
     ins_stack_addr,
     invalid,
     isa_triple_arch,
+    keep_packets,
+    module_encoder,
     module_error_text,
     module_finish,
     module_free,
@@ -65,6 +70,8 @@ use @vesper/cranelift-native::api::{
     words_shapes,
     words_simd,
 };
+use @vesper/cranelift-native::module::Encoder;
+use @vesper/lanes::map as lanes_map;
 use @vesper/library-ir::{
     Status as IrStatus,
     Walk,
@@ -607,6 +614,17 @@ fn define_one(
         push_dec(inout err, why);
         return err;
     }
+    // On a native heap the lane that optimizes a definition seals and
+    // finalizes it first (`optimize_job`).
+    if optimize == SET && !observe && stage2_heap_mark() == NO_HEAP_MARK {
+        if defer_definitions {
+            batch.push(sink b);
+            batch_at.push(index);
+        } else {
+            builder_free(sink b);
+        }
+        return err;
+    }
     // `define_instances_observed_with_trace` seals what the walk left
     // open before it finalizes.
     seal_all_blocks(inout b);
@@ -662,7 +680,7 @@ fn define_one(
         && stats.probes.is_empty();
     // An unoptimized definition passes every variable through its joins, so
     // to the split the second arm would read what the first only passed on.
-    if split && has_fork_marks(in b, in m) && !remove_pass_through_params(inout b) {
+    if split && has_fork_marks(in b) && !remove_pass_through_params(inout b) {
         builder_free(sink b);
         err.extend(in PASS_FAILED.as_bytes());
         return err;
@@ -691,56 +709,45 @@ fn define_one(
     err
 }
 
-// A deferred definition of instance `index` (the
-// `deferred_defs` loop): its cold paths outlined unless it is
-// constant-time, then it and its helpers defined in outline order. Empty
-// on success, else the error.
-fn define_deferred(
+// The deferred definition of instance `index`, up to its machine code: its
+// cold paths outlined by `cold` (the outliner's script; none for a
+// constant-time definition) and its scopes split. Its helpers are declared in
+// outline order. Answers how many cold helpers it has. Empty on success,
+// else the error.
+fn prepare_deferred(
+    inout m.{config.cc, raw}: Module,
+    index: u64,
+    inout b: Builder,
+    in cold: Option[ChunkSeq[u64]],
+    in d: Declared,
+    split: bool,
+) -> (u64, ChunkSeq[u8]) {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut helpers: u32 = 0;
+    if let Option::Some(script) = cold {
+        helpers = outline_cold(inout b, inout m, in script.as_slice());
+    }
+    if helpers == invalid() || !fork_scopes(inout b, inout m, split && cold.is_some()) {
+        err.extend(in PASS_FAILED.as_bytes());
+        push_dec(inout err, index);
+        push_instance_name(inout err, in d, index);
+    }
+    (widen_u64(helpers), err)
+}
+
+// The machine code of a prepared definition, then of its helpers in outline
+// order. Empty on success, else the error.
+fn define_prepared(
     inout m: Module,
     index: u64,
     sink b: Builder,
+    helpers: u64,
     in d: Declared,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
     inout stats.{emitted_functions, outlined_helpers, probes, reporting}: BuildStats,
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut b = b;
-    let mut helpers: u32 = 0;
-    if at64(in d.const_time, index) != SET {
-        // The function's words and the outliner's tables are garbage once
-        // the script is applied. `inout b` and `inout m` keep this function
-        // from being reclaimed, so each definition would leave them in the
-        // heap and a large library would run out of it.
-
-        let pass_from = stage2_heap_mark();
-        if function_ready(inout b) {
-            let mut tables = function_tables(in b, 0, ty_i64().code);
-            let edits = outline_func(inout tables);
-            let script = keep_pass_edits(sink edits, pass_from);
-            helpers = outline_cold(inout b, inout m, in script.as_slice());
-        } else {
-            helpers = invalid();
-        }
-
-        if helpers == invalid() {
-            builder_free(sink b);
-            err.extend(in PASS_FAILED.as_bytes());
-            push_dec(inout err, index);
-            push_instance_name(inout err, in d, index);
-            return err;
-        }
-    }
-    let split = at64(in d.const_time, index) != SET
-        && log.audits.is_empty()
-        && stats.probes.is_empty();
-    if !fork_scopes(inout b, inout m, split) {
-        builder_free(sink b);
-        err.extend(in PASS_FAILED.as_bytes());
-        push_dec(inout err, index);
-        push_instance_name(inout err, in d, index);
-        return err;
-    }
     let func = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
     let from = clif_mark(in m, in log);
     if !emit_definition(inout m, func, sink b, inout log.audits, inout stats.probes, in d, index) {
@@ -754,27 +761,95 @@ fn define_deferred(
         push_instance_name(inout err, in d, index);
     } else {
         stats.record_definition();
-        stats.outlined_helpers = (stats.outlined_helpers +% widen_u64(helpers));
+        stats.outlined_helpers = (stats.outlined_helpers +% helpers);
         clif_log_definition(inout log, in m, from, in d, index);
         freestanding_log_definition(inout fs_log, in m, in d, index);
     }
     err
 }
 
+// The prepared definitions of a batch, for the lanes that encode them.
+struct EncodeJobs {
+    encoder: Encoder,
+    builders: ChunkSeq[Builder],
+}
+
+fn encode_job(in jobs: EncodeJobs, i: u64) -> Option[Packets] {
+    match jobs.builders.try_get(i) {
+        Option::Some(b) => Option::Some(encode_ahead(in jobs.encoder, in b)),
+        Option::None => Option::None,
+    }
+}
+
+fn encode_jobs(in jobs: EncodeJobs, count: u64) -> ChunkSeq[Option[Packets]] {
+    lanes_map[EncodeJobs, Option[Packets]](in jobs, count, encode_job)
+}
+
+// `prepared` with every function's machine code made, on lanes.
+fn encoded(in m: Module, sink prepared: ChunkSeq[Builder]) -> ChunkSeq[Builder] {
+    let jobs = EncodeJobs { encoder: module_encoder(in m), builders: prepared };
+    let mut packets = encode_jobs(in jobs, jobs.builders.len());
+    let EncodeJobs { encoder: _encoder, builders } = jobs;
+    let mut ready = builders;
+    let mut i = ready.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(made) = packets.pop() {
+            if let Option::Some(own) = made {
+                if let Option::Some(b) = ready.try_get_mut(i) {
+                    keep_packets(inout b, sink own);
+                }
+            }
+        }
+    }
+    ready
+}
+
 // The deferred definitions, in lowering order (`pending` holds them in
-// that order; `pending_at` their instances). Empty on success, else the
-// first error, with every builder freed.
+// that order; `cold` their outline scripts and `pending_at` their instances).
+// Empty on success, else the first error, with every builder freed.
 fn define_pending(
     inout m: Module,
     sink pending: ChunkSeq[Builder],
+    in cold: Slice[Option[ChunkSeq[u64]]],
     in pending_at: ChunkSeq[u64],
     in d: Declared,
     inout log: ClifLog,
     inout fs_log: FreestandingLog,
     inout stats.{emitted_functions, outlined_helpers, probes, reporting}: BuildStats,
 ) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
-    // Popped once into `order`, the builders come off it first to last.
+    let count = pending.len();
     let mut rest = pending;
+    // Audited and instrumented builds run the arms of a scope in order, and
+    // read or change each builder just before its definition.
+    let plain = log.audits.is_empty() && stats.probes.is_empty();
+    let mut prepared: u64 = 0;
+    let mut helpers: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..count {
+        if let Option::Some(b) = rest.try_get_mut(k) {
+            if let Option::Some(script) = cold.try_get(k) {
+                let (made, why) = prepare_deferred(
+                    inout m,
+                    at64(in pending_at, k),
+                    inout b,
+                    in script,
+                    in d,
+                    plain,
+                );
+                helpers.push(made);
+                refusal = why;
+            }
+        }
+        if !refusal.is_empty() {
+            break;
+        }
+        prepared = prepared +% 1;
+    }
+    if plain && refusal.is_empty() {
+        rest = encoded(in m, sink rest);
+    }
+    // Popped once into `order`, the builders come off it first to last.
     let mut order: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     loop {
         match rest.pop() {
@@ -789,13 +864,14 @@ fn define_pending(
     loop {
         match order.pop() {
             Option::Some(b) => {
-                if !err.is_empty() {
+                if !err.is_empty() || k >= prepared {
                     builder_free(sink b);
                 } else {
-                    err = define_deferred(
+                    err = define_prepared(
                         inout m,
                         at64(in pending_at, k),
                         sink b,
+                        at64(in helpers, k),
                         in d,
                         inout log,
                         inout fs_log,
@@ -811,6 +887,10 @@ fn define_pending(
         }
     }
     drained(sink order);
+    if err.is_empty() && !refusal.is_empty() {
+        append_origin(inout origin, in d, at64(in pending_at, prepared));
+        return (refusal, origin);
+    }
     (err, origin)
 }
 
@@ -975,6 +1055,11 @@ const ONE_BIT: u64 = 1;
 // moving the module out of this batch's Stage 2 scratch space.
 const OWNED_GROUP: u64 = 16;
 
+// The same on a native heap, which frees each table by itself. The lanes need
+// more definitions than that to share the long ones out, so a large one does
+// not end its group there.
+const NATIVE_GROUP: u64 = 64;
+
 // The heap that groups of definitions may leave behind before the module is
 // copied down over it (`keep_group`). A copy moves every definition emitted so
 // far, so one after every group costs the square of the module's size.
@@ -1085,6 +1170,68 @@ impl BuildStats {
     }
 }
 
+// The lowered definitions of a batch, for the lanes that optimize them.
+struct OptimizeJobs {
+    builders: ChunkSeq[Builder],
+    arch: u32,
+    // Whether each definition's cold paths are outlined.
+    outlined: ChunkSeq[bool],
+}
+
+// One optimized definition: what `optimize_function` answered, the loops it
+// vectorized, the definition (none when a pass failed) and the script that
+// outlines its cold paths, when they are.
+struct Optimized {
+    code: u64,
+    loops: u64,
+    builder: Option[Builder],
+    cold: Option[ChunkSeq[u64]],
+}
+
+fn optimize_job(in jobs: OptimizeJobs, i: u64) -> Optimized {
+    let copy = match jobs.builders.try_get(i) {
+        Option::Some(b) => builder_finished_copy(in b),
+        Option::None => Option::None,
+    };
+    match copy {
+        Option::Some(own) =>
+            optimized(sink own, jobs.arch, jobs.outlined.try_get(i).unwrap_or(false)),
+        Option::None => refused_passes(OPTIMIZE_PASS_FAILED, 0),
+    }
+}
+
+fn optimize_jobs(in jobs: OptimizeJobs, count: u64) -> ChunkSeq[Optimized] {
+    lanes_map[OptimizeJobs, Optimized](in jobs, count, optimize_job)
+}
+
+fn refused_passes(code: u64, loops: u64) -> Optimized {
+    Optimized { code, loops, builder: Option::None, cold: Option::None }
+}
+
+fn optimized(sink b: Builder, arch: u32, outlined: bool) -> Optimized {
+    let mut own = b;
+    let vectorized: Atomic[u64] = Atomic::new(0);
+    let mut code = optimize_function(inout own, arch, in vectorized);
+    let loops = vectorized.load(MemoryOrder::SeqCst);
+    let mut cold: Option[ChunkSeq[u64]] = Option::None;
+    if code == OPTIMIZED && outlined {
+        // The outliner's tables are garbage once its script is made.
+        let pass_from = stage2_heap_mark();
+        if function_ready(inout own) {
+            let mut tables = function_tables(in own, 0, ty_i64().code);
+            let edits = outline_func(inout tables);
+            cold = Option::Some(keep_pass_edits(sink edits, pass_from));
+        } else {
+            code = OPTIMIZE_PASS_FAILED;
+        }
+    }
+    if code != OPTIMIZED {
+        builder_free(sink own);
+        return refused_passes(code, loops);
+    }
+    Optimized { code, loops, builder: Option::Some(own), cold }
+}
+
 fn flush_batch(
     inout m: Module,
     inout log: ClifLog,
@@ -1105,32 +1252,45 @@ fn flush_batch(
         vectorized_loops
     }: BuildStats,
 ) -> u64 eff [Ffi[CodegenProgress]] {
-    let mut pending = ChunkSeq::new[Builder]();
-    let mut pending_at = take_vector[u64](inout m.raw.work.words);
     batch_big = 0;
-    let mut order = ChunkSeq::new[Builder]();
+    let count = batch.len();
+    let mut builders = ChunkSeq::with_capacity[Builder](count);
+    swap(inout builders, inout batch);
+    let mut outlined = ChunkSeq::with_capacity[bool](count);
+    for k in 0..count {
+        outlined.push(at64(in d.const_time, at64(in batch_at, k)) != SET);
+    }
+    let jobs = OptimizeJobs { builders, arch, outlined };
+    let mut results = optimize_jobs(in jobs, count);
+    let OptimizeJobs { builders: emitted, arch: _arch, outlined: _outlined } = jobs;
+    let mut emitted = emitted;
+    free_pending(inout emitted);
+    drained(sink emitted);
+    let mut order = ChunkSeq::with_capacity[Optimized](count);
     loop {
-        match batch.pop() {
-            Option::Some(b) => order.push(sink b),
+        match results.pop() {
+            Option::Some(row) => order.push(sink row),
             Option::None => break,
         }
     }
-    let loops: Atomic[u64] = Atomic::new(0);
+    let mut pending = ChunkSeq::with_capacity[Builder](count);
+    let mut pending_at = take_vector[u64](inout m.raw.work.words);
+    let mut cold = ChunkSeq::with_capacity[Option[ChunkSeq[u64]]](count);
     let mut refused: u64 = 0;
     let mut pos: u64 = 0;
     loop {
         match order.pop() {
-            Option::Some(builder) => {
-                let mut b = builder;
+            Option::Some(row) => {
                 let index = at64(in batch_at, pos);
                 pos = (pos +% 1);
-                let code = optimize_function(inout b, arch, in loops);
-                if code == OPTIMIZED {
+                let Optimized { code, loops, builder, cold: script } = row;
+                stats.vectorized_loops = (stats.vectorized_loops +% loops);
+                if let Option::Some(b) = builder {
                     pending.push(sink b);
                     pending_at.push(index);
+                    cold.push(sink script);
                     stats.optimized_functions = (stats.optimized_functions +% 1);
                 } else {
-                    builder_free(sink b);
                     if refused == 0 {
                         append_origin(inout origin, in d, index);
                     } else {
@@ -1149,9 +1309,7 @@ fn flush_batch(
             Option::None => break,
         }
     }
-    drained(sink order);
     batch_at.resize(0, 0);
-    stats.vectorized_loops = (stats.vectorized_loops +% loops.load(MemoryOrder::SeqCst));
     if refused != 0 {
         free_pending(inout pending);
         drained(sink pending);
@@ -1160,6 +1318,7 @@ fn flush_batch(
     let (message, location) = define_pending(
         inout m,
         sink pending,
+        in cold.as_slice(),
         in pending_at,
         in d,
         inout log,
@@ -1521,8 +1680,10 @@ fn plans_of(
 
             // The slice parameters the optimize path reads once at
             // entry (`entry_views`); any other header hoist leaves the
-            // graph to the walk.
-            if d.optimize && plan != NO_PLAN {
+            // graph to the walk. A generic instance has views of its own.
+            let own_views = at64(in generic, i) == SET
+                && at64(in instance_view_at, i) != NO_INSTANCE_PLAN;
+            if d.optimize && plan != NO_PLAN && !own_views {
                 view = views.len();
                 let hoist = graph_views(inout c, in p, j, inout views);
                 if hoist != HOIST_NONE {
@@ -3212,7 +3373,8 @@ pub fn define_into(
     let mut batch: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     let mut batch_at = take_vector[u64](inout m.raw.work.words);
     // One position per definition at most. Keep its backing store below the group checkpoint.
-    batch_at.reserve(OWNED_GROUP);
+    let native = stage2_heap_mark() == NO_HEAP_MARK;
+    batch_at.reserve(NATIVE_GROUP);
     let mut batch_big: u64 = 0;
     let arch = isa_triple_arch(in m);
     let mut log = clif_log_new(keep);
@@ -3277,9 +3439,10 @@ pub fn define_into(
         }
         let next = step +% 1;
         let close_group = step == count
-            || batch_big != 0
-            || next % OWNED_GROUP == 0
+            || (!native && batch_big != 0)
+            || (next % OWNED_GROUP == 0 && (!native || next % NATIVE_GROUP == 0))
             || (executable
+                && !native
                 && !main.is_empty()
                 && next < count
                 && starts_large_plan(
@@ -3359,9 +3522,11 @@ pub fn define_into(
         errors.extend(in REFUSED_TAIL.as_bytes());
         return (false, errors, origin);
     }
+    let none_cold = ChunkSeq::new[Option[ChunkSeq[u64]]]();
     let (err, origin) = define_pending(
         inout m,
         sink pending,
+        in none_cold.as_slice(),
         in pending_at,
         in d,
         inout log,

@@ -7,7 +7,7 @@
 // layer mask are separate u32 columns.
 
 use self::{ColoringError, LbvhError, RigidFailure, SapError};
-use self::ccd::pair_toi as ccd_pair_toi;
+use self::ccd::{TOI_FAILURE_BASE, pair_toi as ccd_pair_toi};
 use self::coloring::color_pairs;
 use self::couple::add_impulse as couple_add_impulse;
 use self::gjk::{invalid_shape, no_convergence, ok, separation as g_separation};
@@ -37,7 +37,7 @@ use self::joint_setup::{
     joint_init,
 };
 use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
-use self::manifold::{pair_manifold, reduce_cands};
+use self::manifold::{MANIFOLD_FAILURE_BASE, pair_manifold, reduce_cands};
 use self::sap::{
     RADIX_BUCKETS as RADIX,
     build as sap_build_order,
@@ -855,14 +855,32 @@ const CORNER_Z_BIT: u64 = 4;
 const SHAPE_SPHERE: u32 = 0;
 const SHAPE_CAPSULE: u32 = 1;
 const SHAPE_POLYTOPE: u32 = 2;
-// `rigid_pair_manifold` results at or below MAX_POINTS are point counts;
-// the others are failures (src/rigid.rs PORT_MANIFOLD_*).
-const MANIFOLD_INVALID_SHAPE: u64 = 7;
-const MANIFOLD_NO_CONVERGENCE: u64 = 8;
 // `Narrowphase` error codes (the `GjkError` variants).
 pub const NARROW_INVALID_SHAPE: u8 = 1;
 pub const NARROW_NO_CONVERGENCE: u8 = 2;
 pub const NARROW_DEGENERATE: u8 = 3;
+
+// The `Narrowphase` error code of a failed GJK status.
+pub fn narrow_code(status: u64) -> u8 {
+    if status == invalid_shape() {
+        NARROW_INVALID_SHAPE
+    } else if status == no_convergence() {
+        NARROW_NO_CONVERGENCE
+    } else {
+        NARROW_DEGENERATE
+    }
+}
+
+// The `Narrowphase` error code of a `pair_manifold` result above MAX_POINTS.
+fn manifold_failure(result: u64) -> u8 {
+    narrow_code(result -% MANIFOLD_FAILURE_BASE)
+}
+
+// The `Narrowphase` error code of a `ccd_pair_toi` failure.
+fn toi_failure(result: u64) -> u8 {
+    narrow_code(result -% TOI_FAILURE_BASE)
+}
+
 // Broadphase and contact tolerances (src/rigid.rs).
 const BOX_ROUND_SLACK: f64 = 0.000001;
 const CONTACT_MERGE_REL: f64 = 0.0001;
@@ -1543,17 +1561,10 @@ impl RigidWorld {
             return;
         }
         if res > MAX_POINTS {
-            let error = if res == MANIFOLD_INVALID_SHAPE {
-                NARROW_INVALID_SHAPE
-            } else if res == MANIFOLD_NO_CONVERGENCE {
-                NARROW_NO_CONVERGENCE
-            } else {
-                NARROW_DEGENERATE
-            };
             raise_rigid(RigidFailure::Narrowphase {
                 a: wrapping_usize(a),
                 b: wrapping_usize(b),
-                error,
+                error: manifold_failure(res),
             });
         }
         let n = get3(in self.scratch.out_normal.as_slice(), 0);
@@ -2606,12 +2617,9 @@ const PATH_WORDS: u64 = 13;
 const PATH_V: u64 = 3;
 const PATH_Q: u64 = 6;
 const PATH_W: u64 = 10;
-// `ccd_pair_toi` results (the port returns 2 plus the GJK status, so the
-// codes of the failures look one off, as in the Rust world).
+// `ccd_pair_toi` results below `TOI_FAILURE_BASE`.
 const TOI_MISS: u64 = 0;
 const TOI_HIT: u64 = 1;
-const TOI_INVALID_SHAPE: u64 = 4;
-const TOI_NO_CONVERGENCE: u64 = 5;
 // The words of a manifold record the redirect reads: the normal and the
 // restitution.
 const MAN_NORMAL: u64 = 0;
@@ -2985,17 +2993,10 @@ impl RigidWorld {
         if status == TOI_HIT {
             return true;
         }
-        let error = if status == TOI_INVALID_SHAPE {
-            NARROW_INVALID_SHAPE
-        } else if status == TOI_NO_CONVERGENCE {
-            NARROW_NO_CONVERGENCE
-        } else {
-            NARROW_DEGENERATE
-        };
         raise_rigid(RigidFailure::Narrowphase {
             a: wrapping_usize(a),
             b: wrapping_usize(b),
-            error,
+            error: toi_failure(status),
         });
         false
     }
@@ -3155,17 +3156,10 @@ impl RigidWorld {
             inout self.scratch.gjk_out.as_slice_mut(),
         );
         if status != ok() {
-            let error = if status == invalid_shape() {
-                NARROW_INVALID_SHAPE
-            } else if status == no_convergence() {
-                NARROW_NO_CONVERGENCE
-            } else {
-                NARROW_DEGENERATE
-            };
             raise_rigid(RigidFailure::Narrowphase {
                 a: wrapping_usize(a),
                 b: wrapping_usize(b),
-                error,
+                error: narrow_code(status),
             });
         }
         self.scratch.gjk_out.try_get(0).unwrap_or(0.0)
@@ -3698,5 +3692,92 @@ impl RigidWorld {
             }
         }
         Option::None
+    }
+}
+
+test {
+    fn zeros(n: u64) -> ChunkSeq[f64] {
+        let mut values = ChunkSeq::new[f64]();
+        values.resize(n, 0.0);
+        values
+    }
+
+    // The manifold of a sphere and a polytope without points.
+    fn manifold_with_an_empty_polytope() -> u64 {
+        let mut separation = zeros(SEPARATION_WORDS);
+        let mut probe = zeros(POINT_COORDS *% MAX_CORE_POINTS);
+        let mut cands = zeros(CANDIDATE_WORDS *% MAX_CANDIDATES);
+        let mut kept = zeros(CANDIDATE_WORDS *% MAX_CANDIDATES);
+        let mut out_cands = zeros(CANDIDATE_WORDS *% MAX_CANDIDATES);
+        let mut out_normal = zeros(POINT_COORDS);
+        pair_manifold(
+            SHAPE_SPHERE,
+            1,
+            1.0,
+            in zeros(SPHERE_WORDS).as_slice(),
+            SHAPE_POLYTOPE,
+            0,
+            0.0,
+            in zeros(0).as_slice(),
+            0.0,
+            0.0,
+            0.0,
+            inout separation.as_slice_mut(),
+            inout probe.as_slice_mut(),
+            inout cands.as_slice_mut(),
+            inout kept.as_slice_mut(),
+            inout out_cands.as_slice_mut(),
+            inout out_normal.as_slice_mut(),
+        )
+    }
+
+    // The impact of a sphere and a polytope without points.
+    fn impact_with_an_empty_polytope() -> u64 {
+        let mut poses = ChunkSeq::new[f32]();
+        poses.resize(2 *% TOI_POSE_WORDS, 0.0);
+        let mut core_a = zeros(SPHERE_WORDS);
+        let mut core_b = zeros(0);
+        let mut separation = zeros(SEPARATION_WORDS);
+        let mut out_poses = ChunkSeq::new[f32]();
+        out_poses.resize(2 *% HIT_WORDS, 0.0);
+        let mut out_time = zeros(1);
+        ccd_pair_toi(
+            in poses.as_slice(),
+            SHAPE_SPHERE,
+            1,
+            1.0,
+            SHAPE_POLYTOPE,
+            0,
+            0.0,
+            in zeros(POINT_COORDS).as_slice(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1,
+            inout core_a.as_slice_mut(),
+            inout core_b.as_slice_mut(),
+            inout separation.as_slice_mut(),
+            inout out_poses.as_slice_mut(),
+            inout out_time.as_slice_mut(),
+        )
+    }
+
+    fn test_an_empty_polytope_is_an_invalid_shape() -> bool {
+        manifold_failure(manifold_with_an_empty_polytope()) == NARROW_INVALID_SHAPE
+            && toi_failure(impact_with_an_empty_polytope()) == NARROW_INVALID_SHAPE
+    }
+
+    // @case first(0, 1)
+    // @case second(1, 2)
+    // @case third(2, 3)
+    fn test_each_status_keeps_its_code(index: u64, code: u8) -> bool {
+        let status = index +% invalid_shape();
+        manifold_failure(MANIFOLD_FAILURE_BASE +% status) == code
+            && toi_failure(TOI_FAILURE_BASE +% status) == code
+            && narrow_code(status) == code
     }
 }

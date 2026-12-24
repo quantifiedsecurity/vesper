@@ -45,7 +45,7 @@ use @vesper/check-collect::codes::{
     X_NAME,
     X_STRUCT,
 };
-use @vesper/preludes::{holes_fallible_source, holes_source};
+use @vesper/preludes::{holes_fallible_source, holes_reuse_source, holes_source};
 
 const HOLE_TYPE: Str = "Hole";
 const OPEN_HOLE: Str = "open_hole";
@@ -62,6 +62,11 @@ const ABANDON_FILLED: Str = "abandon_filled";
 // applied to the value it is a destination for.
 const HOLE_APPLIED: Str = "Hole[";
 const TOKEN_APPLIED: Str = "Abandoned[";
+// The names of cell reuse, declared for a module that refers to one and
+// declares and imports none.
+const UNBOX: Str = "unbox";
+const REUSE_HOLE: Str = "reuse_hole";
+const SLOT_TYPE: Str = "ReuseSlot";
 // The prefix of a constructor's fill function.
 const FILL_PREFIX: Str = "hole__";
 // The prefix of the operations the evaluator supplies (holes.ves).
@@ -70,6 +75,7 @@ const OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root[T](
 // On `Err` the root is released as far as it was written: a slot nothing was
 // written to is blank, and a blank owns nothing.
 const TRY_OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root[T]();\n    let outcome = body(sink Hole { hole_address: hole_address });\n    match outcome {\n        Result::Ok(()) => Result::Ok(hole_intrinsic__take[T](hole_address)),\n        Result::Err(token) => {\n            let Abandoned { hole_error } = token;\n            hole_intrinsic__release[T](hole_address);\n            Result::Err(hole_error)\n        },\n    }\n}\n";
+const REUSE_HOLE_BODY: Str = " {\n    let ReuseSlot { slot_address } = slot;\n    body(sink Hole { hole_address: slot_address });\n    hole_intrinsic__box[T](slot_address)\n}\n";
 const FILL_CTOR_ARGS: u64 = 2;
 const PATH_COLON: u8 = 58;
 const PATH_UNDERSCORE: u8 = 95;
@@ -120,6 +126,8 @@ fn may_use_holes(in source: Str) -> bool {
             || spelled(in source, i, FILL_LEAF)
             || spelled(in source, i, HOLE_APPLIED)
             || spelled(in source, i, TOKEN_APPLIED)
+            || spelled(in source, i, UNBOX)
+            || spelled(in source, i, REUSE_HOLE)
         {
             return true;
         }
@@ -196,11 +204,12 @@ fn fn_name_of(in a: Ast, i: u32) -> u32 {
 
 // Whether the module declares a name the expansion would declare: its own
 // names win, and it uses no holes.
-// What a name of the module says about holes: nothing, the plain block's names
-// or the fallible block's.
+// What a name of the module says about holes: nothing, the plain block's names,
+// the fallible block's or cell reuse's.
 const NO_NAME: u64 = 0;
 const PLAIN_NAME: u64 = 1;
 const FALLIBLE_NAME: u64 = 2;
+const REUSE_NAME: u64 = 3;
 
 fn operation_kind(in a: Ast, name: u32) -> u64 {
     if is_name(in a, name, OPEN_HOLE)
@@ -214,6 +223,8 @@ fn operation_kind(in a: Ast, name: u32) -> u64 {
         || is_name(in a, name, ABANDON_FILLED)
     {
         FALLIBLE_NAME
+    } else if is_name(in a, name, UNBOX) || is_name(in a, name, REUSE_HOLE) {
+        REUSE_NAME
     } else {
         NO_NAME
     }
@@ -224,6 +235,8 @@ fn type_kind(in a: Ast, name: u32) -> u64 {
         PLAIN_NAME
     } else if is_name(in a, name, TOKEN_TYPE) {
         FALLIBLE_NAME
+    } else if is_name(in a, name, SLOT_TYPE) {
+        REUSE_NAME
     } else {
         NO_NAME
     }
@@ -263,18 +276,19 @@ fn refers_to(in a: Ast, kind: u64) -> bool {
     false
 }
 
-// The span of the first expression or pattern that builds a `Hole`, or an
-// `Abandoned` token in a fallible module, or takes one apart.
-fn made_by_hand(in a: Ast, fallible: bool) -> Option[(u64, u64)] {
+// The span of the first expression or pattern that builds a `Hole`, an
+// `Abandoned` token in a fallible module or a `ReuseSlot` in one that reuses
+// cells, or takes one apart.
+fn made_by_hand(in a: Ast, fallible: bool, reuse: bool) -> Option[(u64, u64)] {
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, wrapping_u32(i));
-        if x.kind == X_STRUCT && is_handle_type(in a, x.a, fallible) {
+        if x.kind == X_STRUCT && is_handle_type(in a, x.a, fallible, reuse) {
             return Option::Some((widen_u64(x.start), widen_u64(x.end)));
         }
     }
     for i in 0..a.pats.len() {
         let p = pat_at(in a, wrapping_u32(i));
-        if p.kind == AP_CTOR && is_handle_type(in a, p.a, fallible) {
+        if p.kind == AP_CTOR && is_handle_type(in a, p.a, fallible, reuse) {
             return Option::Some((widen_u64(p.start), widen_u64(p.end)));
         }
     }
@@ -296,9 +310,9 @@ fn named_intrinsic(in a: Ast) -> Option[(u64, u64)] {
     Option::None
 }
 
-fn is_handle_type(in a: Ast, name: u32, fallible: bool) -> bool {
+fn is_handle_type(in a: Ast, name: u32, fallible: bool, reuse: bool) -> bool {
     let kind = type_kind(in a, name);
-    kind == PLAIN_NAME || (fallible && kind == FALLIBLE_NAME)
+    kind == PLAIN_NAME || (fallible && kind == FALLIBLE_NAME) || (reuse && kind == REUSE_NAME)
 }
 
 // Type `t` as source text, or false for a type a fill function cannot spell.
@@ -445,6 +459,14 @@ fn put_blocks(inout text: String, fallible: bool) {
         in "\nfn try_open_hole[T: mod affine, E: mod affine](body: fn(sink Hole[T]) -> Result[(), Abandoned[E]]) -> Result[T, E]",
     );
     text.push_str(in TRY_OPEN_HOLE_BODY);
+}
+
+// `reuse_hole`, whose body fills the cell of an unpacked box.
+fn put_reuse_block(inout text: String) {
+    text.push_str(
+        in "\nfn reuse_hole[T: mod affine](sink slot: ReuseSlot[T], sink body: fn(sink Hole[T])) -> Box[T]",
+    );
+    text.push_str(in REUSE_HOLE_BODY);
 }
 
 const DIGITS: Str = "0123456789";
@@ -667,10 +689,11 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     }
     let a = lower_source(in source).ast;
     let fallible = refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME);
-    if declares(in a, PLAIN_NAME) || !(fallible || refers_to(in a, PLAIN_NAME)) {
+    let reuse = reuses_cells(in a);
+    if declares(in a, PLAIN_NAME) || !(fallible || reuse || refers_to(in a, PLAIN_NAME)) {
         return HoleExpansion::HolesAbsent;
     }
-    if let Option::Some((start, end)) = made_by_hand(in a, fallible) {
+    if let Option::Some((start, end)) = made_by_hand(in a, fallible, reuse) {
         return refused(in MADE_BY_HAND, start, end);
     }
     if let Option::Some((start, end)) = named_intrinsic(in a) {
@@ -683,6 +706,10 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     put_blocks(inout declarations, fallible);
     if fallible {
         declarations.push_str(in holes_fallible_source());
+    }
+    if reuse {
+        declarations.push_str(in holes_reuse_source());
+        put_reuse_block(inout declarations);
     }
     let mut copied: u64 = 0;
     // In source order: each round takes the first call not yet copied past.
@@ -855,6 +882,8 @@ fn bears_on_holes(in text: Str) -> bool {
         || mentions(in text, WORD_FILL_PREFIX)
         || mentions(in text, WORD_TOKEN)
         || mentions(in text, WORD_ABANDON)
+        || mentions(in text, UNBOX)
+        || mentions(in text, REUSE_HOLE)
 }
 
 // Whether the module imports `name`, or with `kind` any name of that kind.
@@ -868,16 +897,36 @@ fn imports_name(in a: Ast, in word: Slice[u8]) -> bool {
     false
 }
 
-fn imports_hole_names(in a: Ast) -> bool {
+// Whether the module imports a name of the plain or fallible block, or with
+// `kind` of `REUSE_NAME` a name of cell reuse.
+fn imports_kind(in a: Ast, reuse: bool) -> bool {
     for i in 0..a.use_names.len() {
         let use_name = use_name_at(in a, i);
-        if operation_kind(in a, use_name.name) != NO_NAME
-            || type_kind(in a, use_name.name) != NO_NAME
-        {
+        let operation = operation_kind(in a, use_name.name);
+        let type_name = type_kind(in a, use_name.name);
+        let found = if reuse {
+            operation == REUSE_NAME || type_name == REUSE_NAME
+        } else {
+            operation == PLAIN_NAME
+                || operation == FALLIBLE_NAME
+                || type_name == PLAIN_NAME
+                || type_name == FALLIBLE_NAME
+        };
+        if found {
             return true;
         }
     }
     false
+}
+
+fn imports_hole_names(in a: Ast) -> bool {
+    imports_kind(in a, false)
+}
+
+// Whether the module reuses cells: it names `unbox` or `reuse_hole` and has no
+// name of its own by either.
+fn reuses_cells(in a: Ast) -> bool {
+    refers_to(in a, REUSE_NAME) && !declares(in a, REUSE_NAME) && !imports_kind(in a, true)
 }
 
 fn use_name_at(in a: Ast, i: u64) -> UseNameNode {
@@ -1149,6 +1198,7 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
     // Which modules use holes, and what the blocks must declare for them.
     let mut used = false;
     let mut fallible = false;
+    let mut reuse = false;
     let mut using = ChunkSeq::new[bool]();
     for i in 0..modules.len() {
         let Option::Some(module) = modules.try_get(i) else {
@@ -1167,10 +1217,12 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
             continue;
         }
         let tokens = refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME);
-        let uses = tokens || refers_to(in a, PLAIN_NAME);
+        let cells = reuses_cells(in a);
+        let uses = tokens || cells || refers_to(in a, PLAIN_NAME);
         using.push(uses);
         used = used || uses;
         fallible = fallible || tokens;
+        reuse = reuse || cells;
     }
     if !used {
         return GraphHoles::GraphWithoutHoles;
@@ -1203,7 +1255,7 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
                 refused_line(in graph, INTRINSIC_NAMED, path, module, start),
             );
         }
-        if let Option::Some((start, _)) = made_by_hand(in a, fallible) {
+        if let Option::Some((start, _)) = made_by_hand(in a, fallible, reuse) {
             return GraphHoles::GraphHolesRefused(
                 refused_line(in graph, MADE_BY_HAND, path, module, start),
             );
@@ -1228,6 +1280,10 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
     put_blocks(inout declarations, fallible);
     if fallible {
         declarations.push_str(in holes_fallible_source());
+    }
+    if reuse {
+        declarations.push_str(in holes_reuse_source());
+        put_reuse_block(inout declarations);
     }
     GraphHoles::GraphHolesDeclared(
         encoded_with_holes(

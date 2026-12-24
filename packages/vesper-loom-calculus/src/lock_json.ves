@@ -72,6 +72,9 @@ pub const S_CATALOG: u64 = 14;
 // One `vsys_artifact` row of a solution: the digest of a foreign archive a
 // `sys module` links (lock_artifacts).
 pub const S_VSYS_ARTIFACT: u64 = 15;
+// One `releases` row of a catalog or a solution: what a registry vouched for
+// about a package taken from it (@vesper/loom-registry `Release`).
+pub const S_RELEASE: u64 = 16;
 
 // Their field types, numbered apart from manifest_toml's.
 const T_U32: u64 = 20;
@@ -80,12 +83,21 @@ const T_SELECTIONS: u64 = 22;
 const T_SYSSELS: u64 = 23;
 const T_MANIFESTS: u64 = 24;
 const T_VSYS_ARTIFACTS: u64 = 25;
+const T_RELEASES: u64 = 26;
+const T_U64: u64 = 27;
 
 // The fields of a solution, in declaration order, and how many there are.
 const SOLUTION_SYSTEM_PACKAGES: u64 = 3;
 const SOLUTION_VSYS_ARTIFACT: u64 = 4;
-const SOLUTION_FIELDS: u64 = 5;
+const SOLUTION_RELEASES: u64 = 5;
+const SOLUTION_FIELDS: u64 = 6;
 const VSYS_ARTIFACT_FIELDS: u64 = 6;
+const CATALOG_RELEASES: u64 = 3;
+const CATALOG_FIELDS: u64 = 4;
+const RELEASE_TLOG_SEQ: u64 = 7;
+const RELEASE_TUF_SNAPSHOT: u64 = 8;
+const RELEASE_CAPABILITIES: u64 = 9;
+const RELEASE_FIELDS: u64 = 10;
 // The JSON of an empty array.
 const EMPTY_ARRAY_BYTES: u64 = 2;
 
@@ -1099,6 +1111,8 @@ fn kname(k: u64) -> Str {
         "Catalog"
     } else if k == S_VSYS_ARTIFACT {
         "VsysArtifact"
+    } else if k == S_RELEASE {
+        "Release"
     } else {
         struct_name(k)
     }
@@ -1114,7 +1128,9 @@ fn kcount(k: u64) -> u64 {
     } else if k == S_SELECTION || k == S_SYSSEL {
         2
     } else if k == S_CATALOG {
-        3
+        CATALOG_FIELDS
+    } else if k == S_RELEASE {
+        RELEASE_FIELDS
     } else {
         field_count(k)
     }
@@ -1130,9 +1146,13 @@ fn kfield(k: u64, i: u64) -> Str {
             "packages"
         } else if i == SOLUTION_SYSTEM_PACKAGES {
             "system_packages"
-        } else {
+        } else if i == SOLUTION_VSYS_ARTIFACT {
             "vsys_artifact"
+        } else {
+            "releases"
         }
+    } else if k == S_RELEASE {
+        release_field(i)
     } else if k == S_VSYS_ARTIFACT {
         if i == 0 {
             "package"
@@ -1164,6 +1184,8 @@ fn kfield(k: u64, i: u64) -> Str {
             "schema_version"
         } else if i == 1 {
             "packages"
+        } else if i == CATALOG_RELEASES {
+            "releases"
         } else {
             "system_packages"
         }
@@ -1182,8 +1204,22 @@ fn ktype(k: u64, i: u64) -> u64 {
             T_SELECTIONS
         } else if i == SOLUTION_SYSTEM_PACKAGES {
             T_SYSSELS
-        } else {
+        } else if i == SOLUTION_VSYS_ARTIFACT {
             T_VSYS_ARTIFACTS
+        } else {
+            T_RELEASES
+        }
+    } else if k == S_RELEASE {
+        if i == 0 {
+            T_NAME
+        } else if i == 1 {
+            T_VERSION
+        } else if i == RELEASE_TLOG_SEQ || i == RELEASE_TUF_SNAPSHOT {
+            T_U64
+        } else if i == RELEASE_CAPABILITIES {
+            T_STRING_SET
+        } else {
+            T_STRING
         }
     } else if k == S_VSYS_ARTIFACT {
         if i == 0 { T_NAME } else { T_STRING }
@@ -1208,6 +1244,8 @@ fn ktype(k: u64, i: u64) -> u64 {
             T_U32
         } else if i == 1 {
             T_MANIFESTS
+        } else if i == CATALOG_RELEASES {
+            T_RELEASES
         } else {
             T_SYSSELS
         }
@@ -1216,12 +1254,38 @@ fn ktype(k: u64, i: u64) -> u64 {
     }
 }
 
+fn release_field(i: u64) -> Str {
+    if i == 0 {
+        "name"
+    } else if i == 1 {
+        "version"
+    } else if i == 2 {
+        "source_id"
+    } else if i == 3 {
+        "interface_id"
+    } else if i == 4 {
+        "interface_mif"
+    } else if i == 5 {
+        "registry"
+    } else if i == 6 {
+        "countersig"
+    } else if i == RELEASE_TLOG_SEQ {
+        "tlog_seq"
+    } else if i == RELEASE_TUF_SNAPSHOT {
+        "tuf_snapshot"
+    } else {
+        "effective_capabilities"
+    }
+}
+
 // `#[serde(default)]` on field i.
 fn kdefault(k: u64, i: u64) -> bool {
     if k == S_SOLUTION {
-        i == SOLUTION_SYSTEM_PACKAGES || i == SOLUTION_VSYS_ARTIFACT
+        i == SOLUTION_SYSTEM_PACKAGES || i == SOLUTION_VSYS_ARTIFACT || i == SOLUTION_RELEASES
     } else if k == S_VSYS_ARTIFACT {
         false
+    } else if k == S_RELEASE {
+        i == RELEASE_CAPABILITIES
     } else if k == S_ROOT {
         i == 2
     } else if k == S_SELECTION {
@@ -1229,7 +1293,7 @@ fn kdefault(k: u64, i: u64) -> bool {
     } else if k == S_SYSSEL {
         false
     } else if k == S_CATALOG {
-        i == 2
+        i == 2 || i == CATALOG_RELEASES
     } else {
         has_default(k, i)
     }
@@ -1248,7 +1312,7 @@ fn absent_ok(k: u64, i: u64) -> bool {
 }
 
 fn put_kdefault(inout r#out: ChunkSeq[u8], t: u64) {
-    if t == T_SYSSELS || t == T_VSYS_ARTIFACTS {
+    if t == T_SYSSELS || t == T_VSYS_ARTIFACTS || t == T_RELEASES {
         put(inout r#out, "[]");
     } else {
         let _ = put_default(inout r#out, t);
@@ -1258,16 +1322,29 @@ fn put_kdefault(inout r#out: ChunkSeq[u8], t: u64) {
 // Whether an absent field i is left out of the written form.
 fn kskippable(k: u64, i: u64) -> bool {
     if k == S_SOLUTION {
-        return i == SOLUTION_VSYS_ARTIFACT;
+        return i == SOLUTION_VSYS_ARTIFACT || i == SOLUTION_RELEASES;
+    }
+    if k == S_CATALOG {
+        return i == CATALOG_RELEASES;
+    }
+    if k == S_RELEASE {
+        return i == RELEASE_CAPABILITIES;
     }
     k < S_SOLUTION && skippable(k, i)
 }
 
-// `serde(skip_serializing_if)`: a solution without archives keeps its
-// written form.
+// `serde(skip_serializing_if)`: a catalog or a solution without archives or
+// registry releases keeps its written form.
 fn kskipped(k: u64, i: u64, in json: Slice[u8]) -> bool {
     if k == S_SOLUTION {
-        return i == SOLUTION_VSYS_ARTIFACT && json.len() == EMPTY_ARRAY_BYTES;
+        return (i == SOLUTION_VSYS_ARTIFACT || i == SOLUTION_RELEASES)
+            && json.len() == EMPTY_ARRAY_BYTES;
+    }
+    if k == S_CATALOG {
+        return i == CATALOG_RELEASES && json.len() == EMPTY_ARRAY_BYTES;
+    }
+    if k == S_RELEASE {
+        return i == RELEASE_CAPABILITIES && json.len() == EMPTY_ARRAY_BYTES;
     }
     k < S_SOLUTION && skipped(k, i, in json)
 }
@@ -1640,6 +1717,12 @@ fn value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     }
     if ty == T_VSYS_ARTIFACTS {
         return struct_seq_value(inout j, in t, S_VSYS_ARTIFACT);
+    }
+    if ty == T_RELEASES {
+        return struct_seq_value(inout j, in t, S_RELEASE);
+    }
+    if ty == T_U64 {
+        return num_value(inout j, in t, false);
     }
     strings_value(inout j, in t, ty)
 }

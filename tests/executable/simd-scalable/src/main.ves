@@ -1,6 +1,22 @@
 // Checks `@vesper/simd-host`'s vector operations on the running CPU against
 // `@vesper/simd::vvec`, the portable reference, at every register group and
-// with inputs that end at a guard page.
+// with inputs that end at a guard page, and the source kernels of
+// src/kernel.ves, src/operations.ves, src/arithmetic.ves, src/integers.ves and
+// src/floats.ves against scalar loops.
+use self::kernel::{ABSENT, CHECKSUM_RADIX, mark_rvv, mark_sve};
+use self::sys::replay::{address_of, mprotect, write};
+use @vesper/simd-host::{
+    Lmul,
+    MASK_WORDS,
+    RVV,
+    SVE,
+    VectorUnit,
+    close,
+    lanes,
+    open,
+    scan,
+    vector_bytes,
+};
 use @vesper/simd::vvec::{
     BIN_ADD,
     BIN_AND,
@@ -17,18 +33,10 @@ use @vesper/simd::vvec::{
     scan as scan_words,
     store_masked,
 };
-use @vesper/simd-host::{
-    Lmul,
-    MASK_WORDS,
-    RVV,
-    SVE,
-    VectorUnit,
-    close,
-    lanes,
-    open,
-    scan,
-    vector_bytes,
-};
+use self::arithmetic::{RESULTS, TALLY_PASSTHRU, tally_rvv, tally_sve};
+use self::floats::{check_f32, check_f64};
+use self::integers::{AGREE, check_i64, check_u32, check_u64};
+use self::operations::{fold, mix_rvv, mix_sve};
 
 const EXIT_FAILED: u64 = 1;
 const EXIT_ABSENT: u64 = 3;
@@ -40,6 +48,21 @@ const SCAN_LENGTHS: u64 = 300;
 const LONG_SCAN: u64 = 65539;
 const XORSHIFT_SEED: u64 = 0x9e3779b97f4a7c15;
 const PASSTHRU: u8 = 0xee;
+// The source kernel's lengths pass two of the longest register, and it replaces
+// the bytes equal to `NEEDLE`, one of the values `random_bytes` draws.
+const KERNEL_LENGTHS: u64 = 600;
+const KERNEL_TAIL: u64 = 16;
+const NEEDLE: u8 = 3;
+// The operand of the arithmetic kernel, between the bytes it saturates and not.
+const OPERAND: u8 = 100;
+const BYTE_MAX: u8 = 255;
+const BYTE_SHIFTS: u64 = 8;
+// The kernels of the wider lanes run at lengths that pass two of the longest
+// register.
+const LANE_LENGTHS: u64 = 200;
+const WORD_LANE_BYTES: u64 = 4;
+const WIDE_LANE_BYTES: u64 = 8;
+const REPLACEMENT: u8 = 0xee;
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
 const ASCII_ZERO: u8 = 48;
@@ -74,7 +97,7 @@ fn fail(in what: Str, a: u64, b: u64) -> bool eff [Ffi[ReplayLibc]] {
     message.push(SPACE);
     push_number(inout message, b);
     message.push(NEWLINE);
-    let _ = ReplayLibc::write(STDERR, in message.as_slice());
+    let _ = write(STDERR, in message.as_slice());
     false
 }
 
@@ -327,13 +350,253 @@ fn short_stores(in unit: VectorUnit) -> bool eff [Ffi[HostC], Ffi[ReplayLibc]] {
 // `guarded` with an inaccessible page inside a buffer of its own.
 fn with_guard(in unit: VectorUnit) -> bool eff [Ffi[HostC], Ffi[ReplayLibc]] {
     let mut buffer = zeros(PAGE *% 3);
-    let base = ReplayLibc::address_of(in buffer.as_slice(), 0);
+    let base = match address_of(in buffer.as_slice(), 0) {
+        Result::Ok(base) => base,
+        Result::Err(_) => return fail(in "guard address", PAGE, 0),
+    };
     // The first page boundary at least a page into the buffer.
+    let page = PAGE *% 2 -% (base % PAGE);
+    if mprotect(base +% page, PAGE, PROT_NONE) != 0 {
+        return fail(in "guard page", PAGE, 0);
+    }
+    let ok = guarded(in unit, inout buffer, page);
+    if mprotect(base +% page, PAGE, PROT_READ_WRITE) != 0 {
+        return fail(in "guard removal", PAGE, 0);
+    }
+    ok
+}
+
+fn kernel_mark(isa: u32, inout data: Slice[u8], n: u64) -> u64 {
+    if isa == SVE {
+        mark_sve(inout data, n, NEEDLE, REPLACEMENT)
+    } else {
+        mark_rvv(inout data, n, NEEDLE, REPLACEMENT)
+    }
+}
+
+// The kernel of `isa` on the first `n` bytes of `data` against a scalar loop.
+// The bytes past `n` are left alone.
+fn check_kernel(isa: u32, inout data: Slice[u8], n: u64) -> bool eff [Ffi[ReplayLibc]] {
+    let mut expected = ChunkSeq::new[u8]();
+    expected.extend(in data);
+    let mut replaced: u64 = 0;
+    let mut sum: u8 = 0;
+    for i in 0..n {
+        let byte = expected.try_get(i).unwrap_or(0);
+        sum = sum ^ byte;
+        if byte == NEEDLE {
+            expected.try_set(i, REPLACEMENT);
+            replaced = replaced +% 1;
+        }
+    }
+    let want = (replaced *% CHECKSUM_RADIX) +% widen_u64(sum);
+    let got = kernel_mark(isa, inout data, n);
+    if got != want {
+        return fail(in "source kernel", n, got);
+    }
+    if !same(in data, in expected.as_slice()) {
+        return fail(in "source kernel store", n, data.len());
+    }
+    true
+}
+
+fn kernel_mix(isa: u32, in data: Slice[u8], inout r#out: Slice[u8], n: u64) -> u64 {
+    if isa == SVE {
+        mix_sve(in data, inout r#out, n, NEEDLE)
+    } else {
+        mix_rvv(in data, inout r#out, n, NEEDLE)
+    }
+}
+
+// The kernel of src/operations.ves on the first `n` bytes of `data` against a
+// scalar loop over strips of `width` lanes.
+fn check_mix(isa: u32, width: u64, in data: Slice[u8], n: u64) -> bool eff [Ffi[ReplayLibc]] {
+    let mut expected = zeros(data.len());
+    expected.fill(PASSTHRU);
+    let mut want: u64 = 0;
+    let mut at: u64 = 0;
+    while at < n {
+        let active = if n -% at < width { n -% at } else { width };
+        let mut below: u64 = 0;
+        let mut equal: u64 = 0;
+        let mut above: u64 = 0;
+        let mut sum: u8 = 0;
+        for i in 0..width {
+            let byte = if i < active {
+                data.try_get(at +% i).unwrap_or(0)
+            } else {
+                0
+            };
+            let mixed = (((byte & NEEDLE) | ~byte) +% NEEDLE) ^ byte;
+            sum = sum ^ mixed;
+            if i < active {
+                if byte < NEEDLE {
+                    below = below +% 1;
+                } else if byte == NEEDLE {
+                    equal = equal +% 1;
+                } else {
+                    above = above +% 1;
+                }
+                if byte != NEEDLE {
+                    expected.try_set(at +% i, mixed);
+                }
+            }
+        }
+        want = fold(want, below);
+        want = fold(want, below +% equal);
+        want = fold(want, above);
+        want = fold(want, above +% equal);
+        want = fold(want, below +% above);
+        want = fold(want, if equal != 0 { 1 } else { 0 });
+        want = fold(want, 0);
+        want = fold(want, if active == width { 1 } else { 0 });
+        want = fold(want, widen_u64(sum));
+        at = at +% active;
+    }
+    let mut stored = zeros(data.len());
+    stored.fill(PASSTHRU);
+    let got = kernel_mix(isa, in data, inout stored.as_slice_mut(), n);
+    if got != want {
+        return fail(in "operations kernel", n, got);
+    }
+    if !same(in stored.as_slice(), in expected.as_slice()) {
+        return fail(in "operations kernel store", n, width);
+    }
+    true
+}
+
+fn kernel_tally(isa: u32, in data: Slice[u8], inout r#out: Slice[u8], n: u64) -> u64 {
+    if isa == SVE {
+        tally_sve(in data, inout r#out, n, OPERAND)
+    } else {
+        tally_rvv(in data, inout r#out, n, OPERAND)
+    }
+}
+
+// The lane-wise results of the arithmetic kernel on `byte`, one for each of its
+// regions, shifting by `shift`.
+fn results(byte: u8, shift: u64) -> [u8; 8] {
+    let places = wrapping_u32(shift);
+    [
+        byte -% OPERAND,
+        if byte < OPERAND { byte } else { OPERAND },
+        if byte < OPERAND { OPERAND } else { byte },
+        if byte > BYTE_MAX -% OPERAND {
+            BYTE_MAX
+        } else {
+            byte +% OPERAND
+        },
+        if byte < OPERAND { 0 } else { byte -% OPERAND },
+        wrapping_u8(wrapping_shl_u64(widen_u64(byte), places)),
+        wrapping_u8(wrapping_shr_u64(widen_u64(byte), places)),
+        if byte < OPERAND { byte } else { OPERAND },
+    ]
+}
+
+// The kernel of src/arithmetic.ves on the first `n` bytes of `data` against a
+// scalar loop over strips of `width` lanes.
+fn check_tally(isa: u32, width: u64, in data: Slice[u8], n: u64) -> bool eff [Ffi[ReplayLibc]] {
+    let mut expected = zeros(n *% RESULTS +% KERNEL_TAIL);
+    expected.fill(PASSTHRU);
+    let mut want: u64 = 0;
+    let mut at: u64 = 0;
+    while at < n {
+        let active = if n -% at < width { n -% at } else { width };
+        let mut sum: u8 = 0;
+        let mut least: u8 = BYTE_MAX;
+        let mut most: u8 = 0;
+        let mut every: u8 = BYTE_MAX;
+        let mut some: u8 = 0;
+        let mut differences: u8 = 0;
+        for i in 0..width {
+            let byte = if i < active {
+                data.try_get(at +% i).unwrap_or(0)
+            } else {
+                TALLY_PASSTHRU
+            };
+            sum = sum +% byte;
+            least = if byte < least { byte } else { least };
+            most = if byte > most { byte } else { most };
+            every = every & byte;
+            some = some | byte;
+            differences = differences +% (byte -% OPERAND);
+            if i < active {
+                let lanes = results(byte, n % BYTE_SHIFTS);
+                for k in 0..RESULTS {
+                    expected.try_set(n *% k +% at +% i, lanes[k]);
+                }
+            }
+        }
+        want = fold(want, widen_u64(sum));
+        want = fold(want, widen_u64(least));
+        want = fold(want, widen_u64(most));
+        want = fold(want, widen_u64(every));
+        want = fold(want, widen_u64(some));
+        want = fold(want, widen_u64(differences));
+        at = at +% active;
+    }
+    let mut stored = zeros(expected.len());
+    stored.fill(PASSTHRU);
+    let got = kernel_tally(isa, in data, inout stored.as_slice_mut(), n);
+    if got != want {
+        return fail(in "arithmetic kernel", n, got);
+    }
+    if !same(in stored.as_slice(), in expected.as_slice()) {
+        return fail(in "arithmetic kernel store", n, width);
+    }
+    true
+}
+
+// Report a check of src/integers.ves or src/floats.ves that answers `outcome`.
+fn agreed(in what: Str, outcome: u64, n: u64) -> bool eff [Ffi[ReplayLibc]] {
+    outcome == AGREE || fail(in what, outcome, n)
+}
+
+// The kernels of the wider lanes of `isa`, whose register holds `bytes`.
+fn wide_lanes(isa: u32, bytes: u64) -> bool eff [Ffi[ReplayLibc]] {
+    let sve = isa == SVE;
+    let words = bytes / WORD_LANE_BYTES;
+    let wides = bytes / WIDE_LANE_BYTES;
+    let mut ok = true;
+    for n in 0..LANE_LENGTHS {
+        ok = agreed(in "u32 lanes", check_u32(sve, words, n, n), n) && ok;
+        ok = agreed(in "u64 lanes", check_u64(sve, wides, n, n), n) && ok;
+        ok = agreed(in "i64 lanes", check_i64(sve, wides, n, n), n) && ok;
+        ok = agreed(in "f32 lanes", check_f32(sve, words, n, n), n) && ok;
+        ok = agreed(in "f64 lanes", check_f64(sve, wides, n, n), n) && ok;
+    }
+    ok
+}
+
+// The source kernels of `isa` at every length, and ending at a guard page. A CPU
+// without the scalable profile answers `ABSENT`.
+fn kernels(isa: u32, inout state: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC], Ffi[ReplayLibc]] {
+    let width = lanes(Lmul::M1);
+    if width == 0 {
+        let mut data = random_bytes(inout state, KERNEL_TAIL);
+        let got = kernel_mark(isa, inout data.as_slice_mut(), KERNEL_TAIL);
+        return got == ABSENT || fail(in "source kernel without its profile", got, 0);
+    }
+    let mut ok = true;
+    for n in 0..KERNEL_LENGTHS {
+        let mut data = random_bytes(inout state, n +% KERNEL_TAIL);
+        ok = check_kernel(isa, inout data.as_slice_mut(), n) && ok;
+        let source = random_bytes(inout state, n +% KERNEL_TAIL);
+        ok = check_mix(isa, width, in source.as_slice(), n) && ok;
+        ok = check_tally(isa, width, in source.as_slice(), n) && ok;
+    }
+    ok = wide_lanes(isa, width) && ok;
+    let mut buffer = random_bytes(inout state, PAGE *% 3);
+    let base = ReplayLibc::address_of(in buffer.as_slice(), 0);
     let page = PAGE *% 2 -% (base % PAGE);
     if ReplayLibc::mprotect(base +% page, PAGE, PROT_NONE) != 0 {
         return fail(in "guard page", PAGE, 0);
     }
-    let ok = guarded(in unit, inout buffer, page);
+    for n in 0..KERNEL_LENGTHS {
+        ok = check_mix(isa, width, in buffer[(page -% n)..page], n) && ok;
+        ok = check_tally(isa, width, in buffer[(page -% n)..page], n) && ok;
+        ok = check_kernel(isa, inout buffer[(page -% n)..page], n) && ok;
+    }
     if ReplayLibc::mprotect(base +% page, PAGE, PROT_READ_WRITE) != 0 {
         return fail(in "guard removal", PAGE, 0);
     }
@@ -374,6 +637,7 @@ fn present(isa: u32, bytes: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC], Ffi[R
             },
         }
     }
+    ok = kernels(isa, inout state) && ok;
     let data = random_bytes(inout state, LONG_SCAN);
     let want = scan_words(in data.as_slice(), NEWLINE);
     match scan(in data.as_slice(), NEWLINE) {
@@ -403,6 +667,12 @@ fn absent() -> bool eff [Ffi[ExecMemory], Ffi[HostC], Ffi[ReplayLibc]] {
     }
     if lanes(Lmul::M1) != 0 {
         ok = fail(in "lanes without a unit", 0, 0);
+    }
+    let mut bytes = zeros(1);
+    for isa in SVE..(RVV +% 1) {
+        if kernel_mark(isa, inout bytes.as_slice_mut(), 1) != ABSENT {
+            ok = fail(in "source kernel without a unit", widen_u64(isa), 0);
+        }
     }
     let data = zeros(1);
     if scan(in data.as_slice(), NEWLINE).is_some() {

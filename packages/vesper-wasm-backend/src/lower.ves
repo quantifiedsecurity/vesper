@@ -459,6 +459,9 @@ const REUSE_SLOT: u64 = 1;
 const CALL_BIND: u64 = 2;
 const CALL_INDEX: u64 = 3;
 const BOX_IN_CALLER: Str = "BoxNewInCaller";
+const BOX_NEW: Str = "BoxNew";
+// The initial word of `note_filled_box`'s first global: above every address.
+const NO_FILLED_BOX: i64 = -1;
 const JOIN_GROUP_WORDS: u64 = 2;
 const JOIN_COUNT: u64 = 2;
 const JOIN_HEAD_WORDS: u64 = 3;
@@ -609,6 +612,9 @@ pub struct Em {
     // The body calls `stage2_heap_reset` or `stage2_heap_swap`, so the heap
     // at a return is not this function's own to rewind.
     heap_moves: bool,
+    // The body writes a record into a `Box` it did not make
+    // (`scan_box_fills`).
+    fills_box: bool,
     // The label targets of the open `block`/`loop` frames, innermost last,
     // when the body is structured (a cyclic block graph, `structured_body`).
     frames: ChunkSeq[u64],
@@ -682,6 +688,7 @@ fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
         cells_in_heap: false,
         lent_captures: ChunkSeq::new[LentCapture](),
         heap_moves: false,
+        fills_box: false,
         frames: ChunkSeq::new[u64](),
         structured: false,
         elems: ChunkSeq::new[u64](),
@@ -715,6 +722,7 @@ fn em_reset(
         cps.value,
         elem_names,
         elems,
+        fills_box,
         fixups,
         frame,
         frames,
@@ -762,6 +770,7 @@ fn em_reset(
     em.cells_in_heap = false;
     em.lent_captures.clear();
     em.heap_moves = false;
+    em.fills_box = false;
     em.frames.clear();
     em.structured = false;
     em.elems.clear();
@@ -871,6 +880,9 @@ pub struct L {
     cps: u32,
     tail_mark: u32,
     region_free: u32,
+    // The first of the two globals of `note_filled_box` (NONE32: no function
+    // of the module fills a box).
+    filled_box: u32,
     // the evidence globals, in key order (`env`)
     env_keys: ChunkSeq[u32],
     env_globals: ChunkSeq[u32],
@@ -1011,7 +1023,7 @@ pub fn ik_max(scalar: u8) -> i64 {
     }
 }
 
-fn is_int(scalar: u8) -> bool {
+pub fn is_int(scalar: u8) -> bool {
     ik_unsigned(scalar) || ik_signed(scalar)
 }
 
@@ -1161,6 +1173,61 @@ fn box_storage(in ctx: Cx) -> u64 {
     (ABI_SLOT_BYTES *% inc(widest))
 }
 
+// Whether some function may write a record into a box in place: by a `match
+// inout` that names the payload, or by a reuse of the box's storage.
+fn fills_boxes(in ctx: Cx) -> bool {
+    for fi in 0..ctx.ir.program.fn_count() {
+        let f = ctx.ir.program.function(fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = ctx.ir.program.block(bi);
+            for at in b.i0..add(b.i0, b.ic) {
+                let i = ctx.ir.program.inst(at);
+                if i.op == Op::Fip {
+                    let label = ctx.ir.program.pool_row(ctx.ir.word(i.a)).label;
+                    if !ctx.names.spells(label, in BOX_NEW.as_bytes()) {
+                        return true;
+                    }
+                } else if i.op == Op::Bind && names_box_payload(in ctx, inc(i.a)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the pattern at `at` has a constructor named as the box one.
+fn names_box_payload(in ctx: Cx, at: u64) -> bool {
+    let kind = ctx.ir.word(at);
+    if kind != Pat::Tuple && kind != Pat::Constructor {
+        return false;
+    }
+    if kind == Pat::Constructor
+        && n32(ctx.ir.word(add(at, PATTERN_HEADER_WORDS))) == ctx.known.box_
+    {
+        return true;
+    }
+    let count = add(
+        at,
+        if kind == Pat::Tuple {
+            PATTERN_HEADER_WORDS
+        } else {
+            CONSTRUCTOR_FIELD_COUNT
+        },
+    );
+    let mut child = inc(count);
+    for _ in 0..ctx.ir.word(count) {
+        if kind == Pat::Constructor {
+            child = inc(child);
+        }
+        if names_box_payload(in ctx, child) {
+            return true;
+        }
+        child = pattern_end(in ctx.ir.program.ops, child, 0);
+    }
+    false
+}
+
 pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L eff [Fail[WErr]] {
     let mut ctx = ctx;
     let may_abort = plan.may_abort();
@@ -1210,6 +1277,13 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
             break;
         }
     }
+    let filled_box = if fills_boxes(in ctx) {
+        let lowest = builder.global(NO_FILLED_BOX);
+        let end = builder.global(0);
+        lowest
+    } else {
+        NONE32
+    };
     let mut env_keys = ChunkSeq::new[u32]();
     let mut env_globals = ChunkSeq::new[u32]();
     for i in 0..plan.keys.len() {
@@ -1273,6 +1347,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         cps,
         tail_mark,
         region_free,
+        filled_box,
         env_keys,
         env_globals,
         alloc,
@@ -1331,6 +1406,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         cps: src.cps,
         tail_mark: src.tail_mark,
         region_free: src.region_free,
+        filled_box: src.filled_box,
         env_keys: copy_seq[u32](in src.env_keys),
         env_globals: copy_seq[u32](in src.env_globals),
         alloc: src.alloc,
@@ -2801,12 +2877,13 @@ impl L {
         block
     }
 
-    fn abort_check(inout self.{cur_fn.code, abort, may_abort}) {
+    fn abort_check(inout self.{cur_fn.code, cur_fn.fills_box, abort, filled_box, heap, may_abort}) {
         if !self.may_abort {
             return;
         }
         abort_pending(inout self.cur_fn.code, self.abort);
         self.cur_fn.code.open(OP_IF);
+        self.leave_filled_boxes();
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_RETURN);
         self.cur_fn.code.op(OP_END);
@@ -3017,6 +3094,7 @@ impl L {
             }
         }
         self.scan_heap_moves(fn_index);
+        self.scan_box_fills(row.b0, row.bc);
         let (order, acyclic) = topological(in self.ctx.ir, fn_index, inout self.cur_fn.work);
         if loops || !acyclic {
             let mut resume_targets = checkout(inout self.cur_fn.work.words);
@@ -3152,6 +3230,8 @@ impl L {
             let mark = self.loop_mark(fn_index, x, in cfg, inout roots);
             self.cur_fn.code.open(OP_LOOP);
             if mark != NONE32 {
+                self.leave_filled_boxes();
+                self.keep_filled_boxes(mark);
                 self.reclaim_iteration(mark, in roots);
             }
             self.cur_fn.frames.push(x);
@@ -3223,6 +3303,7 @@ impl L {
         let term_args = blk.ta;
         if blk.term == Term::Return {
             let val = self.value(self.ctx.ir.word(term_args));
+            self.leave_filled_boxes();
             self.emit_scalar_return_rewind();
             self.cur_fn.code.get(val);
             self.cur_fn.code.op(OP_RETURN);
@@ -3373,6 +3454,10 @@ impl L {
         let vals = self.call_args(inc(instr.a), in passes, in param_tys, inout cells);
         self.cur_fn.cells_in_heap = false;
         recycle(inout self.cur_fn.work.cells, sink cells);
+        self.leave_filled_boxes();
+        if self.cur_fn.heap_mark != NONE32 {
+            self.keep_filled_boxes(self.cur_fn.heap_mark);
+        }
         self.reclaim_roots(self.cur_fn.heap_mark, in param_tys, in vals, false);
         for k in 0..vals.len() {
             self.cur_fn.code.get(u32_at(in vals, k));
@@ -3824,6 +3909,111 @@ impl L {
         self.cur_fn.code.op(OP_I64_ADD);
         self.cur_fn.code.set(protected);
         self.cur_fn.code.op(OP_END);
+    }
+
+    // ----- records written into older boxes -----------------------------------
+    //
+    // A rewind copies the records above its mark that a root still reaches and
+    // takes every block below the mark as it is. A box alone can be written in
+    // place, so one below the mark can hold a record above it. Two globals say
+    // which marks that concerns: the lowest box filled since a rewind saw none
+    // below its mark, and the heap's end once the last function that filled one
+    // was done with it. A rewind whose mark is above the first keeps everything
+    // below the second.
+
+    fn note_filled_box(inout self.{cur_fn.code.bytes, cur_fn.code.count, filled_box}, slot: u32) {
+        let lowest = self.filled_box;
+        if lowest == NONE32 {
+            return;
+        }
+        self.cur_fn.code.get(slot);
+        self.cur_fn.code.global_get(lowest);
+        self.cur_fn.code.get(slot);
+        self.cur_fn.code.global_get(lowest);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.cur_fn.code.op(OP_SELECT);
+        self.cur_fn.code.global_set(lowest);
+    }
+
+    // Before the current function returns, or starts another iteration.
+    pub fn leave_filled_boxes(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.fills_box, filled_box, heap},
+    ) {
+        if self.cur_fn.fills_box && self.filled_box != NONE32 {
+            self.cur_fn.code.global_get(self.heap);
+            self.cur_fn.code.global_set(self.filled_box +% 1);
+        }
+    }
+
+    // Raise the local `mark` past the records that boxes below it hold. The
+    // heap can end below them when it was reset since.
+    pub fn keep_filled_boxes(
+        inout self.{
+            cur_fn.code.bytes,
+            cur_fn.code.count,
+            cur_fn.locals,
+            cur_fn.param_count,
+            filled_box,
+            heap
+        },
+        mark: u32,
+    ) {
+        let lowest = self.filled_box;
+        if lowest == NONE32 {
+            return;
+        }
+        let filled_end = lowest +% 1;
+        self.cur_fn.code.global_get(lowest);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.cur_fn.code.open(OP_IF);
+        let end = self.local();
+        self.cur_fn.code.global_get(filled_end);
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.global_get(filled_end);
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.cur_fn.code.op(OP_SELECT);
+        self.cur_fn.code.tee(end);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.get(end);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.op(OP_SELECT);
+        self.cur_fn.code.set(mark);
+        self.cur_fn.code.op(OP_ELSE);
+        self.cur_fn.code.i64_const(NO_FILLED_BOX);
+        self.cur_fn.code.global_set(lowest);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn scan_box_fills(inout self, first: u64, count: u64) {
+        self.cur_fn.fills_box = false;
+        if self.filled_box == NONE32 {
+            return;
+        }
+        for b in first..add(first, count) {
+            let block = self.ctx.ir.program.block(b);
+            for j in 0..block.ic {
+                let at = add(block.i0, j);
+                let i = self.ctx.ir.program.inst(at);
+                let fills = if i.op == Op::Bind {
+                    names_box_payload(in self.ctx, inc(i.a))
+                        && self.binds_inout_read(self.ctx.ir.word(i.a))
+                } else {
+                    i.op == Op::Fip && self.reuses_box(i.a)
+                };
+                if fills {
+                    self.cur_fn.fills_box = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn reuses_box(in self, operands: u64) -> bool {
+        let label = self.ctx.ir.program.pool_row(self.ctx.ir.word(operands)).label;
+        !self.is_op(label, in BOX_NEW)
     }
 
     fn reclaim_iteration(inout self, mark: u32, in roots: ChunkSeq[LoopRoot]) eff [Fail[WErr]] {
@@ -4365,7 +4555,7 @@ impl L {
         if self.is_op(label, in BOX_IN_CALLER) {
             return self.caller_pointer();
         }
-        if self.is_op(label, in "BoxNew") {
+        if self.is_op(label, in BOX_NEW) {
             return NONE32;
         }
         if !self.has_prefix(label, in REUSE_PREFIX) {
@@ -4514,6 +4704,14 @@ impl L {
     // detached and stored back into it first.
     fn bind_places(inout self, at: u64, val: u32, ty: u32) eff [Fail[WErr]] {
         let kind = self.ctx.ir.word(at);
+        if kind == Pat::Constructor {
+            let boxed = self.ctx.default_ty(ty);
+            if constructor_step(in self.ctx.world, in self.ctx.types, boxed) == PlaceElem::DerefBox
+                && !self.scalar_root(self.ctx.types.arg(boxed, 0))
+            {
+                self.note_filled_box(val);
+            }
+        }
         if kind == Pat::Tuple {
             let tuple_ty = self.ctx.default_ty(ty);
             let n = self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS));
@@ -4797,8 +4995,9 @@ impl L {
                 Fail::raise(werr_syms(K_INVALID, 0, 192, self.cur_fn.inst.base, place));
             }
             let rhs = self.value(vid);
+            let rhs_ty = self.vty(vid);
             if self.has_prefix(op_sym, "[]") {
-                self.write_index_place(root, in segs, op_sym, rhs);
+                self.write_index_place(root, in segs, op_sym, dest_val, rhs, rhs_ty);
                 let dest = self.dest(dest_val);
                 self.cur_fn.code.i64_const(0);
                 self.cur_fn.code.set(dest);
@@ -4818,8 +5017,7 @@ impl L {
                     ));
                 }
                 let (old, place_ty) = self.read_place(root, in segs);
-                let scalar = self.scalar_of(place_ty);
-                self.binary(base, old, rhs, scalar, scalar)
+                self.updated_value(dest_val, base, old, rhs, place_ty, rhs_ty)
             };
             self.write_place(root, in segs, updated);
             let dest = self.dest(dest_val);
@@ -5165,6 +5363,10 @@ impl L {
                 slot
             };
             self.store(block, 0, boxed);
+            let payload_ty = self.seq_ty(operands, 0);
+            if slot != NONE32 && !self.scalar_root(payload_ty) {
+                self.note_filled_box(block);
+            }
             self.set_value(dest_val, block);
         } else if op == Op::Handle {
             let id = self.plan.handler_at(self.cur_fn.inst.key, dest_val);
@@ -5419,6 +5621,26 @@ impl L {
             }
         }
         (root, segs)
+    }
+
+    // The value a compound assignment writes: `old` combined with `rhs` by the
+    // operator `base`. `dest_val`, the assignment's own value, is free after it.
+    pub fn updated_value(
+        inout self,
+        dest_val: u64,
+        base: u32,
+        old: u32,
+        rhs: u32,
+        place_ty: u32,
+        rhs_ty: u32,
+    ) -> u32 eff [Fail[WErr]] {
+        if self.wide_binary(dest_val, base, old, rhs, place_ty, rhs_ty) {
+            let updated = self.value(dest_val);
+            self.cur_fn.values.try_set(dest_val, 0);
+            return updated;
+        }
+        let scalar = self.scalar_of(place_ty);
+        self.binary(base, old, rhs, scalar, scalar)
     }
 
     // `op[from..len-1]` when `op` ends with `'='`, or NONE32.
@@ -6839,6 +7061,7 @@ impl L {
         self.cur_fn.code.op(OP_ELSE);
         abort_pending(inout self.cur_fn.code, self.abort);
         self.cur_fn.code.open(OP_IF);
+        self.leave_filled_boxes();
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_RETURN);
         self.cur_fn.code.op(OP_END);

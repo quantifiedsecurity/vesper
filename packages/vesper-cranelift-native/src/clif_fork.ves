@@ -42,10 +42,15 @@ use self::func::{
 };
 use self::types::{lane, lane_bits, lanes_log2};
 
-pub const FORK_BEGIN_MARK: Str = "vesper_scope_fork_begin";
-pub const FORK_MID_MARK: Str = "vesper_scope_fork_mid";
-pub const FORK_END_MARK: Str = "vesper_scope_fork_end";
-pub const FORK_SERIAL_MARK: Str = "vesper_scope_fork_serial";
+// A mark is a call to an external name in `FORK_MARK_NAMESPACE`, whose index
+// says which mark it is. It names no function of the module, so no object
+// file carries a symbol for it. `split_scopes` removes every one.
+pub const FORK_BEGIN_MARK: u32 = 0;
+pub const FORK_MID_MARK: u32 = 1;
+pub const FORK_END_MARK: u32 = 2;
+pub const FORK_SERIAL_MARK: u32 = 3;
+// The namespaces below it are the module's functions and data.
+pub const FORK_MARK_NAMESPACE: u32 = 2;
 // The runtime a split calls: `spawn(entry, ctx)` answers a thread handle, or
 // 0 when it started none, and `join(handle)` waits for it.
 pub const SCOPE_SPAWN_SYMBOL: Str = "vesper_scope_spawn";
@@ -62,12 +67,8 @@ const TOUCH_ADDRESS: u32 = 1;
 const TOUCH_LOAD: u32 = 2;
 const TOUCH_STORE: u32 = 3;
 
-// The module functions a split names, by index (NONE: not declared).
+// The module functions a split calls, by index (NONE: not declared).
 pub copy struct ForkNames {
-    begin: u32,
-    mid: u32,
-    end: u32,
-    serial: u32,
     spawn: u32,
     join: u32,
 }
@@ -79,23 +80,16 @@ struct Marks {
     sites: ChunkSeq[u64],
 }
 
-fn mark_kind(in f: Func, i: u32, names: ForkNames) -> u32 {
+fn mark_kind(in f: Func, i: u32) -> u32 {
     let r = f.inst(i);
     if r.cat != Cat::Call {
         return NONE;
     }
     let ext = f.ext_func(r.ent);
-    if ext.kind != NameKind::User || ext.ns != FUNCTION_NAMESPACE {
+    if ext.kind != NameKind::User || ext.ns != FORK_MARK_NAMESPACE {
         return NONE;
     }
-    if ext.index == names.begin
-        || ext.index == names.mid
-        || ext.index == names.end
-        || ext.index == names.serial
-    {
-        return ext.index;
-    }
-    NONE
+    ext.index
 }
 
 // The site number a mark takes, 0 when it is not a constant.
@@ -112,7 +106,7 @@ fn mark_site(in f: Func, i: u32) -> u64 {
     r.imm
 }
 
-fn scan_marks(in f: Func, names: ForkNames) -> Marks {
+fn scan_marks(in f: Func) -> Marks {
     let mut marks = Marks {
         insts: ChunkSeq::new[u32](),
         kinds: ChunkSeq::new[u32](),
@@ -128,7 +122,7 @@ fn scan_marks(in f: Func, names: ForkNames) -> Marks {
             if i == NONE {
                 break;
             }
-            let kind = mark_kind(in f, i, names);
+            let kind = mark_kind(in f, i);
             if kind != NONE {
                 marks.insts.push(i);
                 marks.kinds.push(kind);
@@ -151,8 +145,8 @@ fn contains_site(in s: Slice[u64], site: u64) -> bool {
 }
 
 // Removes the marks of `site`, or every mark for site 0.
-fn strip_marks(inout f: Func, names: ForkNames, site: u64) {
-    let marks = scan_marks(in f, names);
+fn strip_marks(inout f: Func, site: u64) {
+    let marks = scan_marks(in f);
     for k in 0..marks.insts.len() {
         if site == 0 || marks.sites.try_get(k).unwrap_or(0) == site {
             f.remove_inst(u32_at(in marks.insts, k));
@@ -162,19 +156,19 @@ fn strip_marks(inout f: Func, names: ForkNames, site: u64) {
 
 // Records the sites whose arms a handler with state orders, and removes
 // their serial marks.
-fn take_serial(inout f: Func, names: ForkNames, inout serial: ChunkSeq[u64]) {
-    let marks = scan_marks(in f, names);
+fn take_serial(inout f: Func, inout serial: ChunkSeq[u64]) {
+    let marks = scan_marks(in f);
     for k in 0..marks.insts.len() {
-        if u32_at(in marks.kinds, k) == names.serial {
+        if u32_at(in marks.kinds, k) == FORK_SERIAL_MARK {
             serial.push(marks.sites.try_get(k).unwrap_or(0));
             f.remove_inst(u32_at(in marks.insts, k));
         }
     }
 }
 
-fn serial_sites(inout f: Func, names: ForkNames) -> ChunkSeq[u64] {
+fn serial_sites(inout f: Func) -> ChunkSeq[u64] {
     let mut serial = ChunkSeq::new[u64]();
-    take_serial(inout f, names, inout serial);
+    take_serial(inout f, inout serial);
     serial
 }
 
@@ -1042,8 +1036,8 @@ fn sites_inner_first(in marks: Marks) -> ChunkSeq[u64] {
 }
 
 // Whether `f` or one of `cold` calls a mark.
-pub fn has_marks(in f: Func, names: ForkNames) -> bool {
-    let marks = scan_marks(in f, names);
+pub fn has_marks(in f: Func) -> bool {
+    let marks = scan_marks(in f);
     !marks.insts.is_empty()
 }
 
@@ -1061,16 +1055,16 @@ pub fn split_scopes(
     split: bool,
     inout helpers: ChunkSeq[Func],
 ) -> u64 {
-    let mut serial = serial_sites(inout f, names);
+    let mut serial = serial_sites(inout f);
     for k in 0..cold.len() {
         if let Option::Some(h) = cold.try_get_mut(k) {
-            take_serial(inout h, names, inout serial);
-            strip_marks(inout h, names, 0);
+            take_serial(inout h, inout serial);
+            strip_marks(inout h, 0);
         }
     }
     let mut err: u64 = EDIT_APPLIED;
     if split {
-        let marks = scan_marks(in f, names);
+        let marks = scan_marks(in f);
         let sites = sites_inner_first(in marks);
         if !sites.is_empty() {
             unshare_traps(inout f);
@@ -1078,10 +1072,10 @@ pub fn split_scopes(
         for k in 0..sites.len() {
             let s = sites.try_get(k).unwrap_or(0);
             if !contains_site(in serial, s) {
-                let now = scan_marks(in f, names);
-                let begin = single_mark(in now, names.begin, s);
-                let mid = single_mark(in now, names.mid, s);
-                let end = single_mark(in now, names.end, s);
+                let now = scan_marks(in f);
+                let begin = single_mark(in now, FORK_BEGIN_MARK, s);
+                let mid = single_mark(in now, FORK_MID_MARK, s);
+                let end = single_mark(in now, FORK_END_MARK, s);
                 if begin != NONE && mid != NONE && end != NONE {
                     let site = analyze(inout f, begin, mid, end);
                     if site.jb != NONE && err == EDIT_APPLIED {
@@ -1099,9 +1093,9 @@ pub fn split_scopes(
                     }
                 }
             }
-            strip_marks(inout f, names, s);
+            strip_marks(inout f, s);
         }
     }
-    strip_marks(inout f, names, 0);
+    strip_marks(inout f, 0);
     err
 }

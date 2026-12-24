@@ -190,6 +190,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyKind, TyMode, display};
 use @vesper/check-data::util::{
     add,
+    copy_seq,
     is_packed_niche,
     n32,
     push_decimal,
@@ -295,9 +296,11 @@ use self::generators::{
     constructor_refusal,
     drain_key_surplus,
     lower_package_shells,
+    lower_shells,
     lowered_standalone,
     lowered_standalone_with_limit,
     marked_receivers_supported,
+    typed_push_shells,
 };
 use self::ghost::project;
 use self::index_check::check_ghost;
@@ -650,9 +653,12 @@ const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (the reference checker's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
-// A package that holds a push-style generator and in which this checker finds
-// nothing, or cannot view: the Stage 2 typer answers for it.
-const REASON_PUSH_GENERATOR: Str = "push-generator";
+// A module that holds a push-style generator, all of it read by this checker
+// with nothing found: the Stage 2 typer answers for it.
+pub const REASON_PUSH_GENERATOR: Str = "push-generator";
+// A push-style generator the checker cannot read, or a module it could not
+// read all of beside one: no source file is accepted on the typer's word.
+const REASON_PUSH_UNREAD: Str = "push-generator-unread";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 const REASON_REGION_ARGUMENT: Str = "region-argument";
@@ -679,6 +685,8 @@ const REASON_TYPE_ALIAS: Str = "type-alias";
 // `Option[NonZeroU64]` layout is sound for.
 const REASON_RESERVED_TYPE: Str = "reserved-type";
 const REASON_FROZEN: Str = "frozen-binding";
+const PLACE_REPLACE: Str = "replace";
+const PLACE_SWAP: Str = "swap";
 const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
@@ -700,6 +708,8 @@ const CODE_DUPLICATE: Str = "E0100";
 const CODE_RELAX: Str = "E0105";
 const CODE_LINEAR_SUSPENSION: Str = "E0321";
 const CODE_UNKNOWN_TYPE: Str = "E0101";
+const SLASH_BYTE: u8 = 47;
+const OPEN_BRACKET_BYTE: u8 = 91;
 const CLOSE_BRACKET_BYTE: u8 = 93;
 const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
@@ -707,7 +717,7 @@ const ISA_ENTRY_MESSAGE: Str = "'Isa' takes one ISA profile argument, found [";
 const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[Sve2] or Isa[Rvv1]";
 const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
-const PROFILE_SHAPE_MESSAGE: Str = " requires a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
+const PROFILE_SHAPE_MESSAGE: Str = " requires a supported profile and lane type";
 const CODE_REGION: Str = "E0797";
 const CODE_REGION_ARGUMENT: Str = "E0799";
 const CODE_EFFECT: Str = "E0400";
@@ -2861,6 +2871,12 @@ fn extra_argument(in ck: Ck, f: u32, i: u64) -> bool {
 // methods of the receiver's type when it has one of that name (another type's
 // `inout` method of the same name is not the callee), else of any.
 fn method_param_inout(inout ck: Ck, method: u32, i: u64, receiver: u32) -> bool {
+    // The receiver type's own method is the callee. A generic type's method
+    // declares `self` with its parameters, so the types alone do not find it.
+    let own = method_fn(in ck, receiver, method);
+    if own != NONE32 {
+        return i < widen_u64(ck.fsig(own).param_count) && param_inout(in ck, own, i);
+    }
     let range = method_range(inout ck, method);
     let mut typed = false;
     if receiver != NONE32 {
@@ -2937,6 +2953,13 @@ fn function_value(in ck: Ck, e: u32) -> bool {
     }
     let ty = u32_at(in ck.ex_types, widen_u64(e));
     ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn
+}
+
+// Whether `callee`, which names no function of the module, is `swap` or
+// `replace`: each writes its `inout` operands and takes any other by value.
+fn place_intrinsic(in ck: Ck, callee: Ex) -> bool {
+    callee.kind == E_NAME
+        && (is_method(in ck, callee.x, PLACE_REPLACE) || is_method(in ck, callee.x, PLACE_SWAP))
 }
 
 // Whether a call may lend a frozen binding `inout`: as an argument whose
@@ -3021,9 +3044,13 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
         if arg.pass == PASS_INOUT || capability {
             return true;
         }
-        // An explicit `sink` operand of a place intrinsic (`replace`, `swap`)
-        // moves its value: it lends nothing.
-        if f == NONE32 && !method && fn_ty == NONE32 && arg.explicit && arg.pass == PASS_SINK {
+        // A place intrinsic (`replace`, `swap`) takes an explicit `sink`
+        // operand, and the value `replace` stores, by value: it lends neither.
+        if f == NONE32
+            && !method
+            && fn_ty == NONE32
+            && ((arg.explicit && arg.pass == PASS_SINK) || place_intrinsic(in ck, callee))
+        {
             continue;
         }
         if method {
@@ -3138,7 +3165,8 @@ fn borrows_frozen(
                 }
             }
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-            let mut other = f == NONE32 || possibly_frozen(in ck, in binders, ex.x);
+            let place = f == NONE32 && place_intrinsic(in ck, callee);
+            let mut other = (f == NONE32 && !place) || possibly_frozen(in ck, in binders, ex.x);
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, widen_u64(ex.a) +% k);
                 if !possibly_frozen(in ck, in binders, arg.expr) {
@@ -3148,7 +3176,12 @@ fn borrows_frozen(
                     continue;
                 }
                 let span = ck.ex(arg.expr);
-                let candidate = if arg.pass == PASS_INOUT && param_declared_inout(in ck, f, k) {
+                if place && arg.pass != PASS_INOUT {
+                    continue;
+                }
+                let candidate = if arg.pass == PASS_INOUT
+                    && (place || param_declared_inout(in ck, f, k))
+                {
                     frozen_finding(in ck, in binders, arg.expr, span.start, span.end)
                 } else if arg.explicit && arg.pass == PASS_IN && param_declared_inout(in ck, f, k) {
                     // `f(in x)` for an `inout` parameter: E0308, then the
@@ -4328,6 +4361,16 @@ pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    let parsed = lower_source(in source).ast;
+    // A push-style generator the checker can read in place is checked as a
+    // package's is. One it cannot read is lowered below and refused there.
+    let mut parsed = parsed;
+    if has_push_shells(in parsed) {
+        parsed = typed_push_shells(in source, sink parsed);
+        if push_shells_viewable(in parsed) {
+            return checked_package(in source, in parsed, inout d);
+        }
+    }
     match builtins_of(in source) {
         Builtins::NotInjected => (),
         Builtins::Rejected(errors) => {
@@ -4336,7 +4379,7 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
         },
         Builtins::Injected(injection) => return checked_injected(in injection, inout d),
     }
-    match lowered_standalone(in source) {
+    match lower_shells(in source, sink parsed) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
         ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
     }
@@ -4588,6 +4631,23 @@ pub struct InjectedModule {
     second: bool,
     // The module is the one `tensor_types` lowers the source to.
     tensor: bool,
+    // The answers that typed `module` as it stands, over its own input words
+    // (`typed_answers`).
+    answered: Option[Answers],
+}
+
+// `Ck::answers` with their texts.
+struct Answers {
+    rows: ChunkSeq[u64],
+    texts: ChunkSeq[u8],
+}
+
+// `m` with its module replaced by `module`.
+pub fn with_module(sink m: InjectedModule, sink module: Ast) -> InjectedModule {
+    let mut r = m;
+    r.module = module;
+    r.answered = Option::None;
+    r
 }
 
 // What a `Telemetrable` source's post-checks need, or None for a source that is
@@ -4628,6 +4688,7 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 injected: true,
                 second: false,
                 tensor: false,
+                answered: Option::None,
             }),
         Option::None => (),
     }
@@ -4642,6 +4703,7 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 injected: true,
                 second: false,
                 tensor: false,
+                answered: Option::None,
             }),
         Option::None => (),
     }
@@ -4656,7 +4718,21 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
         injected: true,
         second: false,
         tensor: false,
+        answered: Option::None,
     })
+}
+
+// `injected_answers` for the input words the front end typed `m.module` with
+// (`checked_typing_input_words_of`, or `plain_conformance_input_words_of` of a
+// plain module): what the front end found, when it kept them.
+pub fn typed_answers(
+    in m: InjectedModule,
+    in words: ChunkSeq[u64],
+) -> (ChunkSeq[u64], ChunkSeq[u8]) {
+    if let Option::Some(own) = m.answered {
+        return (copy_words(in own.rows), copy_text(in own.texts.as_slice()));
+    }
+    injected_answers(in m, in words)
 }
 
 // The answers the Pact session of `m.original` gives the trait calls of the
@@ -4674,16 +4750,20 @@ pub fn injected_answers(
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let (first, _) = typed_run(in bytes, in answers, in texts, false);
-    let mut ck = first;
-    for _ in 0..MAX_RESOLVE_RUNS {
-        if ck.queries.is_empty()
-            || !answer_queries(in ck, in m.original, inout answers, inout texts)
-        {
-            break;
-        }
-        let (next, _) = typed_run(in bytes, in answers, in texts, false);
-        ck = next;
-    }
+    let unmarked = ChunkSeq::new[u64]();
+    let _ = resolved_run(
+        in bytes,
+        in m.original,
+        false,
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        NO_HEAP_MARK,
+        false,
+        sink first,
+        inout answers,
+        inout texts,
+    );
     (answers, texts)
 }
 
@@ -6216,6 +6296,7 @@ fn typed_run(
     elements: bool,
 ) -> (Ck, u64) {
     let empty = ChunkSeq::new[u64]();
+    let all = ChunkSeq::new[u32]();
     typed_run_with_budgets(
         in bytes,
         in answers,
@@ -6224,6 +6305,7 @@ fn typed_run(
         in empty.as_slice(),
         in empty.as_slice(),
         in empty.as_slice(),
+        in all.as_slice(),
     )
 }
 
@@ -6408,12 +6490,48 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
     false
 }
 
+// The first byte of `source` at or after `from` that is not whitespace.
+fn next_visible(in source: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < source.len() && byte_at(in source, at) <= SPACE {
+        at = at +% 1;
+    }
+    at
+}
+
+// Whether an `eff` of `header` may start an empty row: whitespace alone, or a
+// comment, stands between it, a `[` and a `]`. Most headers name an effect, so
+// this spares them the lexer.
+fn empty_row_text(in header: Slice[u8]) -> bool {
+    let keyword = EFFECT_KEYWORD.as_bytes().len();
+    let mut at = 0u64;
+    loop {
+        if at >= header.len() {
+            return false;
+        }
+        if !starts_with_at(in header, at, EFFECT_KEYWORD) {
+            at = at +% 1;
+            continue;
+        }
+        at = at +% keyword;
+        let open = next_visible(in header, at);
+        let inside = next_visible(in header, open +% 1);
+        if byte_at(in header, open) == SLASH_BYTE
+            || (byte_at(in header, open) == OPEN_BRACKET_BYTE
+                && (byte_at(in header, inside) == CLOSE_BRACKET_BYTE
+                    || byte_at(in header, inside) == SLASH_BYTE))
+        {
+            return true;
+        }
+    }
+}
+
 // Whether a function header writes `eff []` itself. The AST normalizes an
 // omitted row and an explicit eff [] to the same value, so this reads the
 // source. Ignore parameter and type argument lists. Each unparenthesized
 // function in the result type consumes its own row before the outer row.
 pub fn empty_effect_row(in header: Slice[u8]) -> bool {
-    if !contains_text(in header, in EFFECT_KEYWORD) {
+    if !empty_row_text(in header) {
         return false;
     }
     let tokens = toks(in header);
@@ -6528,6 +6646,8 @@ fn typed_run_with_budgets(
     in starts: Slice[u64],
     in reusing: Slice[u64],
     in capped: Slice[u64],
+    // `Ck::only`.
+    in only: Slice[u32],
 ) -> (Ck, u64) {
     // What `check_exprs_with_budgets` still reads after it compacts the heap (the
     // reader and the byte view) lies below the mark.
@@ -6541,6 +6661,7 @@ fn typed_run_with_budgets(
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     ck.element_scout = elements;
+    ck.only.extend(in only);
     check_exprs_with_budgets(
         inout reader,
         in view,
@@ -6985,6 +7106,7 @@ fn typed_first(
     let starts = allocation_budgets(in source, in a);
     let reusing = fip_starts(in a);
     let capped_fns = capped_starts(in a, in d.capped.as_slice());
+    let every = ChunkSeq::new[u32]();
     let base = stage2_heap_mark();
     let (first, input_types) = typed_run_with_budgets(
         in bytes,
@@ -6994,6 +7116,7 @@ fn typed_first(
         in starts.as_slice(),
         in reusing.as_slice(),
         in capped_fns.as_slice(),
+        in every.as_slice(),
     );
     let mut ck = first;
     if plain && !resolving {
@@ -7012,34 +7135,86 @@ fn typed_first(
                 in starts.as_slice(),
                 in reusing.as_slice(),
                 in capped_fns.as_slice(),
+                in every.as_slice(),
             );
             ck = next;
         }
     }
     if resolving {
-        for _ in 0..MAX_RESOLVE_RUNS {
-            if ck.queries.is_empty()
-                || !answer_queries(in ck, in original, inout answers, inout texts)
-            {
-                break;
-            }
-            // The run that asked, and the session that answered it, are
-            // garbage once the answers are in: only they and the later runs
-            // sit above `base`.
-            free_superseded_run(base, inout answers, inout texts);
-            let (next, _) = typed_run_with_budgets(
-                in bytes,
-                in answers,
-                in texts,
-                elements,
-                in starts.as_slice(),
-                in reusing.as_slice(),
-                in capped_fns.as_slice(),
-            );
-            ck = next;
-        }
+        ck = resolved_run(
+            in bytes,
+            in original,
+            elements,
+            in starts.as_slice(),
+            in reusing.as_slice(),
+            in capped_fns.as_slice(),
+            base,
+            true,
+            sink ck,
+            inout answers,
+            inout texts,
+        );
     }
     FirstRun::Built(ck, input_types)
+}
+
+// Answers what `first`, a run over all of `bytes`, asks and runs core typing
+// again until it asks nothing the Pact session of `original` can answer. A
+// function stops at its first unanswered call, so a chain of trait calls takes
+// a run per call: those check only the functions that asked. The last one
+// covers the module again when `whole`; else only `answers` and `texts` count.
+fn resolved_run(
+    in bytes: ChunkSeq[u8],
+    in original: Ast,
+    elements: bool,
+    in starts: Slice[u64],
+    in reusing: Slice[u64],
+    in capped: Slice[u64],
+    base: u64,
+    whole: bool,
+    sink first: Ck,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8],
+) -> Ck {
+    let mut ck = first;
+    let mut part = false;
+    let mut runs: u64 = 0;
+    loop {
+        let mut only = ChunkSeq::new[u32]();
+        let settled = runs == MAX_RESOLVE_RUNS || ck.queries.is_empty();
+        if part && (ck.results_changed || (settled && whole)) {
+            // The functions outside the run may ask with its results, and a
+            // whole run confirms that nothing is left to answer.
+            part = false;
+        } else if settled || !answer_queries(in ck, in original, inout answers, inout texts) {
+            if !part || !whole {
+                break;
+            }
+            part = false;
+        } else {
+            runs = runs +% 1;
+            if !ck.results_changed {
+                only.extend(in ck.asked.as_slice());
+            }
+            part = !only.is_empty();
+        }
+        // The run that asked, and the session that answered it, are garbage
+        // once the answers are in: only they and the later runs sit above
+        // `base`.
+        free_superseded_run(base, inout answers, inout texts, inout only);
+        let (next, _) = typed_run_with_budgets(
+            in bytes,
+            in answers,
+            in texts,
+            elements,
+            in starts,
+            in reusing,
+            in capped,
+            in only.as_slice(),
+        );
+        ck = next;
+    }
+    ck
 }
 
 // Frees everything above `base` (the heap mark taken before the typing run
@@ -7047,13 +7222,19 @@ fn typed_first(
 // copied above the garbage, the heap is reset, and they are copied back, as
 // `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`), or one the
 // copy would overlap, keeps the garbage.
-fn free_superseded_run(base: u64, inout answers: ChunkSeq[u64], inout texts: ChunkSeq[u8]) {
+fn free_superseded_run(
+    base: u64,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8],
+    inout only: ChunkSeq[u32],
+) {
     if base == NO_HEAP_MARK {
         return;
     }
     let top = stage2_heap_mark();
     let high_answers = copy_words(in answers);
     let high_texts = copy_text(in texts.as_slice());
+    let high_only = copy_seq[u32](in only);
     let need = stage2_heap_mark() -% top;
     if top < base || need > (top -% base) {
         return;
@@ -7061,6 +7242,7 @@ fn free_superseded_run(base: u64, inout answers: ChunkSeq[u64], inout texts: Chu
     stage2_heap_reset(base);
     answers = copy_words(in high_answers);
     texts = copy_text(in high_texts.as_slice());
+    only = copy_seq[u32](in high_only);
 }
 
 // What `scouted_tries` carries out of the first typing run of a module with a
@@ -8148,6 +8330,10 @@ fn checked_typed(
                 injected: telemetry_module,
                 second,
                 tensor: d.tensor_lowered,
+                answered: Option::Some(Answers {
+                    rows: copy_words(in ck.answers),
+                    texts: copy_text(in ck.answer_text.as_slice()),
+                }),
             });
             return reason_text(in REASON_CLEAN);
         }
@@ -8462,7 +8648,7 @@ fn skip_diag_text(in fields: Slice[u8], inout at: u64) {
 }
 
 // `check::check(source).diagnostics` in `push_diag_fields`' layout, for
-// the Rust-free front end to hand to @vesper/driver's renderer.
+// the front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
     let mut d = diags_new();
     let reason = checked(in source, inout d);
@@ -8687,6 +8873,13 @@ fn copy_module(in m: InjectedModule) -> InjectedModule {
         injected: m.injected,
         second: m.second,
         tensor: m.tensor,
+        answered: match m.answered {
+            Option::Some(own) => Option::Some(Answers {
+                rows: copy_words(in own.rows),
+                texts: copy_text(in own.texts.as_slice()),
+            }),
+            Option::None => Option::None,
+        },
     }
 }
 
@@ -8897,10 +9090,14 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     // A generator left deferred has no typed body, so lower it before any check.
     if !generator_shells(in a).is_empty() {
         let pushed = has_push_shells(in a);
-        if pushed && !push_shells_viewable(in a) {
-            return reason_text(in REASON_PUSH_GENERATOR);
+        let mut module = ast_clone_in_heap(in a);
+        if pushed {
+            module = typed_push_shells(in source, sink module);
+            if !push_shells_viewable(in module) {
+                return reason_text(in REASON_PUSH_UNREAD);
+            }
         }
-        let reason = match lower_package_shells(in source, ast_clone_in_heap(in a)) {
+        let reason = match lower_package_shells(in source, sink module) {
             ShellLowering::Lowered(lowered) => checked_package(in source, in lowered, inout d),
             ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
         };
@@ -8908,10 +9105,20 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         // Stage 2 typer (`view_push_shells`), so with nothing found, decline
         // for that to answer.
         if pushed && d.rows.is_empty() {
+            let read = (reason.is_empty() || is_clean_decline(in reason.as_slice()))
+                && d.world_pending.is_empty()
+                && !d.unported
+                && !d.unhandled;
             d.world_pending.clear();
             d.unported = false;
             d.unhandled = false;
-            return reason_text(in REASON_PUSH_GENERATOR);
+            return reason_text(
+                in if read {
+                    REASON_PUSH_GENERATOR
+                } else {
+                    REASON_PUSH_UNREAD
+                }
+            );
         }
         return reason;
     }
@@ -9167,17 +9374,21 @@ pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
     let mut answers = words;
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
-    let (first, first_types) = typed_run(in bytes, in answers, in texts, false);
-    let mut ck = first;
-    let mut input_types = first_types;
-    for _ in 0..MAX_RESOLVE_RUNS {
-        if ck.queries.is_empty() || !answer_queries(in ck, in a, inout answers, inout texts) {
-            break;
-        }
-        let (next, next_types) = typed_run(in bytes, in answers, in texts, false);
-        ck = next;
-        input_types = next_types;
-    }
+    let (first, input_types) = typed_run(in bytes, in answers, in texts, false);
+    let unmarked = ChunkSeq::new[u64]();
+    let ck = resolved_run(
+        in bytes,
+        in a,
+        false,
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        NO_HEAP_MARK,
+        true,
+        sink first,
+        inout answers,
+        inout texts,
+    );
     let (found, stage) = mono_plan_traced(in ck, in a, inout b, input_types);
     match found {
         Option::Some(plan) => {
@@ -9458,6 +9669,26 @@ test {
         )
     }
 
+    fn test_guard_cannot_move_an_owned_payload_out() -> bool {
+        has_single_error(
+            in "fn f(sink o: Option[ChunkSeq[u64]]) -> u64 { match true { true if { match o { Option::Some(s) => { let t = s; t.len() > 0 }, Option::None => false } } => 1, _ => 0 } }",
+            in "E0215",
+        )
+            && has_single_error(
+                in "fn f(sink o: Option[ChunkSeq[u64]]) -> u64 { match true { true if (match o { Option::Some(s) => s.len() > 0, Option::None => false }) => 1, _ => 0 } }",
+                in "E0215",
+            )
+            && clean_through_ownership(
+                in "fn f(o: Option[u64]) -> u64 { match true { true if (match o { Option::Some(n) => n > 0, Option::None => false }) => 1, _ => 0 } }"
+            )
+    }
+
+    fn test_guard_may_call_and_bind_what_it_reads() -> bool {
+        clean_through_ownership(
+            in "fn over(n: u64) -> bool { n > 3 } fn f(n: u64) -> u64 { for i in 0..2 { } match n { m if { let k = m; over(k) } => 1, _ => 0 } }"
+        )
+    }
+
     fn test_guard_cannot_write_array_or_sequence() -> bool {
         has_single_error(
             in "fn main() -> u64 { let mut a: [u64; 1] = [0]; match true { true if { a.set(0, 42); false } => 0, _ => a[0] } }",
@@ -9473,6 +9704,68 @@ test {
         clean_through_ownership(
             in "fn f(n: u64) -> u64 { match true { true if { let mut tmp = n; tmp = 7; tmp > n } => 42, _ => n } }"
         )
+    }
+
+    fn test_replace_stores_a_binding_by_value() -> bool {
+        clean_through_ownership(
+            in "fn f(inout a: u8) -> u8 { let c = a +% 1; replace(inout a, c) }"
+        )
+            && has_single_error(in "fn f() -> u8 { let c = 1u8; replace(inout c, 2) }", in "E0313")
+            && has_single_error(
+                in "fn f() { let mut a = 1u8; let b = 2u8; swap(inout a, inout b); }",
+                in "E0313",
+            )
+    }
+
+    fn test_an_argument_may_read_what_a_later_one_moves() -> bool {
+        clean_through_ownership(
+            in "fn k(a: u64, c: u64, sink b: String) { } fn f() { let v = String::new(); k(v.len(), 1 +% v.len(), sink v); }"
+        )
+            && !clean_through_ownership(
+                in "fn k(in a: Str, sink b: String) { } fn f() { let v = String::new(); k(in v.as_str(), sink v); }"
+            )
+            && !clean_through_ownership(
+                in "fn w(sink a: String) -> u64 { 1 } fn k(a: u64, sink b: String) { } fn f() { let v = String::new(); k(w(v), v); }"
+            )
+    }
+
+    fn test_range_patterns_are_followed_beside_loops() -> bool {
+        clean_through_ownership(
+            in "fn f(n: u64) -> u64 { let mut t = 0u64; for i in 0..3 { t = match n { 0..=9 => 1, 10..=99 => 2, _ => 3 }; } t }"
+        )
+    }
+
+    fn test_match_on_a_copy_element_beside_a_loop() -> bool {
+        clean_through_ownership(
+            in "fn f(a: [u64; 3]) -> u64 { let mut t = 0u64; for i in 0..2 { t = match a[1] { 1 => 2, _ => 3 }; } t }"
+        )
+    }
+
+    fn test_closure_with_a_range_loop_inside_a_loop() -> bool {
+        clean_through_ownership(
+            in "fn f() -> u64 { let mut t = 0u64; for i in 0..2 { let g = |x: u64| { for j in 0..3 { } x }; t = g(t); } t }"
+        )
+    }
+
+    fn test_stateful_clause_captures_copy_values() -> bool {
+        clean_through_ownership(
+            in "copy struct S { a: u64, b: bool } effect Op { fn op(x: u64) -> u64; } fn f(a: S) -> u64 { handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(a.a, s) } }"
+        )
+            && clean_through_ownership(
+                in "effect Op { fn op(x: u64) -> u64; } fn f(a: (u64, bool)) -> u64 { let c = a; handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => { let (n, _) = c; k(n, s) } } }"
+            )
+            && clean_through_ownership(
+                in "effect Op { fn op(x: u64) -> u64; } fn f(a: Option[u64]) -> u64 { match a { Option::Some(v) => handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(v, s) }, Option::None => 0 } }"
+            )
+            && clean_through_ownership(
+                in "effect Op { fn op(x: u64) -> u64; } fn f(in a: ChunkSeq[u64]) -> u64 { let mut t = 0u64; for v in a { t = t +% (handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(v, s) }); } t }"
+            )
+            && !clean_through_ownership(
+                in "copy struct S { a: u64, b: bool } effect Op { fn op(x: u64) -> u64; } fn f(inout a: S) -> u64 { handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(a.a, s) } }"
+            )
+            && !clean_through_ownership(
+                in "effect Op { fn op(x: u64) -> u64; } fn f(in a: Slice[u64]) -> u64 { handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(a.len(), s) } }"
+            )
     }
 
     fn test_guard_on_or_pattern_does_not_prove_coverage() -> bool {

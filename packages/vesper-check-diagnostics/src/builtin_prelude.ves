@@ -47,12 +47,14 @@ use @vesper/check-collect::{
     core_trait_suffix,
     may_name_builtins,
     may_name_property,
+    may_name_stream_prelude,
     may_name_telemetrable,
     name_is,
     name_text,
     needs_other_frontend_with_builtins,
     needs_other_frontend_with_builtins_and_tensors,
     property_prelude,
+    stream_prelude_items,
     telemetrable_prelude,
     word32,
 };
@@ -1738,13 +1740,13 @@ fn derived_items(
 pub fn builtins_of(in source: Str) -> Builtins {
     let named = may_name_builtins(in source);
     if !named && !may_name_property(in source) {
-        return telemetrable_of(in source);
+        return implicit_of(in source);
     }
     let a = lower_source(in source).ast;
     let builtin = named && wanted(in a);
     let property = property_wanted(in a);
     if !builtin && !property {
-        return telemetrable_of(in source);
+        return implicit_of(in source);
     }
     if builtin && needs_other_frontend_with_builtins(in source, in a) {
         return Builtins::NotInjected;
@@ -1790,8 +1792,9 @@ pub fn builtins_of(in source: Str) -> Builtins {
     if builtin {
         let tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
         text.push_str(in tail.as_str());
-    } else if names_telemetrable(in a) && !declares_telemetrable_trait(in a) {
-        text.push_str(in telemetrable_prelude());
+        text.push_str(in stream_prelude_items(in a).as_str());
+    } else {
+        text.push_str(in implicit_items(in a).as_str());
     }
     Builtins::Injected(Injection { text, property, spans, user_len: source.len() })
 }
@@ -1863,12 +1866,12 @@ pub fn expanded_for_prelude(in source: Str, in a: Ast) -> Option[Ast] {
 // are `source` (#5978): the same gates and the same derived text, the
 // package's own names (already renamed) read from `a` instead of a parse of
 // `source`. A module that asks for no builtin trait gets the `Telemetrable`
-// prelude instead when it names the trait (`telemetrable_in_module`).
+// prelude and the other implicit declarations instead when it names them (`implicit_in_module`).
 pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     let builtin = may_name_builtins(in source) && wanted(in a);
     let property = may_name_property(in source) && property_wanted(in a);
     if !builtin && !property {
-        return telemetrable_in_module(in source, in a);
+        return implicit_in_module(in source, in a);
     }
     // A tensor module is lowered by `tensor_types` before the builtin items
     // are injected, as Rust does (`checked_package_injected`): its wire structs
@@ -1912,6 +1915,7 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
         let rest = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
         tail.push_str(in rest.as_str());
     }
+    tail.push_str(in stream_prelude_items(in a).as_str());
     if telemetry {
         tail.push_str(in telemetrable_prelude());
     }
@@ -1936,22 +1940,40 @@ pub fn request_free_items(in a: Ast, property: bool) -> ChunkSeq[u32] {
     items
 }
 
-// The `Telemetrable` prelude (`trace_effects::with_prelude`) of a module that
-// names the trait and declares none of the Beacon names: the one trait item,
-// appended to the text like the builtin items. Modules that also ask for a
-// builtin trait stay out (the plain gate declines their builtin names).
-fn telemetrable_of(in source: Str) -> Builtins {
-    if !may_name_telemetrable(in source) {
+// Whether the text names a prelude a module gets by naming it.
+fn may_name_implicit(in source: Str) -> bool {
+    may_name_telemetrable(in source) || may_name_stream_prelude(in source)
+}
+
+// The declarations `a` gets by naming them: the streaming prelude's
+// (`stream_effects::with_prelude`), then the `Telemetrable` trait of a module
+// that names it and declares none of the Beacon names
+// (`trace_effects::with_prelude`), which `telemetrable_injected` expects last.
+fn implicit_items(in a: Ast) -> String {
+    let mut items = stream_prelude_items(in a);
+    if names_telemetrable(in a) && !declares_telemetrable_trait(in a) {
+        items.push_str(in telemetrable_prelude());
+    }
+    items
+}
+
+// The implicit declarations of a module that asks for no builtin trait,
+// appended to its text like the builtin items. Modules that also ask for a
+// builtin trait get them beside the derived items (the plain gate declines
+// their builtin names).
+fn implicit_of(in source: Str) -> Builtins {
+    if !may_name_implicit(in source) {
         return Builtins::NotInjected;
     }
     let a = lower_source(in source).ast;
-    if !names_telemetrable(in a) || declares_telemetrable_trait(in a) {
+    let items = implicit_items(in a);
+    if items.is_empty() {
         return Builtins::NotInjected;
     }
     let mut text = String::new();
     text.push_str(in source);
     text.push_str(in "\n");
-    text.push_str(in telemetrable_prelude());
+    text.push_str(in items.as_str());
     Builtins::Injected(Injection {
         text,
         property: false,
@@ -1960,19 +1982,18 @@ fn telemetrable_of(in source: Str) -> Builtins {
     })
 }
 
-// `telemetrable_of` for the merged module `a` of a package whose joined
-// sources are `source` (#6730): the one trait item behind blanks as long as
-// the sources and the newline, so lowering it puts its spans where they are in
-// the text. A package that names `Telemetrable` (through `@vesper-std/sugar`,
-// say) is checked against it as `check::check` does (`with_prelude`).
-fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
-    if !may_name_telemetrable(in source) {
+// `implicit_of` for the merged module `a` of a package whose joined sources
+// are `source` (#6730): the items behind blanks as long as the sources and the
+// newline, so lowering them puts their spans where they are in the text.
+fn implicit_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
+    if !may_name_implicit(in source) {
         return ModuleBuiltins::NotInjected;
     }
-    if !names_telemetrable(in a) || declares_telemetrable_trait(in a) {
+    let items = implicit_items(in a);
+    if items.is_empty() {
         return ModuleBuiltins::NotInjected;
     }
-    injected_module(in source, in telemetrable_prelude(), sink ChunkSeq::new[u32](), false)
+    injected_module(in source, in items.as_str(), sink ChunkSeq::new[u32](), false)
 }
 
 // ---------------------------------------------------------------- lowering

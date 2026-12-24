@@ -57,6 +57,46 @@ use self::symbols::{Index, copy_index, empty_index};
 // a copy above scratch, then copy it down only when the two cannot overlap.
 const NO_HEAP_MARK: u64 = 0;
 
+// Whether a function's packet carries DWARF call-frame instructions.
+fn has_dwarf(emit: bool, format: u64, windows: bool) -> bool {
+    emit && format == FORMAT_ELF && !windows
+}
+
+fn encode_function(
+    in function: Func,
+    target: Target,
+    in decls: Decls,
+    dwarf: bool,
+) -> ChunkSeq[u8] {
+    if dwarf {
+        encode_with_unwind(in function, target, in decls)
+    } else {
+        encode_hosted(in function, target, in decls)
+    }
+}
+
+// What encoding a function reads of its module, so that lanes can encode
+// functions the module does not define yet.
+pub struct Encoder {
+    hosted: bool,
+    target: Target,
+    decls: Decls,
+    emit_dwarf: bool,
+    format: u64,
+}
+
+impl Encoder {
+    // The packet `define_function_func` would make of `function`; empty when
+    // the encoder declines it, or the target has no hosted encoder.
+    pub fn packet(in self, in function: Func) -> ChunkSeq[u8] {
+        if !self.hosted {
+            return ChunkSeq::new[u8]();
+        }
+        let dwarf = has_dwarf(self.emit_dwarf, self.format, function.sig.cc == CC_WINDOWS);
+        encode_function(in function, self.target, in self.decls, dwarf)
+    }
+}
+
 fn copy_packet(in packet: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::with_capacity[u8](packet.len());
     bytes.extend(in packet.as_slice());
@@ -382,6 +422,8 @@ pub struct Module {
     names: ChunkSeq[u8],
     symbols: Index,
     literals: Index,
+    // How many functions `declare_anonymous_function` declared.
+    anonymous: u64,
     signatures: ChunkSeq[Signature],
     decls: Decls,
     sigs: ChunkSeq[SigItem],
@@ -508,6 +550,7 @@ pub fn copy_module(in m: Module) -> Module {
         names: copy_seq(in m.names),
         symbols: copy_index(in m.symbols),
         literals: copy_index(in m.literals),
+        anonymous: m.anonymous,
         signatures,
         decls: Decls {
             present: m.decls.present,
@@ -577,6 +620,7 @@ pub fn module_new_target(
         names: ChunkSeq::new[u8](),
         symbols: empty_index(),
         literals: empty_index(),
+        anonymous: 0,
         signatures: ChunkSeq::new[Signature](),
         decls: Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() },
         sigs: ChunkSeq::new[SigItem](),
@@ -1357,12 +1401,14 @@ impl Module {
         id
     }
 
-    // A local function with no name of its own, `.Lfn<index>` as
-    // cranelift-object names one.
+    // A local function with no name of its own: `.Lfn` and how many such
+    // functions came before it, so that its name does not depend on when the
+    // other declarations were made.
     pub fn declare_anonymous_function(inout self, sig: u32) -> u32 {
         let mut name = take_vector[u8](inout self.work.bytes);
         name.extend(in ANONYMOUS_PREFIX.as_bytes());
-        push_decimal(inout name, self.funcs.len());
+        push_decimal(inout name, self.anonymous);
+        self.anonymous = self.anonymous +% 1;
         let result_value = self.declare_function(in name.as_slice(), LINKAGE_LOCAL, sig);
         return_vector(inout self.work.bytes, sink name);
         result_value
@@ -1537,6 +1583,22 @@ impl Module {
         b.import_function(func, data.cc, in all[0..split], in all[split..end], local)
     }
 
+    pub fn encoder(in self) -> Encoder {
+        let mut data_local = ChunkSeq::with_capacity[u8](self.decls.data_local.len());
+        data_local.extend(in self.decls.data_local.as_slice());
+        Encoder {
+            hosted: self.bare == BareTarget::Hosted,
+            target: self.target,
+            decls: Decls {
+                present: self.decls.present,
+                functions: self.decls.functions,
+                data_local,
+            },
+            emit_dwarf: self.emit_dwarf,
+            format: self.format,
+        }
+    }
+
     // Defines `func` from the finished builder `b`: false (and `error_text`)
     // when the backend declines the function.
     pub fn define_function(inout self, func: u32, sink b: Builder) -> bool {
@@ -1608,13 +1670,13 @@ impl Module {
             self.fail("define_function: a COFF object needs Windows signatures");
             return false;
         }
-        let dwarf = self.emit_dwarf && self.format == FORMAT_ELF && !windows;
+        let dwarf = has_dwarf(self.emit_dwarf, self.format, windows);
         let has_unwind = windows || dwarf;
         let start = stage2_heap_mark();
-        let packet = if dwarf {
-            encode_with_unwind(in function, self.target, in self.decls)
+        let packet = if function.packet.is_empty() {
+            encode_function(in function, self.target, in self.decls, dwarf)
         } else {
-            encode_hosted(in function, self.target, in self.decls)
+            copy_packet(in function.packet)
         };
         let packet = keep_packet(sink packet, start);
         let bytes = packet.as_slice();
@@ -3744,6 +3806,6 @@ test {
             }
         }
         let object = m.finish();
-        is_elf(in object) && contains(in object.as_slice(), in ".Lfn1".as_bytes())
+        is_elf(in object) && contains(in object.as_slice(), in ".Lfn0".as_bytes())
     }
 }

@@ -5,6 +5,7 @@
 // A `Term` is a node of a pool (`TermNode`); `term(v)` is memoized per
 // value, the depth-0 call made everywhere.
 
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, grow_ids, id_at, set_id};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{return_vector, take_vector};
 use self::fun::{
@@ -29,8 +30,6 @@ use self::fun::{
 use self::graph::{Graph, graph, successors};
 use self::rules::{all_blocks, block_drop_overlaps, changes_len, single_bindings, stable_place};
 
-const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 const MAX_DEPTH: u64 = 6;
 const MAX_PROOF_DEPTH: u64 = 4;
 
@@ -100,8 +99,8 @@ pub struct Facts {
     iblock: ChunkSeq[u32],
     // value -> 1 + (block << 32 | parameter index)
     params: ChunkSeq[u64],
-    // name -> the value a once-bound local holds (NONE32 for none)
-    bound: ChunkSeq[u32],
+    // name -> the value a once-bound local holds
+    bound: IdSlots,
     // name -> whether it is a parameter nothing changes
     fixed: ChunkSeq[u8],
     edges: ChunkSeq[Edge],
@@ -160,7 +159,7 @@ pub fn facts_new(in f: Fun) -> Facts {
         defs: ChunkSeq::new[u64](),
         iblock: ChunkSeq::new[u32](),
         params: ChunkSeq::new[u64](),
-        bound: ChunkSeq::new[u32](),
+        bound: empty_ids(0),
         fixed: ChunkSeq::new[u8](),
         edges: ChunkSeq::new[Edge](),
         stable: ChunkSeq::new[u8](),
@@ -172,8 +171,7 @@ pub fn facts_new(in f: Fun) -> Facts {
     // Names bound by a whole-value `Bind`, with their values (more than one
     // marks the name as bound more than once).
     let nn = f.nlen.len();
-    let mut first: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](nn);
-    first.resize(nn, NONE32);
+    let mut first = empty_ids(nn);
     let mut count: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](nn);
     count.resize(nn, 0);
     for b in 0..f.nblocks() {
@@ -192,18 +190,20 @@ pub fn facts_new(in f: Fun) -> Facts {
             if i.op == OP_BIND && i.bind != 0 {
                 let name = w(i.bind -% 1);
                 set_u32(inout count, name, u32_at(in count, name) +% 1);
-                if u32_at(in first, name) == NONE32 {
-                    set_u32(inout first, name, i.a);
+                if id_at(in first, name).is_none() {
+                    set_id(inout first, name, i.a);
                 }
             }
         }
     }
     let single = single_bindings(in f);
-    fa.bound.resize(nn, NONE32);
+    grow_ids(inout fa.bound, nn);
     for k in 0..single.len() {
         let name = u32_at(in single, k);
         if u32_at(in count, w(name)) == 1 {
-            set_u32(inout fa.bound, w(name), u32_at(in first, w(name)));
+            if let Option::Some(held_value) = id_at(in first, w(name)) {
+                set_id(inout fa.bound, w(name), held_value);
+            }
         }
     }
     // Parameters nothing in the function changes.
@@ -227,32 +227,37 @@ pub fn facts_new(in f: Fun) -> Facts {
 }
 
 impl Facts {
-    pub fn once(in self, name: u32) -> bool {
-        u32_at(in self.bound, w(name)) != NONE32
-    }
-
-    pub fn bound_of(in self, name: u32) -> u32 {
-        u32_at(in self.bound, w(name))
+    // The value the local `name` holds, when it is bound once.
+    pub fn bound_of(in self, name: u32) -> Option[u32] {
+        id_at(in self.bound, w(name))
     }
 
     pub fn is_fixed(in self, name: u32) -> bool {
         u8_at(in self.fixed, w(name)) != 0
     }
 
-    // The global index of the definition of `v`, NONE64 for none.
-    pub fn def(in self, v: u32) -> u64 {
+    // The global index of the definition of `v`.
+    pub fn def(in self, v: u32) -> Option[u64] {
         let d = u64_at(in self.defs, w(v));
-        if d == 0 { NONE64 } else { d -% 1 }
+        if d == 0 {
+            Option::None
+        } else {
+            Option::Some(d -% 1)
+        }
     }
 
     pub fn def_block(in self, x: u64) -> u32 {
         u32_at(in self.iblock, x)
     }
 
-    // The block of the block parameter `v`, NONE32 when `v` is none.
-    pub fn param_block(in self, v: u32) -> u32 {
+    // The block of the block parameter `v`, if it is one.
+    pub fn param_block(in self, v: u32) -> Option[u32] {
         let d = u64_at(in self.params, w(v));
-        if d == 0 { NONE32 } else { n32((d -% 1) >> 32) }
+        if d == 0 {
+            Option::None
+        } else {
+            Option::Some(n32((d -% 1) >> 32))
+        }
     }
 
     pub fn param_index(in self, v: u32) -> u64 {
@@ -293,10 +298,9 @@ impl Facts {
     fn comparison(in self, in f: Fun, condition: u32) -> (u64, u32, u32) {
         let mut v = condition;
         for step in 0..MAX_DEPTH {
-            let d = self.def(v);
-            if d == NONE64 {
+            let Option::Some(d) = self.def(v) else {
                 return (0, 0, 0);
-            }
+            };
             let i = f.inst(d);
             if i.op == OP_BINARY
                 && i.sub >= B_LT
@@ -306,11 +310,13 @@ impl Facts {
             {
                 return (i.sub, i.a, i.b);
             }
-            if i.op == OP_READ && f.depth(i.place) == 1 && self.once(f.root_of(i.place)) {
-                v = self.bound_of(f.root_of(i.place));
-            } else {
+            if i.op != OP_READ || f.depth(i.place) != 1 {
                 return (0, 0, 0);
             }
+            let Option::Some(held_value) = self.bound_of(f.root_of(i.place)) else {
+                return (0, 0, 0);
+            };
+            v = held_value;
         }
         (0, 0, 0)
     }
@@ -369,7 +375,10 @@ impl Facts {
         }
         let root = f.root_of(place);
         let whole = f.depth(place) == 1;
-        let slice_once = whole && self.once(root) && (f.flags(self.bound_of(root)) & TY_SLICE) != 0;
+        let slice_once = whole && match self.bound_of(root) {
+            Option::Some(held_value) => (f.flags(held_value) & TY_SLICE) != 0,
+            Option::None => false,
+        };
         let mut borrowed = false;
         for p in 0..f.params.len() {
             let q = f.param(p);
@@ -399,10 +408,9 @@ impl Facts {
         if i.gn == 0 {
             return false;
         }
-        let d = self.def(f.arg(w(i.g0)).value);
-        if d == NONE64 {
+        let Option::Some(d) = self.def(f.arg(w(i.g0)).value) else {
             return false;
-        }
+        };
         let r = f.inst(d);
         r.op == OP_READ && r.place == place
     }
@@ -411,13 +419,15 @@ impl Facts {
     pub fn length_place(inout self, in f: Fun, place: u32) -> u32 {
         let mut p = place;
         for step in 0..MAX_DEPTH {
-            if f.depth(p) != 1 || !self.once(f.root_of(p)) {
+            if f.depth(p) != 1 {
                 break;
             }
-            let d = self.def(self.bound_of(f.root_of(p)));
-            if d == NONE64 {
+            let Option::Some(held_value) = self.bound_of(f.root_of(p)) else {
                 break;
-            }
+            };
+            let Option::Some(d) = self.def(held_value) else {
+                break;
+            };
             let i = f.inst(d);
             if i.op != OP_SEQ || !(i.sub == S_AS_SLICE || i.sub == S_AS_BYTES) || i.gn == 0 {
                 break;
@@ -450,10 +460,9 @@ impl Facts {
         if u64_at(in self.params, w(v)) != 0 {
             return self.mk(K_PARAM, w(v), 0, 0, false);
         }
-        let d = self.def(v);
-        if d == NONE64 {
+        let Option::Some(d) = self.def(v) else {
             return self.mk(K_VALUE, w(v), 0, 0, false);
-        }
+        };
         if depth >= MAX_DEPTH {
             return self.mk(K_VALUE, w(v), 0, 0, false);
         }
@@ -466,9 +475,10 @@ impl Facts {
         if i.op == OP_READ {
             let root = f.root_of(i.place);
             let whole = f.depth(i.place) == 1;
-            if whole && self.once(root) {
-                let bv = self.bound_of(root);
-                return self.term_at(in f, bv, inc(depth));
+            if whole {
+                if let Option::Some(bv) = self.bound_of(root) {
+                    return self.term_at(in f, bv, inc(depth));
+                }
             }
             if self.is_fixed(root) {
                 return self.mk(K_FIXED, w(i.place), 0, 0, false);
@@ -544,9 +554,22 @@ impl Facts {
         mode == 1 && block_drop_overlaps(in f, b, arg)
     }
 
-    fn any_changes(in self, in f: Fun, b: u32, from: u64, to: u64, mode: u8, arg: u32) -> bool {
+    // Whether an instruction of block `b` from `from` up to `to`, or to the
+    // block's end without one, changes what `mode` watches.
+    fn any_changes(
+        in self,
+        in f: Fun,
+        b: u32,
+        from: u64,
+        to: Option[u64],
+        mode: u8,
+        arg: u32,
+    ) -> bool {
         let k = f.block(w(b));
-        let end = if to < w(k.ic) { to } else { w(k.ic) };
+        let end = match to {
+            Option::Some(to) => if to < w(k.ic) { to } else { w(k.ic) },
+            Option::None => w(k.ic),
+        };
         let mut j = from;
         loop {
             if j >= end {
@@ -587,7 +610,7 @@ impl Facts {
         if pb == qb && pk <= qk {
             let from = if inc(pk) < qk { inc(pk) } else { qk };
             return !self.block_changes(in f, pb, mode, arg)
-                && !self.any_changes(in f, pb, from, qk, mode, arg);
+                && !self.any_changes(in f, pb, from, Option::Some(qk), mode, arg);
         }
         let mut work = take_vector[u32](inout self.walks);
         let result = self.check_paths(in f, pb, pk, qb, qk, mode, arg, inout work);
@@ -649,13 +672,13 @@ impl Facts {
         if self.block_changes(in f, pb, mode, arg) || self.block_changes(in f, qb, mode, arg) {
             return false;
         }
-        if self.any_changes(in f, pb, inc(pk), NONE64, mode, arg) {
+        if self.any_changes(in f, pb, inc(pk), Option::None, mode, arg) {
             return false;
         }
         let upto = if u32_at(in stack, add(n, w(qb))) != 0 {
-            NONE64
+            Option::None
         } else {
-            qk
+            Option::Some(qk)
         };
         if self.any_changes(in f, qb, 0, upto, mode, arg) {
             return false;
@@ -665,7 +688,7 @@ impl Facts {
                 && u32_at(in stack, add(n, b)) != 0
                 && n32(b) != qb
                 && (self.block_changes(in f, n32(b), mode, arg)
-                    || self.any_changes(in f, n32(b), 0, NONE64, mode, arg))
+                    || self.any_changes(in f, n32(b), 0, Option::None, mode, arg))
             {
                 return false;
             }
@@ -825,27 +848,28 @@ impl Facts {
         // A join of values that are each at most the length (`min`).
         if x.kind == K_PARAM {
             let v = n32(x.a);
-            let b = self.param_block(v);
-            let k = self.param_index(v);
-            let np = self.g.npreds(w(b));
-            if np > 0 {
-                let mut all = true;
-                for j in 0..np {
-                    let p = self.g.pred(w(b), j);
-                    let pk = f.block(w(p));
-                    if pk.term != T_JUMP || pk.yes != b || k >= w(pk.tn) {
-                        all = false;
-                        break;
+            if let Option::Some(b) = self.param_block(v) {
+                let k = self.param_index(v);
+                let np = self.g.npreds(w(b));
+                if np > 0 {
+                    let mut all = true;
+                    for j in 0..np {
+                        let p = self.g.pred(w(b), j);
+                        let pk = f.block(w(p));
+                        if pk.term != T_JUMP || pk.yes != b || k >= w(pk.tn) {
+                            all = false;
+                            break;
+                        }
+                        let a = f.at(add(w(pk.t0), k));
+                        let ta = self.term(in f, a);
+                        if !self.at_most_len(in f, ta, place, tb, tk, p, inc(depth)) {
+                            all = false;
+                            break;
+                        }
                     }
-                    let a = f.at(add(w(pk.t0), k));
-                    let ta = self.term(in f, a);
-                    if !self.at_most_len(in f, ta, place, tb, tk, p, inc(depth)) {
-                        all = false;
-                        break;
+                    if all {
+                        return true;
                     }
-                }
-                if all {
-                    return true;
                 }
             }
         }
@@ -867,24 +891,27 @@ impl Facts {
 
     // The element access at global instruction `x`, when its receiver is
     // a read of its place (`accesses`, or `accesses_of` with the
-    // fixed-width ones when `wide`): its access, else 4.
-    pub fn access_at(in self, in f: Fun, x: u64, wide: bool) -> u64 {
+    // fixed-width ones when `wide`): its access, if it has one.
+    pub fn access_at(in self, in f: Fun, x: u64, wide: bool) -> Option[u64] {
         let i = f.inst(x);
         if i.op != OP_SEQ {
-            return 4;
+            return Option::None;
         }
-        let a = if wide {
+        let access = if wide {
             counted_access(i.sub)
         } else {
             hoistable(i.sub)
         };
-        if a == 4 || i.gn < 2 {
-            return 4;
+        let Option::Some(a) = access else {
+            return Option::None;
+        };
+        if i.gn < 2 {
+            return Option::None;
         }
         let place = f.arg(w(i.g0)).place;
         if place == 0 || !self.receiver_read(in f, i, place) {
-            return 4;
+            return Option::None;
         }
-        a
+        Option::Some(a)
     }
 }

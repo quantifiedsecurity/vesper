@@ -4,7 +4,7 @@
 // device's tile with `ROWS`, `CHANNELS`, `OUTPUTS` and `SUBGROUP`, with its
 // entry point named `decodeMaterial`.
 
-use self::cmem::{Block, addr, block_new, flush, get32, pull, put32, put64, release};
+use self::cmem::{Block, addr, block_new, c_name, flush, get32, pull, put32, put64, release};
 use self::device::{Device, FLAG_COOPERATIVE_MATRIX, has_flag};
 use self::error::{
     Call,
@@ -31,6 +31,10 @@ use self::layout::{
     St,
     SubgroupProperties,
     U32_BYTES,
+};
+use self::sys::ignis_vk::{
+    load_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR,
+    vkGetPhysicalDeviceProperties2,
 };
 
 const ENTRY: Str = "decodeMaterial";
@@ -82,7 +86,7 @@ fn supported_stages(in d: Device) -> u32
     put64(inout s, Header::PNext, addr(in s, matrix));
     put32(inout s, matrix, St::PhysicalDeviceCooperativeMatrixProperties);
     flush(in s);
-    IgnisVk::vkGetPhysicalDeviceProperties2(d.physical, s.base);
+    vkGetPhysicalDeviceProperties2(d.physical, s.base);
     pull(inout s);
     let stages = get32(in s, matrix + CooperativeMatrixDeviceProperties::SupportedStages);
     release(in s);
@@ -97,7 +101,7 @@ fn subgroup_size(in d: Device) -> u32
     put64(inout s, Header::PNext, addr(in s, subgroup));
     put32(inout s, subgroup, St::PhysicalDeviceSubgroupProperties);
     flush(in s);
-    IgnisVk::vkGetPhysicalDeviceProperties2(d.physical, s.base);
+    vkGetPhysicalDeviceProperties2(d.physical, s.base);
     pull(inout s);
     let size = get32(in s, subgroup + SubgroupProperties::SubgroupSize);
     release(in s);
@@ -117,20 +121,15 @@ fn wanted(in s: Block, at: u64) -> bool eff [Fail[RuntimeError], Fail[ArithOverf
 
 fn find_shape(in d: Device) -> Option[MaterialTile]
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let query = match IgnisVk::load_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    let query = match load_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
         d.instance,
-        in QUERY_COMMAND.as_bytes(),
+        in c_name(QUERY_COMMAND),
     ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::CooperativeMatrixProperties, 0),
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::CooperativeMatrixProperties, 0),
     };
     let mut n = block_new(U32_BYTES);
-    let rc = IgnisVk::vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
-        query,
-        d.physical,
-        n.base,
-        0,
-    );
+    let rc = query.call(d.physical, n.base, 0);
     check(rc, Call::CooperativeMatrixProperties);
     pull(inout n);
     let count = widen_u64(get32(in n, 0));
@@ -143,12 +142,7 @@ fn find_shape(in d: Device) -> Option[MaterialTile]
     let mut m = block_new(U32_BYTES);
     put32(inout m, 0, narrow_u32(count));
     flush(in m);
-    let rc = IgnisVk::vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
-        query,
-        d.physical,
-        m.base,
-        list.base,
-    );
+    let rc = query.call(d.physical, m.base, list.base);
     release(in m);
     check(rc, Call::CooperativeMatrixProperties);
     pull(inout list);

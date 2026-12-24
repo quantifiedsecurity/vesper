@@ -24,8 +24,6 @@ use self::encode::{POOL_GUARD, POOL_HOISTED, seq_class};
 use self::fun::{Fun, add, counted_access, has, inc, is_vector, n32, u32_at, u64_at, w};
 use self::words::SeqWord;
 
-const NONE64: u64 = 18446744073709551615;
-
 pub fn inst_row(in p: Program, i: u64) -> InstRow {
     p.inst(i)
 }
@@ -59,7 +57,8 @@ fn set_fn(inout p.{fns}: Program, i: u64, row: FnRow) {
     let ok = p.fns.try_set(i, row);
 }
 
-// The program instruction of `Fun` instruction `x` of function `fi`.
+// The program instruction of `Fun` instruction `x` of function `fi`; past
+// the last instruction for an `x` in no block.
 pub fn prog_inst(in p: Program, fi: u64, in f: Fun, x: u64) -> u64 {
     let fr = p.function(fi);
     for b in 0..f.nblocks() {
@@ -69,11 +68,8 @@ pub fn prog_inst(in p: Program, fi: u64, in f: Fun, x: u64) -> u64 {
             return add(bk.i0, x -% w(k.i0));
         }
     }
-    NONE64
+    p.insts.len()
 }
-
-// The sentinel used by counted_access for operations it cannot convert.
-const NO_ACCESS: u64 = 4;
 
 // All four plans require at least one convertible sequence operation.
 // Inspect the same instruction and pool rows as make_unchecked before
@@ -83,7 +79,7 @@ pub fn has_access(in p: Program, in names: Names, fi: u64) -> bool {
     for b in fr.b0..add(fr.b0, fr.bc) {
         let block = p.block(b);
         for k in block.i0..add(block.i0, block.ic) {
-            if access_of(in p, in names, p.inst(k)) != NO_ACCESS {
+            if access_of(in p, in names, p.inst(k)).is_some() {
                 return true;
             }
         }
@@ -92,10 +88,10 @@ pub fn has_access(in p: Program, in names: Names, fi: u64) -> bool {
 }
 
 // The access an instruction's sequence operation has (`counted_access`:
-// fixed-width ones included), or NO_ACCESS.
-fn access_of(in p: Program, in names: Names, i: InstRow) -> u64 {
+// fixed-width ones included), if it has one.
+fn access_of(in p: Program, in names: Names, i: InstRow) -> Option[u64] {
     if i.op != Op::Seq {
-        return NO_ACCESS;
+        return Option::None;
     }
     counted_access(seq_class(in p, in names, p.op(i.a)))
 }
@@ -127,10 +123,9 @@ pub fn make_unchecked(
         let bk = p.block(add(fr.b0, b));
         let ii = add(bk.i0, k);
         let mut i = p.inst(ii);
-        let access = access_of(in p, in names, i);
-        if access == NO_ACCESS {
+        let Option::Some(access) = access_of(in p, in names, i) else {
             continue;
-        }
+        };
         let e = pool_entry(inout p, POOL_HOISTED, hoisted_label(access));
         set_word(inout p, i.a, e);
         i.fallible = 0;
@@ -228,13 +223,13 @@ fn value_types(in p: Program, fr: FnRow, in fresh: Fresh) -> Map {
     let (va, vn) = values_at(in p, fr);
     for i in 0..vn {
         let at = add(va, i *% 2);
-        if m.find(p.op(at)) == NONE64 {
+        if m.find(p.op(at)).is_none() {
             m.insert(p.op(at), p.op(inc(at)));
         }
     }
     for i in 0..fresh.vals.len() {
         let v = u64_at(in fresh.vals, i);
-        if m.find(v) == NONE64 {
+        if m.find(v).is_none() {
             m.insert(v, w(u32_at(in fresh.tys, i)));
         }
     }
@@ -242,11 +237,9 @@ fn value_types(in p: Program, fr: FnRow, in fresh: Fresh) -> Map {
 }
 
 fn typed(in m: Map, v: u64, infer: u32) -> u32 {
-    let at = m.find(v);
-    if at == NONE64 {
-        infer
-    } else {
-        n32(u64_at(in m.vals, at))
+    match m.find(v) {
+        Option::Some(at) => n32(u64_at(in m.vals, at)),
+        Option::None => infer,
     }
 }
 
@@ -335,17 +328,17 @@ fn map_new() -> Map {
 }
 
 impl Map {
-    fn find(in self, k: u64) -> u64 {
+    fn find(in self, k: u64) -> Option[u64] {
         let mut lo: u64 = 0;
         let mut hi = self.keys.len();
         loop {
             if lo >= hi {
-                return NONE64;
+                return Option::None;
             }
             let mid = add(lo, hi) >> 1;
             let x = u64_at(in self.keys, mid);
             if x == k {
-                return mid;
+                return Option::Some(mid);
             }
             if x < k {
                 lo = inc(mid);
@@ -357,8 +350,7 @@ impl Map {
 
     // `BTreeMap::insert`: the last insertion wins.
     fn insert(inout self, k: u64, v: u64) {
-        let at = self.find(k);
-        if at != NONE64 {
+        if let Option::Some(at) = self.find(k) {
             let ok = self.vals.try_set(at, v);
             return;
         }
@@ -393,11 +385,9 @@ impl Map {
     }
 
     fn get(in self, k: u64) -> u64 {
-        let at = self.find(k);
-        if at == NONE64 {
-            k
-        } else {
-            u64_at(in self.vals, at)
+        match self.find(k) {
+            Option::Some(at) => u64_at(in self.vals, at),
+            Option::None => k,
         }
     }
 }
@@ -720,11 +710,13 @@ pub fn copy_loop(
             let access = conv.keys.find(key);
             let handle_none = i.op == Op::Handle && p.op(i.a) == 0;
             let a = copy_words(inout p, i.a, i.n, in vm, in map_new(), handle_none);
-            if access != NONE64 && i.op == Op::Seq {
-                let label = hoisted_label(u64_at(in conv.keys.vals, access));
-                let e = pool_entry(inout p, POOL_HOISTED, label);
-                set_word(inout p, a, e);
-                i.fallible = 0;
+            if i.op == Op::Seq {
+                if let Option::Some(at) = access {
+                    let label = hoisted_label(u64_at(in conv.keys.vals, at));
+                    let e = pool_entry(inout p, POOL_HOISTED, label);
+                    set_word(inout p, a, e);
+                    i.fallible = 0;
+                }
             }
             i.a = a;
             i.dest = n32(vm.get(w(i.dest)));

@@ -21,7 +21,7 @@ use @vesper/ignis-vulkan::translate::{
     VK_ACCESS_SHADER_STORAGE_WRITE,
 };
 use self::acceleration::{Build, record_build};
-use self::cmem::{Block, addr, block_new, flush, put32, put64, release};
+use self::cmem::{Block, addr, block_new, c_name, flush, put32, put64, release};
 use self::device::Device;
 use self::error::{Call, Kind, VkError, check, fail_with};
 use self::layout::{
@@ -55,6 +55,20 @@ use self::native_layout::{
     STORE_OP_DONT_CARE,
 };
 use self::queue::{Barrier, ImageDep, dependency_of, image_barrier, memory_barrier};
+use self::sys::ignis_vk::{
+    load_vkCmdBindDescriptorBuffersEXT,
+    load_vkCmdDrawMeshTasksEXT,
+    load_vkCmdSetDescriptorBufferOffsetsEXT,
+    vkBeginCommandBuffer,
+    vkCmdBeginRendering,
+    vkCmdBindPipeline,
+    vkCmdDispatch,
+    vkCmdDraw,
+    vkCmdEndRendering,
+    vkCmdSetScissor,
+    vkCmdSetViewport,
+    vkEndCommandBuffer,
+};
 
 const BIND_COMMAND: Str = "vkCmdBindDescriptorBuffersEXT";
 const OFFSETS_COMMAND: Str = "vkCmdSetDescriptorBufferOffsetsEXT";
@@ -99,25 +113,22 @@ fn begin(command: u64)
     put64(inout s, BEGIN_INHERITANCE, addr(in s, inherit_at));
     put32(inout s, inherit_at, St::CommandBufferInheritanceInfo);
     flush(in s);
-    let rc = IgnisVk::vkBeginCommandBuffer(command, s.base);
+    let rc = vkBeginCommandBuffer(command, s.base);
     release(in s);
     check(rc, Call::BeginCommandBuffer);
 }
 
 fn bind_table(in d: Device, c: NativeCommands)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let load = IgnisVk::load_vkCmdBindDescriptorBuffersEXT(d.device, in BIND_COMMAND.as_bytes());
+    let load = load_vkCmdBindDescriptorBuffersEXT(d.device, in c_name(BIND_COMMAND));
     let bind = match load {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
     };
-    let load = IgnisVk::load_vkCmdSetDescriptorBufferOffsetsEXT(
-        d.device,
-        in OFFSETS_COMMAND.as_bytes(),
-    );
+    let load = load_vkCmdSetDescriptorBufferOffsetsEXT(d.device, in c_name(OFFSETS_COMMAND));
     let offsets = match load {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
     };
     // The buffer index 0 at offset 0, after the binding info.
     let index_at = DescriptorBindingInfo::Bytes;
@@ -127,9 +138,8 @@ fn bind_table(in d: Device, c: NativeCommands)
     put64(inout s, DescriptorBindingInfo::Address, c.table_address);
     put32(inout s, DescriptorBindingInfo::Usage, c.table_usage);
     flush(in s);
-    IgnisVk::vkCmdBindDescriptorBuffersEXT(bind, c.command, 1, s.base);
-    IgnisVk::vkCmdSetDescriptorBufferOffsetsEXT(
-        offsets,
+    bind.call(c.command, 1, s.base);
+    offsets.call(
         c.command,
         BIND_POINT_COMPUTE,
         c.layout,
@@ -138,8 +148,7 @@ fn bind_table(in d: Device, c: NativeCommands)
         addr(in s, index_at),
         addr(in s, offset_at),
     );
-    IgnisVk::vkCmdSetDescriptorBufferOffsetsEXT(
-        offsets,
+    offsets.call(
         c.command,
         BIND_POINT_GRAPHICS,
         c.layout,
@@ -159,9 +168,9 @@ fn barrier(src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64) -> 
 // structure over that, each visible to what reads it next.
 fn record_builds(in d: Device, c: NativeCommands)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    IgnisVk::vkCmdBindPipeline(c.command, BIND_POINT_COMPUTE, c.compute);
+    vkCmdBindPipeline(c.command, BIND_POINT_COMPUTE, c.compute);
     let groups = (widen_u64(c.count) + widen_u64(NATIVE_BLOCK) -% 1) / widen_u64(NATIVE_BLOCK);
-    IgnisVk::vkCmdDispatch(c.command, narrow_u32(groups), 1, 1);
+    vkCmdDispatch(c.command, narrow_u32(groups), 1, 1);
     memory_barrier(
         c.command,
         barrier(
@@ -277,16 +286,16 @@ fn record_lighting(c: NativeCommands)
         ),
         DEPENDENCY_BY_REGION,
     );
-    IgnisVk::vkCmdBindPipeline(c.command, BIND_POINT_GRAPHICS, c.lighting);
-    IgnisVk::vkCmdDraw(c.command, COVER_VERTICES, 1, 0, 0);
+    vkCmdBindPipeline(c.command, BIND_POINT_GRAPHICS, c.lighting);
+    vkCmdDraw(c.command, COVER_VERTICES, 1, 0, 0);
 }
 
 fn record_draw(in d: Device, c: NativeCommands)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let load = IgnisVk::load_vkCmdDrawMeshTasksEXT(d.device, in MESH_COMMAND.as_bytes());
+    let load = load_vkCmdDrawMeshTasksEXT(d.device, in c_name(MESH_COMMAND));
     let mesh = match load {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
     };
     let deferred = c.lighting != 0;
     let color_count: u32 = if deferred { 2 } else { 1 };
@@ -328,15 +337,15 @@ fn record_draw(in d: Device, c: NativeCommands)
     put32(inout s, scissor_at + Rect2D::Width, c.width);
     put32(inout s, scissor_at + Rect2D::Height, c.height);
     flush(in s);
-    IgnisVk::vkCmdBeginRendering(c.command, s.base);
-    IgnisVk::vkCmdBindPipeline(c.command, BIND_POINT_GRAPHICS, c.graphics);
-    IgnisVk::vkCmdSetViewport(c.command, 0, 1, addr(in s, viewport_at));
-    IgnisVk::vkCmdSetScissor(c.command, 0, 1, addr(in s, scissor_at));
-    IgnisVk::vkCmdDrawMeshTasksEXT(mesh, c.command, c.count, 1, 1);
+    vkCmdBeginRendering(c.command, s.base);
+    vkCmdBindPipeline(c.command, BIND_POINT_GRAPHICS, c.graphics);
+    vkCmdSetViewport(c.command, 0, 1, addr(in s, viewport_at));
+    vkCmdSetScissor(c.command, 0, 1, addr(in s, scissor_at));
+    mesh.call(c.command, c.count, 1, 1);
     if deferred {
         record_lighting(c);
     }
-    IgnisVk::vkCmdEndRendering(c.command);
+    vkCmdEndRendering(c.command);
     release(in s);
 }
 
@@ -348,5 +357,5 @@ pub fn record_native(in d: Device, c: NativeCommands)
     record_builds(in d, c);
     discard_targets(c);
     record_draw(in d, c);
-    check(IgnisVk::vkEndCommandBuffer(c.command), Call::EndCommandBuffer);
+    check(vkEndCommandBuffer(c.command), Call::EndCommandBuffer);
 }

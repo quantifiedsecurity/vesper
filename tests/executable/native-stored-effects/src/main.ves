@@ -1,0 +1,129 @@
+// Closures and named functions held in struct fields whose function type
+// performs an effect. The handlers around a call through the field take it.
+effect Log {
+    fn emit(code: u64) -> u64;
+}
+
+struct Fault {
+    code: u64,
+}
+
+struct Sink {
+    put: fn(in u64) -> u64 eff [Log],
+}
+
+struct Pair {
+    first: fn(u64, u64) -> u64 eff [Log],
+    note: u64,
+}
+
+struct Risky {
+    step: fn(u64) -> u64 eff [Log, Fail[Fault]],
+}
+
+struct Door {
+    knock: fn() eff [Log],
+}
+
+// What the handlers below add to an emitted code.
+const OUTER: u64 = 10;
+const INNER: u64 = 100;
+const RAISED: u64 = 1000;
+// The most `Risky::step` takes without raising.
+const LIMIT: u64 = 10;
+
+// The exit status of the first failing case.
+const CHECK_CAPTURING: i32 = 1;
+const CHECK_NAMED: i32 = 2;
+const CHECK_WRITTEN: i32 = 3;
+const CHECK_TWO_ARGUMENTS: i32 = 4;
+const CHECK_FAILING: i32 = 5;
+const CHECK_UNIT: i32 = 6;
+const CHECK_INNER_HANDLER: i32 = 7;
+
+fn send(v: u64) -> u64 eff [Log] {
+    Log::emit(v)
+}
+
+fn both(a: u64, b: u64) -> u64 eff [Log] {
+    Log::emit(a) +% b
+}
+
+fn offset_by(k: u64) -> Sink {
+    Sink { put: |in x: u64| send(x +% k) }
+}
+
+fn inner_call(sink s: Sink, v: u64) -> u64 eff [Log] {
+    let inner = handle Log in {
+        (s.put)(in v)
+    } with {
+        return n => n,
+        emit(c, resume) => resume(c +% INNER),
+    };
+    inner *% RAISED +% (s.put)(in v)
+}
+
+fn stepped(sink r: Risky, v: u64) -> u64 eff [Log] {
+    handle Fail[Fault] in {
+        (r.step)(v)
+    } with {
+        return n => n,
+        raise(e, _) => e.code +% RAISED,
+    }
+}
+
+fn risky() -> Risky {
+    Risky {
+        step: |x: u64| {
+            if x > LIMIT {
+                Fail::raise(Fault { code: x });
+            }
+            Log::emit(x)
+        },
+    }
+}
+
+fn cases() -> i32 eff [Log] {
+    let base: u64 = 5;
+    let mut s = offset_by(base);
+    if (s.put)(in 1) != 1 +% base +% OUTER {
+        return CHECK_CAPTURING;
+    }
+    s.put = send;
+    if (s.put)(in 2) != 2 +% OUTER {
+        return CHECK_NAMED;
+    }
+    s.put = |in x: u64| x *% base;
+    if (s.put)(in 3) != 3 *% base {
+        return CHECK_WRITTEN;
+    }
+    let pair = Pair { first: both, note: 4 };
+    if (pair.first)(4, pair.note) != 4 +% OUTER +% pair.note {
+        return CHECK_TWO_ARGUMENTS;
+    }
+    let low = stepped(sink risky(), 5);
+    let high = stepped(sink risky(), 50);
+    if low != 5 +% OUTER || high != 50 +% RAISED {
+        return CHECK_FAILING;
+    }
+    let door = Door {
+        knock: || {
+            let _ = Log::emit(0);
+        },
+    };
+    (door.knock)();
+    let twice = inner_call(sink offset_by(base), 1);
+    if twice != (1 +% base +% INNER) *% RAISED +% (1 +% base +% OUTER) {
+        return CHECK_INNER_HANDLER;
+    }
+    0
+}
+
+fn main() -> i32 {
+    handle Log in {
+        cases()
+    } with {
+        return v => v,
+        emit(c, resume) => resume(c +% OUTER),
+    }
+}

@@ -1,4 +1,4 @@
-"""Exercise package lint with the Rust-free compiler, including failure propagation."""
+"""Exercise package lint with the shipped compiler, including failure propagation."""
 
 load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
 
@@ -8,6 +8,8 @@ _BROKEN = "fn broken( {\n"
 _POLICY = "[lints.vesper]\nunused_effect_capability = \"%s\"\n"
 _WIRE_FUNCTION_LIMIT = 256
 _WIRE_STRUCT_FIELDS = 128
+# The mapping fixture reads through this module.
+_SNAPSHOT_MODULE = "packages/vesper-anvil/snapshot/sys/snapshot.vsys"
 _MODULE_PROBES = """
 copy struct Pair { left: u64, right: u64 }
 fn make(left: u64, right: u64) -> Pair { Pair { left: left, right: right } }
@@ -248,10 +250,26 @@ def _retained_callbacks(ctx, cli, work, package):
     if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
         fail("storage-free callback lost typed coverage")
     # Even a call one edge away may access thread-affine state.
-    helper = "fn helper(sig: i32) { let b = Box::new(sig); }\n"
+    helper = "fn helper(sig: i32) { let t: TiledSeq[u64] = TiledSeq::new(); }\n"
     fs.write(path, helper + "fn handler(sig: i32) { helper(sig); }\n" + entry)
     if _run(ctx, cli, work, ["callbacks", "--json"], 1)["status"] != "invalid":
         fail("accepted a retained callback with a thread-affine callee")
+
+def _mount_snapshot_module(fs, root, folder):
+    # A `sys module` mounts by name, and its `@errno` contracts need
+    # @vesper/ffi. The copy sits where lint looks for no sources.
+    ffi = folder + "/.deps/vesper-ffi"
+    fs.create_dir_all(ffi + "/src")
+    for path in ["Loom.toml", "src/lib.ves"]:
+        fs.copy(root + "/packages/vesper-ffi/" + path, ffi + "/" + path)
+    fs.create_dir_all(folder + "/sys")
+    fs.copy(root + "/" + _SNAPSHOT_MODULE, folder + "/sys/snapshot.vsys")
+    return """capability_ceiling = ["Ffi[SnapshotMem]"]
+[dependencies]
+"@vesper/ffi" = { version = "^0.1", path = ".deps/vesper-ffi" }
+[vsys.snapshot_mem]
+path = "sys/snapshot.vsys"
+"""
 
 def _checked_calls(ctx, cli, work, package):
     # The bound method uses Fail[u64]. The guard supplies Isa, while
@@ -310,9 +328,11 @@ fn schedule(in data: u64) eff [Ffi[Host]] {
     parallel_for(in data, data, worker);
 }
 """),
-        ("mapping", "SnapshotMem", "packages/vesper-anvil/snapshot/snapshot-linux.vsys", """
-fn inspect(in mapping: CloneMemory) -> Option[u8] {
-    mapping.data.as_slice().try_get(0)
+        ("mapping", "SnapshotMem", _SNAPSHOT_MODULE, """
+use self::sys::snapshot_mem::CloneMemory;
+
+fn inspect(in mapping: CloneMemory) -> u8 eff [Ffi[SnapshotMem], Fail[RuntimeError]] {
+    mapping.read_volatile_u8(0)
 }
 """),
     ]
@@ -321,7 +341,9 @@ fn inspect(in mapping: CloneMemory) -> Option[u8] {
         folder = work + "/" + name
         fs.create_dir_all(folder + "/src")
         manifest = package
-        if descriptor:
+        if descriptor == _SNAPSHOT_MODULE:
+            manifest += _mount_snapshot_module(fs, ctx.std.env.aspect_root_dir(), folder)
+        elif descriptor:
             fs.copy(ctx.std.env.aspect_root_dir() + "/" + descriptor, folder + "/lib.vsys")
             manifest += 'capability_ceiling = ["Ffi[%s]"]\nvsys = ["lib.vsys"]\n' % library
         fs.write(folder + "/Loom.toml", manifest)

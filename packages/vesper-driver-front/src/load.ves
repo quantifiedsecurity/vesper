@@ -114,8 +114,8 @@ use self::winpath::{
     win_to_zero,
 };
 // The sugar regions of an expanded graph.
-use self::front::{MACRO_CODE_NUMBER, MACRO_KEYWORD, MACRO_MESSAGE, macro_start};
-use self::assemble::{HOLE, PLACE, SugarOrigins, no_sugar_origins};
+use self::front::{MACRO_CODE_NUMBER, MACRO_KEYWORD, MACRO_MESSAGE, expansion_origins, macro_start};
+use self::assemble::{FileMap, HOLE, PLACE, SugarOrigins, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse.
 use @vesper/check-names-packages::{
     Assembly,
@@ -403,8 +403,12 @@ fn contains(in x: Slice[u8], in part: Slice[u8]) -> bool {
     if part.len() > x.len() {
         return false;
     }
+    if part.is_empty() {
+        return true;
+    }
+    let first = b(in part, 0);
     for i in 0..((x.len() -% part.len()) +% 1) {
-        if eq(in x[i..(i +% part.len())], in part) {
+        if b(in x, i) == first && eq(in x[i..(i +% part.len())], in part) {
             return true;
         }
     }
@@ -841,7 +845,8 @@ const APPEND_BUFFER_HEAD: Str = "AppendBuffer";
 const APPEND_BUFFER_FIELD: Str = "append_cell";
 
 // The tokens of `text`, or `None` for a text the lexer rejects, which does
-// not compile.
+// not compile. Its callers look for the words they need first: most modules
+// have none, and need no lexer.
 fn handle_tokens(in text: Slice[u8]) -> Option[Tokens] {
     let mut diags = diags_new();
     let tokens = lex_sugar_with_limits(
@@ -889,6 +894,9 @@ fn member_of(in text: Slice[u8], in tokens: Tokens, i: u64, head: Str) -> u64 {
 
 // Whether `text` names `Shared::into_raw` or `Shared::from_raw`.
 pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
+    if !contains(in text, in SHARED_HEAD.as_bytes()) {
+        return false;
+    }
     let tokens = match handle_tokens(in text) {
         Option::Some(t) => t,
         Option::None => return false,
@@ -906,6 +914,9 @@ pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
 
 // Whether `text` names the private cell of an `AtomicBox`.
 pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
+    if !contains(in text, in ATOMIC_BOX_HEAD.as_bytes()) {
+        return false;
+    }
     let tokens = match handle_tokens(in text) {
         Option::Some(t) => t,
         Option::None => return false,
@@ -929,6 +940,11 @@ pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
 
 // Whether `text` names the private cell of an `AppendBuffer`.
 pub fn names_append_buffer_cell(in text: Slice[u8]) -> bool {
+    if !contains(in text, in APPEND_BUFFER_HEAD.as_bytes())
+        && !contains(in text, in APPEND_BUFFER_FIELD.as_bytes())
+    {
+        return false;
+    }
     let tokens = match handle_tokens(in text) {
         Option::Some(t) => t,
         Option::None => return false,
@@ -3010,7 +3026,11 @@ fn package_with_buffers(
         if statically != STATIC_YES {
             // The files found stay out of the read's objects.
             l.of.truncate(first_f *% OF);
-            path_error(inout l, in shown, OBJECTS_FIELD, in path, NO_STATIC_LIBRARY);
+            // A WebAssembly build's modules declare no library for the
+            // objects to provide.
+            if !l.wasi {
+                path_error(inout l, in shown, OBJECTS_FIELD, in path, NO_STATIC_LIBRARY);
+            }
             continue;
         }
         let mut oshown: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3553,6 +3573,8 @@ struct Sg {
     // Holes (start, end) and places (start, end, pass) of the regions.
     holes: ChunkSeq[u64],
     places: ChunkSeq[u64],
+    // Per `sm` row, the source map of its expansion.
+    maps: ChunkSeq[ChunkSeq[u64]],
     // Whether the expander's input numbers all fit.
     fits: bool,
     // The words of the expansion that was diagnosed, if one was, and the
@@ -4321,6 +4343,7 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64, in effects: EffectNames) -> b
         g.regions.push(base +% us);
         g.regions.push(base +% ue);
     }
+    g.maps.push(expansion_origins(in words));
     true
 }
 
@@ -4403,7 +4426,20 @@ fn sugar_origins(in l: Ld, in g: Sg) -> Option[SugarOrigins] {
     let mut r#out = no_sugar_origins();
     for r in 0..g.sm.len() / SM {
         let m = sm_field(in g, r, 0);
-        let base = file_field(in l, file_of(in l, m), FILE_BASE);
+        let file = file_of(in l, m);
+        let base = file_field(in l, file, FILE_BASE);
+        if let Option::Some(map) = g.maps.try_get(r) {
+            let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            rows.extend(in map.as_slice());
+            r#out.maps.push(FileMap {
+                display: copy(
+                    in lt,
+                    file_field(in l, file, 0),
+                    file_field(in l, file, FILE_DISPLAY_END),
+                ),
+                rows,
+            });
+        }
         let call_base = file_field(in l, sm_field(in g, r, SM_ORIGINAL), FILE_BASE);
         let first = sm_field(in g, r, SM_FIRST_REGION);
         for k in first..(first +% sm_field(in g, r, SM_REGIONS)) {
@@ -4464,6 +4500,7 @@ fn sugar_graph(module_count: u64) -> Sg {
         regions: ChunkSeq::new[u64](),
         holes: ChunkSeq::new[u64](),
         places: ChunkSeq::new[u64](),
+        maps: ChunkSeq::new[ChunkSeq[u64]](),
         fits: true,
         diagnosed: ChunkSeq::new[u64](),
         diagnosed_row: NO_ROW,

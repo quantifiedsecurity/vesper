@@ -1,0 +1,228 @@
+// The source archives of the releases a lockfile holds. Each is downloaded
+// from its registry's `cas_url`, refused unless it hashes to the `source_id`
+// the registry signed, kept in the content store and unpacked beside it.
+use self::remote::{make_directories, url_of};
+use @vesper-std/fs::{IoError, error_text, exists, remove_dir_all, rename};
+use @vesper/cas-store::{is_ok, store_open, store_put_blob};
+use @vesper/cas-store::report::error_text_of;
+use @vesper/loom-fetch::{Limits, Roots, fetch};
+use @vesper/loom-registry::same_bytes;
+use @vesper/loom-vpkg::{
+    MAX_ARCHIVE_BYTES,
+    SOURCE_ID_PREFIX,
+    VpkgError,
+    VpkgFault,
+    describe,
+    source_id,
+    unpack_into,
+};
+use self::text::{about, about_bytes, copy_of, join, join_text, put_decimal};
+
+// The content store's domain for source blobs (`@vesper/loom-cas-codec`).
+const SOURCE_DOMAIN: u8 = 1;
+const DURABLE: bool = true;
+// Where a registry's source blobs are, under its `cas_url`.
+const SOURCE_PATH: Str = "cas/b3v1/source";
+// Where unpacked sources are, under the store.
+const SOURCES_DIRECTORY: Str = "sources";
+// A digest's leading hex digits name the directory that holds it.
+const SHARD_DIGITS: u64 = 2;
+// The names tried for the directory a source is unpacked into before it is
+// renamed into place.
+const PARTIAL_NAMES: u64 = 16;
+const PARTIAL_SUFFIX: Str = ".partial-";
+const OK_STATUS: u64 = 200;
+const CONNECT_MS: u64 = 10000;
+const IO_MS: u64 = 30000;
+const AGENT: Str = "vesper-fetch";
+
+// A release whose source is wanted.
+pub struct Archive {
+    // `name version`, for messages.
+    pub subject: ChunkSeq[u8],
+    pub cas_url: ChunkSeq[u8],
+    // `b3v1:source:blob:` and the digest, as the index record was checked to
+    // spell it.
+    pub source_id: ChunkSeq[u8],
+}
+
+// The digest of a source id, in hex.
+fn digest_of(in id: Slice[u8]) -> ChunkSeq[u8] {
+    let skip = SOURCE_ID_PREFIX.as_bytes().len();
+    copy_of(in id[skip..id.len()])
+}
+
+// `<base>/<first digits>/<digest>`.
+fn shard(in base: Slice[u8], in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let folder = join(in base, in digest[0..SHARD_DIGITS]);
+    join(in folder.as_slice(), in digest)
+}
+
+fn download(
+    in archive: Archive,
+    in digest: Slice[u8],
+    in roots: Roots,
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    if archive.cas_url.is_empty() {
+        return Result::Err(
+            about(in archive.subject.as_slice(), in "its registry has no cas_url"),
+        );
+    }
+    let tree = join_text(in archive.cas_url.as_slice(), in SOURCE_PATH);
+    let url = shard(in tree.as_slice(), in digest);
+    let target = url_of(in url.as_slice())?;
+    let limits = Limits { max_bytes: MAX_ARCHIVE_BYTES, connect_ms: CONNECT_MS, io_ms: IO_MS };
+    match fetch(in target, in roots, in AGENT, in "".as_bytes(), limits) {
+        Result::Ok(response) => {
+            if response.status != OK_STATUS {
+                let mut r#out = about(in url.as_slice(), in "HTTP status ");
+                put_decimal(inout r#out, response.status);
+                return Result::Err(r#out);
+            }
+            Result::Ok(copy_of(in response.body.as_slice()))
+        },
+        Result::Err(error) =>
+            Result::Err(about_bytes(in url.as_slice(), in error.message.as_slice())),
+    }
+}
+
+// What stopped an unpack.
+copy struct Stopped {
+    fault: VpkgFault,
+    io: IoError,
+}
+
+fn try_unpack(in bytes: Slice[u8], in destination: Str) -> Option[Stopped] eff [Ffi[StdFs]] {
+    handle Fail[VpkgError] in {
+        unpack_into(in bytes, in destination);
+        let none: Option[Stopped] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(Stopped { fault: e.fault, io: e.io }),
+    }
+}
+
+fn try_rename(in from: Str, in to: Str) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        rename(in from, in to);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn discard(in directory: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in directory);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Unpacks `bytes` at `destination`, which appears only when it is complete.
+fn place(
+    in bytes: Slice[u8],
+    in destination: Slice[u8],
+    in subject: Slice[u8],
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let Option::Some(target) = String::from_utf8(in destination) else {
+        return Result::Err(about(in destination, in "the path is not UTF-8"));
+    };
+    for attempt in 0..PARTIAL_NAMES {
+        let mut name = copy_of(in destination);
+        name.extend(in PARTIAL_SUFFIX.as_bytes());
+        put_decimal(inout name, attempt);
+        let Option::Some(partial) = String::from_utf8(in name.as_slice()) else {
+            return Result::Err(about(in destination, in "the path is not UTF-8"));
+        };
+        if let Option::Some(stopped) = try_unpack(in bytes, in partial.as_str()) {
+            // Another run is using this name, or one was interrupted.
+            if stopped.fault == VpkgFault::DestinationExists {
+                continue;
+            }
+            let failure = VpkgError {
+                fault: stopped.fault,
+                path: ChunkSeq::new[u8](),
+                io: stopped.io,
+            };
+            let reason = describe(in failure);
+            return Result::Err(about_bytes(in subject, in reason.as_slice()));
+        }
+        if let Option::Some(error) = try_rename(in partial.as_str(), in target.as_str()) {
+            discard(in partial.as_str());
+            // Another run may have placed the same source first.
+            if !exists(in target.as_str()) {
+                let reason = error_text(error);
+                return Result::Err(about_bytes(in destination, in reason.as_slice()));
+            }
+        }
+        return Result::Ok(true);
+    }
+    Result::Err(about(in destination, in "remove the .partial- directories beside it"))
+}
+
+// Downloads and unpacks every archive the store at `store` does not hold.
+// Answers the directories it added.
+pub fn fetch_sources(
+    in archives: Slice[Archive],
+    in roots: Roots,
+    in store: Slice[u8],
+) -> Result[ChunkSeq[ChunkSeq[u8]], ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    let mut added: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    if archives.is_empty() {
+        return Result::Ok(added);
+    }
+    let opened = store_open(in store, DURABLE);
+    if !is_ok(in opened.as_slice()) {
+        let text = error_text_of(in opened.as_slice());
+        return Result::Err(about_bytes(in store, in text.as_slice()));
+    }
+    let root = copy_of(in opened[0..(opened.len() -% 1)]);
+    let sources = join_text(in root.as_slice(), in SOURCES_DIRECTORY);
+    for i in 0..archives.len() {
+        if let Option::Some(archive) = archives.try_get(i) {
+            let digest = digest_of(in archive.source_id.as_slice());
+            let destination = shard(in sources.as_slice(), in digest.as_slice());
+            let Option::Some(held) = String::from_utf8(in destination.as_slice()) else {
+                return Result::Err(about(in store, in "the path is not UTF-8"));
+            };
+            if exists(in held.as_str()) {
+                continue;
+            }
+            let bytes = download(in archive, in digest.as_slice(), in roots)?;
+            let id = source_id(in bytes.as_slice());
+            if !same_bytes(in id.as_slice(), in archive.source_id.as_slice()) {
+                return Result::Err(
+                    about(
+                        in archive.subject.as_slice(),
+                        in "the archive is not the source the registry signed",
+                    ),
+                );
+            }
+            let stored = store_put_blob(
+                in root.as_slice(),
+                DURABLE,
+                SOURCE_DOMAIN,
+                in bytes.as_slice(),
+            );
+            if !is_ok(in stored.as_slice()) {
+                let text = error_text_of(in stored.as_slice());
+                return Result::Err(about_bytes(in store, in text.as_slice()));
+            }
+            let folder = join(in sources.as_slice(), in digest[0..SHARD_DIGITS]);
+            let _ = make_directories(in folder.as_slice())?;
+            let _ = place(
+                in bytes.as_slice(),
+                in destination.as_slice(),
+                in archive.subject.as_slice(),
+            )?;
+            added.push(sink destination);
+        }
+    }
+    Result::Ok(added)
+}

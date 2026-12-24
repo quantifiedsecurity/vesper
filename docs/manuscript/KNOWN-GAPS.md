@@ -81,8 +81,14 @@ another module declares needs the types of its fields imported and a type name
 that only one module declares, and a module that declares or imports one of the
 hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
 it a function resets the heap only when no argument can hold a hole or a
-callback and it performs no effect but `Fail` and host effects. `reuse_hole` is
-missing.
+callback and it performs no effect but `Fail` and host effects. A `reuse_hole`
+or `open_hole` body, like any closure written at a call for a `sink` function
+parameter, may capture a `Box` or a value that holds one. A native build takes
+such a closure only when the function that receives it cannot fail and calls it,
+or passes it on to a function that does, before it branches, since a closure
+that is never called would not free what it owns. It refuses a closure that
+captures any other value that owns memory, and one bound to a local that
+captures such a value (#9486).
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -329,20 +335,32 @@ effect graph that has no matching code: the checker tests declared effect rows a
 each call, `vesper publish` compares reported effects with `capability_ceiling`,
 and the unused-capability lint takes one union over the whole package.
 
-**Package registry (Chapter 11).** No tool reads a registry. No tool acts on a
-`[registries]` table or a dependency's `registry` key; `vesper check`, `run`,
-`jit`, `build` and `emit` reject a dependency without `path` (`E0115`), and
-`vesper resolve` reads candidates only from a `--catalog` file. No tool fetches a
-sparse index, checks a registry countersignature, verifies transparency-log
-inclusion, reads a C2SP checkpoint or witness cosignature, or applies
-`[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
-packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
-`effective_capabilities` or `provenance`.
+**Package registry (Chapter 11).** `vesper-fetch`
+(`packages/vesper-tool-fetch`) reads a manifest's `[registries]`, verifies the
+releases its registry dependencies can reach and writes them to a catalog, from
+which `vesper resolve --catalog` selects and records a `releases` row per
+package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-No tool uploads a package, and the release gates of `vesper publish` apply to one
-source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
-`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
-implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+- `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
+  registry. The last five reject a dependency without `path` (`E0115`).
+- `vesper fetch` downloads and unpacks the source of each release `Loom.lock`
+  holds, and no command builds from it.
+- `vesper-fetch` is not among the tools the compiler ships, and it builds on
+  Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
+  Windows bindings.
+- `vesper fetch` accepts at most 32,768 delegated roles, which bounds the
+  packages of one registry. It fetches only the roles of the packages it
+  resolves, and reads the whole `targets.json` and snapshot, which list every
+  package.
+- Requests are HTTP/1.1, one at a time.
+- A `releases` row records no builder receipt or `.olean` certificate digest,
+  and no tool verifies either.
+
+`vesper publish` is an offline gate that uploads nothing. Given a package
+directory it builds the `.vpkg` archive and derives no `interface_id` or SemVer
+verdict. There is no OIDC or WebAuthn exchange, no `vesper
+login`, `yank`, `owner` or `add` command, no registry service and no
+`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 

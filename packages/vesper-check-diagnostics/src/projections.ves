@@ -484,6 +484,33 @@ fn receiver_selector(in ck: Ck, in proj: Projections, ty: u32, selector: u64) ->
     receiver_projection(in ck, in proj, ty, wrapping_u32(selector -% METHOD_SELECTOR))
 }
 
+// A reverse construction keeps references to each interned name in arena
+// order. Generated spans may overlap source spans or belong to a different
+// function, so retain every reference and still check the exact range.
+pub struct NameUses {
+    pub heads: ChunkSeq[u32],
+    pub next: ChunkSeq[u32],
+}
+
+pub fn name_uses(in ck: Ck) -> NameUses {
+    let mut heads = ChunkSeq::new[u32]();
+    let mut next = ChunkSeq::new[u32]();
+    heads.resize(ck.ctx.names.len(), NONE32);
+    next.resize(ck.exs.len(), NONE32);
+    let mut at = ck.exs.len();
+    while at != 0 {
+        at = at -% 1;
+        let e = wrapping_u32(at);
+        if ck.ex_kind(e) == E_NAME {
+            let key = widen_u64(ck.ex_x(e));
+            let prior = heads.try_get(key).unwrap_or(NONE32);
+            let linked = next.try_set(at, prior);
+            let entered = heads.try_set(key, e);
+        }
+    }
+    NameUses { heads, next }
+}
+
 // For each expression, record its enclosing field access or the direct
 // callee's projection. A local function value can shadow a free function.
 pub fn field_parents(
@@ -622,6 +649,7 @@ pub fn projections_sound(
     inout reborrows: ChunkSeq[u32],
     inout outside: ChunkSeq[u32],
     in parents: IdSlots,
+    in uses: NameUses,
     in selectors: ChunkSeq[u64],
     lo: u64,
     hi: u64,
@@ -664,13 +692,13 @@ pub fn projections_sound(
         return false;
     }
     // E0304: each use of the parameter reaches into a declared path.
-    for id in 0..ck.exs.len() {
-        // Scalar reads first: a record read of every expression leaks one
-        // record per expression for each projected parameter.
-        if ck.ex_kind(wrapping_u32(id)) != E_NAME || ck.ex_x(wrapping_u32(id)) != param.name {
-            continue;
-        }
-        let ex = ck.ex(wrapping_u32(id));
+    // Only the name's own uses are walked: every expression of the module for
+    // every projected parameter is quadratic.
+    let mut next = uses.heads.try_get(widen_u64(param.name)).unwrap_or(NONE32);
+    while next != NONE32 {
+        let id = next;
+        next = u32_at(in uses.next, widen_u64(id));
+        let ex = ck.ex(id);
         if ex.y != 0 {
             continue;
         }
@@ -678,12 +706,12 @@ pub fn projections_sound(
         if ex.start < lo || ex.start >= hi {
             continue;
         }
-        let site = ex_site(in ck, wrapping_u32(id));
+        let site = ex_site(in ck, id);
         if site != NONE64 && site != param.start {
             continue;
         }
         let mut chain: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-        let mut at = wrapping_u32(id);
+        let mut at = id;
         for guard in 0..ck.exs.len() {
             let parent = match id_at(in parents, widen_u64(at)) {
                 Option::Some(found) => found,

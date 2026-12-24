@@ -1,6 +1,7 @@
 """Verify the manuscript's source citations, published structure and PDF layout."""
 
 load("@std//hash.axl", "sha256")
+load("./lib/block-names.axl", "block_keys", "block_renames", "rename_blocks")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
 load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "AUDIT_THEOREM_LIMIT", "theorem_batches", "STANDARD_AXIOMS", "kernel_replay", "validate_report")
 load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
@@ -7361,6 +7362,7 @@ def _operand_text(table, body, api, ir):
         "\n".join([_resume_part(body, "const " + name + ":", ";") + ";"
                    for name in [
                        "PLAIN", "KIND_MASK", "WIDE_BYTES", "SLOT_ALIGN_SHIFT", "FIELDS_SLOT", "DROP_SLOT",
+                       "OWNED_PARAM_SLOT",
                        "NESTED_REGISTER", "LANE_PRODUCT", "PREHEADER_NAMED", "VIEW_PARAM_MASK", "PRE_VIEW_LOCAL",
                        "PRE_VIEW_READ_COUNT", "PRE_VIEW_STEP_COUNT", "PRE_VIEW_HEADER_WORDS", "WORD_BYTES",
                        "NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY",
@@ -7488,14 +7490,12 @@ def _resume_wiring(body, handlers, api, builder):
             r
         } else if kind == INST_READ {""" in _emitted_inst(body),
              "Changed planned instruction operands or request dispatch")
-    _require("""extra.push(self.bound_cont);
-        extra.push(
-            if self.resume_is_tail(in h, f, self.site_inst) {
-                1
-            } else {
-                0
-            }
-        );
+    _require("""let tail = self.resume_is_tail(in h, f, self.site_inst);
+        if !tail {
+            self.saved_conts.push(self.bound_cont);
+        }
+        extra.push(self.bound_cont);
+        extra.push(if tail { 1 } else { 0 });
         extra.push(result_lane);""" in _resume_part(handlers, "fn body_resume(", "\n    }"),
              "Changed resumption metadata")
     _require("ins_brif0(inout b, self.value(c), self.block(yes), self.block(no));" in body and
@@ -7508,22 +7508,31 @@ def _resume_wiring(body, handlers, api, builder):
             let _ = append_block_param(inout b, entry, ty_i64());
         }""" in perform and """self.cont_name.push(cont_name);
             self.cont_entry.push(entry.id);
-            self.cont_depth.push(depth);
+            self.cont_resumed.push(did_resume.id);
+            // The handler's selector and id, for a resumption emitted while
+            // the handler is set aside.
+            self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
+            self.cont_id.push(at64(in self.hid.as_slice(), depth));
             self.cont_params.push(if stateful { 2 } else { 1 });""" in perform and
              """let next = block_param(inout b, entry, 1);
             def_var(inout b, state, next);""" in perform, "Changed continuation frame")
     _require("""let name = w.next();
         let tail = w.next() != 0;
         let lane = w.next();
+        let framed = w.next() != 0;
         let at = continuation_slot(in self.cont_name, in self.cont_params, name, ops.len());
         if at == NONE64 {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
-        let depth = at64(in self.cont_depth.as_slice(), at);
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);
+        let flag = at32(in self.cont_resumed.as_slice(), at);
+        if !tail && flag != invalid() {
+            let yes = ins_iconst(inout b, ty_i64(), 1);
+            def_var(inout b, Var { id: flag }, yes);
+        }
         if tail {
             ins_jump(inout b, entry, in self.call_args.as_slice());""" in _resume_part(body, "fn resume(", "\n    }"),
              "Changed tail jump")
@@ -7801,7 +7810,7 @@ def _park_call_path(body):
             wrapping_i64(staging_offset),
         );""", "Changed park preparation, staging or emission")
 
-def _session_text(control, api, codes, builder, emitter, body, native):
+def _session_text(control, api, codes, builder, emitter, body, native, check_util):
     _park_call_path(body)
     error, _ = catch(_park_call_path, body.replace("            buf_is_scalar,\n        );", "            false,\n        );"))
     _require(error, "Accepted a discarded scalar flag")
@@ -7837,6 +7846,7 @@ def _session_text(control, api, codes, builder, emitter, body, native):
         "pub fn ty_i8(",
         "pub fn ty_i16(",
         "pub fn set_srcloc(",
+        "pub fn set_srcloc_marked(",
         "pub fn use_var(",
         "pub copy struct Var {",
         "pub fn declare_var(",
@@ -7869,6 +7879,9 @@ def _session_text(control, api, codes, builder, emitter, body, native):
         "pub fn vals1(",
         "pub fn ins_return1(",
     ]]
+    wrappers.extend([_resume_part(check_util, "pub const " + name + ":", ";") + ";" for name in [
+        "SRCLOC_REALTIME", "SRCLOC_UNKNOWN",
+    ]])
     wrappers.extend([_resume_part(control, "pub fn " + name + "(", "\n}") + "\n}" for name in [
         "emit_session_exit", "emit_session_violation", "emit_session_data_offset", "emit_session_park_prep",
         "emit_session_park_emit",
@@ -8016,20 +8029,17 @@ _RESOLVER_REGIONS = [
         ("Search8", "Search9"), ("Search5", "Search7 Search8"), ("Search4", "Search5"),
         ("Search1", "Search3 Search4"), ("Search0", "Search1"), ("Search", "Search0"),
     ]),
-    ("Finish", "Alias Append Finish1 Finish27 Finish30 Remove Resolve Zero", [
-        ("Finish13", "Finish1"), ("Finish6", "Finish13"), ("Finish9", "Finish6"),
-        ("Finish7", "Finish9"), ("Finish12", "Finish9"), ("Finish10", "Finish12"),
-        ("Finish11", "Finish12"), ("Finish8", "Finish10 Finish11"), ("Finish4", "Finish7 Finish8"),
-        ("Finish5", "Finish6"), ("Finish2", "Resolve Finish4 Finish5"), ("Finish23", "Remove Alias"),
-        ("Finish37", "Finish27"), ("Finish32", "Finish37"), ("Finish36", "Finish30"),
-        ("Finish35", "Finish36"), ("Finish33", "Append Finish35"), ("Finish34", "Finish35"),
-        ("Finish31", "Finish33 Finish34"), ("Finish30", "Finish31 Finish32"), ("Finish28", "Finish30"),
-        ("Finish29", ""), ("Finish27", "Finish28 Finish29"), ("Finish25", "Finish27"),
-        ("Finish24", "Finish25"), ("Finish19", "Finish23 Finish24"), ("Finish22", "Zero Finish19"),
-        ("Finish20", "Finish22"), ("Finish21", "Finish22"), ("Finish17", "Finish20 Finish21"),
-        ("Finish18", "Finish19"), ("Finish16", "Finish17 Finish18"), ("Finish14", "Finish16"),
-        ("Finish15", "Finish16"), ("Finish3", "Finish14 Finish15"), ("Finish1", "Finish2 Finish3"),
-        ("Finish0", "Finish1"), ("Finish", "Finish0"),
+    ("Finish", "Alias Append Finish27 Finish30 Finish39 Remove Resolve Zero", [
+        ("Finish23", "Remove Alias"), ("Finish37", "Finish27"), ("Finish32", "Finish37"),
+        ("Finish36", "Finish30"), ("Finish35", "Finish36"), ("Finish33", "Append Finish35"),
+        ("Finish34", "Finish35"), ("Finish31", "Finish33 Finish34"), ("Finish30", "Finish31 Finish32"),
+        ("Finish28", "Finish30"), ("Finish29", ""), ("Finish27", "Finish28 Finish29"),
+        ("Finish25", "Finish27"), ("Finish24", "Finish25"), ("Finish19", "Finish23 Finish24"),
+        ("Finish47", "Zero Finish19"), ("Finish20", "Finish47"), ("Finish21", "Finish47"),
+        ("Finish17", "Finish20 Finish21"), ("Finish46", "Finish19"), ("Finish45", "Finish17 Finish46"),
+        ("Finish43", "Finish45"), ("Finish44", "Finish45"), ("Finish41", "Finish43 Finish44"),
+        ("Finish42", "Finish39"), ("Finish40", "Resolve Finish42"), ("Finish39", "Finish40 Finish41"),
+        ("Finish38", "Finish39"), ("Finish", "Finish38"),
     ]),
     ("Machine", "Finish Local Machine1", [
         ("Machine2", ""), ("Machine3", "Machine2"), ("Machine15", "Machine1"),
@@ -8546,9 +8556,11 @@ _OPERAND_REGIONS = [
         ("GraphLocals36", "GraphLocals37 GraphLocals38"),
     ]),
     ("GraphLocals9", "Spill GraphLocals36", [
-        ("GraphLocals35", "GraphLocals36"), ("GraphLocals34", "GraphLocals36"),
-        ("GraphLocals33", "GraphLocals34 GraphLocals35"), ("GraphLocals32", "GraphLocals33"),
-        ("GraphLocals31", "Spill GraphLocals33"), ("GraphLocals30", "GraphLocals31 GraphLocals32"),
+        ("GraphLocals35", "GraphLocals36"), ("GraphLocals54", "GraphLocals36"),
+        ("GraphLocals52", "GraphLocals54"), ("GraphLocals53", "GraphLocals54"),
+        ("GraphLocals33", "GraphLocals52 GraphLocals53"), ("GraphLocals51", "GraphLocals33 GraphLocals35"),
+        ("GraphLocals32", "GraphLocals51"), ("GraphLocals31", "Spill GraphLocals51"),
+        ("GraphLocals30", "GraphLocals31 GraphLocals32"),
         ("GraphLocals29", "GraphLocals30"), ("GraphLocals28", "GraphLocals30"),
         ("GraphLocals27", "GraphLocals28 GraphLocals29"), ("GraphLocals26", "GraphLocals27"),
         ("GraphLocals25", "GraphLocals27"), ("GraphLocals9", "GraphLocals25 GraphLocals26"),
@@ -8946,6 +8958,7 @@ _PRODUCER_TOTAL = ["const$PRODUCER_" + tag for tag in _PRODUCER_TAGS] + [
     "Ops::is_comparison", "Ops::plan_cc", "Ops::word_request", "Ops::plan_word", "add", "append_record",
 ]
 _RESUME_TOTAL = _OPTION_TOTAL + _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + _PRODUCER_TOTAL + _OPERAND_TOTAL + [
+    "no_phi", "phi_join", "set_srcloc_marked", "const$OWNED_PARAM_SLOT", "const$SRCLOC_REALTIME", "const$SRCLOC_UNKNOWN",
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
@@ -10533,7 +10546,8 @@ _FRAME_X86 = "packages/vesper-native-backend/src/x86_64.ves"
 _FRAME_RUNTIME = "packages/vesper-run/src/machine.ves"
 _FRAME_BYTES = "packages/vesper-codegen-freestanding/src/util.ves"
 _FRAME_INPUTS = [_FRAME_SCALAR, _FRAME_ARM, _FRAME_CFG, _FRAME_X86, _FRAME_RUNTIME, _FRAME_BYTES]
-_FRAME_SOURCE = "NativeFrames.ves"
+_FRAME_MODULE = "NativeFrames"
+_FRAME_SOURCE = _FRAME_MODULE + ".ves"
 _FRAME_REPORT = "NativeFrames.lean-report"
 _FRAME_ENTRIES = {
     "X": "frame_layout", "A": "arm_layout", "M": "header_slots", "P": "prefix_of",
@@ -10720,7 +10734,7 @@ _FRAME_S_CONSTANTS = [
     "STORE_BYTE", "STORE_WORD", "STORE_DWORD", "STORE_QWORD", "STACK_ADDRESS", "STACK_LOAD",
     "STACK_STORE_BYTE", "STACK_STORE_WORD", "STACK_STORE_DWORD", "STACK_STORE_QWORD",
     "FLOAT_STORE32", "FLOAT_STORE64", "FLOAT_STACK_LOAD", "FLOAT_STACK_STORE32",
-    "FLOAT_STACK_STORE64", "VECTOR_STORE",
+    "FLOAT_STACK_STORE64", "VECTOR_STORE", "VECTOR_STACK_LOAD", "VECTOR_STACK_STORE",
 ]
 _FRAME_A_CONSTANTS = [
     "SP", "SUB_IMM", "RN_SHIFT", "IMM12_SHIFT", "IMM12_SCALE", "IMM12_MASK", "IMM12_SCALED",
@@ -10839,7 +10853,7 @@ def _frame_bytes(runtime, util):
     ]), "Changed well-typed word input")
     loop = _arena_bind(loop, value, "            let value = widen_u64(word);")
     loop = _arena_bind(loop, "if big { (n -% 1) -% k } else { k }", "k")
-    loop = _arena_bind(loop, "set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte });",
+    loop = _arena_bind(loop, "set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte, sym: 0 });",
                        "let _ = bytes.try_set(at +% k, wrapping_u8(byte));")
     return "\n".join([
         _element_constant(runtime, "const BITS_PER_BYTE"),
@@ -10897,7 +10911,7 @@ def _frame_reservations(scalar, arm, x86):
         _element_constant(arm, "const CALL_SAVE_REGISTERS"),
         _frame_function(arm, "call_frame_bytes"),
         "struct ArmUse { outgoing: u64, bytes: u64 }",
-        "pub fn arm_use(in frame: ArmLayout, outgoing_bytes: u64, frame_used: bool, homes: u32, home_candidates: u32, callee_slots: u64, darwin: bool, has_calls: bool) -> Option[ArmUse] {",
+        "pub fn arm_use(in frame: ArmLayout, outgoing_bytes: u64, frame_used: bool, homes: u32, home_candidates: u32, callee_slots: u64, darwin: bool, has_calls: bool, vector_homes_in_memory: bool, vector_home_mask: u32) -> Option[ArmUse] {",
         _resume_part(arm, "    let outgoing_bytes = align_up(outgoing_bytes,", "    let mut callee_mask ="),
         _resume_part(arm, "    let callee_bytes = align_up(callee_slots", "    let callee = SavedRegisters"),
         _resume_part(arm, "    let call_base = if frame_record", "    let link_slot ="),
@@ -11150,13 +11164,13 @@ pub fn main() -> i32 {
         let past = Record { op: STACK_STORE_QWORD, left: 0, right: 2, extra: 9 };
         if arm_local(in a, in wide, 32) != 56 { return 16; }
         if let Option::Some(_) = arm_displacement(in a, in past) { return 17; }
-        if let Option::Some(caller) = arm_use(in a, 1, true, 0, 0, 1, true, true) {
+        if let Option::Some(caller) = arm_use(in a, 1, true, 0, 0, 1, true, true, false, 0) {
             if caller.bytes != 224 || caller.outgoing != 16 || arm_spills(caller.bytes, 1) != 240 { return 25; }
         } else { return 26; }
-        if let Option::Some(leaf) = arm_use(in a, 0, false, 0, 1, 0, false, false) {
+        if let Option::Some(leaf) = arm_use(in a, 0, false, 0, 1, 0, false, false, false, 0) {
             if leaf.bytes != 32 { return 27; }
         } else { return 28; }
-        if let Option::Some(_) = arm_use(in a, MAX_FRAME_BYTES, true, 0, 0, 0, false, false) { return 29; }
+        if let Option::Some(_) = arm_use(in a, MAX_FRAME_BYTES, true, 0, 0, 0, false, false, false, 0) { return 29; }
     } else { return 5; }
     if let Option::Some(_) = frame_layout(in data, 4, 39) { return 6; }
     let mut bad = ChunkSeq::new[u64]();
@@ -11236,6 +11250,23 @@ pub fn main() -> i32 {
 }
 """
 
+# The block numbers that the proofs and the dependency lists cite.
+_BLOCK_TABLE = "packages/vesper-egraph/proofs/ResumeBlocks.json"
+_BLOCK_LOST_NOTICE = "%s: no extracted block computes what these did, so their proofs need work: %s\n"
+
+def _recorded_blocks(ctx, root, module):
+    return json.decode(ctx.std.fs.read_to_string(root + "/" + _BLOCK_TABLE))[module]
+
+def _stable_blocks(ctx, root, module, report, executable):
+    renames, lost = block_renames(_recorded_blocks(ctx, root, module), block_keys(report))
+    if lost:
+        ctx.std.io.stderr.write(_BLOCK_LOST_NOTICE % (module, " ".join(lost)))
+    head, omitted_mark, rest = rename_blocks(report, renames).partition(_REPORT_OMITTED)
+    omitted, totality_mark, tail = rest.partition(_REPORT_TOTALITY)
+    # The reporter lists omitted definitions in name order.
+    omitted = "".join([line + "\n" for line in sorted(omitted.splitlines())])
+    return head + omitted_mark + omitted + totality_mark + tail, rename_blocks(executable, renames)
+
 def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
     scalar, arm, cfg, x86, runtime, byte_util = [ctx.std.fs.read_to_string(root + "/" + src) for src in _FRAME_INPUTS]
     source = _frame_source(scalar, arm, cfg, machine, func)
@@ -11257,6 +11288,7 @@ def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
         _require(fresh == capture(ctx, tool, args + ["--no-opt"], artifacts), "Native frame emission changed after optimization")
         outputs.append(fresh)
     executable, report = outputs
+    report, executable = _stable_blocks(ctx, root, _FRAME_MODULE, report, executable)
     ctx.std.fs.write(artifacts + "/" + _FRAME_REPORT, report)
     return _frame_module(report, executable)
 
@@ -11268,7 +11300,8 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     source += "\n" + _resolver_text(ssa, func, types)
     source += "\n" + _resume_part(func, "pub enum NameKind:", "\n}") + "\n}\n"
     native = ctx.std.fs.read_to_string(root + "/" + _SESSION_NATIVE)
-    source += "\n" + _session_text(control, api, codes, builder, emitter, body, native)
+    check_util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
+    source += "\n" + _session_text(control, api, codes, builder, emitter, body, native, check_util)
     planner = ctx.std.fs.read_to_string(root + "/" + _SCALAR_PRODUCER)
     util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
     table = ctx.std.fs.read_to_string(root + "/" + _SCALAR_BODY)
@@ -11297,6 +11330,7 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     report = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE], artifacts)
     unoptimized = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE, "--no-opt"], artifacts)
     _require(report == unoptimized, "Continuation reports differ after optimization")
+    report, executable = _stable_blocks(ctx, root, _RESUME_MODULE, report, executable)
     ctx.std.fs.write(artifacts + "/" + _RESUME_REPORT, report)
     frames = _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func)
     return _resume_module(report, executable) + frames
@@ -12713,7 +12747,7 @@ def _decision_input(ctx, root, artifacts, source):
     ctx.std.fs.write(artifacts + "/" + unit, "\n".join(parts) + "\n")
     return unit
 
-def _extraction(ctx, root, vesper, wasmtime, artifacts, spec, with_resume = True):
+def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
     if spec.source == STATE_FIXTURE:
@@ -12819,9 +12853,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec, with_resume = True
         dynamic = dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
         checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         lookup = _lookup_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-        if with_resume:
-            resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-            ctx.std.fs.write(artifacts + "/" + _RESUME_LEAN, "import Std\n" + resume)
+        resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
+        ctx.std.fs.write(artifacts + "/" + _RESUME_LEAN, "import Std\n" + resume)
         # Parser and modal proofs share the lookup definitions. Importing
         # the optimizer here would also import a second Vesper.VariantNode.
         ctx.std.fs.write(artifacts + "/" + _LOOKUP_LEAN, "import Std\n" + lookup)
@@ -12879,78 +12912,27 @@ def _arena_families(ctx, root):
     families[_TRANSFER_PROOFS] = transfer
     return families
 
-def _write_arena_family(ctx, root, artifacts, modules, name, parts, sources, imports):
-    if name == _PARSER_PROOFS:
-        parts.append(string_view(ctx, root))
-    parts.extend(sources)
-    _require(name not in modules, "Duplicate arena proof module " + name)
-    ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
-    modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
-    return parts
-
-def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits, skipped = []):
+def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     families = {}
-    generated = [(_LOOKUP_MODULE, _LOOKUP_LEAN)] + ([] if skipped else [(_RESUME_MODULE, _RESUME_LEAN)])
-    for module, source in generated:
+    for module, source in [(_LOOKUP_MODULE, _LOOKUP_LEAN), (_RESUME_MODULE, _RESUME_LEAN)]:
         _require(module not in modules, "Duplicate generated module " + module)
         modules[module] = struct(tree = artifacts, relative = source, imports = [])
     for name, sources in _arena_families(ctx, root).items():
         imports = _arena_proof_imports(name, proof.imports)
         if name == _ARENA_MODULE_NAME:
-            header = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
+            parts = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
         else:
-            header = ["import " + dep for dep in imports]
-        if name in skipped:
-            # Ownership is still checked over every family.
-            families[name] = header + sources
-            continue
-        families[name] = _write_arena_family(ctx, root, artifacts, modules, name, header, sources, imports)
-    owners = _proof_owners(families, audits[_ARENA_MODULE_NAME])
-    return {module: names for module, names in owners.items() if module not in skipped}
+            parts = ["import " + dep for dep in imports]
+        if name == _PARSER_PROOFS:
+            parts.append(string_view(ctx, root))
+        parts.extend(sources)
+        families[name] = parts
+        _require(name not in modules, "Duplicate arena proof module " + name)
+        ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+        modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
+    return _proof_owners(families, audits[_ARENA_MODULE_NAME])
 
-# `aspect manuscript verify` leaves out the arena proof families that rest on
-# the resume extraction, while that extraction and its proofs lag the compiler
-# sources. Every run says so, on stderr and in the result, so that it cannot be
-# read as a full pass. The manuscript marks the same proofs as not checked. The
-# other evidence tasks require every check.
-_SKIPPED_CHECKS = [_RESUME_PROOFS, _TRANSFER_PROOFS, _SCALAR_PROOFS, _SESSION_PROOFS, _BUFFERED_PROOFS]
-_SKIPPED_CHECKS_ISSUE = "https://github.com/robot-head/vesper/issues/9622"
-_SKIPPED_CHECKS_NOTICE = "SKIPPED, NOT CHECKED: %s. This is not a full verification. See %s\n"
-_SKIPPED_COUNT_NOTICE = "SKIPPED, NOT CHECKED: %d cited theorems in the families above. They have not passed. See %s\n"
-_GITHUB_WARNING = "::warning title=Partial manuscript verification::"
-
-def _skip_notice(ctx, skipped, theorems = None):
-    if not skipped:
-        return
-    prefix = _GITHUB_WARNING if ctx.std.env.var("GITHUB_ACTIONS") else ""
-    ctx.std.io.stderr.write(prefix + _SKIPPED_CHECKS_NOTICE % (", ".join(skipped), _SKIPPED_CHECKS_ISSUE))
-    if theorems != None:
-        ctx.std.io.stderr.write(prefix + _SKIPPED_COUNT_NOTICE % (theorems, _SKIPPED_CHECKS_ISSUE))
-
-# The cited theorems that the skipped arena proof families own.
-def _skipped_proofs(ctx, root, audits, skipped):
-    if not skipped:
-        return {}
-    families = _arena_families(ctx, root)
-    proof = ctx.std.fs.read_to_string(root + "/" + _GENERATED[_ARENA_MODULE_NAME].proof)
-    families[_ARENA_MODULE_NAME] = [proof] + families[_ARENA_MODULE_NAME]
-    owners = _proof_owners(families, audits[_ARENA_MODULE_NAME])
-    return {theorem: True for name in skipped for theorem in owners[name]}
-
-# A manuscript row is marked exactly when its theorems are skipped. Returns the
-# number of skipped theorems that the rows cite.
-def _require_marks(matrix, stale):
-    skipped = {}
-    for group in matrix:
-        hits = [theorem for theorem in group["theorems"] if group["module"] == _ARENA_MODULE_NAME and theorem in stale]
-        _require(len(hits) in [0, len(group["theorems"])], "A manuscript row mixes checked and skipped proofs: " + ", ".join(hits))
-        _require(group["unchecked"] == bool(hits),
-                 "The manuscript must mark exactly the skipped proofs as not checked: " + ", ".join(group["theorems"]))
-        skipped.update({theorem: True for theorem in hits})
-    return len(skipped)
-
-def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped = []):
-    _skip_notice(ctx, skipped)
+def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
     artifacts = scratch_dir(ctx, "manuscript-lean-")
     modules = lean_modules(ctx, root + "/lean")
     _require("WalSafety" in audits, "Missing §9.3 WAL contract")
@@ -12961,7 +12943,7 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
             _require(theorem in audits[name], "Missing correspondence theorem %s in %s" % (theorem, name))
     for name in _GENERATED:
         spec = _GENERATED[name]
-        generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec, with_resume = not skipped)
+        generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
         _require(generated.strip(), "Empty extraction for " + spec.source)
         ctx.std.fs.write(artifacts + "/" + spec.module + ".lean", generated)
         modules[spec.module] = struct(tree = artifacts, relative = spec.module + ".lean", imports = [])
@@ -12975,7 +12957,7 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
         proof = lean_modules(ctx, root + "/" + spec.proof.rpartition("/")[0])[name]
         _require(spec.module in proof.imports, "Missing generated import in " + spec.proof)
         if name == _ARENA_MODULE_NAME:
-            audits.update(_compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits, skipped))
+            audits.update(_compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits))
             continue
         if name in _HELPERS:
             parts = [ctx.std.fs.read_to_string(root + "/" + path) for path in [spec.proof] + _HELPERS[name]]
@@ -12998,12 +12980,11 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
     return artifacts, modules, audits
 
 def _audit_sources(ctx, root, audits, lean, vesper):
-    artifact_root, modules, audits = _compile_sources(ctx, root, audits, lean, vesper, skipped = _SKIPPED_CHECKS)
+    artifact_root, modules, audits = _compile_sources(ctx, root, audits, lean, vesper)
     prefix = capture(ctx, lean, ["--print-prefix"], root).strip()
     ctx.std.fs.copy(root + "/" + _AUDIT, artifact_root + "/Audit.lean")
     for module in _GENERATED | _ARENA_PROOFS:
-        if module not in _SKIPPED_CHECKS:
-            _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module])
+        _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module])
     _native_audit(ctx, root, artifact_root, modules, audits, lean, vesper)
 
 # The native verifier bounds each snapshot, including unrelated artifacts
@@ -13260,11 +13241,7 @@ def _publication_inputs(ctx, root, pdf, typst):
     wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
     _require(wal in [block.strip() for block in blocks], "Published §1.4 listing differs from " + _WAL_SOURCE)
     matrix_count = _matrix_theorems(ctx, root, publication["matrix"], audits)
-    skipped_count = _require_marks(publication["matrix"], _skipped_proofs(ctx, root, audits, _SKIPPED_CHECKS))
-    return struct(
-        audits = audits, blocks = blocks, lean_blocks = len(listings), matrix_count = matrix_count,
-        skipped_count = skipped_count,
-    )
+    return struct(audits = audits, blocks = blocks, lean_blocks = len(listings), matrix_count = matrix_count)
 
 def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     inputs = _publication_inputs(ctx, root, pdf, typst)
@@ -13273,17 +13250,11 @@ def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     # Lean compilation and kernel replay.
     if wasmtime:
         _standalone_audit(ctx, root, audits, lean, vesper, wasmtime)
-        skipped, skipped_count = [], 0
     else:
         _audit_sources(ctx, root, audits, lean, vesper)
-        skipped, skipped_count = _SKIPPED_CHECKS, inputs.skipped_count
     result = _pdf_layout(ctx, root, pdf, inputs)
     result["audited_lean_modules"] = len(audits)
-    result["audited_matrix_theorems"] = inputs.matrix_count - skipped_count
-    if skipped:
-        result["skipped_checks"] = {"proof_families": skipped, "matrix_theorems": skipped_count, "issue": _SKIPPED_CHECKS_ISSUE}
-    # Repeat the notice, with its size, where a reader of a long log looks.
-    _skip_notice(ctx, skipped, result.get("skipped_checks", {}).get("matrix_theorems"))
+    result["audited_matrix_theorems"] = inputs.matrix_count
     return result
 
 def _pdf_layout(ctx, root, pdf, inputs):
@@ -13473,7 +13444,24 @@ def _test_resume(ctx, root):
     ]:
         _require(mutation != runtime and not _resume_bound(mutation), "Accepted a changed resume path")
 
+# Two recorded blocks, then the same after a new block took number 1.
+def _fuel_block(name, body):
+    return "  noncomputable def «" + name + "$fuel» («$fuel» : Nat) := match «$fuel» with | 0 => d | (_root_.«Nat».«succ» «$fuel») => (" + body + ")\n"
+
+def _test_block_names():
+    loop = "let «$value3» := a; «$block_f_%s$fuel» («m» := «m») «$fuel» «$value3»"
+    recorded = block_keys(_fuel_block("$block_f_0", loop % "1") + _fuel_block("$block_f_1", "b"))
+    fresh = (_fuel_block("$block_f_0", loop.replace("value3", "value7") % "2") +
+             _fuel_block("$block_f_1", "c") + _fuel_block("$block_f_2", "b"))
+    renames, lost = block_renames(recorded, block_keys(fresh))
+    _require(not lost and renames == {("f", "0"): "0", ("f", "2"): "1", ("f", "1"): "3"}, "Blocks did not keep their numbers")
+    _require(rename_blocks("Vesper.$block_f_2\n«$block_f_1$fuel» «$block_g_2»", renames) ==
+             "Vesper.$block_f_1\n«$block_f_3$fuel» «$block_g_2»", "Renamed the wrong blocks")
+    _, lost = block_renames(recorded, block_keys(_fuel_block("$block_f_0", loop % "1") + _fuel_block("$block_f_1", "c")))
+    _require(lost == ["$block_f_1"], "A changed block passed for the recorded one")
+
 def _test(ctx):
+    _test_block_names()
     resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Method binding projection does not match the resolver")
     for original, changed in [
@@ -13555,22 +13543,6 @@ def _test(ctx):
     _require(_published_blocks(blocks, listings) == ["other", listings[0]], "Rendered blocks must preserve audited Lean text")
     error, _ = catch(_published_blocks, blocks + [{"lean": True, "text": "-- illustrative/Extra.lean"}], listings)
     _require(error != None and "Published Lean blocks" in str(error), "An extra rendered Lean listing must fail")
-    _require(_SKIPPED_CHECKS == [_RESUME_PROOFS, _TRANSFER_PROOFS, _SCALAR_PROOFS, _SESSION_PROOFS, _BUFFERED_PROOFS],
-             "Only the resume-derived proofs may be skipped")
-    rows = [
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one", "two"], "unchecked": True},
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one"], "unchecked": True},
-        {"module": "Other", "theorems": ["one"], "unchecked": False},
-    ]
-    stale = {"one": True, "two": True}
-    _require(_require_marks(rows, stale) == 2, "Incorrect skipped theorem count")
-    for bad in [
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one"], "unchecked": False},
-        {"module": _ARENA_MODULE_NAME, "theorems": ["three"], "unchecked": True},
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one", "three"], "unchecked": True},
-    ]:
-        error, _ = catch(_require_marks, rows + [bad], stale)
-        _require(error != None, "A wrongly marked row was accepted")
     matrix = [{"module": "Example", "theorems": ["actual"]}, {"module": "Other", "theorems": ["Other.checked"]}]
     ctx.std.fs.write(work + "/lean/Other.lean", "import Example\nnamespace Other\ntheorem checked : True := actual\nend Other\n")
     # Exercise source assembly as well as the proof import graph.
@@ -13807,7 +13779,7 @@ _RESOLVER_RECURSION = {
     "Resolve": [1, 2, 4, 5, 6, 8, 9, 11],
     "Remove": [5, 6, 8],
     "Append": [7, 8, 10],
-    "Finish": [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37],
+    "Finish": [27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 42],
     "Equal": [5, 6, 9, 10, 12],
     "Bytes": [1, 2, 4],
     "Insert": [1, 2, 5, 6, 8],
@@ -14501,8 +14473,8 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_23" + _ARENA_FUEL,
     ],
     _TEMPORARY + "tally_loop": [
-        _TEMPORARY + "alias_target", _TEMPORARY + "tally", _TEMPORARY + "includePred",
-        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_1" + _ARENA_FUEL,
+        _TEMPORARY + "alias_target", _TEMPORARY + "tally", _TEMPORARY + "includePred", _TEMPORARY + "phi_step",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_39" + _ARENA_FUEL,
     ],
     _TEMPORARY + "tally_common": [
         _TEMPORARY + "tally", _TEMPORARY + "includePred", _TEMPORARY + "resultValue",
@@ -14579,7 +14551,7 @@ _RESUME_DEPS = {
     ],
     _TEMPORARY + "finish_missing": [
         _TEMPORARY + "emit_zero", _TEMPORARY + "finish_same", _TEMPORARY + "missingLookup",
-        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_3" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_41" + _ARENA_FUEL,
     ],
     _TEMPORARY + "tally_self": [_TEMPORARY + "pool_index", _TEMPORARY + "includePred", _TEMPORARY + "tally"],
     _TEMPORARY + "lookup_missing": [
@@ -14611,7 +14583,7 @@ _RESUME_DEPS = {
     ],
     _TEMPORARY + "finish_tally": [
         _TEMPORARY + "finish_missing", _TEMPORARY + "finish_same", _TEMPORARY + "send_preds",
-        _TEMPORARY + "finishTally", _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_3" + _ARENA_FUEL,
+        _TEMPORARY + "finishTally", _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_41" + _ARENA_FUEL,
     ],
     _TEMPORARY + "lookup_result": [
         _TEMPORARY + "tally_loop", _TEMPORARY + "finish_tally", _TEMPORARY + "lookupResult",
@@ -16035,14 +16007,17 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "$block_Body::graph_locals_30" + _ARENA_FUEL,
     ],
     _PLAN_EMISSION + "drop_test": [
-        _PLAN_EMISSION + "dropFuel", _PLAN_EMISSION + "dropNeeded",
+        _PLAN_EMISSION + "dropSteps", _PLAN_EMISSION + "dropNeeded",
         _RESUME_EMITTED + "$block_Body::graph_locals_33" + _ARENA_FUEL,
-        _RESUME_EMITTED + "$block_Body::graph_locals_34" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_Body::graph_locals_35" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_Body::graph_locals_36" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_51" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_52" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_53" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_54" + _ARENA_FUEL,
     ],
     _PLAN_EMISSION + "spill_report": [
-        _PLAN_EMISSION + "spill_test", _PLAN_EMISSION + "drop_test",
+        _PLAN_EMISSION + "spill_test",
         _PLAN_EMISSION + "spillFuel", _PLAN_EMISSION + "dropFuel", _PLAN_EMISSION + "commitSpill",
         _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_Body::graph_locals_31" + _ARENA_FUEL,
@@ -25286,4 +25261,36 @@ wal_evidence = task(
     kind = "wal-evidence", group = ["manuscript"],
     summary = "Match a WAL core Wasm build and replay the corresponding Lean proofs",
     implementation = _wal_evidence, args = {"tool_args": args.trailing_var_args(description = _WAL_USAGE)},
+)
+
+_BLOCK_RECORD_USAGE = "aspect manuscript record-blocks -- VESPER"
+
+# One line a function, in name and number order, so that a diff shows what moved.
+def _block_table(table):
+    modules = []
+    for module in sorted(table.keys()):
+        functions = []
+        for function in sorted(table[module].keys()):
+            blocks = table[module][function]
+            ordered = {number: blocks[number] for number in sorted(blocks.keys(), key = int)}
+            functions.append(json.encode(function) + ": " + json.encode(ordered))
+        modules.append(json.encode(module) + ": {\n" + ",\n".join(functions) + "\n}")
+    return "{\n" + ",\n".join(modules) + "\n}\n"
+
+def _record_blocks(ctx):
+    args = ctx.args.tool_args
+    if len(args) != 1:
+        ctx.std.process.exit(2, _BLOCK_RECORD_USAGE)
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "record-blocks-")
+    _resume_extraction(ctx, root, work, root_path(ctx.std.env.current_dir(), args[0]), [])
+    reports = [(_FRAME_MODULE, _FRAME_REPORT), (_RESUME_MODULE, _RESUME_REPORT)]
+    table = {module: block_keys(ctx.std.fs.read_to_string(work + "/" + report)) for module, report in reports}
+    ctx.std.fs.write(root + "/" + _BLOCK_TABLE, _block_table(table))
+    return 0
+
+record_blocks = task(
+    kind = "record-blocks", group = ["manuscript"],
+    summary = "Record the extracted block numbers that the proofs cite",
+    implementation = _record_blocks, args = {"tool_args": args.trailing_var_args(description = _BLOCK_RECORD_USAGE)},
 )

@@ -1,6 +1,6 @@
 // Generic functions that own values of their type parameters, each called with
-// types that hold a `Box` and with types that hold none. The caller checks that
-// the frees of a run equal its allocations.
+// types that hold a `Box` and with types that hold none, and values that are
+// discarded. The caller checks that the frees of a run equal its allocations.
 
 const LINKS: i64 = 8;
 const SHORT: i64 = 3;
@@ -64,23 +64,101 @@ fn wrapped[T: mod affine](sink value: T) -> u64 {
     w.n
 }
 
-// A function that can fail releases its value where it returns. The frees of
-// its failure exits are not counted: no call here fails.
+// A function that can fail releases its value where it returns and where it
+// fails.
 fn checked[T: mod affine](sink value: T, ok: bool) -> u64 eff [Fail[u64]] {
     if ok { 1 } else { Fail::raise(2u64) }
 }
 
-fn succeeded() -> u64 {
+fn checked_list(sink value: List, ok: bool) -> u64 eff [Fail[u64]] {
+    if ok { 1 } else { Fail::raise(2u64) }
+}
+
+// Fails while it owns a box it made and a value it was given.
+fn held[T: mod affine](sink value: T, ok: bool) -> u64 eff [Fail[u64]] {
+    let mine = Box::new(items());
+    let n = checked(sink range(0, SHORT), ok);
+    let kept = value;
+    n
+}
+
+fn attempt(ok: bool) -> u64 {
     handle Fail[u64] in {
-        checked(sink range(0, LINKS), true)
+        checked(sink range(0, LINKS), ok)
+            +% checked(sink Box::new(range(0, SHORT)), ok)
+            +% checked(sink Box::new(items()), ok)
+            +% checked(sink Both { seq: items(), one: Box::new(1u64) }, ok)
+            +% checked(sink Wrap { v: range(0, LINKS), n: 1 }, ok)
+            +% checked(sink Option::Some(range(0, SHORT)), ok)
+            +% checked_list(sink range(0, LINKS), ok)
     } with {
         return v => v,
         raise(e, _) => e,
     }
 }
 
+// Every call of a successful attempt runs; a failing one stops at its first
+// call, so each shape also fails on its own.
+fn attempts() {
+    let _ = attempt(true);
+    let _ = handle Fail[u64] in {
+        checked(sink range(0, LINKS), false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        checked(sink Box::new(range(0, SHORT)), false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        checked(sink Box::new(items()), false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        checked(sink Both { seq: items(), one: Box::new(1u64) }, false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        checked(sink Wrap { v: range(0, LINKS), n: 1 }, false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        checked(sink Option::Some(range(0, SHORT)), false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        checked_list(sink range(0, LINKS), false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        held(sink range(0, LINKS), false)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let _ = handle Fail[u64] in {
+        held(sink range(0, LINKS), true)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+}
+
 fn owned() {
-    let _ = succeeded();
+    attempts();
     bound(sink range(0, LINKS));
     unused(sink range(0, LINKS));
     forwarded(sink range(0, LINKS));
@@ -108,9 +186,30 @@ fn unboxed() {
     bound(sink Wrap { v: kept, n });
 }
 
+fn both() -> Both {
+    Both { seq: items(), one: Box::new(1u64) }
+}
+
+fn look(value: Both) -> u64 {
+    value.seq.len()
+}
+
+// Values no name takes, and a temporary a call borrows.
+fn discarded() {
+    let _ = range(0, LINKS);
+    let _ = Option::Some(Box::new(items()));
+    let _ = both();
+    both();
+    let _ = pass(sink both());
+    pass(sink range(0, LINKS));
+    let _ = (items(), Box::new(1u64));
+    let _ = look(both());
+}
+
 pub fn generic_drops(rounds: u64) {
     for _ in 0..rounds {
         owned();
         unboxed();
+        discarded();
     }
 }

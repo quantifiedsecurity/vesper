@@ -2,7 +2,7 @@
 
 These Vesper packages drive Vulkan directly. `registry` generates the Vulkan command signatures, `present` holds the presentation and scene executables, and `anvil` is a small Vulkan probe test package. The presentation task compares the triangle and depth/stencil output with the images in [`../../goldens`](../../goldens). `aspect ci test-vulkan-anvil` compares every scene mode with the frames recorded in [`../../goldens/scene`](../../goldens/scene), and checks the renderer packages beside this one with their probes. `--scene-syncfd` runs there on hosts with `/dev/udmabuf`, and `--scene-wayland` where `WAYLAND_DISPLAY` is set.
 
-The registry tool reads a trusted Khronos vk.xml and generates 51 Linux LP64 command signatures for WSI, graphics and memory plus 47 compute callbacks and their typed loader functions. It checks parameter widths and requires every selected command. The GPU compute package owns instance and device selection, queues, buffers, descriptors, compute pipelines and timeline submission. The Xlib, XCB and Wayland profiles request a queue that supports graphics and compute.
+The registry tool reads a trusted Khronos vk.xml and generates 51 Linux LP64 command signatures for WSI, graphics and memory plus 47 compute function pointer types and their typed loader functions. It checks parameter widths and requires every selected command. The GPU compute package owns instance and device selection, queues, buffers, descriptors, compute pipelines and timeline submission. The Xlib, XCB and Wayland profiles request a queue that supports graphics and compute.
 
 Run the built registry tool with `vk.xml wsi.vsys vk.vsys` to generate
 both files. Omitting the third argument keeps the WSI-only mode. A fourth and

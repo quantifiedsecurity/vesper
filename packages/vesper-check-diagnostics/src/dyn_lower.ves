@@ -16,7 +16,10 @@ use @vesper/ast::{
     Ast,
     ItemNode,
     ParamNode,
+    TYPE_FUNCTION,
     ast_clone_in_heap,
+    effects_at,
+    field_at,
     list_at,
     list_len,
     none,
@@ -25,6 +28,7 @@ use @vesper/ast::{
 };
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-data::diag::Diags as DataDiags;
+use @vesper/check-dyn::boxfields::box_effect_fields;
 use @vesper/check-dyn::core::{D, d_new};
 use @vesper/check-dyn::dyntrait::{lower_dyn, uses_dyn};
 use @vesper/check-dyn::fnexec::anchor_generated_spans;
@@ -136,6 +140,48 @@ pub fn executable_fn_module(in a: Ast, source_len: u64) -> Option[Instanced] {
     }
     let module = executable_of(in a, source_len, source_len)?;
     Option::Some(Instanced { module, copies: ChunkSeq::new[u64]() })
+}
+
+// The module `vesper build` compiles for `a`: as `executable_fn_module`,
+// with the struct fields whose stored functions perform handled effects
+// compiled as boxed function objects (@vesper/check-dyn's boxfields.ves).
+pub fn native_fn_module(in a: Ast, source_len: u64) -> Option[Instanced] {
+    if let Option::Some(module) = boxed_field_module(in a, source_len) {
+        return Option::Some(Instanced { module, copies: ChunkSeq::new[u64]() });
+    }
+    executable_fn_module(in a, source_len)
+}
+
+// Whether a field of `a` has a function type that names effects: a module
+// with none needs no copy.
+fn has_effect_field(in a: Ast) -> bool {
+    for f in 0..a.fields.len() {
+        let node = type_at(in a, field_at(in a, wrapping_u32(f)).ty);
+        if node.kind == TYPE_FUNCTION && list_len(in a, effects_at(in a, node.c).instances) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn boxed_field_module(in a: Ast, source_len: u64) -> Option[Ast] {
+    // A lent callback adapter is compiled from its own form.
+    if !has_effect_field(in a) || lent_adapter_module(in a).is_some() {
+        return Option::None;
+    }
+    let mut copy = ast_clone_in_heap(in a);
+    saturate_trait_defaults(inout copy);
+    let first = source_len +% FN_OBJECT_SPAN_GAP;
+    let mut ctx = d_new(sink copy, first);
+    if !box_effect_fields(inout ctx) || !uses_fn_objects(in ctx) {
+        return Option::None;
+    }
+    ctx.executable = true;
+    if !lower_fn_objects(inout ctx) {
+        return Option::None;
+    }
+    anchor_generated_spans(inout ctx, first, source_len);
+    Option::Some(ctx.ast)
 }
 
 // `span_end`: the end of the spans `a` writes, the source's or its copies'.

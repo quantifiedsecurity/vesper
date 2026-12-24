@@ -33,7 +33,7 @@ Every report has `cache_eligible: false`. The command does not establish namespa
 
 ## Execution limits
 
-Use `--lean PATH` or `VESPER_LEAN` to select Lean; the command resolves the real toolchain binary rather than hashing an elan proxy. Only Lean 4.35.0 is supported by this helper. `--timeout N` bounds the Lean checking process to 1–300 seconds (default 30). Checking runs with one worker, an 8 GiB Lean memory limit and bounded output capture. Artifact snapshots are limited to 128 MiB, 4,096 artifact files, 16,384 directory entries and depth 64; symlinks are rejected.
+Use `--lean PATH` or `VESPER_LEAN` to select Lean; the command resolves the real toolchain binary rather than hashing an elan proxy. Only Lean 4.35.0 is supported by this helper. `--timeout N` bounds the Lean checking process to 1–300 seconds (default 30). Checking runs with one worker, an 8 GiB Lean memory limit and bounded output capture. Artifact snapshots are limited to 256 MiB, 4,096 artifact files, 16,384 directory entries and depth 64; symlinks are rejected.
 
 The selected toolchain, kernel, artifact deserializer and host OS remain trusted. This command is not an OS sandbox or a safe way to execute arbitrary downloaded proof packages. Input directories are expected to be caller-owned, without hostile concurrent writers. Standard-library import fingerprinting also incurs local file I/O outside the checking-process timeout.
 

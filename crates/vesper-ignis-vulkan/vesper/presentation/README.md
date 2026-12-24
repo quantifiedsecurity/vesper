@@ -1,6 +1,6 @@
 # @vesper/ignis-vulkan-presentation
 
-How rendered images leave the Ignis Vulkan backend, written in Vesper on top of `@vesper/ignis-vulkan-device`. It calls the Vulkan loader through `ignis_wsi.vsys`. It looks up XCB and GTK 4 at run time through `ignis_host.vsys`, so programs link and start without either library.
+How rendered images leave the Ignis Vulkan backend, written in Vesper on top of `@vesper/ignis-vulkan-device`. It calls the Vulkan loader through `sys/ignis_wsi.vsys`. It looks up XCB and GTK 4 at run time through `sys/ignis_host.vsys`, so programs link and start without either library.
 
 | Module | What it holds |
 | --- | --- |
@@ -14,7 +14,7 @@ How rendered images leave the Ignis Vulkan backend, written in Vesper on top of 
 
 The window, swapchain, sync fd, waiter and DMA-BUF frame are linear values, each released by its consuming function. The device must outlive them.
 
-`ignis_wsi.vsys` is generated from `vk.xml`:
+`sys/ignis_wsi.vsys` is generated from `vk.xml`:
 
 ```
 registry-bin vk.xml wsi.vsys vk.vsys ignis_vk.vsys ignis_wsi.vsys

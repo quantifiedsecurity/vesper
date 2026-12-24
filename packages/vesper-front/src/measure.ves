@@ -1,8 +1,33 @@
-// Reading a function's `decreases` clause back from its source, for the Lean
-// extraction. The parser has already checked the clause's shape and names.
+// Reading `decreases` clauses back from a function's source, for the Lean
+// extraction: the function's own clause, which the parser has checked, and the
+// clauses of its loops, which the lowering drops.
 
+use self::Tokens;
 use self::diag::diags_new;
-use self::kinds::k_lower;
+use self::kinds::{
+    k_and,
+    k_colon_colon,
+    k_comma,
+    k_dot,
+    k_eq_eq,
+    k_ge,
+    k_gt,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_le,
+    k_lower,
+    k_lt,
+    k_minus,
+    k_ne,
+    k_plus,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_star,
+    k_suffixed_int,
+};
 use self::lex::{
     lex_with_limits,
     max_diagnostics,
@@ -71,4 +96,338 @@ pub fn measure_tokens(in source: Slice[u8]) -> ChunkSeq[u64] {
         }
     }
     found
+}
+
+const WHILE_WORD: Str = "while";
+const LOOP_WORD: Str = "loop";
+const FOR_WORD: Str = "for";
+const DECREASES_WORD: Str = "decreases";
+const INVARIANT_WORD: Str = "invariant";
+
+// The loops of the function `source` declares and the measures they write:
+// the number of loops and of measured loops, then per measured loop its
+// position among the loops in source order, its measure, its number of
+// invariant conjuncts and each conjunct. A measure and a conjunct are a token
+// count and `MEASURE_TOKEN_WORDS` per token. A measure outside the shape of a
+// function's is left out, and so is a conjunct that does not compare two such
+// terms. Empty when no loop has a measure.
+pub fn loop_measure_tokens(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let mut diagnostics = diags_new();
+    let tokens = lex_with_limits(
+        in source,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    let code = code_tokens(in tokens);
+    let kinds = code.kinds.as_slice();
+    let starts = code.starts.as_slice();
+    let ends = code.ends.as_slice();
+    // The counts come first and are known last.
+    let mut r#out = ChunkSeq::with_capacity[u64](2);
+    r#out.push(0);
+    r#out.push(0);
+    let mut loops: u64 = 0;
+    let mut count: u64 = 0;
+    for i in 0..kinds.len() {
+        if !is_loop_word(in source, in kinds, in starts, in ends, i) {
+            continue;
+        }
+        let ordinal = loops;
+        loops = loops +% 1;
+        if !spelled(in source, in kinds, in starts, in ends, i, in WHILE_WORD) {
+            continue;
+        }
+        // The header runs to the first `{` outside brackets.
+        let mut depth: u64 = 0;
+        let mut first: u64 = 0;
+        // the token that opens the clause after the measure
+        let mut after: u64 = 0;
+        let mut at = i +% 1;
+        while at < kinds.len() {
+            let kind = kinds.try_get(at).unwrap_or(0);
+            if kind == k_l_brace() && depth == 0 {
+                break;
+            }
+            if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
+                depth = depth +% 1;
+            } else if (kind == k_r_paren() || kind == k_r_bracket() || kind == k_r_brace())
+                && depth > 0
+            {
+                depth = depth -% 1;
+            } else if depth == 0
+                && spelled(in source, in kinds, in starts, in ends, at, in DECREASES_WORD)
+            {
+                first = at +% 1;
+                after = 0;
+            } else if depth == 0
+                && first != 0
+                && after == 0
+                && spelled(in source, in kinds, in starts, in ends, at, in INVARIANT_WORD)
+            {
+                after = at;
+            }
+            at = at +% 1;
+        }
+        if first == 0 {
+            continue;
+        }
+        let end = if after == 0 { at } else { after };
+        if !is_measure(in kinds, first, end) {
+            continue;
+        }
+        count = count +% 1;
+        r#out.push(ordinal);
+        put_tokens(inout r#out, in kinds, in starts, in ends, first, end);
+        put_invariant(inout r#out, in source, in kinds, in starts, in ends, i +% 1, at);
+    }
+    if count == 0 {
+        return ChunkSeq::new[u64]();
+    }
+    let _ = r#out.try_set(0, loops);
+    let _ = r#out.try_set(1, count);
+    r#out
+}
+
+fn put_tokens(
+    inout r#out: ChunkSeq[u64],
+    in kinds: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    first: u64,
+    end: u64,
+) {
+    r#out.push(end -% first);
+    for t in first..end {
+        r#out.push(
+            if kinds.try_get(t).unwrap_or(0) == k_lower() {
+                1
+            } else {
+                0
+            }
+        );
+        r#out.push(starts.try_get(t).unwrap_or(0));
+        r#out.push(ends.try_get(t).unwrap_or(0));
+    }
+}
+
+fn is_comparison(kind: u8) -> bool {
+    kind == k_lt()
+        || kind == k_le()
+        || kind == k_eq_eq()
+        || kind == k_ne()
+        || kind == k_gt()
+        || kind == k_ge()
+}
+
+// The number of invariant conjuncts of the loop header `first..end`, then
+// each conjunct.
+fn put_invariant(
+    inout r#out: ChunkSeq[u64],
+    in source: Slice[u8],
+    in kinds: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    first: u64,
+    end: u64,
+) {
+    let count_at = r#out.len();
+    r#out.push(0);
+    let mut count: u64 = 0;
+    let mut depth: u64 = 0;
+    // the first token of the invariant clause being read, or zero
+    let mut clause: u64 = 0;
+    for at in first..end {
+        let kind = kinds.try_get(at).unwrap_or(0);
+        if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
+            depth = depth +% 1;
+        } else if (kind == k_r_paren() || kind == k_r_bracket() || kind == k_r_brace())
+            && depth > 0
+        {
+            depth = depth -% 1;
+        } else if depth == 0 {
+            let opens = spelled(in source, in kinds, in starts, in ends, at, in INVARIANT_WORD);
+            if opens || spelled(in source, in kinds, in starts, in ends, at, in DECREASES_WORD) {
+                if clause != 0 {
+                    let added = put_clause(inout r#out, in kinds, in starts, in ends, clause, at);
+                    count = count +% added;
+                }
+                clause = if opens { at +% 1 } else { 0 };
+            }
+        }
+    }
+    if clause != 0 {
+        let added = put_clause(inout r#out, in kinds, in starts, in ends, clause, end);
+        count = count +% added;
+    }
+    let _ = r#out.try_set(count_at, count);
+}
+
+// Writes the comparisons that the invariant clause `first..end` joins with
+// `&&` and returns their number. A clause that holds anything else outside
+// parentheses, such as `||` or a quantifier, has none: its parts need not
+// hold where it does.
+fn put_clause(
+    inout r#out: ChunkSeq[u64],
+    in kinds: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    first: u64,
+    end: u64,
+) -> u64 {
+    let mut depth: u64 = 0;
+    let mut previous: u8 = 0;
+    for i in first..end {
+        let kind = kinds.try_get(i).unwrap_or(0);
+        if kind == k_l_paren() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() && depth > 0 {
+            depth = depth -% 1;
+        } else if depth == 0
+            && (!(kind == k_and()
+                || kind == k_lower()
+                || kind == k_int()
+                || kind == k_suffixed_int()
+                || kind == k_plus()
+                || kind == k_minus()
+                || kind == k_star()
+                || is_comparison(kind))
+                || (is_comparison(kind) && is_comparison(previous)))
+        {
+            return 0;
+        }
+        previous = kind;
+    }
+    let mut count: u64 = 0;
+    let mut start = first;
+    depth = 0;
+    for i in first..end {
+        let kind = kinds.try_get(i).unwrap_or(0);
+        if kind == k_l_paren() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() && depth > 0 {
+            depth = depth -% 1;
+        } else if kind == k_and() && depth == 0 {
+            if is_compared(in kinds, start, i) {
+                put_tokens(inout r#out, in kinds, in starts, in ends, start, i);
+                count = count +% 1;
+            }
+            start = i +% 1;
+        }
+    }
+    if is_compared(in kinds, start, end) {
+        put_tokens(inout r#out, in kinds, in starts, in ends, start, end);
+        count = count +% 1;
+    }
+    count
+}
+
+// Whether `first..end` is one comparison of two measure terms.
+fn is_compared(in kinds: Slice[u8], first: u64, end: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut operator: u64 = 0;
+    let mut operators: u64 = 0;
+    for i in first..end {
+        let kind = kinds.try_get(i).unwrap_or(0);
+        if kind == k_l_paren() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() && depth > 0 {
+            depth = depth -% 1;
+        } else if depth == 0 && is_comparison(kind) {
+            operator = i;
+            operators = operators +% 1;
+        }
+    }
+    operators == 1
+        && is_measure(in kinds, first, operator)
+        && is_measure(in kinds, operator +% 1, end)
+}
+
+// The tokens that are not trivia, as parallel columns.
+struct CodeTokens {
+    kinds: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn code_tokens(in tokens: Tokens) -> CodeTokens {
+    let total = tokens.kind.len();
+    let mut code = CodeTokens {
+        kinds: ChunkSeq::with_capacity[u8](total),
+        starts: ChunkSeq::with_capacity[u64](total),
+        ends: ChunkSeq::with_capacity[u64](total),
+    };
+    for token in 0..total {
+        let kind = token_kind(in tokens, token);
+        if !trivia_kind(kind) {
+            code.kinds.push(kind);
+            code.starts.push(w32(in tokens.start, token));
+            code.ends.push(token_end(in tokens, token));
+        }
+    }
+    code
+}
+
+fn spelled(
+    in source: Slice[u8],
+    in kinds: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    i: u64,
+    in word: Str,
+) -> bool {
+    kinds.try_get(i).unwrap_or(0) == k_lower()
+        && source[starts.try_get(i).unwrap_or(0)..ends.try_get(i).unwrap_or(0)]
+            .eq(in word.as_bytes())
+}
+
+// Whether token `i` opens a loop: a loop word that is not a member's name.
+fn is_loop_word(
+    in source: Slice[u8],
+    in kinds: Slice[u8],
+    in starts: Slice[u64],
+    in ends: Slice[u64],
+    i: u64,
+) -> bool {
+    let before = if i == 0 {
+        0
+    } else {
+        kinds.try_get(i -% 1).unwrap_or(0)
+    };
+    before != k_dot()
+        && before != k_colon_colon()
+        && (spelled(in source, in kinds, in starts, in ends, i, in WHILE_WORD)
+            || spelled(in source, in kinds, in starts, in ends, i, in LOOP_WORD)
+            || spelled(in source, in kinds, in starts, in ends, i, in FOR_WORD))
+}
+
+// Whether the tokens `first..end` are names and integers joined by `+`, `-`,
+// `*` and parentheses, with `,` between components.
+fn is_measure(in kinds: Slice[u8], first: u64, end: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut operand = true;
+    for i in first..end {
+        let kind = kinds.try_get(i).unwrap_or(0);
+        if operand {
+            if kind == k_l_paren() {
+                depth = depth +% 1;
+            } else if kind == k_lower() || kind == k_int() || kind == k_suffixed_int() {
+                operand = false;
+            } else {
+                return false;
+            }
+        } else if kind == k_r_paren() && depth > 0 {
+            depth = depth -% 1;
+        } else if kind == k_plus()
+            || kind == k_minus()
+            || kind == k_star()
+            || (kind == k_comma() && depth == 0)
+        {
+            operand = true;
+        } else {
+            return false;
+        }
+    }
+    !operand && depth == 0
 }

@@ -46,6 +46,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{Bounds, Known, World, bounds_new, constructor, field_step, mode_of};
+use @vesper/lanes::map as lanes_map;
 
 // Constants cannot be imported across modules yet (check-data gap 1); these
 // copies equal check-data's.
@@ -826,6 +827,24 @@ fn targets(in program: Program, block: Blk, inout r#out: ChunkSeq[u32]) {
     }
 }
 
+// Where the operands of block `block` end. They start at its `in_start`:
+// `read_program` pushes a block's incoming tokens, parameters, instruction
+// operands and terminator in that order.
+fn operands_end(in program: Program, block: Blk) -> u64 {
+    let start = w(block.term_start);
+    if block.term == TERM_RETURN {
+        inc(start)
+    } else if block.term == TERM_BRANCH {
+        add(start, 2)
+    } else if block.term == TERM_JUMP {
+        add(add(start, 2), program.op(inc(start)))
+    } else if block.term == TERM_MATCH {
+        add(add(start, 2), program.op(start))
+    } else {
+        start
+    }
+}
+
 // ----- evidence ---------------------------------------------------------------
 
 fn e0411(inout diags: Diags, in msg: Str, s0: u64, s1: u64) {
@@ -1396,14 +1415,6 @@ impl State {
     pub fn loan(in self, i: u64) -> Loan {
         self.loans.try_get(i).unwrap_or(Loan { location: 0, pass: TyPass::Inout })
     }
-
-    pub fn copy_from(inout self, in other: State) {
-        self.clear();
-        self.slots.extend(in other.slots.as_slice());
-        self.moved.extend(in other.moved.as_slice());
-        self.values.extend(in other.values.as_slice());
-        self.loans.extend(in other.loans.as_slice());
-    }
 }
 
 // Incoming states of a function's blocks, in one append-only pool.
@@ -1625,6 +1636,232 @@ impl Origins {
     }
 }
 
+// ----- liveness ---------------------------------------------------------------
+
+// The values each block of a function can see: its parameters, and those
+// defined before it that it or a block after it names. Every operand word
+// counts as a value id, whatever its instruction means by it: a count or a
+// place that equals an id only keeps that value longer.
+//
+// Lists by block or by value are one sequence with the start of each list,
+// and one more start at the end.
+pub struct Liveness {
+    // Per value id: its block, or NONE32.
+    home: ChunkSeq[u32],
+    // The blocks other than its own that name each value.
+    use_ids: ChunkSeq[u32],
+    use_blocks: ChunkSeq[u32],
+    use_start: ChunkSeq[u32],
+    uses: ChunkSeq[u32],
+    pred_start: ChunkSeq[u32],
+    preds: ChunkSeq[u32],
+    // Per block: the last value found to be live there, plus one.
+    reached: ChunkSeq[u32],
+    pending: ChunkSeq[u32],
+    // The live values as (value, block) pairs in value order, then by block.
+    live_ids: ChunkSeq[u32],
+    live_blocks: ChunkSeq[u32],
+    seen_start: ChunkSeq[u32],
+    seen: ChunkSeq[u32],
+    successors: ChunkSeq[u32],
+    // Per value: the last `show` whose block sees it.
+    shown_at: ChunkSeq[u32],
+    shows: u32,
+}
+
+fn liveness_new() -> Liveness {
+    Liveness {
+        home: ChunkSeq::new[u32](),
+        use_ids: ChunkSeq::new[u32](),
+        use_blocks: ChunkSeq::new[u32](),
+        use_start: ChunkSeq::new[u32](),
+        uses: ChunkSeq::new[u32](),
+        pred_start: ChunkSeq::new[u32](),
+        preds: ChunkSeq::new[u32](),
+        reached: ChunkSeq::new[u32](),
+        pending: ChunkSeq::new[u32](),
+        live_ids: ChunkSeq::new[u32](),
+        live_blocks: ChunkSeq::new[u32](),
+        seen_start: ChunkSeq::new[u32](),
+        seen: ChunkSeq::new[u32](),
+        successors: ChunkSeq::new[u32](),
+        shown_at: ChunkSeq::new[u32](),
+        shows: 0,
+    }
+}
+
+// Groups `rows` by the parallel `keys`, all below `count`, into `grouped`,
+// each group in the order of its rows. `starts` gets where each group starts.
+fn group_by(
+    in keys: ChunkSeq[u32],
+    in rows: ChunkSeq[u32],
+    count: u64,
+    inout starts: ChunkSeq[u32],
+    inout grouped: ChunkSeq[u32],
+) {
+    starts.clear();
+    starts.resize(add(count, 1), 0);
+    for i in 0..keys.len() {
+        let slot = inc(w(u32_at(in keys, i)));
+        let _ = starts.try_set(slot, inc32(u32_at(in starts, slot)));
+    }
+    let mut total: u32 = 0;
+    for group in 0..inc(count) {
+        total = total +% u32_at(in starts, group);
+        let _ = starts.try_set(group, total);
+    }
+    grouped.clear();
+    grouped.resize(rows.len(), 0);
+    // Fill each group from its start, which moves to the next group's.
+    for i in 0..rows.len() {
+        let group = w(u32_at(in keys, i));
+        let at = u32_at(in starts, group);
+        let _ = grouped.try_set(w(at), u32_at(in rows, i));
+        let _ = starts.try_set(group, inc32(at));
+    }
+    let mut group = count;
+    while group > 0 {
+        let _ = starts.try_set(group, u32_at(in starts, group -% 1));
+        group = group -% 1;
+    }
+    let _ = starts.try_set(0, 0);
+}
+
+impl Liveness {
+    fn define(inout self.{home}, id: u32, block: u64) {
+        let at = w(id);
+        if at >= self.home.len() {
+            self.home.resize(inc(at), NONE32);
+        }
+        let _ = self.home.try_set(at, n32(block));
+    }
+
+    fn build(inout self, in program: Program, func: FnRow) {
+        let first = w(func.block_start);
+        let blocks = w(func.block_count);
+        self.home.clear();
+        self.live_ids.clear();
+        self.live_blocks.clear();
+        for bi in 0..blocks {
+            let block = program.block(add(first, bi));
+            for i in 0..w(block.param_count) {
+                self.define(n32(program.op(add(w(block.param_start), i))), bi);
+            }
+            for i in 0..w(block.inst_count) {
+                self.define(program.inst(add(w(block.inst_start), i)).dest, bi);
+            }
+        }
+        let ids = self.home.len();
+        // The uses outside a value's own block, by value, and the edges by
+        // the block they enter.
+        self.use_ids.clear();
+        self.use_blocks.clear();
+        for bi in 0..blocks {
+            let block = program.block(add(first, bi));
+            for at in w(block.in_start)..operands_end(in program, block) {
+                let id = n32(program.op(at));
+                if w(id) < ids && w(u32_at(in self.home, w(id))) != bi {
+                    self.use_ids.push(id);
+                    self.use_blocks.push(n32(bi));
+                }
+            }
+        }
+        group_by(in self.use_ids, in self.use_blocks, ids, inout self.use_start, inout self.uses);
+        self.use_ids.clear();
+        self.use_blocks.clear();
+        for bi in 0..blocks {
+            targets(in program, program.block(add(first, bi)), inout self.successors);
+            for e in 0..self.successors.len() {
+                let target = u32_at(in self.successors, e);
+                if w(target) < blocks {
+                    self.use_ids.push(target);
+                    self.use_blocks.push(n32(bi));
+                }
+            }
+        }
+        group_by(
+            in self.use_ids,
+            in self.use_blocks,
+            blocks,
+            inout self.pred_start,
+            inout self.preds,
+        );
+        self.shows = 0;
+        self.shown_at.clear();
+        self.shown_at.resize(ids, 0);
+        self.reached.clear();
+        self.reached.resize(blocks, 0);
+        for id in 0..ids {
+            self.spread(n32(id));
+        }
+        // Each block's own parameters arrive on its edges.
+        for bi in 0..blocks {
+            let block = program.block(add(first, bi));
+            for i in 0..w(block.param_count) {
+                self.live_ids.push(n32(program.op(add(w(block.param_start), i))));
+                self.live_blocks.push(n32(bi));
+            }
+        }
+        group_by(
+            in self.live_blocks,
+            in self.live_ids,
+            blocks,
+            inout self.seen_start,
+            inout self.seen,
+        );
+    }
+
+    // Marks what block `target` sees, for `shown`.
+    fn show(inout self.{shows, shown_at, seen_start, seen}, target: u32) {
+        self.shows = inc32(self.shows);
+        let at = w(target);
+        for i in w(u32_at(in self.seen_start, at))..w(u32_at(in self.seen_start, inc(at))) {
+            let _ = self.shown_at.try_set(w(u32_at(in self.seen, i)), self.shows);
+        }
+    }
+
+    fn shown(in self, id: u32) -> bool {
+        u32_at(in self.shown_at, w(id)) == self.shows
+    }
+
+    // The blocks from the uses of `id` back to its own see it.
+    fn spread(
+        inout self.{
+            home,
+            use_start,
+            uses,
+            pred_start,
+            preds,
+            reached,
+            pending,
+            live_ids,
+            live_blocks
+        },
+        id: u32,
+    ) {
+        let at = w(id);
+        let home = u32_at(in self.home, at);
+        self.pending.clear();
+        for i in w(u32_at(in self.use_start, at))..w(u32_at(in self.use_start, inc(at))) {
+            self.pending.push(u32_at(in self.uses, i));
+        }
+        while let Option::Some(block) = self.pending.pop() {
+            if block == home || u32_at(in self.reached, w(block)) == inc32(id) {
+                continue;
+            }
+            let _ = self.reached.try_set(w(block), inc32(id));
+            self.live_ids.push(id);
+            self.live_blocks.push(block);
+            for i in w(u32_at(in self.pred_start, w(block)))..w(u32_at(
+                in self.pred_start,
+                inc(w(block)),
+            )) {
+                self.pending.push(u32_at(in self.preds, i));
+            }
+        }
+    }
+}
+
 // ----- Flow -------------------------------------------------------------------
 
 pub struct Flow {
@@ -1661,6 +1898,7 @@ pub struct Flow {
     // `World::mode` per type index under this function's bounds, or
     // MODE_UNKNOWN. Joins ask it for every slot again.
     modes: ChunkSeq[u8],
+    live: Liveness,
 }
 
 pub fn flow_new() -> Flow {
@@ -1688,6 +1926,7 @@ pub fn flow_new() -> Flow {
         diags: diags_new(),
         message: ChunkSeq::new[u8](),
         modes: ChunkSeq::new[u8](),
+        live: liveness_new(),
     }
 }
 
@@ -3225,6 +3464,53 @@ impl Flow {
         }
     }
 
+    // Whether a state without value `val` answers as one with it once no
+    // block to come names it: it holds no loan and leaves no linear value to
+    // consume.
+    fn spent(
+        inout self.{modes, bounds},
+        in types: Types,
+        in names: Names,
+        in world: World,
+        val: ValS,
+    ) -> bool {
+        val.consumed
+            || (val.loan_pass == NO_LOAN_PASS
+                && (!val.owned
+                    || self.mode(in types, in names, in world, val.ty) != TyMode::Linear))
+    }
+
+    // `edge` becomes what `state` hands block `target`: all of it but the
+    // spent values that `target` and the blocks after it cannot see. Those
+    // would make every later state as long as the function, and a join that
+    // first met them on its second edge would visit its successors again.
+    fn leave(
+        inout self.{bounds, live, modes},
+        in state: State,
+        inout edge: State,
+        in types: Types,
+        in names: Names,
+        in world: World,
+        target: u32,
+    ) {
+        edge.clear();
+        edge.slots.extend(in state.slots.as_slice());
+        edge.moved.extend(in state.moved.as_slice());
+        self.live.show(target);
+        for i in 0.. state.values.len() {
+            let mut val = state.val_at(i);
+            if !self.live.shown(val.id) && self.spent(in types, in names, in world, val) {
+                continue;
+            }
+            let first = val.loan_start;
+            val.loan_start = n32(edge.loans.len());
+            for j in 0..w(val.loan_count) {
+                edge.loans.push(state.loan(add(w(first), j)));
+            }
+            edge.values.push(val);
+        }
+    }
+
     pub fn function(
         inout self,
         inout types: Types,
@@ -3307,6 +3593,7 @@ impl Flow {
             && entry.term != TERM_MATCH;
         if !terminal_entry {
             pool.reset(w(func.block_count));
+            self.live.build(in program, func);
         }
         state.clear();
         for i in 0..w(func.param_count) {
@@ -3390,7 +3677,8 @@ impl Flow {
             for e in 0..self.successors.len() {
                 let target = u32_at(in self.successors, e);
                 let target_block = program.block(add(w(func.block_start), w(target)));
-                edge.copy_from(in state);
+                // A jump has one successor, so its arguments become the
+                // successor's parameters in `state` itself.
                 if block.term == TERM_JUMP {
                     let arg_count = program.op(inc(term_start));
                     for j in 0..arg_count {
@@ -3399,8 +3687,8 @@ impl Flow {
                         }
                         let arg = n32(program.op(add(add(term_start, 2), j)));
                         let param = n32(program.op(add(w(target_block.param_start), j)));
-                        self.consume(inout edge, in types, in names, in world, arg, s0, s1);
-                        edge.put_val(ValS {
+                        self.consume(inout state, in types, in names, in world, arg, s0, s1);
+                        state.put_val(ValS {
                             id: param,
                             ty: param_type(in program, func, param),
                             owned: true,
@@ -3411,6 +3699,7 @@ impl Flow {
                         });
                     }
                 }
+                self.leave(in state, inout edge, in types, in names, in world, target);
                 let had = pool.has(w(target));
                 if had {
                     pool.load(w(target), inout next);
@@ -3698,23 +3987,114 @@ fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (
     (fi, kept)
 }
 
+// Two ranges of functions for each lane, so that a lane whose functions are
+// short takes another range while the others finish.
+const RANGES: u64 = 8;
+// Fewer functions than this make one range: more would not repay each range's
+// copies of the types and names.
+const FEW_FUNCTIONS: u64 = 64;
+
+// The program and the context every lane reads, and how many functions a range
+// holds.
+struct FlowRanges {
+    ctx: Ctx,
+    program: Program,
+    size: u64,
+}
+
+fn flow_range(in ranges: FlowRanges, n: u64) -> Diags {
+    let mut types = ranges.ctx.types.deep_clone_in_heap();
+    let mut names = ranges.ctx.names.deep_clone_in_heap();
+    let mut flow = flow_new();
+    let mut pool = pool_new();
+    let mut state = state_new();
+    let mut edge = state_new();
+    let mut next = state_new();
+    let first = n *% ranges.size;
+    for fi in first..(first +% ranges.size) {
+        if let Option::Some(func) = ranges.program.fns.try_get(fi) {
+            flow.function(
+                inout types,
+                inout names,
+                in ranges.ctx.world,
+                in ranges.program,
+                func,
+                inout pool,
+                inout state,
+                inout edge,
+                inout next,
+            );
+        }
+    }
+    flow.diags
+}
+
+// The diagnostics of each range, in function order.
+fn flow_ranges(in ranges: FlowRanges, count: u64) -> ChunkSeq[Diags] {
+    lanes_map[FlowRanges, Diags](in ranges, count, flow_range)
+}
+
+// `more`'s rows after those of `rows`.
+fn diags_append(inout rows: Diags, in more: Diags) {
+    let text = rows.text.len();
+    let rel = rows.rel.len();
+    rows.text.extend(in more.text.as_slice());
+    for label in more.rel.as_slice() {
+        rows.rel.push(RelRow {
+            a: add(label.a, text),
+            b: add(label.b, text),
+            start: label.start,
+            stop: label.stop,
+        });
+    }
+    for row in more.rows.as_slice() {
+        rows.rows.push(DiagRow {
+            code_a: add(row.code_a, text),
+            msg_a: add(row.msg_a, text),
+            msg_b: add(row.msg_b, text),
+            help_a: add(row.help_a, text),
+            end: add(row.end, text),
+            start: row.start,
+            stop: row.stop,
+            ra: n32(add(w(row.ra), rel)),
+            rn: row.rn,
+        });
+    }
+}
+
 pub fn standalone_ir_check(
     inout reader: Reader,
     in input: Slice[u8],
-    inout ctx: Ctx,
+    sink ctx: Ctx,
 ) -> ChunkSeq[u64] {
-    if stage2_heap_mark() == 0 {
-        return ir_check_task(inout reader, in input, inout ctx);
-    }
     let program = read_program(inout reader, in input, in ctx.names, in ctx.nmap, in ctx.tmap);
     let mut rows = diags_new();
     evidence(in program, inout rows);
+    if stage2_heap_mark() == 0 {
+        let functions = program.fns.len();
+        let count = if functions < FEW_FUNCTIONS { 1 } else { RANGES };
+        let size = if count == 1 {
+            FEW_FUNCTIONS
+        } else {
+            (functions / RANGES) +% 1
+        };
+        let found = flow_ranges(in FlowRanges { ctx, program, size }, count);
+        for more in found.as_slice() {
+            diags_append(inout rows, in more);
+        }
+        return kept_words(in rows);
+    }
     let mut first: u64 = 0;
     while first < program.fns.len() {
         let (end, found) = flow_batch(in ctx, in program, first, in rows);
         rows = found;
         first = end;
     }
+    kept_words(in rows)
+}
+
+// The rows `kept_rows` keeps, as `put_diags` writes them.
+fn kept_words(in rows: Diags) -> ChunkSeq[u64] {
     let kept = kept_rows(in rows);
     let mut r#out = ChunkSeq::new[u64]();
     put_diags(in rows, in kept, inout r#out);

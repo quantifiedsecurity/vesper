@@ -29,6 +29,7 @@ use @vesper/front::lex::{
     max_diagnostics,
     max_source_bytes,
     max_tokens,
+    read_contract_clauses,
     token_end,
     tokens_new,
 };
@@ -338,6 +339,12 @@ const LINE_WIDTH: u64 = 100;
 // The break level of a return type (`-> T`), the weakest, and of an empty
 // separator (`G_EMPTY`), as strong as a cast.
 const RETURN_BREAK_LEVEL: u8 = 1;
+// The break level before a clause that a word opens (`where`, `requires`,
+// `ensures`). It is weaker than every other, and not the level of a match arm's
+// body, so those clauses share a group and all take lines of their own when
+// they do not fit. An `eff` clause keeps the return type's level and stays with
+// the header when it fits there.
+const CLAUSE_BREAK_LEVEL: u8 = 0;
 const EMPTY_BREAK_LEVEL: u8 = 12;
 // A node id that names no node (`concat4` skips it), and the mask of the low
 // 32 bits of a word.
@@ -1239,8 +1246,8 @@ struct Gated {
 
 // Whether a `!` starting at `bang` is the bang of a macro call: it follows
 // a name (`m!(..)`), or after a name with whitespace between, except after
-// the clause word `ensures`, where a spaced `!` is a unary operator
-// (`ensures !done`).
+// a word that an expression follows, such as `ensures` or `while`: there a
+// spaced `!` is a unary operator (`ensures !done`).
 fn macro_bang(
     in src: Slice[u8],
     previous: u8,
@@ -1250,7 +1257,9 @@ fn macro_bang(
 ) -> bool {
     (previous == K_LOWER || previous == K_UPPER)
         && (previous_end == bang
-            || !text_is(in src, previous_start, previous_end, in "ensures".as_bytes()))
+            || !(text_is(in src, previous_start, previous_end, in WORD_ENSURES.as_bytes())
+                || text_is(in src, previous_start, previous_end, in WORD_WHILE.as_bytes())
+                || verifier_clause_word(in src, previous_start, previous_end)))
 }
 
 fn gate_once(in src: Slice[u8], in lim: Limits, inout w: Work) -> Gated eff [Fail[FmtFail]] {
@@ -1311,6 +1320,9 @@ const G_CLAUSE: u8 = 8;
 const CLAUSE_WHERE: Str = "where";
 const CLAUSE_ENSURES: Str = "ensures";
 const CLAUSE_DECREASES: Str = "decreases";
+// The clauses of a signature that only the verifier reads.
+const CLAUSE_REQUIRES: Str = "requires";
+const CLAUSE_TRY_ENSURES: Str = "try_ensures";
 // Only from the sugar layout: a single space that never breaks.
 const G_SPACE: u8 = 6;
 const G_ARM_BODY: u8 = 7;
@@ -1921,11 +1933,16 @@ fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFai
     concat
 }
 
+fn verifier_clause_word(in src: Slice[u8], s: u64, e: u64) -> bool {
+    text_is(in src, s, e, in CLAUSE_REQUIRES.as_bytes())
+        || text_is(in src, s, e, in CLAUSE_TRY_ENSURES.as_bytes())
+}
+
 // `word_used_as_name`: `effect`, `handle`, `copy` or
 // `affine` after `.`, `fn` or `let`, or before an infix operator or `?`,
 // spaces as a name; so do `copy (`, `copy [` and `affine (` except after
 // `@` or `@@` (`fn @copy (u64)`).
-// Whether atom `pos` is the `where`, `ensures` or `decreases` that opens a
+// Whether atom `pos` is the word, such as `where` or `ensures`, that opens a
 // clause of an item's signature.
 fn is_clause_word(in src: Slice[u8], in at: Atoms, pos: u64) -> bool {
     // A field or a parameter named `ensures` has its type after a colon.
@@ -1937,6 +1954,7 @@ fn is_clause_word(in src: Slice[u8], in at: Atoms, pos: u64) -> bool {
     text_is(in src, s, e, in CLAUSE_WHERE.as_bytes())
         || text_is(in src, s, e, in CLAUSE_ENSURES.as_bytes())
         || text_is(in src, s, e, in CLAUSE_DECREASES.as_bytes())
+        || verifier_clause_word(in src, s, e)
 }
 
 fn word_used_as_name(has_prev: bool, prev: u8, c: u8, next: u8) -> bool {
@@ -2230,6 +2248,11 @@ fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
                         w32(in at.start.as_slice(), i),
                         w32(in at.end.as_slice(), i),
                         in SHORT_ITEM_DECREASES.as_bytes(),
+                    )
+                    || verifier_clause_word(
+                        in src,
+                        w32(in at.start.as_slice(), i),
+                        w32(in at.end.as_slice(), i),
                     ))
         {
             return NONE;
@@ -3290,6 +3313,8 @@ fn sequence(
     let mut line_grouped = false;
     // The item's `where` and `ensures` clauses have begun.
     let mut in_clauses = false;
+    // The previous token is the word that opens a clause.
+    let mut previous_clause_word = false;
     let mut previous_ends_operand = false;
     let mut package = false;
     // Inside the head of an `if`, `match`, `for` or `while` at this level,
@@ -3485,6 +3510,9 @@ fn sequence(
             } else {
                 G_SPACE
             }
+        } else if previous_clause_word && (c == K_L_PAREN || c == K_L_BRACKET) {
+            // `ensures (a || b) && c`: an operand, not a call.
+            G_SPACE
         } else if previous_unary || package {
             G_NONE
         } else if items
@@ -3616,7 +3644,12 @@ fn sequence(
                 in_clauses = true;
             }
             let lead = push_leaf(inout d, D_SOFT_SPACE);
-            breaks.push(LayoutBreak { offset: line.len(), level: RETURN_BREAK_LEVEL });
+            let level = if c == K_EFF {
+                RETURN_BREAK_LEVEL
+            } else {
+                CLAUSE_BREAK_LEVEL
+            };
+            breaks.push(LayoutBreak { offset: line.len(), level });
             line.push(wrapping_u32(lead));
         } else if spacing == G_RETURN {
             concat_group(inout line, inout breaks, inout d, inout output);
@@ -3783,6 +3816,7 @@ fn sequence(
             }
         }
         previous_block = is_block;
+        previous_clause_word = spacing == G_CLAUSE;
         decl_head = !is_block && c != K_SEMI && (decl_head || c == K_STRUCT || c == K_ENUM);
         previous_starts_statement = starts_statement;
         previous_lines = is_block && !soft_block && !empty_block;
@@ -4654,7 +4688,7 @@ fn once_tokens(
         // (the gate's, unless a backtick needs the core lexer's error).
         let p = if has_kind(in t, K_BACKTICK) {
             let mut d = diags_new();
-            let ct = lex_with_limits(
+            let mut ct = lex_with_limits(
                 in src,
                 inout d,
                 HARD_SOURCE_BYTES,
@@ -4664,8 +4698,10 @@ fn once_tokens(
             if ct.rejected {
                 fail(E_TOKEN);
             }
+            read_contract_clauses(inout ct);
             parse_tokens(in src, sink ct, sink d, max_diagnostics(), hard_depth())
         } else {
+            read_contract_clauses(inout t);
             parse_tokens(in src, sink t, diags_new(), max_diagnostics(), hard_depth())
         };
         if p.d.code.is_empty() {
@@ -4675,7 +4711,7 @@ fn once_tokens(
         charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     }
     let mut d = diags_new();
-    let st = lex_sugar_with_limits(
+    let mut st = lex_sugar_with_limits(
         in src,
         inout d,
         HARD_SOURCE_BYTES,
@@ -4685,6 +4721,7 @@ fn once_tokens(
     if st.rejected {
         fail(E_TOKEN);
     }
+    read_contract_clauses(inout st);
     let p = parse_surface_tokens(in src, sink st, sink d, max_diagnostics(), hard_depth(), true);
     if !p.d.code.is_empty() {
         if core_error != NONE {
@@ -4940,7 +4977,7 @@ fn once_macro(
     let mut ml = profile_limits(src.len(), ntok, in lim);
     ml.max_work = min64(ml.max_work, w.max -% w.used);
     let mut d = diags_new();
-    let st = lex_sugar_with_limits(
+    let mut st = lex_sugar_with_limits(
         in src,
         inout d,
         HARD_SOURCE_BYTES,
@@ -4950,6 +4987,7 @@ fn once_macro(
     if st.rejected {
         fail(E_TOKEN);
     }
+    read_contract_clauses(inout st);
     let p = parse_macro_surface_tokens(
         in src,
         sink st,

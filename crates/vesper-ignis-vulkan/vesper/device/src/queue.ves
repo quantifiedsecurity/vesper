@@ -5,7 +5,7 @@
 
 use @vesper/ignis-vulkan::shader::BindingKind;
 use @vesper/ignis-vulkan::translate::STAGE_ALL_COMMANDS;
-use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
+use self::cmem::{Block, addr, block_new, c_name, flush, get64, pull, put32, put64, release};
 use self::device::{Device, family_for};
 use self::error::{
     Call,
@@ -44,6 +44,28 @@ use self::layout::{
     WriteDescriptorSet,
 };
 use self::pipeline::{ComputePipeline, descriptor_type};
+use self::sys::ignis_vk::{
+    load_vkCmdPushDescriptorSetKHR,
+    vkBeginCommandBuffer,
+    vkCmdBindPipeline,
+    vkCmdCopyBuffer,
+    vkCmdCopyBufferToImage,
+    vkCmdCopyImageToBuffer,
+    vkCmdDispatch,
+    vkCmdExecuteCommands,
+    vkCmdFillBuffer,
+    vkCmdPipelineBarrier2,
+    vkCmdSetEvent2,
+    vkCmdWaitEvents2,
+    vkCreateSemaphore,
+    vkDestroySemaphore,
+    vkDeviceWaitIdle,
+    vkEndCommandBuffer,
+    vkGetDeviceQueue,
+    vkGetSemaphoreCounterValue,
+    vkQueueSubmit2,
+    vkWaitSemaphores,
+};
 
 const PUSH_COMMAND: Str = "vkCmdPushDescriptorSetKHR";
 
@@ -219,7 +241,7 @@ pub fn queue_of(in d: Device, kind: u32) -> Queue
     let fam = family_for(in d, kind);
     let family = fam.index;
     let mut s = block_new(WORD_BYTES);
-    IgnisVk::vkGetDeviceQueue(d.device, family, 0, s.base);
+    vkGetDeviceQueue(d.device, family, 0, s.base);
     pull(inout s);
     let raw = get64(in s, 0);
     release(in s);
@@ -237,7 +259,7 @@ pub fn timeline_create(in d: Device) -> Timeline
     put32(inout s, kind_at, St::SemaphoreTypeCreateInfo);
     put32(inout s, kind_at + SemaphoreTypeCreateInfo::SemaphoreType, SEMAPHORE_TYPE_TIMELINE);
     flush(in s);
-    let rc = IgnisVk::vkCreateSemaphore(d.device, addr(in s, 0), 0, addr(in s, handle_at));
+    let rc = vkCreateSemaphore(d.device, addr(in s, 0), 0, addr(in s, handle_at));
     pull(inout s);
     let semaphore = get64(in s, handle_at);
     release(in s);
@@ -246,7 +268,7 @@ pub fn timeline_create(in d: Device) -> Timeline
 }
 
 pub fn timeline_destroy(in d: Device, t: Timeline) eff [Ffi[IgnisVk]] {
-    IgnisVk::vkDestroySemaphore(d.device, t.semaphore, 0);
+    vkDestroySemaphore(d.device, t.semaphore, 0);
 }
 
 // What `timeline_completed` found.
@@ -266,7 +288,7 @@ pub fn timeline_completed(in d: Device, t: Timeline) -> Completion eff [Ffi[Igni
         handle Fail[ArithOverflow] in {
             handle Fail[VkError] in {
                 let mut s = block_new(WORD_BYTES);
-                let rc = IgnisVk::vkGetSemaphoreCounterValue(d.device, t.semaphore, s.base);
+                let rc = vkGetSemaphoreCounterValue(d.device, t.semaphore, s.base);
                 pull(inout s);
                 let value = get64(in s, 0);
                 release(in s);
@@ -298,7 +320,7 @@ fn wait_point(in d: Device, point: Point, timeout_ns: u64) -> VkError
     put64(inout s, semaphore_at, point.semaphore);
     put64(inout s, value_at, point.value);
     flush(in s);
-    let rc = IgnisVk::vkWaitSemaphores(d.device, s.base, timeout_ns);
+    let rc = vkWaitSemaphores(d.device, s.base, timeout_ns);
     release(in s);
     check(rc, Call::WaitSemaphores);
     if rc == VK_TIMEOUT {
@@ -331,7 +353,7 @@ pub fn timeline_wait(in d: Device, point: Point, timeout_ns: u64) -> VkError
 }
 
 fn fill_buffer(command: u64, f: Fill) eff [Ffi[IgnisVk]] {
-    IgnisVk::vkCmdFillBuffer(command, f.buffer, f.offset, f.bytes, f.word);
+    vkCmdFillBuffer(command, f.buffer, f.offset, f.bytes, f.word);
 }
 
 fn copy_buffer(command: u64, c: BufferToBuffer)
@@ -341,7 +363,7 @@ fn copy_buffer(command: u64, c: BufferToBuffer)
     put64(inout s, BufferCopy::DstOffset, c.dst_offset);
     put64(inout s, BufferCopy::Size, c.bytes);
     flush(in s);
-    IgnisVk::vkCmdCopyBuffer(command, c.src, c.dst, 1, s.base);
+    vkCmdCopyBuffer(command, c.src, c.dst, 1, s.base);
     release(in s);
 }
 
@@ -358,9 +380,9 @@ fn transfer(command: u64, t: ImageTransfer, to_image: bool)
     put32(inout s, BufferImageCopy::Depth, 1);
     flush(in s);
     if to_image {
-        IgnisVk::vkCmdCopyBufferToImage(command, t.buffer, t.image, t.layout, 1, s.base);
+        vkCmdCopyBufferToImage(command, t.buffer, t.image, t.layout, 1, s.base);
     } else {
-        IgnisVk::vkCmdCopyImageToBuffer(command, t.image, t.layout, t.buffer, 1, s.base);
+        vkCmdCopyImageToBuffer(command, t.image, t.layout, t.buffer, 1, s.base);
     }
     release(in s);
 }
@@ -385,7 +407,7 @@ pub fn dependency_of(command: u64, b: Barrier, flags: u32)
     put64(inout s, barrier_at + MemoryBarrier2::DstStage, b.dst_stage);
     put64(inout s, barrier_at + MemoryBarrier2::DstAccess, b.dst_access);
     flush(in s);
-    IgnisVk::vkCmdPipelineBarrier2(command, s.base);
+    vkCmdPipelineBarrier2(command, s.base);
     release(in s);
 }
 
@@ -454,7 +476,7 @@ fn dependency_block(deps: Deps, in r: Recording) -> Block
 fn dependency(command: u64, deps: Deps, in r: Recording)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let s = dependency_block(deps, in r);
-    IgnisVk::vkCmdPipelineBarrier2(command, s.base);
+    vkCmdPipelineBarrier2(command, s.base);
     release(in s);
 }
 
@@ -468,14 +490,14 @@ pub fn image_barrier(command: u64, dep: ImageDep)
     put64(inout s, DependencyInfo::ImageBarriers, addr(in s, barrier_at));
     put_image_dep(inout s, barrier_at, dep);
     flush(in s);
-    IgnisVk::vkCmdPipelineBarrier2(command, s.base);
+    vkCmdPipelineBarrier2(command, s.base);
     release(in s);
 }
 
 fn set_event(command: u64, e: EventDeps, in r: Recording)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let s = dependency_block(e.deps, in r);
-    IgnisVk::vkCmdSetEvent2(command, e.event, s.base);
+    vkCmdSetEvent2(command, e.event, s.base);
     release(in s);
 }
 
@@ -485,7 +507,7 @@ fn wait_event(command: u64, e: EventDeps, in r: Recording)
     let mut events = block_new(WORD_BYTES);
     put64(inout events, 0, e.event);
     flush(in events);
-    IgnisVk::vkCmdWaitEvents2(command, 1, events.base, s.base);
+    vkCmdWaitEvents2(command, 1, events.base, s.base);
     release(in events);
     release(in s);
 }
@@ -493,9 +515,9 @@ fn wait_event(command: u64, e: EventDeps, in r: Recording)
 // Pushes `bindings[i]` at binding `i` of set 0.
 fn push_descriptors(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding])
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let push = match IgnisVk::load_vkCmdPushDescriptorSetKHR(d.device, in PUSH_COMMAND.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadPushDescriptor, 0),
+    let push = match load_vkCmdPushDescriptorSetKHR(d.device, in c_name(PUSH_COMMAND)) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return fail_with(Kind::Vk, Call::LoadPushDescriptor, 0),
     };
     let infos_at = bindings.len() * WriteDescriptorSet::Bytes;
     let mut s = block_new(infos_at + bindings.len() * DescriptorBufferInfo::Bytes);
@@ -526,25 +548,17 @@ fn push_descriptors(in d: Device, command: u64, g: Dispatch, in bindings: Slice[
         };
     }
     flush(in s);
-    IgnisVk::vkCmdPushDescriptorSetKHR(
-        push,
-        command,
-        BIND_POINT_COMPUTE,
-        g.pipeline.layout,
-        0,
-        narrow_u32(count),
-        s.base,
-    );
+    push.call(command, BIND_POINT_COMPUTE, g.pipeline.layout, 0, narrow_u32(count), s.base);
     release(in s);
 }
 
 fn dispatch(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding])
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    IgnisVk::vkCmdBindPipeline(command, BIND_POINT_COMPUTE, g.pipeline.pipeline);
+    vkCmdBindPipeline(command, BIND_POINT_COMPUTE, g.pipeline.pipeline);
     if g.count > 0 {
         push_descriptors(in d, command, g, in bindings[g.first..g.first + g.count]);
     }
-    IgnisVk::vkCmdDispatch(command, g.groups_x, g.groups_y, g.groups_z);
+    vkCmdDispatch(command, g.groups_x, g.groups_y, g.groups_z);
 }
 
 fn begin_ops(command: u64)
@@ -553,7 +567,7 @@ fn begin_ops(command: u64)
     put32(inout s, 0, St::CommandBufferBeginInfo);
     put32(inout s, CommandBufferBeginInfo::Flags, COMMAND_BUFFER_ONE_TIME);
     flush(in s);
-    let rc = IgnisVk::vkBeginCommandBuffer(command, s.base);
+    let rc = vkBeginCommandBuffer(command, s.base);
     release(in s);
     check(rc, Call::BeginCommandBuffer);
 }
@@ -583,12 +597,12 @@ fn execute(command: u64, secondary: u64)
     let mut s = block_new(WORD_BYTES);
     put64(inout s, 0, secondary);
     flush(in s);
-    IgnisVk::vkCmdExecuteCommands(command, 1, s.base);
+    vkCmdExecuteCommands(command, 1, s.base);
     release(in s);
 }
 
 fn end_ops(command: u64) eff [Ffi[IgnisVk], Fail[VkError]] {
-    check(IgnisVk::vkEndCommandBuffer(command), Call::EndCommandBuffer);
+    check(vkEndCommandBuffer(command), Call::EndCommandBuffer);
 }
 
 fn put_point(inout s: Block, at: u64, p: Point) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
@@ -622,14 +636,14 @@ fn submit_batch(queue: Queue, command: u64, in waits: Slice[Point], in signals: 
         put_point(inout s, waits_at + i * SemaphoreSubmitInfo::Bytes, waits[i]);
     }
     flush(in s);
-    let rc = IgnisVk::vkQueueSubmit2(queue.raw, 1, s.base, 0);
+    let rc = vkQueueSubmit2(queue.raw, 1, s.base, 0);
     release(in s);
     check(rc, Call::QueueSubmit);
 }
 
 // Blocks until every submission on the device has finished.
 pub fn wait_idle(in d: Device) -> VkError eff [Ffi[IgnisVk]] {
-    let rc = IgnisVk::vkDeviceWaitIdle(d.device);
+    let rc = vkDeviceWaitIdle(d.device);
     if rc < 0 {
         VkError { kind: vk_kind(rc), detail: Call::DeviceWaitIdle, code: widen_i64(rc) }
     } else {

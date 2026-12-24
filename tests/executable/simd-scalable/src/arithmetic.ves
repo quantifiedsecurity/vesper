@@ -1,0 +1,60 @@
+// The arithmetic, shifts, selection and reductions of a scalable vector. Each
+// strip stores every lane-wise result in its own region of `n` bytes of `out`,
+// in the order of the store calls, and folds the reductions of the chunk and of
+// one result into the answer.
+use self::kernel::{ABSENT};
+use self::operations::fold;
+
+// The regions of `out`: one for each lane-wise result.
+pub const RESULTS: u64 = 8;
+// What the inactive lanes of the last strip load, which the reductions see.
+pub const TALLY_PASSTHRU: u8 = 200;
+
+fn tally[P: IsaProfile](in data: Slice[u8], inout r#out: Slice[u8], n: u64, operand: u8) -> u64
+    eff [Isa[P]] {
+    let pattern = VVec::splat[P, u8](operand);
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let mask: VMask[P, u8] = P::active_mask[u8](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, TALLY_PASSTHRU);
+        let below = chunk.simd_lt(pattern);
+        let difference = VVec::sub(chunk, pattern);
+        // The shift amount is the length, taken modulo the lane's bits.
+        VVec::store_masked(inout r#out, at, mask, difference);
+        VVec::store_masked(inout r#out, n +% at, mask, VVec::min(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, VVec::max(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, VVec::saturating_add(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 4) +% at, mask, VVec::saturating_sub(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 5) +% at, mask, VVec::shl(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 6) +% at, mask, VVec::shr(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 7) +% at, mask, VVec::select(below, chunk, pattern));
+        total = fold(total, widen_u64(VVec::reduce_add(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_min(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_max(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_and(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_or(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_add(difference)));
+        at = at +% P::lanes[u8](mask);
+    }
+    total
+}
+
+pub fn tally_sve(in data: Slice[u8], inout r#out: Slice[u8], n: u64, operand: u8) -> u64 {
+    if Isa::supported[Sve2]() {
+        tally[Sve2](in data, inout r#out, n, operand)
+    } else {
+        ABSENT
+    }
+}
+
+pub fn tally_rvv(in data: Slice[u8], inout r#out: Slice[u8], n: u64, operand: u8) -> u64 {
+    if Isa::supported[Rvv1]() {
+        tally[Rvv1](in data, inout r#out, n, operand)
+    } else {
+        ABSENT
+    }
+}

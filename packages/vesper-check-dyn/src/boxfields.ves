@@ -1,0 +1,480 @@
+// The native build's form of struct fields whose stored functions perform a
+// handled effect. A call through such a field takes the handlers around the
+// call, as a call of a boxed function object does, so a field
+// `f: fn(A) -> R eff [E]` becomes `f: Box[dyn Fn(A) -> R eff [E]]`, each
+// closure or named function written into it is boxed, and the function
+// object lowering (fnobj.ves) does the rest.
+//
+// The pass is syntactic, so it rewrites only what it can follow by name: a
+// field whose name no other type declares, that is only built, written and
+// called, and only from closure literals and named functions. Anything else
+// leaves the module as written, which the native build refuses.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ArgNode,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    ExprNode,
+    FieldNode,
+    PAT_CONSTRUCTOR,
+    ParamNode,
+    PatNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
+};
+use @vesper/ast::generators::{ADT_ITEM, COPY_AST_MODE, EX_ASSIGN, EX_CLOSURE, EX_STRUCT, PAT_BIND};
+use @vesper/ast::merge::{ITEM_EFFECT, ITEM_FUNCTION};
+use @vesper/check-data::util::{return_vector, take_vector};
+use self::core::{
+    D,
+    adt_at,
+    arg_at,
+    effect_at,
+    effect_decl_at,
+    effects_at,
+    ex,
+    field_at,
+    fn_at,
+    intern_str,
+    item_at,
+    la,
+    list1,
+    ll,
+    mk_list,
+    named,
+    new_ex,
+    new_param,
+    param_at,
+    set_ex,
+    set_field,
+    ty,
+    u32_at,
+    variant_at,
+};
+use self::fnobj::span;
+
+const NONE: u32 = 4294967295;
+// The passing mode of a parameter written with none, or `in`.
+const PASS_IN: u32 = 0;
+// The most parameters a named function written into a field may have.
+const WRAPPER_PARAM_COUNT: u64 = 4;
+
+// A rewritable field: its name, its struct's name, the field and its
+// function type.
+pub copy struct Target {
+    name: u32,
+    owner: u32,
+    field: u32,
+    signature: u32,
+}
+
+// Whether `effects` is a closed row that names an effect the module declares.
+fn handled(in ctx: D, effects: u32, in declared: ChunkSeq[u32]) -> bool {
+    let row = effects_at(in ctx, effects);
+    if row.tail != NONE {
+        return false;
+    }
+    for i in 0..ll(in ctx, row.instances) {
+        let name = effect_at(in ctx, la(in ctx, row.instances, i)).name;
+        if has(in declared, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has(in words: ChunkSeq[u32], word: u32) -> bool {
+    for i in 0..words.len() {
+        if u32_at(in words, i) == word {
+            return true;
+        }
+    }
+    false
+}
+
+fn declared_effects(inout ctx: D) -> ChunkSeq[u32] {
+    let mut names = take_vector[u32](inout ctx.vectors.ids);
+    for i in 0..ctx.ast.m_items.len() {
+        let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
+        if item.kind == ITEM_EFFECT {
+            names.push(effect_decl_at(in ctx, item.node).name);
+        }
+    }
+    names
+}
+
+// The fields to rewrite: of a struct that is not `copy` nor generic, with a
+// function type that performs a declared effect and takes its arguments by
+// value or `in`. None when another field of the module has the same name.
+// `names` receives the name of every field of the module.
+fn targets(
+    in ctx: D,
+    in declared: ChunkSeq[u32],
+    inout names: ChunkSeq[u32],
+) -> Option[ChunkSeq[Target]] {
+    let mut found = ChunkSeq::new[Target]();
+    for i in 0..ctx.ast.m_items.len() {
+        let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
+        if item.kind != ADT_ITEM {
+            continue;
+        }
+        let adt = adt_at(in ctx, item.node);
+        for j in 0..ll(in ctx, adt.variants) {
+            let variant = variant_at(in ctx, la(in ctx, adt.variants, j));
+            for k in 0..ll(in ctx, variant.fields) {
+                let id = la(in ctx, variant.fields, k);
+                let field = field_at(in ctx, id);
+                names.push(field.name);
+                let node = ty(in ctx, field.ty);
+                if !adt.is_enum
+                    && adt.mode != COPY_AST_MODE
+                    && ll(in ctx, adt.generics) == 0
+                    && node.kind == TYPE_FUNCTION
+                    && handled(in ctx, node.c, in declared)
+                    && taken_by_value(in ctx, node.a)
+                {
+                    found.push(Target {
+                        name: field.name,
+                        owner: adt.name,
+                        field: id,
+                        signature: field.ty,
+                    });
+                }
+            }
+        }
+    }
+    for i in 0..found.len() {
+        let name = target_at(in found, i).name;
+        let mut uses: u64 = 0;
+        for j in 0..names.len() {
+            if u32_at(in names, j) == name {
+                uses = uses +% 1;
+            }
+        }
+        if uses != 1 {
+            return Option::None;
+        }
+    }
+    Option::Some(found)
+}
+
+// `params` is a function type's list of (pass, type).
+fn taken_by_value(in ctx: D, params: u32) -> bool {
+    let count = ll(in ctx, params) / 2;
+    if count > WRAPPER_PARAM_COUNT {
+        return false;
+    }
+    for i in 0..count {
+        if la(in ctx, params, i *% 2) != PASS_IN {
+            return false;
+        }
+    }
+    true
+}
+
+// The name of parameter `i` of a wrapper closure.
+fn wrapper_param(i: u64) -> Str {
+    match i {
+        0 => "__a0",
+        1 => "__a1",
+        2 => "__a2",
+        _ => "__a3",
+    }
+}
+
+pub fn target_at(in found: ChunkSeq[Target], i: u64) -> Target {
+    found.try_get(i).unwrap_or(Target { name: NONE, owner: NONE, field: NONE, signature: NONE })
+}
+
+fn target_named(in found: ChunkSeq[Target], name: u32) -> Option[Target] {
+    for i in 0..found.len() {
+        if target_at(in found, i).name == name {
+            return Option::Some(target_at(in found, i));
+        }
+    }
+    Option::None
+}
+
+// The target a field expression names, or none.
+fn target_of(in ctx: D, in found: ChunkSeq[Target], expr: u32) -> Option[Target] {
+    let node = ex(in ctx, expr);
+    if node.kind != EX_FIELD {
+        return Option::None;
+    }
+    target_named(in found, node.b)
+}
+
+// Whether every use of a target's name is a construction, a write or a call:
+// a field read for its value, or taken apart by a pattern, is not followed.
+// Writes into `values` each (value, signature) pair written into a target.
+fn followed(
+    in ctx: D,
+    in found: ChunkSeq[Target],
+    inout used: ChunkSeq[u32],
+    inout written: ChunkSeq[u32],
+    inout values: ChunkSeq[u32],
+) -> bool {
+    let count = ctx.ast.exprs.len();
+    for i in 0..count {
+        let node = ex(in ctx, wrapping_u32(i));
+        if node.kind == EX_CALL && target_of(in ctx, in found, node.a).is_some() {
+            used.push(node.a);
+        } else if node.kind == EX_ASSIGN {
+            if let Option::Some(target) = target_of(in ctx, in found, node.b) {
+                used.push(node.b);
+                values.push(node.c);
+                values.push(target.signature);
+            }
+        } else if node.kind == EX_STRUCT
+            && !built(in ctx, in found, node, inout written, inout values)
+        {
+            return false;
+        }
+    }
+    for i in 0..count {
+        let id = wrapping_u32(i);
+        if target_of(in ctx, in found, id).is_some() && !has(in used, id) {
+            return false;
+        }
+    }
+    for i in 0..ctx.ast.pats.len() {
+        let node = pat(in ctx, i);
+        if node.kind == PAT_CONSTRUCTOR {
+            for j in 0..ll(in ctx, node.b) / 2 {
+                if target_named(in found, la(in ctx, node.b, j *% 2)).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// The values a struct literal writes into targets. A literal of a target's
+// struct writes its field, and no other literal writes its name.
+fn built(
+    in ctx: D,
+    in found: ChunkSeq[Target],
+    node: ExprNode,
+    inout written: ChunkSeq[u32],
+    inout values: ChunkSeq[u32],
+) -> bool {
+    written.clear();
+    for j in 0..ll(in ctx, node.b) / 2 {
+        let name = la(in ctx, node.b, j *% 2);
+        if let Option::Some(target) = target_named(in found, name) {
+            if target.owner != node.a {
+                return false;
+            }
+            written.push(name);
+            values.push(la(in ctx, node.b, j *% 2 +% 1));
+            values.push(target.signature);
+        }
+    }
+    for i in 0..found.len() {
+        let target = target_at(in found, i);
+        if target.owner == node.a && !has(in written, target.name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn pat(in ctx: D, i: u64) -> PatNode {
+    ctx.ast.pats.get_or(
+        idx_from_raw[PatNode](wrapping_u32(i)),
+        PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 },
+    )
+}
+
+// Whether `name` is a function of the module that no parameter or pattern
+// rebinds, takes the types of `params` and can be named where it is written.
+fn named_function(in ctx: D, name: u32) -> bool {
+    for i in 0..ctx.ast.pats.len() {
+        let node = pat(in ctx, i);
+        if node.kind == PAT_BIND && node.a == name {
+            return false;
+        }
+    }
+    for i in 0..ctx.ast.params.len() {
+        if param_at(in ctx, wrapping_u32(i)).name == name {
+            return false;
+        }
+    }
+    for i in 0..ctx.ast.m_items.len() {
+        let item = item_at(in ctx, u32_at(in ctx.ast.m_items, i));
+        if item.kind == ITEM_FUNCTION {
+            let function = fn_at(in ctx, item.node);
+            if function.name == name {
+                return ll(in ctx, function.generics) == 0;
+            }
+        }
+    }
+    false
+}
+
+// `expr` is a named function: it becomes the closure that calls it.
+fn wrap_name(inout ctx: D, expr: u32, signature: u32) {
+    let node = ex(in ctx, expr);
+    let sig = ty(in ctx, signature);
+    let mut params = take_vector[u32](inout ctx.vectors.ids);
+    let mut args = take_vector[u32](inout ctx.vectors.ids);
+    for i in 0..ll(in ctx, sig.a) / 2 {
+        let name = intern_str(inout ctx, wrapper_param(i));
+        let param = new_param(
+            inout ctx,
+            ParamNode {
+                name,
+                pass: 0,
+                projections: 0,
+                projection_passes: 0,
+                ty: la(in ctx, sig.a, i *% 2 +% 1),
+                start: node.start,
+                end: node.end,
+            },
+        );
+        params.push(param);
+        let value = leaf(inout ctx, EX_NAME, name);
+        let arg = ctx.ast.args
+            .alloc(ArgNode { pass: 0, explicit: false, expr: value, projections: 0 })
+            .raw();
+        args.push(arg);
+    }
+    let callee = leaf(inout ctx, EX_NAME, node.a);
+    let arg_list = mk_list(inout ctx, in args);
+    return_vector[u32](inout ctx.vectors.ids, sink args);
+    let start = span(inout ctx);
+    let body = new_ex(
+        inout ctx,
+        ExprNode {
+            kind: EX_CALL,
+            start,
+            end: start +% 1,
+            a: callee,
+            b: 0,
+            c: arg_list,
+            d: NONE,
+            e: NONE,
+        },
+    );
+    let param_list = mk_list(inout ctx, in params);
+    return_vector[u32](inout ctx.vectors.ids, sink params);
+    set_ex(
+        inout ctx,
+        expr,
+        ExprNode {
+            kind: EX_CLOSURE,
+            start: node.start,
+            end: node.end,
+            a: param_list,
+            b: 0,
+            c: sig.b,
+            d: sig.c,
+            e: body,
+        },
+    );
+}
+
+fn leaf(
+    inout ctx.{ast.exprs, next_span, origin_end, origin_start, origins}: D,
+    kind: u8,
+    a: u32,
+) -> u32 {
+    let start = span(inout ctx);
+    new_ex(
+        inout ctx,
+        ExprNode { kind, start, end: start +% 1, a, b: NONE, c: NONE, d: NONE, e: NONE },
+    )
+}
+
+// `expr`, a closure literal, becomes `Box::new(expr)`.
+fn boxed(inout ctx: D, expr: u32) {
+    let node = ex(in ctx, expr);
+    let closure = new_ex(inout ctx, node);
+    let callee = leaf(inout ctx, EX_NAME, ctx.known.box_new);
+    let arg = ctx.ast.args
+        .alloc(ArgNode { pass: 0, explicit: false, expr: closure, projections: 0 })
+        .raw();
+    let args = list1(inout ctx, arg);
+    let start = span(inout ctx);
+    set_ex(
+        inout ctx,
+        expr,
+        ExprNode {
+            kind: EX_CALL,
+            start,
+            end: start +% 1,
+            a: callee,
+            b: 0,
+            c: args,
+            d: NONE,
+            e: NONE,
+        },
+    );
+}
+
+fn box_field_type(inout ctx: D, target: Target) {
+    let function = named(inout ctx, ctx.known.fn_, list1(inout ctx, target.signature));
+    let object = named(inout ctx, ctx.known.dyn_, list1(inout ctx, function));
+    let in_box = named(inout ctx, ctx.known.box_, list1(inout ctx, object));
+    let mut field = field_at(in ctx, target.field);
+    field.ty = in_box;
+    set_field(inout ctx, target.field, field);
+}
+
+// Rewrites the module's handled-effect function fields as boxed function
+// objects. False, leaving the module as it was, when there is none or a use
+// of one cannot be followed.
+pub fn box_effect_fields(inout ctx: D) -> bool {
+    let declared = declared_effects(inout ctx);
+    let mut names = take_vector[u32](inout ctx.vectors.ids);
+    let found = targets(in ctx, in declared, inout names);
+    return_vector[u32](inout ctx.vectors.ids, sink declared);
+    return_vector[u32](inout ctx.vectors.ids, sink names);
+    let Option::Some(found) = found else {
+        return false;
+    };
+    let mut used = take_vector[u32](inout ctx.vectors.ids);
+    let mut written = take_vector[u32](inout ctx.vectors.ids);
+    let mut values = take_vector[u32](inout ctx.vectors.ids);
+    let rewritten = !found.is_empty()
+        && followed(in ctx, in found, inout used, inout written, inout values)
+        && supported(in ctx, in values);
+    if rewritten {
+        rewrite(inout ctx, in found, in values);
+    }
+    return_vector[u32](inout ctx.vectors.ids, sink used);
+    return_vector[u32](inout ctx.vectors.ids, sink written);
+    return_vector[u32](inout ctx.vectors.ids, sink values);
+    rewritten
+}
+
+// Whether each value written into a target is a closure literal or a named
+// function. `values` holds (value, signature) pairs.
+fn supported(in ctx: D, in values: ChunkSeq[u32]) -> bool {
+    for i in 0..values.len() / 2 {
+        let node = ex(in ctx, u32_at(in values, i *% 2));
+        if node.kind != EX_CLOSURE && !(node.kind == EX_NAME && named_function(in ctx, node.a)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rewrite(inout ctx: D, in found: ChunkSeq[Target], in values: ChunkSeq[u32]) {
+    for i in 0..values.len() / 2 {
+        let expr = u32_at(in values, i *% 2);
+        let node = ex(in ctx, expr);
+        ctx.origin_start = node.start;
+        ctx.origin_end = node.end;
+        if node.kind == EX_NAME {
+            wrap_name(inout ctx, expr, u32_at(in values, i *% 2 +% 1));
+        }
+        boxed(inout ctx, expr);
+    }
+    for i in 0..found.len() {
+        box_field_type(inout ctx, target_at(in found, i));
+    }
+}

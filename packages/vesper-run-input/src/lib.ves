@@ -31,12 +31,19 @@ use @vesper/run::{
     AT_FETCH_SUB,
     AT_FETCH_XOR,
     AT_HOLE_BLANK,
+    AT_HOLE_BOX,
+    AT_HOLE_CELL,
     AT_HOLE_FIELD,
+    AT_HOLE_MOVE,
     AT_HOLE_RELEASE,
     AT_HOLE_ROOT,
     AT_HOLE_TAKE,
     AT_HOLE_WRITE,
     AT_LOAD,
+    AT_SHARED_CLONE,
+    AT_SHARED_NEW,
+    AT_SHARED_PTR_EQ,
+    AT_SHARED_REFUSED,
     AT_STORE,
     AT_SWAP,
     ObservedOutput,
@@ -354,9 +361,53 @@ fn hole_code(in names: Names, name: u32) -> u64 {
         AT_HOLE_FIELD
     } else if names.spells(name, in "hole_intrinsic__blank".as_bytes()) {
         AT_HOLE_BLANK
+    } else if names.spells(name, in "hole_intrinsic__cell".as_bytes()) {
+        AT_HOLE_CELL
+    } else if names.spells(name, in "hole_intrinsic__move".as_bytes()) {
+        AT_HOLE_MOVE
+    } else if names.spells(name, in "hole_intrinsic__box".as_bytes()) {
+        AT_HOLE_BOX
     } else {
         0
     }
+}
+
+fn shared_code(in names: Names, name: u32) -> u64 {
+    if names.spells(name, in "Shared::new".as_bytes()) {
+        AT_SHARED_NEW
+    } else if names.spells(name, in "Shared::clone".as_bytes()) {
+        AT_SHARED_CLONE
+    } else if names.spells(name, in "Shared::ptr_eq".as_bytes()) {
+        AT_SHARED_PTR_EQ
+    } else if names.spells(name, in "Shared::strong_count".as_bytes())
+        || names.spells(name, in "Shared::into_raw".as_bytes())
+        || names.spells(name, in "Shared::from_raw".as_bytes())
+    {
+        AT_SHARED_REFUSED
+    } else {
+        0
+    }
+}
+
+// Whether function `f` is one block that starts by calling `f` itself, as each
+// operation of the shared-ownership prelude is. A `Shared` that a program
+// declares has methods that do something else first or never return.
+fn only_calls_itself(in program: Program, f: u64) -> bool {
+    let function = program.function(f);
+    if function.bc != 1 {
+        return false;
+    }
+    let block = program.block(function.b0);
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = program.inst(i);
+        if inst.op == Op::Call {
+            return n32(program.op(inst.a)) == function.name;
+        }
+        if inst.op != Op::Read {
+            return false;
+        }
+    }
+    false
 }
 
 // The atomic prelude's bodies, and the hole operations', stand in for what the
@@ -404,6 +455,8 @@ fn put_atomic_entries(
         let name = program.function(f).name;
         let code = if atomic && atomic_code(in names, name) != 0 {
             atomic_code(in names, name)
+        } else if shared_code(in names, name) != 0 && only_calls_itself(in program, f) {
+            shared_code(in names, name)
         } else {
             hole_code(in names, name)
         };

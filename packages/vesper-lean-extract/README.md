@@ -18,7 +18,19 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    order. Constructor folds and guarded `u64` counters take the structured
    path to keep the pattern or guard on the recursive edge. The measure can
    be in any parameter position and must agree on both edges of a
-   two-function cycle.
+   two-function cycle. A `while` loop with a `decreases` clause becomes one
+   `termination_by` definition at its header, with the loop's body written
+   inside it, when the function declares no effects and does not call
+   itself, the loop neither holds a loop nor sits in one, has no `match` or
+   closure, and each name in the measure is an unsigned integer of at most
+   64 bits that is live where the loop starts. Lean must then prove the
+   loop terminates from its branch conditions and the comparisons in its
+   `invariant`. Every other loop stays in `partial` definitions.
+
+   A loop with such comparisons tests them in the extracted definition and
+   runs a `partial` copy where they fail, so the model computes the same
+   result. Lean proves termination only where the invariant holds; `vesper
+   verify` is what proves the invariant.
 3. **Structured extractor.** Functions the CFG gate refuses are extracted
    from their bodies: over `Id` when they use no effects, and otherwise
    polymorphic in their monad `m`, with effect operations, handlers
@@ -47,6 +59,7 @@ fixed order before they are written (`ty_error`), and the first error wins.
 | `src/tm.ves` | Lean terms as word ranges, for the structured extractor |
 | `src/cfg.ves` | The CFG extractor's gate, definitions and uses, arm bindings, liveness |
 | `src/emit.ves` | The CFG extractor's emitter: blocks, instructions, patterns, terminators |
+| `src/loops.ves` | Which loops extract with a termination proof, and their measures |
 | `src/gen.ves` | The structured extractor and the `$fuel` companions |
 | `src/module.ves` | Definition order, recursive reach, omitted definitions |
 | `src/contract.ves` | Contract propositions |

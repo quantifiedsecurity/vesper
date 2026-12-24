@@ -1,0 +1,287 @@
+// `vesper-fetch`: the network step of registry resolution. It reads the
+// manifest and the lockfile beside it, fetches and verifies what the
+// configured registries serve (@vesper/loom-sync) and writes the catalog
+// that `vesper resolve --catalog` then solves offline.
+use @vesper/loom-sync::{SyncRequest, fetch_sources, sync};
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::not_found;
+use @vesper/tool-kit::{
+    Arguments,
+    EXIT_FAILED,
+    EXIT_OK,
+    argument,
+    argument_count,
+    arguments,
+    atomic_write,
+    io_message,
+    print,
+    read_bounded,
+    read_limited,
+    report_error,
+    same,
+    starts_with_byte,
+};
+
+const HELP: Str = "Usage: vesper fetch [Loom.toml] [-o Loom.catalog.json] [--lockfile Loom.lock] [--state DIR] [--store DIR]\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const OPTION_OUTPUT: Str = "-o";
+const OPTION_LOCKFILE: Str = "--lockfile";
+const OPTION_STATE: Str = "--state";
+const OPTION_STORE: Str = "--store";
+const OPTION_START: u8 = 45;
+const DEFAULT_MANIFEST: Str = "Loom.toml";
+const DEFAULT_LOCKFILE: Str = "Loom.lock";
+const DEFAULT_CATALOG: Str = "Loom.catalog.json";
+const HOME_VARIABLE: Str = "HOME";
+const DEFAULT_STATE: Str = "/.vesper/registry";
+const DEFAULT_STORE: Str = "/.vesper/store";
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const LINE_FEED: u8 = 10;
+// The largest manifest or lockfile read.
+const MAX_INPUT_BYTES: u64 = 16777216;
+
+struct Options {
+    manifest: ChunkSeq[u8],
+    output: ChunkSeq[u8],
+    lockfile: ChunkSeq[u8],
+    state: ChunkSeq[u8],
+    store: ChunkSeq[u8],
+}
+
+copy enum Parsed {
+    ArgsAccepted,
+    HelpAsked,
+    ArgsRefused,
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    copy_of(in value.as_bytes())
+}
+
+fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u8]) -> Parsed {
+    let mut i: u64 = 0;
+    while i < argument_count(in args) {
+        let word = argument(in args, i);
+        i = i +% 1;
+        if same(in word.as_slice(), in HELP_LONG.as_bytes())
+            || same(in word.as_slice(), in HELP_SHORT.as_bytes())
+        {
+            return Parsed::HelpAsked;
+        }
+        let output = same(in word.as_slice(), in OPTION_OUTPUT.as_bytes());
+        let lockfile = same(in word.as_slice(), in OPTION_LOCKFILE.as_bytes());
+        let home = same(in word.as_slice(), in OPTION_STATE.as_bytes());
+        let store = same(in word.as_slice(), in OPTION_STORE.as_bytes());
+        if output || lockfile || home || store {
+            if i >= argument_count(in args) {
+                message.extend(in word.as_slice());
+                message.extend(in " needs a value".as_bytes());
+                return Parsed::ArgsRefused;
+            }
+            let value = argument(in args, i);
+            i = i +% 1;
+            if output {
+                o.output = value;
+            } else if lockfile {
+                o.lockfile = value;
+            } else if home {
+                o.state = value;
+            } else {
+                o.store = value;
+            }
+            continue;
+        }
+        if starts_with_byte(in word.as_slice(), OPTION_START) || !o.manifest.is_empty() {
+            message.extend(in "unexpected argument: ".as_bytes());
+            message.extend(in word.as_slice());
+            return Parsed::ArgsRefused;
+        }
+        o.manifest = word;
+    }
+    Parsed::ArgsAccepted
+}
+
+// The directory of `path`, `.` for a bare file name.
+fn directory_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = path.len();
+    while end > 0 && path.try_get(end -% 1) != Option::Some(SLASH) {
+        end = end -% 1;
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if end == 0 {
+        r#out.push(DOT);
+    } else {
+        r#out.extend(in path[0..end]);
+    }
+    r#out
+}
+
+// `path` beside the manifest, unless the command line gave one.
+fn beside(in directory: Slice[u8], in given: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    if !given.is_empty() {
+        return copy_of(in given);
+    }
+    let mut r#out = copy_of(in directory);
+    if r#out.try_get(r#out.len() -% 1) != Option::Some(SLASH) {
+        r#out.push(SLASH);
+    }
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+// `given`, or `default` under the home directory. Empty with `message` set when
+// neither is there.
+fn under_home(
+    in given: Slice[u8],
+    in default: Str,
+    in option: Str,
+    inout message: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    if !given.is_empty() {
+        return copy_of(in given);
+    }
+    match var_bytes(in HOME_VARIABLE) {
+        Option::Some(found) => {
+            let mut r#out = copy_of(in found.as_slice());
+            r#out.extend(in default.as_bytes());
+            r#out
+        },
+        Option::None => {
+            message.extend(in "HOME is not set; pass ".as_bytes());
+            message.extend(in option.as_bytes());
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+fn execute(in o: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3]
+    ] {
+    let manifest_path = if o.manifest.is_empty() {
+        text(in DEFAULT_MANIFEST)
+    } else {
+        copy_of(in o.manifest.as_slice())
+    };
+    let directory = directory_of(in manifest_path.as_slice());
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_bounded(in manifest_path.as_slice(), MAX_INPUT_BYTES, inout manifest, inout message) {
+        return false;
+    }
+    let lock_path = beside(in directory.as_slice(), in o.lockfile.as_slice(), in DEFAULT_LOCKFILE);
+    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // Without a lockfile nothing is pinned; any other failure to read it stops.
+    match read_limited(in lock_path.as_slice(), MAX_INPUT_BYTES, inout lock) {
+        Option::Some(failure) => {
+            if failure.kind != not_found() || !o.lockfile.is_empty() {
+                io_message(in lock_path.as_slice(), failure, inout message);
+                return false;
+            }
+            lock.clear();
+        },
+        Option::None => {},
+    }
+    let state = under_home(in o.state.as_slice(), in DEFAULT_STATE, in OPTION_STATE, inout message);
+    if state.is_empty() {
+        return false;
+    }
+    let store = under_home(in o.store.as_slice(), in DEFAULT_STORE, in OPTION_STORE, inout message);
+    if store.is_empty() {
+        return false;
+    }
+    let output = beside(in directory.as_slice(), in o.output.as_slice(), in DEFAULT_CATALOG);
+    let request = SyncRequest { directory, manifest, lock, home: state };
+    let synced = match sync(in request) {
+        Result::Ok(synced) => synced,
+        Result::Err(failure) => {
+            message.extend(in failure.as_slice());
+            return false;
+        },
+    };
+    if !atomic_write(in output.as_slice(), in synced.catalog.as_slice(), inout message) {
+        return false;
+    }
+    if !report(in "wrote ", in output.as_slice()) {
+        return false;
+    }
+    // The catalog is written first, so that a source that cannot be had does
+    // not stop `vesper resolve` from choosing another release.
+    let added = match fetch_sources(
+        in synced.archives.as_slice(),
+        in synced.roots,
+        in store.as_slice(),
+    ) {
+        Result::Ok(added) => added,
+        Result::Err(failure) => {
+            message.extend(in failure.as_slice());
+            return false;
+        },
+    };
+    for i in 0..added.len() {
+        if let Option::Some(directory) = added.try_get(i) {
+            if !report(in "unpacked ", in directory.as_slice()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn report(in what: Str, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut line = text(in what);
+    line.extend(in path);
+    line.push(LINE_FEED);
+    print(in line.as_slice())
+}
+
+pub fn main() -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3]
+    ] {
+    let args = arguments();
+    let mut o = Options {
+        manifest: ChunkSeq::new[u8](),
+        output: ChunkSeq::new[u8](),
+        lockfile: ChunkSeq::new[u8](),
+        state: ChunkSeq::new[u8](),
+        store: ChunkSeq::new[u8](),
+    };
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match parse_options(in args, inout o, inout message) {
+        Parsed::HelpAsked => {
+            return if print(in HELP.as_bytes()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            };
+        },
+        Parsed::ArgsRefused => {},
+        Parsed::ArgsAccepted => {
+            if execute(in o, inout message) {
+                return EXIT_OK;
+            }
+        },
+    }
+    report_error(in message.as_slice());
+    EXIT_FAILED
+}

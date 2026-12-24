@@ -1,0 +1,683 @@
+// From a manifest to the catalog `vesper resolve` reads. The indexes of
+// every package the manifest can reach are fetched first, so that the signed
+// metadata and the log read afterwards are at least as new as the records
+// they have to vouch for.
+use self::manifest::{
+    Manifest,
+    Pinned,
+    RegistryConfig,
+    Wanted,
+    pinned_releases,
+    read_manifest,
+    routes,
+};
+use @vesper/loom-calculus::lock_json::solution_from_json;
+use @vesper/loom-fetch::{Roots, no_roots, system_roots};
+use @vesper/loom-registry::{
+    IndexFault,
+    KEYS_TARGET,
+    Record,
+    RecordError,
+    Registry,
+    RegistryKeys,
+    Release,
+    RouteFault,
+    VOUCH_SUFFIX,
+    Vouches,
+    add_releases,
+    catalog_json,
+    countersigned,
+    latest,
+    parse_keys,
+    parse_record,
+    parse_vouches,
+    release_of,
+    route,
+    same_bytes,
+    vouched,
+};
+use @vesper/loom-tlog::{Checkpoint, Policy};
+use @vesper/manifest-core::parse_manifest;
+use self::remote::{
+    ACCEPTED,
+    LogSite,
+    current_checkpoint,
+    get,
+    log_policy,
+    logged,
+    make_directories,
+    needs_roots,
+    pinned_root,
+    read_or_empty,
+    signed_target,
+    tlog_message,
+};
+use self::sources::Archive;
+use self::text::{about, about_bytes, copy_of, join, join_text, put, text_of, unhex};
+
+// The most packages one resolution may reach, local ones included.
+const MAX_PACKAGES: u64 = 512;
+// The bytes of the SHA-256 digest a registry pins its first root with.
+const PIN_BYTES: u64 = 32;
+const LINE_FEED: u8 = 10;
+const OPEN_BRACKET: u8 = 91;
+const COMMA: u8 = 44;
+// The `]}` that ends a catalog.
+const CATALOG_END_BYTES: u64 = 2;
+
+const MANIFEST_FILE: Str = "Loom.toml";
+const INDEX_DIRECTORY: Str = "index";
+const INDEX_FILE: Str = "records.ndjson";
+const CACHE_DIRECTORY: Str = "cache";
+
+pub struct SyncRequest {
+    // The directory of the root manifest.
+    pub directory: ChunkSeq[u8],
+    // The root manifest's source.
+    pub manifest: ChunkSeq[u8],
+    // The current lockfile; empty when there is none.
+    pub lock: ChunkSeq[u8],
+    // Where trusted metadata, log heads and the download cache are kept.
+    pub home: ChunkSeq[u8],
+}
+
+// A package a registry serves: its records are `records[first..end]`.
+struct Served {
+    name: ChunkSeq[u8],
+    registry: u64,
+    first: u64,
+    end: u64,
+}
+
+// What was verified about one registry before its records are.
+struct Trusted {
+    registry: u64,
+    keys: RegistryKeys,
+    root: ChunkSeq[u8],
+    checkpoint: Checkpoint,
+    site: LogSite,
+    home: ChunkSeq[u8],
+}
+
+struct Local {
+    name: ChunkSeq[u8],
+    json: ChunkSeq[u8],
+}
+
+// A dependency still to be fetched; only one a manifest names must exist.
+struct Pending {
+    name: ChunkSeq[u8],
+    registry: ChunkSeq[u8],
+    required: bool,
+}
+
+fn parse(in source: Slice[u8], in path: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut errors: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !parse_manifest(in source, inout json, inout errors) {
+        return Result::Err(about_bytes(in path, in errors.as_slice()));
+    }
+    Result::Ok(json)
+}
+
+fn queue(inout pending: ChunkSeq[Pending], in wanted: Slice[Wanted]) {
+    for i in 0..wanted.len() {
+        if let Option::Some(dep) = wanted.try_get(i) {
+            pending.push(
+                Pending {
+                    name: copy_of(in dep.name.as_slice()),
+                    registry: copy_of(in dep.registry.as_slice()),
+                    required: true,
+                },
+            );
+        }
+    }
+}
+
+fn holds(in list: Slice[ChunkSeq[u8]], in item: Slice[u8]) -> bool {
+    for i in 0..list.len() {
+        if let Option::Some(other) = list.try_get(i) {
+            if same_bytes(in other.as_slice(), in item) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn joined(in base: Slice[u8], in paths: Slice[ChunkSeq[u8]], inout r#out: ChunkSeq[ChunkSeq[u8]]) {
+    for i in 0..paths.len() {
+        if let Option::Some(path) = paths.try_get(i) {
+            r#out.push(join(in base, in path.as_slice()));
+        }
+    }
+}
+
+// The path dependencies of the root and of each other, and what they take
+// from registries.
+fn read_locals(
+    in directory: Slice[u8],
+    in paths: Slice[ChunkSeq[u8]],
+    inout locals: ChunkSeq[Local],
+    inout pending: ChunkSeq[Pending],
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut directories: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    joined(in directory, in paths, inout directories);
+    let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut at: u64 = 0;
+    while at < directories.len() {
+        if at >= MAX_PACKAGES {
+            return Result::Err(about(in directory, in "too many path dependencies"));
+        }
+        let here = match directories.try_get(at) {
+            Option::Some(path) => copy_of(in path.as_slice()),
+            Option::None => ChunkSeq::new[u8](),
+        };
+        at = at +% 1;
+        let file = join_text(in here.as_slice(), in MANIFEST_FILE);
+        let source = read_or_empty(in file.as_slice())?;
+        if source.is_empty() {
+            return Result::Err(about(in file.as_slice(), in "no manifest here"));
+        }
+        let json = parse(in source.as_slice(), in file.as_slice())?;
+        let manifest = read_manifest(in json.as_slice())?;
+        if holds(in names.as_slice(), in manifest.name.as_slice()) {
+            continue;
+        }
+        names.push(copy_of(in manifest.name.as_slice()));
+        queue(inout pending, in manifest.wanted.as_slice());
+        joined(in here.as_slice(), in manifest.paths.as_slice(), inout directories);
+        locals.push(Local { name: copy_of(in manifest.name.as_slice()), json });
+    }
+    Result::Ok(true)
+}
+
+fn route_message(fault: RouteFault) -> Str {
+    match fault {
+        RouteFault::BadName => "is not a package name",
+        RouteFault::ScopeListedTwice => "has a scope two registries list",
+        RouteFault::UnknownRegistry => "names a registry that is not configured",
+        RouteFault::ScopeNotServed => "names a registry that does not serve its scope",
+        RouteFault::NoDefault =>
+            "has no registry: its scope is listed by none and none is the default",
+    }
+}
+
+fn config(in manifest: Manifest, at: u64) -> Result[RegistryConfig, ChunkSeq[u8]] {
+    match manifest.registries.try_get(at) {
+        Option::Some(found) => {
+            let mut scopes: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+            for i in 0..found.scopes.len() {
+                if let Option::Some(scope) = found.scopes.try_get(i) {
+                    scopes.push(copy_of(in scope.as_slice()));
+                }
+            }
+            Result::Ok(
+                RegistryConfig {
+                    name: copy_of(in found.name.as_slice()),
+                    scopes,
+                    index_url: copy_of(in found.index_url.as_slice()),
+                    tlog_url: copy_of(in found.tlog_url.as_slice()),
+                    cas_url: copy_of(in found.cas_url.as_slice()),
+                    root_sha256: copy_of(in found.root_sha256.as_slice()),
+                },
+            )
+        },
+        Option::None => Result::Err(text_of(in "no such registry")),
+    }
+}
+
+fn index_url(in registry: RegistryConfig, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let tree = join_text(in registry.index_url.as_slice(), in INDEX_DIRECTORY);
+    let package = join(in tree.as_slice(), in name);
+    join_text(in package.as_slice(), in INDEX_FILE)
+}
+
+fn roots_for(in manifest: Manifest) -> Result[Roots, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut secure = false;
+    for i in 0..manifest.registries.len() {
+        if let Option::Some(registry) = manifest.registries.try_get(i) {
+            secure = secure
+                || needs_roots(in registry.index_url.as_slice())
+                || needs_roots(in registry.tlog_url.as_slice());
+        }
+    }
+    if !secure {
+        return Result::Ok(no_roots());
+    }
+    match system_roots() {
+        Result::Ok(roots) => Result::Ok(roots),
+        Result::Err(error) => Result::Err(copy_of(in error.message.as_slice())),
+    }
+}
+
+fn record_message(in url: Slice[u8], in error: RecordError) -> ChunkSeq[u8] {
+    let mut r#out = about(in url, in "a record is not well formed");
+    if !error.member.is_empty() {
+        put(inout r#out, " in `");
+        r#out.extend(in error.member.as_slice());
+        put(inout r#out, "`");
+    }
+    r#out
+}
+
+// Appends the records of one index, each of which must name `name`.
+fn add_records(
+    inout records: ChunkSeq[Record],
+    inout pending: ChunkSeq[Pending],
+    in name: Slice[u8],
+    in url: Slice[u8],
+    in body: Slice[u8],
+) -> Result[bool, ChunkSeq[u8]] {
+    let mut start: u64 = 0;
+    while start < body.len() {
+        let mut end = start;
+        while end < body.len() && body.try_get(end) != Option::Some(LINE_FEED) {
+            end = end +% 1;
+        }
+        let record = match parse_record(in body[start..end]) {
+            Result::Ok(record) => record,
+            Result::Err(error) => return Result::Err(record_message(in url, in error)),
+        };
+        if !same_bytes(in record.name.as_slice(), in name) {
+            return Result::Err(about(in url, in "a record names another package"));
+        }
+        for i in 0..record.deps.len() {
+            if let Option::Some(dep) = record.deps.try_get(i) {
+                pending.push(
+                    Pending {
+                        name: copy_of(in dep.name.as_slice()),
+                        registry: ChunkSeq::new[u8](),
+                        required: false,
+                    },
+                );
+            }
+        }
+        records.push(sink record);
+        start = end +% 1;
+    }
+    Result::Ok(true)
+}
+
+// Fetches the index of every package that can be reached from the queue.
+fn fetch_indexes(
+    in manifest: Manifest,
+    in locals: Slice[Local],
+    in roots: Roots,
+    in cache: Slice[u8],
+    inout pending: ChunkSeq[Pending],
+    inout records: ChunkSeq[Record],
+    inout served: ChunkSeq[Served],
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let table = routes(in manifest.registries.as_slice());
+    let mut seen: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..locals.len() {
+        if let Option::Some(local) = locals.try_get(i) {
+            seen.push(copy_of(in local.name.as_slice()));
+        }
+    }
+    seen.push(copy_of(in manifest.name.as_slice()));
+    let mut at: u64 = 0;
+    while at < pending.len() {
+        let next = match pending.try_get(at) {
+            Option::Some(entry) => Pending {
+                name: copy_of(in entry.name.as_slice()),
+                registry: copy_of(in entry.registry.as_slice()),
+                required: entry.required,
+            },
+            Option::None => return Result::Err(text_of(in "the queue ended early")),
+        };
+        at = at +% 1;
+        if holds(in seen.as_slice(), in next.name.as_slice()) {
+            continue;
+        }
+        if seen.len() >= MAX_PACKAGES {
+            return Result::Err(about(in next.name.as_slice(), in "too many packages"));
+        }
+        let registry = match route(
+            in table.as_slice(),
+            in next.name.as_slice(),
+            in next.registry.as_slice(),
+        ) {
+            Result::Ok(registry) => registry,
+            Result::Err(fault) =>
+                return Result::Err(
+                    about(in next.name.as_slice(), in route_message(fault)),
+                ),
+        };
+        let found = config(in manifest, registry)?;
+        let url = index_url(in found, in next.name.as_slice());
+        let body = match get(in url.as_slice(), in roots, in cache)? {
+            Option::Some(body) => body,
+            Option::None => {
+                if next.required {
+                    return Result::Err(
+                        about(in next.name.as_slice(), in "the registry has no such package"),
+                    );
+                }
+                continue;
+            },
+        };
+        seen.push(copy_of(in next.name.as_slice()));
+        let first = records.len();
+        let _ = add_records(
+            inout records,
+            inout pending,
+            in next.name.as_slice(),
+            in url.as_slice(),
+            in body.as_slice(),
+        )?;
+        served.push(
+            Served { name: copy_of(in next.name.as_slice()), registry, first, end: records.len() },
+        );
+    }
+    Result::Ok(true)
+}
+
+// The keys and the log head of the registry at position `registry`.
+fn trust(
+    in manifest: Manifest,
+    registry: u64,
+    in roots: Roots,
+    in state: Slice[u8],
+    in cache: Slice[u8],
+) -> Result[Trusted, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    let found = config(in manifest, registry)?;
+    let pin = found.root_sha256.as_slice();
+    // The digest also names the registry's directory under `state`.
+    let spelled = match unhex(in pin) {
+        Option::Some(bytes) => bytes.len() == PIN_BYTES,
+        Option::None => false,
+    };
+    if !spelled {
+        return Result::Err(
+            about(in found.name.as_slice(), in "tuf_root_sha256 is not a SHA-256 digest"),
+        );
+    }
+    let directory = join(in state, in pin);
+    let _ = make_directories(in directory.as_slice())?;
+    let index = found.index_url.as_slice();
+    let root = pinned_root(in index, in pin, in roots, in cache)?;
+    let signed = signed_target(
+        in index,
+        in root.as_slice(),
+        in KEYS_TARGET.as_bytes(),
+        in roots,
+        in directory.as_slice(),
+    )?;
+    let keys = match parse_keys(in signed.bytes.as_slice()) {
+        Result::Ok(keys) => keys,
+        Result::Err(_) =>
+            return Result::Err(
+                about(in index, in "the registry keys are not well formed"),
+            ),
+    };
+    let mut policies: ChunkSeq[Policy] = ChunkSeq::new[Policy]();
+    let unusable = log_policy(in keys, inout policies);
+    if unusable != ACCEPTED {
+        return Result::Err(about(in index, in tlog_message(unusable)));
+    }
+    let Option::Some(policy) = policies.pop() else {
+        return Result::Err(about(in index, in "no log policy"));
+    };
+    let site = LogSite {
+        url: copy_of(in found.tlog_url.as_slice()),
+        roots: Roots { pem: copy_of(in roots.pem.as_slice()) },
+        cache: copy_of(in cache),
+    };
+    let mut heads: ChunkSeq[Checkpoint] = ChunkSeq::new[Checkpoint]();
+    let _ = current_checkpoint(in site, in policy, in directory.as_slice(), inout heads)?;
+    let Option::Some(checkpoint) = heads.pop() else {
+        return Result::Err(about(in index, in "no checkpoint"));
+    };
+    Result::Ok(Trusted { registry, keys, root, checkpoint, site, home: directory })
+}
+
+fn trusted_at(in trusted: Slice[Trusted], registry: u64) -> Option[u64] {
+    for i in 0..trusted.len() {
+        if let Option::Some(entry) = trusted.try_get(i) {
+            if entry.registry == registry {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// A package's signed digests and the snapshot version that vouched for them.
+struct Vouched {
+    vouches: Vouches,
+    snapshot: u64,
+}
+
+fn vouches_for(
+    in manifest: Manifest,
+    in package: Served,
+    in trusted: Trusted,
+    in roots: Roots,
+) -> Result[Vouched, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    let found = config(in manifest, package.registry)?;
+    let mut target = copy_of(in package.name.as_slice());
+    put(inout target, VOUCH_SUFFIX);
+    let signed = signed_target(
+        in found.index_url.as_slice(),
+        in trusted.root.as_slice(),
+        in target.as_slice(),
+        in roots,
+        in trusted.home.as_slice(),
+    )?;
+    match parse_vouches(in signed.bytes.as_slice()) {
+        Result::Ok(vouches) => Result::Ok(Vouched { vouches, snapshot: signed.snapshot }),
+        Result::Err(_) => Result::Err(
+            about(in target.as_slice(), in "the version digests are not well formed"),
+        ),
+    }
+}
+
+// `name version: detail`.
+fn release_failure(in record: Record, in detail: Str) -> ChunkSeq[u8] {
+    let mut subject = copy_of(in record.name.as_slice());
+    put(inout subject, " ");
+    subject.extend(in record.vers.as_slice());
+    about(in subject.as_slice(), in detail)
+}
+
+// Refuses a record the registry did not sign or did not log.
+fn check_record(
+    in record: Record,
+    in trusted: Trusted,
+    in vouches: Vouches,
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    if !countersigned(in record, in trusted.keys.countersig_key.as_slice()) {
+        return Result::Err(
+            release_failure(in record, in "the registry countersignature does not verify"),
+        );
+    }
+    if !logged(
+        in trusted.site,
+        in trusted.checkpoint,
+        record.tlog_seq,
+        in record.leaf.as_slice(),
+    )? {
+        return Result::Err(
+            release_failure(in record, in "the record is not in the transparency log"),
+        );
+    }
+    // A tombstone removes the version from the signed digests.
+    if !record.tombstone && !vouched(in vouches, in record) {
+        return Result::Err(
+            release_failure(in record, in "the digests are not those the registry signed"),
+        );
+    }
+    Result::Ok(true)
+}
+
+fn is_pinned(in pins: Slice[Pinned], in record: Record) -> bool {
+    for i in 0..pins.len() {
+        if let Option::Some(pin) = pins.try_get(i) {
+            if same_bytes(in pin.name.as_slice(), in record.name.as_slice())
+                && same_bytes(in pin.version.as_slice(), in record.vers.as_slice())
+                && same_bytes(in pin.source_id.as_slice(), in record.source_id.as_slice())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn archive_of(in record: Record, in cas_url: Slice[u8]) -> Archive {
+    let mut subject = copy_of(in record.name.as_slice());
+    put(inout subject, " ");
+    subject.extend(in record.vers.as_slice());
+    Archive {
+        subject,
+        cas_url: copy_of(in cas_url),
+        source_id: copy_of(in record.source_id.as_slice()),
+    }
+}
+
+fn pins_of(in lock: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
+    if lock.is_empty() {
+        return Result::Ok(ChunkSeq::new[Pinned]());
+    }
+    let (ok, json) = solution_from_json(in lock);
+    if !ok {
+        return Result::Err(about_bytes(in "Loom.lock".as_bytes(), in json.as_slice()));
+    }
+    pinned_releases(in json.as_slice())
+}
+
+fn add_locals(inout catalog: ChunkSeq[u8], in locals: Slice[Local]) {
+    let end = catalog.len() -% CATALOG_END_BYTES;
+    catalog.truncate(end);
+    for i in 0..locals.len() {
+        if let Option::Some(local) = locals.try_get(i) {
+            if catalog.try_get(catalog.len() -% 1) != Option::Some(OPEN_BRACKET) {
+                catalog.push(COMMA);
+            }
+            catalog.extend(in local.json.as_slice());
+        }
+    }
+    put(inout catalog, "]}");
+}
+
+// What a sync found: the catalog, and the source archives of the releases the
+// lockfile holds, which `fetch_sources` downloads with the same roots.
+pub struct Synced {
+    pub catalog: ChunkSeq[u8],
+    pub archives: ChunkSeq[Archive],
+    pub roots: Roots,
+}
+
+// The catalog of a manifest: its local packages and every release its
+// registry dependencies can reach, each verified, with a `releases` row that
+// states what was verified.
+pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    let json = parse(in request.manifest.as_slice(), in MANIFEST_FILE.as_bytes())?;
+    let manifest = read_manifest(in json.as_slice())?;
+    let pins = pins_of(in request.lock.as_slice())?;
+    let cache = join_text(in request.home.as_slice(), in CACHE_DIRECTORY);
+    let _ = make_directories(in cache.as_slice())?;
+    let roots = roots_for(in manifest)?;
+
+    let mut locals: ChunkSeq[Local] = ChunkSeq::new[Local]();
+    let mut pending: ChunkSeq[Pending] = ChunkSeq::new[Pending]();
+    queue(inout pending, in manifest.wanted.as_slice());
+    let _ = read_locals(
+        in request.directory.as_slice(),
+        in manifest.paths.as_slice(),
+        inout locals,
+        inout pending,
+    )?;
+    let mut records: ChunkSeq[Record] = ChunkSeq::new[Record]();
+    let mut served: ChunkSeq[Served] = ChunkSeq::new[Served]();
+    let _ = fetch_indexes(
+        in manifest,
+        in locals.as_slice(),
+        in roots,
+        in cache.as_slice(),
+        inout pending,
+        inout records,
+        inout served,
+    )?;
+
+    let mut trusted: ChunkSeq[Trusted] = ChunkSeq::new[Trusted]();
+    for i in 0..served.len() {
+        if let Option::Some(package) = served.try_get(i) {
+            if trusted_at(in trusted.as_slice(), package.registry) == Option::None {
+                let registry = package.registry;
+                trusted.push(
+                    trust(
+                        in manifest,
+                        registry,
+                        in roots,
+                        in request.home.as_slice(),
+                        in cache.as_slice(),
+                    )?,
+                );
+            }
+        }
+    }
+
+    let chosen = match latest(in records.as_slice()) {
+        Result::Ok(chosen) => chosen,
+        Result::Err(IndexFault::Rewritten) =>
+            return Result::Err(
+                text_of(in "an index changes a published record"),
+            ),
+        Result::Err(IndexFault::SharedPosition) =>
+            return Result::Err(
+                text_of(in "two records claim one place in the log"),
+            ),
+    };
+    let mut locked: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut releases: ChunkSeq[Release] = ChunkSeq::new[Release]();
+    let mut archives: ChunkSeq[Archive] = ChunkSeq::new[Archive]();
+    for i in 0..served.len() {
+        if let Option::Some(package) = served.try_get(i) {
+            let held = match trusted_at(in trusted.as_slice(), package.registry) {
+                Option::Some(held) => held,
+                Option::None => trusted.len(),
+            };
+            if let Option::Some(registry) = trusted.try_get(held) {
+                let found = config(in manifest, package.registry)?;
+                let signed = vouches_for(in manifest, in package, in registry, in roots)?;
+                for c in 0..chosen.len() {
+                    let at = chosen.try_get(c).unwrap_or(records.len());
+                    if at < package.first || at >= package.end {
+                        continue;
+                    }
+                    if let Option::Some(record) = records.try_get(at) {
+                        let _ = check_record(in record, in registry, in signed.vouches)?;
+                        let pinned = is_pinned(in pins.as_slice(), in record);
+                        if pinned {
+                            locked.push(at);
+                        }
+                        if pinned && !record.tombstone {
+                            archives.push(archive_of(in record, in found.cas_url.as_slice()));
+                        }
+                        if !record.tombstone && (!record.yanked || pinned) {
+                            releases.push(
+                                release_of(
+                                    in record,
+                                    in found.index_url.as_slice(),
+                                    signed.snapshot,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut catalog = match catalog_json(in records.as_slice(), in locked.as_slice()) {
+        Result::Ok(catalog) => catalog,
+        Result::Err(_) => return Result::Err(text_of(in "an index changes a published record")),
+    };
+    add_locals(inout catalog, in locals.as_slice());
+    add_releases(inout catalog, in releases.as_slice());
+    Result::Ok(Synced { catalog, archives, roots })
+}

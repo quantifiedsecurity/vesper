@@ -1,8 +1,20 @@
 // @vesper/simd-host: the host side of @vesper/simd. This module is manuscript
 // §14.3's scalable vectors, AArch64 SVE and RISC-V Vector 1.0, on a running
-// CPU: it maps the machine code of src/scalable_code.ves and calls it on a
-// program's own buffers. `loaded` runs the Baseline128 scanner the same way.
+// CPU: it maps the machine code of `@vesper/simd-code` and calls it
+// on a program's own buffers. `loaded` runs the Baseline128 scanner the same
+// way.
 use self::exec::{base_of, map_code, unmap};
+use @vesper/simd-code::{
+    AT_HWCAP,
+    AT_HWCAP2,
+    HWCAP2_SVE2,
+    HWCAP_RVV,
+    HWCAP_SVE,
+    INSTRUCTION_BYTES,
+    Layout,
+    rvv_code,
+    sve_code,
+};
 use @vesper/simd::vector::MAX_LANES;
 use @vesper/simd::vvec::{
     BIN_ADD,
@@ -16,7 +28,16 @@ use @vesper/simd::vvec::{
     mask_zip,
     prefix_bits,
 };
-use self::scalable_code::{Layout, rvv_code, sve_code};
+use self::sys::exec_memory::CodeMap;
+use self::sys::host_c::{
+    address_of,
+    address_of_mut,
+    address_of_words,
+    address_of_words_mut,
+    getauxval,
+    primitive_at,
+};
+use self::sys::host_target::SCALABLE_ISA;
 
 // Instruction sets `open` and `vector_bytes` answer for.
 pub const SVE: u32 = 1;
@@ -34,15 +55,6 @@ pub enum Lmul: u32 {
 // The `u64` words of a predicate: bit `i` is lane `i`, for `MAX_LANES` lanes.
 pub const MASK_WORDS: u64 = 4;
 
-// Linux's auxiliary vector: the entries holding the CPU's capabilities, and
-// their bits for SVE, SVE2 and the RISC-V `V` extension.
-const AT_HWCAP: u64 = 16;
-const AT_HWCAP2: u64 = 26;
-const HWCAP_SVE: u64 = 0x400000;
-const HWCAP2_SVE2: u64 = 0x2;
-const HWCAP_RVV: u64 = 0x200000;
-
-const INSTRUCTION_BYTES: u64 = 4;
 // A scan's answer: the delimiter count, then the XOR byte.
 const COUNT_BYTES: u64 = 8;
 const RESULT_BYTES: u64 = COUNT_BYTES + 1;
@@ -60,12 +72,12 @@ pub linear struct VectorUnit {
 }
 
 fn capability(kind: u64, bit: u64) -> bool eff [Ffi[HostC]] {
-    (HostC::getauxval(kind) & bit) != 0
+    (getauxval(kind) & bit) != 0
 }
 
 // Whether the running CPU is of `isa` and the process may use it.
 fn has_unit(isa: u32) -> bool eff [Ffi[HostC]] {
-    if isa == 0 || isa != HostTarget::SCALABLE_ISA {
+    if isa == 0 || isa != SCALABLE_ISA {
         false
     } else if isa == SVE {
         capability(AT_HWCAP, HWCAP_SVE)
@@ -77,8 +89,8 @@ fn has_unit(isa: u32) -> bool eff [Ffi[HostC]] {
 // Call the function at instruction word `at`.
 fn run(in unit: VectorUnit, at: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64
     eff [Ffi[HostC]] {
-    match HostC::primitive_at(unit.base +% (at *% INSTRUCTION_BYTES), 0, 0) {
-        Option::Some(primitive) => HostC::Primitive(primitive, a, b, c, d, e, f),
+    match primitive_at(unit.base +% (at *% INSTRUCTION_BYTES), 0, 0) {
+        Option::Some(primitive) => primitive.call(a, b, c, d, e, f),
         Option::None => 0,
     }
 }
@@ -145,7 +157,7 @@ pub fn vector_bytes(isa: u32) -> u64 eff [Ffi[ExecMemory], Ffi[HostC]] {
 // register group `group`: 0 without SVE2 or V, and for a group wider than
 // `MAX_LANES` lanes.
 pub fn lanes(group: u32) -> u64 eff [Ffi[ExecMemory], Ffi[HostC]] {
-    let isa = HostTarget::SCALABLE_ISA;
+    let isa = SCALABLE_ISA;
     if isa == SVE && !capability(AT_HWCAP2, HWCAP2_SVE2) {
         return 0;
     }
@@ -191,7 +203,7 @@ impl VectorUnit {
     fn while_lt(in self, n: u64, inout bits: Slice[u64]) eff [Ffi[HostC]] {
         clear(inout bits);
         if n != 0 {
-            let at = HostC::address_of_words_mut(inout bits, 0);
+            let at = address_of_words_mut(inout bits, 0);
             let _ = run(in self, self.layout.while_lt_at, n, at, self.lanes, self.vtype, 0, 0);
         }
     }
@@ -213,7 +225,7 @@ impl VectorUnit {
         if r#out.len() < self.lanes {
             return false;
         }
-        let at = HostC::address_of_mut(inout r#out, 0);
+        let at = address_of_mut(inout r#out, 0);
         let _ = run(
             in self,
             self.layout.splat_at,
@@ -244,9 +256,9 @@ impl VectorUnit {
         if !any_lane(in active.as_slice()) {
             return self.splat(passthru, inout r#out);
         }
-        let from = HostC::address_of(in data, 0);
-        let mask = HostC::address_of_words(in active.as_slice(), 0);
-        let to = HostC::address_of_mut(inout r#out, 0);
+        let from = address_of(in data, 0);
+        let mask = address_of_words(in active.as_slice(), 0);
+        let to = address_of_mut(inout r#out, 0);
         let _ = run(
             in self,
             self.layout.load_masked_at,
@@ -273,9 +285,9 @@ impl VectorUnit {
         }
         let active = clipped(self.lanes, r#out.len(), in bits);
         if any_lane(in active.as_slice()) {
-            let to = HostC::address_of_mut(inout r#out, 0);
-            let mask = HostC::address_of_words(in active.as_slice(), 0);
-            let from = HostC::address_of(in values, 0);
+            let to = address_of_mut(inout r#out, 0);
+            let mask = address_of_words(in active.as_slice(), 0);
+            let from = address_of(in values, 0);
             let _ = run(
                 in self,
                 self.layout.store_masked_at,
@@ -310,9 +322,9 @@ impl VectorUnit {
             return false;
         };
         clear(inout bits);
-        let left = HostC::address_of(in a, 0);
-        let right = HostC::address_of(in b, 0);
-        let to = HostC::address_of_words_mut(inout bits, 0);
+        let left = address_of(in a, 0);
+        let right = address_of(in b, 0);
+        let to = address_of_words_mut(inout bits, 0);
         let _ = run(in self, at, self.lanes, left, right, to, self.vtype, 0);
         true
     }
@@ -339,9 +351,9 @@ impl VectorUnit {
         } else {
             return false;
         };
-        let left = HostC::address_of(in a, 0);
-        let right = HostC::address_of(in b, 0);
-        let to = HostC::address_of_mut(inout r#out, 0);
+        let left = address_of(in a, 0);
+        let right = address_of(in b, 0);
+        let to = address_of_mut(inout r#out, 0);
         let _ = run(in self, at, self.lanes, left, right, to, self.vtype, 0);
         true
     }
@@ -351,7 +363,7 @@ impl VectorUnit {
         if a.len() < self.lanes {
             return 0;
         }
-        let from = HostC::address_of(in a, 0);
+        let from = address_of(in a, 0);
         let value = run(in self, self.layout.reduce_xor_at, self.lanes, from, self.vtype, 0, 0, 0);
         wrapping_u8(value)
     }
@@ -360,8 +372,8 @@ impl VectorUnit {
     pub fn scan(in self, in data: Slice[u8], delimiter: u8) -> ScanCounts eff [Ffi[HostC]] {
         let mut answer = ChunkSeq::with_capacity[u8](RESULT_BYTES);
         answer.resize(RESULT_BYTES, 0);
-        let from = HostC::address_of(in data, 0);
-        let to = HostC::address_of_mut(inout answer.as_slice_mut(), 0);
+        let from = address_of(in data, 0);
+        let to = address_of_mut(inout answer.as_slice_mut(), 0);
         let _ = run(
             in self,
             self.layout.scan_at,
@@ -383,7 +395,7 @@ impl VectorUnit {
 // `VectorUnit::scan` on one register of the host, `None` without a vector unit.
 pub fn scan(in data: Slice[u8], delimiter: u8) -> Option[ScanCounts]
     eff [Ffi[ExecMemory], Ffi[HostC]] {
-    match open(HostTarget::SCALABLE_ISA, Lmul::M1) {
+    match open(SCALABLE_ISA, Lmul::M1) {
         Option::None => Option::None,
         Option::Some(unit) => {
             let counts = unit.scan(in data, delimiter);

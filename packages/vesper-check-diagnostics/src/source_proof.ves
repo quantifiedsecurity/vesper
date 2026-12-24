@@ -91,7 +91,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::PACKED_OPTION_ARGS;
-use @vesper/sundance::refine::DEFAULT_PROOF_BUDGET;
+use @vesper/sundance::refine::{DEFAULT_PROOF_BUDGET, PRODUCT_PROOF_BUDGET};
 use @vesper/sundance::terms::{
     Context,
     DEFAULT_INPUT_BITS,
@@ -103,6 +103,7 @@ use @vesper/sundance::terms::{
     PROVED,
     REFUTED,
     Term,
+    UNPROVED,
     assume_under,
     binary,
     bit_not,
@@ -1988,16 +1989,42 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
     };
     // Prove definedness BEFORE adding it to the continuing path. A proof
     // of the postcondition alone cannot discharge an overflow effect.
+    let mut total = false;
     if id != none() && (op == Op::TermAdd || op == Op::TermSub || op == Op::TermMul) {
         let goal = from_literal(in p.ctx, result.defined, truth(in p.ctx));
-        let total = prove_qualifier(inout p, guard, in goal).unwrap_or(false);
+        total = prove_defined(inout p, guard, in goal);
         p.arithmetic.push(ArithmeticProof { id, total });
     }
-    if !assume_defined(inout p, guard, result.defined) {
+    // A proven operation has no path that aborts, so assuming it defined would
+    // only add its overflow circuit to every later query.
+    if !total && !assume_defined(inout p, guard, result.defined) {
         return unknown();
     }
     let plain = term(result.kind, sink result.bits, truth(in p.ctx));
     intern(inout p, in plain)
+}
+
+// Whether checked arithmetic cannot abort on the paths where `reach` holds. A
+// circuit that multiplies two words is larger than a qualifier query's budget
+// covers, so it gets a second search under the obligation budget.
+fn prove_defined(
+    inout p.{ctx, declined, fuel, proofs}: Prover,
+    reach: u64,
+    in goal: Term,
+) -> bool {
+    match prove_qualifier(inout p, reach, in goal) {
+        Option::Some(total) => total,
+        Option::None =>
+            p.ctx.products
+                && prove_under_within(
+                    inout p.ctx,
+                    reach,
+                    in goal,
+                    MAX_QUERY_GATES,
+                    DEFAULT_PROOF_BUDGET,
+                )
+                    == PROVED,
+    }
 }
 
 // Checked arithmetic is assumed defined on the path that continues. The paths
@@ -4551,13 +4578,22 @@ fn check(
         };
         return assume_under(inout p.ctx, reach, fact);
     }
-    let verdict = prove_under_within(
+    let mut verdict = prove_under_within(
         inout p.ctx,
         reach,
         in goal,
         MAX_QUERY_GATES,
         DEFAULT_PROOF_BUDGET,
     );
+    if verdict == UNPROVED && p.ctx.products {
+        verdict = prove_under_within(
+            inout p.ctx,
+            reach,
+            in goal,
+            MAX_QUERY_GATES,
+            PRODUCT_PROOF_BUDGET,
+        );
+    }
     if verdict == PROVED {
         return true;
     }
@@ -8236,9 +8272,10 @@ fn writes_through(in a: Ast, e: ExprNode, in labels: Names) -> bool {
     if e.kind == EX_ASSIGN {
         return place_through(in a, e.b, in labels);
     }
-    // `match inout n.field { v => v = 0 }` binds the field place itself.
+    // `match inout n.field { v => v = 0 }` binds the field place itself; a
+    // plain match only reads it.
     if e.kind == EX_MATCH {
-        return place_through(in a, e.a, in labels);
+        return e.c == MATCH_INOUT && place_through(in a, e.a, in labels);
     }
     if e.kind != EX_CALL {
         return false;
@@ -8909,6 +8946,60 @@ fn unmodelled_destinations(in a: Ast, in relevant: Slice[bool]) -> bool {
     false
 }
 
+// Whether the name `name` at `at` is a local of the function around it: a
+// parameter, or a `let` before it whose block still holds it.
+fn names_local(in a: Ast, name: u32, at: ExprNode) -> bool {
+    for i in 0..a.fns.len() {
+        let f = match a.fns.at(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if !within(f, at.start, at.end) {
+            continue;
+        }
+        for j in 0..list_len(in a, f.params) {
+            if let Option::Some(pm) = a.params.get(
+                idx_from_raw[ParamNode](list_at(in a, f.params, j))
+            ) {
+                if pm.name == name {
+                    return true;
+                }
+            }
+        }
+        for j in 0..a.stmts.len() {
+            if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(j))) {
+                if stmt.kind != STMT_LET {
+                    continue;
+                }
+                let pt = pat_at(in a, stmt.pat);
+                if pt.kind == PAT_BIND
+                    && pt.a == name
+                    && f.start <= pt.start
+                    && expr_at(in a, stmt.value).end <= at.start
+                    && block_holds(in a, pt.start, at.start)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the innermost block around `bound` also holds `used`.
+fn block_holds(in a: Ast, bound: u32, used: u32) -> bool {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_BLOCK && e.start <= bound && bound < e.end && e.start >= start {
+            start = e.start;
+            end = e.end;
+        }
+    }
+    used < end
+}
+
 // A function with a source contract named anywhere but at a call's callee.
 fn contracted_reference(in a: Ast, in contracted: Names) -> bool {
     let mut callee = ChunkSeq::new[bool]();
@@ -8934,6 +9025,7 @@ fn contracted_reference(in a: Ast, in contracted: Names) -> bool {
         if e.kind == EX_NAME
             && !callee.try_get(i).unwrap_or(false)
             && has_name(in contracted, e.a)
+            && !names_local(in a, e.a, e)
         {
             return true;
         }

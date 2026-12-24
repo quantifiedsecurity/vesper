@@ -7,12 +7,14 @@
 // `let` initializer, an assigned, returned, broken or tail value. A place
 // assigned again afterwards is not moved. The moves are stored in the
 // handler's `xs` range as (root symbol, path id) pairs, sorted by root name
-// as the checker's binding map lists them.
+// as the checker's binding map lists them. A closure literal written for a
+// `sink` parameter has moves of its own, stored the same way.
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::types::{TyMode, TyPass};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, w};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, PathR};
+use @vesper/place-ir-lower::lower::{closure_free_names, free_names_new};
 use @vesper/place-ir::codes::Pat;
 use self::facts::children;
 use self::linear::{callee_params, inherent_function_name, is_constructor};
@@ -82,6 +84,17 @@ fn place_of(in a: Ast, id: u64, inout path: ChunkSeq[u32]) -> u32 {
             }
             return NONE32;
         }
+    }
+}
+
+fn walk_new() -> Walk {
+    Walk {
+        inner: ChunkSeq::new[u32](),
+        moved: ChunkSeq::new[Moved](),
+        fields: ChunkSeq::new[u32](),
+        path: ChunkSeq::new[u32](),
+        pending: ChunkSeq::new[u64](),
+        bounds: bounds_new(),
     }
 }
 
@@ -361,14 +374,7 @@ fn function_bounds(in a: Ast, f: FnR) -> Bounds {
 // functions.
 pub fn infer_handler_moves(inout a: Ast, inout c: Ctx) {
     let mut handlers = take_vector[u64](inout c.types.work.words);
-    let mut walk = Walk {
-        inner: ChunkSeq::new[u32](),
-        moved: ChunkSeq::new[Moved](),
-        fields: ChunkSeq::new[u32](),
-        path: ChunkSeq::new[u32](),
-        pending: ChunkSeq::new[u64](),
-        bounds: bounds_new(),
-    };
+    let mut walk = walk_new();
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
             Option::Some(v) => v,
@@ -378,7 +384,7 @@ pub fn infer_handler_moves(inout a: Ast, inout c: Ctx) {
             continue;
         }
         handlers.clear();
-        collect_handlers(in a, f.body, inout handlers, inout walk.pending, 0);
+        collect_kind(in a, f.body, X_HANDLE, inout handlers, inout walk.pending, 0);
         if handlers.is_empty() {
             continue;
         }
@@ -396,10 +402,11 @@ pub fn infer_handler_moves(inout a: Ast, inout c: Ctx) {
     return_vector[u64](inout c.types.work.words, sink handlers);
 }
 
-// Every handler expression under `id`, outermost first, in walk order.
-fn collect_handlers(
+// Every expression of kind `kind` under `id`, outermost first, in walk order.
+fn collect_kind(
     in a: Ast,
     id: u64,
+    kind: u8,
     inout r#out: ChunkSeq[u64],
     inout pending: ChunkSeq[u64],
     depth: u64,
@@ -408,7 +415,7 @@ fn collect_handlers(
         return;
     }
     let e = a.ex(id);
-    if e.kind == X_HANDLE {
+    if e.kind == kind {
         r#out.push(id);
     }
     let base = pending.len();
@@ -416,12 +423,13 @@ fn collect_handlers(
     let end = pending.len();
     for i in base..end {
         let kid = pending.try_get(i).unwrap_or(NONE64);
-        collect_handlers(in a, kid, inout r#out, inout pending, inc(depth));
+        collect_kind(in a, kid, kind, inout r#out, inout pending, inc(depth));
     }
     pending.truncate(base);
 }
 
-fn store_moves(inout a.{hds, paths, psyms, xs}: Ast, in c: Ctx, hd: u64, inout walk: Walk) {
+// The live moves of `walk`, appended to `xs`: where they start and how many.
+fn append_moves(inout a.{paths, psyms, xs}: Ast, in c: Ctx, inout walk: Walk) -> (u64, u64) {
     walk.pending.clear();
     for i in 0..walk.moved.len() {
         if moved_at(in walk, i).live {
@@ -456,14 +464,121 @@ fn store_moves(inout a.{hds, paths, psyms, xs}: Ast, in c: Ctx, hd: u64, inout w
         a.xs.push(w(m.root));
         a.xs.push(path_id);
     }
+    let count = walk.pending.len();
+    walk.pending.clear();
+    (start, count)
+}
+
+fn store_moves(inout a.{hds, paths, psyms, xs}: Ast, in c: Ctx, hd: u64, inout walk: Walk) {
+    let (start, count) = append_moves(inout a, in c, inout walk);
     match a.hds.try_get(hd) {
         Option::Some(h) => {
             let mut h2 = h;
             h2.move_start = start;
-            h2.move_count = walk.pending.len();
+            h2.move_count = count;
             let _ = a.hds.try_set(hd, h2);
         },
         Option::None => {},
     }
-    walk.pending.clear();
+}
+
+// The closure literals `call` passes to a `sink` parameter of a function type
+// that is not `copy`: a call consumes such a closure (§4.2), so it owns what
+// it captures.
+fn sunk_closures(in c: Ctx, in a: Ast, call: Ex, inout r#out: ChunkSeq[u64]) {
+    r#out.clear();
+    let callee = a.ex(call.a);
+    let mut name = NONE32;
+    // A method's receiver is its first parameter.
+    let mut first: u64 = 0;
+    if callee.kind == X_NAME {
+        name = n32(callee.a);
+    } else if callee.kind == X_FIELD {
+        name = inherent_function_name(in c, in a, callee);
+        first = 1;
+    }
+    let range = if name == NONE32 {
+        NONE64
+    } else {
+        callee_params(in c, in a, name)
+    };
+    if range == NONE64 {
+        return;
+    }
+    let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
+    let param_count = range & HALF_WORD_MASK;
+    for j in 0..call.n {
+        let value = a.x(inc(add(call.b, j *% PAIR_WORDS)));
+        let index = add(first, j);
+        if index >= param_count || a.ex(value).kind != X_CLOSURE {
+            continue;
+        }
+        let param = a.param(add(param_start, index));
+        if param.pass == TyPass::Sink
+            && c.types.kind(param.ty) == TyKind::Fn
+            && c.types.node(param.ty).mode != TyMode::Copy
+        {
+            r#out.push(value);
+        }
+    }
+}
+
+// The bindings the closure `id` captures that are not `copy`, as its moves.
+fn closure_captures(inout c.{types, names, world}: Ctx, in a: Ast, inout walk: Walk, id: u64) {
+    let mut state = free_names_new();
+    let (names, known) = closure_free_names(in a, in c.names, inout state, a.ex(id));
+    if !known {
+        return;
+    }
+    let mut uses = take_vector[u64](inout c.types.work.words);
+    collect_kind(in a, id, X_NAME, inout uses, inout walk.pending, 0);
+    for i in 0..names.len() {
+        let name = names.try_get(i).unwrap_or(NONE32);
+        for k in 0..uses.len() {
+            let used = uses.try_get(k).unwrap_or(NONE64);
+            if n32(a.ex(used).a) == name {
+                // A use of the whole binding: an empty path.
+                note_move(in c, in a, inout walk, used);
+                break;
+            }
+        }
+    }
+    return_vector[u64](inout c.types.work.words, sink uses);
+}
+
+// Fills the moves of every closure literal in `a`'s functions that is written
+// for a `sink` function parameter.
+pub fn infer_closure_moves(inout a: Ast, inout c: Ctx) {
+    let mut calls = take_vector[u64](inout c.types.work.words);
+    let mut closures = take_vector[u64](inout c.types.work.words);
+    let mut walk = walk_new();
+    for fi in 0..a.fns.len() {
+        let f = match a.fns.try_get(fi) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        calls.clear();
+        collect_kind(in a, f.body, X_CALL, inout calls, inout walk.pending, 0);
+        walk.bounds = function_bounds(in a, f);
+        for k in 0..calls.len() {
+            sunk_closures(in c, in a, a.ex(calls.try_get(k).unwrap_or(NONE64)), inout closures);
+            for j in 0..closures.len() {
+                let id = closures.try_get(j).unwrap_or(NONE64);
+                walk.inner.clear();
+                walk.moved.clear();
+                walk.fields.clear();
+                closure_captures(inout c, in a, inout walk, id);
+                let (start, count) = append_moves(inout a, in c, inout walk);
+                let mut literal = a.ex(id);
+                literal.x = start;
+                literal.m = count;
+                let _ = a.exs.try_set(id, literal);
+            }
+        }
+    }
+    return_vector[u64](inout c.types.work.words, sink closures);
+    return_vector[u64](inout c.types.work.words, sink calls);
 }

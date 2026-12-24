@@ -31,6 +31,16 @@ const GHOST_READING: Str = "fn made() -> ghost u64 {\n    7\n}\n\ntest {\n    fn
 // The same reads through a function the block calls, which is not a `test` block.
 const GHOST_LEAKING: Str = "fn made() -> ghost u64 {\n    7\n}\n\npub fn helper() -> bool {\n    let ghost value = made();\n    value == 7\n}\n\ntest {\n    fn test_calls_helper() -> bool {\n        let ghost value = made();\n        helper() && value == 7\n    }\n}\n";
 
+// Two `@case` rows and a property that draws a derived type.
+const MIXED_TESTS: u64 = 3;
+const MIXED: Str = "@derive(Arbitrary)\ncopy struct Pair {\n    left: u8,\n    right: u8,\n}\n\ntest {\n    // @case one(1)\n    // @case two(2)\n    fn test_small(value: u64) -> bool {\n        value < 3\n    }\n\n    @fuzz_prop\n    fn prop_widens(in pair: Pair) -> bool {\n        widen_u64(pair.left) < 256 && widen_u64(pair.right) < 256\n    }\n}\n";
+// The root module uses the sugar of the other one ahead of a test that fails.
+const SUGARED: Str = "use self::lit::{twice, two};\n\npub fn four() -> u64 {\n    two\"ab\"\n}\n\ntest {\n    fn test_wrong() -> bool {\n        let same = two\"abc\";\n        same == 5\n    }\n}\n";
+const SUGAR: Str = "pub fn twice(text: Str) -> u64 {\n    text.as_bytes().len() +% text.as_bytes().len()\n}\n\npub sugar two: tag {\n    rule (two $text:tag_value) => {\n        twice($text)\n    }\n}\n";
+const FAILED_AT: Str = "src/lib.ves:8:5: FAIL test_wrong";
+const MISTYPED: Str = "pub fn one() -> u64 {\n    1\n}\n\ntest {\n    fn test_mistyped() -> bool {\n        one()\n    }\n}\n";
+const WRONG_RESULT: Str = "E0200 expected bool, found u64";
+
 fn below(in dir: Str, in name: Str) -> String {
     let mut text = String::new();
     text.push_str(in dir);
@@ -60,14 +70,15 @@ fn runs(in compiler: Str, in dir: Str, in words: Str, total: u64, in what: Str) 
     }
 }
 
-// The run fails, and its standard error names `reason`.
+// The run fails, and its output names `reason`.
 fn refuses(in compiler: Str, in dir: Str, in words: Str, in reason: Str, in what: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     match vesper(in compiler, in dir, in words) {
         Option::Some(output) => check_output(
             failed(in output)
                 && (reason.is_empty()
-                    || contains(in output.stderr_bytes.as_slice(), in reason.as_bytes())),
+                    || contains(in output.stderr_bytes.as_slice(), in reason.as_bytes())
+                    || contains(in output.stdout_bytes.as_slice(), in reason.as_bytes())),
             in what,
             in output,
         ),
@@ -108,6 +119,31 @@ fn only_test_blocks_read_ghost_values(in compiler: Str, in scratch: Str) -> bool
         )
 }
 
+// The `@case` rows of a package run beside its properties, and what fails or does not type
+// is shown where it stands in the source.
+fn package_tests_run(in compiler: Str, in scratch: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let dir = below(in scratch, in "packages");
+    let d = dir.as_str();
+    let wrote = put(in d, in "mixed/Loom.toml", in MANIFEST)
+        && put(in d, in "mixed/src/lib.ves", in MIXED)
+        && put(in d, in "sugared/Loom.toml", in MANIFEST)
+        && put(in d, in "sugared/src/lib.ves", in SUGARED)
+        && put(in d, in "sugared/src/lit.ves", in SUGAR)
+        && put(in d, in "mistyped/Loom.toml", in MANIFEST)
+        && put(in d, in "mistyped/src/lib.ves", in MISTYPED);
+    check(wrote, in "package sources written")
+        && runs(
+            in compiler,
+            in d,
+            in "test mixed --json",
+            MIXED_TESTS,
+            in "case rows beside a property",
+        )
+        && refuses(in compiler, in d, in "test sugared", in FAILED_AT, in "a line after sugar")
+        && refuses(in compiler, in d, in "test mistyped", in WRONG_RESULT, in "a mistyped test")
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let compiler = match var(in COMPILER_VARIABLE) {
         Option::Some(compiler) => compiler,
@@ -119,6 +155,11 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     };
     let dir = path(in scratch);
     let ghost = only_test_blocks_read_ghost_values(in compiler.as_str(), in dir.as_str());
+    let packages = package_tests_run(in compiler.as_str(), in dir.as_str());
     let _ = close(sink scratch);
-    if ghost { EXIT_PASSED } else { EXIT_FAILED }
+    if ghost && packages {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
 }

@@ -2,6 +2,7 @@
 // a program builds and links without X11; without the library or a display
 // the open raises `Kind::Unavailable`.
 
+use @vesper/ffi::{CStr, c_str};
 use @vesper/ignis-vulkan-device::cmem::{
     Block,
     addr,
@@ -17,6 +18,28 @@ use @vesper/ignis-vulkan-device::error::{Desc, Kind, VkError, raise_error, statu
 use @vesper/ignis-vulkan-device::layout::U32_BYTES;
 use @vesper/ignis-vulkan::golden::{PIXEL_BYTES, bgra_to_rgba};
 use self::error::{PresentKind, Reason, present_error, present_fail};
+use self::sys::ignis_host::{
+    dlclose,
+    dlopen,
+    load_xcb_connect,
+    load_xcb_create_window,
+    load_xcb_disconnect,
+    load_xcb_generate_id,
+    load_xcb_get_image,
+    load_xcb_get_image_reply,
+    load_xcb_int,
+    load_xcb_pointer,
+    load_xcb_request_check,
+    load_xcb_window_request,
+};
+
+// `name` as a C string. No entry point or library name holds a NUL.
+pub fn c_name(name: Str) -> CStr {
+    match c_str(in name.as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => loop {},
+    }
+}
 
 const XCB_LIBRARY: Str = "libxcb.so.1";
 pub const RTLD_NOW: i32 = 2;
@@ -100,37 +123,37 @@ fn read_c(address: u64, bytes: u64) -> Block eff [Ffi[LibC]] {
 }
 
 fn disconnect(library: u64, connection: u64) eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_xcb_disconnect(library, in "xcb_disconnect".as_bytes()) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::XcbDisconnect(f, connection);
+    match load_xcb_disconnect(library, in c_name("xcb_disconnect")) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(connection);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
 }
 
 // `xcb_connect` with the NUL-terminated name at `name` (0 for `$DISPLAY`),
 // writing the screen number to `screen`.
 fn connect(library: u64, name: u64, screen: u64) -> u64 eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_xcb_connect(library, in "xcb_connect".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbConnect(f, name, screen),
-        Result::Err(_) => 0,
+    match load_xcb_connect(library, in c_name("xcb_connect")) {
+        Result::Ok(Option::Some(f)) => f.call(name, screen),
+        _ => 0,
     }
 }
 
 // Whether the connection is usable (`xcb_connection_has_error` returns 0).
 fn healthy(library: u64, connection: u64) -> bool eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_xcb_int(library, in "xcb_connection_has_error".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbInt(f, connection) == 0,
-        Result::Err(_) => false,
+    match load_xcb_int(library, in c_name("xcb_connection_has_error")) {
+        Result::Ok(Option::Some(f)) => f.call(connection) == 0,
+        _ => false,
     }
 }
 
 // The first screen of the server, or 0.
 fn first_screen(library: u64, connection: u64) -> u64
     eff [Ffi[IgnisHost], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let setup = match IgnisHost::load_xcb_pointer(library, in "xcb_get_setup".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbPointer(f, connection),
-        Result::Err(_) => 0,
+    let setup = match load_xcb_pointer(library, in c_name("xcb_get_setup")) {
+        Result::Ok(Option::Some(f)) => f.call(connection),
+        _ => 0,
     };
     if setup == 0 {
         return 0;
@@ -139,20 +162,17 @@ fn first_screen(library: u64, connection: u64) -> u64
     if (get32(in head, Setup::RootsLength) & BYTE_MASK) == 0 {
         return 0;
     }
-    match IgnisHost::load_xcb_pointer(library, in "xcb_setup_roots_iterator".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbPointer(f, setup),
-        Result::Err(_) => 0,
+    match load_xcb_pointer(library, in c_name("xcb_setup_roots_iterator")) {
+        Result::Ok(Option::Some(f)) => f.call(setup),
+        _ => 0,
     }
 }
 
 // True when the request behind `cookie` succeeded.
 fn checked(library: u64, connection: u64, cookie: u32) -> bool eff [Ffi[IgnisHost], Ffi[LibC]] {
-    let error = match IgnisHost::load_xcb_request_check(
-        library,
-        in "xcb_request_check".as_bytes(),
-    ) {
-        Result::Ok(f) => IgnisHost::XcbRequestCheck(f, connection, cookie),
-        Result::Err(_) => return false,
+    let error = match load_xcb_request_check(library, in c_name("xcb_request_check")) {
+        Result::Ok(Option::Some(f)) => f.call(connection, cookie),
+        _ => return false,
     };
     free_c(error);
     error == 0
@@ -160,18 +180,18 @@ fn checked(library: u64, connection: u64, cookie: u32) -> bool eff [Ffi[IgnisHos
 
 fn window_request(library: u64, connection: u64, window: u32, in name: Str) -> Option[u32]
     eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_xcb_window_request(library, in name.as_bytes()) {
-        Result::Ok(f) => Option::Some(IgnisHost::XcbWindowRequest(f, connection, window)),
-        Result::Err(_) => Option::None,
+    match load_xcb_window_request(library, in c_name(name)) {
+        Result::Ok(Option::Some(f)) => Option::Some(f.call(connection, window)),
+        _ => Option::None,
     }
 }
 
 fn flush_requests(library: u64, connection: u64) eff [Ffi[IgnisHost]] {
-    match IgnisHost::load_xcb_int(library, in "xcb_flush".as_bytes()) {
-        Result::Ok(f) => {
-            let _ = IgnisHost::XcbInt(f, connection);
+    match load_xcb_int(library, in c_name("xcb_flush")) {
+        Result::Ok(Option::Some(f)) => {
+            let _ = f.call(connection);
         },
-        Result::Err(_) => {},
+        _ => {},
     };
 }
 
@@ -187,22 +207,18 @@ fn create_window(
     width: u32,
     height: u32,
 ) -> Opened eff [Ffi[IgnisHost], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let window = match IgnisHost::load_xcb_generate_id(library, in "xcb_generate_id".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbGenerateId(f, connection),
-        Result::Err(_) => return open_failed(Kind::Unavailable, Reason::XcbLibrary),
+    let window = match load_xcb_generate_id(library, in c_name("xcb_generate_id")) {
+        Result::Ok(Option::Some(f)) => f.call(connection),
+        _ => return open_failed(Kind::Unavailable, Reason::XcbLibrary),
     };
-    let create = match IgnisHost::load_xcb_create_window(
-        library,
-        in "xcb_create_window_checked".as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return open_failed(Kind::Unavailable, Reason::XcbLibrary),
+    let create = match load_xcb_create_window(library, in c_name("xcb_create_window_checked")) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return open_failed(Kind::Unavailable, Reason::XcbLibrary),
     };
     let mut values = block_new(U32_BYTES);
     put32(inout values, 0, get32(in screen, Screen::BlackPixel));
     flush(in values);
-    let cookie = IgnisHost::XcbCreateWindow(
-        create,
+    let cookie = create.call(
         connection,
         COPY_FROM_PARENT,
         window,
@@ -289,7 +305,7 @@ pub fn window_open(in display: Slice[u8], width: u32, height: u32) -> XcbWindow
             raise_error(Kind::InvalidDesc, Reason::DisplayName, 0);
         }
     }
-    let library = match IgnisHost::dlopen(in XCB_LIBRARY.as_bytes(), RTLD_NOW) {
+    let library = match dlopen(in c_name(XCB_LIBRARY), RTLD_NOW) {
         Result::Ok(lib) => lib,
         Result::Err(_) => 0,
     };
@@ -298,7 +314,7 @@ pub fn window_open(in display: Slice[u8], width: u32, height: u32) -> XcbWindow
     }
     let opened = open_window(library, in display, width, height);
     if opened.status.kind != Kind::Ok {
-        let _ = IgnisHost::dlclose(library);
+        let _ = dlclose(library);
         return present_fail(opened.status.kind, opened.status.detail, 0);
     }
     XcbWindow { library, connection: opened.connection, window: opened.window, width, height }
@@ -327,9 +343,8 @@ fn image_failed(status: VkError) -> Image {
 
 // The reply of a `GetImage` of the whole window, or 0. The caller frees it.
 fn get_image(in w: XcbWindow) -> u64 eff [Ffi[IgnisHost], Ffi[LibC]] {
-    let cookie = match IgnisHost::load_xcb_get_image(w.library, in "xcb_get_image".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbGetImage(
-            f,
+    let cookie = match load_xcb_get_image(w.library, in c_name("xcb_get_image")) {
+        Result::Ok(Option::Some(f)) => f.call(
             w.connection,
             IMAGE_FORMAT_Z_PIXMAP,
             w.window,
@@ -339,13 +354,13 @@ fn get_image(in w: XcbWindow) -> u64 eff [Ffi[IgnisHost], Ffi[LibC]] {
             w.height,
             ALL_PLANES,
         ),
-        Result::Err(_) => return 0,
+        _ => return 0,
     };
     // XCB reports an X error through the reply being null; a null error
     // pointer leaves the error queued on the connection.
-    match IgnisHost::load_xcb_get_image_reply(w.library, in "xcb_get_image_reply".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbGetImageReply(f, w.connection, cookie, 0),
-        Result::Err(_) => 0,
+    match load_xcb_get_image_reply(w.library, in c_name("xcb_get_image_reply")) {
+        Result::Ok(Option::Some(f)) => f.call(w.connection, cookie, 0),
+        _ => 0,
     }
 }
 
@@ -355,13 +370,13 @@ fn image_bytes(library: u64, reply: u64, want: u64) -> ChunkSeq[u8]
     eff [Ffi[IgnisHost], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let head = read_c(reply, ImageReply::Bytes);
     let depth = (get32(in head, 0) >> DEPTH_SHIFT) & BYTE_MASK;
-    let length = match IgnisHost::load_xcb_int(library, in "xcb_get_image_data_length".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbInt(f, reply),
-        Result::Err(_) => 0,
+    let length = match load_xcb_int(library, in c_name("xcb_get_image_data_length")) {
+        Result::Ok(Option::Some(f)) => f.call(reply),
+        _ => 0,
     };
-    let data = match IgnisHost::load_xcb_pointer(library, in "xcb_get_image_data".as_bytes()) {
-        Result::Ok(f) => IgnisHost::XcbPointer(f, reply),
-        Result::Err(_) => 0,
+    let data = match load_xcb_pointer(library, in c_name("xcb_get_image_data")) {
+        Result::Ok(Option::Some(f)) => f.call(reply),
+        _ => 0,
     };
     if data == 0
         || length < 0
@@ -419,5 +434,5 @@ pub fn window_destroy(sink w: XcbWindow) eff [Ffi[IgnisHost]] {
     destroy_server_window(library, connection, window);
     flush_requests(library, connection);
     disconnect(library, connection);
-    let _ = IgnisHost::dlclose(library);
+    let _ = dlclose(library);
 }

@@ -1,0 +1,571 @@
+// The three static trees a registry serves: the sparse index, the TUF
+// metadata under it and the transparency log.
+use self::text::{about, about_bytes, copy_of, hex, join, join_text, put_decimal, unhex};
+use @vesper-std/fs::{IoError, create_dir_all_path, read_path_limit, replace_path};
+use @vesper/crypto::{CryptoError, HashAlg, hash};
+use @vesper/loom-fetch::{Limits, NOT_FOUND_STATUS, OK_STATUS, Roots, Url, fetch_cached, parse_url};
+use @vesper/loom-registry::{RegistryKeys, same_bytes};
+use @vesper/loom-tlog::{
+    Checkpoint,
+    Digest,
+    Policy,
+    TileId,
+    TileSet,
+    TlogError,
+    add_tile,
+    add_witness,
+    consistency_tiles,
+    digest_from,
+    digest_into,
+    inclusion_tiles,
+    new_policy,
+    new_tile_set,
+    open_checkpoint,
+    tile_path,
+    verify_consistency,
+    verify_inclusion,
+};
+use @vesper/loom-tuf::{
+    Request,
+    Source,
+    Store,
+    TufError,
+    ck_decode,
+    default_limits,
+    parse_base_url,
+    source_network,
+    source_trust,
+    store_create,
+    store_open,
+    update,
+};
+
+// The largest index, checkpoint or root file read.
+const MAX_FILE_BYTES: u64 = 4194304;
+const CONNECT_MS: u64 = 10000;
+const IO_MS: u64 = 30000;
+const TILE_WIDTH: u64 = 256;
+const DECIMAL: u64 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+
+const AGENT: Str = "vesper-fetch";
+const TUF_DIRECTORY: Str = "tuf";
+const TUF_TARGETS: Str = "tuf/targets";
+const FIRST_ROOT: Str = "tuf/1.root.json";
+const TLOG_DIRECTORY: Str = "tlog";
+const CHECKPOINT_FILE: Str = "checkpoint";
+const HTTPS_PREFIX: Str = "https:";
+
+pub fn needs_roots(in url: Slice[u8]) -> bool {
+    let want = HTTPS_PREFIX.as_bytes();
+    url.len() >= want.len() && same_bytes(in url[0..want.len()], in want)
+}
+
+fn roots_copy(in roots: Roots) -> Roots {
+    Roots { pem: copy_of(in roots.pem.as_slice()) }
+}
+
+pub fn url_of(in text: Slice[u8]) -> Result[Url, ChunkSeq[u8]] {
+    match parse_url(in text) {
+        Result::Ok(url) => Result::Ok(url),
+        Result::Err(_) => Result::Err(about(in text, in "not an http or https URL")),
+    }
+}
+
+// The body at `url`, or `None` when the server answers that it is not there.
+// Tagged answers are kept in `cache` and revalidated.
+pub fn get(
+    in url: Slice[u8],
+    in roots: Roots,
+    in cache: Slice[u8],
+) -> Result[Option[ChunkSeq[u8]], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let target = url_of(in url)?;
+    let limits = Limits { max_bytes: MAX_FILE_BYTES, connect_ms: CONNECT_MS, io_ms: IO_MS };
+    match fetch_cached(in target, in roots, in AGENT, in cache, limits) {
+        Result::Ok(response) => {
+            if response.status == NOT_FOUND_STATUS {
+                return Result::Ok(Option::None);
+            }
+            if response.status != OK_STATUS {
+                let mut r#out = about(in url, in "HTTP status ");
+                put_decimal(inout r#out, response.status);
+                return Result::Err(r#out);
+            }
+            Result::Ok(Option::Some(copy_of(in response.body.as_slice())))
+        },
+        Result::Err(error) => Result::Err(about_bytes(in url, in error.message.as_slice())),
+    }
+}
+
+fn need(
+    in url: Slice[u8],
+    in roots: Roots,
+    in cache: Slice[u8],
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    match get(in url, in roots, in cache)? {
+        Option::Some(body) => Result::Ok(body),
+        Option::None => Result::Err(about(in url, in "not found")),
+    }
+}
+
+fn sha256_hex(in data: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let digest = handle Fail[CryptoError] in {
+        hash(HashAlg::Sha256, in data)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    hex(in digest.as_slice())
+}
+
+// The registry's first root metadata, whose digest the manifest pins. Later
+// roots are reached from it by the chain the root keys sign.
+pub fn pinned_root(
+    in index: Slice[u8],
+    in pin: Slice[u8],
+    in roots: Roots,
+    in cache: Slice[u8],
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let url = join_text(in index, in FIRST_ROOT);
+    let body = need(in url.as_slice(), in roots, in cache)?;
+    let found = sha256_hex(in body.as_slice());
+    if !same_bytes(in found.as_slice(), in pin) {
+        return Result::Err(about(in url.as_slice(), in "does not match tuf_root_sha256"));
+    }
+    Result::Ok(body)
+}
+
+// A verified TUF target and the snapshot version that vouched for it.
+pub struct Signed {
+    pub bytes: ChunkSeq[u8],
+    pub snapshot: u64,
+}
+
+fn base_of(in index: Slice[u8], in tail: Str) -> Result[Url, ChunkSeq[u8]] {
+    let text = join_text(in index, in tail);
+    match parse_base_url(in text.as_slice()) {
+        Result::Ok(url) => Result::Ok(url),
+        Result::Err(error) =>
+            Result::Err(about_bytes(in text.as_slice(), in error.message.as_slice())),
+    }
+}
+
+// A registry delegates one role per package, so its repository's metadata
+// grows with its packages: only the roles on the way to a target are fetched,
+// and the top-level files may be larger than a release repository's.
+const REGISTRY_ROLES: u64 = 32768;
+const REGISTRY_FILE_BYTES: u64 = 16777216;
+const REGISTRY_METADATA_BYTES: u64 = 67108864;
+
+// The store that keeps the repository's trusted metadata, made on first use.
+fn open_store(in directory: Slice[u8]) -> Result[Store, ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_open(in directory) {
+        Result::Ok(store) => Result::Ok(store),
+        Result::Err(absent) => match store_create(in directory) {
+            Result::Ok(store) => Result::Ok(store),
+            Result::Err(_) => Result::Err(about_bytes(in directory, in absent.message.as_slice())),
+        },
+    }
+}
+
+// The target `name` of the repository at `index`, verified against the
+// pinned root and the newest metadata, which `state` remembers so that an
+// older repository is refused.
+pub fn signed_target(
+    in index: Slice[u8],
+    in root: Slice[u8],
+    in name: Slice[u8],
+    in roots: Roots,
+    in state: Slice[u8],
+) -> Result[Signed, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    let metadata = base_of(in index, in TUF_DIRECTORY)?;
+    let targets = base_of(in index, in TUF_TARGETS)?;
+    let mut source = source_network(sink metadata, sink targets, CONNECT_MS, IO_MS);
+    source_trust(inout source, sink roots_copy(in roots));
+    let directory = join_text(in state, in TUF_DIRECTORY);
+    let store = open_store(in directory.as_slice())?;
+    let mut limits = default_limits();
+    limits.delegations_on_demand = true;
+    limits.roles = REGISTRY_ROLES;
+    // Also the most members one JSON object or array may hold.
+    limits.files = REGISTRY_ROLES;
+    limits.metadata_file_bytes = REGISTRY_FILE_BYTES;
+    limits.metadata_total_bytes = REGISTRY_METADATA_BYTES;
+    let request = Request {
+        repository_id: copy_of(in index),
+        bootstrap_root: copy_of(in root),
+        target_name: copy_of(in name),
+        previous: ChunkSeq::new[u8](),
+        has_previous: false,
+        limits,
+    };
+    let subject = join(in index, in name);
+    match update(in request, inout source, sink store) {
+        Result::Ok(verified) => {
+            match ck_decode(in verified.checkpoint.as_slice(), limits.checkpoint_bytes) {
+                Result::Ok(columns) => Result::Ok(
+                    Signed {
+                        bytes: copy_of(in verified.bytes.as_slice()),
+                        snapshot: columns.snapshot_version,
+                    },
+                ),
+                Result::Err(error) => Result::Err(
+                    about_bytes(in subject.as_slice(), in error.message.as_slice()),
+                ),
+            }
+        },
+        Result::Err(error) => Result::Err(
+            about_bytes(in subject.as_slice(), in error.message.as_slice()),
+        ),
+    }
+}
+
+// The log's refusals leave their handlers as numbers, which name the
+// message to report; `ACCEPTED` is none.
+pub const ACCEPTED: u64 = 0;
+
+fn refusal(error: TlogError) -> u64 {
+    match error {
+        TlogError::BadVerifierKey => 1,
+        TlogError::BadPolicy => 2,
+        TlogError::BadNote => 3,
+        TlogError::BadCheckpoint => 4,
+        TlogError::OriginMismatch => 5,
+        TlogError::BadSignature => 6,
+        TlogError::NoLogSignature => 7,
+        TlogError::WitnessQuorum => 8,
+        TlogError::BadTile => 9,
+        TlogError::MissingTile => 10,
+        TlogError::EntryOutOfRange => 11,
+        TlogError::BadProof => 12,
+        TlogError::CryptoFailed => 13,
+    }
+}
+
+pub fn tlog_message(code: u64) -> Str {
+    if code == 1 {
+        "a verifier key is malformed"
+    } else if code == 2 {
+        "the witness policy is unusable"
+    } else if code == 3 {
+        "the checkpoint note is malformed"
+    } else if code == 4 {
+        "the note is not a checkpoint"
+    } else if code == 5 {
+        "the checkpoint is of another log"
+    } else if code == 6 {
+        "a checkpoint signature does not verify"
+    } else if code == 7 {
+        "the log has not signed the checkpoint"
+    } else if code == 8 {
+        "too few witnesses cosigned the checkpoint"
+    } else if code == 9 {
+        "a log tile is malformed"
+    } else if code == 10 {
+        "a log tile is missing"
+    } else if code == 11 {
+        "an entry number is outside the log"
+    } else if code == 12 {
+        "the log does not contain what its checkpoint signs"
+    } else {
+        "the cryptography library failed"
+    }
+}
+
+// The handlers below write what they build to the caller.
+
+// What a verifier of the registry's log asks: its key, its witnesses and how
+// many of their operators must agree. Appends the policy to `r#out`.
+pub fn log_policy(in keys: RegistryKeys, inout r#out: ChunkSeq[Policy]) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let mut policy = new_policy(
+            in keys.log_origin.as_slice(),
+            in keys.log_key.as_slice(),
+            keys.threshold,
+        );
+        for i in 0..keys.witnesses.len() {
+            if let Option::Some(witness) = keys.witnesses.try_get(i) {
+                add_witness(
+                    inout policy,
+                    in witness.key.as_slice(),
+                    in witness.operator_group.as_slice(),
+                );
+            }
+        }
+        r#out.push(sink policy);
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn read_checkpoint(in note: Slice[u8], in policy: Policy, inout r#out: ChunkSeq[Checkpoint]) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        let checkpoint = open_checkpoint(in note, in policy);
+        r#out.push(sink checkpoint);
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// Where the log lives: its URL, the roots that reach it and the cache.
+pub struct LogSite {
+    pub url: ChunkSeq[u8],
+    pub roots: Roots,
+    pub cache: ChunkSeq[u8],
+}
+
+fn add(inout set: TileSet, id: TileId, in bytes: Slice[u8]) -> u64 {
+    handle Fail[TlogError] in {
+        add_tile(inout set, id, in bytes);
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn tile_url(in site: LogSite, id: TileId) -> ChunkSeq[u8] {
+    let base = join_text(in site.url.as_slice(), in TLOG_DIRECTORY);
+    let path = tile_path(id);
+    join(in base.as_slice(), in path.as_slice())
+}
+
+// The tile's hashes. A log may drop a partial tile once the full one exists,
+// which then holds the same hashes first.
+fn tile(in site: LogSite, id: TileId) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let url = tile_url(in site, id);
+    match get(in url.as_slice(), in site.roots, in site.cache.as_slice())? {
+        Option::Some(body) => Result::Ok(body),
+        Option::None => {
+            if id.width >= TILE_WIDTH {
+                return Result::Err(about(in url.as_slice(), in "not found"));
+            }
+            let full = tile_url(
+                in site,
+                TileId { level: id.level, index: id.index, width: TILE_WIDTH },
+            );
+            let mut body = need(in full.as_slice(), in site.roots, in site.cache.as_slice())?;
+            let want = id.width *% (body.len() / TILE_WIDTH);
+            if want < body.len() {
+                body.truncate(want);
+            }
+            Result::Ok(body)
+        },
+    }
+}
+
+fn tiles(in site: LogSite, in ids: Slice[TileId]) -> Result[TileSet, ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let mut set = new_tile_set();
+    for i in 0..ids.len() {
+        if let Option::Some(id) = ids.try_get(i) {
+            let body = tile(in site, id)?;
+            let refused = add(inout set, id, in body.as_slice());
+            if refused != ACCEPTED {
+                return Result::Err(about(in site.url.as_slice(), in tlog_message(refused)));
+            }
+        }
+    }
+    Result::Ok(set)
+}
+
+// The head of a log this client accepted before.
+copy struct Head {
+    size: u64,
+    root: Digest,
+}
+
+fn parse_head(in text: Slice[u8]) -> Option[Head] {
+    let mut at: u64 = 0;
+    let mut size: u64 = 0;
+    while at < text.len() {
+        let c = text.try_get(at).unwrap_or(0);
+        if c < DIGIT_0 || c > DIGIT_9 {
+            break;
+        }
+        size = size *% DECIMAL +% widen_u64(c -% DIGIT_0);
+        at = at +% 1;
+    }
+    if at == 0 || text.try_get(at) != Option::Some(SPACE) {
+        return Option::None;
+    }
+    let start = at +% 1;
+    let mut end = start;
+    while end < text.len() && text.try_get(end) != Option::Some(LINE_FEED) {
+        end = end +% 1;
+    }
+    let Option::Some(bytes) = unhex(in text[start..end]) else {
+        return Option::None;
+    };
+    match digest_from(in bytes.as_slice()) {
+        Option::Some(root) => Option::Some(Head { size, root }),
+        Option::None => Option::None,
+    }
+}
+
+// The text of the file at `path`; empty when there is none.
+pub fn read_or_empty(in path: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut failure: u32 = 0;
+    let body = handle Fail[IoError] in {
+        read_path_limit(in path, MAX_FILE_BYTES)
+    } with {
+        return value => value,
+        raise(error, _) => {
+            failure = error.kind;
+            ChunkSeq::new[u8]()
+        },
+    };
+    if failure != 0 && failure != @vesper-std/fs::not_found() {
+        return Result::Err(about(in path, in "cannot be read"));
+    }
+    Result::Ok(body)
+}
+
+pub fn write_whole(in path: Slice[u8], in data: Slice[u8]) -> Result[bool, ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let written = handle Fail[IoError] in {
+        replace_path(in path, in data);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !written {
+        return Result::Err(about(in path, in "cannot be written"));
+    }
+    Result::Ok(true)
+}
+
+pub fn make_directories(in path: Slice[u8]) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let made = handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !made {
+        return Result::Err(about(in path, in "cannot be created"));
+    }
+    Result::Ok(true)
+}
+
+fn consistent(in head: Head, in checkpoint: Checkpoint, in set: TileSet) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        verify_consistency(head.size, head.root, in checkpoint, in set);
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn consistency_needs(old_size: u64, new_size: u64, inout r#out: ChunkSeq[TileId]) -> u64 {
+    handle Fail[TlogError] in {
+        let ids = consistency_tiles(old_size, new_size);
+        r#out.extend(in ids.as_slice());
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// The log's current checkpoint: signed, cosigned and an extension of the one
+// `state` remembers, which it then replaces.
+pub fn current_checkpoint(
+    in site: LogSite,
+    in policy: Policy,
+    in state: Slice[u8],
+    inout r#out: ChunkSeq[Checkpoint],
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let base = join_text(in site.url.as_slice(), in TLOG_DIRECTORY);
+    let url = join_text(in base.as_slice(), in CHECKPOINT_FILE);
+    let note = need(in url.as_slice(), in site.roots, in site.cache.as_slice())?;
+    let mut opened: ChunkSeq[Checkpoint] = ChunkSeq::new[Checkpoint]();
+    let unread = read_checkpoint(in note.as_slice(), in policy, inout opened);
+    if unread != ACCEPTED {
+        return Result::Err(about(in url.as_slice(), in tlog_message(unread)));
+    }
+    let Option::Some(checkpoint) = opened.pop() else {
+        return Result::Err(about(in url.as_slice(), in "no checkpoint"));
+    };
+    let file = join_text(in state, in CHECKPOINT_FILE);
+    let remembered = read_or_empty(in file.as_slice())?;
+    if !remembered.is_empty() {
+        let head = match parse_head(in remembered.as_slice()) {
+            Option::Some(head) => head,
+            Option::None => return Result::Err(about(in file.as_slice(), in "is not a log head")),
+        };
+        if checkpoint.size < head.size {
+            return Result::Err(about(in url.as_slice(), in "the log is shorter than it was"));
+        }
+        let mut ids: ChunkSeq[TileId] = ChunkSeq::new[TileId]();
+        let unplanned = consistency_needs(head.size, checkpoint.size, inout ids);
+        if unplanned != ACCEPTED {
+            return Result::Err(about(in url.as_slice(), in tlog_message(unplanned)));
+        }
+        let set = tiles(in site, in ids.as_slice())?;
+        let forked = consistent(in head, in checkpoint, in set);
+        if forked != ACCEPTED {
+            return Result::Err(about(in url.as_slice(), in tlog_message(forked)));
+        }
+    }
+    let mut line = ChunkSeq::new[u8]();
+    put_decimal(inout line, checkpoint.size);
+    line.push(SPACE);
+    let mut root = ChunkSeq::new[u8]();
+    digest_into(checkpoint.root, inout root);
+    line.extend(in hex(in root.as_slice()).as_slice());
+    line.push(LINE_FEED);
+    let _ = write_whole(in file.as_slice(), in line.as_slice())?;
+    r#out.push(sink checkpoint);
+    Result::Ok(true)
+}
+
+fn inclusion_needs(index: u64, size: u64, inout r#out: ChunkSeq[TileId]) -> u64 {
+    handle Fail[TlogError] in {
+        let ids = inclusion_tiles(index, size);
+        r#out.extend(in ids.as_slice());
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn included(in checkpoint: Checkpoint, index: u64, in leaf: Slice[u8], in set: TileSet) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[TlogError] in {
+        verify_inclusion(in checkpoint, index, in leaf, in set);
+        ACCEPTED
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// Whether `leaf` is entry `index` of the log `checkpoint` signs.
+pub fn logged(
+    in site: LogSite,
+    in checkpoint: Checkpoint,
+    index: u64,
+    in leaf: Slice[u8],
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let mut ids: ChunkSeq[TileId] = ChunkSeq::new[TileId]();
+    if inclusion_needs(index, checkpoint.size, inout ids) != ACCEPTED {
+        return Result::Ok(false);
+    }
+    let set = tiles(in site, in ids.as_slice())?;
+    Result::Ok(included(in checkpoint, index, in leaf, in set) == ACCEPTED)
+}

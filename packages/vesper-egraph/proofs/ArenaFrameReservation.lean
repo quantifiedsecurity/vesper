@@ -67,10 +67,10 @@ theorem arm_extent (f : ArmLayout) (out regs : UInt64)
   exact ok
 
 theorem arm_reserved (f : ArmLayout) (out regs : UInt64) (calls darwin used : Bool)
-    (h c : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
+    (h c : UInt32) (inMemory : Bool) (vectors : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
     (outside : bounded out) (inside : bounded f.size) (count : bounded regs)
     (multiple : f.size.toNat % spillWordBytes.toNat = 0)
-    (run : arm_use f out used h c regs darwin calls = some u) :
+    (run : arm_use f out used h c regs darwin calls inMemory vectors = some u) :
     u.bytes ≤ armLimit ∧ u.outgoing = align_up out stackAlign ∧
     u.outgoing.toNat + f.size.toNat ≤ u.bytes.toNat ∧
     u.bytes.toNat % spillWordBytes.toNat = 0 := by
@@ -80,7 +80,7 @@ theorem arm_reserved (f : ArmLayout) (out regs : UInt64) (calls darwin used : Bo
     bytes.toNat % spillWordBytes.toNat = 0
   have valid : (used = false → h ≠ c) := by intro unused; simp [unused] at live; exact live
   have last (bytes : UInt64) (good : enough bytes)
-      (eq : «$block_arm_use_18» area bytes = some u) :
+      (eq : «$block_arm_use_27» area bytes = some u) :
       u.bytes ≤ armLimit ∧ u.outgoing = area ∧
       u.outgoing.toNat + f.size.toNat ≤ u.bytes.toNat ∧
       u.bytes.toNat % spillWordBytes.toNat = 0 := by
@@ -93,14 +93,14 @@ theorem arm_reserved (f : ArmLayout) (out regs : UInt64) (calls darwin used : Bo
   have plain := last _ ok.1
   have callOnly := last _ ok.2.1
   have framed := last _ ok.2.2
-  have post : «$block_arm_use_6» area regs darwin calls (area + f.size) = some u := by
+  have post : «$block_arm_use_15» area regs darwin calls (area + f.size) = some u := by
     cases used
     · have diff := valid rfl
-      simp [arm_use,Id.run,pure,diff,-«$block_arm_use_6»] at run
+      simp [arm_use,Id.run,pure,diff,-«$block_arm_use_15»] at run
       exact run
-    · simp [arm_use,Id.run,pure,-«$block_arm_use_6»] at run
+    · simp [arm_use,Id.run,pure,-«$block_arm_use_15»] at run
       exact run
-  cases calls <;> cases darwin <;> simp [Id.run,pure,-«$block_arm_use_18»] at post
+  cases calls <;> cases darwin <;> simp [Id.run,pure,-«$block_arm_use_27»] at post
   · exact plain post
   · exact plain post
   · exact callOnly post
@@ -175,11 +175,11 @@ theorem arm_extra (bytes slots : UInt64) (small : bytes ≤ armLimit) (room : bo
 -- The late spill pass increases the reservation after the initial
 -- allocation. Its word count can be arbitrary within the index bound.
 theorem arm_stack (f : ArmLayout) (out regs : UInt64) (calls darwin used : Bool)
-    (h c : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
+    (h c : UInt32) (inMemory : Bool) (vectors : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
     (outside : bounded out) (count : bounded regs)
     (n : Nat) (words : Array UInt64) (records : UInt64)
     (layout : openA (aSteps n) words records = some f)
-    (run : arm_use f out used h c regs darwin calls = some u)
+    (run : arm_use f out used h c regs darwin calls inMemory vectors = some u)
     (slots : UInt64) (room : bounded slots) (spillMode : Bool) (entry : UInt64)
     (base : entry.toNat % spillWordBytes.toNat = 0)
     (space : (if spillMode then arm_spills u.bytes slots else allocation_size u.bytes) ≤ entry) :
@@ -187,7 +187,7 @@ theorem arm_stack (f : ArmLayout) (out regs : UInt64) (calls darwin used : Bool)
       u.outgoing f.size := by
   obtain ⟨inside,multiple⟩ := arm_frame_bound n f 0 records 0 #[] words UInt64.zero_le layout
   obtain ⟨small,eq,reserved,aligned⟩ :=
-    arm_reserved f out regs calls darwin used h c u live outside inside count multiple run
+    arm_reserved f out regs calls darwin used h c inMemory vectors u live outside inside count multiple run
   have start := (round_stack out (by
     simp [bounded,displacementLimit,UInt32.size] at outside
     simp [stackAlign,UInt64.size]; omega)).2.2

@@ -1,6 +1,6 @@
-// `vesper check` of packages written in the scratch directory that hold a
-// generator: the checker reads the whole package, the loops that consume the
-// generator included.
+// `vesper check` of programs written in the scratch directory that hold a
+// generator, each as a package and as a source file: the checker reads the
+// whole program, the loops that consume the generator included.
 use @vesper-std/fs::{IoError, create_dir_all, write};
 
 use self::run::{Context, problem, spawn};
@@ -10,6 +10,7 @@ const SCRATCH_DIRECTORY: Str = "package-check";
 const SOURCE_DIRECTORY: Str = "src";
 const ROOT_SOURCE: Str = "src/main.ves";
 const MANIFEST: Str = "Loom.toml";
+const FILE_SUFFIX: Str = ".ves";
 const CHECK_MANIFEST: Str = "[package]\nname = \"@test/generator-check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 
 // A generator with a borrowed parameter: the build expands it at the loops
@@ -19,6 +20,21 @@ const INDEXED: Str = "gen fn items(in values: ChunkSeq[u64]) -> u64 {\n    yield
 const MISTYPED_BODY: Str = "gen fn items(in values: ChunkSeq[u64]) -> u64 {\n    let wrong: bool = values.len();\n    yield values.len();\n}\n";
 // A generator whose item type the checker has to find before it can lower it.
 const DEFERRED: Str = "struct Pair { a: u64, b: u64 }\nfn pair() -> Pair { Pair { a: 1, b: 2 } }\ngen fn items() {\n    let found = pair();\n    yield found.a;\n}\n";
+// Generators that omit their item type, which the checker finds from a `yield`
+// or from the generator delegated to.
+const UNTYPED: Str = "gen fn items(in values: ChunkSeq[u64]) {\n    yield values.len();\n}\n";
+const UNTYPED_DELEGATING: Str = "gen fn walk(in values: ChunkSeq[u64]) {\n    yield values.len();\n}\ngen fn items(in values: ChunkSeq[u64]) {\n    yield from walk(values);\n}\n";
+// A generator whose only `yield` is an integer literal, so nothing decides its
+// item type. A source file that holds one is refused.
+const UNDECIDED: Str = "gen fn items(in values: ChunkSeq[u64]) {\n    for at in 0..values.len() {\n        yield 1;\n    }\n}\n";
+const LINEAR_ITEMS: Str = "linear struct Ticket { v: u64 }\nfn ticket(v: u64) -> Ticket { Ticket { v } }\nfn redeem(sink held: Ticket) -> u64 { let Ticket { v } = held; v }\ngen fn items(in values: ChunkSeq[u64]) -> Ticket {\n    yield ticket(values.len());\n}\n";
+// A linear value the generator holds across a `yield`, where the consumer may
+// leave its loop, and one it has finished with by then.
+const HELD: Str = "linear struct Ticket { v: u64 }\nfn ticket(v: u64) -> Ticket { Ticket { v } }\nfn redeem(sink held: Ticket) -> u64 { let Ticket { v } = held; v }\ngen fn items(in values: ChunkSeq[u64]) -> u64 {\n    let held = ticket(1);\n    yield values.len();\n    let done = redeem(sink held);\n}\n";
+const SPENT: Str = "linear struct Ticket { v: u64 }\nfn ticket(v: u64) -> Ticket { Ticket { v } }\nfn redeem(sink held: Ticket) -> u64 { let Ticket { v } = held; v }\ngen fn items(in values: ChunkSeq[u64]) -> u64 {\n    let held = ticket(1);\n    let done = redeem(sink held);\n    yield values.len();\n}\n";
+const REDEEM: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    let mut total: u64 = 0;\n    for item in items(values) {\n        total = redeem(sink item);\n    }\n    total\n}\n";
+const REDEEM_TWICE: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    let mut total: u64 = 0;\n    for item in items(values) {\n        total = redeem(sink item);\n        total = redeem(sink item);\n    }\n    total\n}\n";
+const CONSUME_NOTHING: Str = "fn main() -> u64 {\n    let values = ChunkSeq::new[u64]();\n    for item in items(values) {}\n    0\n}\n";
 const CONSUME: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    let mut total: u64 = 0;\n    for item in items(values) {\n        total = item;\n    }\n    total\n}\n";
 const CONSUME_DIVIDING: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    let mut total: u64 = 0;\n    for item in items(values) {\n        total = 6 / item;\n    }\n    total\n}\n";
 const CONSUME_MUTATING: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    for item in items(values) {\n        values.push(item);\n    }\n    0\n}\n";
@@ -27,6 +43,9 @@ const MISTYPED: Str = "fn main() -> u64 {\n    let wrong: bool = 1u64;\n    0\n}
 const TYPE_MISMATCH: Str = "E0200";
 const UNHANDLED_EFFECT: Str = "E0401";
 const BORROWED_SOURCE_CHANGED: Str = "E0301";
+const LINEAR_DROPPED: Str = "E0302";
+const LINEAR_REUSED: Str = "E0303";
+const BORROWED_CAPTURE: Str = "E0320";
 const CHECKED: Str = "checked ";
 const NO_CODE: Str = "";
 
@@ -34,7 +53,7 @@ struct Case {
     name: Str,
     generator: Str,
     consumer: Str,
-    // The diagnostic `check` reports, or `NO_CODE` for a package it passes.
+    // The diagnostic `check` reports, or `NO_CODE` for a program it passes.
     code: Str,
 }
 
@@ -42,18 +61,32 @@ fn under(in directory: Str, in relative: Str) -> String {
     join3(in directory, in "/", in relative)
 }
 
-fn check(inout context: Context, in directory: Str, in case: Case)
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let package = under(in directory, in case.name);
+// The package of `source` named `name` in `directory`: its path.
+fn package_of(in directory: Str, in name: Str, in source: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let package = under(in directory, in name);
     create_dir_all(in under(in package.as_str(), in SOURCE_DIRECTORY).as_str());
     let manifest = under(in package.as_str(), in MANIFEST);
     write(in manifest.as_str(), in CHECK_MANIFEST.as_bytes());
     let root = under(in package.as_str(), in ROOT_SOURCE);
-    let source = join(in case.generator, in case.consumer);
     write(in root.as_str(), in source.as_bytes());
+    package
+}
+
+// The source file of `source` named `name` in `directory`: its path.
+fn file_of(in directory: Str, in name: Str, in source: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = join3(in directory, in "/", in join(in name, in FILE_SUFFIX).as_str());
+    write(in file.as_str(), in source.as_bytes());
+    file
+}
+
+// `vesper check` of `target` answers as `case` says.
+fn check(inout context: Context, in directory: Str, in target: Str, in case: Case)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut args = ChunkSeq::new[String]();
     args.push(owned(in "check"));
-    args.push(owned(in package.as_str()));
+    args.push(owned(in target));
     match spawn(
         in context.vesper.as_str(),
         in directory,
@@ -69,13 +102,13 @@ fn check(inout context: Context, in directory: Str, in case: Case)
             if !found || (answer.code == 0) != passes {
                 problem(
                     inout context,
-                    in join3(in "check of ", in case.name, in ": unexpected answer").as_str(),
+                    in join3(in "check of ", in target, in ": unexpected answer").as_str(),
                 );
             }
         },
         Option::None => problem(
             inout context,
-            in join(in "cannot run `vesper check` on ", in case.name).as_str(),
+            in join(in "cannot run `vesper check` on ", in target).as_str(),
         ),
     }
 }
@@ -122,9 +155,65 @@ pub fn check_package_generators(inout context: Context)
         consumer: MISTYPED,
         code: TYPE_MISMATCH,
     });
+    cases.push(Case {
+        name: "untyped-items",
+        generator: UNTYPED,
+        consumer: CONSUME,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "untyped-consumer",
+        generator: UNTYPED,
+        consumer: CONSUME_DIVIDING,
+        code: UNHANDLED_EFFECT,
+    });
+    cases.push(Case {
+        name: "untyped-delegating",
+        generator: UNTYPED_DELEGATING,
+        consumer: CONSUME,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "linear-items",
+        generator: LINEAR_ITEMS,
+        consumer: REDEEM,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "linear-item-dropped",
+        generator: LINEAR_ITEMS,
+        consumer: CONSUME_NOTHING,
+        code: LINEAR_DROPPED,
+    });
+    cases.push(Case {
+        name: "linear-item-reused",
+        generator: LINEAR_ITEMS,
+        consumer: REDEEM_TWICE,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "linear-held",
+        generator: HELD,
+        consumer: CONSUME,
+        code: LINEAR_DROPPED,
+    });
+    cases.push(Case { name: "linear-spent", generator: SPENT, consumer: CONSUME, code: NO_CODE });
     for i in 0..cases.len() {
         if let Option::Some(case) = cases.try_get(i) {
-            check(inout context, in directory.as_str(), in case);
+            let source = join(in case.generator, in case.consumer);
+            let package = package_of(in directory.as_str(), in case.name, in source.as_str());
+            check(inout context, in directory.as_str(), in package.as_str(), in case);
+            let file = file_of(in directory.as_str(), in case.name, in source.as_str());
+            check(inout context, in directory.as_str(), in file.as_str(), in case);
         }
     }
+    let undecided = Case {
+        name: "undecided-items",
+        generator: UNDECIDED,
+        consumer: CONSUME_NOTHING,
+        code: BORROWED_CAPTURE,
+    };
+    let source = join(in undecided.generator, in undecided.consumer);
+    let file = file_of(in directory.as_str(), in undecided.name, in source.as_str());
+    check(inout context, in directory.as_str(), in file.as_str(), in undecided);
 }

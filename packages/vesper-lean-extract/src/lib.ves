@@ -24,6 +24,7 @@
 // - fn_input.ves: signatures, call types and lifted closures.
 // - cfg.ves: the CFG extractor's gate and liveness.
 // - emit.ves: the CFG extractor's definitions.
+// - loops.ves: which loops extract with a termination proof.
 // - ast.ves: the source AST section.
 // - tm.ves: terms as word ranges of the builder.
 // - arithmetic.ves: shared integer range and overflow guards.
@@ -88,6 +89,7 @@ use self::input::{
     empty_measures,
     empty_pact_decls,
     read_effects,
+    read_loop_measures,
     read_measures,
     read_optional_pact_decls,
 };
@@ -353,6 +355,7 @@ pub fn extract_cfg_functions(in input: Str) -> ChunkSeq[u64] {
         recursive_structs: rec,
         fn_by_name: by_name,
         fuel_family: ChunkSeq::new[u32](),
+        measures: empty_measures(),
     };
     let mut results = batch();
     for i in 0..env.program.fn_count() {
@@ -414,10 +417,11 @@ pub fn extract_structured_functions(in input: Str) -> ChunkSeq[u64] {
         recursive_structs: rec,
         fn_by_name: by_name,
         fuel_family: ChunkSeq::new[u32](),
+        measures: empty_measures(),
     };
     let fip_ast = ast.fip;
     ast.declare_linear_effects(inout lean_builder);
-    let ctx = Y { env, ast, fip: fip_ast, infer, measures: empty_measures() };
+    let ctx = Y { env, ast, fip: fip_ast, infer };
     let mut gen = gen_new();
     let mut results = batch();
     for i in 0..ctx.ast.fns.len() {
@@ -646,13 +650,14 @@ fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> C
     let lifted = lift_closures(inout low, world_fn_count);
     let mut fns = fns_from_lowering(in low, in lifted, world_fn_count);
     read_calls(inout fns, inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
-    let measures = read_measures(inout reader, in bytes, inout low.ctx.names);
+    let mut measures = read_measures(inout reader, in bytes, inout low.ctx.names);
     let pact = read_optional_pact_decls(
         inout reader,
         in bytes,
         inout low.ctx.names,
         inout low.ctx.types,
     );
+    read_loop_measures(inout reader, in bytes, inout low.ctx.names, inout measures);
     let ast = ast_from_lowering(inout low, world_fn_count);
     let effects = effects_from_lowering(in low);
     let all_contracts = contracts_from_lowering(inout low, world_fn_count);
@@ -775,16 +780,17 @@ fn module_bytes_core(
         recursive_structs: rec,
         fn_by_name: by_name,
         fuel_family: ChunkSeq::new[u32](),
+        measures,
     };
     let fip_ast = ast.fip;
     ast.declare_linear_effects(inout lean_builder);
-    let mut ctx = Y { env, ast, fip: fip_ast, infer, measures };
+    let mut ctx = Y { env, ast, fip: fip_ast, infer };
     let mut gen = gen_new();
     let mut defs = defs_new();
     let fn_count = ctx.ast.fns.len();
     // A measure that names no function here would be dropped silently.
-    for k in 0..ctx.measures.len() {
-        let Option::Some(wanted) = ctx.measures.required(k) else {
+    for k in 0..ctx.env.measures.len() {
+        let Option::Some(wanted) = ctx.env.measures.required(k) else {
             continue;
         };
         let mut placed = false;
@@ -854,7 +860,7 @@ fn module_bytes_core(
             // A measured function skips the CFG extractor, which alone takes
             // loops and early returns.
             if lean_builder.failed
-                && ctx.measures.find(func.name) != Option::None
+                && ctx.env.measures.find(func.name) != Option::None
                 && lean_builder.err.as_slice().eq(in LOOP_REFUSAL.as_bytes())
             {
                 put_error(inout r#out, in MEASURED_CFG_REFUSAL.as_bytes());

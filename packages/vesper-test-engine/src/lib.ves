@@ -28,7 +28,7 @@ use @vesper/ast::Ast;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-diagnostics::CheckedFields;
 use @vesper/cli-commands::join;
-use @vesper/driver-front::assemble::assembled_words_from;
+use @vesper/driver-front::assemble::{FileMap, assembled_words_from};
 use @vesper/driver-front::check::check;
 use @vesper/driver-front::front::{
     SUGAR_EXPANDED,
@@ -48,6 +48,7 @@ use @vesper/driver-front::host::{
     dh_file_text,
     dh_first_diagnostic,
     dh_has_vsys,
+    dh_localize_fields,
     dh_root_files,
     dh_session_ast,
     dh_session_text,
@@ -77,9 +78,11 @@ use self::capsule::{seal, suite_directory};
 use self::doctest::run_doctest_file;
 use self::evaluate::{
     ITEM_NONE,
+    ModuleChecks,
     Negative,
     Outcome,
     Verdict,
+    check_fields,
     check_module,
     lowered_package_pass,
     lowered_pass_two,
@@ -586,11 +589,15 @@ fn or_built(
 }
 
 // The tests of one source: a standalone file, or a module of a loaded
-// package. `display` is the name its report shows.
+// package. `display` is the name its report shows. The loader expanded the
+// sugar of a package's file when `origins` holds the map from `original_text`
+// back to `written`, the file as written.
 fn file_step(
     in o: Options,
     in display: Slice[u8],
     in original_text: Str,
+    in written: Str,
+    in origins: Slice[u64],
     packaged: bool,
     in session: HostSession,
     in entry_prefix: Slice[u8],
@@ -598,10 +605,15 @@ fn file_step(
     // cannot run is built from it (native.ves).
     in package_root: Slice[u8],
 ) -> FileStep eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
-    let original = original_text.as_bytes();
+    let original = if origins.is_empty() {
+        original_text.as_bytes()
+    } else {
+        written.as_bytes()
+    };
     let words = parse_for(in original_text, true);
     let count = diagnostic_count(in words);
     let mut map = ChunkSeq::new[u64]();
+    map.extend(in origins);
     let mut rewritten = String::new();
     let mut regions = ChunkSeq::new[ForgeRegion]();
     if count != 0 {
@@ -805,7 +817,7 @@ fn file_step(
         verdicts.declarations = source_digest(text.as_bytes());
     }
     let mut program = if packaged {
-        // The package load checked the assembled modules.
+        // `package_errors` checked the assembled modules.
         joined = match dh_session_text(in session) {
             Option::Some(t) => t,
             Option::None => return step_declined("the package load kept no source"),
@@ -991,7 +1003,11 @@ fn file_step(
                 )
             };
             match answer {
-                PropertyResult::PropertyDeclined => return step_declined("a property test"),
+                PropertyResult::PropertyDeclined(reason) => {
+                    let mut why = text_of(in "a property test: ");
+                    why.extend(in reason.as_slice());
+                    return FileStep::StepDeclined(why);
+                },
                 PropertyResult::PropertyCached(message) => {
                     cases.push(Case {
                         name: prop_name,
@@ -1238,7 +1254,15 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
         dh_set_explain(inout plain);
     }
     let mut refusal = ChunkSeq::new[u8]();
-    if !load_quietly(inout plain, in root, true, ChunkSeq::new[SourceOverlay](), inout refusal) {
+    let mut maps = ChunkSeq::new[FileMap]();
+    if !load_quietly(
+        inout plain,
+        in root,
+        true,
+        ChunkSeq::new[SourceOverlay](),
+        inout maps,
+        inout refusal,
+    ) {
         return declined_load(in o, "the package does not load clean", in plain, in refusal);
     }
     let listing = dh_root_files(in plain);
@@ -1264,7 +1288,15 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
             dh_set_explain(inout reloaded);
         }
         let mut again = ChunkSeq::new[u8]();
-        if !load_quietly(inout reloaded, in root, true, sink overlays, inout again) {
+        let mut wrapped_maps = ChunkSeq::new[FileMap]();
+        if !load_quietly(
+            inout reloaded,
+            in root,
+            true,
+            sink overlays,
+            inout wrapped_maps,
+            inout again,
+        ) {
             return declined_load(
                 in o,
                 "the package does not load clean with its `@case` wrappers",
@@ -1275,6 +1307,10 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
         reloaded
     };
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
+    if let Option::Some(report) = package_errors(in session, in shown.as_slice()) {
+        files.push(sink report);
+        return finish(in o, in files);
+    }
     let mut discovered: u64 = 0;
     let mut matched = false;
     let listed = listing.as_slice();
@@ -1302,18 +1338,26 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
         // The loader expanded the file's local sugar; the file parses on
         // its own only in that form. A file with `@case` rows is read from
         // the load that came before its wrappers.
+        // Its tests are shown where the file on disk declares them.
         let text = match wrapped_text(in wrapped.as_slice(), in display) {
             Option::Some(t) => t,
             Option::None => match dh_file_text(in session, in full) {
                 Option::Some(expanded) => expanded,
-                Option::None => disk,
+                Option::None => {
+                    let mut unexpanded = String::new();
+                    unexpanded.push_str(in disk.as_str());
+                    unexpanded
+                },
             },
         };
         let prefix = entry_prefix(in name.as_slice(), in display);
+        let origins = origins_of(in maps.as_slice(), in full);
         match file_step(
             in o,
             in display,
             in text.as_str(),
+            in disk.as_str(),
+            in origins.as_slice(),
             true,
             in session,
             in prefix.as_slice(),
@@ -1356,6 +1400,48 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
         }
     }
     true
+}
+
+// How a test function that must not check says so.
+const EXPECT_ERROR: Str = "expect_error";
+
+// The report of the first error of the package's code, its test blocks
+// included, or none when it checks. The load assembles the modules and finds
+// only the errors of the package itself. A package whose tests expect errors,
+// or that the checker does not answer, goes on without a report. The file is
+// named below `root`, as its tests are.
+fn package_errors(in session: HostSession, in root: Slice[u8]) -> Option[FileReport] {
+    let text = dh_session_text(in session)?;
+    if contains(in text.as_bytes(), in EXPECT_ERROR.as_bytes()) {
+        return Option::None;
+    }
+    let module = if dh_has_vsys(in session) {
+        dh_vsys_ast(in session)?
+    } else {
+        dh_session_ast(in session, in text.as_str())?
+    };
+    let fields = match check_fields(in text.as_str(), in module, false) {
+        ModuleChecks::ModuleAnswered(count, fields) => {
+            if count == 0 {
+                return Option::None;
+            }
+            fields
+        },
+        ModuleChecks::ModuleUnanswered => return Option::None,
+    };
+    let localized = dh_localize_fields(in session, in fields.as_slice());
+    let bytes = localized.as_slice();
+    let count = bytes.try_read_u64_le(0).unwrap_or(0);
+    let file_len = bytes.try_read_u64_le(FIRST_DIAGNOSTIC_OFFSET).unwrap_or(0);
+    let file_start = FIRST_DIAGNOSTIC_OFFSET +% WORD_BYTES;
+    let file_end = file_start +% file_len;
+    // What follows the file is laid out as the diagnostic of one file.
+    let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    first.extend(in bytes[0..FIRST_DIAGNOSTIC_OFFSET]);
+    first.extend(in bytes[file_end..bytes.len()]);
+    let error = first_error(in SEMANTIC, count, in first);
+    let below = below_root(in root, in bytes[file_start..file_end]).unwrap_or(0);
+    Option::Some(file_error(in bytes[(file_start +% below)..file_end], sink error))
 }
 
 // The start of the relative path in `full`, when the file is under `root`.
@@ -1486,6 +1572,21 @@ fn wrapped_text(in wrapped: Slice[WrappedFile], in display: Slice[u8]) -> Option
     Option::None
 }
 
+// The source map of the loaded file shown as `display`, or none when the
+// program holds it as written.
+fn origins_of(in maps: Slice[FileMap], in display: Slice[u8]) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    for i in 0..maps.len() {
+        if let Option::Some(map) = maps.try_get(i) {
+            if same_bytes(in map.display.as_slice(), in display) {
+                rows.extend(in map.rows.as_slice());
+                break;
+            }
+        }
+    }
+    rows
+}
+
 // The source overlays that give the package modules under test their `@case`
 // wrappers, and those modules' text before the wrappers. A file whose rows
 // the standalone expansion refuses or declines gets no overlay: its test
@@ -1532,19 +1633,28 @@ fn case_overlays(
         }
         let mut overlay = ChunkSeq::new[u8]();
         let mut changed = false;
+        let mut case_rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut case_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
         overlay.extend(in text.as_bytes());
         if has_cases {
             let ast = parse_tests(in text.as_str());
             if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in ast) {
                 if !cases.rows.is_empty() {
                     overlay = cases.text;
+                    case_rows = cases.rows;
+                    case_names = cases.texts;
                     changed = true;
                 }
             }
         }
         if let Option::Some(expanded) = String::from_utf8(in overlay.as_slice()) {
             let ast = parse_tests(in expanded.as_str());
-            let drawn = source_wrappers(in expanded.as_bytes(), in ast);
+            let drawn = source_wrappers(
+                in expanded.as_bytes(),
+                in ast,
+                in case_rows.as_slice(),
+                in case_names.as_slice(),
+            );
             if !drawn.text.is_empty() {
                 overlay.extend(in drawn.text.as_slice());
                 changed = true;
@@ -1641,7 +1751,15 @@ fn load_overlaid(
         });
     }
     let mut refusal = ChunkSeq::new[u8]();
-    if !load_quietly(inout session, in root, include_tests, sink overlays, inout refusal) {
+    let mut maps = ChunkSeq::new[FileMap]();
+    if !load_quietly(
+        inout session,
+        in root,
+        include_tests,
+        sink overlays,
+        inout maps,
+        inout refusal,
+    ) {
         let mut detail = dh_first_diagnostic(in session);
         if detail.is_empty() {
             detail = dh_text(in session);
@@ -1713,12 +1831,14 @@ fn lists_module(in session: HostSession, in root: Slice[u8], in display: Slice[u
 // Loads the package at `root` with its test blocks and no diagnostics
 // printed: false when the load does not end clean (a package with errors,
 // a `.vsys` library or a graph this host does not read is declined), with
-// the loader's refusal in `why`.
+// the loader's refusal in `why`. `maps` takes the source maps of the files
+// whose sugar the loader expanded.
 fn load_quietly(
     inout session: HostSession,
     in root: Slice[u8],
     include_tests: bool,
     sink overlays: ChunkSeq[SourceOverlay],
+    inout maps: ChunkSeq[FileMap],
     inout why: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     match read_graph_overlays(
@@ -1732,6 +1852,8 @@ fn load_quietly(
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            let mut expanded = origins;
+            swap(inout maps, inout expanded.maps);
             dh_set_quiet(inout session);
             session.assembled(in words.as_slice(), in bytes.as_slice()) == 0
         },
@@ -1792,6 +1914,7 @@ fn run_directory(in o: Options) -> Run
     };
     let mut tally = new_tally();
     let mut discovered: u64 = 0;
+    let as_written = ChunkSeq::new[u64]();
     for k in 0..found.ends.len() {
         let mark = stage2_heap_mark();
         let full = source_path(in start, in found, k);
@@ -1805,6 +1928,8 @@ fn run_directory(in o: Options) -> Run
             in o,
             in display.as_slice(),
             in text.as_str(),
+            in "",
+            in as_written.as_slice(),
             false,
             in host_session_new(),
             in "".as_bytes(),
@@ -1925,10 +2050,13 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run
         return declined_run(in o, "`--mutate` with `@case` rows");
     }
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
+    let as_written = ChunkSeq::new[u64]();
     let discovered = match file_step(
         in o,
         in o.path.as_slice(),
         in text.as_str(),
+        in "",
+        in as_written.as_slice(),
         false,
         in host_session_new(),
         in "".as_bytes(),

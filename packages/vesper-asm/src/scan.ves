@@ -34,6 +34,7 @@ pub const FLAG_LO12: u64 = 8;
 pub const NO_REG: u64 = 255;
 // AArch64 register number 31: `sp` or `xzr` by context.
 pub const A64_REG_31: u64 = 31;
+const A64_VECTOR_REGISTERS: u64 = 32;
 const A64_FRAME_POINTER: u64 = 29;
 const A64_LINK_REGISTER: u64 = 30;
 // x86-64 registers r8 to r15 are numbered 8 to 15.
@@ -74,6 +75,7 @@ const ASCII_LOWER_Z: u8 = 122;
 const DECIMAL: u64 = 10;
 const HEXADECIMAL: u64 = 16;
 const ASCII_LOWER_B: u8 = 98;
+const ASCII_LOWER_W: u8 = 119;
 // The bytes of `0x`.
 const HEX_PREFIX_BYTES: u64 = 2;
 const U64_MAX: u64 = 18446744073709551615;
@@ -302,6 +304,34 @@ fn x86_register(in text: Slice[u8], start: u64, end: u64) -> Operand {
     no_operand()
 }
 
+// Whether `text[start..end]` names an x86-64 register of 8 or 16 bits. No
+// instruction here takes one, and it is not a symbol.
+fn is_narrow_x86_register(in text: Slice[u8], start: u64, end: u64) -> bool {
+    if word_index(in text, start, end, "al cl dl bl spl bpl sil dil ah ch dh bh") != NO_REG
+        || word_index(in text, start, end, "ax cx dx bx sp bp si di") != NO_REG
+    {
+        return true;
+    }
+    let width = at(in text, end -% 1);
+    if width != ASCII_LOWER_B && width != ASCII_LOWER_W {
+        return false;
+    }
+    let n = numbered(in text, start, end -% 1, "r", X86_REGISTERS);
+    n != NO_REG && n >= X86_FIRST_NUMBERED
+}
+
+// Whether `text[start..end]` names an AArch64 register that no instruction
+// here takes: part of a vector register, or the stack pointer's low half.
+// A branch cannot name a symbol of that spelling.
+pub fn is_other_a64_register(in text: Slice[u8], start: u64, end: u64) -> bool {
+    is_word(in text, start, end, "wsp")
+        || numbered(in text, start, end, "b", A64_VECTOR_REGISTERS) != NO_REG
+        || numbered(in text, start, end, "h", A64_VECTOR_REGISTERS) != NO_REG
+        || numbered(in text, start, end, "s", A64_VECTOR_REGISTERS) != NO_REG
+        || numbered(in text, start, end, "q", A64_VECTOR_REGISTERS) != NO_REG
+        || numbered(in text, start, end, "v", A64_VECTOR_REGISTERS) != NO_REG
+}
+
 // The AArch64 register `text[start..end]` names, or `no_operand()`.
 fn a64_register(in text: Slice[u8], start: u64, end: u64) -> Operand {
     let mut op = no_operand();
@@ -338,7 +368,7 @@ fn a64_register(in text: Slice[u8], start: u64, end: u64) -> Operand {
         op.bits = BITS_32;
         return op;
     }
-    op.reg = numbered(in text, start, end, "d", A64_REG_31 +% 1);
+    op.reg = numbered(in text, start, end, "d", A64_VECTOR_REGISTERS);
     if op.reg != NO_REG {
         op.class = CLASS_FP;
         return op;
@@ -595,6 +625,9 @@ fn operand(arch: u64, in text: Slice[u8], from: u64, end: u64) -> (Operand, u64)
     let reg = register(arch, in text, i, stop);
     if reg.kind == OPERAND_REG {
         return (reg, stop);
+    }
+    if arch == ARCH_X86_64 && is_narrow_x86_register(in text, i, stop) {
+        return (bad(), end);
     }
     let mut op = no_operand();
     op.kind = OPERAND_SYM;

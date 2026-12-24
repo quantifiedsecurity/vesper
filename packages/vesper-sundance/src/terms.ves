@@ -70,6 +70,9 @@ pub struct Context {
     pub next: u64,
     pub falsity: u64,
     pub assumed: u64,
+    // Whether a term multiplies two words that are not constants, whose bounds
+    // take a longer search.
+    pub products: bool,
 }
 
 pub struct Term {
@@ -87,7 +90,7 @@ pub fn context(inputs: u64) -> Option[Context] {
     let mut g = new(inputs)?;
     let first = input_bit(0);
     let falsity = conjunction(inout g, first, opposite(first))?;
-    Option::Some(Context { g, next: 0, falsity, assumed: opposite(falsity) })
+    Option::Some(Context { g, next: 0, falsity, assumed: opposite(falsity), products: false })
 }
 
 pub fn truth(in ctx: Context) -> u64 {
@@ -294,6 +297,21 @@ fn words_select(
     Option::Some(joined(in low, in high))
 }
 
+// The carry out of a sum, or the borrow out of a difference, from the top bits
+// of the two operands and of the result. Unit propagation settles it for
+// bounded words, where a comparison of the whole words would need a search.
+fn carry_out(inout g: Builder, adds: bool, a: u64, b: u64, result: u64) -> Option[u64] {
+    // The sum of `a`, `b` and a carry is `result`, and so is the difference of
+    // `a`, `b` and a borrow. Two generating bits carry out alone, one passes on
+    // what came in.
+    let first = if adds { a } else { opposite(a) };
+    let passed = if adds { opposite(result) } else { result };
+    let both_set = conjunction(inout g, first, b)?;
+    let neither = conjunction(inout g, opposite(first), opposite(b))?;
+    let through = conjunction(inout g, opposite(neither), passed)?;
+    Option::Some(opposite(conjunction(inout g, opposite(both_set), opposite(through))?))
+}
+
 // `op` over words of any term width. Past one limb, addition and subtraction
 // pass the low limb's carry or borrow into the high limb, bitwise operators
 // act on each limb, and there is no circuit for the others.
@@ -322,20 +340,11 @@ fn words_combine(
     if bitwise {
         return Option::Some(joined(in low, in high));
     }
-    // The carry or borrow out of the low limb follows from its top bits alone,
-    // which unit propagation settles for bounded words without a comparator.
     let last = LIMB_BITS -% 1;
     let x = low_a.try_get(last)?;
     let y = low_b.try_get(last)?;
     let result = low.try_get(last)?;
-    // The sum of x, y and a carry is `result`, and so is the difference of x, y
-    // and a borrow. Two generating bits carry out alone, one passes it on.
-    let first = if adds { x } else { opposite(x) };
-    let passed = if adds { opposite(result) } else { result };
-    let both_set = conjunction(inout g, first, y)?;
-    let neither = conjunction(inout g, opposite(first), opposite(y))?;
-    let through = conjunction(inout g, opposite(neither), passed)?;
-    let carry = opposite(conjunction(inout g, opposite(both_set), opposite(through))?);
+    let carry = carry_out(inout g, adds, x, y, result)?;
     let mut step = ChunkSeq::new[u64]();
     step.resize(high.len(), falsity);
     if !step.try_set(0, carry) {
@@ -462,7 +471,8 @@ fn no_overflow(
     }
     if !signed {
         let wrapped = if op == Op::TermAdd {
-            words_less(inout ctx.g, in result, in a.bits, false)?
+            let high = result.try_get(result.len() -% 1)?;
+            carry_out(inout ctx.g, true, top(in a), top(in b), high)?
         } else {
             words_less(inout ctx.g, in a.bits, in b.bits, false)?
         };
@@ -512,6 +522,96 @@ fn fits_factor(inout ctx: Context, in x: Term, factor: u64) -> Option[u64] {
     Option::Some(opposite(exceeds))
 }
 
+// Entry `n` holds where the top `n` bits of `bits` are clear.
+fn clear_tops(inout ctx.{g}: Context, truth: u64, in bits: Slice[u64]) -> Option[ChunkSeq[u64]] {
+    let mut tops = ChunkSeq::new[u64]();
+    let mut clear = truth;
+    tops.push(clear);
+    for i in 0..bits.len() {
+        let wire = bits.try_get(bits.len() -% 1 -% i)?;
+        clear = both(inout ctx, clear, opposite(wire))?;
+        tops.push(clear);
+    }
+    Option::Some(tops)
+}
+
+// Whether some `j` has the top `j` bits of `a` and the top `width - j` bits of
+// `b` clear, so that `a * b` fits in the width. Unit propagation settles it for
+// factors whose bit lengths sum to the width or less.
+fn short_factors(
+    inout ctx.{g, falsity}: Context,
+    in a: Slice[u64],
+    in b: Slice[u64],
+) -> Option[u64] {
+    let tops_a = clear_tops(inout ctx, opposite(ctx.falsity), in a)?;
+    let tops_b = clear_tops(inout ctx, opposite(ctx.falsity), in b)?;
+    let mut found = ctx.falsity;
+    for j in 0..tops_a.len() {
+        let x = tops_a.try_get(j)?;
+        let y = tops_b.try_get(a.len() -% j)?;
+        let pair = both(inout ctx, x, y)?;
+        found = either(inout ctx, found, pair)?;
+    }
+    Option::Some(found)
+}
+
+// The word one place down or up, with a clear bit coming in.
+fn shifted_down(falsity: u64, in bits: Slice[u64]) -> ChunkSeq[u64] {
+    let mut word = limb(in bits, 1, bits.len() -% 1);
+    word.push(falsity);
+    word
+}
+
+fn shifted_up(falsity: u64, in bits: Slice[u64]) -> ChunkSeq[u64] {
+    let mut word = ChunkSeq::new[u64]();
+    word.push(falsity);
+    word.extend(in limb(in bits, 0, bits.len() -% 1).as_slice());
+    word
+}
+
+// The word where `guard` holds, and zero elsewhere.
+fn gated(inout ctx.{g}: Context, guard: u64, in bits: Slice[u64]) -> Option[ChunkSeq[u64]] {
+    let mut word = ChunkSeq::new[u64]();
+    for wire in bits {
+        word.push(both(inout ctx, guard, wire)?);
+    }
+    Option::Some(word)
+}
+
+// Whether the unsigned product `a * b` fits the operands' width. Where two set
+// bits have positions summing to the width or more, it does not. Otherwise it
+// is below twice the word, so `(a >> 1) * b` is exact in the width, and `a * b`,
+// which is twice that plus `b` where `a` is odd, fits unless the doubling or
+// the addition carries.
+fn unsigned_product_fits(inout ctx.{g, falsity}: Context, in a: Term, in b: Term) -> Option[u64] {
+    let width = a.bits.len();
+    let last = width -% 1;
+    // Whether a set bit of `a` meets a set bit of `b` at or past the width.
+    let mut wraps = ctx.falsity;
+    let mut above = ctx.falsity;
+    for i in 1..width {
+        let high = b.bits.try_get(width -% i)?;
+        above = either(inout ctx, above, high)?;
+        let low = a.bits.try_get(i)?;
+        let meets = both(inout ctx, low, above)?;
+        wraps = either(inout ctx, wraps, meets)?;
+    }
+    let half = shifted_down(ctx.falsity, in a.bits.as_slice());
+    let part = combine(inout ctx.g, in half, in b.bits, Operator::WordMultiply)?;
+    let top_of_part = part.try_get(last)?;
+    wraps = either(inout ctx, wraps, top_of_part)?;
+    let doubled = shifted_up(ctx.falsity, in part.as_slice());
+    let odd = a.bits.try_get(0)?;
+    let rest = gated(inout ctx, odd, in b.bits.as_slice())?;
+    let sum = combine(inout ctx.g, in doubled, in rest, Operator::WordAdd)?;
+    let x = doubled.try_get(last)?;
+    let y = rest.try_get(last)?;
+    let z = sum.try_get(last)?;
+    let carry = carry_out(inout ctx.g, true, x, y, z)?;
+    wraps = either(inout ctx, wraps, carry)?;
+    Option::Some(opposite(wraps))
+}
+
 fn no_product_overflow(
     inout ctx: Context,
     in a: Term,
@@ -519,33 +619,31 @@ fn no_product_overflow(
     in result: ChunkSeq[u64],
 ) -> Option[u64] {
     let width = a.bits.len();
-    if a.kind == KIND_UNSIGNED && width <= LIMB_BITS {
+    if width > LIMB_BITS {
+        return Option::None;
+    }
+    if a.kind == KIND_UNSIGNED {
         if let Option::Some(right) = known_factor(in ctx, in b) {
             return fits_factor(inout ctx, in a, right);
         }
         if let Option::Some(left) = known_factor(in ctx, in a) {
             return fits_factor(inout ctx, in b, left);
         }
+        let short = short_factors(inout ctx, in a.bits.as_slice(), in b.bits.as_slice())?;
+        let exact = unsigned_product_fits(inout ctx, in a, in b)?;
+        return either(inout ctx, short, exact);
     }
-    if width <= MAX_WIDENED_FACTOR {
-        let wide = width *% 2;
-        let x = extend(in ctx, in a, wide);
-        let y = extend(in ctx, in b, wide);
-        let exact = combine(inout ctx.g, in x, in y, Operator::WordMultiply)?;
-        let kept = result_copy(in result);
-        let truncated = make(a.kind, sink kept, a.defined);
-        let fitted = extend(in ctx, in truncated, wide);
-        return predicate(inout ctx.g, in exact, in fitted, false);
-    }
-    if a.kind == KIND_SIGNED {
+    if width > MAX_WIDENED_FACTOR {
         return Option::None;
     }
-    // Unsigned: a * b wraps exactly when a != 0 and (a * b) / a != b.
-    let nonzero = opposite(is_zero(inout ctx, in a.bits)?);
-    let quotient = unsigned_division_on_nonzero(inout ctx.g, in result, in a.bits, false)?;
-    let recovers = predicate(inout ctx.g, in quotient, in b.bits, false)?;
-    let wrapped = both(inout ctx, nonzero, opposite(recovers))?;
-    Option::Some(opposite(wrapped))
+    let wide = width *% 2;
+    let x = extend(in ctx, in a, wide);
+    let y = extend(in ctx, in b, wide);
+    let exact = combine(inout ctx.g, in x, in y, Operator::WordMultiply)?;
+    let kept = result_copy(in result);
+    let truncated = make(a.kind, sink kept, a.defined);
+    let fitted = extend(in ctx, in truncated, wide);
+    predicate(inout ctx.g, in exact, in fitted, false)
 }
 
 fn result_copy(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
@@ -588,6 +686,12 @@ pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term
         return boolean_binary(inout ctx, op, in a, in b);
     }
     let signed = a.kind == KIND_SIGNED;
+    if (op == Op::TermMul || op == Op::TermWrapMul)
+        && known_factor(in ctx, in a).is_none()
+        && known_factor(in ctx, in b).is_none()
+    {
+        ctx.products = true;
+    }
     let defined = both(inout ctx, a.defined, b.defined)?;
     let compared = match op {
         Op::TermEq => Option::Some(words_equal(inout ctx.g, in a.bits, in b.bits)?),
@@ -741,6 +845,7 @@ test {
     use self::refine::DEFAULT_PROOF_BUDGET;
 
     const WIDTH: u64 = 8;
+    const WIDE_WORD: u64 = 64;
 
     fn start() -> Option[Context] {
         context(DEFAULT_INPUT_BITS)
@@ -753,6 +858,97 @@ test {
             Option::Some(v) => v,
             Option::None => boolean(in ctx, false),
         }
+    }
+
+    // Whether `op(x, y)` cannot overflow where `x <= left` and `y <= right`,
+    // under the source verifier's search budget.
+    fn total_within(op: Op, left: u64, right: u64) -> u64 {
+        let Option::Some(made) = context(DEFAULT_INPUT_BITS) else {
+            return TOO_LARGE;
+        };
+        let mut ctx = made;
+        let Option::Some(x) = fresh(inout ctx, KIND_UNSIGNED, WIDE_WORD) else {
+            return TOO_LARGE;
+        };
+        let Option::Some(y) = fresh(inout ctx, KIND_UNSIGNED, WIDE_WORD) else {
+            return TOO_LARGE;
+        };
+        let Option::Some(top_x) = constant(in ctx, KIND_UNSIGNED, WIDE_WORD, left) else {
+            return TOO_LARGE;
+        };
+        let Option::Some(top_y) = constant(in ctx, KIND_UNSIGNED, WIDE_WORD, right) else {
+            return TOO_LARGE;
+        };
+        let Option::Some(x_small) = binary(inout ctx, Op::TermLe, in x, in top_x) else {
+            return TOO_LARGE;
+        };
+        let Option::Some(y_small) = binary(inout ctx, Op::TermLe, in y, in top_y) else {
+            return TOO_LARGE;
+        };
+        if !assume(inout ctx, in x_small) || !assume(inout ctx, in y_small) {
+            return TOO_LARGE;
+        }
+        let Option::Some(result) = binary(inout ctx, op, in x, in y) else {
+            return TOO_LARGE;
+        };
+        let claim = from_literal(in ctx, result.defined, truth(in ctx));
+        prove_within(inout ctx, in claim, MAX_QUERY_GATES, DEFAULT_PROOF_BUDGET)
+    }
+
+    fn test_bounded_words_cannot_overflow() -> bool {
+        total_within(Op::TermAdd, 100, 100) == PROVED
+            && total_within(Op::TermMul, 15, 15) == PROVED
+            && total_within(Op::TermMul, 4294967295, 4294967295) == PROVED
+            && total_within(Op::TermAdd, ~0u64, 1) == REFUTED
+            && total_within(Op::TermMul, 4294967296, 4294967296) == REFUTED
+    }
+
+    // Whether `x * y` is defined exactly when the product is below `2^bits`,
+    // for every pair of `bits`-wide words held in variables.
+    fn products_fit_exactly(bits: u64) -> bool {
+        let limit = wrapping_shl_u64(1, wrapping_u32(bits));
+        for a in 0..limit {
+            for b in 0..limit {
+                let Option::Some(made) = context(DEFAULT_INPUT_BITS) else {
+                    return false;
+                };
+                let mut ctx = made;
+                let Option::Some(x) = fresh(inout ctx, KIND_UNSIGNED, bits) else {
+                    return false;
+                };
+                let Option::Some(y) = fresh(inout ctx, KIND_UNSIGNED, bits) else {
+                    return false;
+                };
+                let Option::Some(left) = constant(in ctx, KIND_UNSIGNED, bits, a) else {
+                    return false;
+                };
+                let Option::Some(right) = constant(in ctx, KIND_UNSIGNED, bits, b) else {
+                    return false;
+                };
+                let Option::Some(is_a) = binary(inout ctx, Op::TermEq, in x, in left) else {
+                    return false;
+                };
+                let Option::Some(is_b) = binary(inout ctx, Op::TermEq, in y, in right) else {
+                    return false;
+                };
+                if !assume(inout ctx, in is_a) || !assume(inout ctx, in is_b) {
+                    return false;
+                }
+                let Option::Some(product) = binary(inout ctx, Op::TermMul, in x, in y) else {
+                    return false;
+                };
+                let claim = from_literal(in ctx, product.defined, truth(in ctx));
+                let want = if a *% b < limit { PROVED } else { REFUTED };
+                if prove(inout ctx, in claim) != want {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_checked_products_overflow_exactly() -> bool {
+        products_fit_exactly(5)
     }
 
     fn test_checked_increment_needs_a_bound() -> bool {

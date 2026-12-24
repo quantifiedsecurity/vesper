@@ -26,11 +26,17 @@ use self::kinds::{
     k_coalesce,
     k_comment,
     k_eof,
+    k_eq,
+    k_eq_eq,
     k_error,
+    k_fat_arrow,
     k_float,
+    k_gt,
     k_int,
+    k_le,
     k_linear,
     k_lower,
+    k_or,
     k_require_some,
     k_sat_add,
     k_sat_mul,
@@ -44,6 +50,7 @@ use self::kinds::{
     k_string,
     k_suffixed_float,
     k_suffixed_int,
+    k_tilde,
     k_upper,
     k_whitespace,
     k_with,
@@ -939,6 +946,7 @@ pub fn tokens_new(len: u64) -> Tokens {
         limited: false,
         limit_kind: 0,
         rejected: false,
+        contracts: false,
     }
 }
 
@@ -959,6 +967,58 @@ fn tokens_unclassified(len: u64) -> Tokens {
         limited: false,
         limit_kind: 0,
         rejected: false,
+        contracts: false,
+    }
+}
+
+// The tokens `=~=` and `==>` or `<==>` lex as.
+const EQUIVALENT_TOKENS: u64 = 3;
+const IMPLICATION_TOKENS: u64 = 2;
+
+// The contract profile, for a tool that reads source as written. The
+// verifier erases `requires`, `try_ensures` and the logic operators before a
+// build parses a source, so no build path takes them; this makes the parser
+// accept the clauses, and joins each of `==>`, `<==>` and `=~=` into one
+// token: the implications bind as `||` does, and `=~=` as `==` does.
+pub fn read_contract_clauses(inout t.{contracts, kind, start, sym}: Tokens) {
+    t.contracts = true;
+    let total = t.kind.len();
+    let mut kept: u64 = 0;
+    let mut at: u64 = 0;
+    while at < total {
+        let first = u8_at(in t.kind, at);
+        let second = u8_at(in t.kind, inc(at));
+        let taken = if first == k_eq()
+            && second == k_tilde()
+            && u8_at(in t.kind, inc(inc(at))) == k_eq()
+        {
+            EQUIVALENT_TOKENS
+        } else if first == k_eq_eq() && second == k_gt()
+            || first == k_le() && second == k_fat_arrow()
+        {
+            IMPLICATION_TOKENS
+        } else {
+            1
+        };
+        let kind = if taken == 1 {
+            first
+        } else if taken == EQUIVALENT_TOKENS && second == k_tilde() {
+            k_eq_eq()
+        } else {
+            k_or()
+        };
+        let _ = t.kind.try_set(kept, kind);
+        let _ = t.start.try_set(kept, u32_at(in t.start, at));
+        if !t.sym.is_empty() {
+            let _ = t.sym.try_set(kept, u32_at(in t.sym, at));
+        }
+        kept = inc(kept);
+        at = at +% taken;
+    }
+    t.kind.truncate(kept);
+    t.start.truncate(kept);
+    if !t.sym.is_empty() {
+        t.sym.truncate(kept);
     }
 }
 

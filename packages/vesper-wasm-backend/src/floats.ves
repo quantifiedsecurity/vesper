@@ -1,16 +1,17 @@
-// `f32` values and the float conversions in the port (`vesper.float.ieee754/1`,
-// #2375). An `f32` lives in a word as its binary32 bits, zero-extended, so
-// a `to_bits_f32` or `from_bits_f32` is the word itself, and storage,
-// moves and copies are an integer's. Arithmetic reinterprets the low half
-// as an `f32`, and an `f64` word as an `f64`. Lowered here: `f32` `+ - * /
-// %`, negation and comparisons, `f32` literals, `widen_f32`, `widen_f64`,
-// `nearest_f32` and `nearest_f64` (from either float kind or a 64-bit or
-// narrower integer, rounding once to nearest, ties to even), and
-// `to_bits_<f>`/`from_bits_<f>`, and saturating and checked conversions
-// from either float kind to a one-word integer kind.
+// `f32` values, the float intrinsics and the float conversions in the port
+// (`vesper.float.ieee754/1`, #2375). An `f32` lives in a word as its
+// binary32 bits, zero-extended, so a `to_bits_f32` or `from_bits_f32` is the
+// word itself, and storage, moves and copies are an integer's. Arithmetic
+// reinterprets the low half as an `f32`, and an `f64` word as an `f64`.
+// Lowered here: `f32` `+ - * / %`, negation and comparisons, `f32` literals,
+// `widen_f32`, `widen_f64`, `nearest_f32` and `nearest_f64` (from either
+// float kind or a 64-bit or narrower integer, rounding once to nearest, ties
+// to even), `to_bits_<f>`/`from_bits_<f>`, the intrinsics `sqrt`, `abs`,
+// `floor`, `ceil`, `trunc`, `round`, `min` and `max`, and saturating and
+// checked conversions from either float kind to a one-word integer kind.
 
 use @vesper/check-data::types::TyKind;
-use self::enc::{Code, OP_I32_AND, OP_I32_EQZ};
+use self::enc::{Code, OP_I32_AND, OP_I32_EQZ, OP_SELECT};
 use self::err::{E_F32_OPERATOR, E_F64_OPERATOR, WErr, werr_syms};
 use self::lower::{L, ik_bits, ik_min, ik_signed};
 
@@ -39,17 +40,32 @@ const OP_F64_LT: u8 = 99;
 const OP_F64_GT: u8 = 100;
 const OP_F64_LE: u8 = 101;
 const OP_F64_GE: u8 = 102;
+const OP_F32_ABS: u8 = 139;
+const OP_F32_CEIL: u8 = 141;
+const OP_F32_FLOOR: u8 = 142;
+const OP_F32_TRUNC: u8 = 143;
+const OP_F32_SQRT: u8 = 145;
+const OP_F64_ABS: u8 = 153;
+const OP_F64_CEIL: u8 = 155;
+const OP_F64_FLOOR: u8 = 156;
 const OP_F64_TRUNC: u8 = 157;
+const OP_F64_SQRT: u8 = 159;
 const WORD_BITS: u64 = 64;
 const U64_FLOAT_LIMIT: f64 = 18446744073709551616.0;
 const OP_F32_ADD: u8 = 146;
 const OP_F32_SUB: u8 = 147;
 const OP_F32_MUL: u8 = 148;
 const OP_F32_DIV: u8 = 149;
+const OP_F32_MIN: u8 = 150;
+const OP_F32_MAX: u8 = 151;
+const OP_F32_COPYSIGN: u8 = 152;
 const OP_F64_ADD: u8 = 160;
 const OP_F64_SUB: u8 = 161;
 const OP_F64_MUL: u8 = 162;
 const OP_F64_DIV: u8 = 163;
+const OP_F64_MIN: u8 = 164;
+const OP_F64_MAX: u8 = 165;
+const OP_F64_COPYSIGN: u8 = 166;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 const OP_F32_CONVERT_I64_S: u8 = 180;
@@ -170,6 +186,89 @@ impl L {
         true
     }
 
+    // Push the float in local `word` of kind `scalar` (`SC_F32` or `SC_F64`).
+    fn push_float(inout self.{cur_fn.code.bytes, cur_fn.code.count}, word: u32, scalar: u8) {
+        if scalar == SC_F32 {
+            self.push_f32(word);
+        } else {
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
+        }
+    }
+
+    // The float of kind `scalar` on the stack as a word.
+    fn float_word(inout self.{cur_fn.code.bytes, cur_fn.code.count}, scalar: u8) {
+        if scalar == SC_F32 {
+            self.f32_word();
+        } else {
+            self.cur_fn.code.op(OP_I64_REINTERPRET_F64);
+        }
+    }
+
+    // The Wasm instruction of the intrinsic `op_sym` on a float of kind
+    // `scalar`, or 0 when one instruction does not compute it.
+    fn float_unary_op(in self, op_sym: u32, scalar: u8) -> u8 {
+        let f32 = scalar == SC_F32;
+        if self.is_op(op_sym, "sqrt") {
+            if f32 { OP_F32_SQRT } else { OP_F64_SQRT }
+        } else if self.is_op(op_sym, "abs") {
+            if f32 { OP_F32_ABS } else { OP_F64_ABS }
+        } else if self.is_op(op_sym, "floor") {
+            if f32 { OP_F32_FLOOR } else { OP_F64_FLOOR }
+        } else if self.is_op(op_sym, "ceil") {
+            if f32 { OP_F32_CEIL } else { OP_F64_CEIL }
+        } else if self.is_op(op_sym, "trunc") {
+            if f32 { OP_F32_TRUNC } else { OP_F64_TRUNC }
+        } else {
+            0
+        }
+    }
+
+    // Push `round(x)`, whose ties go away from zero; Wasm's `nearest` takes
+    // them to even. With `t = trunc(x)`, that is `t + copysign(1, x)` when
+    // `|x - t| >= 0.5`, which is exact, and `t` otherwise.
+    fn float_round(inout self.{cur_fn.code.bytes, cur_fn.code.count}, word: u32, scalar: u8) {
+        let f32 = scalar == SC_F32;
+        let trunc = if f32 { OP_F32_TRUNC } else { OP_F64_TRUNC };
+        self.push_float(word, scalar);
+        self.cur_fn.code.op(trunc);
+        self.push_float_constant(1.0, scalar);
+        self.push_float(word, scalar);
+        self.cur_fn.code.op(
+            if f32 {
+                OP_F32_COPYSIGN
+            } else {
+                OP_F64_COPYSIGN
+            }
+        );
+        self.cur_fn.code.op(if f32 { OP_F32_ADD } else { OP_F64_ADD });
+        self.push_float(word, scalar);
+        self.cur_fn.code.op(trunc);
+        self.push_float(word, scalar);
+        self.push_float(word, scalar);
+        self.cur_fn.code.op(trunc);
+        self.cur_fn.code.op(if f32 { OP_F32_SUB } else { OP_F64_SUB });
+        self.cur_fn.code.op(if f32 { OP_F32_ABS } else { OP_F64_ABS });
+        self.push_float_constant(0.5, scalar);
+        self.cur_fn.code.op(if f32 { OP_F32_GE } else { OP_F64_GE });
+        self.cur_fn.code.op(OP_SELECT);
+        self.float_word(scalar);
+    }
+
+    // Push `value`, which `f32` holds exactly, as a float of kind `scalar`.
+    fn push_float_constant(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count},
+        value: f64,
+        scalar: u8,
+    ) {
+        self.cur_fn.code.u64_const(to_bits_f64(value));
+        self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
+        if scalar == SC_F32 {
+            self.cur_fn.code.op(OP_F32_DEMOTE_F64);
+        }
+    }
+
+    // `sqrt`, `abs`, `floor`, `ceil`, `trunc` or `round` of a float,
     // `widen_<f>(x)`, `nearest_<f>(x)`, `to_bits_<f>(x)` or
     // `from_bits_<f>(x)` of `operand` (scalar `from`) to `ty`: push the
     // result, or false for another operator (Place IR makes each float
@@ -187,6 +286,19 @@ impl L {
             // The bits and the float share one word.
             self.cur_fn.code.get(operand);
             return true;
+        }
+        if (from == SC_F32 || from == SC_F64) && self.scalar_of(ty) == from {
+            if self.is_op(op_sym, "round") {
+                self.float_round(operand, from);
+                return true;
+            }
+            let wasm_op = self.float_unary_op(op_sym, from);
+            if wasm_op != 0 {
+                self.push_float(operand, from);
+                self.cur_fn.code.op(wasm_op);
+                self.float_word(from);
+                return true;
+            }
         }
         let to = if self.is_op(op_sym, "widen_f32") || self.is_op(op_sym, "nearest_f32") {
             SC_F32
@@ -301,6 +413,12 @@ impl L {
             wasm_op = OP_F32_MUL;
         } else if self.is_op(op_sym, "/") {
             wasm_op = OP_F32_DIV;
+        } else if self.is_op(op_sym, "min") {
+            // Wasm's `min` and `max` are IEEE 754-2019's `minimum` and
+            // `maximum`: a NaN propagates and `-0.0 < +0.0`.
+            wasm_op = OP_F32_MIN;
+        } else if self.is_op(op_sym, "max") {
+            wasm_op = OP_F32_MAX;
         } else if self.is_op(op_sym, "==") {
             wasm_op = OP_F32_EQ;
             cmp = true;
@@ -361,6 +479,12 @@ impl L {
             wasm_op = OP_F64_MUL;
         } else if self.is_op(op_sym, "/") {
             wasm_op = OP_F64_DIV;
+        } else if self.is_op(op_sym, "min") {
+            // Wasm's `min` and `max` are IEEE 754-2019's `minimum` and
+            // `maximum`: a NaN propagates and `-0.0 < +0.0`.
+            wasm_op = OP_F64_MIN;
+        } else if self.is_op(op_sym, "max") {
+            wasm_op = OP_F64_MAX;
         } else if self.is_op(op_sym, "==") {
             wasm_op = OP_F64_EQ;
             cmp = true;

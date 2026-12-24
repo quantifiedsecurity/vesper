@@ -1,6 +1,6 @@
-// Closures that borrow a value of their caller's that owns memory: lent to a
-// function, made inside another closure, and bound to a local with its type
-// written or inferred. The exit status is the number of the first check that
+// Closures that use a value of their caller's that owns memory: lent to a
+// function, which borrows it, made inside another closure, and bound to a
+// local with its type written or inferred, which takes it. The exit status is the number of the first check that
 // does not hold, or 0.
 const CHECK_BORROWED: i32 = 1;
 const CHECK_PARAMETER: i32 = 2;
@@ -25,38 +25,52 @@ fn line_count(in ledger: Ledger) -> u64 {
     ledger.lines.len()
 }
 
-// Closures whose type no context gives.
-fn inferred() -> i32 {
-    let live = Atomic::new(0u64);
-    let bump = || live.fetch_add(1, MemoryOrder::SeqCst);
-    let reset = || live.store(9, MemoryOrder::SeqCst);
-    let next = || {
-        let before = live.load(MemoryOrder::SeqCst);
-        before +% 1
-    };
-    if bump() != 0 || bump() != 1 || next() != 3 {
-        return CHECK_INFERRED_ATOMIC;
-    }
-    reset();
-    if next() != 10 {
-        return CHECK_INFERRED_ATOMIC;
-    }
+// The sequence 7, 9.
+fn pair() -> ChunkSeq[u64] {
     let mut filled = ChunkSeq::new[u64]();
     filled.push(7);
     filled.push(9);
-    let items = filled;
-    let at = |index: u64| items.try_get(index).unwrap_or(5);
-    let word = "four";
-    let letters = || word.len();
-    if at(1) != 9 || at(2) != 5 || letters() != 4 {
-        return CHECK_INFERRED_SEQUENCE;
-    }
+    filled
+}
+
+fn one_line() -> Ledger {
     let mut lines = ChunkSeq::new[u64]();
     lines.push(3);
-    let ledger = Ledger { lines };
-    let size = || ledger.size();
-    let count = || line_count(ledger);
-    if size() != 1 || size() != 1 || count() != 1 {
+    Ledger { lines }
+}
+
+// Closures whose type no context gives. Each takes what it captures, so it is
+// called once and nothing else uses the value.
+fn inferred() -> i32 {
+    let live = Atomic::new(4u64);
+    let bump = || live.fetch_add(1, MemoryOrder::SeqCst);
+    let stored = Atomic::new(0u64);
+    let reset = || {
+        stored.store(9, MemoryOrder::SeqCst);
+        stored.load(MemoryOrder::SeqCst)
+    };
+    let counted = Atomic::new(2u64);
+    let next = || {
+        let before = counted.load(MemoryOrder::SeqCst);
+        before +% 1
+    };
+    if bump() != 4 || reset() != 9 || next() != 3 {
+        return CHECK_INFERRED_ATOMIC;
+    }
+    let items = pair();
+    let at = |index: u64| items.try_get(index).unwrap_or(5);
+    let short = pair();
+    let past = |index: u64| short.try_get(index).unwrap_or(5);
+    let word = "four";
+    let letters = || word.len();
+    if at(1) != 9 || past(2) != 5 || letters() != 4 {
+        return CHECK_INFERRED_SEQUENCE;
+    }
+    let sized = one_line();
+    let size = || sized.size();
+    let listed = one_line();
+    let count = || line_count(listed);
+    if size() != 1 || count() != 1 {
         return CHECK_INFERRED_METHOD;
     }
     0
@@ -80,10 +94,7 @@ fn main() -> i32 {
     if bump_borrowed(shared) != 4 || shared.load(MemoryOrder::SeqCst) != 5 {
         return CHECK_PARAMETER;
     }
-    let mut filled = ChunkSeq::new[u64]();
-    filled.push(7);
-    filled.push(9);
-    let items = filled;
+    let items = pair();
     if call(|| items.len() +% items.try_get(1).unwrap_or(0)) != 11 || items.len() != 2 {
         return CHECK_SEQUENCE;
     }

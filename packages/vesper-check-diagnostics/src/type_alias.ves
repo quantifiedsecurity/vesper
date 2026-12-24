@@ -1251,6 +1251,8 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         return AliasExpansion::AliasRejected(rejection);
     }
     mark_packed_options(inout copy, in x);
+    // Before the aliases' own types are blanked: a path takes its head's.
+    resolve_alias_paths(inout copy);
     for k in 0.. copy.type_aliases.len() {
         let alias = alias_at(in copy, k);
         if name_text(in copy, alias.name).as_str() == RESERVED_NONZERO_U64
@@ -1280,6 +1282,94 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
     }
     copy.type_aliases = arena_new[TypeAliasNode]();
     AliasExpansion::AliasExpanded(copy)
+}
+
+const PATH_SEPARATOR: Str = "::";
+
+// The length of the head of a path `head::item`, or 0 for a plain name.
+fn path_head(in text: Slice[u8]) -> u64 {
+    let separator = PATH_SEPARATOR.len();
+    for at in 1..text.len() {
+        if text.try_get(at) == PATH_SEPARATOR.try_byte_at(0)
+            && at +% separator <= text.len()
+            && text.try_get(at +% 1) == PATH_SEPARATOR.try_byte_at(1)
+        {
+            return at;
+        }
+    }
+    0
+}
+
+// The type that the alias spelled `head` stands for. Only a plain alias of a
+// type with no arguments names that type's items.
+fn alias_target(in a: Ast, in head: Slice[u8]) -> Option[u32] {
+    for k in 0..a.type_aliases.len() {
+        let alias = alias_at(in a, k);
+        if list_len(in a, alias.params) != 0 {
+            continue;
+        }
+        let name = name_text(in a, alias.name);
+        if name.len() != head.len() {
+            continue;
+        }
+        let mut same = true;
+        for i in 0..head.len() {
+            if name.as_bytes().try_get(i) != head.try_get(i) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        let target = type_at(in a, alias.ty);
+        if target.kind != TYPE_NAMED || list_len(in a, target.b) != 0 {
+            return Option::None;
+        }
+        return Option::Some(target.a);
+    }
+    Option::None
+}
+
+// Whether a constant is declared with the name `name`. A member of a sized enum
+// is one, spelled `Enum::Member`, while the enum is an alias of its integer.
+fn names_constant(in a: Ast, name: u32) -> bool {
+    for i in 0..a.constants.len() {
+        if let Option::Some(constant) = a.constants.try_get(i) {
+            if constant.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// An expression path through an alias, `Alias::item`, names the item of the
+// type the alias stands for, unless a constant has the path as its own name.
+fn resolve_alias_paths(inout a: Ast) {
+    for i in 0..a.exprs.len() {
+        let node = expr_at(in a, n32(i));
+        if node.kind != EX_NAME {
+            continue;
+        }
+        let text = name_text(in a, node.a);
+        let head = path_head(in text.as_bytes());
+        if head == 0 {
+            continue;
+        }
+        let target = match alias_target(in a, in text.as_bytes()[0..head]) {
+            Option::Some(target) => target,
+            Option::None => continue,
+        };
+        if names_constant(in a, node.a) {
+            continue;
+        }
+        let mut spelled = name_text(in a, target);
+        spelled.push_str(in text.as_str()[head..text.len()]);
+        let mut renamed = node;
+        renamed.a = a.names.intern(in spelled.as_str()).id();
+        a.exprs.set(idx_from_raw[ExprNode](n32(i)), renamed);
+    }
 }
 
 const RESERVED_NONZERO_U64: Str = "NonZeroU64";

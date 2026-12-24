@@ -50,9 +50,11 @@ use @vesper/ast::generators::{
     ORACLE_TUPLE,
     PUSH_AST_MODE,
     SHELL_MODE_FIELD,
+    annotate_push_items,
     drop_push_shells,
     generator_shells,
     lower_deferred_generators,
+    push_shells_viewable,
     set_shell_field,
     view_push_shells,
 };
@@ -405,16 +407,9 @@ pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
         }
     }
     let shells = generator_shells(in ast);
-    let words = shell_probe_words(in source, in ast);
-    if u64_at(in words, 0) != STREAM_BUILT {
+    let Option::Some(oracle) = shell_oracle(in source, in ast, in shells) else {
         return ShellLowering::Refused(ShellRefusal::Frontend);
-    }
-    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
-    let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes.as_slice());
-    let mut ck = ck_new(sink ctx);
-    check_exprs(inout reader, in bytes.as_slice(), inout ck);
-    let oracle = probe_oracle(in ast, in ck, in shells);
+    };
     for i in 0..pushed.len() {
         if let Option::Some(shell) = pushed.try_get(i) {
             if shell.mode == PUSH_AST_MODE {
@@ -433,6 +428,39 @@ pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
         return ShellLowering::Refused(ShellRefusal::Lowering);
     }
     ShellLowering::Lowered(lowered)
+}
+
+// The types the probe pass finds for `shells`, or nothing when core typing
+// cannot read the module.
+fn shell_oracle(
+    in source: Str,
+    in ast: Ast,
+    in shells: ChunkSeq[GeneratorShell],
+) -> Option[GeneratorOracle] {
+    let words = shell_probe_words(in source, in ast);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let mut ck = ck_new(sink ctx);
+    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    Option::Some(probe_oracle(in ast, in ck, in shells))
+}
+
+// `ast` with an item type on each push-style generator that omits it, when its
+// `yield`s decide one, for `view_push_shells` to read.
+pub fn typed_push_shells(in source: Str, sink ast: Ast) -> Ast {
+    let mut ast = ast;
+    if push_shells_viewable(in ast) {
+        return ast;
+    }
+    let shells = generator_shells(in ast);
+    if let Option::Some(oracle) = shell_oracle(in source, in ast, in shells) {
+        annotate_push_items(inout ast, in oracle);
+    }
+    ast
 }
 
 // `lower_shells` of a package's merged module. The native build expands a

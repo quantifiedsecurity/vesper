@@ -14,6 +14,9 @@ use @vesper-std/fs::sys::{
     os_write,
 };
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_new, digest_hex};
+use @vesper/ffi::c_str;
+pub use self::sys::snapshot_mem::CloneMemory;
+use self::sys::snapshot_mem::{fcntl, getrandom, memfd_create, mmap, munmap, pread};
 
 const PAGE_BYTES: u64 = 4096;
 const LAST_TEMPORARY_SUFFIX: u64 = 4294967295;
@@ -28,7 +31,7 @@ const F_SEAL_WRITE: i64 = 8;
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const MAP_PRIVATE: i32 = 2;
-const EINTR: u32 = 4;
+const EINTR: i32 = 4;
 
 pub linear struct Snapshot {
     fd: i32,
@@ -37,10 +40,11 @@ pub linear struct Snapshot {
 }
 
 fn new_backing() -> i32 eff [Ffi[SnapshotMem]] {
-    match SnapshotMem::memfd_create(
-        in "anvil-snapshot".as_bytes(),
-        MFD_CLOEXEC | MFD_ALLOW_SEALING,
-    ) {
+    let name = match c_str(in "anvil-snapshot".as_bytes()) {
+        Option::Some(name) => name,
+        Option::None => return -1,
+    };
+    match memfd_create(in name, MFD_CLOEXEC | MFD_ALLOW_SEALING) {
         Result::Ok(fd) => fd,
         Result::Err(_) => -1,
     }
@@ -48,7 +52,7 @@ fn new_backing() -> i32 eff [Ffi[SnapshotMem]] {
 
 fn seal_backing(fd: i32) -> bool eff [Ffi[SnapshotMem]] {
     let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-    SnapshotMem::fcntl(fd, F_ADD_SEALS, seals) == 0
+    fcntl(fd, F_ADD_SEALS, seals) == 0
 }
 
 /// Capture a page-aligned quiesced RAM image into an immutable Linux memfd.
@@ -192,15 +196,16 @@ pub fn read_page(in snapshot: Snapshot, index: u64, inout output: Slice[u8]) -> 
     let start = index *% PAGE_BYTES;
     let mut done: u64 = 0;
     while done < PAGE_BYTES {
-        let (count, error) = SnapshotMem::pread(
-            snapshot.fd,
-            inout output[done..PAGE_BYTES],
-            wrapping_i64(start +% done),
-        );
-        if count > 0 {
-            done = done +% wrapping_u64(count);
-        } else if count == 0 || error != EINTR {
-            return false;
+        match pread(snapshot.fd, inout output[done..PAGE_BYTES], wrapping_i64(start +% done)) {
+            Result::Ok(count) => {
+                if count == 0 {
+                    return false;
+                }
+                done = done +% wrapping_u64(count);
+            },
+            Result::Err(failure) => if failure.code != EINTR {
+                return false;
+            },
         }
     }
     true
@@ -209,15 +214,31 @@ pub fn read_page(in snapshot: Snapshot, index: u64, inout output: Slice[u8]) -> 
 /// A private guest RAM mapping retains its backing even after the snapshot is closed.
 pub fn clone_memory(in snapshot: Snapshot) -> Option[CloneMemory] eff [Ffi[SnapshotMem]] {
     let length = snapshot.pages *% PAGE_BYTES;
-    let (mapping, _) = SnapshotMem::mmap(
-        0,
-        length,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE,
-        snapshot.fd,
-        0,
-    );
-    mapping
+    match mmap(0, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, snapshot.fd, 0) {
+        Result::Ok(mapping) => mapping,
+        Result::Err(_) => Option::None,
+    }
+}
+
+/// The byte at `at` of a clone, or `None` past its end.
+pub fn clone_byte(in memory: CloneMemory, at: u64) -> Option[u8] eff [Ffi[SnapshotMem]] {
+    handle Fail[RuntimeError] in {
+        Option::Some(memory.read_volatile_u8(at))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+/// Store `byte` at `at` of a clone; false past its end.
+pub fn set_clone_byte(inout memory: CloneMemory, at: u64, byte: u8) -> bool eff [Ffi[SnapshotMem]] {
+    handle Fail[RuntimeError] in {
+        memory.write_volatile_u8(at, byte);
+        true
+    } with {
+        return stored => stored,
+        raise(_, _) => false,
+    }
 }
 
 const GENID_WORD_BYTES: u64 = 8;
@@ -233,12 +254,16 @@ pub linear struct ForkAuthority {
 pub fn new_authority() -> Option[ForkAuthority] eff [Ffi[SnapshotMem]] {
     let mut instance: u64 = 0;
     loop {
-        let (count, error) = SnapshotMem::getrandom(inout instance, GENID_WORD_BYTES, 0);
-        if count == wrapping_i64(GENID_WORD_BYTES) && instance != 0 {
-            return Option::Some(ForkAuthority { instance, next_epoch: 1 });
-        }
-        if count >= 0 || error != EINTR {
-            return Option::None;
+        match getrandom(inout instance, GENID_WORD_BYTES, 0) {
+            Result::Ok(count) => {
+                if count == wrapping_i64(GENID_WORD_BYTES) && instance != 0 {
+                    return Option::Some(ForkAuthority { instance, next_epoch: 1 });
+                }
+                return Option::None;
+            },
+            Result::Err(failure) => if failure.code != EINTR {
+                return Option::None;
+            },
         }
     }
 }
@@ -275,9 +300,11 @@ pub fn fork_guest(
         let epoch_byte = wrapping_u8(wrapping_shr_u64(epoch, shift));
         let host_byte = wrapping_u8(wrapping_shr_u64(authority.instance, shift));
         differs = differs
-            || clone.data.as_slice().try_get(low) != Option::Some(epoch_byte)
-            || clone.data.as_slice().try_get(high) != Option::Some(host_byte);
-        if !clone.data.try_set(low, epoch_byte) || !clone.data.try_set(high, host_byte) {
+            || clone_byte(in clone, low) != Option::Some(epoch_byte)
+            || clone_byte(in clone, high) != Option::Some(host_byte);
+        if !set_clone_byte(inout clone, low, epoch_byte)
+            || !set_clone_byte(inout clone, high, host_byte)
+        {
             close_clone(sink clone);
             return Option::None;
         }
@@ -290,7 +317,7 @@ pub fn fork_guest(
 }
 
 pub fn close_clone(sink memory: CloneMemory) eff [Ffi[SnapshotMem]] {
-    let _ = SnapshotMem::munmap(sink memory);
+    let _ = munmap(sink memory);
 }
 
 pub fn close(sink snapshot: Snapshot) eff [Ffi[StdFs]] {

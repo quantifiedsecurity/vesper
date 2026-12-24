@@ -68,6 +68,22 @@ const E_ASSIGN: u8 = 12;
 const E_IF: u8 = 13;
 const E_MATCH: u8 = 14;
 const E_CLOSURE: u8 = 15;
+// The names of the destination hole expansion (@vesper/check-diagnostics
+// holes.ves), and what each operation does under `@fip`.
+const HOLE_ROOT_FN: Str = "hole_intrinsic__root";
+const HOLE_BOX_FILL_FN: Str = "hole__Box";
+const HOLE_FILL_PREFIX: Str = "hole__";
+const FILL_LEAF_FN: Str = "fill_leaf";
+const UNBOX_FN: Str = "unbox";
+const REUSE_HOLE_FN: Str = "reuse_hole";
+const ABANDON_PREFIX: Str = "abandon";
+const HOLE_TYPE_NAME: Str = "Hole";
+const SLOT_TYPE_NAME: Str = "ReuseSlot";
+const HOLE_NONE: u8 = 0;
+const HOLE_WRITE: u8 = 1;
+const HOLE_REUSE: u8 = 2;
+const HOLE_BOX_SPLIT: u8 = 3;
+const PATH_SEPARATOR: u8 = 58;
 const E_HANDLE: u8 = 16;
 const E_LOOP: u8 = 17;
 const E_CONTINUE: u8 = 22;
@@ -148,6 +164,8 @@ pub struct Fip {
     // per function: in `caller_slot_functions`, in `unsafe_non_fip`
     caller_slot: ChunkSeq[bool],
     unsafe_non_fip: ChunkSeq[bool],
+    // the module declares its destination holes (`hole_intrinsic__root`)
+    holes: bool,
     r#out: ChunkSeq[u8],
     count: u64,
 }
@@ -160,6 +178,11 @@ pub fn fip_new(sink input_ctx: Ctx, sink ast: Ast) -> Fip {
     caller_slot.resize(fn_count, false);
     let mut unsafe_non_fip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](fn_count);
     unsafe_non_fip.resize(fn_count, false);
+    let mut holes = false;
+    for i in 0..fn_count {
+        let name = ast.func(wrapping_u32(i)).name;
+        holes = holes || ctx.names.spells(name, in HOLE_ROOT_FN.as_bytes());
+    }
     Fip {
         work: work_vectors(),
         ctx,
@@ -172,6 +195,7 @@ pub fn fip_new(sink input_ctx: Ctx, sink ast: Ast) -> Fip {
         digits: ChunkSeq::new[u32](),
         caller_slot,
         unsafe_non_fip,
+        holes,
         r#out: ChunkSeq::new[u8](),
         count: 0,
     }
@@ -407,6 +431,88 @@ impl Fip {
         false
     }
 
+    // Whether `name`, after any module path, is `word`, or with `prefix`
+    // starts with it.
+    fn last_segment_is(in self, name: u32, in word: Str, prefix: bool) -> bool {
+        let len = self.ctx.names.size(name);
+        let mut from: u64 = 0;
+        for i in 0..len {
+            if inc(i) < len
+                && self.ctx.names.byte(name, i) == PATH_SEPARATOR
+                && self.ctx.names.byte(name, inc(i)) == PATH_SEPARATOR
+            {
+                from = i +% 2;
+            }
+        }
+        let want = word.as_bytes();
+        if len -% from < word.len() || !prefix && len -% from != word.len() {
+            return false;
+        }
+        for i in 0..word.len() {
+            if Option::Some(self.ctx.names.byte(name, from +% i)) != want.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Which destination hole operation the function `name` is, when the module
+    // declares its holes. These write into cells that already exist, but for
+    // the split of a `Box`, which allocates the new cell.
+    fn hole_operation(in self, name: u32) -> u8 {
+        if !self.holes {
+            HOLE_NONE
+        } else if self.last_segment_is(name, in HOLE_BOX_FILL_FN, false) {
+            HOLE_BOX_SPLIT
+        } else if self.last_segment_is(name, in REUSE_HOLE_FN, false) {
+            HOLE_REUSE
+        } else if self.last_segment_is(name, in HOLE_FILL_PREFIX, true)
+            || self.last_segment_is(name, in FILL_LEAF_FN, false)
+            || self.last_segment_is(name, in UNBOX_FN, false)
+            || self.last_segment_is(name, in ABANDON_PREFIX, true)
+        {
+            HOLE_WRITE
+        } else {
+            HOLE_NONE
+        }
+    }
+
+    // A hole operation of a `@fip` function: its arguments move into it, and
+    // the body of `reuse_hole` is the function's own code.
+    fn check_hole_operation(
+        inout self,
+        func: FnRow,
+        expr: ExprRow,
+        inout fip_state: FipState,
+        operation: u8,
+    ) {
+        for i in 0..w(expr.c) {
+            let arg = self.ast.at(add(add(w(expr.b), i *% 2), 1));
+            let value = self.ast.expr(arg);
+            if operation == HOLE_REUSE && value.kind == E_CLOSURE {
+                self.check_expr(func, value.a, inout fip_state, true, false);
+                continue;
+            }
+            self.check_expr(func, arg, inout fip_state, true, false);
+            if operation == HOLE_REUSE && self.is_fn_type(self.expr_type(value)) {
+                self.simple(
+                    "E0801",
+                    expr.start,
+                    expr.end,
+                    "@fip function must pass reuse_hole its body as a closure written in place",
+                );
+            }
+        }
+        if operation == HOLE_BOX_SPLIT {
+            self.simple(
+                "E0801",
+                expr.start,
+                expr.end,
+                "@fip function cannot split a Box with fill_ctor, which allocates its cell",
+            );
+        }
+    }
+
     // `type_contains_box`.
     fn contains_box(inout self, ty: u32) -> bool {
         let slot = w(ty);
@@ -437,6 +543,14 @@ impl Fip {
             return false;
         }
         if node.kind != TyKind::Named {
+            return false;
+        }
+        // A hole or a reuse slot points at a cell and owns no `Box`: its type
+        // argument is what goes there. Both are linear, so none is dropped.
+        if self.holes
+            && (self.last_segment_is(node.name, in HOLE_TYPE_NAME, false)
+                || self.last_segment_is(node.name, in SLOT_TYPE_NAME, false))
+        {
             return false;
         }
         for i in 0..w(node.n) {
@@ -1912,6 +2026,11 @@ impl Fip {
         let callee = self.ast.expr(expr.a);
         if callee.kind == E_NAME {
             let name = callee.a;
+            let operation = self.hole_operation(name);
+            if operation != HOLE_NONE {
+                self.check_hole_operation(func, expr, inout fip_state, operation);
+                return true;
+            }
             if name == self.syms.box_new {
                 self.check_args(func, expr, inout fip_state, true);
                 let inner = self.box_inner(expr_ty);

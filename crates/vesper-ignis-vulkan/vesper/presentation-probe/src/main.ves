@@ -11,6 +11,7 @@
 // on any of them.
 
 use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/ffi::{CStr, c_str};
 use @vesper/ignis-vulkan-device::cmem::{
     Block,
     addr,
@@ -71,6 +72,7 @@ use @vesper/ignis-vulkan-device::objects::{
 };
 use @vesper/ignis-vulkan-presentation::dma_buf::{
     DmaBufFrame,
+    c_close,
     export_frame,
     export_texture_create,
     frame_close,
@@ -135,6 +137,26 @@ use @vesper/ignis-vulkan::translate::{
     STAGE_ALL_COMMANDS,
     VK_ACCESS_MEMORY_WRITE,
 };
+use self::sys::probe_c::{getenv, usleep};
+use self::sys::probe_vk::{
+    vkBeginCommandBuffer,
+    vkCmdCopyBufferToImage,
+    vkCmdPipelineBarrier2,
+    vkCreateSemaphore,
+    vkDestroySemaphore,
+    vkEndCommandBuffer,
+    vkGetDeviceQueue,
+    vkQueueSubmit2,
+    vkQueueWaitIdle,
+};
+
+// `name` as a C string. No entry point or library name holds a NUL.
+fn c_name(name: Str) -> CStr {
+    match c_str(in name.as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => loop {},
+    }
+}
 
 const EXIT_OK: i64 = 0;
 const EXIT_FAILED: i64 = 1;
@@ -197,7 +219,7 @@ fn check(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
 }
 
 fn required(in name: Str) -> bool eff [Ffi[ProbeC]] {
-    match ProbeC::getenv(in name.as_bytes()) {
+    match getenv(in c_name(name)) {
         Result::Ok(value) => value != 0,
         Result::Err(_) => false,
     }
@@ -231,7 +253,7 @@ fn queue_of(in d: Device) -> u64 eff [Ffi[ProbeVk], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
             let mut s = block_new(WORD_BYTES);
-            ProbeVk::vkGetDeviceQueue(d.device, d.direct.index, 0, addr(in s, 0));
+            vkGetDeviceQueue(d.device, d.direct.index, 0, addr(in s, 0));
             pull(inout s);
             let queue = get64(in s, 0);
             release(in s);
@@ -283,10 +305,10 @@ fn record(inout s: Block, u: Upload)
     put32(inout s, Recording::Region + BufferImageCopy::Height, HEIGHT);
     put32(inout s, Recording::Region + BufferImageCopy::Depth, 1);
     flush(in s);
-    let _ = ProbeVk::vkBeginCommandBuffer(u.command, addr(in s, Recording::Begin));
-    ProbeVk::vkCmdPipelineBarrier2(u.command, addr(in s, Recording::Dependency));
+    let _ = vkBeginCommandBuffer(u.command, addr(in s, Recording::Begin));
+    vkCmdPipelineBarrier2(u.command, addr(in s, Recording::Dependency));
     if u.buffer != 0 {
-        ProbeVk::vkCmdCopyBufferToImage(
+        vkCmdCopyBufferToImage(
             u.command,
             u.buffer,
             u.image,
@@ -314,8 +336,7 @@ fn submit(inout s: Block, queue: u64, command: u64, semaphore: u64, value: u64) 
     put64(inout s, Recording::Signal + SemaphoreSubmitInfo::Value, value);
     put64(inout s, Recording::Signal + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
     flush(in s);
-    ProbeVk::vkQueueSubmit2(queue, 1, addr(in s, info), 0) == 0
-        && ProbeVk::vkQueueWaitIdle(queue) == 0
+    vkQueueSubmit2(queue, 1, addr(in s, info), 0) == 0 && vkQueueWaitIdle(queue) == 0
 }
 
 // Records and runs one upload, then waits for it.
@@ -325,7 +346,7 @@ fn run_upload(in d: Device, u: Upload) -> bool eff [Ffi[ProbeVk], Ffi[LibC]] {
             let queue = queue_of(in d);
             let mut s = block_new(Recording::Bytes);
             record(inout s, u);
-            let ended = ProbeVk::vkEndCommandBuffer(u.command) == 0;
+            let ended = vkEndCommandBuffer(u.command) == 0;
             let ran = submit(inout s, queue, u.command, 0, 0);
             release(in s);
             ended && ran
@@ -502,7 +523,7 @@ fn window_shows_pattern(in window: XcbWindow) -> bool eff [Ffi[IgnisHost], Ffi[L
         if window_holds_pattern(in window) {
             return true;
         }
-        let _ = ProbeC::usleep(DISPLAY_POLL_MICROSECONDS);
+        let _ = usleep(DISPLAY_POLL_MICROSECONDS);
         tries = tries +% 1;
     }
     false
@@ -804,7 +825,7 @@ fn second_point(in d: Device, in fd: SyncFd, inout w: SyncFdWaiter, points: Poin
         first.status.kind == Kind::Ok && tokens_are(in first.tokens, TOKEN_FIRST),
         "sync fd: the signalled point is reported",
     );
-    let _ = ProbeC::usleep(SETTLE_MICROSECONDS);
+    let _ = usleep(SETTLE_MICROSECONDS);
     let early = waiter_poll(inout w, false);
     let quiet = check(
         early.status.kind == Kind::Ok && early.tokens.len() == 0 && waiter_pending(in w) == 1,
@@ -843,7 +864,7 @@ fn two_points(
     let duplicate = sync_fd_duplicate(in first);
     let dup = check(duplicate >= 0, "sync fd: duplicate");
     if duplicate >= 0 {
-        let _ = IgnisHost::close(duplicate);
+        let _ = c_close(duplicate);
     }
     let watched = check(
         waiter_watch(inout w, in first, TOKEN_FIRST).kind == Kind::Ok,
@@ -935,7 +956,7 @@ fn create_timeline(in d: Device) -> u64 eff [Ffi[ProbeVk], Ffi[LibC]] {
             put32(inout s, TimelineInfo::Create, St::SemaphoreCreateInfo);
             put64(inout s, TimelineInfo::Create + Header::PNext, addr(in s, TimelineInfo::Type));
             flush(in s);
-            let rc = ProbeVk::vkCreateSemaphore(
+            let rc = vkCreateSemaphore(
                 d.device,
                 addr(in s, TimelineInfo::Create),
                 0,
@@ -1000,7 +1021,7 @@ fn sync_checks(in d: Device) -> bool
         return ran => ran,
         raise(_, _) => check(false, "sync fd: Pulse waiter"),
     };
-    ProbeVk::vkDestroySemaphore(d.device, semaphore, 0);
+    vkDestroySemaphore(d.device, semaphore, 0);
     ok
 }
 
@@ -1026,7 +1047,7 @@ fn release_to_foreign(in d: Device, in allocator: CommandAllocator, image: u64) 
                 },
             );
             let released = record_export_release(command, image, d.direct.index).kind == Kind::Ok;
-            let ended = ProbeVk::vkEndCommandBuffer(command) == 0;
+            let ended = vkEndCommandBuffer(command) == 0;
             let ran = submit(inout s, queue, command, 0, 0);
             release(in s);
             released && ended && ran

@@ -1,0 +1,199 @@
+// The two documents a registry signs with TUF beside its index: the keys
+// that countersign records and sign the transparency log, and, per package,
+// the digests of each published version.
+use self::record::{
+    Record,
+    RecordError,
+    RecordFault,
+    fault,
+    is_hex_after,
+    member,
+    node,
+    package_name_ok,
+    required,
+    same_bytes,
+    text_member,
+    text_of,
+    unsigned_member,
+};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SeedDoc, SeedLimits, seed_parse};
+use self::sign::{HEX_BITS, nibble};
+
+// The TUF target that names the registry's keys.
+pub const KEYS_TARGET: Str = "registry-keys.json";
+// What follows a package name in the TUF target of its version digests.
+pub const VOUCH_SUFFIX: Str = "/versions.json";
+// The format of both documents.
+pub const TRUST_VERSION: u64 = 1;
+
+const MAX_DOCUMENT_BYTES: u64 = 4194304;
+const MAX_JSON_DEPTH: u64 = 8;
+const MAX_JSON_NODES: u64 = 65536;
+const MAX_JSON_STRING: u64 = 4096;
+const KEY_HEX_DIGITS: u64 = 64;
+const PUBLIC_KEY_BYTES: u64 = 32;
+const SOURCE_ID_PREFIX: Str = "b3v1:source:blob:";
+const INTERFACE_ID_PREFIX: Str = "b3v1:interface:blob:";
+
+const KEY_FORMAT: Str = "v";
+const KEY_COUNTERSIG_KEY: Str = "countersig_key";
+const KEY_LOG_ORIGIN: Str = "log_origin";
+const KEY_LOG_KEY: Str = "log_key";
+const KEY_THRESHOLD: Str = "threshold";
+const KEY_WITNESSES: Str = "witnesses";
+const KEY_WITNESS_KEY: Str = "key";
+const KEY_GROUP: Str = "operator_group";
+const KEY_NAME: Str = "name";
+const KEY_VERSIONS: Str = "versions";
+const KEY_SOURCE_ID: Str = "source_id";
+const KEY_INTERFACE_ID: Str = "interface_id";
+
+// A transparency-log witness and who runs it.
+pub struct WitnessKey {
+    pub key: ChunkSeq[u8],
+    pub operator_group: ChunkSeq[u8],
+}
+
+// `registry-keys.json`.
+pub struct RegistryKeys {
+    // The Ed25519 key that countersigns index records.
+    pub countersig_key: ChunkSeq[u8],
+    pub log_origin: ChunkSeq[u8],
+    // The verifier keys of the log and of its witnesses, in C2SP text form.
+    pub log_key: ChunkSeq[u8],
+    // How many operator groups must cosign a checkpoint.
+    pub threshold: u64,
+    pub witnesses: ChunkSeq[WitnessKey],
+}
+
+// The digests of one published version.
+pub struct Vouch {
+    pub vers: ChunkSeq[u8],
+    pub source_id: ChunkSeq[u8],
+    pub interface_id: ChunkSeq[u8],
+}
+
+// `@scope/name/versions.json`.
+pub struct Vouches {
+    pub name: ChunkSeq[u8],
+    pub versions: ChunkSeq[Vouch],
+}
+
+fn document(in bytes: Slice[u8]) -> Result[SeedDoc, RecordError] {
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Result::Err(fault(RecordFault::RecordTooLarge, in ""));
+    }
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in bytes, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Result::Err(fault(RecordFault::RecordSyntax, in ""));
+    }
+    let format = unsigned_member(in doc, 0, in KEY_FORMAT)?;
+    if format != TRUST_VERSION {
+        return Result::Err(fault(RecordFault::RecordFormat, in KEY_FORMAT));
+    }
+    Result::Ok(doc)
+}
+
+fn key_bytes(in hex: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..PUBLIC_KEY_BYTES {
+        let at = i *% 2;
+        r#out.push((nibble(in hex, at) << HEX_BITS) | nibble(in hex, at +% 1));
+    }
+    r#out
+}
+
+fn witness_at(in doc: SeedDoc, at: u64) -> Result[WitnessKey, RecordError] {
+    if node(in doc, at).kind != SKind::Object {
+        return Result::Err(fault(RecordFault::RecordType, in KEY_WITNESSES));
+    }
+    Result::Ok(
+        WitnessKey {
+            key: text_member(in doc, at, in KEY_WITNESS_KEY)?,
+            operator_group: text_member(in doc, at, in KEY_GROUP)?,
+        },
+    )
+}
+
+pub fn parse_keys(in bytes: Slice[u8]) -> Result[RegistryKeys, RecordError] {
+    let doc = document(in bytes)?;
+    let hex = text_member(in doc, 0, in KEY_COUNTERSIG_KEY)?;
+    if !is_hex_after(in hex.as_slice(), in "", KEY_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_COUNTERSIG_KEY));
+    }
+    let list = required(in doc, 0, in KEY_WITNESSES, SKind::Array)?;
+    let mut witnesses: ChunkSeq[WitnessKey] = ChunkSeq::new[WitnessKey]();
+    let mut item = node(in doc, list).first;
+    while item != SEED_NONE {
+        witnesses.push(witness_at(in doc, item)?);
+        item = node(in doc, item).next;
+    }
+    Result::Ok(
+        RegistryKeys {
+            countersig_key: key_bytes(in hex.as_slice()),
+            log_origin: text_member(in doc, 0, in KEY_LOG_ORIGIN)?,
+            log_key: text_member(in doc, 0, in KEY_LOG_KEY)?,
+            threshold: unsigned_member(in doc, 0, in KEY_THRESHOLD)?,
+            witnesses,
+        },
+    )
+}
+
+fn vouch_at(in doc: SeedDoc, key: u64, at: u64) -> Result[Vouch, RecordError] {
+    if node(in doc, at).kind != SKind::Object {
+        return Result::Err(fault(RecordFault::RecordType, in KEY_VERSIONS));
+    }
+    let entry = Vouch {
+        vers: text_of(in doc, key),
+        source_id: text_member(in doc, at, in KEY_SOURCE_ID)?,
+        interface_id: text_member(in doc, at, in KEY_INTERFACE_ID)?,
+    };
+    if !is_hex_after(in entry.source_id.as_slice(), in SOURCE_ID_PREFIX, KEY_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_SOURCE_ID));
+    }
+    if !is_hex_after(in entry.interface_id.as_slice(), in INTERFACE_ID_PREFIX, KEY_HEX_DIGITS) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_INTERFACE_ID));
+    }
+    Result::Ok(entry)
+}
+
+pub fn parse_vouches(in bytes: Slice[u8]) -> Result[Vouches, RecordError] {
+    let doc = document(in bytes)?;
+    let name = text_member(in doc, 0, in KEY_NAME)?;
+    if !package_name_ok(in name.as_slice()) {
+        return Result::Err(fault(RecordFault::RecordInvalid, in KEY_NAME));
+    }
+    let table = required(in doc, 0, in KEY_VERSIONS, SKind::Object)?;
+    let mut versions: ChunkSeq[Vouch] = ChunkSeq::new[Vouch]();
+    let mut key = node(in doc, table).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        versions.push(vouch_at(in doc, key, value)?);
+        key = node(in doc, value).next;
+    }
+    Result::Ok(Vouches { name, versions })
+}
+
+// Whether the signed digests of the record's version are the record's.
+pub fn vouched(in vouches: Vouches, in record: Record) -> bool {
+    if !same_bytes(in vouches.name.as_slice(), in record.name.as_slice()) {
+        return false;
+    }
+    for i in 0..vouches.versions.len() {
+        if let Option::Some(entry) = vouches.versions.try_get(i) {
+            if same_bytes(in entry.vers.as_slice(), in record.vers.as_slice()) {
+                return same_bytes(in entry.source_id.as_slice(), in record.source_id.as_slice())
+                    && same_bytes(
+                        in entry.interface_id.as_slice(),
+                        in record.interface_id.as_slice(),
+                    );
+            }
+        }
+    }
+    false
+}

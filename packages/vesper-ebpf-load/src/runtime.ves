@@ -8,6 +8,21 @@
 
 use @vesper-std/fs::{IoError, error_text, read_path};
 use @vesper/ebpf::text::{put, put_bytes, put_i64, put_u64};
+use @vesper/ffi::PinnedBuf;
+use self::sys::os::{
+    IS_LINUX,
+    MAP_SHARED,
+    PROT_READ,
+    PROT_WRITE,
+    RingPage,
+    SC_PAGESIZE,
+    SYS_BPF,
+    bpf_syscall,
+    mmap,
+    munmap,
+    sched_setaffinity,
+    sysconf,
+};
 use super::{ATTR_SIZE, BYTE_BITS, BYTE_MASK, EACCES, ENOSYS, EPERM, U32_BYTES, U64_BYTES};
 
 // `bpf(2)` runtime commands.
@@ -172,14 +187,16 @@ fn get_u32(in buf: Slice[u8], at: u64) -> u64 {
 }
 
 fn bpf_with_attr(cmd: i64, sink a: ChunkSeq[u8]) -> BpfReply eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return BpfReply { r: 0 -% ENOSYS, attr: a };
     }
-    let mut pinned = Pinned { data: a };
-    let (r, errno) = EbpfSys::syscall(EbpfSys::SYS_BPF, cmd, inout pinned);
-    let Pinned { data: back } = pinned;
-    let res = if r < 0 { 0 -% widen_i64(errno) } else { r };
-    BpfReply { r: res, attr: back }
+    let mut attr = a;
+    let end = attr.len();
+    let res = match bpf_syscall(SYS_BPF, cmd, inout attr[0..end]) {
+        Result::Ok(r) => r,
+        Result::Err(error) => 0 -% widen_i64(error.code),
+    };
+    BpfReply { r: res, attr }
 }
 
 fn bpf_call(cmd: i64, sink a: ChunkSeq[u8]) -> i64 eff [Ffi[EbpfSys]] {
@@ -324,13 +341,13 @@ pub fn possible_cpus() -> Result[u64, RuntimeFault] eff [Ffi[StdFs]] {
 pub fn map_info(map_fd: i64) -> Result[MapInfo, RuntimeFault] eff [Ffi[EbpfSys]] {
     let mut info: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](MAP_INFO_SIZE);
     info.resize(MAP_INFO_SIZE, 0);
-    let mut pinned_info = Pinned { data: info };
+    let mut pinned_info = PinnedBuf::pin(sink info);
     let mut a = attr_new();
     put_u32(inout a, INFO_BPF_FD_AT, wrapping_u64(map_fd));
     put_u32(inout a, INFO_LEN_AT, MAP_INFO_SIZE);
     put_address(inout a, INFO_PTR_AT, pinned_info.address());
     let r = bpf_call(BPF_OBJ_GET_INFO_BY_FD, sink a);
-    let Pinned { data: out_info } = pinned_info;
+    let out_info = pinned_info.into_seq();
     if r < 0 {
         return Result::Err(
             fault_invalid_errno(in "map info failed: errno ".as_bytes(), 0 -% r),
@@ -379,17 +396,17 @@ pub fn map_lookup(map_fd: i64, in key: Slice[u8]) -> Result[Option[ChunkSeq[u8]]
     };
     let mut key_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](key.len());
     key_copy.extend(in key);
-    let pinned_key = Pinned { data: key_copy };
+    let pinned_key = PinnedBuf::pin(sink key_copy);
     let mut value: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](value_len);
     value.resize(value_len, 0);
-    let mut pinned_value = Pinned { data: value };
+    let mut pinned_value = PinnedBuf::pin(sink value);
     let mut a = attr_new();
     put_u32(inout a, MAP_ELEM_FD_AT, wrapping_u64(map_fd));
     put_address(inout a, MAP_ELEM_KEY_AT, pinned_key.address());
     put_address(inout a, MAP_ELEM_VALUE_AT, pinned_value.address());
     let r = bpf_call(BPF_MAP_LOOKUP_ELEM, sink a);
-    let Pinned { data: _key } = pinned_key;
-    let Pinned { data: out_value } = pinned_value;
+    let _key = pinned_key.into_seq();
+    let out_value = pinned_value.into_seq();
     if r >= 0 {
         return Result::Ok(Option::Some(out_value));
     }
@@ -408,17 +425,17 @@ pub fn map_update(
 ) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
     let mut key_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](key.len());
     key_copy.extend(in key);
-    let pinned_key = Pinned { data: key_copy };
+    let pinned_key = PinnedBuf::pin(sink key_copy);
     let mut val_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](value.len());
     val_copy.extend(in value);
-    let pinned_value = Pinned { data: val_copy };
+    let pinned_value = PinnedBuf::pin(sink val_copy);
     let mut a = attr_new();
     put_u32(inout a, MAP_ELEM_FD_AT, wrapping_u64(map_fd));
     put_address(inout a, MAP_ELEM_KEY_AT, pinned_key.address());
     put_address(inout a, MAP_ELEM_VALUE_AT, pinned_value.address());
     let r = bpf_call(BPF_MAP_UPDATE_ELEM, sink a);
-    let Pinned { data: _key } = pinned_key;
-    let Pinned { data: _val } = pinned_value;
+    let _key = pinned_key.into_seq();
+    let _val = pinned_value.into_seq();
     if r >= 0 {
         return Result::Ok(true);
     }
@@ -434,20 +451,20 @@ pub fn prog_test_run_ctx(
 ) -> Result[TestRun, RuntimeFault] eff [Ffi[EbpfSys]] {
     let mut pkt_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](packet.len());
     pkt_copy.extend(in packet);
-    let pinned_pkt = Pinned { data: pkt_copy };
+    let pinned_pkt = PinnedBuf::pin(sink pkt_copy);
     let out_cap = packet.len() +% TEST_RUN_HEADROOM;
     let mut out_buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](out_cap);
     out_buf.resize(out_cap, 0);
-    let mut pinned_out = Pinned { data: out_buf };
+    let mut pinned_out = PinnedBuf::pin(sink out_buf);
     let ctx_len = if has_ctx { ctx_in.len() } else { 0 };
     let mut ctx_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ctx_len);
     if has_ctx {
         ctx_copy.extend(in ctx_in);
     }
-    let pinned_ctx_in = Pinned { data: ctx_copy };
+    let pinned_ctx_in = PinnedBuf::pin(sink ctx_copy);
     let mut ctx_out_buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ctx_len);
     ctx_out_buf.resize(ctx_len, 0);
-    let mut pinned_ctx_out = Pinned { data: ctx_out_buf };
+    let mut pinned_ctx_out = PinnedBuf::pin(sink ctx_out_buf);
     let mut a = attr_new();
     put_u32(inout a, TEST_RUN_PROG_FD_AT, wrapping_u64(prog_fd));
     put_u32(inout a, TEST_RUN_DATA_SIZE_IN_AT, packet.len());
@@ -462,11 +479,11 @@ pub fn prog_test_run_ctx(
         put_address(inout a, TEST_RUN_CTX_OUT_AT, pinned_ctx_out.address());
     }
     let reply = bpf_with_attr(BPF_PROG_TEST_RUN, sink a);
-    let Pinned { data: _pkt } = pinned_pkt;
-    let Pinned { data: raw_out_data } = pinned_out;
+    let _pkt = pinned_pkt.into_seq();
+    let raw_out_data = pinned_out.into_seq();
     let mut out_data = raw_out_data;
-    let Pinned { data: _ctx_in } = pinned_ctx_in;
-    let Pinned { data: raw_out_ctx } = pinned_ctx_out;
+    let _ctx_in = pinned_ctx_in.into_seq();
+    let raw_out_ctx = pinned_ctx_out.into_seq();
     let mut out_ctx = raw_out_ctx;
     if reply.r < 0 {
         let errno = 0 -% reply.r;
@@ -516,7 +533,7 @@ pub fn cpu_set_mask(cpu: u64) -> Option[ChunkSeq[u8]] {
 
 // Pin the calling thread to `cpu` via `sched_setaffinity(2)`.
 pub fn pin_to_cpu(cpu: u64) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
-    if EbpfSys::IS_LINUX == 0 {
+    if IS_LINUX == 0 {
         return Result::Err(fault_unavailable(ENOSYS));
     }
     let mask = match cpu_set_mask(cpu) {
@@ -528,19 +545,55 @@ pub fn pin_to_cpu(cpu: u64) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
             return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
         },
     };
-    let pinned_mask = Pinned { data: mask };
+    let pinned_mask = PinnedBuf::pin(sink mask);
     // The mask goes as its address: a `Pinned` parameter also passes its length, and
     // `sched_setaffinity(2)` takes the size before the mask.
-    let (r, errno) = EbpfSys::sched_setaffinity(
-        CALLING_THREAD_PID,
-        CPU_SET_BYTES,
-        pinned_mask.address(),
-    );
-    let Pinned { data: _mask } = pinned_mask;
-    if r == 0 {
-        return Result::Ok(true);
+    let pinned = sched_setaffinity(CALLING_THREAD_PID, CPU_SET_BYTES, pinned_mask.address());
+    let _mask = pinned_mask.into_seq();
+    match pinned {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(error) => Result::Err(
+            fault_invalid_errno(in "sched_setaffinity: errno ".as_bytes(), widen_i64(error.code)),
+        ),
     }
-    Result::Err(fault_invalid_errno(in "sched_setaffinity: errno ".as_bytes(), widen_i64(errno)))
+}
+
+fn ring_map_fault(errno: i64) -> RuntimeFault {
+    fault_invalid_errno(in "ringbuf mmap: errno ".as_bytes(), errno)
+}
+
+// A mapping that cannot be unmapped stays until the process ends.
+fn unmap_page(sink page: RingPage) eff [Ffi[EbpfSys]] {
+    let _unmapped = munmap(sink page);
+}
+
+// The position at the start of a ring page, 0 for a page too short to hold one.
+@allow(
+    unused_effect_capability,
+    reason = "a mapping's generated accessors perform it, which the lint does not see"
+)
+fn ring_position(in page: RingPage) -> u64 eff [Ffi[EbpfSys]] {
+    handle Fail[RuntimeError] in {
+        page.atomic_load_u64(RING_POS_OFFSET, MemoryOrder::Acquire)
+    } with {
+        return position => position,
+        raise(_, _) => 0,
+    }
+}
+
+// Fill `data` with the bytes of `page` from `offset`.
+@allow(
+    unused_effect_capability,
+    reason = "a mapping's generated accessors perform it, which the lint does not see"
+)
+fn copy_ring(in page: RingPage, offset: u64, inout data: ChunkSeq[u8]) eff [Ffi[EbpfSys]] {
+    handle Fail[RuntimeError] in {
+        let end = data.len();
+        page.copy_to_slice(offset, inout data[0..end]);
+    } with {
+        return done => done,
+        raise(_, _) => (),
+    }
 }
 
 // A kernel `BPF_MAP_TYPE_RINGBUF` mapped into this process: the read-write
@@ -552,13 +605,17 @@ pub struct MappedRing {
     size: u64,
 }
 
+@allow(
+    unused_effect_capability,
+    reason = "a mapping's generated accessors perform it, which the lint does not see"
+)
 impl MappedRing {
     // Map ring buffer `map_fd` of `size` data bytes.
     pub fn new(map_fd: i64, size: u64) -> Result[MappedRing, RuntimeFault] eff [Ffi[EbpfSys]] {
-        if EbpfSys::IS_LINUX == 0 {
+        if IS_LINUX == 0 {
             return Result::Err(fault_unavailable(ENOSYS));
         }
-        let raw_page = EbpfSys::sysconf(EbpfSys::SC_PAGESIZE);
+        let raw_page = sysconf(SC_PAGESIZE);
         if raw_page <= 0 {
             return Result::Err(fault_invalid(in "page size".as_bytes()));
         }
@@ -572,37 +629,34 @@ impl MappedRing {
         }
         let producer_len = page +% double_size;
         let fd = wrapping_i32(map_fd);
-        let (cons_opt, cons_err) = EbpfSys::mmap(
+        let cons = match mmap(
             MMAP_NULL_ADDR,
             page,
-            EbpfSys::PROT_READ | EbpfSys::PROT_WRITE,
-            EbpfSys::MAP_SHARED,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
             fd,
             CONSUMER_MMAP_OFFSET,
-        );
-        let cons = match cons_opt {
-            Option::Some(m) => m,
-            Option::None => {
-                return Result::Err(
-                    fault_invalid_errno(in "ringbuf mmap: errno ".as_bytes(), widen_i64(cons_err)),
-                );
-            },
+        ) {
+            Result::Ok(Option::Some(m)) => m,
+            Result::Ok(Option::None) => return Result::Err(ring_map_fault(0)),
+            Result::Err(error) => return Result::Err(ring_map_fault(widen_i64(error.code))),
         };
-        let (prod_opt, prod_err) = EbpfSys::mmap(
+        let prod = match mmap(
             MMAP_NULL_ADDR,
             producer_len,
-            EbpfSys::PROT_READ,
-            EbpfSys::MAP_SHARED,
+            PROT_READ,
+            MAP_SHARED,
             fd,
             wrapping_i64(page),
-        );
-        let prod = match prod_opt {
-            Option::Some(m) => m,
-            Option::None => {
-                let _unmapped = EbpfSys::munmap(sink cons);
-                return Result::Err(
-                    fault_invalid_errno(in "ringbuf mmap: errno ".as_bytes(), widen_i64(prod_err)),
-                );
+        ) {
+            Result::Ok(Option::Some(m)) => m,
+            Result::Ok(Option::None) => {
+                unmap_page(sink cons);
+                return Result::Err(ring_map_fault(0));
+            },
+            Result::Err(error) => {
+                unmap_page(sink cons);
+                return Result::Err(ring_map_fault(widen_i64(error.code)));
             },
         };
         Result::Ok(MappedRing { consumer: cons, producer: prod, page, size })
@@ -610,33 +664,30 @@ impl MappedRing {
 
     // Copy out the data area and read the consumer/producer positions with
     // Acquire ordering.
-    pub fn snapshot(in self) -> RingSnapshot {
-        let cons = self.consumer
-            .data[..]
-            .try_atomic_load_u64(RING_POS_OFFSET, MemoryOrder::Acquire)
-            .unwrap_or(0);
-        let prod = self.producer
-            .data[..]
-            .try_atomic_load_u64(RING_POS_OFFSET, MemoryOrder::Acquire)
-            .unwrap_or(0);
-        let mut data: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](self.size);
-        let end = self.page +% self.size;
-        data.extend(in self.producer.data[self.page..end]);
+    pub fn snapshot(in self) -> RingSnapshot eff [Ffi[EbpfSys]] {
+        let cons = ring_position(in self.consumer);
+        let prod = ring_position(in self.producer);
+        let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        data.resize(self.size, 0);
+        copy_ring(in self.producer, self.page, inout data);
         RingSnapshot { data, consumer: cons, producer: prod }
     }
 
     // Publish a new consumer position with Release ordering.
-    pub fn set_consumer(inout self.{consumer.data}, pos: u64) {
-        let _ok = self.consumer
-            .data
-            .try_atomic_store_u64(RING_POS_OFFSET, pos, MemoryOrder::Release);
+    pub fn set_consumer(inout self.{consumer}, pos: u64) eff [Ffi[EbpfSys]] {
+        handle Fail[RuntimeError] in {
+            self.consumer.atomic_store_u64(RING_POS_OFFSET, pos, MemoryOrder::Release);
+        } with {
+            return done => done,
+            raise(_, _) => (),
+        }
     }
 
     // Unmap both ring buffer regions, consuming the linear mappings.
     pub fn unmap(sink self) eff [Ffi[EbpfSys]] {
         let MappedRing { consumer, producer, page: _p, size: _s } = self;
-        let _c = EbpfSys::munmap(sink consumer);
-        let _p = EbpfSys::munmap(sink producer);
+        unmap_page(sink consumer);
+        unmap_page(sink producer);
     }
 }
 

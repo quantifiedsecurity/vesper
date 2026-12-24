@@ -1215,9 +1215,43 @@ fn integer_bounds(in ck: Ck, in fw: Fw, id: u32) -> B {
     no_bounds()
 }
 
+// Whether `id` is a literal past 64 bits, suffixed or not, or its negation, or
+// a module constant that is one. The facts leave these out, though as a divisor
+// one is neither 0 nor -1.
+fn past_a_word(in ck: Ck, in fw: Fw, id: u32) -> bool {
+    let e = ck.ex(id);
+    if e.kind == E_NAME && binding(in fw, lookup(in fw, e.x)).is_none() {
+        let f = fn_index(in ck, e.x);
+        if f == NONE32 || !ck.fsig(f).constant {
+            return false;
+        }
+        let body = function_body(in ck, e.x);
+        return body != NONE32 && wide_literal(in ck, body);
+    }
+    wide_literal(in ck, id)
+}
+
+fn wide_literal(in ck: Ck, start: u32) -> bool {
+    let mut e = ck.ex(start);
+    for _step in 0..ck.exs.len() {
+        if (e.kind == E_BLOCK && e.n == 0 && e.x != NONE32)
+            || (e.kind == E_UNARY && e.y == U_NEG)
+            || widens(in ck, e)
+        {
+            e = ck.ex(e.x);
+        } else {
+            break;
+        }
+    }
+    e.kind == E_INT && e.hi != 0
+}
+
 fn nonzero(in ck: Ck, in fw: Fw, id: u32) -> bool {
     let f = integer_fact(in ck, in fw, id);
     if f.has && !is_zero(f.v) {
+        return true;
+    }
+    if past_a_word(in ck, in fw, id) {
         return true;
     }
     let e = ck.ex(id);
@@ -2206,6 +2240,7 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
     if may_overflow(op, k)
         && !in_range(op, k, left_fact, integer_fact(in ck, in fw, e.z))
         && !quotient_in_range(op, k, left_bounds, integer_bounds(in ck, in fw, e.z))
+        && !(op == B_DIV && past_a_word(in ck, in fw, e.z))
         && !total_operation(in ck, in fw, op, k, left_operand, e.z)
         && !((left_index || loop_index(in ck, in fw, e.z))
             && bounds_in_range(op, k, left_bounds, integer_bounds(in ck, in fw, e.z)))
@@ -2371,6 +2406,7 @@ fn ev_assign(in ck: Ck, inout fw: Fw, e: Ex) {
         && may_overflow(op, k)
         && !in_range(op, k, old, value)
         && !quotient_in_range(op, k, old_bounds, value_bounds)
+        && !(op == B_DIV && past_a_word(in ck, in fw, e.z))
     {
         overflow_failure(inout fw, e);
     }

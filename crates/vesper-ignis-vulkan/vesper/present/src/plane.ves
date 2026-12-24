@@ -1,6 +1,13 @@
 // One-shot Linux external image. The source must never be recycled into
 // a frame ring once ownership has been transferred to another consumer.
+use @vesper/gpu-compute::runtime::{calloc, free, memcpy};
 use @vesper/gpu-compute::runtime::Dev;
+use self::sys::wsi::{
+    load_vkGetMemoryFdKHR,
+    vkGetImageSubresourceLayout,
+    vkGetPhysicalDeviceImageFormatProperties2,
+};
+use self::window::c_name;
 use super::window::{COLOR, INFO_BYTES, PIXEL_BYTES, SUCCESS, params, read32, read64};
 
 pub const NO_EXPORT: u32 = 0;
@@ -66,7 +73,7 @@ pub fn can_export(
     format: u32,
     image_type: u32,
 ) -> Option[bool] eff [Ffi[Wsi], Ffi[LibC]] {
-    let p = LibC::calloc(INFO_BYTES, QUERY_BLOCKS);
+    let p = calloc(INFO_BYTES, QUERY_BLOCKS);
     if p == 0 {
         return Option::None;
     }
@@ -84,17 +91,17 @@ pub fn can_export(
     let mut props = params(Structure::FormatProperties);
     props.try_write_u64_le(Field::Next, properties);
     let export = params(Structure::ExternalProperties);
-    LibC::memcpy(p, in info.as_slice());
-    LibC::memcpy(ext, in external.as_slice());
-    LibC::memcpy(result, in props.as_slice());
-    LibC::memcpy(properties, in export.as_slice());
-    let rc = Wsi::vkGetPhysicalDeviceImageFormatProperties2(d.physical, p, result);
+    memcpy(p, in info.as_slice());
+    memcpy(ext, in external.as_slice());
+    memcpy(result, in props.as_slice());
+    memcpy(properties, in export.as_slice());
+    let rc = vkGetPhysicalDeviceImageFormatProperties2(d.physical, p, result);
     let supported = rc == SUCCESS
         && read32(result, Field::MaxWidth) >= width
         && read32(result, Field::MaxHeight) >= height
         && (read32(properties, Field::ExternalFeatures) & EXPORTABLE) != 0
         && (read32(properties, Field::CompatibleHandles) & kind) != 0;
-    LibC::free(p);
+    free(p);
     if rc == SUCCESS || rc == FORMAT_UNSUPPORTED {
         Option::Some(supported)
     } else {
@@ -108,7 +115,7 @@ pub fn image_chain(inout info: ChunkSeq[u8], base: u64, kind: u32) eff [Ffi[LibC
     info.try_write_u64_le(Field::Next, ext);
     let mut external = params(Structure::ExternalImage);
     external.try_write_u32_le(Field::HandleType, kind);
-    LibC::memcpy(ext, in external.as_slice());
+    memcpy(ext, in external.as_slice());
 }
 
 pub fn allocation_chain(inout info: ChunkSeq[u8], base: u64, image: u64, kind: u32)
@@ -121,8 +128,8 @@ pub fn allocation_chain(inout info: ChunkSeq[u8], base: u64, image: u64, kind: u
     owner.try_write_u64_le(Field::Image, image);
     let mut flags = params(Structure::ExportMemory);
     flags.try_write_u32_le(Field::HandleType, kind);
-    LibC::memcpy(dedicated, in owner.as_slice());
-    LibC::memcpy(export, in flags.as_slice());
+    memcpy(dedicated, in owner.as_slice());
+    memcpy(export, in flags.as_slice());
 }
 
 fn fits(width: u32, height: u32, offset: u64, stride: u64, size: u64) -> bool {
@@ -153,22 +160,22 @@ pub fn export_retired(
     let result = p +% INFO_BYTES;
     // VkImageSubresource selects color, mip zero, layer zero.
     let subresource = params(COLOR);
-    LibC::memcpy(p, in subresource.as_slice());
-    Wsi::vkGetImageSubresourceLayout(d.device, image, p, result);
+    memcpy(p, in subresource.as_slice());
+    vkGetImageSubresourceLayout(d.device, image, p, result);
     let offset = read64(result, Field::RowOffset);
     let stride = read64(result, Field::RowPitch);
     if !fits(width, height, offset, stride, size) {
         return empty_plane();
     }
-    let get = match Wsi::load_vkGetMemoryFdKHR(d.device, in GET_FD.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return empty_plane(),
+    let get = match load_vkGetMemoryFdKHR(d.device, in c_name(GET_FD)) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return empty_plane(),
     };
     let mut info = params(Structure::MemoryFd);
     info.try_write_u64_le(Field::Memory, memory);
     info.try_write_u32_le(Field::FdHandleType, kind);
-    LibC::memcpy(p, in info.as_slice());
-    if Wsi::vkGetMemoryFdKHR(get, d.device, p, result) != SUCCESS {
+    memcpy(p, in info.as_slice());
+    if get.call(d.device, p, result) != SUCCESS {
         return empty_plane();
     }
     let fd = wrapping_i32(widen_i64(read32(result, 0)));

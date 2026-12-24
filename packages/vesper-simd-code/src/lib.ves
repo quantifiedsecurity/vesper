@@ -1,0 +1,218 @@
+// @vesper/simd-code: the machine code of the scalable vector operations, one
+// function each, for AArch64 SVE and RISC-V Vector 1.0. The compiler defines the
+// functions it calls (`sve_function`, `rvv_function`) in the objects it emits,
+// and `@vesper/simd-host` maps and calls those of `u8` lanes (`sve_code`,
+// `rvv_code`).
+// Every function follows the C calling convention of its architecture and
+// ignores the arguments it does not take. The words are the GNU assembler's
+// encodings of the instructions beside them.
+
+// Linux's auxiliary vector: the entries holding the CPU's capabilities, and
+// their bits for SVE, SVE2 and the RISC-V `V` extension.
+pub const AT_HWCAP: u64 = 16;
+pub const AT_HWCAP2: u64 = 26;
+pub const HWCAP_SVE: u64 = 0x400000;
+pub const HWCAP2_SVE2: u64 = 0x2;
+pub const HWCAP_RVV: u64 = 0x200000;
+
+pub const INSTRUCTION_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
+// The word the second function of each mapped code starts at.
+const SVE_WHILE_LT_AT: u64 = 2;
+const RVV_WHILE_LT_AT: u64 = 2;
+
+use self::lanes::{
+    Lane,
+    OP_ADD,
+    OP_AND,
+    OP_COMPARE_EQ,
+    OP_COMPARE_LT,
+    OP_LOAD_MASKED,
+    OP_OR,
+    OP_REDUCE_XOR,
+    OP_SPLAT,
+    OP_STORE_MASKED,
+    OP_XOR,
+    byte_lane,
+};
+use self::rvv::rvv_function;
+use self::sve::sve_function;
+
+// Where each function starts, in instruction words.
+pub copy struct Layout {
+    pub bytes_at: u64,
+    pub while_lt_at: u64,
+    pub splat_at: u64,
+    pub load_masked_at: u64,
+    pub store_masked_at: u64,
+    pub compare_eq_at: u64,
+    pub compare_lt_at: u64,
+    pub xor_at: u64,
+    pub and_at: u64,
+    pub or_at: u64,
+    pub add_at: u64,
+    pub reduce_xor_at: u64,
+    pub scan_at: u64,
+}
+
+// The first functions and the last of the mapped code: those only
+// `@vesper/simd-host` calls (`rdvl`, a predicate and the scanner). The scanner
+// takes the `vtype` of its register group on RVV.
+const SVE_START: [u32; 5] = [
+    // bytes
+    0x0420e3e0, // cntb x0
+    0xd65f03c0, // ret
+    // while_lt
+    0x25201fe0, // whilelo p0.b, xzr, x0
+    0xe5800020, // str p0, [x1]
+    0xd65f03c0, // ret
+];
+const SVE_SCAN: [u32; 18] = [
+    // scan
+    0xaa1f03e4, // mov x4, xzr
+    0xaa1f03e5, // mov x5, xzr
+    0x05203841, // mov z1.b, w2
+    0x2538c002, // mov z2.b, #0
+    0x25211ca0, // whilelo p0.b, x5, x1
+    0x540000e0, // b.eq 130
+    0xa4054000, // ld1b {z0.b}, p0/z, [x0, x5]
+    0x2401a001, // cmpeq p1.b, p0/z, z0.b, z1.b
+    0x252c8824, // incp x4, p1.b
+    0x04a03042, // eor z2.d, z2.d, z0.d
+    0x0430e3e5, // incb x5
+    0x17fffff9, // b 110
+    0x2518e3e0, // ptrue p0.b
+    0x04192043, // eorv b3, p0, z2.b
+    0x0e013c66, // umov w6, v3.b[0]
+    0xf9000064, // str x4, [x3]
+    0x39002066, // strb w6, [x3, #8]
+    0xd65f03c0, // ret
+];
+const RVV_START: [u32; 8] = [
+    // bytes
+    0xc2202573, // csrr a0,vlenb
+    0x00008067, // ret
+    // while_lt
+    0x80d67057, // vsetvl zero,a2,a3
+    0x5208a457, // vid.v v8
+    0xfff50513, // addi a0,a0,-1
+    0x72854057, // vmsleu.vx v0,v8,a0
+    0x02b58027, // vsm.v v0,(a1)
+    0x00008067, // ret
+];
+const RVV_SCAN: [u32; 20] = [
+    // scan
+    0x80e072d7, // vsetvl t0,zero,a4
+    0x5e003857, // vmv.v.i v16,0
+    0x00000e13, // li t3,0
+    0x02058463, // beqz a1,138
+    0x80e5f2d7, // vsetvl t0,a1,a4
+    0x02050407, // vle8.v v8,(a0)
+    0x62864057, // vmseq.vx v0,v8,a2
+    0x42082357, // vcpop.m t1,v0
+    0x006e0e33, // add t3,t3,t1
+    0x2f040857, // vxor.vv v16,v16,v8
+    0x00550533, // add a0,a0,t0
+    0x405585b3, // sub a1,a1,t0
+    0xfddff06f, // j 110
+    0x80e072d7, // vsetvl t0,zero,a4
+    0x42006c57, // vmv.s.x v24,zero
+    0x0f0c2c57, // vredxor.vs v24,v16,v24
+    0x43802357, // vmv.x.s t1,v24
+    0x01c6b023, // sd t3,0(a3)
+    0x00668423, // sb t1,8(a3)
+    0x00008067, // ret
+];
+
+fn push_word(inout code: ChunkSeq[u8], word: u32) {
+    // Little-endian, as both architectures fetch instructions.
+    for i in 0..INSTRUCTION_BYTES {
+        code.push(wrapping_u8(wrapping_shr_u32(word, wrapping_u32(i *% BYTE_BITS))));
+    }
+}
+
+// The bytes of instruction words.
+pub fn code_bytes(in words: ChunkSeq[u32]) -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    for i in 0..words.len() {
+        push_word(inout code, words.try_get(i).unwrap_or(0));
+    }
+    code
+}
+
+// Append the function of `op` on byte lanes, and answer the word it starts at.
+fn put(inout code: ChunkSeq[u8], rvv: bool, op: u32) -> u64 {
+    let at = code.len() / INSTRUCTION_BYTES;
+    let lane = byte_lane();
+    let function = if rvv {
+        rvv_function(lane, op)
+    } else {
+        sve_function(lane, op)
+    };
+    match function {
+        Option::Some(words) => {
+            let bytes = code_bytes(in words);
+            code.extend(in bytes.as_slice());
+        },
+        Option::None => (),
+    }
+    at
+}
+
+// The functions after the first ones, up to the scanner, and where each starts.
+fn put_byte_functions(inout code: ChunkSeq[u8], rvv: bool, while_lt_at: u64) -> Layout {
+    let splat_at = put(inout code, rvv, OP_SPLAT);
+    let load_masked_at = put(inout code, rvv, OP_LOAD_MASKED);
+    let store_masked_at = put(inout code, rvv, OP_STORE_MASKED);
+    let compare_eq_at = put(inout code, rvv, OP_COMPARE_EQ);
+    let compare_lt_at = put(inout code, rvv, OP_COMPARE_LT);
+    let xor_at = put(inout code, rvv, OP_XOR);
+    let and_at = put(inout code, rvv, OP_AND);
+    let or_at = put(inout code, rvv, OP_OR);
+    let add_at = put(inout code, rvv, OP_ADD);
+    let reduce_xor_at = put(inout code, rvv, OP_REDUCE_XOR);
+    Layout {
+        bytes_at: 0,
+        while_lt_at,
+        splat_at,
+        load_masked_at,
+        store_masked_at,
+        compare_eq_at,
+        compare_lt_at,
+        xor_at,
+        and_at,
+        or_at,
+        add_at,
+        reduce_xor_at,
+        scan_at: code.len() / INSTRUCTION_BYTES,
+    }
+}
+
+// The code of an instruction set as bytes, and where its functions start.
+pub fn sve_code() -> (ChunkSeq[u8], Layout) {
+    let mut code = ChunkSeq::new[u8]();
+    let start = SVE_START;
+    for i in 0..start.len() {
+        push_word(inout code, start[i]);
+    }
+    let layout = put_byte_functions(inout code, false, SVE_WHILE_LT_AT);
+    let scan = SVE_SCAN;
+    for i in 0..scan.len() {
+        push_word(inout code, scan[i]);
+    }
+    (code, layout)
+}
+
+pub fn rvv_code() -> (ChunkSeq[u8], Layout) {
+    let mut code = ChunkSeq::new[u8]();
+    let start = RVV_START;
+    for i in 0..start.len() {
+        push_word(inout code, start[i]);
+    }
+    let layout = put_byte_functions(inout code, true, RVV_WHILE_LT_AT);
+    let scan = RVV_SCAN;
+    for i in 0..scan.len() {
+        push_word(inout code, scan[i]);
+    }
+    (code, layout)
+}

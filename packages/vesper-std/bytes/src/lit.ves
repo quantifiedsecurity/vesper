@@ -71,7 +71,6 @@ const DUR_HOUR: u64 = 3600000000000;
 const MAX_REGEX_TOKENS: u64 = 63;
 const BITSET_WORDS: u64 = 4;
 const BITS_PER_WORD: u64 = 64;
-const REGEX_RANGE_LEN: u64 = 3;
 const UNIT_LEN_TWO: u64 = 2;
 const UNIT_LEN_THREE: u64 = 3;
 const QUANT_EXACT: u8 = 0;
@@ -412,6 +411,20 @@ fn step_matches_byte(in step: RegexStep, ch: u8) -> bool {
     (mask & bit) != 0
 }
 
+// The characters that an escape turns into themselves.
+fn is_escaped_literal(code: u8) -> bool {
+    code == ASCII_DOT
+        || code == ASCII_STAR
+        || code == ASCII_PLUS
+        || code == ASCII_QUESTION
+        || code == ASCII_LBRACKET
+        || code == ASCII_RBRACKET
+        || code == ASCII_BACKSLASH
+        || code == ASCII_CARET
+        || code == ASCII_DOLLAR
+        || code == ASCII_HYPHEN
+}
+
 fn apply_escape_class(inout step.{w0, w1, w2, w3}: RegexStep, code: u8) -> bool {
     if code == ASCII_LOWER_D {
         step_set_range(inout step, ASCII_ZERO, ASCII_NINE);
@@ -428,17 +441,7 @@ fn apply_escape_class(inout step.{w0, w1, w2, w3}: RegexStep, code: u8) -> bool 
         step_set_byte(inout step, ASCII_LF);
         step_set_byte(inout step, ASCII_CR);
         true
-    } else if code == ASCII_DOT
-        || code == ASCII_STAR
-        || code == ASCII_PLUS
-        || code == ASCII_QUESTION
-        || code == ASCII_LBRACKET
-        || code == ASCII_RBRACKET
-        || code == ASCII_BACKSLASH
-        || code == ASCII_CARET
-        || code == ASCII_DOLLAR
-        || code == ASCII_HYPHEN
-    {
+    } else if is_escaped_literal(code) {
         step_set_byte(inout step, code);
         true
     } else {
@@ -529,12 +532,20 @@ pub fn compile_regex_str(in pattern: Str) -> Option[Regex] {
                     && raw.try_get(at +% 1).unwrap_or(0) == ASCII_HYPHEN
                     && raw.try_get(at +% UNIT_LEN_TWO).unwrap_or(0) != ASCII_RBRACKET
                 {
-                    let hi = raw.try_get(at +% UNIT_LEN_TWO).unwrap_or(0);
+                    let mut hi_at = at +% UNIT_LEN_TWO;
+                    if raw.try_get(hi_at).unwrap_or(0) == ASCII_BACKSLASH {
+                        // An escaped end is the one character it names.
+                        hi_at = hi_at +% 1;
+                        if hi_at >= end || !is_escaped_literal(raw.try_get(hi_at).unwrap_or(0)) {
+                            return Option::None;
+                        }
+                    }
+                    let hi = raw.try_get(hi_at).unwrap_or(0);
                     if hi < c0 {
                         return Option::None;
                     }
                     step_set_range(inout step, c0, hi);
-                    at = at +% REGEX_RANGE_LEN;
+                    at = hi_at +% 1;
                     count_in_class = count_in_class +% 1;
                 } else {
                     step_set_byte(inout step, c0);
@@ -711,5 +722,217 @@ test {
             Option::Some(_) => false,
         };
         ident_rx && digits_rx && escaped_backslash_anchor_rx && literal_dollar_rx && invalid_rx
+    }
+
+    // A range can end in an escaped character.
+    fn test_regex_range_ends_in_an_escape() -> bool {
+        let punctuation = match re"^[+-\\\\]$" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "+".as_bytes())
+                    && regex_is_match(in rx, in "\\".as_bytes())
+                    && !regex_is_match(in rx, in "]".as_bytes())
+                    && !regex_is_match(in rx, in "d".as_bytes()),
+            Option::None => false,
+        };
+        let followed = match re"^[+-\\\\x]$" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "x".as_bytes())
+                    && !regex_is_match(in rx, in "y".as_bytes()),
+            Option::None => false,
+        };
+        punctuation && followed
+    }
+
+    // A class such as `\d` has no single character to end a range with, and
+    // an escape that ends the pattern names none.
+    fn test_regex_range_refuses_a_class_as_its_end() -> bool {
+        let class_end = match re"[+-\\d]" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        let cut_short = match re"[+-\\" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        class_end && cut_short
+    }
+}
+
+test {
+    // Letters `a` to `f`, few enough that a drawn pattern often matches.
+    const LETTERS: u8 = 6;
+
+    // One step of a pattern: a range of letters, and how often it repeats.
+    copy struct Piece {
+        first: u8,
+        last: u8,
+        negated: bool,
+        quant: u8,
+    }
+
+    // The piece in the bytes of a drawn number.
+    fn piece_of(drawn: u32) -> Piece {
+        Piece {
+            first: wrapping_u8(drawn),
+            last: wrapping_u8(drawn >> 8),
+            negated: (drawn >> 16) & 1 == 1,
+            quant: wrapping_u8(drawn >> 24),
+        }
+    }
+
+    fn letter(raw: u8) -> u8 {
+        ASCII_LOWER_A +% (raw % LETTERS)
+    }
+
+    fn quant_of(piece: Piece) -> u8 {
+        piece.quant % (QUANT_PLUS +% 1)
+    }
+
+    fn piece_matches(piece: Piece, ch: u8) -> bool {
+        let a = letter(piece.first);
+        let b = letter(piece.last);
+        let low = if a < b { a } else { b };
+        let high = if a < b { b } else { a };
+        (ch >= low && ch <= high) != piece.negated
+    }
+
+    fn text_of(in bytes: Slice[u8]) -> String {
+        match String::from_utf8(in bytes) {
+            Option::Some(text) => text,
+            Option::None => String::new(),
+        }
+    }
+
+    fn pattern_of(in pieces: ChunkSeq[u32], from_start: bool, to_end: bool) -> String {
+        let mut text = ChunkSeq::new[u8]();
+        if from_start {
+            text.push(ASCII_CARET);
+        }
+        for i in 0..pieces.len() {
+            if let Option::Some(drawn) = pieces.try_get(i) {
+                let piece = piece_of(drawn);
+                let a = letter(piece.first);
+                let b = letter(piece.last);
+                text.push(ASCII_LBRACKET);
+                if piece.negated {
+                    text.push(ASCII_CARET);
+                }
+                text.push(if a < b { a } else { b });
+                text.push(ASCII_HYPHEN);
+                text.push(if a < b { b } else { a });
+                text.push(ASCII_RBRACKET);
+                let quant = quant_of(piece);
+                if quant == QUANT_OPTIONAL {
+                    text.push(ASCII_QUESTION);
+                } else if quant == QUANT_STAR {
+                    text.push(ASCII_STAR);
+                } else if quant == QUANT_PLUS {
+                    text.push(ASCII_PLUS);
+                }
+            }
+        }
+        if to_end {
+            text.push(ASCII_DOLLAR);
+        }
+        text_of(in text.as_slice())
+    }
+
+    // Whether the pieces from `step` on match `input` from `at` on, by trying
+    // every number of repeats.
+    fn tries_match(
+        in pieces: ChunkSeq[u32],
+        step: u64,
+        in input: Slice[u8],
+        at: u64,
+        to_end: bool,
+    ) -> bool {
+        let piece = match pieces.try_get(step) {
+            Option::Some(drawn) => piece_of(drawn),
+            Option::None => return !to_end || at == input.len(),
+        };
+        let quant = quant_of(piece);
+        let least: u64 = if quant == QUANT_EXACT || quant == QUANT_PLUS {
+            1
+        } else {
+            0
+        };
+        let most = if quant == QUANT_EXACT || quant == QUANT_OPTIONAL {
+            1
+        } else {
+            input.len()
+        };
+        let mut taken: u64 = 0;
+        loop {
+            if taken >= least && tries_match(in pieces, step +% 1, in input, at +% taken, to_end) {
+                return true;
+            }
+            if taken == most {
+                return false;
+            }
+            match input.try_get(at +% taken) {
+                Option::Some(ch) => if !piece_matches(piece, ch) {
+                    return false;
+                },
+                Option::None => return false,
+            }
+            taken = taken +% 1;
+        }
+    }
+
+    // The bit-parallel matcher agrees with a backtracking one.
+    @fuzz_prop
+    fn prop_regex_agrees_with_backtracking(
+        in pieces: ChunkSeq[u32],
+        in drawn: ChunkSeq[u8],
+        from_start: bool,
+        to_end: bool,
+    ) -> bool eff [FuzzSource] {
+        FuzzSource::assume_guard(!pieces.is_empty() && pieces.len() <= MAX_PIECES);
+        let mut input = ChunkSeq::new[u8]();
+        for i in 0..drawn.len() {
+            input.push(letter(drawn.try_get(i).unwrap_or(0)));
+        }
+        let pattern = pattern_of(in pieces, from_start, to_end);
+        let regex = match compile_regex_str(in pattern.as_str()) {
+            Option::Some(regex) => regex,
+            Option::None => return false,
+        };
+        let mut expected = false;
+        let last = if from_start { 0 } else { input.len() };
+        for at in 0..(last +% 1) {
+            expected = expected || tries_match(in pieces, 0, in input.as_slice(), at, to_end);
+        }
+        regex_is_match(in regex, in input.as_slice()) == expected
+    }
+
+    // The most pieces backtracked over: each repeat multiplies the attempts.
+    const MAX_PIECES: u64 = 6;
+
+    fn push_decimal(inout text: ChunkSeq[u8], number: u64) {
+        if number >= DECIMAL_RADIX {
+            push_decimal(inout text, number / DECIMAL_RADIX);
+        }
+        text.push(ASCII_ZERO +% wrapping_u8(number % DECIMAL_RADIX));
+    }
+
+    // No text makes a parser do more than answer `None`, and the two size
+    // parsers read the number they were given.
+    @fuzz_prop
+    fn prop_sizes_scale_their_number(count: u32, spaces: u8) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        let number = widen_u64(count);
+        push_decimal(inout text, number);
+        for _ in 0..spaces {
+            text.push(ASCII_SPACE);
+        }
+        let plain = text_of(in text.as_slice());
+        text.extend(in "KiB".as_bytes());
+        let kib = text_of(in text.as_slice());
+        text.truncate(plain.len());
+        text.push(ASCII_LOWER_S);
+        let seconds = text_of(in text.as_slice());
+        parse_bytes_str(in plain.as_str()) == Option::Some(number)
+            && parse_bytes_str(in kib.as_str()) == Option::Some(number *% SCALE_KIB)
+            && parse_dur_ns_str(in seconds.as_str()) == Option::Some(number *% DUR_SEC)
     }
 }

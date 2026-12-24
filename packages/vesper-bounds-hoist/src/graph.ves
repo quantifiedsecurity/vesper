@@ -3,10 +3,10 @@
 // graph or with some blocks' out-edges cut (the bounds facts' graph, where a
 // block that calls a function returning `Never` falls through nowhere).
 
+use @vesper/check-data::id_slots::{IdSlots, clear_id, empty_ids, id_at, set_id};
 use @vesper/check-data::util::{WorkVectors, return_vector, take_vector};
 use self::fun::{Blk, Fun, add, has, inc, insert, n32, set_u32, set_u8, u32_at, u8_at, w};
 
-const NONE32: u32 = 4294967295;
 const T_JUMP: u8 = 1;
 const T_BRANCH: u8 = 2;
 const T_MATCH: u8 = 3;
@@ -53,8 +53,8 @@ pub struct Graph {
     pred_start: ChunkSeq[u32],
     pred_count: ChunkSeq[u32],
     preds: ChunkSeq[u32],
-    // the immediate dominator, NONE32 for the entry and unreached blocks
-    idom: ChunkSeq[u32],
+    // the immediate dominator; none for the entry and unreached blocks
+    idom: IdSlots,
 }
 
 impl Graph {
@@ -70,8 +70,8 @@ impl Graph {
         u32_at(in self.preds, add(w(u32_at(in self.pred_start, b)), k))
     }
 
-    pub fn idom_of(in self, b: u64) -> u32 {
-        self.idom.try_get(b).unwrap_or(NONE32)
+    pub fn idom_of(in self, b: u64) -> Option[u32] {
+        id_at(in self.idom, b)
     }
 
     // Whether block `a` dominates block `b` (`dominates`).
@@ -81,10 +81,9 @@ impl Graph {
             if a == x {
                 return true;
             }
-            let up = self.idom_of(w(x));
-            if up == NONE32 {
+            let Option::Some(up) = self.idom_of(w(x)) else {
                 return false;
-            }
+            };
             x = up;
         }
     }
@@ -113,7 +112,7 @@ pub fn graph(in f: Fun, in cut: ChunkSeq[u8]) -> Graph {
         total = total +% u32_at(in pred_count, b);
     }
     let (preds, filled) = pred_lists(in f, in cut, in order, in pred_start, w(total));
-    let mut g = Graph { reached, order, pred_start, pred_count, preds, idom: ChunkSeq::new[u32]() };
+    let mut g = Graph { reached, order, pred_start, pred_count, preds, idom: empty_ids(0) };
     g.idom = idoms(in f, in cut, in g, sink filled);
     g
 }
@@ -238,7 +237,7 @@ fn post_order(
 // The nearest common dominator of `a` and `b`, walking whichever has the
 // lower postorder number up its dominators (Cooper, Harvey and Kennedy's
 // `intersect`).
-fn intersect(in idom: ChunkSeq[u32], in post_number: ChunkSeq[u32], a: u32, b: u32) -> u32 {
+fn intersect(in idom: IdSlots, in post_number: ChunkSeq[u32], a: u32, b: u32) -> u32 {
     let mut x = a;
     let mut y = b;
     loop {
@@ -249,15 +248,13 @@ fn intersect(in idom: ChunkSeq[u32], in post_number: ChunkSeq[u32], a: u32, b: u
             if u32_at(in post_number, w(x)) >= u32_at(in post_number, w(y)) {
                 break;
             }
-            let up = u32_at(in idom, w(x));
-            x = if up == NONE32 { 0 } else { up };
+            x = id_at(in idom, w(x)).unwrap_or(0);
         }
         loop {
             if u32_at(in post_number, w(y)) >= u32_at(in post_number, w(x)) {
                 break;
             }
-            let up = u32_at(in idom, w(y));
-            y = if up == NONE32 { 0 } else { up };
+            y = id_at(in idom, w(y)).unwrap_or(0);
         }
     }
     x
@@ -265,28 +262,24 @@ fn intersect(in idom: ChunkSeq[u32], in post_number: ChunkSeq[u32], a: u32, b: u
 
 // `idoms`: Cooper, Harvey and Kennedy's iteration over the reverse
 // postorder of a depth-first walk from the entry.
-fn idoms(
-    in f: Fun,
-    in cut: ChunkSeq[u8],
-    in g: Graph,
-    sink filled: ChunkSeq[u32],
-) -> ChunkSeq[u32] {
+fn idoms(in f: Fun, in cut: ChunkSeq[u8], in g: Graph, sink filled: ChunkSeq[u32]) -> IdSlots {
     let n = f.nblocks();
-    let mut idom: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-
     if n == 0 {
-        return idom;
+        return empty_ids(0);
     }
+    let mut path_blocks: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
     let mut post_number = filled;
     post_number.clear();
     // Both DFS stacks are empty when the walk finishes.
-    let post = post_order(in f, in cut, inout idom, inout post_number);
-    idom.resize(n, NONE32);
-    post_number.resize(n, NONE32);
+    let post = post_order(in f, in cut, inout path_blocks, inout post_number);
+    let mut idom = empty_ids(n);
+    // An unreached block's number is never read: it has no dominator and is
+    // in no predecessor list.
+    post_number.resize(n, 0);
     for k in 0..post.len() {
         set_u32(inout post_number, w(u32_at(in post, k)), n32(k));
     }
-    set_u32(inout idom, 0, 0);
+    set_id(inout idom, 0, 0);
     let mut changed = true;
     loop {
         if !changed {
@@ -301,25 +294,28 @@ fn idoms(
             }
             j = j -% 1;
             let b = u32_at(in post, j -% 1);
-            let mut new = NONE32;
+            let mut new: Option[u32] = Option::None;
             for k in 0..g.npreds(w(b)) {
                 let p = g.pred(w(b), k);
-                if u32_at(in idom, w(p)) == NONE32 {
+                if id_at(in idom, w(p)).is_none() {
                     continue;
                 }
-                new = if new == NONE32 {
-                    p
-                } else {
-                    intersect(in idom, in post_number, p, new)
+                new = match new {
+                    Option::Some(known) => Option::Some(
+                        intersect(in idom, in post_number, p, known),
+                    ),
+                    Option::None => Option::Some(p),
                 };
             }
-            if new != NONE32 && u32_at(in idom, w(b)) != new {
-                set_u32(inout idom, w(b), new);
-                changed = true;
+            if let Option::Some(found) = new {
+                if id_at(in idom, w(b)) != new {
+                    set_id(inout idom, w(b), found);
+                    changed = true;
+                }
             }
         }
     }
-    set_u32(inout idom, 0, NONE32);
+    clear_id(inout idom, 0);
     idom
 }
 

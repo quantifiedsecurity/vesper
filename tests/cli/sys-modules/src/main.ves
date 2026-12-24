@@ -1,7 +1,7 @@
 // Runs the compiler named by $VESPER on the `[vsys.<name>]` fixtures of tests/fixtures/sys_modules and compares
 // each command's success and a line of its output with the case's.
 use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-std/fs::{IoError, read_path, write_stderr};
 use @vesper-test/blackbox::{
     CommandSpec,
     Completion,
@@ -38,6 +38,12 @@ const OUTPUT_FLAG: Str = "-o";
 const LINK_SEARCH_FLAG: Str = "--link-search";
 // Where a fixture keeps the prebuilt archives its modules link.
 const ARCHIVE_DIRECTORY: Str = "/lib";
+// A library build and the Rust binding it writes.
+const LIBRARY_FLAG: Str = "--lib";
+const LIBRARY_NAME_FLAG: Str = "--lib-name";
+const BINDING_FLAG: Str = "--rust-binding";
+const LIBRARY_OBJECT_FILE: Str = "/library.o";
+const BINDING_FILE: Str = "/binding.rs";
 const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 
@@ -227,6 +233,72 @@ fn exits_cleanly(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
+// Builds `fixture` as the library of its name and answers whether its Rust binding holds `part`.
+fn binding_holds(in compiler: Str, in repo: Str, in fixture: Str, in part: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let held = binding_holds_in(in compiler, in repo, in fixture, in part, in dir.as_str());
+    close(sink scratch);
+    held
+}
+
+// The part of `binding_holds` that works in the scratch directory `dir`.
+fn binding_holds_in(
+    in compiler: Str,
+    in repo: Str,
+    in fixture: Str,
+    in part: Str,
+    in dir: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in FIXTURE_DIRECTORY);
+    package.push_str(in fixture);
+    let mut object = String::new();
+    object.push_str(in dir);
+    object.push_str(in LIBRARY_OBJECT_FILE);
+    let mut binding = String::new();
+    binding.push_str(in dir);
+    binding.push_str(in BINDING_FILE);
+    let mut build = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut good = set_env(inout build, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
+        == Result::Ok(());
+    good = good && pass_variable(inout build, in PATH_VARIABLE);
+    good = good && pass_variable(inout build, in HOME_VARIABLE);
+    good = good && add_arg(inout build, in BUILD_COMMAND) == Result::Ok(());
+    good = good && add_arg(inout build, in LIBRARY_FLAG) == Result::Ok(());
+    good = good && add_arg(inout build, in LIBRARY_NAME_FLAG) == Result::Ok(());
+    good = good && add_arg(inout build, in fixture) == Result::Ok(());
+    good = good && add_arg(inout build, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout build, in OUTPUT_FLAG) == Result::Ok(());
+    good = good && add_arg(inout build, in object.as_str()) == Result::Ok(());
+    good = good && add_arg(inout build, in BINDING_FLAG) == Result::Ok(());
+    good = good && add_arg(inout build, in binding.as_str()) == Result::Ok(());
+    if !good {
+        discard(sink build);
+        return false;
+    }
+    if !exits_cleanly(sink build) {
+        return false;
+    }
+    handle Fail[IoError] in {
+        let name = binding.as_str();
+        let written = read_path(in name.as_bytes());
+        holds(in written.as_slice(), in part.as_bytes())
+    } with {
+        return held => held,
+        raise(_, _) => false,
+    }
+}
+
 fn expect(
     inout failures: u64,
     in compiler: Str,
@@ -296,6 +368,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     // The recorded archive is empty, so the verified build stops at the linker.
     let linked = "native linker failed";
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_locked", false, in linked);
+    // An archive the workspace builds needs no recorded digest, so the build
+    // of the package and of the empty archive it depends on stops at the linker.
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_workspace", false, in linked);
     // Lint reads the package's sources, not the modules mounted beside them.
     expect(inout failures, in c, in r, in LINT_COMMAND, in "shared", true, in "");
     // A module without `visibility = "pub"` is its package's own.
@@ -333,12 +408,22 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     expect_built(inout failures, in c, in r, in "mappings");
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "pinned", true, in "checked");
     expect_built(inout failures, in c, in r, in "pinned");
+    // A total function consumes a `linear` resource beside a slice.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "total_sink", true, in "checked");
+    // A lent handle carries the resource's name in an export binding.
+    if !binding_holds(in c, in r, in "lent", in "pub struct Key<'a>") {
+        failures = failures +% 1;
+        say(in "differs: binding lent\n");
+    }
     // A `vsys` library that links a name the compiler imports under another
     // signature.
     expect_built(inout failures, in c, in r, in "libc_names");
     // A resource has no constructor outside the functions of its module.
     let forged = "unknown constructor '@vesper-test/sys-forged::sys::os::Descriptor'";
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "forged", false, in forged);
+    // A resource made from a number performs the module's `Ffi`.
+    let conjured = "unhandled effect 'Ffi$os'";
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "conjured", false, in conjured);
     // A refused module stops both commands.
     let refusal = "vsys.os 'sys/os.vsys': refused at line 3: E0842";
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "refused", false, in refusal);

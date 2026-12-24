@@ -249,7 +249,15 @@ fn is_prelude_sym(in names: Names, atomic: bool, workers: bool, sym: u32) -> boo
         || sym_op_kind(in names, sym, off) != OP_NONE
 }
 
-fn in_prelude_span(in a: Ast, atomic: bool, workers: bool, start: u64, end: u64) -> bool {
+// The source spans of the prelude functions, which the checks below leave out. Found once:
+// naming every function of the module for every expression is quadratic.
+struct PreludeSpans {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn prelude_spans(in a: Ast, atomic: bool, workers: bool) -> PreludeSpans {
+    let mut spans = PreludeSpans { starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() };
     for i in 0..a.fns.len() {
         let f = match a.fns.at(i) {
             Option::Some(f) => f,
@@ -258,9 +266,17 @@ fn in_prelude_span(in a: Ast, atomic: bool, workers: bool, start: u64, end: u64)
         if !is_prelude_str(atomic, workers, in name_text(in a, f.name)) {
             continue;
         }
-        let fs = w(f.start);
-        let fe = w(f.end);
-        if start >= fs && end <= fe {
+        spans.starts.push(w(f.start));
+        spans.ends.push(w(f.end));
+    }
+    spans
+}
+
+fn in_prelude_span(in spans: PreludeSpans, start: u64, end: u64) -> bool {
+    for i in 0..spans.starts.len() {
+        if start >= spans.starts.try_get(i).unwrap_or(0)
+            && end <= spans.ends.try_get(i).unwrap_or(0)
+        {
             return true;
         }
     }
@@ -548,9 +564,10 @@ pub fn atomics_sound(
     if !atomic && !workers {
         return true;
     }
+    let prelude = prelude_spans(in a, atomic, workers);
     for i in 0..ck.exs.len() {
         let ex = ck.ex(n32(i));
-        if ex.start >= source_len || in_prelude_span(in a, atomic, workers, ex.start, ex.end) {
+        if ex.start >= source_len || in_prelude_span(in prelude, ex.start, ex.end) {
             continue;
         }
         if atomic && !expr_atomic_sound(in ck, n32(i), ex, has_wide_int) {

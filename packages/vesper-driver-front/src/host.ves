@@ -28,13 +28,14 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-diagnostics::{
     CheckedFields,
+    REASON_PUSH_GENERATOR,
     contract_free_module,
     has_source_contracts,
     module_above_garbage,
     option_try_module,
 };
 use @vesper/check-diagnostics::callbacks::callback_source;
-use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
+use @vesper/check-diagnostics::dyn_lower::native_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes, holds_hole_slots};
@@ -62,6 +63,7 @@ use @vesper/check-lower-input::{
     lean_lower_input_words_lowered_of,
     lean_lower_input_words_of,
     lean_lower_input_words_pact,
+    loop_measure_words,
     optimizer_types,
     optimizer_types_lowered,
     optimizer_types_pact,
@@ -163,14 +165,14 @@ use super::ir::{IrStatus, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
-const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
+const NOT_YET: Str = "not yet supported by vesper";
 // With `DECLINE_WHY_VARIABLE` set (non-empty), `check` and the other passes print
 // why they declined after `NOT_YET`: the explanation of a decline for a survey,
 // not part of its answer.
 const DECLINE_WHY_SEPARATOR: Str = ": ";
 const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
-const WHY_STEP_NOT_RUN: Str = "step not run in the Rust-free vesper: ";
+const WHY_STEP_NOT_RUN: Str = "step not run by vesper: ";
 const WHY_CHECK_TESTS_INCLUDED: Str = "check: tests are included";
 const WHY_CHECK_SOURCE_NOT_UTF8: Str = "check: the source is not UTF-8";
 const WHY_CHECK_STANDALONE_DECLINED: Str = "check: the checker declined the source";
@@ -266,9 +268,13 @@ const EMIT_LEAN_GENERATOR_RESULT: i64 = 2;
 pub struct HostSession {
     text: ChunkSeq[u8],
     source: ChunkSeq[u8],
+    // The single file as written, before verification erased its clauses.
+    original: ChunkSeq[u8],
     graph: ChunkSeq[u8],
     packaged: bool,
     retry_package_check: bool,
+    // The check of a source file declined for the Stage 2 typer to answer.
+    typer_check: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
@@ -317,9 +323,11 @@ pub fn host_session_new() -> HostSession {
     HostSession {
         text: ChunkSeq::new[u8](),
         source: ChunkSeq::new[u8](),
+        original: ChunkSeq::new[u8](),
         graph: ChunkSeq::new[u8](),
         packaged: false,
         retry_package_check: false,
+        typer_check: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
@@ -660,9 +668,15 @@ fn check_frontend(inout s: HostSession) -> i64 {
             s.fields = fields;
             PASS_DONE
         },
-        CheckedFields::Declined(reason) =>
-            declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice()),
+        CheckedFields::Declined(reason) => {
+            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice())
+        },
     }
+}
+
+fn reason_is(in reason: Slice[u8], in name: Str) -> bool {
+    reason.len() == name.len() && same_bytes(in reason, 0, in name.as_bytes())
 }
 
 // `CheckReport`: the diagnostics' report as the session's text, and their
@@ -1183,7 +1197,7 @@ fn lowering_module_of(
     // Function objects are compiled from their executable form, which the
     // AST optimizer's type table does not cover.
     if !s.packaged && !lowered_generators {
-        if let Option::Some(lowered) = executable_fn_module(in parsed, text.len()) {
+        if let Option::Some(lowered) = native_fn_module(in parsed, text.len()) {
             return Lowering::LowerModule(text, lowered.module);
         }
     }
@@ -1327,13 +1341,16 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     // A linear generator's frame holds its owned values in `Option` captures
     // that its `next` takes with a one-armed `match`; the extraction writes the
     // `none` case itself (an exhausted poll, `slot_take_gap` of lean-extract).
-    let words = if generators {
+    let mut words = if generators {
         lean_lower_input_words_lowered_of(in text.as_str(), in parsed)
     } else {
         lean_lower_input_words_of(in text.as_str(), in parsed)
     };
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return declined(inout s, WHY_LEAN_INPUT_NOT_PRODUCED);
+    }
+    if let Option::Some(original) = String::from_utf8(in s.original.as_slice()) {
+        words.extend(in loop_measure_words(in original.as_str(), in text.as_str()).as_slice());
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words.as_slice(), 1);
@@ -1778,6 +1795,7 @@ fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[
 impl HostSession {
     pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
         self.retry_package_check = false;
+        self.typer_check = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
             || which == STEP_CHECK_USES
@@ -1851,6 +1869,13 @@ pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] {
 
 // The parse the driver ran itself, over the source it read.
 impl HostSession {
+    // Keeps the single file as written, for the Lean extraction's loop
+    // measures; verification erases them from the text that is lowered.
+    pub fn keep_original(inout self.{original}, in source: Slice[u8]) {
+        self.original.clear();
+        self.original.extend(in source);
+    }
+
     pub fn parsed(inout self.{source, words}, in words: Slice[u64], in source: Slice[u8]) -> i64 {
         self.source.clear();
         self.source.extend(in source);
@@ -2948,6 +2973,13 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
         }
     }
     kept
+}
+
+// Whether the Stage 2 typer has to accept the source file before a command
+// goes on: the checker found nothing in its push-style generators, and only
+// the typer models the borrow a generator holds across its consuming loop.
+pub fn dh_typer_check(in s: HostSession) -> bool {
+    s.typer_check && !s.packaged && !s.include_tests
 }
 
 pub fn dh_retry_package_check(in s: HostSession) -> bool {

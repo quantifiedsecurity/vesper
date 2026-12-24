@@ -13,7 +13,13 @@
 use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{add, n32, u64_at};
 use @vesper/place-ir::InstRow;
-use @vesper/place-ir::vector::{Scalable, elem_width, lane_op, slice_op};
+use @vesper/place-ir::vector::{
+    Scalable,
+    elem_width,
+    lane_op,
+    scalable_lane_supported,
+    slice_op,
+};
 use super::Gen;
 use super::body::{Header, SEQ_VECTOR};
 
@@ -36,11 +42,12 @@ const BYTE_STRIDE: u64 = 1;
 const MAX_OPERANDS: u64 = 64;
 
 impl Gen {
-    // `Op::Vector` of a `Lanes` operation (`INST_VECTOR`): the request's
-    // words after the instruction's header: the intrinsic, the element, the
-    // lane count, the constant count and the constants. The instruction's
-    // operands are the values the operation reads. `false` for a label that
-    // is not a lanes operation `numeric::VECTOR` takes.
+    // `Op::Vector` of a `Lanes` operation (`INST_VECTOR`): after the
+    // instruction's header, the vector's `Scalable` code, then the request's
+    // words: the intrinsic, the element, the lane count, the constant count
+    // and the constants. The instruction's operands are the values the
+    // operation reads. `false` for a label that is not a lanes operation the
+    // emitter takes.
     pub fn body_vector(
         inout self,
         in h: Header,
@@ -55,7 +62,9 @@ impl Gen {
             return false;
         };
         let nvalues = self.program.op(add(i.a, VECTOR_OPERAND_COUNT));
-        if nvalues > MAX_OPERANDS || op.scalable != Scalable::Fixed {
+        if nvalues > MAX_OPERANDS
+            || (op.scalable != Scalable::Fixed && !scalable_lane_supported(op.intrinsic, op.elem))
+        {
             return false;
         }
         for k in 0..nvalues {
@@ -69,6 +78,7 @@ impl Gen {
                 return false;
             }
         }
+        extra.push(widen_u64(op.scalable));
         extra.push(op.intrinsic);
         extra.push(op.elem);
         extra.push(op.lanes);
@@ -78,11 +88,12 @@ impl Gen {
     }
 
     // `SeqOp::Vector` (`SEQ_VECTOR`): the form, the lane element and count,
-    // whether a store and whether masked, the element stride, then for an
-    // unmasked access the raise of `IndexOutOfBounds` (`seq_guard`). The
-    // operands (including any predicate and payload) are the
-    // instruction's. `false` for a view whose elements are not packed at
-    // their lane width (an `f32` in its eight-byte slot aside).
+    // the `Scalable` code, whether a store and whether masked, the element
+    // stride, then for an unmasked access the raise of `IndexOutOfBounds`
+    // (`seq_guard`). The operands (including any predicate and payload) are
+    // the instruction's. `false` for a view whose elements are not packed at
+    // their lane width, and for a scalable access that is not predicated or
+    // reads packed bytes.
     pub fn body_seq_vector(
         inout self,
         in h: Header,
@@ -103,9 +114,6 @@ impl Gen {
         guard let Option::Some(io) = slice_op(in text) else {
             return false;
         };
-        if io.scalable != Scalable::Fixed {
-            return false;
-        }
         let elem = io.elem;
         let lanes = io.lanes;
         let store = io.store;
@@ -125,6 +133,10 @@ impl Gen {
         if stride != width && !from_bytes {
             return false;
         }
+        // A scalable access is predicated, and reads no packed bytes.
+        if io.scalable != Scalable::Fixed && (from_bytes || n != IO_PREDICATED_OPERANDS) {
+            return false;
+        }
         // The view, the index and the vector each have a lane the plan holds.
         for k in 0..ops.len() {
             if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == 0 {
@@ -135,6 +147,7 @@ impl Gen {
         extra.push(if chunk { 1 } else { 0 });
         extra.push(elem);
         extra.push(lanes);
+        extra.push(widen_u64(io.scalable));
         extra.push(store);
         extra.push(if guarded { VECTOR_GUARDED } else { masked });
         extra.push(stride);

@@ -15,6 +15,7 @@ use @vesper/run::{
     K_U32,
     K_U64,
     K_U8,
+    OUT_OF_FUEL,
     RUN_DECLINED,
     RUN_OK,
     Val,
@@ -93,7 +94,8 @@ pub enum PropertyResult {
     PropertyDone(bool, ChunkSeq[u8], bool, ChunkSeq[u8], ChunkSeq[u8], bool),
     // The message of a passing verdict the cache kept.
     PropertyCached(ChunkSeq[u8]),
-    PropertyDeclined,
+    // The engine cannot run the property, with why.
+    PropertyDeclined(ChunkSeq[u8]),
 }
 
 pub fn push_str(inout buf: ChunkSeq[u8], in s: Str) {
@@ -327,20 +329,26 @@ fn draw_args(
     DrawnArgs { ok: true, vals, raw, tape }
 }
 
+// Whether a failed run stopped at the fuel limit. A failure whose own text
+// speaks of fuel is still a failure.
+pub fn out_of_fuel(in message: Slice[u8]) -> bool {
+    same_bytes(in message, in OUT_OF_FUEL.as_bytes())
+}
+
 enum EvalCase {
     CasePass,
     CaseFuel,
     CaseFail(ChunkSeq[u8]),
-    CaseDeclined,
+    CaseDeclined(ChunkSeq[u8]),
 }
 
 fn eval_case(in bytes: Slice[u8], in entry: Str, in args: Slice[Val]) -> EvalCase {
     let ans = evaluate_args(in bytes, in args);
     if ans.status == RUN_DECLINED {
-        return EvalCase::CaseDeclined;
+        return EvalCase::CaseDeclined(ans.message);
     }
     if ans.status != RUN_OK {
-        if contains_bytes(in ans.message.as_slice(), in "fuel".as_bytes()) {
+        if out_of_fuel(in ans.message.as_slice()) {
             return EvalCase::CaseFuel;
         }
         return EvalCase::CaseFail(ans.message);
@@ -574,6 +582,15 @@ fn pin_tape(in carriers: Slice[Carrier], in pins: Slice[u8], pin: u64) -> Option
     Option::Some(tape)
 }
 
+const UNDRAWN_PARAMETER: Str = "a parameter of a type that the runner does not draw";
+const UNFIT_PIN: Str = "a pinned case that does not fit the parameters";
+
+fn cannot_run(in why: Str) -> PropertyResult {
+    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout reason, why);
+    PropertyResult::PropertyDeclined(reason)
+}
+
 pub fn run_property(
     inout l: L,
     in entry: Str,
@@ -585,10 +602,10 @@ pub fn run_property(
     let bindings = empty_bindings();
     let bytes = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
         Result::Ok(b) => b,
-        Result::Err(_) => return PropertyResult::PropertyDeclined,
+        Result::Err(answer) => return PropertyResult::PropertyDeclined(answer.message),
     };
     guard let Option::Some(carriers) = collect_carriers(in bytes.as_slice()) else {
-        return PropertyResult::PropertyDeclined;
+        return cannot_run(in UNDRAWN_PARAMETER);
     };
     // The verdict of the same program, declarations, count, fuel and pins.
     let mut verdict_name = String::new();
@@ -615,14 +632,14 @@ pub fn run_property(
     let pinned = pins.try_read_u64_le(0).unwrap_or(0);
     for pin in 0..pinned {
         guard let Option::Some(tape) = pin_tape(in carriers.as_slice(), in pins, pin) else {
-            return PropertyResult::PropertyDeclined;
+            return cannot_run(in UNFIT_PIN);
         };
         let drawn = draw_args(in carriers.as_slice(), 0, in tape.as_slice(), false);
         if !drawn.ok {
-            return PropertyResult::PropertyDeclined;
+            return cannot_run(in UNFIT_PIN);
         }
         match eval_case(in bytes.as_slice(), in entry, in drawn.vals.as_slice()) {
-            EvalCase::CaseDeclined => return PropertyResult::PropertyDeclined,
+            EvalCase::CaseDeclined(why) => return PropertyResult::PropertyDeclined(why),
             EvalCase::CaseFuel => {
                 let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 push_str(inout message, in "pinned case=(");
@@ -666,7 +683,7 @@ pub fn run_property(
             continue;
         }
         match eval_case(in bytes.as_slice(), in entry, in drawn.vals.as_slice()) {
-            EvalCase::CaseDeclined => return PropertyResult::PropertyDeclined,
+            EvalCase::CaseDeclined(why) => return PropertyResult::PropertyDeclined(why),
             EvalCase::CaseFuel => {
                 discarded = discarded +% 1;
                 continue;
@@ -738,4 +755,12 @@ pub fn run_property(
         ChunkSeq::new[u8](),
         false,
     )
+}
+
+test {
+    fn test_only_the_fuel_limit_is_out_of_fuel() -> bool {
+        out_of_fuel(in OUT_OF_FUEL.as_bytes())
+            && !out_of_fuel(in "unhandled error: the fuel tank is empty".as_bytes())
+            && !out_of_fuel(in "".as_bytes())
+    }
 }

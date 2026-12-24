@@ -61,7 +61,6 @@ use self::rewrite::{
 
 const O_VALUE: u64 = 0;
 const O_LOCAL: u64 = 1;
-const NONE64: u64 = 18446744073709551615;
 
 // What the rewrites need of the type and name tables.
 pub struct Ctx2 {
@@ -279,7 +278,7 @@ fn clone_loop(
         g.rows.push(r2);
     }
     let mut guards: ChunkSeq[InstRow] = ChunkSeq::new[InstRow]();
-    let mut previous = NONE64;
+    let mut previous: Option[u64] = Option::None;
     let mut token = before;
     let n = plan.rread.len();
     for k in 0..n {
@@ -300,11 +299,12 @@ fn clone_loop(
             Option::None => fail_lin(),
         };
         // a scaled form's scale, before the terms
-        let mut scale = NONE64;
+        let mut scale: Option[u64] = Option::None;
         if form.scale != 0 {
-            scale = fresh.value(cx.u64_ty);
-            let sr = const_row(inout p, scale, cx.u64_ty, s0, s1, form.scale, 0);
+            let factor = fresh.value(cx.u64_ty);
+            let sr = const_row(inout p, factor, cx.u64_ty, s0, s1, form.scale, 0);
             g.rows.push(sr);
+            scale = Option::Some(factor);
         }
         // the terms' values, in form order: plus, minus, then (scaled) the
         // scale, outer plus and outer minus
@@ -312,7 +312,9 @@ fn clone_loop(
         let sides: u64 = if form.scale != 0 { 4 } else { 2 };
         for side in 0..sides {
             if side == 2 {
-                tv.push(scale);
+                if let Option::Some(factor) = scale {
+                    tv.push(factor);
+                }
             }
             let (a0, an) = if side == 0 {
                 (form.p0, form.pn)
@@ -371,7 +373,7 @@ fn clone_loop(
         // the pool word, then the arguments
         let a = p.ops.len();
         p.put(e, Tag::Pool);
-        let nargs = add(add(3, tv.len()), if previous == NONE64 { 0 } else { 1 });
+        let nargs = add(add(3, tv.len()), if previous.is_none() { 0 } else { 1 });
         p.put(nargs, Tag::Raw);
         sink_value(inout p, lo);
         sink_value(inout p, hi);
@@ -382,17 +384,21 @@ fn clone_loop(
         for q in 0..tv.len() {
             sink_value(inout p, u64_at(in tv, q));
         }
-        if previous != NONE64 {
-            sink_value(inout p, previous);
+        if let Option::Some(prior) = previous {
+            sink_value(inout p, prior);
         }
         let last = inc(k) == n;
         let guard = fresh.value(cx.bool_ty);
         let input = token;
         token = if last { guard_token } else { fresh.token() };
         guards.push(guard_inst(guard, cx.bool_ty, s0, s1, input, token, a, p.ops.len() -% a));
-        previous = guard;
+        previous = Option::Some(guard);
         return_vector[u64](inout work.words, sink tv);
     }
+    // A plan holds at least one guard.
+    let Option::Some(last_guard) = previous else {
+        return;
+    };
     for q in 0..guards.len() {
         let gi = match guards.try_get(q) {
             Option::Some(x) => x,
@@ -413,7 +419,7 @@ fn clone_loop(
         w(plan.pre),
         in plan.c.blocks,
         in g,
-        previous,
+        last_guard,
         guard_token,
         inout fresh,
         in conv,
@@ -443,7 +449,7 @@ fn guard_and_copy(
     let lo = fresh.value(cx.u64_ty);
     let c0 = const_row(inout p, lo, cx.u64_ty, s0, s1, 0, 0);
     g.rows.push(c0);
-    let mut previous = NONE64;
+    let mut previous: Option[u64] = Option::None;
     let mut token = before;
     let mut guards: ChunkSeq[InstRow] = ChunkSeq::new[InstRow]();
     let n = lp.gplace.len();
@@ -485,7 +491,7 @@ fn guard_and_copy(
         let e = pool_entry(inout p, POOL_GUARD, 0);
         let a = p.ops.len();
         p.put(e, Tag::Pool);
-        let nargs: u64 = if previous == NONE64 { 3 } else { 4 };
+        let nargs: u64 = if previous.is_none() { 3 } else { 4 };
         p.put(nargs, Tag::Raw);
         sink_value(inout p, lo);
         sink_value(inout p, hi);
@@ -493,8 +499,8 @@ fn guard_and_copy(
         p.put(s, Tag::Value);
         p.put(inc(w(root)), Tag::OptName);
         p.put(path, Tag::Path);
-        if previous != NONE64 {
-            sink_value(inout p, previous);
+        if let Option::Some(prior) = previous {
+            sink_value(inout p, prior);
         }
         let guard = fresh.value(cx.bool_ty);
         let input = token;
@@ -504,8 +510,12 @@ fn guard_and_copy(
             fresh.token()
         };
         guards.push(guard_inst(guard, cx.bool_ty, s0, s1, input, token, a, p.ops.len() -% a));
-        previous = guard;
+        previous = Option::Some(guard);
     }
+    // A plan holds at least one guard.
+    let Option::Some(last_guard) = previous else {
+        return;
+    };
     for q in 0..guards.len() {
         let gi = match guards.try_get(q) {
             Option::Some(x) => x,
@@ -528,7 +538,7 @@ fn guard_and_copy(
         w(lp.pre),
         in lp.blocks,
         in g,
-        previous,
+        last_guard,
         guard_token,
         inout fresh,
         in conv,

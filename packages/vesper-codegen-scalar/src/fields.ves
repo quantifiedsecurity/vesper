@@ -176,7 +176,9 @@ impl Gen {
     fn body_seq_owns_elements(inout self, t: u32) -> bool {
         let seq = default_type(inout self.ctx.types, t);
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
-        self.is_box(elem) || (!self.body_register(elem) && type_needs_drop(inout self.ctx, elem))
+        self.is_box(elem)
+            || contains_box(inout self.ctx, elem)
+            || (!self.body_register(elem) && type_needs_drop(inout self.ctx, elem))
     }
 
     // Whether `t`, defaulted, is a `Box[dyn T]`: `fip::elem_needs_drop`
@@ -219,10 +221,10 @@ impl Gen {
     fn body_seq_elements(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
         let boxed = self.is_box(elem);
-        if !boxed && !self.owned_boxes && contains_box(inout self.ctx, elem) {
-            return false;
-        }
-        let needs = boxed || self.body_tree_owns(elem);
+        // A sequence owns its elements, so a `Box` element, or one that holds
+        // a `Box`, is released with everything its block owns, boxes too.
+        let holds = boxed || contains_box(inout self.ctx, elem);
+        let needs = holds || self.body_tree_owns(elem);
         let mark = self.layouts.mark();
         let el = layout_of(
             inout self.layouts,
@@ -261,10 +263,8 @@ impl Gen {
         r#out.push(self.body_display_hash(elem));
         r#out.push(if aggregate { ELEMENT_IS_AGGREGATE } else { 0 });
         r#out.push(scalar_ty);
-        // A sequence owns its `Box` elements, so each is released with
-        // everything its block owns, boxes too.
         let owned = self.owned_boxes;
-        self.owned_boxes = owned || boxed;
+        self.owned_boxes = owned || holds;
         let ok = !needs || self.body_drop_tree(elem, inout r#out);
         self.owned_boxes = owned;
         ok
@@ -708,7 +708,10 @@ impl Gen {
                 return false;
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(ft, 0));
-            if self.is_box(elem) || self.body_tree_owns(elem) {
+            if self.is_box(elem)
+                || contains_box(inout self.ctx, elem)
+                || self.body_tree_owns(elem)
+            {
                 // Elements that own memory: their tree follows the node.
                 return self.body_seq_node(ft, inout r#out);
             }

@@ -54,6 +54,19 @@ use self::layout::{
     Stype,
     VK_TRUE,
 };
+use self::sys::ignis_host::{c_close, dup, load, poll, pthread_create, pthread_join};
+use self::sys::ignis_wsi::{
+    load_vkGetSemaphoreFdKHR,
+    vkCreateFence,
+    vkCreateSemaphore,
+    vkDestroyFence,
+    vkDestroySemaphore,
+    vkGetPhysicalDeviceExternalSemaphoreProperties,
+    vkQueueSubmit2,
+    vkWaitForFences,
+    vkWaitSemaphores,
+};
+use self::xcb::c_name;
 
 // How `sync_fd_export` makes the fd.
 pub copy enum SyncFdMode {
@@ -192,7 +205,7 @@ fn sync_fd_exportable(in d: Device) -> bool eff [Ffi[IgnisWsi], Ffi[LibC]] {
             put32(inout s, Chained::HandleTypes, HANDLE_SYNC_FD);
             put32(inout s, Chained::Bytes, Stype::ExternalSemaphoreProperties);
             flush(in s);
-            IgnisWsi::vkGetPhysicalDeviceExternalSemaphoreProperties(
+            vkGetPhysicalDeviceExternalSemaphoreProperties(
                 d.physical,
                 addr(in s, 0),
                 addr(in s, Chained::Bytes),
@@ -254,7 +267,7 @@ pub fn exports_native_available(in e: Exports) -> bool {
 
 fn close_fd(fd: i32) eff [Ffi[IgnisHost]] {
     if fd >= 0 {
-        let _ = IgnisHost::close(fd);
+        let _ = c_close(fd);
     }
 }
 
@@ -301,15 +314,15 @@ fn reclaim_native(in d: Device, fence: u64, semaphore: u64, timeout_ns: u64) -> 
             let mut s = block_new(WORD_BYTES);
             put64(inout s, 0, fence);
             flush(in s);
-            let rc = IgnisWsi::vkWaitForFences(d.device, 1, addr(in s, 0), VK_TRUE, timeout_ns);
+            let rc = vkWaitForFences(d.device, 1, addr(in s, 0), VK_TRUE, timeout_ns);
             release(in s);
             if rc == VK_TIMEOUT {
                 present_error(PresentKind::Pending, Reason::StillPending, 0)
             } else if rc < 0 {
                 call_error(rc, PresentCall::WaitForFences)
             } else {
-                IgnisWsi::vkDestroyFence(d.device, fence, 0);
-                IgnisWsi::vkDestroySemaphore(d.device, semaphore, 0);
+                vkDestroyFence(d.device, fence, 0);
+                vkDestroySemaphore(d.device, semaphore, 0);
                 status_ok()
             }
         } with {
@@ -332,7 +345,7 @@ fn create_native_objects(in d: Device, inout s: Block, inout made: Made)
     put32(inout s, NativeBlock::Fence, St::FenceCreateInfo);
     flush(in s);
     check(
-        IgnisWsi::vkCreateSemaphore(
+        vkCreateSemaphore(
             d.device,
             addr(in s, NativeBlock::Semaphore),
             0,
@@ -343,7 +356,7 @@ fn create_native_objects(in d: Device, inout s: Block, inout made: Made)
     pull(inout s);
     made.semaphore = get64(in s, NativeBlock::SemaphoreOut);
     check(
-        IgnisWsi::vkCreateFence(
+        vkCreateFence(
             d.device,
             addr(in s, NativeBlock::Fence),
             0,
@@ -374,21 +387,15 @@ fn submit_wait(inout s: Block, t: ExportTimeline, value: u64, made: Made)
     put32(inout s, info + SubmitInfo2::SignalCount, 1);
     put64(inout s, info + SubmitInfo2::Signals, addr(in s, signal));
     flush(in s);
-    check(
-        IgnisWsi::vkQueueSubmit2(t.queue, 1, addr(in s, info), made.fence),
-        PresentCall::QueueSubmit,
-    );
+    check(vkQueueSubmit2(t.queue, 1, addr(in s, info), made.fence), PresentCall::QueueSubmit);
 }
 
 // The `SYNC_FD` of the submitted signal, or -1 when it had already signalled.
 fn get_fd(in d: Device, inout s: Block, semaphore: u64) -> i32
     eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let get = match IgnisWsi::load_vkGetSemaphoreFdKHR(
-        d.device,
-        in "vkGetSemaphoreFdKHR".as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
+    let get = match load_vkGetSemaphoreFdKHR(d.device, in c_name("vkGetSemaphoreFdKHR")) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => {
             raise_error(PresentKind::Unsupported, Reason::NativeSyncFd, 0);
             return -1;
         },
@@ -399,12 +406,7 @@ fn get_fd(in d: Device, inout s: Block, semaphore: u64) -> i32
     put32(inout s, info + SemaphoreGetFd::HandleType, HANDLE_SYNC_FD);
     flush(in s);
     check(
-        IgnisWsi::vkGetSemaphoreFdKHR(
-            get,
-            d.device,
-            addr(in s, info),
-            addr(in s, NativeBlock::FdOut),
-        ),
+        get.call(d.device, addr(in s, info), addr(in s, NativeBlock::FdOut)),
         PresentCall::GetSemaphoreFd,
     );
     pull(inout s);
@@ -455,10 +457,10 @@ fn native_export(in d: Device, t: ExportTimeline, value: u64) -> Made
         made.still_used = reclaimed.kind != Kind::Ok;
     } else {
         if made.fence != 0 {
-            IgnisWsi::vkDestroyFence(d.device, made.fence, 0);
+            vkDestroyFence(d.device, made.fence, 0);
         }
         if made.semaphore != 0 {
-            IgnisWsi::vkDestroySemaphore(d.device, made.semaphore, 0);
+            vkDestroySemaphore(d.device, made.semaphore, 0);
         }
     }
     made
@@ -470,14 +472,14 @@ fn native_export(in d: Device, t: ExportTimeline, value: u64) -> Made
 fn await_point(context: u64, device: u64, ready: i32) -> u64
     eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
     loop {
-        let rc = IgnisWsi::vkWaitSemaphores(device, context +% Bridge::WaitInfo, BRIDGE_SLICE_NS);
+        let rc = vkWaitSemaphores(device, context +% Bridge::WaitInfo, BRIDGE_SLICE_NS);
         if rc == 0 {
             return widen_u64(wake_pipe_write(ready));
         }
         if rc != VK_TIMEOUT {
             return wrapping_u64(widen_i64(rc));
         }
-        if IgnisHost::poll(context +% Bridge::PollFd, 1, POLL_NOW) > 0 {
+        if poll(context +% Bridge::PollFd, 1, POLL_NOW) > 0 {
             return 0;
         }
     }
@@ -489,8 +491,8 @@ fn await_point(context: u64, device: u64, ready: i32) -> u64
 fn bridge(context: u64) -> u64 eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
     let mut device: u64 = 0;
     let mut ready: u64 = 0;
-    let _ = IgnisHost::load(inout device, context +% Bridge::Device, WORD_BYTES);
-    let _ = IgnisHost::load(inout ready, context +% Bridge::Ready, WORD_BYTES);
+    let _ = load(inout device, context +% Bridge::Device, WORD_BYTES);
+    let _ = load(inout ready, context +% Bridge::Ready, WORD_BYTES);
     let write_end = wrapping_i32(wrapping_i64(ready));
     let outcome = await_point(context, device, write_end);
     close_fd(write_end);
@@ -552,7 +554,7 @@ fn bridged_export(in d: Device, semaphore: u64, value: u64) -> Made
     let rc = if context == 0 {
         -1
     } else {
-        IgnisHost::pthread_create(inout thread, 0, bridge, context)
+        pthread_create(inout thread, 0, bridge, context)
     };
     if rc != 0 {
         if context != 0 {
@@ -662,7 +664,7 @@ pub fn sync_fd_descriptor(in f: SyncFd) -> i32 {
 // A duplicate of the descriptor that the caller owns, or -1. It stays valid
 // after the `SyncFd` is closed.
 pub fn sync_fd_duplicate(in f: SyncFd) -> i32 eff [Ffi[IgnisHost]] {
-    IgnisHost::dup(f.fd)
+    dup(f.fd)
 }
 
 // Cancels a bridge thread, joins it and reports how it ended.
@@ -670,7 +672,7 @@ fn join_bridge(thread: u64, context: u64, cancel_write: i32) -> VkError
     eff [Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC]] {
     let _ = wake_pipe_write(cancel_write);
     let mut result: u64 = 0;
-    let rc = IgnisHost::pthread_join(thread, inout result);
+    let rc = pthread_join(thread, inout result);
     // The thread no longer reads the context once it has been joined.
     free_context(context);
     if rc != 0 {

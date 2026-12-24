@@ -5,6 +5,7 @@
 // A `@sentinel_packed` alias expands to `Named(brand, [type])`, which only the
 // argument of `Option` keeps: it gives `Option[type, brand]`, a type of its own.
 
+use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{EffNode, TyKind, Types, Vars, vars_new};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, w};
 use @vesper/check-data::world::set_by_symbol;
@@ -12,6 +13,8 @@ use @vesper/check-data::world::set_by_symbol;
 const NONE32: u32 = 4294967295;
 const MAX_DEPTH: u64 = 128;
 const MAX_WORK: u64 = 1048576;
+// The byte of `::` in a path.
+const PATH_COLON: u8 = b':';
 
 pub copy struct TypeAliasRow {
     name: u32,
@@ -28,6 +31,8 @@ pub struct Aliases {
     by_name: ChunkSeq[u32],
     // Nonzero at the name of each packed alias's brand.
     brands: ChunkSeq[u32],
+    // Nonzero at the name of each declared constant.
+    constants: ChunkSeq[u32],
     // The name of `Option`, set where a packed alias is declared.
     option: u32,
     invalid: bool,
@@ -39,9 +44,16 @@ pub fn aliases_new() -> Aliases {
         params: ChunkSeq::new[u32](),
         by_name: ChunkSeq::new[u32](),
         brands: ChunkSeq::new[u32](),
+        constants: ChunkSeq::new[u32](),
         option: NONE32,
         invalid: false,
     }
+}
+
+// Records that a constant is declared with the name `name`. A member of a sized
+// enum is one, spelled `Enum::Member`, while the enum is an alias of its integer.
+pub fn add_constant(inout aliases.{constants}: Aliases, name: u32) {
+    set_by_symbol(inout aliases.constants, name, 1);
 }
 
 // Records that the alias `name` is packed, its `Option` marked by `brand`.
@@ -85,6 +97,66 @@ pub fn add_alias(
         brand: NONE32,
     });
     set_by_symbol(inout aliases.by_name, name, wrapping_u32(aliases.rows.len()));
+}
+
+// The length of the head of a path `head::item`, or 0 for a plain name.
+fn path_head(in names: Names, path: u32) -> u64 {
+    let size = names.size(path);
+    for at in 1..size {
+        if names.byte(path, at) == PATH_COLON
+            && at +% 1 < size
+            && names.byte(path, at +% 1) == PATH_COLON
+        {
+            return at;
+        }
+    }
+    0
+}
+
+// The path `Alias::item` as `Target::item`: a path through a plain alias of a
+// named type, or through aliases of one, names that type's item. A
+// constant's name and any other name is returned as it is.
+pub fn alias_path(in aliases: Aliases, in types: Types, inout names: Names, path: u32) -> u32 {
+    if aliases.rows.is_empty() || u32_at(in aliases.constants, w(path)) != 0 {
+        return path;
+    }
+    let cut = path_head(in names, path);
+    if cut == 0 {
+        return path;
+    }
+    let mut spelled = ChunkSeq::new[u8]();
+    for i in 0..cut {
+        spelled.push(names.byte(path, i));
+    }
+    let head = names.intern(in spelled.as_slice());
+    let mut target = head;
+    // `check` refuses a cycle of aliases; the bound ends a walk of one here.
+    for _ in 0..aliases.rows.len() {
+        let index = u32_at(in aliases.by_name, w(target));
+        if index == 0 {
+            break;
+        }
+        let row = match aliases.rows.try_get(w(index -% 1)) {
+            Option::Some(row) => row,
+            Option::None => break,
+        };
+        let node = types.node(row.ty);
+        if row.param_count != 0 || node.kind != TyKind::Named || node.n != 0 {
+            break;
+        }
+        target = node.name;
+    }
+    if target == head {
+        return path;
+    }
+    let mut renamed = ChunkSeq::new[u8]();
+    for i in 0..names.size(target) {
+        renamed.push(names.byte(target, i));
+    }
+    for i in cut..names.size(path) {
+        renamed.push(names.byte(path, i));
+    }
+    names.intern(in renamed.as_slice())
 }
 
 pub fn alias_type(in aliases: Aliases, inout types: Types, ty: u32, in bound: Vars) -> Option[u32] {

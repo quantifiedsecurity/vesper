@@ -22,16 +22,35 @@
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u64_at, w};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
+use @vesper/codegen-aggregates::type_needs_drop;
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
 use super::Gen;
-use super::body::{Header, LANE_F64, LANE_I128, LANE_I64, LANE_PRODUCT, grow_set};
+use super::arrays::pure_between;
+use super::body::{
+    ALIAS_PAIR_WORDS,
+    CALL_ARGS,
+    CALL_ARG_ROOT_OFFSET,
+    CALL_ARG_WORDS,
+    Header,
+    LANE_F64,
+    LANE_I128,
+    LANE_I64,
+    LANE_PRODUCT,
+    PASS_IN,
+    PASS_INOUT,
+    grow_set,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
 const WIDE_BYTES: u64 = 16;
 const NAMED_FIELD_WORDS: u64 = 2;
+// A `Read`'s pass, after its root and path.
+const READ_PASS: u64 = 2;
+// How many bindings `only_read` follows from one value: one per inlined call.
+const BINDING_DEPTH: u64 = 4;
 const LITERAL_HIGH_WORD: u64 = 2;
 
 // A table read's words (`INST_TABLE`): whether every use only reads it,
@@ -55,6 +74,11 @@ pub const INDEX_NARROW_TRAPS: u64 = 3;
 pub const INDEX_NARROW_RAISES: u64 = 4;
 // What `array_index_check` answers for an index the walk checks.
 pub const INDEX_CHECKED: u64 = 0;
+
+// The kind word of an `INST_INDEX` of a struct element: whether its value
+// is a copy of the element or the element itself (`element_in_place`).
+const ELEMENT_COPIED: u64 = 0;
+const ELEMENT_IN_PLACE: u64 = 1;
 
 // What a local's read resolves to on the optimize path, as Cranelift's SSA
 // builder answers `use_var` (`table_resolve`): the definition at an
@@ -458,7 +482,7 @@ impl Gen {
             return false;
         }
         // A narrow element is coerced to its kind as the walk's `expr` does.
-        let kind = self.body_kind(i.ty);
+        let mut kind = self.body_kind(i.ty);
         if self.body_lane(i.ty) != lane || kind == NONE64 {
             return false;
         }
@@ -481,6 +505,14 @@ impl Gen {
         };
         if check == NONE64 {
             return false;
+        }
+        if lane == LANE_PRODUCT {
+            // A packed element narrower than its words has no place to lend.
+            kind = if stride % WORD_BYTES == 0 && self.element_in_place(f, at) {
+                ELEMENT_IN_PLACE
+            } else {
+                ELEMENT_COPIED
+            };
         }
         extra.push(len);
         extra.push(lane);
@@ -509,6 +541,206 @@ impl Gen {
         );
         let ops_s = self.ops;
         self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
+    }
+
+    // Whether instruction `at` of graph `f`, an `Index` of a struct element,
+    // can answer the element itself instead of a copy of it. The element
+    // owns nothing, its value is only read (`only_read`), and nothing writes
+    // the array while it is in use: either the graph never writes the local
+    // the array is read from, or the value's one use follows in the same
+    // block, is not a binding, and has only pure instructions before it. A
+    // graph with a `handle` is left alone: a clause could write the array
+    // while a callee holds the element.
+    fn element_in_place(inout self, f: FnRow, at: u64) -> bool {
+        let x = self.program.inst(at);
+        if type_needs_drop(inout self.ctx, x.ty) {
+            return false;
+        }
+        let id = widen_u64(x.dest);
+        if !self.only_read(f, id, BINDING_DEPTH) {
+            return false;
+        }
+        if self.unwritten_array(f, self.program.op(x.a)) {
+            return true;
+        }
+        let (bi, ii) = self.table_position(f, at);
+        let row = self.program.block(add(f.b0, bi));
+        let mut next = NONE64;
+        for j in inc(ii)..row.ic {
+            if self.array_uses(add(row.i0, j), id) {
+                next = j;
+                break;
+            }
+        }
+        if next == NONE64 || self.body_use_count(f, id) != 1 {
+            return false;
+        }
+        if self.program.inst(add(row.i0, next)).op == Op::Bind {
+            return false;
+        }
+        for j in inc(ii)..next {
+            if !pure_between(self.program.inst(add(row.i0, j)).op) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Whether graph `f` has no `handle` and only reads value `id`: each use
+    // reads a field of it, lends it to an `in` parameter, or binds it to a
+    // local that is itself only read (the inliner binds an argument to the
+    // callee's parameter). False for a value nothing uses or one a
+    // terminator passes on.
+    fn only_read(inout self, f: FnRow, id: u64, depth: u64) -> bool {
+        let mut used = false;
+        for b in 0..f.bc {
+            if self.array_term_uses(add(f.b0, b), id) {
+                return false;
+            }
+            let row = self.program.block(add(f.b0, b));
+            for j in 0..row.ic {
+                let user = add(row.i0, j);
+                let u = self.program.inst(user);
+                if u.op == Op::Handle {
+                    return false;
+                }
+                if !self.array_uses(user, id) {
+                    continue;
+                }
+                used = true;
+                let reads = if u.op == Op::Project {
+                    self.program.op(u.a) == id
+                } else if u.op == Op::Call {
+                    self.lends_in(u, id)
+                } else {
+                    u.op == Op::Bind
+                        && depth != 0
+                        && self.program.op(add(u.a, BIND_PATTERN)) == Pat::Bind
+                        && self.binding_only_read(
+                            f,
+                            self.program.op(add(u.a, BIND_NAME)),
+                            depth -% 1,
+                        )
+                };
+                if !reads {
+                    return false;
+                }
+            }
+        }
+        used
+    }
+
+    // Whether graph `f` only reads the local `name`: it never writes, lends
+    // `inout` or captures it, each read of the whole value is itself only
+    // read, and no field of it that is a product is lent out.
+    fn binding_only_read(inout self, f: FnRow, name: u64, depth: u64) -> bool {
+        if !self.unwritten(f, name) {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Read || self.program.op(i.a) != name {
+                    continue;
+                }
+                let id = widen_u64(i.dest);
+                if self.program.op(inc(i.a)) == 0 {
+                    if self.body_use_count(f, id) == 0 {
+                        for b in 0..f.bc {
+                            if self.array_term_uses(add(f.b0, b), id) {
+                                return false;
+                            }
+                        }
+                    } else if !self.only_read(f, id, depth) {
+                        return false;
+                    }
+                } else if self.program.op(add(i.a, READ_PASS)) == PASS_IN
+                    && self.body_lane(i.ty) == LANE_PRODUCT
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether value `base` of graph `f` is a read of a local, or of a field
+    // of one, that the graph never writes, lends `inout` or captures.
+    fn unwritten_array(in self, f: FnRow, base: u64) -> bool {
+        let at = self.table_def(f, base);
+        if at == NONE64 {
+            return false;
+        }
+        let read = self.program.inst(at);
+        read.op == Op::Read && self.unwritten(f, self.program.op(read.a))
+    }
+
+    // Whether graph `f` never writes, lends `inout` or captures the local
+    // `name`.
+    fn unwritten(in self, f: FnRow, name: u64) -> bool {
+        if self.body_written(f, name) {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Read
+                    && self.program.op(i.a) == name
+                    && self.program.op(add(i.a, READ_PASS)) == PASS_INOUT
+                {
+                    return false;
+                }
+                if i.op == Op::Call
+                    || i.op == Op::Indirect
+                    || i.op == Op::Seq
+                    || i.op == Op::Tiled
+                {
+                    for k in 0..self.program.op(inc(i.a)) {
+                        let arg = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                        if self.program.op(arg) == PASS_INOUT
+                            && self.program.op(add(arg, CALL_ARG_ROOT_OFFSET)) == inc(name)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if i.op == Op::Closure {
+                    let aliases = inc(i.a);
+                    for j in 0..self.program.op(aliases) {
+                        let pair = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                        if self.program.op(inc(pair)) == name {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    // Whether direct call `call` of a program function passes value `id` only
+    // to `in` parameters, and passes nothing `inout`.
+    fn lends_in(inout self, call: InstRow, id: u64) -> bool {
+        let callee = self.body_function(n32(self.program.op(call.a)));
+        if callee == NONE64 {
+            return false;
+        }
+        let ch = self.body_header(self.program.function(callee));
+        for k in 0..self.program.op(inc(call.a)) {
+            let arg = add(add(call.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            let pass = self.program.op(arg);
+            if pass == PASS_INOUT {
+                return false;
+            }
+            if self.program.op(inc(arg)) == id
+                && (pass != PASS_IN || k >= ch.ppass.len() || u64_at(in ch.ppass, k) != PASS_IN)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     // Whether the Cranelift value of value `id` of graph `f` may be one

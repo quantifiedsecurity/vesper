@@ -75,6 +75,7 @@ use @vesper/codegen-scalar::refusals::{
     why_of,
 };
 use @vesper/codegen-scalar::views::graph_views;
+use @vesper/lanes::map as lanes_map;
 use @vesper/place-ir::{Op, Program, Tag, put_names, put_names_after, put_types, read_program_sized};
 use super::OK;
 use super::facts::{
@@ -489,11 +490,26 @@ fn instance_plans_from(
     // and the names the instances add to it (each one's own is named in its
     // input). An optimized instance's input leaves out the names given, which
     // were hundreds of thousands, written and interned again for each.
-    let mut given = given_from(in c.names);
+    let mut own_foreign = ChunkSeq::with_capacity[u8](foreign.len());
+    own_foreign.extend(in foreign);
+    // A native heap frees what each instance leaves by itself, so the lanes
+    // get a window of them. Stage 2's is freed back after each instance.
+    let window = if stage2_heap_mark() == NO_HEAP_MARK {
+        INSTANCE_WINDOW
+    } else {
+        1
+    };
+    let mut work = InstanceJobs {
+        inputs: ChunkSeq::with_capacity[InstanceInput](window),
+        foreign: own_foreign,
+        given: given_from(in c.names),
+        optimize,
+    };
     let batch_base = stage2_heap_mark();
     let mut jobs: u64 = 0;
     r#out.next = start;
-    for i in start..count {
+    let mut i = start;
+    while i < count {
         if batch
             && jobs != 0
             && (jobs >= INSTANCE_BATCH_JOBS
@@ -501,39 +517,72 @@ fn instance_plans_from(
         {
             break;
         }
-        r#out.next = inc(i);
-        let inst = found.inst(i);
-        let vars = found.vars_of(inst);
-        let fi = graph_index(in rows_by_name, inst.name);
-        // A graph that calls a generic function the walk expands in its
-        // caller is planned from a program of its own (#7172), whether or not
-        // it has type arguments itself.
-        let mut mini = mini_new();
-        let mut inlined = false;
-        if fi != NO_INSTANCE_PLAN && inline_candidate(in c, in p, in calls, in rows_by_name, fi) {
-            mini = mini_build(inout c, in p, in calls, k, in rows_by_name, fi, in vars, inst.key);
-            inlined = mini.changed && !mini.failed;
+        // The next instances to plan. Their names and substituted types go
+        // into `c` first, so that the inputs mostly look them up and
+        // everything from the mark until the plans' words are copied is
+        // scratch. The facts of the optimize path may still intern types;
+        // then nothing is freed.
+        let mut wanted = ChunkSeq::with_capacity[WantedInstance](window);
+        while i < count && wanted.len() < window {
+            let at = i;
+            i = inc(i);
+            r#out.next = i;
+            let inst = found.inst(at);
+            let vars = found.vars_of(inst);
+            let fi = graph_index(in rows_by_name, inst.name);
+            // A graph that calls a generic function the walk expands in its
+            // caller is planned from a program of its own (#7172), whether or
+            // not it has type arguments itself.
+            let mut mini = mini_new();
+            let mut inlined = false;
+            if fi != NO_INSTANCE_PLAN
+                && inline_candidate(in c, in p, in calls, in rows_by_name, fi)
+            {
+                mini = mini_build(
+                    inout c,
+                    in p,
+                    in calls,
+                    k,
+                    in rows_by_name,
+                    fi,
+                    in vars,
+                    inst.key,
+                );
+                inlined = mini.changed && !mini.failed;
+            }
+            if vars.len() == 0 && !inlined {
+                continue;
+            }
+            jobs = inc(jobs);
+            let ok = r#out.generic.try_set(at, 1);
+            if fi == NO_INSTANCE_PLAN {
+                let ok = r#out.why.try_set(at, why_of(WHY_NO_GRAPH, 0));
+                continue;
+            }
+            // A graph the small-enum facts cannot describe (a closure, a
+            // handler, or fused reads of element views) is left to the walk.
+            if optimize && !plannable(in calls, in p, fi) {
+                let ok = r#out.why.try_set(at, why_of(WHY_ENUM_FACTS, 0));
+                continue;
+            }
+            if fixed_input.pool.is_empty() {
+                // The world declarations and the original pool stay fixed.
+                fixed_input = instance_fixed_input(inout c, in p);
+            }
+            if inlined {
+                let text = instance_name(in c, p.function(fi).name, in vars);
+                let own = c.names.intern(in text.as_slice());
+                let ok = mini.name.try_set(0, own);
+                mini_prepare(inout c, in p, in mini);
+            } else {
+                instance_prepare(inout c, in p, fi, in vars);
+            }
+            wanted.push(sink WantedInstance { at, fi, inlined, mini });
         }
-        if vars.len() == 0 && !inlined {
+        if wanted.is_empty() {
             continue;
         }
-        jobs = inc(jobs);
-        let ok = r#out.generic.try_set(i, 1);
-        if fi == NO_INSTANCE_PLAN {
-            let ok = r#out.why.try_set(i, why_of(WHY_NO_GRAPH, 0));
-            continue;
-        }
-        // A graph the small-enum facts cannot describe (a closure, a
-        // handler, or fused reads of element views) is left to the walk.
-        if optimize && !plannable(in calls, in p, fi) {
-            let ok = r#out.why.try_set(i, why_of(WHY_ENUM_FACTS, 0));
-            continue;
-        }
-        if fixed_input.pool.is_empty() {
-            // The world declarations and the original pool stay fixed.
-            fixed_input = instance_fixed_input(inout c, in p);
-        }
-        // Renew each reserve before measuring the instance's scratch.
+        // Renew each reserve before measuring the instances' scratch.
         // Crossing the first reserve must not disable later resets.
         if add(r#out.words.len(), INSTANCE_WORDS_RESERVE / INSTANCE_RESERVE_LOW_SHARE)
             > words_room
@@ -553,189 +602,78 @@ fn instance_plans_from(
             r#out.nested.reserve(INSTANCE_NESTED_RESERVE);
             nested_room = add(r#out.nested.len(), INSTANCE_NESTED_RESERVE);
         }
-        // The instance's name and substituted types go into `c` first, so
-        // that `instance_input` mostly looks them up and everything from the
-        // mark until the plan's words are copied is scratch. The facts of
-        // the optimize path may still intern types; then nothing is freed.
-        if inlined {
-            let text = instance_name(in c, p.function(fi).name, in vars);
-            let own = c.names.intern(in text.as_slice());
-            let ok = mini.name.try_set(0, own);
-            mini_prepare(inout c, in p, in mini);
-        } else {
-            instance_prepare(inout c, in p, fi, in vars);
-        }
         let names_before = c.names.len();
         let types_before = c.types.size();
-        // Below the mark: the table the instance's heap is freed back to.
-        given.sync(in c.names);
+        // Below the mark: the table the instances' heap is freed back to.
+        work.given.sync(in c.names);
         let mark = stage2_heap_mark();
-        // These buffers can grow above the mark. Keep them local to the instance
+        // These buffers can grow above the mark. Keep them local to the window
         // so resetting the heap cannot invalidate any retained capacity.
         let mut scratch = work_vectors();
-        let (input, row, planned_from) = if inlined {
-            let (bytes, from) = mini_input(
-                inout scratch,
-                inout c,
-                in p,
-                in fixed_input,
-                in mini,
-                optimize,
-                in calls,
-                k,
-                in abis,
-                in given,
-            );
-            (bytes, from.row, from)
-        } else {
-            let (bytes, at) = instance_input(
-                inout scratch,
-                inout c,
-                in p,
-                in rows_by_name,
-                in fixed_input,
-                fi,
-                in vars,
-                inst.key,
-                optimize,
-                in calls,
-                k,
-                in abis,
-                in given,
-            );
-            (bytes, at, mini_input_none())
-        };
-        let (plans, whys, homes) = if optimize {
-            codegen_scalar_body_plan_bytes_with_homes_given(
-                in input.as_slice(),
-                in foreign,
-                in given,
-            )
-        } else {
-            let (plans, whys) = codegen_scalar_body_plan_prefix_why(
-                in input.as_slice(),
-                in foreign,
-            );
-            (plans, whys, ChunkSeq::new[u64]())
-        };
-        match whys.try_get(row) {
-            Option::Some(why) => {
-                let ok = r#out.why.try_set(i, why);
-            },
-            Option::None => {},
-        }
-        // The program's nested calls, in the walk's instructions.
-        let mut nested_words: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
-        if inlined {
-            let mut at_plan: u64 = 0;
-            loop {
-                if add(at_plan, PLAN_HEADER_WORDS) > plans.len() {
-                    break;
-                }
-                let function = u64_of(in plans.as_slice(), at_plan);
-                let n = u64_of(in plans.as_slice(), inc(at_plan));
-                let first = add(at_plan, PLAN_HEADER_WORDS);
-                if function == (NESTED_CALLS_ENTRY | row) {
-                    let (whole, walked) = walk_nested(
+        work.inputs.clear();
+        for n in 0..wanted.len() {
+            if let Option::Some(job) = wanted.try_get(n) {
+                let inst = found.inst(job.at);
+                let vars = found.vars_of(inst);
+                let (bytes, from) = if job.inlined {
+                    mini_input(
+                        inout scratch,
+                        inout c,
                         in p,
-                        in planned_from,
-                        in plans[first..add(first, n)],
+                        in fixed_input,
+                        in job.mini,
+                        optimize,
+                        in calls,
+                        k,
+                        in abis,
+                        in work.given,
+                    )
+                } else {
+                    let (bytes, row) = instance_input(
+                        inout scratch,
+                        inout c,
+                        in p,
+                        in rows_by_name,
+                        in fixed_input,
+                        job.fi,
+                        in vars,
+                        inst.key,
+                        optimize,
+                        in calls,
+                        k,
+                        in abis,
+                        in work.given,
                     );
-                    if !whole {
-                        let ok = r#out.why.try_set(i, why_of(WHY_INSTANCE, 1));
-                        nested_words.push(NONE_WORD);
-                    } else {
-                        nested_words.clear();
-                        nested_words.extend(in walked.as_slice());
+                    (bytes, mini_input_none(row))
+                };
+                work.inputs.push(sink InstanceInput { bytes, from });
+            }
+        }
+        let planned = plan_instances(in work, work.inputs.len());
+        let mut fits = true;
+        for n in 0..wanted.len() {
+            if let Option::Some(job) = wanted.try_get(n) {
+                if let Option::Some(input) = work.inputs.try_get(n) {
+                    if let Option::Some(done) = planned.try_get(n) {
+                        let kept = keep_instance(
+                            inout r#out,
+                            in p,
+                            in job,
+                            in input,
+                            in done,
+                            inout scratch,
+                            optimize,
+                        );
+                        fits = fits && kept;
                     }
                 }
-                at_plan = add(first, n);
-            }
-            if nested_words.len() == 1 && u64_of(in nested_words.as_slice(), 0) == NONE_WORD {
-                continue;
             }
         }
-        let mut fits = true;
-        // The instance's result homes entry, which follows its plan words.
-        let mut home: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
-        if optimize {
-            let entry = home_entry(in homes, row);
-            if entry < homes.len() {
-                let n = add(u64_of(in homes.as_slice(), inc(entry)), HOME_HEADER_WORDS);
-                home.extend(in homes[entry..add(entry, n)]);
-            } else {
-                home.push(HOMES_UNPLANNED);
-                home.push(0);
-            }
-        }
-        let mut j: u64 = 0;
-        loop {
-            if add(j, PLAN_HEADER_WORDS) > plans.len() {
-                break;
-            }
-            let function = u64_of(in plans.as_slice(), j);
-            let n = u64_of(in plans.as_slice(), inc(j));
-            let start = add(j, PLAN_HEADER_WORDS);
-            if function == row {
-                // Words past the reserve grow `out.words` in the scratch,
-                // which then stays.
-                let size = add(add(PLAN_HEADER_WORDS, n), home.len());
-                if add(r#out.words.len(), size) > words_room {
-                    fits = false;
-                }
-                r#out.words.push(function);
-                r#out.words.push(n);
-                let ok = r#out.at.try_set(i, r#out.words.len());
-                for x in start..add(start, n) {
-                    r#out.words.push(u64_of(in plans.as_slice(), x));
-                }
-                r#out.words.extend(in home.as_slice());
-                break;
-            }
-            j = add(start, n);
-        }
-        return_vector[u64](inout scratch.words, sink home);
-        // The slice parameters and sequence fields the walk reads once at
-        // entry (`entry_views`): the instance's own graph, read back from
-        // its input. Any other header hoist leaves it to the walk.
-        if optimize && at64_of(in r#out.at, i) != NO_INSTANCE_PLAN {
-            let mut ir = Reader { pos: 0 };
-            let mut ic = read_ctx_given(inout ir, in input.as_slice(), in given);
-            let ip = read_program_sized(inout ir, in input.as_slice(), in ic);
-            let row_at = r#out.views.len();
-            r#out.views.push(0);
-            // Rows go to a local first: `graph_views` pushing into
-            // `out.views` through an `inout` place left the buffer
-            // dangling after the reset below (the next generic instance
-            // trapped in `__alloc`).
-            let mut graph_rows: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
-            let hoist = graph_views(inout ic, in ip, row, inout graph_rows);
-            if hoist == HOIST_NONE {
-                r#out.views.extend(in graph_rows.as_slice());
-            }
-            return_vector[u64](inout scratch.words, sink graph_rows);
-            if hoist == HOIST_NONE {
-                let n = (r#out.views.len() -% row_at) -% 1;
-                let ok = r#out.views.try_set(row_at, n);
-                let ok = r#out.view_at.try_set(i, row_at);
-            } else {
-                r#out.views.truncate(row_at);
-                let ok = r#out.at.try_set(i, NO_INSTANCE_PLAN);
-                let ok = r#out.why.try_set(i, VIEWS_WHY_BASE +% hoist);
-            }
-            if r#out.views.len() > views_room {
-                fits = false;
-            }
-        }
-        if inlined && at64_of(in r#out.at, i) != NO_INSTANCE_PLAN && !nested_words.is_empty() {
-            r#out.nested.push(fi);
-            r#out.nested.push(nested_words.len());
-            r#out.nested.extend(in nested_words.as_slice());
-            if r#out.nested.len() > nested_room {
-                fits = false;
-            }
-        }
-        return_vector[u64](inout scratch.words, sink nested_words);
+        // Rows past a reserve grew its table in the scratch, which then stays.
+        fits = fits
+            && r#out.words.len() <= words_room
+            && r#out.views.len() <= views_room
+            && r#out.nested.len() <= nested_room;
         if mark != NO_HEAP_MARK
             && fits
             && c.names.len() == names_before
@@ -745,6 +683,189 @@ fn instance_plans_from(
         }
     }
     r#out
+}
+
+// How many instances a native build plans at once, on lanes.
+const INSTANCE_WINDOW: u64 = 64;
+
+// An instance to plan: its index, its graph, and the program of its own that
+// it is planned from when the walk expands a generic callee in it.
+struct WantedInstance {
+    at: u64,
+    fi: u64,
+    inlined: bool,
+    mini: Mini,
+}
+
+// The program an instance is planned from, and where its graphs come from.
+struct InstanceInput {
+    bytes: ChunkSeq[u8],
+    from: MiniInput,
+}
+
+struct InstanceJobs {
+    inputs: ChunkSeq[InstanceInput],
+    foreign: ChunkSeq[u8],
+    given: GivenNames,
+    optimize: bool,
+}
+
+// The plans of an instance's program, and on the optimize path the views its
+// own graph reads once at entry with their status (`graph_views`).
+struct PlannedInstance {
+    plans: ChunkSeq[u64],
+    whys: ChunkSeq[u64],
+    homes: ChunkSeq[u64],
+    views: ChunkSeq[u64],
+    hoist: u64,
+}
+
+fn plan_instances(in jobs: InstanceJobs, count: u64) -> ChunkSeq[PlannedInstance] {
+    lanes_map[InstanceJobs, PlannedInstance](in jobs, count, plan_instance)
+}
+
+fn plan_instance(in jobs: InstanceJobs, n: u64) -> PlannedInstance {
+    match jobs.inputs.try_get(n) {
+        Option::Some(input) => planned_instance(in jobs, in input),
+        Option::None => PlannedInstance {
+            plans: ChunkSeq::new[u64](),
+            whys: ChunkSeq::new[u64](),
+            homes: ChunkSeq::new[u64](),
+            views: ChunkSeq::new[u64](),
+            hoist: HOIST_NONE,
+        },
+    }
+}
+
+fn planned_instance(in jobs: InstanceJobs, in input: InstanceInput) -> PlannedInstance {
+    if !jobs.optimize {
+        let (plans, whys) = codegen_scalar_body_plan_prefix_why(
+            in input.bytes.as_slice(),
+            in jobs.foreign.as_slice(),
+        );
+        return PlannedInstance {
+            plans,
+            whys,
+            homes: ChunkSeq::new[u64](),
+            views: ChunkSeq::new[u64](),
+            hoist: HOIST_NONE,
+        };
+    }
+    let (plans, whys, homes) = codegen_scalar_body_plan_bytes_with_homes_given(
+        in input.bytes.as_slice(),
+        in jobs.foreign.as_slice(),
+        in jobs.given,
+    );
+    let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut hoist = HOIST_NONE;
+    let row = input.from.row;
+    // The slice parameters and sequence fields the walk reads once at
+    // entry (`entry_views`): the instance's own graph, read back from
+    // its input.
+    if plan_of(in plans, row) != NO_INSTANCE_PLAN {
+        let mut ir = Reader { pos: 0 };
+        let mut ic = read_ctx_given(inout ir, in input.bytes.as_slice(), in jobs.given);
+        let ip = read_program_sized(inout ir, in input.bytes.as_slice(), in ic);
+        hoist = graph_views(inout ic, in ip, row, inout views);
+    }
+    PlannedInstance { plans, whys, homes, views, hoist }
+}
+
+// Where the plan entry of `row` starts in `plans`, or NO_INSTANCE_PLAN.
+fn plan_of(in plans: ChunkSeq[u64], row: u64) -> u64 {
+    let mut j: u64 = 0;
+    loop {
+        if add(j, PLAN_HEADER_WORDS) > plans.len() {
+            return NO_INSTANCE_PLAN;
+        }
+        if u64_of(in plans.as_slice(), j) == row {
+            return j;
+        }
+        j = add(add(j, PLAN_HEADER_WORDS), u64_of(in plans.as_slice(), inc(j)));
+    }
+}
+
+// Records a planned instance. False when some of its rows are not kept.
+fn keep_instance(
+    inout r#out.{at, nested, view_at, views, why, words}: InstancePlans,
+    in p: Program,
+    in job: WantedInstance,
+    in input: InstanceInput,
+    in planned: PlannedInstance,
+    inout scratch.{words}: WorkVectors,
+    optimize: bool,
+) -> bool {
+    let i = job.at;
+    let row = input.from.row;
+    match planned.whys.try_get(row) {
+        Option::Some(why) => {
+            let ok = r#out.why.try_set(i, why);
+        },
+        Option::None => {},
+    }
+    // The program's nested calls, in the walk's instructions.
+    let mut nested_words: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
+    if job.inlined {
+        let mut at_plan: u64 = 0;
+        loop {
+            if add(at_plan, PLAN_HEADER_WORDS) > planned.plans.len() {
+                break;
+            }
+            let function = u64_of(in planned.plans.as_slice(), at_plan);
+            let n = u64_of(in planned.plans.as_slice(), inc(at_plan));
+            let first = add(at_plan, PLAN_HEADER_WORDS);
+            if function == (NESTED_CALLS_ENTRY | row) {
+                let (whole, walked) = walk_nested(
+                    in p,
+                    in input.from,
+                    in planned.plans[first..add(first, n)],
+                );
+                if !whole {
+                    let ok = r#out.why.try_set(i, why_of(WHY_INSTANCE, 1));
+                    return false;
+                }
+                nested_words.clear();
+                nested_words.extend(in walked.as_slice());
+            }
+            at_plan = add(first, n);
+        }
+    }
+    let at = plan_of(in planned.plans, row);
+    if at != NO_INSTANCE_PLAN {
+        let end = add(add(at, PLAN_HEADER_WORDS), u64_of(in planned.plans.as_slice(), inc(at)));
+        let kept = r#out.at.try_set(i, add(r#out.words.len(), PLAN_HEADER_WORDS));
+        r#out.words.extend(in planned.plans[at..end]);
+        // The instance's result homes entry follows its plan words.
+        if optimize {
+            let entry = home_entry(in planned.homes, row);
+            if entry < planned.homes.len() {
+                let n = add(u64_of(in planned.homes.as_slice(), inc(entry)), HOME_HEADER_WORDS);
+                r#out.words.extend(in planned.homes[entry..add(entry, n)]);
+            } else {
+                r#out.words.push(HOMES_UNPLANNED);
+                r#out.words.push(0);
+            }
+        }
+    }
+    if at != NO_INSTANCE_PLAN && planned.hoist != HOIST_NONE {
+        // Any other header hoist leaves the graph to the walk.
+        let ok = r#out.at.try_set(i, NO_INSTANCE_PLAN);
+        let ok = r#out.why.try_set(i, VIEWS_WHY_BASE +% planned.hoist);
+    } else if at != NO_INSTANCE_PLAN {
+        if optimize {
+            let row_at = r#out.views.len();
+            r#out.views.push(planned.views.len());
+            r#out.views.extend(in planned.views.as_slice());
+            let ok = r#out.view_at.try_set(i, row_at);
+        }
+        if job.inlined && !nested_words.is_empty() {
+            r#out.nested.push(job.fi);
+            r#out.nested.push(nested_words.len());
+            r#out.nested.extend(in nested_words.as_slice());
+        }
+    }
+    return_vector[u64](inout scratch.words, sink nested_words);
+    true
 }
 
 // A batch is total, first, next, plan words, view words, followed by
@@ -2235,8 +2356,9 @@ struct MiniInput {
     first: ChunkSeq[u64],
 }
 
-fn mini_input_none() -> MiniInput {
-    MiniInput { row: 0, src: ChunkSeq::new[u64](), first: ChunkSeq::new[u64]() }
+// The input of an instance planned from its own graph, `row` of its program.
+fn mini_input_none(row: u64) -> MiniInput {
+    MiniInput { row, src: ChunkSeq::new[u64](), first: ChunkSeq::new[u64]() }
 }
 
 // What `mini_input` adds to `c`: the substituted types of the program's

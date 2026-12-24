@@ -79,12 +79,15 @@ use self::checkpoint::{
 use self::fetch::{
     INVALID,
     REQUEST_METADATA,
+    ROLE,
+    SNAPSHOT,
     START,
     consistent_target,
     fetch_limit,
     fetch_next,
     order_roles,
     push_u64_dec,
+    queue_role,
     ready_for_target,
     record_response,
 };
@@ -109,7 +112,15 @@ pub const AGENT: Str = "vesper-loom-tuf/0.1";
 const MAX_COMPONENT_BYTES: u64 = 255;
 const MAX_DIR_DEPTH_LIMIT: u64 = 128;
 const MAX_JSON_DEPTH_LIMIT: u64 = 128;
-const MAX_ROLES_LIMIT: u64 = 4096;
+const MAX_ROLES_LIMIT: u64 = 65536;
+// The table that finds a repeated name has at least this many slots, and its
+// names are placed by their FNV-1a hash.
+const NAME_TABLE_MIN_SLOTS: u64 = 16;
+const NAME_SLOT_WORDS: u64 = 3;
+const NAME_SLOT_LEN: u64 = 1;
+const NAME_SLOT_ENTRY: u64 = 2;
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
 const MAX_ROOT_UPDATES_LIMIT: u64 = 4096;
 
 pub const BYTE_TAB: u8 = 9;
@@ -794,7 +805,14 @@ fn index_search(in graph: ChunkSeq[u64]) -> Option[ChunkSeq[SearchRow]] {
     Option::Some(rows)
 }
 
-fn search_index(in graph: ChunkSeq[u64], inout rows: ChunkSeq[SearchRow]) -> u64 {
+// The one-based slot of the role that lists the target, or zero. A search that
+// reaches a matching delegation to a role that was not loaded ends there and
+// puts that edge's position in `needed`.
+fn search_index(
+    in graph: ChunkSeq[u64],
+    inout rows: ChunkSeq[SearchRow],
+    inout needed: u64,
+) -> u64 {
     let n = rows.len();
     if n == 0 {
         return 0;
@@ -834,6 +852,13 @@ fn search_index(in graph: ChunkSeq[u64], inout rows: ChunkSeq[SearchRow]) -> u64
         let child = at_u64(in graph.as_slice(), edge);
         let matches = at_u64(in graph.as_slice(), edge +% SEARCH_MATCH);
         let stop = at_u64(in graph.as_slice(), edge +% SEARCH_TERMINATING);
+        if child == UNLOADED_ROLE {
+            if matches == 0 {
+                continue;
+            }
+            needed = edge;
+            return 0;
+        }
         let next = match rows.try_get(child) {
             Option::Some(r) => r,
             Option::None => return 0,
@@ -851,11 +876,12 @@ fn search_index(in graph: ChunkSeq[u64], inout rows: ChunkSeq[SearchRow]) -> u64
 }
 
 pub fn tuf_find_target(in graph: ChunkSeq[u64]) -> u64 {
+    let mut needed: u64 = 0;
     let mut rows = match index_search(in graph) {
         Option::Some(v) => v,
         Option::None => return 0,
     };
-    search_index(in graph, inout rows)
+    search_index(in graph, inout rows, inout needed)
 }
 
 pub fn tuf_scope_matches(in target: Str, in pattern: Slice[u8], hash_prefix: bool) -> bool
@@ -4497,6 +4523,12 @@ const BUDGET_JSON_DEPTH: u64 = 4;
 const BUDGET_FILES: u64 = 5;
 const BUDGET_DIRECTORY_DEPTH: u64 = 6;
 const BUDGET_WORDS: u64 = 7;
+// An optional eighth word, `ON_DEMAND`: fetch and check only the delegated
+// roles that the search for the target visits.
+const BUDGET_ON_DEMAND: u64 = 7;
+const ON_DEMAND: u64 = 1;
+// The child of a delegation whose role was not loaded, in a search graph.
+const UNLOADED_ROLE: u64 = MAX_ROLES_LIMIT;
 const MAX_REPOSITORY_ID_BYTES: u64 = 256;
 const C1_CONTROL_END: u64 = 0xa0;
 
@@ -5269,24 +5301,28 @@ fn respects_floors(
     {
         return false;
     }
+    let mut listed = name_table(count);
+    let mut at = at_u64(in snap.as_slice(), META_PAYLOAD_WORD)
+        +% at_u64(in snap.as_slice(), META_EXPIRY_WORD);
+    for j in 0..count {
+        let row = META_HEAD_WORDS +% j *% META_ENTRY_WORDS;
+        let len = at_u64(in snap.as_slice(), row);
+        let stop = at +% len;
+        let free = name_slot(in listed.as_slice(), in blob, in blob[at..stop]);
+        if at_u64(in listed.as_slice(), free) == 0 {
+            put_name(inout listed, free, at, len, row);
+        }
+        at = stop +% at_u64(in snap.as_slice(), row +% PIN_HASH_LEN);
+    }
     for i in 0..at_u64(in header.as_slice(), CK_OUT_ROLE_COUNT) {
         let pos = i *% ROLE_SPAN_WORDS;
         let start = at_u64(in spans.as_slice(), pos);
         let end = at_u64(in spans.as_slice(), pos +% 1);
         let name = checkpoint_role(in previous[start..end]);
-        let mut at = at_u64(in snap.as_slice(), META_PAYLOAD_WORD)
-            +% at_u64(in snap.as_slice(), META_EXPIRY_WORD);
-        let mut present = false;
-        for j in 0..count {
-            let slot = META_HEAD_WORDS +% j *% META_ENTRY_WORDS;
-            let stop = at +% at_u64(in snap.as_slice(), slot);
-            if slices_equal(in name.as_slice(), in blob[at..stop]) {
-                present = at_u64(in snap.as_slice(), slot +% PIN_VERSION)
-                    >= at_u64(in versions.as_slice(), i);
-                break;
-            }
-            at = stop +% at_u64(in snap.as_slice(), slot +% PIN_HASH_LEN);
-        }
+        let found = name_slot(in listed.as_slice(), in blob, in name.as_slice());
+        let row = at_u64(in listed.as_slice(), found +% NAME_SLOT_ENTRY);
+        let present = at_u64(in listed.as_slice(), found) != 0
+            && at_u64(in snap.as_slice(), row +% PIN_VERSION) >= at_u64(in versions.as_slice(), i);
         if !present {
             diagnose(inout diagnostic, in "role rollback or removal: ");
             diagnose_bytes(inout diagnostic, in name.as_slice());
@@ -5543,7 +5579,7 @@ fn valid_lookup_limits(in limits: Slice[u64], bootstrap_bytes: u64) -> bool {
     let roles = limits.try_get(BUDGET_ROLES).unwrap_or(0);
     let depth = limits.try_get(BUDGET_DIRECTORY_DEPTH).unwrap_or(0);
     let json = limits.try_get(BUDGET_JSON_DEPTH).unwrap_or(0);
-    limits.len() == BUDGET_WORDS
+    (limits.len() == BUDGET_WORDS || limits.len() == BUDGET_WORDS +% 1)
         && limits.try_get(BUDGET_FILES).unwrap_or(0) > 0
         && depth > 0
         && depth <= MAX_DIR_DEPTH_LIMIT
@@ -6123,24 +6159,82 @@ fn mt_string(in src: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) -> bool {
 
 // Both metadata formats interleave names with digests. The first and
 // last words of each entry are their byte lengths.
-fn mt_name_used(
+// An open-addressed table of names held in one buffer, so that a repository
+// with a role for every package of a registry is read in time linear in its
+// size. A slot is a name's start plus one, its length and its entry. Zeros are
+// empty.
+fn name_table(count: u64) -> ChunkSeq[u64] {
+    let mut slots = NAME_TABLE_MIN_SLOTS;
+    while slots < count *% 2 {
+        slots = slots *% 2;
+    }
+    let mut table = ChunkSeq::new[u64]();
+    for _ in 0..slots *% NAME_SLOT_WORDS {
+        table.push(0);
+    }
+    table
+}
+
+// The word offset of the slot that holds `name`, or of the empty slot where it
+// belongs. The table's names are slices of `bytes`.
+fn name_slot(in table: Slice[u64], in bytes: Slice[u8], in name: Slice[u8]) -> u64 {
+    let mask = table.len() / NAME_SLOT_WORDS -% 1;
+    let mut slot = name_hash(in name) & mask;
+    loop {
+        let at = slot *% NAME_SLOT_WORDS;
+        let used = at_u64(in table, at);
+        if used == 0 {
+            return at;
+        }
+        let start = used -% 1;
+        let stop = start +% at_u64(in table, at +% NAME_SLOT_LEN);
+        if slices_equal(in name, in bytes[start..stop]) {
+            return at;
+        }
+        slot = (slot +% 1) & mask;
+    }
+    0
+}
+
+fn put_name(inout table: ChunkSeq[u64], at: u64, start: u64, len: u64, entry: u64) {
+    put_u64(inout table, at, start +% 1);
+    put_u64(inout table, at +% NAME_SLOT_LEN, len);
+    put_u64(inout table, at +% NAME_SLOT_ENTRY, entry);
+}
+
+// The 64-bit FNV-1a hash of a name.
+fn name_hash(in name: Slice[u8]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for i in 0..name.len() {
+        hash = (hash ^ widen_u64(at_u8(in name, i))) *% FNV_PRIME;
+    }
+    hash
+}
+
+// Whether two of the packed entries have the same name. An entry is
+// `entry_words` words of `words`, the first its name's length and the last the
+// length of the bytes that follow the name in `bytes`.
+fn mt_names_repeat(
     in words: Slice[u64],
     in bytes: ChunkSeq[u8],
     head_words: u64,
     entry_words: u64,
+    count: u64,
     entries_start: u64,
-    name_start: u64,
-    name_len: u64,
 ) -> bool {
+    let mut table = name_table(count);
     let mut row = head_words;
     let mut start = entries_start;
     while row < words.len() {
         let len = at_u64(in words, row);
-        if len == name_len && bytes_eq_at(in bytes, start, in bytes, name_start, len) {
+        let stop = start +% len;
+        let at = name_slot(in table.as_slice(), in bytes.as_slice(), in bytes[start..stop]);
+        if at_u64(in table.as_slice(), at) != 0 {
             return true;
         }
+        put_name(inout table, at, start, len, row);
         row = row +% entry_words;
-        start = start +% len +% at_u64(in words, row -% 1);
+        start = stop +% at_u64(in words, row -% 1);
     }
     false
 }
@@ -6287,17 +6381,6 @@ pub fn tuf_parse_meta_role(
             }
             flags = flags | META_HAS_HASHES;
         }
-        if mt_name_used(
-            in words.as_slice(),
-            in bytes,
-            META_HEAD_WORDS,
-            META_ENTRY_WORDS,
-            entries_start,
-            name_start,
-            name_len,
-        ) {
-            return META_INVALID;
-        }
         words.push(name_len);
         words.push(file_version);
         words.push(flags);
@@ -6305,6 +6388,16 @@ pub fn tuf_parse_meta_role(
         words.push(bytes.len() -% hash_start);
     }
     let entry_count = (words.len() -% META_HEAD_WORDS) / META_ENTRY_WORDS;
+    if mt_names_repeat(
+        in words.as_slice(),
+        in bytes,
+        META_HEAD_WORDS,
+        META_ENTRY_WORDS,
+        entry_count,
+        entries_start,
+    ) {
+        return META_INVALID;
+    }
     put_u64(inout words, count_at, entry_count);
     mt_commit(inout nums, inout blob, sink words, sink bytes);
     META_OK
@@ -6526,23 +6619,23 @@ pub fn tuf_parse_targets(
         {
             return TGT_INVALID;
         }
-        if mt_name_used(
-            in words.as_slice(),
-            in bytes,
-            TGT_HEAD_WORDS,
-            TGT_ENTRY_WORDS,
-            entries_start,
-            name_start,
-            name_len,
-        ) {
-            return TGT_INVALID;
-        }
         words.push(name_len);
         words.push(length);
         words.push(bytes.len() -% hash_start);
     }
     let key_start = words.len();
-    put_u64(inout words, target_count_at, (key_start -% TGT_HEAD_WORDS) / TGT_ENTRY_WORDS);
+    let target_count = (key_start -% TGT_HEAD_WORDS) / TGT_ENTRY_WORDS;
+    if mt_names_repeat(
+        in words.as_slice(),
+        in bytes,
+        TGT_HEAD_WORDS,
+        TGT_ENTRY_WORDS,
+        target_count,
+        entries_start,
+    ) {
+        return TGT_INVALID;
+    }
+    put_u64(inout words, target_count_at, target_count);
 
     if has_deleg == 1 {
         // All IDs precede the public key bytes in the result.
@@ -6811,6 +6904,11 @@ struct PermissionIndex {
     pattern_ends: ChunkSeq[u64],
     edges: ChunkSeq[u64],
     kinds: ChunkSeq[u64],
+    // The graph position of each delegation to a role that was not loaded,
+    // and that role's name.
+    unloaded: ChunkSeq[u64],
+    unloaded_names: ChunkSeq[u8],
+    unloaded_ends: ChunkSeq[u64],
 }
 
 fn permissions(roles: u64) -> PermissionIndex {
@@ -6824,6 +6922,9 @@ fn permissions(roles: u64) -> PermissionIndex {
         pattern_ends: ChunkSeq::new[u64](),
         edges: ChunkSeq::new[u64](),
         kinds: ChunkSeq::new[u64](),
+        unloaded: ChunkSeq::new[u64](),
+        unloaded_names: ChunkSeq::new[u8](),
+        unloaded_ends: ChunkSeq::new[u64](),
     }
 }
 
@@ -6878,7 +6979,8 @@ fn reachable_names(
                 from = to;
             }
             put_u64(inout index.graph, owner, 1);
-            let found = search_index(in index.graph, inout index.search) != 0;
+            let mut unused: u64 = 0;
+            let found = search_index(in index.graph, inout index.search, inout unused) != 0;
             put_u64(inout index.graph, owner, 0);
             // A duplicate name is valid if any matching role supplies it.
             if !found {
@@ -6890,7 +6992,7 @@ fn reachable_names(
                     }
                     pos = stop;
                 }
-                if search_index(in index.graph, inout index.search) == 0 {
+                if search_index(in index.graph, inout index.search, inout unused) == 0 {
                     return false;
                 }
                 for j in 0..index.rows.len() {
@@ -6912,6 +7014,7 @@ fn search_row(
     in offsets: Slice[u64],
     in nums: ChunkSeq[u64],
     in blob: ChunkSeq[u8],
+    on_demand: bool,
     inout index: PermissionIndex,
 ) -> bool eff [Ffi[Crypto]] {
     let row_start = index.graph.len();
@@ -6955,20 +7058,24 @@ fn search_row(
     let mut path = field +% roles *% TGT_ROLE_WORDS;
     for i in 0..roles {
         let end = at +% at_u64(in nums.as_slice(), field);
+        let name_start = at;
         let child = role_index(in names, in ends, in blob[at..end]);
-        if child == ends.len() {
+        let loaded = child != ends.len();
+        if !loaded && !on_demand {
             return false;
         }
         at = end +% KEYID_BYTES *% at_u64(in nums.as_slice(), field +% SEARCH_KEY_IDS);
         let ids = rt_copy(in blob, end, at);
-        if !child_quorum(
-            child,
-            in docs,
-            in offsets,
-            in signing,
-            in ids,
-            at_u64(in nums.as_slice(), field +% SEARCH_THRESHOLD),
-        ) {
+        if loaded
+            && !child_quorum(
+                child,
+                in docs,
+                in offsets,
+                in signing,
+                in ids,
+                at_u64(in nums.as_slice(), field +% SEARCH_THRESHOLD),
+            )
+        {
             return false;
         }
         let kind = at_u64(in nums.as_slice(), field +% SEARCH_PATH_KIND);
@@ -6987,7 +7094,14 @@ fn search_row(
             at = stop;
             path = path +% 1;
         }
-        index.graph.push(child);
+        if loaded {
+            index.graph.push(child);
+        } else {
+            index.unloaded.push(index.graph.len());
+            index.unloaded_names.extend(in blob[name_start..end]);
+            index.unloaded_ends.push(index.unloaded_names.len());
+            index.graph.push(UNLOADED_ROLE);
+        }
         index.graph.push(if matched { 1 } else { 0 });
         index.graph.push(at_u64(in nums.as_slice(), field +% SEARCH_STOP));
         field = field +% TGT_ROLE_WORDS;
@@ -7018,8 +7132,70 @@ pub fn tuf_resolve_target(
         in snap,
         in sb,
         in now,
+        false,
         inout ignored,
     )
+}
+
+// The first delegated role that the search for `target` needs and that is not
+// among the loaded ones, appended to `wanted`. False when the loaded roles
+// decide the search, or one of them is unsound, which verification reports.
+pub fn tuf_next_delegation(
+    in target: Str,
+    in names: Slice[u8],
+    in name_ends: Slice[u64],
+    in docs: Slice[u8],
+    in doc_ends: Slice[u64],
+    inout wanted: ChunkSeq[u8],
+) -> bool eff [Ffi[Crypto]] {
+    let n = name_ends.len();
+    if n == 0 || n > MAX_ROLES_LIMIT || doc_ends.len() != n {
+        return false;
+    }
+    let mut index = permissions(n);
+    let mut start: u64 = 0;
+    for i in 0..n {
+        let end = doc_ends.try_get(i).unwrap_or(0);
+        if end <= start || end > docs.len() {
+            return false;
+        }
+        let mut doc = ChunkSeq::with_capacity[u8](end -% start);
+        doc.extend(in docs[start..end]);
+        let mut nums = ChunkSeq::with_capacity[u64](TGT_HEAD_WORDS);
+        let mut blob = ChunkSeq::with_capacity[u8](doc.len());
+        if tuf_parse_targets(in doc, inout nums, inout blob) != TGT_OK
+            || !search_row(
+                in target,
+                i,
+                in names,
+                in name_ends,
+                in docs,
+                in doc_ends,
+                in nums,
+                in blob,
+                true,
+                inout index,
+            )
+        {
+            return false;
+        }
+        start = end;
+    }
+    let mut needed: u64 = 0;
+    let _ = search_index(in index.graph, inout index.search, inout needed);
+    if needed == 0 {
+        return false;
+    }
+    let mut from: u64 = 0;
+    for k in 0..index.unloaded.len() {
+        let to = index.unloaded_ends.try_get(k).unwrap_or(0);
+        if index.unloaded.try_get(k).unwrap_or(0) == needed {
+            wanted.extend(in index.unloaded_names.as_slice()[from..to]);
+            return true;
+        }
+        from = to;
+    }
+    false
 }
 
 // Verify the top role from the same arena used for lookup. Snapshot pins
@@ -7081,6 +7257,7 @@ fn delegation_edges(
     in names: Slice[u8],
     in ends: Slice[u64],
     inout remaining: u64,
+    on_demand: bool,
     inout name: ChunkSeq[u8],
     inout graph: ChunkSeq[u64],
 ) -> u64 {
@@ -7112,10 +7289,11 @@ fn delegation_edges(
             return GRAPH_INVALID;
         }
         let child = role_index(in names, in ends, in name.as_slice());
-        if child == ends.len() {
+        if child != ends.len() {
+            graph.push(child);
+        } else if !on_demand {
             return GRAPH_MISSING_ROLE;
         }
-        graph.push(child);
         pos = canon_skip_ws(in doc, kd_skip_value(in doc, pos));
         if at_u8(in doc.as_slice(), pos) == BYTE_COMMA {
             pos = canon_skip_ws(in doc, pos +% 1);
@@ -7179,6 +7357,7 @@ pub fn tuf_preflight_roles(
             in names,
             in name_ends,
             inout remaining,
+            limits.try_get(BUDGET_ON_DEMAND) == Option::Some(ON_DEMAND),
             inout check.name,
             inout check.edges,
         );
@@ -7278,6 +7457,7 @@ fn authenticated_slot(
         in snap,
         in sb,
         in now,
+        limits.try_get(BUDGET_ON_DEMAND) == Option::Some(ON_DEMAND),
         inout diagnostic,
     )
 }
@@ -7746,6 +7926,7 @@ fn resolve_roles(
     in snap: ChunkSeq[u64],
     in sb: ChunkSeq[u8],
     in now: ChunkSeq[u64],
+    on_demand: bool,
     inout diagnostic: Diagnostic,
 ) -> u64 eff [Ffi[Crypto]] {
     let n = name_ends.len();
@@ -7815,6 +7996,7 @@ fn resolve_roles(
                 in doc_ends,
                 in nums,
                 in blob,
+                on_demand,
                 inout index,
             )
         {
@@ -7831,8 +8013,11 @@ fn resolve_roles(
     }
     // Compute the candidate before the permission walk repurposes match
     // flags, but release it only after checking every reachable name.
-    let candidate = search_index(in index.graph, inout index.search);
-    if !reachable_names(inout index) {
+    let mut unloaded: u64 = 0;
+    let candidate = search_index(in index.graph, inout index.search, inout unloaded);
+    // The check of every listed name walks roles that on demand are not
+    // loaded; the search itself only enters a role through a matching path.
+    if !on_demand && !reachable_names(inout index) {
         diagnose(inout diagnostic, in "TUF metadata verification: Invalid file permissions");
         return 0;
     }
@@ -8150,6 +8335,8 @@ pub copy struct FetchPlan {
     roles: u64,
     cursor: u64,
     consistent: bool,
+    // Whether delegated roles are requested as the search reaches them.
+    on_demand: bool,
 }
 
 // Check the caller's existing root before copying or parsing it. It
@@ -8179,6 +8366,7 @@ pub fn tuf_fetch_start(
         roles,
         cursor: 0,
         consistent: false,
+        on_demand: false,
     })
 }
 
@@ -8222,6 +8410,34 @@ pub fn tuf_stage_next(
     if !missing && !bounded_metadata(in document, in limits) {
         return INVALID;
     }
+    plan.on_demand = limits.try_get(BUDGET_ON_DEMAND) == Option::Some(ON_DEMAND);
+    // On demand, the role names are recorded as their documents are asked for,
+    // and a role's document may name the next one the search needs.
+    if plan.on_demand && !missing && phase == SNAPSHOT {
+        names.extend(in TOP_TARGETS.as_bytes());
+        name_ends.push(names.len());
+    } else if plan.on_demand && !missing && phase == ROLE {
+        let mut loaded = ChunkSeq::with_capacity[u8](docs.len() +% document.len());
+        loaded.extend(in docs.as_slice());
+        loaded.extend(in document.as_slice());
+        let mut ends = ChunkSeq::with_capacity[u64](doc_ends.len() +% 1);
+        ends.extend(in doc_ends.as_slice());
+        ends.push(loaded.len());
+        let mut wanted = ChunkSeq::new[u8]();
+        if tuf_next_delegation(
+            in target,
+            in names.as_slice(),
+            in name_ends.as_slice(),
+            in loaded.as_slice(),
+            in ends.as_slice(),
+            inout wanted,
+        )
+            && queue_role(in snapshot, in wanted.as_slice(), plan.consistent, inout pending)
+        {
+            names.extend(in wanted.as_slice());
+            name_ends.push(names.len());
+        }
+    }
     let action = fetch_next(inout plan, in target, in document, missing, inout pending, inout path);
     if action != REQUEST_METADATA && !ready_for_target(action) {
         return action;
@@ -8242,6 +8458,13 @@ pub fn tuf_stage_next(
     }
     if action == REQUEST_METADATA {
         return action;
+    }
+    if plan.on_demand {
+        return if name_ends.len() == doc_ends.len() && doc_ends.try_get(0) != Option::None {
+            action
+        } else {
+            INVALID
+        };
     }
     let mut ordered = ChunkSeq::with_capacity[u8](docs.len());
     let mut ends = ChunkSeq::with_capacity[u64](doc_ends.len());

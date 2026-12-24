@@ -1,50 +1,55 @@
 // Executable memory for the machine code this package holds or is handed:
 // mapped writable, filled, then made executable, by the system calls of sys/.
 
-// What the previous protection of a mapping occupies.
-const PROTECTION_BYTES: u64 = 4;
+use self::sys::exec_memory::{
+    CodeMap,
+    ENTRY_FOURTH,
+    ENTRY_THIRD,
+    EXECUTE,
+    MAP_FD,
+    MAP_FOURTH,
+    MAP_THIRD,
+    RELEASE_BASE_FLAGS,
+    RELEASE_FLAGS,
+    SEAL_FAILED,
+    base_of as mapped_address,
+    map,
+    release,
+    release_base,
+    seal,
+    write_code,
+};
+use self::sys::host_c::clear_cache;
 
 pub fn unmap(sink code: CodeMap) eff [Ffi[ExecMemory]] {
     let base = base_of(in code);
-    let _ = ExecMemory::release(sink code, ExecMemory::RELEASE_FLAGS);
-    let _ = ExecMemory::release_base(base, 0, ExecMemory::RELEASE_BASE_FLAGS);
+    let len = code.len();
+    let _ = release(sink code, len, RELEASE_FLAGS);
+    let _ = release_base(base, 0, RELEASE_BASE_FLAGS);
 }
 
 // The address of the first byte of `code`.
 pub fn base_of(in code: CodeMap) -> u64 eff [Ffi[ExecMemory]] {
-    ExecMemory::base_of(in code, ExecMemory::ENTRY_THIRD, ExecMemory::ENTRY_FOURTH)
+    mapped_address(in code, code.len(), ENTRY_THIRD, ENTRY_FOURTH)
 }
 
 // `code` in a mapping of its own, or nothing if the system refuses one. The
 // mapping is never writable and executable at once.
 pub fn map_code(in code: Slice[u8]) -> Option[CodeMap] eff [Ffi[ExecMemory], Ffi[HostC]] {
     let len = code.len();
-    let mapped = ExecMemory::map(
-        0,
-        len,
-        ExecMemory::MAP_THIRD,
-        ExecMemory::MAP_FOURTH,
-        ExecMemory::MAP_FD,
-        0,
-    );
-    match mapped {
+    match map(0, len, MAP_THIRD, MAP_FOURTH, MAP_FD, 0) {
         Option::None => Option::None,
         Option::Some(mapping) => {
             let mut writable = mapping;
-            let copied = writable.data.try_copy_from(0, in code);
-            let mut previous = ChunkSeq::with_capacity[u8](PROTECTION_BYTES);
-            previous.resize(PROTECTION_BYTES, 0);
-            let sealed = ExecMemory::seal(
-                in writable,
-                ExecMemory::EXECUTE,
-                inout previous.as_slice_mut(),
-            );
-            if !copied || sealed == ExecMemory::SEAL_FAILED {
+            let _ = write_code(inout writable, in code);
+            let mut previous: u32 = 0;
+            let sealed = seal(in writable, writable.len(), EXECUTE, inout previous);
+            if sealed == SEAL_FAILED {
                 unmap(sink writable);
                 Option::None
             } else {
                 let base = base_of(in writable);
-                HostC::clear_cache(base, base +% len, 0);
+                clear_cache(base, base +% len, 0);
                 Option::Some(writable)
             }
         },

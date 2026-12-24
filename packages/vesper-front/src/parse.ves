@@ -2408,17 +2408,65 @@ fn function_header(inout p: P, generator: bool) -> bool {
         p.bounds = inc(p.bounds);
         where_clauses(inout p, true);
     }
+    if p.t.contracts {
+        contract_clauses(inout p, open, close);
+        return generic;
+    }
     if at_text(in p, 0, in "ensures") {
-        trivia(inout p);
-        start_node(inout p, NodeKind::EnsuresClause);
-        bump(inout p);
-        restricted(inout p);
-        finish_node(inout p);
+        ensures_clause(inout p);
     }
     if at_text(in p, 0, in decreases_word()) {
         decreases_clause(inout p, open, close, generator || measure);
     }
     generic
+}
+
+fn ensures_clause(inout p: P) {
+    trivia(inout p);
+    start_node(inout p, NodeKind::EnsuresClause);
+    bump(inout p);
+    restricted(inout p);
+    finish_node(inout p);
+}
+
+fn requires_word() -> String { "requires" }
+fn try_ensures_word() -> String { "try_ensures" }
+
+fn at_contract_word(in p: P) -> bool {
+    at_text(in p, 0, in "ensures")
+        || at_text(in p, 0, in requires_word())
+        || at_text(in p, 0, in try_ensures_word())
+}
+
+// The clauses of a signature in the contract profile (`read_contract_clauses`):
+// any number of `requires`, `ensures`, `try_ensures` and `decreases`, in any
+// order. `try_ensures` states the outcome it covers first, as in
+// `try_ensures Fail[u64](code) => ..`. The verifier owns what a clause means,
+// so a measure has no shape to check here.
+fn contract_clauses(inout p: P, open: u64, close: u64) {
+    loop {
+        if at_text(in p, 0, in decreases_word()) {
+            decreases_clause(inout p, open, close, false);
+        } else if at_text(in p, 0, in try_ensures_word()) {
+            trivia(inout p);
+            start_node(inout p, NodeKind::EnsuresClause);
+            bump(inout p);
+            ty(inout p);
+            if eat(inout p, k_l_paren()) {
+                if !at(in p, k_r_paren()) {
+                    bump(inout p);
+                }
+                expect(inout p, k_r_paren());
+            }
+            expect(inout p, k_fat_arrow());
+            restricted(inout p);
+            finish_node(inout p);
+        } else if at_contract_word(in p) {
+            ensures_clause(inout p);
+        } else {
+            return;
+        }
+    }
 }
 
 fn decreases_word() -> String { "decreases" }
@@ -2442,6 +2490,9 @@ fn decreases_clause(inout p: P, open: u64, close: u64, bodiless: bool) {
     }
     let past = idx(in p, 0);
     finish_node(inout p);
+    if p.t.contracts {
+        return;
+    }
     if bodiless || at(in p, k_semi()) {
         measure_error(inout p, clause, in MEASURE_WITHOUT_BODY);
         return;
@@ -3366,6 +3417,7 @@ fn where_clauses(inout p: P, predicates: bool) {
             || at(in p, k_semi())
             || (predicates && at_text(in p, 0, in "ensures"))
             || (predicates && at_text(in p, 0, in decreases_word()))
+            || (predicates && p.t.contracts && at_contract_word(in p))
         {
             return;
         }
@@ -4844,6 +4896,35 @@ pub fn generic_arguments(first: u8, second: u8, third: u8, word: u8, third_word:
         || (first == k_self_kw() && second == k_colon_colon())
 }
 
+// Whether the parentheses opening at token `open` hold a unit or a tuple, which
+// is a type inside brackets: no index is one, though `s[(i + 1)]` may have
+// parentheses around it.
+fn tuple_type_at(in t: Tokens, open: u64, end: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut last = k_eof();
+    for i in open..end {
+        let k = match t.kind.try_get(i) {
+            Option::Some(kind) => kind,
+            Option::None => return false,
+        };
+        if trivia_kind(k) {
+            continue;
+        }
+        if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
+            depth = inc(depth);
+        } else if k == k_r_paren() || k == k_r_bracket() || k == k_r_brace() {
+            depth = depth -% 1;
+            if depth == 0 {
+                return last == k_l_paren();
+            }
+        } else if k == k_comma() && depth == 1 {
+            return true;
+        }
+        last = k;
+    }
+    false
+}
+
 const BRACKET_FIRST: u64 = 1;
 const BRACKET_SECOND: u64 = 2;
 const BRACKET_THIRD: u64 = 3;
@@ -4851,6 +4932,9 @@ const BRACKET_THIRD: u64 = 3;
 fn generic_call(in p: P) -> bool {
     let first = idx(in p, BRACKET_FIRST);
     let third = idx(in p, BRACKET_THIRD);
+    if tk(in p, first) == k_l_paren() {
+        return tuple_type_at(in p.t, first, p.ntok);
+    }
     generic_arguments(
         tk(in p, first),
         nth(in p, BRACKET_SECOND),
@@ -6198,8 +6282,8 @@ fn consume_sugar_operator(inout p: P, end: u64) {
     finish_node(inout p);
 }
 
-// `Parser::delimited_expr`: a brace inside a call argument, tuple or index
-// cannot close an outer header.
+// A brace inside parentheses or brackets cannot close an outer header, so a
+// struct literal is allowed there.
 fn dexpr(inout p: P) -> Ex {
     let header = p.no_struct;
     p.no_struct = false;

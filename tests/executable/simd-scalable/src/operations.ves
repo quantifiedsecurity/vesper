@@ -1,0 +1,66 @@
+// The other operations of a scalable vector: every comparison, lane and mask
+// operation a kernel has. Each strip stores the unequal lanes of a mix of the
+// chunk and `needle`, and folds the counts of its masks into the answer.
+use self::kernel::{ABSENT};
+
+pub const FOLD_RADIX: u64 = 1000003;
+
+pub fn fold(total: u64, value: u64) -> u64 {
+    (total *% FOLD_RADIX) +% value
+}
+
+fn flag(set: bool) -> u64 {
+    if set { 1 } else { 0 }
+}
+
+fn mix[P: IsaProfile](in data: Slice[u8], inout r#out: Slice[u8], n: u64, needle: u8) -> u64
+    eff [Isa[P]] {
+    let pattern = VVec::splat[P, u8](needle);
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let mask: VMask[P, u8] = P::active_mask[u8](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, 0);
+        let below = VMask::and(chunk.simd_lt(pattern), mask);
+        let not_above = VMask::and(VVec::le(chunk, pattern), mask);
+        let above = VMask::and(VVec::gt(chunk, pattern), mask);
+        let not_below = VMask::and(VVec::ge(chunk, pattern), mask);
+        let unequal = VMask::and(VVec::ne(chunk, pattern), mask);
+        let equal = VMask::and(chunk.simd_eq(pattern), mask);
+        // No lane differs: `not_below` is every active lane `below` is not.
+        let differs = VMask::xor(VMask::and(VMask::not(not_below), mask), below);
+        let kept = VVec::or(VVec::and(chunk, pattern), VVec::not(chunk));
+        let mixed = kept.wrapping_add(pattern).bit_xor(chunk);
+        VVec::store_masked(inout r#out, at, VMask::or(below, above), mixed);
+        total = fold(total, below.count_ones());
+        total = fold(total, not_above.count_ones());
+        total = fold(total, above.count_ones());
+        total = fold(total, not_below.count_ones());
+        total = fold(total, unequal.count_ones());
+        total = fold(total, flag(VMask::any(equal)));
+        total = fold(total, flag(VMask::any(differs)));
+        total = fold(total, flag(VMask::all(mask)));
+        total = fold(total, widen_u64(mixed.reduce_xor()));
+        at = at +% P::lanes[u8](mask);
+    }
+    total
+}
+
+pub fn mix_sve(in data: Slice[u8], inout r#out: Slice[u8], n: u64, needle: u8) -> u64 {
+    if Isa::supported[Sve2]() {
+        mix[Sve2](in data, inout r#out, n, needle)
+    } else {
+        ABSENT
+    }
+}
+
+pub fn mix_rvv(in data: Slice[u8], inout r#out: Slice[u8], n: u64, needle: u8) -> u64 {
+    if Isa::supported[Rvv1]() {
+        mix[Rvv1](in data, inout r#out, n, needle)
+    } else {
+        ABSENT
+    }
+}

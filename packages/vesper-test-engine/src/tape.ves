@@ -44,6 +44,7 @@ use super::property::{
     PropertyResult,
     Rng,
     contains_bytes,
+    out_of_fuel,
     push_str,
     rng_below_inclusive,
     rng_next,
@@ -90,6 +91,9 @@ const FALSE_RESULT: Str = "false";
 const UNIT_PAIR_END: Str = ", ())";
 const CLOSE_PAREN: Str = ")";
 
+// Why a run stopped at an operation that is no draw.
+const UNKNOWN_DRAW: Str = "an operation that the choice tape does not answer";
+
 // How one tape ended.
 const END_RETURNED: u64 = 0;
 const END_FAILED: u64 = 1;
@@ -99,7 +103,7 @@ const END_DECLINED: u64 = 4;
 
 struct TapeRun {
     end: u64,
-    // The result of a run that returned, else its error.
+    // The result of a run that returned, else its error or why it declined.
     message: ChunkSeq[u8],
     values: ChunkSeq[u64],
     // The bound of each value choice.
@@ -264,12 +268,16 @@ fn run_tape(
             }
             resume_operation(inout machine, unit());
         } else {
-            return stopped(END_DECLINED, sink drawn, sink bounds, sink slept);
+            let mut run = stopped(END_DECLINED, sink drawn, sink bounds, sink slept);
+            push_str(inout run.message, in UNKNOWN_DRAW);
+            return run;
         }
         status = task_continue(inout machine);
     }
     if status == STOP_DECLINED {
-        return stopped(END_DECLINED, sink drawn, sink bounds, sink slept);
+        let mut run = stopped(END_DECLINED, sink drawn, sink bounds, sink slept);
+        run.message.extend(in machine.message.as_slice());
+        return run;
     }
     let items = if record == Record::Items && status != STOP_ERROR {
         task_items(in machine)
@@ -278,7 +286,7 @@ fn run_tape(
     };
     let answer = task_result(inout machine);
     let end = if status == STOP_ERROR || answer.status != RUN_OK {
-        if contains_bytes(in answer.message.as_slice(), in "fuel".as_bytes()) {
+        if out_of_fuel(in answer.message.as_slice()) {
             END_FUEL
         } else {
             END_FAILED
@@ -506,10 +514,8 @@ fn lower_word(
         }
     }
     let last = word_of(in best, channel, at);
-    if last != 0 {
-        if accept_word(in bytes, in entry, channel, at, last -% 1, inout best) {
-            improved = true;
-        }
+    if last != 0 && accept_word(in bytes, in entry, channel, at, last -% 1, inout best) {
+        improved = true;
     }
     improved
 }
@@ -790,8 +796,10 @@ pub fn run_tape_property(
         );
         return failed(sink message);
     }
-    let Option::Some(bytes) = ir_bytes(inout l, in entry, fuel) else {
-        return PropertyResult::PropertyDeclined;
+    let bindings = empty_bindings();
+    let bytes = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(answer) => return PropertyResult::PropertyDeclined(answer.message),
     };
     let renderer = ir_bytes(inout l, in drawn, fuel);
     let mut verdict_name = String::new();
@@ -832,7 +840,7 @@ pub fn run_tape_property(
             Record::Nothing,
         );
         if run.end == END_DECLINED {
-            return PropertyResult::PropertyDeclined;
+            return PropertyResult::PropertyDeclined(run.message);
         }
         if run.end == END_DISCARDED || run.end == END_FUEL {
             discarded = discarded +% 1;

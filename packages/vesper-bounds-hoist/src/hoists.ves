@@ -6,6 +6,7 @@
 // A hoist is a row (`Hoist`); its reads are (hoist, value) pairs in
 // `Hoists.reads`, printed sorted and each once.
 
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, id_at, set_id};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 use self::fun::{
@@ -33,8 +34,6 @@ use self::plans::sort_u64;
 use self::rules::{all_blocks, stable_place};
 use self::text::{Keys, keys_new, put, put_u64};
 
-const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 // A hoist read's value, below its row (`Hoists.reads`).
 const READ_VALUE_MASK: u64 = 4294967295;
 // Where an entry view row's parameter word carries its field count
@@ -288,10 +287,9 @@ fn stable_views(
         if opaque || !(q.pass == TyPass::In || q.pass == TyPass::Inout) || !seq_like(q.flags) {
             continue;
         }
-        let place = roots.lookup_root(q.name);
-        if place == NONE32 {
+        let Option::Some(place) = roots.lookup_root(q.name) else {
             continue;
-        }
+        };
         if (q.flags & TY_SLICE) == 0 && !stable_place(in f, in all, place) {
             continue;
         }
@@ -371,17 +369,21 @@ fn stable_views(
             }
             buf.clear();
             put_path_key(in f, i.place, inout buf);
-            let mut key: u64 = 18446744073709551615;
+            let mut held: Option[u64] = Option::None;
             for z in 0..keys.count() {
                 if keys.equals(z, in buf) {
-                    key = z;
+                    held = Option::Some(z);
                 }
             }
-            if key == 18446744073709551615 {
-                key = keys.add_key(in buf);
-                kplace.push(i.place);
-                kty.push(i.tyname);
-            }
+            let key = match held {
+                Option::Some(z) => z,
+                Option::None => {
+                    let added = keys.add_key(in buf);
+                    kplace.push(i.place);
+                    kty.push(i.tyname);
+                    added
+                },
+            };
             kreads.push(wrapping_shl_u64(key, 32) | w(i.dest));
         }
     }
@@ -420,21 +422,20 @@ fn put_path_key(in f: Fun, p: u32, inout o: ChunkSeq[u8]) {
 
 // The place ids of whole roots.
 pub struct Roots {
-    roots: ChunkSeq[u32],
+    roots: IdSlots,
 }
 
 impl Roots {
-    fn lookup_root(in self, name: u32) -> u32 {
-        self.roots.try_get(w(name)).unwrap_or(NONE32)
+    fn lookup_root(in self, name: u32) -> Option[u32] {
+        id_at(in self.roots, w(name))
     }
 }
 
 fn copy_places(in f: Fun) -> Roots {
-    let mut roots: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](f.nlen.len());
-    roots.resize(f.nlen.len(), NONE32);
+    let mut roots = empty_ids(f.nlen.len());
     for p in 1..f.pparent.len() {
         if u32_at(in f.pdepth, p) == 1 {
-            let ok = roots.try_set(w(u32_at(in f.plast, p)), n32(p));
+            set_id(inout roots, w(u32_at(in f.plast, p)), n32(p));
         }
     }
     Roots { roots }
@@ -568,17 +569,21 @@ fn header_hoists(
                 }
                 buf.clear();
                 f.put_place(i.place, inout buf);
-                let mut key: u64 = 18446744073709551615;
+                let mut held: Option[u64] = Option::None;
                 for z in 0..keys.count() {
                     if keys.equals(z, in buf) {
-                        key = z;
+                        held = Option::Some(z);
                     }
                 }
-                if key == 18446744073709551615 {
-                    key = keys.add_key(in buf);
-                    kplace.push(i.place);
-                    kty.push(i.tyname);
-                }
+                let key = match held {
+                    Option::Some(z) => z,
+                    Option::None => {
+                        let added = keys.add_key(in buf);
+                        kplace.push(i.place);
+                        kty.push(i.tyname);
+                        added
+                    },
+                };
                 kreads.push(wrapping_shl_u64(key, 32) | w(i.dest));
             }
         }
@@ -637,17 +642,21 @@ fn header_hoists(
         for q in 0..mine.len() {
             let new = insert(inout claimed, u32_at(in mine, q));
         }
-        let mut target: u64 = 18446744073709551615;
+        let mut held: Option[u64] = Option::None;
         for q in 0..r#out.rows.len() {
             let o = row(in r#out, q);
-            if o.pre == hoist.pre && o.place == hoist.place && target == 18446744073709551615 {
-                target = q;
+            if o.pre == hoist.pre && o.place == hoist.place && held.is_none() {
+                held = Option::Some(q);
             }
         }
-        if target == 18446744073709551615 {
-            target = r#out.rows.len();
-            r#out.rows.push(hoist);
-        }
+        let target = match held {
+            Option::Some(q) => q,
+            Option::None => {
+                let added = r#out.rows.len();
+                r#out.rows.push(hoist);
+                added
+            },
+        };
         for q in 0..mine.len() {
             r#out.reads.push(wrapping_shl_u64(target, 32) | w(u32_at(in mine, q)));
         }
@@ -763,16 +772,16 @@ pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
             at = f.parent(at);
         }
         let word = if x.entry {
-            let mut param = NONE64;
+            let mut held: Option[u64] = Option::None;
             for j in 0..f.params.len() {
                 if f.param(j).name == root {
-                    param = j;
+                    held = Option::Some(j);
                     break;
                 }
             }
-            if param == NONE64 {
+            let Option::Some(param) = held else {
                 return HOIST_LOCAL;
-            }
+            };
             // A whole parameter is a slice or a sequence (`is_slice_type`
             // or `is_seq_type`): a sequence's header is read
             // through its handle as the walk reads its name.

@@ -1,0 +1,160 @@
+//! @vesper/lanes: pure jobs of one list, run on `LANES` threads at once.
+//!
+//! A native build runs the lanes on threads (`Pulse::scope`). Where there are
+//! no threads the first lane runs every job in order, with the same results.
+
+use @vesper-std/core::pulse::Pulse;
+
+/// The threads `map` uses, the calling one included.
+pub const LANES: u64 = 4;
+
+/// What one lane, or several merged, made: `made[k]` is the result of job
+/// `jobs[k]`.
+struct Lane[T] {
+    jobs: ChunkSeq[u64],
+    made: ChunkSeq[T],
+}
+
+/// Takes the next job nobody has taken until none of the `count` is left.
+fn run[A, T: mod affine](
+    in data: A,
+    in next: Atomic[u64],
+    count: u64,
+    body: fn @copy(in A, u64) -> T,
+) -> Lane[T] {
+    let mut jobs = ChunkSeq::new[u64]();
+    let mut made = ChunkSeq::new[T]();
+    loop {
+        let job = next.fetch_add(1, MemoryOrder::Relaxed);
+        if job >= count {
+            break;
+        }
+        jobs.push(job);
+        made.push(sink body(in data, job));
+    }
+    Lane { jobs, made }
+}
+
+/// Whether the next result to move is the first lane's, whose last job is
+/// `first`, over the second's: the later one when `latest`, else the earlier.
+fn first_goes(first: Option[u64], second: Option[u64], latest: bool) -> bool {
+    match first {
+        Option::None => false,
+        Option::Some(a) => match second {
+            Option::None => true,
+            Option::Some(b) => (a > b) == latest,
+        },
+    }
+}
+
+fn last(in jobs: Slice[u64]) -> Option[u64] {
+    if jobs.is_empty() {
+        return Option::None;
+    }
+    jobs.try_get(jobs.len() -% 1)
+}
+
+/// The results of two lanes as one, from their ends: two lanes in job order
+/// (`latest`) merge into the reverse order, and two in reverse into job order.
+fn merge[T: mod affine](inout first: Lane[T], inout second: Lane[T], latest: bool) -> Lane[T] {
+    let count = first.jobs.len() +% second.jobs.len();
+    let mut jobs = ChunkSeq::with_capacity[u64](count);
+    let mut made = ChunkSeq::with_capacity[T](count);
+    for _ in 0..count {
+        let taken = if first_goes(
+            last(in first.jobs.as_slice()),
+            last(in second.jobs.as_slice()),
+            latest,
+        ) {
+            if let Option::Some(job) = first.jobs.pop() {
+                jobs.push(job);
+            }
+            first.made.pop()
+        } else {
+            if let Option::Some(job) = second.jobs.pop() {
+                jobs.push(job);
+            }
+            second.made.pop()
+        };
+        if let Option::Some(value) = taken {
+            made.push(sink value);
+        }
+    }
+    Lane { jobs, made }
+}
+
+/// Two lanes at once, merged into the reverse of job order.
+fn pair[A, T: mod affine](
+    in data: A,
+    in next: Atomic[u64],
+    count: u64,
+    body: fn @copy(in A, u64) -> T,
+) -> Lane[T] {
+    // The types are written out, here and in `map`: a native build of a large
+    // program does not infer them.
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || run[A, T](in data, in next, count, body),
+        || run[A, T](in data, in next, count, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    merge[T](inout first, inout second, true)
+}
+
+/// `body(in data, job)` for each job of `0..count`, in job order.
+///
+/// Up to `LANES` jobs run at once, each taken when a lane is free, so long
+/// jobs do not hold up short ones. `body` must be pure.
+pub fn map[A, T: mod affine](
+    in data: A,
+    count: u64,
+    body: fn @copy(in A, u64) -> T,
+) -> ChunkSeq[T] {
+    let next: Atomic[u64] = Atomic::new(0u64);
+    if count < 2 {
+        let alone: Lane[T] = run[A, T](in data, in next, count, body);
+        return alone.made;
+    }
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || pair[A, T](in data, in next, count, body),
+        || pair[A, T](in data, in next, count, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    let all: Lane[T] = merge[T](inout first, inout second, false);
+    all.made
+}
+
+test {
+    // A list whose length and values name the job, so that a result in the
+    // wrong place shows.
+    fn repeated(in base: u64, job: u64) -> ChunkSeq[u64] {
+        let mut row = ChunkSeq::new[u64]();
+        for _ in 0..(job % 7) {
+            row.push(base +% job);
+        }
+        row
+    }
+
+    fn in_order(count: u64) -> bool {
+        let base: u64 = 1000;
+        let made = map[u64, ChunkSeq[u64]](in base, count, repeated);
+        if made.len() != count {
+            return false;
+        }
+        for job in 0..count {
+            let whole = match made.try_get(job) {
+                Option::Some(row) => row.as_slice().eq(in repeated(in base, job).as_slice()),
+                Option::None => false,
+            };
+            if !whole {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_results_keep_job_order() -> bool {
+        in_order(0) && in_order(1) && in_order(2) && in_order(LANES) && in_order(100)
+    }
+}

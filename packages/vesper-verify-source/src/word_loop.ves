@@ -2,6 +2,7 @@
 // Its mutable operand is resolved against the checked Bind by declaration span.
 use @vesper/front::kinds::{
     k_and,
+    k_bang,
     k_dot,
     k_eof,
     k_eq_eq,
@@ -9,22 +10,28 @@ use @vesper/front::kinds::{
     k_gt,
     k_int,
     k_l_brace,
+    k_l_paren,
     k_le,
     k_lower,
     k_lt,
     k_minus,
     k_ne,
+    k_or,
+    k_r_paren,
 };
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
 use @vesper/front::util::w32;
 use @vesper/sundance::bitvec::Builder;
-use @vesper/sundance::word_proof::{Operator, combine, input_bit, opposite, predicate};
+use @vesper/sundance::word_proof::{Operator, combine, conjunction, input_bit, opposite, predicate};
 use self::boolean_contract::{Parser, advance, kind, spells, take, take_word};
 
 pub const LOOP_WORD: Str = "while";
 pub const INVARIANT: Str = "invariant";
 pub const DECREASES: Str = "decreases";
+// How many `!` and parentheses an invariant may nest; parsing recurses once
+// for each.
+const MAX_INVARIANT_NESTING: u64 = 64;
 pub copy enum Source {
     MutableWord,
     FormalWord,
@@ -42,8 +49,17 @@ pub copy struct Comparison {
     pub op: u8,
 }
 
+// A node of an invariant formula. A number names another node in `Spec.terms`.
+pub copy enum Term {
+    Comparing(Comparison),
+    Negation(u64),
+    Both(u64, u64),
+    Either(u64, u64),
+}
+
 pub copy enum Condition {
     Words(Comparison),
+    Formula(u64),
     Indexed(self::quantified_read::RangeRead),
 }
 
@@ -56,6 +72,9 @@ pub copy struct Clause {
 pub struct Spec {
     pub header: u64,
     pub invariants: ChunkSeq[Clause],
+    pub terms: ChunkSeq[Term],
+    // The number of `let mut` bindings declared before the loop.
+    pub scope: u64,
     pub rank: Operand,
     pub subtrahend: Option[Operand],
     pub rank_start: u64,
@@ -107,6 +126,173 @@ pub fn operand(inout p: Parser, in src: Slice[u8], in symbols: ChunkSeq[u32]) ->
     Option::None
 }
 
+fn comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    in symbols: ChunkSeq[u32],
+) -> Option[Comparison] {
+    let a = operand(inout p, in src, in symbols)?;
+    let op = kind(in p);
+    if op != k_le()
+        && op != k_lt()
+        && op != k_ge()
+        && op != k_gt()
+        && op != k_eq_eq()
+        && op != k_ne()
+    {
+        return Option::None;
+    }
+    advance(inout p);
+    let b = operand(inout p, in src, in symbols)?;
+    Option::Some(Comparison { a, b, op })
+}
+
+fn node(inout terms: ChunkSeq[Term], term: Term) -> u64 {
+    terms.push(term);
+    terms.len() -% 1
+}
+
+// A comparison, a negation or a parenthesized formula.
+fn unary(
+    inout p: Parser,
+    in src: Slice[u8],
+    in symbols: ChunkSeq[u32],
+    inout terms: ChunkSeq[Term],
+    depth: u64,
+) -> Option[u64] {
+    if depth > MAX_INVARIANT_NESTING {
+        return Option::None;
+    }
+    if take(inout p, k_bang()) {
+        let inner = unary(inout p, in src, in symbols, inout terms, depth +% 1)?;
+        return Option::Some(node(inout terms, Term::Negation(inner)));
+    }
+    if take(inout p, k_l_paren()) {
+        let inner = disjunction(inout p, in src, in symbols, inout terms, depth +% 1)?;
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        return Option::Some(inner);
+    }
+    let found = comparison(inout p, in src, in symbols)?;
+    Option::Some(node(inout terms, Term::Comparing(found)))
+}
+
+fn all_of(
+    inout p: Parser,
+    in src: Slice[u8],
+    in symbols: ChunkSeq[u32],
+    inout terms: ChunkSeq[Term],
+    depth: u64,
+) -> Option[u64] {
+    let mut left = unary(inout p, in src, in symbols, inout terms, depth)?;
+    while take(inout p, k_and()) {
+        let right = unary(inout p, in src, in symbols, inout terms, depth)?;
+        left = node(inout terms, Term::Both(left, right));
+    }
+    Option::Some(left)
+}
+
+fn disjunction(
+    inout p: Parser,
+    in src: Slice[u8],
+    in symbols: ChunkSeq[u32],
+    inout terms: ChunkSeq[Term],
+    depth: u64,
+) -> Option[u64] {
+    let mut left = all_of(inout p, in src, in symbols, inout terms, depth)?;
+    while take(inout p, k_or()) {
+        let right = all_of(inout p, in src, in symbols, inout terms, depth)?;
+        left = node(inout terms, Term::Either(left, right));
+    }
+    Option::Some(left)
+}
+
+copy struct Conjunct {
+    term: u64,
+    start: u64,
+    end: u64,
+}
+
+fn condition(in terms: Slice[Term], at: u64) -> Condition {
+    match terms.try_get(at) {
+        Option::Some(Term::Comparing(found)) => Condition::Words(found),
+        _ => Condition::Formula(at),
+    }
+}
+
+// One `invariant`. Each operand of a top-level `&&` is a clause of its own, so
+// that a failure names it. A top-level `||` makes the whole formula one clause.
+fn invariant_clauses(
+    inout p: Parser,
+    in src: Slice[u8],
+    in symbols: ChunkSeq[u32],
+    inout terms: ChunkSeq[Term],
+    inout invariants: ChunkSeq[Clause],
+) -> bool {
+    let mut conjuncts = ChunkSeq::new[Conjunct]();
+    let mut quantified = false;
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        advance(inout p);
+        if spells(in p, in src, in self::integer_binders::UNIVERSAL) {
+            let Option::Some(read) = self::quantified_read::parse(
+                inout p,
+                in src,
+                in symbols,
+            ) else {
+                return false;
+            };
+            invariants.push(Clause { condition: Condition::Indexed(read), start, end: p.last_end });
+            quantified = true;
+        } else {
+            let Option::Some(term) = unary(inout p, in src, in symbols, inout terms, 0) else {
+                return false;
+            };
+            conjuncts.push(Conjunct { term, start, end: p.last_end });
+        }
+        if kind(in p) != k_and() {
+            break;
+        }
+    }
+    if kind(in p) != k_or() {
+        for found in conjuncts {
+            invariants.push(Clause {
+                condition: condition(in terms.as_slice(), found.term),
+                start: found.start,
+                end: found.end,
+            });
+        }
+        return true;
+    }
+    // A quantified read is a clause of its own and cannot be an alternative.
+    if quantified {
+        return false;
+    }
+    let Option::Some(first) = conjuncts.try_get(0) else {
+        return false;
+    };
+    let mut left = first.term;
+    for i in 1..conjuncts.len() {
+        let Option::Some(next) = conjuncts.try_get(i) else {
+            return false;
+        };
+        left = node(inout terms, Term::Both(left, next.term));
+    }
+    while take(inout p, k_or()) {
+        let Option::Some(right) = all_of(inout p, in src, in symbols, inout terms, 0) else {
+            return false;
+        };
+        left = node(inout terms, Term::Either(left, right));
+    }
+    invariants.push(Clause {
+        condition: condition(in terms.as_slice(), left),
+        start: first.start,
+        end: p.last_end,
+    });
+    true
+}
+
 pub fn parse(
     inout p: Parser,
     in src: Slice[u8],
@@ -123,46 +309,11 @@ pub fn parse(
     }
     let start = w32(in p.tokens.start, p.pos);
     let mut invariants = ChunkSeq::new[Clause]();
-    while spells(in p, in src, in INVARIANT) || kind(in p) == k_and() {
-        let clause = w32(in p.tokens.start, p.pos);
-        advance(inout p);
-        if spells(in p, in src, in self::integer_binders::UNIVERSAL) {
-            let Option::Some(read) = self::quantified_read::parse(
-                inout p,
-                in src,
-                in symbols,
-            ) else {
-                return Option::None;
-            };
-            invariants.push(Clause {
-                condition: Condition::Indexed(read),
-                start: clause,
-                end: p.last_end,
-            });
-            continue;
-        }
-        let Option::Some(a) = operand(inout p, in src, in symbols) else {
-            return Option::None;
-        };
-        let op = kind(in p);
-        if op != k_le()
-            && op != k_lt()
-            && op != k_ge()
-            && op != k_gt()
-            && op != k_eq_eq()
-            && op != k_ne()
-        {
+    let mut terms = ChunkSeq::new[Term]();
+    while spells(in p, in src, in INVARIANT) {
+        if !invariant_clauses(inout p, in src, in symbols, inout terms, inout invariants) {
             return Option::None;
         }
-        advance(inout p);
-        let Option::Some(b) = operand(inout p, in src, in symbols) else {
-            return Option::None;
-        };
-        invariants.push(Clause {
-            condition: Condition::Words(Comparison { a, b, op }),
-            start: clause,
-            end: p.last_end,
-        });
     }
     let rank_start = w32(in p.tokens.start, p.pos);
     if !take_word(inout p, in src, in DECREASES) {
@@ -183,7 +334,16 @@ pub fn parse(
         return Option::None;
     }
     self::boolean_contract::erase_span(inout erased, start, p.last_end);
-    Option::Some(Spec { header, invariants, rank, subtrahend, rank_start, rank_end: p.last_end })
+    Option::Some(Spec {
+        header,
+        invariants,
+        terms,
+        scope: symbols.len(),
+        rank,
+        subtrahend,
+        rank_start,
+        rank_end: p.last_end,
+    })
 }
 
 pub fn word(
@@ -216,28 +376,13 @@ pub fn word(
     Option::Some(bits)
 }
 
-pub fn invariant(
+fn compare(
     inout g: Builder,
-    clause: Clause,
-    inout memory: self::word_memory::Memory,
-    bound_index: u64,
+    c: Comparison,
     in current: ChunkSeq[u64],
     width: u64,
     zero: u64,
 ) -> Option[u64] {
-    let c = match clause.condition {
-        Condition::Words(v) => v,
-        Condition::Indexed(v) =>
-            return self::quantified_read::formula(
-                inout g,
-                inout memory,
-                v,
-                in current,
-                width,
-                zero,
-                bound_index,
-            ),
-    };
     let Option::Some(a) = word(c.a, in current, width, zero) else {
         return Option::None;
     };
@@ -258,6 +403,58 @@ pub fn invariant(
             }
         ),
         Option::None => Option::None,
+    }
+}
+
+fn formula(
+    inout g: Builder,
+    in terms: ChunkSeq[Term],
+    at: u64,
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64,
+) -> Option[u64] {
+    match terms.try_get(at)? {
+        Term::Comparing(c) => compare(inout g, c, in current, width, zero),
+        Term::Negation(a) => Option::Some(
+            opposite(formula(inout g, in terms, a, in current, width, zero)?),
+        ),
+        Term::Both(a, b) => {
+            let left = formula(inout g, in terms, a, in current, width, zero)?;
+            let right = formula(inout g, in terms, b, in current, width, zero)?;
+            conjunction(inout g, left, right)
+        },
+        Term::Either(a, b) => {
+            let left = formula(inout g, in terms, a, in current, width, zero)?;
+            let right = formula(inout g, in terms, b, in current, width, zero)?;
+            let neither = conjunction(inout g, opposite(left), opposite(right))?;
+            Option::Some(opposite(neither))
+        },
+    }
+}
+
+pub fn invariant(
+    inout g: Builder,
+    clause: Clause,
+    in terms: ChunkSeq[Term],
+    inout memory: self::word_memory::Memory,
+    bound_index: u64,
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64,
+) -> Option[u64] {
+    match clause.condition {
+        Condition::Words(c) => compare(inout g, c, in current, width, zero),
+        Condition::Formula(at) => formula(inout g, in terms, at, in current, width, zero),
+        Condition::Indexed(read) => self::quantified_read::formula(
+            inout g,
+            inout memory,
+            read,
+            in current,
+            width,
+            zero,
+            bound_index,
+        ),
     }
 }
 

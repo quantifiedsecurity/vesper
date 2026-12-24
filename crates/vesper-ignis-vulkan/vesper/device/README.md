@@ -1,6 +1,6 @@
 # @vesper/ignis-vulkan-device
 
-The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan backend, written in Vesper. It calls the Vulkan loader directly through `ignis_vk.vsys` and C memory through `libc.vsys`.
+The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan backend, written in Vesper. It calls the Vulkan loader directly through `sys/ignis_vk.vsys` and C memory through `sys/libc.vsys`.
 
 | Module | What it holds |
 | --- | --- |
@@ -22,12 +22,12 @@ The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan ba
 | `layout.ves` | Vulkan structure offsets and flag values for LP64 |
 | `cmem.ves` | byte-addressed C memory blocks used to build Vulkan structures |
 
-`ignis_vk.vsys` is generated from `vk.xml`:
+`sys/ignis_vk.vsys` is generated from `vk.xml`:
 
 ```
 registry-bin vk.xml wsi.vsys vk.vsys ignis_vk.vsys
 ```
 
-`aspect acceptance test-vulkan-present` builds `../registry`, regenerates the bindings from `vk.xml` and compares them with the checked-in `wsi.vsys`, `vk.vsys` and `ignis_vk.vsys`.
+`aspect acceptance test-vulkan-present` builds `../registry`, regenerates the bindings from `vk.xml` and compares them with the checked-in bindings.
 
 `aspect ci test-vulkan-anvil` runs `../device-probe` on Mesa lavapipe with the validation layer required to stay silent. It compiles the GDeflate and native mesh shading kernels for the probe with the pinned Slang release.

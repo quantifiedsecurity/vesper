@@ -24,7 +24,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
-use @vesper/place-ir::{InstRow, Program};
+use @vesper/place-ir::{BlockRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::arithmetic::{
     decide,
@@ -51,7 +51,9 @@ use self::build::{
     B_INSTANCE,
     D_DEF,
     K_DEF,
+    K_MEASURED,
     K_PARTIAL,
+    K_UNCHECKED,
     MONAD_PARAM,
     OP_ADD,
     OP_BIT_AND,
@@ -88,6 +90,7 @@ use self::build::{
     T_DO,
     T_FUN,
     T_IF,
+    T_IF_PROOF,
     T_MATCH,
     T_NAT,
     T_PRODUCT,
@@ -97,6 +100,7 @@ use self::build::{
     T_TUPLE,
     T_UNARY,
     T_UPDATE,
+    T_WRITTEN,
     U_BOOL_NOT,
     U_NEG,
     put_decimal,
@@ -135,6 +139,8 @@ use self::cfg::{
     takes,
 };
 use self::fn_input::{Fns, Sig, SigParam};
+use self::input::Measures;
+use self::loops::{LoopPlan, empty_plan, loop_plan};
 use self::tm::{
     CLASS_SCAN_ARITY,
     binary,
@@ -154,6 +160,12 @@ use self::ty::{emit_ty, primitive, spells, ty_check};
 pub const LOOP_REFUSAL: Str = "Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns";
 pub const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extraction";
 pub const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
+// The name of a branch's condition hypothesis, which no source name spells.
+const BRANCH_HYPOTHESIS: Str = "_$branch";
+// The hypothesis that a measured loop's invariant holds.
+const INVARIANT_HYPOTHESIS: Str = "_$invariant";
+// Marks the `partial` copy of a measured loop's header.
+const UNCHECKED_SUFFIX: Str = "$unchecked";
 const GENERATOR_EXHAUST_SUFFIX: Str = "::$generator_exhaust";
 const IDLE_ASSERTION_ERROR: Str = "generator continuation is not idle";
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
@@ -185,6 +197,8 @@ pub struct X {
     recursive_structs: ChunkSeq[bool],
     // program function index + 1, by name symbol
     fn_by_name: ChunkSeq[u32],
+    // the written `decreases` measures
+    measures: Measures,
 }
 
 // One function's emitter state.
@@ -199,6 +213,10 @@ pub struct S {
     explicit_caps: bool,
     sync: bool,
     frame_slot: u64,
+    // the loops written with a termination proof
+    plan: LoopPlan,
+    // the loop header whose calls name its unchecked copy, or NONE64
+    unchecked: u64,
 }
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -289,6 +307,9 @@ fn block_sym(inout builder.{names}: B, in emitter: S, block_index: u64) -> u32 {
     builder.names.write(emitter.func.row.name, inout spelling);
     put(inout spelling, in "_");
     put_decimal(inout spelling, block_index);
+    if emitter.unchecked == block_index {
+        put(inout spelling, in UNCHECKED_SUFFIX);
+    }
     if emitter.fuel {
         put(inout spelling, in CFG_FUEL);
     }
@@ -2798,7 +2819,14 @@ fn slot_take_gap(in builder: B, in env: X, in emitter: S, arms: u64, pattern_at:
 }
 
 // The terminator of block `block_index` (its `pure` result).
-fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block_index: u64) {
+fn terminator(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    block_index: u64,
+    proved: bool,
+) {
     let block = emitter.func.block(in env.program, block_index);
     let term_at = block.ta;
     if block.term == Term::Return {
@@ -2819,10 +2847,19 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
     } else if block.term == Term::Jump {
         jump_block(inout builder, in env, in emitter, env.program.op(term_at), inc(term_at));
     } else if block.term == Term::Branch {
-        builder.w(T_IF);
+        if proved {
+            // The condition is a hypothesis of each side's termination goals.
+            builder.w(T_IF_PROOF);
+            let hypothesis = builder.numbered(in BRANCH_HYPOTHESIS, block_index);
+            builder.ident(hypothesis);
+        } else {
+            builder.w(T_IF);
+        }
         value(inout builder, env.program.op(term_at));
-        jump_block(inout builder, in env, in emitter, env.program.op(inc(term_at)), NONE64);
-        jump_block(inout builder, in env, in emitter, env.program.op(add(term_at, 2)), NONE64);
+        let taken = env.program.op(inc(term_at));
+        branch_side(inout builder, inout types, in env, in emitter, taken, proved);
+        let other = env.program.op(add(term_at, 2));
+        branch_side(inout builder, inout types, in env, in emitter, other, proved);
     } else if block.term == Term::Match {
         let arm_count = env.program.op(inc(term_at));
         let failure_arm = idle_assertion(in builder, in types, in emitter.func, arm_count);
@@ -2878,18 +2915,199 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
     }
 }
 
-// `partial def $block_f_k {T..} (live..) : result := Id.run do ..`.
-fn block_definition(
+// One side of a branch: the target's statements where it is written in
+// place, and otherwise a call of its definition.
+fn branch_side(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    target: u64,
+    proved: bool,
+) {
+    if emitter.plan.is_inlined(target) {
+        block_body(inout builder, inout types, in env, in emitter, target, proved);
+    } else {
+        jump_block(inout builder, in env, in emitter, target, NONE64);
+    }
+}
+
+// `let $value{p} : T := $value{a}` for each parameter `p` of block `target`
+// and the jump argument `a` at `args` that it takes. Returns their number.
+fn bind_jump_params(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    in emitter: S,
+    target: u64,
+    args: u64,
+) -> u64 {
+    let params_at = block_params(in env.program, emitter.func.block(in env.program, target));
+    let param_count = env.program.op(params_at);
+    let jump_arg_count = env.program.op(args);
+    let mut count: u64 = 0;
+    for j in 0..jump_arg_count {
+        if j >= param_count {
+            break;
+        }
+        let value_id = env.program.op(add(inc(params_at), j));
+        builder.w(S_LET);
+        builder.w(0);
+        builder.w(P_BIND);
+        let param_name = value_sym(inout builder, value_id);
+        builder.ident(param_name);
+        builder.w(1);
+        typ(inout builder, in types, in env, emitter.func.value_ty(value_id));
+        value(inout builder, env.program.op(add(inc(args), j)));
+        count = inc(count);
+    }
+    count
+}
+
+// The side that block `target` takes when the jump from `from` gives it a
+// literal to branch on, as short-circuit `&&` and `||` do; NONE64 otherwise.
+// Lean drops a hypothesis about literals from a termination goal, so the side
+// that never runs could not be proved.
+fn known_side(in env: X, in emitter: S, from: BlockRow, target: u64, args: u64) -> u64 {
+    let block = emitter.func.block(in env.program, target);
+    if block.ic != 0 || block.term != Term::Branch {
+        return NONE64;
+    }
+    let condition = env.program.op(block.ta);
+    let params_at = block_params(in env.program, block);
+    let param_count = env.program.op(params_at);
+    let jump_arg_count = env.program.op(args);
+    for j in 0..jump_arg_count {
+        if j >= param_count || env.program.op(add(inc(params_at), j)) != condition {
+            continue;
+        }
+        let passed = env.program.op(add(inc(args), j));
+        for i in 0..from.ic {
+            let inst = env.program.inst(add(from.i0, i));
+            if w(inst.dest) == passed
+                && inst.op == Op::Const
+                && env.program.op(inst.a) == Lit::Bool
+            {
+                return if env.program.op(inc(inst.a)) != 0 {
+                    env.program.op(inc(block.ta))
+                } else {
+                    env.program.op(add(block.ta, 2))
+                };
+            }
+        }
+    }
+    NONE64
+}
+
+// The `do` block of block `block_index`: its instructions and terminator,
+// and those of the blocks written in place after it. `proved` when it is part
+// of a loop with a termination proof.
+fn block_body(
     inout builder: B,
     inout types: Types,
     in env: X,
     in emitter: S,
     block_index: u64,
+    proved: bool,
 ) {
-    let block = emitter.func.block(in env.program, block_index);
+    builder.w(T_DO);
+    let count_at = builder.hole();
+    let mut stmt_count: u64 = 0;
+    let mut abort = NONE64;
+    let mut current = block_index;
+    // the block a branch with a known condition leaves the loop for
+    let mut exit = NONE64;
+    loop {
+        let block = emitter.func.block(in env.program, current);
+        let arm = u64_at(in emitter.arms, current) != NONE64;
+        for j in 0..block.ic {
+            let inst = env.program.inst(add(block.i0, j));
+            if j == 0 && arm {
+                // `let $value{d} : Unit := ()`
+                builder.w(S_LET);
+                builder.w(0);
+                builder.w(P_BIND);
+                let dest_name = value_sym(inout builder, w(inst.dest));
+                builder.ident(dest_name);
+                builder.w(1);
+                builder.global(in "Unit");
+                unit_tuple(inout builder);
+                stmt_count = inc(stmt_count);
+            } else {
+                stmt_count = add(
+                    stmt_count,
+                    instruction(inout builder, inout types, in env, in emitter, inst),
+                );
+                if emitter.monadic
+                    && inst.op == Op::Call
+                    && types.node(inst.ty).name == env.world.k.never
+                {
+                    abort = w(inst.dest);
+                    break;
+                }
+            }
+        }
+        if abort != NONE64 || block.term != Term::Jump {
+            break;
+        }
+        let target = env.program.op(block.ta);
+        if !emitter.plan.is_inlined(target) {
+            break;
+        }
+        stmt_count = add(
+            stmt_count,
+            bind_jump_params(inout builder, in types, in env, in emitter, target, inc(block.ta)),
+        );
+        let side = known_side(in env, in emitter, block, target, inc(block.ta));
+        if side == NONE64 {
+            current = target;
+        } else if emitter.plan.is_inlined(side) {
+            current = side;
+        } else {
+            exit = side;
+            break;
+        }
+    }
+    builder.fill(count_at, stmt_count);
+    if exit != NONE64 {
+        jump_block(inout builder, in env, in emitter, exit, NONE64);
+    } else if abort == NONE64 {
+        terminator(inout builder, inout types, in env, in emitter, current, proved);
+    } else {
+        global_app(inout builder, in "Empty", in "elim");
+        value(inout builder, abort);
+    }
+}
+
+// `partial def $block_f_k {T..} (live..) : result := Id.run do ..`.
+fn block_definition(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    inout emitter: S,
+    block_index: u64,
+) {
     let name = block_sym(inout builder, in emitter, block_index);
+    let copy = emitter.unchecked == block_index;
+    let term = if copy {
+        0
+    } else {
+        emitter.plan.term_of(block_index)
+    };
+    let condition = if term == 0 {
+        0
+    } else {
+        emitter.plan.condition_of(block_index)
+    };
     builder.w(D_DEF);
-    builder.w(if emitter.fuel { K_DEF } else { K_PARTIAL });
+    if copy {
+        builder.w(K_UNCHECKED);
+    } else if term != 0 {
+        builder.w(K_MEASURED);
+        builder.sym(n32(term -% 1));
+    } else {
+        builder.w(if emitter.fuel { K_DEF } else { K_PARTIAL });
+    }
     builder.quiet = inc(builder.quiet);
     builder.name(name);
     builder.quiet = builder.quiet -% 1;
@@ -2920,44 +3138,21 @@ fn block_definition(
     if !emitter.monadic {
         global_app(inout builder, in "Id", in "run");
     }
-    builder.w(T_DO);
-    let count_at = builder.hole();
-    let mut stmt_count: u64 = 0;
-    let mut abort = NONE64;
-    let arm = u64_at(in emitter.arms, block_index) != NONE64;
-    for j in 0..block.ic {
-        let inst = env.program.inst(add(block.i0, j));
-        if j == 0 && arm {
-            // `let $value{d} : Unit := ()`
-            builder.w(S_LET);
-            builder.w(0);
-            builder.w(P_BIND);
-            let dest_name = value_sym(inout builder, w(inst.dest));
-            builder.ident(dest_name);
-            builder.w(1);
-            builder.global(in "Unit");
-            unit_tuple(inout builder);
-            stmt_count = inc(stmt_count);
-        } else {
-            stmt_count = add(
-                stmt_count,
-                instruction(inout builder, inout types, in env, in emitter, inst),
-            );
-            if emitter.monadic
-                && inst.op == Op::Call
-                && types.node(inst.ty).name == env.world.k.never
-            {
-                abort = w(inst.dest);
-                break;
-            }
-        }
-    }
-    builder.fill(count_at, stmt_count);
-    if abort == NONE64 {
-        terminator(inout builder, in types, in env, in emitter, block_index);
+    if condition == 0 {
+        block_body(inout builder, inout types, in env, in emitter, block_index, term != 0);
     } else {
-        global_app(inout builder, in "Empty", in "elim");
-        value(inout builder, abort);
+        // `do if _$invariant : c then body else unchecked`
+        builder.w(T_DO);
+        builder.w(0);
+        builder.w(T_IF_PROOF);
+        let hypothesis = builder.intern(in INVARIANT_HYPOTHESIS);
+        builder.ident(hypothesis);
+        builder.w(T_WRITTEN);
+        builder.sym(n32(condition -% 1));
+        block_body(inout builder, inout types, in env, in emitter, block_index, true);
+        emitter.unchecked = block_index;
+        jump_block(inout builder, in env, in emitter, block_index, NONE64);
+        emitter.unchecked = NONE64;
     }
     builder.check(name, in "name");
     result_check(inout builder, in types, in env, in emitter.func);
@@ -3081,7 +3276,23 @@ pub fn extract(
     } else {
         func.slot_bit(func.param(0).name)
     };
-    let emitter = S {
+    let plan = if monadic || sync {
+        empty_plan()
+    } else {
+        loop_plan(
+            inout builder,
+            in types,
+            in env.program,
+            in env.fns,
+            in env.fn_by_name,
+            func_index,
+            in live,
+            in arms,
+            in reachable,
+            in env.measures,
+        )
+    };
+    let mut emitter = S {
         func,
         fuel,
         live,
@@ -3092,10 +3303,18 @@ pub fn extract(
         explicit_caps,
         sync,
         frame_slot,
+        plan,
+        unchecked: NONE64,
     };
     for k in 0..emitter.func.row.bc {
-        if reachable.try_get(k).unwrap_or(false) {
-            block_definition(inout builder, inout types, in env, in emitter, k);
+        if reachable.try_get(k).unwrap_or(false) && !emitter.plan.is_inlined(k) {
+            if emitter.plan.condition_of(k) != 0 {
+                emitter.unchecked = k;
+                block_definition(inout builder, inout types, in env, inout emitter, k);
+                emitter.unchecked = NONE64;
+                count = inc(count);
+            }
+            block_definition(inout builder, inout types, in env, inout emitter, k);
             count = inc(count);
         }
     }

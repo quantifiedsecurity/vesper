@@ -8,6 +8,7 @@ use self::sys::os::{
     F_OK,
     MINUS_FIVE,
     Mixed,
+    Number,
     Open,
     Pair,
     Pipe,
@@ -53,16 +54,21 @@ use self::sys::os::{
     munmap,
     next_entry,
     nonzero,
+    number,
+    number_differs,
+    numbers_differ,
     open_directory,
     open_file,
     open_pipe,
     open_reader,
     open_stream,
+    optional_number_differs,
     overwritten,
     parse_long,
     scratch,
     shut,
     stream_number,
+    streams_differ,
     strlen,
     text_length,
     time,
@@ -490,6 +496,200 @@ fn dropped_descriptors() -> u64 eff [Ffi[os]] {
     0
 }
 
+// Reading a resource's carrier performs nothing.
+fn number_of(in descriptor: Descriptor) -> i32 {
+    descriptor.as_raw()
+}
+
+// Takes a descriptor back from its number. `duplicate` fails for a closed one,
+// and the end of this function closes it.
+fn take_back(number: i32) -> bool eff [Ffi[os]] {
+    match Descriptor::from_raw(number) {
+        Option::Some(taken) => match duplicate(in taken) {
+            Option::Some(copy) => taken.as_raw() == number,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// `into_raw` gives a descriptor up without closing it, and `from_raw` takes
+// one back, which dropping then closes.
+fn raw_conversions() -> u64 eff [Ffi[os]] {
+    match Descriptor::from_raw(-1) {
+        Option::Some(unexpected) => return 150,
+        Option::None => (),
+    }
+    let held: Descriptor = match borrow(STDERR_FILENO) {
+        Option::Some(descriptor) => descriptor,
+        Option::None => return 151,
+    };
+    let number = number_of(in held);
+    if held.into_raw() != number {
+        return 152;
+    }
+    if !take_back(number) {
+        return 153;
+    }
+    match close(number) {
+        Result::Ok(_) => return 154,
+        Result::Err(_) => (),
+    }
+    // A `linear` resource given up this way is consumed.
+    match open_pipe(STDERR_FILENO) {
+        Result::Ok(Option::Some(pipe)) => match close(pipe.into_raw()) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return 156,
+        },
+        Result::Ok(Option::None) => return 157,
+        Result::Err(_) => return 158,
+    }
+    0
+}
+
+// An `Option` of a resource is one word, whose `None` is a value no handle of
+// the resource takes: -1 for a `Descriptor`, 0 for a `Stream`.
+affine struct Kept {
+    descriptor: Option[Descriptor],
+    stream: Option[Stream],
+}
+
+// -1 when nothing is kept.
+fn kept_number(in kept: Kept) -> i32 {
+    match kept.descriptor {
+        Option::Some(descriptor) => descriptor.as_raw(),
+        Option::None => -1,
+    }
+}
+
+fn is_present[T](in value: Option[T]) -> bool {
+    match value {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn copy_of(in descriptor: Descriptor) -> Option[Descriptor] eff [Ffi[os]] {
+    let copy: Descriptor = duplicate(in descriptor)?;
+    Option::Some(copy)
+}
+
+// The number of the descriptor a `Kept` holds until it goes, or -1.
+fn keeps_descriptor() -> i32 eff [Ffi[os]] {
+    let first: Descriptor = match borrow(STDERR_FILENO) {
+        Option::Some(descriptor) => descriptor,
+        Option::None => return -1,
+    };
+    let kept = Kept { descriptor: copy_of(in first), stream: Option::None };
+    if is_present(in kept.stream) || !is_present(in kept.descriptor) {
+        return -1;
+    }
+    kept_number(in kept)
+}
+
+fn optional_resources() -> u64 eff [Ffi[os]] {
+    let null: CStr = match c_str(in "/dev/null".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 160,
+    };
+    let empty = Kept { descriptor: Option::None, stream: Option::None };
+    if kept_number(in empty) != -1 || is_present(in empty.descriptor) {
+        return 161;
+    }
+    let free = next_descriptor(in null);
+    if keeps_descriptor() < 0 {
+        return 162;
+    }
+    // Dropping the `Kept` closed the descriptor in its field.
+    if next_descriptor(in null) != free {
+        return 163;
+    }
+    // A sequence gives a resource back in an `Option`, and `None` when empty.
+    let mut streams = ChunkSeq::new[Stream]();
+    streams.push(assumed_scratch());
+    match streams.pop() {
+        Option::Some(stream) => if shut(sink stream) != 0 {
+            return 164;
+        },
+        Option::None => return 165,
+    }
+    match streams.pop() {
+        Option::Some(stream) => {
+            let _ = shut(sink stream);
+            return 166;
+        },
+        Option::None => (),
+    }
+    0
+}
+
+// The numbers of `listed`, -1 for `None`.
+fn numbers_of(in listed: Slice[Option[Number]], inout numbers: ChunkSeq[i32]) {
+    for each in listed {
+        match each {
+            Option::Some(held) => numbers.push(held.as_raw()),
+            Option::None => numbers.push(-1),
+        }
+    }
+}
+
+fn words_of(in streams: Slice[Stream], inout words: ChunkSeq[usize]) {
+    for stream in streams {
+        words.push(stream.as_raw());
+    }
+}
+
+// The bytes of one `c_int`.
+const INT_BYTES: usize = 4;
+
+fn resource_pointers() -> u64 eff [Ffi[os]] {
+    let first: Number = match number(STDERR_FILENO) {
+        Option::Some(made) => made,
+        Option::None => return 170,
+    };
+    let raw = first.as_raw();
+    if number_differs(in first, in raw, INT_BYTES) != 0 {
+        return 171;
+    }
+    let absent: Option[Number] = Option::None;
+    let mut invalid: i32 = -1;
+    if optional_number_differs(in absent, in invalid, INT_BYTES) != 0 {
+        return 172;
+    }
+    invalid = 0;
+    if optional_number_differs(in absent, in invalid, INT_BYTES) == 0 {
+        return 173;
+    }
+    let present: Option[Number] = Option::Some(first);
+    if optional_number_differs(in present, in raw, INT_BYTES) != 0 {
+        return 174;
+    }
+    let mut listed = ChunkSeq::new[Option[Number]]();
+    listed.push(number(STDERR_FILENO));
+    listed.push(Option::None);
+    listed.push(number(STDERR_FILENO));
+    let mut expected = ChunkSeq::new[i32]();
+    numbers_of(in listed.as_slice(), inout expected);
+    match numbers_differ(in listed.as_slice(), in expected.as_slice()) {
+        Result::Ok(order) => if order != 0 {
+            return 175;
+        },
+        Result::Err(_) => return 176,
+    }
+    let mut streams = ChunkSeq::new[Stream]();
+    streams.push(assumed_scratch());
+    streams.push(assumed_scratch());
+    let mut words = ChunkSeq::new[usize]();
+    words_of(in streams.as_slice(), inout words);
+    match streams_differ(in streams.as_slice(), in words.as_slice()) {
+        Result::Ok(order) => if order != 0 {
+            return 177;
+        },
+        Result::Err(_) => return 178,
+    }
+    0
+}
+
 // `F_DUPFD`, and a descriptor number above any the process holds.
 const F_DUPFD: i32 = 0;
 const HIGH_DESCRIPTOR: i32 = 200;
@@ -752,6 +952,18 @@ pub fn main() -> u64 eff [Ffi[os]] {
     let drop_code = dropped_descriptors();
     if drop_code != 0 {
         return drop_code;
+    }
+    let raw_code = raw_conversions();
+    if raw_code != 0 {
+        return raw_code;
+    }
+    let optional_code = optional_resources();
+    if optional_code != 0 {
+        return optional_code;
+    }
+    let pointer_code = resource_pointers();
+    if pointer_code != 0 {
+        return pointer_code;
     }
     let variadic_code = variadics();
     if variadic_code != 0 {

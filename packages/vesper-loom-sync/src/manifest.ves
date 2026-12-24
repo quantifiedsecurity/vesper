@@ -1,0 +1,218 @@
+// What a manifest says about registries: the configured ones, the packages
+// it takes from them and the local packages it takes by path.
+use self::text::{about, copy_of, text_of};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-registry::{Registry, same_bytes};
+
+const MAX_JSON_DEPTH: u64 = 16;
+const MAX_JSON_NODES: u64 = 65536;
+const MAX_JSON_STRING: u64 = 4096;
+const MAX_LOCK_NODES: u64 = 1048576;
+
+const KEY_PACKAGE: Str = "package";
+const KEY_NAME: Str = "name";
+const KEY_DEPENDENCIES: Str = "dependencies";
+const KEY_REGISTRIES: Str = "registries";
+const KEY_SCOPES: Str = "scopes";
+const KEY_INDEX_URL: Str = "index_url";
+const KEY_TLOG_URL: Str = "tlog_url";
+const KEY_CAS_URL: Str = "cas_url";
+const KEY_ROOT_SHA256: Str = "tuf_root_sha256";
+const KEY_PATH: Str = "path";
+const KEY_REGISTRY: Str = "registry";
+const KEY_RELEASES: Str = "releases";
+const KEY_VERSION: Str = "version";
+const KEY_SOURCE_ID: Str = "source_id";
+
+pub struct RegistryConfig {
+    pub name: ChunkSeq[u8],
+    pub scopes: ChunkSeq[ChunkSeq[u8]],
+    pub index_url: ChunkSeq[u8],
+    pub tlog_url: ChunkSeq[u8],
+    // Where source archives are served; empty when the manifest names none.
+    pub cas_url: ChunkSeq[u8],
+    // The pinned digest of the registry's first root metadata.
+    pub root_sha256: ChunkSeq[u8],
+}
+
+// A dependency to take from a registry, and the registry it names, if any.
+pub struct Wanted {
+    pub name: ChunkSeq[u8],
+    pub registry: ChunkSeq[u8],
+}
+
+pub struct Manifest {
+    pub name: ChunkSeq[u8],
+    pub registries: ChunkSeq[RegistryConfig],
+    pub wanted: ChunkSeq[Wanted],
+    // The directories of the path dependencies, as written.
+    pub paths: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+fn value_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
+    let n = node(in doc, i);
+    if n.kind != SKind::Text {
+        return ChunkSeq::new[u8]();
+    }
+    copy_of(in doc.st[n.a..n.b])
+}
+
+fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
+    let mut key = node(in doc, obj).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        if same_bytes(in value_of(in doc, key).as_slice(), in name.as_bytes()) {
+            return value;
+        }
+        key = node(in doc, value).next;
+    }
+    SEED_NONE
+}
+
+fn text_member(in doc: SeedDoc, obj: u64, in name: Str) -> ChunkSeq[u8] {
+    let at = member(in doc, obj, in name);
+    if at == SEED_NONE {
+        return ChunkSeq::new[u8]();
+    }
+    value_of(in doc, at)
+}
+
+fn scopes_of(in doc: SeedDoc, table: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let list = member(in doc, table, in KEY_SCOPES);
+    if list == SEED_NONE {
+        return r#out;
+    }
+    let mut item = node(in doc, list).first;
+    while item != SEED_NONE {
+        r#out.push(value_of(in doc, item));
+        item = node(in doc, item).next;
+    }
+    r#out
+}
+
+fn add_registries(inout r#out: ChunkSeq[RegistryConfig], in doc: SeedDoc) {
+    let table = member(in doc, 0, in KEY_REGISTRIES);
+    if table == SEED_NONE {
+        return;
+    }
+    let mut key = node(in doc, table).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        r#out.push(
+            RegistryConfig {
+                name: value_of(in doc, key),
+                scopes: scopes_of(in doc, value),
+                index_url: text_member(in doc, value, in KEY_INDEX_URL),
+                tlog_url: text_member(in doc, value, in KEY_TLOG_URL),
+                cas_url: text_member(in doc, value, in KEY_CAS_URL),
+                root_sha256: text_member(in doc, value, in KEY_ROOT_SHA256),
+            },
+        );
+        key = node(in doc, value).next;
+    }
+}
+
+// Reads the canonical JSON of a manifest.
+pub fn read_manifest(in json: Slice[u8]) -> Result[Manifest, ChunkSeq[u8]] {
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in json, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Result::Err(about(in "Loom.toml".as_bytes(), in "the manifest is too large"));
+    }
+    let package = member(in doc, 0, in KEY_PACKAGE);
+    let mut registries: ChunkSeq[RegistryConfig] = ChunkSeq::new[RegistryConfig]();
+    add_registries(inout registries, in doc);
+    let mut wanted: ChunkSeq[Wanted] = ChunkSeq::new[Wanted]();
+    let mut paths: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let table = member(in doc, 0, in KEY_DEPENDENCIES);
+    if table != SEED_NONE {
+        let mut key = node(in doc, table).first;
+        while key != SEED_NONE {
+            let value = node(in doc, key).next;
+            let path = text_member(in doc, value, in KEY_PATH);
+            if path.is_empty() {
+                wanted.push(
+                    Wanted {
+                        name: value_of(in doc, key),
+                        registry: text_member(in doc, value, in KEY_REGISTRY),
+                    },
+                );
+            } else {
+                paths.push(sink path);
+            }
+            key = node(in doc, value).next;
+        }
+    }
+    let name = if package == SEED_NONE {
+        text_of(in "")
+    } else {
+        text_member(in doc, package, in KEY_NAME)
+    };
+    Result::Ok(Manifest { name, registries, wanted, paths })
+}
+
+// The registries as scope routing reads them.
+pub fn routes(in registries: Slice[RegistryConfig]) -> ChunkSeq[Registry] {
+    let mut r#out: ChunkSeq[Registry] = ChunkSeq::new[Registry]();
+    for i in 0..registries.len() {
+        if let Option::Some(config) = registries.try_get(i) {
+            let mut scopes: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+            for j in 0..config.scopes.len() {
+                if let Option::Some(scope) = config.scopes.try_get(j) {
+                    scopes.push(copy_of(in scope.as_slice()));
+                }
+            }
+            r#out.push(Registry { name: copy_of(in config.name.as_slice()), scopes });
+        }
+    }
+    r#out
+}
+
+// A release a lockfile selects from a registry.
+pub struct Pinned {
+    pub name: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub source_id: ChunkSeq[u8],
+}
+
+// The `releases` rows of a lockfile in canonical JSON.
+pub fn pinned_releases(in json: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_LOCK_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in json, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Result::Err(about(in "Loom.lock".as_bytes(), in "the lockfile is too large"));
+    }
+    let mut r#out: ChunkSeq[Pinned] = ChunkSeq::new[Pinned]();
+    let list = member(in doc, 0, in KEY_RELEASES);
+    if list == SEED_NONE {
+        return Result::Ok(r#out);
+    }
+    let mut item = node(in doc, list).first;
+    while item != SEED_NONE {
+        r#out.push(
+            Pinned {
+                name: text_member(in doc, item, in KEY_NAME),
+                version: text_member(in doc, item, in KEY_VERSION),
+                source_id: text_member(in doc, item, in KEY_SOURCE_ID),
+            },
+        );
+        item = node(in doc, item).next;
+    }
+    Result::Ok(r#out)
+}

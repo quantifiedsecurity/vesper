@@ -34,6 +34,11 @@
 //   passed as its carrier, and a result is an `Option` of it, which the wrapper
 //   makes after checking the carrier. Only an `Option` takes an error contract,
 //   whose predicate starts with `ret.is_none()`.
+// - A `*const` pointer to a resource or an `Option` of one, taken `in`: C reads
+//   the carrier, the first invalid value for `None`, from a local the wrapper
+//   makes. With `@len_elems(n)` or `@len_bytes(n)` the wrapper takes a `Slice`
+//   and makes a sequence of the carriers, and passes its length as a `Slice`
+//   of integers does.
 // - A `callback` whose parameters are integers or floats and whose result is
 //   one or `Unit`. The wrapper takes a Vesper function and hands it on, so the
 //   caller passes a top-level function. It takes it at `eff [Ffi]`, so the
@@ -121,7 +126,7 @@ use self::module_mapping::{
     put_mapping_imports,
     put_view_imports,
 };
-use self::module_memory::{LINK_INTO, LINK_RAW, LINK_WRAP};
+use self::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_WRAP, LINK_INTO, LINK_RAW, LINK_WRAP};
 use self::module_target::{SysOs, SysTarget, scalar_name};
 use self::module_wasm::{
     SysImport,
@@ -186,19 +191,24 @@ const VALUE_LOCAL: Str = "value__";
 // function that makes an `Option` of a carried resource.
 const CARRIER_LOCAL: Str = "raw";
 // The names the library gives a resource's imports, before the resource's name.
-const CARRIER_WRAP: Str = "carrier_wrap__";
-const CARRIER_RAW: Str = "carrier_raw__";
-const CARRIER_INTO: Str = "carrier_into__";
 const CARRIER_DROP: Str = "carrier_drop__";
 // A wrapper's local for the carrier it passes for a carried resource.
 const CARRIER_SUFFIX: Str = "__raw";
+// What the `match` and the loop that make a carrier bind.
+const HELD_LOCAL: Str = "held__";
+const ELEMENT_LOCAL: Str = "element__";
+// Starts the name of a wrap import's parameter, before the word `None`
+// stores in an `Option` of the resource.
+const CARRIER_NONE_PREFIX: Str = "none_";
 // The field of a `PinnedBuf` whose address C receives.
 const PINNED_DATA: Str = ".data";
 // A wrapper's locals for the address and the length of a mapping parameter.
 const MAPPING_ADDRESS_SUFFIX: Str = "__map";
 const SIZE_SUFFIX: Str = "__map_len";
-// The prefix of the function that makes an `Option` of a carried resource.
-const OPTION_PREFIX: Str = "option__";
+// The conversions a resource has in `sys::<module>`.
+const AS_RAW: Str = "as_raw";
+const INTO_RAW: Str = "into_raw";
+const FROM_RAW: Str = "from_raw";
 const OPTION_C_STRING: Str = "option__c_string";
 const OPTION_WIDE_STRING: Str = "option__wide_string";
 
@@ -757,6 +767,10 @@ copy enum Passing {
     PsCStrArray,
     PsPointer,
     PsNullablePointer,
+    // A `*const` pointer to a resource or an `Option` of one.
+    PsResourcePointer,
+    // The same with a length.
+    PsResourceSlice,
     // A pointer to a `c struct`.
     PsStruct,
     // A resource, passed as its handle.
@@ -992,6 +1006,19 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
             let node = type_at(in ir, target);
             if !borrowed {
                 Passing::PsRefused
+            } else if resource_element(in ir, param.ty) != SYS_NONE {
+                let read = param.mode == SysMode::YmIn
+                    && !nullable
+                    && declared.kind == SysTypeKind::YtPointerConst
+                    && carrier_spelled(in ir, param.ty);
+                let sliced = node.kind == SysTypeKind::YtSlice;
+                if !read || sliced != coupled {
+                    Passing::PsRefused
+                } else if sliced {
+                    Passing::PsResourceSlice
+                } else {
+                    Passing::PsResourcePointer
+                }
             } else if node.kind == SysTypeKind::YtSlice {
                 if coupled && !nullable && element_scalar(in ir, node.inner).is_some() {
                     Passing::PsSlice
@@ -1066,7 +1093,62 @@ fn target_scalar(in ir: SysModuleIr, ty: u64) -> SysScalar {
     if node.kind == SysTypeKind::YtSlice {
         target = node.inner;
     }
+    let item = resource_pointee(in ir, target);
+    if item != SYS_NONE {
+        target = resource_at(in ir, item).ty;
+    }
     type_at(in ir, target).scalar
+}
+
+// The resource the type `ty` is, bare or in an `Option`, when the wrapper can
+// pass it as its carrier, else `SYS_NONE`.
+fn resource_pointee(in ir: SysModuleIr, ty: u64) -> u64 {
+    let mut node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtOption {
+        node = type_at(in ir, node.inner);
+    }
+    if node.kind == SysTypeKind::YtResource
+        && (handle_resource(in ir, node.item) || carried_resource(in ir, node.item))
+    {
+        node.item
+    } else {
+        SYS_NONE
+    }
+}
+
+// The type of the values a pointer of type `ty` reads, each element of a
+// slice, else `SYS_NONE`.
+fn element_type(in ir: SysModuleIr, ty: u64) -> u64 {
+    match pointer_target(in ir, ty) {
+        Option::Some((target, _)) => {
+            let node = type_at(in ir, target);
+            if node.kind == SysTypeKind::YtSlice {
+                node.inner
+            } else {
+                target
+            }
+        },
+        Option::None => SYS_NONE,
+    }
+}
+
+// The resource a pointer of type `ty` reads values of, else `SYS_NONE`.
+fn resource_element(in ir: SysModuleIr, ty: u64) -> u64 {
+    let element = element_type(in ir, ty);
+    if element == SYS_NONE {
+        SYS_NONE
+    } else {
+        resource_pointee(in ir, element)
+    }
+}
+
+// Whether the library can spell what a pointer of type `ty` to a resource
+// reads: its carrier, and a value for `None` of an `Option`.
+fn carrier_spelled(in ir: SysModuleIr, ty: u64) -> bool {
+    let item = resource_element(in ir, ty);
+    let scalar = type_at(in ir, resource_at(in ir, item).ty);
+    let optional = type_at(in ir, element_type(in ir, ty)).kind == SysTypeKind::YtOption;
+    scalar.scalar != SysScalar::YcIsize && (!optional || none_word(in ir, item) != Option::None)
 }
 
 // How many slices take their length from parameter `index`.
@@ -1162,6 +1244,8 @@ fn pointer_call_passes(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
     }
     match passing(in ir, fun, index) {
         Passing::PsSlice
+        | Passing::PsResourcePointer
+        | Passing::PsResourceSlice
         | Passing::PsCStr
         | Passing::PsCWStr
         | Passing::PsCStrArray
@@ -1317,6 +1401,7 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
             Passing::PsHandle | Passing::PsValue | Passing::PsMapping =>
                 !(param.mode == SysMode::YmSink
                     && linear_handle(in ir, param.ty)
+                    && !total
                     && refuses_calls(in ir, fun)),
             _ => true,
         };
@@ -1515,6 +1600,8 @@ fn put_library_parameter(
         | Passing::PsCStrArray
         | Passing::PsPointer
         | Passing::PsNullablePointer
+        | Passing::PsResourcePointer
+        | Passing::PsResourceSlice
         | Passing::PsStruct => true,
         _ => false,
     };
@@ -1541,7 +1628,10 @@ fn put_library_parameter(
     put_name(inout text_out, in ir, param.name);
     put(inout text_out, ": ");
     match kind {
-        Passing::PsSlice | Passing::PsPinnedSlice | Passing::PsPinnedPointer => {
+        Passing::PsSlice
+        | Passing::PsResourceSlice
+        | Passing::PsPinnedSlice
+        | Passing::PsPinnedPointer => {
             put(
                 inout text_out,
                 if lends_slice(in ir, fun, index) {
@@ -1567,7 +1657,8 @@ fn put_library_parameter(
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         // The strings, each ended by its NUL, in one buffer.
         Passing::PsCStrArray => put(inout text_out, "CStrList"),
-        Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
+        Passing::PsPointer | Passing::PsResourcePointer =>
+            put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
         Passing::PsNullablePointer => {
             put(inout text_out, "Option[");
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
@@ -2203,20 +2294,78 @@ fn signed_scalar(scalar: SysScalar) -> bool {
     }
 }
 
-// The value of a sentinel as a literal of the carrier `scalar`, which may be
-// written signed or unsigned.
-pub fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
+// The bits a carrier `scalar` has.
+fn carrier_mask(scalar: SysScalar) -> u64 {
     let bytes = element_bytes(scalar);
-    let mask = if bytes == WIDEST_BYTES {
+    if bytes == WIDEST_BYTES {
         WIDEST_MASK
     } else {
         wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% 1
-    };
-    let bits = if value.negative {
+    }
+}
+
+// The bits of a sentinel in a carrier of the bits `mask`.
+fn sentinel_bits(value: SysInt, mask: u64) -> u64 {
+    if value.negative {
         (0 -% value.magnitude) & mask
     } else {
         value.magnitude & mask
-    };
+    }
+}
+
+// The word of the first invalid value of the resource at `item`, which no
+// handle of it holds: the first value `invalid` lists, or the one below its
+// bound, extended as the wrapper extends a carrier. None when the bound
+// leaves no value invalid.
+fn none_word(in ir: SysModuleIr, item: u64) -> Option[u64] {
+    let resource = resource_at(in ir, item);
+    if resource.sentinels.count == 0 {
+        return Option::None;
+    }
+    let scalar = type_at(in ir, resource.ty).scalar;
+    let mask = carrier_mask(scalar);
+    let mut bits = sentinel_bits(sentinel_at(in ir, resource.sentinels.start).value, mask);
+    if resource.below {
+        let lowest = if signed_scalar(scalar) {
+            (mask >> 1) +% 1
+        } else {
+            0
+        };
+        if bits == lowest {
+            return Option::None;
+        }
+        bits = (bits -% 1) & mask;
+    }
+    if signed_scalar(scalar) && bits > (mask >> 1) {
+        Option::Some(bits | (mask ^ WIDEST_MASK))
+    } else {
+        Option::Some(bits)
+    }
+}
+
+// The word for `None` that the name of a wrap import's parameter gives.
+pub fn carrier_none_value(in name: ChunkSeq[u8]) -> Option[u64] {
+    let prefix = CARRIER_NONE_PREFIX.as_bytes();
+    if name.len() <= prefix.len() {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        if i >= prefix.len() {
+            value = value *% DECIMAL +% widen_u64(byte -% ASCII_ZERO);
+        } else if byte != prefix.try_get(i).unwrap_or(0) {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+// The value of a sentinel as a literal of the carrier `scalar`, which may be
+// written signed or unsigned.
+pub fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
+    let mask = carrier_mask(scalar);
+    let bits = sentinel_bits(value, mask);
     if signed_scalar(scalar) && bits > (mask >> 1) {
         put(inout text_out, "-");
         put_number(inout text_out, (0 -% bits) & mask);
@@ -2243,31 +2392,81 @@ fn put_invalid_test(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64)
     }
 }
 
-// Whether a function returns an `Option` of the resource `struct` at `item`.
-fn returns_option(in ir: SysModuleIr, item: u64) -> bool {
-    for i in 0..callable_count(in ir) {
-        let fun = match callable_at(in ir, i) {
-            Option::Some(fun) => fun,
-            Option::None => continue,
-        };
-        match result_type(in ir, fun.result) {
-            Spelled::SpOptionValue(found) => if found == item {
-                return true;
-            },
-            _ => (),
-        }
-    }
-    false
-}
-
 // The function that makes an `Option` of a resource from the carrier C gives.
 fn put_option_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
-    put(inout text_out, OPTION_PREFIX);
     put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "::");
+    put(inout text_out, FROM_RAW);
+}
+
+// A method that reads the carrier of the resource at `item` back: `as_raw`
+// while the resource stays borrowed, `into_raw` consuming it without its
+// `drop` function.
+fn put_raw_method(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in name: Str,
+    in mode: Str,
+    in prefix: Str,
+    in module: Slice[u8],
+) {
+    let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
+    put(inout text_out, "    pub fn ");
+    put(inout text_out, name);
+    put(inout text_out, "(");
+    put(inout text_out, mode);
+    put(inout text_out, " self) -> ");
+    put_spelled(inout text_out, carrier);
+    put(inout text_out, " eff [] {\n        ");
+    let converted = put_conversion(inout text_out, Spelled::SpInteger(SysScalar::YcU64), carrier);
+    put_carrier_call(inout text_out, in ir, item, in prefix, in module);
+    put(inout text_out, mode);
+    put(inout text_out, " self)");
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "\n    }\n");
+}
+
+// `from_raw`: `None` for an invalid carrier, else the resource it names. It
+// performs the module's `Ffi`, so only code with that authority makes a
+// resource from a number.
+fn put_from_raw(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    let carrier = wrapper_type(in ir, resource.ty);
+    put(inout text_out, "    pub fn ");
+    put(inout text_out, FROM_RAW);
+    put(inout text_out, "(");
+    put(inout text_out, CARRIER_LOCAL);
+    put(inout text_out, ": ");
+    put_spelled(inout text_out, carrier);
+    put(inout text_out, ") -> Option[");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, "] eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n        if ");
+    put_invalid_test(inout text_out, in ir, item);
+    put(
+        inout text_out,
+        " {\n            Option::None\n        } else {\n            Option::Some(",
+    );
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_WRAP, in module);
+    let converted = put_conversion(inout text_out, carrier, Spelled::SpInteger(SysScalar::YcU64));
+    put(inout text_out, CARRIER_LOCAL);
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "))\n        }\n    }\n");
 }
 
 // The declaration of the resource at `item` in `sys::<module>`: an alias of
-// its `extern type`, with what makes an `Option` of a carried one.
+// its `extern type`, and the conversions to and from its carrier.
 fn put_resource_declaration(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -2279,39 +2478,20 @@ fn put_resource_declaration(
         put_mapping_declaration(inout text_out, in ir, item, in module);
         return;
     }
-    let carried = carried_resource(in ir, item);
-    if !carried && !handle_resource(in ir, item) {
+    if !carried_resource(in ir, item) && !handle_resource(in ir, item) {
         return;
     }
     put(inout text_out, "pub type ");
     put_name(inout text_out, in ir, resource.name);
     put(inout text_out, " = ");
     put_handle_name(inout text_out, in ir, item, in module);
-    put(inout text_out, ";\n");
-    if !carried || !returns_option(in ir, item) {
-        return;
-    }
-    let carrier = wrapper_type(in ir, resource.ty);
-    put(inout text_out, "fn ");
-    put_option_name(inout text_out, in ir, item);
-    put(inout text_out, "(");
-    put(inout text_out, CARRIER_LOCAL);
-    put(inout text_out, ": ");
-    put_spelled(inout text_out, carrier);
-    put(inout text_out, ") -> Option[");
-    put_name(inout text_out, in ir, resource.name);
-    put(inout text_out, "] eff [Ffi[");
-    text_out.extend(in module);
-    put(inout text_out, "]] {\n    if ");
-    put_invalid_test(inout text_out, in ir, item);
-    put(inout text_out, " {\n        Option::None\n    } else {\n        Option::Some(");
-    put_carrier_call(inout text_out, in ir, item, in CARRIER_WRAP, in module);
-    let converted = put_conversion(inout text_out, carrier, Spelled::SpInteger(SysScalar::YcU64));
-    put(inout text_out, CARRIER_LOCAL);
-    if converted {
-        put(inout text_out, ")");
-    }
-    put(inout text_out, "))\n    }\n}\n");
+    put(inout text_out, ";\nimpl ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " {\n");
+    put_raw_method(inout text_out, in ir, item, in AS_RAW, in "in", in CARRIER_RAW, in module);
+    put_raw_method(inout text_out, in ir, item, in INTO_RAW, in "sink", in CARRIER_INTO, in module);
+    put_from_raw(inout text_out, in ir, item, in module);
+    put(inout text_out, "}\n");
 }
 
 // Writes the name of the function that makes a wrapper's result of type
@@ -2463,7 +2643,7 @@ fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
         for j in fun.params.start..fun.params.start +% fun.params.count {
             let node = type_at(in ir, param_at(in ir, j).ty);
             let held = node.kind == SysTypeKind::YtResource || node.kind == SysTypeKind::YtMapping;
-            if held && node.item == item {
+            if held && node.item == item || resource_element(in ir, param_at(in ir, j).ty) == item {
                 return true;
             }
         }
@@ -2481,9 +2661,9 @@ fn uses_a_mapping(in ir: SysModuleIr) -> bool {
     false
 }
 
-// `extern type H__module`, with its `drop` import, and for a carried resource
-// the imports that make one from its carrier and read the carrier back. The
-// backends put a copy of the word in place of a call to those.
+// `extern type H__module`, with its `drop` import and the imports that make a
+// handle from its carrier and read the carrier back. The backends put a copy
+// of the word in place of a call to those.
 fn put_handle_declaration(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -2509,12 +2689,16 @@ fn put_handle_declaration(
     if resource.drop_fn != SYS_NONE {
         put_drop_import(inout text_out, in ir, item, in module);
     }
-    if !carried_resource(in ir, item) {
-        return;
-    }
     put_carrier_import(inout text_out, in LINK_WRAP);
     put_carrier_import_name(inout text_out, in ir, item, in CARRIER_WRAP);
-    put(inout text_out, "(raw: u64) -> ForeignVal[NonNull[");
+    put(inout text_out, "(");
+    if let Option::Some(word) = none_word(in ir, item) {
+        put(inout text_out, CARRIER_NONE_PREFIX);
+        put_number(inout text_out, word);
+    } else {
+        put(inout text_out, CARRIER_LOCAL);
+    }
+    put(inout text_out, ": u64) -> ForeignVal[NonNull[");
     put_handle_name(inout text_out, in ir, item, in module);
     put(inout text_out, "]];\n");
     put_carrier_import(inout text_out, in LINK_RAW);
@@ -2837,6 +3021,17 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsStruct => {
                 put(inout text_out, lend(param));
                 put_wire_local(inout text_out, in ir, param.name);
+            },
+            Passing::PsResourcePointer => {
+                put(inout text_out, "in ");
+                put_carrier_local(inout text_out, in ir, param.name);
+            },
+            Passing::PsResourceSlice => {
+                put(inout text_out, "in ");
+                put_carrier_local(inout text_out, in ir, param.name);
+                put(inout text_out, "[0..");
+                put_carrier_local(inout text_out, in ir, param.name);
+                put(inout text_out, ".len()]");
             },
             Passing::PsPinnedSlice | Passing::PsPinnedPointer => {
                 put(inout text_out, lend(param));
@@ -3477,6 +3672,95 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
 
 // The wrapper of `fun`: a `pub fn` of its name, or for one called through a
 // pointer the `call` method of the pointer type.
+// `R` or `Option[R]`, the type `ty`, as a wrapper spells it: by the mounted
+// name, since the Bridge lowering types a wrapper before aliases expand.
+fn put_resource_type(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in module: Slice[u8],
+) {
+    let optional = type_at(in ir, ty).kind == SysTypeKind::YtOption;
+    if optional {
+        put(inout text_out, "Option[");
+    }
+    put_handle_name(inout text_out, in ir, resource_pointee(in ir, ty), in module);
+    if optional {
+        put(inout text_out, "]");
+    }
+}
+
+// The carrier C reads for the `R` or `Option[R]`, of type `ty`, at `place`.
+fn put_read_carrier(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in place: ChunkSeq[u8],
+) {
+    if type_at(in ir, ty).kind != SysTypeKind::YtOption {
+        text_out.extend(in place.as_slice());
+        put(inout text_out, ".");
+        put(inout text_out, AS_RAW);
+        put(inout text_out, "()");
+        return;
+    }
+    let item = resource_pointee(in ir, ty);
+    put(inout text_out, "match ");
+    text_out.extend(in place.as_slice());
+    put(inout text_out, " {\n        Option::Some(");
+    put(inout text_out, HELD_LOCAL);
+    put(inout text_out, ") => ");
+    put(inout text_out, HELD_LOCAL);
+    put(inout text_out, ".");
+    put(inout text_out, AS_RAW);
+    put(inout text_out, "(),\n        Option::None => ");
+    let word = SysInt { negative: false, magnitude: none_word(in ir, item).unwrap_or(0) };
+    put_sentinel(inout text_out, word, type_at(in ir, resource_at(in ir, item).ty).scalar);
+    put(inout text_out, ",\n    }");
+}
+
+// Binds what C is given for each pointer to a resource: its carrier, or for a
+// slice a sequence of the carriers.
+fn put_resource_pointees(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        let sliced = match passing(in ir, fun, index) {
+            Passing::PsResourcePointer => false,
+            Passing::PsResourceSlice => true,
+            _ => continue,
+        };
+        let param = param_at(in ir, index);
+        let element = element_type(in ir, param.ty);
+        let scalar = scalar_name(target_scalar(in ir, param.ty));
+        let mut place: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_name(inout place, in ir, param.name);
+        put(inout text_out, if sliced { "    let mut " } else { "    let " });
+        put_carrier_local(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        if !sliced {
+            put(inout text_out, scalar);
+            put(inout text_out, " = ");
+            put_read_carrier(inout text_out, in ir, element, in place);
+            put(inout text_out, ";\n");
+            continue;
+        }
+        put(inout text_out, "ChunkSeq[");
+        put(inout text_out, scalar);
+        put(inout text_out, "] = ChunkSeq::new[");
+        put(inout text_out, scalar);
+        put(inout text_out, "]();\n    for ");
+        put(inout text_out, ELEMENT_LOCAL);
+        put(inout text_out, " in ");
+        text_out.extend(in place.as_slice());
+        put(inout text_out, " {\n        ");
+        put_carrier_local(inout text_out, in ir, param.name);
+        put(inout text_out, ".push(");
+        let mut each: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout each, ELEMENT_LOCAL);
+        put_read_carrier(inout text_out, in ir, element, in each);
+        put(inout text_out, ");\n    }\n");
+    }
+}
+
 fn put_wrapper(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -3521,6 +3805,8 @@ fn put_wrapper(
             | Passing::PsCStr
             | Passing::PsCWStr
             | Passing::PsCStrArray
+            | Passing::PsResourcePointer
+            | Passing::PsResourceSlice
             | Passing::PsPinnedSlice
             | Passing::PsPinnedPointer => put(inout text_out, declared_mode(in ir, fun, j)),
             Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
@@ -3544,6 +3830,13 @@ fn put_wrapper(
             Passing::PsNullablePointer => {
                 put(inout text_out, "Option[");
                 put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                put(inout text_out, "]");
+            },
+            Passing::PsResourcePointer =>
+                put_resource_type(inout text_out, in ir, element_type(in ir, param.ty), in module),
+            Passing::PsResourceSlice => {
+                put(inout text_out, "Slice[");
+                put_resource_type(inout text_out, in ir, element_type(in ir, param.ty), in module);
                 put(inout text_out, "]");
             },
             Passing::PsStruct => put_name(
@@ -3593,6 +3886,7 @@ fn put_wrapper(
     put_c_string_lists(inout text_out, in ir, fun);
     put_pinned_checks(inout text_out, in ir, fun);
     put_lengths(inout text_out, in ir, fun);
+    put_resource_pointees(inout text_out, in ir, fun);
     put_carriers(inout text_out, in ir, fun, in module);
     put_mapping_locals(inout text_out, in ir, fun);
     if total {

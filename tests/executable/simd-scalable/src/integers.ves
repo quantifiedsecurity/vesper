@@ -1,0 +1,505 @@
+// The lane and mask operations of scalable vectors of `u32`, `u64` and `i64`
+// lanes, against scalar loops. Each strip stores every lane-wise result in its
+// own region of `n` elements of `out`, and folds the counts of its masks and the
+// reductions of the chunk into the answer.
+use self::kernel::{ABSENT};
+use self::operations::fold;
+
+// The regions of `out`: one for each lane-wise result.
+const RESULTS: u64 = 12;
+// Elements past the `n` a kernel works on: the last strip leaves them alone.
+const TAIL: u64 = 16;
+// What the inactive lanes of the last strip load, which the reductions see.
+const PASSTHRU: u64 = 5;
+// What `out` holds where no lane is stored.
+const SENTINEL: u64 = 0xeeeeeeee;
+// The operand of each kernel, on the far side of the sign bit for the unsigned
+// ones.
+const OPERAND_U32: u32 = 0x80000001;
+const OPERAND_U64: u64 = 0x8000000000000001;
+const OPERAND_I64: i64 = -5;
+const WORD_BITS: u64 = 32;
+const WIDE_BITS: u64 = 64;
+// Scatters an element's index into its value; one element in this many holds the
+// operand, so lanes compare equal.
+const SCATTER: u64 = 0x9e3779b97f4a7c15;
+const SCATTER_FOLD: u64 = 29;
+const OPERAND_EVERY: u64 = 5;
+
+// The answers of a check.
+pub const AGREE: u64 = 0;
+pub const RESULT_DIFFERS: u64 = 1;
+pub const STORE_DIFFERS: u64 = 2;
+
+fn flag(set: bool) -> u64 {
+    if set { 1 } else { 0 }
+}
+
+// The value of element `i`, or `operand` for some of them.
+fn value(seed: u64, i: u64, operand: u64) -> u64 {
+    let h = (seed +% i) *% SCATTER;
+    let mixed = h ^ wrapping_shr_u64(h, wrapping_u32(SCATTER_FOLD));
+    if mixed % OPERAND_EVERY == 0 {
+        operand
+    } else {
+        mixed
+    }
+}
+
+fn kernel_u32[P: IsaProfile](in data: Slice[u32], inout r#out: Slice[u32], n: u64) -> u64
+    eff [Isa[P]] {
+    let pattern = VVec::splat[P, u32](OPERAND_U32);
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let mask: VMask[P, u32] = P::active_mask[u32](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, wrapping_u32(PASSTHRU));
+        let below = chunk.simd_lt(pattern);
+        VVec::store_masked(inout r#out, at, mask, VVec::add(chunk, pattern));
+        VVec::store_masked(inout r#out, n +% at, mask, VVec::sub(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, VVec::mul(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, VVec::min(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 4) +% at, mask, VVec::max(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 5) +% at, mask, VVec::and(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 6) +% at, mask, VVec::or(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 7) +% at, mask, VVec::xor(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 8) +% at, mask, VVec::shl(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, VVec::shr(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 10) +% at, mask, VVec::not(chunk));
+        VVec::store_masked(inout r#out, (n *% 11) +% at, mask, VVec::select(below, chunk, pattern));
+        total = fold(total, VMask::and(chunk.simd_eq(pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::ne(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(below, mask).count_ones());
+        total = fold(total, VMask::and(VVec::le(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::gt(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::ge(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VMask::not(below), mask).count_ones());
+        total = fold(total, flag(VMask::any(VMask::and(chunk.simd_eq(pattern), mask))));
+        total = fold(total, flag(VMask::all(mask)));
+        total = fold(total, widen_u64(VVec::reduce_add(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_min(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_max(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_and(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_or(chunk)));
+        total = fold(total, widen_u64(VVec::reduce_xor(chunk)));
+        at = at +% P::lanes[u32](mask);
+    }
+    total
+}
+
+fn run_u32(sve: bool, in data: Slice[u32], inout r#out: Slice[u32], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_u32[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_u32[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+// The lane-wise results of `lane`, in the order of the kernel's regions.
+fn results_u32(lane: u32, shift: u32) -> [u32; 12] {
+    let operand = OPERAND_U32;
+    let low = if lane < operand { lane } else { operand };
+    [
+        lane +% operand,
+        lane -% operand,
+        lane *% operand,
+        low,
+        if lane < operand { operand } else { lane },
+        lane & operand,
+        lane | operand,
+        lane ^ operand,
+        wrapping_shl_u32(lane, shift),
+        wrapping_shr_u32(lane, shift),
+        ~lane,
+        low,
+    ]
+}
+
+// The `u32` kernel on `n` elements against a scalar loop over strips of `width`
+// lanes.
+pub fn check_u32(sve: bool, width: u64, seed: u64, n: u64) -> u64 {
+    let mut data = ChunkSeq::with_capacity[u32](n +% TAIL);
+    for i in 0..(n +% TAIL) {
+        data.push(wrapping_u32(value(seed, i, widen_u64(OPERAND_U32))));
+    }
+    let mut expected = ChunkSeq::with_capacity[u32](n *% RESULTS +% TAIL);
+    expected.resize(n *% RESULTS +% TAIL, wrapping_u32(SENTINEL));
+    let mut stored = ChunkSeq::with_capacity[u32](n *% RESULTS +% TAIL);
+    stored.resize(n *% RESULTS +% TAIL, wrapping_u32(SENTINEL));
+    let shift = wrapping_u32(n % WORD_BITS);
+    let mut want: u64 = 0;
+    let mut at: u64 = 0;
+    while at < n {
+        let active = if n -% at < width { n -% at } else { width };
+        let mut counts = [0; 6];
+        let mut sum: u32 = 0;
+        let mut least: u32 = ~0;
+        let mut most: u32 = 0;
+        let mut every: u32 = ~0;
+        let mut some: u32 = 0;
+        let mut parity: u32 = 0;
+        for i in 0..width {
+            let lane = if i < active {
+                data.try_get(at +% i).unwrap_or(0)
+            } else {
+                wrapping_u32(PASSTHRU)
+            };
+            sum = sum +% lane;
+            least = if lane < least { lane } else { least };
+            most = if lane > most { lane } else { most };
+            every = every & lane;
+            some = some | lane;
+            parity = parity ^ lane;
+            if i < active {
+                counts[0] = counts[0] +% flag(lane == OPERAND_U32);
+                counts[1] = counts[1] +% flag(lane != OPERAND_U32);
+                counts[2] = counts[2] +% flag(lane < OPERAND_U32);
+                counts[3] = counts[3] +% flag(lane <= OPERAND_U32);
+                counts[4] = counts[4] +% flag(lane > OPERAND_U32);
+                counts[5] = counts[5] +% flag(lane >= OPERAND_U32);
+                let lanes = results_u32(lane, shift);
+                for k in 0..RESULTS {
+                    expected.try_set(n *% k +% at +% i, lanes[k]);
+                }
+            }
+        }
+        for k in 0..6 {
+            want = fold(want, counts[k]);
+        }
+        want = fold(want, active -% counts[2]);
+        want = fold(want, flag(counts[0] != 0));
+        want = fold(want, flag(active == width));
+        want = fold(want, widen_u64(sum));
+        want = fold(want, widen_u64(least));
+        want = fold(want, widen_u64(most));
+        want = fold(want, widen_u64(every));
+        want = fold(want, widen_u64(some));
+        want = fold(want, widen_u64(parity));
+        at = at +% active;
+    }
+    if run_u32(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..expected.len() {
+        if stored.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(1) {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+fn kernel_u64[P: IsaProfile](in data: Slice[u64], inout r#out: Slice[u64], n: u64) -> u64
+    eff [Isa[P]] {
+    let pattern = VVec::splat[P, u64](OPERAND_U64);
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let mask: VMask[P, u64] = P::active_mask[u64](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, PASSTHRU);
+        let below = chunk.simd_lt(pattern);
+        VVec::store_masked(inout r#out, at, mask, VVec::add(chunk, pattern));
+        VVec::store_masked(inout r#out, n +% at, mask, VVec::sub(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, VVec::mul(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, VVec::min(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 4) +% at, mask, VVec::max(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 5) +% at, mask, VVec::and(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 6) +% at, mask, VVec::or(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 7) +% at, mask, VVec::xor(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 8) +% at, mask, VVec::shl(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, VVec::shr(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 10) +% at, mask, VVec::not(chunk));
+        VVec::store_masked(inout r#out, (n *% 11) +% at, mask, VVec::select(below, chunk, pattern));
+        total = fold(total, VMask::and(chunk.simd_eq(pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::ne(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(below, mask).count_ones());
+        total = fold(total, VMask::and(VVec::le(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::gt(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::ge(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VMask::not(below), mask).count_ones());
+        total = fold(total, flag(VMask::any(VMask::and(chunk.simd_eq(pattern), mask))));
+        total = fold(total, flag(VMask::all(mask)));
+        total = fold(total, VVec::reduce_add(chunk));
+        total = fold(total, VVec::reduce_min(chunk));
+        total = fold(total, VVec::reduce_max(chunk));
+        total = fold(total, VVec::reduce_and(chunk));
+        total = fold(total, VVec::reduce_or(chunk));
+        total = fold(total, VVec::reduce_xor(chunk));
+        at = at +% P::lanes[u64](mask);
+    }
+    total
+}
+
+fn run_u64(sve: bool, in data: Slice[u64], inout r#out: Slice[u64], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_u64[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_u64[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+fn results_u64(lane: u64, shift: u32) -> [u64; 12] {
+    let operand = OPERAND_U64;
+    let low = if lane < operand { lane } else { operand };
+    [
+        lane +% operand,
+        lane -% operand,
+        lane *% operand,
+        low,
+        if lane < operand { operand } else { lane },
+        lane & operand,
+        lane | operand,
+        lane ^ operand,
+        wrapping_shl_u64(lane, shift),
+        wrapping_shr_u64(lane, shift),
+        ~lane,
+        low,
+    ]
+}
+
+// The `u64` kernel, as `check_u32`.
+pub fn check_u64(sve: bool, width: u64, seed: u64, n: u64) -> u64 {
+    let mut data = ChunkSeq::with_capacity[u64](n +% TAIL);
+    for i in 0..(n +% TAIL) {
+        data.push(value(seed, i, OPERAND_U64));
+    }
+    let mut expected = ChunkSeq::with_capacity[u64](n *% RESULTS +% TAIL);
+    expected.resize(n *% RESULTS +% TAIL, SENTINEL);
+    let mut stored = ChunkSeq::with_capacity[u64](n *% RESULTS +% TAIL);
+    stored.resize(n *% RESULTS +% TAIL, SENTINEL);
+    let shift = wrapping_u32(n % WIDE_BITS);
+    let mut want: u64 = 0;
+    let mut at: u64 = 0;
+    while at < n {
+        let active = if n -% at < width { n -% at } else { width };
+        let mut counts = [0; 6];
+        let mut sum: u64 = 0;
+        let mut least: u64 = ~0;
+        let mut most: u64 = 0;
+        let mut every: u64 = ~0;
+        let mut some: u64 = 0;
+        let mut parity: u64 = 0;
+        for i in 0..width {
+            let lane = if i < active {
+                data.try_get(at +% i).unwrap_or(0)
+            } else {
+                PASSTHRU
+            };
+            sum = sum +% lane;
+            least = if lane < least { lane } else { least };
+            most = if lane > most { lane } else { most };
+            every = every & lane;
+            some = some | lane;
+            parity = parity ^ lane;
+            if i < active {
+                counts[0] = counts[0] +% flag(lane == OPERAND_U64);
+                counts[1] = counts[1] +% flag(lane != OPERAND_U64);
+                counts[2] = counts[2] +% flag(lane < OPERAND_U64);
+                counts[3] = counts[3] +% flag(lane <= OPERAND_U64);
+                counts[4] = counts[4] +% flag(lane > OPERAND_U64);
+                counts[5] = counts[5] +% flag(lane >= OPERAND_U64);
+                let lanes = results_u64(lane, shift);
+                for k in 0..RESULTS {
+                    expected.try_set(n *% k +% at +% i, lanes[k]);
+                }
+            }
+        }
+        for k in 0..6 {
+            want = fold(want, counts[k]);
+        }
+        want = fold(want, active -% counts[2]);
+        want = fold(want, flag(counts[0] != 0));
+        want = fold(want, flag(active == width));
+        want = fold(want, sum);
+        want = fold(want, least);
+        want = fold(want, most);
+        want = fold(want, every);
+        want = fold(want, some);
+        want = fold(want, parity);
+        at = at +% active;
+    }
+    if run_u64(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..expected.len() {
+        if stored.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(1) {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+fn kernel_i64[P: IsaProfile](in data: Slice[i64], inout r#out: Slice[i64], n: u64) -> u64
+    eff [Isa[P]] {
+    let pattern = VVec::splat[P, i64](OPERAND_I64);
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let mask: VMask[P, i64] = P::active_mask[i64](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, wrapping_i64(PASSTHRU));
+        let below = chunk.simd_lt(pattern);
+        VVec::store_masked(inout r#out, at, mask, VVec::add(chunk, pattern));
+        VVec::store_masked(inout r#out, n +% at, mask, VVec::sub(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, VVec::mul(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, VVec::min(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 4) +% at, mask, VVec::max(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 5) +% at, mask, VVec::and(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 6) +% at, mask, VVec::or(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 7) +% at, mask, VVec::xor(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 8) +% at, mask, VVec::shl(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, VVec::shr(chunk, n));
+        VVec::store_masked(inout r#out, (n *% 10) +% at, mask, VVec::not(chunk));
+        VVec::store_masked(inout r#out, (n *% 11) +% at, mask, VVec::select(below, chunk, pattern));
+        total = fold(total, VMask::and(chunk.simd_eq(pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::ne(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(below, mask).count_ones());
+        total = fold(total, VMask::and(VVec::le(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::gt(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VVec::ge(chunk, pattern), mask).count_ones());
+        total = fold(total, VMask::and(VMask::not(below), mask).count_ones());
+        total = fold(total, flag(VMask::any(VMask::and(chunk.simd_eq(pattern), mask))));
+        total = fold(total, flag(VMask::all(mask)));
+        total = fold(total, wrapping_u64(VVec::reduce_add(chunk)));
+        total = fold(total, wrapping_u64(VVec::reduce_min(chunk)));
+        total = fold(total, wrapping_u64(VVec::reduce_max(chunk)));
+        total = fold(total, wrapping_u64(VVec::reduce_and(chunk)));
+        total = fold(total, wrapping_u64(VVec::reduce_or(chunk)));
+        total = fold(total, wrapping_u64(VVec::reduce_xor(chunk)));
+        at = at +% P::lanes[i64](mask);
+    }
+    total
+}
+
+fn run_i64(sve: bool, in data: Slice[i64], inout r#out: Slice[i64], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_i64[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_i64[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+fn results_i64(lane: i64, shift: u32) -> [i64; 12] {
+    let operand = OPERAND_I64;
+    let bits = wrapping_u64(lane);
+    let other = wrapping_u64(operand);
+    let low = if lane < operand { lane } else { operand };
+    // An arithmetic shift keeps the sign.
+    let shifted = if lane < 0 {
+        ~wrapping_shr_u64(~bits, shift)
+    } else {
+        wrapping_shr_u64(bits, shift)
+    };
+    [
+        wrapping_i64(bits +% other),
+        wrapping_i64(bits -% other),
+        wrapping_i64(bits *% other),
+        low,
+        if lane < operand { operand } else { lane },
+        wrapping_i64(bits & other),
+        wrapping_i64(bits | other),
+        wrapping_i64(bits ^ other),
+        wrapping_i64(wrapping_shl_u64(bits, shift)),
+        wrapping_i64(shifted),
+        wrapping_i64(~bits),
+        low,
+    ]
+}
+
+// The `i64` kernel, as `check_u32`.
+pub fn check_i64(sve: bool, width: u64, seed: u64, n: u64) -> u64 {
+    let mut data = ChunkSeq::with_capacity[i64](n +% TAIL);
+    for i in 0..(n +% TAIL) {
+        data.push(wrapping_i64(value(seed, i, wrapping_u64(OPERAND_I64))));
+    }
+    let mut expected = ChunkSeq::with_capacity[i64](n *% RESULTS +% TAIL);
+    expected.resize(n *% RESULTS +% TAIL, wrapping_i64(SENTINEL));
+    let mut stored = ChunkSeq::with_capacity[i64](n *% RESULTS +% TAIL);
+    stored.resize(n *% RESULTS +% TAIL, wrapping_i64(SENTINEL));
+    let shift = wrapping_u32(n % WIDE_BITS);
+    let mut want: u64 = 0;
+    let mut at: u64 = 0;
+    while at < n {
+        let active = if n -% at < width { n -% at } else { width };
+        let mut counts = [0; 6];
+        let mut sum: u64 = 0;
+        let mut least: i64 = 9223372036854775807;
+        let mut most: i64 = -9223372036854775807 - 1;
+        let mut every: u64 = ~0;
+        let mut some: u64 = 0;
+        let mut parity: u64 = 0;
+        for i in 0..width {
+            let lane = if i < active {
+                data.try_get(at +% i).unwrap_or(0)
+            } else {
+                wrapping_i64(PASSTHRU)
+            };
+            let bits = wrapping_u64(lane);
+            sum = sum +% bits;
+            least = if lane < least { lane } else { least };
+            most = if lane > most { lane } else { most };
+            every = every & bits;
+            some = some | bits;
+            parity = parity ^ bits;
+            if i < active {
+                counts[0] = counts[0] +% flag(lane == OPERAND_I64);
+                counts[1] = counts[1] +% flag(lane != OPERAND_I64);
+                counts[2] = counts[2] +% flag(lane < OPERAND_I64);
+                counts[3] = counts[3] +% flag(lane <= OPERAND_I64);
+                counts[4] = counts[4] +% flag(lane > OPERAND_I64);
+                counts[5] = counts[5] +% flag(lane >= OPERAND_I64);
+                let lanes = results_i64(lane, shift);
+                for k in 0..RESULTS {
+                    expected.try_set(n *% k +% at +% i, lanes[k]);
+                }
+            }
+        }
+        for k in 0..6 {
+            want = fold(want, counts[k]);
+        }
+        want = fold(want, active -% counts[2]);
+        want = fold(want, flag(counts[0] != 0));
+        want = fold(want, flag(active == width));
+        want = fold(want, sum);
+        want = fold(want, wrapping_u64(least));
+        want = fold(want, wrapping_u64(most));
+        want = fold(want, every);
+        want = fold(want, some);
+        want = fold(want, parity);
+        at = at +% active;
+    }
+    if run_i64(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..expected.len() {
+        if stored.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(1) {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}

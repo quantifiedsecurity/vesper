@@ -1,0 +1,322 @@
+// A loopback registry: a forked child that serves the signed tree in data/,
+// with one file replaced according to its mode, until it is killed.
+use @vesper-std/fs::sys::os_close;
+use @vesper/loom-fetch::{recv_some, resolve, send_all};
+
+const LISTEN_BACKLOG: i32 = 16;
+const SOCKADDR_BYTES: u64 = 16;
+// The port is bytes 2 and 3 of the address, most significant first.
+const PORT_HIGH_SHIFT: u64 = 16;
+const PORT_LOW_SHIFT: u64 = 24;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+const REQUEST_BUFFER: u64 = 4096;
+const IO_MS: u64 = 5000;
+// A server nothing has stopped ends after this long.
+const SERVER_SECONDS: u32 = 120;
+const BYTE_SPACE: u8 = 32;
+const BYTE_RETURN: u8 = 13;
+const BYTE_NEWLINE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LOWER_A: u8 = 97;
+const HEX_LETTER_BASE: u8 = 10;
+const HEX_BITS: u8 = 4;
+const DECIMAL: u64 = 10;
+
+// What the server serves instead of the published tree.
+pub const PUBLISHED: u64 = 0;
+pub const ALTERED_RECORD: u64 = 1;
+pub const UNLOGGED_RECORD: u64 = 2;
+pub const UNVOUCHED_RECORD: u64 = 3;
+pub const UNWITNESSED_LOG: u64 = 4;
+pub const FORKED_LOG: u64 = 5;
+pub const GROWN_LOG: u64 = 6;
+// The source archive of @acme/fmt 1.1.0 is another package's, or not there.
+pub const WRONG_ARCHIVE: u64 = 7;
+pub const MISSING_ARCHIVE: u64 = 8;
+
+const INDEX_FMT: Str = "/index/@acme/fmt/records.ndjson";
+const INDEX_STR: Str = "/index/@acme/str/records.ndjson";
+const CHECKPOINT: Str = "/tlog/checkpoint";
+const TILE_SIX: Str = "/tlog/tile/0/000.p/6";
+const TILE_SEVEN: Str = "/tlog/tile/0/000.p/7";
+const ROOT: Str = "/tuf/1.root.json";
+const TIMESTAMP: Str = "/tuf/timestamp.json";
+const SNAPSHOT: Str = "/tuf/1.snapshot.json";
+const TARGETS: Str = "/tuf/1.targets.json";
+// The role name `@scope/name` is percent-encoded in the file name, and the
+// file name again in the request.
+// A role the search enters before a package's own, and that lists nothing.
+const ROLE_MIRROR: Str = "/tuf/1.mirror.json";
+const ROLE_FMT: Str = "/tuf/1.%2540acme%252Ffmt.json";
+const ROLE_STR: Str = "/tuf/1.%2540acme%252Fstr.json";
+const KEYS: Str = "/tuf/targets/4b914a024d63e7cc7a2d56e7fd74f368be48b605d08975c1d92452e954688fec.registry-keys.json";
+const VERSIONS_FMT: Str = "/tuf/targets/051a2760150a33fa5396f70cfe11d0cfece7f44c3b6bba8eda5d43481fbbc962.@acme/fmt/versions.json";
+const VERSIONS_STR: Str = "/tuf/targets/e4ab0e1147ae6a797c62c3b951ddfd13d370e02c15aac2beb503eb015d7a36eb.@acme/str/versions.json";
+const SOURCE_FMT: Str = "/cas/b3v1/source/2b/2b35bf440f819cbbe13328c2b2a2e16b2214396a7cd6565482c4a13d4a46ece5";
+const SOURCE_FMT_YANKED: Str = "/cas/b3v1/source/61/61032d7cf24315b95309e914c215c29641863e2cd7c10d35afd9fe476ffebd1c";
+const SOURCE_STR: Str = "/cas/b3v1/source/91/916c3dbba691086c245643272e493480b17736d6d4d0ef3a7ace0c8be781e807";
+
+// The listening socket every server of a run shares, so that the registry keeps
+// its address while what it serves changes.
+pub copy struct Listener {
+    fd: i32,
+    pub port: u64,
+}
+
+fn bytes_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+pub fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout text, value / DECIMAL);
+    }
+    text.push(DIGIT_0 +% wrapping_u8(value % DECIMAL));
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= DIGIT_0 && c <= DIGIT_9 {
+        c -% DIGIT_0
+    } else {
+        c -% LOWER_A +% HEX_LETTER_BASE
+    }
+}
+
+// A tile or an archive is binary, so data/ holds it in hexadecimal.
+fn unhex(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..(text.len() / 2) {
+        let high = nibble(text.try_get(i *% 2).unwrap_or(0));
+        let low = nibble(text.try_get(i *% 2 +% 1).unwrap_or(0));
+        r#out.push((high << HEX_BITS) | low);
+    }
+    r#out
+}
+
+fn is(in path: Slice[u8], in want: Str) -> bool {
+    let bytes = want.as_bytes();
+    if path.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) != bytes.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn checkpoint_of(mode: u64) -> ChunkSeq[u8] {
+    if mode == UNWITNESSED_LOG {
+        bytes_of(in include_str("data/checkpoint-unwitnessed"))
+    } else if mode == FORKED_LOG {
+        bytes_of(in include_str("data/checkpoint-forked"))
+    } else if mode == GROWN_LOG || mode == UNVOUCHED_RECORD {
+        bytes_of(in include_str("data/checkpoint-grown"))
+    } else {
+        bytes_of(in include_str("data/checkpoint"))
+    }
+}
+
+fn str_index(mode: u64) -> ChunkSeq[u8] {
+    if mode == ALTERED_RECORD {
+        bytes_of(in include_str("data/index-str-altered.ndjson"))
+    } else if mode == UNLOGGED_RECORD {
+        bytes_of(in include_str("data/index-str-unlogged.ndjson"))
+    } else if mode == UNVOUCHED_RECORD {
+        bytes_of(in include_str("data/index-str-unvouched.ndjson"))
+    } else {
+        bytes_of(in include_str("data/index-str.ndjson"))
+    }
+}
+
+fn fmt_source(mode: u64) -> ChunkSeq[u8] {
+    if mode == MISSING_ARCHIVE {
+        ChunkSeq::new[u8]()
+    } else if mode == WRONG_ARCHIVE {
+        unhex(in include_str("data/str-1.0.0.vpkg.hex").as_bytes())
+    } else {
+        unhex(in include_str("data/fmt-1.1.0.vpkg.hex").as_bytes())
+    }
+}
+
+// The file at `path`, empty when there is none.
+fn file(in path: Slice[u8], mode: u64) -> ChunkSeq[u8] {
+    if is(in path, in INDEX_FMT) {
+        bytes_of(in include_str("data/index-fmt.ndjson"))
+    } else if is(in path, in INDEX_STR) {
+        str_index(mode)
+    } else if is(in path, in CHECKPOINT) {
+        checkpoint_of(mode)
+    } else if is(in path, in TILE_SIX) {
+        unhex(in include_str("data/tile-6.hex").as_bytes())
+    } else if is(in path, in TILE_SEVEN) {
+        unhex(in include_str("data/tile-7.hex").as_bytes())
+    } else if is(in path, in ROOT) {
+        bytes_of(in include_str("data/root.json"))
+    } else if is(in path, in TIMESTAMP) {
+        bytes_of(in include_str("data/timestamp.json"))
+    } else if is(in path, in SNAPSHOT) {
+        bytes_of(in include_str("data/snapshot.json"))
+    } else if is(in path, in TARGETS) {
+        bytes_of(in include_str("data/targets.json"))
+    } else if is(in path, in ROLE_MIRROR) {
+        bytes_of(in include_str("data/role-mirror.json"))
+    } else if is(in path, in ROLE_FMT) {
+        bytes_of(in include_str("data/role-fmt.json"))
+    } else if is(in path, in ROLE_STR) {
+        bytes_of(in include_str("data/role-str.json"))
+    } else if is(in path, in KEYS) {
+        bytes_of(in include_str("data/keys.json"))
+    } else if is(in path, in VERSIONS_FMT) {
+        bytes_of(in include_str("data/versions-fmt.json"))
+    } else if is(in path, in VERSIONS_STR) {
+        bytes_of(in include_str("data/versions-str.json"))
+    } else if is(in path, in SOURCE_FMT) {
+        fmt_source(mode)
+    } else if is(in path, in SOURCE_FMT_YANKED) {
+        unhex(in include_str("data/fmt-1.2.0.vpkg.hex").as_bytes())
+    } else if is(in path, in SOURCE_STR) {
+        unhex(in include_str("data/str-1.0.0.vpkg.hex").as_bytes())
+    } else {
+        ChunkSeq::new[u8]()
+    }
+}
+
+// The bytes between the first two spaces of the request line.
+fn request_path(in request: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    let mut spaces: u64 = 0;
+    for i in 0..request.len() {
+        let b = request.try_get(i).unwrap_or(0);
+        if b == BYTE_SPACE {
+            spaces = spaces +% 1;
+            if spaces == 2 {
+                break;
+            }
+            continue;
+        }
+        if spaces == 1 {
+            path.push(b);
+        }
+    }
+    path
+}
+
+fn ends_request(in data: Slice[u8]) -> bool {
+    let n = data.len();
+    n >= 4
+        && data.try_get(n -% 4) == Option::Some(BYTE_RETURN)
+        && data.try_get(n -% 3) == Option::Some(BYTE_NEWLINE)
+        && data.try_get(n -% 2) == Option::Some(BYTE_RETURN)
+        && data.try_get(n -% 1) == Option::Some(BYTE_NEWLINE)
+}
+
+fn answer(in body: Slice[u8]) -> ChunkSeq[u8] {
+    if body.is_empty() {
+        return bytes_of(
+            in "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    }
+    let mut reply = bytes_of(in "HTTP/1.1 200 OK\r\nContent-Length: ");
+    push_decimal(inout reply, body.len());
+    reply.extend(in "\r\nConnection: close\r\n\r\n".as_bytes());
+    reply.extend(in body);
+    reply
+}
+
+fn serve_one(listener: i32, mode: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let (fd, _) = HostTest::accept(listener, 0, 0);
+    if fd < 0 {
+        return;
+    }
+    let endpoint = bytes_of(in "loopback");
+    let mut request = ChunkSeq::new[u8]();
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(REQUEST_BUFFER, 0);
+    loop {
+        if ends_request(in request.as_slice()) {
+            break;
+        }
+        let got = match recv_some(fd, inout buf, IO_MS, in endpoint.as_slice()) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if got == 0 {
+            break;
+        }
+        request.extend(in buf[0..got]);
+    }
+    let path = request_path(in request.as_slice());
+    let body = file(in path.as_slice(), mode);
+    let reply = answer(in body.as_slice());
+    let _ = send_all(fd, in reply.as_slice(), IO_MS, in endpoint.as_slice());
+    let _ = HostTest::shutdown(fd, 1);
+    // Read the peer's end first: closing under unread bytes resets the stream.
+    loop {
+        let rest = match recv_some(fd, inout buf, IO_MS, in endpoint.as_slice()) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if rest == 0 {
+            break;
+        }
+    }
+    os_close(fd);
+}
+
+// Listens on a free loopback port.
+pub fn listen_loopback() -> Option[Listener] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let host = bytes_of(in "127.0.0.1");
+    let resolved = match resolve(in host.as_slice(), 0) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return Option::None,
+    };
+    let (fd, _) = HostTest::socket(HostTest::AF_INET, HostTest::SOCK_STREAM, 0);
+    if fd < 0 {
+        return Option::None;
+    }
+    let (bound, _) = HostTest::bind(
+        fd,
+        in resolved.address.as_slice(),
+        wrapping_u32(resolved.address.len()),
+    );
+    let (listening, _) = HostTest::listen(fd, LISTEN_BACKLOG);
+    let mut named = SockAddr { w0: 0, w1: 0 };
+    let mut size: u32 = wrapping_u32(SOCKADDR_BYTES);
+    let (named_ok, _) = HostTest::getsockname(fd, inout named, inout size);
+    if bound != 0 || listening != 0 || named_ok != 0 {
+        os_close(fd);
+        return Option::None;
+    }
+    let high = (named.w0 >> PORT_HIGH_SHIFT) & BYTE_MASK;
+    let low = (named.w0 >> PORT_LOW_SHIFT) & BYTE_MASK;
+    Option::Some(Listener { fd, port: (high << BYTE_BITS) | low })
+}
+
+// Forks a child that serves the tree under `mode`; answers its process id, or
+// a negative number.
+pub fn start_server(listener: Listener, mode: u64) -> i32
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let (pid, _) = HostTest::fork();
+    if pid == 0 {
+        let _ = HostTest::alarm(SERVER_SECONDS);
+        loop {
+            serve_one(listener.fd, mode);
+        }
+    }
+    pid
+}
+
+pub fn stop_server(pid: i32) eff [Ffi[HostTest]] {
+    if pid <= 0 {
+        return;
+    }
+    let _ = HostTest::kill(pid, HostTest::SIGKILL);
+    let mut status: i32 = 0;
+    let _ = HostTest::waitpid(pid, inout status, 0);
+}

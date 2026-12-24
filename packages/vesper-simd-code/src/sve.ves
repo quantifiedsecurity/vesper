@@ -1,0 +1,364 @@
+// The AArch64 SVE functions, as instruction words (`.arch armv8-a+sve`). `v1`,
+// `s1` and `d1` are the low part of `z1`.
+
+use self::lanes::{
+    BYTE_LANE_BYTES,
+    Lane,
+    OP_ABS,
+    OP_ADD,
+    OP_AND,
+    OP_COMPARE_EQ,
+    OP_COMPARE_LE,
+    OP_COMPARE_LT,
+    OP_DIV,
+    OP_LOAD_MASKED,
+    OP_MAX,
+    OP_MIN,
+    OP_MUL,
+    OP_MUL_ADD,
+    OP_NEG,
+    OP_OR,
+    OP_REDUCE_ADD,
+    OP_REDUCE_AND,
+    OP_REDUCE_MAX,
+    OP_REDUCE_MIN,
+    OP_REDUCE_OR,
+    OP_REDUCE_XOR,
+    OP_SATURATING_ADD,
+    OP_SATURATING_SUB,
+    OP_SELECT,
+    OP_SHL,
+    OP_SHR,
+    OP_SPLAT,
+    OP_SQRT,
+    OP_STORE_MASKED,
+    OP_SUB,
+    OP_XOR,
+    WORD_LANE_BYTES,
+    lane_has,
+};
+
+// The element size field of an instruction, and where it lies.
+const SIZE_B: u32 = 0;
+const SIZE_S: u32 = 2;
+const SIZE_D: u32 = 3;
+const SIZE_SHIFT: u32 = 22;
+// The register fields.
+const RN_SHIFT: u32 = 5;
+const PG_SHIFT: u32 = 10;
+const RM_SHIFT: u32 = 16;
+
+// `ld1b`, `ld1w` and `ld1d` of `{zt}` from `[xn]` under `pg/z`, and the stores.
+const LD1B: u32 = 0xa400a000;
+const LD1W: u32 = 0xa540a000;
+const LD1D: u32 = 0xa5e0a000;
+const ST1B: u32 = 0xe400e000;
+const ST1W: u32 = 0xe540e000;
+const ST1D: u32 = 0xe5e0e000;
+// `whilelo p0.b, xzr, x0`, `mov z0.b, w0`, `sel z0.b, p0, z0.b, z1.b` and
+// `str p0, [x0]`; `whilelo` and `mov` take the size field.
+const WHILELO: u32 = 0x25201fe0;
+const DUP: u32 = 0x05203800;
+const SEL_Z1: u32 = 0x0521c000;
+const STR_P0: u32 = 0xe5800000;
+const LDR_P0_X1: u32 = 0x85800020; // ldr p0, [x1]
+const AND_P0_P1: u32 = 0x25014400; // and p0.b, p1/z, p0.b, p1.b
+const RET: u32 = 0xd65f03c0;
+
+// The lane of `v1` into the result register.
+const UMOV_B: u32 = 0x0e013c20; // umov w0, v1.b[0]
+const FMOV_S: u32 = 0x1e260020; // fmov w0, s1
+const FMOV_D: u32 = 0x9e660020; // fmov x0, d1
+// `-0.0` into `s1` or `d1`, what an ordered float sum starts from.
+const NEGATIVE_ZERO_W9: u32 = 0x52b00009; // movz w9, #0x8000, lsl #16
+const NEGATIVE_ZERO_X9: u32 = 0xd2f00009; // movz x9, #0x8000, lsl #48
+const FMOV_S1_W9: u32 = 0x1e270121; // fmov s1, w9
+const FMOV_D1_X9: u32 = 0x9e670121; // fmov d1, x9
+
+// The operations on `z0` and `z1` (`z2` for `fmla`) under `p1`, at size `b`:
+// the size field is set for the lane, but not for the bitwise ones.
+const ADD: u32 = 0x04210000;
+const SUB: u32 = 0x04210400;
+const MUL: u32 = 0x04100420;
+const SMIN: u32 = 0x040a0420;
+const SMAX: u32 = 0x04080420;
+const UMIN: u32 = 0x040b0420;
+const UMAX: u32 = 0x04090420;
+const UQADD: u32 = 0x04211400;
+const UQSUB: u32 = 0x04211c00;
+const LSL: u32 = 0x04138420;
+const LSR: u32 = 0x04118420;
+const ASR: u32 = 0x04108420;
+const AND: u32 = 0x04213000;
+const ORR: u32 = 0x04613000;
+const EOR: u32 = 0x04a13000;
+const FADD: u32 = 0x65010000;
+const FSUB: u32 = 0x65010400;
+const FMUL: u32 = 0x65010800;
+const FDIV: u32 = 0x650d8420;
+const FMIN: u32 = 0x65078420;
+const FMAX: u32 = 0x65068420;
+const FSQRT: u32 = 0x650da400;
+const FABS: u32 = 0x041ca400;
+const FNEG: u32 = 0x041da400;
+const FMLA: u32 = 0x65210402;
+// `p0` from `z0` and `z1`: `cmpeq`, `cmphi` and `cmpgt` of `z1` over `z0`, and
+// the float ones.
+const CMPEQ: u32 = 0x2401a400;
+const CMPHI: u32 = 0x24000430;
+const CMPGT: u32 = 0x24008430;
+const FCMEQ: u32 = 0x65016400;
+const FCMGT: u32 = 0x65004430;
+const FCMGE: u32 = 0x65004420;
+// The reductions of `z0` into `v1`.
+const UADDV: u32 = 0x04012401;
+const EORV: u32 = 0x04192401;
+const ANDV: u32 = 0x041a2401;
+const ORV: u32 = 0x04182401;
+const UMINV: u32 = 0x040b2401;
+const UMAXV: u32 = 0x04092401;
+const SMINV: u32 = 0x040a2401;
+const SMAXV: u32 = 0x04082401;
+const FADDA: u32 = 0x65182401;
+const FMINV: u32 = 0x65072401;
+const FMAXV: u32 = 0x65062401;
+
+fn size(lane: Lane) -> u32 {
+    if lane.bytes == BYTE_LANE_BYTES {
+        SIZE_B
+    } else if lane.bytes == WORD_LANE_BYTES {
+        SIZE_S
+    } else {
+        SIZE_D
+    }
+}
+
+fn sized(lane: Lane, base: u32) -> u32 {
+    base | wrapping_shl_u32(size(lane), SIZE_SHIFT)
+}
+
+fn memory(base: u32, zt: u32, pg: u32, rn: u32) -> u32 {
+    base | wrapping_shl_u32(pg, PG_SHIFT) | wrapping_shl_u32(rn, RN_SHIFT) | zt
+}
+
+fn load(lane: Lane, zt: u32, pg: u32, rn: u32) -> u32 {
+    let base = if lane.bytes == BYTE_LANE_BYTES {
+        LD1B
+    } else if lane.bytes == WORD_LANE_BYTES {
+        LD1W
+    } else {
+        LD1D
+    };
+    memory(base, zt, pg, rn)
+}
+
+fn store(lane: Lane, zt: u32, pg: u32, rn: u32) -> u32 {
+    let base = if lane.bytes == BYTE_LANE_BYTES {
+        ST1B
+    } else if lane.bytes == WORD_LANE_BYTES {
+        ST1W
+    } else {
+        ST1D
+    };
+    memory(base, zt, pg, rn)
+}
+
+// `whilelo p<pd>.T, xzr, x<rm>`.
+fn whilelo(lane: Lane, pd: u32, rm: u32) -> u32 {
+    sized(lane, WHILELO) | wrapping_shl_u32(rm, RM_SHIFT) | pd
+}
+
+// `mov z<zd>.T, w<rn>`.
+fn dup(lane: Lane, zd: u32, rn: u32) -> u32 {
+    sized(lane, DUP) | wrapping_shl_u32(rn, RN_SHIFT) | zd
+}
+
+// The operation of a pair, unary or `mul_add` function.
+fn operation(lane: Lane, op: u32) -> u32 {
+    if op == OP_AND {
+        AND
+    } else if op == OP_OR {
+        ORR
+    } else if op == OP_XOR {
+        EOR
+    } else if lane.float {
+        sized(lane, float_operation(op))
+    } else {
+        sized(lane, integer_operation(lane.signed, op))
+    }
+}
+
+fn float_operation(op: u32) -> u32 {
+    if op == OP_ADD {
+        FADD
+    } else if op == OP_SUB {
+        FSUB
+    } else if op == OP_MUL {
+        FMUL
+    } else if op == OP_DIV {
+        FDIV
+    } else if op == OP_MIN {
+        FMIN
+    } else if op == OP_MAX {
+        FMAX
+    } else if op == OP_SQRT {
+        FSQRT
+    } else if op == OP_ABS {
+        FABS
+    } else if op == OP_NEG {
+        FNEG
+    } else {
+        FMLA
+    }
+}
+
+fn integer_operation(signed: bool, op: u32) -> u32 {
+    if op == OP_ADD {
+        ADD
+    } else if op == OP_SUB {
+        SUB
+    } else if op == OP_MUL {
+        MUL
+    } else if op == OP_MIN {
+        if signed { SMIN } else { UMIN }
+    } else if op == OP_MAX {
+        if signed { SMAX } else { UMAX }
+    } else if op == OP_SATURATING_ADD {
+        UQADD
+    } else if op == OP_SATURATING_SUB {
+        UQSUB
+    } else if op == OP_SHL {
+        LSL
+    } else if signed {
+        ASR
+    } else {
+        LSR
+    }
+}
+
+fn comparison(lane: Lane, op: u32) -> u32 {
+    let base = if op == OP_COMPARE_EQ {
+        if lane.float { FCMEQ } else { CMPEQ }
+    } else if op == OP_COMPARE_LT {
+        if lane.float {
+            FCMGT
+        } else if lane.signed {
+            CMPGT
+        } else {
+            CMPHI
+        }
+    } else {
+        FCMGE
+    };
+    sized(lane, base)
+}
+
+fn reduction(lane: Lane, op: u32) -> u32 {
+    let base = if op == OP_REDUCE_ADD {
+        if lane.float { FADDA } else { UADDV }
+    } else if op == OP_REDUCE_XOR {
+        EORV
+    } else if op == OP_REDUCE_AND {
+        ANDV
+    } else if op == OP_REDUCE_OR {
+        ORV
+    } else if lane.float {
+        if op == OP_REDUCE_MIN { FMINV } else { FMAXV }
+    } else if lane.signed {
+        if op == OP_REDUCE_MIN { SMINV } else { SMAXV }
+    } else if op == OP_REDUCE_MIN {
+        UMINV
+    } else {
+        UMAXV
+    };
+    sized(lane, base)
+}
+
+fn reduce(lane: Lane, op: u32, inout code: ChunkSeq[u32]) {
+    code.push(whilelo(lane, 1, 0));
+    code.push(load(lane, 0, 1, 1));
+    let word = lane.bytes == WORD_LANE_BYTES;
+    if lane.float && op == OP_REDUCE_ADD {
+        code.push(
+            if word {
+                NEGATIVE_ZERO_W9
+            } else {
+                NEGATIVE_ZERO_X9
+            }
+        );
+        code.push(if word { FMOV_S1_W9 } else { FMOV_D1_X9 });
+    }
+    code.push(reduction(lane, op));
+    code.push(
+        if lane.bytes == BYTE_LANE_BYTES {
+            UMOV_B
+        } else if word {
+            FMOV_S
+        } else {
+            FMOV_D
+        }
+    );
+}
+
+// The function of `op` on lanes of `lane`, or `None` when they have no such
+// operation.
+pub fn sve_function(lane: Lane, op: u32) -> Option[ChunkSeq[u32]] {
+    if !lane_has(lane, op) {
+        return Option::None;
+    }
+    let mut code = ChunkSeq::new[u32]();
+    if op == OP_SPLAT {
+        code.push(whilelo(lane, 0, 1));
+        code.push(dup(lane, 0, 0));
+        code.push(store(lane, 0, 0, 2));
+    } else if op == OP_LOAD_MASKED {
+        code.push(LDR_P0_X1);
+        code.push(whilelo(lane, 1, 3));
+        code.push(AND_P0_P1);
+        code.push(dup(lane, 1, 2));
+        code.push(load(lane, 0, 0, 0));
+        code.push(sized(lane, SEL_Z1));
+        code.push(store(lane, 0, 1, 4));
+    } else if op == OP_STORE_MASKED {
+        code.push(LDR_P0_X1);
+        code.push(whilelo(lane, 1, 2));
+        code.push(AND_P0_P1);
+        code.push(load(lane, 0, 1, 3));
+        code.push(store(lane, 0, 0, 0));
+    } else if op == OP_COMPARE_EQ || op == OP_COMPARE_LT || op == OP_COMPARE_LE {
+        code.push(whilelo(lane, 1, 0));
+        code.push(load(lane, 0, 1, 1));
+        code.push(load(lane, 1, 1, 2));
+        code.push(comparison(lane, op));
+        code.push(STR_P0 | wrapping_shl_u32(3, RN_SHIFT));
+    } else if op == OP_SELECT {
+        code.push(whilelo(lane, 1, 0));
+        code.push(LDR_P0_X1);
+        code.push(load(lane, 0, 1, 2));
+        code.push(load(lane, 1, 1, 3));
+        code.push(sized(lane, SEL_Z1));
+        code.push(store(lane, 0, 1, 4));
+    } else if op == OP_SQRT || op == OP_ABS || op == OP_NEG {
+        code.push(whilelo(lane, 1, 0));
+        code.push(load(lane, 0, 1, 1));
+        code.push(operation(lane, op));
+        code.push(store(lane, 0, 1, 2));
+    } else if op == OP_MUL_ADD {
+        code.push(whilelo(lane, 1, 0));
+        code.push(load(lane, 0, 1, 1));
+        code.push(load(lane, 1, 1, 2));
+        code.push(load(lane, 2, 1, 3));
+        code.push(operation(lane, op));
+        code.push(store(lane, 2, 1, 4));
+    } else if op >= OP_REDUCE_ADD {
+        reduce(lane, op, inout code);
+    } else {
+        code.push(whilelo(lane, 1, 0));
+        code.push(load(lane, 0, 1, 1));
+        code.push(load(lane, 1, 1, 2));
+        code.push(operation(lane, op));
+        code.push(store(lane, 0, 1, 3));
+    }
+    code.push(RET);
+    Option::Some(code)
+}

@@ -19,6 +19,16 @@ use @vesper/simd::{
     support_error,
 };
 use @vesper/simd::vvec::ScanCounts;
+use self::sys::exec_memory::{
+    CodeMap,
+    ENTRY_FOURTH,
+    ENTRY_THIRD,
+    ScannerEntry,
+    cpuid_of,
+    scanner_of,
+};
+use self::sys::host_c::{address_of, address_of_mut};
+use self::sys::host_target::{CODE_TARGET, TRIPLE};
 
 // The feature bits of CPUID leaf 1, register ECX.
 const CPUID_SSE3: u32 = 0x1;
@@ -29,7 +39,7 @@ const CPUID_SSE42: u32 = 0x100000;
 // Every target of sys/ is 64-bit.
 const POINTER_BITS: u64 = 64;
 
-// The `TRIPLE` of sys/target-@TARGET@.vsys, 0 for a target without scanner code.
+// The `TRIPLE` of sys/target.vsys, 0 for a target without scanner code.
 const TRIPLE_X86_64_LINUX: u64 = 1;
 const TRIPLE_X86_64_WINDOWS: u64 = 2;
 const TRIPLE_AARCH64_LINUX: u64 = 3;
@@ -50,7 +60,7 @@ fn text(in s: Str) -> ChunkSeq[u8] {
 }
 
 fn host_triple() -> ChunkSeq[u8] {
-    let triple = HostTarget::TRIPLE;
+    let triple = TRIPLE;
     if triple == TRIPLE_X86_64_LINUX {
         text("x86_64-unknown-linux-gnu")
     } else if triple == TRIPLE_X86_64_WINDOWS {
@@ -65,7 +75,7 @@ fn host_triple() -> ChunkSeq[u8] {
 }
 
 fn host_arch() -> u64 {
-    let target = HostTarget::CODE_TARGET;
+    let target = CODE_TARGET;
     if target == Target::X86_64 || target == Target::X86_64Windows {
         Arch::X86_64
     } else if target == Target::Aarch64 {
@@ -111,13 +121,9 @@ fn cpuid_features() -> u32 eff [Ffi[ExecMemory], Ffi[HostC]] {
     match map_code(in code.as_slice()) {
         Option::None => 0,
         Option::Some(mapping) => {
-            let entry = ExecMemory::cpuid_of(
-                in mapping,
-                ExecMemory::ENTRY_THIRD,
-                ExecMemory::ENTRY_FOURTH,
-            );
+            let entry = cpuid_of(in mapping, mapping.len(), ENTRY_THIRD, ENTRY_FOURTH);
             let features = match entry {
-                Option::Some(cpuid) => ExecMemory::CpuidEntry(cpuid),
+                Option::Some(cpuid) => cpuid.call(),
                 Option::None => 0,
             };
             unmap(sink mapping);
@@ -153,17 +159,13 @@ pub fn load(profile: u64) -> Scanner eff [Fail[SimdError], Ffi[ExecMemory], Ffi[
         Option::Some(e) => Fail::raise(sink e),
         Option::None => {},
     }
-    let target = HostTarget::CODE_TARGET;
+    let target = CODE_TARGET;
     let code = scanner_code(target);
     let mapping = match map_code(in code.as_slice()) {
         Option::Some(mapping) => mapping,
         Option::None => Fail::raise(SimdError::Codegen(target)),
     };
-    let found = ExecMemory::scanner_of(
-        in mapping,
-        ExecMemory::ENTRY_THIRD,
-        ExecMemory::ENTRY_FOURTH,
-    );
+    let found = scanner_of(in mapping, mapping.len(), ENTRY_THIRD, ENTRY_FOURTH);
     match found {
         Option::Some(entry) => {
             let mut cached = metadata(target);
@@ -183,9 +185,9 @@ pub fn scan(in scanner: Scanner, in data: Slice[u8], delimiter: u8) -> ScanCount
     let mut xor = ChunkSeq::with_capacity[u8](1);
     xor.push(0);
     // `data` and `xor` stay borrowed, and so in place, until the call returns.
-    let xor_at = HostC::address_of_mut(inout xor.as_slice_mut(), 0);
-    let data_at = HostC::address_of(in data, 0);
-    let matches = ExecMemory::ScannerEntry(scanner.entry, data_at, data.len(), delimiter, xor_at);
+    let xor_at = address_of_mut(inout xor.as_slice_mut(), 0);
+    let data_at = address_of(in data, 0);
+    let matches = scanner.entry.call(data_at, data.len(), delimiter, xor_at);
     ScanCounts { matches, xor: xor.try_get(0).unwrap_or(0) }
 }
 

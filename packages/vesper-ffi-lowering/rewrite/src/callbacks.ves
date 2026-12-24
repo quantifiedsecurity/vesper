@@ -55,6 +55,14 @@ use @vesper/check-collect::boxes::needs_box;
 use @vesper/check-collect::regions::needs_region;
 use @vesper/ffi-lowering::{P_POINTER, P_VALUE, S, VT_BOOL, VT_FLOAT, VT_SCALAR, VT_UNIT};
 
+// The types whose runtime state is per thread, and the byte that ends the
+// first segment of a `::` path.
+const TILED_SEQ: Str = "TiledSeq";
+const REGION_SEQ: Str = "RegionSeq";
+const REGION_BOX: Str = "RegionBox";
+const WATERMARK: Str = "Watermark";
+const PATH_SEPARATOR_BYTE: u8 = b':';
+
 fn named(in ast: Ast, sym: u32, in name: Str) -> bool {
     ast.names.symbol_eq(symbol_from_id(sym), in name)
 }
@@ -305,17 +313,39 @@ fn visit(
     true
 }
 
+// Whether name `sym` is a type whose values are per thread, or a path that
+// starts with one. A merged package keeps a call such as `TiledSeq::new` as one
+// name, with no name for the type alone.
+fn spells_thread_storage(in ast: Ast, sym: u32) -> bool {
+    let (lo, hi) = ast.names.span(symbol_from_id(sym));
+    let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in lo..hi {
+        match ast.names.text_byte(k) {
+            Option::Some(byte) => {
+                if byte == PATH_SEPARATOR_BYTE {
+                    break;
+                }
+                head.push(byte);
+            },
+            Option::None => {},
+        }
+    }
+    let name = head.as_slice();
+    name.eq(in TILED_SEQ.as_bytes())
+        || name.eq(in REGION_SEQ.as_bytes())
+        || name.eq(in REGION_BOX.as_bytes())
+        || name.eq(in WATERMARK.as_bytes())
+}
+
 // The rewritten module includes the dependency closure. Even indirect calls
 // cannot reach thread-local storage when the collector cannot install either
 // runtime prelude and no signature, constructor or handler introduces it.
 // Check effect nodes separately because lowering interns Region unconditionally.
 fn no_thread_storage(in ast: Ast) -> bool {
-    if ast.names.lookup(in "TiledSeq") != Option::None
-        || ast.names.lookup(in "RegionSeq") != Option::None
-        || ast.names.lookup(in "RegionBox") != Option::None
-        || ast.names.lookup(in "Watermark") != Option::None
-    {
-        return false;
+    for i in 0..ast.names.len() {
+        if spells_thread_storage(in ast, wrapping_u32(i)) {
+            return false;
+        }
     }
     for i in 0..ast.effect_nodes.len() {
         let effect = match ast.effect_nodes.get(idx_from_raw[EffectNode](wrapping_u32(i))) {

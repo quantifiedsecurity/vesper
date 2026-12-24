@@ -7125,13 +7125,8 @@ fn oracle_expr_type(inout l: L, in oracle: GeneratorOracle, x: u32) -> u32 {
     ty
 }
 
-// Lower every deferred shell of `ast` with the types the probe pass found.
-// The failure text is empty when every shell lowered.
-pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
-    let shells = generator_shells(in ast);
-    let mut l = l_for_assembled(sink ast);
-    let mut failure = ChunkSeq::new[u8]();
-    let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+// Give the lowering the types the probe pass found, by expression and pattern.
+fn load_oracle(inout l: L, in oracle: GeneratorOracle) {
     l.generator_sequence_sources.extend(in oracle.sequence_sources.as_slice());
     for i in 0..oracle.exprs.len() {
         let ty = oracle_expr_type(inout l, in oracle, n32(i));
@@ -7150,6 +7145,16 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
         };
         l.generator_pattern_types.push(ty);
     }
+}
+
+// Lower every deferred shell of `ast` with the types the probe pass found.
+// The failure text is empty when every shell lowered.
+pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+    let shells = generator_shells(in ast);
+    let mut l = l_for_assembled(sink ast);
+    let mut failure = ChunkSeq::new[u8]();
+    let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+    load_oracle(inout l, in oracle);
     if !inline_push_shells(inout l, in shells) {
         failure.extend(in GENERATOR_PUSH_MESSAGE.as_bytes());
         let lowered = replace(inout l.ast, sink ast_new());
@@ -7220,8 +7225,6 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
 // Give the shell's unannotated `let`s and omitted item type the types the
 // probe pass found, so the ordinary planner sees what source would have said.
 fn annotate_shell(inout l: L, shell: GeneratorShell, yield_symbol: u32, inout constructor: FnNode) {
-    let mut item = none();
-    let mut consistent = true;
     for i in shell.first..shell.end {
         let x = ex(in l, n32(i));
         if x.kind == EX_BLOCK {
@@ -7240,6 +7243,21 @@ fn annotate_shell(inout l: L, shell: GeneratorShell, yield_symbol: u32, inout co
                 }
             }
         }
+    }
+    let item = shell_yield_item(in l, shell, yield_symbol);
+    if item != none() && type_at(in l.ast, constructor.result).kind == INFERRED_TYPE {
+        constructor.result = item;
+        l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
+    }
+}
+
+// The type the `yield`s of a shell agree on, or `none()`. An integer literal
+// takes its type from its use, so it decides nothing.
+fn shell_yield_item(in l: L, shell: GeneratorShell, yield_symbol: u32) -> u32 {
+    let mut item = none();
+    let mut consistent = true;
+    for i in shell.first..shell.end {
+        let x = ex(in l, n32(i));
         if x.kind == EX_UNARY && x.a == yield_symbol {
             let value = ex(in l, x.b);
             if value.kind == EX_LITERAL && lit_at(in l.ast, value.a).kind == LIT_INT {
@@ -7253,10 +7271,68 @@ fn annotate_shell(inout l: L, shell: GeneratorShell, yield_symbol: u32, inout co
             }
         }
     }
-    if consistent && item != none() && type_at(in l.ast, constructor.result).kind == INFERRED_TYPE {
-        constructor.result = item;
-        l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
+    if consistent { item } else { none() }
+}
+
+// The item type of the push-style generator that `yield from source` calls, or
+// `none()` when that one omits its own.
+fn shell_delegated_item(in l: L, in shells: Slice[GeneratorShell], source: u32) -> u32 {
+    let call = ex(in l, source);
+    if call.kind != EX_CALL {
+        return none();
     }
+    let callee = ex(in l, call.a);
+    for i in 0..shells.len() {
+        if let Option::Some(shell) = shells.try_get(i) {
+            let target = fn_at(in l, shell.id);
+            if shell.mode == PUSH_AST_MODE
+                && callee.kind == EX_NAME
+                && callee.a == target.name
+                && type_at(in l.ast, target.result).kind != INFERRED_TYPE
+            {
+                return target.result;
+            }
+        }
+    }
+    none()
+}
+
+// Give each push-style generator of `ast` that omits its item type the one its
+// `yield`s have, or the one of a generator it delegates to, for
+// `view_push_shells` to read.
+pub fn annotate_push_items(inout ast: Ast, in oracle: GeneratorOracle) {
+    let shells = generator_shells(in ast);
+    let taken = replace(inout ast, sink ast_new());
+    let mut l = l_for_assembled(sink taken);
+    load_oracle(inout l, in oracle);
+    let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+    let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
+    // Each pass may type a generator that delegates to one typed by the last.
+    for _ in 0..shells.len() {
+        for s in 0..shells.len() {
+            let Option::Some(shell) = shells.try_get(s) else {
+                continue;
+            };
+            let mut constructor = fn_at(in l, shell.id);
+            if shell.mode != PUSH_AST_MODE
+                || type_at(in l.ast, constructor.result).kind != INFERRED_TYPE
+            {
+                continue;
+            }
+            let mut item = shell_yield_item(in l, shell, yield_symbol);
+            for i in shell.first..shell.end {
+                let x = ex(in l, n32(i));
+                if item == none() && x.kind == EX_UNARY && x.a == delegate {
+                    item = shell_delegated_item(in l, in shells.as_slice(), x.b);
+                }
+            }
+            if item != none() {
+                constructor.result = item;
+                l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
+            }
+        }
+    }
+    ast = replace(inout l.ast, sink ast_new());
 }
 
 fn mkt_tuple(inout l.{ast.types}: L, children: u32) -> u32 {
@@ -8252,7 +8328,9 @@ pub fn inline_push_proxies(inout ast: Ast, in proxies: ChunkSeq[GeneratorShell])
 // The checker reads a push-style generator where it is written, so that its
 // source positions stay those of the user's text. The generator becomes a
 // function without a result whose body is checked as it stands, each `yield e`
-// as `let _: T = e;`. A `for p in g(a) { body }` that consumes it becomes the
+// as `let _: T = e;` followed by a return that may be taken, since the consumer
+// may leave its loop there. A linear item goes to a `sink` parameter instead of
+// the `let`. A `for p in g(a) { body }` that consumes it becomes the
 // call of that function, which types the arguments and charges the generator's
 // effects, then `loop { match item { Some(p) => body, None => break } }` over
 // an `Option[T]` item. Neither the borrow the generator holds on its arguments
@@ -8261,6 +8339,13 @@ pub fn inline_push_proxies(inout ast: Ast, in proxies: ChunkSeq[GeneratorShell])
 // (`vesper-check-diagnostics`).
 
 const GENERATOR_VIEW_ITEM_PREFIX: Str = "$generator_view_item_";
+const GENERATOR_VIEW_TAKER_PREFIX: Str = "$generator_view_taker_";
+// Offsets within the `yield` keyword of the parts of a taker: where its
+// parameter ends and its body starts, where the callee in the body starts, and
+// where the taker ends.
+const VIEW_PARAMETER_SPAN: u64 = 1;
+const VIEW_CALLEE_OFFSET: u64 = 1;
+const VIEW_TAKER_SPAN: u64 = 3;
 
 // Whether `ast` holds a push-style generator.
 pub fn has_push_shells(in ast: Ast) -> bool {
@@ -8276,8 +8361,7 @@ pub fn has_push_shells(in ast: Ast) -> bool {
 }
 
 // Whether `view_push_shells` can stand for every push-style generator of
-// `ast`: each writes its item type, and no item is linear, which a `let` that
-// stands for a `yield` could not consume.
+// `ast`: each has an item type, written or given by `annotate_push_items`.
 pub fn push_shells_viewable(in ast: Ast) -> bool {
     let shells = generator_shells(in ast);
     for i in 0..shells.len() {
@@ -8285,10 +8369,7 @@ pub fn push_shells_viewable(in ast: Ast) -> bool {
             let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](shell.id)) else {
                 continue;
             };
-            if shell.mode == PUSH_AST_MODE
-                && (type_at(in ast, f.result).kind == INFERRED_TYPE
-                    || generator_linear_item(in ast, f.generics, f.result))
-            {
+            if shell.mode == PUSH_AST_MODE && type_at(in ast, f.result).kind == INFERRED_TYPE {
                 return false;
             }
         }
@@ -8352,16 +8433,96 @@ fn view_nested(in pushed: Slice[GeneratorShell], shell: GeneratorShell, id: u64)
     false
 }
 
-// `{ let name: T = value; }` in place of expression `at`.
-fn view_bind(inout l: L, at: u32, item: u32, value: u32) {
+// The view of `yield value` in place of expression `at`: the value goes to the
+// consumer, which may then leave its loop, so nothing after the `yield` need
+// run. A linear value the generator holds there is one it would drop.
+//
+// A linear item goes to `taker`, a function that consumes it. Any other is
+// bound to a name of the item type.
+fn view_yield(inout l: L, at: u32, item: u32, value: u32, taker: u32) {
     let node = ex(in l, at);
-    let name = named_marker(inout l, GENERATOR_VIEW_ITEM_PREFIX, widen_u64(at));
-    let pattern = mkp(inout l, PAT_BIND, w(node.start), w(node.end), name, none(), none());
-    let bind = let_stmt(inout l, pattern, item, value, false);
+    let start = w(node.start);
+    let end = w(node.end);
+    let take = if taker == none() {
+        let name = named_marker(inout l, GENERATOR_VIEW_ITEM_PREFIX, widen_u64(at));
+        let pattern = mkp(inout l, PAT_BIND, start, end, name, none(), none());
+        let_stmt(inout l, pattern, item, value, false)
+    } else {
+        let call = view_take(inout l, start, end, taker, value);
+        expr_stmt(inout l, call)
+    };
+    let truth = lit(inout l, LIT_BOOL, false, 1);
+    let condition = mk(inout l, EX_LITERAL, start, end, truth, none(), none());
+    let leave = mk(inout l, EX_RETURN, start, end, none(), none(), none());
+    let exit = expr_stmt(inout l, leave);
     let first = mark(in l);
-    push(inout l, bind);
-    let statements = list_from(inout l, first);
+    push(inout l, exit);
+    let exits = list_from(inout l, first);
+    let then = mk(inout l, EX_BLOCK, start, end, exits, none(), none());
+    let choose = mk(inout l, EX_IF, start, end, condition, then, none());
+    let abandon = expr_stmt(inout l, choose);
+    let outer = mark(in l);
+    push(inout l, take);
+    push(inout l, abandon);
+    let statements = list_from(inout l, outer);
     view_replace(inout l, at, EX_BLOCK, statements, none(), none());
+}
+
+// `taker(sink value)`, the callee starting one byte into the call.
+fn view_take(inout l: L, start: u64, end: u64, taker: u32, value: u32) -> u32 {
+    let callee = mk(inout l, EX_NAME, start +% VIEW_CALLEE_OFFSET, end, taker, none(), none());
+    let argument = l.ast.args
+        .alloc(ArgNode { pass: TyPass::Sink, explicit: true, expr: value, projections: 0 });
+    let first = mark(in l);
+    push(inout l, argument.raw());
+    let arguments = list_from(inout l, first);
+    mk(inout l, EX_CALL, start, end, callee, 0, arguments)
+}
+
+// Declare `fn taker(sink item: T)` for the linear item type of generator
+// `shell`, and answer its name. It consumes the item by passing it to itself:
+// only its signature is read.
+//
+// The checker finds a function's body by its span, so the taker's lies inside
+// the `yield` keyword of expression `at`, where no other function's does.
+fn view_item_taker(inout l: L, shell: GeneratorShell, at: u32) -> u32 {
+    let start = w(ex(in l, at).start);
+    let end = start +% VIEW_TAKER_SPAN;
+    let body_start = start +% VIEW_PARAMETER_SPAN;
+    let name = named_marker(inout l, GENERATOR_VIEW_TAKER_PREFIX, widen_u64(shell.id));
+    let item = named_marker(inout l, GENERATOR_VIEW_ITEM_PREFIX, widen_u64(shell.id));
+    let parameter = l.ast.params.alloc(ParamNode {
+        name: item,
+        pass: TyPass::Sink,
+        projections: 0,
+        projection_passes: 0,
+        ty: fn_at(in l, shell.id).result,
+        start: n32(start),
+        end: n32(body_start),
+    });
+    let first = mark(in l);
+    push(inout l, parameter.raw());
+    let params = list_from(inout l, first);
+    let value = mk(inout l, EX_NAME, body_start, body_start +% 1, item, none(), none());
+    let again = view_take(inout l, body_start, end, name, value);
+    let body = mk(inout l, EX_BLOCK, body_start, end, 0, again, none());
+    let result = unit(inout l);
+    let id = l.ast.fns
+        .alloc(FnNode {
+            name,
+            fip: false,
+            generics: 0,
+            params,
+            result,
+            effects: none(),
+            body,
+            start: n32(start),
+            end: n32(end),
+        })
+        .raw();
+    let declared = item_node(inout l, FN_ITEM, id);
+    l.ast.m_items.push(declared);
+    name
 }
 
 // Replaces expression `at`, keeping its span.
@@ -8376,17 +8537,26 @@ fn view_replace(inout l: L, at: u32, kind: u8, a: u32, b: u32, c: u32) {
 fn view_push_body(inout l: L, in pushed: Slice[GeneratorShell], shell: GeneratorShell) {
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
     let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
-    let item = fn_at(in l, shell.id).result;
+    let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
+    let generator = fn_at(in l, shell.id);
+    let item = generator.result;
+    let linear = generator_linear_item(in l.ast, generator.generics, item);
+    let mut taker = none();
     for i in shell.first..shell.end {
         let at = n32(i);
         let x = ex(in l, at);
         if x.kind != EX_UNARY || view_nested(in pushed, shell, i) {
             continue;
         }
+        let delegated = (x.a == delegate || x.a == borrowed)
+            && view_delegates_push(in l, in pushed, x.b);
+        if linear && taker == none() && (x.a == yield_symbol || delegated) {
+            taker = view_item_taker(inout l, shell, at);
+        }
         if x.a == yield_symbol {
-            view_bind(inout l, at, item, x.b);
-        } else if x.a == delegate && view_delegates_push(in l, in pushed, x.b) {
-            // `yield from g(a)` is `for d in g(a) { let _: T = d; }`.
+            view_yield(inout l, at, item, x.b, taker);
+        } else if delegated {
+            // `yield from g(a)` is `for d in g(a) { yield d; }`.
             let node = ex(in l, at);
             let start = w(node.start);
             let end = w(node.end);
@@ -8394,7 +8564,7 @@ fn view_push_body(inout l: L, in pushed: Slice[GeneratorShell], shell: Generator
             let pattern = mkp(inout l, PAT_BIND, start, end, name, none(), none());
             let read = mk(inout l, EX_NAME, start, end, name, none(), none());
             let body = mk(inout l, EX_BLOCK, start, end, 0, none(), none());
-            view_bind(inout l, body, item, read);
+            view_yield(inout l, body, item, read, taker);
             view_replace(inout l, at, EX_FOR, pattern, x.b, body);
         }
     }

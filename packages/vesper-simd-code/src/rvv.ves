@@ -1,0 +1,367 @@
+// The RISC-V Vector 1.0 functions, as instruction words (`.option arch,
+// rv64gcv`, no compressed instructions). Each takes the `vtype` of its register
+// group as its last argument.
+
+use self::lanes::{
+    BYTE_LANE_BYTES,
+    Lane,
+    OP_ABS,
+    OP_ADD,
+    OP_AND,
+    OP_COMPARE_EQ,
+    OP_COMPARE_LE,
+    OP_COMPARE_LT,
+    OP_DIV,
+    OP_LOAD_MASKED,
+    OP_MAX,
+    OP_MIN,
+    OP_MUL,
+    OP_MUL_ADD,
+    OP_NEG,
+    OP_OR,
+    OP_REDUCE_ADD,
+    OP_REDUCE_AND,
+    OP_REDUCE_MAX,
+    OP_REDUCE_MIN,
+    OP_REDUCE_OR,
+    OP_REDUCE_XOR,
+    OP_SATURATING_ADD,
+    OP_SATURATING_SUB,
+    OP_SELECT,
+    OP_SHL,
+    OP_SHR,
+    OP_SPLAT,
+    OP_SQRT,
+    OP_STORE_MASKED,
+    OP_SUB,
+    OP_XOR,
+    WORD_LANE_BYTES,
+    lane_has,
+};
+
+// The integer registers `a0` to `a5` are `x10` to `x15`.
+const A0: u32 = 10;
+const RD_SHIFT: u32 = 7;
+const RS1_SHIFT: u32 = 15;
+const RS2_SHIFT: u32 = 20;
+const WIDTH_SHIFT: u32 = 12;
+// The element width of a load or a store.
+const WIDTH_E8: u32 = 0;
+const WIDTH_E32: u32 = 6;
+const WIDTH_E64: u32 = 7;
+// Clear to use the mask `v0`.
+const UNMASKED: u32 = 0x02000000;
+
+const VSETVL: u32 = 0x80007057; // vsetvl zero, rs1, rs2
+const VLE: u32 = 0x02000007; // vle<e>.v vd, (rs1)
+const VSE: u32 = 0x02000027; // vse<e>.v vs3, (rs1)
+const VLM_V0: u32 = 0x02b00007; // vlm.v v0, (rs1)
+const VSM_V0: u32 = 0x02b00027; // vsm.v v0, (rs1)
+const VMV_V_X_V8: u32 = 0x5e004457; // vmv.v.x v8, rs1
+const MERGE: u32 = 0x5c880457; // vmerge.vvm v8, v8, v16, v0
+const RET: u32 = 0x00008067;
+
+// `v8 = v8 op v16`.
+const ADD: u32 = 0x02880457;
+const SUB: u32 = 0x0a880457;
+const MUL: u32 = 0x96882457;
+const MINU: u32 = 0x12880457;
+const MIN: u32 = 0x16880457;
+const MAXU: u32 = 0x1a880457;
+const MAX: u32 = 0x1e880457;
+const SADDU: u32 = 0x82880457;
+const SSUBU: u32 = 0x8a880457;
+const SLL: u32 = 0x96880457;
+const SRL: u32 = 0xa2880457;
+const SRA: u32 = 0xa6880457;
+const AND: u32 = 0x26880457;
+const OR: u32 = 0x2a880457;
+const XOR: u32 = 0x2e880457;
+const FADD: u32 = 0x02881457;
+const FSUB: u32 = 0x0a881457;
+const FMUL: u32 = 0x92881457;
+const FDIV: u32 = 0x82881457;
+const FMIN: u32 = 0x12881457;
+const FMAX: u32 = 0x1a881457;
+// `v8 = op v8`.
+const FSQRT: u32 = 0x4e801457; // vfsqrt.v v8, v8
+const FABS: u32 = 0x2a841457; // vfabs.v v8, v8
+const FNEG: u32 = 0x26841457; // vfneg.v v8, v8
+const FMACC: u32 = 0xb3041c57; // vfmacc.vv v24, v8, v16
+// `v0 = v8 op v16`.
+const VMSEQ: u32 = 0x62880057;
+const VMSLTU: u32 = 0x6a880057;
+const VMSLT: u32 = 0x6e880057;
+const VMFEQ: u32 = 0x62881057;
+const VMFLT: u32 = 0x6e881057;
+const VMFLE: u32 = 0x66881057;
+// RISC-V's float minimum and maximum answer the other operand when one is a
+// NaN. These make such a lane the sum of the two, which is the NaN:
+// `v0` marks the lanes with neither, `v24` holds the sums.
+const ORDERED_LEFT: u32 = 0x62841057; // vmfeq.vv v0, v8, v8
+const ORDERED_RIGHT: u32 = 0x630810d7; // vmfeq.vv v1, v16, v16
+const ORDERED_BOTH: u32 = 0x6600a057; // vmand.mm v0, v0, v1
+const NAN_SUMS: u32 = 0x02881c57; // vfadd.vv v24, v8, v16
+const NAN_MERGE: u32 = 0x5d840457; // vmerge.vvm v8, v24, v8, v0
+// The reductions of `v8` into the first lane of `v16`, which starts `v16`'s
+// first lane, or for the minimum, maximum and conjunction `v8`'s.
+const REDSUM: u32 = 0x02882857;
+const REDXOR: u32 = 0x0e882857;
+const REDOR: u32 = 0x0a882857;
+const REDAND: u32 = 0x06842857;
+const REDMINU: u32 = 0x12842857;
+const REDMIN: u32 = 0x16842857;
+const REDMAXU: u32 = 0x1a842857;
+const REDMAX: u32 = 0x1e842857;
+const FREDOSUM: u32 = 0x0e881857; // vfredosum.vs v16, v8, v16
+const FREDUSUM: u32 = 0x06841857; // vfredusum.vs v16, v8, v8
+const FREDMIN: u32 = 0x16841857;
+const FREDMAX: u32 = 0x1e841857;
+const ZERO_V16: u32 = 0x42006857; // vmv.s.x v16, zero
+const T0_V16: u32 = 0x4202e857; // vmv.s.x v16, t0
+const V16_A0: u32 = 0x43002557; // vmv.x.s a0, v16
+// `-0.0` into `t0`, what an ordered float sum starts from.
+const NEGATIVE_ZERO_E32: u32 = 0x800002b7; // lui t0, 0x80000
+const ALL_ONES_T0: u32 = 0xfff00293; // li t0, -1
+const SIGN_BIT_T0: u32 = 0x03f29293; // slli t0, t0, 63
+// The float reductions of a lane that is a NaN: the unordered sum is one.
+const NAN_LANES: u32 = 0x72841057; // vmfne.vv v0, v8, v8
+const NAN_COUNT: u32 = 0x42082357; // vcpop.m t1, v0
+const SKIP_NO_NAN: u32 = 0x00030463; // beqz t1, +8
+
+fn width(lane: Lane) -> u32 {
+    if lane.bytes == BYTE_LANE_BYTES {
+        WIDTH_E8
+    } else if lane.bytes == WORD_LANE_BYTES {
+        WIDTH_E32
+    } else {
+        WIDTH_E64
+    }
+}
+
+// `vsetvl zero, a<avl>, a<vtype>`.
+fn vsetvl(avl: u32, vtype: u32) -> u32 {
+    VSETVL | wrapping_shl_u32(A0 +% avl, RS1_SHIFT) | wrapping_shl_u32(A0 +% vtype, RS2_SHIFT)
+}
+
+fn memory(base: u32, lane: Lane, register: u32, address: u32) -> u32 {
+    base
+        | wrapping_shl_u32(width(lane), WIDTH_SHIFT)
+        | wrapping_shl_u32(A0 +% address, RS1_SHIFT)
+        | wrapping_shl_u32(register, RD_SHIFT)
+}
+
+// `vle<e>.v v<vd>, (a<address>)`.
+fn load(lane: Lane, vd: u32, address: u32) -> u32 {
+    memory(VLE, lane, vd, address)
+}
+
+fn store(lane: Lane, vs: u32, address: u32) -> u32 {
+    memory(VSE, lane, vs, address)
+}
+
+fn load_mask(address: u32) -> u32 {
+    VLM_V0 | wrapping_shl_u32(A0 +% address, RS1_SHIFT)
+}
+
+fn store_mask(address: u32) -> u32 {
+    VSM_V0 | wrapping_shl_u32(A0 +% address, RS1_SHIFT)
+}
+
+fn splat_into_v8(value: u32) -> u32 {
+    VMV_V_X_V8 | wrapping_shl_u32(A0 +% value, RS1_SHIFT)
+}
+
+fn operation(lane: Lane, op: u32) -> u32 {
+    if op == OP_AND {
+        AND
+    } else if op == OP_OR {
+        OR
+    } else if op == OP_XOR {
+        XOR
+    } else if lane.float {
+        float_operation(op)
+    } else {
+        integer_operation(lane.signed, op)
+    }
+}
+
+fn float_operation(op: u32) -> u32 {
+    if op == OP_ADD {
+        FADD
+    } else if op == OP_SUB {
+        FSUB
+    } else if op == OP_MUL {
+        FMUL
+    } else if op == OP_DIV {
+        FDIV
+    } else if op == OP_MIN {
+        FMIN
+    } else if op == OP_MAX {
+        FMAX
+    } else if op == OP_SQRT {
+        FSQRT
+    } else if op == OP_ABS {
+        FABS
+    } else {
+        FNEG
+    }
+}
+
+fn integer_operation(signed: bool, op: u32) -> u32 {
+    if op == OP_ADD {
+        ADD
+    } else if op == OP_SUB {
+        SUB
+    } else if op == OP_MUL {
+        MUL
+    } else if op == OP_MIN {
+        if signed { MIN } else { MINU }
+    } else if op == OP_MAX {
+        if signed { MAX } else { MAXU }
+    } else if op == OP_SATURATING_ADD {
+        SADDU
+    } else if op == OP_SATURATING_SUB {
+        SSUBU
+    } else if op == OP_SHL {
+        SLL
+    } else if signed {
+        SRA
+    } else {
+        SRL
+    }
+}
+
+fn comparison(lane: Lane, op: u32) -> u32 {
+    if op == OP_COMPARE_EQ {
+        if lane.float { VMFEQ } else { VMSEQ }
+    } else if op == OP_COMPARE_LT {
+        if lane.float {
+            VMFLT
+        } else if lane.signed {
+            VMSLT
+        } else {
+            VMSLTU
+        }
+    } else {
+        VMFLE
+    }
+}
+
+fn integer_reduction(signed: bool, op: u32) -> u32 {
+    if op == OP_REDUCE_ADD {
+        REDSUM
+    } else if op == OP_REDUCE_XOR {
+        REDXOR
+    } else if op == OP_REDUCE_OR {
+        REDOR
+    } else if op == OP_REDUCE_AND {
+        REDAND
+    } else if op == OP_REDUCE_MIN {
+        if signed { REDMIN } else { REDMINU }
+    } else if signed {
+        REDMAX
+    } else {
+        REDMAXU
+    }
+}
+
+fn reduce(lane: Lane, op: u32, inout code: ChunkSeq[u32]) {
+    code.push(vsetvl(0, 2));
+    code.push(load(lane, 8, 1));
+    if !lane.float {
+        code.push(ZERO_V16);
+        code.push(integer_reduction(lane.signed, op));
+    } else if op == OP_REDUCE_ADD {
+        if lane.bytes == WORD_LANE_BYTES {
+            code.push(NEGATIVE_ZERO_E32);
+        } else {
+            code.push(ALL_ONES_T0);
+            code.push(SIGN_BIT_T0);
+        }
+        code.push(T0_V16);
+        code.push(FREDOSUM);
+    } else {
+        code.push(NAN_LANES);
+        code.push(NAN_COUNT);
+        code.push(
+            if op == OP_REDUCE_MIN {
+                FREDMIN
+            } else {
+                FREDMAX
+            }
+        );
+        code.push(SKIP_NO_NAN);
+        code.push(FREDUSUM);
+    }
+    code.push(V16_A0);
+}
+
+// The function of `op` on lanes of `lane`, or `None` when they have no such
+// operation.
+pub fn rvv_function(lane: Lane, op: u32) -> Option[ChunkSeq[u32]] {
+    if !lane_has(lane, op) {
+        return Option::None;
+    }
+    let mut code = ChunkSeq::new[u32]();
+    if op == OP_SPLAT {
+        code.push(vsetvl(1, 3));
+        code.push(splat_into_v8(0));
+        code.push(store(lane, 8, 2));
+    } else if op == OP_LOAD_MASKED {
+        code.push(vsetvl(3, 5));
+        code.push(load_mask(1));
+        code.push(splat_into_v8(2));
+        code.push(load(lane, 8, 0) ^ UNMASKED);
+        code.push(store(lane, 8, 4));
+    } else if op == OP_STORE_MASKED {
+        code.push(vsetvl(2, 4));
+        code.push(load_mask(1));
+        code.push(load(lane, 8, 3));
+        code.push(store(lane, 8, 0) ^ UNMASKED);
+    } else if op == OP_COMPARE_EQ || op == OP_COMPARE_LT || op == OP_COMPARE_LE {
+        code.push(vsetvl(0, 4));
+        code.push(load(lane, 8, 1));
+        code.push(load(lane, 16, 2));
+        code.push(comparison(lane, op));
+        code.push(store_mask(3));
+    } else if op == OP_SELECT {
+        code.push(vsetvl(0, 5));
+        code.push(load_mask(1));
+        code.push(load(lane, 8, 3));
+        code.push(load(lane, 16, 2));
+        code.push(MERGE);
+        code.push(store(lane, 8, 4));
+    } else if op == OP_SQRT || op == OP_ABS || op == OP_NEG {
+        code.push(vsetvl(0, 3));
+        code.push(load(lane, 8, 1));
+        code.push(operation(lane, op));
+        code.push(store(lane, 8, 2));
+    } else if op == OP_MUL_ADD {
+        code.push(vsetvl(0, 5));
+        code.push(load(lane, 8, 1));
+        code.push(load(lane, 16, 2));
+        code.push(load(lane, 24, 3));
+        code.push(FMACC);
+        code.push(store(lane, 24, 4));
+    } else if op >= OP_REDUCE_ADD {
+        reduce(lane, op, inout code);
+    } else {
+        code.push(vsetvl(0, 4));
+        code.push(load(lane, 8, 1));
+        code.push(load(lane, 16, 2));
+        if lane.float && (op == OP_MIN || op == OP_MAX) {
+            code.push(ORDERED_LEFT);
+            code.push(ORDERED_RIGHT);
+            code.push(ORDERED_BOTH);
+            code.push(NAN_SUMS);
+            code.push(operation(lane, op));
+            code.push(NAN_MERGE);
+        } else {
+            code.push(operation(lane, op));
+        }
+        code.push(store(lane, 8, 3));
+    }
+    code.push(RET);
+    Option::Some(code)
+}

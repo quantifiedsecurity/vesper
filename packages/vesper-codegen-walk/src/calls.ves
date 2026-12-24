@@ -717,6 +717,109 @@ fn add_graph(graph: u64, inout graphs: ChunkSeq[u64]) {
 const BIND_PATTERN: u64 = 1;
 const BIND_NAME: u64 = 4;
 
+// Where graph `block`..`block + blocks` defines each value and binds each
+// name, for a pass that asks about every argument of a graph. A graph's values
+// and the program's names index the tables.
+struct Defs {
+    block: u64,
+    blocks: u64,
+    // Per value: the instruction that defines it first, plus one.
+    made: ChunkSeq[u64],
+    // Per name: what `bound_once` answers, plus one, or `OFTEN_BOUND`.
+    bound: ChunkSeq[u64],
+    // The names set in `bound`.
+    named: ChunkSeq[u64],
+}
+
+// A name that the graph binds more than once, or assigns.
+const OFTEN_BOUND: u64 = 18446744073709551615;
+const NO_INST: u64 = 18446744073709551615;
+
+fn defs_new() -> Defs {
+    Defs {
+        block: 0,
+        blocks: 0,
+        made: ChunkSeq::new[u64](),
+        bound: ChunkSeq::new[u64](),
+        named: ChunkSeq::new[u64](),
+    }
+}
+
+impl Defs {
+    // Describes graph `f` in place of the graph before it.
+    fn read(inout self, in p: Program, f: FnRow) {
+        self.block = f.b0;
+        self.blocks = f.bc;
+        self.made.clear();
+        while let Option::Some(name) = self.named.pop() {
+            let _ = self.bound.try_set(name, 0);
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let x = p.inst(ii);
+                let dest = widen_u64(x.dest);
+                if dest >= self.made.len() {
+                    self.made.resize(inc(dest), 0);
+                }
+                if self.made.try_get(dest).unwrap_or(0) == 0 {
+                    let _ = self.made.try_set(dest, inc(ii));
+                }
+                if x.op == Op::Bind && p.op(add(x.a, BIND_PATTERN)) == Pat::Bind {
+                    self.bind(p.op(add(x.a, BIND_NAME)), inc(p.op(x.a)));
+                } else if x.op == Op::Write {
+                    self.bind(p.op(x.a), OFTEN_BOUND);
+                }
+            }
+        }
+    }
+
+    fn bind(inout self.{bound, named}, name: u64, value: u64) {
+        if name >= self.bound.len() {
+            self.bound.resize(inc(name), 0);
+        }
+        let before = self.bound.try_get(name).unwrap_or(0);
+        if before == 0 {
+            self.named.push(name);
+        }
+        let _ = self.bound.try_set(name, if before == 0 { value } else { OFTEN_BOUND });
+    }
+
+    fn describes(in self, f: FnRow) -> bool {
+        self.blocks != 0 && self.block == f.b0 && self.blocks == f.bc
+    }
+
+    // The first instruction of graph `f` that defines value `v`, or NO_INST.
+    fn maker(in self, in p: Program, f: FnRow, v: u64) -> u64 {
+        if self.describes(f) {
+            let made = self.made.try_get(v).unwrap_or(0);
+            return if made == 0 { NO_INST } else { made -% 1 };
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                if widen_u64(p.inst(ii).dest) == v {
+                    return ii;
+                }
+            }
+        }
+        NO_INST
+    }
+
+    // `bound_once` of graph `f`.
+    fn once(in self, in p: Program, f: FnRow, name: u64) -> u64 {
+        if !self.describes(f) {
+            return bound_once(in p, f, name);
+        }
+        let bound = self.bound.try_get(name).unwrap_or(0);
+        if bound == 0 || bound == OFTEN_BOUND {
+            NONE64
+        } else {
+            bound -% 1
+        }
+    }
+}
+
 // `native::bound_once`: the value the one `let` of local `name` in graph `f`
 // binds, or NONE64 when the graph binds it any other way, more than once, or
 // assigns it.
@@ -750,46 +853,42 @@ fn static_function(
     in p: Program,
     in t: Types,
     f: FnRow,
+    in defs: Defs,
     in locals: Locals,
     v: u64,
 ) -> u64 {
-    for bi in f.b0..add(f.b0, f.bc) {
-        let block = p.block(bi);
-        for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if widen_u64(inst.dest) != v {
-                continue;
-            }
-            if inst.op == Op::Closure {
-                return add(CLOSURE_TARGET, inc(ii));
-            }
-            // The closure a call of a function that returns one yields
-            // (#6716): what that function's graph returns.
-            if inst.op == Op::Call {
-                return returned_function(in d, in p, in t, inst.a);
-            }
-            if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
-                return 0;
-            }
-            let root = n32(p.op(inst.a));
-            // A local bound once to a function value is that function
-            // (#6716): the value its one `let` binds.
-            let once = bound_once(in p, f, widen_u64(root));
-            if once != NONE64 {
-                return static_function(in d, in p, in t, f, in locals, once);
-            }
-            let source = d.function(root);
-            if source == NONE32
-                || w(d.fn_info(source).generic_count) != 0
-                || is_local(in locals, inc(widen_u64(root)))
-                || has_param(in p, f, root)
-            {
-                return 0;
-            }
-            return inc(widen_u64(root));
-        }
+    let ii = defs.maker(in p, f, v);
+    if ii == NO_INST {
+        return 0;
     }
-    0
+    let inst = p.inst(ii);
+    if inst.op == Op::Closure {
+        return add(CLOSURE_TARGET, inc(ii));
+    }
+    // The closure a call of a function that returns one yields
+    // (#6716): what that function's graph returns.
+    if inst.op == Op::Call {
+        return returned_function(in d, in p, in t, in defs, inst.a);
+    }
+    if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+        return 0;
+    }
+    let root = n32(p.op(inst.a));
+    // A local bound once to a function value is that function
+    // (#6716): the value its one `let` binds.
+    let once = defs.once(in p, f, widen_u64(root));
+    if once != NONE64 {
+        return static_function(in d, in p, in t, f, in defs, in locals, once);
+    }
+    let source = d.function(root);
+    if source == NONE32
+        || w(d.fn_info(source).generic_count) != 0
+        || is_local(in locals, inc(widen_u64(root)))
+        || has_param(in p, f, root)
+    {
+        return 0;
+    }
+    inc(widen_u64(root))
 }
 
 // The graph of the generic-free, effect-free callee of the call at operands
@@ -832,7 +931,7 @@ fn returning_graph(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
 // returns (`returning_graph`), whose graph has one `return` of a closure
 // literal or a named function: `static_function` of that graph (#6716),
 // else 0.
-fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
+fn returned_function(in d: Calls, in p: Program, in t: Types, in defs: Defs, a: u64) -> u64 {
     let fi = returning_graph(in d, in p, in t, a);
     if fi == NO_GRAPH {
         return 0;
@@ -852,7 +951,7 @@ fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
     if returned == NONE64 {
         return 0;
     }
-    static_function(in d, in p, in t, g, in none, returned)
+    static_function(in d, in p, in t, g, in defs, in none, returned)
 }
 
 // The most joins and returns a closure chosen at run time is followed
@@ -870,6 +969,7 @@ fn chosen_closure(
     in p: Program,
     in t: Types,
     f: FnRow,
+    in defs: Defs,
     in locals: Locals,
     v: u64,
     depth: u64,
@@ -877,43 +977,47 @@ fn chosen_closure(
     if depth >= CHOICE_DEPTH {
         return false;
     }
-    let one = static_function(in d, in p, in t, f, in locals, v);
+    let one = static_function(in d, in p, in t, f, in defs, in locals, v);
     if one != 0 {
         return one >= CLOSURE_TARGET;
     }
-    for bi in f.b0..add(f.b0, f.bc) {
-        let block = p.block(bi);
-        for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if widen_u64(inst.dest) != v {
-                continue;
-            }
-            if inst.op == Op::Call {
-                let fi = returning_graph(in d, in p, in t, inst.a);
-                if fi == NO_GRAPH {
-                    return false;
-                }
-                let g = p.function(fi);
-                let none = header_locals(in p, g);
-                let mut found = false;
-                for gb in g.b0..add(g.b0, g.bc) {
-                    let row = p.block(gb);
-                    if row.term == Term::Return {
-                        if !chosen_closure(in d, in p, in t, g, in none, p.op(row.ta), inc(depth)) {
-                            return false;
-                        }
-                        found = true;
-                    }
-                }
-                return found;
-            }
-            if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+    let ii = defs.maker(in p, f, v);
+    if ii != NO_INST {
+        let inst = p.inst(ii);
+        if inst.op == Op::Call {
+            let fi = returning_graph(in d, in p, in t, inst.a);
+            if fi == NO_GRAPH {
                 return false;
             }
-            let once = bound_once(in p, f, p.op(inst.a));
-            return once != NONE64
-                && chosen_closure(in d, in p, in t, f, in locals, once, inc(depth));
+            let g = p.function(fi);
+            let none = header_locals(in p, g);
+            let mut found = false;
+            for gb in g.b0..add(g.b0, g.bc) {
+                let row = p.block(gb);
+                if row.term == Term::Return {
+                    if !chosen_closure(
+                        in d,
+                        in p,
+                        in t,
+                        g,
+                        in defs,
+                        in none,
+                        p.op(row.ta),
+                        inc(depth),
+                    ) {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+            return found;
         }
+        if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+            return false;
+        }
+        let once = defs.once(in p, f, p.op(inst.a));
+        return once != NONE64
+            && chosen_closure(in d, in p, in t, f, in defs, in locals, once, inc(depth));
     }
     for bi in 0..f.bc {
         let ha = p.block(add(f.b0, bi)).ha;
@@ -929,7 +1033,7 @@ fn chosen_closure(
                     continue;
                 }
                 let passed = p.op(add(add(row.ta, JUMP_ARGS_AT), k));
-                if !chosen_closure(in d, in p, in t, f, in locals, passed, inc(depth)) {
+                if !chosen_closure(in d, in p, in t, f, in defs, in locals, passed, inc(depth)) {
                     return false;
                 }
                 found = true;
@@ -942,14 +1046,22 @@ fn chosen_closure(
 
 // The mask of the arguments of the call at operands `a` of graph `f` that
 // statically are functions (`CallSite::bound`).
-fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Locals, a: u64) -> u64 {
+fn bound_args(
+    in d: Calls,
+    in p: Program,
+    in t: Types,
+    f: FnRow,
+    in defs: Defs,
+    in locals: Locals,
+    a: u64,
+) -> u64 {
     let mut mask: u64 = 0;
     let nargs = p.op(inc(a));
     for j in 0..nargs {
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
         if j < BOUND_BITS
-            && (static_function(in d, in p, in t, f, in locals, p.op(inc(at))) != 0
-                || chosen_closure(in d, in p, in t, f, in locals, p.op(inc(at)), 0))
+            && (static_function(in d, in p, in t, f, in defs, in locals, p.op(inc(at))) != 0
+                || chosen_closure(in d, in p, in t, f, in defs, in locals, p.op(inc(at)), 0))
         {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
@@ -960,11 +1072,11 @@ fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Loca
 // The arguments of the call at operands `a` of graph `f` that read a value
 // from a struct field, as a mask. One of `fn` type is a record's address,
 // which an inlined callee takes as it takes a bound function.
-fn field_args(in names: Names, in p: Program, f: FnRow, a: u64) -> u64 {
+fn field_args(in names: Names, in p: Program, f: FnRow, in defs: Defs, a: u64) -> u64 {
     let mut mask: u64 = 0;
     for j in 0..p.op(inc(a)) {
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
-        if j < BOUND_BITS && field_value(in names, in p, f, p.op(inc(at))) {
+        if j < BOUND_BITS && field_value(in names, in p, f, in defs, p.op(inc(at))) {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
     }
@@ -973,30 +1085,25 @@ fn field_args(in names: Names, in p: Program, f: FnRow, a: u64) -> u64 {
 
 // Whether value `v` of graph `f` is read from a struct field, directly or
 // through a local bound once to such a read.
-fn field_value(in names: Names, in p: Program, f: FnRow, v: u64) -> bool {
-    for bi in f.b0..add(f.b0, f.bc) {
-        let block = p.block(bi);
-        for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if widen_u64(inst.dest) != v {
-                continue;
-            }
-            if inst.op == Op::Project {
-                return field_name(in names, n32(p.op(inc(inst.a))));
-            }
-            if inst.op != Op::Read {
-                return false;
-            }
-            let path_id = p.op(inc(inst.a));
-            let path = p.path(path_id);
-            if path.n != 0 {
-                return field_name(in names, p.path_name(path_id, path.n -% 1));
-            }
-            let once = bound_once(in p, f, p.op(inst.a));
-            return once != NONE64 && once != v && field_value(in names, in p, f, once);
-        }
+fn field_value(in names: Names, in p: Program, f: FnRow, in defs: Defs, v: u64) -> bool {
+    let ii = defs.maker(in p, f, v);
+    if ii == NO_INST {
+        return false;
     }
-    false
+    let inst = p.inst(ii);
+    if inst.op == Op::Project {
+        return field_name(in names, n32(p.op(inc(inst.a))));
+    }
+    if inst.op != Op::Read {
+        return false;
+    }
+    let path_id = p.op(inc(inst.a));
+    let path = p.path(path_id);
+    if path.n != 0 {
+        return field_name(in names, p.path_name(path_id, path.n -% 1));
+    }
+    let once = defs.once(in p, f, p.op(inst.a));
+    once != NONE64 && once != v && field_value(in names, in p, f, in defs, once)
 }
 
 // Whether `name` names a struct's field rather than a tuple's element, which
@@ -1840,6 +1947,7 @@ fn trampoline_word(
     in p: Program,
     in task: Task,
     f: FnRow,
+    in defs: Defs,
     in locals: Locals,
     a: u64,
     bound: u64,
@@ -1857,7 +1965,7 @@ fn trampoline_word(
             return NO_CALLEE;
         }
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
-        target = static_function(in d, in p, in t, f, in locals, p.op(inc(at)));
+        target = static_function(in d, in p, in t, f, in defs, in locals, p.op(inc(at)));
         if target == 0 || target >= CLOSURE_TARGET {
             return NO_CALLEE;
         }
@@ -1894,6 +2002,7 @@ fn graph_calls(
     in p: Program,
     in task: Task,
     fi: u64,
+    in defs: Defs,
     in vars: IVars,
     in nested: Slice[u64],
     in graph_of: Slice[u64],
@@ -1918,7 +2027,7 @@ fn graph_calls(
             if inst.op != Op::Call && target == NONE32 {
                 continue;
             }
-            let bound = bound_args(in d, in p, in t, f, in locals, inst.a);
+            let bound = bound_args(in d, in p, in t, f, in defs, in locals, inst.a);
             let tramp = trampoline_word(
                 in t,
                 inout names,
@@ -1926,6 +2035,7 @@ fn graph_calls(
                 in p,
                 in task,
                 f,
+                in defs,
                 in locals,
                 inst.a,
                 bound,
@@ -1956,7 +2066,7 @@ fn graph_calls(
                     inc(w(target))
                 },
                 bound,
-                field_args(in names, in p, f, inst.a),
+                field_args(in names, in p, f, in defs, inst.a),
             ));
             n = inc(n);
         }
@@ -1985,7 +2095,7 @@ fn graph_calls(
             continue;
         }
         let fields = if owner < p.fn_count() {
-            field_args(in names, in p, p.function(owner), inst.a)
+            field_args(in names, in p, p.function(owner), in defs, inst.a)
         } else {
             0
         };
@@ -2300,6 +2410,11 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
         // here, whose halves alternate so that a move never overwrites the
         // records it reads (`respine_calls`).
         let mut freeing = stage2_heap_mark() != 0;
+        // The graph's definitions as a table, which a native heap keeps
+        // between instances. Stage 2 would copy its record past the mark at
+        // each write, so there the graph is searched.
+        let keeps_records = !freeing;
+        let mut defs = defs_new();
         let mut o_room: u64 = 0;
         let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut hole_end: u64 = 0;
@@ -2330,6 +2445,9 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
             let mark = stage2_heap_mark();
             let vars = task.found.vars_of(x);
             let own_nested = nested_of(in nested, in nested_at.as_slice(), g -% 1);
+            if keeps_records {
+                defs.read(in p, p.function(g -% 1));
+            }
             graph_calls(
                 in owners.as_slice(),
                 inout ls,
@@ -2342,6 +2460,7 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
                 in p,
                 in task,
                 g -% 1,
+                in defs,
                 in vars,
                 in own_nested.as_slice(),
                 in graph_of.as_slice(),

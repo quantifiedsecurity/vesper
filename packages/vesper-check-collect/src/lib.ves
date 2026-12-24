@@ -86,6 +86,7 @@ use @vesper/preludes::{
     property_source,
     regions_source,
     shared_source,
+    streaming_source,
     strings_source,
     telemetrable_source,
     trace_source,
@@ -157,7 +158,7 @@ use self::prelude::{
 };
 use self::regions::{builtin_region, needs_region, signature_uses_region};
 use self::secret::secret_source;
-use self::trace::{asks_telemetrable, trace_prelude};
+use self::trace::{asks_telemetrable, names_head, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
 
 // The builtin declarations every world starts from (`World::collect`'s
@@ -3279,6 +3280,107 @@ fn other_frontend(
         return false;
     }
     names_hold_needle(in a)
+}
+
+// The starts of the streaming prelude's declarations, and the line that ends one.
+const STREAM_TRAIT_HEADER: Str = "pub trait ";
+const STREAM_EFFECT_HEADER: Str = "pub linear effect ";
+const STREAM_DECL_END: Str = "}";
+const STREAM_LINE_END: u8 = 10;
+// The `[` that opens a declaration's type parameters.
+const STREAM_PARAMETERS_OPEN: u8 = 91;
+
+// Whether the text names a streaming prelude declaration in a way that could
+// ask for it.
+pub fn may_name_stream_prelude(in source: Str) -> bool {
+    let text = source.as_bytes();
+    // `Stream` is part of the other stream trait names.
+    has_text(in text, STREAM_NAME) || has_text(in text, SINK_NAME) || has_text(in text, EMIT_NAME)
+}
+
+// Whether `a` declares an item named `name`.
+fn declares_item(in a: Ast, in name: Str) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        let mut declared = none();
+        if it.kind == I_ADT {
+            declared = adt_node(in a, it.node).name;
+        } else if it.kind == I_EFFECT {
+            declared = effect_decl_node(in a, it.node).name;
+        } else if it.kind == I_TRAIT {
+            declared = trait_node(in a, it.node).name;
+        }
+        if declared != none() && name_is(in a, declared, name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The streaming prelude's declarations for each of its names that `a` names, a
+// bound included, and does not declare itself, in the prelude's order: the
+// text a checked module gets on demand, empty when there is none. A module with
+// a generator gets none: the generator lowering brings the stream traits.
+pub fn stream_prelude_items(in a: Ast) -> String {
+    let text = streaming_source().as_bytes();
+    let mut items = String::new();
+    if has_generator(in a) {
+        return items;
+    }
+    let mut copying = false;
+    let mut line: u64 = 0;
+    while line < text.len() {
+        let mut end = line;
+        while end < text.len() && text.try_get(end) != Option::Some(STREAM_LINE_END) {
+            end = end +% 1;
+        }
+        let content = streaming_source()[line..end];
+        if !copying {
+            copying = wants_stream_item(in a, in content);
+        }
+        if copying {
+            items.push_str(in content);
+            items.push_str(in "\n");
+            if content == STREAM_DECL_END {
+                copying = false;
+            }
+        }
+        line = end +% 1;
+    }
+    items
+}
+
+// Whether the prelude line `content` starts the declaration of a name `a`
+// reads and does not declare.
+fn wants_stream_item(in a: Ast, in content: Str) -> bool {
+    stream_item_wanted(in a, in content, STREAM_TRAIT_HEADER, STREAM_NAME)
+        || stream_item_wanted(in a, in content, STREAM_TRAIT_HEADER, EFF_STREAM_NAME)
+        || stream_item_wanted(in a, in content, STREAM_TRAIT_HEADER, TRY_STREAM_NAME)
+        || stream_item_wanted(in a, in content, STREAM_TRAIT_HEADER, INTO_STREAM_NAME)
+        || stream_item_wanted(in a, in content, STREAM_TRAIT_HEADER, SINK_NAME)
+        || stream_item_wanted(in a, in content, STREAM_EFFECT_HEADER, EMIT_NAME)
+}
+
+fn stream_item_wanted(in a: Ast, in content: Str, in header: Str, in name: Str) -> bool {
+    let line = content.as_bytes();
+    let head = header.as_bytes();
+    let word = name.as_bytes();
+    if line.len() <= head.len() +% word.len()
+        || line.try_get(head.len() +% word.len()) != Option::Some(STREAM_PARAMETERS_OPEN)
+    {
+        return false;
+    }
+    for i in 0..head.len() {
+        if line.try_get(i) != head.try_get(i) {
+            return false;
+        }
+    }
+    for i in 0..word.len() {
+        if line.try_get(head.len() +% i) != word.try_get(i) {
+            return false;
+        }
+    }
+    names_head(in a, in name) && !declares_item(in a, in name)
 }
 
 // The text of the `Telemetrable` prelude (`trace_effects::TELEMETRABLE_PRELUDE`).

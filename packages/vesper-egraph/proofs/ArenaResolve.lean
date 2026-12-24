@@ -143,8 +143,40 @@ theorem set_location (b : SessionBuilder) (loc : UInt32) :
 def locatedBody (body : Body) (loc : UInt64) :=
   if body.locations ∧ loc ≠ absentOffset then {body with cur_loc := loc} else body
 
+-- The source location the emitter records. Code expanded from a `Realtime`
+-- function carries the realtime mark, so the verifier can check it alone.
+def markedSource (loc : UInt64) (realtime : Bool) : UInt32 :=
+  if realtime then (if loc < 2147483646 then n32 loc else 2147483646) ||| 2147483648 else n32 loc
+
+theorem set_marked (b : SessionBuilder) (loc : UInt64) (realtime : Bool) :
+    set_srcloc_marked b loc realtime = set_srcloc b (markedSource loc realtime) := by
+  rw [set_location]
+  have write (source : UInt32) : («Builder::set_srcloc» b.raw source).2 =
+      if «Builder::ok» b.raw then {b.raw with srcloc := source} else b.raw := by
+    cases ok : «Builder::ok» b.raw <;>
+      simp only [«Builder::set_srcloc»,«$block_Builder::set_srcloc_0»,ok,Bool.not_true,Bool.not_false,
+        Bool.false_eq_true,ite_true,ite_false] <;> rfl
+  have lift (source : UInt32) :
+      ((),{b with raw := («Builder::set_srcloc» b.raw source).2}) =
+        ((),if «Builder::ok» b.raw then {b with raw := {b.raw with srcloc := source}} else b) := by
+    rw [write]
+    split <;> rfl
+  have low : (UInt32.ofInt (Int.ofNat (2147483646 : UInt32).toNat)).toUInt64 = 2147483646 := rfl
+  unfold set_srcloc_marked markedSource
+  cases realtime
+  · simp only [«$block_set_srcloc_marked_0»,«$block_set_srcloc_marked_1»,Bool.not_false,
+      Bool.false_eq_true,ite_true,ite_false]
+    exact lift (n32 loc)
+  · by_cases small : loc < 2147483646 <;>
+      simp only [«$block_set_srcloc_marked_0»,«$block_set_srcloc_marked_2»,«$block_set_srcloc_marked_3»,
+        «$block_set_srcloc_marked_5»,«$block_set_srcloc_marked_6»,«$block_set_srcloc_marked_7»,
+        show (UInt64.ofInt (Int.ofNat (2147483646 : UInt32).toNat)) = 2147483646 from rfl,
+        small,decide_true,decide_false,Bool.not_true,Bool.false_eq_true,ite_true,ite_false] <;>
+      exact lift _
+
 def locatedBuilder (body : Body) (b : SessionBuilder) (loc : UInt64) :=
-  if body.locations ∧ loc ≠ absentOffset then (set_srcloc b (n32 loc)).2 else b
+  if body.locations ∧ loc ≠ absentOffset then
+    (set_srcloc b (markedSource loc body.realtime)).2 else b
 
 theorem selected_values (body : Body) (b : SessionBuilder) (kind dest loc n : UInt64) (ops : U) :
     «Body::operand_values» body b kind dest loc n ops =
@@ -152,7 +184,7 @@ theorem selected_values (body : Body) (b : SessionBuilder) (kind dest loc n : UI
   cases enabled : body.locations <;> by_cases missing : loc = absentOffset <;>
     simp only [«Body::operand_values»,«$block_Body::operand_values_0»,«$block_Body::operand_values_1»,
       «$block_Body::operand_values_2»,«$block_Body::operand_values_3»,«$block_Body::operand_values_4»,
-      «$block_Body::operand_values_5»,mark_drop,locatedBody,locatedBuilder,enabled,
+      «$block_Body::operand_values_5»,mark_drop,set_marked,locatedBody,locatedBuilder,enabled,
       ← show absentOffset = 18446744073709551615 from rfl,missing,bne_iff_ne,ne_eq,
       Bool.false_eq_true,not_true_eq_false,not_false_eq_true,true_and,false_and,
       ite_true,ite_false] <;> rfl
@@ -191,6 +223,33 @@ theorem relayed_mode (a : Request) (kind x y : UInt64) (val : UInt64 → Value) 
   · apply walk_mode
   · exact ⟨rfl,rfl⟩
 
+theorem walk_realtime (src : UInt64 → UInt64) (val : UInt64 → Value)
+    (n : Nat) (i : UInt64) (body : Body) (b : SessionBuilder) :
+    (walk src val n i body b).2.1.realtime = body.realtime := by
+  induction n generalizing i body b with
+  | zero => rfl
+  | succ n ih => exact ih (i+1) (withRead body (src i) (val (src i))) (afterUse b)
+
+theorem receiver_realtime (ops : U) (n : Nat) (i : UInt64) (body : Body) :
+    (receivers ops n i body).realtime = body.realtime := by
+  induction n generalizing i body with
+  | zero => rfl
+  | succ n ih =>
+    rw [receivers,ih (i+1) (receiveOne body (at64 ops i))]
+    simp only [receiveOne]
+    split <;> rfl
+
+theorem relayed_realtime (a : Request) (kind x y : UInt64) (val : UInt64 → Value) :
+    (relayed a kind x y val).2.1.realtime = a.body.realtime := by
+  let state := if kind &&& noReadMask = 0 then refreshed a.body a.builder #[x,y] val
+               else ((),a.body,a.builder)
+  change (receivers #[x,y] #[x,y].size 0 state.2.1).realtime = _
+  rw [receiver_realtime]
+  unfold state
+  split
+  · apply walk_realtime
+  · rfl
+
 structure HeaderWords where
   kind : UInt64
   dest : UInt64
@@ -222,7 +281,7 @@ theorem packet_inputs (s : Transport) (a : Request) (flags : HeaderWords)
       rw [values x (Or.inl rfl),values y (Or.inr rfl)]
     rw [pair]
     unfold beforePacket locatedBuilder
-    rw [enabled]
+    rw [enabled,show out.2.1.realtime = a.body.realtime from relayed_realtime a flags.kind x y val]
   · have loc : (locatedBody out.2.1 flags.loc).optimize = out.2.1.optimize := by
       unfold locatedBody
       split <;> rfl

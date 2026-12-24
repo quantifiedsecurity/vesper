@@ -14,10 +14,16 @@ const INTRINSIC_TAKE: Str = "hole_intrinsic__take";
 const INTRINSIC_FIELD: Str = "hole_intrinsic__field";
 const INTRINSIC_BLANK: Str = "hole_intrinsic__blank";
 const INTRINSIC_RELEASE: Str = "hole_intrinsic__release";
+const INTRINSIC_CELL: Str = "hole_intrinsic__cell";
+const INTRINSIC_MOVE: Str = "hole_intrinsic__move";
+const INTRINSIC_BOX: Str = "hole_intrinsic__box";
 // A slot, and each word of a block, is eight bytes.
 const SLOT_BYTES: u64 = 8;
 const OP_I64_ADD: u8 = 124;
 const OP_I64_MUL: u8 = 126;
+const OP_I64_EQ: u8 = 81;
+const OP_IF: u8 = 4;
+const OP_END: u8 = 11;
 // The arguments of `hole_intrinsic__write` and `hole_intrinsic__field`.
 const ADDRESS_ARGUMENT: u64 = 0;
 const VALUE_ARGUMENT: u64 = 1;
@@ -74,6 +80,14 @@ impl L {
             self.cur_fn.code.op(OP_I64_MUL);
             self.cur_fn.code.op(OP_I64_ADD);
             self.cur_fn.code.set(dest);
+        } else if self.has_prefix(callee, INTRINSIC_CELL)
+            || self.has_prefix(callee, INTRINSIC_BOX)
+        {
+            // A box is the address of its cell, so it is the slot too.
+            let address = self.seq_val(operands, ADDRESS_ARGUMENT);
+            self.set_value(dest_val, address);
+        } else if self.has_prefix(callee, INTRINSIC_MOVE) {
+            self.move_out_of_cell(dest_val, operands);
         } else if self.has_prefix(callee, INTRINSIC_RELEASE) {
             // A released block stays until a heap mark below it is reset.
             let unit = self.const_local(0);
@@ -85,5 +99,34 @@ impl L {
             return false;
         }
         true
+    }
+
+    // The value of an unpacked box. A module that reuses cells under `@fip`
+    // can have built it inside the cell, past the value word, where the next
+    // value built in the cell would overwrite it: it is copied out.
+    fn move_out_of_cell(inout self, dest_val: u64, operands: u64) eff [Fail[WErr]] {
+        let address = self.seq_val(operands, ADDRESS_ARGUMENT);
+        let dest = self.dest(dest_val);
+        self.load(address, 0);
+        self.cur_fn.code.set(dest);
+        if self.box_bytes == SLOT_BYTES {
+            return;
+        }
+        self.cur_fn.code.get(address);
+        self.cur_fn.code.u64_const(SLOT_BYTES);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
+        let copy = self.alloc_block(self.box_bytes -% SLOT_BYTES);
+        let word = self.local();
+        for at in 0..(self.box_bytes / SLOT_BYTES) -% 1 {
+            self.load(dest, at *% SLOT_BYTES);
+            self.cur_fn.code.set(word);
+            self.store(copy, at *% SLOT_BYTES, word);
+        }
+        self.cur_fn.code.get(copy);
+        self.cur_fn.code.set(dest);
+        self.cur_fn.code.op(OP_END);
     }
 }

@@ -52,6 +52,7 @@ use @vesper/fiber-unwind::{
     unwind,
 };
 use @vesper/native-backend::{aarch64_eh_frame, x86_64_eh_frame};
+use self::sys::replay::{address_of, backtrace, load};
 
 const EFFECT: u32 = 7;
 const WORD_BYTES: u64 = 8;
@@ -111,7 +112,7 @@ fn set_data_word(in fibers: Fibers, handle: u64, at: u64, value: u64) eff [Ffi[F
 
 fn read_word(address: u64) -> u64 eff [Ffi[Replay]] {
     let mut word = 0u64;
-    let _ = Replay::load(inout word, address, WORD_BYTES);
+    let _ = load(inout word, address, WORD_BYTES);
     word
 }
 
@@ -141,7 +142,7 @@ fn planted(inout fibers: Fibers, evidence: u64) -> u64
     eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[Replay]] {
     let entry = Planted::host_entry_address();
     let handle = fiber_create(inout fibers, entry, 0, evidence, 0, DATA_BYTES, 0);
-    set_data_word(in fibers, handle, FUNCTION_AT, Replay::address_of(layer));
+    set_data_word(in fibers, handle, FUNCTION_AT, address_of(layer));
     set_data_word(in fibers, handle, DEPTH_AT, DEPTH);
     handle
 }
@@ -192,7 +193,7 @@ fn schedule(inout fibers: Fibers, handle: u64, depth: u64, inout reference: Chun
     if depth == 0 {
         let mut frames = zeros(REFERENCE_FRAMES);
         // Its count is the nonzero words: a return address is not 0.
-        let _ = Replay::backtrace(inout frames.as_slice_mut());
+        let _ = backtrace(inout frames.as_slice_mut());
         for i in 0..REFERENCE_FRAMES {
             let pc = frames.try_get(i).unwrap_or(0);
             if pc != 0 {
@@ -254,11 +255,12 @@ fn prefix(in left: Backtrace, in right: Backtrace, count: u64) -> bool {
     same
 }
 
-// Whether two consecutive frames of `trace` from `from` on resume at the second
-// and third of `reference`: the calls between the scheduler's frames.
+// Whether two consecutive frames of `trace` from `from` on resume at the third
+// and fourth of `reference`: the calls between the scheduler's frames. The first
+// two are in `backtrace`'s wrapper and in the frame that calls it.
 fn crosses_into(in trace: Backtrace, from: u64, in reference: ChunkSeq[u64]) -> bool {
-    let first = reference.try_get(1).unwrap_or(0);
-    let second = reference.try_get(2).unwrap_or(0);
+    let first = reference.try_get(2).unwrap_or(0);
+    let second = reference.try_get(3).unwrap_or(0);
     let length = backtrace_length(in trace);
     let mut found = false;
     for i in from..length {
@@ -304,7 +306,7 @@ fn walks(
     }
     line(inout report, in "layers", layers);
     let entry = backtrace_frame(in local, frames -% 2);
-    line(inout report, in "c-entry", flag(frame_function(entry) == Replay::address_of(layer)));
+    line(inout report, in "c-entry", flag(frame_function(entry) == address_of(layer)));
     line(inout report, in "frames-rise", flag(rising));
     line(inout report, in "planted-registers", flag(secrets_hold(abi, in local, frames -% 1)));
     line(inout report, in "crosses", flag(backtrace_length(in across) > frames));

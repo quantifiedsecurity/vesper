@@ -1,3 +1,4 @@
+use @vesper-std/num::WORD_BYTES;
 use @vesper/cranelift-native::api::{
     Block,
     Builder,
@@ -153,28 +154,47 @@ pub fn alloc(inout b.{raw}: Builder, in m: Module, size: u32) -> Value {
     let sz = if size < 8 { 8 } else { size };
     let slot = create_stack_slot(inout b, sz, 3);
     let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-    let mut off: u32 = 0;
-    loop {
-        if off >= sz {
-            break;
-        }
-        let z = zero(inout b);
-        ins_store(inout b, PLAIN, z, ptr, wrapping_i32(widen_u64(off)));
-        off = (off +% 8);
-    }
+    zero_bytes(inout b, ptr, 0, widen_u64(sz));
     ptr
 }
 
-pub fn copy_bytes(inout b.{raw}: Builder, from: Value, to: Value, size: u32) {
-    let mut off: u32 = 0;
+// Where an enum's tag word is in its storage.
+const TAG_OFFSET: i32 = 0;
+
+// An enum's tag word, read from its storage.
+pub fn load_tag(inout b.{raw}: Builder, flags: u32, ptr: Value) -> Value {
+    ins_load(inout b, ty_i64(), flags, ptr, TAG_OFFSET)
+}
+
+// An enum's tag word, written to its storage.
+pub fn store_tag(inout b.{raw}: Builder, tag: Value, ptr: Value) {
+    ins_store(inout b, PLAIN, tag, ptr, TAG_OFFSET);
+}
+
+// Zero `ptr` from byte `from` up to byte `size`, a word at a time.
+pub fn zero_bytes(inout b.{raw}: Builder, ptr: Value, from: u64, size: u64) {
+    let mut off = from;
     loop {
         if off >= size {
             break;
         }
-        let i = wrapping_i32(widen_u64(off));
+        let z = zero(inout b);
+        ins_store(inout b, PLAIN, z, ptr, wrapping_i32(off));
+        off = off +% WORD_BYTES;
+    }
+}
+
+// Copy `size` bytes from `from` to `to`, a word at a time.
+pub fn copy_bytes(inout b.{raw}: Builder, from: Value, to: Value, size: u64) {
+    let mut off: u64 = 0;
+    loop {
+        if off >= size {
+            break;
+        }
+        let i = wrapping_i32(off);
         let v = ins_load(inout b, ty_i64(), PLAIN, from, i);
         ins_store(inout b, PLAIN, v, to, i);
-        off = (off +% 8);
+        off = off +% WORD_BYTES;
     }
 }
 
@@ -351,7 +371,7 @@ pub fn seq_load_elem(
             let word = seq_load_narrow(inout b, addr, e.stride);
             ins_store(inout b, PLAIN, word, copy, 0);
         } else {
-            copy_bytes(inout b, addr, copy, sz);
+            copy_bytes(inout b, addr, copy, widen_u64(sz));
         }
         return copy;
     }
@@ -388,7 +408,7 @@ pub fn seq_store_elem(inout b: Builder, addr: Value, raw: Value, e: ElemDesc, op
         return;
     }
     if elem_is_agg(e) {
-        copy_bytes(inout b, raw, addr, elem_size(e));
+        copy_bytes(inout b, raw, addr, widen_u64(elem_size(e)));
         return;
     }
     let v = coerce(inout b, raw, e, optimize);
@@ -421,7 +441,7 @@ pub fn seq_slice_value(
 
 pub fn seq_store_value(inout b: Builder, ptr: Value, raw: Value, e: ElemDesc, optimize: bool) {
     if elem_is_agg(e) {
-        copy_bytes(inout b, raw, ptr, elem_size(e));
+        copy_bytes(inout b, raw, ptr, widen_u64(elem_size(e)));
     } else {
         let v = coerce(inout b, raw, e, optimize);
         ins_store(inout b, PLAIN, v, ptr, 0);
@@ -466,7 +486,7 @@ pub fn seq_option_begin(
     ins_brif0(inout b, present, some, none);
     switch_to_block(inout b, none);
     let ntag = ins_iconst(inout b, ty_i64(), none_tag);
-    seq_set_word(inout b, r#out, 0, ntag);
+    store_tag(inout b, ntag, r#out);
     if optimize {
         let mut off: u32 = 8;
         loop {
@@ -511,7 +531,7 @@ pub fn seq_option_finish(
         return value_of_word(0);
     }
     let stag = ins_iconst(inout b, ty_i64(), some_tag);
-    seq_set_word(inout b, r#out, 0, stag);
+    store_tag(inout b, stag, r#out);
     if optimize {
         let end = if elem_is_f32(e) {
             payload_off

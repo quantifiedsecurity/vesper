@@ -647,3 +647,60 @@ test {
         actual == expected
     }
 }
+
+test {
+    // A drawn sequence is short, so the message repeats it over a few chunks.
+    const MESSAGE_REPEATS: u64 = 300;
+    const XOF_LIMIT: u64 = 200;
+
+    fn message_of(in drawn: ChunkSeq[u8], extra: u16) -> ChunkSeq[u8] {
+        let mut message = ChunkSeq::new[u8]();
+        for _ in 0..(widen_u64(extra) % MESSAGE_REPEATS) {
+            message.extend(in drawn.as_slice());
+        }
+        message
+    }
+
+    // The digest does not depend on how the message is cut into updates, and
+    // a hasher that is reset starts over.
+    @fuzz_prop
+    fn prop_updates_can_cut_anywhere(
+        in drawn: ChunkSeq[u8],
+        extra: u16,
+        in cuts: ChunkSeq[u16],
+        output: u8,
+    ) -> bool {
+        let message = message_of(in drawn, extra);
+        let whole = blake3(in message.as_slice());
+        let mut hasher = blake3_new();
+        let mut at: u64 = 0;
+        for i in 0..cuts.len() {
+            let left = message.len() -% at;
+            let cut = widen_u64(cuts.try_get(i).unwrap_or(0));
+            let step = if left == 0 { 0 } else { cut % left };
+            hasher.update(in message.as_slice()[at..(at +% step)]);
+            at = at +% step;
+        }
+        hasher.update(in message.as_slice()[at..message.len()]);
+        if hasher.count() != message.len() || !(hasher.finalize() == whole) {
+            return false;
+        }
+        // The extendable output starts with the digest, and a shorter output
+        // is the start of a longer one.
+        let mut long = ChunkSeq::new[u8]();
+        hasher.finalize_xof(XOF_LIMIT, inout long);
+        let mut short = ChunkSeq::new[u8]();
+        let wanted = widen_u64(output) % XOF_LIMIT;
+        hasher.finalize_xof(wanted, inout short);
+        if !(digest_of(in long.as_slice()) == whole)
+            || !short.as_slice().eq(in long.as_slice()[0..wanted])
+        {
+            return false;
+        }
+        let mut digest = ChunkSeq::new[u8]();
+        digest.resize(DIGEST_BYTES, 0);
+        hasher.finalize_reset_into(inout digest.as_slice_mut())
+            && digest_of(in digest.as_slice()) == whole
+            && hasher.finalize() == blake3(in message.as_slice()[0..0])
+    }
+}

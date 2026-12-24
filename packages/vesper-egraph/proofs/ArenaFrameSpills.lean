@@ -260,20 +260,20 @@ theorem spill_adjust {bytes : UInt64} {slots : Array UInt64} (small : bytes ≤ 
   exact (arm_sub _ (spill_request (trace_room small trace)).2).2
 
 theorem spill_stack (f : ArmLayout) (out regs : UInt64) (calls darwin used : Bool)
-    (h c : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
+    (h c : UInt32) (inMemory : Bool) (vectors : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
     (outside : bounded out) (count : bounded regs)
     (n : Nat) (words : Array UInt64) (records : UInt64)
     (layout : openA (aSteps n) words records = some f)
-    (run : arm_use f out used h c regs darwin calls = some u)
+    (run : arm_use f out used h c regs darwin calls inMemory vectors = some u)
     (slots : Array UInt64) (trace : SpillTrace u.bytes slots)
     (entry : UInt64) (base : entry.toNat % spillWordBytes.toNat = 0)
     (space : armLimit ≤ entry) :
     StackRoom entry (arm_spills u.bytes (UInt64.ofNat slots.size)) u.outgoing f.size := by
   have info := arm_frame_bound n f 0 records 0 #[] words UInt64.zero_le layout
-  have small := (arm_reserved f out regs calls darwin used h c u live outside info.1 count info.2 run).1
+  have small := (arm_reserved f out regs calls darwin used h c inMemory vectors u live outside info.1 count info.2 run).1
   have fits := spill_count_bound (trace_room small trace)
   have within := UInt64.le_trans (spill_total small trace).2.1 space
-  exact arm_stack f out regs calls darwin used h c u live outside count n words records
+  exact arm_stack f out regs calls darwin used h c inMemory vectors u live outside count n words records
     layout run _ fits true entry base within
 
 end NativeFrames.Vesper

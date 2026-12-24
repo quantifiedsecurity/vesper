@@ -84,6 +84,8 @@ use @vesper/vasm::{
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
 use @vesper/vsys::module_ir::SysLinkKind;
+use @vesper/vsys::module_library::carrier_none_value;
+use @vesper/vsys::module_memory::LINK_WRAP;
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper/stage2::ffi::{foreign_read, jit_imports};
@@ -921,6 +923,9 @@ struct Descriptor {
     // and each one's mode (`TyMode`).
     handles: ChunkSeq[ChunkSeq[u8]],
     handle_modes: ChunkSeq[u8],
+    // The handles whose `Option` stores `None` as a word, and the words.
+    packed_handles: ChunkSeq[ChunkSeq[u8]],
+    none_words: ChunkSeq[u64],
 }
 
 fn is_word_byte(c: u8) -> bool {
@@ -1049,6 +1054,11 @@ const CALLBACK_NAME_AT: u64 = 1;
 const EXTERN_AT: u64 = 1;
 const EXTERN_TYPE_AT: u64 = 2;
 const EXTERN_NAME_AT: u64 = 3;
+// The first parameter of `fn <name>(<parameter>: ..)`, and the handle of
+// `NonNull[<handle>]` after its first token.
+const FIRST_PARAMETER_AT: u64 = 3;
+const NONNULL_HANDLE_AT: u64 = 2;
+const NONNULL_WORD: Str = "NonNull";
 const QUOTE_BYTES: u64 = 1;
 
 // Whether `text` is a valid `.vsys` descriptor (as @vesper/vsys
@@ -1080,6 +1090,8 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
     let mut has_pending = false;
     let mut handles = ChunkSeq::new[ChunkSeq[u8]]();
     let mut handle_modes = ChunkSeq::new[u8]();
+    let mut packed_handles = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut none_words = ChunkSeq::new[u64]();
     let mut i: u64 = 0;
     loop {
         if i >= ts.len() {
@@ -1165,6 +1177,14 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
                 }
                 pending.clear();
                 has_pending = false;
+                if symbol.as_slice().eq(in LINK_WRAP.as_bytes()) {
+                    let parameter = token(in ts.as_slice(), add(i, FIRST_PARAMETER_AT));
+                    if let Option::Some(word) = carrier_none_value(in parameter) {
+                        let resource = nonnull_handle(in ts.as_slice(), add(i, FIRST_PARAMETER_AT));
+                        packed_handles.push(sink resource);
+                        none_words.push(word);
+                    }
+                }
                 fn_names.push(sink f);
                 links.push(sink symbol);
             }
@@ -1200,7 +1220,7 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             symbols.push(sink symbol);
         }
     }
-    Option::Some(Descriptor { name, symbols, handles, handle_modes })
+    Option::Some(Descriptor { name, symbols, handles, handle_modes, packed_handles, none_words })
 }
 
 // A manifest `.vsys` path with `@TARGET@`, `@OS@` and `@ARCH@` replaced
@@ -1806,6 +1826,18 @@ fn add_instance(
     true
 }
 
+// The handle named by the first `NonNull[..]` from token `from`.
+fn nonnull_handle(in ts: Slice[ChunkSeq[u8]], from: u64) -> ChunkSeq[u8] {
+    let mut at = from;
+    loop {
+        if at >= ts.len() || same_bytes(in token(in ts, at), NONNULL_WORD) {
+            break;
+        }
+        at = inc(at);
+    }
+    token(in ts, add(at, NONNULL_HANDLE_AT))
+}
+
 // The handle types the imported `.vsys` libraries declare, as the FFI
 // lowering appends them (`types::Generated`): a carrier type of the declared
 // mode (copy for a `callback` type), span 0..0.
@@ -1819,6 +1851,11 @@ fn add_handle_types(inout world: World, inout names: Names, in imports: Slice[De
             }
             let mode = descriptor.handle_modes.try_get(h).unwrap_or(MODE_COPY);
             world.add_carrier(sym, mode);
+        }
+        for h in 0..descriptor.packed_handles.len() {
+            let text = token(in descriptor.packed_handles.as_slice(), h);
+            let sym = names.intern(in text.as_slice());
+            world.set_carrier_none(sym, descriptor.none_words.try_get(h).unwrap_or(0));
         }
     }
 }
@@ -2709,7 +2746,8 @@ fn link_plan(
     }
     // The libraries of `[vsys.<name>]` modules. The system provides them, apart
     // from the static ones: a bundled module's own `c_sources`, else its
-    // package's objects, else a prebuilt archive that Loom.lock must record.
+    // package's objects, else a prebuilt archive that Loom.lock must record,
+    // unless the module's `workspace_archive` says the workspace builds it.
     let modules = mounted_links(in graph);
     let mut bundled = ChunkSeq::new[ChunkSeq[u8]]();
     let mut archives = ChunkSeq::new[u8]();
@@ -2737,7 +2775,7 @@ fn link_plan(
                 } else {
                     let ok = used.try_set(module.pkg, true);
                 }
-            } else if module.link == SysLinkKind::YlStatic {
+            } else if module.link == SysLinkKind::YlStatic && !module.workspace_archive {
                 put_archive_line(inout archives, in filled, in called.as_slice(), in module);
             }
         }

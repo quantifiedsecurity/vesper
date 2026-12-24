@@ -85,6 +85,11 @@ pub const BYTE_BITS: u64 = 8;
 pub const HALF_BITS: u64 = 16;
 pub const SINGLE_BITS: u64 = 32;
 pub const DOUBLE_BITS: u64 = 64;
+// A loop's obligations relate the values of one iteration to each other, which
+// takes far more search than the postcondition of straight-line code. One that
+// the caller's budget leaves undecided is searched once more with this many
+// times that budget.
+const LOOP_SEARCH_SCALE: u64 = 512;
 const BYTE_TYPE: Str = "u8";
 const HALF_TYPE: Str = "u16";
 const SINGLE_TYPE: Str = "u32";
@@ -1206,6 +1211,34 @@ fn observed_postcondition(
     self::word_replay::evaluate_predicate(witness, in graph.g, root?)
 }
 
+// Only a loop or a recursion adds induction obligations.
+fn has_induction_goal(in goals: Slice[Goal]) -> bool {
+    for goal in goals {
+        if goal.failure == INVARIANT_REFUTED || goal.failure == DECREASES_REFUTED {
+            return true;
+        }
+    }
+    false
+}
+
+fn search_goal(
+    in g: Builder,
+    bad: u64,
+    budget: u64,
+    induction: bool,
+    inout receipts: Receipts,
+) -> u64 {
+    let first_search = checkpoint(in receipts);
+    let result = resolve_word(in g, bad, budget, inout receipts);
+    if result != UNKNOWN || !induction {
+        return result;
+    }
+    // Drop the undecided record, so that the longer search can be certified.
+    rewind(inout receipts, first_search);
+    let longer = checked_mul_u64(budget, LOOP_SEARCH_SCALE).unwrap_or(budget);
+    resolve_word(in g, bad, longer, inout receipts)
+}
+
 fn fresh_graph(width: u64, bits: u64, signed: bool, induction: bool) -> Option[WordGraph] {
     let capacity = if induction {
         MAX_WORD_INDUCTION_INPUT_BITS
@@ -1677,7 +1710,7 @@ fn verify_with_joins(
                             ambiguous = true;
                         }
                     }
-                    if !loops.is_empty() || depth != 1 {
+                    if depth != 1 {
                         ambiguous = true;
                     }
                     symbols.push(symbol);
@@ -2037,6 +2070,7 @@ fn verify_with_joins(
     if evidence.lean_requested {
         self::lean_loop::emit(inout evidence.loop_proofs, in w.g, pre, in goals);
     }
+    let induction = has_induction_goal(in goals.as_slice());
     for i in 0..goals.len() {
         let Option::Some(goal) = goals.try_get(i) else {
             return (name, invalid);
@@ -2135,7 +2169,7 @@ fn verify_with_joins(
             }
             bad
         };
-        let result = resolve_word(in w.g, bad, budget, inout receipts);
+        let result = search_goal(in w.g, bad, budget, induction, inout receipts);
         if result != UNSAT {
             let runtime_fault = goal.division_fault
                 && slice_params == 0

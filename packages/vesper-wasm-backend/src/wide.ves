@@ -8,7 +8,7 @@ use @vesper/check-data::util::u32_at;
 use self::enc::{Code, ValTy, code_for, vt};
 use self::err::{WErr, werr};
 use self::host::i64s;
-use self::lower::{L, body_n, ik_mask, ik_max, ik_min};
+use self::lower::{L, body_n, ik_mask, ik_max, ik_min, is_int};
 
 // Consts do not cross modules: src/err.ves, src/lower.ves, src/enc.ves.
 const K_UNSUPPORTED: u8 = 0;
@@ -267,7 +267,9 @@ impl L {
         self.cur_fn.code.op(OP_I32_OR);
     }
 
-    fn wide_saturating_cast(
+    // `operand` clamped to the range of `to`: its words, and the words of the
+    // clamped value. The two pairs differ exactly when `to` cannot hold it.
+    fn wide_clamped(
         inout self.{
             alloc,
             ctx,
@@ -282,7 +284,7 @@ impl L {
         to: u32,
         from_wide: bool,
         to_wide: bool,
-    ) -> u32 eff [Fail[WErr]] {
+    ) -> (u32, u32, u32, u32) eff [Fail[WErr]] {
         let (lo, hi, signed) = if from_wide {
             (self.word_of(operand, 0), self.word_of(operand, 1), self.is_i128(from))
         } else {
@@ -348,11 +350,36 @@ impl L {
             self.cur_fn.code.set(out_hi);
             self.cur_fn.code.op(OP_END);
         }
-        if to_wide {
+        (lo, hi, out_lo, out_hi)
+    }
+
+    // The checked conversion of an integer to a type that may not hold it.
+    fn wide_narrow(
+        inout self,
+        dest_val: u64,
+        operand: u32,
+        from: u32,
+        to: u32,
+        from_wide: bool,
+        to_wide: bool,
+    ) eff [Fail[WErr]] {
+        let (lo, hi, out_lo, out_hi) = self.wide_clamped(operand, from, to, from_wide, to_wide);
+        self.cur_fn.code.get(lo);
+        self.cur_fn.code.get(out_lo);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.get(hi);
+        self.cur_fn.code.get(out_hi);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.op(OP_I32_OR);
+        self.cur_fn.code.open(OP_IF);
+        self.raise_overflow();
+        self.cur_fn.code.op(OP_END);
+        let result = if to_wide {
             self.wide_block(out_lo, out_hi)
         } else {
             out_lo
-        }
+        };
+        self.set_value(dest_val, result);
     }
 
     // A unary operation with a `u128` operand or result; false when
@@ -392,7 +419,8 @@ impl L {
             return false;
         }
         if self.has_prefix(op_sym, "saturating$") {
-            let result = self.wide_saturating_cast(operand, from, to, from_wide, to_wide);
+            let (_, _, lo, hi) = self.wide_clamped(operand, from, to, from_wide, to_wide);
+            let result = if to_wide { self.wide_block(lo, hi) } else { lo };
             self.set_value(dest_val, result);
         } else if self.is_op(op_sym, "~") && from_wide {
             let lo = self.local();
@@ -455,7 +483,10 @@ impl L {
             };
             let block = self.wide_block(operand, hi);
             self.set_value(dest_val, block);
-        } else if (self.is_op(op_sym, "wrapping_u64") || self.is_op(op_sym, "wrapping_i64"))
+        } else if (self.is_op(op_sym, "wrapping_u64")
+            || self.is_op(op_sym, "wrapping_i64")
+            || self.is_op(op_sym, "wrapping_usize")
+            || self.is_op(op_sym, "wrapping_isize"))
             && from_wide
             && !to_wide
         {
@@ -492,28 +523,11 @@ impl L {
                 self.cur_fn.code.op(OP_I64_AND);
             }
             self.cur_fn.code.set(dest);
-        } else if self.is_op(op_sym, "narrow_u64") && from_wide && !to_wide {
-            let lo = self.word_of(operand, 0);
-            let hi = self.word_of(operand, 1);
-            self.cur_fn.code.get(hi);
-            self.cur_fn.code.op(OP_I64_EQZ);
-            self.cur_fn.code.op(OP_I32_EQZ);
-            self.cur_fn.code.open(OP_IF);
-            self.raise_overflow();
-            self.cur_fn.code.op(OP_END);
-            self.set_value(dest_val, lo);
-        } else if self.is_op(op_sym, "narrow_i64") && from_wide && !to_wide {
-            let lo = self.word_of(operand, 0);
-            let hi = self.word_of(operand, 1);
-            self.cur_fn.code.get(hi);
-            self.cur_fn.code.get(lo);
-            self.cur_fn.code.i64_const(63);
-            self.cur_fn.code.op(OP_I64_SHR_S);
-            self.cur_fn.code.op(OP_I64_NE);
-            self.cur_fn.code.open(OP_IF);
-            self.raise_overflow();
-            self.cur_fn.code.op(OP_END);
-            self.set_value(dest_val, lo);
+        } else if self.has_prefix(op_sym, "narrow_")
+            && (from_wide || is_int(self.scalar_of(from)))
+            && (to_wide || is_int(self.scalar_of(to)))
+        {
+            self.wide_narrow(dest_val, operand, from, to, from_wide, to_wide);
         } else {
             Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 249));
         }

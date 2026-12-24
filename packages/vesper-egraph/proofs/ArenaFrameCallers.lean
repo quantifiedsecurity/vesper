@@ -267,16 +267,17 @@ theorem arm_call_bound {bytes limit : UInt64} (history : ArmCalls bytes limit) :
   | push _ r fits step ih => exact arm_outgoing r _ _ _ ih.1 ih.2 fits step
 
 theorem arm_caller (f : ArmLayout) (out limit : UInt64) (mask : UInt32) (calls darwin used : Bool)
-    (h c : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c) (history : ArmCalls out limit)
+    (h c : UInt32) (inMemory : Bool) (vectors : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
+    (history : ArmCalls out limit)
     (n : Nat) (words : Array UInt64) (records : UInt64)
     (layout : openA (aSteps n) words records = some f)
-    (run : arm_use f out used h c (arm_callee mask) darwin calls = some u)
+    (run : arm_use f out used h c (arm_callee mask) darwin calls inMemory vectors = some u)
     (slots : Array UInt64) (trace : SpillTrace u.bytes slots)
     (entry : UInt64) (base : entry.toNat % spillWordBytes.toNat = 0)
     (space : armLimit ≤ entry) :
     StackRoom entry (arm_spills u.bytes (UInt64.ofNat slots.size)) u.outgoing f.size := by
   have cap := UInt64.le_iff_toNat_le.mp (arm_call_bound history).1
-  exact spill_stack f out _ _ _ _ _ _ u live (Nat.le_trans cap (by decide))
+  exact spill_stack f out _ _ _ _ _ _ _ _ u live (Nat.le_trans cap (by decide))
     (callee_count mask) n words records layout run slots trace entry base space
 
 inductive XCalls : UInt64 → Prop where

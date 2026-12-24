@@ -1,0 +1,592 @@
+// Loops with a written measure. A loop's header block becomes a definition
+// carrying `termination_by`, with the rest of the loop's body written inside
+// it, so that Lean proves the loop terminates. The comparisons its invariant
+// states become a hypothesis of that proof: the definition tests them, and
+// runs an unchecked `partial` copy of the loop where they do not hold. A loop
+// this does not cover
+// extracts as the `partial` block definitions of any other loop:
+//
+// - the function needs no monad and does not call itself;
+// - the loop neither holds a loop nor sits in one, and branches without
+//   `match`;
+// - each name in the measure is an unsigned integer that is live where the
+//   loop starts.
+
+use @vesper/check-data::types::Types;
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/place-ir::{BlockRow, Program};
+use @vesper/place-ir::codes::{Op, Term};
+use self::arithmetic::int_kind;
+use self::build::B;
+use self::cfg::{Fun, NONE32, NONE64, block_has, fun, pattern_end};
+use self::fn_input::Fns;
+use self::input::{LoopMeasure, Measures};
+use self::ty::spells;
+
+pub const MEASURE_OPEN: Str = "(";
+pub const MEASURE_CLOSE: Str = ")";
+pub const MEASURE_SPACE: Str = " ";
+const MEASURE_NAME_OPEN: Str = "«";
+const MEASURE_NAME_CLOSE: Str = "».toNat";
+// The comparisons Lean spells differently as propositions.
+const SOURCE_EQUALS: Str = "==";
+const LEAN_EQUALS: Str = "=";
+const SOURCE_DIFFERS: Str = "!=";
+const LEAN_DIFFERS: Str = "≠";
+const LEAN_AND: Str = " ∧ ";
+// The spelling of a slot: `$slot<digits>_<name>`.
+const SLOT_PREFIX: Str = "$slot";
+const SLOT_SEPARATOR: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+// The most blocks written inside one loop's definition. A block two branches
+// lead to is written once for each.
+const MAX_INLINED_BLOCKS: u64 = 64;
+
+pub struct LoopPlan {
+    // per block: the symbol of its `termination_by` term plus one, or zero
+    terms: ChunkSeq[u64],
+    // per block: the symbol of its invariant's condition plus one, or zero
+    conditions: ChunkSeq[u64],
+    // per block: whether it is written inside its loop header's definition
+    inlined: ChunkSeq[bool],
+}
+
+pub fn empty_plan() -> LoopPlan {
+    LoopPlan {
+        terms: ChunkSeq::new[u64](),
+        conditions: ChunkSeq::new[u64](),
+        inlined: ChunkSeq::new[bool](),
+    }
+}
+
+impl LoopPlan {
+    // The `termination_by` term of loop header `block` plus one, or zero.
+    pub fn term_of(in self, block: u64) -> u64 {
+        self.terms.try_get(block).unwrap_or(0)
+    }
+
+    // The condition that loop header `block` tests, plus one, or zero.
+    pub fn condition_of(in self, block: u64) -> u64 {
+        self.conditions.try_get(block).unwrap_or(0)
+    }
+
+    pub fn is_inlined(in self, block: u64) -> bool {
+        self.inlined.try_get(block).unwrap_or(false)
+    }
+}
+
+// A natural number read of the binder `lean_name` in a `termination_by` term.
+pub fn put_measure_name(in builder.{names}: B, inout term: ChunkSeq[u8], lean_name: u32) {
+    term.extend(in MEASURE_NAME_OPEN.as_bytes());
+    builder.names.write(lean_name, inout term);
+    term.extend(in MEASURE_NAME_CLOSE.as_bytes());
+}
+
+fn flags(count: u64) -> ChunkSeq[bool] {
+    let mut r#out = ChunkSeq::with_capacity[bool](count);
+    r#out.resize(count, false);
+    r#out
+}
+
+fn successors(in program: Program, block: BlockRow) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    let at = block.ta;
+    if block.term == Term::Jump {
+        r#out.push(program.op(at));
+    } else if block.term == Term::Branch {
+        r#out.push(program.op(inc(at)));
+        r#out.push(program.op(add(at, 2)));
+    } else if block.term == Term::Match {
+        let arms = program.op(inc(at));
+        let mut pattern_at = add(at, 2);
+        for _ in 0..arms {
+            let end = pattern_end(in program, pattern_at);
+            r#out.push(program.op(end));
+            pattern_at = inc(end);
+        }
+    }
+    r#out
+}
+
+// The control-flow edges of the reachable blocks, as parallel columns.
+struct Edges {
+    from: ChunkSeq[u64],
+    to: ChunkSeq[u64],
+    // block `b`'s successors are `to[starts[b]..starts[b + 1]]`
+    starts: ChunkSeq[u64],
+}
+
+fn edges_of(in program: Program, in func: Fun, in reachable: Slice[bool]) -> Edges {
+    let mut edges = Edges {
+        from: ChunkSeq::new[u64](),
+        to: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+    };
+    for k in 0..func.row.bc {
+        edges.starts.push(edges.to.len());
+        if !reachable.try_get(k).unwrap_or(false) {
+            continue;
+        }
+        let targets = successors(in program, func.block(in program, k));
+        for target in targets {
+            edges.from.push(k);
+            edges.to.push(target);
+        }
+    }
+    edges.starts.push(edges.to.len());
+    edges
+}
+
+// A sequence of `count` zeros, written by position.
+fn zeros(count: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](count);
+    r#out.resize(count, 0);
+    r#out
+}
+
+// The back edges of a depth-first walk from the entry: the edges whose target
+// is still on the walk's path. Their targets are the loop headers.
+fn back_edges(in edges: Edges, block_count: u64) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    let mut seen = flags(block_count);
+    let mut active = flags(block_count);
+    // the path, and each path block's next edge
+    let mut path = zeros(block_count);
+    let mut next = zeros(block_count);
+    let _ = next.try_set(0, u64_at(in edges.starts, 0));
+    let _ = seen.try_set(0, true);
+    let _ = active.try_set(0, true);
+    let mut depth: u64 = 1;
+    while depth != 0 {
+        let top = depth -% 1;
+        let block = u64_at(in path, top);
+        let edge = u64_at(in next, top);
+        if edge >= u64_at(in edges.starts, inc(block)) {
+            let _ = active.try_set(block, false);
+            depth = top;
+            continue;
+        }
+        let _ = next.try_set(top, inc(edge));
+        let target = u64_at(in edges.to, edge);
+        if active.try_get(target).unwrap_or(false) {
+            found.push(edge);
+        } else if !seen.try_get(target).unwrap_or(false) {
+            let _ = seen.try_set(target, true);
+            let _ = active.try_set(target, true);
+            let _ = path.try_set(depth, target);
+            let _ = next.try_set(depth, u64_at(in edges.starts, target));
+            depth = inc(depth);
+        }
+    }
+    found
+}
+
+// The blocks of the loop headed by `header`: it, and the blocks that reach
+// one of its back edges without passing it.
+fn loop_body(
+    in edges: Edges,
+    in back: Slice[u64],
+    header: u64,
+    block_count: u64,
+) -> ChunkSeq[bool] {
+    let mut body = flags(block_count);
+    let _ = body.try_set(header, true);
+    // Blocks are marked as they are queued, so each is queued once.
+    let mut pending = zeros(block_count);
+    let mut queued: u64 = 0;
+    for edge in back {
+        let latch = u64_at(in edges.from, edge);
+        if u64_at(in edges.to, edge) == header && !body.try_get(latch).unwrap_or(false) {
+            let _ = body.try_set(latch, true);
+            let _ = pending.try_set(queued, latch);
+            queued = inc(queued);
+        }
+    }
+    let mut at: u64 = 0;
+    while at < queued {
+        let block = u64_at(in pending, at);
+        at = inc(at);
+        for edge in 0..edges.to.len() {
+            let from = u64_at(in edges.from, edge);
+            if u64_at(in edges.to, edge) == block && !body.try_get(from).unwrap_or(false) {
+                let _ = body.try_set(from, true);
+                let _ = pending.try_set(queued, from);
+                queued = inc(queued);
+            }
+        }
+    }
+    body
+}
+
+fn straight(in program: Program, in func: Fun, in arms: ChunkSeq[u64], block_index: u64) -> bool {
+    let block = func.block(in program, block_index);
+    if block.term != Term::Jump && block.term != Term::Branch {
+        return false;
+    }
+    if u64_at(in arms, block_index) != NONE64 {
+        return false;
+    }
+    for j in 0..block.ic {
+        let inst = program.inst(add(block.i0, j));
+        if inst.op == Op::Closure || inst.op == Op::Indirect {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the loop at `header` with blocks `body` can be written as one
+// definition: it is entered only at its header, holds no other loop, and its
+// blocks copy into the header's definition within the limit.
+fn inlinable(
+    in program: Program,
+    in func: Fun,
+    in arms: ChunkSeq[u64],
+    in edges: Edges,
+    in headers: Slice[bool],
+    in body: Slice[bool],
+    header: u64,
+) -> bool {
+    for k in 0..func.row.bc {
+        if !body.try_get(k).unwrap_or(false) {
+            continue;
+        }
+        if k != header && headers.try_get(k).unwrap_or(false) {
+            return false;
+        }
+        if !straight(in program, in func, in arms, k) {
+            return false;
+        }
+    }
+    for edge in 0..edges.to.len() {
+        let target = u64_at(in edges.to, edge);
+        if target != header
+            && body.try_get(target).unwrap_or(false)
+            && !body.try_get(u64_at(in edges.from, edge)).unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    // The blocks of the definition, each once per path that reaches it.
+    let limit = inc(MAX_INLINED_BLOCKS);
+    let mut copies = zeros(limit);
+    let _ = copies.try_set(0, header);
+    let mut queued: u64 = 1;
+    let mut at: u64 = 0;
+    while at < queued {
+        let block = u64_at(in copies, at);
+        at = inc(at);
+        for edge in u64_at(in edges.starts, block)..u64_at(in edges.starts, inc(block)) {
+            let target = u64_at(in edges.to, edge);
+            if target != header && body.try_get(target).unwrap_or(false) {
+                if queued == limit {
+                    return false;
+                }
+                let _ = copies.try_set(queued, target);
+                queued = inc(queued);
+            }
+        }
+    }
+    true
+}
+
+// Whether function `target` calls itself, directly or through the functions
+// and closures it names.
+fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], target: u64) -> bool {
+    let mut seen = flags(program.fn_count());
+    let _ = seen.try_set(target, true);
+    // Functions are marked as they are queued, so each is queued once.
+    let mut pending = zeros(program.fn_count());
+    let _ = pending.try_set(0, target);
+    let mut queued: u64 = 1;
+    let mut at: u64 = 0;
+    while at < queued {
+        let row = program.function(u64_at(in pending, at));
+        at = inc(at);
+        for k in 0..row.bc {
+            let block = program.block(add(row.b0, k));
+            for j in 0..block.ic {
+                let inst = program.inst(add(block.i0, j));
+                let mut callee: u32 = NONE32;
+                if inst.op == Op::Call {
+                    let sig = fns.find(n32(program.op(inst.a)));
+                    if sig != NONE32 {
+                        callee = fns.sig(w(sig)).name;
+                    }
+                } else if inst.op == Op::Closure {
+                    let closure = fns.closure(row.name, w(inst.dest));
+                    if closure != NONE32 {
+                        callee = fns.closure_at(w(closure)).lifted;
+                    }
+                }
+                if callee == NONE32 {
+                    continue;
+                }
+                let entry = u32_at(in fn_by_name, w(callee));
+                if entry == 0 {
+                    continue;
+                }
+                let next = w(entry -% 1);
+                if next == target {
+                    return true;
+                }
+                if !seen.try_get(next).unwrap_or(false) {
+                    let _ = seen.try_set(next, true);
+                    let _ = pending.try_set(queued, next);
+                    queued = inc(queued);
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the local spelled `local` is the source name `source`.
+fn names_local(in builder: B, local: u32, source: u32) -> bool {
+    if local == source {
+        return true;
+    }
+    let size = builder.names.size(local);
+    let tail = builder.names.size(source);
+    let prefix = SLOT_PREFIX.as_bytes();
+    if size < add(add(prefix.len(), tail), 2) {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if builder.names.byte(local, i) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    let separator = size -% tail -% 1;
+    for i in prefix.len()..separator {
+        let byte = builder.names.byte(local, i);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return false;
+        }
+    }
+    if builder.names.byte(local, separator) != SLOT_SEPARATOR {
+        return false;
+    }
+    for i in 0..tail {
+        if builder.names.byte(local, add(inc(separator), i)) != builder.names.byte(source, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The one local spelled `source`, or NONE64.
+fn local_named(in builder: B, in func: Fun, source: u32) -> u64 {
+    let mut found = NONE64;
+    for bit in 0..func.nlocals() {
+        if names_local(in builder, u32_at(in func.local_names, bit), source) {
+            if found != NONE64 {
+                return NONE64;
+            }
+            found = bit;
+        }
+    }
+    found
+}
+
+// The natural number expression `tokens[start..start+count]` of the loop at
+// `header` in parentheses, or none when a name in it is not an unsigned
+// integer live there.
+fn nat_term(
+    inout builder: B,
+    in types: Types,
+    in func: Fun,
+    in live: ChunkSeq[u64],
+    header: u64,
+    in measures: Measures,
+    start: u64,
+    count: u64,
+) -> Option[ChunkSeq[u8]] {
+    let mut term = ChunkSeq::new[u8]();
+    term.extend(in MEASURE_OPEN.as_bytes());
+    for i in start..add(start, count) {
+        let token = measures.token(i);
+        if i != start {
+            term.extend(in MEASURE_SPACE.as_bytes());
+        }
+        if !token.parameter {
+            if spells(in builder, token.text, in SOURCE_EQUALS) {
+                term.extend(in LEAN_EQUALS.as_bytes());
+            } else if spells(in builder, token.text, in SOURCE_DIFFERS) {
+                term.extend(in LEAN_DIFFERS.as_bytes());
+            } else {
+                builder.names.write(token.text, inout term);
+            }
+            continue;
+        }
+        let bit = local_named(in builder, in func, token.text);
+        if bit == NONE64 || !block_has(in live, header, func.set_words, bit) {
+            return Option::None;
+        }
+        // An unsigned kind is its width, which `UInt64.toNat` and the like
+        // read; 128 bits has no Lean word type.
+        let kind = int_kind(in builder, in types, func.bit_ty(bit));
+        if kind != 8 && kind != 16 && kind != 32 && kind != 64 {
+            return Option::None;
+        }
+        let lean_name = builder.local_symbol(false, u32_at(in func.local_names, bit));
+        put_measure_name(in builder, inout term, lean_name);
+    }
+    term.extend(in MEASURE_CLOSE.as_bytes());
+    Option::Some(term)
+}
+
+// The symbol of the invariant's condition at `header` plus one, or zero when
+// none of its comparisons can be stated there.
+fn condition(
+    inout builder: B,
+    in types: Types,
+    in func: Fun,
+    in live: ChunkSeq[u64],
+    header: u64,
+    in measures: Measures,
+    measure: LoopMeasure,
+) -> u64 {
+    let mut text = ChunkSeq::new[u8]();
+    for i in measure.first_check..add(measure.first_check, measure.check_count) {
+        let check = measures.check(i);
+        let found = nat_term(
+            inout builder,
+            in types,
+            in func,
+            in live,
+            header,
+            in measures,
+            check.start,
+            check.count,
+        );
+        if let Option::Some(conjunct) = found {
+            let join = if text.is_empty() {
+                MEASURE_OPEN
+            } else {
+                LEAN_AND
+            };
+            text.extend(in join.as_bytes());
+            text.extend(in conjunct.as_slice());
+        }
+    }
+    if text.is_empty() {
+        return 0;
+    }
+    text.extend(in MEASURE_CLOSE.as_bytes());
+    inc(w(builder.names.intern(in text.as_slice())))
+}
+
+// The block of the `n`th loop header, counting from zero.
+fn nth_header(in headers: Slice[bool], n: u64) -> u64 {
+    let mut seen: u64 = 0;
+    for k in 0..headers.len() {
+        if headers.try_get(k).unwrap_or(false) {
+            if seen == n {
+                return k;
+            }
+            seen = inc(seen);
+        }
+    }
+    NONE64
+}
+
+// The loops of program function `func_index`, which needs no monad, that
+// extract with a termination proof.
+pub fn loop_plan(
+    inout builder: B,
+    in types: Types,
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    func_index: u64,
+    in live: ChunkSeq[u64],
+    in arms: ChunkSeq[u64],
+    in reachable: ChunkSeq[bool],
+    in measures: Measures,
+) -> LoopPlan {
+    let mut plan = empty_plan();
+    let row = program.function(func_index);
+    let written = measures.loops_of(row.name);
+    if written.is_empty() || recurses(in program, in fns, in fn_by_name, func_index) {
+        return plan;
+    }
+    let func = fun(in program, in fns, func_index);
+    let count = func.row.bc;
+    let edges = edges_of(in program, in func, in reachable.as_slice());
+    let back = back_edges(in edges, count);
+    let mut headers = flags(count);
+    for edge in back {
+        let _ = headers.try_set(u64_at(in edges.to, edge), true);
+    }
+    // Blocks are lowered in source order, so the `n`th header is the `n`th
+    // loop of the source, when there are as many of one as of the other.
+    let mut loops: u64 = 0;
+    for k in 0..count {
+        if headers.try_get(k).unwrap_or(false) {
+            loops = inc(loops);
+        }
+    }
+    plan.terms.resize(count, 0);
+    plan.conditions.resize(count, 0);
+    plan.inlined.resize(count, false);
+    for measure in written {
+        if measure.loops != loops || measure.ordinal >= loops {
+            return empty_plan();
+        }
+        let header = nth_header(in headers.as_slice(), measure.ordinal);
+        let body = loop_body(in edges, in back.as_slice(), header, count);
+        let mut nested = false;
+        for other in 0..count {
+            if other != header && headers.try_get(other).unwrap_or(false) {
+                let outer = loop_body(in edges, in back.as_slice(), other, count);
+                nested = nested || outer.try_get(header).unwrap_or(false);
+            }
+        }
+        if nested
+            || !inlinable(
+                in program,
+                in func,
+                in arms,
+                in edges,
+                in headers.as_slice(),
+                in body.as_slice(),
+                header,
+            )
+        {
+            continue;
+        }
+        let term = nat_term(
+            inout builder,
+            in types,
+            in func,
+            in live,
+            header,
+            in measures,
+            measure.start,
+            measure.count,
+        );
+        let Option::Some(term) = term else {
+            continue;
+        };
+        let symbol = builder.names.intern(in term.as_slice());
+        let _ = plan.terms.try_set(header, inc(w(symbol)));
+        let checked = condition(
+            inout builder,
+            in types,
+            in func,
+            in live,
+            header,
+            in measures,
+            measure,
+        );
+        let _ = plan.conditions.try_set(header, checked);
+        for k in 0..count {
+            if k != header && body.try_get(k).unwrap_or(false) {
+                let _ = plan.inlined.try_set(k, true);
+            }
+        }
+    }
+    plan
+}

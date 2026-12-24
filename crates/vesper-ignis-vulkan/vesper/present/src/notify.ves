@@ -1,6 +1,7 @@
 // Export an already submitted timeline point through a binary semaphore.
 // Pulse owns the readiness registration until completion. The export fence
 // owns the semaphore lifetime independently of the slot receipt.
+use @vesper/gpu-compute::runtime::{calloc, free, memcpy};
 use @vesper/gpu-compute::runtime::{Dev, GpuErr, signal_binary, wait_idle};
 use @vesper/pulse::{
     EBADF_ERR,
@@ -16,6 +17,16 @@ use @vesper/pulse::{
     wake_pipe_open,
     wake_pipe_write,
 };
+use self::sys::wsi::{
+    load_vkGetSemaphoreFdKHR,
+    vkCreateFence,
+    vkCreateSemaphore,
+    vkDestroyFence,
+    vkDestroySemaphore,
+    vkGetPhysicalDeviceExternalSemaphoreProperties,
+    vkWaitForFences,
+};
+use self::window::c_name;
 use super::window::{FENCE, INFO_BYTES, SUCCESS, TIMEOUT_NS, params, read32, read64};
 
 const SCRATCH_BLOCKS: u64 = 2;
@@ -53,9 +64,9 @@ fn supported(in d: Dev, p: u64) -> bool eff [Ffi[LibC], Ffi[Wsi]] {
     let mut info = params(SEMAPHORE_INFO);
     info.try_write_u32_le(Field::HandleType, SYNC_FD);
     let props = params(SEMAPHORE_PROPERTIES);
-    LibC::memcpy(p, in info.as_slice());
-    LibC::memcpy(p +% INFO_BYTES, in props.as_slice());
-    Wsi::vkGetPhysicalDeviceExternalSemaphoreProperties(d.physical, p, p +% INFO_BYTES);
+    memcpy(p, in info.as_slice());
+    memcpy(p +% INFO_BYTES, in props.as_slice());
+    vkGetPhysicalDeviceExternalSemaphoreProperties(d.physical, p, p +% INFO_BYTES);
     (read32(p +% INFO_BYTES, Field::Features) & EXPORTABLE) != 0
 }
 
@@ -96,14 +107,14 @@ fn export(in d: Dev, p: u64, submitted: u64, inout w: Watch) -> bool
     if !submitted_ticket(w.ticket, submitted) {
         return false;
     }
-    let get = match Wsi::load_vkGetSemaphoreFdKHR(d.device, in GET_FD.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => return false,
+    let get = match load_vkGetSemaphoreFdKHR(d.device, in c_name(GET_FD)) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return false,
     };
     let result = p +% INFO_BYTES;
     let fence = params(FENCE);
-    LibC::memcpy(p, in fence.as_slice());
-    if Wsi::vkCreateFence(d.device, p, 0, result) != SUCCESS {
+    memcpy(p, in fence.as_slice());
+    if vkCreateFence(d.device, p, 0, result) != SUCCESS {
         return false;
     }
     w.fence = read64(result, 0);
@@ -111,10 +122,10 @@ fn export(in d: Dev, p: u64, submitted: u64, inout w: Watch) -> bool
     info.try_write_u64_le(Field::Next, result);
     let mut chain = params(EXPORT_INFO);
     chain.try_write_u32_le(Field::HandleType, SYNC_FD);
-    LibC::memcpy(p, in info.as_slice());
-    LibC::memcpy(result, in chain.as_slice());
+    memcpy(p, in info.as_slice());
+    memcpy(result, in chain.as_slice());
     let handle_out = result +% EXPORT_INFO_BYTES;
-    if Wsi::vkCreateSemaphore(d.device, p, 0, handle_out) != SUCCESS {
+    if vkCreateSemaphore(d.device, p, 0, handle_out) != SUCCESS {
         return false;
     }
     w.semaphore = read64(handle_out, 0);
@@ -141,8 +152,8 @@ fn export(in d: Dev, p: u64, submitted: u64, inout w: Watch) -> bool
     let mut query = params(GET_FD_INFO);
     query.try_write_u64_le(Field::Semaphore, w.semaphore);
     query.try_write_u32_le(Field::FdType, SYNC_FD);
-    LibC::memcpy(p, in query.as_slice());
-    if Wsi::vkGetSemaphoreFdKHR(get, d.device, p, result) != SUCCESS {
+    memcpy(p, in query.as_slice());
+    if get.call(d.device, p, result) != SUCCESS {
         return false;
     }
     let fd = wrapping_i32(widen_i64(read32(result, 0)));
@@ -220,8 +231,8 @@ fn listen(
     for w in watches.as_slice() {
         let mut pointer = params(0);
         pointer.try_write_u64_le(0, w.fence);
-        LibC::memcpy(p, in pointer.as_slice());
-        if Wsi::vkWaitForFences(d.device, 1, p, 1, TIMEOUT_NS) != SUCCESS {
+        memcpy(p, in pointer.as_slice());
+        if vkWaitForFences(d.device, 1, p, 1, TIMEOUT_NS) != SUCCESS {
             return false;
         }
     }
@@ -238,7 +249,7 @@ pub fn watch_submitted(in d: Dev, in tickets: [u64; MAX_SLOTS], count: u64, subm
         Result::Err(_) => return false,
     };
     let mut watches = ChunkSeq::new[Watch]();
-    let p = LibC::calloc(INFO_BYTES, SCRATCH_BLOCKS);
+    let p = calloc(INFO_BYTES, SCRATCH_BLOCKS);
     let ok = p != 0 && listen(in d, p, in tickets, count, submitted, inout driver, inout watches);
     let pending = epoll_driver_close(in driver);
     if !ok {
@@ -249,13 +260,13 @@ pub fn watch_submitted(in d: Dev, in tickets: [u64; MAX_SLOTS], count: u64, subm
             let _ = c_close(w.fd);
         }
         if w.fence != 0 {
-            Wsi::vkDestroyFence(d.device, w.fence, 0);
+            vkDestroyFence(d.device, w.fence, 0);
         }
         if w.semaphore != 0 {
-            Wsi::vkDestroySemaphore(d.device, w.semaphore, 0);
+            vkDestroySemaphore(d.device, w.semaphore, 0);
         }
     }
-    LibC::free(p);
+    free(p);
     ok && pending == 0
 }
 
