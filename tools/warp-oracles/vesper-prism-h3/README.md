@@ -358,7 +358,7 @@ To compare application round trips, set `VESPER_PORT_COMPILER` to the
 native Stage 2 compiler and run this command on an available Linux CPU.
 
 ```text
-cd tools/warp-oracles && taskset -c 6 cargo +1.100.0 test --release --locked --jobs 1 -p oracle-prism-h3 --test warp_prism -- --ignored --exact protected_stream_round_trip_abba --nocapture
+cd tools/warp-oracles && taskset -c 6 cargo +1.101.0 test --release --locked --jobs 1 -p oracle-prism-h3 --test warp_prism -- --ignored --exact protected_stream_round_trip_abba --nocapture
 ```
 
 Each leg verifies 512 round trips of 512 bytes per direction on a

@@ -9,6 +9,8 @@ use @vesper/fiber-abi::{
     EXIT_COMPLETE,
     EXIT_FAILED,
     Fibers,
+    KIND_PARKED,
+    NONE,
     RESUME_CANCELLED,
     RESUME_ERROR,
     RESUME_VALUE,
@@ -22,6 +24,7 @@ use @vesper/fiber-abi::{
     evidence_new,
     fiber_create,
     fiber_destroy,
+    fiber_resume,
     fiber_word,
 };
 use @vesper/pulse-native::{
@@ -32,6 +35,7 @@ use @vesper/pulse-native::{
     FAILURE_FAULT,
     FAULT_IO_TO_YIELD,
     FAULT_NO_FIBER,
+    FAULT_REJECTED_RESUME,
     INCOMPLETE_DRIVER,
     INCOMPLETE_LOST,
     INCOMPLETE_RETAINED,
@@ -1036,6 +1040,50 @@ fn forgotten_request(file: u64) -> bool
     ok
 }
 
+/// A fiber that parks with the operation in its argument on its first handler,
+/// then on its second.
+fn two_handlers(ctx: u64, op: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let _ = entry_park(ctx, 0, op, SHORT_READ, SHORT_READ_AT);
+    let _ = entry_park(ctx, 1, op, SHORT_READ, SHORT_READ_AT);
+    EXIT_COMPLETE
+}
+
+/// A host that resumes a runtime's fiber leaves it parked on another handler.
+/// The runtime's answer names the handler it saw the fiber park on, so the
+/// fiber rejects it. `op` is what both parks ask for.
+fn moved_park_fault(op: u64, file: Option[u64]) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut driver = Scripted { inject: Option::None, accepted: 0 };
+    let mut reaper = NoReaper {};
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(PARKING_EFFECT);
+    effects.push(PARKING_EFFECT);
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let address = address_of(two_handlers);
+    let fiber = fiber_create(inout rt.fibers, address, op, evidence, 0, FRAME, 0);
+    let _ = evidence_free(inout rt.fibers, evidence);
+    let _ = runtime_spawn(inout rt, fiber, file);
+    let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    let moved = fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, 0, NONE) == KIND_PARKED;
+    if op == OP_READ {
+        driver.inject = Option::Some(0);
+    }
+    let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    let (reason, count) = drain_reason(inout rt, inout driver, inout reaper);
+    let ok = moved
+        && reason == INCOMPLETE_RETAINED
+        && count == 1
+        && saw_fault(in rt, FAULT_REJECTED_RESUME, true);
+    runtime_close(sink rt);
+    ok
+}
+
 fn scripted_faults(regular: u64) -> bool
     eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     retained_fault()
@@ -1043,6 +1091,8 @@ fn scripted_faults(regular: u64) -> bool
         && foreign_completion()
         && leased_fault()
         && forgotten_request(regular)
+        && moved_park_fault(OP_YIELD, Option::None)
+        && moved_park_fault(OP_READ, Option::Some(regular))
 }
 
 pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[ReplayHost], Ffi[FiberSys], Ffi[Switch]] {

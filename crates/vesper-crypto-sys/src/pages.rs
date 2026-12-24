@@ -119,13 +119,6 @@ pub enum PagesError {
     },
 }
 
-fn os_error(e: &region::Error) -> Option<i32> {
-    match e {
-        region::Error::SystemCall(io) => io.raw_os_error(),
-        _ => None,
-    }
-}
-
 /// Page-aligned read-write memory, optionally locked and excluded from core
 /// dumps, wiped with volatile writes before it is unlocked and freed.
 pub struct Pages {
@@ -155,7 +148,7 @@ impl Pages {
         }
         let alloc = region::alloc(len, region::Protection::READ_WRITE).map_err(|e| {
             PagesError::MapFailed {
-                os_error: os_error(&e),
+                os_error: e.raw_os_error(),
             }
         })?;
         let (guard, mlock) = match region::lock(alloc.as_ptr::<u8>(), alloc.len()) {
@@ -163,7 +156,7 @@ impl Pages {
             Err(e) => (
                 None,
                 Protection::Failed {
-                    os_error: os_error(&e),
+                    os_error: e.raw_os_error(),
                 },
             ),
         };

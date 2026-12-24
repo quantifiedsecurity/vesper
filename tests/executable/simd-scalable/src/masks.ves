@@ -1,6 +1,6 @@
 // `bitmask`, `in_bounds` and `from` on scalable vectors, against scalar loops.
-// A mask's bits are those of the register's lanes, `in_bounds` marks the lanes a
-// text still has bytes for, and `from` takes a value for every lane of the
+// A mask's bits are those of the register's lanes, up to the 64 the answer
+// holds, `in_bounds` marks the lanes a text still has bytes for, and `from` takes a value for every lane of the
 // vector type, of which the register holds the first.
 use self::integers::{AGREE, RESULT_DIFFERS, STORE_DIFFERS};
 use self::kernel::ABSENT;
@@ -13,6 +13,8 @@ const WIDE_CAPACITY: u64 = 32;
 // The value the masks look for, which the inactive lanes of a load hold too.
 const NEEDLE: u64 = 1;
 const NEEDLE_EVERY: u64 = 3;
+// The lanes of a `u8` mask that `bitmask` answers for.
+const BITMASK_LANES: u64 = 64;
 // What `out` holds where no lane is stored.
 const SENTINEL: u64 = 238;
 // The first value of each `from` below.
@@ -47,6 +49,13 @@ fn kernel_masks[P: IsaProfile](in words: Slice[u64], in halves: Slice[u32], n: u
     let half_lanes = VVec::load_masked(in halves, 0, half, 1);
     let half_hits = half_lanes.simd_eq(VVec::splat[P, u32](1));
     fold(VMask::bitmask(wide_hits), half_hits.to_bitmask64())
+}
+
+fn kernel_byte_mask[P: IsaProfile](in bytes: Slice[u8], n: u64) -> u64 eff [Isa[P]] {
+    let mask: VMask[P, u8] = P::active_mask[u8](0, n);
+    let lanes = VVec::load_masked(in bytes, 0, mask, 1);
+    let found = lanes.simd_eq(VVec::splat[P, u8](1));
+    fold(VMask::bitmask(found), found.to_bitmask64())
 }
 
 fn kernel_bounds[P: IsaProfile](inout r#out: Slice[u8], offset: u64) -> u64 eff [Isa[P]] {
@@ -369,6 +378,20 @@ fn run_masks(sve: bool, in words: Slice[u64], in halves: Slice[u32], n: u64) -> 
     }
 }
 
+fn run_byte_mask(sve: bool, in bytes: Slice[u8], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_byte_mask[Sve2](in bytes, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_byte_mask[Rvv1](in bytes, n)
+    } else {
+        ABSENT
+    }
+}
+
 fn run_bounds(sve: bool, inout r#out: Slice[u8], offset: u64) -> u64 {
     if sve {
         if Isa::supported[Sve2]() {
@@ -406,6 +429,19 @@ fn check_masks(sve: bool, bytes: u64, n: u64) -> u64 {
     }
     let want = fold(hits(n, bytes / 8), hits(n, bytes / 4));
     if run_masks(sve, in words.as_slice(), in halves.as_slice(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    let mut narrow = ChunkSeq::with_capacity[u8](n);
+    for i in 0..n {
+        narrow.push(wrapping_u8(element(i)));
+    }
+    let first = if bytes < BITMASK_LANES {
+        bytes
+    } else {
+        BITMASK_LANES
+    };
+    let low = hits(n, first);
+    if run_byte_mask(sve, in narrow.as_slice(), n) != fold(low, low) {
         return RESULT_DIFFERS;
     }
     AGREE

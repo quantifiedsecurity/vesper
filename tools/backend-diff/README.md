@@ -39,11 +39,11 @@ Each finding prints `seed N KIND: ...` and saves the program as
 | `wasm-trap` | the component trapped |
 
 A backend that declines a program as not yet supported is counted, not reported,
-and the other backends are still compared. A build of one file declines
-function objects that a package build compiles
-([#10171](https://github.com/robot-head/vesper/issues/10171)), so when a native
-or Wasm build declines a program the tool builds the same text as a package. The last line counts the programs, how
-many had at least two answers, and the declines of each backend. A `run-crash`
+and the other backends are still compared. A package build takes another path
+through the compiler than a build of one file, so when a native or Wasm build
+declines a program the tool builds the same text as a package. The last line
+counts the programs, how many had at least two answers, and the declines of each
+backend. A `run-crash`
 or a `wasm-build` can also come from a checker or lowering gap, so read the
 program before treating it as a wrong answer.
 
@@ -71,15 +71,3 @@ in struct fields.
 - A stored closure of a loop element is called through a function that borrows
   the element, because `vesper check` refuses the direct call
   ([#10174](https://github.com/robot-head/vesper/issues/10174)).
-- Many seeds report a Wasm failure that is already filed: a callback lent
-  `inout` inside a handler does not build
-  ([#10170](https://github.com/robot-head/vesper/issues/10170)), and a stored
-  closure built inside a handler reaches that handler
-  ([#10183](https://github.com/robot-head/vesper/issues/10183)).
-- Some seeds report a wrong answer that is already filed. In a Wasm package
-  build, a handler clause that resumes and then reads its argument sees the
-  later value of the local passed to the operation
-  ([#10228](https://github.com/robot-head/vesper/issues/10228)). A native build
-  loses an operation's argument when a caller of the handler has a sequence with
-  the same name as the parameter
-  ([#10230](https://github.com/robot-head/vesper/issues/10230)).

@@ -63,6 +63,13 @@ const BLANKET: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Box
 // `ONCE` with a second field in the bounded type.
 const GROWN: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T, pub n: u64 }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
 const MINOR: Str = "0.2.0";
+// A generator that borrows a parameter, which the Stage 2 typer checks.
+const BORROWING: Str = "pub struct Grid { pub n: u64 }\npub gen fn cells(in grid: Grid) -> u64 { let n = grid.n; yield n; }\n";
+// `BORROWING` with another body, and then with another item type.
+const RESTEPPED: Str = "pub struct Grid { pub n: u64 }\npub gen fn cells(in grid: Grid) -> u64 { yield grid.n; yield 0; }\n";
+const RETYPED: Str = "pub struct Grid { pub n: u64 }\npub gen fn cells(in grid: Grid) -> u32 { let _ = grid.n; yield 0; }\n";
+// A consumer that grows the sequence the generator still borrows.
+const CONTESTED: Str = "gen fn lengths(in v: ChunkSeq[u64]) -> u64 { yield v.len(); }\npub fn drain() -> u64 { let mut xs = ChunkSeq::new[u64](); xs.push(1); let mut t: u64 = 0; for n in lengths(in xs) { xs.push(n); t = n; } t }\n";
 const NATIVE: Str = "use @vesper-std/env::var;\npub fn home() -> bool eff [Ffi[StdEnv]] {\n    match var(in \"HOME\") {\n        Option::Some(_) => true,\n        Option::None => false,\n    }\n}\n";
 const ENVIRONMENT: Str = "\"Ffi[StdEnv]\", \"Alloc\"";
 const LIBRARY_PACKAGE: Str = "[dependencies]\n\"@vesper-std/env\" = { version = \"^0.1\", path = \"";
@@ -184,6 +191,32 @@ fn signed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], 
     refused(in p, in UPGRADE, in REJECTED)
 }
 
+// A package with a generator that borrows a parameter publishes like any
+// other, and the typer's verdict on the borrow still holds.
+fn borrowing(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in HEAP, in "");
+    put(in p, in LIBRARY, in BORROWING);
+    if !baselined(in p, in SIGNATURE) {
+        return false;
+    }
+    match report(in p, in INITIAL, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    manifest(in p, in PATCH, in HEAP, in "");
+    put(in p, in LIBRARY, in RESTEPPED);
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in RETYPED);
+    if !refused(in p, in UPGRADE, in REJECTED) {
+        return false;
+    }
+    put(in p, in LIBRARY, in CONTESTED);
+    refused(in p, in INITIAL, in TYPECHECK)
+}
+
 // The dependency table of a package that reaches a `.vsys` library.
 fn library_dependency(in p: Project) -> String {
     let mut table = String::new();
@@ -287,6 +320,9 @@ pub fn directory(in p: Project) -> bool
         Option::None => return false,
     }
     if !released(in p) || !marked(in p) || !promised(in p) || !signed(in p) || !native(in p) {
+        return false;
+    }
+    if !borrowing(in p) {
         return false;
     }
     manifest(in p, in VERSION, in "", in "");

@@ -22,9 +22,9 @@ use @vesper/front::{Diags, P, Tokens};
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_reap, k_spec_hash, k_strong_update};
 use @vesper/front::lex::{
+    lex_format_with_limits,
     lex_spec_with_limits,
     lex_sugar_raw_with_limits,
-    lex_sugar_with_limits,
     lex_with_limits,
     max_diagnostics,
     max_source_bytes,
@@ -177,6 +177,8 @@ const K_CARET: u8 = 78;
 const K_SHL: u8 = 79;
 const K_SHR: u8 = 80;
 const K_BACKTICK: u8 = 81;
+// The `#` that starts a quantifier's hint.
+const K_SPEC_HASH: u8 = 107;
 const K_CARET_EQ: u8 = 82;
 const K_SHL_EQ: u8 = 83;
 const K_SHR_EQ: u8 = 84;
@@ -502,7 +504,7 @@ fn push_text(
 // comments a `Doc::Comment` of its own so the proof model still lists them.
 fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail[FmtFail]] {
     let mut diags = diags_new();
-    let t = lex_with_limits(in src[s..e], inout diags, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
+    let t = lex_format_with_limits(in src[s..e], inout diags, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
     if t.rejected || !diags.code.is_empty() {
         return push_text(inout d, in src, s, e, false);
     }
@@ -1046,6 +1048,56 @@ fn opaque_word(in src: Slice[u8], s: u64, e: u64) -> bool {
         || text_is(in src, s, e, in "syntax_quote".as_bytes())
 }
 
+// The tokens from the `#` at `at` through the `]` that closes the `[` after
+// it, or 1 when no hint starts there.
+fn hint_tokens(in t: Tokens, at: u64) -> u64 {
+    if tok_kind(in t, at) != K_SPEC_HASH || tok_kind(in t, at +% 1) != K_L_BRACKET {
+        return 1;
+    }
+    let mut depth: u64 = 0;
+    for i in (at +% 1)..t.kind.len() {
+        let k = tok_kind(in t, i);
+        if k == K_L_BRACKET {
+            depth = depth +% 1;
+        } else if k == K_R_BRACKET {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i +% 1 -% at;
+            }
+        }
+    }
+    1
+}
+
+// Makes each quantifier hint (`#[trigger(..)]`) one token of the kind of a
+// block comment, so that the parser passes over it and it is written as it
+// stands.
+fn read_hints(inout t: Tokens) {
+    let total = t.kind.len();
+    let mut kept: u64 = 0;
+    let mut at: u64 = 0;
+    while at < total {
+        let taken = hint_tokens(in t, at);
+        let kind = if taken == 1 {
+            tok_kind(in t, at)
+        } else {
+            K_BLOCK_COMMENT
+        };
+        let _ = t.kind.try_set(kept, kind);
+        let _ = t.start.try_set(kept, t.start.try_get(at).unwrap_or(0));
+        if !t.sym.is_empty() {
+            let _ = t.sym.try_set(kept, t.sym.try_get(at).unwrap_or(0));
+        }
+        kept = kept +% 1;
+        at = at +% taken;
+    }
+    t.kind.truncate(kept);
+    t.start.truncate(kept);
+    if !t.sym.is_empty() {
+        t.sym.truncate(kept);
+    }
+}
+
 fn next_significant(in t: Tokens, i: u64) -> u8 {
     let mut next = i +% 1;
     loop {
@@ -1060,13 +1112,13 @@ fn next_significant(in t: Tokens, i: u64) -> u8 {
     }
 }
 
-// Lexes `src` with `lex_with_limits(HARD_SOURCE_BYTES, HARD_TOKENS, 1)`,
+// Lexes `src` with `lex_format_with_limits(HARD_SOURCE_BYTES, HARD_TOKENS, 1)`,
 // as `guarded_lex` does: a lexer limit (a second error or a token overflow)
 // is `TokenLimit`, one error is `Syntax` at its start. The caller has
 // checked the byte ceiling.
 fn lex_hard(in src: Slice[u8]) -> Tokens eff [Fail[FmtFail]] {
     let mut d = diags_new();
-    let t = lex_sugar_with_limits(in src, inout d, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
+    let t = lex_format_with_limits(in src, inout d, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
     if t.limited || t.rejected {
         fail(E_TOKEN);
     }
@@ -4699,9 +4751,11 @@ fn once_tokens(
                 fail(E_TOKEN);
             }
             read_contract_clauses(inout ct);
+            read_hints(inout ct);
             parse_tokens(in src, sink ct, sink d, max_diagnostics(), hard_depth())
         } else {
             read_contract_clauses(inout t);
+            read_hints(inout t);
             parse_tokens(in src, sink t, diags_new(), max_diagnostics(), hard_depth())
         };
         if p.d.code.is_empty() {
@@ -4711,7 +4765,7 @@ fn once_tokens(
         charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     }
     let mut d = diags_new();
-    let mut st = lex_sugar_with_limits(
+    let mut st = lex_format_with_limits(
         in src,
         inout d,
         HARD_SOURCE_BYTES,
@@ -4722,6 +4776,7 @@ fn once_tokens(
         fail(E_TOKEN);
     }
     read_contract_clauses(inout st);
+    read_hints(inout st);
     let p = parse_surface_tokens(in src, sink st, sink d, max_diagnostics(), hard_depth(), true);
     if !p.d.code.is_empty() {
         if core_error != NONE {
@@ -4977,7 +5032,7 @@ fn once_macro(
     let mut ml = profile_limits(src.len(), ntok, in lim);
     ml.max_work = min64(ml.max_work, w.max -% w.used);
     let mut d = diags_new();
-    let mut st = lex_sugar_with_limits(
+    let mut st = lex_format_with_limits(
         in src,
         inout d,
         HARD_SOURCE_BYTES,
@@ -4988,6 +5043,7 @@ fn once_macro(
         fail(E_TOKEN);
     }
     read_contract_clauses(inout st);
+    read_hints(inout st);
     let p = parse_macro_surface_tokens(
         in src,
         sink st,
@@ -6728,10 +6784,11 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
     }
     // The comments, in order, are the source's comment tokens.
     let mut d = diags_new();
-    let t = lex_with_limits(in src, inout d, lim.max_input_bytes, lim.max_tokens, 1);
+    let mut t = lex_format_with_limits(in src, inout d, lim.max_input_bytes, lim.max_tokens, 1);
     if t.rejected || !d.code.is_empty() {
         return verified_fail(proof_fail(P_CONSERVATION));
     }
+    read_hints(inout t);
     let mut c: u64 = 0;
     let mut same = true;
     for i in 0..t.kind.len() {

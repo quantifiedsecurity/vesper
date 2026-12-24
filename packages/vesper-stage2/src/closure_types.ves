@@ -1,10 +1,11 @@
 //! Inference for the types of closures that no context types.
 use @vesper/check-data::types::{EffNode, RESULT_NAME, TyKind, TyMode, TyPass, Types};
 use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
-use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, w};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u64_at, w};
 use @vesper/check-data::world::mode_of;
-use @vesper/place-ir-lower::ast::{Ast, Ex, X_CALL, X_FIELD};
-use @vesper/place-ir::codes::Lit;
+use @vesper/place-ir-lower::ast::{Ast, Ex, STRUCT_FIELD_WORDS, X_CALL, X_FIELD};
+use @vesper/place-ir-lower::lower::expression_nodes;
+use @vesper/place-ir::codes::{Lit, Pat};
 use self::float_math::detfloat_context;
 use self::handler_rows::is_capability_effect;
 use self::tables::int_kind;
@@ -17,13 +18,20 @@ use self::typecheck::{
     NONE32,
     NONE64,
     Tc,
+    X_ASSIGN,
     X_BINARY,
     X_BLOCK,
+    X_BREAK,
+    X_CONTINUE,
+    X_FOR,
     X_IF,
     X_LITERAL,
+    X_LOOP,
     X_MATCH,
     X_NAME,
+    X_RANGE,
     X_RETURN,
+    X_STRUCT,
     X_TUPLE,
     X_UNARY,
     call_arg_expr,
@@ -57,6 +65,8 @@ const IS_NONE_METHOD: Str = "is_none";
 const IS_OK_METHOD: Str = "is_ok";
 const IS_ERR_METHOD: Str = "is_err";
 const STATEMENT_WORDS: u64 = 3;
+const LET_STATEMENT: u64 = 1;
+const PLAIN_ASSIGN: Str = "=";
 const STATEMENT_VALUE: u64 = 2;
 
 pub fn block_statement(in a: Ast, block: Ex, index: u64) -> (u64, u64, u64) {
@@ -379,7 +389,7 @@ pub fn total_body_candidate(inout tc: Tc, in a: Ast, e: Ex) -> bool {
     }
     for i in 0..e.n {
         let parameter = a.param(add(e.b, i));
-        if parameter.pass != TyPass::In
+        if (parameter.pass != TyPass::In && parameter.pass != TyPass::Inout)
             || parameter.proj_count != 0
             || tc.types.kind(parameter.ty) == TyKind::Infer
         {
@@ -398,6 +408,49 @@ pub fn inferred_total_body(inout tc: Tc, in a: Ast, e: Ex, result: u32) -> bool 
     let bounds = stream_mode_bounds(in tc, in a);
     mode_of(in tc.types, in tc.names, in tc.world, result, in bounds) == TyMode::Copy
         && total_body(inout tc, in a, e, e.c, true, COPY_BODY_DEPTH)
+}
+
+// Whether `e` assigns a variable the closure declares, or a field of one, or
+// an `inout` parameter. A write to a captured variable is not one.
+fn writes_own(in tc: Tc, in a: Ast, closure: Ex, e: Ex) -> bool {
+    if !tc.names.spells(n32(e.a), in PLAIN_ASSIGN.as_bytes()) {
+        return false;
+    }
+    let mut target = a.ex(e.b);
+    while target.kind == X_FIELD {
+        target = a.ex(target.a);
+    }
+    target.kind == X_NAME && declares(in a, closure, n32(target.a))
+}
+
+// Whether `name` is an `inout` parameter of the closure or is bound by a
+// `let` in its body.
+fn declares(in a: Ast, closure: Ex, name: u32) -> bool {
+    for i in 0..closure.n {
+        let parameter = a.param(add(closure.b, i));
+        if parameter.name == name {
+            return parameter.pass == TyPass::Inout;
+        }
+    }
+    if let Option::Some(nodes) = expression_nodes(in a, closure.c) {
+        for i in 0..nodes.len() {
+            let node = a.ex(u64_at(in nodes, i));
+            if node.kind != X_BLOCK {
+                continue;
+            }
+            for j in 0..node.n {
+                let (statement, pattern, _) = block_statement(in a, node, j);
+                if statement != LET_STATEMENT {
+                    continue;
+                }
+                let bound = a.pt(pattern);
+                if bound.kind == Pat::Bind && n32(bound.a) == name {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // Whether no expression under `id` can fail or perform. Method calls are
@@ -425,6 +478,15 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
         }
         return true;
     }
+    if e.kind == X_STRUCT {
+        for i in 0..e.n {
+            let field = a.x(add(e.b, inc(i *% STRUCT_FIELD_WORDS)));
+            if !total_body(inout tc, in a, closure, field, typed, next) {
+                return false;
+            }
+        }
+        return true;
+    }
     if e.kind == X_BLOCK {
         for i in 0..e.n {
             let (_, _, value) = block_statement(in a, e, i);
@@ -434,8 +496,23 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
         }
         return total_body(inout tc, in a, closure, e.b, typed, next);
     }
-    if e.kind == X_RETURN {
+    if e.kind == X_RETURN || e.kind == X_LOOP || e.kind == X_BREAK {
         return total_body(inout tc, in a, closure, e.a, typed, next);
+    }
+    if e.kind == X_CONTINUE {
+        return true;
+    }
+    if e.kind == X_ASSIGN {
+        return writes_own(in tc, in a, closure, e)
+            && total_body(inout tc, in a, closure, e.c, typed, next);
+    }
+    if e.kind == X_FOR {
+        // Only a range: another iterator can run code of its own.
+        let range = a.ex(e.b);
+        return range.kind == X_RANGE
+            && total_body(inout tc, in a, closure, range.a, typed, next)
+            && total_body(inout tc, in a, closure, range.b, typed, next)
+            && total_body(inout tc, in a, closure, e.c, typed, next);
     }
     if e.kind == X_IF {
         // A guarded match arm's other branch continues to the next arm.

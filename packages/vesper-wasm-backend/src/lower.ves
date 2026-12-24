@@ -2606,13 +2606,8 @@ impl L {
         }
         self.cur_fn.values.resize(info.value_count, 0);
         let mut mode: u8 = 255;
-        let mut first_borrow = NONE64;
         if inst.role == R_OP_CLAUSE {
             let clause = self.plan.clause_of(inst.handler, inst.op);
-            let effect = self.plan.handler(inst.handler).effect_name;
-            if contains32(in self.plan.slot_effects, effect) {
-                first_borrow = clause.cap_count;
-            }
             self.cur_fn.resume = clause.resume;
             self.cur_fn.clause_handler = inst.handler;
             mode = clause.mode;
@@ -2623,9 +2618,7 @@ impl L {
             if param.name == self.cur_fn.resume {
                 continue;
             }
-            let cell = param.pass == TyPass::Inout
-                || inst.role == R_HANDLER_BODY
-                || (i >= first_borrow && param.pass == TyPass::In);
+            let cell = param.pass == TyPass::Inout || inst.role == R_HANDLER_BODY;
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell });
             index = index +% 1;
         }
@@ -3095,8 +3088,8 @@ impl L {
 
     // ----- the block graph ---------------------------------------------------
 
-    // Allocate before branching. A resumed body can assign the place in a
-    // different block and its clause can inspect it after the body returns.
+    // Allocate before branching. A clause can write an inout argument after
+    // the body returns, from a different block.
     fn reserve_operation_slots(inout self, operands: u64) eff [Fail[WErr]] {
         let callee = n32(self.ctx.ir.word(operands));
         let (effect, _operation) = self.split_op(callee);
@@ -3108,7 +3101,10 @@ impl L {
             let root_at = add(add(operands, CALL_FIRST_ROOT), i *% CALL_ARG_WORDS);
             let root = self.ctx.ir.word(root_at);
             let path = self.ctx.ir.word(inc(root_at));
-            if root == 0 || !self.whole_operation_argument(path) {
+            if root == 0
+                || !self.whole_operation_argument(path)
+                || self.operation_pass(callee, i) != TyPass::Inout
+            {
                 continue;
             }
             let name = n32(root -% 1);
@@ -3163,6 +3159,23 @@ impl L {
                 self.reserve_cell(alias, index);
             }
         }
+    }
+
+    // How operation `callee` takes argument `index`.
+    fn operation_pass(in self, callee: u32, index: u64) -> u8 {
+        let (effect, operation) = self.split_op(callee);
+        let decl = self.ctx.facts.decl(self.ctx.facts.decl_of(effect) -% 1);
+        for op_index in 0..decl.op_count {
+            let op_decl = self.ctx.facts.op(add(decl.op_start, op_index));
+            if op_decl.name != operation {
+                continue;
+            }
+            let sig = self.ctx.facts.sig(op_decl.sig);
+            if index < sig.pn {
+                return self.ctx.facts.param(add(sig.p0, index)).pass;
+            }
+        }
+        TyPass::In
     }
 
     // Place IR may allocate a distinct empty path at each use of a root.
@@ -6522,29 +6535,6 @@ impl L {
         let mut cells = ChunkSeq::new[Cell]();
         let mut vals = self.call_args(inc(operands), in passes, in tys, inout cells);
         let n_args = self.ctx.ir.word(inc(operands));
-        if contains32(in self.plan.slot_effects, ename) {
-            for i in 0..n_args {
-                if u8_at(in passes, i) != TyPass::In {
-                    continue;
-                }
-                let root_at = add(add(operands, CALL_FIRST_ROOT), i *% CALL_ARG_WORDS);
-                let root = self.ctx.ir.word(root_at);
-                if root != 0 && self.whole_operation_argument(self.ctx.ir.word(inc(root_at))) {
-                    let name = n32(root -% 1);
-                    if self.slot_index(name) != NONE64 {
-                        let slot = self.name_slot(name);
-                        if slot.cell {
-                            vals.try_set(i, slot.local);
-                            continue;
-                        }
-                    }
-                }
-                // A temporary has no caller place to update.
-                let cell = self.alloc_block(ABI_SLOT_BYTES);
-                self.store(cell, 0, u32_at(in vals, i));
-                vals.try_set(i, cell);
-            }
-        }
         let targs_at = add(add(operands, 2), n_args *% 4);
         let n_targs = self.ctx.ir.word(targs_at);
         recycle(inout self.cur_fn.work.ids, sink tys);

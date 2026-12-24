@@ -1,0 +1,100 @@
+// Checks the structural indexer listing of manuscript §32.3 (src/indexer.ves)
+// against a byte-at-a-time indexer. An executable calls `tape_of` under each
+// profile it can build, on its own documents and on `text`.
+use self::indexer::index_json_block_64;
+
+// `text` draws one text of each length below this, which passes four blocks.
+pub const TEXTS: u64 = 300;
+const BLOCK_BYTES: u64 = 64;
+// The bytes a text is drawn from, the quote and backslash twice.
+const ALPHABET: Str = "{}[]:,\"\\ a\"\\";
+const ALPHABET_BYTES: u64 = 12;
+const SEED: u64 = 0x9e3779b97f4a7c15;
+const BACKSLASH: u8 = 0x5C;
+const QUOTE: u8 = 0x22;
+const OPEN_BRACE: u8 = 0x7B;
+const CLOSE_BRACE: u8 = 0x7D;
+const OPEN_BRACKET: u8 = 0x5B;
+const CLOSE_BRACKET: u8 = 0x5D;
+const COLON: u8 = 0x3A;
+const COMMA: u8 = 0x2C;
+
+pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn is_punctuation(byte: u8) -> bool {
+    byte == OPEN_BRACE
+        || byte == CLOSE_BRACE
+        || byte == OPEN_BRACKET
+        || byte == CLOSE_BRACKET
+        || byte == COLON
+        || byte == COMMA
+}
+
+// The positions the listing should produce, one byte at a time.
+pub fn reference(in text: Slice[u8]) -> ChunkSeq[u32] {
+    let mut tape = ChunkSeq::new[u32]();
+    let mut in_string = false;
+    let mut escaped = false;
+    for i in 0..text.len() {
+        let byte = byte_at(in text, i);
+        if byte == QUOTE && !escaped {
+            tape.push(wrapping_u32(i));
+            in_string = !in_string;
+        } else if !in_string && is_punctuation(byte) {
+            tape.push(wrapping_u32(i));
+        }
+        escaped = byte == BACKSLASH && !escaped;
+    }
+    tape
+}
+
+// The tape the listing produces for `text`, block by block.
+pub fn tape_of[P: IsaProfile](in text: Slice[u8]) -> ChunkSeq[u32] eff [Isa[P]] {
+    let mut tape = ChunkSeq::new[u32]();
+    tape.resize(text.len(), 0);
+    let mut len: u64 = 0;
+    let mut prev_in_string: u64 = 0;
+    let mut prev_is_escaped = false;
+    let mut offset: u64 = 0;
+    while offset < text.len() {
+        index_json_block_64[P](
+            in text,
+            offset,
+            inout prev_in_string,
+            inout prev_is_escaped,
+            inout tape.as_slice_mut(),
+            inout len,
+        );
+        offset = offset +% BLOCK_BYTES;
+    }
+    tape.resize(len, 0);
+    tape
+}
+
+// The `len` bytes of the text of that length.
+pub fn text(len: u64) -> ChunkSeq[u8] {
+    let alphabet = ALPHABET.as_bytes();
+    let mut state = SEED ^ len;
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        state = state ^ wrapping_shl_u64(state, 13);
+        state = state ^ wrapping_shr_u64(state, 7);
+        state = state ^ wrapping_shl_u64(state, 17);
+        bytes.push(byte_at(in alphabet, state % ALPHABET_BYTES));
+    }
+    bytes
+}
+
+pub fn same(in a: Slice[u32], in b: Slice[u32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}

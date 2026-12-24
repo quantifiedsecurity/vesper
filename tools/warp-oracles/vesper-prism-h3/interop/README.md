@@ -17,7 +17,7 @@ Run the probe from this directory with the Stage 2 Vesper compiler on
 `PATH` or set `VESPER_PORT_COMPILER` to its absolute path.
 
 ```sh
-cargo +1.100.0 run --locked
+cargo +1.101.0 run --locked
 ```
 
 A passing run prints one `INTEROP OK` line per request. A timeout,

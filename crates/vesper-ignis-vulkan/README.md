@@ -104,7 +104,7 @@ The kernels these take are the SPIR-V of the Slang sources in `shaders/`.
 
 ```
 aspect ci test-vulkan-anvil
-cargo +1.100.0 test --locked -p vesper-oracles --test ignis_lean
+cargo +1.101.0 test --locked -p vesper-oracles --test ignis_lean
 ```
 
 The first runs the packages' tests and probes on lavapipe with the validation

@@ -7,7 +7,10 @@ use std::io::BufReader;
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args_os().nth(1).ok_or("expected PNG file")?;
     let mut reader = png::Decoder::new(BufReader::new(File::open(path)?)).read_info()?;
-    let mut pixels = vec![0; reader.output_buffer_size()];
+    let size = reader
+        .output_buffer_size()
+        .ok_or("PNG too large for this platform")?;
+    let mut pixels = vec![0; size];
     let frame = reader.next_frame(&mut pixels)?;
     let digest = blake3::hash(&pixels[..frame.buffer_size()]);
     println!(

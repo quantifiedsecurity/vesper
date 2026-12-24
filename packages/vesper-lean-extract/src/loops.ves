@@ -7,18 +7,34 @@
 // extracts as the `partial` block definitions of any other loop:
 //
 // - the function needs no monad and does not call itself;
-// - the loop neither holds a loop nor sits in one, and branches without
-//   `match`;
+// - the loop branches without `match`, and so does each loop it holds;
 // - each name in the measure is an unsigned integer that is live where the
-//   loop starts.
+//   loop starts, and that no loop it holds writes.
+//
+// A loop held by another is written as a function of its own, which runs to
+// the loop's end and hands back the locals the loop wrote and the code after
+// it reads. The loop around it calls that function and goes on, so each of
+// them has its own measure, and Lean knows that the other locals keep their
+// values across the call.
 
 use @vesper/check-data::types::Types;
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
-use @vesper/place-ir::{BlockRow, Program};
+use @vesper/place-ir::{BlockRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
 use self::arithmetic::int_kind;
 use self::build::B;
-use self::cfg::{Fun, NONE32, NONE64, block_has, fun, pattern_end};
+use self::cfg::{
+    Fun,
+    NONE32,
+    NONE64,
+    block_has,
+    block_params,
+    fun,
+    pattern_end,
+    set_add,
+    set_new,
+    uses_defs,
+};
 use self::fn_input::Fns;
 use self::input::{LoopMeasure, Measures};
 use self::ty::spells;
@@ -50,6 +66,11 @@ pub struct LoopPlan {
     conditions: ChunkSeq[u64],
     // per block: whether it is written inside its loop header's definition
     inlined: ChunkSeq[bool],
+    // per block: for the header of a loop written as a function of its own,
+    // the block the code goes on at when the loop ends, plus one, or zero
+    exits: ChunkSeq[u64],
+    // per block, a set of locals: those such a loop hands back
+    handed: ChunkSeq[u64],
 }
 
 pub fn empty_plan() -> LoopPlan {
@@ -57,6 +78,8 @@ pub fn empty_plan() -> LoopPlan {
         terms: ChunkSeq::new[u64](),
         conditions: ChunkSeq::new[u64](),
         inlined: ChunkSeq::new[bool](),
+        exits: ChunkSeq::new[u64](),
+        handed: ChunkSeq::new[u64](),
     }
 }
 
@@ -73,6 +96,18 @@ impl LoopPlan {
 
     pub fn is_inlined(in self, block: u64) -> bool {
         self.inlined.try_get(block).unwrap_or(false)
+    }
+
+    // The block that runs after the loop whose own function `block` heads, or
+    // NONE64 when `block` heads none.
+    pub fn exit_of(in self, block: u64) -> u64 {
+        let stored = self.exits.try_get(block).unwrap_or(0);
+        if stored == 0 { NONE64 } else { stored -% 1 }
+    }
+
+    // Whether the loop headed by `header` hands back the local `bit`.
+    pub fn hands_back(in self, header: u64, set_words: u64, bit: u64) -> bool {
+        block_has(in self.handed, header, set_words, bit)
     }
 }
 
@@ -236,35 +271,100 @@ fn straight(in program: Program, in func: Fun, in arms: ChunkSeq[u64], block_ind
     true
 }
 
-// Whether the loop at `header` with blocks `body` can be written as one
-// definition: it is entered only at its header, holds no other loop, and its
-// blocks copy into the header's definition within the limit.
-fn inlinable(
+// Whether block `block` is in the set of loop `ordinal` among `sets`, one set
+// of `block_count` flags for each loop.
+fn holds(in sets: Slice[bool], ordinal: u64, block_count: u64, block: u64) -> bool {
+    sets.try_get(add(ordinal *% block_count, block)).unwrap_or(false)
+}
+
+// The one block that control reaches when it leaves `region`, a loop headed by
+// `header`, or NONE64. Where a `break` and the loop's condition leave by
+// different blocks, those that only lead on to the common one join the region.
+fn join_of(
+    in program: Program,
+    in func: Fun,
+    in arms: ChunkSeq[u64],
+    in edges: Edges,
+    header: u64,
+    inout region: ChunkSeq[bool],
+) -> u64 {
+    loop {
+        // the blocks an edge out of the region leads to
+        let mut targets = flags(func.row.bc);
+        let mut count: u64 = 0;
+        let mut only = NONE64;
+        for edge in 0..edges.to.len() {
+            let target = u64_at(in edges.to, edge);
+            if region.try_get(u64_at(in edges.from, edge)).unwrap_or(false)
+                && !region.try_get(target).unwrap_or(false)
+                && !targets.try_get(target).unwrap_or(false)
+            {
+                let _ = targets.try_set(target, true);
+                count = inc(count);
+                only = target;
+            }
+        }
+        if count == 1 {
+            return only;
+        }
+        let mut joined = false;
+        for target in 0..func.row.bc {
+            if joined
+                || !targets.try_get(target).unwrap_or(false)
+                || target == header
+                || func.block(in program, target).term != Term::Jump
+                || !straight(in program, in func, in arms, target)
+                || entered_outside(in edges, in region.as_slice(), target)
+            {
+                continue;
+            }
+            let _ = region.try_set(target, true);
+            joined = true;
+        }
+        if !joined {
+            return NONE64;
+        }
+    }
+}
+
+// Whether an edge from outside `region` leads to `block`.
+fn entered_outside(in edges: Edges, in region: Slice[bool], block: u64) -> bool {
+    for edge in 0..edges.to.len() {
+        if u64_at(in edges.to, edge) == block
+            && !region.try_get(u64_at(in edges.from, edge)).unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the loop headed by `header` with blocks `region` can be written as
+// one definition: it is entered only at its header, each loop it holds (the
+// blocks of `inner`) has a function of its own, and its other blocks copy into
+// the header's definition within the limit.
+fn closed(
     in program: Program,
     in func: Fun,
     in arms: ChunkSeq[u64],
     in edges: Edges,
     in headers: Slice[bool],
-    in body: Slice[bool],
+    in region: Slice[bool],
+    in inner: Slice[bool],
+    in plan: LoopPlan,
     header: u64,
 ) -> bool {
     for k in 0..func.row.bc {
-        if !body.try_get(k).unwrap_or(false) {
+        if !region.try_get(k).unwrap_or(false) {
             continue;
         }
-        if k != header && headers.try_get(k).unwrap_or(false) {
+        if k != header && headers.try_get(k).unwrap_or(false) && plan.exit_of(k) == NONE64 {
             return false;
         }
-        if !straight(in program, in func, in arms, k) {
+        if k != header && entered_outside(in edges, in region, k) {
             return false;
         }
-    }
-    for edge in 0..edges.to.len() {
-        let target = u64_at(in edges.to, edge);
-        if target != header
-            && body.try_get(target).unwrap_or(false)
-            && !body.try_get(u64_at(in edges.from, edge)).unwrap_or(false)
-        {
+        if !inner.try_get(k).unwrap_or(false) && !straight(in program, in func, in arms, k) {
             return false;
         }
     }
@@ -278,8 +378,12 @@ fn inlinable(
         let block = u64_at(in copies, at);
         at = inc(at);
         for edge in u64_at(in edges.starts, block)..u64_at(in edges.starts, inc(block)) {
-            let target = u64_at(in edges.to, edge);
-            if target != header && body.try_get(target).unwrap_or(false) {
+            let mut target = u64_at(in edges.to, edge);
+            // A held loop is a call, followed by the block after it.
+            while target != header && plan.exit_of(target) != NONE64 {
+                target = plan.exit_of(target);
+            }
+            if target != header && region.try_get(target).unwrap_or(false) {
                 if queued == limit {
                     return false;
                 }
@@ -291,14 +395,76 @@ fn inlinable(
     true
 }
 
-// Whether function `target` calls itself, directly or through the functions
-// and closures it names.
-fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], target: u64) -> bool {
+// Whether every edge that enters the loop at `header` with blocks `region`
+// from outside is a jump, where the call of the loop's function is written.
+fn entered_by_jumps(
+    in program: Program,
+    in func: Fun,
+    in edges: Edges,
+    in region: Slice[bool],
+    header: u64,
+) -> bool {
+    if program.op(block_params(in program, func.block(in program, header))) != 0 {
+        return false;
+    }
+    for edge in 0..edges.to.len() {
+        let from = u64_at(in edges.from, edge);
+        if u64_at(in edges.to, edge) == header
+            && !region.try_get(from).unwrap_or(false)
+            && func.block(in program, from).term != Term::Jump
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The locals the blocks of `region` write.
+fn written_by(
+    in program: Program,
+    inout builder.{names}: B,
+    in fns: Fns,
+    in func: Fun,
+    in region: Slice[bool],
+) -> ChunkSeq[u64] {
+    let mut defs = set_new(func.set_words);
+    let mut uses = set_new(func.set_words);
+    for k in 0..func.row.bc {
+        if !region.try_get(k).unwrap_or(false) {
+            continue;
+        }
+        let block = func.block(in program, k);
+        for j in 0..block.ic {
+            let inst = program.inst(add(block.i0, j));
+            set_add(inout defs, func.value_bit(w(inst.dest)));
+            uses_defs(
+                in program,
+                inout builder.names,
+                in fns,
+                in func,
+                inst,
+                inout uses,
+                inout defs,
+            );
+        }
+    }
+    defs
+}
+
+// Whether function `from` calls `target`, directly or through the functions
+// and closures it names. A function calls itself when it reaches itself.
+fn reaches(
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    from: u64,
+    target: u64,
+) -> bool {
     let mut seen = flags(program.fn_count());
-    let _ = seen.try_set(target, true);
+    let _ = seen.try_set(from, true);
     // Functions are marked as they are queued, so each is queued once.
     let mut pending = zeros(program.fn_count());
-    let _ = pending.try_set(0, target);
+    let _ = pending.try_set(0, from);
     let mut queued: u64 = 1;
     let mut at: u64 = 0;
     while at < queued {
@@ -308,26 +474,10 @@ fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], targ
             let block = program.block(add(row.b0, k));
             for j in 0..block.ic {
                 let inst = program.inst(add(block.i0, j));
-                let mut callee: u32 = NONE32;
-                if inst.op == Op::Call {
-                    let sig = fns.find(n32(program.op(inst.a)));
-                    if sig != NONE32 {
-                        callee = fns.sig(w(sig)).name;
-                    }
-                } else if inst.op == Op::Closure {
-                    let closure = fns.closure(row.name, w(inst.dest));
-                    if closure != NONE32 {
-                        callee = fns.closure_at(w(closure)).lifted;
-                    }
-                }
-                if callee == NONE32 {
+                let next = called(in program, in fns, in fn_by_name, row.name, inst);
+                if next == NONE64 {
                     continue;
                 }
-                let entry = u32_at(in fn_by_name, w(callee));
-                if entry == 0 {
-                    continue;
-                }
-                let next = w(entry -% 1);
                 if next == target {
                     return true;
                 }
@@ -336,6 +486,64 @@ fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], targ
                     let _ = pending.try_set(queued, next);
                     queued = inc(queued);
                 }
+            }
+        }
+    }
+    false
+}
+
+// The program function that `inst` of the function named `caller` calls or
+// makes a closure of, or `NONE64`.
+fn called(
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    caller: u32,
+    inst: InstRow,
+) -> u64 {
+    let mut callee: u32 = NONE32;
+    if inst.op == Op::Call {
+        let sig = fns.find(n32(program.op(inst.a)));
+        if sig != NONE32 {
+            callee = fns.sig(w(sig)).name;
+        }
+    } else if inst.op == Op::Closure {
+        let closure = fns.closure(caller, w(inst.dest));
+        if closure != NONE32 {
+            callee = fns.closure_at(w(closure)).lifted;
+        }
+    }
+    if callee == NONE32 {
+        return NONE64;
+    }
+    let entry = u32_at(in fn_by_name, w(callee));
+    if entry == 0 {
+        return NONE64;
+    }
+    w(entry -% 1)
+}
+
+// Whether a block of `region` leads back into function `target`.
+fn calls_back(
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    in func: Fun,
+    in region: Slice[bool],
+    target: u64,
+) -> bool {
+    for k in 0..func.row.bc {
+        if !region.try_get(k).unwrap_or(false) {
+            continue;
+        }
+        let block = func.block(in program, k);
+        for j in 0..block.ic {
+            let inst = program.inst(add(block.i0, j));
+            let next = called(in program, in fns, in fn_by_name, func.row.name, inst);
+            if next != NONE64
+                && (next == target || reaches(in program, in fns, in fn_by_name, next, target))
+            {
+                return true;
             }
         }
     }
@@ -402,6 +610,8 @@ fn nat_term(
     in measures: Measures,
     start: u64,
     count: u64,
+    // locals whose value at the next iteration Lean knows nothing about
+    in unknown: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u8]] {
     let mut term = ChunkSeq::new[u8]();
     term.extend(in MEASURE_OPEN.as_bytes());
@@ -421,7 +631,10 @@ fn nat_term(
             continue;
         }
         let bit = local_named(in builder, in func, token.text);
-        if bit == NONE64 || !block_has(in live, header, func.set_words, bit) {
+        if bit == NONE64
+            || !block_has(in live, header, func.set_words, bit)
+            || block_has(in unknown, 0, func.set_words, bit)
+        {
             return Option::None;
         }
         // An unsigned kind is its width, which `UInt64.toNat` and the like
@@ -449,6 +662,8 @@ fn condition(
     measure: LoopMeasure,
 ) -> u64 {
     let mut text = ChunkSeq::new[u8]();
+    // A comparison of any local still holds at the loop's start.
+    let unknown = set_new(func.set_words);
     for i in measure.first_check..add(measure.first_check, measure.check_count) {
         let check = measures.check(i);
         let found = nat_term(
@@ -460,6 +675,7 @@ fn condition(
             in measures,
             check.start,
             check.count,
+            in unknown,
         );
         if let Option::Some(conjunct) = found {
             let join = if text.is_empty() {
@@ -492,8 +708,20 @@ fn nth_header(in headers: Slice[bool], n: u64) -> u64 {
     NONE64
 }
 
+// The number of blocks in loop `ordinal`'s set.
+fn block_total(in sets: Slice[bool], ordinal: u64, block_count: u64) -> u64 {
+    let mut total: u64 = 0;
+    for k in 0..block_count {
+        if holds(in sets, ordinal, block_count, k) {
+            total = inc(total);
+        }
+    }
+    total
+}
+
 // The loops of program function `func_index`, which needs no monad, that
-// extract with a termination proof.
+// extract with a termination proof, and those written as functions of their
+// own so that a loop around them or they themselves can have one.
 pub fn loop_plan(
     inout builder: B,
     in types: Types,
@@ -509,9 +737,12 @@ pub fn loop_plan(
     let mut plan = empty_plan();
     let row = program.function(func_index);
     let written = measures.loops_of(row.name);
-    if written.is_empty() || recurses(in program, in fns, in fn_by_name, func_index) {
+    if written.is_empty() {
         return plan;
     }
+    // The blocks of a function that calls itself are `partial`, so each of its
+    // loops takes a function of its own to have a `termination_by`.
+    let cyclic = reaches(in program, in fns, in fn_by_name, func_index, func_index);
     let func = fun(in program, in fns, func_index);
     let count = func.row.bc;
     let edges = edges_of(in program, in func, in reachable.as_slice());
@@ -528,63 +759,186 @@ pub fn loop_plan(
             loops = inc(loops);
         }
     }
+    for measure in written {
+        if measure.loops != loops || measure.ordinal >= loops {
+            return plan;
+        }
+    }
     plan.terms.resize(count, 0);
     plan.conditions.resize(count, 0);
     plan.inlined.resize(count, false);
-    for measure in written {
-        if measure.loops != loops || measure.ordinal >= loops {
-            return empty_plan();
-        }
-        let header = nth_header(in headers.as_slice(), measure.ordinal);
+    plan.exits.resize(count, 0);
+    plan.handed.resize(count *% func.set_words, 0);
+    // each loop's blocks, and for one with a function of its own, its region
+    let mut bodies = flags(loops *% count);
+    for ordinal in 0..loops {
+        let header = nth_header(in headers.as_slice(), ordinal);
         let body = loop_body(in edges, in back.as_slice(), header, count);
-        let mut nested = false;
-        for other in 0..count {
-            if other != header && headers.try_get(other).unwrap_or(false) {
-                let outer = loop_body(in edges, in back.as_slice(), other, count);
-                nested = nested || outer.try_get(header).unwrap_or(false);
-            }
+        for k in 0..count {
+            let _ = bodies.try_set(add(ordinal *% count, k), body.try_get(k).unwrap_or(false));
         }
-        if nested
-            || !inlinable(
+    }
+    let mut regions = flags(loops *% count);
+    let mut writes = zeros(loops *% func.set_words);
+    // A loop holds fewer blocks than one around it, so taking them by size
+    // plans each loop after those it holds.
+    for size in 1..inc(count) {
+        for ordinal in 0..loops {
+            if block_total(in bodies.as_slice(), ordinal, count) != size {
+                continue;
+            }
+            let header = nth_header(in headers.as_slice(), ordinal);
+            let mut nested = false;
+            let mut measured_around = false;
+            let mut inner = flags(count);
+            let mut unknown = set_new(func.set_words);
+            for other in 0..loops {
+                if other == ordinal {
+                    continue;
+                }
+                let other_header = nth_header(in headers.as_slice(), other);
+                if holds(in bodies.as_slice(), other, count, header) {
+                    nested = true;
+                    for measure in written {
+                        measured_around = measured_around || measure.ordinal == other;
+                    }
+                }
+                if holds(in bodies.as_slice(), ordinal, count, other_header)
+                    && plan.exit_of(other_header) != NONE64
+                {
+                    for k in 0..count {
+                        if holds(in regions.as_slice(), other, count, k) {
+                            let _ = inner.try_set(k, true);
+                        }
+                    }
+                    for j in 0..func.set_words {
+                        let word = u64_at(in unknown, j)
+                            | u64_at(in writes, add(other *% func.set_words, j));
+                        let _ = unknown.try_set(j, word);
+                    }
+                }
+            }
+            let mut own: Option[LoopMeasure] = Option::None;
+            for measure in written {
+                if measure.ordinal == ordinal {
+                    own = Option::Some(measure);
+                }
+            }
+            if own.is_none() && !(nested && measured_around) {
+                continue;
+            }
+            let mut region = flags(count);
+            for k in 0..count {
+                let _ = region.try_set(k, holds(in bodies.as_slice(), ordinal, count, k));
+            }
+            // A loop that leads back into the function stays in its cycle.
+            if cyclic
+                && calls_back(
+                    in program,
+                    in fns,
+                    in fn_by_name,
+                    in func,
+                    in region.as_slice(),
+                    func_index,
+                )
+            {
+                continue;
+            }
+            let returning = nested || cyclic;
+            let exit = if returning {
+                join_of(in program, in func, in arms, in edges, header, inout region)
+            } else {
+                NONE64
+            };
+            if returning
+                && (exit == NONE64
+                    || !entered_by_jumps(
+                        in program,
+                        in func,
+                        in edges,
+                        in region.as_slice(),
+                        header,
+                    ))
+            {
+                continue;
+            }
+            if !closed(
                 in program,
                 in func,
                 in arms,
                 in edges,
                 in headers.as_slice(),
-                in body.as_slice(),
+                in region.as_slice(),
+                in inner.as_slice(),
+                in plan,
                 header,
-            )
-        {
-            continue;
-        }
-        let term = nat_term(
-            inout builder,
-            in types,
-            in func,
-            in live,
-            header,
-            in measures,
-            measure.start,
-            measure.count,
-        );
-        let Option::Some(term) = term else {
-            continue;
-        };
-        let symbol = builder.names.intern(in term.as_slice());
-        let _ = plan.terms.try_set(header, inc(w(symbol)));
-        let checked = condition(
-            inout builder,
-            in types,
-            in func,
-            in live,
-            header,
-            in measures,
-            measure,
-        );
-        let _ = plan.conditions.try_set(header, checked);
-        for k in 0..count {
-            if k != header && body.try_get(k).unwrap_or(false) {
-                let _ = plan.inlined.try_set(k, true);
+            ) {
+                continue;
+            }
+            // the measure's symbol plus one, when it can be stated
+            let mut measured: u64 = 0;
+            if let Option::Some(measure) = own {
+                let term = nat_term(
+                    inout builder,
+                    in types,
+                    in func,
+                    in live,
+                    header,
+                    in measures,
+                    measure.start,
+                    measure.count,
+                    in unknown,
+                );
+                if let Option::Some(text) = term {
+                    measured = inc(w(builder.names.intern(in text.as_slice())));
+                    let checked = condition(
+                        inout builder,
+                        in types,
+                        in func,
+                        in live,
+                        header,
+                        in measures,
+                        measure,
+                    );
+                    let _ = plan.conditions.try_set(header, checked);
+                }
+            }
+            if measured != 0 {
+                let _ = plan.terms.try_set(header, measured);
+            } else if !nested {
+                continue;
+            }
+            for k in 0..count {
+                if k != header
+                    && region.try_get(k).unwrap_or(false)
+                    && !inner.try_get(k).unwrap_or(false)
+                {
+                    let _ = plan.inlined.try_set(k, true);
+                }
+            }
+            if returning {
+                let _ = plan.exits.try_set(header, inc(exit));
+                let defs = written_by(
+                    in program,
+                    inout builder,
+                    in fns,
+                    in func,
+                    in region.as_slice(),
+                );
+                for j in 0..func.set_words {
+                    let _ = writes.try_set(add(ordinal *% func.set_words, j), u64_at(in defs, j));
+                    let read_after = u64_at(in live, add(exit *% func.set_words, j));
+                    let _ = plan.handed.try_set(
+                        add(header *% func.set_words, j),
+                        u64_at(in defs, j) & read_after,
+                    );
+                }
+                for k in 0..count {
+                    let _ = regions.try_set(
+                        add(ordinal *% count, k),
+                        region.try_get(k).unwrap_or(false),
+                    );
+                }
             }
         }
     }

@@ -1,0 +1,255 @@
+// Closures a function cannot expand where it receives them: the native build
+// compiles a copy of the function with each one built in. The exit status is
+// the number of the first check that does not hold, or 0.
+const CHECK_RECURSIVE_CAPTURES: i32 = 1;
+const CHECK_RECURSIVE_WRITES: i32 = 2;
+const CHECK_RECURSIVE_ARGUMENTS: i32 = 3;
+const CHECK_RECURSIVE_FAILURE: i32 = 4;
+const CHECK_HANDLED_CALLEE: i32 = 5;
+const CHECK_STRUCT_CAPTURE: i32 = 6;
+const CHECK_INOUT_ARGUMENT: i32 = 7;
+const CHECK_OWNED_CAPTURES: i32 = 8;
+const CHECK_OWNED_FORWARDED: i32 = 9;
+const CHECK_OWNED_FAILURE: i32 = 10;
+const CHECK_OWNED_UNCALLED: i32 = 11;
+const CHECK_BOUND_CLOSURE: i32 = 12;
+const CHECK_NESTED: i32 = 13;
+const BOOM: u64 = 100;
+
+copy struct Point {
+    x: u64,
+    y: u64,
+}
+
+struct Named {
+    weight: u64,
+    name: String,
+}
+
+fn boom() -> u64 eff [Fail[u64]] {
+    let failed: Result[u64, u64] = Err(BOOM);
+    failed?
+}
+
+fn recovered(value: u64) -> u64 {
+    handle Fail[u64] in {
+        boom() +% value
+    } with {
+        raise(e, k) => e +% value
+    }
+}
+
+fn read(in boxed: Box[u64]) -> u64 {
+    match boxed {
+        Box(value) => value,
+    }
+}
+
+fn take(sink boxed: Box[u64]) -> u64 {
+    match boxed {
+        Box(value) => value,
+    }
+}
+
+fn down(n: u64, in step: fn(u64) -> u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        step(n) +% down(n -% 1, in step)
+    }
+}
+
+fn down_writing(n: u64, inout step: fn(u64) -> u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        step(n) +% down_writing(n -% 1, inout step)
+    }
+}
+
+fn down_points(n: u64, in step: fn(Point) -> Point) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        let next = step(Point { x: n, y: n });
+        next.x +% down_points(n -% 1, in step)
+    }
+}
+
+fn down_failing(n: u64, in step: fn(u64) -> u64 eff [Fail[u64]]) -> u64 eff [Fail[u64]] {
+    if n == 0 {
+        0
+    } else {
+        let value = step(n);
+        value +% down_failing(n -% 1, in step)
+    }
+}
+
+fn apply(in step: fn(u64) -> u64) -> u64 {
+    step(3)
+}
+
+fn apply_to(inout total: u64, in step: fn(inout u64) -> u64) -> u64 {
+    step(inout total)
+}
+
+fn once(sink step: fn() -> u64) -> u64 {
+    step()
+}
+
+fn once_after(n: u64, sink step: fn() -> u64) -> u64 {
+    if n == 0 {
+        once(sink step)
+    } else {
+        once_after(n -% 1, sink step)
+    }
+}
+
+fn once_unless(n: u64, sink step: fn() -> u64) -> u64 eff [Fail[u64]] {
+    if n == 0 {
+        let _failed = boom();
+    }
+    step()
+}
+
+fn once_if(n: u64, sink step: fn() -> u64) -> u64 {
+    if n == 0 { 0 } else { step() }
+}
+
+fn label() -> String {
+    let mut text: String = String::new();
+    text.push_str("abc");
+    text
+}
+
+fn recursive_captures() -> bool {
+    let point: Point = Point { x: 1, y: 2 };
+    let boxed: Box[u64] = Box::new(5u64);
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    values.push(4u64);
+    let got = down(3, |v: u64| v +% point.x +% point.y +% values.len() +% read(in boxed));
+    got == 33 && read(in boxed) == 5 && values.len() == 1
+}
+
+fn recursive_writes() -> bool {
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    let got = down_writing(
+        3,
+        inout |v: u64| {
+            values.push(v);
+            v
+        },
+    );
+    got == 6 && values.len() == 3
+}
+
+fn recursive_failure() -> bool {
+    let got = handle Fail[u64] in {
+        down_failing(3, |v: u64| -> u64 {
+            if v == 1 { boom() } else { v }
+        })
+    } with {
+        raise(e, k) => e
+    };
+    got == BOOM
+}
+
+fn inout_argument() -> bool {
+    let mut total: u64 = 1;
+    let got = apply_to(inout total, |inout held: u64| -> u64 {
+        held = held +% 1;
+        held
+    });
+    got == 2 && total == 2
+}
+
+fn owned_captures() -> bool {
+    let name: String = label();
+    let named: Named = Named { weight: 2, name: label() };
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    values.push(4u64);
+    once(|| name.len() +% named.weight +% named.name.len() +% values.len()) == 9
+}
+
+fn owned_forwarded() -> bool {
+    let boxed: Box[u64] = Box::new(5u64);
+    once_after(3, || take(sink boxed) +% 1) == 6
+}
+
+fn owned_failure() -> bool {
+    let kept: Box[u64] = Box::new(5u64);
+    let dropped: Box[u64] = Box::new(6u64);
+    let called = handle Fail[u64] in {
+        once_unless(1, || read(in kept))
+    } with {
+        raise(e, k) => e
+    };
+    let failed = handle Fail[u64] in {
+        once_unless(0, || read(in dropped))
+    } with {
+        raise(e, k) => e
+    };
+    called == 5 && failed == BOOM
+}
+
+fn bound_closure() -> bool {
+    let point: Point = Point { x: 1, y: 2 };
+    let sum = |v: u64| v +% point.x +% point.y;
+    let lent = apply(in sum);
+    let boxed: Box[u64] = Box::new(5u64);
+    let owned = || read(in boxed);
+    let step = |v: u64| v +% 1;
+    let scalar: u64 = 2;
+    let shifted = |v: u64| v +% scalar;
+    lent == 6 && once(sink owned) == 5 && apply(in step) == 4 && apply(in shifted) == 5
+}
+
+fn nested() -> bool {
+    let point: Point = Point { x: 1, y: 2 };
+    down(2, |v: u64| v +% apply(|w: u64| w +% point.x +% point.y)) == 15
+}
+
+fn main() -> i32 {
+    if !recursive_captures() {
+        return CHECK_RECURSIVE_CAPTURES;
+    }
+    if !recursive_writes() {
+        return CHECK_RECURSIVE_WRITES;
+    }
+    if down_points(3, |p: Point| Point { x: p.x +% p.y, y: p.y }) != 12 {
+        return CHECK_RECURSIVE_ARGUMENTS;
+    }
+    if !recursive_failure() {
+        return CHECK_RECURSIVE_FAILURE;
+    }
+    if down(3, |v: u64| recovered(v)) != 306 {
+        return CHECK_HANDLED_CALLEE;
+    }
+    let point: Point = Point { x: 1, y: 2 };
+    if apply(|v: u64| v +% point.x) != 4 {
+        return CHECK_STRUCT_CAPTURE;
+    }
+    if !inout_argument() {
+        return CHECK_INOUT_ARGUMENT;
+    }
+    if !owned_captures() {
+        return CHECK_OWNED_CAPTURES;
+    }
+    if !owned_forwarded() {
+        return CHECK_OWNED_FORWARDED;
+    }
+    if !owned_failure() {
+        return CHECK_OWNED_FAILURE;
+    }
+    let unused: Box[u64] = Box::new(5u64);
+    if once_if(0, || read(in unused)) != 0 {
+        return CHECK_OWNED_UNCALLED;
+    }
+    if !bound_closure() {
+        return CHECK_BOUND_CLOSURE;
+    }
+    if !nested() {
+        return CHECK_NESTED;
+    }
+    0
+}

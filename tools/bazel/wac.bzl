@@ -1,49 +1,49 @@
 """Hermetic prebuilt `wac` CLI repository extension (#2210).
 
 `wac plug` composes a Stage 2 component with the receipt checker into one
-the pinned wasmtime CLI (tools/bazel/wasmtime.bzl) runs on its own. This pins the official `bytecodealliance/wac` v0.8.1
+the pinned wasmtime CLI (tools/bazel/wasmtime.bzl) runs on its own. This pins the official `bytecodealliance/wac` v0.12.1
 release binaries by SHA-256 and exposes `@wac//:wac` via `select`.
 There is no Windows AArch64 release; that platform has no `@wac`.
 """
 
-WAC_VERSION = "0.8.1"
+WAC_VERSION = "0.12.1"
 
-_BASE = "https://github.com/bytecodealliance/wac/releases/download/v0.8.1/wac-cli-"
+_BASE = "https://github.com/bytecodealliance/wac/releases/download/v0.12.1/wac-cli-"
 
 _TARGETS = {
     "linux_x86_64": {
         "os": "linux",
         "cpu": "x86_64",
         "url": _BASE + "x86_64-unknown-linux-musl",
-        "sha256": "ce30f33c5bc40095cfb4e74ae5fb4ba515d4f4bef2d597831bc7afaaf0d55b6c",
+        "sha256": "44413a0362da713548f4d7e60aa83fc1b8053edfaaf62ddbcff3f26e6c4be308",
         "binary": "wac",
     },
     "linux_aarch64": {
         "os": "linux",
         "cpu": "aarch64",
         "url": _BASE + "aarch64-unknown-linux-musl",
-        "sha256": "3b78ae7c732c1376d1c21b570d07152a07342e9c4f75bff1511cde5f6af01f12",
+        "sha256": "6e86f0ce44c2e1689bc19ad4fb3fa6f585f9ba3ec16c5d4aa75d5994cf904ee9",
         "binary": "wac",
     },
     "macos_aarch64": {
         "os": "macos",
         "cpu": "aarch64",
         "url": _BASE + "aarch64-apple-darwin",
-        "sha256": "f08496f49312abd68d9709c735a987d6a17d2295a1240020d217a9de8dcaaacd",
+        "sha256": "e7c42e62acdc65ee8a83c28810e48eb8b54394117eadf705094572f11f183ea8",
         "binary": "wac",
     },
     "macos_x86_64": {
         "os": "macos",
         "cpu": "x86_64",
         "url": _BASE + "x86_64-apple-darwin",
-        "sha256": "d5fa365a4920d19a61837a42c9273b0b8ec696fd3047af864a860f46005773a5",
+        "sha256": "c6328394c923f598a59561ddc2bcbd102883e316af4dbd9e665f2c1f1f2717e5",
         "binary": "wac",
     },
     "windows_x86_64": {
         "os": "windows",
         "cpu": "x86_64",
         "url": _BASE + "x86_64-pc-windows-gnu",
-        "sha256": "b3509dfc3bb9d1e598e7b2790ef6efe5b6c8b696f2ad0e997e9ae6dd20bb6f13",
+        "sha256": "f6400c61eada08b44c171a89fb7cefd3dec34e7c24443b14b714b1866e64e672",
         "binary": "wac.exe",
     },
 }

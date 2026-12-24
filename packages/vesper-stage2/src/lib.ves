@@ -112,6 +112,7 @@ use @vesper/place-ir-lower::ast::{
 use @vesper/place-ir-lower::captured_handlers::refuse_captured_handlers;
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+use @vesper/place-ir-lower::specialize::specialize_closures;
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper/wasm-backend::{EXE_BUILDER_PAGES, compile_with_facts, compile_with_facts_diag};
 use @vesper/wasm-backend::err::{WErr, format_werr, werr};
@@ -194,6 +195,7 @@ use self::ffi::{
     foreign_read,
     foreign_replay_supported,
     insert_foreign_drops,
+    releases_handles,
     rename_foreign_calls,
 };
 use self::loader::{
@@ -2386,12 +2388,18 @@ fn lower_checked_library(
         };
         return (Option::Some(checked), ChunkSeq::new[u8]());
     }
+    let mut low = l_new(sink c, sink ir_ast);
+    // The comparison shapes lower every function as written.
+    if !rust_shape {
+        // Before any pass that moves a closure into its callee.
+        refuse_captured_handlers(in low, inout err);
+        specialize_closures(inout low);
+    }
     // The places each handler, and each closure written for a `sink` function
     // parameter, moves out of its function.
-    infer_handler_moves(inout ir_ast, inout c);
-    infer_closure_moves(inout ir_ast, inout c);
-    let top_fns = ir_ast.fns.len();
-    let mut low = l_new(sink c, sink ir_ast);
+    infer_handler_moves(inout low.ast, inout low.ctx);
+    infer_closure_moves(inout low.ast, inout low.ctx);
+    let top_fns = low.ast.fns.len();
     // The packaged native emitter uses the ordinary Fail call path.
     low.expand_effect_tries = !rust_shape;
     // An unoptimized library keeps `Op::Handle`; the inliner expands the
@@ -2399,11 +2407,8 @@ fn lower_checked_library(
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
     low.scope_marks = !rust_shape;
+    low.scope_ends = releases_handles(in foreign);
     low.native_effect_row_limit = top_fns;
-    // The comparison shapes lower every function as written.
-    if !rust_shape {
-        refuse_captured_handlers(in low, inout err);
-    }
     check_region_rewinds(inout low, inout err);
     if !err.is_empty() {
         return (Option::None, err);

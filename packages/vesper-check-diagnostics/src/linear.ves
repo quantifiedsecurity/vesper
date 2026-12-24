@@ -74,6 +74,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{SpanRow, constructor, has_linear_region_payload, sort_span_rows};
+use self::ownership::lent_in_argument;
 
 // `world::constructor` packs the variant index in its low 32 bits.
 const CTOR_LOW_HALF: u64 = 4294967295;
@@ -3912,18 +3913,19 @@ fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
 }
 
 // The body of a closure that captures or holds a linear value, walked in
-// place: it consumes what it captures (`Checker::closure` exhausts the
-// captured bindings), so the captures are moved at the closure. A body the
-// walk reports on, or that leaves a capture owed, is not followed (the
-// rows of Rust name the closure's own span).
+// place. A closure literal lent to an `in` function parameter borrows its
+// captures, so its body may consume none of them. Any other closure consumes
+// what it captures (`Checker::closure` exhausts the captured bindings), so
+// the captures are moved at the closure. A body the walk reports on, that
+// consumes a borrowed capture or that leaves a moved one owed is not
+// followed.
 fn closure_body(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     if st.loop_floor != NONE64 || closure_unfollowed(in ck, in st, ex) {
         st.ok = false;
         return;
     }
-    // A closure that takes a linear capture is itself linear. A lent closure
-    // (an `in` function argument) borrows its captures and is not: those
-    // are not followed.
+    // A closure that takes a linear capture is itself linear. A lent one
+    // borrows its captures and is not.
     let mut captures = false;
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
@@ -3931,7 +3933,8 @@ fn closure_body(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
             captures = true;
         }
     }
-    if captures && lin_of(in ck, st.scope, ex_type(in ck, e)) != LIN_YES {
+    let lent = captures && lent_in_argument(in ck, e);
+    if captures && !lent && lin_of(in ck, st.scope, ex_type(in ck, e)) != LIN_YES {
         st.ok = false;
         return;
     }
@@ -3951,6 +3954,13 @@ fn closure_body(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
         if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
+            if lent {
+                if b.consumed != consumed_before.try_get(i).unwrap_or(true) {
+                    st.ok = false;
+                    return;
+                }
+                continue;
+            }
             if !b.consumed {
                 st.ok = false;
                 return;

@@ -1037,6 +1037,9 @@ pub const ALIAS_PAIR_WORDS: u64 = 2;
 // Marks a captured local (or a closure graph's capture name) that a lent
 // closure writes (§4.2): the closure borrows the caller's variable `inout`.
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// Where a closure call's `inout` parameter name keeps the caller's local it
+// shares, above the name's symbol and marked `CAPTURE_LENT`.
+const LENT_LOCAL_SHIFT: u64 = 32;
 // The mark on an inline call's slot in the plan's builtin list, which the
 // emitter reads to refuse a call the walk and the plan disagree on.
 const INLINE_CALL_SLOT: u64 = 4611686018427387904;
@@ -3283,10 +3286,18 @@ impl Gen {
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             // Every parameter's type is copy (checked above), so one taken
-            // `sink` passes as one taken `in` does.
+            // `sink` passes as one taken `in` does. An `inout` argument is a
+            // scalar variable of the caller's, which the parameter shares.
             let pass = self.program.op(at);
-            if pass != u64_at(in ch.ppass, add(captured, k)) || pass == PASS_INOUT {
+            if pass != u64_at(in ch.ppass, add(captured, k)) {
                 return false;
+            }
+            if pass == PASS_INOUT {
+                let ty = n32(u64_at(in ch.pty, add(captured, k)));
+                let param_def = default_type(inout self.ctx.types, ty);
+                if !self.inline_scalar_loan(in h, at, param_def) {
+                    return false;
+                }
             }
             if !self.body_operand(in h, inc(at), inout ops) {
                 return false;
@@ -3298,10 +3309,17 @@ impl Gen {
         extra.push(captured);
         extra.push(n);
         for k in 0..ch.params.len() {
-            if k < captured && u64_at(in ch.ppass, k) == PASS_INOUT {
-                extra.push(u64_at(in ch.params, k) | CAPTURE_LENT);
+            let name = u64_at(in ch.params, k);
+            if u64_at(in ch.ppass, k) != PASS_INOUT {
+                extra.push(name);
+            } else if k < captured {
+                extra.push(name | CAPTURE_LENT);
             } else {
-                extra.push(u64_at(in ch.params, k));
+                // The argument's local goes above the name.
+                let at = add(add(i.a, CALL_ARGS), (k -% captured) *% CALL_ARG_WORDS);
+                let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+                let local = self.body_local(in h, root -% 1);
+                extra.push(name | CAPTURE_LENT | (local << LENT_LOCAL_SHIFT));
             }
         }
         // The closure's graph binds the functions its captures were bound to
@@ -12481,7 +12499,7 @@ impl Gen {
 
     // Whether graph `f` assigns to the local `name` or a field of it, which
     // frees what it held.
-    fn body_written(in self, f: FnRow, name: u64) -> bool {
+    fn body_written(inout self, f: FnRow, name: u64) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {

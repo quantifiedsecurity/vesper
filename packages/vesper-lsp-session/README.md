@@ -42,8 +42,22 @@ A `.vsys` document is read by the `.vsys` reader (`@vesper/vsys`), not the
 Vesper checker, unless it opens as a `sys library`. `publish_sys_module`
 (`sys_module.ves`) reports the refusal the compiler would report for the file
 on the host's target, or `checked` when the compiler accepts it. A refusal the
-manuscript does not number has the code `E0115`. The request methods below do
-not read `sys module` documents.
+manuscript does not number has the code `E0115`.
+
+`sys_module_request` (`sys_requests.ves`) answers two requests on these
+documents, over the declarations `@vesper/vsys` reads from the file
+(`module_outline.ves`):
+
+- `textDocument/documentSymbol` lists the top-level declarations and the
+  methods of `dynload` tables and interfaces, of every `@cfg`.
+- `textDocument/hover` shows the declaration a name declares or refers to, its
+  `///` comment, and what the reader computes for the host's target: the value
+  of a constant or variant, the size and alignment of a `c struct`, or the
+  offset of a field.
+
+A file the compiler refuses answers both with the `ANALYSIS_UNAVAILABLE` error
+and its diagnostic. The other request methods below do not read `sys module`
+documents.
 
 ## Requests
 

@@ -75,6 +75,7 @@ use @vesper/check-lower-input::{
     pact_with_module,
     recheck_pact_run,
     record_checked_effect_arguments,
+    resource_domain_words,
     run_lower_input_package_of,
     run_lowering_lowered_of,
     run_lowering_of,
@@ -110,6 +111,7 @@ use @vesper/ffi-rewrite::{
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{library_name, parse_library};
 use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -278,7 +280,8 @@ pub struct HostSession {
     graph: ChunkSeq[u8],
     packaged: bool,
     retry_package_check: bool,
-    // The check of a source file declined for the Stage 2 typer to answer.
+    // The check of a source file or a package declined for the Stage 2 typer
+    // to answer.
     typer_check: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
@@ -1522,6 +1525,9 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     }
     if let Option::Some(original) = String::from_utf8(in s.original.as_slice()) {
         words.extend(in loop_measure_words(in original.as_str(), in text.as_str()).as_slice());
+    }
+    if s.vsys {
+        words.extend(in resource_domain_words(in resource_domains(in s)).as_slice());
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words.as_slice(), 1);
@@ -3040,7 +3046,8 @@ fn check_package(
         text,
         graph,
         include_tests,
-        retry_package_check
+        retry_package_check,
+        typer_check
     }: HostSession
 ) -> i64 {
     if s.include_tests {
@@ -3052,7 +3059,7 @@ fn check_package(
 }
 
 fn check_joined_package(
-    inout s.{count, explain, fields, text, merged, retry_package_check}: HostSession,
+    inout s.{count, explain, fields, text, merged, retry_package_check, typer_check}: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
 ) -> i64 {
@@ -3074,6 +3081,7 @@ fn check_joined_package(
         },
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
+            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -3195,6 +3203,12 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
 // the typer models the borrow a generator holds across its consuming loop.
 pub fn dh_typer_check(in s: HostSession) -> bool {
     s.typer_check && !s.packaged && !s.include_tests
+}
+
+// The same before an interface is exported, of a source file or a package:
+// the export reads the declarations once the typer has accepted them.
+pub fn dh_typer_interface(in s: HostSession) -> bool {
+    s.typer_check && !s.include_tests
 }
 
 pub fn dh_retry_package_check(in s: HostSession) -> bool {
@@ -3790,9 +3804,18 @@ fn library_lowering(in s: HostSession) -> Lowering {
         Option::None => return Lowering::LowerDeclined,
     };
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    match String::from_utf8(in joined.as_slice()) {
-        Option::Some(text) => Lowering::LowerModule(text, module),
-        Option::None => Lowering::LowerDeclined,
+    let text = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return Lowering::LowerDeclined,
+    };
+    // The lowering reads a handle by the name of its type, so an alias of one,
+    // such as the name a `sys module` gives a resource, is expanded first.
+    if module.type_aliases.len() == 0 {
+        return Lowering::LowerModule(text, module);
+    }
+    match expand_type_aliases(in module) {
+        AliasExpansion::AliasExpanded(expanded) => Lowering::LowerModule(text, expanded),
+        _ => Lowering::LowerDeclined,
     }
 }
 
@@ -3805,6 +3828,7 @@ fn library_lowering(in s: HostSession) -> Lowering {
 fn vsys_run(
     inout s.{
         retry_package_check,
+        typer_check,
         explain,
         text,
         command,
@@ -3849,6 +3873,7 @@ fn vsys_run(
 fn check_libraries(
     inout s.{
         retry_package_check,
+        typer_check,
         explain,
         text,
         count,
@@ -3915,6 +3940,7 @@ fn check_libraries(
         },
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
+            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
@@ -3938,6 +3964,41 @@ fn check_libraries(
         },
         ForeignDrops::DropsDeclined => declined(inout s, WHY_VSYS_DROPS_DECLINED),
     }
+}
+
+// The bytes that end and indent a line of a library's text.
+const LINE_END: u8 = 10;
+const INDENT_BYTE: u8 = 32;
+
+// The `DOMAIN_DIRECTIVE` lines of the session's library texts, without their
+// indentation and prefix.
+fn resource_domains(in s: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut domains = ChunkSeq::new[ChunkSeq[u8]]();
+    let texts = match session_vsys_sources(in s) {
+        Option::Some(texts) => texts,
+        Option::None => return domains,
+    };
+    let prefix = DOMAIN_DIRECTIVE.as_bytes();
+    for body in texts.as_slice() {
+        let mut start: u64 = 0;
+        for end in 0..body.len() {
+            if body.try_get(end).unwrap_or(0) != LINE_END {
+                continue;
+            }
+            while start < end && body.try_get(start).unwrap_or(0) == INDENT_BYTE {
+                start = start +% 1;
+            }
+            if end -% start > prefix.len()
+                && body.as_slice()[start..(start +% prefix.len())].eq(in prefix)
+            {
+                let mut line = ChunkSeq::new[u8]();
+                line.extend(in body.as_slice()[(start +% prefix.len())..end]);
+                domains.push(sink line);
+            }
+            start = end +% 1;
+        }
+    }
+    domains
 }
 
 // The declarations a standalone file's directives hold.

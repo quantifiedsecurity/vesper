@@ -1,0 +1,763 @@
+// `textDocument/hover` and `textDocument/documentSymbol` of a `sys module`
+// document, over its declarations (`@vesper/vsys::module_outline`). Both
+// answer as they do for a `.ves` document: a refused module gets the
+// unavailable error with the reader's diagnostic.
+use @vesper/lsp::{NO_TOKEN, decoded, new_doc};
+use @vesper/lsp-features::{MAX_OUTPUT_BYTES, MAX_SYMBOLS};
+use @vesper/lsp-features::json::{put, put_range, put_string, put_u64};
+use @vesper/lsp::commands::{SESSION_HIERARCHICAL, get, method_is};
+use @vesper/serde::Doc;
+use @vesper/span::{
+    ByteSpan,
+    Error as SpanError,
+    Limits,
+    Position,
+    Range,
+    line_table,
+    offset,
+    range,
+};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_ir::{SysInt, SysModuleIr, SysSpan};
+use @vesper/vsys::module_lex::MAX_SOURCE_BYTES;
+use @vesper/vsys::module_outline::{
+    SysDecl,
+    SysDeclKind,
+    SysNamed,
+    holds_one,
+    named_at,
+    outline_sys_module,
+};
+use @vesper/vsys::module_parse::reads_as_sys_module;
+use @vesper/vsys::module_target::{SysTarget, target_of};
+use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::lens::{put_word, read_position};
+use self::request::parse_request;
+use self::sys_module::{SysReading, read_module};
+use self::unavailable::{diagnostic_unavailable, guard_unavailable};
+
+// The LSP `SymbolKind` of each kind of declaration.
+const SYMBOL_CLASS: u64 = 5;
+const SYMBOL_METHOD: u64 = 6;
+const SYMBOL_ENUM: u64 = 10;
+const SYMBOL_INTERFACE: u64 = 11;
+const SYMBOL_FUNCTION: u64 = 12;
+const SYMBOL_CONSTANT: u64 = 14;
+const SYMBOL_STRUCT: u64 = 23;
+
+// A line table entry is a start and an end.
+const LINE_BYTES: u64 = 16;
+// Lines of a source, each byte of the largest one ending a line.
+const MAX_LINES: u64 = MAX_SOURCE_BYTES +% 1;
+// Building the line table scans the source twice.
+const LINE_SCANS: u64 = 2;
+const LINE_WORK: u64 = MAX_SOURCE_BYTES *% LINE_SCANS;
+
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const SPACE: u8 = 32;
+const SLASH: u8 = 47;
+const DOC_PREFIX_BYTES: u64 = 3;
+const COMMA: u8 = 44;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const CLOSE_BRACE: u8 = 125;
+const MINUS: u8 = 45;
+
+const TOO_MANY_SYMBOLS: Str = "document symbols exceed the symbol or output limit";
+
+fn symbol_kind(kind: SysDeclKind) -> u64 {
+    match kind {
+        SysDeclKind::YdConst => SYMBOL_CONSTANT,
+        SysDeclKind::YdEnum | SysDeclKind::YdFlags => SYMBOL_ENUM,
+        SysDeclKind::YdStruct | SysDeclKind::YdUnion | SysDeclKind::YdOpaqueStruct => SYMBOL_STRUCT,
+        SysDeclKind::YdFnptr
+        | SysDeclKind::YdCallback
+        | SysDeclKind::YdDynload
+        | SysDeclKind::YdInterface => SYMBOL_INTERFACE,
+        SysDeclKind::YdFunction => SYMBOL_FUNCTION,
+        SysDeclKind::YdMethod => SYMBOL_METHOD,
+        _ => SYMBOL_CLASS,
+    }
+}
+
+// Whether the outline lists a declaration: a top-level one, or a method, as
+// the outline of a `.ves` file lists an effect's operations.
+fn listed(in decl: SysDecl) -> bool {
+    match decl.kind {
+        SysDeclKind::YdParameter | SysDeclKind::YdField | SysDeclKind::YdVariant => false,
+        _ => true,
+    }
+}
+
+fn member_word(kind: SysDeclKind) -> Str {
+    match kind {
+        SysDeclKind::YdParameter => "parameter of ",
+        SysDeclKind::YdField => "field of ",
+        SysDeclKind::YdVariant => "variant of ",
+        SysDeclKind::YdMethod => "method of ",
+        _ => "",
+    }
+}
+
+// ------------------------------------------------------------ positions
+
+fn source_limits() -> Limits {
+    Limits {
+        max_source_bytes: narrow_usize(MAX_SOURCE_BYTES),
+        max_lines: narrow_usize(MAX_LINES),
+        max_metadata_bytes: narrow_usize(MAX_LINES *% LINE_BYTES),
+        max_work: narrow_usize(LINE_WORK),
+        max_edits: 0,
+        max_output_bytes: narrow_usize(MAX_OUTPUT_BYTES),
+        max_diagnostics: 0,
+        max_labels: 0,
+        max_fixes: 0,
+        max_text_bytes: narrow_usize(MAX_SOURCE_BYTES),
+    }
+}
+
+fn lines_of(in text: Str) -> Option[ChunkSeq[u64]] {
+    handle Fail[SpanError] in {
+        Option::Some(line_table(in text, in source_limits(), narrow_usize(LINE_BYTES)))
+    } with {
+        return v => v,
+        raise(_refused, _) => Option::None,
+    }
+}
+
+fn offset_of(in text: Str, in lines: ChunkSeq[u64], position: Position) -> Option[u64] {
+    handle Fail[SpanError] in {
+        Option::Some(
+            widen_u64(offset(in text, in lines.as_slice(), narrow_usize(LINE_WORK), position)),
+        )
+    } with {
+        return v => v,
+        raise(_refused, _) => Option::None,
+    }
+}
+
+fn range_of(in text: Str, in lines: ChunkSeq[u64], span: SysSpan) -> Option[Range] {
+    handle Fail[SpanError] in {
+        let bytes = ByteSpan { start: narrow_usize(span.start), end: narrow_usize(span.end) };
+        Option::Some(range(in text, in lines.as_slice(), narrow_usize(LINE_WORK), bytes))
+    } with {
+        return v => v,
+        raise(_refused, _) => Option::None,
+    }
+}
+
+// ------------------------------------------------------------ the reader
+
+// The declarations of an accepted module, and their facts on `target`.
+fn outline_of(in source: Slice[u8]) -> ChunkSeq[SysDecl] {
+    handle Fail[ModuleError] in {
+        outline_sys_module(in source)
+    } with {
+        return v => v,
+        raise(_refused, _) => ChunkSeq::new[SysDecl](),
+    }
+}
+
+// Where the declarations of the target start.
+fn declared_at(in ir: SysModuleIr) -> ChunkSeq[u64] {
+    let mut at = ChunkSeq::new[u64]();
+    for item in ir.consts.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.aliases.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.opaques.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.enums.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.structs.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.resources.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.signatures.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.groups.as_slice() {
+        at.push(item.span.start);
+    }
+    for item in ir.funs.as_slice() {
+        at.push(item.span.start);
+    }
+    at
+}
+
+// ------------------------------------------------------------ hover
+
+fn put_int(inout value: ChunkSeq[u8], number: SysInt) {
+    if number.negative {
+        value.push(MINUS);
+    }
+    put_u64(inout value, number.magnitude);
+}
+
+fn within(at: u64, span: SysSpan) -> bool {
+    at >= span.start && at < span.end
+}
+
+// What the reader computed for `decl` on the target: a constant's or variant's
+// value, a struct's layout or a field's offset. Nothing for a declaration
+// its `@cfg` leaves out.
+fn put_facts(inout value: ChunkSeq[u8], in ir: SysModuleIr, in decl: SysDecl) {
+    match decl.kind {
+        SysDeclKind::YdConst => {
+            for item in ir.consts.as_slice() {
+                if within(item.span.start, decl.span) {
+                    put(inout value, in "\nvalue: ");
+                    put_int(inout value, item.value);
+                }
+            }
+        },
+        SysDeclKind::YdVariant => {
+            for item in ir.variants.as_slice() {
+                if within(item.span.start, decl.span) {
+                    put(inout value, in "\nvalue: ");
+                    put_int(inout value, item.value);
+                }
+            }
+        },
+        SysDeclKind::YdStruct | SysDeclKind::YdUnion | SysDeclKind::YdOpaqueStruct => {
+            for item in ir.structs.as_slice() {
+                if within(item.span.start, decl.span) {
+                    put(inout value, in "\nsize: ");
+                    put_u64(inout value, item.size);
+                    put(inout value, in "\nalignment: ");
+                    put_u64(inout value, item.align);
+                }
+            }
+        },
+        SysDeclKind::YdField => {
+            for item in ir.fields.as_slice() {
+                if within(item.span.start, decl.span) {
+                    put(inout value, in "\noffset: ");
+                    put_u64(inout value, item.offset);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn blank(byte: u8) -> bool {
+    byte == SPACE || byte == TAB || byte == CARRIAGE_RETURN || byte == NEWLINE
+}
+
+// The start of the line holding byte `at`, when only blanks come before `at`
+// on it.
+fn line_start(in source: Slice[u8], at: u64) -> Option[u64] {
+    let mut i = at;
+    while i > 0 {
+        let byte = source.try_get(i -% 1).unwrap_or(NEWLINE);
+        if byte == NEWLINE {
+            break;
+        }
+        if !blank(byte) {
+            return Option::None;
+        }
+        i = i -% 1;
+    }
+    Option::Some(i)
+}
+
+// The first byte at or after `at` that is not a space or tab.
+fn past_indent(in source: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        let byte = source.try_get(i).unwrap_or(NEWLINE);
+        if byte != SPACE && byte != TAB {
+            return i;
+        }
+        i = i +% 1;
+    }
+}
+
+// Whether the line at `at` is a `///` comment.
+fn doc_line(in source: Slice[u8], at: u64) -> bool {
+    source.try_get(at) == Option::Some(SLASH)
+        && source.try_get(at +% 1) == Option::Some(SLASH)
+        && source.try_get(at +% 2) == Option::Some(SLASH)
+        && source.try_get(at +% DOC_PREFIX_BYTES) != Option::Some(SLASH)
+}
+
+// The `///` lines right above byte `at`, each after a newline, in plain text.
+fn put_docs(inout value: ChunkSeq[u8], in source: Slice[u8], at: u64) {
+    let Option::Some(own) = line_start(in source, at) else {
+        return;
+    };
+    let mut first = own;
+    while first > 0 {
+        let mut above = first -% 1;
+        while above > 0 && source.try_get(above -% 1) != Option::Some(NEWLINE) {
+            above = above -% 1;
+        }
+        if !doc_line(in source, past_indent(in source, above)) {
+            break;
+        }
+        first = above;
+    }
+    let mut line = first;
+    while line < own {
+        let mut from = past_indent(in source, line) +% DOC_PREFIX_BYTES;
+        if source.try_get(from) == Option::Some(SPACE) {
+            from = from +% 1;
+        }
+        let mut end = from;
+        while source.try_get(end).unwrap_or(NEWLINE) != NEWLINE {
+            end = end +% 1;
+        }
+        line = end +% 1;
+        if source.try_get(end -% 1) == Option::Some(CARRIAGE_RETURN) {
+            end = end -% 1;
+        }
+        value.push(NEWLINE);
+        value.extend(in source[from..end]);
+    }
+}
+
+// The text of a hover over `decl`: the source that declares it, the
+// declaration a member belongs to, what the reader computed and the docs.
+fn hover_text(
+    in source: Slice[u8],
+    in decls: Slice[SysDecl],
+    in ir: SysModuleIr,
+    in decl: SysDecl,
+) -> ChunkSeq[u8] {
+    let mut end = decl.head;
+    while end > decl.span.start && blank(source.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    let mut value = ChunkSeq::new[u8]();
+    value.extend(in source[decl.span.start..end]);
+    if let Option::Some(owner) = decls.try_get(decl.owner) {
+        value.push(NEWLINE);
+        put(inout value, in member_word(decl.kind));
+        value.extend(in source[owner.name.start..owner.name.end]);
+    }
+    put_facts(inout value, in ir, in decl);
+    put_docs(inout value, in source, decl.span.start);
+    value
+}
+
+fn named(
+    in source: Slice[u8],
+    in decls: ChunkSeq[SysDecl],
+    in active: ChunkSeq[u64],
+    at: u64,
+) -> Option[SysNamed] {
+    handle Fail[ModuleError] in {
+        named_at(in source, in decls, in active.as_slice(), at)
+    } with {
+        return v => v,
+        raise(_refused, _) => Option::None,
+    }
+}
+
+// The hover result at byte `at` of the accepted module `source`, or false when
+// the reader or a range refuses, which leaves nothing to show.
+fn put_hover(
+    inout result: ChunkSeq[u8],
+    in text: Str,
+    target: SysTarget,
+    position: Position,
+) -> bool {
+    let source = text.as_bytes();
+    let Option::Some(lines) = lines_of(in text) else {
+        return false;
+    };
+    let Option::Some(at) = offset_of(in text, in lines, position) else {
+        return false;
+    };
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in source, target);
+        let decls = outline_of(in source);
+        let active = declared_at(in ir);
+        match named(in source, in decls, in active, at) {
+            Option::Some(found) =>
+                match (decls.try_get(found.decl), range_of(in text, in lines, found.word))
+            {
+                (Option::Some(decl), Option::Some(word)) => {
+                    let value = hover_text(in source, in decls.as_slice(), in ir, in decl);
+                    put(inout result, in "{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+                    put_string(inout result, in value.as_slice());
+                    put(inout result, in "},\"range\":");
+                    put_range(inout result, word);
+                    result.push(CLOSE_BRACE);
+                    true
+                },
+                _ => false,
+            },
+            Option::None => false,
+        }
+    } with {
+        return v => v,
+        raise(_refused, _) => false,
+    }
+}
+
+// ------------------------------------------------------------ symbols
+
+fn put_symbol(
+    inout result: ChunkSeq[u8],
+    in text: Str,
+    in lines: ChunkSeq[u64],
+    in uri: Slice[u8],
+    in decl: SysDecl,
+    hierarchical: bool,
+) -> bool {
+    let Option::Some(whole) = range_of(in text, in lines, decl.span) else {
+        return false;
+    };
+    let Option::Some(selected) = range_of(in text, in lines, decl.name) else {
+        return false;
+    };
+    let name = text.as_bytes()[decl.name.start..decl.name.end];
+    put(inout result, in "{\"kind\":");
+    put_u64(inout result, symbol_kind(decl.kind));
+    if !hierarchical {
+        put(inout result, in ",\"location\":{\"range\":");
+        put_range(inout result, whole);
+        put(inout result, in ",\"uri\":");
+        put_string(inout result, in uri);
+        put(inout result, in "},\"name\":");
+        put_string(inout result, in name);
+        result.push(CLOSE_BRACE);
+        return true;
+    }
+    put(inout result, in ",\"name\":");
+    put_string(inout result, in name);
+    put(inout result, in ",\"range\":");
+    put_range(inout result, whole);
+    put(inout result, in ",\"selectionRange\":");
+    put_range(inout result, selected);
+    result.push(CLOSE_BRACE);
+    true
+}
+
+// The document symbols of the accepted module `text`, or false past the
+// limits of a `.ves` outline.
+fn put_symbols(
+    inout result: ChunkSeq[u8],
+    in text: Str,
+    in uri: Slice[u8],
+    hierarchical: bool,
+) -> bool {
+    let Option::Some(lines) = lines_of(in text) else {
+        return false;
+    };
+    let decls = outline_of(in text.as_bytes());
+    let mut count: u64 = 0;
+    result.push(OPEN_BRACKET);
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        if !listed(in decl) {
+            continue;
+        }
+        if count >= MAX_SYMBOLS {
+            return false;
+        }
+        if count > 0 {
+            result.push(COMMA);
+        }
+        if !put_symbol(inout result, in text, in lines, in uri, in decl, hierarchical)
+            || result.len() > MAX_OUTPUT_BYTES
+        {
+            return false;
+        }
+        count = count +% 1;
+    }
+    result.push(CLOSE_BRACKET);
+    true
+}
+
+// ------------------------------------------------------------ the request
+
+// The requested position of a hover, or the parameter error in `result`.
+fn hover_position(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    inout result: ChunkSeq[u8],
+) -> Option[Position] {
+    let p = get(in doc, in body, params, in "position");
+    if p == NO_TOKEN {
+        let _ = invalid_params(inout result, in "missing position".as_bytes());
+        return Option::None;
+    }
+    let mut line: u64 = 0;
+    let mut character: u64 = 0;
+    if !read_position(in doc, in body, p, inout line, inout character, inout result) {
+        return Option::None;
+    }
+    Option::Some(Position { line: wrapping_u32(line), character: wrapping_u32(character) })
+}
+
+// The answer to a hover or documentSymbol `body` on a `sys module` document of
+// `docs`, read for the target `triple`. Declines every other request, which
+// `session_request` answers.
+pub fn sys_module_request(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    flags: u64,
+    in triple: Str,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    let mut doc = new_doc();
+    let env = match parse_request(inout doc, in body) {
+        Option::Some(e) => e,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    let hover = method_is(in method.as_slice(), in "textDocument/hover");
+    if !hover && !method_is(in method.as_slice(), in "textDocument/documentSymbol") {
+        return Answer::AnsDeclined;
+    }
+    // A request naming no open document is left to the session's own errors.
+    let mut uri = ChunkSeq::new[u8]();
+    let mut unused = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, env.params, inout uri, inout unused) {
+        return Answer::AnsDeclined;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return Answer::AnsDeclined;
+    }
+    let source = docs[found.text_at..(found.text_at +% found.text_len)];
+    if !reads_as_sys_module(in uri.as_slice(), in source) {
+        return Answer::AnsDeclined;
+    }
+    let Option::Some(target) = target_of(in triple) else {
+        return Answer::AnsDeclined;
+    };
+    let text = match String::from_utf8(in source) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    result.truncate(0);
+    let mut position = Position { line: 0, character: 0 };
+    if hover {
+        match hover_position(in doc, in body, env.params, inout result) {
+            Option::Some(p) => position = p,
+            Option::None => return Answer::AnsError,
+        }
+    }
+    match read_module(in source, target) {
+        SysReading::SysUnmountable(fields) => diagnostic_unavailable(
+            inout result,
+            in uri.as_slice(),
+            found.version,
+            in source,
+            true,
+            1,
+            in fields.as_slice(),
+        ),
+        SysReading::SysAccepted => if hover {
+            if !put_hover(inout result, in text.as_str(), target, position) {
+                result.truncate(0);
+                put(inout result, in "null");
+            }
+            Answer::AnsResult
+        } else {
+            let hierarchical = (flags & SESSION_HIERARCHICAL) != 0;
+            if put_symbols(inout result, in text.as_str(), in uri.as_slice(), hierarchical) {
+                Answer::AnsResult
+            } else {
+                guard_unavailable(
+                    inout result,
+                    in uri.as_slice(),
+                    found.version,
+                    in source,
+                    false,
+                    in TOO_MANY_SYMBOLS,
+                )
+            }
+        },
+    }
+}
+
+test {
+    fn module_text() -> Str {
+        "sys module clock; link system \"c\";\n/// The longest wait.\nconst MAX_WAIT: u32 = 30 + 30;\nc struct Timespec {\n    sec: i64,\n    /// Under a second.\n    nsec: i64,\n}\nenum Clock: c_int { REALTIME = 0, MONOTONIC = 1 }\n/// Reads `id` into `time`.\nfn read_time(id: Clock, out time: *out Timespec) -> c_int;\nfn fill(@len_bytes(count) in buf: *const [u8], count: c_size) -> c_int;\ndynload Extra {\n    fn ping(x: u32) -> u32;\n}\n@cfg(os = \"windows\")\nconst PAGE: u32 = MAX_WAIT;\n@cfg(os = \"linux\")\nconst PAGE: u32 = 4096;\nconst PAGES: u32 = PAGE;\n"
+    }
+
+    fn holds(in params: Slice[u8], in part: Str) -> bool {
+        let want = part.as_bytes();
+        if params.len() < want.len() {
+            return false;
+        }
+        for at in 0..((params.len() -% want.len()) +% 1) {
+            if params[at..(at +% want.len())].eq(in want) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn documents(in uri: Str, in text: Str) -> ChunkSeq[u8] {
+        let mut docs = ChunkSeq::new[u8]();
+        put_word(inout docs, 1);
+        put_word(inout docs, uri.len());
+        docs.extend(in uri.as_bytes());
+        put_word(inout docs, 1);
+        put_word(inout docs, text.len());
+        docs.extend(in text.as_bytes());
+        docs
+    }
+
+    // The outcome and text of a request for `method` at `line`, `character` of
+    // `text`, open as `uri`.
+    fn answer_of(
+        in uri: Str,
+        in text: Str,
+        in method: Str,
+        line: u64,
+        character: u64,
+        flags: u64,
+    ) -> (u64, ChunkSeq[u8]) {
+        let mut body = ChunkSeq::new[u8]();
+        put(inout body, in "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"");
+        put(inout body, in method);
+        put(inout body, in "\",\"params\":{\"textDocument\":{\"uri\":");
+        put_string(inout body, in uri.as_bytes());
+        put(inout body, in "},\"position\":{\"line\":");
+        put_u64(inout body, line);
+        put(inout body, in ",\"character\":");
+        put_u64(inout body, character);
+        put(inout body, in "}}}");
+        let docs = documents(in uri, in text);
+        let mut result = ChunkSeq::new[u8]();
+        let outcome = sys_module_request(
+            in body.as_slice(),
+            in docs.as_slice(),
+            flags,
+            in "x86_64-unknown-linux-gnu",
+            inout result,
+        );
+        (outcome, result)
+    }
+
+    fn hovers(line: u64, character: u64, in part: Str) -> bool {
+        let (outcome, result) = answer_of(
+            in "file:///a.vsys",
+            in module_text(),
+            in "textDocument/hover",
+            line,
+            character,
+            0,
+        );
+        outcome == Answer::AnsResult && holds(in result.as_slice(), in part)
+    }
+
+    fn outlines(flags: u64, in part: Str) -> bool {
+        let (outcome, result) = answer_of(
+            in "file:///a.vsys",
+            in module_text(),
+            in "textDocument/documentSymbol",
+            0,
+            0,
+            flags,
+        );
+        outcome == Answer::AnsResult && holds(in result.as_slice(), in part)
+    }
+
+    fn test_hover_shows_a_function_and_its_docs() -> bool {
+        hovers(
+            10,
+            3,
+            in "\"value\":\"fn read_time(id: Clock, out time: *out Timespec) -> c_int;\\nReads `id` into `time`.\"},\"range\":{\"end\":{\"character\":12,\"line\":10},\"start\":{\"character\":3,\"line\":10}}}",
+        )
+    }
+
+    fn test_hover_on_a_type_reference_shows_its_layout() -> bool {
+        hovers(10, 41, in "\"value\":\"c struct Timespec\\nsize: 16\\nalignment: 8\"")
+    }
+
+    fn test_hover_on_a_constant_shows_its_value() -> bool {
+        hovers(
+            2,
+            6,
+            in "\"value\":\"const MAX_WAIT: u32 = 30 + 30;\\nvalue: 60\\nThe longest wait.\"",
+        )
+    }
+
+    fn test_hover_on_a_field_shows_its_offset() -> bool {
+        hovers(6, 4, in "\"value\":\"nsec: i64\\nfield of Timespec\\noffset: 8\\nUnder a second.\"")
+    }
+
+    fn test_hover_on_a_variant_shows_its_value() -> bool {
+        hovers(8, 34, in "\"value\":\"MONOTONIC = 1\\nvariant of Clock\\nvalue: 1\"")
+    }
+
+    fn test_hover_on_a_length_reference_shows_the_parameter() -> bool {
+        hovers(11, 20, in "\"value\":\"count: c_size\\nparameter of fill\"")
+    }
+
+    fn test_hover_on_a_repeated_name_shows_the_target_one() -> bool {
+        hovers(
+            19,
+            19,
+            in "\"value\":\"@cfg(os = \\\"linux\\\")\\nconst PAGE: u32 = 4096;\\nvalue: 4096\"",
+        )
+    }
+
+    fn test_hover_on_no_declaration_is_null() -> bool {
+        hovers(2, 16, in "null")
+    }
+
+    fn test_outline_lists_declarations_and_methods() -> bool {
+        outlines(
+            SESSION_HIERARCHICAL,
+            in "{\"kind\":14,\"name\":\"MAX_WAIT\",\"range\":{\"end\":{\"character\":30,\"line\":2},\"start\":{\"character\":0,\"line\":2}},\"selectionRange\":{\"end\":{\"character\":14,\"line\":2},\"start\":{\"character\":6,\"line\":2}}},{\"kind\":23,\"name\":\"Timespec\"",
+        )
+            && outlines(SESSION_HIERARCHICAL, in "{\"kind\":6,\"name\":\"ping\"")
+            && !outlines(SESSION_HIERARCHICAL, in "\"name\":\"nsec\"")
+            && !outlines(SESSION_HIERARCHICAL, in "\"name\":\"count\"")
+    }
+
+    fn test_outline_without_hierarchy_carries_locations() -> bool {
+        outlines(
+            0,
+            in "{\"kind\":10,\"location\":{\"range\":{\"end\":{\"character\":49,\"line\":8},\"start\":{\"character\":0,\"line\":8}},\"uri\":\"file:///a.vsys\"},\"name\":\"Clock\"}",
+        )
+    }
+
+    fn test_refused_module_is_unavailable() -> bool {
+        let (outcome, result) = answer_of(
+            in "file:///a.vsys",
+            in "sys module a;\nconst X: u8 = 256;\n",
+            in "textDocument/documentSymbol",
+            0,
+            0,
+            0,
+        );
+        outcome == Answer::AnsError
+            && holds(in result.as_slice(), in "\"code\":\"E0842\"")
+            && holds(in result.as_slice(), in "\"status\":\"analysis_unavailable\"")
+    }
+
+    fn test_vesper_document_is_left_to_the_session() -> bool {
+        let (outcome, _) = answer_of(
+            in "file:///a.ves",
+            in "fn main() {}\n",
+            in "textDocument/hover",
+            0,
+            3,
+            0,
+        );
+        outcome == Answer::AnsDeclined
+    }
+}

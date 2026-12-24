@@ -606,7 +606,7 @@ pub fn inline_generator(inout l: L) -> u32 {
     };
     let id = l.ast.fns.alloc(constructor).raw();
     let extra = l.extra.len();
-    if lower_generator(
+    let lowered = lower_generator(
         inout l,
         id,
         constructor,
@@ -616,7 +616,10 @@ pub fn inline_generator(inout l: L) -> u32 {
         written_mode,
         false,
         true,
-    ) {
+    );
+    // A deferred generator stays a function of the module, so that the probe
+    // pass types its body.
+    if lowered || generator_shell(in l.ast, id).is_some() {
         let item = item_node(inout l, FN_ITEM, id);
         l.ast.m_items.push(item);
         for i in extra..l.extra.len() {
@@ -1515,6 +1518,16 @@ fn generator_row_instance(in l: L, instance: u32) -> bool {
     false
 }
 
+// The type the branch plan gives step `i`, or `none()`. The list is empty
+// when there is no plan.
+fn planned_item_type(in l: L, branch_item_types: u32, i: u64) -> u32 {
+    if i < list_len(in l.ast, branch_item_types) {
+        list_at(in l.ast, branch_item_types, i)
+    } else {
+        none()
+    }
+}
+
 fn standalone_item_type(
     inout l: L,
     params: u32,
@@ -1540,7 +1553,7 @@ fn standalone_item_type(
             continue;
         }
         if let GeneratorAction::BranchDelegateGenerator(_, _) = action {
-            let value = list_at(in l.ast, branch_item_types, i);
+            let value = planned_item_type(in l, branch_item_types, i);
             if value == none() || (item != none() && !same_generator_type(in l.ast, item, value)) {
                 return none();
             }
@@ -1569,7 +1582,7 @@ fn standalone_item_type(
             structured,
         );
         if value == none() {
-            value = list_at(in l.ast, branch_item_types, i);
+            value = planned_item_type(in l, branch_item_types, i);
         }
         if value == none() && branch_dispatch && node.kind == EX_NAME {
             value = branch_yield_name_type(in l, node.a, in steps.as_slice(), in locals.as_slice());
@@ -4382,7 +4395,7 @@ fn generator_empty_capture_pattern(inout l.{ast.names, ast.pats}: L, start: u64)
 
 // Generated continuation invariants determine the variant. An impossible
 // variant traps instead of discarding a linear owner or publishing EOF.
-fn generator_exact_match(inout l: L, start: u64, value: u32, pattern: u32, body: u32) -> u32 {
+pub fn generator_exact_match(inout l: L, start: u64, value: u32, pattern: u32, body: u32) -> u32 {
     let arms = mark(in l);
     push(inout l, pattern);
     push(inout l, body);
@@ -4876,6 +4889,9 @@ fn generator_segment(
     let stmts = mark(in l);
     generator_capture_params(inout l, frame, params);
     generator_restore_live_locals(inout l, frame, in locals.as_slice(), pc);
+    let slots = frame.copy_slots != 0
+        && pc != 0
+        && list_len(in l.ast, list_at(in l.ast, frame.copy_slots, pc -% 1)) != 0;
     let (saved, pattern) = if frame.copy_slots != 0 && pc != 0 {
         let row = list_at(in l.ast, frame.copy_slots, pc -% 1);
         restore_copy_slots(inout l, frame, in locals, row)
@@ -4926,6 +4942,9 @@ fn generator_segment(
         let absent = generator_option(inout l, frame.start, frame.item, none());
         let arms = option_arms(inout l, pattern, body, fallback, absent);
         return mk(inout l, EX_MATCH, frame.start, generator_at(in l), saved, arms, none());
+    }
+    if slots && !locals.is_empty() {
+        return body;
     }
     generator_restore_live_captures(inout l, frame, pc, body)
 }

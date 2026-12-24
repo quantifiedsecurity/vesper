@@ -1340,7 +1340,7 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "fiber_cancel(inout", "rt.fibers,", "fiber)", "}", "else", "if", "created", "{",
     "fiber_begin(inout", "rt.fibers,", "fiber)", "}", "else", "if", "event.kind", "==",
     "EVENT_YIELD", "{", "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_VALUE,", "0,",
-    "NONE)", "}", "else", "{", "deliver_read(inout", "rt,", "task,", "event)", "};", "step(inout",
+    "owner.park_depth)", "}", "else", "{", "deliver_read(inout", "rt,", "task,", "event)", "};", "step(inout",
     "rt,", "inout", "driver,", "task,", "kind);"])
   guard (step == [
     "D:", "Driver](inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "task:", "u64,",
@@ -1350,8 +1350,10 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "return;", "}", "if", "kind", "==", "KIND_EXITED", "{", "exited(inout", "rt,", "task);",
     "return;", "}", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);", "let",
     "want", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG0);", "let", "dest", "=",
-    "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG1);", "let", "owner", "=", "task_at(in",
-    "rt,", "task);", "let", "mut", "errno", "=", "ENOSYS;", "if", "op", "==", "OP_YIELD", "{",
+    "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG1);", "let", "mut", "owner", "=",
+    "task_at(in", "rt,", "task);", "owner.park_depth", "=", "fiber_word(in", "rt.fibers,",
+    "fiber,", "WORD_EVIDENCE_DEPTH);", "set_task(inout", "rt,", "task,", "owner);", "let", "mut",
+    "errno", "=", "ENOSYS;", "if", "op", "==", "OP_YIELD", "{",
     "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_YIELD,", "cancelled:", "false,", "errno:",
     "0,", "start:", "0,", "len:", "0,", "});", "return;", "}", "if", "op", "==", "OP_READ", "{",
     "if", "want", ">", "MAX_READ", "{", "errno", "=", "EINVAL;", "}", "else", "if",
@@ -1362,7 +1364,7 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "owner.read_offset,", "len:", "want,", "});", "if", "refused", "!=", "0", "{",
     "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,", "cancelled:", "false,", "errno:",
     "refused,", "start:", "0,", "len:", "0,", "});", "}", "return;", "}", "}", "}", "kind", "=",
-    "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "NONE);", "}"])
+    "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "owner.park_depth);", "}"])
   guard (cancel == [
     "inout", "fibers:", "Fibers,", "handle:", "u64)", "->", "u64", "eff", "[Ffi[FiberSys],",
     "Ffi[Switch]]", "{", "let", "record", "=", "record_of(in", "fibers,", "handle);", "if",

@@ -29,7 +29,8 @@
 //     }
 //     fn $lazy_force$E(sink value: E) -> E { $lazy_drive$E(value, $LazyPending$E::$Done) }
 //
-// and a `match v` whose first arm names a variant of `E` is lowered as
+// and a `match v` whose first arm names a variant of `E`, as well as `if let`,
+// `while let` and `let else` with such a pattern, is lowered as
 // `match $lazy_force$E(sink v)`, or through `$lazy_force_box$E` when the arm
 // looks through a `Box`. Such a match only ever sees a strict variant, and it
 // consumes its scrutinee. The call is built when the `match` is, so that every
@@ -46,7 +47,9 @@
 // function to hold the nodes within its own, so each added node takes a span no
 // other node has. The nodes of a force function lie past the source, as the
 // generator lowering's do; the nodes added to a `match` lie at its keyword,
-// where no written expression is that short.
+// where no written expression is that short. The patterns of added arms start
+// one byte inside the keyword, where no written node or force call starts:
+// they would otherwise share a span with the call, whose type differs.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
@@ -129,6 +132,8 @@ const BODY_SEPARATOR: Str = "$";
 
 // The spans a force call takes at a `match` keyword: its name and itself.
 const FORCE_CALL_SPANS: u64 = 2;
+// Where the patterns of added arms start, past the start of the `match`.
+const ADDED_PATTERN_OFFSET: u64 = 1;
 // Past the source, one span start per this many nodes keeps a force function
 // apart from the nodes a later lowering numbers from the node count.
 const PAST_SOURCE_STRIDE: u64 = 2;
@@ -169,6 +174,13 @@ pub copy struct LazyEnum {
 pub copy struct Forced {
     owner: u64,
     boxed: bool,
+}
+
+// A `match` that forces a lazy value, by where it starts.
+pub copy struct ForcedMatch {
+    start: u64,
+    // Forced where it is, by a call before the `match`.
+    in_place: bool,
 }
 
 // One variant of such an enum, strict ones included.
@@ -463,10 +475,8 @@ pub fn push_unreachable_arms(inout l: L, m: u64, forced: Forced, start: u64) {
             return;
         }
     }
-    // Past the spans of the force call, the patterns' spans continue from one
-    // arm to the next.
-    let mut at = spans(start);
-    at.end = start +% FORCE_CALL_SPANS;
+    // The patterns' spans continue from one arm to the next.
+    let mut at = spans(start +% ADDED_PATTERN_OFFSET);
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
             if row.owner == item.name && row.delayed {
@@ -505,25 +515,23 @@ fn check_match(inout l: L, node: ExprNode) {
     let arms = node.b;
     for i in 0..(list_len(in l.ast, arms) / 2) {
         let pat = list_at(in l.ast, arms, i *% 2);
-        // An added arm's pattern starts where the `match` does.
-        if pat_at(in l.ast, pat).start != node.start {
+        if pat_at(in l.ast, pat).start != node.start +% n32(ADDED_PATTERN_OFFSET) {
             scan_root(inout l, pat, false, inout need);
         }
     }
     if !need {
         return;
     }
-    // Only a force call starts where the `match` does.
-    let scrutinee = expr_at(in l.ast, node.a);
-    let called = scrutinee.kind == EX_CALL && scrutinee.start == node.start;
-    if !called && !placed(in l, w(node.start)) {
+    let Option::Some(forced) = forced_at(in l, w(node.start)) else {
         declaration_error(
             inout l,
             w(node.start),
             w(node.end),
-            in "only a `match` whose first arm names a variant forces a lazy enum; `if let` does not yet",
+            in "a `match` forces a lazy value only when its first arm names a variant",
         );
-    } else if called && node.c == MATCH_INOUT {
+        return;
+    };
+    if !forced.in_place && node.c == MATCH_INOUT {
         declaration_error(
             inout l,
             w(node.start),
@@ -534,13 +542,23 @@ fn check_match(inout l: L, node: ExprNode) {
 }
 
 // Whether the `match` at `start` forces its scrutinee where it is.
-fn placed(in l: L, start: u64) -> bool {
-    for i in 0..l.lazy_placed.len() {
-        if l.lazy_placed.try_get(i) == Option::Some(start) {
-            return true;
+pub fn forced_in_place(in l: L, start: u64) -> bool {
+    match forced_at(in l, start) {
+        Option::Some(forced) => forced.in_place,
+        Option::None => false,
+    }
+}
+
+// How the `match` at `start` forces its scrutinee, if it does.
+fn forced_at(in l: L, start: u64) -> Option[ForcedMatch] {
+    for i in 0..l.lazy_forced.len() {
+        if let Option::Some(forced) = l.lazy_forced.try_get(i) {
+            if forced.start == start {
+                return Option::Some(forced);
+            }
         }
     }
-    false
+    Option::None
 }
 
 // The pattern at the root of an arm, looking through `Box(..)` and the
@@ -1277,6 +1295,7 @@ test {
     // @case accepted("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match s { S::N => 0 } }")
     // @case accepted("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match inout s { S::N => 0 } }")
     // @case accepted("copy enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
+    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { if let S::N = s { 1 } else { 0 } }")
     fn accepted(source: Str) -> bool {
         diagnostics(in source) == 0
     }
@@ -1288,6 +1307,7 @@ test {
     // Forcing writes the value, which a shared borrow cannot.
     // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
     // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: Box[S]) -> u64 { match s { Box(S::N) => 0 } }")
+    // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { if let S::N = s { 1 } else { 0 } }")
     // Writing through `match inout` would write the temporary.
     // @case refused("enum S { N, lazy L() => S::N }\nfn g() -> S { S::L() }\nfn f() -> u64 { match inout g() { S::N => 0 } }")
     // `!` marks a `Box` of the enum, once.

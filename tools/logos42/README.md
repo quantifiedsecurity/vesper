@@ -20,7 +20,7 @@ packages, and the already installed Lean/Lake toolchain. The destination must
 be absent.
 
 ```sh
-cargo +1.100.0 build --locked -p vesper-oracles --bin logos42
+cargo +1.101.0 build --locked -p vesper-oracles --bin logos42
 aspect maintenance logos42 setup -- \
   --directory /absolute/path/to/NEW_LOGOS_ROOT \
   --driver "$PWD/target/debug/logos42" \
@@ -28,7 +28,7 @@ aspect maintenance logos42 setup -- \
   --cargo "$(rustup which cargo)" --git "$(command -v git)"
 
 VESPER_LOGOS42_ROOT=/absolute/path/to/NEW_LOGOS_ROOT \
-  cargo +1.100.0 test --locked -p vesper-oracles --test logos42_acceptance -- --test-threads=1
+  cargo +1.101.0 test --locked -p vesper-oracles --test logos42_acceptance -- --test-threads=1
 ```
 
 The `lean4lean42` binary and the `aspect ci prepare-lean4lean42` task are

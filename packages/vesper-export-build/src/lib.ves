@@ -40,6 +40,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{
     Adt,
+    CARRIER_WORDS,
     Field,
     Generic,
     Variant,
@@ -85,7 +86,7 @@ use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
 use @vesper/vsys::module_ir::SysLinkKind;
 use @vesper/vsys::module_library::carrier_none_value;
-use @vesper/vsys::module_memory::LINK_WRAP;
+use @vesper/vsys::module_memory::{LINK_PAIR, LINK_WRAP};
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper/stage2::ffi::{foreign_read, jit_imports};
@@ -427,7 +428,7 @@ impl Enc {
         if node.kind == TyKind::Named {
             let n = node.name;
             let arity = w(node.n);
-            if arity == 0 && is_handle_adt(in self.world, n) {
+            if arity == 0 && is_word_handle(in self.world, n) {
                 // A `.vsys` callback type is a copy handle.
                 let adt = self.world.adt(self.world.lookup(n));
                 class = if adt.mode == MODE_COPY {
@@ -926,6 +927,8 @@ struct Descriptor {
     // The handles whose `Option` stores `None` as a word, and the words.
     packed_handles: ChunkSeq[ChunkSeq[u8]],
     none_words: ChunkSeq[u64],
+    // The handles of two words, the `extern mapping`s of a `sys module`.
+    pair_handles: ChunkSeq[ChunkSeq[u8]],
 }
 
 fn is_word_byte(c: u8) -> bool {
@@ -1092,6 +1095,7 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
     let mut handle_modes = ChunkSeq::new[u8]();
     let mut packed_handles = ChunkSeq::new[ChunkSeq[u8]]();
     let mut none_words = ChunkSeq::new[u64]();
+    let mut pair_handles = ChunkSeq::new[ChunkSeq[u8]]();
     let mut i: u64 = 0;
     loop {
         if i >= ts.len() {
@@ -1184,6 +1188,9 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
                         packed_handles.push(sink resource);
                         none_words.push(word);
                     }
+                } else if symbol.as_slice().eq(in LINK_PAIR.as_bytes()) {
+                    let first = add(i, FIRST_PARAMETER_AT);
+                    pair_handles.push(nonnull_handle(in ts.as_slice(), first));
                 }
                 fn_names.push(sink f);
                 links.push(sink symbol);
@@ -1220,7 +1227,15 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             symbols.push(sink symbol);
         }
     }
-    Option::Some(Descriptor { name, symbols, handles, handle_modes, packed_handles, none_words })
+    Option::Some(Descriptor {
+        name,
+        symbols,
+        handles,
+        handle_modes,
+        packed_handles,
+        none_words,
+        pair_handles,
+    })
 }
 
 // A manifest `.vsys` path with `@TARGET@`, `@OS@` and `@ARCH@` replaced
@@ -1857,6 +1872,10 @@ fn add_handle_types(inout world: World, inout names: Names, in imports: Slice[De
             let sym = names.intern(in text.as_slice());
             world.set_carrier_none(sym, descriptor.none_words.try_get(h).unwrap_or(0));
         }
+        for h in 0..descriptor.pair_handles.len() {
+            let text = token(in descriptor.pair_handles.as_slice(), h);
+            world.set_carrier_pair(names.intern(in text.as_slice()));
+        }
     }
 }
 
@@ -1865,6 +1884,12 @@ fn add_handle_types(inout world: World, inout names: Names, in imports: Slice[De
 fn is_handle_adt(in world: World, n: u32) -> bool {
     let ai = world.lookup(n);
     ai != NO_ADT && world.adt(ai).is_carrier()
+}
+
+// Whether named type `n` is a handle of one word, which C holds as it is. A
+// mapping's two words have no C type.
+fn is_word_handle(in world: World, n: u32) -> bool {
+    is_handle_adt(in world, n) && world.carrier_words(world.adt(world.lookup(n))) == CARRIER_WORDS
 }
 
 // The target a native build for OS `os` lowers `.vsys` imports for: the

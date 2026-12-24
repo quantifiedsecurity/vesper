@@ -82,6 +82,7 @@ use self::generators::{
     generator_borrow_place,
     generator_call_result,
     generator_capture_edges,
+    generator_exact_match,
     generator_field,
     generator_field_result,
     generator_indexed_item,
@@ -269,6 +270,10 @@ fn copy_slot_expression(inout l: L, id: u32) -> bool {
     valid
 }
 
+// Restores the saved slots of `row`. All-scalar rows answer the value and
+// pattern the segment matches its body against. The others bind each local
+// with its own `let` and answer neither: the native build refuses a tuple
+// pattern whose bound value is later moved.
 pub fn restore_copy_slots(
     inout l: L,
     frame: GeneratorFrame,
@@ -277,6 +282,12 @@ pub fn restore_copy_slots(
 ) -> (u32, u32) {
     if locals.is_empty() || list_len(in l.ast, row) == 0 {
         return (none(), none());
+    }
+    let mut scalar = true;
+    for i in 0..list_len(in l.ast, row) {
+        if let Option::Some(local) = locals.try_get(w(list_at(in l.ast, row, i))) {
+            scalar = scalar && scalar_generator_type(in l.ast, local.ty);
+        }
     }
     let mut patterns = take_vector[u32](inout l.scratch.ids);
     let mut values = take_vector[u32](inout l.scratch.ids);
@@ -289,19 +300,29 @@ pub fn restore_copy_slots(
             let saved = l.ast.names.intern(in l.buf.as_str()).id();
             let payload = generator_bind_pattern(inout l, frame.start, saved);
             let (some, _) = option_payload_patterns(inout l, payload, frame.start);
-            patterns.push(some);
             let value = if scalar_generator_type(in l.ast, local.ty) {
                 generator_field(inout l, frame, local.field)
             } else {
                 let absent = generator_option(inout l, frame.start, local.ty, none());
                 generator_take(inout l, frame, local.field, absent)
             };
-            values.push(value);
+            let restored = if scalar {
+                patterns.push(some);
+                values.push(value);
+                generator_name(inout l, frame.start, saved)
+            } else {
+                let held = generator_name(inout l, frame.start, saved);
+                generator_exact_match(inout l, frame.start, value, some, held)
+            };
             let pattern = generator_bind_pattern(inout l, frame.start, local.name);
-            let value = generator_name(inout l, frame.start, saved);
-            let restore = let_stmt(inout l, pattern, local.ty, value, local.mutable);
+            let restore = let_stmt(inout l, pattern, local.ty, restored, local.mutable);
             push(inout l, restore);
         }
+    }
+    if !scalar {
+        return_vector[u32](inout l.scratch.ids, sink values);
+        return_vector[u32](inout l.scratch.ids, sink patterns);
+        return (none(), none());
     }
     let value_list = mark(in l);
     for i in 0..values.len() {

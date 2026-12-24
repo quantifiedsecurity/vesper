@@ -1,0 +1,1114 @@
+// Closures the native build cannot expand into their callers (manuscript
+// §4.2: a plain function value is a specialized function value).
+//
+// A call that passes such a closure literal to a function calls a copy of the
+// function with the closure built into it instead. The copy takes the
+// closure's captures in place of the function parameter, and calls the
+// closure's body, lifted to a function of its own, where it called the
+// parameter. A function the copy passes the parameter on to is copied the same
+// way. A lent closure's captures are lent (`inout` for the ones it writes) and
+// an owned closure's are moved, so drop elaboration releases them as it does
+// any parameter.
+//
+// The rewrite runs on the checked AST before lowering. It leaves a call as it
+// is when the callee stores, returns or captures the parameter.
+
+use @vesper/check-data::types::{TyKind, TyPass, Types, default_type};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    w,
+};
+use @vesper/check-data::world::{World, bounds_new, is_copy_type};
+use self::ast::{
+    Ast,
+    Ex,
+    FnR,
+    Pm,
+    X_ASSIGN,
+    X_BINARY,
+    X_BLOCK,
+    X_BREAK,
+    X_CALL,
+    X_CLOSURE,
+    X_FIELD,
+    X_FOR,
+    X_HANDLE,
+    X_IF,
+    X_INDEX,
+    X_LOOP,
+    X_MATCH,
+    X_NAME,
+    X_RANGE,
+    X_RETURN,
+    X_STRUCT,
+    X_TRY,
+    X_TUPLE,
+    X_UNARY,
+    call_arg_mode_word,
+    lent_function_type,
+};
+use self::captured_handlers::{NamedClosure, first_named, named_closures};
+use self::lower::{
+    L,
+    closure_free_names,
+    closure_written_names,
+    collecting_names_new,
+    expression_nodes,
+    free_pattern,
+};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+// The deepest chain of functions a parameter is followed through.
+const FORWARD_LIMIT: u64 = 16;
+// The deepest expression tree a copy follows, past which it is left alone.
+const COPY_DEPTH_LIMIT: u64 = 512;
+// The room a copied function's parameters start with.
+const PARAM_ROOM: u64 = 16;
+const LIFTED_PREFIX: Str = "$lifted_";
+const COPY_INFIX: Str = "$spec";
+const CAPTURE_SUFFIX: Str = "$capture";
+const ATOMIC_NAME: Str = "Atomic";
+
+// One captured local of the closure being built in: the name its body reads,
+// the name the copies pass it under, a use of it (for its span and type) and
+// how it is passed.
+copy struct Capture {
+    name: u32,
+    passed: u32,
+    use_id: u64,
+    ty: u32,
+    pass: u8,
+}
+
+// A parameter a copy takes the closure's place in, and the copy's symbol.
+copy struct Made {
+    function: u64,
+    param: u64,
+    name: u32,
+}
+
+// A parameter `forwards_only` has followed.
+copy struct Visit {
+    function: u64,
+    param: u64,
+}
+
+// The closure being built into its callees.
+struct Target {
+    literal: u64,
+    ty: u32,
+    // The lifted body's symbol.
+    lifted: u32,
+    captures: ChunkSeq[Capture],
+    // The copies made so far.
+    made: ChunkSeq[Made],
+}
+
+fn intern_text(inout l.{ctx.names}: L, in bytes: ChunkSeq[u8]) -> u32 {
+    l.ctx.names.intern(in bytes.as_slice())
+}
+
+fn text_of(in l: L, sym: u32) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    l.ctx.names.write(sym, inout bytes);
+    bytes
+}
+
+fn has_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The expressions under `root`, outermost first, or none when a foreign row
+// hides some.
+fn nodes_of(in l: L, root: u64) -> ChunkSeq[u64] {
+    match expression_nodes(in l.ast, root) {
+        Option::Some(found) => found,
+        Option::None => ChunkSeq::new[u64](),
+    }
+}
+
+// The names `f`'s parameters and patterns bind.
+fn bound_names(in l: L, f: FnR) -> ChunkSeq[u32] {
+    let mut state = collecting_names_new();
+    let nodes = nodes_of(in l, f.body);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_BLOCK {
+            for i in 0..node.n {
+                let item = add(node.a, i *% 3);
+                if l.ast.x(item) == 1 {
+                    free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
+                }
+            }
+        } else if node.kind == X_MATCH {
+            for i in 0..node.n {
+                if l.ast.first_match_row(node, i) {
+                    free_pattern(in l.ast, inout state, l.ast.match_pattern(node, i));
+                }
+            }
+        } else if node.kind == X_FOR {
+            free_pattern(in l.ast, inout state, node.a);
+        }
+    }
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0.. state.bound_trail.len() {
+        names.push(u32_at(in state.bound_trail, i));
+    }
+    for i in 0..f.param_count {
+        names.push(l.ast.param(add(f.param_start, i)).name);
+    }
+    names
+}
+
+// The function the call `node` names directly, or NONE: its callee is a
+// name no local of the calling function shadows.
+fn direct_callee(in l: L, node: Ex, in locals: ChunkSeq[u32]) -> u64 {
+    let callee = l.ast.ex(node.a);
+    if callee.kind != X_NAME || has_name(in locals, n32(callee.a)) {
+        return NONE64;
+    }
+    l.ast.fn_index(n32(callee.a))
+}
+
+fn call_arg_value(in l: L, node: Ex, i: u64) -> u64 {
+    l.ast.x(add(node.b, inc(i *% 2)))
+}
+
+fn names_param(in l: L, id: u64, name: u32) -> bool {
+    let ex = l.ast.ex(id);
+    ex.kind == X_NAME && n32(ex.a) == name
+}
+
+fn function_param(in l: L, fi: u64, k: u64) -> bool {
+    let f = l.ast.function(fi);
+    k < f.param_count && l.ctx.types.kind(l.ast.param(add(f.param_start, k)).ty) == TyKind::Fn
+}
+
+// Whether function `fi` only calls its parameter `k` or passes it on to a
+// function that does the same, so a copy can take the closure's captures in
+// its place.
+fn forwards_only(inout l: L, fi: u64, k: u64, inout seen: ChunkSeq[Visit]) -> bool {
+    for i in 0..seen.len() {
+        match seen.try_get(i) {
+            Option::Some(row) => {
+                if row.function == fi && row.param == k {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if seen.len() >= FORWARD_LIMIT || !function_param(in l, fi, k) {
+        return false;
+    }
+    seen.push(Visit { function: fi, param: k });
+    let f = l.ast.function(fi);
+    if !f.has_body || f.constant || f.generic_count != 0 || f.body == NONE64 {
+        return false;
+    }
+    let param = l.ast.param(add(f.param_start, k));
+    let locals = bound_names(in l, f);
+    let mut bindings: u64 = 0;
+    for i in 0..locals.len() {
+        if u32_at(in locals, i) == param.name {
+            bindings = inc(bindings);
+        }
+    }
+    if bindings != 1 {
+        return false;
+    }
+    let nodes = nodes_of(in l, f.body);
+    if nodes.is_empty() {
+        return false;
+    }
+    let mut uses: u64 = 0;
+    let mut followed: u64 = 0;
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_CLOSURE || node.kind == X_HANDLE {
+            return false;
+        }
+        if node.kind == X_NAME && n32(node.a) == param.name {
+            uses = inc(uses);
+        }
+        if node.kind != X_CALL {
+            continue;
+        }
+        if names_param(in l, node.a, param.name) {
+            followed = inc(followed);
+        }
+        let inner = direct_callee(in l, node, in locals);
+        for j in 0..node.n {
+            if names_param(in l, call_arg_value(in l, node, j), param.name) {
+                if inner == NONE64 || !forwards_only(inout l, inner, j, inout seen) {
+                    return false;
+                }
+                followed = inc(followed);
+            }
+        }
+    }
+    uses == followed
+}
+
+// Whether function `root` can call itself.
+fn recursive(inout l: L, root: u64) -> bool {
+    let mut reached = take_vector[u64](inout l.ctx.types.work.words);
+    reached.push(root);
+    let mut next: u64 = 0;
+    let mut found = false;
+    while next < reached.len() && !found {
+        let f = l.ast.function(u64_at(in reached, next));
+        next = inc(next);
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        let locals = bound_names(in l, f);
+        let nodes = nodes_of(in l, f.body);
+        for n in 0..nodes.len() {
+            let node = l.ast.ex(u64_at(in nodes, n));
+            if node.kind != X_CALL {
+                continue;
+            }
+            let inner = direct_callee(in l, node, in locals);
+            if inner == NONE64 {
+                continue;
+            }
+            if inner == root {
+                found = true;
+                break;
+            }
+            let mut known = false;
+            for i in 0..reached.len() {
+                if u64_at(in reached, i) == inner {
+                    known = true;
+                    break;
+                }
+            }
+            if !known {
+                reached.push(inner);
+            }
+        }
+    }
+    return_vector[u64](inout l.ctx.types.work.words, sink reached);
+    found
+}
+
+fn scalar_type(in l: L, ty: u32) -> bool {
+    l.ctx.types.kind(ty) == TyKind::Named
+        && l.ctx.types.arity(ty) == 0
+        && l.ctx.world.k.is_scalar(l.ctx.types.name(ty))
+}
+
+// The types whose lent captures a closure expanded in its caller holds.
+fn held_in_place(in l: L, ty: u32) -> bool {
+    if scalar_type(in l, ty) {
+        return true;
+    }
+    if l.ctx.types.kind(ty) != TyKind::Named {
+        return false;
+    }
+    let name = l.ctx.types.name(ty);
+    let k = l.ctx.world.k;
+    name == k.box_
+        || name == k.string
+        || name == k.chunk_seq
+        || name == k.atomic_box
+        || l.ctx.names.spells(name, in ATOMIC_NAME.as_bytes())
+}
+
+// Whether every effect of row `inner` is one of row `outer`'s.
+fn row_within(in l: L, inner: u32, outer: u32) -> bool {
+    let a = l.ctx.types.row(inner);
+    let b = l.ctx.types.row(outer);
+    if a.tail != 0 {
+        return false;
+    }
+    for i in 0..w(a.n) {
+        let want = l.ctx.types.effect_at(add(w(a.a), i));
+        let mut found = false;
+        for j in 0..w(b.n) {
+            let have = l.ctx.types.effect_at(add(w(b.a), j));
+            if have.name == want.name && have.label == want.label {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+// How many of the parameters of function `fi` take a function.
+fn function_params(in l: L, fi: u64) -> u64 {
+    let mut count: u64 = 0;
+    for k in 0..l.ast.function(fi).param_count {
+        if function_param(in l, fi, k) {
+            count = inc(count);
+        }
+    }
+    count
+}
+
+// Whether the record a function that calls itself takes can stand for a
+// closure of the function type `ty`: its arguments and result are scalars, the
+// result possibly `()`, and a call performs no effect.
+fn fits_record(in l: L, ty: u32) -> bool {
+    for i in 0..l.ctx.types.arity(ty) {
+        if !scalar_type(in l, l.ctx.types.arg(ty, i)) {
+            return false;
+        }
+    }
+    let node = l.ctx.types.node(ty);
+    let unit = l.ctx.types.kind(node.r) == TyKind::Tuple && l.ctx.types.arity(node.r) == 0;
+    let row = l.ctx.types.row(node.r2);
+    (unit || scalar_type(in l, node.r)) && row.n == 0 && row.tail == 0
+}
+
+// Whether the call at `id` runs under the handlers of the `let` in `block`:
+// no `handle` or closure holds the call without holding the block.
+fn same_handlers(in l: L, f: FnR, block: u64, id: u64) -> bool {
+    let nodes = nodes_of(in l, f.body);
+    for n in 0..nodes.len() {
+        let outer = u64_at(in nodes, n);
+        let kind = l.ast.ex(outer).kind;
+        if kind != X_HANDLE && kind != X_CLOSURE {
+            continue;
+        }
+        let inside = nodes_of(in l, outer);
+        if has_node(in inside, id) && !has_node(in inside, block) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_node(in nodes: ChunkSeq[u64], id: u64) -> bool {
+    for i in 0..nodes.len() {
+        if u64_at(in nodes, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+// Writes the closure literal at `literal` as argument `k` of the call at `id`,
+// in place of the local it was bound to.
+fn pass_literal(inout a: Ast, id: u64, k: u64, literal: u64) {
+    let node = a.ex(id);
+    let _ = a.xs.try_set(add(node.b, inc(k *% 2)), literal);
+}
+
+// Whether the native build handles the closure in its callee `fi` as it is,
+// so that no copy is needed. `lent` says the callee borrows it, and `followed`
+// names the functions it passes the closure through.
+fn expands(inout l: L, fi: u64, in followed: Slice[Visit], in target: Target, lent: bool) -> bool {
+    let mut recurses = recursive(inout l, fi);
+    for i in 0..followed.len() {
+        match followed.try_get(i) {
+            Option::Some(row) => {
+                if !recurses {
+                    recurses = recursive(inout l, row.function);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    // A function that calls itself cannot expand a closure. One with a second
+    // function parameter may pass the two round, and its copies would call each
+    // other, which a native build does not compile: it takes a record of lent
+    // scalar captures instead.
+    if recurses && (!lent || function_params(in l, fi) < 2 || !fits_record(in l, target.ty)) {
+        return false;
+    }
+    for i in 0..target.captures.len() {
+        match target.captures.try_get(i) {
+            Option::Some(c) => {
+                if !held_in_place(in l, c.ty) || (recurses && !scalar_type(in l, c.ty)) {
+                    return false;
+                }
+                let bounds = bounds_new();
+                if !lent
+                    && !is_copy_type(
+                        in l.ctx.types,
+                        in l.ctx.names,
+                        in l.ctx.world,
+                        c.ty,
+                        in bounds,
+                    )
+                {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..l.ctx.types.arity(target.ty) {
+        if l.ctx.types.param_pass(target.ty, i) == TyPass::Inout {
+            return false;
+        }
+    }
+    true
+}
+
+// `ty` with defaults applied, or NONE when the checker recorded none.
+fn known_type(inout types: Types, ty: u32) -> u32 {
+    if ty == NONE32 || ty == types.infer {
+        return NONE32;
+    }
+    default_type(inout types, ty)
+}
+
+fn expr_known_type(in a: Ast, in world: World, inout types: Types, id: u64) -> u32 {
+    let ex = a.ex(id);
+    let ty = world.expr_type(ex.s0, ex.s1);
+    known_type(inout types, ty)
+}
+
+// The type of the local `name` of `f` as its binding gives it: a parameter's
+// declared type, or the type of the value a `let` binds to it.
+fn binding_type(inout l: L, f: FnR, name: u32) -> u32 {
+    for i in 0..f.param_count {
+        let param = l.ast.param(add(f.param_start, i));
+        if param.name == name {
+            return known_type(inout l.ctx.types, param.ty);
+        }
+    }
+    let nodes = nodes_of(in l, f.body);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..node.n {
+            let item = add(node.a, i *% 3);
+            if l.ast.x(item) != 1 {
+                continue;
+            }
+            let mut state = collecting_names_new();
+            free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
+            if state.bound_trail.len() == 1 && u32_at(in state.bound_trail, 0) == name {
+                return expr_known_type(
+                    in l.ast,
+                    in l.ctx.world,
+                    inout l.ctx.types,
+                    l.ast.x(add(item, 2)),
+                );
+            }
+        }
+    }
+    NONE32
+}
+
+// The captures of the closure literal at `literal`, written in the function
+// `from` whose locals are `locals`, or false when one cannot be passed.
+fn closure_captures_of(
+    inout l: L,
+    from: FnR,
+    literal: u64,
+    lent: bool,
+    in locals: ChunkSeq[u32],
+    inout captures: ChunkSeq[Capture],
+) -> bool {
+    let ex = l.ast.ex(literal);
+    let (names, known) = closure_free_names(in l.ast, in l.ctx.names, inout l.free_names, ex);
+    if !known {
+        return false;
+    }
+    let written = if lent {
+        closure_written_names(inout l, ex)
+    } else {
+        ChunkSeq::new[u32]()
+    };
+    let nodes = nodes_of(in l, ex.c);
+    for i in 0..names.len() {
+        let name = u32_at(in names, i);
+        if !has_name(in locals, name) {
+            continue;
+        }
+        // A use of the name in the body: the one whose type the checker
+        // recorded, when there is one.
+        let mut use_id = NONE64;
+        let mut ty = NONE32;
+        for n in 0..nodes.len() {
+            let id = u64_at(in nodes, n);
+            if !names_param(in l, id, name) {
+                continue;
+            }
+            use_id = id;
+            ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, id);
+            if ty != NONE32 {
+                break;
+            }
+        }
+        if use_id == NONE64 {
+            return false;
+        }
+        if ty == NONE32 {
+            ty = binding_type(inout l, from, name);
+        }
+        if ty == NONE32 || l.ctx.types.kind(ty) == TyKind::Fn {
+            return false;
+        }
+        let pass = if !lent {
+            TyPass::Sink
+        } else if has_name(in written, name) {
+            TyPass::Inout
+        } else {
+            TyPass::In
+        };
+        let mut passed = text_of(in l, name);
+        passed.extend(in CAPTURE_SUFFIX.as_bytes());
+        let passed_sym = intern_text(inout l, in passed);
+        captures.push(Capture { name, passed: passed_sym, use_id, ty, pass });
+    }
+    true
+}
+
+// A new name expression reading `name`, typed as the expression `like`.
+fn name_ex(inout a: Ast, name: u32, like: u64) -> u64 {
+    let mut ex = a.ex(like);
+    ex.kind = X_NAME;
+    ex.a = w(name);
+    ex.b = 0;
+    ex.c = 0;
+    ex.n = 0;
+    ex.m = 0;
+    ex.x = 0;
+    let id = a.exs.len();
+    a.exs.push(ex);
+    id
+}
+
+// The argument pairs of the call `node` with argument `k`, or none of them
+// when `k` is NONE, replaced by the captures, read under `passed` names when
+// `in_copy` and under their own otherwise.
+fn call_with_captures(
+    inout a: Ast,
+    id: u64,
+    k: u64,
+    in captures: Slice[Capture],
+    in_copy: bool,
+    callee: u32,
+) {
+    let node = a.ex(id);
+    // Naming a capture appends to `exs` only, so the pairs stay together.
+    let start = a.xs.len();
+    // The lifted body takes the captures first.
+    let prepend = k == NONE64;
+    let mut i: u64 = 0;
+    loop {
+        if (prepend && i == 0) || (!prepend && i == k) {
+            for c in 0..captures.len() {
+                match captures.try_get(c) {
+                    Option::Some(capture) => {
+                        let name = if in_copy {
+                            capture.passed
+                        } else {
+                            capture.name
+                        };
+                        let value = name_ex(inout a, name, capture.use_id);
+                        a.xs.push(
+                            call_arg_mode_word(capture.pass, capture.pass != TyPass::In),
+                        );
+                        a.xs.push(value);
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+        if i >= node.n {
+            break;
+        }
+        if prepend || i != k {
+            a.xs.push(a.x(add(node.b, i *% 2)));
+            a.xs.push(a.x(add(node.b, inc(i *% 2))));
+        }
+        i = inc(i);
+    }
+    let count = (a.xs.len() -% start) / 2;
+    let target = name_ex(inout a, callee, node.a);
+    let mut call = node;
+    call.a = target;
+    call.b = start;
+    call.n = count;
+    call.x = 0;
+    let _ = a.exs.try_set(id, call);
+}
+
+// `count` words of `xs` from `start`, copied to its end.
+fn copy_words(inout a: Ast, start: u64, count: u64) -> u64 {
+    let at = a.xs.len();
+    for i in 0..count {
+        let word = a.x(add(start, i));
+        a.xs.push(word);
+    }
+    at
+}
+
+fn copy_slot(inout a: Ast, at: u64, depth: u64) {
+    let child = a.x(at);
+    let copied = copy_tree(inout a, child, depth);
+    let _ = a.xs.try_set(at, copied);
+}
+
+// A copy of the expression tree at `id`, which holds no closure or handler.
+// Patterns and types are shared with the original.
+fn copy_tree(inout a: Ast, id: u64, depth: u64) -> u64 {
+    if id == NONE64 || depth >= COPY_DEPTH_LIMIT {
+        return id;
+    }
+    let mut ex = a.ex(id);
+    let kind = ex.kind;
+    let next = inc(depth);
+    if kind == X_TUPLE {
+        ex.a = copy_words(inout a, ex.a, ex.n);
+        for i in 0..ex.n {
+            copy_slot(inout a, add(ex.a, i), next);
+        }
+    } else if kind == X_STRUCT || kind == X_CALL {
+        if kind == X_CALL {
+            ex.a = copy_tree(inout a, ex.a, next);
+        }
+        ex.b = copy_words(inout a, ex.b, ex.n *% 2);
+        for i in 0..ex.n {
+            copy_slot(inout a, add(ex.b, inc(i *% 2)), next);
+        }
+    } else if kind == X_BLOCK {
+        ex.a = copy_words(inout a, ex.a, ex.n *% 3);
+        for i in 0..ex.n {
+            copy_slot(inout a, add(ex.a, (i *% 3) +% 2), next);
+        }
+        ex.b = copy_tree(inout a, ex.b, next);
+    } else if kind == X_MATCH {
+        ex.a = copy_tree(inout a, ex.a, next);
+        let old = ex.b;
+        ex.b = copy_words(inout a, old, ex.n *% 2);
+        // Rows of one or-pattern arm share its body: copy it once.
+        let mut before = NONE64;
+        let mut after = NONE64;
+        for i in 0..ex.n {
+            let at = add(ex.b, inc(i *% 2));
+            let body = a.x(at);
+            if body != before {
+                before = body;
+                after = copy_tree(inout a, body, next);
+            }
+            let _ = a.xs.try_set(at, after);
+        }
+    } else if kind == X_FIELD
+        || kind == X_TRY
+        || kind == X_LOOP
+        || kind == X_BREAK
+        || kind == X_RETURN
+    {
+        ex.a = copy_tree(inout a, ex.a, next);
+    } else if kind == X_UNARY {
+        ex.b = copy_tree(inout a, ex.b, next);
+    } else if kind == X_INDEX || kind == X_RANGE {
+        ex.a = copy_tree(inout a, ex.a, next);
+        ex.b = copy_tree(inout a, ex.b, next);
+    } else if kind == X_BINARY || kind == X_ASSIGN {
+        ex.b = copy_tree(inout a, ex.b, next);
+        ex.c = copy_tree(inout a, ex.c, next);
+    } else if kind == X_IF {
+        ex.a = copy_tree(inout a, ex.a, next);
+        ex.b = copy_tree(inout a, ex.b, next);
+        ex.c = copy_tree(inout a, ex.c, next);
+    } else if kind == X_FOR {
+        ex.b = copy_tree(inout a, ex.b, next);
+        ex.c = copy_tree(inout a, ex.c, next);
+    }
+    let copied = a.exs.len();
+    a.exs.push(ex);
+    copied
+}
+
+fn copy_symbol(inout l: L, fi: u64, k: u64, lifted: u32) -> u32 {
+    let mut bytes = text_of(in l, l.ast.function(fi).name);
+    bytes.extend(in COPY_INFIX.as_bytes());
+    push_decimal(inout bytes, k);
+    bytes.extend(in text_of(in l, lifted).as_slice());
+    intern_text(inout l, in bytes)
+}
+
+// The copy of function `fi` that takes the target's captures in place of its
+// parameter `k`.
+fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
+    for i in 0..target.made.len() {
+        match target.made.try_get(i) {
+            Option::Some(row) => {
+                if row.function == fi && row.param == k {
+                    return row.name;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let name = copy_symbol(inout l, fi, k, target.lifted);
+    target.made.push(Made { function: fi, param: k, name });
+    let f = l.ast.function(fi);
+    let held = l.ast.param(add(f.param_start, k)).name;
+    let locals = bound_names(in l, f);
+    let body = copy_tree(inout l.ast, f.body, 0);
+    let nodes = nodes_of(in l, body);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind != X_CALL {
+            continue;
+        }
+        if names_param(in l, node.a, held) {
+            call_with_captures(
+                inout l.ast,
+                id,
+                NONE64,
+                in target.captures.as_slice(),
+                true,
+                target.lifted,
+            );
+            continue;
+        }
+        let inner = direct_callee(in l, node, in locals);
+        for j in 0..node.n {
+            if names_param(in l, call_arg_value(in l, node, j), held) {
+                let next = specialized(inout l, inner, j, inout target);
+                call_with_captures(inout l.ast, id, j, in target.captures.as_slice(), true, next);
+                break;
+            }
+        }
+    }
+    let mut params = ChunkSeq::with_capacity[Pm](PARAM_ROOM);
+    for i in 0..f.param_count {
+        if i != k {
+            params.push(l.ast.param(add(f.param_start, i)));
+            continue;
+        }
+        for c in 0..target.captures.len() {
+            match target.captures.try_get(c) {
+                Option::Some(capture) => {
+                    let use_ex = l.ast.ex(capture.use_id);
+                    params.push(
+                        Pm {
+                            name: capture.passed,
+                            pass: capture.pass,
+                            proj_start: 0,
+                            proj_count: 0,
+                            ty: capture.ty,
+                            s0: use_ex.s0,
+                            s1: use_ex.s1,
+                        },
+                    );
+                },
+                Option::None => {},
+            }
+        }
+    }
+    let mut copy = f;
+    copy.key = name;
+    copy.name = name;
+    copy.body = body;
+    copy.param_start = l.ast.pms.len();
+    copy.param_count = params.len();
+    if f.owner == f.name {
+        copy.owner = name;
+    }
+    for i in 0..params.len() {
+        match params.try_get(i) {
+            Option::Some(param) => {
+                let _at = l.ast.add_param(param);
+            },
+            Option::None => {},
+        }
+    }
+    l.ast.register_function(copy);
+    name
+}
+
+// Appends the closure's body as a function of its captures and parameters,
+// with the capabilities of the function `from` that wrote it.
+fn lift(inout a: Ast, in types: Types, in target: Target, from: FnR) {
+    let literal = a.ex(target.literal);
+    let node = types.node(target.ty);
+    let mut params = ChunkSeq::new[Pm]();
+    for c in 0..target.captures.len() {
+        match target.captures.try_get(c) {
+            Option::Some(capture) => {
+                let use_ex = a.ex(capture.use_id);
+                params.push(
+                    Pm {
+                        name: capture.name,
+                        pass: capture.pass,
+                        proj_start: 0,
+                        proj_count: 0,
+                        ty: capture.ty,
+                        s0: use_ex.s0,
+                        s1: use_ex.s1,
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+    let arity = types.arity(target.ty);
+    for i in 0..literal.n {
+        let mut param = a.param(add(literal.b, i));
+        if i < arity {
+            param.pass = types.param_pass(target.ty, i);
+            param.ty = types.arg(target.ty, i);
+        }
+        params.push(param);
+    }
+    let param_start = a.pms.len();
+    for i in 0..params.len() {
+        match params.try_get(i) {
+            Option::Some(param) => {
+                let _at = a.add_param(param);
+            },
+            Option::None => {},
+        }
+    }
+    let mut lifted = from;
+    lifted.key = target.lifted;
+    lifted.name = target.lifted;
+    lifted.has_body = true;
+    lifted.constant = false;
+    lifted.fip = false;
+    lifted.body = literal.c;
+    lifted.param_start = param_start;
+    lifted.param_count = params.len();
+    lifted.result = node.r;
+    lifted.effects = node.r2;
+    lifted.owner = target.lifted;
+    lifted.ext_count = 0;
+    a.register_function(lifted);
+}
+
+// The `let` of a block that binds a closure literal: the block, the
+// statement's position in it and the literal.
+copy struct Bound {
+    block: u64,
+    item: u64,
+    literal: u64,
+}
+
+// The statement of `f` that binds the local `name` to a closure literal, when
+// it is the local's only binding and the body reads the local once. A block
+// of 0 statements stands for none.
+fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound {
+    let none = Bound { block: NONE64, item: 0, literal: NONE64 };
+    let mut bindings: u64 = 0;
+    for i in 0..locals.len() {
+        if u32_at(in locals, i) == name {
+            bindings = inc(bindings);
+        }
+    }
+    if bindings != 1 {
+        return none;
+    }
+    let nodes = nodes_of(in l, f.body);
+    let mut uses: u64 = 0;
+    let mut found = none;
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind == X_NAME && n32(node.a) == name {
+            uses = inc(uses);
+        }
+        if node.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..node.n {
+            let item = add(node.a, i *% 3);
+            let value = l.ast.x(add(item, 2));
+            if l.ast.x(item) != 1 || l.ast.ex(value).kind != X_CLOSURE {
+                continue;
+            }
+            let mut state = collecting_names_new();
+            free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
+            if state.bound_trail.len() == 1 && u32_at(in state.bound_trail, 0) == name {
+                found = Bound { block: id, item: i, literal: value };
+            }
+        }
+    }
+    if uses == 1 { found } else { none }
+}
+
+fn remove_statement(inout a: Ast, block: u64, item: u64) {
+    let mut node = a.ex(block);
+    let start = a.xs.len();
+    for i in 0..node.n {
+        if i == item {
+            continue;
+        }
+        for j in 0..3u64 {
+            let word = a.x(add(node.a, add(i *% 3, j)));
+            a.xs.push(word);
+        }
+    }
+    node.a = start;
+    node.n = node.n -% 1;
+    let _ = a.exs.try_set(block, node);
+}
+
+// Whether the body of `f` writes a `copy` local that a closure bound before
+// the call would have copied.
+fn writes_a_copy(inout l: L, f: FnR, literal: u64, in captures: Slice[Capture]) -> bool {
+    let mut whole = l.ast.ex(literal);
+    whole.c = f.body;
+    let written = closure_written_names(inout l, whole);
+    for i in 0..captures.len() {
+        match captures.try_get(i) {
+            Option::Some(c) => {
+                let bounds = bounds_new();
+                if has_name(in written, c.name)
+                    && is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, c.ty, in bounds)
+                {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// Builds the closure passed as argument `k` of the call at `id`, in function
+// `from`, into its callee, when the callee cannot expand it.
+//
+// `closures` are those the `let`s of `from` bind before any call is rewritten.
+// Rewriting binds no more, so another name holds none.
+fn specialize_argument(
+    inout l: L,
+    from: FnR,
+    id: u64,
+    k: u64,
+    in locals: ChunkSeq[u32],
+    in closures: Slice[NamedClosure],
+) {
+    let node = l.ast.ex(id);
+    let mut value = call_arg_value(in l, node, k);
+    let mut statement = Bound { block: NONE64, item: 0, literal: NONE64 };
+    let passed = l.ast.ex(value);
+    if passed.kind == X_NAME {
+        if first_named(in closures, n32(passed.a)) == NONE64 {
+            return;
+        }
+        statement = bound_closure(in l, from, n32(passed.a), in locals);
+        value = statement.literal;
+    }
+    if value == NONE64 {
+        return;
+    }
+    let literal = l.ast.ex(value);
+    if literal.kind != X_CLOSURE {
+        return;
+    }
+    let callee = direct_callee(in l, node, in locals);
+    if callee == NONE64 || !function_param(in l, callee, k) {
+        return;
+    }
+    let f = l.ast.function(callee);
+    let param = l.ast.param(add(f.param_start, k));
+    let lent = param.pass == TyPass::In && lent_function_type(in l.ctx.types, param.ty);
+    if !lent && param.pass != TyPass::Sink {
+        return;
+    }
+    let ty = l.ctx.world.expr_type(literal.s0, literal.s1);
+    if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn {
+        return;
+    }
+    let mut lifted = ChunkSeq::new[u8]();
+    lifted.extend(in LIFTED_PREFIX.as_bytes());
+    push_decimal(inout lifted, literal.s0);
+    lifted.push(95);
+    push_decimal(inout lifted, literal.s1);
+    let lifted_sym = intern_text(inout l, in lifted);
+    let mut captures = ChunkSeq::new[Capture]();
+    if !closure_captures_of(inout l, from, value, lent, in locals, inout captures) {
+        return;
+    }
+    // A bound closure is built from where it is passed, which holds only when
+    // it would capture the same values and handlers there.
+    if statement.block != NONE64
+        && (writes_a_copy(inout l, from, value, in captures.as_slice())
+            || !same_handlers(in l, from, statement.block, id))
+    {
+        return;
+    }
+    let mut target = Target {
+        literal: value,
+        ty,
+        lifted: lifted_sym,
+        captures,
+        made: ChunkSeq::new[Made](),
+    };
+    let mut seen = ChunkSeq::new[Visit]();
+    let forwards = forwards_only(inout l, callee, k, inout seen);
+    if expands(inout l, callee, in seen.as_slice(), in target, lent) {
+        if statement.block != NONE64 {
+            // The native build takes a closure written as the argument.
+            pass_literal(inout l.ast, id, k, value);
+            remove_statement(inout l.ast, statement.block, statement.item);
+        }
+        return;
+    }
+    let row = l.ctx.types.node(ty).r2;
+    if !row_within(in l, row, f.effects) {
+        return;
+    }
+    if !forwards {
+        return;
+    }
+    lift(inout l.ast, in l.ctx.types, in target, from);
+    let copied = specialized(inout l, callee, k, inout target);
+    call_with_captures(inout l.ast, id, k, in target.captures.as_slice(), false, copied);
+    if statement.block != NONE64 {
+        remove_statement(inout l.ast, statement.block, statement.item);
+    }
+}
+
+// Rewrites the calls of the source functions that pass a closure literal their
+// callee cannot expand.
+pub fn specialize_closures(inout l: L) {
+    let count = l.ast.fns.len();
+    for fi in 0..count {
+        let f = l.ast.function(fi);
+        if !f.has_body || f.constant || f.generic_count != 0 || f.body == NONE64 {
+            continue;
+        }
+        let nodes = nodes_of(in l, f.body);
+        let locals = bound_names(in l, f);
+        let closures = named_closures(in l, in nodes);
+        // Innermost first: a rewritten call inside a closure adds to what that
+        // closure captures.
+        let mut n = nodes.len();
+        while n > 0 {
+            n = n -% 1;
+            let id = u64_at(in nodes, n);
+            let node = l.ast.ex(id);
+            if node.kind != X_CALL {
+                continue;
+            }
+            let mut k = node.n;
+            while k > 0 {
+                k = k -% 1;
+                specialize_argument(inout l, f, id, k, in locals, in closures.as_slice());
+            }
+        }
+    }
+}

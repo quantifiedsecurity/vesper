@@ -38,18 +38,20 @@ pub use self::cache::{
 use @vesper/json-doc::json::{
     ARRAY,
     Doc,
-    NONE,
+    STRING,
     failed,
     field,
     item,
     items,
     kind,
     parse,
+    put_str_of,
     root,
     str_is,
+    string_span,
     u64_value,
 };
-use self::bytes::{WORD_BYTES, byte_at, read_u32_le, slice_eq};
+use self::bytes::{WORD_BYTES, byte_at, put_u32_le, read_u32_le, slice_eq};
 
 // Request validation limits.
 pub const MAX_SOURCE: u64 = 1048576;
@@ -120,16 +122,9 @@ pub const ERR_UNSUPPORTED_STAGE: u64 = 104;
 pub const ERR_DUPLICATE_ENTRY: u64 = 105;
 pub const ERR_MISSING_ENTRY: u64 = 106;
 
-// IGNIS01 bundle magic bytes ("IGNIS01\0").
+// IGNIS01 bundle magic bytes ("IGNIS01\0"), read as a little-endian word.
 const MAGIC_LEN: u64 = 8;
-const MAGIC_0: u8 = 73;
-const MAGIC_1: u8 = 71;
-const MAGIC_2: u8 = 78;
-const MAGIC_3: u8 = 73;
-const MAGIC_4: u8 = 83;
-const MAGIC_5: u8 = 48;
-const MAGIC_6: u8 = 49;
-const MAGIC_7: u8 = 0;
+const MAGIC_WORD: u64 = 13845408129107785;
 
 // Bundle framing status codes.
 pub const FRAME_OK: u64 = 0;
@@ -137,9 +132,6 @@ pub const FRAME_BAD_MAGIC: u64 = 1;
 pub const FRAME_TRUNCATED: u64 = 2;
 pub const FRAME_EMPTY: u64 = 3;
 pub const FRAME_TRAILING: u64 = 4;
-
-// Wire field packed record header: 3 u32s (offset, bytes, lanes) + u32 name_len + name + u32 scalar_len + scalar.
-const WIRE_FIXED_U32S: u64 = 3;
 
 const RAY_GENERATION: Str = "raygeneration";
 const CLOSEST_HIT: Str = "closesthit";
@@ -205,18 +197,12 @@ pub fn validate_request(
     if src_len == 0 || src_len > MAX_SOURCE {
         return REQ_BAD_SOURCE;
     }
-    let mut si: u64 = 0;
-    while si < src_len {
-        if byte_at(in source, si) == BYTE_NUL {
-            return REQ_BAD_SOURCE;
-        }
-        si = si +% 1;
+    if source.find_byte(BYTE_NUL).is_some() {
+        return REQ_BAD_SOURCE;
     }
     if entry_count == 0 || entry_count > MAX_ENTRIES {
         return REQ_BAD_ENTRY_COUNT;
     }
-    let mut offsets: ChunkSeq[u64] = ChunkSeq::new();
-    offsets.resize(entry_count, 0);
     let mut pos: u64 = 0;
     let total: u64 = entries_packed.len();
     let mut i: u64 = 0;
@@ -232,16 +218,18 @@ pub fn validate_request(
         if !valid_entry_name(in entries_packed, pos, len) {
             return REQ_BAD_ENTRY;
         }
+        // The earlier entries passed these checks, so they are walked again.
         let mut prev: u64 = 0;
+        let mut prev_pos: u64 = 0;
         while prev < i {
-            let p_off: u64 = offsets.try_get(prev).unwrap_or(0);
-            let p_len = read_u32_le(in entries_packed, p_off -% WORD_BYTES);
+            let p_len = read_u32_le(in entries_packed, prev_pos);
+            let p_off = prev_pos +% WORD_BYTES;
             if p_len == len && slice_eq(in entries_packed, p_off, in entries_packed, pos, len) {
                 return REQ_BAD_ENTRY;
             }
+            prev_pos = p_off +% p_len;
             prev = prev +% 1;
         }
-        offsets.try_set(i, pos);
         pos = pos +% len;
         i = i +% 1;
     }
@@ -364,31 +352,10 @@ pub fn check_spirv(in bytes: Slice[u8], in entry: Slice[u8]) -> u64 {
 }
 
 fn has_ignis_magic(in data: Slice[u8]) -> bool {
-    if data.len() < MAGIC_LEN {
-        return false;
+    match data.try_read_u64_le(0) {
+        Option::Some(word) => word == MAGIC_WORD,
+        Option::None => false,
     }
-    if byte_at(in data, 0) != MAGIC_0 {
-        return false;
-    }
-    if byte_at(in data, 1) != MAGIC_1 {
-        return false;
-    }
-    if byte_at(in data, 2) != MAGIC_2 {
-        return false;
-    }
-    if byte_at(in data, 3) != MAGIC_3 {
-        return false;
-    }
-    if byte_at(in data, 4) != MAGIC_4 {
-        return false;
-    }
-    if byte_at(in data, 5) != MAGIC_5 {
-        return false;
-    }
-    if byte_at(in data, 6) != MAGIC_6 {
-        return false;
-    }
-    byte_at(in data, 7) == MAGIC_7
 }
 
 pub copy struct BlobRange {
@@ -455,14 +422,156 @@ fn str_eq_lit(in doc: Doc, node_id: u64, in lit: Str) -> bool {
     str_is(in doc, node_id, in lit_bytes)
 }
 
-// A target's Slang reflection, parsed once and then checked against any number
+// A record's numbers are `u32`, so a reflected number above this matches none.
+const WIRE_NUMBER_MAX: u64 = 4294967295;
+
+// One entry of a reflection's `parameters`. `record` spans the fields of its
+// wire record, packed as `verify_wire_record` takes them; `usable` is false
+// when the reflected type has no wire record.
+pub copy struct Parameter {
+    name_at: u64,
+    name_len: u64,
+    sizes_at: u64,
+    size_count: u64,
+    record_at: u64,
+    record_len: u64,
+    field_count: u64,
+    usable: bool,
+}
+
+// A target's Slang reflection, read once and then checked against any number
 // of wire records.
 pub struct Reflection {
-    doc: Doc,
+    parameters: ChunkSeq[Parameter],
+    // The parameter names and their packed records.
+    bytes: ChunkSeq[u8],
+    // The uniform sizes of the parameters.
+    sizes: ChunkSeq[u64],
 }
 
 pub fn parse_reflection(in reflection_json: Slice[u8]) -> Reflection {
-    Reflection { doc: parse(in reflection_json) }
+    let mut r#out = Reflection {
+        parameters: ChunkSeq::new[Parameter](),
+        bytes: ChunkSeq::new[u8](),
+        sizes: ChunkSeq::new[u64](),
+    };
+    let doc = parse(in reflection_json);
+    if failed(in doc) {
+        return r#out;
+    }
+    let params: u64 = field(in doc, root(in doc), in "parameters");
+    let mut i: u64 = 0;
+    while i < items(in doc, params) {
+        add_parameter(inout r#out, in doc, item(in doc, params, i));
+        i = i +% 1;
+    }
+    r#out
+}
+
+// Append a string node's length and bytes; false when it is not a string.
+fn put_name(inout r#out: ChunkSeq[u8], in doc: Doc, node_id: u64) -> bool {
+    if kind(in doc, node_id) != STRING {
+        return false;
+    }
+    let (start, end) = string_span(in doc, node_id);
+    put_u32_le(inout r#out, end -% start);
+    put_str_of(inout r#out, in doc, node_id);
+    true
+}
+
+// A reflected number that a wire record can name, or none.
+fn wire_number(in doc: Doc, node_id: u64) -> Option[u64] {
+    let Option::Some(v) = u64_value(in doc, node_id) else {
+        return Option::None;
+    };
+    if v <= WIRE_NUMBER_MAX {
+        Option::Some(v)
+    } else {
+        Option::None
+    }
+}
+
+// Append one reflected field in its wire form; false when it has none.
+fn put_field(inout r#out: ChunkSeq[u8], in doc: Doc, actual: u64) -> bool {
+    let binding: u64 = field(in doc, actual, in "binding");
+    if !str_eq_lit(in doc, field(in doc, binding, in "kind"), in "uniform") {
+        return false;
+    }
+    let Option::Some(offset) = wire_number(in doc, field(in doc, binding, in "offset")) else {
+        return false;
+    };
+    let Option::Some(size) = wire_number(in doc, field(in doc, binding, in "size")) else {
+        return false;
+    };
+    let ty: u64 = field(in doc, actual, in "type");
+    let ty_kind: u64 = field(in doc, ty, in "kind");
+    let mut lanes: u64 = 1;
+    let mut element: u64 = ty;
+    if str_eq_lit(in doc, ty_kind, in "vector") {
+        let Option::Some(count) = wire_number(in doc, field(in doc, ty, in "elementCount")) else {
+            return false;
+        };
+        lanes = count;
+        element = field(in doc, ty, in "elementType");
+    } else if !str_eq_lit(in doc, ty_kind, in "scalar") {
+        return false;
+    }
+    put_u32_le(inout r#out, offset);
+    put_u32_le(inout r#out, size);
+    put_u32_le(inout r#out, lanes);
+    put_name(inout r#out, in doc, field(in doc, actual, in "name"))
+        && put_name(inout r#out, in doc, field(in doc, element, in "scalarType"))
+}
+
+// A parameter without a string name matches no record and is left out.
+fn add_parameter(
+    inout reflection.{parameters, bytes, sizes}: Reflection,
+    in doc: Doc,
+    param: u64,
+) {
+    let name: u64 = field(in doc, param, in "name");
+    if kind(in doc, name) != STRING {
+        return;
+    }
+    let name_at: u64 = reflection.bytes.len();
+    put_str_of(inout reflection.bytes, in doc, name);
+    let name_len: u64 = reflection.bytes.len() -% name_at;
+
+    let record: u64 = field(in doc, field(in doc, param, in "type"), in "resultType");
+    let uniform: u64 = field(in doc, record, in "sizes");
+    let sizes_at: u64 = reflection.sizes.len();
+    let mut i: u64 = 0;
+    while i < items(in doc, uniform) {
+        let size: u64 = item(in doc, uniform, i);
+        if str_eq_lit(in doc, field(in doc, size, in "kind"), in "uniform") {
+            match u64_value(in doc, field(in doc, size, in "value")) {
+                Option::Some(v) => reflection.sizes.push(v),
+                Option::None => {},
+            }
+        }
+        i = i +% 1;
+    }
+
+    let fields: u64 = field(in doc, record, in "fields");
+    let record_at: u64 = reflection.bytes.len();
+    let field_count: u64 = items(in doc, fields);
+    let mut usable: bool = kind(in doc, fields) == ARRAY;
+    let mut fi: u64 = 0;
+    while usable && fi < field_count {
+        usable = put_field(inout reflection.bytes, in doc, item(in doc, fields, fi));
+        fi = fi +% 1;
+    }
+
+    reflection.parameters.push(Parameter {
+        name_at,
+        name_len,
+        sizes_at,
+        size_count: reflection.sizes.len() -% sizes_at,
+        record_at,
+        record_len: reflection.bytes.len() -% record_at,
+        field_count,
+        usable,
+    });
 }
 
 // Verify Slang reflection JSON against an expected WireRecord.
@@ -481,7 +590,8 @@ pub fn verify_wire_record(
     verify_reflection(in reflection, in parameter, expected_size, in fields_packed, field_count)
 }
 
-// `verify_wire_record` over a parsed reflection.
+// `verify_wire_record` over a parsed reflection. The first parameter of the
+// name decides.
 pub fn verify_reflection(
     in reflection: Reflection,
     in parameter: Slice[u8],
@@ -489,169 +599,29 @@ pub fn verify_reflection(
     in fields_packed: Slice[u8],
     field_count: u64,
 ) -> bool {
-    verify_document(in reflection.doc, in parameter, expected_size, in fields_packed, field_count)
+    let mut i: u64 = 0;
+    while let Option::Some(p) = reflection.parameters.try_get(i) {
+        if reflection.bytes[p.name_at..p.name_at +% p.name_len].eq(in parameter) {
+            return p.usable
+                && p.field_count == field_count
+                && has_size(
+                    in reflection.sizes[p.sizes_at..p.sizes_at +% p.size_count],
+                    expected_size,
+                )
+                && reflection.bytes[p.record_at..p.record_at +% p.record_len].eq(in fields_packed);
+        }
+        i = i +% 1;
+    }
+    false
 }
 
-fn verify_document(
-    in doc: Doc,
-    in parameter: Slice[u8],
-    expected_size: u64,
-    in fields_packed: Slice[u8],
-    field_count: u64,
-) -> bool {
-    if failed(in doc) {
-        return false;
+fn has_size(in sizes: Slice[u64], expected: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < sizes.len() {
+        if sizes.try_get(i).unwrap_or(0) == expected {
+            return true;
+        }
+        i = i +% 1;
     }
-    let root_node: u64 = root(in doc);
-    let params: u64 = field(in doc, root_node, in "parameters");
-    if kind(in doc, params) != ARRAY {
-        return false;
-    }
-    let param_count: u64 = items(in doc, params);
-    let mut param: u64 = NONE;
-    let mut pi: u64 = 0;
-    while pi < param_count {
-        let cand: u64 = item(in doc, params, pi);
-        let name_node: u64 = field(in doc, cand, in "name");
-        if str_is(in doc, name_node, in parameter) {
-            param = cand;
-            break;
-        }
-        pi = pi +% 1;
-    }
-    if param == NONE {
-        return false;
-    }
-    let param_type: u64 = field(in doc, param, in "type");
-    let record: u64 = field(in doc, param_type, in "resultType");
-    let fields: u64 = field(in doc, record, in "fields");
-    if kind(in doc, fields) != ARRAY {
-        return false;
-    }
-    if items(in doc, fields) != field_count {
-        return false;
-    }
-    let sizes: u64 = field(in doc, record, in "sizes");
-    if kind(in doc, sizes) != ARRAY {
-        return false;
-    }
-    let size_count: u64 = items(in doc, sizes);
-    let mut size_ok: bool = false;
-    let mut si: u64 = 0;
-    while si < size_count {
-        let s: u64 = item(in doc, sizes, si);
-        let s_kind: u64 = field(in doc, s, in "kind");
-        let s_val: u64 = field(in doc, s, in "value");
-        if str_eq_lit(in doc, s_kind, in "uniform") {
-            match u64_value(in doc, s_val) {
-                Option::Some(v) => {
-                    if v == expected_size {
-                        size_ok = true;
-                        break;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-        si = si +% 1;
-    }
-    if !size_ok {
-        return false;
-    }
-    let packed_len: u64 = fields_packed.len();
-    let mut pos: u64 = 0;
-    let mut fi: u64 = 0;
-    while fi < field_count {
-        if (pos +% (WIRE_FIXED_U32S *% WORD_BYTES)) > packed_len {
-            return false;
-        }
-        let want_offset: u64 = read_u32_le(in fields_packed, pos);
-        let want_bytes: u64 = read_u32_le(in fields_packed, pos +% WORD_BYTES);
-        let want_lanes: u64 = read_u32_le(in fields_packed, pos +% (WORD_BYTES *% 2));
-        pos = pos +% (WIRE_FIXED_U32S *% WORD_BYTES);
-
-        if (pos +% WORD_BYTES) > packed_len {
-            return false;
-        }
-        let name_len: u64 = read_u32_le(in fields_packed, pos);
-        pos = pos +% WORD_BYTES;
-        if (pos +% name_len) > packed_len {
-            return false;
-        }
-        let name_at = pos;
-        pos = pos +% name_len;
-
-        if (pos +% WORD_BYTES) > packed_len {
-            return false;
-        }
-        let scalar_len: u64 = read_u32_le(in fields_packed, pos);
-        pos = pos +% WORD_BYTES;
-        if (pos +% scalar_len) > packed_len {
-            return false;
-        }
-        let scalar_at = pos;
-        pos = pos +% scalar_len;
-
-        let actual: u64 = item(in doc, fields, fi);
-        let actual_name: u64 = field(in doc, actual, in "name");
-        if !str_is(in doc, actual_name, in fields_packed[name_at..name_at +% name_len]) {
-            return false;
-        }
-        let binding: u64 = field(in doc, actual, in "binding");
-        if !str_eq_lit(in doc, field(in doc, binding, in "kind"), in "uniform") {
-            return false;
-        }
-        match u64_value(in doc, field(in doc, binding, in "offset")) {
-            Option::Some(v) => {
-                if v != want_offset {
-                    return false;
-                }
-            },
-            Option::None => return false,
-        }
-        match u64_value(in doc, field(in doc, binding, in "size")) {
-            Option::Some(v) => {
-                if v != want_bytes {
-                    return false;
-                }
-            },
-            Option::None => return false,
-        }
-        let ty: u64 = field(in doc, actual, in "type");
-        let ty_kind: u64 = field(in doc, ty, in "kind");
-        if str_eq_lit(in doc, ty_kind, in "vector") {
-            match u64_value(in doc, field(in doc, ty, in "elementCount")) {
-                Option::Some(v) => {
-                    if v != want_lanes {
-                        return false;
-                    }
-                },
-                Option::None => return false,
-            }
-            let elem_ty: u64 = field(in doc, ty, in "elementType");
-            if !str_is(
-                in doc,
-                field(in doc, elem_ty, in "scalarType"),
-                in fields_packed[scalar_at..scalar_at +% scalar_len],
-            ) {
-                return false;
-            }
-        } else {
-            if want_lanes != 1 {
-                return false;
-            }
-            if !str_eq_lit(in doc, ty_kind, in "scalar") {
-                return false;
-            }
-            if !str_is(
-                in doc,
-                field(in doc, ty, in "scalarType"),
-                in fields_packed[scalar_at..scalar_at +% scalar_len],
-            ) {
-                return false;
-            }
-        }
-        fi = fi +% 1;
-    }
-    pos == packed_len
+    false
 }

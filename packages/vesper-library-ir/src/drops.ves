@@ -1308,24 +1308,75 @@ fn owned_slot_drops(
     at: u64,
 ) {
     for i in 0..s.sn.len() {
-        if !droppable(inout t, in wd, inout dx, in cx, in s, i) {
+        drop_slot(
+            inout t,
+            inout names,
+            in wd,
+            inout dx,
+            inout cx,
+            in s,
+            i,
+            inout plan,
+            table,
+            blk,
+            at,
+        );
+    }
+}
+
+// The drops of what slot `i` of `s` still owns, recorded in `table` at
+// (blk, at).
+fn drop_slot(
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    inout dx: Dx,
+    inout cx: Cx,
+    in s: St,
+    i: u64,
+    inout plan: Plan,
+    table: u8,
+    blk: u64,
+    at: u64,
+) {
+    if !droppable(inout t, in wd, inout dx, in cx, in s, i) {
+        return;
+    }
+    let name = u32_at(in s.sn, i);
+    let ty = u32_at(in s.st, i);
+    let moved = moved_of(in s, name);
+    let rem = remaining_paths(inout t, inout names, in wd, inout dx, inout cx.ar, ty, in moved);
+    for k in 0..rem.len() {
+        let path = pref_at(in rem.as_slice(), k);
+        if !owns_path(in cx, in s, i, path) {
             continue;
         }
-        let name = u32_at(in s.sn, i);
-        let ty = u32_at(in s.st, i);
-        let moved = moved_of(in s, name);
-        let rem = remaining_paths(inout t, inout names, in wd, inout dx, inout cx.ar, ty, in moved);
-        for k in 0..rem.len() {
-            let path = pref_at(in rem.as_slice(), k);
-            if !owns_path(in cx, in s, i, path) {
-                continue;
-            }
-            let drop_ty = resolve(inout t, in names, in wd, in cx.ar, ty, path);
-            if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
-                drop_place(inout plan, table, blk, at, name, path, drop_ty);
-            }
+        let drop_ty = resolve(inout t, in names, in wd, in cx.ar, ty, path);
+        if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
+            drop_place(inout plan, table, blk, at, name, path, drop_ty);
         }
     }
+}
+
+// `slots.remove` of slot `at`, with its moved paths.
+fn remove_slot(inout s: St, at: u64) {
+    drop_moved(inout s, u32_at(in s.sn, at));
+    let mut sn: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut st: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut sp: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut sj: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..s.sn.len() {
+        if i != at {
+            sn.push(u32_at(in s.sn, i));
+            st.push(u32_at(in s.st, i));
+            sp.push(u8_at(in s.sp, i));
+            sj.push(u32_at(in s.sj, i));
+        }
+    }
+    s.sn = sn;
+    s.st = st;
+    s.sp = sp;
+    s.sj = sj;
 }
 
 // `bind_drop_slots` of the pattern at `at` against `ty`.
@@ -1661,7 +1712,30 @@ fn block_drops(
         let dest = inst.dest;
         let boxed = holds_box(inout t, in wd, inout dx, inst.ty);
         let op = inst.op;
-        if op == Op::Read {
+        if op == Op::ScopeEnd {
+            for k in 0..p.op(a) {
+                let name = n32(p.op(add(inc(a), k)));
+                let at = slot_of(in s, name);
+                if at == NONE64 {
+                    continue;
+                }
+                set_entry(inout plan.bi, b);
+                drop_slot(
+                    inout t,
+                    inout names,
+                    in wd,
+                    inout dx,
+                    inout cx,
+                    in s,
+                    at,
+                    inout plan,
+                    Table::BeforeInst,
+                    b,
+                    idx,
+                );
+                remove_slot(inout s, at);
+            }
+        } else if op == Op::Read {
             let root = n32(p.op(a));
             let pass = p.op(add(a, 2));
             let at = slot_of(in s, root);

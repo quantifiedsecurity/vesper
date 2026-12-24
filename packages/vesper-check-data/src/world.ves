@@ -35,6 +35,10 @@ pub const SOURCE_OFFSET_MASK: u64 = 4294967295;
 // Bound the scalar parameters carried by the proof-time handler lowering.
 pub const MAX_SCALAR_ARGUMENTS: u64 = 4;
 
+// The words of a carrier type's value, and of a two-word one.
+pub const CARRIER_WORDS: u64 = 1;
+const PAIR_CARRIER_WORDS: u64 = 2;
+
 pub copy struct Adt {
     name: u32,
     mode: u8,
@@ -52,7 +56,8 @@ impl Adt {
     // Whether this is a carrier type: what a `.vsys` resource or extern type
     // declares (manuscript §16.3). It is a struct with no variant, so source
     // can neither build one nor take it apart, and a `match` on it needs a
-    // wildcard. The backends lay it out as the one word of its carrier.
+    // wildcard. The backends lay it out as the words of its carrier
+    // (`World::carrier_words`).
     pub fn is_carrier(self) -> bool {
         !self.is_enum && self.vn == 0
     }
@@ -496,6 +501,8 @@ pub struct World {
     effects: ChunkSeq[EffectRow],
     // The `@sentinel` variants of the packed closed enums, in variant order.
     sentinels: ChunkSeq[SentinelRow],
+    // The placeholder variant of each carrier type of two words.
+    pair_carriers: ChunkSeq[u32],
     // symbol -> effect index + 1
     effect_by_name: ChunkSeq[u32],
     // `world.types`: the type of each checked expression span. In a package
@@ -547,6 +554,7 @@ pub fn world_new(k: Known) -> World {
         k,
         effects: ChunkSeq::new[EffectRow](),
         sentinels: ChunkSeq::new[SentinelRow](),
+        pair_carriers: ChunkSeq::new[u32](),
         effect_by_name: ChunkSeq::new[u32](),
         expr_types: ChunkSeq::new[SpanRow](),
         source_bases: ChunkSeq::new[u64](),
@@ -905,6 +913,7 @@ impl World {
             k: self.k,
             effects: copy_seq[EffectRow](in self.effects),
             sentinels: copy_seq[SentinelRow](in self.sentinels),
+            pair_carriers: copy_seq[u32](in self.pair_carriers),
             effect_by_name: copy_seq[u32](in self.effect_by_name),
             expr_types: copy_seq[SpanRow](in self.expr_types),
             source_bases: copy_seq[u64](in self.source_bases),
@@ -1045,6 +1054,7 @@ impl World {
             k: known,
             effects,
             sentinels: copy_seq[SentinelRow](in self.sentinels),
+            pair_carriers: copy_seq[u32](in self.pair_carriers),
             effect_by_name: copy_seq[u32](in self.effect_by_name),
             expr_types: copy_span_rows(in self.expr_types.as_slice()),
             source_bases: copy_seq[u64](in self.source_bases),
@@ -1209,6 +1219,30 @@ impl World {
             return Option::None;
         }
         self.sentinel(w(self.adt(ai).va))
+    }
+
+    // Makes the carrier type `name` two words: a mapping's address and its
+    // length in bytes (manuscript §16.3).
+    pub fn set_carrier_pair(inout self.{adts, by_name, pair_carriers}, name: u32) {
+        let entry = u32_at(in self.by_name, w(name));
+        if entry == 0 {
+            return;
+        }
+        if let Option::Some(adt) = self.adts.try_get(w(entry -% 1)) {
+            if adt.is_carrier() {
+                self.pair_carriers.push(adt.va);
+            }
+        }
+    }
+
+    // The words of the carrier type `adt`.
+    pub fn carrier_words(in self, adt: Adt) -> u64 {
+        for i in 0..self.pair_carriers.len() {
+            if u32_at(in self.pair_carriers, i) == adt.va {
+                return PAIR_CARRIER_WORDS;
+            }
+        }
+        CARRIER_WORDS
     }
 
     // Builds `World::constructor`'s index over the ADTs and variants there

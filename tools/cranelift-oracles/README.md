@@ -29,7 +29,7 @@ from `tools/warp-oracles`.
 
 ```sh
 cd tools/cranelift-oracles
-cargo +1.100.0 test --locked
+cargo +1.101.0 test --locked
 ```
 
 Run them when you change the Vesper implementation of a check or an encoder, and compare its

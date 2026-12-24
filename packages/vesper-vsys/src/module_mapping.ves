@@ -1,16 +1,37 @@
-// An `extern mapping` of a `sys module` as `sys::<module>` declares it: a
-// struct of the region's address and length in bytes, the function that makes
-// one from what C returns, and its accessors. Every accessor checks that its
-// cell lies in the region and is aligned, and raises `IndexOutOfBounds`
-// otherwise. The accesses are sequentially consistent, whatever `order` says.
+// An `extern mapping` of a `sys module` as `sys::<module>` declares it: an
+// opaque type with no fields whose carrier is the region's address and length
+// in bytes, the function that makes one from what C returns, and its
+// accessors. Every accessor checks that its cell lies in the region and is
+// aligned, and raises `IndexOutOfBounds` otherwise. The accesses are
+// sequentially consistent, whatever `order` says.
 use self::module_ir::{SysModuleIr, SysScalar, resource_at, sentinel_at};
-use self::module_library::{put, put_name, put_number, put_sentinel};
+use self::module_library::{
+    put,
+    put_carrier_call,
+    put_handle_name,
+    put_name,
+    put_number,
+    put_sentinel,
+    sentinel_bits,
+};
 use self::module_memory::{
     ADDRESS,
     ADD_32,
     ADD_64,
     AND_32,
     AND_64,
+    CARRIER_INTO,
+    CARRIER_RAW,
+    CARRIER_SECOND,
+    CARRIER_WRAP,
+    DOMAIN_BELOW,
+    DOMAIN_DIRECTIVE,
+    DOMAIN_LISTED,
+    DOMAIN_PAIR,
+    LINK_INTO,
+    LINK_PAIR,
+    LINK_RAW,
+    LINK_SECOND,
     LOAD_16,
     LOAD_32,
     LOAD_64,
@@ -36,10 +57,9 @@ use self::module_memory::{
 // What the name of a mapping's view ends in.
 const VIEW_SUFFIX: Str = "View";
 
-// The two fields of a mapping's struct, and the prefix of the function that
-// makes an `Option` of one.
-pub const BASE_FIELD: Str = "base";
-pub const LENGTH_FIELD: Str = "byte_len";
+// The name of a mapping's address in the functions that hold both words, and the
+// prefix of the function that makes an `Option` of one.
+const BASE_WORD: Str = "base";
 pub const MAPPING_OPTION_PREFIX: Str = "option__";
 
 // One import of the library: the reserved name, and the wrapper's name and
@@ -141,6 +161,96 @@ pub fn put_view_imports(
     put(inout text_out, ") -> ForeignVal[i32];\n");
 }
 
+// One carrier import of the mapping at `item`: `link`, the name before the
+// mapping's, and its signature after the name.
+fn put_mapping_carrier_import(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in link: Str,
+    in prefix: Str,
+) {
+    put(inout text_out, "    @link_name(\"");
+    put(inout text_out, link);
+    put(inout text_out, "\") fn ");
+    put(inout text_out, prefix);
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+}
+
+// A `u64` address holds every bit of a word.
+const ADDRESS_MASK: u64 = 18446744073709551615;
+
+// The line that names the invalid addresses of the mapping at `item`
+// (`DOMAIN_DIRECTIVE`), those of `put_invalid_address`.
+fn put_address_domain(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    put(inout text_out, "    ");
+    put(inout text_out, DOMAIN_DIRECTIVE);
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " ");
+    put(inout text_out, DOMAIN_PAIR);
+    put(inout text_out, " ");
+    let bounded = resource.below
+        && resource.sentinels.count > 0
+        && sentinel_at(in ir, resource.sentinels.start).value.magnitude > 0;
+    put(inout text_out, if bounded { DOMAIN_BELOW } else { DOMAIN_LISTED });
+    if !bounded {
+        put(inout text_out, " 0");
+    }
+    for i in 0..resource.sentinels.count {
+        let value = sentinel_at(in ir, resource.sentinels.start +% i).value;
+        if value.magnitude == 0 {
+            continue;
+        }
+        put(inout text_out, " ");
+        put_number(inout text_out, sentinel_bits(value, ADDRESS_MASK));
+    }
+    put(inout text_out, "\n");
+}
+
+// The library's opaque type of the mapping at `item`, and the imports that make
+// one from its two words and read them.
+pub fn put_mapping_carrier(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put(
+        inout text_out,
+        if resource_at(in ir, item).modality.linear {
+            "    linear "
+        } else {
+            "    affine "
+        },
+    );
+    put(inout text_out, "extern type ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ";\n");
+    put_address_domain(inout text_out, in ir, item, in module);
+    put_mapping_carrier_import(inout text_out, in ir, item, in LINK_PAIR, in CARRIER_WRAP);
+    put(inout text_out, "(base: u64, byte_len: u64) -> ForeignVal[NonNull[");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "]];\n");
+    put_mapping_carrier_import(inout text_out, in ir, item, in LINK_RAW, in CARRIER_RAW);
+    put(inout text_out, "(in h: ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ") -> ForeignVal[u64];\n");
+    put_mapping_carrier_import(inout text_out, in ir, item, in LINK_SECOND, in CARRIER_SECOND);
+    put(inout text_out, "(in h: ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ") -> ForeignVal[u64];\n");
+    put_mapping_carrier_import(inout text_out, in ir, item, in LINK_INTO, in CARRIER_INTO);
+    put(inout text_out, "(sink h: ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ") -> ForeignVal[u64];\n");
+}
+
 // `view`, which turns the region into its view.
 fn put_view(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in module: Slice[u8]) {
     put(
@@ -151,9 +261,10 @@ fn put_view(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in modu
     put_view_name(inout text_out, in ir, item);
     put(inout text_out, " eff [Ffi[");
     text_out.extend(in module);
-    put(inout text_out, "], Fail[RuntimeError]] {\n        let ");
-    put_name(inout text_out, in ir, resource_at(in ir, item).name);
-    put(inout text_out, " { base, byte_len } = self;\n        match ");
+    put(
+        inout text_out,
+        "], Fail[RuntimeError]] {\n        let (base, byte_len) = self.into_raw();\n        match ",
+    );
     text_out.extend(in module);
     put(inout text_out, "::mem_view_");
     put_name(inout text_out, in ir, resource_at(in ir, item).name);
@@ -192,15 +303,15 @@ fn put_view_declaration(
     put(inout text_out, "::mem_unview_");
     put_name(inout text_out, in ir, resource_at(in ir, item).name);
     put(inout text_out, "__(sink self);\n        ");
-    put_name(inout text_out, in ir, resource_at(in ir, item).name);
-    put(inout text_out, " { base, byte_len }\n    }\n}\n");
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_WRAP, in module);
+    put(inout text_out, "base, byte_len)\n    }\n}\n");
 }
 
 // The invalid addresses of the mapping at `item`: 0, which no region starts
 // at, and its declared sentinels.
 fn put_invalid_address(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
     let resource = resource_at(in ir, item);
-    put(inout text_out, BASE_FIELD);
+    put(inout text_out, BASE_WORD);
     put(inout text_out, " == 0");
     for i in 0..resource.sentinels.count {
         let value = sentinel_at(in ir, resource.sentinels.start +% i).value;
@@ -208,7 +319,7 @@ fn put_invalid_address(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u
             continue;
         }
         put(inout text_out, " || ");
-        put(inout text_out, BASE_FIELD);
+        put(inout text_out, BASE_WORD);
         put(inout text_out, if resource.below { " < " } else { " == " });
         put_sentinel(inout text_out, value, SysScalar::YcU64);
     }
@@ -435,9 +546,12 @@ fn put_raw(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in modul
         inout text_out,
         "\n    // The region's address and length in bytes. The memory stays mapped.\n",
     );
-    put(inout text_out, "    pub fn into_raw(sink self) -> (u64, u64) {\n        let ");
-    put_name(inout text_out, in ir, name);
-    put(inout text_out, " { base, byte_len } = self;\n        (base, byte_len)\n    }\n");
+    put(
+        inout text_out,
+        "    pub fn into_raw(sink self) -> (u64, u64) {\n        let byte_len = self.len();\n        let base = ",
+    );
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_INTO, in module);
+    put(inout text_out, "sink self);\n        (base, byte_len)\n    }\n");
 }
 
 // The struct of the mapping at `item`, the function that makes an `Option` of
@@ -449,31 +563,27 @@ pub fn put_mapping_declaration(
     in module: Slice[u8],
 ) {
     let resource = resource_at(in ir, item);
-    put(
-        inout text_out,
-        if resource.modality.linear {
-            "pub linear struct "
-        } else {
-            "pub affine struct "
-        },
-    );
+    put(inout text_out, "pub type ");
     put_name(inout text_out, in ir, resource.name);
-    put(inout text_out, " {\n    base: u64,\n    byte_len: u64,\n}\n");
-    put(inout text_out, "fn option__");
+    put(inout text_out, " = ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ";\nfn option__");
     put_name(inout text_out, in ir, resource.name);
     put(inout text_out, "(base: u64, byte_len: u64) -> Option[");
     put_name(inout text_out, in ir, resource.name);
-    put(inout text_out, "] {\n    if ");
+    put(inout text_out, "] eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n    if ");
     put_invalid_address(inout text_out, in ir, item);
     put(inout text_out, " {\n        Option::None\n    } else {\n        Option::Some(");
-    put_name(inout text_out, in ir, resource.name);
-    put(inout text_out, " { base, byte_len })\n    }\n}\n");
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_WRAP, in module);
+    put(inout text_out, "base, byte_len))\n    }\n}\n");
     put(inout text_out, "impl ");
-    put_name(inout text_out, in ir, resource.name);
+    put_handle_name(inout text_out, in ir, item, in module);
     put(inout text_out, " {\n");
-    put(inout text_out, "    pub fn len(in self) -> u64 {\n");
-    put(inout text_out, "        self.byte_len\n");
-    put(inout text_out, "    }\n");
+    put(inout text_out, "    pub fn len(in self) -> u64 {\n        ");
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_SECOND, in module);
+    put(inout text_out, "in self)\n    }\n");
     put(inout text_out, "\n");
     put(
         inout text_out,
@@ -483,10 +593,13 @@ pub fn put_mapping_declaration(
         inout text_out,
         "    fn address__(in self, offset: u64, size: u64) -> u64 eff [Fail[RuntimeError]] {\n",
     );
-    put(inout text_out, "        if offset > self.byte_len || size > self.byte_len -% offset {\n");
+    put(inout text_out, "        let length = self.len();\n");
+    put(inout text_out, "        if offset > length || size > length -% offset {\n");
     put(inout text_out, "            Fail::raise(RuntimeError::IndexOutOfBounds)\n");
     put(inout text_out, "        }\n");
-    put(inout text_out, "        self.base +% offset\n");
+    put(inout text_out, "        ");
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_RAW, in module);
+    put(inout text_out, "in self) +% offset\n");
     put(inout text_out, "    }\n");
     put(inout text_out, "\n");
     put(

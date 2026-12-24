@@ -1,0 +1,76 @@
+// 100% safe Stage 1 structural indexer using Vesper vectors (zero `unsafe`).
+use @vesper/serde::escape_mask;
+use @vesper/serde::stage1::prefix_xor;
+
+const BLOCK_BYTES: u64 = 64;
+// The byte read past the end of the text. It matches none of the bytes below.
+const PADDING: u8 = 0x20;
+const BACKSLASH: u8 = 0x5C;
+const QUOTE: u8 = 0x22;
+const OPEN_BRACE: u8 = 0x7B;
+const CLOSE_BRACE: u8 = 0x7D;
+const COLON: u8 = 0x3A;
+const COMMA: u8 = 0x2C;
+// Setting this bit maps `[` and `]` onto `{` and `}`.
+const BRACKET_TO_BRACE: u8 = 0x20;
+const SIGN_SHIFT: u32 = 63;
+
+// Appends the position of every set bit of `bits`, lowest first. `tape_len`
+// counts every position, including any the tape has no room for.
+fn append_offsets(bits: u64, base: u32, inout tape_out: Slice[u32], inout tape_len: u64) {
+    let mut rest = bits;
+    while rest != 0 {
+        let _ = tape_out.try_set(tape_len, base +% trailing_zeros_u64(rest));
+        tape_len = tape_len +% 1;
+        rest = rest & (rest -% 1);
+    }
+}
+
+pub fn index_json_block_64[P: IsaProfile](
+    in buf: Slice[u8],
+    offset: u64,
+    inout prev_in_string: u64,
+    inout prev_is_escaped: bool,
+    inout tape_out: Slice[u32],
+    inout tape_len: u64,
+) eff [Isa[P]] {
+    // One bit per byte of the block, gathered one register at a time.
+    let mut bs_bits: u64 = 0;
+    let mut quote_bits: u64 = 0;
+    let mut op_bits: u64 = 0;
+    let mut at: u64 = 0;
+    // The bytes one register holds, up to a whole block.
+    let width = P::lanes[u8](P::active_mask[u8](0, BLOCK_BYTES));
+    while at < BLOCK_BYTES {
+        let mask = P::active_mask[u8](offset +% at, buf.len());
+        let v = VVec::load_masked(in buf, offset +% at, mask, PADDING);
+        let braces = v.bit_or(VVec::splat[P, u8](BRACKET_TO_BRACE));
+        let ops = braces.simd_eq(VVec::splat[P, u8](OPEN_BRACE))
+            .or(braces.simd_eq(VVec::splat[P, u8](CLOSE_BRACE)))
+            .or(v.simd_eq(VVec::splat[P, u8](COLON)))
+            .or(v.simd_eq(VVec::splat[P, u8](COMMA)));
+        let shift = wrapping_u32(at);
+        let backslashes = v.simd_eq(VVec::splat[P, u8](BACKSLASH)).to_bitmask64();
+        let quotes = v.simd_eq(VVec::splat[P, u8](QUOTE)).to_bitmask64();
+        bs_bits = bs_bits | wrapping_shl_u64(backslashes, shift);
+        quote_bits = quote_bits | wrapping_shl_u64(quotes, shift);
+        op_bits = op_bits | wrapping_shl_u64(ops.to_bitmask64(), shift);
+        at = at +% width;
+    }
+
+    let escaped = escape_mask(bs_bits, prev_is_escaped);
+    prev_is_escaped = escaped.carry;
+    let unescaped_quotes = quote_bits & ~escaped.mask;
+
+    // Prefix XOR, the carryless product with all ones, turns quote pairs into
+    // runs of ones over string interiors.
+    let in_string = prefix_xor(unescaped_quotes) ^ prev_in_string;
+    prev_in_string = 0 -% wrapping_shr_u64(in_string, SIGN_SHIFT);
+
+    append_offsets(
+        (op_bits & ~in_string) | unescaped_quotes,
+        wrapping_u32(offset),
+        inout tape_out,
+        inout tape_len,
+    );
+}

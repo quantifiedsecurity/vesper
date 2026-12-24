@@ -57,9 +57,9 @@ The Rust crates under `crates/` form a Cargo workspace, checked with the Rust
 toolchain pinned in [MODULE.bazel](MODULE.bazel):
 
 ```sh
-rustfmt +1.100.0 --edition 2024 --check <files>
-cargo +1.100.0 clippy --workspace --locked --all-targets -- -D warnings
-cargo +1.100.0 test --workspace --locked
+rustfmt +1.101.0 --edition 2024 --check <files>
+cargo +1.101.0 clippy --workspace --locked --all-targets -- -D warnings
+cargo +1.101.0 test --workspace --locked
 ```
 
 Format Vesper sources with `vesper fmt` (`vesper fmt --check` to verify), which

@@ -275,6 +275,8 @@ copy struct Lp {
     has_value: bool,
     next: u64,
     cont_start: u64,
+    // Where the loop's own bindings start in `scope_bound`.
+    scope_start: u64,
 }
 
 // An `Argument`: root is the place root symbol + 1, or 0 for none.
@@ -462,6 +464,8 @@ pub struct L {
     native_scalar_regions: bool,
     // A native build marks the arms of `Pulse::scope` for its thread split.
     scope_marks: bool,
+    // The `.vsys` handle drops follow, so scope ends are marked.
+    scope_ends: bool,
     // The function being lowered is `Pulse::scope` itself.
     scope_body: bool,
     // Stage 2 stores row IDs in the original functions. Lifted functions
@@ -527,6 +531,8 @@ pub struct L {
     cap_labels: ChunkSeq[u32],
     loops: ChunkSeq[Lp],
     continue_blocks: ChunkSeq[u64],
+    // Where `scope_ends`, the slots the open scopes bind, innermost last.
+    scope_bound: ChunkSeq[u32],
     skip: bool,
     // `free_names`: symbol -> binding count, and the bound symbols; a
     // foreign row seen (its names are not in the input)
@@ -589,6 +595,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         native_scalar_handlers: false,
         native_scalar_regions: false,
         scope_marks: false,
+        scope_ends: false,
         scope_body: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
@@ -641,6 +648,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
         loops: ChunkSeq::new[Lp](),
+        scope_bound: ChunkSeq::new[u32](),
         continue_blocks: ChunkSeq::new[u64](),
         skip: false,
         free_names: free_names_new(),
@@ -1242,6 +1250,9 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
             let slot_id = fresh(inout l);
             let unique = slot_name(inout l, "$slot", slot_id, src, "");
             set_alias(inout l, src, unique);
+            if l.scope_ends {
+                l.scope_bound.push(unique);
+            }
             let slot_ty = default_type(inout l.ctx.types, ty);
             set_local(inout l, unique, slot_ty);
             if pat.b == PT_MUTABLE {
@@ -3184,6 +3195,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     // is not copy (`Checker::borrowed_scrutinee`); a copy scrutinee is bound
     // to an owned match slot. A `Shared` handle is always borrowed.
     let borrowed = (lent && !copy_type(in l, value_ty)) || view || shared;
+    let match_scope = l.scope_bound.len();
     let slot = if borrowed {
         NONE32
     } else {
@@ -3194,6 +3206,9 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         set_local(inout l, slot, value_ty);
         let unit_ty = l.ctx.types.unit;
         bind_slot(inout l, slot, value, source.s0, source.s1, unit_ty);
+        if l.scope_ends {
+            l.scope_bound.push(slot);
+        }
         slot
     };
     let join = new_block(inout l);
@@ -3242,6 +3257,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         } else {
             match_group_dispatch(inout l, ex, start, end, probe, next_group, in none_earlier)
         };
+        let scope = l.scope_bound.len();
         let body = if guarded {
             let guard = new_block(inout l);
             let arm = l.ast.ex(body);
@@ -3264,6 +3280,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
             let accepted = new_block(inout l);
             branch(inout l, l.cur_block, condition, accepted, next_group);
             l.cur_block = accepted;
+            l.scope_bound.truncate(scope);
             restore(inout l, mark);
             // The guard leaves the scrutinee unchanged. Select the same row
             // before transferring ownership of its bindings.
@@ -3298,6 +3315,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         }
         l.cur_block = body_block;
         let output = expr(inout l, body);
+        close_scope(inout l, scope);
         jump(inout l, l.cur_block, join, output);
         if next_group != NONE64 {
             l.cur_block = next_group;
@@ -3306,6 +3324,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         start = end;
     }
     l.cur_block = join;
+    close_scope(inout l, match_scope);
     let checked_result = result;
     return_vector[u32](inout l.ctx.types.work.ids, sink path);
     return_vector[u64](inout l.ctx.types.work.words, sink unguarded);
@@ -3487,12 +3506,14 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     for i in 0..ex.n {
         l.cur_block = add(first_arm, i);
         restore(inout l, mark);
+        let scope = l.scope_bound.len();
         let bind_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
         let arm = add(ex.b, i *% MATCH_ROW_WORDS);
         pattern(inout l, l.ast.x(arm), value_ty, true);
         let bind = emit(inout l, Op::Bind, bind_start, first_body.s0, first_body.s1);
         let arm_value = expr(inout l, l.ast.x(add(arm, MATCH_BODY_WORD)));
+        close_scope(inout l, scope);
         jump(inout l, l.cur_block, join, arm_value);
     }
     l.cur_block = join;
@@ -3502,6 +3523,7 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
 
 fn block(inout l: L, ex: Ex) -> u32 {
     let mark = l.alias_trail.len();
+    let scope = l.scope_bound.len();
     for i in 0..ex.n {
         let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
         let stmt_id = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
@@ -3512,6 +3534,7 @@ fn block(inout l: L, ex: Ex) -> u32 {
         // `Statement::Let`), as the `guard` sugar's `let rejected: Never`.
         let expression = l.ast.x(stmt_at) != BLOCK_LET;
         if expression && is_never(in l, l.ctx.world.expr_type(stmt_ex.s0, stmt_ex.s1)) {
+            l.scope_bound.truncate(scope);
             restore(inout l, mark);
             return unit(inout l, ex.s0, ex.s1);
         }
@@ -3522,8 +3545,29 @@ fn block(inout l: L, ex: Ex) -> u32 {
     } else {
         expr(inout l, ex.b)
     };
+    close_scope(inout l, scope);
     restore(inout l, mark);
     value
+}
+
+// Where `scope_ends`, marks that the bindings made since `from` go out of
+// scope, so the `.vsys` handles they still own are released there.
+fn mark_scope_end(inout l: L, from: u64) {
+    if l.scope_bound.len() <= from {
+        return;
+    }
+    let ops_start = l.operands.len();
+    put(inout l, l.scope_bound.len() -% from, Tag::Raw);
+    for i in from..l.scope_bound.len() {
+        put(inout l, w(u32_at(in l.scope_bound, i)), Tag::Name);
+    }
+    let unit_ty = l.ctx.types.unit;
+    let _mark = emit_at(inout l, Op::ScopeEnd, ops_start, 0, 0, unit_ty);
+}
+
+fn close_scope(inout l: L, from: u64) {
+    mark_scope_end(inout l, from);
+    l.scope_bound.truncate(from);
 }
 
 fn bind_statement(inout l: L, statement: u64, at: Ex, value: u32) {
@@ -4113,7 +4157,8 @@ fn read_slot(inout l: L, slot: u32, s0: u64, ty: u32) -> u32 {
 fn loop_target(in l: L) -> Lp {
     match l.loops.try_get(l.loops.len() -% 1) {
         Option::Some(target) => target,
-        Option::None => Lp { exit: 0, has_value: false, next: NONE64, cont_start: 0 },
+        Option::None =>
+            Lp { exit: 0, has_value: false, next: NONE64, cont_start: 0, scope_start: 0 },
     }
 }
 
@@ -4142,6 +4187,7 @@ fn control(inout l: L, ex: Ex) -> u32 {
             has_value: true,
             next: header,
             cont_start: l.continue_blocks.len(),
+            scope_start: l.scope_bound.len(),
         });
         let mark = l.alias_trail.len();
         let body = expr(inout l, ex.a);
@@ -4165,6 +4211,7 @@ fn control(inout l: L, ex: Ex) -> u32 {
         } else {
             expr(inout l, ex.a)
         };
+        mark_scope_end(inout l, target.scope_start);
         if target.has_value {
             jump(inout l, l.cur_block, target.exit, value);
         } else {
@@ -4183,6 +4230,7 @@ fn control(inout l: L, ex: Ex) -> u32 {
             // Patched to the step block after the body.
             target_block = l.cur_block;
         }
+        mark_scope_end(inout l, target.scope_start);
         jump(inout l, l.cur_block, target_block, NONE32);
         return after_jump(inout l, ex);
     }
@@ -4225,12 +4273,19 @@ fn bind_for_element(inout l: L, ex: Ex, pat_value: u32, elem_ty: u32) {
     let bind = emit_at(inout l, Op::Bind, bind_start, pat.s0, pat.s1, l.ctx.types.unit);
 }
 
-fn begin_for_body(inout l.{loops, continue_blocks}: L, exit: u64) {
-    l.loops.push(Lp { exit, has_value: false, next: NONE64, cont_start: l.continue_blocks.len() });
+fn begin_for_body(inout l.{loops, continue_blocks, scope_bound}: L, exit: u64) {
+    l.loops.push(Lp {
+        exit,
+        has_value: false,
+        next: NONE64,
+        cont_start: l.continue_blocks.len(),
+        scope_start: l.scope_bound.len(),
+    });
 }
 
 fn finish_for_body(inout l: L, mark: u64) {
     let popped = pop_loop(inout l);
+    close_scope(inout l, popped.scope_start);
     let mut continues: ChunkSeq[u64] = take_vector[u64](inout l.ctx.types.work.words);
     for j in popped.cont_start..l.continue_blocks.len() {
         continues.push(u64_at(in l.continue_blocks, j));
@@ -4896,17 +4951,27 @@ pub fn free_names_new() -> FreeNames {
     }
 }
 
-// Collecting nodes reads no names, and a table of them is as long as the
-// highest symbol bound.
+// A state that collects expressions, or the names patterns bind in
+// `bound_trail`. It looks no name up, so it leaves out the table of bound
+// names, which is as long as the largest symbol bound.
+pub fn collecting_names_new() -> FreeNames {
+    let mut state = free_names_new();
+    state.collect_nodes = true;
+    state
+}
+
 fn free_bind(inout state.{bound, bound_trail, collect_nodes}: FreeNames, sym: u32) {
-    if state.collect_nodes {
-        return;
+    if !state.collect_nodes {
+        set_by_symbol(inout state.bound, sym, u32_at(in state.bound, w(sym)) +% 1);
     }
-    set_by_symbol(inout state.bound, sym, u32_at(in state.bound, w(sym)) +% 1);
     state.bound_trail.push(sym);
 }
 
-fn free_unbind(inout state.{bound, bound_trail}: FreeNames, mark: u64) {
+fn free_unbind(inout state.{bound, bound_trail, collect_nodes}: FreeNames, mark: u64) {
+    if state.collect_nodes {
+        state.bound_trail.truncate(mark);
+        return;
+    }
     loop {
         let n = state.bound_trail.len();
         if n <= mark {
@@ -4958,8 +5023,7 @@ fn free_clause(in a: Ast, inout state: FreeNames, clause_id: u64, inout r#out: C
 // bodies, captured closures and handler clauses. Keep the traversal in
 // one place so the two analyses see exactly the same children.
 pub fn expression_nodes(in a: Ast, id: u64) -> Option[ChunkSeq[u64]] {
-    let mut state = free_names_new();
-    state.collect_nodes = true;
+    let mut state = collecting_names_new();
     let mut nodes = ChunkSeq::new[u64]();
     free_walk(in a, inout state, id, inout nodes);
     if state.saw_foreign {
@@ -8576,6 +8640,7 @@ fn reset(
         next_id,
         operand_tags,
         operands,
+        scope_bound,
         skip,
         unbound,
         value_types
@@ -8600,6 +8665,7 @@ fn reset(
     l.cap_labels.clear();
     l.loops.clear();
     l.continue_blocks.clear();
+    l.scope_bound.clear();
     l.skip = false;
 }
 
@@ -8719,6 +8785,7 @@ fn dummy_low() -> L {
         native_scalar_handlers: false,
         native_scalar_regions: false,
         scope_marks: false,
+        scope_ends: false,
         scope_body: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
@@ -8771,6 +8838,7 @@ fn dummy_low() -> L {
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
         loops: ChunkSeq::new[Lp](),
+        scope_bound: ChunkSeq::new[u32](),
         continue_blocks: ChunkSeq::new[u64](),
         skip: false,
         free_names: free_names_new(),
@@ -8807,6 +8875,7 @@ fn rebuild_low(
         native_scalar_handlers,
         native_scalar_regions,
         scope_marks,
+        scope_ends,
         scope_body,
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
@@ -8859,6 +8928,7 @@ fn rebuild_low(
         cap_effects: _cap_of,
         cap_labels: _cap_set,
         loops: _loops,
+        scope_bound: _scope_bound,
         continue_blocks: _conts,
         skip,
         free_names: _free_names,
@@ -8892,6 +8962,7 @@ fn rebuild_low(
         native_scalar_handlers,
         native_scalar_regions,
         scope_marks,
+        scope_ends,
         scope_body,
         native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
@@ -8944,6 +9015,7 @@ fn rebuild_low(
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
         loops: ChunkSeq::new[Lp](),
+        scope_bound: ChunkSeq::new[u32](),
         continue_blocks: ChunkSeq::new[u64](),
         skip,
         free_names: free_names_new(),

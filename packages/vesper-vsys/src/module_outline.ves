@@ -1,0 +1,498 @@
+// The declarations of a `sys module` file in source order, for editors. It
+// reads tokens, so it lists the declarations of every `@cfg` alike, and
+// expects a source `read_sys_module` accepts.
+use self::module_error::ModuleError;
+use self::module_ir::{SYS_NONE, SysSpan, no_name};
+use self::module_lex::{SysPunct, SysToken, SysTokenKind, SysTokens, tokenize};
+use self::module_names::spells;
+
+pub copy enum SysDeclKind {
+    YdConst,
+    YdAlias,
+    YdEnum,
+    YdFlags,
+    YdStruct,
+    YdUnion,
+    YdOpaqueStruct,
+    YdOpaqueType,
+    YdResource,
+    YdMapping,
+    YdFnptr,
+    YdCallback,
+    YdDynload,
+    YdInterface,
+    YdFunction,
+    // A function of a `dynload` table or an `interface`.
+    YdMethod,
+    YdParameter,
+    YdField,
+    YdVariant,
+}
+
+pub copy struct SysDecl {
+    pub kind: SysDeclKind,
+    // The source range of the name.
+    pub name: SysSpan,
+    // From the first attribute to past the closing `;` or `}`. A member ends
+    // at its last token.
+    pub span: SysSpan,
+    // Where the text that declares it ends: before the `{` of a body, else
+    // `span.end`.
+    pub head: u64,
+    // The declaration a member belongs to, `SYS_NONE` for a top-level one.
+    pub owner: u64,
+}
+
+fn token_at(in lexed: SysTokens, i: u64) -> SysToken {
+    lexed.tokens
+        .try_get(i)
+        .unwrap_or(
+            SysToken {
+                kind: SysTokenKind::YkEnd,
+                punct: SysPunct::YpNothing,
+                text: no_name(),
+                value: 0,
+                span: SysSpan { start: 0, end: 0 },
+            },
+        )
+}
+
+fn punct_at(in lexed: SysTokens, i: u64) -> SysPunct {
+    let token = token_at(in lexed, i);
+    if token.kind == SysTokenKind::YkPunct {
+        token.punct
+    } else {
+        SysPunct::YpNothing
+    }
+}
+
+fn word_is(in lexed: SysTokens, i: u64, in word: Str) -> bool {
+    let token = token_at(in lexed, i);
+    token.kind == SysTokenKind::YkWord && spells(in lexed.arena, token.text, in word)
+}
+
+fn opens(punct: SysPunct) -> bool {
+    punct == SysPunct::YpLeftBrace
+        || punct == SysPunct::YpLeftParen
+        || punct == SysPunct::YpLeftBracket
+}
+
+fn closes(punct: SysPunct) -> bool {
+    punct == SysPunct::YpRightBrace
+        || punct == SysPunct::YpRightParen
+        || punct == SysPunct::YpRightBracket
+}
+
+// The first token in `from..to` that is `wanted` outside every bracket opened
+// since `from`, else `to`.
+fn find_punct(in lexed: SysTokens, from: u64, to: u64, wanted: SysPunct) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = from;
+    while i < to {
+        let punct = punct_at(in lexed, i);
+        if depth == 0 && punct == wanted {
+            return i;
+        }
+        if opens(punct) {
+            depth = depth +% 1;
+        } else if closes(punct) && depth > 0 {
+            depth = depth -% 1;
+        }
+        i = i +% 1;
+    }
+    to
+}
+
+// The token that closes the bracket at `open`.
+fn closing(in lexed: SysTokens, open: u64, to: u64) -> u64 {
+    let punct = punct_at(in lexed, open);
+    let wanted = if punct == SysPunct::YpLeftBrace {
+        SysPunct::YpRightBrace
+    } else if punct == SysPunct::YpLeftParen {
+        SysPunct::YpRightParen
+    } else {
+        SysPunct::YpRightBracket
+    };
+    find_punct(in lexed, open +% 1, to, wanted)
+}
+
+// Past the `@name` and `@name(..)` attributes at `from`.
+fn past_attributes(in lexed: SysTokens, from: u64, to: u64) -> u64 {
+    let mut i = from;
+    while i < to && punct_at(in lexed, i) == SysPunct::YpAt {
+        // `@` and the attribute's name.
+        i = i +% 2;
+        if punct_at(in lexed, i) == SysPunct::YpLeftParen {
+            i = closing(in lexed, i, to) +% 1;
+        }
+    }
+    i
+}
+
+fn modality_word(in lexed: SysTokens, i: u64) -> bool {
+    word_is(in lexed, i, in "linear")
+        || word_is(in lexed, i, in "affine")
+        || word_is(in lexed, i, in "portable")
+        || word_is(in lexed, i, in "pinned")
+        || word_is(in lexed, i, in "contended")
+        || word_is(in lexed, i, in "uncontended")
+}
+
+// What a declaration's keywords make it, and where its name is.
+copy struct Keyword {
+    kind: SysDeclKind,
+    name_at: u64,
+    body: bool,
+}
+
+fn keyword(kind: SysDeclKind, name_at: u64) -> Option[Keyword] {
+    Option::Some(Keyword { kind, name_at, body: false })
+}
+
+fn keyword_with_body(kind: SysDeclKind, name_at: u64) -> Option[Keyword] {
+    Option::Some(Keyword { kind, name_at, body: true })
+}
+
+// The declaration whose keywords start at `i`; none for `link`.
+fn keyword_at(in lexed: SysTokens, i: u64, to: u64) -> Option[Keyword] {
+    let mut at = i;
+    while at < to && modality_word(in lexed, at) {
+        at = at +% 1;
+    }
+    let next = at +% 1;
+    if word_is(in lexed, at, in "const") {
+        keyword(SysDeclKind::YdConst, next)
+    } else if word_is(in lexed, at, in "type") {
+        keyword(SysDeclKind::YdAlias, next)
+    } else if word_is(in lexed, at, in "fn") {
+        keyword(SysDeclKind::YdFunction, next)
+    } else if word_is(in lexed, at, in "fnptr") {
+        keyword(SysDeclKind::YdFnptr, next)
+    } else if word_is(in lexed, at, in "callback") {
+        keyword(SysDeclKind::YdCallback, next)
+    } else if word_is(in lexed, at, in "enum") {
+        keyword_with_body(SysDeclKind::YdEnum, next)
+    } else if word_is(in lexed, at, in "flags") {
+        keyword_with_body(SysDeclKind::YdFlags, next)
+    } else if word_is(in lexed, at, in "dynload") {
+        keyword_with_body(SysDeclKind::YdDynload, next)
+    } else if word_is(in lexed, at, in "interface") {
+        keyword_with_body(SysDeclKind::YdInterface, next)
+    } else if word_is(in lexed, at, in "c") {
+        // `c struct Name` or `c union Name`.
+        let kind = if word_is(in lexed, next, in "union") {
+            SysDeclKind::YdUnion
+        } else {
+            SysDeclKind::YdStruct
+        };
+        keyword_with_body(kind, next +% 1)
+    } else if word_is(in lexed, at, in "opaque") {
+        // `opaque type Name` or `opaque c struct Name`.
+        if word_is(in lexed, next, in "type") {
+            keyword(SysDeclKind::YdOpaqueType, next +% 1)
+        } else {
+            keyword(SysDeclKind::YdOpaqueStruct, next +% 2)
+        }
+    } else if word_is(in lexed, at, in "extern") {
+        // `extern resource Name` or `extern mapping Name`.
+        let kind = if word_is(in lexed, next, in "mapping") {
+            SysDeclKind::YdMapping
+        } else {
+            SysDeclKind::YdResource
+        };
+        keyword(kind, next +% 1)
+    } else {
+        Option::None
+    }
+}
+
+// The declaration of the tokens `from..to`, a member of `owner`.
+fn member(
+    in lexed: SysTokens,
+    kind: SysDeclKind,
+    owner: u64,
+    from: u64,
+    name_at: u64,
+    to: u64,
+) -> SysDecl {
+    let start = token_at(in lexed, from).span.start;
+    let end = token_at(in lexed, to -% 1).span.end;
+    SysDecl {
+        kind,
+        name: token_at(in lexed, name_at).span,
+        span: SysSpan { start, end },
+        head: end,
+        owner,
+    }
+}
+
+// The parameters, fields or variants between the brackets at `open`, each
+// named by the word before its `:` or `=`.
+fn add_members(
+    in lexed: SysTokens,
+    inout decls: ChunkSeq[SysDecl],
+    kind: SysDeclKind,
+    owner: u64,
+    open: u64,
+    to: u64,
+) {
+    let close = closing(in lexed, open, to);
+    let mut at = open +% 1;
+    while at < close {
+        let end = find_punct(in lexed, at, close, SysPunct::YpComma);
+        let first = past_attributes(in lexed, at, end);
+        let colon = find_punct(in lexed, first, end, SysPunct::YpColon);
+        let stop = find_punct(in lexed, first, colon, SysPunct::YpAssign);
+        // A variadic `...` has neither.
+        if stop < end && stop > first {
+            decls.push(member(in lexed, kind, owner, at, stop -% 1, end));
+        }
+        at = end +% 1;
+    }
+}
+
+// The functions between the braces at `open`, and their parameters.
+fn add_methods(
+    in lexed: SysTokens,
+    inout decls: ChunkSeq[SysDecl],
+    owner: u64,
+    open: u64,
+    to: u64,
+) {
+    let close = closing(in lexed, open, to);
+    let mut at = open +% 1;
+    while at < close {
+        let end = find_punct(in lexed, at, close, SysPunct::YpSemicolon);
+        let first = past_attributes(in lexed, at, end);
+        if word_is(in lexed, first, in "fn") {
+            let index = decls.len();
+            // The method ends with its `;`.
+            decls.push(
+                member(in lexed, SysDeclKind::YdMethod, owner, at, first +% 1, end +% 1),
+            );
+            add_members(in lexed, inout decls, SysDeclKind::YdParameter, index, first +% 2, end);
+        }
+        at = end +% 1;
+    }
+}
+
+// Every declaration of `source` and their members, a declaration before its
+// members.
+pub fn outline_sys_module(in source: Slice[u8]) -> ChunkSeq[SysDecl] eff [Fail[ModuleError]] {
+    let lexed = tokenize(in source);
+    // The last token is the end of the source.
+    let to = lexed.tokens.len() -% 1;
+    let mut decls: ChunkSeq[SysDecl] = ChunkSeq::new[SysDecl]();
+    // Past the header.
+    let mut i = find_punct(in lexed, 0, to, SysPunct::YpSemicolon) +% 1;
+    while i < to {
+        let first = past_attributes(in lexed, i, to);
+        let punct = punct_at(in lexed, first);
+        // The braces of an `@cfg` block hold declarations like the file does.
+        if punct == SysPunct::YpLeftBrace || punct == SysPunct::YpRightBrace {
+            i = first +% 1;
+            continue;
+        }
+        let Option::Some(found) = keyword_at(in lexed, first, to) else {
+            i = find_punct(in lexed, first, to, SysPunct::YpSemicolon) +% 1;
+            continue;
+        };
+        let open = if found.body {
+            find_punct(in lexed, found.name_at, to, SysPunct::YpLeftBrace)
+        } else {
+            to
+        };
+        let last = if found.body {
+            closing(in lexed, open, to)
+        } else {
+            find_punct(in lexed, found.name_at, to, SysPunct::YpSemicolon)
+        };
+        let start = token_at(in lexed, i).span.start;
+        let end = token_at(in lexed, last).span.end;
+        let index = decls.len();
+        decls.push(
+            SysDecl {
+                kind: found.kind,
+                name: token_at(in lexed, found.name_at).span,
+                span: SysSpan { start, end },
+                head: if found.body {
+                    token_at(in lexed, open).span.start
+                } else {
+                    end
+                },
+                owner: SYS_NONE,
+            },
+        );
+        let after_name = found.name_at +% 1;
+        match found.kind {
+            SysDeclKind::YdFunction | SysDeclKind::YdFnptr | SysDeclKind::YdCallback => add_members(
+                in lexed,
+                inout decls,
+                SysDeclKind::YdParameter,
+                index,
+                after_name,
+                last,
+            ),
+            SysDeclKind::YdStruct | SysDeclKind::YdUnion =>
+                add_members(in lexed, inout decls, SysDeclKind::YdField, index, open, to),
+            SysDeclKind::YdEnum | SysDeclKind::YdFlags =>
+                add_members(in lexed, inout decls, SysDeclKind::YdVariant, index, open, to),
+            SysDeclKind::YdDynload | SysDeclKind::YdInterface =>
+                add_methods(in lexed, inout decls, index, open, to),
+            _ => {},
+        }
+        i = last +% 1;
+    }
+    decls
+}
+
+// Whether the source spells the two ranges alike.
+fn same_text(in source: Slice[u8], a: SysSpan, b: SysSpan) -> bool {
+    source[a.start..a.end].eq(in source[b.start..b.end])
+}
+
+// The first top-level declaration named as the word at `word` that holds one of
+// the offsets `active`, else the first one named so.
+fn top_level(
+    in source: Slice[u8],
+    in decls: Slice[SysDecl],
+    in active: Slice[u64],
+    word: SysSpan,
+) -> u64 {
+    let mut found = SYS_NONE;
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        if decl.owner != SYS_NONE || !same_text(in source, decl.name, word) {
+            continue;
+        }
+        if holds_one(in active, decl.span) {
+            return i;
+        }
+        if found == SYS_NONE {
+            found = i;
+        }
+    }
+    found
+}
+
+// Whether one of the offsets `active` lies in `span`.
+pub fn holds_one(in active: Slice[u64], span: SysSpan) -> bool {
+    for i in 0..active.len() {
+        let at = active.try_get(i).unwrap_or(0);
+        if at >= span.start && at < span.end {
+            return true;
+        }
+    }
+    false
+}
+
+// The innermost member named as the word at `word` of a declaration that
+// holds it.
+fn member_of_holder(in source: Slice[u8], in decls: Slice[SysDecl], word: SysSpan) -> u64 {
+    let mut found = SYS_NONE;
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        if decl.owner == SYS_NONE || !same_text(in source, decl.name, word) {
+            continue;
+        }
+        let Option::Some(owner) = decls.try_get(decl.owner) else {
+            continue;
+        };
+        if word.start >= owner.span.start && word.start < owner.span.end {
+            found = i;
+        }
+    }
+    found
+}
+
+fn member_named(in source: Slice[u8], in decls: Slice[SysDecl], owner: u64, word: SysSpan) -> u64 {
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        if decl.owner == owner && same_text(in source, decl.name, word) {
+            return i;
+        }
+    }
+    SYS_NONE
+}
+
+// What a cursor names: a declaration, and the range of the word that names it.
+pub copy struct SysNamed {
+    pub decl: u64,
+    pub word: SysSpan,
+}
+
+// The declaration the word at byte `at` of `source` declares or refers to.
+// `decls` is the outline of `source`, and `active` holds where the
+// declarations of the target being edited for start, which a name declared
+// under several `@cfg` prefers.
+pub fn named_at(
+    in source: Slice[u8],
+    in decls: ChunkSeq[SysDecl],
+    in active: Slice[u64],
+    at: u64,
+) -> Option[SysNamed] eff [Fail[ModuleError]] {
+    let lexed = tokenize(in source);
+    let mut index: u64 = 0;
+    loop {
+        let token = token_at(in lexed, index);
+        if token.kind == SysTokenKind::YkEnd || token.span.start > at {
+            return Option::None;
+        }
+        if token.kind == SysTokenKind::YkWord && at < token.span.end {
+            break;
+        }
+        index = index +% 1;
+    }
+    let word = token_at(in lexed, index).span;
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        if decl.name.start == word.start {
+            return Option::Some(SysNamed { decl: i, word });
+        }
+    }
+    // The header declares no name of the list, and nothing before it is one.
+    if index == 0 {
+        return Option::None;
+    }
+    let before = punct_at(in lexed, index -% 1);
+    // `ret.is_none()`.
+    if before == SysPunct::YpDot {
+        return Option::None;
+    }
+    // `offsetof(Struct, field)`.
+    let offset_field = index >= 4
+        && before == SysPunct::YpComma
+        && punct_at(in lexed, index -% 3) == SysPunct::YpLeftParen
+        && word_is(in lexed, index -% 4, in "offsetof");
+    let decl = if offset_field {
+        let structure = token_at(in lexed, index -% 2).span;
+        let owner = top_level(in source, in decls.as_slice(), in active, structure);
+        member_named(in source, in decls.as_slice(), owner, word)
+    } else {
+        // A type follows `:` or `->`; elsewhere a parameter, field or variant
+        // of the declaration around the word hides a top-level name.
+        let own = if before == SysPunct::YpColon || before == SysPunct::YpArrow {
+            SYS_NONE
+        } else {
+            member_of_holder(in source, in decls.as_slice(), word)
+        };
+        if own == SYS_NONE {
+            top_level(in source, in decls.as_slice(), in active, word)
+        } else {
+            own
+        }
+    };
+    if decl == SYS_NONE {
+        Option::None
+    } else {
+        Option::Some(SysNamed { decl, word })
+    }
+}

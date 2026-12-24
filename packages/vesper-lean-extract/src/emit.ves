@@ -26,6 +26,7 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{BlockRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_SECOND};
 use self::arithmetic::{
     decide,
     int_kind,
@@ -139,6 +140,7 @@ use self::cfg::{
     takes,
 };
 use self::fn_input::{Fns, Sig, SigParam};
+use self::head::{HANDLE_LENGTH, HANDLE_WORD};
 use self::input::Measures;
 use self::loops::{LoopPlan, empty_plan, loop_plan};
 use self::tm::{
@@ -174,6 +176,8 @@ const NEXT_RESULT_WORDS: u64 = 2;
 const U64_BYTES: u64 = 8;
 const MONAD_BINDERS: u64 = 2;
 const EFFECT_CLASS_PREFIX: Str = "Effect_";
+// What the effect of a `sys` library begins with.
+const LIBRARY_EFFECT_PREFIX: Str = "Ffi$";
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
 const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
@@ -217,6 +221,8 @@ pub struct S {
     plan: LoopPlan,
     // the loop header whose calls name its unchecked copy, or NONE64
     unchecked: u64,
+    // the header of the loop whose own function is being written, or NONE64
+    looping: u64,
 }
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -604,10 +610,122 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
 }
 
 fn jump_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args: u64) {
+    if ends_loop(in emitter, block_index) {
+        loop_result(inout builder, in env, in emitter, args);
+        return;
+    }
     if !emitter.monadic {
         pure_app(inout builder);
     }
     call_block(inout builder, in env, in emitter, block_index, args);
+}
+
+// ----- loops with their own function ----------------------------------------------
+
+// Whether control reaching `target` ends the loop whose function is being
+// written.
+fn ends_loop(in emitter: S, target: u64) -> bool {
+    emitter.looping != NONE64 && target == emitter.plan.exit_of(emitter.looping)
+}
+
+// Whether block `target` is written in place in the definition being written.
+fn in_place(in emitter: S, target: u64) -> bool {
+    emitter.plan.is_inlined(target) && !ends_loop(in emitter, target)
+}
+
+// The number of parameters of block `block_index`.
+fn param_total(in env: X, in emitter: S, block_index: u64) -> u64 {
+    env.program.op(block_params(in env.program, emitter.func.block(in env.program, block_index)))
+}
+
+// What the loop headed by `header` returns, as locals' bits: those it hands
+// back, then the parameters of the block the code goes on at.
+fn result_bits(in env: X, in emitter: S, header: u64) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    for bit in 0..emitter.func.set_bits {
+        if emitter.plan.hands_back(header, emitter.func.set_words, bit) {
+            bits.push(bit);
+        }
+    }
+    let exit = emitter.plan.exit_of(header);
+    let params_at = block_params(in env.program, emitter.func.block(in env.program, exit));
+    for j in 0..param_total(in env, in emitter, exit) {
+        let bit = emitter.func.value_bit(env.program.op(add(inc(params_at), j)));
+        // A parameter nothing reads has no bit and is not returned.
+        if bit != NONE64 {
+            bits.push(bit);
+        }
+    }
+    bits
+}
+
+// `pure (..)` of the values the loop being written returns, on leaving it by
+// a jump with the arguments at `args` (NONE64 for none).
+fn loop_result(inout builder: B, in env: X, in emitter: S, args: u64) {
+    let bits = result_bits(in env, in emitter, emitter.looping);
+    let exit = emitter.plan.exit_of(emitter.looping);
+    let params_at = block_params(in env.program, emitter.func.block(in env.program, exit));
+    let param_count = param_total(in env, in emitter, exit);
+    pure_app(inout builder);
+    if bits.len() != 1 {
+        builder.w(T_TUPLE);
+        builder.w(bits.len());
+    }
+    for bit in bits {
+        let mut passed = false;
+        if args != NONE64 {
+            for j in 0..env.program.op(args) {
+                if !passed
+                    && j < param_count
+                    && emitter.func.value_bit(env.program.op(add(inc(params_at), j))) == bit
+                {
+                    value(inout builder, env.program.op(add(inc(args), j)));
+                    passed = true;
+                }
+            }
+        }
+        if !passed {
+            let local_name = local_sym(inout builder, in emitter, bit);
+            builder.sref(local_name);
+        }
+    }
+}
+
+fn loop_result_type(inout builder: B, in types: Types, in env: X, in emitter: S) {
+    let bits = result_bits(in env, in emitter, emitter.looping);
+    if bits.is_empty() {
+        builder.global(in "Unit");
+        return;
+    }
+    if bits.len() > 1 {
+        builder.w(T_PRODUCT);
+        builder.w(bits.len());
+    }
+    for bit in bits {
+        typ(inout builder, in types, in env, emitter.func.bit_ty(bit));
+    }
+}
+
+// `let (..) := $block_f_h ..`, which runs the loop headed by `header`.
+fn bind_loop_call(inout builder: B, in env: X, in emitter: S, header: u64) {
+    let bits = result_bits(in env, in emitter, header);
+    builder.w(S_LET);
+    builder.w(0);
+    if bits.is_empty() {
+        builder.w(P_WILD);
+    } else {
+        if bits.len() > 1 {
+            builder.w(P_TUPLE);
+            builder.w(bits.len());
+        }
+        for bit in bits {
+            builder.w(P_BIND);
+            let local_name = local_sym(inout builder, in emitter, bit);
+            builder.ident(local_name);
+        }
+    }
+    builder.w(0);
+    call_block(inout builder, in env, in emitter, header, NONE64);
 }
 
 // ----- types and constructors -----------------------------------------------------
@@ -2340,6 +2458,33 @@ fn indirect(inout builder: B, inout types: Types, in env: X, in emitter: S, inst
     count
 }
 
+// Whether `text` begins with `prefix`.
+fn begins(in text: ChunkSeq[u8], in prefix: Str) -> bool {
+    let prefix = prefix.as_bytes();
+    text.len() >= prefix.len() && text.as_slice()[0..prefix.len()].eq(in prefix)
+}
+
+// The field of a handle's structure (`handle_structure`) that the operation
+// `op` of `effect` reads, for a library operation that only reads one: the
+// handle's word, or a mapping's length. The extraction projects it rather
+// than assume the operation, which no effect row names.
+pub fn handle_read(in builder.{names}: B, effect: u32, op: u32) -> Option[Str] {
+    let mut library: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    builder.names.write(effect, inout library);
+    if !begins(in library, in LIBRARY_EFFECT_PREFIX) {
+        return Option::None;
+    }
+    let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    builder.names.write(op, inout spelling);
+    if begins(in spelling, in CARRIER_RAW) || begins(in spelling, in CARRIER_INTO) {
+        Option::Some(HANDLE_WORD)
+    } else if begins(in spelling, in CARRIER_SECOND) {
+        Option::Some(HANDLE_LENGTH)
+    } else {
+        Option::None
+    }
+}
+
 // `Op::Call`.
 fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: InstRow) -> u64 {
     let operand_at = inst.a;
@@ -2367,6 +2512,16 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             suffix.push(builder.names.byte(callee, i));
         }
         let op = builder.names.intern(in suffix.as_slice());
+        if let Option::Some(field) = handle_read(in builder, effect, op) {
+            builder.w(S_BIND);
+            state_pattern(inout builder, w(inst.dest), 0);
+            pure_app(inout builder);
+            builder.w(T_PROJECT);
+            value(inout builder, env.program.op(inc(arg_at(args, 0))));
+            builder.w(0);
+            builder.text(in field);
+            return 1;
+        }
         let publish = emitter.sync && !env.world.effect_row(env.world.effect_index(effect)).linear;
         if publish {
             sync_frame(inout builder, in emitter);
@@ -2925,7 +3080,7 @@ fn branch_side(
     target: u64,
     proved: bool,
 ) {
-    if emitter.plan.is_inlined(target) {
+    if in_place(in emitter, target) {
         block_body(inout builder, inout types, in env, in emitter, target, proved);
     } else {
         jump_block(inout builder, in env, in emitter, target, NONE64);
@@ -3050,8 +3205,22 @@ fn block_body(
         if abort != NONE64 || block.term != Term::Jump {
             break;
         }
-        let target = env.program.op(block.ta);
-        if !emitter.plan.is_inlined(target) {
+        let mut target = env.program.op(block.ta);
+        if emitter.plan.exit_of(target) != NONE64 && target != emitter.looping {
+            // Run the loop, and any that follows it at once, then go on.
+            while emitter.plan.exit_of(target) != NONE64 && target != emitter.looping {
+                bind_loop_call(inout builder, in env, in emitter, target);
+                stmt_count = inc(stmt_count);
+                target = emitter.plan.exit_of(target);
+            }
+            if in_place(in emitter, target) {
+                current = target;
+                continue;
+            }
+            exit = target;
+            break;
+        }
+        if !in_place(in emitter, target) {
             break;
         }
         stmt_count = add(
@@ -3061,7 +3230,7 @@ fn block_body(
         let side = known_side(in env, in emitter, block, target, inc(block.ta));
         if side == NONE64 {
             current = target;
-        } else if emitter.plan.is_inlined(side) {
+        } else if in_place(in emitter, side) {
             current = side;
         } else {
             exit = side;
@@ -3088,6 +3257,9 @@ fn block_definition(
     block_index: u64,
 ) {
     let name = block_sym(inout builder, in emitter, block_index);
+    if emitter.plan.exit_of(block_index) != NONE64 {
+        emitter.looping = block_index;
+    }
     let copy = emitter.unchecked == block_index;
     let term = if copy {
         0
@@ -3131,7 +3303,11 @@ fn block_definition(
         bit = set_next_in(in emitter, block_index, inc(bit));
     }
     sync_param(inout builder, in types, in env, in emitter, false);
-    result_type(inout builder, in types, in env, in emitter);
+    if emitter.looping == NONE64 {
+        result_type(inout builder, in types, in env, in emitter);
+    } else {
+        loop_result_type(inout builder, in types, in env, in emitter);
+    }
     if emitter.fuel {
         fuel_match(inout builder);
     }
@@ -3156,6 +3332,7 @@ fn block_definition(
     }
     builder.check(name, in "name");
     result_check(inout builder, in types, in env, in emitter.func);
+    emitter.looping = NONE64;
 }
 
 // `partial def f {T..} (params..) : result := $block_f_0 ..`.
@@ -3305,6 +3482,7 @@ pub fn extract(
         frame_slot,
         plan,
         unchecked: NONE64,
+        looping: NONE64,
     };
     for k in 0..emitter.func.row.bc {
         if reachable.try_get(k).unwrap_or(false) && !emitter.plan.is_inlined(k) {

@@ -22,7 +22,7 @@ From the repository root:
 
 ```sh
 bazel test //crates/vesper-oracles/...
-cargo +1.100.0 test --locked -p vesper-oracles
+cargo +1.101.0 test --locked -p vesper-oracles
 ```
 
 Use the corresponding package name to check another crate. See

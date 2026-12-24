@@ -75,7 +75,14 @@ use @vesper/ffi-lowering::{
     VT_UNIT,
     read_library,
 };
-use @vesper/vsys::module_memory::{LINK_INTO, LINK_RAW, LINK_WRAP, is_memory_import};
+use @vesper/vsys::module_memory::{
+    LINK_INTO,
+    LINK_PAIR,
+    LINK_RAW,
+    LINK_SECOND,
+    LINK_WRAP,
+    is_memory_import,
+};
 use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, wrap};
 use self::machine::{
     M,
@@ -112,6 +119,8 @@ use self::machine::FOREIGN_PREFIX;
 // The field of an extern-type handle that holds the C word
 // (`ffi_lowering::HANDLE_FIELD`).
 const HANDLE_FIELD: Str = "$handle";
+// The field of a two-word handle that holds its second word.
+const HANDLE_SECOND_FIELD: Str = "$second";
 // The generated type of a refused argument (`ffi_lowering::INVALID_TYPE`)
 // and its field.
 const INVALID_TYPE: Str = "ForeignInvalid";
@@ -165,8 +174,9 @@ pub struct ForeignCall {
     // the answer is `Err(ForeignInvalid { raw })`.
     refused: bool,
     refused_at: u64,
-    // A carrier import of a `sys module` resource: the handle is its carrier's
-    // word, so `raw` already holds the result and no C is called.
+    // A carrier import of a `sys module` resource or mapping: the handle is its
+    // carrier's words, so no C is called and `raw` already holds the word read
+    // or, for a new handle, its first word.
     copies: bool,
     // After the call: the raw result word, the OS error, and the C string a
     // `CStr` or `CWStr` result points at, without the terminator (`has_text`).
@@ -276,6 +286,8 @@ fn is_carrier_import(in symbol: Slice[u8]) -> bool {
     symbol.eq(in LINK_WRAP.as_bytes())
         || symbol.eq(in LINK_RAW.as_bytes())
         || symbol.eq(in LINK_INTO.as_bytes())
+        || symbol.eq(in LINK_PAIR.as_bytes())
+        || symbol.eq(in LINK_SECOND.as_bytes())
 }
 
 fn link_symbol(in machine: M, fun: Fun) -> ChunkSeq[u8] {
@@ -939,12 +951,25 @@ fn enum_word(inout machine: M, lib: u64, name: u32, value: Val) -> u64 {
 
 // The C word of an extern-type handle value (`handle_word`).
 fn handle_word(inout machine: M, value: Val) -> u64 {
+    handle_field(inout machine, value, HANDLE_FIELD)
+}
+
+// The second word of the handle the stopped call takes, a mapping's length.
+fn second_word(inout machine: M) -> u64 {
+    let value = match machine.arg_vals.try_get(0) {
+        Option::Some(v) => v,
+        Option::None => unit(),
+    };
+    handle_field(inout machine, value, HANDLE_SECOND_FIELD)
+}
+
+fn handle_field(inout machine: M, value: Val, in name: Str) -> u64 {
     if value.tag != T_DATA {
         fail(inout machine, "not a handle");
         return 0;
     }
     let aggregate = agg(in machine, value);
-    let field = name_of(inout machine, HANDLE_FIELD);
+    let field = name_of(inout machine, name);
     let index = field_index(in machine, aggregate, field);
     if index == NONE64 {
         fail(inout machine, "not a handle");
@@ -1118,7 +1143,11 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
     }
     if is_carrier_import(in symbol.as_slice()) {
         call.copies = true;
-        call.raw = u64_at(in call.words, 0);
+        call.raw = if symbol.as_slice().eq(in LINK_SECOND.as_bytes()) {
+            second_word(inout machine)
+        } else {
+            u64_at(in call.words, 0)
+        };
     }
     call
 }
@@ -1179,6 +1208,18 @@ fn handle_val(inout machine: M, name: u32, word: u64) -> Val {
     let field = name_of(inout machine, HANDLE_FIELD);
     let kid_start = machine.kids.len();
     push_kid(inout machine, field, Val { tag: K_U64, payload: word, sym: 0 });
+    make(inout machine, T_DATA, ctor, kid_start)
+}
+
+// A handle of two words, a mapping's address and length.
+fn pair_handle_val(inout machine: M, name: u32, first: u64, second: u64) -> Val {
+    let desc_text = desc_bytes(in machine, name);
+    let ctor = machine.ctx.names.intern(in desc_text.as_slice());
+    let first_field = name_of(inout machine, HANDLE_FIELD);
+    let second_field = name_of(inout machine, HANDLE_SECOND_FIELD);
+    let kid_start = machine.kids.len();
+    push_kid(inout machine, first_field, Val { tag: K_U64, payload: first, sym: 0 });
+    push_kid(inout machine, second_field, Val { tag: K_U64, payload: second, sym: 0 });
     make(inout machine, T_DATA, ctor, kid_start)
 }
 
@@ -1267,6 +1308,10 @@ fn foreign_value(inout machine: M, lib: u64, fun: Fun, in call: ForeignCall) -> 
             put(inout message, "]] import returned NULL");
             host_failure(inout machine, in message);
             return unit();
+        }
+        if link_symbol(in machine, fun).as_slice().eq(in LINK_PAIR.as_bytes()) {
+            let second = u64_at(in call.words, 1);
+            return pair_handle_val(inout machine, t.name, raw, second);
         }
         return handle_val(inout machine, t.name, raw);
     }

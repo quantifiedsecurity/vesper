@@ -1,0 +1,208 @@
+// The TUF metadata of the registry (The Update Framework 1.0): the root that
+// names its keys, the targets that delegate one role to each package, and the
+// snapshot and timestamp over them. One key signs the top-level roles and
+// one the package roles. A document is signed over its canonical form.
+use self::PublishError;
+use @vesper/loom-tuf::{tuf_canonical_json, tuf_sha256_hex};
+use self::json::{copy_of, key, number, put, quoted, quoted_text};
+use self::sign::{public_hex, signature_hex};
+
+const SPEC_VERSION: Str = "1.0.0";
+// What `tuf_canonical_json` answers for a document it accepts.
+const CANONICAL: u64 = 0;
+
+pub const ROLE_ROOT: Str = "root";
+pub const ROLE_TARGETS: Str = "targets";
+pub const ROLE_SNAPSHOT: Str = "snapshot";
+pub const ROLE_TIMESTAMP: Str = "timestamp";
+// The metadata file name's suffix.
+pub const JSON_SUFFIX: Str = ".json";
+
+pub fn sha256_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let held = copy_of(in bytes);
+    tuf_sha256_hex(in held)
+}
+
+// The `keys` entry of the key with `seed`.
+fn key_object(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
+    let public = public_hex(in seed);
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"keytype\":\"ed25519\",\"keyval\":{\"public\":");
+    quoted(inout r#out, in public.as_slice());
+    put(inout r#out, "},\"scheme\":\"ed25519\"}");
+    r#out
+}
+
+// A key's identifier is the digest of its canonical entry.
+pub fn key_id(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
+    let entry = key_object(in seed);
+    sha256_hex(in entry.as_slice())
+}
+
+// `"<keyid>":{…}`.
+fn key_member(inout r#out: ChunkSeq[u8], in seed: Slice[u8]) eff [Ffi[Crypto], Fail[PublishError]] {
+    let id = key_id(in seed);
+    let entry = key_object(in seed);
+    quoted(inout r#out, in id.as_slice());
+    put(inout r#out, ":");
+    r#out.extend(in entry.as_slice());
+}
+
+// `{"keyids":["<keyid>"],"threshold":1` without the closing brace.
+fn role_keys(inout r#out: ChunkSeq[u8], in seed: Slice[u8]) eff [Ffi[Crypto], Fail[PublishError]] {
+    let id = key_id(in seed);
+    put(inout r#out, "{\"keyids\":[");
+    quoted(inout r#out, in id.as_slice());
+    put(inout r#out, "],\"threshold\":1");
+}
+
+// The first members of a signed document of `role`.
+fn open_document(inout r#out: ChunkSeq[u8], in role: Str, version: u64, in expires: Slice[u8]) {
+    put(inout r#out, "{");
+    key(inout r#out, "_type");
+    quoted_text(inout r#out, role);
+    put(inout r#out, ",");
+    key(inout r#out, "expires");
+    quoted(inout r#out, in expires);
+    put(inout r#out, ",");
+    key(inout r#out, "spec_version");
+    quoted_text(inout r#out, SPEC_VERSION);
+    put(inout r#out, ",");
+    key(inout r#out, "version");
+    number(inout r#out, version);
+}
+
+// The metadata file of the signed document `document`.
+fn signed(sink document: ChunkSeq[u8], in seed: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let mut canonical = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in document, inout canonical) != CANONICAL {
+        Fail::raise(PublishError::SigningKeyUnusable);
+    }
+    let id = key_id(in seed);
+    let signature = signature_hex(in seed, in canonical.as_slice());
+    // The document's buffer holds the file: what is signed is the canonical copy.
+    let mut r#out = document;
+    r#out.clear();
+    put(inout r#out, "{\"signatures\":[{\"keyid\":");
+    quoted(inout r#out, in id.as_slice());
+    put(inout r#out, ",\"sig\":");
+    quoted(inout r#out, in signature.as_slice());
+    put(inout r#out, "}],\"signed\":");
+    r#out.extend(in canonical.as_slice());
+    put(inout r#out, "}");
+    r#out
+}
+
+// Root version 1: the top key signs each top-level role.
+pub fn root_file(in top: Slice[u8], in expires: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    open_document(inout r#out, ROLE_ROOT, 1, in expires);
+    put(inout r#out, ",\"consistent_snapshot\":true,\"keys\":{");
+    key_member(inout r#out, in top);
+    put(inout r#out, "},\"roles\":{");
+    for i in 0..4 {
+        if i != 0 {
+            put(inout r#out, ",");
+        }
+        if i == 0 {
+            key(inout r#out, ROLE_ROOT);
+        } else if i == 1 {
+            key(inout r#out, ROLE_SNAPSHOT);
+        } else if i == 2 {
+            key(inout r#out, ROLE_TARGETS);
+        } else {
+            key(inout r#out, ROLE_TIMESTAMP);
+        }
+        role_keys(inout r#out, in top);
+        put(inout r#out, "}");
+    }
+    put(inout r#out, "}}");
+    signed(sink r#out, in top)
+}
+
+// `"<name>":{"hashes":{…},"length":N`, without the closing brace.
+pub fn file_member(inout r#out: ChunkSeq[u8], in name: Slice[u8], in bytes: Slice[u8])
+    eff [Ffi[Crypto]] {
+    let digest = sha256_hex(in bytes);
+    quoted(inout r#out, in name);
+    put(inout r#out, ":{\"hashes\":{\"sha256\":");
+    quoted(inout r#out, in digest.as_slice());
+    put(inout r#out, "},\"length\":");
+    number(inout r#out, bytes.len());
+}
+
+// The top-level targets: the registry's keys, and one delegation per package
+// of `packages`.
+pub fn targets_file(
+    in top: Slice[u8],
+    in role: Slice[u8],
+    version: u64,
+    in expires: Slice[u8],
+    in keys_name: Slice[u8],
+    in keys_bytes: Slice[u8],
+    in packages: Slice[ChunkSeq[u8]],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    open_document(inout r#out, ROLE_TARGETS, version, in expires);
+    put(inout r#out, ",\"targets\":{");
+    file_member(inout r#out, in keys_name, in keys_bytes);
+    put(inout r#out, "}}");
+    if !packages.is_empty() {
+        put(inout r#out, ",\"delegations\":{\"keys\":{");
+        key_member(inout r#out, in role);
+        put(inout r#out, "},\"roles\":[");
+        for i in 0..packages.len() {
+            if let Option::Some(name) = packages.try_get(i) {
+                if i != 0 {
+                    put(inout r#out, ",");
+                }
+                role_keys(inout r#out, in role);
+                put(inout r#out, ",\"name\":");
+                quoted(inout r#out, in name.as_slice());
+                let mut pattern = copy_of(in name.as_slice());
+                put(inout pattern, "/*");
+                put(inout r#out, ",\"paths\":[");
+                quoted(inout r#out, in pattern.as_slice());
+                put(inout r#out, "],\"terminating\":true}");
+            }
+        }
+        put(inout r#out, "]}");
+    }
+    put(inout r#out, "}");
+    signed(sink r#out, in top)
+}
+
+// A package's role: the one target it signs.
+pub fn role_file(
+    in role: Slice[u8],
+    version: u64,
+    in expires: Slice[u8],
+    in target_name: Slice[u8],
+    in target_bytes: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    open_document(inout r#out, ROLE_TARGETS, version, in expires);
+    put(inout r#out, ",\"targets\":{");
+    file_member(inout r#out, in target_name, in target_bytes);
+    put(inout r#out, "}}}");
+    signed(sink r#out, in role)
+}
+
+// The snapshot or timestamp over the files that `members`, written by
+// `file_member` and closed with a version, lists.
+pub fn meta_file(
+    in top: Slice[u8],
+    in role_type: Str,
+    version: u64,
+    in expires: Slice[u8],
+    in members: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    open_document(inout r#out, role_type, version, in expires);
+    put(inout r#out, ",\"meta\":{");
+    r#out.extend(in members);
+    put(inout r#out, "}}");
+    signed(sink r#out, in top)
+}

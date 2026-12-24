@@ -1,0 +1,77 @@
+// Runs the structural indexer listing of manuscript §32.3 under every
+// fixed-width profile the build has. data/tape.golden holds a document and the
+// characters at the positions its tape lists. The exit status names the first
+// check that fails.
+use @vesper/json-indexer-fixture::{TEXTS, byte_at, reference, same, tape_of, text};
+
+const EXIT_GOLDEN: u64 = 1;
+const EXIT_BASELINE128: u64 = 2;
+const EXIT_AVX2: u64 = 3;
+const EXIT_AVX512: u64 = 4;
+const NEWLINE: u8 = 10;
+
+fn golden() -> Str {
+    include_str("data/tape.golden")
+}
+
+// The number of the first profile that disagrees on `input`, or 0.
+fn check(in input: Slice[u8]) -> u64 {
+    let want = reference(in input);
+    if Isa::supported[Baseline128]() {
+        let got = tape_of[Baseline128](in input);
+        if !same(in got.as_slice(), in want.as_slice()) {
+            return EXIT_BASELINE128;
+        }
+    }
+    if Isa::supported[Avx2]() {
+        let got = tape_of[Avx2](in input);
+        if !same(in got.as_slice(), in want.as_slice()) {
+            return EXIT_AVX2;
+        }
+    }
+    if Isa::supported[Avx512]() {
+        let got = tape_of[Avx512](in input);
+        if !same(in got.as_slice(), in want.as_slice()) {
+            return EXIT_AVX512;
+        }
+    }
+    0
+}
+
+// Whether the reference tape of the golden's first line, `document`, names the
+// characters of its second, which starts after `split` bytes and a newline.
+fn matches_golden(in expected: Slice[u8], in document: Slice[u8], split: u64) -> bool {
+    let tape = reference(in document);
+    // The second line's newline ends the file.
+    if tape.len() +% split +% 2 != expected.len() {
+        return false;
+    }
+    for i in 0..tape.len() {
+        let at = widen_u64(tape.try_get(i).unwrap_or(0));
+        if byte_at(in document, at) != byte_at(in expected, split +% 1 +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 {
+    let expected = golden().as_bytes();
+    let mut document = ChunkSeq::new[u8]();
+    let mut split: u64 = 0;
+    while byte_at(in expected, split) != NEWLINE {
+        document.push(byte_at(in expected, split));
+        split = split +% 1;
+    }
+    if !matches_golden(in expected, in document.as_slice(), split) {
+        return EXIT_GOLDEN;
+    }
+    let mut status = check(in document.as_slice());
+    for len in 0..TEXTS {
+        if status == 0 {
+            let input = text(len);
+            status = check(in input.as_slice());
+        }
+    }
+    status
+}

@@ -10,6 +10,7 @@ use @vesper/check-data::util::{add, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::Op as IrOp;
+use @vesper/vsys::module_memory::{DOMAIN_BELOW, DOMAIN_BELOW_SIGNED, DOMAIN_LISTED, DOMAIN_PAIR};
 use self::build::{
     B,
     B_EXPLICIT,
@@ -32,6 +33,8 @@ use self::build::{
     T_MATCH,
     T_PRODUCT,
     T_RECORD,
+    T_WRITTEN,
+    put_decimal,
 };
 use self::cfg::fun;
 use self::fn_input::Fns;
@@ -39,6 +42,247 @@ use self::input::{Effect, Effects, Op, PactConf, PactDecls, PactTrait, Param};
 use self::ty::{emit_ty, spells, ty_check};
 
 const NONE32: u32 = 4294967295;
+
+// The fields of a handle's structure: its word, a mapping's length and, for a
+// handle with invalid values, the proof that the word is none of them.
+pub const HANDLE_WORD: Str = "word";
+pub const HANDLE_LENGTH: Str = "length";
+const HANDLE_LENGTH_REF: Str = "«length»";
+const HANDLE_VALID: Str = "valid";
+const HANDLE_WORD_REF: Str = "«word»";
+const SPACE: u8 = 32;
+
+// What a handle with invalid values says of its word: the predicate every
+// value satisfies and one word that satisfies it. A `pair` has a length too.
+struct HandleDomain {
+    pair: bool,
+    predicate: ChunkSeq[u8],
+    witness: ChunkSeq[u8],
+}
+
+fn put_text(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// One word of a directive's line: line[start..end].
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+// The words of `line` between its spaces.
+fn split_words(in line: Slice[u8]) -> ChunkSeq[Span] {
+    let mut parts = ChunkSeq::new[Span]();
+    let mut start: u64 = 0;
+    for i in 0..line.len() {
+        if line.try_get(i).unwrap_or(SPACE) == SPACE {
+            parts.push(Span { start, end: i });
+            start = i +% 1;
+        }
+    }
+    parts.push(Span { start, end: line.len() });
+    parts
+}
+
+// Whether the word `i` of `parts` spells `text`.
+fn spells_word(in line: Slice[u8], in parts: Slice[Span], i: u64, in text: Slice[u8]) -> bool {
+    let span = parts.try_get(i).unwrap_or(Span { start: 0, end: 0 });
+    line[span.start..span.end].eq(in text)
+}
+
+// Appends the word `i` of `parts`.
+fn put_word(inout r#out: ChunkSeq[u8], in line: Slice[u8], in parts: Slice[Span], i: u64) {
+    let span = parts.try_get(i).unwrap_or(Span { start: 0, end: 0 });
+    r#out.extend(in line[span.start..span.end]);
+}
+
+// Whether the ADT `name` is the handle `handle`: the lowering spells the
+// name alone or after its packages and modules.
+fn names_handle(in name: Slice[u8], in handle: Slice[u8]) -> bool {
+    if name.len() == handle.len() {
+        return name.eq(in handle);
+    }
+    if name.len() < handle.len() +% 2 {
+        return false;
+    }
+    let start = name.len() -% handle.len();
+    name[start..name.len()].eq(in handle) && name[(start -% 2)..start].eq(in "__".as_bytes())
+}
+
+// What the words of a `DOMAIN_DIRECTIVE` line after the handle's name say: a
+// kind, then the words that bound the handle's values.
+fn domain_of(in line: Slice[u8], in parts: Slice[Span]) -> Option[HandleDomain] {
+    if parts.len() < 3 {
+        return Option::None;
+    }
+    let mut predicate = ChunkSeq::new[u8]();
+    let mut witness = ChunkSeq::new[u8]();
+    let pair = spells_word(in line, in parts, 1, in DOMAIN_PAIR.as_bytes());
+    // The kind, then the words.
+    let kind: u64 = if pair { 2 } else { 1 };
+    let first = kind +% 1;
+    if parts.len() <= first {
+        return Option::None;
+    }
+    if spells_word(in line, in parts, kind, in DOMAIN_LISTED.as_bytes()) {
+        for i in first..parts.len() {
+            if i > first {
+                put_text(inout predicate, " ∧ ");
+            }
+            put_text(inout predicate, HANDLE_WORD_REF);
+            put_text(inout predicate, " ≠ ");
+            put_word(inout predicate, in line, in parts, i);
+        }
+        put_unlisted_word(inout witness, in line, in parts, first);
+    } else if spells_word(in line, in parts, kind, in DOMAIN_BELOW.as_bytes()) {
+        put_text(inout predicate, "¬ (");
+        put_text(inout predicate, HANDLE_WORD_REF);
+        put_text(inout predicate, " < ");
+        put_word(inout predicate, in line, in parts, first);
+        put_text(inout predicate, ")");
+        put_word(inout witness, in line, in parts, first);
+    } else if spells_word(in line, in parts, kind, in DOMAIN_BELOW_SIGNED.as_bytes()) {
+        put_text(inout predicate, "¬ (");
+        put_text(inout predicate, HANDLE_WORD_REF);
+        put_text(inout predicate, ".toInt64 < (");
+        put_word(inout predicate, in line, in parts, first);
+        put_text(inout predicate, " : _root_.UInt64).toInt64)");
+        put_word(inout witness, in line, in parts, first);
+    } else {
+        return Option::None;
+    }
+    Option::Some(HandleDomain { pair, predicate, witness })
+}
+
+// Appends the smallest word that the listed `parts` from `first` do not name,
+// which is one of the first `parts.len()` numbers.
+fn put_unlisted_word(
+    inout r#out: ChunkSeq[u8],
+    in line: Slice[u8],
+    in parts: Slice[Span],
+    first: u64,
+) {
+    for candidate in 0..parts.len() {
+        let mut text = ChunkSeq::new[u8]();
+        put_decimal(inout text, candidate);
+        let mut listed = false;
+        for i in first..parts.len() {
+            if spells_word(in line, in parts, i, in text.as_slice()) {
+                listed = true;
+            }
+        }
+        if !listed {
+            r#out.extend(in text.as_slice());
+            return;
+        }
+    }
+}
+
+// The domain of the handle `name`, from its `DOMAIN_DIRECTIVE` line.
+fn handle_domain(
+    in builder.{names}: B,
+    in domains: ChunkSeq[ChunkSeq[u8]],
+    name: u32,
+) -> Option[HandleDomain] {
+    let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    builder.names.write(name, inout spelling);
+    for line in domains.as_slice() {
+        let parts = split_words(in line.as_slice());
+        let span = parts.try_get(0).unwrap_or(Span { start: 0, end: 0 });
+        if names_handle(in spelling.as_slice(), in line.as_slice()[span.start..span.end]) {
+            return domain_of(in line.as_slice(), in parts.as_slice());
+        }
+    }
+    Option::None
+}
+
+fn written(inout builder.{names, words}: B, in text: Slice[u8]) {
+    builder.w(T_WRITTEN);
+    let symbol = builder.names.intern(in text);
+    builder.sym(symbol);
+}
+
+// A handle (`Adt::is_carrier`): the word the backends carry, so that two
+// handles are equal only when their words are, refined by its invalid values
+// where the library names them.
+fn handle_structure(inout builder: B, in world: World, adt: Adt, in domain: Option[HandleDomain]) {
+    builder.w(TD_STRUCTURE);
+    builder.name(adt.name);
+    let params = generic_count(in world, adt);
+    builder.w(params);
+    generic_binders(inout builder, in world, adt, B_EXPLICIT);
+    let word = builder.intern(in HANDLE_WORD);
+    match domain {
+        Option::Some(refined) => {
+            builder.w(if refined.pair { 3 } else { 2 });
+            builder.ident(word);
+            builder.global(in "UInt64");
+            builder.w(0);
+            if refined.pair {
+                let length = builder.intern(in HANDLE_LENGTH);
+                builder.ident(length);
+                builder.global(in "UInt64");
+                builder.w(0);
+            }
+            let valid = builder.intern(in HANDLE_VALID);
+            builder.ident(valid);
+            written(inout builder, in refined.predicate.as_slice());
+            builder.w(0);
+            // deriving nothing: the instances follow the declaration.
+            builder.w(0);
+        },
+        Option::None => {
+            builder.w(1);
+            builder.ident(word);
+            builder.global(in "UInt64");
+            builder.w(0);
+            builder.w(2);
+            builder.name_fixed(in "Inhabited");
+            builder.name_fixed(in "BEq");
+        },
+    }
+}
+
+// The head of a handle's instance of `class`: `instance : class R := ..`.
+fn handle_instance_head(inout builder: B, adt: Adt, in class: Str) {
+    builder.w(D_INSTANCE);
+    builder.w(ANONYMOUS_INSTANCE);
+    builder.w(0);
+    let mark = builder.app(1);
+    builder.global(in class);
+    builder.args(mark);
+    builder.arg();
+    builder.sref(adt.name);
+}
+
+// A refined handle's `Inhabited`, whose value is a valid word, and `BEq`,
+// which compares the words. Returns the number of declarations.
+fn handle_instances(inout builder: B, adt: Adt, in domain: HandleDomain) -> u64 {
+    handle_instance_head(inout builder, adt, in "Inhabited");
+    let mut value = ChunkSeq::new[u8]();
+    put_text(inout value, "⟨⟨");
+    value.extend(in domain.witness.as_slice());
+    if domain.pair {
+        put_text(inout value, ", 0");
+    }
+    put_text(inout value, ", by decide⟩⟩");
+    written(inout builder, in value.as_slice());
+    handle_instance_head(inout builder, adt, in "BEq");
+    let mut equal = ChunkSeq::new[u8]();
+    put_text(inout equal, "⟨fun a b => a.");
+    put_text(inout equal, HANDLE_WORD_REF);
+    put_text(inout equal, " == b.");
+    put_text(inout equal, HANDLE_WORD_REF);
+    if domain.pair {
+        put_text(inout equal, " && a.");
+        put_text(inout equal, HANDLE_LENGTH_REF);
+        put_text(inout equal, " == b.");
+        put_text(inout equal, HANDLE_LENGTH_REF);
+    }
+    put_text(inout equal, "⟩");
+    written(inout builder, in equal.as_slice());
+    2
+}
 
 // The ADT graph: nodes are ADT indices in name order (Option, Result and,
 // with fip active, Box left out); out-edges in first-insertion order.
@@ -586,7 +830,13 @@ fn type_declaration(
     adt: Adt,
     rec: bool,
     flags: u32,
+    in domains: ChunkSeq[ChunkSeq[u8]],
 ) {
+    if adt.is_carrier() {
+        let domain = handle_domain(in builder, in domains, adt.name);
+        handle_structure(inout builder, in world, adt, in domain);
+        return;
+    }
     let params = generic_count(in world, adt);
     if adt.is_enum {
         builder.w(TD_INDUCTIVE);
@@ -687,6 +937,7 @@ pub fn adt_groups(
     in types: Types,
     in world: World,
     in needs: ChunkSeq[u32],
+    in domains: ChunkSeq[ChunkSeq[u8]],
 ) -> u64 {
     let adt_graph = graph(in builder, in types, in world);
     let tarjan = scc(in adt_graph);
@@ -712,9 +963,19 @@ pub fn adt_groups(
                 adt,
                 is_rec(in rec.as_slice(), node),
                 u32_at(in needs, w(adt.name)),
+                in domains,
             );
         }
         count = count +% 1;
+        for k in comp_start..comp_end {
+            let node = u32_at(in tarjan.r#out, k);
+            let adt = world.adt(u32_at(in adt_graph.adts, w(node)));
+            if adt.is_carrier() {
+                if let Option::Some(domain) = handle_domain(in builder, in domains, adt.name) {
+                    count = count +% handle_instances(inout builder, adt, in domain);
+                }
+            }
+        }
         for k in comp_start..comp_end {
             let node = u32_at(in tarjan.r#out, k);
             if is_rec(in rec.as_slice(), node) {
@@ -958,7 +1219,7 @@ pub fn recursive_structs(in builder: B, in types: Types, in world: World) -> Chu
 }
 
 const PACT_NAMED_INSTANCE: u64 = 1;
-const PACT_ANONYMOUS_INSTANCE: u64 = 0;
+const ANONYMOUS_INSTANCE: u64 = 0;
 const PACT_NO_DEFAULT: u64 = 0;
 const PACT_NAMED_BINDER: u64 = 1;
 const PACT_MONAD_BINDER_COUNT: u64 = 2;
@@ -1156,7 +1417,7 @@ pub fn pact_conf_instances(
             builder.w(PACT_NAMED_INSTANCE);
             builder.name(cf.model_name);
         } else {
-            builder.w(PACT_ANONYMOUS_INSTANCE);
+            builder.w(ANONYMOUS_INSTANCE);
         }
         builder.w((w(cf.gen_count) +% monad_binders) +% w(cf.where_count));
         for g in 0..w(cf.gen_count) {

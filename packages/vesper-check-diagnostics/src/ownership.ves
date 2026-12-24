@@ -1002,6 +1002,13 @@ fn lent_argument_call(in ck: Ck, argument: u32) -> u32 {
     lent_argument(in ck, argument).call
 }
 
+// Whether `argument` is lent to an `in` function parameter, which borrows
+// what a closure literal there captures.
+pub fn lent_in_argument(in ck: Ck, argument: u32) -> bool {
+    let lent = lent_argument(in ck, argument);
+    lent.call != NONE32 && lent.pass == P_IN
+}
+
 // A literal lent to an `in` function parameter borrows the `in` parameters it
 // reads until the call returns.
 fn lent_in_capture(
@@ -2582,9 +2589,23 @@ fn bound_view_loop(in ck: Ck, start: u64) -> bool {
 // with its own mode. Even if the parameter as a whole is inout, a shared
 // path can overlap another shared loan.
 fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u64) -> bool {
+    loans_overlap_across(inout ck, in proj, call_id, i, call_id, j)
+}
+
+// `loans_overlap` of argument `i` of the call `call_id` and argument `j` of the
+// call `other_id`.
+fn loans_overlap_across(
+    inout ck: Ck,
+    in proj: Projections,
+    call_id: u32,
+    i: u64,
+    other_id: u32,
+    j: u64,
+) -> bool {
     let call = ck.ex(call_id);
+    let other = ck.ex(other_id);
     let first = arg_at(in ck, widen_u64(call.a) +% i);
-    let second = arg_at(in ck, widen_u64(call.a) +% j);
+    let second = arg_at(in ck, widen_u64(other.a) +% j);
     if widen_u64(first.expr) >= ck.exs.len() || widen_u64(second.expr) >= ck.exs.len() {
         return true;
     }
@@ -2610,7 +2631,7 @@ fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u6
         return true;
     }
     let pa = argument_projection(in ck, in proj, call_id, i);
-    let pb = argument_projection(in ck, in proj, call_id, j);
+    let pb = argument_projection(in ck, in proj, other_id, j);
     let na = if pa == NONE64 {
         1
     } else {
@@ -2632,7 +2653,7 @@ fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u6
                     path_pass(in proj, pa, u)
                 };
                 let b = if pb == NONE64 {
-                    arg_pass(inout ck, call, j, second)
+                    arg_pass(inout ck, other, j, second)
                 } else {
                     path_pass(in proj, pb, v)
                 };
@@ -2906,6 +2927,83 @@ fn written_before_the_loan(in ck: Ck, call: Ex, i: u64, j: u64, name: Ex) -> boo
     true
 }
 
+// Whether argument `j` of the call `call_id` is itself a call that lends of
+// `root` only field paths the projected parameter of argument `i` leaves alone
+// (`add(inout m, m.tag, push(inout m, x))` with `inout m.{types}` against
+// `inout m.{words}`), and otherwise only reads it. Those loans end before the
+// reserved one activates. The other arguments that name `root` must hold no
+// loan.
+fn disjoint_nested_call(
+    inout ck: Ck,
+    in uses: NameUses,
+    in proj: Projections,
+    root: u32,
+    call_id: u32,
+    i: u64,
+    j: u64,
+) -> bool {
+    if argument_projection(in ck, in proj, call_id, i) == NONE64 {
+        return false;
+    }
+    let call = ck.ex(call_id);
+    for k in 0..widen_u64(call.n) {
+        if k == i || k == j {
+            continue;
+        }
+        let other = arg_at(in ck, widen_u64(call.a) +% k);
+        if widen_u64(other.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(other.expr);
+        if indexed_name_inside(in ck, in uses, root, x.start, x.end)
+            && !(scalar_value(in ck, ex_type(in ck, other.expr))
+                && arg_pass(inout ck, call, k, other) != P_INOUT
+                && reads_only(inout ck, in uses, root, other.expr))
+        {
+            return false;
+        }
+    }
+    let arg = arg_at(in ck, widen_u64(call.a) +% j);
+    lends_apart(inout ck, in uses, in proj, root, call_id, i, arg.expr)
+}
+
+// Whether the call `inner_id` lends of `root` only places argument `i` of the
+// call `call_id` does not cover, or only reads it, and its result keeps no view.
+fn lends_apart(
+    inout ck: Ck,
+    in uses: NameUses,
+    in proj: Projections,
+    root: u32,
+    call_id: u32,
+    i: u64,
+    inner_id: u32,
+) -> bool {
+    let inner = ck.ex(inner_id);
+    if inner.kind != E_CALL || borrows_view(in ck, inner_id) {
+        return false;
+    }
+    let callee = ck.ex(inner.x);
+    if callee.kind != E_NAME || callee.x == root {
+        return false;
+    }
+    for k in 0..widen_u64(inner.n) {
+        let arg = arg_at(in ck, widen_u64(inner.a) +% k);
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(arg.expr);
+        if indexed_name_inside(in ck, in uses, root, x.start, x.end)
+            && loans_overlap_across(inout ck, in proj, call_id, i, inner_id, k)
+            && !(arg_pass(inout ck, inner, k, arg) != P_INOUT
+                && reads_only(inout ck, in uses, root, arg.expr))
+            && !lends_apart(inout ck, in uses, in proj, root, call_id, i, arg.expr)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether an expression inside `start..end` names `root` other than within an
 // argument of `call` that is a view disjoint from argument `i`, or that only
 // reads it.
@@ -2949,7 +3047,8 @@ fn names_outside_views(
                         && (j > i
                             || (place_root(in ck, arg.expr) == NONE32
                                 && scalar_value(in ck, ex_type(in ck, arg.expr)))))
-                    || (j < i && written_before_the_loan(in ck, call, i, j, name)))
+                    || (j < i && written_before_the_loan(in ck, call, i, j, name))
+                    || disjoint_nested_call(inout ck, in uses, in proj, root, call_id, i, j))
             {
                 covered = true;
             }
@@ -3962,7 +4061,15 @@ fn shared_receiver_write(
         return object_method_writes(in ck, object, callee.y)
             && shared_write(in ck, in user, callee.x, false, inout found);
     }
-    if ty == NONE32 || !is_seq_or_slice(in ck, ty) {
+    if ty == NONE32 {
+        return false;
+    }
+    let method = method_fn(in ck, ty, callee.y);
+    if method != NONE32 {
+        return param_pass(in ck, method, 0) == P_INOUT
+            && shared_write(in ck, in user, callee.x, false, inout found);
+    }
+    if !is_seq_or_slice(in ck, ty) {
         return false;
     }
     let mutable_view = (is_method(in ck, callee.y, "try_get_mut")
@@ -4362,11 +4469,30 @@ fn loop_place_changed(inout ck: Ck, place: u32, start: u64, end: u64) -> bool {
         if at == NONE32 {
             return false;
         }
-        if !passed_in(inout ck, at) {
+        if !passed_in(inout ck, at) && !read_by_method(inout ck, at) {
             return true;
         }
         from = next;
     }
+}
+
+// Whether `idx` is the receiver of a method that takes it `in`.
+fn read_by_method(inout ck: Ck, idx: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        if ck.ex_kind(id) != E_CALL {
+            continue;
+        }
+        let call = ck.ex(id);
+        if call.kind != E_CALL {
+            continue;
+        }
+        let callee = ck.ex(call.x);
+        if callee.kind == E_FIELD && callee.x == idx {
+            return receiver_pass(inout ck, id, call, callee) == P_IN;
+        }
+    }
+    false
 }
 
 // The pass of the access `idx` (a name): its argument's pass, or its receiver's.

@@ -2,6 +2,7 @@
 // with one file replaced according to its mode, until it is killed.
 use @vesper-std/fs::sys::os_close;
 use @vesper/loom-fetch::{recv_some, resolve, send_all};
+use @vesper/loom-publish::{TestRegistry, file as registry_file};
 
 const LISTEN_BACKLOG: i32 = 16;
 const SOCKADDR_BYTES: u64 = 16;
@@ -22,6 +23,9 @@ const DIGIT_9: u8 = 57;
 const LOWER_A: u8 = 97;
 const HEX_LETTER_BASE: u8 = 10;
 const HEX_BITS: u8 = 4;
+const BYTE_PERCENT: u8 = 37;
+// `%` and the two hexadecimal digits of the byte it stands for.
+const ESCAPE_BYTES: u64 = 3;
 const DECIMAL: u64 = 10;
 
 // What the server serves instead of the published tree.
@@ -229,13 +233,34 @@ fn answer(in body: Slice[u8]) -> ChunkSeq[u8] {
     reply
 }
 
-fn serve_one(listener: i32, mode: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+// The request path `path` as a file's: without the leading `/`, and with each
+// `%XX` escape read once.
+fn file_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut i: u64 = 1;
+    while i < path.len() {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == BYTE_PERCENT && i +% ESCAPE_BYTES <= path.len() {
+            let high = nibble(path.try_get(i +% 1).unwrap_or(0));
+            let low = nibble(path.try_get(i +% 2).unwrap_or(0));
+            r#out.push((high << HEX_BITS) | low);
+            i = i +% ESCAPE_BYTES;
+        } else {
+            r#out.push(b);
+            i = i +% 1;
+        }
+    }
+    r#out
+}
+
+// Reads one request on a new connection and answers its socket.
+fn read_request(listener: i32, inout request: ChunkSeq[u8]) -> i32
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
     let (fd, _) = HostTest::accept(listener, 0, 0);
     if fd < 0 {
-        return;
+        return fd;
     }
     let endpoint = bytes_of(in "loopback");
-    let mut request = ChunkSeq::new[u8]();
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(REQUEST_BUFFER, 0);
     loop {
@@ -251,9 +276,15 @@ fn serve_one(listener: i32, mode: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostT
         }
         request.extend(in buf[0..got]);
     }
-    let path = request_path(in request.as_slice());
-    let body = file(in path.as_slice(), mode);
-    let reply = answer(in body.as_slice());
+    fd
+}
+
+// Answers the request on `fd` with `body` and closes the connection.
+fn reply_with(fd: i32, in body: Slice[u8]) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let endpoint = bytes_of(in "loopback");
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(REQUEST_BUFFER, 0);
+    let reply = answer(in body);
     let _ = send_all(fd, in reply.as_slice(), IO_MS, in endpoint.as_slice());
     let _ = HostTest::shutdown(fd, 1);
     // Read the peer's end first: closing under unread bytes resets the stream.
@@ -267,6 +298,31 @@ fn serve_one(listener: i32, mode: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostT
         }
     }
     os_close(fd);
+}
+
+fn serve_one(listener: i32, mode: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let mut request = ChunkSeq::new[u8]();
+    let fd = read_request(listener, inout request);
+    if fd < 0 {
+        return;
+    }
+    let path = request_path(in request.as_slice());
+    let body = file(in path.as_slice(), mode);
+    reply_with(fd, in body.as_slice());
+}
+
+// `serve_one` for the files of `registry`.
+fn serve_registry(listener: i32, in registry: TestRegistry)
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let mut request = ChunkSeq::new[u8]();
+    let fd = read_request(listener, inout request);
+    if fd < 0 {
+        return;
+    }
+    let path = request_path(in request.as_slice());
+    let name = file_path(in path.as_slice());
+    let body = registry_file(in registry, in name.as_slice());
+    reply_with(fd, in body.as_slice());
 }
 
 // Listens on a free loopback port.
@@ -319,4 +375,17 @@ pub fn stop_server(pid: i32) eff [Ffi[HostTest]] {
     let _ = HostTest::kill(pid, HostTest::SIGKILL);
     let mut status: i32 = 0;
     let _ = HostTest::waitpid(pid, inout status, 0);
+}
+
+// `start_server` for the files of `registry` as they stand.
+pub fn start_registry_server(listener: Listener, in registry: TestRegistry) -> i32
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+    let (pid, _) = HostTest::fork();
+    if pid == 0 {
+        let _ = HostTest::alarm(SERVER_SECONDS);
+        loop {
+            serve_registry(listener.fd, in registry);
+        }
+    }
+    pid
 }

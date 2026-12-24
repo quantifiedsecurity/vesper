@@ -20,12 +20,24 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    be in any parameter position and must agree on both edges of a
    two-function cycle. A `while` loop with a `decreases` clause becomes one
    `termination_by` definition at its header, with the loop's body written
-   inside it, when the function declares no effects and does not call
-   itself, the loop neither holds a loop nor sits in one, has no `match` or
-   closure, and each name in the measure is an unsigned integer of at most
-   64 bits that is live where the loop starts. Lean must then prove the
-   loop terminates from its branch conditions and the comparisons in its
-   `invariant`. Every other loop stays in `partial` definitions.
+   inside it, when the function declares no effects, neither the loop nor a
+   loop it holds has a `match` or closure,
+   and each name in the measure is an unsigned integer of at most 64 bits
+   that is live where the loop starts and that no loop it holds writes.
+   Lean must then prove the loop terminates from its branch conditions and
+   the comparisons in its `invariant`.
+
+   In a function that calls itself the block definitions are `partial`, so
+   a measured loop there becomes a definition of its own, as a held loop
+   does below, when its body makes no call back into the function.
+
+   A loop held by another, which has a `decreases` clause or sits in a loop
+   that has one, becomes a definition that runs to the loop's end and returns
+   the locals it writes that are read afterwards. The code around it calls
+   that definition and goes on. It carries `termination_by` under the rule
+   above and is `partial` otherwise. Such a loop ends in one place, so one
+   that holds a `return` stays in block definitions, as does every other
+   loop, all of them `partial`.
 
    A loop with such comparisons tests them in the extracted definition and
    runs a `partial` copy where they fail, so the model computes the same

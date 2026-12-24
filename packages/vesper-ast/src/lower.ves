@@ -377,6 +377,7 @@ use self::generators::{
 };
 use self::lazy::{
     Forced,
+    ForcedMatch,
     LazyEnum,
     LazyRow,
     MODE_AFFINE,
@@ -390,6 +391,7 @@ use self::lazy::{
     force_place,
     force_scrutinee,
     forced_by,
+    forced_in_place,
     forces_a_copy,
     forces_first,
     forcing_variant,
@@ -532,8 +534,8 @@ pub struct L {
     // The enums with lazy variants and all their variants (`lazy.ves`).
     lazy_enums: ChunkSeq[LazyEnum],
     lazy_rows: ChunkSeq[LazyRow],
-    // Where each `match` that forces a lazy value in place starts.
-    lazy_placed: ChunkSeq[u64],
+    // Each `match` that forces a lazy value, `if let` and the like included.
+    lazy_forced: ChunkSeq[ForcedMatch],
 }
 
 // ---------------------------------------------------------------- helpers
@@ -7011,7 +7013,9 @@ pub fn block(inout l: L) -> u32 {
                 let closes = end != 0
                     && end <= l.p.src.len()
                     && u8_at(in l.p.src.as_slice(), end -% 1) == 125;
-                if (scoped_model || is_block_like(en.kind))
+                // The block of a `match` forced in place stands for the `match`.
+                let forced = en.kind == EX_BLOCK && forced_in_place(in l, widen_u64(en.start));
+                if (scoped_model || forced || is_block_like(en.kind))
                     && closes
                     && !at(in l, k_r_brace())
                     && !at(in l, k_eof())
@@ -7115,6 +7119,8 @@ fn lower_let_else(
         mk(inout l, 5, let_end, value_end, statements, tail, none())
     };
 
+    let root = place_loan(in l, scrutinee);
+    let forced = lazy_scrutinee(inout l, scrutinee, pat, root, false, start);
     let wild = mkp(inout l, 1, else_start, else_end, none(), none(), none());
     let never_name = l.ast.names.intern(in "Never").id();
     let never = named(inout l, never_name, 0);
@@ -7134,7 +7140,8 @@ fn lower_let_else(
     push(inout l, wild);
     push(inout l, fallback);
     let arms = list_from(inout l, arms_mark);
-    let initializer = mk(inout l, 14, start, end, scrutinee, arms, none());
+    let matched = mk(inout l, 14, start, end, forced.value, arms, none());
+    let initializer = forced_match(inout l, matched, forced, start, end);
     (outer, infer(inout l), initializer)
 }
 
@@ -7151,8 +7158,11 @@ fn push_stmt(inout l.{ast.stmts, stk}: L, e: u32) {
 
 // ---------------------------------------------------------------- expressions
 
+const DECREASES_WORD: Str = "decreases";
+
 // `Parser::core_while`: whether the header after `while` reads as an
-// ordinary condition (an unbraced operand followed by a name is a phrase).
+// ordinary condition (an unbraced operand followed by a name is a phrase,
+// except the loop's `decreases` measure).
 fn core_while(in l: L) -> bool {
     let mut depth: u64 = 0;
     let mut after_operand = false;
@@ -7169,7 +7179,7 @@ fn core_while(in l: L) -> bool {
                 depth = depth -% 1;
             }
         } else if k == k_lower() && depth == 0 && after_operand {
-            return false;
+            return at_text(in l, n, in DECREASES_WORD);
         }
         after_operand = operand_end(k);
         n = inc(n);
@@ -7260,6 +7270,10 @@ fn while_expr(inout l: L) -> u32 {
     let keyword_end = l.last;
     let (pat, binding_start) = condition_pattern(inout l);
     let condition = restricted(inout l);
+    // The loop's measure, like a function's, is only for the Lean extraction.
+    if node_ahead(in l, NodeKind::LoopMeasure) {
+        skip_node(inout l, NodeKind::LoopMeasure);
+    }
     let body = condition_block(inout l, pat, binding_start);
     let end = l.last;
     let exit = mk(inout l, 20, start, keyword_end, none(), none(), none());
@@ -7507,6 +7521,13 @@ fn conditional(
         return mk(inout l, 13, start, end, value, then, otherwise);
     }
     let (ks, ke) = keyword;
+    // A forced `match` holds its force call, and no two of these expressions
+    // may share a span: that of a `while let`, which its loop spans from the
+    // keyword, starts where the keyword ends.
+    let forces = !l.lazy_enums.is_empty() && forced_by(in l, pat, false).is_some();
+    let start = if forces && start != ks { ke } else { start };
+    let root = place_loan(in l, value);
+    let scrutinee = lazy_scrutinee(inout l, value, pat, root, false, start);
     let wild = mkp(inout l, 1, ks, ke, none(), none(), none());
     let fallback = if otherwise == none() {
         mk(inout l, 3, ke, ke, 0, none(), none())
@@ -7519,7 +7540,8 @@ fn conditional(
     push(inout l, wild);
     push(inout l, fallback);
     let arms = list_from(inout l, arms_start);
-    mk(inout l, 14, start, end, value, arms, none())
+    let matched = mk(inout l, 14, start, end, scrutinee.value, arms, none());
+    forced_match(inout l, matched, scrutinee, start, end)
 }
 
 fn match_expr(inout l: L) -> u32 {
@@ -7530,12 +7552,11 @@ fn match_expr(inout l: L) -> u32 {
     let mut value = restricted(inout l);
     expect(inout l, k_l_brace());
     // Set by a first arm that names a variant of a lazy enum (`lazy.ves`).
-    let mut forced: Option[Forced] = Option::None;
+    let mut scrutinee = Scrutinee { value, forced: Option::None, in_place: false };
     let mut first = true;
     let mut box_arm = false;
     // What the arms' names borrow from, taken before any force call wraps it.
     let root = place_loan(in l, value);
-    let mut in_place = false;
     let m = mark(in l);
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
@@ -7548,31 +7569,9 @@ fn match_expr(inout l: L) -> u32 {
         let arm = pattern(inout l);
         box_arm = box_arm || l.payload_writes != prior;
         l.allow_or_pattern = previous;
-        if first && !l.lazy_enums.is_empty() {
-            forced = forced_by(in l, arm, false);
-            if let Option::Some(found) = forced {
-                // Forcing writes the value: a place lent `inout` is forced
-                // where it is, a shared borrow is refused, and any other
-                // scrutinee is consumed. A copy value is forced on its copy.
-                let copied = forces_a_copy(in l, found);
-                let exclusive = match root {
-                    Option::Some(loan) => writable || loan == LOAN_EXCLUSIVE,
-                    Option::None => false,
-                };
-                if exclusive && !copied {
-                    in_place = true;
-                } else {
-                    if root == Option::Some(LOAN_SHARED) && !copied {
-                        declaration_error(
-                            inout l,
-                            start,
-                            w(ex(in l, value).end),
-                            in "this `match` forces a lazy value, which writes it: it needs ownership or `inout`, not a shared borrow",
-                        );
-                    }
-                    value = force_scrutinee(inout l, value, found, start);
-                }
-            }
+        if first {
+            scrutinee = lazy_scrutinee(inout l, value, arm, root, writable, start);
+            value = scrutinee.value;
         }
         first = false;
         let outer = vals_mark(in l);
@@ -7606,7 +7605,7 @@ fn match_expr(inout l: L) -> u32 {
         }
     }
     expect(inout l, k_r_brace());
-    if let Option::Some(found) = forced {
+    if let Option::Some(found) = scrutinee.forced {
         push_unreachable_arms(inout l, m, found, start);
     }
     let arms = list_from(inout l, m);
@@ -7617,19 +7616,77 @@ fn match_expr(inout l: L) -> u32 {
         none()
     };
     let matched = mk(inout l, 14, start, end, value, arms, flag);
-    match forced {
-        Option::Some(found) if in_place => {
-            // `{ $lazy_place$E(inout value); match value { .. } }`.
-            l.lazy_placed.push(start);
-            let place = clone_place(inout l, value);
-            let call = force_place(inout l, place, found, start);
-            let statements = mark(in l);
-            push_stmt(inout l, call);
-            let stmts = list_from(inout l, statements);
-            mk(inout l, EX_BLOCK, start, end, stmts, matched, none())
-        },
-        _ => matched,
+    forced_match(inout l, matched, scrutinee, start, end)
+}
+
+// The scrutinee of a `match`, and how it is forced.
+copy struct Scrutinee {
+    value: u32,
+    forced: Option[Forced],
+    // Forced where it is, by a call before the `match`.
+    in_place: bool,
+}
+
+// The scrutinee `value` of a `match` whose arm `arm` may name a variant of a
+// lazy enum, with the force call at `start`. Forcing writes the value: a place
+// lent `inout` is forced where it is, a shared borrow is refused, and any
+// other scrutinee is consumed. A copy value is forced on its copy. `root` is
+// what the scrutinee borrows from, and `writable` is `match inout`.
+fn lazy_scrutinee(
+    inout l: L,
+    value: u32,
+    arm: u32,
+    root: Option[u8],
+    writable: bool,
+    start: u64,
+) -> Scrutinee {
+    let mut scrutinee = Scrutinee { value, forced: Option::None, in_place: false };
+    if l.lazy_enums.is_empty() {
+        return scrutinee;
     }
+    scrutinee.forced = forced_by(in l, arm, false);
+    let Option::Some(found) = scrutinee.forced else {
+        return scrutinee;
+    };
+    let copied = forces_a_copy(in l, found);
+    let exclusive = match root {
+        Option::Some(loan) => writable || loan == LOAN_EXCLUSIVE,
+        Option::None => false,
+    };
+    if exclusive && !copied {
+        scrutinee.in_place = true;
+    } else {
+        if root == Option::Some(LOAN_SHARED) && !copied {
+            let end = w(ex(in l, value).end);
+            declaration_error(
+                inout l,
+                start,
+                end,
+                in "this `match` forces a lazy value, which writes it: it needs ownership or `inout`, not a shared borrow",
+            );
+        }
+        scrutinee.value = force_scrutinee(inout l, value, found, start);
+    }
+    scrutinee
+}
+
+// Records that the `match` `matched` forces its scrutinee. One forced in place
+// becomes `{ $lazy_place$E(inout value); match value { .. } }` over
+// `start..end`.
+fn forced_match(inout l: L, matched: u32, scrutinee: Scrutinee, start: u64, end: u64) -> u32 {
+    let Option::Some(found) = scrutinee.forced else {
+        return matched;
+    };
+    l.lazy_forced.push(ForcedMatch { start, in_place: scrutinee.in_place });
+    if !scrutinee.in_place {
+        return matched;
+    }
+    let place = clone_place(inout l, scrutinee.value);
+    let call = force_place(inout l, place, found, start);
+    let statements = mark(in l);
+    push_stmt(inout l, call);
+    let stmts = list_from(inout l, statements);
+    mk(inout l, EX_BLOCK, start, end, stmts, matched, none())
 }
 
 fn closure(inout l: L) -> u32 {
@@ -9678,7 +9735,7 @@ fn lower_permanent(
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
-        lazy_placed: ChunkSeq::new[u64](),
+        lazy_forced: ChunkSeq::new[ForcedMatch](),
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -10212,7 +10269,7 @@ fn lower_core_bytes_limited(
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
-        lazy_placed: ChunkSeq::new[u64](),
+        lazy_forced: ChunkSeq::new[ForcedMatch](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -10337,7 +10394,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
-        lazy_placed: ChunkSeq::new[u64](),
+        lazy_forced: ChunkSeq::new[ForcedMatch](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -10407,7 +10464,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         value_enums: ChunkSeq::new[u32](),
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
-        lazy_placed: ChunkSeq::new[u64](),
+        lazy_forced: ChunkSeq::new[ForcedMatch](),
     }
 }
 

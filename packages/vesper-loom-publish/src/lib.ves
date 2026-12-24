@@ -1,0 +1,735 @@
+// @vesper/loom-publish: the write side of a package registry (manuscript
+// section 11.5, [L-RegPublish]). A `TestRegistry` holds what a registry serves
+// and the seeds it signs with. `publish` takes a `.vpkg` archive and the
+// interface the compiler exported from it, claims the version once, and
+// updates the blobs, the sparse index, the transparency log and the TUF
+// metadata, which @vesper/loom-sync then verifies. It does no input or
+// output: the caller serves the files `file` returns.
+use self::gate::check_release;
+use @vesper-std/sugar::ensure;
+use @vesper/loom-calculus::semver_text::{SVer, version_result};
+use @vesper/loom-cas-codec::id::{hex_into, object_hash};
+use @vesper/loom-registry::{
+    COUNTERSIG_PREFIX,
+    KEYS_TARGET,
+    RECORD_VERSION,
+    Record,
+    TRUST_VERSION,
+    VOUCH_SUFFIX,
+    countersig_message,
+    package_name_ok,
+    parse_record,
+    same_bytes,
+};
+use @vesper/loom-tlog::{
+    CHECKPOINT_PATH,
+    KeyKind,
+    MemoryLog,
+    TILE_WIDTH,
+    TileId,
+    TlogError,
+    append,
+    cosign_checkpoint,
+    log_size,
+    log_tile,
+    new_log,
+    seed_vkey,
+    sign_checkpoint,
+    tile_path,
+};
+use @vesper/loom-tuf::tuf_percent_encode_role;
+use @vesper/loom-vpkg::{Files, VpkgError, decode, source_id};
+use self::json::{copy_of, empty, key, number, put, quoted};
+use self::manifest::{Manifest, read_manifest};
+use self::sign::{public_hex, signature_hex};
+use self::tuf::{
+    JSON_SUFFIX,
+    ROLE_SNAPSHOT,
+    ROLE_TARGETS,
+    ROLE_TIMESTAMP,
+    file_member,
+    meta_file,
+    role_file,
+    root_file,
+    sha256_hex,
+    targets_file,
+};
+
+// The CAS domain of interface blobs and the kind of a single blob.
+const INTERFACE_DOMAIN: u8 = 2;
+const BLOB_KIND: u8 = 1;
+const INTERFACE_ID_PREFIX: Str = "b3v1:interface:blob:";
+const MIF_PREFIX: Str = "mif:blake3:";
+const SOURCE_TREE: Str = "cas/b3v1/source/";
+const INTERFACE_TREE: Str = "cas/b3v1/interface/";
+// A blob is filed under the first two digits of its digest.
+const SHARD_DIGITS: u64 = 2;
+const DIGEST_DIGITS: u64 = 64;
+const TUF_DIRECTORY: Str = "tuf/";
+const TARGETS_DIRECTORY: Str = "tuf/targets/";
+const TIMESTAMP_FILE: Str = "tuf/timestamp.json";
+const ROOT_FILE: Str = "tuf/1.root.json";
+const INDEX_DIRECTORY: Str = "index/";
+const INDEX_FILE: Str = "/records.ndjson";
+const LOG_DIRECTORY: Str = "tlog/";
+// How many witness operator groups must cosign a checkpoint.
+const WITNESS_THRESHOLD: u64 = 1;
+// The bits of an entry number that select a hash within one tile.
+const TILE_BITS: u32 = 8;
+const PLACEHOLDER_DIGITS: u64 = 128;
+
+pub copy enum PublishError {
+    // The upload is not a canonical `.vpkg`.
+    UploadNotArchive,
+    // It has no valid `Loom.toml`.
+    UploadNotPackage,
+    // A dependency names no version a consumer could solve for.
+    UnversionedDependency,
+    // The package's name or version is not one a registry takes.
+    NameRefused,
+    VersionRefused,
+    // The version is already published.
+    AlreadyPublished,
+    // The interface is not readable.
+    InterfaceUnreadable,
+    // The version's number does not allow the changes to the interface.
+    VersionTooLow,
+    // The record the registry would write is not one a client reads.
+    RecordRefused,
+    SigningKeyUnusable,
+    LogAppendRefused,
+}
+
+// The 32-byte Ed25519 seeds of the registry's keys.
+pub struct Seeds {
+    // Signs the root, targets, snapshot and timestamp roles.
+    pub top: ChunkSeq[u8],
+    // Signs the role of each package.
+    pub role: ChunkSeq[u8],
+    pub countersig: ChunkSeq[u8],
+    pub log: ChunkSeq[u8],
+    pub witness: ChunkSeq[u8],
+}
+
+pub struct Settings {
+    // The transparency log's origin, which also names its key.
+    pub log_origin: ChunkSeq[u8],
+    pub witness_name: ChunkSeq[u8],
+    pub operator_group: ChunkSeq[u8],
+    // When the TUF metadata expires, as `2030-01-01T00:00:00Z`.
+    pub expires: ChunkSeq[u8],
+    // The identity provider every record names as the publisher's.
+    pub issuer: ChunkSeq[u8],
+}
+
+struct Held {
+    name: ChunkSeq[u8],
+    version: ChunkSeq[u8],
+    source_id: ChunkSeq[u8],
+    interface_id: ChunkSeq[u8],
+    interface: ChunkSeq[u8],
+}
+
+// A file the registry serves, at a path relative to its URL.
+struct Served {
+    path: ChunkSeq[u8],
+    bytes: ChunkSeq[u8],
+}
+
+pub struct TestRegistry {
+    seeds: Seeds,
+    settings: Settings,
+    log: MemoryLog,
+    releases: ChunkSeq[Held],
+    // Every file written, later ones replacing earlier ones at the same path.
+    files: ChunkSeq[Served],
+}
+
+fn write(inout files: ChunkSeq[Served], in path: Slice[u8], in bytes: Slice[u8]) {
+    files.push(Served { path: copy_of(in path), bytes: copy_of(in bytes) });
+}
+
+fn write_at(inout files: ChunkSeq[Served], in path: Str, in bytes: Slice[u8]) {
+    write(inout files, in path.as_bytes(), in bytes);
+}
+
+// The bytes served at `path`, empty when there is no such file.
+pub fn file(in registry: TestRegistry, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let count = registry.files.len();
+    for back in 0..count {
+        if let Option::Some(served) = registry.files.try_get(count -% 1 -% back) {
+            if same_bytes(in served.path.as_slice(), in path) {
+                return copy_of(in served.bytes.as_slice());
+            }
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// What a client pins as `tuf_root_sha256`.
+pub fn root_digest(in registry: TestRegistry) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let root = file(in registry, in ROOT_FILE.as_bytes());
+    sha256_hex(in root.as_slice())
+}
+
+// The verifier key of `seed` in the log's text form.
+fn verifier(in name: Slice[u8], witness: bool, in seed: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let mut text = ChunkSeq::new[u8]();
+    let made = handle Fail[TlogError] in {
+        if witness {
+            text = seed_vkey(in name, KeyKind::Witness, in seed);
+        } else {
+            text = seed_vkey(in name, KeyKind::Log, in seed);
+        }
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    ensure made else PublishError::SigningKeyUnusable;
+    text
+}
+
+// The `registry-keys.json` target.
+fn keys_document(in seeds: Seeds, in settings: Settings) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let countersig = public_hex(in seeds.countersig.as_slice());
+    let log_key = verifier(in settings.log_origin.as_slice(), false, in seeds.log.as_slice());
+    let witness = verifier(in settings.witness_name.as_slice(), true, in seeds.witness.as_slice());
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{");
+    key(inout r#out, "countersig_key");
+    quoted(inout r#out, in countersig.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "log_key");
+    quoted(inout r#out, in log_key.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "log_origin");
+    quoted(inout r#out, in settings.log_origin.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "threshold");
+    number(inout r#out, WITNESS_THRESHOLD);
+    put(inout r#out, ",");
+    key(inout r#out, "v");
+    number(inout r#out, TRUST_VERSION);
+    put(inout r#out, ",\"witnesses\":[{");
+    key(inout r#out, "key");
+    quoted(inout r#out, in witness.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "operator_group");
+    quoted(inout r#out, in settings.operator_group.as_slice());
+    put(inout r#out, "}]}");
+    r#out
+}
+
+// The path of the consistent target `name` with contents `bytes`.
+fn target_path(in name: Slice[u8], in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut path = ChunkSeq::new[u8]();
+    put(inout path, in TARGETS_DIRECTORY);
+    let digest = sha256_hex(in bytes);
+    path.extend(in digest.as_slice());
+    put(inout path, ".");
+    path.extend(in name);
+    path
+}
+
+// `tuf/<version>.<role>.json`, the role's name percent-encoded.
+fn metadata_path(version: u64, in role: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    put(inout path, in TUF_DIRECTORY);
+    number(inout path, version);
+    put(inout path, ".");
+    let encoded = tuf_percent_encode_role(in role);
+    path.extend(in encoded.as_slice());
+    put(inout path, in JSON_SUFFIX);
+    path
+}
+
+fn is_first_of_name(in releases: Slice[Held], at: u64) -> bool {
+    for i in 0..at {
+        if let Option::Some(other) = releases.try_get(i) {
+            if let Option::Some(release) = releases.try_get(at) {
+                if same_bytes(in other.name.as_slice(), in release.name.as_slice()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// The names of the packages published, each once.
+fn package_names(in releases: Slice[Held]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..releases.len() {
+        if is_first_of_name(in releases, i) {
+            if let Option::Some(release) = releases.try_get(i) {
+                names.push(copy_of(in release.name.as_slice()));
+            }
+        }
+    }
+    names
+}
+
+fn releases_of(in releases: Slice[Held], in name: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..releases.len() {
+        if let Option::Some(release) = releases.try_get(i) {
+            if same_bytes(in release.name.as_slice(), in name) {
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
+// The `@scope/name/versions.json` target of a package.
+fn versions_document(in releases: Slice[Held], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{");
+    key(inout r#out, "name");
+    quoted(inout r#out, in name);
+    put(inout r#out, ",");
+    key(inout r#out, "v");
+    number(inout r#out, TRUST_VERSION);
+    put(inout r#out, ",\"versions\":{");
+    let mut first = true;
+    for i in 0..releases.len() {
+        if let Option::Some(release) = releases.try_get(i) {
+            if same_bytes(in release.name.as_slice(), in name) {
+                if !first {
+                    put(inout r#out, ",");
+                }
+                first = false;
+                quoted(inout r#out, in release.version.as_slice());
+                put(inout r#out, ":{");
+                key(inout r#out, "interface_id");
+                quoted(inout r#out, in release.interface_id.as_slice());
+                put(inout r#out, ",");
+                key(inout r#out, "source_id");
+                quoted(inout r#out, in release.source_id.as_slice());
+                put(inout r#out, "}");
+            }
+        }
+    }
+    put(inout r#out, "}}");
+    r#out
+}
+
+// Writes the TUF metadata over the releases held: each package's role and
+// target, the targets that delegate to them, the snapshot and the timestamp.
+// A package's role counts its releases and the targets role the packages, so
+// every document's version grows when its contents change.
+fn write_metadata(
+    inout files: ChunkSeq[Served],
+    in seeds: Seeds,
+    in settings: Settings,
+    in releases: Slice[Held],
+) eff [Ffi[Crypto], Fail[PublishError]] {
+    let expires = settings.expires.as_slice();
+    let names = package_names(in releases);
+    let keys = keys_document(in seeds, in settings);
+    let keys_path = target_path(in KEYS_TARGET.as_bytes(), in keys.as_slice());
+    write(inout files, in keys_path.as_slice(), in keys.as_slice());
+
+    let targets_version = names.len() +% 1;
+    let targets = targets_file(
+        in seeds.top.as_slice(),
+        in seeds.role.as_slice(),
+        targets_version,
+        in expires,
+        in KEYS_TARGET.as_bytes(),
+        in keys.as_slice(),
+        in names.as_slice(),
+    );
+    let targets_path = metadata_path(targets_version, in ROLE_TARGETS.as_bytes());
+    write(inout files, in targets_path.as_slice(), in targets.as_slice());
+
+    let mut members = empty();
+    let mut targets_name = copy_of(in ROLE_TARGETS.as_bytes());
+    put(inout targets_name, in JSON_SUFFIX);
+    file_member(inout members, in targets_name.as_slice(), in targets.as_slice());
+    put(inout members, ",\"version\":");
+    number(inout members, targets_version);
+    put(inout members, "}");
+
+    for i in 0..names.len() {
+        if let Option::Some(name) = names.try_get(i) {
+            let versions = versions_document(in releases, in name.as_slice());
+            let mut target = copy_of(in name.as_slice());
+            put(inout target, in VOUCH_SUFFIX);
+            let path = target_path(in target.as_slice(), in versions.as_slice());
+            write(inout files, in path.as_slice(), in versions.as_slice());
+
+            let version = releases_of(in releases, in name.as_slice());
+            let role = role_file(
+                in seeds.role.as_slice(),
+                version,
+                in expires,
+                in target.as_slice(),
+                in versions.as_slice(),
+            );
+            let role_path = metadata_path(version, in name.as_slice());
+            write(inout files, in role_path.as_slice(), in role.as_slice());
+
+            let mut role_name = copy_of(in name.as_slice());
+            put(inout role_name, in JSON_SUFFIX);
+            put(inout members, ",");
+            file_member(inout members, in role_name.as_slice(), in role.as_slice());
+            put(inout members, ",\"version\":");
+            number(inout members, version);
+            put(inout members, "}");
+        }
+    }
+
+    let snapshot_version = releases.len() +% 1;
+    let snapshot = meta_file(
+        in seeds.top.as_slice(),
+        in ROLE_SNAPSHOT,
+        snapshot_version,
+        in expires,
+        in members.as_slice(),
+    );
+    let snapshot_path = metadata_path(snapshot_version, in ROLE_SNAPSHOT.as_bytes());
+    write(inout files, in snapshot_path.as_slice(), in snapshot.as_slice());
+
+    let mut over = empty();
+    let mut snapshot_name = copy_of(in ROLE_SNAPSHOT.as_bytes());
+    put(inout snapshot_name, in JSON_SUFFIX);
+    file_member(inout over, in snapshot_name.as_slice(), in snapshot.as_slice());
+    put(inout over, ",\"version\":");
+    number(inout over, snapshot_version);
+    put(inout over, "}");
+    let timestamp = meta_file(
+        in seeds.top.as_slice(),
+        in ROLE_TIMESTAMP,
+        snapshot_version,
+        in expires,
+        in over.as_slice(),
+    );
+    write_at(inout files, in TIMESTAMP_FILE, in timestamp.as_slice());
+}
+
+// Writes the tiles that the newest entry completed or extended. Earlier
+// entries wrote the rest.
+fn write_tiles(inout files: ChunkSeq[Served], in log: MemoryLog)
+    eff [Ffi[Crypto], Fail[TlogError]] {
+    let mut level: u64 = 0;
+    let mut hashes = log_size(in log);
+    while hashes > 0 {
+        let full = hashes / TILE_WIDTH;
+        let part = hashes % TILE_WIDTH;
+        let id = if part == 0 {
+            TileId { level, index: full -% 1, width: TILE_WIDTH }
+        } else {
+            TileId { level, index: full, width: part }
+        };
+        let tile = log_tile(in log, id);
+        let mut path = copy_of(in LOG_DIRECTORY.as_bytes());
+        let tail = tile_path(id);
+        path.extend(in tail.as_slice());
+        write(inout files, in path.as_slice(), in tile.as_slice());
+        level = level +% 1;
+        hashes = hashes >> TILE_BITS;
+    }
+}
+
+// Writes the signed and witnessed checkpoint of the log, with its new tiles.
+fn write_log(
+    inout files: ChunkSeq[Served],
+    in log: MemoryLog,
+    in seeds: Seeds,
+    in settings: Settings,
+    time: u64,
+) eff [Ffi[Crypto], Fail[PublishError]] {
+    let origin = settings.log_origin.as_slice();
+    let made = handle Fail[TlogError] in {
+        let mut note = sign_checkpoint(
+            in log,
+            log_size(in log),
+            in origin,
+            in origin,
+            in seeds.log.as_slice(),
+        );
+        cosign_checkpoint(
+            inout note,
+            in settings.witness_name.as_slice(),
+            in seeds.witness.as_slice(),
+            time,
+        );
+        let mut path = copy_of(in LOG_DIRECTORY.as_bytes());
+        put(inout path, in CHECKPOINT_PATH);
+        write(inout files, in path.as_slice(), in note.as_slice());
+        write_tiles(inout files, in log);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    ensure made else PublishError::LogAppendRefused;
+}
+
+// A registry with no packages, its checkpoint cosigned at `time`, in seconds
+// since 1970.
+pub fn create(sink seeds: Seeds, sink settings: Settings, time: u64) -> TestRegistry
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let log = new_log();
+    let releases = ChunkSeq::new[Held]();
+    let mut files = ChunkSeq::new[Served]();
+    let root = root_file(in seeds.top.as_slice(), in settings.expires.as_slice());
+    write_at(inout files, in ROOT_FILE, in root.as_slice());
+    write_log(inout files, in log, in seeds, in settings, time);
+    write_metadata(inout files, in seeds, in settings, in releases.as_slice());
+    TestRegistry { seeds, settings, log, releases, files }
+}
+
+fn parsed_version(in text: Slice[u8]) -> SVer eff [Fail[PublishError]] {
+    let (ok, version, _) = version_result(in text, 0, text.len());
+    ensure ok else PublishError::VersionRefused;
+    version
+}
+
+// Whether two versions have the same precedence, which one release holds.
+fn same_version(in a: Slice[u8], in first: SVer, in b: Slice[u8], in second: SVer) -> bool {
+    first.major == second.major
+        && first.minor == second.minor
+        && first.patch == second.patch
+        && same_bytes(in a[first.pre_a..first.pre_b], in b[second.pre_a..second.pre_b])
+}
+
+// The release a new version of `name` is gated against: the highest one with
+// its major number. Refuses a version already taken.
+fn baseline(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8]) -> Option[u64]
+    eff [Fail[PublishError]] {
+    let wanted = parsed_version(in version);
+    let mut found: Option[u64] = Option::None;
+    let mut minor: u64 = 0;
+    let mut patch: u64 = 0;
+    for i in 0..releases.len() {
+        if let Option::Some(release) = releases.try_get(i) {
+            if !same_bytes(in release.name.as_slice(), in name) {
+                continue;
+            }
+            let held = parsed_version(in release.version.as_slice());
+            if same_version(in release.version.as_slice(), in held, in version, in wanted) {
+                Fail::raise(PublishError::AlreadyPublished);
+            }
+            let higher = held.minor > minor || (held.minor == minor && held.patch >= patch);
+            if held.major == wanted.major && (found == Option::None || higher) {
+                found = Option::Some(i);
+                minor = held.minor;
+                patch = held.patch;
+            }
+        }
+    }
+    found
+}
+
+// The index line of a release, its countersignature `signature`.
+fn record_line(
+    in manifest: Manifest,
+    in source: Slice[u8],
+    in interface_id: Slice[u8],
+    in interface_mif: Slice[u8],
+    in issuer: Slice[u8],
+    in signature: Slice[u8],
+    position: u64,
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{");
+    key(inout r#out, "capability_ceiling");
+    r#out.extend(in manifest.capability_ceiling.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "deps");
+    r#out.extend(in manifest.deps.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "edition");
+    quoted(inout r#out, in manifest.edition.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "features");
+    r#out.extend(in manifest.features.as_slice());
+    put(inout r#out, ",");
+    key(inout r#out, "forbid_unsafe_ffi");
+    if manifest.forbid_unsafe_ffi {
+        put(inout r#out, "true");
+    } else {
+        put(inout r#out, "false");
+    }
+    put(inout r#out, ",");
+    key(inout r#out, "interface_id");
+    quoted(inout r#out, in interface_id);
+    put(inout r#out, ",");
+    key(inout r#out, "interface_mif");
+    quoted(inout r#out, in interface_mif);
+    put(inout r#out, ",");
+    key(inout r#out, "name");
+    quoted(inout r#out, in manifest.name.as_slice());
+    put(inout r#out, ",\"publisher_oidc\":{");
+    key(inout r#out, "issuer");
+    quoted(inout r#out, in issuer);
+    put(inout r#out, "},");
+    key(inout r#out, "registry_countersig");
+    quoted(inout r#out, in signature);
+    put(inout r#out, ",");
+    key(inout r#out, "source_id");
+    quoted(inout r#out, in source);
+    put(inout r#out, ",");
+    key(inout r#out, "tlog_seq");
+    number(inout r#out, position);
+    put(inout r#out, ",\"tombstone\":false,");
+    key(inout r#out, "v");
+    number(inout r#out, RECORD_VERSION);
+    put(inout r#out, ",");
+    key(inout r#out, "vers");
+    quoted(inout r#out, in manifest.version.as_slice());
+    put(inout r#out, ",\"yanked\":false}");
+    r#out
+}
+
+// The line as a client decodes it.
+fn read_back(in line: Slice[u8]) -> Record eff [Fail[PublishError]] {
+    match parse_record(in line) {
+        Result::Ok(record) => record,
+        Result::Err(_) => Fail::raise(PublishError::RecordRefused),
+    }
+}
+
+// The path of the blob `digest` under `tree`.
+fn blob_path(in tree: Str, in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = copy_of(in tree.as_bytes());
+    path.extend(in digest[0..SHARD_DIGITS]);
+    put(inout path, "/");
+    path.extend(in digest);
+    path
+}
+
+// The files of the uploaded archive.
+fn unpacked(in archive: Slice[u8]) -> Files eff [Fail[PublishError]] {
+    let mut files = ChunkSeq::new[Files]();
+    let read = handle Fail[VpkgError] in {
+        files.push(decode(in archive));
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    match files.pop() {
+        Option::Some(found) => {
+            ensure read else PublishError::UploadNotArchive;
+            found
+        },
+        Option::None => Fail::raise(PublishError::UploadNotArchive),
+    }
+}
+
+// Publishes the release in `archive`, a `.vpkg` whose exported interface is
+// `interface`, with a checkpoint cosigned at `time`. A refusal leaves the
+// registry as it was.
+pub fn publish(
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in interface: Slice[u8],
+    time: u64,
+) eff [Ffi[Crypto], Ffi[Blake3], Fail[PublishError]] {
+    let package = unpacked(in archive);
+    let manifest = read_manifest(in package);
+    ensure package_name_ok(in manifest.name.as_slice()) else PublishError::NameRefused;
+    let previous = baseline(
+        in registry.releases.as_slice(),
+        in manifest.name.as_slice(),
+        in manifest.version.as_slice(),
+    );
+    if let Option::Some(at) = previous {
+        if let Option::Some(release) = registry.releases.try_get(at) {
+            check_release(
+                in release.interface.as_slice(),
+                in release.version.as_slice(),
+                in interface,
+                in manifest.version.as_slice(),
+            );
+        }
+    }
+
+    let source = source_id(in archive);
+    let digest = object_hash(INTERFACE_DOMAIN, BLOB_KIND, in interface);
+    let mut interface_digest = ChunkSeq::new[u8]();
+    hex_into(in digest.as_slice(), inout interface_digest);
+    let mut interface_id = copy_of(in INTERFACE_ID_PREFIX.as_bytes());
+    interface_id.extend(in interface_digest.as_slice());
+    let mut interface_mif = copy_of(in MIF_PREFIX.as_bytes());
+    interface_mif.extend(in interface_digest.as_slice());
+
+    // The signature covers the record without itself, so it is made from a
+    // line that holds a placeholder of the same shape.
+    let position = log_size(in registry.log);
+    let mut placeholder = copy_of(in COUNTERSIG_PREFIX.as_bytes());
+    for _i in 0..PLACEHOLDER_DIGITS {
+        put(inout placeholder, "0");
+    }
+    let unsigned = record_line(
+        in manifest,
+        in source.as_slice(),
+        in interface_id.as_slice(),
+        in interface_mif.as_slice(),
+        in registry.settings.issuer.as_slice(),
+        in placeholder.as_slice(),
+        position,
+    );
+    let draft = read_back(in unsigned.as_slice());
+    let message = countersig_message(in draft);
+    let mut signature = copy_of(in COUNTERSIG_PREFIX.as_bytes());
+    let made = signature_hex(in registry.seeds.countersig.as_slice(), in message.as_slice());
+    signature.extend(in made.as_slice());
+    let line = record_line(
+        in manifest,
+        in source.as_slice(),
+        in interface_id.as_slice(),
+        in interface_mif.as_slice(),
+        in registry.settings.issuer.as_slice(),
+        in signature.as_slice(),
+        position,
+    );
+    let record = read_back(in line.as_slice());
+
+    let logged = handle Fail[TlogError] in {
+        let _ = append(inout registry.log, in record.leaf.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    ensure logged else PublishError::LogAppendRefused;
+
+    let source_digest = source.as_slice()[source.len() -% DIGEST_DIGITS..source.len()];
+    let source_path = blob_path(in SOURCE_TREE, in source_digest);
+    write(inout registry.files, in source_path.as_slice(), in archive);
+    let interface_path = blob_path(in INTERFACE_TREE, in interface_digest.as_slice());
+    write(inout registry.files, in interface_path.as_slice(), in interface);
+
+    let mut index = copy_of(in INDEX_DIRECTORY.as_bytes());
+    index.extend(in manifest.name.as_slice());
+    put(inout index, in INDEX_FILE);
+    let mut lines = file(in registry, in index.as_slice());
+    lines.extend(in line.as_slice());
+    put(inout lines, "\n");
+
+    registry.releases.push(
+        Held {
+            name: copy_of(in manifest.name.as_slice()),
+            version: copy_of(in manifest.version.as_slice()),
+            source_id: copy_of(in source.as_slice()),
+            interface_id: copy_of(in interface_id.as_slice()),
+            interface: copy_of(in interface),
+        },
+    );
+    write_log(inout registry.files, in registry.log, in registry.seeds, in registry.settings, time);
+    write_metadata(
+        inout registry.files,
+        in registry.seeds,
+        in registry.settings,
+        in registry.releases.as_slice(),
+    );
+    // The index comes last: what it names is in place.
+    write(inout registry.files, in index.as_slice(), in lines.as_slice());
+}

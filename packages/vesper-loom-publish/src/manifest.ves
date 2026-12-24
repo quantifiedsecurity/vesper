@@ -1,0 +1,256 @@
+// What the registry reads from the `Loom.toml` inside an uploaded archive.
+// Nothing about a release is taken from the publisher's word for it.
+use self::PublishError;
+use @vesper-std/sugar::ensure;
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-vpkg::{
+    Files,
+    MANIFEST_NAME,
+    data_end,
+    data_start,
+    file_count,
+    path_end,
+    path_start,
+};
+use @vesper/manifest-core::parse_manifest;
+use self::json::{copy_of, empty, key, put, quoted};
+
+const MAX_JSON_DEPTH: u64 = 8;
+const MAX_JSON_NODES: u64 = 8192;
+const MAX_JSON_STRING: u64 = 4096;
+
+const KEY_PACKAGE: Str = "package";
+const KEY_DEPENDENCIES: Str = "dependencies";
+const KEY_FEATURES: Str = "features";
+const KEY_NAME: Str = "name";
+const KEY_VERSION: Str = "version";
+const KEY_EDITION: Str = "edition";
+const KEY_CEILING: Str = "capability_ceiling";
+const KEY_FORBID_FFI: Str = "forbid_unsafe_ffi";
+const KEY_EFFECTS: Str = "effects";
+const KEY_OPTIONAL: Str = "optional";
+
+// A release as its manifest states it. `capability_ceiling`, `deps` and
+// `features` are the record's JSON for them.
+pub struct Manifest {
+    pub name: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub edition: ChunkSeq[u8],
+    pub capability_ceiling: ChunkSeq[u8],
+    pub forbid_unsafe_ffi: bool,
+    pub deps: ChunkSeq[u8],
+    pub features: ChunkSeq[u8],
+}
+
+fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+fn text_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
+    let n = node(in doc, i);
+    copy_of(in doc.st[n.a..n.b])
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The value of member `name` of the object `object`, or `SEED_NONE` when the
+// object has none or its value is null.
+fn member(in doc: SeedDoc, object: u64, in name: Str) -> u64 {
+    if object == SEED_NONE {
+        return SEED_NONE;
+    }
+    let mut at = node(in doc, object).first;
+    while at != SEED_NONE {
+        let value = node(in doc, at).next;
+        let spelled = text_of(in doc, at);
+        if same(in spelled.as_slice(), in name.as_bytes()) {
+            if node(in doc, value).kind == SKind::Null {
+                return SEED_NONE;
+            }
+            return value;
+        }
+        at = node(in doc, value).next;
+    }
+    SEED_NONE
+}
+
+fn string_member(in doc: SeedDoc, object: u64, in name: Str) -> ChunkSeq[u8]
+    eff [Fail[PublishError]] {
+    let at = member(in doc, object, in name);
+    if at == SEED_NONE || node(in doc, at).kind != SKind::Text {
+        Fail::raise(PublishError::UploadNotPackage);
+    }
+    text_of(in doc, at)
+}
+
+// The array of strings at `array`, or `[]` when there is none.
+fn strings(in doc: SeedDoc, array: u64, inout r#out: ChunkSeq[u8]) {
+    put(inout r#out, "[");
+    if array != SEED_NONE {
+        let mut item = node(in doc, array).first;
+        let mut first = true;
+        while item != SEED_NONE {
+            if !first {
+                put(inout r#out, ",");
+            }
+            first = false;
+            let text = text_of(in doc, item);
+            quoted(inout r#out, in text.as_slice());
+            item = node(in doc, item).next;
+        }
+    }
+    put(inout r#out, "]");
+}
+
+fn is_true(in doc: SeedDoc, at: u64) -> bool {
+    at != SEED_NONE && node(in doc, at).kind == SKind::True
+}
+
+// The record's dependency list. A dependency the manifest names only by path
+// has no version a consumer could solve for.
+fn dependencies(in doc: SeedDoc, table: u64) -> ChunkSeq[u8] eff [Fail[PublishError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "[");
+    if table != SEED_NONE {
+        let mut at = node(in doc, table).first;
+        let mut first = true;
+        while at != SEED_NONE {
+            let value = node(in doc, at).next;
+            let version = member(in doc, value, in KEY_VERSION);
+            if version == SEED_NONE {
+                Fail::raise(PublishError::UnversionedDependency);
+            }
+            if !first {
+                put(inout r#out, ",");
+            }
+            first = false;
+            put(inout r#out, "{");
+            key(inout r#out, "effects");
+            strings(in doc, member(in doc, value, in KEY_EFFECTS), inout r#out);
+            put(inout r#out, ",");
+            key(inout r#out, "features");
+            strings(in doc, member(in doc, value, in KEY_FEATURES), inout r#out);
+            put(inout r#out, ",");
+            key(inout r#out, "name");
+            let name = text_of(in doc, at);
+            quoted(inout r#out, in name.as_slice());
+            put(inout r#out, ",");
+            key(inout r#out, "optional");
+            if is_true(in doc, member(in doc, value, in KEY_OPTIONAL)) {
+                put(inout r#out, "true");
+            } else {
+                put(inout r#out, "false");
+            }
+            put(inout r#out, ",");
+            key(inout r#out, "req");
+            let requirement = text_of(in doc, version);
+            quoted(inout r#out, in requirement.as_slice());
+            put(inout r#out, "}");
+            at = node(in doc, value).next;
+        }
+    }
+    put(inout r#out, "]");
+    r#out
+}
+
+// One member of a feature's table, when the manifest states it.
+fn feature_member(
+    in doc: SeedDoc,
+    feature: u64,
+    in name: Str,
+    inout r#out: ChunkSeq[u8],
+    inout first: bool,
+) {
+    let array = member(in doc, feature, in name);
+    if array == SEED_NONE {
+        return;
+    }
+    if !first {
+        put(inout r#out, ",");
+    }
+    first = false;
+    key(inout r#out, in name);
+    strings(in doc, array, inout r#out);
+}
+
+fn feature_table(in doc: SeedDoc, table: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{");
+    if table != SEED_NONE {
+        let mut at = node(in doc, table).first;
+        let mut first = true;
+        while at != SEED_NONE {
+            let value = node(in doc, at).next;
+            if !first {
+                put(inout r#out, ",");
+            }
+            first = false;
+            let name = text_of(in doc, at);
+            quoted(inout r#out, in name.as_slice());
+            put(inout r#out, ":{");
+            let mut empty = true;
+            feature_member(in doc, value, in "deps", inout r#out, inout empty);
+            feature_member(in doc, value, in "enables_effects", inout r#out, inout empty);
+            feature_member(in doc, value, in "features", inout r#out, inout empty);
+            feature_member(in doc, value, in "sys_deps", inout r#out, inout empty);
+            put(inout r#out, "}");
+            at = node(in doc, value).next;
+        }
+    }
+    put(inout r#out, "}");
+    r#out
+}
+
+// The text of the archive's `Loom.toml`.
+fn manifest_source(in files: Files) -> ChunkSeq[u8] eff [Fail[PublishError]] {
+    for i in 0..file_count(in files) {
+        let path = files.paths[path_start(in files, i)..path_end(in files, i)];
+        if same(in path, in MANIFEST_NAME.as_bytes()) {
+            return copy_of(in files.data[data_start(in files, i)..data_end(in files, i)]);
+        }
+    }
+    Fail::raise(PublishError::UploadNotPackage)
+}
+
+pub fn read_manifest(in files: Files) -> Manifest eff [Fail[PublishError]] {
+    let source = manifest_source(in files);
+    let mut json = ChunkSeq::new[u8]();
+    let mut errors = empty();
+    ensure parse_manifest(
+        in source.as_slice(),
+        inout json,
+        inout errors,
+    ) else PublishError::UploadNotPackage;
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in json.as_slice(), limits);
+    ensure doc.ok else PublishError::UploadNotPackage;
+    let package = member(in doc, 0, in KEY_PACKAGE);
+    let mut ceiling = ChunkSeq::new[u8]();
+    strings(in doc, member(in doc, package, in KEY_CEILING), inout ceiling);
+    Manifest {
+        name: string_member(in doc, package, in KEY_NAME),
+        version: string_member(in doc, package, in KEY_VERSION),
+        edition: string_member(in doc, package, in KEY_EDITION),
+        capability_ceiling: ceiling,
+        forbid_unsafe_ffi: is_true(in doc, member(in doc, package, in KEY_FORBID_FFI)),
+        deps: dependencies(in doc, member(in doc, 0, in KEY_DEPENDENCIES)),
+        features: feature_table(in doc, member(in doc, 0, in KEY_FEATURES)),
+    }
+}

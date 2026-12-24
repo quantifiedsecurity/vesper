@@ -41,7 +41,7 @@ when their variables name a test binary built with `--features vesper-port-diver
 
 ```sh
 cd tools/warp-oracles
-cargo +1.100.0 test --locked
+cargo +1.101.0 test --locked
 ```
 
 The build scripts compile the Vesper packages, so `VESPER_PORT_COMPILER` must name a `vesper` binary

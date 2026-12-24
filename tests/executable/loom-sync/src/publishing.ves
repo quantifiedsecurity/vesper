@@ -1,0 +1,388 @@
+// The registry's write side against its client: releases published with test
+// keys are served over loopback, and the client accepts the signed metadata,
+// the countersigned records, the log and the source archives.
+use @vesper-std/fs::read_path;
+use @vesper/loom-publish::{
+    PublishError,
+    Seeds,
+    Settings,
+    TestRegistry,
+    create,
+    publish,
+    root_digest,
+};
+use @vesper/loom-sync::{Archive, SyncRequest, fetch_sources, sync};
+use @vesper/loom-vpkg::{VpkgError, encode, new_files, push_file, source_id};
+
+use self::check::{Report, check};
+use self::files::{bytes_of, numbered, path_of};
+use self::serve::{Listener, push_decimal, start_registry_server, stop_server};
+
+const SEED_BYTES: u64 = 32;
+const TOP_SEED: u8 = 1;
+const ROLE_SEED: u8 = 2;
+const COUNTERSIG_SEED: u8 = 3;
+const LOG_SEED: u8 = 4;
+const WITNESS_SEED: u8 = 5;
+// When the test's checkpoints are cosigned, in seconds since 1970.
+const COSIGNED_AT: u64 = 1700000000;
+// Patch releases enough to fill the log's first tile and start a second level.
+const PATCHES: u64 = 256;
+// The state directory and the store these cases use.
+const STATE: u64 = 40;
+const STORE: u64 = 41;
+const WORK: u64 = 42;
+
+const STR_PACKAGE: Str = "@acme/str";
+const FMT_PACKAGE: Str = "@acme/fmt";
+const STR_SOURCE: Str = "// Doubles a count.\npub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
+const STR_SOURCE_MORE: Str = "// Doubles a count.\npub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\n// Triples a count.\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
+const STR_SOURCE_LESS: Str = "// Triples a count.\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
+const FMT_SOURCE_TEXT: Str = "use @acme/str::twice;\n\n// Four times a count.\npub fn fourfold(n: u64) -> u64 {\n    twice(twice(n))\n}\n";
+const NO_DEPENDENCIES: Str = "";
+const FMT_DEPENDENCIES: Str = "\n[dependencies]\n\"@acme/str\" = { version = \"^1\" }\n";
+const WANTED: Str = "\"@acme/fmt\" = { version = \"^1\" }\n";
+
+fn seed(fill: u8) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.resize(SEED_BYTES, fill);
+    r#out
+}
+
+fn test_seeds() -> Seeds {
+    Seeds {
+        top: seed(TOP_SEED),
+        role: seed(ROLE_SEED),
+        countersig: seed(COUNTERSIG_SEED),
+        log: seed(LOG_SEED),
+        witness: seed(WITNESS_SEED),
+    }
+}
+
+fn test_settings() -> Settings {
+    Settings {
+        log_origin: bytes_of(in "registry.test/log"),
+        witness_name: bytes_of(in "witness.test/a"),
+        operator_group: bytes_of(in "op-a"),
+        expires: bytes_of(in "2999-01-01T00:00:00Z"),
+        issuer: bytes_of(in "https://ci.test"),
+    }
+}
+
+// The `.vpkg` of the package `name` at `version`; empty when it cannot be
+// packed, which the publication then refuses.
+fn package(
+    in name: Str,
+    in version: Slice[u8],
+    in dependencies: Str,
+    in source: Str,
+) -> ChunkSeq[u8] {
+    let mut manifest = bytes_of(in "[package]\nname = \"");
+    manifest.extend(in name.as_bytes());
+    manifest.extend(in "\"\nversion = \"".as_bytes());
+    manifest.extend(in version);
+    manifest.extend(
+        in "\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = []\n".as_bytes(),
+    );
+    manifest.extend(in dependencies.as_bytes());
+    let mut files = new_files();
+    push_file(inout files, in "Loom.toml".as_bytes(), in manifest.as_slice());
+    push_file(inout files, in "src/lib.ves".as_bytes(), in source.as_bytes());
+    let mut archive = ChunkSeq::new[u8]();
+    handle Fail[VpkgError] in {
+        archive = encode(in files);
+    } with {
+        return _ => {},
+        raise(_, _) => {},
+    };
+    archive
+}
+
+// What a publication answered: nothing, or why it was refused.
+fn publication(
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in interface: Slice[u8],
+) -> Option[PublishError] eff [Ffi[Crypto], Ffi[Blake3]] {
+    handle Fail[PublishError] in {
+        publish(inout registry, in archive, in interface, COSIGNED_AT);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(refusal, _) => Option::Some(refusal),
+    }
+}
+
+fn published(
+    inout report: Report,
+    in what: Str,
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in interface: Str,
+) eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+    let answer = publication(inout registry, in archive, in interface.as_bytes());
+    check(inout report, answer == Option::None, in what, in "refused".as_bytes());
+}
+
+fn rejected(
+    inout report: Report,
+    in what: Str,
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in interface: Str,
+    why: PublishError,
+) eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+    let answer = publication(inout registry, in archive, in interface.as_bytes());
+    let held = answer == Option::Some(why);
+    check(inout report, held, in what, in "accepted or refused for another reason".as_bytes());
+}
+
+fn occurs(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for start in 0..(text.len() -% part.len() +% 1) {
+        let mut held = true;
+        for i in 0..part.len() {
+            if text.try_get(start +% i) != part.try_get(i) {
+                held = false;
+                break;
+            }
+        }
+        if held {
+            return true;
+        }
+    }
+    false
+}
+
+// A manifest that takes @acme/fmt from the registry at `port`, pinned to
+// `pin`.
+fn consumer(port: u64, in pin: Slice[u8]) -> ChunkSeq[u8] {
+    let mut url = bytes_of(in "http://127.0.0.1:");
+    push_decimal(inout url, port);
+    let mut text = bytes_of(
+        in "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = []\n\n[registries.default]\nindex_url = \"",
+    );
+    text.extend(in url.as_slice());
+    text.extend(in "\"\ncas_url = \"".as_bytes());
+    text.extend(in url.as_slice());
+    text.extend(in "\"\ntlog_url = \"".as_bytes());
+    text.extend(in url.as_slice());
+    text.extend(in "\"\ntuf_root_sha256 = \"".as_bytes());
+    text.extend(in pin);
+    text.extend(in "\"\n\n[dependencies]\n".as_bytes());
+    text.extend(in WANTED.as_bytes());
+    text
+}
+
+// A client's answer about `registry`: the catalog, or the refusal. With
+// `archive`, also downloads the source archive `id` from the registry's CAS.
+fn consume(
+    in registry: TestRegistry,
+    listener: Listener,
+    in root: Slice[u8],
+    in id: Slice[u8],
+    archive: bool,
+    inout text: ChunkSeq[u8],
+) -> bool
+    eff [
+        Ffi[StdFs],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[HostTest]
+    ] {
+    let pin = root_digest(in registry);
+    let pid = start_registry_server(listener, in registry);
+    let lock = ChunkSeq::new[u8]();
+    let request = SyncRequest {
+        directory: path_of(in root, in "app"),
+        manifest: consumer(listener.port, in pin.as_slice()),
+        lock,
+        home: numbered(in root, in "state", STATE),
+    };
+    let ok = match sync(in request) {
+        Result::Ok(synced) => {
+            text.extend(in synced.catalog.as_slice());
+            if archive {
+                let mut url = bytes_of(in "http://127.0.0.1:");
+                push_decimal(inout url, listener.port);
+                let mut wanted = ChunkSeq::new[Archive]();
+                let mut subject = bytes_of(in STR_PACKAGE);
+                let mut source = ChunkSeq::new[u8]();
+                source.extend(in id);
+                wanted.push(Archive { subject, cas_url: url, source_id: source });
+                let into = numbered(in root, in "store", STORE);
+                let workspace = numbered(in root, in "work", WORK);
+                match fetch_sources(
+                    in wanted.as_slice(),
+                    in synced.roots,
+                    in into.as_slice(),
+                    in workspace.as_slice(),
+                ) {
+                    Result::Ok(added) => added.len() == 1,
+                    Result::Err(message) => {
+                        text.extend(in message.as_slice());
+                        false
+                    },
+                }
+            } else {
+                true
+            }
+        },
+        Result::Err(message) => {
+            text.extend(in message.as_slice());
+            false
+        },
+    };
+    stop_server(pid);
+    ok
+}
+
+// `1.1.<patch>`.
+fn patch_version(patch: u64) -> ChunkSeq[u8] {
+    let mut version = bytes_of(in "1.1.");
+    push_decimal(inout version, patch);
+    version
+}
+
+pub fn publishing_cases(inout report: Report, listener: Listener, in root: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[HostTest]
+    ] {
+    let made = handle Fail[PublishError] in {
+        Option::Some(create(test_seeds(), test_settings(), COSIGNED_AT))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(held) = made else {
+        check(inout report, false, in "a new registry", in "it was not made".as_bytes());
+        return;
+    };
+    let mut registry = held;
+    let first = bytes_of(in "1.0.0");
+    let minor = bytes_of(in "1.1.0");
+    let lower = bytes_of(in "1.0.1");
+    let base = package(in STR_PACKAGE, in first.as_slice(), in NO_DEPENDENCIES, in STR_SOURCE);
+    let grown = package(
+        in STR_PACKAGE,
+        in minor.as_slice(),
+        in NO_DEPENDENCIES,
+        in STR_SOURCE_MORE,
+    );
+    let user = package(
+        in FMT_PACKAGE,
+        in first.as_slice(),
+        in FMT_DEPENDENCIES,
+        in FMT_SOURCE_TEXT,
+    );
+    published(
+        inout report,
+        in "a first release",
+        inout registry,
+        in base.as_slice(),
+        in include_str("data/publish-str-1.0.0.vhir"),
+    );
+    published(
+        inout report,
+        in "a dependent release",
+        inout registry,
+        in user.as_slice(),
+        in include_str("data/publish-fmt-1.0.0.vhir"),
+    );
+    rejected(
+        inout report,
+        in "a version published twice",
+        inout registry,
+        in base.as_slice(),
+        in include_str("data/publish-str-1.0.0.vhir"),
+        PublishError::AlreadyPublished,
+    );
+    let added = package(
+        in STR_PACKAGE,
+        in lower.as_slice(),
+        in NO_DEPENDENCIES,
+        in STR_SOURCE_MORE,
+    );
+    rejected(
+        inout report,
+        in "an addition as a patch release",
+        inout registry,
+        in added.as_slice(),
+        in include_str("data/publish-str-1.1.0.vhir"),
+        PublishError::VersionTooLow,
+    );
+    rejected(
+        inout report,
+        in "an upload that is not an archive",
+        inout registry,
+        in "not an archive".as_bytes(),
+        in include_str("data/publish-str-1.0.0.vhir"),
+        PublishError::UploadNotArchive,
+    );
+
+    // A client that has seen the registry accepts what it publishes later.
+    let none = ChunkSeq::new[u8]();
+    let mut before = ChunkSeq::new[u8]();
+    let early = consume(in registry, listener, in root, in none.as_slice(), false, inout before);
+    check(inout report, early, in "the first releases are accepted", in before.as_slice());
+
+    published(
+        inout report,
+        in "a minor release",
+        inout registry,
+        in grown.as_slice(),
+        in include_str("data/publish-str-1.1.0.vhir"),
+    );
+    let removal = bytes_of(in "1.2.0");
+    let shrunk = package(
+        in STR_PACKAGE,
+        in removal.as_slice(),
+        in NO_DEPENDENCIES,
+        in STR_SOURCE_LESS,
+    );
+    rejected(
+        inout report,
+        in "a removal as a minor release",
+        inout registry,
+        in shrunk.as_slice(),
+        in include_str("data/publish-str-1.1.1.vhir"),
+        PublishError::VersionTooLow,
+    );
+    for patch in 1..(PATCHES +% 1) {
+        let version = patch_version(patch);
+        let release = package(
+            in STR_PACKAGE,
+            in version.as_slice(),
+            in NO_DEPENDENCIES,
+            in STR_SOURCE_MORE,
+        );
+        let answer = publication(
+            inout registry,
+            in release.as_slice(),
+            in include_str("data/publish-str-1.1.0.vhir").as_bytes(),
+        );
+        if answer != Option::None {
+            check(inout report, false, in "a patch release", in version.as_slice());
+            break;
+        }
+    }
+    let id = source_id(in grown.as_slice());
+    let mut after = ChunkSeq::new[u8]();
+    let late = consume(in registry, listener, in root, in id.as_slice(), true, inout after);
+    check(inout report, late, in "the later releases are accepted", in after.as_slice());
+    let listed = occurs(in after.as_slice(), in "\"version\":\"1.1.256\"".as_bytes())
+        && occurs(in after.as_slice(), in id.as_slice());
+    check(inout report, listed, in "the catalog names the releases", in after.as_slice());
+}

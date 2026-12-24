@@ -19,6 +19,10 @@
 //! A completion for a task that is not waiting for it is a fault. A faulted
 //! task of a runtime's scope is retained, not destroyed, and
 //! [`runtime_take_retained`] gives it back.
+//!
+//! Each answer names the handler the runtime saw the fiber park on. A fiber
+//! whose park has moved to another handler since rejects the answer, which
+//! faults its task. A cancellation names no handler.
 
 use @vesper/fiber-abi::{
     Fibers,
@@ -31,6 +35,7 @@ use @vesper/fiber-abi::{
     WORD_ARG0,
     WORD_ARG1,
     WORD_DATA_LEN,
+    WORD_EVIDENCE_DEPTH,
     WORD_EXIT_STATUS,
     WORD_FIBER_ID,
     WORD_OP,
@@ -230,6 +235,9 @@ copy struct Task {
     stream: bool,
     typed_failures: bool,
     cancel: u64,
+    /// The depth of the handler the fiber was last seen parked on, which the
+    /// answer to that park names.
+    park_depth: u64,
     /// Belongs to the runtime's scope: counted live, recorded at its exit and
     /// reported when discarded.
     bound: bool,
@@ -320,6 +328,7 @@ fn task_at(in rt: NativeRuntime, task: u64) -> Task {
             stream: false,
             typed_failures: false,
             cancel: CANCEL_NONE,
+            park_depth: NONE,
             bound: false,
             leased: false,
         },
@@ -365,6 +374,7 @@ fn add_task(
         stream,
         typed_failures,
         cancel: CANCEL_NONE,
+        park_depth: NONE,
         bound,
         leased,
     });
@@ -599,7 +609,9 @@ fn step[D: Driver](inout rt: NativeRuntime, inout driver: D, task: u64, sink kin
         let op = fiber_word(in rt.fibers, fiber, WORD_OP);
         let want = fiber_word(in rt.fibers, fiber, WORD_ARG0);
         let dest = fiber_word(in rt.fibers, fiber, WORD_ARG1);
-        let owner = task_at(in rt, task);
+        let mut owner = task_at(in rt, task);
+        owner.park_depth = fiber_word(in rt.fibers, fiber, WORD_EVIDENCE_DEPTH);
+        set_task(inout rt, task, owner);
         let mut errno = ENOSYS;
         if op == OP_YIELD {
             rt.ready.push(Event {
@@ -643,7 +655,7 @@ fn step[D: Driver](inout rt: NativeRuntime, inout driver: D, task: u64, sink kin
                 }
             }
         }
-        kind = fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, errno, NONE);
+        kind = fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, errno, owner.park_depth);
     }
 }
 
@@ -653,7 +665,8 @@ fn deliver_read(inout rt: NativeRuntime, task: u64, event: Event) -> u64
     let mut owner = task_at(in rt, task);
     let fiber = owner.fiber;
     if event.errno != 0 {
-        return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, widen_u64(event.errno), NONE);
+        let code = widen_u64(event.errno);
+        return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, code, owner.park_depth);
     }
     let count = event.len;
     let stored = rt.inbox.len();
@@ -678,13 +691,13 @@ fn deliver_read(inout rt: NativeRuntime, task: u64, event: Event) -> u64
         }
     }
     if errno != 0 {
-        return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, errno, NONE);
+        return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, errno, owner.park_depth);
     }
     if !owner.stream {
         owner.read_offset = owner.read_offset +% count;
         set_task(inout rt, task, owner);
     }
-    fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, count, NONE)
+    fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, count, owner.park_depth)
 }
 
 // lean/FiberLease.lean reads `takes_cancel`, `resume_point`, the record and
@@ -750,7 +763,7 @@ fn resume_task[D: Driver](inout rt: NativeRuntime, inout driver: D, event: Event
     } else if created {
         fiber_begin(inout rt.fibers, fiber)
     } else if event.kind == EVENT_YIELD {
-        fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, 0, NONE)
+        fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, 0, owner.park_depth)
     } else {
         deliver_read(inout rt, task, event)
     };

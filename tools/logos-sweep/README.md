@@ -11,7 +11,7 @@ proof script), so that no audited model rests on Lean's own kernel alone.
 # after aspect ci prepare-logos42 -- ROOT
 VESPER_LEAN="$(elan which lean)" aspect ci logos-sweep -- ROOT report.json
 # or directly
-cargo +1.100.0 build --locked -p vesper-oracles --bin logos42
+cargo +1.101.0 build --locked -p vesper-oracles --bin logos42
 aspect maintenance logos-sweep sweep -- --root ROOT --driver target/debug/logos42 \
   --vesper bazel-bin/shipped/vesper --lean "$(elan which lean)" --report report.json
 ```

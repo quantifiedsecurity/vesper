@@ -8,6 +8,7 @@ use self::types::{EffNode, TyKind, Types, types_new};
 use self::util::{copy_seq, inc32, le_word_at, n32, return_vector, take_vector, u32_at};
 use self::world::{
     Adt,
+    CARRIER_WORDS,
     EffectRow,
     Field,
     Generic,
@@ -29,10 +30,12 @@ const SLOTS_PER_NAME: u64 = 4;
 const WORD_BYTES: u64 = 8;
 // The type word of an integer literal past 64 bits: sign, low and high magnitude words.
 const WIDE_LITERAL_KIND: u64 = 6;
-// The bits of a world section's first word: `box_active`, and whether each
-// variant and carrier type carries a packed sentinel.
+// The bits of a world section's first word: `box_active`, whether each
+// variant and carrier type carries a packed sentinel, and whether each carrier
+// type carries its words.
 const WORLD_BOX_ACTIVE: u64 = 1;
 const WORLD_SENTINELS: u64 = 2;
+const WORLD_PAIR_CARRIERS: u64 = 4;
 
 pub struct Reader {
     pos: u64,
@@ -253,6 +256,7 @@ fn read_world(
     let flags = next_word(inout pos, in bytes);
     world.box_active = (flags & WORLD_BOX_ACTIVE) != 0;
     let sentinels = (flags & WORLD_SENTINELS) != 0;
+    let pairs = (flags & WORLD_PAIR_CARRIERS) != 0;
     let count = next_word(inout pos, in bytes);
     for i in 0..count {
         let name = sym(in nmap, next_word(inout pos, in bytes));
@@ -300,6 +304,9 @@ fn read_world(
                 if packed {
                     world.sentinels.push(SentinelRow { variant: n32(world.variants.len()), value });
                 }
+            }
+            if pairs && next_word(inout pos, in bytes) > CARRIER_WORDS {
+                world.pair_carriers.push(n32(world.variants.len()));
             }
             world.variants.push(Variant { name, fa: n32(world.fields.len()), fc: 0, named: true });
         }
@@ -573,7 +580,10 @@ pub fn put_world_declarations(in world: World, inout o: ChunkSeq[u64]) {
         0
     };
     let sentinel_flag: u64 = if sentinels { WORLD_SENTINELS } else { 0 };
-    o.push(box_flag | sentinel_flag);
+    // Likewise a carrier's words, only when some carrier is two words.
+    let pairs = !world.pair_carriers.is_empty();
+    let pair_flag: u64 = if pairs { WORLD_PAIR_CARRIERS } else { 0 };
+    o.push(box_flag | sentinel_flag | pair_flag);
     o.push(world.adts.len());
     for i in 0..world.adts.len() {
         let adt = match world.adts.try_get(i) {
@@ -601,6 +611,9 @@ pub fn put_world_declarations(in world: World, inout o: ChunkSeq[u64]) {
             let row = world.sentinel(widen_u64(adt.va));
             o.push(if row != Option::None { 1 } else { 0 });
             o.push(row.unwrap_or(0));
+        }
+        if pairs && adt.is_carrier() {
+            o.push(world.carrier_words(adt));
         }
         for j in 0..widen_u64(adt.vn) {
             let v = match world.variants.try_get(widen_u64(adt.va) +% j) {

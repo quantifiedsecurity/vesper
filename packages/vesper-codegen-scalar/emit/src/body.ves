@@ -522,6 +522,11 @@ const FNV_PRIME: u64 = 1099511628211;
 // writes (§4.2): its record keeps the caller's own variable rather than a copy
 // (@vesper/codegen-scalar `CAPTURE_LENT`).
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// Where a lent parameter name of a closure call keeps the caller's local, and
+// the bits below it that hold the name (@vesper/codegen-scalar
+// `LENT_LOCAL_SHIFT`).
+const LENT_LOCAL_SHIFT: u64 = 32;
+const LENT_NAME_MASK: u64 = 4294967295;
 // A lent capture's home in `closure_homes`: the closure record, the capture's
 // index and the variable of the address the caller's local is stored through
 // (or `invalid`).
@@ -4938,6 +4943,13 @@ impl Body {
             } else {
                 let ptr = self.zeroed(inout b, in m, scalar);
                 ins_store(inout b, PLAIN, raw, ptr, 0);
+                match access {
+                    MemoryAccess::MaPair => {
+                        let second = Value { id: at32(in work.args.as_slice(), 1) };
+                        ins_store(inout b, PLAIN, second, ptr, wrapping_i32(WORD_BYTES_64));
+                    },
+                    _ => (),
+                }
                 ptr
             }
         } else if validated {
@@ -11705,8 +11717,27 @@ impl Body {
             }
         }
         for k in 0..nargs {
-            let arg = self.value(at64(in ops.as_slice(), k));
-            self.bind_param(inout b, w.arg(names +% (captured +% k)), arg);
+            let name = w.arg(names +% (captured +% k));
+            if (name & CAPTURE_LENT) == 0 {
+                let arg = self.value(at64(in ops.as_slice(), k));
+                self.bind_param(inout b, name, arg);
+                continue;
+            }
+            // An `inout` parameter shares the caller's variable and its slot
+            // address, so a write reaches the caller at once.
+            let local = (name & ~CAPTURE_LENT) >> LENT_LOCAL_SHIFT;
+            if local >= self.locals.len() {
+                return Value { id: invalid() };
+            }
+            let (home, _) = self.narrow_home(local);
+            if home != invalid() {
+                return Value { id: invalid() };
+            }
+            let var = at32(in self.locals.as_slice(), local);
+            let address = at32(in self.addresses.as_slice(), local);
+            let slot = self.new_slot(var, 0, address, true);
+            self.snames.push(name & LENT_NAME_MASK);
+            self.sslots.push(slot);
         }
         let result = self.nested(inout b, inout m, inout w);
         swap(inout outer_names, inout self.snames);
