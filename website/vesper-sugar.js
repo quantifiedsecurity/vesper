@@ -1,3 +1,111 @@
+
+const NO_SPACE_BEFORE = new Set([',', ';', ')', ']', ':', '::', '.', '?']);
+const NO_SPACE_AFTER = new Set(['(', '[', '::', '.', '!']);
+
+export function formatSugarTokens(toks) {
+  let out = "";
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    const prev = toks[i - 1];
+    const val = t.kind === "str" ? JSON.stringify(t.value)
+      : t.kind === "bstr" ? "b" + JSON.stringify(t.value)
+      : t.kind === "char" ? "'" + String.fromCodePoint(t.value) + "'"
+      : t.value;
+    if (i > 0) {
+      const noGap = NO_SPACE_BEFORE.has(t.value) || NO_SPACE_AFTER.has(prev.value)
+        || (prev.kind === "ident" && (t.value === "(" || t.value === "["));
+      if (!noGap) out += " ";
+    }
+    out += val;
+  }
+  return out.trim();
+}
+
+function formatExpandedProgram(tokens, sites) {
+  const lines = [];
+  let cur = "";
+  let indent = 0;
+  let lineNo = 1;
+  const siteLines = new Map();
+
+  const flush = () => {
+    lines.push(cur.trimEnd());
+    cur = "";
+    lineNo++;
+  };
+  const ensureIndent = () => {
+    if (!cur) cur = "    ".repeat(Math.max(0, indent));
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = tokens[i - 1];
+    const next = tokens[i + 1];
+    const val = t.kind === "str" ? JSON.stringify(t.value)
+      : t.kind === "bstr" ? "b" + JSON.stringify(t.value)
+      : t.kind === "char" ? "'" + String.fromCodePoint(t.value) + "'"
+      : t.value;
+
+    if (t.value === "}") {
+      if (cur.trim()) flush();
+      indent = Math.max(0, indent - 1);
+      ensureIndent();
+      t.expLine = lineNo;
+      cur += "}";
+      if (t.expansionId) {
+        const sl = siteLines.get(t.expansionId) || { min: lineNo, max: lineNo };
+        sl.min = Math.min(sl.min, lineNo); sl.max = Math.max(sl.max, lineNo);
+        siteLines.set(t.expansionId, sl);
+      }
+      const nextVal = next?.value;
+      if (nextVal && [";", ",", ")", "]", "else", "with"].includes(nextVal)) {
+        if (nextVal === "else" || nextVal === "with") cur += " ";
+      } else if (i < tokens.length - 1) {
+        flush();
+      }
+      continue;
+    }
+
+    ensureIndent();
+    if (cur.trim()) {
+      const noGap = NO_SPACE_BEFORE.has(t.value) || NO_SPACE_AFTER.has(prev?.value)
+        || (prev?.kind === "ident" && (t.value === "(" || t.value === "["));
+      if (!noGap && !cur.endsWith(" ")) cur += " ";
+    }
+
+    t.expLine = lineNo;
+    if (t.expansionId) {
+      const sl = siteLines.get(t.expansionId) || { min: lineNo, max: lineNo };
+      sl.min = Math.min(sl.min, lineNo); sl.max = Math.max(sl.max, lineNo);
+      siteLines.set(t.expansionId, sl);
+    }
+
+    cur += val;
+
+    if (t.value === "{") {
+      if (next?.value === "}") {
+        // empty block {}
+      } else {
+        indent++;
+        flush();
+      }
+    } else if (t.value === ";") {
+      if (i < tokens.length - 1 && next?.value !== "}") flush();
+    }
+  }
+  if (cur.trim()) lines.push(cur.trimEnd());
+
+  for (const s of sites) {
+    const sl = siteLines.get(s.id);
+    if (sl) {
+      s.expStartLine = sl.min;
+      s.expEndLine = sl.max;
+      s.expandedText = lines.slice(sl.min - 1, sl.max).join("\n");
+    }
+  }
+  return lines.join("\n");
+}
+
 // Hygienic token-tree `sugar` macro expander for Vesper debugger.
 // Preserves original source line numbers across macro expansions.
 
@@ -287,7 +395,7 @@ function renderTemplate(tplNodes, env, hygieneMap, line, repCursor = { idx: 0 })
       out.push({ ...n.tok, value: renamed || n.tok.value, line });
     } else if (n.type === 'var') {
       const val = env.vars.get(n.name);
-      if (val) out.push(...val);
+      if (val) out.push(...val.map(vt => ({ ...vt, __fromUserVar: vt.__fromUserVar ?? !vt.expansionId })));
     } else if (n.type === 'group') {
       out.push({ ...n.open, line });
       out.push(...renderTemplate(n.inner, env, hygieneMap, line, repCursor));
@@ -308,7 +416,7 @@ function renderTemplate(tplNodes, env, hygieneMap, line, repCursor = { idx: 0 })
   return out;
 }
 
-function instantiateRule(rule, env, line, gensym) {
+function instantiateRule(rule, env, line, gensym, sites = null, surfaceSlice = []) {
   const locals = collectTemplateLocalBindings(rule.tpl);
   const hygieneMap = new Map();
   const id = ++gensym.count;
@@ -321,25 +429,60 @@ function instantiateRule(rule, env, line, gensym) {
     for (const [vName, frag] of env.frags) {
       if (frag === 'expr') {
         const tmp = `__arg_${vName}_${id}`;
-        eagerHoists.push({ tmp, exprTokens: env.vars.get(vName) });
+        eagerHoists.push({ varName: vName, tmp, exprTokens: env.vars.get(vName) });
         substVars.set(vName, [{ kind: 'ident', value: tmp, line }]);
       }
     }
   }
-  const body = renderTemplate(rule.tpl, { ...env, vars: substVars }, hygieneMap, line);
+  let siteId = null;
+  if (sites) {
+    siteId = sites.length + 1;
+    sites.push({
+      id: siteId,
+      sugarName: rule.name,
+      kind: rule.kind,
+      infixOp: rule.infixOp || null,
+      ruleLine: rule.line,
+      callLine: line,
+      surfaceText: formatSugarTokens(surfaceSlice),
+      captures: [...env.vars.entries()].map(([name, toks]) => ({
+        name: "$" + name,
+        frag: env.frags.get(name) || "expr",
+        code: formatSugarTokens(toks),
+      })),
+      repCount: (env.reps || []).reduce((acc, r) => acc + r.length, 0),
+      hygiene: [
+        ...[...hygieneMap.entries()].map(([orig, renamed]) => ({ kind: "local", orig, renamed })),
+        ...eagerHoists.map(h => ({ kind: "arg_hoist", orig: "$" + h.varName, renamed: h.tmp, code: formatSugarTokens(h.exprTokens) })),
+      ],
+      expandedText: "",
+      expStartLine: 0,
+      expEndLine: 0,
+    });
+  }
+  const stamp = tok => {
+    if (tok.__fromUserVar) {
+      const copy = { ...tok };
+      delete copy.__fromUserVar;
+      return copy;
+    }
+    if (tok.expansionId || !siteId) return tok;
+    return { ...tok, expansionId: siteId, sugarName: rule.name, sugarCallLine: line };
+  };
+  const body = renderTemplate(rule.tpl, { ...env, vars: substVars }, hygieneMap, line).map(stamp);
   if (!eagerHoists.length) return body;
 
-  const wrapped = [{ kind: 'punct', value: '{', line }];
+  const wrapped = [stamp({ kind: "punct", value: "{", line })];
   for (const h of eagerHoists) {
     wrapped.push(
-      { kind: 'kw', value: 'let', line },
-      { kind: 'ident', value: h.tmp, line },
-      { kind: 'punct', value: '=', line },
-      ...h.exprTokens,
-      { kind: 'punct', value: ';', line },
+      stamp({ kind: "kw", value: "let", line }),
+      stamp({ kind: "ident", value: h.tmp, line }),
+      stamp({ kind: "punct", value: "=", line }),
+      ...h.exprTokens.map(et => ({ ...et })),
+      stamp({ kind: "punct", value: ";", line }),
     );
   }
-  wrapped.push(...body, { kind: 'punct', value: '}', line });
+  wrapped.push(...body, stamp({ kind: "punct", value: "}", line }));
   return wrapped;
 }
 
@@ -389,10 +532,12 @@ export function extractAndExpandSugar(rawTokens) {
     kept.push(rawTokens[i++]);
   }
 
-  if (!rules.length) return { tokens: kept, sugarDecls };
+  if (!rules.length) return { tokens: kept, sugarDecls, expandedSource: null, expansionSites: [] };
   const gensym = { count: 0 };
-  const expanded = expandTokenList(kept, rules, gensym, 0);
-  return { tokens: expanded, sugarDecls };
+  const expansionSites = [];
+  const expanded = expandTokenList(kept, rules, gensym, 0, expansionSites);
+  const expandedSource = formatExpandedProgram(expanded, expansionSites);
+  return { tokens: expanded, sugarDecls, expandedSource, expansionSites };
 }
 
 function findExprLeftStart(out) {
@@ -432,7 +577,7 @@ function findInfixRhsEnd(tokens, start, infixOp) {
   return i;
 }
 
-function expandTokenList(tokens, rules, gensym, depth) {
+function expandTokenList(tokens, rules, gensym, depth, sites = []) {
   if (depth > 16) return tokens;
   const out = [];
   let i = 0;
@@ -443,7 +588,7 @@ function expandTokenList(tokens, rules, gensym, depth) {
     // 1. Inside `{ ... }`, recursively expand block contents so `$..rest:stmts` sees block boundary
     if (isOpen(t)) {
       const closeIdx = skipBalanced(tokens, i) - 1;
-      const inner = expandTokenList(tokens.slice(i + 1, closeIdx), rules, gensym, depth + 1);
+      const inner = expandTokenList(tokens.slice(i + 1, closeIdx), rules, gensym, depth + 1, sites);
       out.push(t, ...inner, tokens[closeIdx]);
       i = closeIdx + 1;
       continue;
@@ -456,8 +601,8 @@ function expandTokenList(tokens, rules, gensym, depth) {
       for (const callRule of rules.filter(r => r.kind === 'call' && r.name === t.value)) {
         const env = matchNodes(callRule.pat, tokens, i, end);
         if (env) {
-          const inst = instantiateRule(callRule, env, t.line, gensym);
-          out.push(...expandTokenList(inst, rules, gensym, depth + 1));
+          const inst = instantiateRule(callRule, env, t.line, gensym, sites, tokens.slice(i, end));
+          out.push(...expandTokenList(inst, rules, gensym, depth + 1, sites));
           i = end;
           matchedCall = true;
           break;
@@ -473,8 +618,8 @@ function expandTokenList(tokens, rules, gensym, depth) {
       for (const tagRule of rules.filter(r => r.kind === 'tag' && r.name === t.value)) {
         const env = matchNodes(tagRule.pat, tokens, i, end);
         if (env) {
-          const inst = instantiateRule(tagRule, env, t.line, gensym);
-          out.push(...expandTokenList(inst, rules, gensym, depth + 1));
+          const inst = instantiateRule(tagRule, env, t.line, gensym, sites, tokens.slice(i, end));
+          out.push(...expandTokenList(inst, rules, gensym, depth + 1, sites));
           i = end;
           matchedTag = true;
           break;
@@ -511,8 +656,8 @@ function expandTokenList(tokens, rules, gensym, depth) {
       }
       const env = matchNodes(pr.pat, tokens, i, end);
       if (env) {
-        const inst = instantiateRule(pr, env, t.line, gensym);
-        out.push(...expandTokenList(inst, rules, gensym, depth + 1));
+        const inst = instantiateRule(pr, env, t.line, gensym, sites, tokens.slice(i, hasRest ? Math.min(end, i + 12) : end));
+        out.push(...expandTokenList(inst, rules, gensym, depth + 1, sites));
         i = end;
         matchedPrefix = true;
         break;
@@ -529,8 +674,8 @@ function expandTokenList(tokens, rules, gensym, depth) {
       const combined = [...lhsTokens, t, ...tokens.slice(i + 1, rhsEnd)];
       const env = matchNodes(infixRule.pat, combined, 0, combined.length);
       if (env) {
-        const inst = instantiateRule(infixRule, env, t.line, gensym);
-        out.push(...expandTokenList(inst, rules, gensym, depth + 1));
+        const inst = instantiateRule(infixRule, env, t.line, gensym, sites, combined);
+        out.push(...expandTokenList(inst, rules, gensym, depth + 1, sites));
         i = rhsEnd;
         continue;
       }

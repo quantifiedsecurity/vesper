@@ -9,6 +9,9 @@ import { createInterpreter, evaluate } from '../tour-wasm.js';
 import { createRunner, formatMode } from '../tour-client.js';
 import { bindFormatting, formattedOffset } from '../editor-format.js';
 import { traceProgram } from '../vesper-trace.js';
+import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
+import { computeStructLayout } from '../layout-explorer.js';
+import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
@@ -700,4 +703,73 @@ test('memory inspector tracks linear moves, disjoint projections, @fip reuse, la
   assert.equal(effTrace.output, '42');
   assert(effTrace.steps.some(st => st.handlers.some(h => h.hasState && h.opsHandled > 0)));
   assert.equal(traceProgram(findListing('effects.html', 'resumable_ask.ves')).output, '42');
+});
+
+test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory layouts, and projection rules', async () => {
+  for (const asset of ['compiler-explorer.js', 'layout-explorer.js', 'explorers-extra.js', 'explorers-ui.js']) {
+    await access(resolve(dist, asset));
+  }
+  const explorersPage = pages.get('explorers.html');
+  assert(explorersPage, 'Missing built dist/explorers.html');
+  for (const kind of ['macro', 'simd', 'arena', 'projection', 'effects']) {
+    assert(explorersPage.source.includes(`data-explorer="${kind}"`), `Missing ${kind} explorer host`);
+  }
+  assert(pages.get('index.html').source.includes('href="explorers.html"'), 'Missing topbar link to explorers.html');
+
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+
+  // 1. Macro expansion stepper & Stage-2 agreement
+  for (const preset of MACRO_PRESETS) {
+    const tr = traceProgram(preset.code);
+    assert(tr.ok && tr.mode === 'trace', `Macro preset ${preset.id} failed trace: ${tr.error}`);
+    assert(tr.expansionSites.length > 0 && tr.expandedSource.length > 0, `Missing expansion sites on ${preset.id}`);
+    assert(tr.steps.some(s => s.isMacroStep && s.expansionId > 0 && s.expLine > 0), `Expected macro steps on ${preset.id}`);
+    const stage2Run = await interpret({ source: preset.code, mode: 'run' });
+    assert(stage2Run.ok, `Stage-2 run failed on ${preset.id}: ${stage2Run.output}`);
+    assert.equal(tr.output, stage2Run.output, `Output mismatch on macro preset ${preset.id}`);
+    const stage2Expand = await interpret({ source: preset.code, mode: 'expand' });
+    assert(stage2Expand.ok && stage2Expand.output.length > 0, `Stage-2 expand failed on ${preset.id}`);
+  }
+  const hygTrace = traceProgram(MACRO_PRESETS[0].code);
+  assert.equal(hygTrace.output, '42');
+  assert(hygTrace.steps.some(st => st.frames.some(fr => fr.hygienicBindings?.some(hb => hb.name.startsWith('total (hyg#')))));
+  const cbvTrace = traceProgram(MACRO_PRESETS[1].code);
+  assert.equal(cbvTrace.output, '46');
+  assert(cbvTrace.steps.some(st => st.frames.some(fr => fr.hygienicBindings?.some(hb => hb.name.startsWith('$val (arg#')))));
+
+  // 2. SIMD compiler explorer & Codex zero-heap classifier
+  assert(hasSimdConstructs(SIMD_PRESET));
+  const lowered = lowerSimdToTargets(SIMD_PRESET);
+  assert(lowered.hasSimd && lowered.avx2.length >= 6 && lowered.avx2.length === lowered.neon.length && lowered.neon.length === lowered.wasm.length);
+  const sim128 = simulateSimdKernel({ profile: 'Baseline128', needle: 36, maskLo: 0, maskHi: 10, opMode: 'eq_count' });
+  assert.equal(sim128.width, 16);
+  assert.equal(sim128.bits, 128);
+  assert.equal(sim128.hitMask.filter(Boolean).length, 4);
+  const sim256 = simulateSimdKernel({ profile: 'Avx2', needle: 36, maskLo: 0, maskHi: 22, opMode: 'eq_count' });
+  assert.equal(sim256.width, 32);
+  assert.equal(sim256.bits, 256);
+  assert.equal(sim256.hitMask.filter(Boolean).length, 8);
+  const simdTrace = traceProgram(SIMD_PRESET);
+  const dispatchFn = simdTrace.declarations.functions.find(f => f.name === 'scan_dispatch');
+  const badges = classifyFunctionCapabilities(dispatchFn, SIMD_PRESET.split('\n'));
+  assert(badges.some(b => b.label === 'Zero-Alloc (eff [])'));
+
+  // 3. Static struct & wire byte-layout calculations + [T-CallProj] projection matrix
+  const aligned = computeStructLayout(
+    { name: 'P', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32' }] },
+    'struct P { a: u8, b: u64, c: u8, d: u32 }',
+  );
+  assert.equal(aligned.totalSize, 24);
+  assert(aligned.totalPadding > 0);
+  const wireLayout = computeStructLayout(
+    { name: 'W', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64be' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32be' }] },
+    'wire copy struct W { a: u8, b: u64be, c: u8, d: u32be }',
+  );
+  assert.equal(wireLayout.isWire, true);
+  assert.equal(wireLayout.totalSize, 14);
+  assert.equal(wireLayout.totalPadding, 0);
+
+  assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, false).ok, true);
+  assert.equal(evaluateProjectionRule({ path: 'b.net', pass: 'inout' }, { path: 'b.net.rx', pass: 'in' }, false).code, 'E0301');
+  assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, true).code, 'E0402');
 });

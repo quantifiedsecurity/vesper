@@ -4,6 +4,14 @@ import {
   mkInt, mkUnit, someVal, noneVal, deepCloneValue, valueByteSize, formatOutput,
 } from './vesper-runtime.js';
 
+export function formatMacroVarName(name) {
+  const hm = /^__hyg_(.+)_(\d+)$/.exec(name);
+  if (hm) return `${hm[1]} (hyg#${hm[2]})`;
+  const am = /^__arg_(.+)_(\d+)$/.exec(name);
+  if (am) return `$${am[1]} (arg#${am[2]})`;
+  return name;
+}
+
 export function indexProgram(tracer, ast) {
   tracer.consts.set('u128::MAX', mkInt((1n << 128n) - 1n, 'u128'));
   tracer.consts.set('u64::MAX', mkInt(0xffff_ffff_ffff_ffffn, 'u64'));
@@ -297,6 +305,19 @@ export function captureSnapshot(tracer, line, kind, summary) {
         locks: b.locks ? { ...b.locks } : null,
         tree: serializeValueTree(b.placeRef ? b.placeRef.get() : b.value, tracer.heap, b.locks || null),
       })),
+    hygienicBindings: [...fr.bindings.entries()]
+      .filter(([name]) => name.startsWith("__hyg_") || name.startsWith("__arg_"))
+      .map(([name, b]) => ({
+        name: formatMacroVarName(name),
+        rawName: name,
+        hygieneKind: name.startsWith("__hyg_") ? "hygienic local" : "hoisted $expr",
+        ownership: b.ownership,
+        passMode: b.passMode,
+        status: b.status,
+        ty: b.ty || "",
+        locks: null,
+        tree: serializeValueTree(b.placeRef ? b.placeRef.get() : b.value, tracer.heap, null),
+      })),
   }));
 
   const heap = [...tracer.heap.values()].map(cell => {
@@ -350,9 +371,15 @@ export function captureSnapshot(tracer, line, kind, summary) {
     opsHandled: h.opsHandled,
   }));
 
+  const meta = tracer.currentMeta;
   return {
     stepIndex: tracer.steps.length,
     line,
+    expLine: meta?.expLine || line,
+    expansionId: meta?.expansionId || null,
+    sugarName: meta?.sugarName || null,
+    sugarCallLine: meta?.sugarCallLine || null,
+    isMacroStep: Boolean(meta?.expansionId || tracer.currentIsMacroStep),
     kind,
     fnName: tracer.frames[tracer.frames.length - 1]?.name || 'top',
     depth: tracer.frames.length,
