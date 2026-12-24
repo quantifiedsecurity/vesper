@@ -18,7 +18,7 @@ npm run check
 
 Serve `website/dist/` with a static HTTP server. Use localhost or HTTPS for the clipboard API. Rerun `npm run build` after editing pages. Rebuild the Wasm module only when the compiler changes. To use a prebuilt module, set `VESPER_TOUR_WASM` to its path relative to `website/` or to an absolute path.
 
-The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML specification from [web.typ](../docs/manuscript/web.typ), and copies the published PDF, example downloads, and browser assets. The [Pages workflow](../.github/workflows/website.yml) also typesets and validates the PDF before deployment.
+The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML specification from [web.typ](../docs/manuscript/web.typ), and copies the published PDF, example downloads, and browser assets. The [Pages workflow](../.github/workflows/website.yml) typesets the PDF before it deploys. It verifies the manuscript in a separate job that the deployment does not wait for, so a failed verification marks the run red with the site already published.
 
 ## Write a page
 

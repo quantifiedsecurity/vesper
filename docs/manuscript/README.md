@@ -54,7 +54,8 @@ npm run check
 
 The website workflow (`.github/workflows/website.yml`) runs the same
 typesetting command with the same pinned compiler before it builds the site,
-and runs on changes under `docs/manuscript/`.
+and runs on changes under `docs/manuscript/`. A second job of that workflow runs
+the verification below. The site deploys without waiting for it.
 
 The PDF uses PDF 1.7 with embedded Libertinus Serif, DejaVu Sans Mono and New
 Computer Modern Math fonts, searchable text, a linked contents page and PDF
