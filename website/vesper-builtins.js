@@ -413,11 +413,42 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
       if (targetLen > cell.cap) cell.cap = targetLen;
       return mkUnit();
     }
-    if (method === 'as_slice') {
+    if (method === 'as_slice' || method === 'as_slice_mut') {
       return {
         tag: 'slice', heapId: cell.id, start: 0, end: cell.items.length,
         getItems: () => cell.items, setItem: (i, v) => { cell.items[i] = v; },
       };
+    }
+    if (method === 'extend_from_within' || method === 'try_extend_from_within') {
+      const lo = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const hi = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+      if (lo < 0 || hi < lo || hi > cell.items.length) return method.startsWith('try_') ? mkBool(false) : mkUnit();
+      const copied = cell.items.slice(lo, hi).map(deepCloneValue);
+      cell.items.push(...copied);
+      if (cell.items.length > cell.cap) cell.cap = cell.items.length;
+      return method.startsWith('try_') ? mkBool(true) : mkUnit();
+    }
+    if (method === 'extend_reversed') {
+      const srcVal = tracer.evalArgValue(argExprs[0], frame, 'in');
+      const sb = getBackingSlice(srcVal, tracer);
+      if (sb) {
+        for (let k = sb.end - 1; k >= sb.start; k--) cell.items.push(deepCloneValue(sb.items[k]));
+        if (cell.items.length > cell.cap) cell.cap = cell.items.length;
+      }
+      return mkUnit();
+    }
+    if (method === 'extend_ascii_lowercase') {
+      const srcVal = tracer.evalArgValue(argExprs[0], frame, 'in');
+      const sb = getBackingSlice(srcVal, tracer);
+      if (sb) {
+        for (let k = sb.start; k < sb.end; k++) {
+          let b = Number(sb.items[k].val) & 0xff;
+          if (b >= 65 && b <= 90) b += 32;
+          cell.items.push(mkInt(BigInt(b), 'u8'));
+        }
+        if (cell.items.length > cell.cap) cell.cap = cell.items.length;
+      }
+      return mkUnit();
     }
   }
 
@@ -425,7 +456,7 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
   if (backing) {
     const len = backing.end - backing.start;
     if (method === 'len') return mkInt(BigInt(len), 'u64');
-    if (method === 'as_slice') {
+    if (method === 'as_slice' || method === 'as_slice_mut') {
       return {
         tag: 'slice', heapId: backing.heapId, start: backing.start, end: backing.end,
         getItems: () => backing.items, setItem: (i, v) => backing.items[i] = v,
@@ -453,6 +484,121 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
       if (idx < 0 || idx >= len) return mkBool(false);
       backing.items[backing.start + idx] = deepCloneValue(val);
       return mkBool(true);
+    }
+    if (method === 'swap') {
+      const i = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const j = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+      if (i >= 0 && i < len && j >= 0 && j < len && i !== j) {
+        const tmp = backing.items[backing.start + i];
+        backing.items[backing.start + i] = backing.items[backing.start + j];
+        backing.items[backing.start + j] = tmp;
+      }
+      return mkUnit();
+    }
+    if (method === 'copy_within' || method === 'try_copy_within') {
+      const lo = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const hi = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+      const at = Number(tracer.evalArgValue(argExprs[2], frame, 'val').val);
+      const count = hi - lo;
+      if (lo < 0 || hi < lo || hi > len || at < 0 || at + count > len) return method.startsWith('try_') ? mkBool(false) : mkUnit();
+      const seg = backing.items.slice(backing.start + lo, backing.start + hi).map(deepCloneValue);
+      for (let k = 0; k < count; k++) backing.items[backing.start + at + k] = seg[k];
+      return method.startsWith('try_') ? mkBool(true) : mkUnit();
+    }
+    if (method === 'fill' || method === 'try_fill') {
+      if (argExprs.length === 1) {
+        const v = tracer.evalArgValue(argExprs[0], frame, 'val');
+        for (let k = 0; k < len; k++) backing.items[backing.start + k] = deepCloneValue(v);
+        return method.startsWith('try_') ? mkBool(true) : mkUnit();
+      }
+      const lo = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const hi = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+      const v = tracer.evalArgValue(argExprs[2], frame, 'val');
+      if (lo < 0 || hi < lo || hi > len) return method.startsWith('try_') ? mkBool(false) : mkUnit();
+      for (let k = lo; k < hi; k++) backing.items[backing.start + k] = deepCloneValue(v);
+      return method.startsWith('try_') ? mkBool(true) : mkUnit();
+    }
+    if (method === 'sum_be16') {
+      let sum = 0n;
+      for (let k = 0; k + 1 < len; k += 2) {
+        const hi = BigInt(backing.items[backing.start + k].val) & 0xffn;
+        const lo = BigInt(backing.items[backing.start + k + 1].val) & 0xffn;
+        sum = BigInt.asUintN(64, sum + ((hi << 8n) | lo));
+      }
+      if (len % 2 === 1) {
+        const last = BigInt(backing.items[backing.start + len - 1].val) & 0xffn;
+        sum = BigInt.asUintN(64, sum + (last << 8n));
+      }
+      return mkInt(sum, 'u64');
+    }
+    if (method === 'find_byte') {
+      const target = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val) & 0xff;
+      for (let k = 0; k < len; k++) {
+        if ((Number(backing.items[backing.start + k].val) & 0xff) === target) return someVal(mkInt(BigInt(k), 'u64'));
+      }
+      return noneVal();
+    }
+    if (method === 'find_either') {
+      const a = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val) & 0xff;
+      const b = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val) & 0xff;
+      for (let k = 0; k < len; k++) {
+        const v = Number(backing.items[backing.start + k].val) & 0xff;
+        if (v === a || v === b) return someVal(mkInt(BigInt(k), 'u64'));
+      }
+      return noneVal();
+    }
+    if (method === 'find_not_in') {
+      const loMask = BigInt.asUintN(64, BigInt(tracer.evalArgValue(argExprs[0], frame, 'val').val));
+      const hiMask = BigInt.asUintN(64, BigInt(tracer.evalArgValue(argExprs[1], frame, 'val').val));
+      const highOk = Boolean(tracer.evalArgValue(argExprs[2], frame, 'val').val);
+      for (let k = 0; k < len; k++) {
+        const x = Number(backing.items[backing.start + k].val) & 0xff;
+        const inClass = x < 64
+          ? Boolean((loMask >> BigInt(x)) & 1n)
+          : x < 128
+            ? Boolean((hiMask >> BigInt(x - 64)) & 1n)
+            : highOk;
+        if (!inClass) return someVal(mkInt(BigInt(k), 'u64'));
+      }
+      return noneVal();
+    }
+    if (method === 'eq' || method === 'eq_ignore_ascii_case') {
+      const otherVal = tracer.evalArgValue(argExprs[0], frame, 'in');
+      const ob = getBackingSlice(otherVal, tracer);
+      if (!ob || (ob.end - ob.start) !== len) return mkBool(false);
+      const fold = method === 'eq_ignore_ascii_case';
+      for (let k = 0; k < len; k++) {
+        let x = Number(backing.items[backing.start + k].val) & 0xff;
+        let y = Number(ob.items[ob.start + k].val) & 0xff;
+        if (fold) {
+          if (x >= 65 && x <= 90) x += 32;
+          if (y >= 65 && y <= 90) y += 32;
+        }
+        if (x !== y) return mkBool(false);
+      }
+      return mkBool(true);
+    }
+    if (method === 'cmp') {
+      const otherVal = tracer.evalArgValue(argExprs[0], frame, 'in');
+      const ob = getBackingSlice(otherVal, tracer);
+      const olen = ob ? (ob.end - ob.start) : 0;
+      const minLen = Math.min(len, olen);
+      for (let k = 0; k < minLen; k++) {
+        const x = Number(backing.items[backing.start + k].val) & 0xff;
+        const y = Number(ob.items[ob.start + k].val) & 0xff;
+        if (x !== y) return mkInt(x < y ? -1n : 1n, 'i32');
+      }
+      return mkInt(len === olen ? 0n : (len < olen ? -1n : 1n), 'i32');
+    }
+    if (method === 'make_ascii_lowercase' || method === 'try_make_ascii_lowercase') {
+      const lo = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const hi = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+      if (lo < 0 || hi < lo || hi > len) return method.startsWith('try_') ? mkBool(false) : mkUnit();
+      for (let k = lo; k < hi; k++) {
+        const cur = Number(backing.items[backing.start + k].val) & 0xff;
+        if (cur >= 65 && cur <= 90) backing.items[backing.start + k] = mkInt(BigInt(cur + 32), 'u8');
+      }
+      return method.startsWith('try_') ? mkBool(true) : mkUnit();
     }
     if (method === 'next_char') {
       const off = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);

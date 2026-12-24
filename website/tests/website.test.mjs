@@ -772,4 +772,17 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
   assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, false).ok, true);
   assert.equal(evaluateProjectionRule({ path: 'b.net', pass: 'inout' }, { path: 'b.net.rx', pass: 'in' }, false).code, 'E0301');
   assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, true).code, 'E0402');
+
+  // 4. Bulk ChunkSeq, byte-class scan, and ASCII folding builtins in debugger tracer
+  const byteScanTrace = traceProgram(`fn main() -> u64 {
+    let view = "VESP".as_bytes();
+    let mut buf = ChunkSeq::new();
+    buf.extend_ascii_lowercase(in view);
+    let _ = buf.try_extend_from_within(0, 2);
+    let expected = "vespve".as_bytes();
+    let ok = buf.as_slice().eq_ignore_ascii_case(in expected);
+    let pos = buf.as_slice().find_byte(101_u8) ?? 0;
+    if ok && buf.as_slice().sum_be16() > 0 { 41 +% pos } else { 0 }
+}`);
+  assert.equal(byteScanTrace.output, '42');
 });
