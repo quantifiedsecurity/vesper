@@ -1006,3 +1006,78 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Closed <code>repr</code> opcodes, lent <code>inout</code> closures, and mixed field projections compose into an allocation-free binary frame auditor.</figcaption>
 </figure>
+
+<h2 id="box-lazy-pipeline">13. Double-buffered lazy stream stage: lazy forcing + Box place swap/replace + range-fact Fail elision</h2>
+<p>Our thirteenth architecture synthesizes four Wave 158–160 primitives into a staged streaming buffer pipeline: a <strong>first-order <code>lazy</code> catenable stream</strong> (<a href="#box-lazy-example"><code>WorkStream::Chain</code></a> forced in $O(1)$ stack space), <strong>range-fact <code>Fail</code>-elided division</strong> (<a href="#box-lazy-example"><code>raw / ((raw &amp; 1) + 1)</code></a> proven total from bitmask bounds with zero <code>eff [Fail]</code>), <strong>borrowed <code>Box(v)</code> inspection</strong>, and <strong>$O(1)$ <code>Box</code> handle rotation via <code>replace</code> and <code>swap</code></strong> across <a href="#box-lazy-example"><code>StagePair</code></a> fields:</p>
+<pre data-file="box_ring_lazy_pipeline.ves" id="box-lazy-example" data-output="42"><code>affine enum WorkStream {
+    Done,
+    Step(u64, Box[WorkStream]),
+    lazy Chain(left: !Box[WorkStream], right: Box[WorkStream]) =&gt; match left {
+        Box(WorkStream::Done) =&gt; match right {
+            Box(r) =&gt; r,
+        },
+        Box(WorkStream::Step(v, tail)) =&gt;
+            WorkStream::Step(v, Box::new(WorkStream::Chain(sink tail, sink right))),
+    },
+}
+
+struct StagePair {
+    active: Box[u64],
+    standby: Box[u64],
+}
+
+fn read_box(in cell: Box[u64]) -&gt; u64 {
+    match cell {
+        Box(v) =&gt; v,
+    }
+}
+
+fn rotate_stage(inout stages: StagePair, next_val: u64) -&gt; u64 {
+    let old = replace(inout stages.standby, sink Box::new(next_val));
+    swap(inout stages.active, inout stages.standby);
+    read_box(in old)
+}
+
+fn drain_into_stages(sink s: WorkStream, inout stages: StagePair, acc: u64) -&gt; u64 {
+    match s {
+        WorkStream::Done =&gt; acc,
+        WorkStream::Step(raw, Box(rest)) =&gt; {
+            let scaled = raw / ((raw &amp; 1) + 1);
+            let retired = rotate_stage(inout stages, scaled);
+            drain_into_stages(sink rest, inout stages, acc +% retired)
+        },
+    }
+}
+
+fn one_step(v: u64) -&gt; Box[WorkStream] {
+    Box::new(WorkStream::Step(v, Box::new(WorkStream::Done)))
+}
+
+fn main() -&gt; u64 {
+    let mut stages = StagePair { active: Box::new(4), standby: Box::new(6) };
+    let queue = WorkStream::Chain(one_step(16), one_step(16));
+    let retired_sum = drain_into_stages(sink queue, inout stages, 0);
+    retired_sum +% read_box(in stages.active) +% read_box(in stages.standby)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 140" role="img" aria-label="Lazy WorkStream forcing feeding range-fact Fail-elided scaling and O(1) Box handle rotation via replace and swap">
+    <rect x="14" y="20" width="206" height="100" rx="7" class="d-amber" />
+    <text x="117" y="44" text-anchor="middle" class="d-title">1. lazy Chain stream</text>
+    <text x="117" y="68" text-anchor="middle" class="d-mono-sm d-ink-amber">Chain(!Box(16), 16)</text>
+    <text x="117" y="90" text-anchor="middle" class="d-muted">O(1) stack force</text>
+    <line x1="220" y1="70" x2="250" y2="70" class="d-line-teal" />
+    <polygon points="250,70 242,66 242,74" class="d-head-teal" />
+    <rect x="252" y="20" width="196" height="100" rx="7" class="d-teal" />
+    <text x="350" y="44" text-anchor="middle" class="d-title">2. Fail-elided scale</text>
+    <text x="350" y="68" text-anchor="middle" class="d-mono-sm d-ink-teal">raw / ((raw &amp; 1) + 1)</text>
+    <text x="350" y="90" text-anchor="middle" class="d-muted">denom ∈ [1..2] · eff []</text>
+    <line x1="448" y1="70" x2="478" y2="70" class="d-line-accent" />
+    <polygon points="478,70 470,66 470,74" class="d-head-accent" />
+    <rect x="480" y="20" width="186" height="100" rx="7" class="d-accent" />
+    <text x="573" y="44" text-anchor="middle" class="d-title">3. Box replace + swap</text>
+    <text x="573" y="68" text-anchor="middle" class="d-mono-sm d-ink-accent">evicted 6 + 4 = 10</text>
+    <text x="573" y="90" text-anchor="middle" class="d-mono-sm">10 + 16 + 16 = 42</text>
+  </svg>
+  <figcaption>Demand-driven <code>lazy</code> forcing, mask-bounded total division, and pointer-only <code>Box</code> swaps compose with zero unhandled failure effects.</figcaption>
+</figure>

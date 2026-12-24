@@ -287,13 +287,40 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Forcing a <code>lazy</code> constructor reverses pointers along the <a href="#lazy-example"><code>!Box</code></a> spine in constant stack space and updates the heap cell in place.</figcaption>
 </figure>
+<p>Forcing does not require consuming ownership: matching an <code>inout</code> parameter, mutable local, or struct field—or writing <code>match inout</code>—forces the <code>lazy</code> variant in place and writes the strict result back into the borrowed slot so subsequent reads and mutations reuse the materialized value (rejecting overlapping borrows with <code>E0301</code> and refusing forcing through a shared <code>in</code> borrow):</p>
+<pre data-file="lazy_forced_in_place.ves" id="lazy-inout-example"><code>enum Count {
+    Done,
+    Next(u64, Box[Count]),
+    lazy From(first: u64, until: u64) =&gt; if first == until {
+        Count::Done
+    } else {
+        Count::Next(first, Box::new(Count::From(first +% 1, until)))
+    },
+}
+
+fn peek_head(inout count: Count) -&gt; u64 {
+    match count {
+        Count::Done =&gt; 0,
+        Count::Next(n, _) =&gt; n,
+    }
+}
+
+fn retag_head(inout count: Count, next_head: u64) {
+    match inout count {
+        Count::Done =&gt; {},
+        Count::Next(first, _) =&gt; {
+            first = next_head;
+        },
+    }
+}
+</code></pre>
 
 <h2 id="destination-holes">First-class linear destination holes and fallible construction</h2>
 <p>Difference lists, splay-tree partitions, and breadth-first tree builders construct top-down parent nodes before their child fields exist. A <strong>destination hole</strong> (<code>Hole[T]</code>, <a href="docs/chapter-04.html#ch-4-4">Chapter 4.4</a>) represents one unwritten slot as an unforgeable (<code>E0413</code>), age-graded <code>linear</code> value:</p>
 <ul>
   <li><code>open_hole</code> (or <code>reuse_hole</code> inside <code>@fip</code> functions) opens a block with a root <code>Hole[T]</code> that cannot escape the block’s return type or effect row.</li>
   <li><code>fill_ctor</code> writes a variant, struct, tuple, or <code>Box</code> tag into a hole and splits it into a tuple of child holes (such as <a href="#holes-example"><code>(head, tail)</code></a> for <a href="#holes-example"><code>List::Cons</code></a> and <a href="#holes-example"><code>(next,)</code></a> for <code>Box</code>), while <code>fill_leaf</code> moves a finished value into a slot.</li>
-  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>), dropping already-initialized non-linear fields cleanly while making it impossible to return <code>Ok</code> with an unfilled slot.</li>
+  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>). Native builds (<code>vesper build</code>), <code>vesper run</code>, and <a href="interop.html#targets"><code>wasm32-wasip2</code></a> execute destination holes directly—walking the root’s drop tree on <code>Err</code> so already-written fields and nested <code>Box</code> subtrees release cleanly once while unwritten holes are skipped:</li>
 </ul>
 <pre data-file="destination_holes.ves" id="holes-example"><code>enum List {
     Nil,

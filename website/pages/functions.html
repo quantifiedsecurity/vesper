@@ -101,6 +101,60 @@ fn main() -&gt; u64 {
     }
 }
 </code></pre>
+<p><code>swap</code> and <code>replace</code> work identically on places and struct fields holding owned heap allocations such as <code>Box[T]</code>—exchanging pointer handles in $O(1)$ while leaving the underlying heap cells untouched:</p>
+<pre data-file="box_place_exchange.ves" id="box-exchange-example" data-output="42"><code>enum Payload {
+    Scalar(u64),
+    Pair(u64, u64),
+}
+
+struct DoubleBuffer {
+    front: Box[Payload],
+    back: Box[Payload],
+}
+
+fn weight(in slot: Box[Payload]) -&gt; u64 {
+    match slot {
+        Box(Payload::Scalar(v)) =&gt; v,
+        Box(Payload::Pair(a, b)) =&gt; a +% b,
+    }
+}
+
+fn stage_and_flip(inout buf: DoubleBuffer, sink fresh: Box[Payload]) -&gt; u64 {
+    let retired = replace(inout buf.back, sink fresh);
+    swap(inout buf.front, inout buf.back);
+    weight(in retired)
+}
+
+fn main() -&gt; u64 {
+    let mut ring = DoubleBuffer {
+        front: Box::new(Payload::Scalar(10)),
+        back: Box::new(Payload::Scalar(12)),
+    };
+    let evicted = stage_and_flip(inout ring, sink Box::new(Payload::Pair(11, 9)));
+    evicted +% weight(in ring.front) +% weight(in ring.back)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="O(1) Box pointer exchange across DoubleBuffer fields via replace and swap without copying heap payloads">
+    <rect x="14" y="18" width="204" height="96" rx="7" class="d-panel" />
+    <text x="116" y="40" text-anchor="middle" class="d-title">Before stage_and_flip</text>
+    <text x="116" y="64" text-anchor="middle" class="d-mono-sm">front → Box#1 (10)</text>
+    <text x="116" y="86" text-anchor="middle" class="d-mono-sm d-ink-amber">back  → Box#2 (12)</text>
+    <line x1="218" y1="66" x2="250" y2="66" class="d-line-teal" />
+    <polygon points="250,66 242,62 242,70" class="d-head-teal" />
+    <rect x="252" y="18" width="186" height="96" rx="7" class="d-teal" />
+    <text x="345" y="40" text-anchor="middle" class="d-title">replace + swap</text>
+    <text x="345" y="64" text-anchor="middle" class="d-mono-sm d-ink-teal">retired ← Box#2 (12)</text>
+    <text x="345" y="86" text-anchor="middle" class="d-muted">pointer words only</text>
+    <line x1="438" y1="66" x2="470" y2="66" class="d-line-accent" />
+    <polygon points="470,66 462,62 462,70" class="d-head-accent" />
+    <rect x="472" y="18" width="194" height="96" rx="7" class="d-accent" />
+    <text x="569" y="40" text-anchor="middle" class="d-title">After flip (12+20+10)</text>
+    <text x="569" y="64" text-anchor="middle" class="d-mono-sm d-ink-accent">front → Box#3 (11, 9)</text>
+    <text x="569" y="86" text-anchor="middle" class="d-mono-sm">back  → Box#1 (10)</text>
+  </svg>
+  <figcaption><code>replace</code> evicts <a href="#box-exchange-example"><code>Box#2</code></a> cleanly for drop after measurement while <code>swap</code> promotes <a href="#box-exchange-example"><code>Box#3</code></a> to <a href="#box-exchange-example"><code>front</code></a> with zero payload copying.</figcaption>
+</figure>
 
 <h2 id="closures">Closures, second-class lent callbacks, and callable fields</h2>
 <p>Write a closure with vertical bars around its parameters (with optional parameter passing modes: <a href="#lent-closure-example"><code>|in x|</code></a>, <a href="#closures"><code>|inout x|</code></a>, or <a href="#closures"><code>|sink x|</code></a>). Under rule <a href="docs/chapter-04.html#ch-4-2"><code>[T-LentAbs]</code></a>, the pass mode on a higher-order function parameter governs how the callback may capture caller state—with zero heap allocation for lent callbacks:</p>
@@ -180,6 +234,25 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Parameter pass modes extend directly to callbacks under <a href="docs/chapter-04.html#ch-4-2"><code>[T-LentAbs]</code></a>, keeping mutable iteration zero-allocation.</figcaption>
 </figure>
+<p>Struct fields of function type can hold named functions or closures that call helper functions and declare <code>Fail</code> effects. Calling <a href="#stored-fail-example"><code>(gate.check_step)(30)</code></a> dispatches any raised <code>Fail</code> to the lexical handler active around the call site, while the checker refuses storing a closure that captures an enclosing <code>handle</code> block’s lexical capability (<code>E0403</code>):</p>
+<pre data-file="stored_fail_closure.ves" id="stored-fail-example" data-output="42"><code>copy struct Validator {
+    check_step: fn(i64) -&gt; i64 eff [Fail[i64]],
+}
+
+fn require_positive(v: i64) -&gt; i64 eff [Fail[i64]] {
+    if v &lt;= 0 { Fail::raise(-1) } else { v +% 12 }
+}
+
+fn main() -&gt; i64 {
+    let gate = Validator { check_step: require_positive };
+    handle Fail[i64] in {
+        (gate.check_step)(30)
+    } with {
+        return ok =&gt; ok,
+        raise(err, _) =&gt; err,
+    }
+}
+</code></pre>
 
 <h2 id="calls">Composing effectful closures</h2>
 <p>When a closure performs checked arithmetic or invokes an effect, its arrow type carries the same <code>eff</code> row as a named function. Returning an owned <code>@copy</code> closure lets you assemble reusable transformation pipelines and handle their effects once at the outer boundary:</p>

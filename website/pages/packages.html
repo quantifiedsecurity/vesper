@@ -53,14 +53,42 @@ headers = ["fcntl.h", "sys/mman.h", "unistd.h"]</code></pre>
 <h2 id="lockfiles">Reproducible lockfiles, content digests, and vsys_artifact pinning</h2>
 <p>While <code>Loom.toml</code> specifies version ranges, <code>Loom.lock</code> pins the exact resolved version, BLAKE3 source Merkle digest, public interface fingerprint (<code>mif:blake3</code>), and capability summary of every package—plus a top-level <code>vsys_artifact</code> array recording the exact 64-hex-digit BLAKE3 digest of every prebuilt <code>link static</code> foreign archive per target triple. Passing <code>--locked</code> ensures CI and production builds verify archive bytes before linking and refuse to run if any manifest or foreign archive diverges. See the <a href="https://github.com/robot-head/vesper/blob/main/docs/package-workflows.md">package workflow guide</a> for offline vendor stores, TUF trust roots, and content-addressed caching.</p>
 
+<h2 id="registries">Sparse registries, C2SP transparency logs, and Lila builder quorums</h2>
+<p>Loom’s registry architecture (<a href="docs/chapter-11.html">Chapter 11</a>, rules <a href="rules.html#rule-L-RegAdmit"><code>[L-RegAdmit]</code></a> and <a href="rules.html#rule-L-RegPublish"><code>[L-RegPublish]</code></a>) separates a static CDN read plane from a zero-trust verification and transparency-logging write plane, routing scoped <code>@org/pkg</code> dependencies via <code>[registries]</code> tables and optional <code>[resolver]</code> policy objectives in <code>Loom.toml</code>:</p>
+<pre data-file="Loom.toml"><code>[registries.internal]
+scopes = ["@corp"]
+
+[resolver]
+optimize = ["cve", "capabilities", "duplicate_majors", "staleness"]</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 176" role="img" aria-label="Split-plane Loom registry architecture comparing static CDN sparse index, CAS blobs, TUF, and C2SP tlog tiles with zero-trust DPoP publication and Lila k-of-n builder quorums">
+    <rect x="14" y="14" width="318" height="148" rx="8" class="d-teal" />
+    <text x="30" y="36" class="d-title">Static CDN Read Plane ([L-RegAdmit])</text>
+    <text x="30" y="60" class="d-mono-sm d-ink-teal">• /index/ countersigned sparse NDJSON</text>
+    <text x="30" y="82" class="d-mono-sm d-ink-teal">• /cas/b3v1/{source,interface,artifact}</text>
+    <text x="30" y="104" class="d-mono-sm">• /tuf/ consistent-snapshot delegations</text>
+    <text x="30" y="126" class="d-mono-sm">• /tlog/tile 256-entry C2SP Merkle log</text>
+    <text x="30" y="147" class="d-muted">yanked keeps CAS for Loom.lock · tombstone 451</text>
+    <rect x="348" y="14" width="318" height="148" rx="8" class="d-accent" />
+    <text x="364" y="36" class="d-title">Publish &amp; Quorum Plane ([L-RegPublish])</text>
+    <text x="364" y="60" class="d-mono-sm d-ink-accent">• OIDC / WebAuthn + RFC 9449 DPoP key</text>
+    <text x="364" y="82" class="d-mono-sm d-ink-accent">• sandboxed Stage 2 + semver + .olean</text>
+    <text x="364" y="104" class="d-mono-sm">• Lila k-of-n distinct operator_group</text>
+    <text x="364" y="126" class="d-mono-sm">• EquivocationProof revokes split keys</text>
+    <text x="364" y="147" class="d-muted">offline gate: vesper publish receipts</text>
+  </svg>
+  <figcaption>Registry admission verifies scope routing, countersignatures, TUF freshness, C2SP log inclusion, and capability ceilings, while prebuilt artifacts require $k$-of-$n$ independent <code>Lila</code> builder attestations.</figcaption>
+</figure>
+<p>Record encoding, domain-separated BLAKE3 CAS digests (<a href="#registries"><code>b3v1:source:blob</code></a>, <a href="#registries"><code>b3v1:interface:blob</code></a>, and <a href="#registries"><code>b3v1:artifact:blob</code></a>), C2SP transparency-log inclusion proofs, TUF metadata verification, quorum evaluation, and offline admission receipts are implemented across <a href="pkgs.html"><code>@vesper/loom-registry</code></a>, <a href="pkgs.html"><code>@vesper/loom-tlog</code></a>, <a href="pkgs.html"><code>@vesper/loom-tuf</code></a>, <a href="pkgs.html"><code>@vesper/loom-quorum</code></a>, and <a href="cli.html#verify"><code>vesper publish</code></a>; online registry network fetching is not wired into builds yet, so dependencies without <code>path</code> report <code>E0115</code> and <a href="cli.html#verify"><code>vesper resolve</code></a> solves against local <code>--catalog</code> files.</p>
+
 <h2 id="schemas">Wire schemas and code generation</h2>
 <p>Manifests can declare <code>[[codegen]]</code> entries that generate checked Vesper types, serializers, and validators directly from locked OpenAPI, AsyncAPI, Protocol Buffers, or JSON Schema contracts inside Loom’s deterministic WASI build sandbox—turning field constraints (such as non-empty identifiers or positive cent amounts) into Vesper types with provenance tracking (<a href="docs/chapter-11.html#ch-10-10">Chapter 11.10</a>).</p>
 
 <h2 id="compatibility">Proof-aware semantic versioning</h2>
-<p>Before publishing a new version, compare the old and new public interfaces with <code>vesper semver</code> (<a href="docs/chapter-12.html">Chapter 12</a>). In Vesper, SemVer checks go far beyond function names and parameter counts:</p>
+<p>Before publishing a new version, compare the old and new public interfaces with <code>vesper semver</code> (<a href="docs/chapter-12.html">Chapter 12</a>), whose refinement and grade rules model implication obligations over <a href="concurrency.html#sundance-solver">Sundance</a> bit-vector predicates:</p>
 <ul>
-  <li>Tightening a return type from <code>affine</code> to <code>linear</code>, widening a parameter projection from <code>inout s.{a}</code> to <code>inout s.{a, b}</code>, or adding a new <code>Fail</code> effect to a function’s <code>eff</code> row can break existing callers (for example, introducing an <code>E0402</code> early-exit hazard across a caller’s live linear value) and therefore requires a <strong>major</strong> version bump.</li>
-  <li>Relaxing a parameter from <code>sink</code> to <code>in</code>, narrowing a mutable projection footprint, removing an effect from <code>eff</code>, or strengthening a verified <code>ensures</code> postcondition preserves every existing caller and qualifies as a compatible <strong>minor</strong> or <strong>patch</strong> update.</li>
+  <li>Tightening a return type from <code>affine</code> to <code>linear</code>, widening a parameter projection from <code>inout s.{a}</code> to <code>inout s.{a, b}</code>, strengthening an input refinement, raising a resource grade bound, or adding a new <code>Fail</code> effect to a function’s <code>eff</code> row can break existing callers (for example, introducing an <code>E0402</code> early-exit hazard across a caller’s live linear value) and therefore requires a <strong>major</strong> version bump.</li>
+  <li>Relaxing a parameter from <code>sink</code> to <code>in</code>, narrowing a mutable projection footprint, removing an effect from <code>eff</code>, lowering a resource ceiling, or strengthening a verified <code>ensures</code> postcondition preserves every existing caller and qualifies as a compatible <strong>minor</strong> or <strong>patch</strong> update.</li>
 </ul>
 <figure class="diagram">
   <svg viewBox="0 0 680 166" role="img" aria-label="vesper semver compatibility classification comparing minor-safe relaxations against major-breaking tightenings">

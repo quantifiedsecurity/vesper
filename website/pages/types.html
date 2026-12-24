@@ -342,3 +342,49 @@ fn main() -&gt; u64 {
     fold_checked(0x0000_2500_u64, 1) +% (banner.len() -% 13)
 }
 </code></pre>
+
+<h2 id="short-circuit-facts">Short-circuit &amp;&amp; / || range propagation and return-range hulls</h2>
+<p>Checked shifts (<code>&lt;&lt;</code>, <code>&gt;&gt;</code>) and divisions (<code>/</code>, <code>%</code>) omit <code>Fail</code> whenever the checker proves from dominating comparisons, bitmasks, or pure helper return bounds that an operand is in range (<a href="docs/chapter-02.html#ch-2-2">Chapter 2.2</a>):</p>
+<ul>
+  <li><strong>Short-circuit dominance (<code>&amp;&amp;</code> and <code>||</code>):</strong> Facts proven by an earlier operand of <a href="#range-elision-example"><code>&amp;&amp;</code></a> (where true) or <a href="#short-circuit-facts"><code>||</code></a> (where false) propagate into every subsequent operand on that chain—even across intervening pure calls, as in <a href="#short-circuit-facts"><code>lanes != 0 &amp;&amp; open(bytes) &amp;&amp; bytes &lt;= 64 / lanes</code></a> or <a href="#short-circuit-facts"><code>lanes == 0 || bytes &gt; 64 / lanes</code></a>—until a local is reassigned.</li>
+  <li><strong>Masks, remainders, and function return hulls:</strong> Bitmasks (<a href="#range-elision-example"><code>x &amp; 3</code></a> in <code>0..=3</code>), positive remainders (<a href="#short-circuit-facts"><code>x % m</code></a> in <code>0..m</code>), and the convex hull of values returned by non-generic functions compose inside shift counts and divisors so safe expressions require zero <code>eff [Fail]</code> annotations:</li>
+</ul>
+<pre data-file="range_fact_elision.ves" id="range-elision-example" data-output="42"><code>const BASE_DIVISOR: u64 = 2;
+
+fn extract_scaled(word: u64, byte_idx: u64, mask_seed: u64) -&gt; u64 {
+    let lane = if byte_idx &lt; 8 {
+        (word &gt;&gt; (byte_idx * 8)) &amp; 255
+    } else {
+        0
+    };
+    lane / ((mask_seed &amp; 3) + BASE_DIVISOR)
+}
+
+fn main() -&gt; u64 {
+    extract_scaled(0x0000_a800_u64, 1, 2)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 142" role="img" aria-label="Range-fact dominance propagation across short-circuit boolean chains, bitmasks, and divisor interval arithmetic">
+    <rect x="14" y="18" width="206" height="106" rx="7" class="d-blue" />
+    <text x="117" y="40" text-anchor="middle" class="d-title">1. Dominating guards</text>
+    <text x="117" y="64" text-anchor="middle" class="d-mono-sm d-ink-blue">byte_idx &lt; 8 → [0..7]</text>
+    <text x="117" y="84" text-anchor="middle" class="d-mono-sm">lanes != 0 &amp;&amp; ... → ≠ 0</text>
+    <text x="117" y="104" text-anchor="middle" class="d-muted">lanes == 0 || ... → ≠ 0</text>
+    <line x1="220" y1="71" x2="250" y2="71" class="d-line-teal" />
+    <polygon points="250,71 242,67 242,75" class="d-head-teal" />
+    <rect x="252" y="18" width="198" height="106" rx="7" class="d-teal" />
+    <text x="351" y="40" text-anchor="middle" class="d-title">2. Interval composition</text>
+    <text x="351" y="64" text-anchor="middle" class="d-mono-sm d-ink-teal">byte_idx * 8 ∈ [0..56] &lt; 64</text>
+    <text x="351" y="84" text-anchor="middle" class="d-mono-sm">(seed &amp; 3) + 2 ∈ [2..5]</text>
+    <text x="351" y="104" text-anchor="middle" class="d-muted">holds until next write</text>
+    <line x1="450" y1="71" x2="480" y2="71" class="d-line-accent" />
+    <polygon points="480,71 472,67 472,75" class="d-head-accent" />
+    <rect x="482" y="18" width="184" height="106" rx="7" class="d-accent" />
+    <text x="574" y="40" text-anchor="middle" class="d-title">3. Total lowering</text>
+    <text x="574" y="64" text-anchor="middle" class="d-mono-sm d-ink-accent">word &gt;&gt; (idx * 8)</text>
+    <text x="574" y="84" text-anchor="middle" class="d-mono-sm">lane / denom = 168 / 4</text>
+    <text x="574" y="104" text-anchor="middle" class="d-muted">eff [] · result = 42</text>
+  </svg>
+  <figcaption>Dominating branch and short-circuit guards combine with bitmask bounds to discharge <code>Fail</code> on shifts and divisions without explicit casts or handlers.</figcaption>
+</figure>
