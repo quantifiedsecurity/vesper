@@ -93,7 +93,8 @@ def initialFunction (sig : SigData) (own : AbiRows) : Func :=
     sig := ⟨sig.cc,0,sig.pn,sig.pn,sig.rn⟩, abi := own
     vals := #[], blocks := #[], insts := #[], params := #[], args := #[], results := #[]
     dests := #[], sigs := #[], names := #[], ext_funcs := #[], globals := #[], slots := #[]
-    tables := #[], constants := #[], immediates := #[], bytes := #[], lfirst := invalid, llast := invalid }
+    tables := #[], constants := #[], immediates := #[], bytes := #[], lfirst := invalid, llast := invalid
+    packet := #[] }
 
 def abiRow (abi : AbiRows) (offset : UInt32) (i : Nat) :=
   abi[offset.toNat+i]?.getD ⟨0,0⟩

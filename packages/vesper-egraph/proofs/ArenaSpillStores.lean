@@ -4,11 +4,11 @@ open Transfer ResumeEquations Scalar
 -- Materialize one i64 zero, then emit a two-operand store.
 abbrev clearCost : Nat := 1 + storeOperands
 
-def zeroStore (b : SessionBuilder) (ptr : Value) (offset : UInt32) :=
+def zeroStore (b : SessionBuilder) (ptr : Value) (offset : UInt64) :=
   let zero := made b ty_i64 0
   (written zero.2 ptr zero.1 (Int32.ofInt (Int.ofNat offset.toNat)) plainFlags).2
 
-theorem zero_store (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : UInt32)
+theorem zero_store (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : UInt64)
     (n : Nat) (space : Capacity b.raw ptr.id (n+clearCost)) :
     let out := zeroStore b ptr offset
     Capacity out.raw ptr.id n ∧ Keeps b out ∧
@@ -18,22 +18,25 @@ theorem zero_store (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : 
     make_constant s b ptr (n+storeOperands) ty_i64 0 space
   obtain ⟨_,p,rfl,capacity,kept,store⟩ := write_field s (made b ty_i64 0).2 ptr n
     (made b ty_i64 0).1 (Int32.ofInt (Int.ofNat offset.toNat)) room live plainFlags
-  refine ⟨capacity,fun {_} h => kept (keep h),max q p,?_⟩
+  refine ⟨capacity,fun {_} h => kept (keep h),max q p+1,?_⟩
   intro k hk
   have same : commitRaw b (made b ty_i64 0).2 = (made b ty_i64 0).2 := rfl
   dsimp only [clearWord,clearFuel]
   constructor
   · rw [(lit k (by omega)).1,same,(store k (by omega)).1]
     rfl
-  · rw [(lit k (by omega)).2]
-    simp only [Option.bind_eq_bind,Option.bind_some,same,(store k (by omega)).2]
+  · obtain ⟨j,rfl⟩ : ∃ j, k = j+1 := ⟨k-1,by omega⟩
+    rw [«zero$fuel»,(lit j (by omega)).2]
+    have eta : ({ raw := (made b ty_i64 0).2.raw, helpers := b.helpers } : SessionBuilder) =
+        (made b ty_i64 0).2 := rfl
+    simp only [Option.bind_eq_bind,Option.bind_some,pure,eta,same,(store (j+1) (by omega)).2]
     rfl
 
-def zeroStores (ptr : Value) : Nat → UInt32 → SessionBuilder → SessionBuilder
+def zeroStores (ptr : Value) : Nat → UInt64 → SessionBuilder → SessionBuilder
   | 0, _, b => b
-  | n+1, offset, b => zeroStores ptr n (offset+spillWordBytes) (zeroStore b ptr offset)
+  | n+1, offset, b => zeroStores ptr n (offset+zeroStep) (zeroStore b ptr offset)
 
-theorem zero_stores (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : UInt32)
+theorem zero_stores (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : UInt64)
     (n spare : Nat) (space : Capacity b.raw ptr.id (spare+n*clearCost)) :
     let out := zeroStores ptr n offset b
     Capacity out.raw ptr.id spare ∧ Keeps b out ∧
@@ -45,7 +48,7 @@ theorem zero_stores (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset :
   | succ n ih =>
     rw [Nat.succ_mul,← Nat.add_assoc] at space
     obtain ⟨next,keep,p,step⟩ := zero_store s b ptr offset (spare+n*clearCost) space
-    obtain ⟨last,kept,q,rest⟩ := ih _ (offset+spillWordBytes) next
+    obtain ⟨last,kept,q,rest⟩ := ih _ (offset+zeroStep) next
     refine ⟨last,fun {_} h => kept (keep h),max p q,?_⟩
     intro k hk
     dsimp only at step
@@ -81,7 +84,7 @@ theorem spill_cleared (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b : S
         let fuel := spillBudget k ready x
         «use_var$fuel» (m := Option) (fuel+2) b (var_at body.locals key) = some (x,readState) →
         «Body::spill$fuel» (m := Option) (fuel+4) body b ty key =
-          finishSpillFuel k body cleared addr.1 x key := by
+          finishSpillFuel fuel body cleared addr.1 x key := by
   intro ready plan words d space
   have room : Room plan.2.2.raw 0 := {space.space.toRoom with args := by have := space.args; omega}
   obtain ⟨out,generated,q,step⟩ := spill_address_generated seed body b ty key x readState room

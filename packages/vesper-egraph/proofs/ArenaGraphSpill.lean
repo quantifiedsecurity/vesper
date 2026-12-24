@@ -42,7 +42,14 @@ theorem spill_allocation (b : SessionBuilder) (ty : Ty) (ok : «Builder::ok» b.
 
 abbrev SpillRead := SessionBuilder → Var → Value × SessionBuilder
 abbrev SpillAddress := SessionBuilder → Ty → Slot → Int32 → Value × SessionBuilder
-abbrev SpillLoop := UInt32 → Value → UInt32 → Value → SessionBuilder → UInt64 → Body → SpillResult
+-- A spill zeroes its slot with the sequence emitter's loop, then converts and
+-- stores the value.
+abbrev ZeroLoop := UInt64 → SessionBuilder → Value → UInt64 → Unit × SessionBuilder
+abbrev ZeroFill := SessionBuilder → Value → UInt64 → UInt64 → Unit × SessionBuilder
+
+abbrev zeroStep : UInt64 := 8
+
+def spillBytes (bytes : UInt32) : UInt64 := UInt64.ofInt (Int.ofNat bytes.toNat)
 
 def planSlot (b : SessionBuilder) (x : Value) :=
   let ty := value_type b x
@@ -51,17 +58,174 @@ def planSlot (b : SessionBuilder) (x : Value) :=
   let out := create_stack_slot typed bytes spillAlignShift
   (bytes,out.1,commitRaw typed out.2)
 
-def startSpill (read : SpillRead) (address : SpillAddress) (loop : SpillLoop)
+abbrev SpillCoerce := SessionBuilder → Value → UInt64 → Bool → Value × SessionBuilder
+abbrev SpillStore := SessionBuilder → UInt32 → Value → Value → Int32 → Unit × SessionBuilder
+abbrev SpillDefine := SessionBuilder → Var → Value → Unit × SessionBuilder
+abbrev SpillConst := SessionBuilder → Ty → Int64 → Value × SessionBuilder
+
+def clearWord (constant : SpillConst) (store : SpillStore) (b : SessionBuilder)
+    (ptr : Value) (offset : UInt64) :=
+  let zero := constant b ty_i64 0
+  let ready := commitRaw b zero.2
+  commitRaw ready (store ready 0 zero.1 ptr (Int32.ofInt (Int.ofNat offset.toNat))).2
+
+theorem before_end {offset bytes : UInt64} (more : offset < bytes) : ¬offset ≥ bytes := by
+  intro past
+  exact Nat.not_le_of_gt (UInt64.lt_iff_toNat_lt.mp more) (UInt64.le_iff_toNat_le.mp past)
+
+theorem zero_open (constant : SpillConst) (b : SessionBuilder) :
+    openWordZero constant b = ((constant b ty_i64 0).1, commitRaw b (constant b ty_i64 0).2) := rfl
+
+theorem zero_start (loop : ZeroLoop) (b : SessionBuilder) (ptr : Value) (offset size : UInt64) :
+    openZeroBytes loop b ptr offset size = loop offset b ptr size := rfl
+
+theorem clear_step (loop : ZeroLoop) (constant : SpillConst) (store : SpillStore)
+    (b : SessionBuilder) (offset size : UInt64) (ptr : Value) (more : offset < size) :
+    openZeroBytes7 loop (openWordZero constant) store offset b ptr size =
+      loop (offset+zeroStep) (clearWord constant store b ptr offset) ptr size := by
+  simp only [openZeroBytes7,decide_eq_false (before_end more),
+    Bool.false_eq_true,ite_false]
+  rfl
+
+noncomputable def clearFuel (k : Nat) (b : SessionBuilder) (ptr : Value) (offset : UInt64) :
+    Option SessionBuilder := do
+  let zero ← «zero$fuel» (m := Option) k b
+  let ready := commitRaw b zero.2
+  let written ← «ins_store$fuel» (m := Option) k ready 0 zero.1 ptr
+    (Int32.ofInt (Int.ofNat offset.toNat))
+  pure (commitRaw ready written.2)
+
+theorem clear_report (k : Nat) (b : SessionBuilder) (offset size : UInt64)
+    (ptr : Value) (more : offset < size) :
+    «$block_zero_bytes_7$fuel» (m := Option) (k+3) offset b ptr size =
+      (clearFuel k b ptr offset).bind fun next =>
+        «$block_zero_bytes_7$fuel» k (offset+zeroStep) next ptr size := by
+  rw [«$block_zero_bytes_7$fuel»,decide_eq_false (before_end more),
+    ite_eq_right Bool.false_ne_true,«$block_zero_bytes_10$fuel»,«$block_zero_bytes_11$fuel»]
+  unfold clearFuel commitRaw
+  dsimp only
+  cases «zero$fuel» (m := Option) k b with
+  | none => rfl
+  | some zero =>
+    obtain ⟨v,state⟩ := zero
+    simp only [Option.bind_eq_bind,Option.bind_some]
+    cases «ins_store$fuel» (m := Option) k {b with raw := state.raw} 0 v ptr
+        (Int32.ofInt (Int.ofNat offset.toNat)) with
+    | none => rfl
+    | some result => obtain ⟨_,_⟩ := result; rfl
+
+theorem clear_stop (k : Nat) (b : SessionBuilder) (offset size : UInt64)
+    (ptr : Value) (done : offset ≥ size) :
+    «$block_zero_bytes_7$fuel» (m := Option) (k+3) offset b ptr size = some ((),b) := by
+  rw [«$block_zero_bytes_7$fuel»,decide_eq_true done,ite_eq_left rfl,
+    «$block_zero_bytes_9$fuel»,«$block_zero_bytes_8$fuel»]
+  rfl
+
+-- Each cleared word visits the test, fall-through and write blocks.
+def clearDepth : Nat → Nat
+  | 0 => 3
+  | n+1 => clearDepth n + 3
+
+noncomputable def clearWords (k : Nat) (ptr : Value) :
+    Nat → UInt64 → SessionBuilder → Option SessionBuilder
+  | 0, _, b => some b
+  | n+1, offset, b =>
+    (clearFuel (k+clearDepth n) b ptr offset).bind (clearWords k ptr n (offset+zeroStep))
+
+theorem clear_exact (k : Nat) (b : SessionBuilder) (offset size : UInt64)
+    (ptr : Value) (n : Nat) (cover : offset.toNat + n * zeroStep.toNat = size.toNat) :
+    «$block_zero_bytes_7$fuel» (m := Option) (k+clearDepth n) offset b ptr size =
+      (clearWords k ptr n offset b).bind fun ready => some ((),ready) := by
+  induction n generalizing offset b with
+  | zero =>
+    simp only [Nat.zero_mul,Nat.add_zero] at cover
+    have done : offset ≥ size := UInt64.le_iff_toNat_le.mpr (Nat.le_of_eq cover.symm)
+    exact clear_stop k b offset size ptr done
+  | succ n ih =>
+    rw [Nat.succ_mul] at cover
+    have positive : 0 < zeroStep.toNat := by decide
+    have more : offset < size := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    have next : (offset+zeroStep).toNat + n * zeroStep.toNat = size.toNat := by
+      rw [UInt64.toNat_add,Nat.mod_eq_of_lt (by have := size.toNat_lt; omega)]
+      omega
+    rw [clearDepth,← Nat.add_assoc,clear_report _ _ _ _ _ more,clearWords]
+    cases clearFuel (k+clearDepth n) b ptr offset with
+    | none => rfl
+    | some ready => exact ih ready _ next
+
+theorem clear_slot (k : Nat) (b : SessionBuilder) (ty : Ty) (ptr : Value) :
+    let bytes := spillWidth ty
+    let words := bytes.toNat / zeroStep.toNat
+    «zero_bytes$fuel» (m := Option) (k+clearDepth words+2) b ptr 0 (spillBytes bytes) =
+      (clearWords k ptr words 0 b).bind fun ready => some ((),ready) := by
+  intro bytes words
+  rw [«zero_bytes$fuel»,«$block_zero_bytes_6$fuel»]
+  apply clear_exact
+  unfold words bytes spillWidth
+  split <;> decide
+
+def spillAddress (body : Body) (key : UInt64) (address : Var) :=
+  { body with addresses := body.addresses.setIfInBounds key.toNat address.id }
+
+def bindPointer (b : SessionBuilder) (ptr : Value) :=
+  let typed := value_type b ptr
+  let state := commitRaw b typed.2
+  let address := declare_var state typed.1
+  (address.1,commitRaw state address.2)
+
+def finishSpill (coerce : SpillCoerce) (store : SpillStore) (define : SpillDefine)
+    (body : Body) (b : SessionBuilder) (ptr x : Value) (key : UInt64) : SpillResult :=
+  let converted := coerce b x (at64 body.kinds key) body.optimize
+  let ready := commitRaw b converted.2
+  let written := store ready 0 converted.1 ptr 0
+  let bound := bindPointer (commitRaw ready written.2) ptr
+  let saved := define bound.2 bound.1 ptr
+  ((),spillAddress body key bound.1,commitRaw bound.2 saved.2)
+
+theorem spill_end (loop : ZeroLoop) (constant : SpillConst) (store : SpillStore)
+    (b : SessionBuilder) (offset size : UInt64) (ptr : Value) (done : offset ≥ size) :
+    openZeroBytes7 loop (openWordZero constant) store offset b ptr size = ((),b) := by
+  unfold openZeroBytes7
+  dsimp only
+  rw [decide_eq_true done,ite_eq_left rfl]
+  rfl
+
+noncomputable def finishSpillFuel (k : Nat) (body : Body) (b : SessionBuilder)
+    (ptr x : Value) (key : UInt64) : Option SpillResult := do
+  let (converted,after) ← «body_coerce$fuel» (m := Option) k b x (at64 body.kinds key) body.optimize
+  let ready := commitRaw b after
+  let (_,written) ← «ins_store$fuel» (m := Option) k ready 0 converted ptr 0
+  let bound := bindPointer (commitRaw ready written) ptr
+  let (_,saved) ← «def_var$fuel» (m := Option) k bound.2 bound.1 ptr
+  pure ((),spillAddress body key bound.1,commitRaw bound.2 saved)
+
+theorem spill_address_set (body : Body) (key : UInt64) (address : Var)
+    (valid : key.toNat < body.addresses.size) :
+    (spillAddress body key address).addresses[key.toNat]? = some address.id ∧
+    ∀ j, j ≠ key.toNat → (spillAddress body key address).addresses[j]? = body.addresses[j]? := by
+  simp only [spillAddress,Array.setIfInBounds,valid,dite_eq_left]
+  constructor
+  · simp [valid]
+  · intro j distinct
+    simp [Ne.symm distinct]
+
+def startSpill (read : SpillRead) (address : SpillAddress) (fill : ZeroFill)
+    (coerce : SpillCoerce) (store : SpillStore) (define : SpillDefine)
     (body : Body) (b : SessionBuilder) (ptr : Ty) (key : UInt64) :=
   let source := read b (var_at body.locals key)
   let plan := planSlot (commitRaw b source.2) source.1
   let addr := address plan.2.2 ptr plan.2.1 0
-  loop plan.1 addr.1 0 source.1 (commitRaw plan.2.2 addr.2) key body
+  let cleared := fill (commitRaw plan.2.2 addr.2) addr.1 0 (spillBytes plan.1)
+  finishSpill coerce store define body (commitRaw (commitRaw plan.2.2 addr.2) cleared.2) addr.1
+    source.1 key
 
-theorem spill_start (read : SpillRead) (address : SpillAddress) (loop : SpillLoop)
+theorem spill_start (read : SpillRead) (address : SpillAddress) (fill : ZeroFill)
+    (coerce : SpillCoerce) (store : SpillStore) (define : SpillDefine)
     (body : Body) (b : SessionBuilder) (ptr : Ty) (key : UInt64) :
-    openSpill read address loop body b ptr key = startSpill read address loop body b ptr key := by
-  unfold openSpill startSpill planSlot spillWidth commitRaw
+    openSpill read address fill coerce store define body b ptr key =
+      startSpill read address fill coerce store define body b ptr key := by
+  unfold openSpill startSpill finishSpill bindPointer planSlot spillWidth spillBytes spillAddress
+    commitRaw
   dsimp only
   split
   · rename_i wide
@@ -75,15 +239,17 @@ noncomputable def allocateFuel (k : Nat) (body : Body) (ptr : Ty) (key : UInt64)
     (b : SessionBuilder) (x : Value) : Option SpillResult :=
   let plan := planSlot b x
   («ins_stack_addr$fuel» (m := Option) k plan.2.2 ptr plan.2.1 0).bind fun addr =>
-    «$block_Body::spill_4$fuel» k plan.1 addr.1 0 x (commitRaw plan.2.2 addr.2) key body
+    («zero_bytes$fuel» (m := Option) k (commitRaw plan.2.2 addr.2) addr.1 0
+        (spillBytes plan.1)).bind fun cleared =>
+      finishSpillFuel k body (commitRaw (commitRaw plan.2.2 addr.2) cleared.2) addr.1 x key
 
 theorem slot_report (k : Nat) (body : Body) (b : SessionBuilder) (ptr : Ty) (key : UInt64)
     (x : Value) :
     let ty := value_type b x
-    «$block_Body::spill_3$fuel» (m := Option) (k+1) x ptr (commitRaw b ty.2) key body
+    «$block_Body::spill_9$fuel» (m := Option) (k+1) x ptr (commitRaw b ty.2) key body
       (spillWidth ty.1) = allocateFuel k body ptr key b x := by
   intro ty
-  rw [«$block_Body::spill_3$fuel»]
+  rw [«$block_Body::spill_9$fuel»]
   rfl
 
 theorem spill_start_report (k : Nat) (body : Body) (b : SessionBuilder) (ptr : Ty) (key : UInt64) :
@@ -105,180 +271,48 @@ theorem spill_start_report (k : Nat) (body : Body) (b : SessionBuilder) (ptr : T
     · rename_i narrowValue
       erw [«$block_Body::spill_2$fuel»,ite_eq_right narrowValue]
 
-abbrev SpillCoerce := SessionBuilder → Value → UInt64 → Bool → Value × SessionBuilder
-abbrev SpillStore := SessionBuilder → UInt32 → Value → Value → Int32 → Unit × SessionBuilder
-abbrev SpillDefine := SessionBuilder → Var → Value → Unit × SessionBuilder
-abbrev SpillConst := SessionBuilder → Ty → Int64 → Value × SessionBuilder
-
-def clearWord (constant : SpillConst) (store : SpillStore) (b : SessionBuilder)
-    (ptr : Value) (offset : UInt32) :=
-  let zero := constant b ty_i64 0
-  let ready := commitRaw b zero.2
-  commitRaw ready (store ready 0 zero.1 ptr (Int32.ofInt (Int.ofNat offset.toNat))).2
-
-theorem before_end {offset bytes : UInt32} (more : offset < bytes) : ¬offset ≥ bytes := by
-  intro past
-  exact Nat.not_le_of_gt (UInt32.lt_iff_toNat_lt.mp more) (UInt32.le_iff_toNat_le.mp past)
-
-theorem clear_step (loop : SpillLoop) (coerce : SpillCoerce) (store : SpillStore)
-    (define : SpillDefine) (constant : SpillConst) (body : Body) (b : SessionBuilder)
-    (bytes offset : UInt32) (ptr x : Value) (key : UInt64) (more : offset < bytes) :
-    openSpill4 loop coerce store define constant bytes ptr offset x b key body =
-      loop bytes ptr (offset+spillWordBytes) x (clearWord constant store b ptr offset) key body := by
-  simp only [openSpill4,decide_eq_false (before_end more),
-    Bool.false_eq_true,ite_false]
-  rfl
-
-noncomputable def clearFuel (k : Nat) (b : SessionBuilder) (ptr : Value) (offset : UInt32) :
-    Option SessionBuilder := do
-  let zero ← «ins_iconst$fuel» (m := Option) k b ty_i64 0
-  let ready := commitRaw b zero.2
-  let written ← «ins_store$fuel» (m := Option) k ready 0 zero.1 ptr
-    (Int32.ofInt (Int.ofNat offset.toNat))
-  pure (commitRaw ready written.2)
-
-theorem clear_report (k : Nat) (body : Body) (b : SessionBuilder) (bytes offset : UInt32)
-    (ptr x : Value) (key : UInt64) (more : offset < bytes) :
-    «$block_Body::spill_4$fuel» (m := Option) (k+3) bytes ptr offset x b key body =
-      (clearFuel k b ptr offset).bind fun next =>
-        «$block_Body::spill_4$fuel» k bytes ptr (offset+spillWordBytes) x next key body := by
-  rw [«$block_Body::spill_4$fuel»,decide_eq_false (before_end more),
-    ite_eq_right Bool.false_ne_true,«$block_Body::spill_7$fuel»,«$block_Body::spill_8$fuel»]
-  unfold clearFuel commitRaw
-  dsimp only
-  cases «ins_iconst$fuel» (m := Option) k b ty_i64 0 with
-  | none => rfl
-  | some zero =>
-    obtain ⟨v,state⟩ := zero
-    simp only [Option.bind_eq_bind,Option.bind_some]
-    cases «ins_store$fuel» (m := Option) k {b with raw := state.raw} 0 v ptr
-        (Int32.ofInt (Int.ofNat offset.toNat)) with
-    | none => rfl
-    | some result => obtain ⟨_,_⟩ := result; rfl
-
-theorem clear_stop (k : Nat) (body : Body) (b : SessionBuilder) (bytes offset : UInt32)
-    (ptr x : Value) (key : UInt64) (done : offset ≥ bytes) :
-    «$block_Body::spill_4$fuel» (m := Option) (k+2) bytes ptr offset x b key body =
-      «$block_Body::spill_5$fuel» k ptr x b key body := by
-  rw [«$block_Body::spill_4$fuel»,decide_eq_true done,ite_eq_left rfl,
-    «$block_Body::spill_6$fuel»]
-
--- Each cleared word visits the test, fall-through and write blocks.
-def clearDepth : Nat → Nat
-  | 0 => 2
-  | n+1 => clearDepth n + 3
-
-noncomputable def clearWords (k : Nat) (ptr : Value) :
-    Nat → UInt32 → SessionBuilder → Option SessionBuilder
-  | 0, _, b => some b
-  | n+1, offset, b =>
-    (clearFuel (k+clearDepth n) b ptr offset).bind (clearWords k ptr n (offset+spillWordBytes))
-
-theorem clear_exact (k : Nat) (body : Body) (b : SessionBuilder) (bytes offset : UInt32)
-    (ptr x : Value) (key : UInt64) (n : Nat)
-    (cover : offset.toNat + n * spillWordBytes.toNat = bytes.toNat) :
-    «$block_Body::spill_4$fuel» (m := Option) (k+clearDepth n) bytes ptr offset x b key body =
-      (clearWords k ptr n offset b).bind fun ready =>
-        «$block_Body::spill_5$fuel» k ptr x ready key body := by
+/-- Zeroing a slot writes instructions and leaves the builder's helpers alone. -/
+theorem clear_words_helpers (k : Nat) (ptr : Value) (n : Nat) (offset : UInt64)
+    (b ready : SessionBuilder) (run : clearWords k ptr n offset b = some ready) :
+    ready.helpers = b.helpers := by
   induction n generalizing offset b with
-  | zero =>
-    simp only [Nat.zero_mul,Nat.add_zero] at cover
-    have done : offset ≥ bytes := UInt32.le_iff_toNat_le.mpr (Nat.le_of_eq cover.symm)
-    exact clear_stop k body b bytes offset ptr x key done
+  | zero => cases run; rfl
   | succ n ih =>
-    rw [Nat.succ_mul] at cover
-    have positive : 0 < spillWordBytes.toNat := by decide
-    have more : offset < bytes := UInt32.lt_iff_toNat_lt.mpr (by omega)
-    have next : (offset+spillWordBytes).toNat + n * spillWordBytes.toNat = bytes.toNat := by
-      rw [UInt32.toNat_add,Nat.mod_eq_of_lt (by have := bytes.toNat_lt; omega)]
-      omega
-    rw [clearDepth,← Nat.add_assoc,clear_report _ _ _ _ _ _ _ _ more,clearWords]
-    cases clearFuel (k+clearDepth n) b ptr offset with
-    | none => rfl
-    | some ready => exact ih ready _ next
-
-theorem clear_slot (k : Nat) (body : Body) (b : SessionBuilder) (ty : Ty)
-    (ptr x : Value) (key : UInt64) :
-    let bytes := spillWidth ty
-    let words := bytes.toNat / spillWordBytes.toNat
-    «$block_Body::spill_4$fuel» (m := Option) (k+clearDepth words) bytes ptr 0 x b key body =
-      (clearWords k ptr words 0 b).bind fun ready =>
-        «$block_Body::spill_5$fuel» k ptr x ready key body := by
-  apply clear_exact
-  unfold spillWidth
-  split <;> decide
-
-def spillAddress (body : Body) (key : UInt64) (address : Var) :=
-  { body with addresses := body.addresses.setIfInBounds key.toNat address.id }
-
-def bindPointer (b : SessionBuilder) (ptr : Value) :=
-  let typed := value_type b ptr
-  let state := commitRaw b typed.2
-  let address := declare_var state typed.1
-  (address.1,commitRaw state address.2)
-
-def finishSpill (coerce : SpillCoerce) (store : SpillStore) (define : SpillDefine)
-    (body : Body) (b : SessionBuilder) (ptr x : Value) (key : UInt64) : SpillResult :=
-  let converted := coerce b x (at64 body.kinds key) body.optimize
-  let ready := commitRaw b converted.2
-  let written := store ready 0 converted.1 ptr 0
-  let bound := bindPointer (commitRaw ready written.2) ptr
-  let saved := define bound.2 bound.1 ptr
-  ((),spillAddress body key bound.1,commitRaw bound.2 saved.2)
-
-theorem spill_end (loop : SpillLoop) (coerce : SpillCoerce) (store : SpillStore)
-    (define : SpillDefine) (constant : SpillConst) (body : Body) (b : SessionBuilder)
-    (bytes offset : UInt32) (ptr x : Value) (key : UInt64) (done : offset ≥ bytes) :
-    openSpill4 loop coerce store define constant bytes ptr offset x b key body =
-      finishSpill coerce store define body b ptr x key := by
-  unfold openSpill4
-  dsimp only
-  rw [decide_eq_true done,ite_eq_left rfl]
-  rfl
-
-noncomputable def finishSpillFuel (k : Nat) (body : Body) (b : SessionBuilder)
-    (ptr x : Value) (key : UInt64) : Option SpillResult := do
-  let (converted,after) ← «body_coerce$fuel» (m := Option) k b x (at64 body.kinds key) body.optimize
-  let ready := commitRaw b after
-  let (_,written) ← «ins_store$fuel» (m := Option) k ready 0 converted ptr 0
-  let bound := bindPointer (commitRaw ready written) ptr
-  let (_,saved) ← «def_var$fuel» (m := Option) k bound.2 bound.1 ptr
-  pure ((),spillAddress body key bound.1,commitRaw bound.2 saved)
-
-theorem finish_spill_report (k : Nat) (body : Body) (b : SessionBuilder)
-    (ptr x : Value) (key : UInt64) :
-    «$block_Body::spill_5$fuel» (m := Option) (k+1) ptr x b key body =
-      finishSpillFuel k body b ptr x key := by
-  rw [«$block_Body::spill_5$fuel»]
-  rfl
-
-theorem spill_address_set (body : Body) (key : UInt64) (address : Var)
-    (valid : key.toNat < body.addresses.size) :
-    (spillAddress body key address).addresses[key.toNat]? = some address.id ∧
-    ∀ j, j ≠ key.toNat → (spillAddress body key address).addresses[j]? = body.addresses[j]? := by
-  simp only [spillAddress,Array.setIfInBounds,valid,dite_eq_left]
-  constructor
-  · simp [valid]
-  · intro j distinct
-    simp [Ne.symm distinct]
+    simp only [clearWords,Option.bind_eq_some_iff] at run
+    obtain ⟨next,one,rest⟩ := run
+    rw [ih _ next rest]
+    simp only [clearFuel,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+      Option.some.injEq] at one
+    obtain ⟨_,_,_,_,same⟩ := one
+    subst same
+    rfl
 
 theorem spill_writes (k : Nat) (body : Body) (b : SessionBuilder) (ty : Ty)
     (ptr x : Value) (key : UInt64) :
     let bytes := spillWidth ty
-    let words := bytes.toNat / spillWordBytes.toNat
-    «$block_Body::spill_4$fuel» (m := Option) (k+1+clearDepth words) bytes ptr 0 x b key body =
+    let words := bytes.toNat / zeroStep.toNat
+    ((«zero_bytes$fuel» (m := Option) (k+clearDepth words+3) b ptr 0 (spillBytes bytes)).bind
+        fun cleared => finishSpillFuel (k+clearDepth words+3) body (commitRaw b cleared.2) ptr x key) =
       (clearWords (k+1) ptr words 0 b).bind fun ready =>
-        finishSpillFuel k body ready ptr x key := by
+        finishSpillFuel (k+clearDepth words+3) body ready ptr x key := by
   intro bytes words
-  rw [clear_slot]
-  exact congrArg (Option.bind (clearWords (k+1) ptr words 0 b))
-    (funext fun ready => finish_spill_report k body ready ptr x key)
+  have filled : «zero_bytes$fuel» (m := Option) (k+clearDepth words+3) b ptr 0 (spillBytes bytes) =
+      (clearWords (k+1) ptr words 0 b).bind fun ready => some ((),ready) := by
+    rw [show k+clearDepth words+3 = (k+1)+clearDepth words+2 by omega]
+    exact clear_slot (k+1) b ty ptr
+  rw [filled]
+  cases run : clearWords (k+1) ptr words 0 b with
+  | none => rfl
+  | some ready =>
+    simp only [Option.bind_some]
+    rw [show commitRaw b ready = ready from
+      commit_helpers b ready (clear_words_helpers _ _ _ _ _ _ run)]
 
 def spillWords (b : SessionBuilder) (x : Value) :=
-  (spillWidth (value_type b x).1).toNat / spillWordBytes.toNat
+  (spillWidth (value_type b x).1).toNat / zeroStep.toNat
 
 def spillBudget (k : Nat) (b : SessionBuilder) (x : Value) :=
-  k + 1 + clearDepth (spillWords b x)
+  k + 3 + clearDepth (spillWords b x)
 
 theorem spill_execution (k : Nat) (body : Body) (b : SessionBuilder) (ty : Ty) (key : UInt64)
     (x ptr : Value) (readState addrState : SessionBuilder) :
@@ -289,12 +323,15 @@ theorem spill_execution (k : Nat) (body : Body) (b : SessionBuilder) (ty : Ty) (
     «ins_stack_addr$fuel» (m := Option) fuel plan.2.2 ty plan.2.1 0 = some (ptr,addrState) →
     «Body::spill$fuel» (m := Option) (fuel+4) body b ty key =
       (clearWords (k+1) ptr (spillWords ready x) 0 (commitRaw plan.2.2 addrState)).bind fun next =>
-        finishSpillFuel k body next ptr x key := by
+        finishSpillFuel fuel body next ptr x key := by
   intro ready plan fuel read addr
   rw [spill_start_report,read,Option.bind_some]
   unfold allocateFuel
   dsimp only
   rw [addr,Option.bind_some]
+  have level : fuel = k+clearDepth (spillWords ready x)+3 := by
+    unfold fuel spillBudget; omega
+  rw [level]
   exact spill_writes k body (commitRaw plan.2.2 addrState) (value_type ready x).1 ptr x key
 
 def savePointer (body : Body) (key : UInt64) (saved : Var × SessionBuilder) : SpillResult :=
@@ -595,7 +632,7 @@ theorem spill_address_generated (s : Seeds) (body : Body) (b : SessionBuilder) (
         «use_var$fuel» (m := Option) (fuel+2) b (var_at body.locals key) = some (x,readState) →
         «Body::spill$fuel» (m := Option) (fuel+4) body b ty key =
           (clearWords (k+1) addr.1 (spillWords ready x) 0 (commitRaw plan.2.2 addr.2)).bind fun next =>
-            finishSpillFuel k body next addr.1 x key := by
+            finishSpillFuel fuel body next addr.1 x key := by
   intro ready plan d room
   obtain ⟨generated,bound,run⟩ := address_generated s plan.2.2 ty plan.2.1 0 room
   refine ⟨_,generated,bound,?_⟩

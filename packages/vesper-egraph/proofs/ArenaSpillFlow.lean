@@ -86,7 +86,7 @@ theorem SpillFrame.transport {b c : SessionBuilder} {x ptr : Value} {n m : Nat}
   · rw [frame.ssa]; exact ok.table
   · rw [frame.names]; exact ok.names
 
-theorem clear_input (s : ParkSeeds) (b : SessionBuilder) (ptr x : Value) (offset : UInt32)
+theorem clear_input (s : ParkSeeds) (b : SessionBuilder) (ptr x : Value) (offset : UInt64)
     (n spare : Nat) (ok : SpillInput ptr (spare+n*clearCost) (x,b)) :
     SpillInput ptr spare (x,zeroStores ptr n offset b) ∧ ConversionFrame b.raw (zeroStores ptr n offset b).raw (n*clearCost) := by
   induction n generalizing offset b with
@@ -283,14 +283,16 @@ theorem spill_after_read (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b 
     intro k hk
     obtain ⟨j,hj,rfl⟩ : ∃ j ≥ bound, k = spillBudget (j+8) ready x + 4 := by
       unfold spillBudget at *
-      exact ⟨k - (8 + 1 + clearDepth (spillWords ready x) + 4),by omega,by omega⟩
+      exact ⟨k - (8 + 3 + clearDepth (spillWords ready x) + 4),by omega,by omega⟩
     have fuel : bound ≤ spillBudget (j+8) ready x := by unfold spillBudget; omega
-    have finish := done j hj
+    have finish := done (j+3+clearDepth (spillWords ready x)) (by omega)
+    have level : spillBudget (j+8) ready x = (j+3+clearDepth (spillWords ready x))+8 := by
+      unfold spillBudget; omega
     unfold bound at hj fuel
     rw [spill_execution (j+8) body b ty key x ptr used next
       (read (spillBudget (j+8) ready x+2) (by omega))
       (addr (spillBudget (j+8) ready x) (by omega))]
-    rw [same,clear (j+8+1) (by omega),Option.bind_some]
+    rw [same,clear (j+8+1) (by omega),Option.bind_some,level]
     exact finish.1
 
 theorem local_spill_sources (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body) (b : SessionBuilder)

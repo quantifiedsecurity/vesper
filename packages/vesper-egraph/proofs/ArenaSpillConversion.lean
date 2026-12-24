@@ -87,12 +87,14 @@ theorem spill_local_value (s : ParkSeeds) (seed : Scalar.Seeds) (body : Body)
   intro k hk
   obtain ⟨j,hj,rfl⟩ : ∃ j ≥ bound, k = spillBudget (j+8) ready x + 4 := by
     unfold spillBudget at *
-    exact ⟨k - (8 + 1 + clearDepth (spillWords ready x) + 4),by omega,by omega⟩
+    exact ⟨k - (8 + 3 + clearDepth (spillWords ready x) + 4),by omega,by omega⟩
   have enough : start ≤ spillBudget (j+8) ready x + 2 := by
     unfold spillBudget
     unfold bound at hj
     omega
-  rw [clear (j+8) (by unfold bound at hj; omega) (read _ enough).2]
-  exact (done j hj).1
+  have level : spillBudget (j+8) ready x = (j+3+clearDepth (spillWords ready x))+8 := by
+    unfold spillBudget; omega
+  rw [clear (j+8) (by unfold bound at hj; omega) (read _ enough).2,level]
+  exact (done _ (by omega)).1
 
 end Resumption.Vesper.Session

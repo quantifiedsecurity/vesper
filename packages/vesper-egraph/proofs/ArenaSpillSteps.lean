@@ -64,7 +64,7 @@ theorem written_slots (b : SessionBuilder) (ptr v : Value) (off : Int32) :
     (operandRow b.raw (storeRow off plainFlags) #[v.id,ptr.id])).trans
     (ensured_slots (withArgs b.raw #[v.id,ptr.id]))
 
-theorem cleared_slots (ptr : Value) (n : Nat) (offset : UInt32) (b : SessionBuilder) :
+theorem cleared_slots (ptr : Value) (n : Nat) (offset : UInt64) (b : SessionBuilder) :
     (zeroStores ptr n offset b).raw.f.slots = b.raw.f.slots := by
   induction n generalizing b offset with
   | zero => rfl
