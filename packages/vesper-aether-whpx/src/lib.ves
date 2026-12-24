@@ -1,6 +1,19 @@
 // The Windows Hypervisor Platform port-write guest (Windows x86-64): a
 // real-mode program that writes one byte to an I/O port, run until that exit.
 
+use self::sys::whpx::{
+    whv_create_partition,
+    whv_create_virtual_processor,
+    whv_delete_partition,
+    whv_get_capability,
+    whv_map_gpa_range,
+    whv_run_virtual_processor,
+    whv_set_partition_property,
+    whv_set_virtual_processor_registers,
+    whv_setup_partition,
+};
+use self::sys::win_memory::{load, store, virtual_alloc, virtual_free};
+
 pub const WHPX_TEST_PORT: u16 = 0x10;
 
 // What keeps the platform from being used.
@@ -108,26 +121,26 @@ const PORT_BYTES: u64 = 2;
 
 fn get(address: u64, length: u64) -> u64 eff [Ffi[WinMemory]] {
     let mut value: u64 = 0;
-    WinMemory::load(inout value, address, length);
+    load(inout value, address, length);
     value
 }
 
 fn put(address: u64, value: u64, length: u64) eff [Ffi[WinMemory]] {
-    WinMemory::store(address, in value, length);
+    store(address, in value, length);
 }
 
 fn allocate() -> u64 eff [Ffi[WinMemory]] {
-    WinMemory::VirtualAlloc(0, PAGE_BYTES, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    virtual_alloc(0, PAGE_BYTES, MEM_COMMIT_RESERVE, PAGE_READWRITE)
 }
 
 fn release(address: u64) eff [Ffi[WinMemory]] {
-    let _ = WinMemory::VirtualFree(address, 0, MEM_RELEASE);
+    let _ = virtual_free(address, 0, MEM_RELEASE);
 }
 
 // Whether a hypervisor answers, using the scratch page `scratch`.
 fn present(scratch: u64) -> Result[(), WhpxUnavailable] eff [Ffi[Whpx], Ffi[WinMemory]] {
     put(scratch +% Scratch::Present, 0, WORD_BYTES);
-    let hresult = Whpx::WHvGetCapability(
+    let hresult = whv_get_capability(
         CAPABILITY_HYPERVISOR_PRESENT,
         scratch +% Scratch::Present,
         wrapping_u32(HALF_BYTES),
@@ -199,7 +212,7 @@ fn write_registers(scratch: u64) eff [Ffi[WinMemory]] {
 fn run_partition(partition: u64, scratch: u64, code: u64) -> Result[WhpxGuestRun, WhpxError]
     eff [Ffi[Whpx], Ffi[WinMemory]] {
     put(scratch +% Scratch::Property, VP_COUNT, WORD_BYTES);
-    let property = Whpx::WHvSetPartitionProperty(
+    let property = whv_set_partition_property(
         partition,
         PROPERTY_PROCESSOR_COUNT,
         scratch +% Scratch::Property,
@@ -209,22 +222,22 @@ fn run_partition(partition: u64, scratch: u64, code: u64) -> Result[WhpxGuestRun
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => {}
     }
-    match check(WhpxCall::CallSetupPartition, Whpx::WHvSetupPartition(partition)) {
+    match check(WhpxCall::CallSetupPartition, whv_setup_partition(partition)) {
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => {}
     }
-    let mapped = Whpx::WHvMapGpaRange(partition, code, CODE_GPA, PAGE_BYTES, MAP_READ_EXECUTE);
+    let mapped = whv_map_gpa_range(partition, code, CODE_GPA, PAGE_BYTES, MAP_READ_EXECUTE);
     match check(WhpxCall::CallMapGpaRange, mapped) {
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => {}
     }
-    let created = Whpx::WHvCreateVirtualProcessor(partition, BOOT_VP, 0);
+    let created = whv_create_virtual_processor(partition, BOOT_VP, 0);
     match check(WhpxCall::CallCreateVirtualProcessor, created) {
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => {}
     }
     write_registers(scratch);
-    let set = Whpx::WHvSetVirtualProcessorRegisters(
+    let set = whv_set_virtual_processor_registers(
         partition,
         BOOT_VP,
         scratch +% Scratch::Names,
@@ -236,7 +249,7 @@ fn run_partition(partition: u64, scratch: u64, code: u64) -> Result[WhpxGuestRun
         Result::Ok(_) => {}
     }
     let exit = scratch +% Scratch::Exit;
-    let ran = Whpx::WHvRunVirtualProcessor(partition, BOOT_VP, exit, EXIT_BYTES);
+    let ran = whv_run_virtual_processor(partition, BOOT_VP, exit, EXIT_BYTES);
     match check(WhpxCall::CallRunVirtualProcessor, ran) {
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => {}
@@ -258,7 +271,7 @@ fn run_partition(partition: u64, scratch: u64, code: u64) -> Result[WhpxGuestRun
 fn run_with(scratch: u64, code: u64) -> Result[WhpxGuestRun, WhpxError]
     eff [Ffi[Whpx], Ffi[WinMemory]] {
     put(scratch +% Scratch::Handle, 0, WORD_BYTES);
-    let created = Whpx::WHvCreatePartition(scratch +% Scratch::Handle);
+    let created = whv_create_partition(scratch +% Scratch::Handle);
     match check(WhpxCall::CallCreatePartition, created) {
         Result::Err(error) => {
             release(code);
@@ -268,7 +281,7 @@ fn run_with(scratch: u64, code: u64) -> Result[WhpxGuestRun, WhpxError]
     }
     let partition = get(scratch +% Scratch::Handle, WORD_BYTES);
     let run = run_partition(partition, scratch, code);
-    if Whpx::WHvDeletePartition(partition) >= 0 {
+    if whv_delete_partition(partition) >= 0 {
         release(code);
     }
     run

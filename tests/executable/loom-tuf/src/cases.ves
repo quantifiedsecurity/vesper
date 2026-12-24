@@ -9,8 +9,8 @@
 // blob as `@<id>`. See docs/maintenance/record-and-replay.md.
 use @vesper/loom-tuf::{
     Attempt,
-    BaseUrl,
     TufError,
+    Url,
     Limits,
     Request,
     Script,
@@ -24,7 +24,9 @@ use @vesper/loom-tuf::{
     ck_encode,
     new_script,
     parse_base_url,
+    roots_from_pem,
     source_network,
+    source_trust,
     script_step,
     source_local,
     source_script,
@@ -396,7 +398,7 @@ fn compare(inout report: Report, number: u64, in attempt: Attempt, in expect: Ex
 
 // A durable network update with a checkpoint of the caller's: its message.
 fn refused_previous(in request: Request, inout source: Source, in root: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let directory = path_of(in root, in "refused");
     let store = match store_create(in directory.as_slice()) {
         Result::Ok(opened) => opened,
@@ -419,7 +421,7 @@ fn durable_case(
     network: bool,
     in root: Slice[u8],
     in expect: Expect,
-) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+) eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let directory = path_of(in root, in "store");
     let created = store_create(in directory.as_slice());
     let store = match created {
@@ -492,9 +494,13 @@ fn has_error_step(in script: Script) -> bool {
     false
 }
 
-fn base_url(port: u64, in suffix: Str) -> Result[BaseUrl, TufError] {
+fn base_url(secure: bool, port: u64, in suffix: Str) -> Result[Url, TufError] {
     let mut text = ChunkSeq::new[u8]();
-    text.extend(in "http://127.0.0.1:".as_bytes());
+    if secure {
+        text.extend(in "https://127.0.0.1:".as_bytes());
+    } else {
+        text.extend(in "http://127.0.0.1:".as_bytes());
+    }
     push_port(inout text, port);
     text.extend(in suffix.as_bytes());
     parse_base_url(in text.as_slice())
@@ -518,8 +524,8 @@ fn push_port(inout text: ChunkSeq[u8], value: u64) {
 }
 
 // The same network case over real loopback sockets: a forked server answers
-// the recorded requests, the verifier fetches them over TCP and gets the
-// recorded answer.
+// the recorded requests, the verifier fetches them over TCP, in TLS when
+// `secure`, and gets the recorded answer.
 fn loopback_case(
     inout report: Report,
     number: u64,
@@ -527,22 +533,23 @@ fn loopback_case(
     in script: Script,
     in expect: Expect,
     limit: u64,
-) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
-    let server = match start_server(in script) {
+    secure: bool,
+) eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    let server = match start_server(in script, secure) {
         Option::Some(s) => s,
         Option::None => {
             failure(inout report, number, in "loopback server", in "".as_bytes(), in "started".as_bytes());
             return;
         },
     };
-    let metadata = match base_url(server.port, in "/m") {
+    let metadata = match base_url(secure, server.port, in "/m") {
         Result::Ok(u) => u,
         Result::Err(error) => {
             failure(inout report, number, in "metadata url", in error.message.as_slice(), in "ok".as_bytes());
             return;
         },
     };
-    let targets = match base_url(server.port, in "/t") {
+    let targets = match base_url(secure, server.port, in "/t") {
         Result::Ok(u) => u,
         Result::Err(error) => {
             failure(inout report, number, in "targets url", in error.message.as_slice(), in "ok".as_bytes());
@@ -550,13 +557,21 @@ fn loopback_case(
         },
     };
     let mut source = source_network(sink metadata, sink targets, LOOPBACK_MS, LOOPBACK_MS);
+    if secure {
+        match roots_from_pem(in include_str("data/ca.pem").as_bytes()) {
+            Result::Ok(roots) => source_trust(inout source, sink roots),
+            Result::Err(error) => {
+                failure(inout report, number, in "test roots", in error.message.as_slice(), in "ok".as_bytes());
+            },
+        }
+    }
     let attempt = verify(in request, inout source);
     compare(inout report, number, in attempt, in expect, limit);
     check(inout report, finish_server(in server), in "loopback server answered every request");
 }
 
 // Replay every case of `text`; the number of cases.
-pub fn replay(inout report: Report, in text: Slice[u8], first: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+pub fn replay(inout report: Report, in text: Slice[u8], first: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
     let blobs = index_blobs(in text);
     let mut pos: u64 = 0;
     let mut count: u64 = 0;
@@ -575,7 +590,7 @@ pub fn replay(inout report: Report, in text: Slice[u8], first: u64) -> u64 eff [
 
 // Run the case whose lines start at `from`; the offset after its `end`.
 fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64, number: u64) -> u64
-    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
     let mut network = false;
     let mut repo = ChunkSeq::new[u8]();
     let mut target = ChunkSeq::new[u8]();
@@ -682,7 +697,8 @@ fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64
         check(inout report, source.script.mismatch.len() == 0, in "script followed");
         check(inout report, source.script.next == steps, in "script consumed");
         if expect.ok && !has_error_step(in source.script) {
-            loopback_case(inout report, number, in request, in source.script, in expect, limits.checkpoint_bytes);
+            loopback_case(inout report, number, in request, in source.script, in expect, limits.checkpoint_bytes, false);
+            loopback_case(inout report, number, in request, in source.script, in expect, limits.checkpoint_bytes, true);
         }
         if !has_previous {
             // The durable path over the same script, from its first step.

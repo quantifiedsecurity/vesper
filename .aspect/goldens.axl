@@ -23,6 +23,7 @@ Without `BASE_SHA` (the scheduled run, a local run) every replay runs.
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-manifest.axl", "read_loom_manifest")
+load("./lib/pin-archives.axl", "pin_archives")
 load("./lib/process.axl", "capture", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir")
 load("./lib/warp-keys.axl", "WARP_KEYS_DIRECTORY", "build_warp_keys")
 load("./lib/loom-step.axl", "LOOM_STEP_PACKAGE", "build_loom_step")
@@ -80,9 +81,9 @@ _TOOL_REPLAY_PREFIX = "tests/cli/tools-"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 _CRYPTO_VARIABLE = "VESPER_CRYPTO_SYS_DIR"
 # Replay executables whose own build links the crypto library (`vesper build --link-search`): the
-# aegis verifier and the Loom registry and TUF replays call `@vesper/crypto`, and the Beacon TLS,
-# transport and collector replays, the Warp transport replay and the Kafka SASL replay depend on
-# packages that do.
+# aegis verifier and the Loom fetch, registry and TUF replays call `@vesper/crypto`, and the Beacon
+# TLS, transport and collector replays, the Warp transport replay and the Kafka SASL replay depend
+# on packages that do.
 _CRYPTO_LINKED_PREFIXES = (
     "tests/executable/aegis-",
     "tests/executable/beacon-cbor",
@@ -95,6 +96,7 @@ _CRYPTO_LINKED_PREFIXES = (
     "tests/executable/beacon-transport",
     "tests/executable/chorus-warp",
     "tests/executable/flux-sasl",
+    "tests/executable/loom-fetch",
     "tests/executable/loom-registry",
     "tests/executable/loom-tlog",
     "tests/executable/loom-tuf",
@@ -108,12 +110,16 @@ _WARP_KEYS_LINKED_PREFIXES = (
     "tests/executable/beacon-tls",
     "tests/executable/beacon-transport",
     "tests/executable/chorus-warp",
+    "tests/executable/loom-fetch",
+    "tests/executable/loom-tuf",
 )
 _LINK_SEARCH_FLAG = "--link-search"
 # The replay of sessions through the C entry points links the session runtime's library,
 # as a compiled program does.
 _PULSE_RT_LIBRARY = "//:vesper_pulse_rt"
 _PULSE_RT_LINKED = ["tests/executable/pulse-session"]
+# The replay's `sys module` for that library.
+_PULSE_RT_MODULE = "pulse_run"
 # The sources compiled into that library. A change to them runs that replay too: it has no
 # Loom dependency on them.
 _PULSE_RT_SOURCES = [
@@ -322,6 +328,11 @@ def _with_tools(ctx: TaskContext, root: str, binary: str, workers: int) -> str:
             ctx.std.io.stderr.write(built.stderr)
             ctx.std.io.stderr.write("golden replay: %s%s did not build\n" % (_TOOL_BINARY_PREFIX, tool))
     return stage + "/" + name
+
+# The replay's lock, which admits the runtime's library into its build.
+def _pin_pulse_rt(ctx: TaskContext, root: str, vesper: str, package: str, library: str):
+    lock = pin_archives(ctx, root, vesper, package, [(_PULSE_RT_MODULE, library)])
+    ctx.defer(lambda: ctx.std.fs.remove_file(lock))
 
 def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str, warp_keys_dir: str) -> list[str]:
     argv = ["build", package, "-o", output]
@@ -566,7 +577,10 @@ def _test_goldens(ctx: TaskContext) -> int:
     proof = ""
     if _CONTRACT_REPLAY in exe_packages:
         proof = ctx.std.env.var(_CONTRACT_PROOF_VARIABLE) or executable(ctx, root, _CONTRACT_PROOF)
-    pulse_rt_dir = executable(ctx, root, _PULSE_RT_LIBRARY).rpartition("/")[0] if any([p in _PULSE_RT_LINKED for p in exe_packages]) else ""
+    pulse_rt = executable(ctx, root, _PULSE_RT_LIBRARY) if any([p in _PULSE_RT_LINKED for p in exe_packages]) else ""
+    pulse_rt_dir = pulse_rt.rpartition("/")[0]
+    for package in [p for p in exe_packages if p in _PULSE_RT_LINKED]:
+        _pin_pulse_rt(ctx, root, vesper, package, pulse_rt)
     warp_keys_dir = ""
     if any([p.startswith(_WARP_KEYS_LINKED_PREFIXES) for p in exe_packages]):
         warp_keys_dir = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)

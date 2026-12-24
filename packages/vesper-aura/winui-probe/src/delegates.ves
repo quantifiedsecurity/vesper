@@ -17,6 +17,19 @@ use self::constants::{
     WORD_BYTES,
 };
 use self::interop::{query_interface, read_pointer, write_word};
+use self::sys::aura_package_graph::{
+    DelegateLayout,
+    InterfaceId,
+    copy_delegate,
+    decode_pointer,
+    encode_invoke,
+    encode_query,
+    encode_ref,
+    get_current_thread_id,
+    get_process_heap,
+    heap_alloc,
+    heap_free,
+};
 
 pub fn delegate_add_ref(object: u64) -> u32 eff [Ffi[AuraPackageGraph]] {
     let address = object +% DELEGATE_REFS_OFFSET;
@@ -29,11 +42,7 @@ pub fn delegate_release(object: u64) -> u32 eff [Ffi[AuraPackageGraph]] {
     let address = object +% DELEGATE_REFS_OFFSET;
     let refs = read_pointer(address) -% 1;
     if refs == 0 {
-        let _ = AuraPackageGraph::HeapFree(
-            AuraPackageGraph::GetProcessHeap(),
-            DEFAULT_OPTIONS,
-            object,
-        );
+        let _ = heap_free(get_process_heap(), DEFAULT_OPTIONS, object);
     } else {
         write_word(address, refs);
     }
@@ -61,7 +70,7 @@ fn delegate_query(object: u64, iid: u64, output: u64) -> i32 eff [Ffi[AuraPackag
 
 pub fn delegate_invoke(object: u64, _sender: u64, _args: u64) -> i32 eff [Ffi[AuraPackageGraph]] {
     let owner = read_pointer(object +% DELEGATE_OWNER_THREAD_OFFSET);
-    if owner != widen_u64(AuraPackageGraph::GetCurrentThreadId()) {
+    if owner != widen_u64(get_current_thread_id()) {
         return RPC_WRONG_THREAD;
     }
     let subscription = read_pointer(object +% DELEGATE_SUBSCRIPTION_OFFSET);
@@ -70,17 +79,13 @@ pub fn delegate_invoke(object: u64, _sender: u64, _args: u64) -> i32 eff [Ffi[Au
 }
 
 pub fn new_event_delegate(subscription: u64, iid: InterfaceId) -> u64 eff [Ffi[AuraPackageGraph]] {
-    let invoke = AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInvoke(delegate_invoke));
+    let invoke = decode_pointer(encode_invoke(delegate_invoke));
     new_delegate(subscription, iid, invoke)
 }
 
 pub fn new_delegate(subscription: u64, iid: InterfaceId, invoke: u64) -> u64
     eff [Ffi[AuraPackageGraph]] {
-    let memory = AuraPackageGraph::HeapAlloc(
-        AuraPackageGraph::GetProcessHeap(),
-        HEAP_ZERO_MEMORY,
-        EVENT_DELEGATE_SIZE,
-    );
+    let memory = heap_alloc(get_process_heap(), HEAP_ZERO_MEMORY, EVENT_DELEGATE_SIZE);
     if memory == NULL {
         return NULL;
     }
@@ -89,16 +94,14 @@ pub fn new_delegate(subscription: u64, iid: InterfaceId, invoke: u64) -> u64
         refs: 1,
         pending: 0,
         subscription,
-        query_interface: AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeQuery(
-            delegate_query
-        )),
-        add_ref: AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeRef(delegate_add_ref)),
-        release: AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeRef(delegate_release)),
+        query_interface: decode_pointer(encode_query(delegate_query)),
+        add_ref: decode_pointer(encode_ref(delegate_add_ref)),
+        release: decode_pointer(encode_ref(delegate_release)),
         invoke,
         event_iid_low: iid.first,
         event_iid_high: iid.second,
-        owner_thread: widen_u64(AuraPackageGraph::GetCurrentThreadId()),
+        owner_thread: widen_u64(get_current_thread_id()),
     };
-    AuraPackageGraph::CopyDelegate(memory, in layout, EVENT_DELEGATE_SIZE);
+    copy_delegate(memory, in layout, EVENT_DELEGATE_SIZE);
     memory
 }

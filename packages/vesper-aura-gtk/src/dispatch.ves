@@ -10,6 +10,22 @@
 // happens under the queue's own lock. The block is released when the last
 // `Inbox` or `Dispatcher` is dropped; messages still queued then are freed.
 
+use self::sys::aura_glib::{
+    g_async_queue_length,
+    g_async_queue_length_unlocked,
+    g_async_queue_lock,
+    g_async_queue_new,
+    g_async_queue_push_unlocked,
+    g_async_queue_try_pop,
+    g_async_queue_try_pop_unlocked,
+    g_async_queue_unlock,
+    g_async_queue_unref,
+    g_atomic_pointer_get,
+    g_atomic_pointer_set,
+    g_main_context_wakeup,
+};
+use self::sys::aura_libc::{calloc, free};
+
 const NULL: u64 = 0;
 const WORD_BYTES: u64 = 8;
 const NO_WAKE: u64 = 0;
@@ -57,11 +73,11 @@ pub struct Inbox {
 }
 
 fn cell(state: u64, index: u64) -> u64 eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_get(state +% (index *% WORD_BYTES))
+    g_atomic_pointer_get(state +% (index *% WORD_BYTES))
 }
 
 fn set_cell(state: u64, index: u64, value: u64) eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_set(state +% (index *% WORD_BYTES), value);
+    g_atomic_pointer_set(state +% (index *% WORD_BYTES), value);
 }
 
 fn bump(state: u64, index: u64) eff [Ffi[AuraGlib]] {
@@ -74,11 +90,11 @@ pub fn dispatch_channel(capacity: u64) -> Result[Inbox, DispatchFault]
     if capacity == 0 {
         return Result::Err(DispatchFault::NoCapacity);
     }
-    let state = AuraLibc::calloc(STATE_WORDS, WORD_BYTES);
+    let state = calloc(STATE_WORDS, WORD_BYTES);
     if state == NULL {
         return Result::Err(DispatchFault::NoCapacity);
     }
-    set_cell(state, STATE_QUEUE, AuraGlib::g_async_queue_new());
+    set_cell(state, STATE_QUEUE, g_async_queue_new());
     set_cell(state, STATE_CAPACITY, capacity);
     set_cell(state, STATE_HOLDERS, 1);
     Result::Ok(Inbox { state })
@@ -95,9 +111,9 @@ pub fn dispatcher_clone(in dispatcher: Dispatcher) -> Dispatcher eff [Ffi[AuraGl
 
 fn dispatcher_clone_state(state: u64) -> Dispatcher eff [Ffi[AuraGlib]] {
     let queue = cell(state, STATE_QUEUE);
-    AuraGlib::g_async_queue_lock(queue);
+    g_async_queue_lock(queue);
     bump(state, STATE_HOLDERS);
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     Dispatcher { state }
 }
 
@@ -142,56 +158,56 @@ pub const SEND_NO_CAPACITY: u64 = 3;
 // the dispatcher that supplied this word alive until the worker joins.
 pub fn dispatcher_send_word(state: u64, message: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let queue = cell(state, STATE_QUEUE);
-    let item = AuraLibc::calloc(MESSAGE_CELL_COUNT, WORD_BYTES);
+    let item = calloc(MESSAGE_CELL_COUNT, WORD_BYTES);
     if item == NULL {
         return SEND_NO_CAPACITY;
     }
-    AuraGlib::g_atomic_pointer_set(item, message);
-    AuraGlib::g_async_queue_lock(queue);
+    g_atomic_pointer_set(item, message);
+    g_async_queue_lock(queue);
     if cell(state, STATE_CLOSED) != 0 {
         bump(state, STATE_REJECTED_CLOSED);
-        AuraGlib::g_async_queue_unlock(queue);
-        AuraLibc::free(item);
+        g_async_queue_unlock(queue);
+        free(item);
         return SEND_CLOSED;
     }
-    if queued_count(AuraGlib::g_async_queue_length_unlocked(queue)) >= cell(state, STATE_CAPACITY) {
+    if queued_count(g_async_queue_length_unlocked(queue)) >= cell(state, STATE_CAPACITY) {
         bump(state, STATE_REJECTED_FULL);
-        AuraGlib::g_async_queue_unlock(queue);
-        AuraLibc::free(item);
+        g_async_queue_unlock(queue);
+        free(item);
         return SEND_FULL;
     }
-    AuraGlib::g_async_queue_push_unlocked(queue, item);
+    g_async_queue_push_unlocked(queue, item);
     bump(state, STATE_SENT);
     let waiting = cell(state, STATE_WAITING);
     if waiting != NO_WAKE {
         set_cell(state, STATE_WAITING, NO_WAKE);
         bump(state, STATE_WAKES);
     }
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     if waiting != NO_WAKE {
-        AuraGlib::g_main_context_wakeup(NULL);
+        g_main_context_wakeup(NULL);
     }
     SEND_OK
 }
 
 pub fn dispatcher_is_open(in dispatcher: Dispatcher) -> bool eff [Ffi[AuraGlib]] {
     let queue = cell(dispatcher.state, STATE_QUEUE);
-    AuraGlib::g_async_queue_lock(queue);
+    g_async_queue_lock(queue);
     let closed = cell(dispatcher.state, STATE_CLOSED);
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     closed == 0
 }
 
 // The message a queue cell holds; frees the cell.
 fn take_message(item: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let message = AuraGlib::g_atomic_pointer_get(item);
-    AuraLibc::free(item);
+    let message = g_atomic_pointer_get(item);
+    free(item);
     message
 }
 
 // Take one message if any is queued.
 pub fn inbox_try_recv(in inbox: Inbox) -> Option[u64] eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let item = AuraGlib::g_async_queue_try_pop(cell(inbox.state, STATE_QUEUE));
+    let item = g_async_queue_try_pop(cell(inbox.state, STATE_QUEUE));
     if item == NULL {
         return Option::None;
     }
@@ -207,19 +223,19 @@ pub fn inbox_poll_batch(in inbox: Inbox, max: u64) -> ChunkSeq[u64]
     let state = inbox.state;
     let queue = cell(state, STATE_QUEUE);
     let mut batch: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    AuraGlib::g_async_queue_lock(queue);
-    let first = AuraGlib::g_async_queue_try_pop_unlocked(queue);
+    g_async_queue_lock(queue);
+    let first = g_async_queue_try_pop_unlocked(queue);
     if first == NULL {
         if cell(state, STATE_CLOSED) == 0 {
             set_cell(state, STATE_WAITING, FLAG_SET);
         }
-        AuraGlib::g_async_queue_unlock(queue);
+        g_async_queue_unlock(queue);
         return batch;
     }
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     batch.push(take_message(first));
     for _ in 1..max {
-        let item = AuraGlib::g_async_queue_try_pop(queue);
+        let item = g_async_queue_try_pop(queue);
         if item == NULL {
             break;
         }
@@ -230,28 +246,28 @@ pub fn inbox_poll_batch(in inbox: Inbox, max: u64) -> ChunkSeq[u64]
 
 pub fn inbox_closed(in inbox: Inbox) -> bool eff [Ffi[AuraGlib]] {
     let queue = cell(inbox.state, STATE_QUEUE);
-    AuraGlib::g_async_queue_lock(queue);
+    g_async_queue_lock(queue);
     let closed = cell(inbox.state, STATE_CLOSED);
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     closed != 0
 }
 
 // Number of undelivered messages.
 pub fn inbox_len(in inbox: Inbox) -> u64 eff [Ffi[AuraGlib]] {
-    queued_count(AuraGlib::g_async_queue_length(cell(inbox.state, STATE_QUEUE)))
+    queued_count(g_async_queue_length(cell(inbox.state, STATE_QUEUE)))
 }
 
 pub fn inbox_stats(in inbox: Inbox) -> DispatchStats eff [Ffi[AuraGlib]] {
     let state = inbox.state;
     let queue = cell(state, STATE_QUEUE);
-    AuraGlib::g_async_queue_lock(queue);
+    g_async_queue_lock(queue);
     let stats = DispatchStats {
         sent: cell(state, STATE_SENT),
         rejected_full: cell(state, STATE_REJECTED_FULL),
         rejected_closed: cell(state, STATE_REJECTED_CLOSED),
         wakes: cell(state, STATE_WAKES),
     };
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     stats
 }
 
@@ -261,20 +277,20 @@ pub fn inbox_close(in inbox: Inbox) -> ChunkSeq[u64] eff [Ffi[AuraGlib], Ffi[Aur
     let state = inbox.state;
     let queue = cell(state, STATE_QUEUE);
     let mut undelivered: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    AuraGlib::g_async_queue_lock(queue);
+    g_async_queue_lock(queue);
     set_cell(state, STATE_CLOSED, FLAG_SET);
     let waiting = cell(state, STATE_WAITING);
     set_cell(state, STATE_WAITING, NO_WAKE);
     loop {
-        let item = AuraGlib::g_async_queue_try_pop_unlocked(queue);
+        let item = g_async_queue_try_pop_unlocked(queue);
         if item == NULL {
             break;
         }
         undelivered.push(take_message(item));
     }
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     if waiting != NO_WAKE {
-        AuraGlib::g_main_context_wakeup(NULL);
+        g_main_context_wakeup(NULL);
     }
     undelivered
 }
@@ -283,7 +299,7 @@ pub fn inbox_close(in inbox: Inbox) -> ChunkSeq[u64] eff [Ffi[AuraGlib], Ffi[Aur
 pub fn inbox_drop(sink inbox: Inbox) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let state = inbox.state;
     let queue = cell(state, STATE_QUEUE);
-    AuraGlib::g_async_queue_lock(queue);
+    g_async_queue_lock(queue);
     set_cell(state, STATE_CLOSED, FLAG_SET);
     set_cell(state, STATE_WAITING, NO_WAKE);
     release(state);
@@ -291,7 +307,7 @@ pub fn inbox_drop(sink inbox: Inbox) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
 
 pub fn dispatcher_drop(sink dispatcher: Dispatcher) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let state = dispatcher.state;
-    AuraGlib::g_async_queue_lock(cell(state, STATE_QUEUE));
+    g_async_queue_lock(cell(state, STATE_QUEUE));
     release(state);
 }
 
@@ -303,16 +319,16 @@ fn release(state: u64) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let last = cell(state, STATE_HOLDERS) == 0;
     if last {
         loop {
-            let item = AuraGlib::g_async_queue_try_pop_unlocked(queue);
+            let item = g_async_queue_try_pop_unlocked(queue);
             if item == NULL {
                 break;
             }
-            AuraLibc::free(item);
+            free(item);
         }
     }
-    AuraGlib::g_async_queue_unlock(queue);
+    g_async_queue_unlock(queue);
     if last {
-        AuraGlib::g_async_queue_unref(queue);
-        AuraLibc::free(state);
+        g_async_queue_unref(queue);
+        free(state);
     }
 }

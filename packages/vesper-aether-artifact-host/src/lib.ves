@@ -1,5 +1,23 @@
 // The C library calls of a verified page read (Linux and macOS).
 
+use @vesper/ffi::{OsError, c_str};
+use self::sys::artifact_file::{
+    MODE_SHIFT,
+    MODE_WORD,
+    NLINK_MASK,
+    NLINK_SHIFT,
+    NLINK_WORD,
+    O_CLOEXEC,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    SIZE_WORD,
+    Stat,
+    close,
+    fstat,
+    open,
+    read,
+};
+
 const MODE_KIND_MASK: u64 = 0o170000;
 const MODE_REGULAR: u64 = 0o100000;
 const MODE_WRITE_BITS: u64 = 0o222;
@@ -25,12 +43,12 @@ pub copy enum ArtifactOpen {
 
 // Opens `path` for reading; a symbolic link is refused.
 pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
-    let flags = ArtifactFile::O_CLOEXEC | ArtifactFile::O_NOFOLLOW | ArtifactFile::O_NONBLOCK;
+    let flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    let Option::Some(name) = c_str(in path) else {
+        return ArtifactOpen::ArtifactBadPath;
+    };
     loop {
-        let (fd, code) = match ArtifactFile::open(in path, flags, 0) {
-            Result::Ok(pair) => pair,
-            Result::Err(_) => return ArtifactOpen::ArtifactBadPath,
-        };
+        let (fd, code) = int_outcome(open(in name, flags, 0));
         if fd >= 0 {
             return ArtifactOpen::ArtifactOpened(wrapping_u64(widen_i64(fd)));
         }
@@ -76,21 +94,17 @@ pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[Artifact
         w16: 0,
         w17: 0,
     };
-    let (status, code) = ArtifactFile::fstat(descriptor(handle), inout st);
+    let (status, code) = int_outcome(fstat(descriptor(handle), inout st));
     if status < 0 {
         return Result::Err(code);
     }
-    let mode = wrapping_shr_u64(word(in st, ArtifactFile::MODE_WORD), ArtifactFile::MODE_SHIFT);
+    let mode = wrapping_shr_u64(word(in st, MODE_WORD), MODE_SHIFT);
     Result::Ok(
         ArtifactFacts {
             regular: (mode & MODE_KIND_MASK) == MODE_REGULAR,
             writable: (mode & MODE_WRITE_BITS) != 0,
-            links: wrapping_shr_u64(
-                word(in st, ArtifactFile::NLINK_WORD),
-                ArtifactFile::NLINK_SHIFT,
-            )
-                & ArtifactFile::NLINK_MASK,
-            size: word(in st, ArtifactFile::SIZE_WORD),
+            links: wrapping_shr_u64(word(in st, NLINK_WORD), NLINK_SHIFT) & NLINK_MASK,
+            size: word(in st, SIZE_WORD),
         },
     )
 }
@@ -98,7 +112,7 @@ pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[Artifact
 // One read into `buf`: the bytes read, 0 at the end of the file.
 pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
     loop {
-        let (n, code) = ArtifactFile::read(descriptor(handle), inout buf);
+        let (n, code) = word_outcome(read(descriptor(handle), inout buf));
         if n >= 0 {
             return Result::Ok(wrapping_u64(n));
         }
@@ -109,5 +123,23 @@ pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [F
 }
 
 pub fn close_object(handle: u64) eff [Ffi[ArtifactFile]] {
-    let _ = ArtifactFile::close(descriptor(handle));
+    let _ = close(descriptor(handle));
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

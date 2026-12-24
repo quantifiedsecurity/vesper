@@ -1,8 +1,46 @@
 // @vesper/quarry-os: the file system calls under `@vesper/quarry-device`. This
 // is the C library's layer, for Linux and macOS, which the constants of
-// `quarry-@OS@-@ARCH@.vsys` tell apart; src-windows is the same interface over
+// `sys/quarry_os.vsys` tell apart; src-windows is the same interface over
 // `kernel32`. An open file is a non-negative handle, and a failed call answers
 // the system's error number.
+
+use @vesper/ffi::{CStr, OsError, c_str};
+use self::sys::quarry_os::{
+    Aligned,
+    AlignedView,
+    EEXIST,
+    EINTR,
+    EISDIR,
+    EWOULDBLOCK,
+    F_FULLFSYNC,
+    LOCK_EXCLUSIVE_NOWAIT,
+    MAP_ANONYMOUS,
+    MAP_PRIVATE,
+    O_CLOEXEC,
+    O_CREAT,
+    O_DIRECT,
+    O_DIRECTORY,
+    O_RDWR,
+    PROT_READ,
+    PROT_WRITE,
+    SEEK_END,
+    SEEK_SET,
+    c_close,
+    c_mkdir,
+    c_open,
+    c_read,
+    c_unlink,
+    c_write,
+    fcntl,
+    flock,
+    fsync,
+    ftruncate,
+    lseek,
+    mmap,
+    munmap,
+    pread,
+    pwrite,
+};
 
 const PATH_SEPARATOR: u8 = 47;
 const FILE_MODE: i64 = 438;
@@ -37,68 +75,88 @@ fn fd_of(file: i64) -> i32 {
     wrapping_i32(file)
 }
 
+// The code of a failed call, as the system numbers its errors.
+fn code_of(failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, code_of(failure)),
+    }
+}
+
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, code_of(failure)),
+    }
+}
+
+// `path` as C reads it, or `None` when it holds a NUL byte.
+fn c_path(in path: Slice[u8]) -> Result[CStr, u32] {
+    match c_str(in path) {
+        Option::Some(name) => Result::Ok(name),
+        Option::None => Result::Err(NAME_REFUSED),
+    }
+}
+
 fn open_path(in path: Slice[u8], flags: i32) -> Result[i64, u32] eff [Ffi[QuarryOs]] {
-    match QuarryOs::open(in path, flags | QuarryOs::O_CLOEXEC, FILE_MODE) {
-        Result::Ok((fd, code)) => {
-            if fd < 0 {
-                return Result::Err(code);
-            }
-            Result::Ok(wrapping_i64(fd))
-        },
-        Result::Err(_) => Result::Err(NAME_REFUSED),
+    let name = c_path(in path)?;
+    match c_open(in name, flags | O_CLOEXEC, FILE_MODE) {
+        Result::Ok(fd) => Result::Ok(wrapping_i64(fd)),
+        Result::Err(failure) => Result::Err(code_of(failure)),
     }
 }
 
 // Opens `path` for reading and writing, creating it when missing.
 pub fn os_open_file(in path: Slice[u8]) -> Result[i64, u32] eff [Ffi[QuarryOs]] {
-    open_path(in path, QuarryOs::O_RDWR | QuarryOs::O_CREAT)
+    open_path(in path, O_RDWR | O_CREAT)
 }
 
 pub fn os_close(file: i64) eff [Ffi[QuarryOs]] {
     if file >= 0 {
-        let _ = QuarryOs::close(fd_of(file));
+        let _ = c_close(fd_of(file));
     }
 }
 
 // Makes one directory: whether it did not exist before.
 pub fn os_make_directory(in path: Slice[u8]) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
-    match QuarryOs::mkdir(in path, DIRECTORY_MODE) {
-        Result::Ok((made, code)) => {
-            if made >= 0 {
-                return Result::Ok(true);
-            }
-            // macOS answers `EISDIR` for `/`.
-            if code == QuarryOs::EEXIST || code == QuarryOs::EISDIR {
-                return Result::Ok(false);
-            }
-            Result::Err(code)
-        },
-        Result::Err(_) => Result::Err(NAME_REFUSED),
+    let name = c_path(in path)?;
+    let (made, code) = int_outcome(c_mkdir(in name, DIRECTORY_MODE));
+    if made >= 0 {
+        return Result::Ok(true);
     }
+    // macOS answers `EISDIR` for `/`.
+    if code == EEXIST || code == EISDIR {
+        return Result::Ok(false);
+    }
+    Result::Err(code)
 }
 
 // Whether a directory is opened and flushed to make the names in it durable.
 pub fn os_syncs_directories() -> bool { true }
 
 pub fn os_open_directory(in path: Slice[u8]) -> Result[i64, u32] eff [Ffi[QuarryOs]] {
-    open_path(in path, QuarryOs::O_DIRECTORY)
+    open_path(in path, O_DIRECTORY)
 }
 
 // The advisory lock of `flock` on the whole file, without waiting: false when
 // another handle holds it. Closing the file releases it.
 pub fn os_lock(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
-    let (locked, code) = QuarryOs::flock(fd_of(file), QuarryOs::LOCK_EXCLUSIVE_NOWAIT);
+    let (locked, code) = int_outcome(flock(fd_of(file), LOCK_EXCLUSIVE_NOWAIT));
     if locked >= 0 {
         return Result::Ok(true);
     }
-    if code == QuarryOs::EWOULDBLOCK {
+    if code == EWOULDBLOCK {
         return Result::Ok(false);
     }
     Result::Err(code)
 }
 
 pub fn os_length(file: i64) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
-    let (end, code) = QuarryOs::lseek(fd_of(file), 0, QuarryOs::SEEK_END);
+    let (end, code) = word_outcome(lseek(fd_of(file), 0, SEEK_END));
     if end < 0 {
         return Result::Err(code);
     }
@@ -106,7 +164,7 @@ pub fn os_length(file: i64) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
 }
 
 pub fn os_seek(file: i64, offset: u64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
-    let (at, code) = QuarryOs::lseek(fd_of(file), wrapping_i64(offset), QuarryOs::SEEK_SET);
+    let (at, code) = word_outcome(lseek(fd_of(file), wrapping_i64(offset), SEEK_SET));
     if at < 0 {
         return Result::Err(code);
     }
@@ -117,11 +175,11 @@ pub fn os_seek(file: i64, offset: u64) -> Result[bool, u32] eff [Ffi[QuarryOs]] 
 // the end of the file.
 pub fn os_read(file: i64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
     loop {
-        let (n, code) = QuarryOs::read(fd_of(file), inout buf);
+        let (n, code) = word_outcome(c_read(fd_of(file), inout buf));
         if n >= 0 {
             return Result::Ok(wrapping_u64(n));
         }
-        if code != QuarryOs::EINTR {
+        if code != EINTR {
             return Result::Err(code);
         }
     }
@@ -130,18 +188,18 @@ pub fn os_read(file: i64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[Qua
 // One write at the file position from the front of `data`: the bytes written.
 pub fn os_write(file: i64, in data: Slice[u8]) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
     loop {
-        let (n, code) = QuarryOs::write(fd_of(file), in data);
+        let (n, code) = word_outcome(c_write(fd_of(file), in data));
         if n >= 0 {
             return Result::Ok(wrapping_u64(n));
         }
-        if code != QuarryOs::EINTR {
+        if code != EINTR {
             return Result::Err(code);
         }
     }
 }
 
 pub fn os_set_len(file: i64, length: u64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
-    let (r, code) = QuarryOs::ftruncate(fd_of(file), wrapping_i64(length));
+    let (r, code) = int_outcome(ftruncate(fd_of(file), wrapping_i64(length)));
     if r < 0 {
         return Result::Err(code);
     }
@@ -152,15 +210,17 @@ pub fn os_set_len(file: i64, length: u64) -> Result[bool, u32] eff [Ffi[QuarryOs
 // on Linux.
 pub fn os_sync(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
     loop {
-        let (r, code) = if QuarryOs::F_FULLFSYNC != 0 {
-            QuarryOs::fcntl(fd_of(file), QuarryOs::F_FULLFSYNC)
-        } else {
-            QuarryOs::fsync(fd_of(file))
-        };
+        let (r, code) = int_outcome(
+            if F_FULLFSYNC != 0 {
+                fcntl(fd_of(file), F_FULLFSYNC)
+            } else {
+                fsync(fd_of(file))
+            },
+        );
         if r >= 0 {
             return Result::Ok(true);
         }
-        if code != QuarryOs::EINTR {
+        if code != EINTR {
             return Result::Err(code);
         }
     }
@@ -168,11 +228,16 @@ pub fn os_sync(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
 
 // Removes the file at `path`; a failure is ignored.
 pub fn os_remove(in path: Slice[u8]) eff [Ffi[QuarryOs]] {
-    let _ = QuarryOs::unlink(in path);
+    match c_str(in path) {
+        Option::Some(name) => {
+            let _ = c_unlink(in name);
+        },
+        Option::None => {},
+    }
 }
 
 // The `O_DIRECT` open flag, 0 where the system has none.
-fn direct_flag() -> i32 { QuarryOs::O_DIRECT }
+fn direct_flag() -> i32 { O_DIRECT }
 
 // Whether the system has `O_DIRECT`.
 pub fn os_direct_available() -> bool {
@@ -181,42 +246,35 @@ pub fn os_direct_available() -> bool {
 
 // Opens `path` with `O_DIRECT`, creating it first when `create`.
 pub fn os_open_direct(in path: Slice[u8], create: bool) -> Result[i64, u32] eff [Ffi[QuarryOs]] {
-    let flags = QuarryOs::O_RDWR | direct_flag();
+    let flags = O_RDWR | direct_flag();
     if create {
-        return open_path(in path, flags | QuarryOs::O_CREAT);
+        return open_path(in path, flags | O_CREAT);
     }
     open_path(in path, flags)
 }
 
 // A zeroed, page aligned scratch buffer of `length` bytes.
 fn aligned(length: u64) -> Option[Aligned] eff [Ffi[QuarryOs]] {
-    let (mapping, _) = QuarryOs::mmap(
-        0,
-        length,
-        QuarryOs::PROT_READ | QuarryOs::PROT_WRITE,
-        QuarryOs::MAP_PRIVATE | QuarryOs::MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    mapping
+    match mmap(0, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) {
+        Result::Ok(mapping) => mapping,
+        Result::Err(_) => Option::None,
+    }
 }
 
 fn release(sink buffer: Aligned) eff [Ffi[QuarryOs]] {
-    let _ = QuarryOs::munmap(sink buffer);
+    let _ = munmap(sink buffer);
 }
 
 // Fills `buffer[0..length]` from `file` at `offset`.
-fn pread_exact(file: i64, offset: u64, inout buffer: Aligned, length: u64) -> DirectOutcome
+fn pread_exact(file: i64, offset: u64, inout buffer: AlignedView, length: u64) -> DirectOutcome
     eff [Ffi[QuarryOs]] {
     let mut have: u64 = 0;
     while have < length {
-        let (n, code) = QuarryOs::pread(
-            fd_of(file),
-            inout buffer.data[have..length],
-            wrapping_i64(offset +% have),
+        let (n, code) = word_outcome(
+            pread(fd_of(file), inout buffer.data[have..length], wrapping_i64(offset +% have)),
         );
         if n < 0 {
-            if code == QuarryOs::EINTR {
+            if code == EINTR {
                 continue;
             }
             return DirectOutcome::DirectFailed(code);
@@ -229,17 +287,15 @@ fn pread_exact(file: i64, offset: u64, inout buffer: Aligned, length: u64) -> Di
     DirectOutcome::DirectDone
 }
 
-fn pwrite_all(file: i64, offset: u64, in buffer: Aligned, length: u64) -> DirectOutcome
+fn pwrite_all(file: i64, offset: u64, in buffer: AlignedView, length: u64) -> DirectOutcome
     eff [Ffi[QuarryOs]] {
     let mut sent: u64 = 0;
     while sent < length {
-        let (n, code) = QuarryOs::pwrite(
-            fd_of(file),
-            in buffer.data[sent..length],
-            wrapping_i64(offset +% sent),
+        let (n, code) = word_outcome(
+            pwrite(fd_of(file), in buffer.data[sent..length], wrapping_i64(offset +% sent)),
         );
         if n < 0 {
-            if code == QuarryOs::EINTR {
+            if code == EINTR {
                 continue;
             }
             return DirectOutcome::DirectFailed(code);
@@ -252,36 +308,62 @@ fn pwrite_all(file: i64, offset: u64, in buffer: Aligned, length: u64) -> Direct
 // Fills `buf` from a direct handle at `offset`, through aligned memory.
 pub fn os_read_direct(file: i64, offset: u64, inout buf: ChunkSeq[u8]) -> DirectOutcome
     eff [Ffi[QuarryOs]] {
+    match aligned(buf.len()) {
+        Option::Some(scratch) => handle Fail[RuntimeError] in {
+            read_through(file, offset, inout buf, sink scratch)
+        } with {
+            return outcome => outcome,
+            raise(_, _) => DirectOutcome::DirectNoBuffer,
+        },
+        Option::None => DirectOutcome::DirectNoBuffer,
+    }
+}
+
+// `os_read_direct` with its scratch mapping, read in place through its view.
+fn read_through(
+    file: i64,
+    offset: u64,
+    inout buf: ChunkSeq[u8],
+    sink scratch: Aligned,
+) -> DirectOutcome eff [Ffi[QuarryOs], Fail[RuntimeError]] {
     let count = buf.len();
-    let mut scratch = match aligned(count) {
-        Option::Some(buffer) => buffer,
-        Option::None => return DirectOutcome::DirectNoBuffer,
-    };
-    let outcome = pread_exact(file, offset, inout scratch, count);
+    let mut view = scratch.view();
+    let outcome = pread_exact(file, offset, inout view, count);
     match outcome {
         DirectOutcome::DirectDone => {
             for i in 0..count {
-                let _ = buf.try_set(i, scratch.data.try_get(i).unwrap_or(0));
+                let _ = buf.try_set(i, view.data.try_get(i).unwrap_or(0));
             }
         },
         _ => {},
     }
-    release(sink scratch);
+    release(sink view.unview());
     outcome
 }
 
 // Writes `data` to a direct handle at `offset`, through aligned memory.
 pub fn os_write_direct(file: i64, offset: u64, in data: Slice[u8]) -> DirectOutcome
     eff [Ffi[QuarryOs]] {
-    let count = data.len();
-    let mut scratch = match aligned(count) {
-        Option::Some(buffer) => buffer,
-        Option::None => return DirectOutcome::DirectNoBuffer,
-    };
-    for i in 0..count {
-        let _ = scratch.data.try_set(i, data.try_get(i).unwrap_or(0));
+    match aligned(data.len()) {
+        Option::Some(scratch) => handle Fail[RuntimeError] in {
+            write_through(file, offset, in data, sink scratch)
+        } with {
+            return outcome => outcome,
+            raise(_, _) => DirectOutcome::DirectNoBuffer,
+        },
+        Option::None => DirectOutcome::DirectNoBuffer,
     }
-    let written = pwrite_all(file, offset, in scratch, count);
-    release(sink scratch);
+}
+
+// `os_write_direct` with its scratch mapping, filled in place through its view.
+fn write_through(file: i64, offset: u64, in data: Slice[u8], sink scratch: Aligned) -> DirectOutcome
+    eff [Ffi[QuarryOs], Fail[RuntimeError]] {
+    let count = data.len();
+    let mut view = scratch.view();
+    for i in 0..count {
+        let _ = view.data.try_set(i, data.try_get(i).unwrap_or(0));
+    }
+    let written = pwrite_all(file, offset, in view, count);
+    release(sink view.unview());
     written
 }

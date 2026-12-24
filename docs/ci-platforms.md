@@ -147,8 +147,9 @@ The native jobs run only host-specific coverage, with Cargo and the linked
 `vesper`:
 
 - macOS: the direct-fiber ABI tests, the Pulse runtime and its kqueue
-  host-driver and pool tests, the host replay of `@vesper/loom-tuf` (snapshots
-  under the system symlinks of the temporary directory, sockets, locks), and
+  host-driver and pool tests, the host replays of `@vesper/loom-tuf` (snapshots
+  under the system symlinks of the temporary directory, sockets, locks) and
+  `@vesper/loom-fetch` (the system root certificates, loopback HTTPS), and
   Mach-O executables built and run on Apple silicon
   (`aspect ci test-native-executables`).
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP

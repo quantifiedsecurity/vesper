@@ -711,16 +711,6 @@ fn vx_load_masked(
 // `Vec::load`, `Vec::store` and their masked forms on a slice or `ChunkSeq`
 // (`SliceIo`, `Codegen::vector_slice_io`).
 
-// The bytes of an `f32` lane's eight-byte slot that hold it, and the slot's
-// size: an `f32` element of a sequence is the low half of its word.
-const SLOT_BYTES: u64 = 8;
-const F32_LANE_BYTES: u64 = 4;
-const LANES_PER_SPREAD: u64 = 2;
-const SPREAD_HALVES: u64 = 2;
-const SLOT_CHUNK_BYTES: u64 = 32;
-// The first byte of a shuffle's second operand, here the zero vector.
-const ZERO_LANE_BYTE: u8 = 16;
-
 // The lanes available from `at` below `len` and whether all of the vector's
 // `lanes` are: `vector_slice_io`'s first two instructions.
 pub fn vector_slice_full(
@@ -738,59 +728,26 @@ pub fn vector_slice_full(
 // The whole vector at `start` into the buffer `out`, chunk by chunk
 // (`load_lanes_at`).
 fn vx_load_lanes_at(
-    inout low_halves: ChunkSeq[u8],
     inout builder.{raw}: Builder,
     elem: u32,
     lanes: u32,
     start: Value,
-    stride: u64,
     r#out: Value,
 ) {
-    let width = widen_u64(elem_bits(elem) >> 3);
     for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
-        let chunk = if stride == width {
-            ins_load(
-                inout builder,
-                vty(chunk_ty(E_U8)),
-                MemFlag::LittleEndian,
-                start,
-                vx_chunk_offset(chunk_index),
-            )
-        } else {
-            // `f32` lanes in eight-byte elements: the low halves of two
-            // chunks of elements.
-            let at = wrapping_i32((chunk_index *% SLOT_CHUNK_BYTES));
-            let lo = ins_load(inout builder, vty(chunk_ty(E_U8)), MemFlag::LittleEndian, start, at);
-            let hi = ins_load(
-                inout builder,
-                vty(chunk_ty(E_U8)),
-                MemFlag::LittleEndian,
-                start,
-                (at +% wrapping_i32(widen_u64(CHUNK_BYTES))),
-            );
-            low_halves.clear();
-            for j in 0..F32_LANE_BYTES {
-                for byte in 0..F32_LANE_BYTES {
-                    low_halves.push(wrapping_u8(((j *% SLOT_BYTES) +% byte)));
-                }
-            }
-            ins_shuffle(inout builder, lo, hi, in low_halves.as_slice())
-        };
+        let chunk = ins_load(
+            inout builder,
+            vty(chunk_ty(E_U8)),
+            MemFlag::LittleEndian,
+            start,
+            vx_chunk_offset(chunk_index),
+        );
         ins_store(inout builder, MemFlag::LittleEndian, chunk, r#out, vx_chunk_offset(chunk_index));
     }
 }
 
 // The vector at `v` to the elements at `start` (`store_lanes_at`).
-fn vx_store_lanes_at(
-    inout spread: ChunkSeq[u8],
-    inout builder.{raw}: Builder,
-    elem: u32,
-    lanes: u32,
-    v: Value,
-    start: Value,
-    stride: u64,
-) {
-    let width = widen_u64(elem_bits(elem) >> 3);
+fn vx_store_lanes_at(inout builder.{raw}: Builder, elem: u32, lanes: u32, v: Value, start: Value) {
     for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
         let chunk = ins_load(
             inout builder,
@@ -799,34 +756,13 @@ fn vx_store_lanes_at(
             v,
             vx_chunk_offset(chunk_index),
         );
-        if stride == width {
-            ins_store(
-                inout builder,
-                MemFlag::LittleEndian,
-                chunk,
-                start,
-                vx_chunk_offset(chunk_index),
-            );
-        } else {
-            // Spread the four `f32` lanes over four eight-byte elements,
-            // zeroing their high halves.
-            let zero = vx_zero_chunk(inout builder, inout spread, chunk_ty(E_U8));
-            for half in 0..SPREAD_HALVES {
-                spread.clear();
-                for j in 0..LANES_PER_SPREAD {
-                    let lane = ((half *% LANES_PER_SPREAD) +% j);
-                    for byte in 0..F32_LANE_BYTES {
-                        spread.push(wrapping_u8(((lane *% F32_LANE_BYTES) +% byte)));
-                    }
-                    for byte in 0..F32_LANE_BYTES {
-                        spread.push(ZERO_LANE_BYTE +% wrapping_u8(byte));
-                    }
-                }
-                let words = ins_shuffle(inout builder, chunk, zero, in spread.as_slice());
-                let at = ((chunk_index *% SLOT_CHUNK_BYTES) +% (half *% widen_u64(CHUNK_BYTES)));
-                ins_store(inout builder, MemFlag::LittleEndian, words, start, wrapping_i32(at));
-            }
-        }
+        ins_store(
+            inout builder,
+            MemFlag::LittleEndian,
+            chunk,
+            start,
+            vx_chunk_offset(chunk_index),
+        );
     }
 }
 
@@ -837,7 +773,6 @@ fn vx_store_lanes_at(
 pub fn vector_slice_io(
     inout batch: ChunkSeq[u64],
     inout args: ChunkSeq[u32],
-    inout bytes: ChunkSeq[u8],
     inout builder.{raw}: Builder,
     in module: Module,
     elem: u32,
@@ -880,9 +815,9 @@ pub fn vector_slice_io(
         switch_to_block(inout builder, fast);
     }
     if store {
-        vx_store_lanes_at(inout bytes, inout builder, elem, lanes, value, start, stride);
+        vx_store_lanes_at(inout builder, elem, lanes, value, start);
     } else {
-        vx_load_lanes_at(inout bytes, inout builder, elem, lanes, start, stride, result);
+        vx_load_lanes_at(inout builder, elem, lanes, start, result);
     }
     if masked {
         ins_jump0(inout builder, join);

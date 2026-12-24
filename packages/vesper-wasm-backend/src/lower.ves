@@ -347,6 +347,8 @@ pub const STREAM_UPDATE_PAYLOAD: Str = "$wasm_stream_update";
 const CALL_ARG_WORDS: u64 = 4;
 const CALL_FIRST_ROOT: u64 = CALL_FIRST_VALUE + 1;
 const STREAM_STORAGE_PREFIX: Str = "$WasmStream";
+// The field of the hole prelude's `Hole`: the word the hole writes.
+const HOLE_ADDRESS_FIELD: Str = "hole_address";
 const STREAM_UPDATE_ARITY: u64 = 2;
 const STREAM_UPDATE_ARITY_SITE: u64 = 643;
 // The globals after the heap's: the cell stack pointer and limit. Consts do
@@ -913,6 +915,9 @@ pub struct L {
     max_instructions: u64,
     // symbol -> moves the heap pointer (`scan_heap_moves`)
     heap_movers: ChunkSeq[u8],
+    // The module uses destination holes, which write new blocks into old ones
+    // (`may_outlive_mark`).
+    module_holes: bool,
     cur_fn: Em,
 }
 
@@ -1299,6 +1304,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         instructions: 0,
         max_instructions,
         heap_movers: ChunkSeq::new[u8](),
+        module_holes: false,
         cur_fn,
     }
 }
@@ -1356,6 +1362,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         instructions: 0,
         max_instructions: src.max_instructions,
         heap_movers: copy_seq[u8](in src.heap_movers),
+        module_holes: src.module_holes,
         cur_fn: em_new(plan_inst0(), info0(), false),
     }
 }
@@ -2108,15 +2115,93 @@ impl L {
                 // A call may allocate through a caller's still-live region.
                 return false;
             }
+            // In a module with holes a handler may hold one.
             if effect.name != self.ctx.syms.fail
-                && !self.ctx.facts.is_capability(effect.name)
                 && !self.host_effect(effect.name)
-                && !(iteration && self.reclaimable_effect(effect.name))
+                && (self.module_holes
+                    || !self.ctx.facts.is_capability(effect.name)
+                        && !(iteration && self.reclaimable_effect(effect.name)))
             {
                 return false;
             }
         }
-        true
+        !self.module_holes || !self.may_outlive_mark(key)
+    }
+
+    // Whether an argument of `key` can hand it a hole made before its heap
+    // mark: a block filled there must outlive the function. A function without
+    // such an argument fills only the holes of blocks it opens itself.
+    fn may_outlive_mark(inout self, key: u32) -> bool {
+        let (passes, param_tys) = self.params_of(key);
+        let mut seen = ChunkSeq::new[u32]();
+        for k in 0..param_tys.len() {
+            if self.may_hold_hole(u32_at(in param_tys, k), inout seen) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether a value of `raw_ty` can hold a hole, itself or in a callback.
+    // A type this walk cannot look into counts as holding one.
+    fn may_hold_hole(inout self, raw_ty: u32, inout seen: ChunkSeq[u32]) -> bool {
+        let ty = self.ctx.default_ty(raw_ty);
+        if contains32(in seen, ty) {
+            return false;
+        }
+        seen.push(ty);
+        let node = self.ctx.types.node(ty);
+        let named = node.kind == TyKind::Named;
+        if named {
+            for i in 0..widen_u64(node.n) {
+                if self.may_hold_hole(self.ctx.types.arg(ty, i), inout seen) {
+                    return true;
+                }
+            }
+        }
+        let shape = handle Fail[WErr] in {
+            self.ctx.shape(ty)
+        } with {
+            return value => value,
+            raise(e, resume) => Shape { kind: SH_OPAQUE, scalar: 0, adt: NONE32, ty },
+        };
+        if shape.kind == SH_SCALAR || shape.kind == SH_STR {
+            return false;
+        }
+        if shape.kind == SH_TUPLE {
+            for i in 0..self.ctx.arity(shape.ty) {
+                if self.may_hold_hole(self.ctx.tuple_elem(shape.ty, i), inout seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if shape.kind == SH_STRUCT || shape.kind == SH_ENUM {
+            let n_variants = if shape.kind == SH_ENUM {
+                self.ctx.variant_count(shape)
+            } else if self.ctx.variant_count(shape) > 0 {
+                1
+            } else {
+                0
+            };
+            for variant_index in 0..n_variants {
+                for field_index in 0..self.ctx.field_count(shape, variant_index) {
+                    let (fname, field_ty) = self.ctx.variant_field(
+                        shape,
+                        variant_index,
+                        field_index,
+                    );
+                    if self.has_prefix(fname, in HOLE_ADDRESS_FIELD)
+                        || self.may_hold_hole(field_ty, inout seen)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        // A sequence or a box holds what its type arguments do.
+        !(named && (node.name == self.ctx.syms.chunkseq || node.name == self.ctx.known.box_))
     }
 
     pub fn declare_equality(inout self.{builder}, params: u64) -> u32 {
@@ -3349,6 +3434,10 @@ impl L {
         );
         if self.cur_fn.heap_mark == NONE32 {
             let inst = self.cur_fn.inst;
+            // A clause or handler body may hold a hole it captured.
+            if self.module_holes && (inst.role == R_OP_CLAUSE || inst.role == R_HANDLER_BODY) {
+                return NONE32;
+            }
             if inst.role == R_OP_CLAUSE {
                 // The parked stack or CPS record predates this mark. Do
                 // not cross a resume or publish a new pointer to the frame.

@@ -1,0 +1,781 @@
+// The operating system's calls behind `@vesper/pulse`: the readiness and
+// completion drivers, the pool's parker and threads, and the memory they
+// share with the kernel.
+//
+// Linux has `epoll` and `io_uring`, macOS `kqueue`, and Windows I/O
+// completion ports. Addresses are integers, and the byte copies move values
+// to and from them. Windows resolves ntdll and ws2_32 at run time, so a
+// program that links this package needs no import library beyond kernel32.
+sys module pulse_sys capability PulseSys;
+
+@cfg(os = "linux") {
+    link system "c";
+
+    const MAP_FAILED: u64 = 18446744073709551615;
+
+    const EPOLL_CLOEXEC: i32 = 524288;
+    const EPOLL_CTL_ADD: i32 = 1;
+    const EPOLL_CTL_DEL: i32 = 2;
+    const EPOLL_CTL_MOD: i32 = 3;
+    const EPOLLIN: u32 = 1;
+    const EPOLLOUT: u32 = 4;
+    const EPOLLRDHUP: u32 = 8192;
+    const EPOLLONESHOT: u32 = 1073741824;
+    const EPERM_ERR: u32 = 1;
+    const EINTR_ERR: u32 = 4;
+
+    // The readiness driver: errno values, `fcntl` commands and
+    // `open` flags (the same on x86_64 and aarch64 Linux).
+    const EBADF_ERR: u32 = 9;
+    const EAGAIN_ERR: u32 = 11;
+    const ESPIPE_ERR: u32 = 29;
+    const ECANCELED_ERR: u32 = 125;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_ACCMODE: i32 = 3;
+    const O_RDONLY: i32 = 0;
+    const O_WRONLY: i32 = 1;
+    const O_NONBLOCK: i32 = 2048;
+
+    // `struct epoll_event` is packed on x86_64 (12 bytes: events @ 0, data @ 4)
+    // and 16 bytes on aarch64 (data @ 8). `w3` is trailing padding on x86_64,
+    // so both share one struct layout, and `EPOLL_DATA_WORD` names the data.
+    c struct EpollEvent {
+        w0: u32,
+        w1: u32,
+        w2: u32,
+        w3: u32,
+    }
+    c struct PipeFds {
+        read_fd: i32,
+        write_fd: i32,
+    }
+    fn epoll_create1(flags: i32) -> i32 @errno(when = ret < 0);
+    @link_name("epoll_ctl")
+    fn epoll_ctl_add_mod(
+        epfd: i32,
+        op: i32,
+        fd: i32,
+        in event: *const EpollEvent,
+    ) -> i32 @errno(when = ret < 0);
+    @link_name("epoll_ctl")
+    fn epoll_ctl_del(epfd: i32, op: i32, fd: i32, event_null: u64) -> i32 @errno(when = ret < 0);
+    fn epoll_wait(
+        epfd: i32,
+        inout event: *mut EpollEvent,
+        maxevents: i32,
+        timeout: i32,
+    ) -> i32 @errno(when = ret < 0);
+    fn pipe2(inout fds: *mut PipeFds, flags: i32) -> i32 @errno(when = ret < 0);
+    @link_name("write")
+    fn write_byte(fd: i32, in byte_val: *const u8, count: u64) -> i64 @errno(when = ret < 0);
+    @link_name("close")
+    fn c_close(fd: i32) -> i32 @errno(when = ret < 0);
+    fn fcntl(fd: i32, cmd: i32, ..., arg: i64) -> i32 @errno(when = ret < 0);
+    @link_name("read")
+    fn c_read(
+        fd: i32,
+        @len_elems(buf_len) inout buf: *mut [u8], buf_len: usize,
+    ) -> i64 @errno(when = ret < 0);
+    fn write(
+        fd: i32,
+        @len_elems(buf_len) in buf: *const [u8], buf_len: usize,
+    ) -> i64 @errno(when = ret < 0);
+    fn pread(
+        fd: i32,
+        @len_elems(buf_len) inout buf: *mut [u8], buf_len: usize,
+        offset: i64,
+    ) -> i64 @errno(when = ret < 0);
+    fn pwrite(
+        fd: i32,
+        @len_elems(buf_len) in buf: *const [u8], buf_len: usize,
+        offset: i64,
+    ) -> i64 @errno(when = ret < 0);
+
+    // The io_uring driver: system calls (the same numbers on x86_64 and
+    // aarch64), mmap offsets and flags, features, opcodes and `eventfd`.
+    const SYS_IO_URING_SETUP: i64 = 425;
+    const SYS_IO_URING_ENTER: i64 = 426;
+    const SYS_IO_URING_REGISTER: i64 = 427;
+    const IORING_OFF_SQ_RING: i64 = 0;
+    const IORING_OFF_CQ_RING: i64 = 134217728;
+    const IORING_OFF_SQES: i64 = 268435456;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_SHARED_POPULATE: i32 = 32769;
+    const IORING_FEAT_SINGLE_MMAP: u32 = 1;
+    const IORING_FEAT_NODROP: u32 = 2;
+    const IORING_ENTER_GETEVENTS: u64 = 1;
+    const IORING_SQ_CQ_OVERFLOW: u32 = 2;
+    const IORING_OP_READ_FIXED: u8 = 4;
+    const IORING_OP_WRITE_FIXED: u8 = 5;
+    const IORING_REGISTER_BUFFERS: u64 = 0;
+    const IORING_OP_ASYNC_CANCEL: u8 = 14;
+    const IORING_OP_READ: u8 = 22;
+    const IORING_OP_WRITE: u8 = 23;
+    const IORING_REGISTER_EVENTFD: u64 = 4;
+    const EFD_CLOEXEC_NONBLOCK: i32 = 526336;
+    const ENOMEM_ERR: u32 = 12;
+
+    // `struct io_uring_params` (120 bytes): `sq_off` from word 10, `cq_off`
+    // from word 20; each `user_addr` is two words.
+    c struct UringParams {
+        sq_entries: u32,
+        cq_entries: u32,
+        flags: u32,
+        sq_thread_cpu: u32,
+        sq_thread_idle: u32,
+        features: u32,
+        wq_fd: u32,
+        resv0: u32,
+        resv1: u32,
+        resv2: u32,
+        sq_head: u32,
+        sq_tail: u32,
+        sq_ring_mask: u32,
+        sq_ring_entries: u32,
+        sq_flags: u32,
+        sq_dropped: u32,
+        sq_array: u32,
+        sq_resv: u32,
+        sq_user_lo: u32,
+        sq_user_hi: u32,
+        cq_head: u32,
+        cq_tail: u32,
+        cq_ring_mask: u32,
+        cq_ring_entries: u32,
+        cq_overflow: u32,
+        cq_cqes: u32,
+        cq_flags: u32,
+        cq_resv: u32,
+        cq_user_lo: u32,
+        cq_user_hi: u32,
+    }
+
+    // `struct io_uring_sqe` (64 bytes).
+    c struct Sqe {
+        opcode: u8,
+        flags: u8,
+        ioprio: u16,
+        fd: i32,
+        off: u64,
+        addr: u64,
+        len: u32,
+        rw_flags: u32,
+        user_data: u64,
+        buf_index: u16,
+        personality: u16,
+        splice_fd_in: i32,
+        addr3: u64,
+        pad: u64,
+    }
+
+    // `struct io_uring_cqe` (16 bytes).
+    c struct Cqe {
+        user_data: u64,
+        res: i32,
+        flags: u32,
+    }
+    @link_name("syscall")
+    fn uring_setup(
+        nr: i64,
+        ...,
+        entries: u64,
+        inout params: *mut UringParams,
+    ) -> i64 @errno(when = ret < 0);
+    @link_name("syscall")
+    fn uring_enter(
+        nr: i64,
+        ...,
+        fd: i64,
+        to_submit: u64,
+        min_complete: u64,
+        flags: u64,
+        sig: u64,
+        size: u64,
+    ) -> i64 @errno(when = ret < 0);
+    @link_name("syscall")
+    fn uring_register(
+        nr: i64,
+        ...,
+        fd: i64,
+        opcode: u64,
+        in arg: *const i32,
+        count: u64,
+    ) -> i64 @errno(when = ret < 0);
+    c struct UringIoVec {
+        base: u64,
+        len: u64,
+    }
+    @link_name("syscall")
+    fn uring_register_buffers(
+        nr: i64,
+        ...,
+        fd: i64,
+        opcode: u64,
+        in arg: *const UringIoVec,
+        count: u64,
+    ) -> i64 @errno(when = ret < 0);
+    const FUTEX_WAIT_PRIVATE: i64 = 128;
+    const FUTEX_WAKE_PRIVATE: i64 = 129;
+    const ETIMEDOUT_ERR: u32 = 110;
+    c struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    @link_name("syscall")
+    fn futex_wait_call(
+        nr: i64,
+        ...,
+        addr: u64,
+        op: i64,
+        val: i64,
+        in timeout: *const Timespec,
+    ) -> i64 @errno(when = ret < 0);
+    @link_name("syscall")
+    fn futex_wake_call(nr: i64, ..., addr: u64, op: i64, count: i64) -> i64 @errno(when = ret < 0);
+
+    // CPU pinning (the pool's `pin_cores`): glibc's `cpu_set_t` is 1024 bits,
+    // and `pid` 0 names the calling thread.
+    const CPU_SET_BYTES: u64 = 128;
+    c struct CpuSet {
+        w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64, w6: u64, w7: u64, w8: u64, w9: u64, w10: u64, w11: u64, w12: u64, w13: u64, w14: u64, w15: u64
+    }
+    fn sched_getaffinity(
+        pid: i32,
+        size: u64,
+        inout mask: *mut CpuSet,
+    ) -> i32 @errno(when = ret < 0);
+    fn sched_setaffinity(pid: i32, size: u64, in mask: *const CpuSet) -> i32 @errno(when = ret < 0);
+
+    // The pool's threads: `pthread_attr_t` is at most 64 bytes on
+    // Linux, `pthread_t` one word, and a thread name at most 15 bytes and a
+    // NUL. The entry point and its argument are addresses the caller owns.
+    c struct PthreadAttr {
+        w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64, w6: u64, w7: u64
+    }
+    c struct ThreadId {
+        id: u64,
+    }
+    c struct ThreadName {
+        w0: u64,
+        w1: u64,
+    }
+    fn pthread_attr_init(inout attr: *mut PthreadAttr) -> i32;
+    fn pthread_attr_setstacksize(inout attr: *mut PthreadAttr, size: u64) -> i32;
+    fn pthread_attr_destroy(inout attr: *mut PthreadAttr) -> i32;
+    fn pthread_create(
+        inout tid: *mut ThreadId,
+        in attr: *const PthreadAttr,
+        start: u64,
+        arg: u64,
+    ) -> i32;
+    fn pthread_join(thread: u64, retval: u64) -> i32;
+    fn pthread_detach(thread: u64) -> i32;
+    fn pthread_self() -> u64;
+    fn pthread_setname_np(thread: u64, in name: *const ThreadName) -> i32;
+
+    // The rings and request buffers are addresses (u64) the driver owns:
+    // the kernel keeps them until the request's completion.
+    fn mmap(
+        addr: u64,
+        len: u64,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> u64 @errno(when = ret == MAP_FAILED);
+    fn munmap(addr: u64, len: u64) -> i32 @errno(when = ret < 0);
+    fn malloc(size: u64) -> u64;
+    fn memalign(alignment: u64, size: u64) -> u64;
+    fn free(address: u64);
+    fn eventfd(initval: u32, flags: i32) -> i32 @errno(when = ret < 0);
+    @link_name("memcpy")
+    fn put_sqe(address: u64, in sqe: *const Sqe, size: u64) -> u64;
+    @link_name("memcpy")
+    fn get_cqe(inout cqe: *mut Cqe, address: u64, size: u64) -> u64;
+    @link_name("memcpy")
+    fn get_word(inout word: *mut u32, address: u64, size: u64) -> u64;
+    @link_name("memcpy")
+    fn put_word(address: u64, in word: *const u32, size: u64) -> u64;
+
+    // Copy `buf` to `address`, and `buf.len()` bytes from `address` to `buf`.
+
+    @link_name("memcpy")
+    fn put_bytes(address: u64, @len_elems(buf_len) in buf: *const [u8], buf_len: usize) -> u64;
+    @link_name("bcopy")
+    fn get_bytes(address: u64, @len_elems(buf_len) inout buf: *mut [u8], buf_len: usize);
+
+    // The text of an OS error, for `io_error_text`.
+    fn strerror(code: i32) -> u64;
+    @link_name("strlen")
+    fn c_string_length(text: u64) -> u64;
+
+    // The status of an open file: `struct stat` of this target, of which only
+    // the mode is read.
+    fn fstat(fd: i32, @len_elems(status_len) inout status: *mut [u8], status_len: usize) -> i32;
+
+    // The mode bits that name a file's type, and the type of a regular file.
+    const S_IFMT: u32 = 61440;
+    const S_IFREG: u32 = 32768;
+}
+
+@cfg(all(os = "linux", arch = "x86_64")) {
+    const EPOLL_DATA_WORD: u64 = 1;
+
+    // The pool's parker (futex): the private wait and wake operations and
+    // the errno values a wait reports. The system call number differs by
+    // architecture.
+    const SYS_FUTEX: i64 = 202;
+
+    // The ring barrier. x86_64 is TSO: an opaque call stops reordering by
+    // the compiler, and `sfence` is the cheapest leaf.
+    @link_name("vstd_cpu_sfence")
+    fn ring_fence();
+
+    // The size of `struct stat` and where its mode lies.
+    const STAT_BYTES: u64 = 144;
+    const STAT_MODE_AT: u64 = 24;
+}
+
+@cfg(all(os = "linux", arch = "aarch64")) {
+    const EPOLL_DATA_WORD: u64 = 2;
+
+    // The system call number of the futex.
+    const SYS_FUTEX: i64 = 98;
+
+    // The ring barrier: `dmb ish` orders ring indices against entries.
+    @link_name("vstd_cpu_dmb_ish")
+    fn ring_fence();
+
+    // The size of `struct stat` and where its mode lies.
+    const STAT_BYTES: u64 = 128;
+    const STAT_MODE_AT: u64 = 16;
+}
+
+@cfg(all(os = "macos", arch = "aarch64")) {
+    link system "System";
+
+    const EVFILT_READ: u16 = 65535;
+    const EVFILT_WRITE: u16 = 65534;
+    const EV_ADD: u16 = 1;
+    const EV_DELETE: u16 = 2;
+    const EV_ONESHOT: u16 = 16;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i64 = 1;
+    const EINTR_ERR: u32 = 4;
+    const ENODEV_ERR: u32 = 19;
+    const EINVAL_ERR: u32 = 22;
+    const ENOTSUP_ERR: u32 = 45;
+
+    // The readiness driver: errno values, the error flag, `fcntl`
+    // commands, `open` flags and `stat` mode bits.
+    const ENOENT_ERR: u32 = 2;
+    const EEXIST_ERR: u32 = 17;
+    const EBADF_ERR: u32 = 9;
+    const ESPIPE_ERR: u32 = 29;
+    const EAGAIN_ERR: u32 = 35;
+    const ECANCELED_ERR: u32 = 89;
+    const EV_ERROR: u16 = 16384;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_ACCMODE: i32 = 3;
+    const O_RDONLY: i32 = 0;
+    const O_WRONLY: i32 = 1;
+    const O_NONBLOCK: i32 = 4;
+    const S_IFMT: u32 = 61440;
+    const S_IFREG: u32 = 32768;
+    c struct Kevent {
+        ident: u64,
+        filter: u16,
+        flags: u16,
+        fflags: u32,
+        data: i64,
+        udata: u64,
+    }
+    c struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    // `struct stat` on arm64 macOS: 144 bytes, mode @ 4; the rest is
+    // read by nobody. `@vesper-std/fs` declares its own `Stat`, and one
+    // program holds both libraries.
+    c struct PollerStat {
+        st_dev: i32,
+        st_mode: u16,
+        st_nlink: u16,
+        r0: u64,
+        r1: u64,
+        r2: u64,
+        r3: u64,
+        r4: u64,
+        r5: u64,
+        r6: u64,
+        r7: u64,
+        r8: u64,
+        r9: u64,
+        r10: u64,
+        r11: u64,
+        r12: u64,
+        r13: u64,
+        r14: u64,
+        r15: u64,
+        r16: u64,
+    }
+    c struct PipeFds {
+        read_fd: i32,
+        write_fd: i32,
+    }
+    fn kqueue() -> i32 @errno(when = ret < 0);
+    fn fcntl(fd: i32, cmd: i32, ..., arg: i64) -> i32 @errno(when = ret < 0);
+    fn fstat(fd: i32, inout st: *mut PollerStat) -> i32 @errno(when = ret < 0);
+    @link_name("kevent")
+    fn kevent_apply(
+        kq: i32,
+        in changelist: *const Kevent,
+        nchanges: i32,
+        eventlist_null: u64,
+        nevents: i32,
+        timeout_null: u64,
+    ) -> i32 @errno(when = ret < 0);
+    @link_name("kevent")
+    fn kevent_wait_ts(
+        kq: i32,
+        changelist_null: u64,
+        nchanges: i32,
+        inout eventlist: *mut Kevent,
+        nevents: i32,
+        in timeout: *const Timespec,
+    ) -> i32 @errno(when = ret < 0);
+    @link_name("kevent")
+    fn kevent_wait_inf(
+        kq: i32,
+        changelist_null: u64,
+        nchanges: i32,
+        inout eventlist: *mut Kevent,
+        nevents: i32,
+        timeout_null: u64,
+    ) -> i32 @errno(when = ret < 0);
+    fn pipe(inout fds: *mut PipeFds) -> i32 @errno(when = ret < 0);
+    @link_name("write")
+    fn write_byte(fd: i32, in byte_val: *const u8, count: u64) -> i64 @errno(when = ret < 0);
+    @link_name("close")
+    fn c_close(fd: i32) -> i32 @errno(when = ret < 0);
+    @link_name("read")
+    fn c_read(
+        fd: i32,
+        @len_elems(buf_len) inout buf: *mut [u8], buf_len: usize,
+    ) -> i64 @errno(when = ret < 0);
+    fn write(
+        fd: i32,
+        @len_elems(buf_len) in buf: *const [u8], buf_len: usize,
+    ) -> i64 @errno(when = ret < 0);
+    fn pread(
+        fd: i32,
+        @len_elems(buf_len) inout buf: *mut [u8], buf_len: usize,
+        offset: i64,
+    ) -> i64 @errno(when = ret < 0);
+    fn pwrite(
+        fd: i32,
+        @len_elems(buf_len) in buf: *const [u8], buf_len: usize,
+        offset: i64,
+    ) -> i64 @errno(when = ret < 0);
+
+    // The bytes of a C string, copied out for `io_error_text`.
+
+    @link_name("bcopy")
+    fn get_bytes(address: u64, @len_elems(buf_len) inout buf: *mut [u8], buf_len: usize);
+
+    // The text of an OS error, for `io_error_text`.
+    fn strerror(code: i32) -> u64;
+    @link_name("strlen")
+    fn c_string_length(text: u64) -> u64;
+}
+
+@cfg(all(os = "windows", arch = "x86_64")) {
+    link system "kernel32";
+
+    const INVALID_HANDLE_VALUE: u64 = 18446744073709551615;
+    const WAIT_TIMEOUT_ERR: u32 = 258;
+    const KEY_KERNEL: u64 = 1;
+    const KEY_POSTED: u64 = 2;
+    @link_name("CreateIoCompletionPort")
+    fn create_io_completion_port(
+        file_handle: u64,
+        existing_completion_port: u64,
+        completion_key: u64,
+        number_of_concurrent_threads: u32,
+    ) -> u64 @win32_error(when = ret == 0);
+    @link_name("PostQueuedCompletionStatus")
+    fn post_queued_completion_status(
+        completion_port: u64,
+        number_of_bytes_transferred: u32,
+        completion_key: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetQueuedCompletionStatus")
+    fn get_queued_completion_status(
+        completion_port: u64,
+        inout bytes_transferred: *mut u32,
+        inout completion_key: *mut u64,
+        inout overlapped: *mut u64,
+        milliseconds: u32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("CloseHandle")
+    fn close_handle(handle_value: u64) -> i32;
+    @link_name("LoadLibraryExA")
+    fn load_library_ex_a(in name: CStr, file: u64, flags: u32) -> u64 @win32_error(when = ret == 0);
+    @link_name("FreeLibrary")
+    fn free_library(module: u64) -> i32;
+    fnptr CreateWaitPacket(inout packet: *mut u64, access: u32, attributes: u64) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_create_wait_packet(module: u64, in name: CStr) -> Option[CreateWaitPacket]
+        @win32_error(when = ret.is_none());
+    fnptr AssociateWaitPacket(packet: u64, port: u64, event: u64, key: u64, token: u64, status: i32, bytes: u64, already_signaled: u64) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_associate_wait_packet(module: u64, in name: CStr) -> Option[AssociateWaitPacket]
+        @win32_error(when = ret.is_none());
+    fnptr CancelWaitPacket(packet: u64, remove_signaled: u8) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_cancel_wait_packet(module: u64, in name: CStr) -> Option[CancelWaitPacket]
+        @win32_error(when = ret.is_none());
+
+    // The completion driver (`src-windows/iocp_driver.ves`). Buffers and
+    // kernel structures live in heap blocks, read and written with
+    // `RtlMoveMemory`.
+    @link_name("GetProcessHeap")
+    fn get_process_heap() -> u64;
+    @link_name("HeapAlloc")
+    fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64;
+    @link_name("HeapFree")
+    fn heap_free(heap: u64, flags: u32, memory: u64) -> i32;
+    @link_name("RtlMoveMemory")
+    fn put_word(address: u64, in value: *const u64, size: u64);
+    @link_name("RtlMoveMemory")
+    fn put_half(address: u64, in value: *const u32, size: u64);
+    @link_name("RtlMoveMemory")
+    fn get_word(inout value: *mut u64, address: u64, size: u64);
+    @link_name("RtlMoveMemory")
+    fn get_half(inout value: *mut u32, address: u64, size: u64);
+
+    // A `CSlice` passes its pointer and then its length: `put_bytes` copies the
+    // slice to `address`, and `get_bytes` copies `size` bytes from `address`
+    // into the slice.
+
+    @link_name("RtlMoveMemory")
+    fn put_bytes(address: u64, @len_elems(value_len) in value: *const [u8], value_len: usize);
+    @link_name("memcpy_s")
+    fn get_bytes(
+        @len_elems(value_len) inout value: *mut [u8], value_len: usize,
+        address: u64,
+        size: u64,
+    );
+    @link_name("ReadFile")
+    fn c_read_file(
+        handle_value: u64,
+        buffer: u64,
+        size: u32,
+        done: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("WriteFile")
+    fn write_file(
+        handle_value: u64,
+        buffer: u64,
+        size: u32,
+        done: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetOverlappedResult")
+    fn get_overlapped_result(
+        handle_value: u64,
+        overlapped: u64,
+        inout done: *mut u32,
+        wait: i32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("CancelIoEx")
+    fn cancel_io_ex(handle_value: u64, overlapped: u64) -> i32 @win32_error(when = ret == 0);
+    @link_name("CancelSynchronousIo")
+    fn cancel_synchronous_io(thread: u64) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetQueuedCompletionStatusEx")
+    fn get_queued_completion_status_ex(
+        completion_port: u64,
+        entries: u64,
+        count: u32,
+        inout removed: *mut u32,
+        milliseconds: u32,
+        alertable: i32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("SetFileCompletionNotificationModes")
+    fn set_file_completion_notification_modes(
+        handle_value: u64,
+        flags: u8,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetFileType")
+    fn get_file_type(handle_value: u64) -> u32;
+    @link_name("GetNamedPipeInfo")
+    fn get_named_pipe_info(
+        handle_value: u64,
+        flags: u64,
+        out_size: u64,
+        in_size: u64,
+        instances: u64,
+    ) -> i32;
+    @link_name("DeviceIoControl")
+    fn device_io_control(
+        device: u64,
+        code: u32,
+        input: u64,
+        input_size: u32,
+        output: u64,
+        output_size: u32,
+        returned: u64,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("CreateNamedPipeA")
+    fn create_named_pipe_a(
+        name: u64,
+        open_mode: u32,
+        pipe_mode: u32,
+        instances: u32,
+        out_size: u32,
+        in_size: u32,
+        timeout: u32,
+        attributes: u64,
+    ) -> u64 @win32_error(when = ret == INVALID_HANDLE_VALUE);
+    @link_name("CreateFileA")
+    fn create_file_a(
+        name: u64,
+        access: u32,
+        share: u32,
+        attributes: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> u64 @win32_error(when = ret == INVALID_HANDLE_VALUE);
+    @link_name("CreateEventA")
+    fn create_event_a(
+        attributes: u64,
+        manual_reset: i32,
+        initial: i32,
+        name: u64,
+    ) -> u64 @win32_error(when = ret == 0);
+    @link_name("SetEvent")
+    fn set_event(event: u64) -> i32 @win32_error(when = ret == 0);
+    @link_name("WaitForSingleObject")
+    fn wait_for_single_object(handle_value: u64, milliseconds: u32) -> u32;
+    callback OffloadEntry(job: u64) -> u32;
+    @link_name("CreateThread")
+    fn create_thread(
+        attributes: u64,
+        stack_size: u64,
+        entry: OffloadEntry,
+        context: u64,
+        flags: u32,
+        thread_id: u64,
+    ) -> u64 @win32_error(when = ret == 0);
+    @link_name("AcquireSRWLockExclusive")
+    fn acquire_srw_lock_exclusive(lock: u64);
+    @link_name("ReleaseSRWLockExclusive")
+    fn release_srw_lock_exclusive(lock: u64);
+    @link_name("GetCurrentProcessId")
+    fn get_current_process_id() -> u32;
+
+    // The text of a system error, for `io_error_text`.
+    @link_name("FormatMessageW")
+    fn format_message_w(
+        flags: u32,
+        source: u64,
+        message: u32,
+        language: u32,
+        buffer: u64,
+        size: u32,
+        arguments: u64,
+    ) -> u32;
+    @link_name("WideCharToMultiByte")
+    fn wide_char_to_multi_byte(
+        code_page: u32,
+        flags: u32,
+        wide: u64,
+        wide_len: i32,
+        out_value: u64,
+        out_len: i32,
+        default_char: u64,
+        used_default: u64,
+    ) -> i32;
+
+    // The process's table of handle-to-port bindings: a named mapping and a
+    // named mutex.
+    @link_name("CreateFileMappingA")
+    fn create_file_mapping_a(
+        file: u64,
+        attributes: u64,
+        protect: u32,
+        size_high: u32,
+        size_low: u32,
+        name: u64,
+    ) -> u64 @win32_error(when = ret == 0);
+    @link_name("MapViewOfFile")
+    fn map_view_of_file(
+        mapping: u64,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        size: u64,
+    ) -> u64 @win32_error(when = ret == 0);
+    @link_name("UnmapViewOfFile")
+    fn unmap_view_of_file(address: u64) -> i32;
+    @link_name("VirtualAlloc")
+    fn virtual_alloc(
+        address: u64,
+        size: u64,
+        kind: u32,
+        protect: u32,
+    ) -> u64 @win32_error(when = ret == 0);
+    @link_name("CreateMutexA")
+    fn create_mutex_a(attributes: u64, owned: i32, name: u64) -> u64 @win32_error(when = ret == 0);
+    @link_name("ReleaseMutex")
+    fn release_mutex(mutex: u64) -> i32;
+
+    // ntdll and ws2_32 are resolved at run time, so a program that links this
+    // package needs no import library beyond kernel32.
+    fnptr QueryInformationFile(handle_value: u64, status: u64, info: u64, size: u32, class: u32) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_query_information_file(module: u64, in name: CStr) -> Option[QueryInformationFile]
+        @win32_error(when = ret.is_none());
+    fnptr SetInformationFile(handle_value: u64, status: u64, info: u64, size: u32, class: u32) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_set_information_file(module: u64, in name: CStr) -> Option[SetInformationFile]
+        @win32_error(when = ret.is_none());
+    fnptr CreateNtFile(handle_value: u64, access: u32, attributes: u64, status: u64, allocation: u64, file_attributes: u32, share: u32, disposition: u32, options: u32, ea: u64, ea_size: u32) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_create_nt_file(module: u64, in name: CStr) -> Option[CreateNtFile]
+        @win32_error(when = ret.is_none());
+    fnptr StatusToDosError(status: i32) -> u32;
+    @link_name("GetProcAddress")
+    fn resolve_status_to_dos_error(module: u64, in name: CStr) -> Option[StatusToDosError]
+        @win32_error(when = ret.is_none());
+    fnptr SocketOption(socket: u64, level: i32, option: i32, value: u64, size: u64) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_getsockopt(module: u64, in name: CStr) -> Option[SocketOption]
+        @win32_error(when = ret.is_none());
+    fnptr SocketControl(socket: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, returned: u64, overlapped: u64, routine: u64) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_wsa_ioctl(module: u64, in name: CStr) -> Option[SocketControl]
+        @win32_error(when = ret.is_none());
+    fnptr SocketMode(socket: u64, command: i32, argument: u64) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_ioctlsocket(module: u64, in name: CStr) -> Option[SocketMode]
+        @win32_error(when = ret.is_none());
+    fnptr SocketTransfer(socket: u64, buffer: u64, size: i32, flags: i32) -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_socket_transfer(module: u64, in name: CStr) -> Option[SocketTransfer]
+        @win32_error(when = ret.is_none());
+    fnptr WsaLastError() -> i32;
+    @link_name("GetProcAddress")
+    fn resolve_wsa_get_last_error(module: u64, in name: CStr) -> Option[WsaLastError]
+        @win32_error(when = ret.is_none());
+
+    // The `GetFileType` of a file on a disk.
+    const FILE_TYPE_DISK: u32 = 1;
+}

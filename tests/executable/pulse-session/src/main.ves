@@ -2,6 +2,32 @@
 //! yields, reads and operations nobody handles, logs every resume it gets and
 //! exits with a hash of its data frame.
 
+use @vesper/ffi::{OsError, c_str};
+use self::sys::pulse_run::{vesper_fiber_park, vesper_pulse_run_typed_v2, vesper_pulse_run_v2};
+use self::sys::session_host::{
+    close,
+    copy_out,
+    creat,
+    dup,
+    dup2,
+    eventfd,
+    exit_now,
+    fcntl,
+    fork,
+    getpid,
+    load_word_bytes,
+    open,
+    pipe,
+    read,
+    setenv,
+    store_word_bytes,
+    unlink,
+    unsetenv,
+    usleep,
+    waitpid,
+    write,
+};
+
 // Fiber ABI v2: operations, exit statuses, resume kinds and context offsets.
 const OP_YIELD: u64 = 2;
 const OP_READ: u64 = 3;
@@ -278,64 +304,73 @@ fn word_at(in bytes: Slice[u8], at: u64) -> u64 {
     word
 }
 
+/// A call's answer as C gives it: the value, or -1.
+fn answered(outcome: Result[i32, OsError]) -> i32 {
+    match outcome {
+        Result::Ok(value) => value,
+        Result::Err(_) => -1,
+    }
+}
+
 fn sys_dup(fd: i32) -> i32 eff [Ffi[SessionHost]] {
-    let (value, _) = SessionHost::dup(fd);
-    value
+    answered(dup(fd))
 }
 
 fn sys_fork() -> i32 eff [Ffi[SessionHost]] {
-    let (value, _) = SessionHost::fork();
-    value
+    answered(fork())
 }
 
 fn sys_eventfd(count: u32) -> i32 eff [Ffi[SessionHost]] {
-    let (value, _) = SessionHost::eventfd(count, 0);
-    value
+    answered(eventfd(count, 0))
 }
 
 fn sys_getpid() -> i32 eff [Ffi[SessionHost]] {
-    let (value, _) = SessionHost::getpid();
-    value
+    getpid()
 }
 
 fn sys_read(fd: i32, inout buf: Slice[u8]) -> i64 eff [Ffi[SessionHost]] {
-    let (value, _) = SessionHost::read(fd, inout buf);
-    value
+    match read(fd, inout buf) {
+        Result::Ok(count) => count,
+        Result::Err(_) => -1,
+    }
 }
 
 fn sys_open(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
-    match SessionHost::open(in path.as_slice(), O_RDONLY, 0) {
-        Result::Ok((value, _e)) => value,
-        Result::Err(_) => -1,
+    match c_str(in path.as_slice()) {
+        Option::Some(name) => answered(open(in name, O_RDONLY, 0)),
+        Option::None => -1,
     }
 }
 
 fn sys_creat(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
-    match SessionHost::creat(in path.as_slice(), FILE_MODE) {
-        Result::Ok((value, _e)) => value,
-        Result::Err(_) => -1,
+    match c_str(in path.as_slice()) {
+        Option::Some(name) => answered(creat(in name, FILE_MODE)),
+        Option::None => -1,
     }
 }
 
-/// Remove `path`. A CStr call that reports `errno` reads only through `match`.
+/// Remove `path`.
 fn sys_unlink(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
-    match SessionHost::unlink(in path.as_slice()) {
-        Result::Ok((value, _e)) => value,
-        Result::Err(_) => -1,
+    match c_str(in path.as_slice()) {
+        Option::Some(name) => answered(unlink(in name)),
+        Option::None => -1,
     }
 }
 
 fn sys_setenv(in value: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
-    match SessionHost::setenv(in DRIVER_VARIABLE.as_bytes(), in value.as_slice(), OVERWRITE) {
-        Result::Ok((value, _e)) => value,
-        Result::Err(_) => -1,
+    let Option::Some(name) = c_str(in DRIVER_VARIABLE.as_bytes()) else {
+        return -1;
+    };
+    match c_str(in value.as_slice()) {
+        Option::Some(text) => answered(setenv(in name, in text, OVERWRITE)),
+        Option::None => -1,
     }
 }
 
 fn sys_unsetenv() -> i32 eff [Ffi[SessionHost]] {
-    match SessionHost::unsetenv(in DRIVER_VARIABLE.as_bytes()) {
-        Result::Ok((value, _e)) => value,
-        Result::Err(_) => -1,
+    match c_str(in DRIVER_VARIABLE.as_bytes()) {
+        Option::Some(name) => answered(unsetenv(in name)),
+        Option::None => -1,
     }
 }
 
@@ -358,14 +393,14 @@ fn temporary(name: Str) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
 }
 
 fn write_to(fd: i32, in bytes: Slice[u8]) eff [Ffi[SessionHost]] {
-    let _ = SessionHost::write(fd, in bytes);
+    let _ = write(fd, in bytes);
 }
 
 /// Move `fd` to the number `to`.
 fn put(fd: i32, to: i32) eff [Ffi[SessionHost]] {
     if fd != to {
-        let _ = SessionHost::dup2(fd, to);
-        let _ = SessionHost::close(fd);
+        let _ = dup2(fd, to);
+        let _ = close(fd);
     }
 }
 
@@ -388,19 +423,19 @@ fn read_all(fd: i32) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
 fn take_file(in path: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
     let fd = sys_open(in path);
     let bytes = read_all(fd);
-    let _ = SessionHost::close(fd);
+    let _ = close(fd);
     let _ = sys_unlink(in path);
     bytes
 }
 
 fn load_word(address: u64) -> u64 eff [Ffi[SessionHost]] {
     let mut word = 0u64;
-    let _ = SessionHost::load(inout word, address, WORD_BYTES);
+    let _ = load_word_bytes(inout word, address, WORD_BYTES);
     word
 }
 
 fn store_word(address: u64, word: u64) eff [Ffi[SessionHost]] {
-    let _ = SessionHost::store(address, in word, WORD_BYTES);
+    let _ = store_word_bytes(address, in word, WORD_BYTES);
 }
 
 /// The fiber a session runs: it performs its script's operations, logs what
@@ -420,7 +455,7 @@ fn scripted(ctx: u64, arg: u64) -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
         store_word(ctx +% CTX_PARK_OP, script.ops.try_get(at).unwrap_or(0));
         store_word(ctx +% CTX_PARK_ARG0, script.ops.try_get(at +% OP_ARG0).unwrap_or(0));
         store_word(ctx +% CTX_PARK_ARG1, script.ops.try_get(at +% OP_ARG1).unwrap_or(0));
-        let signal = PulseRun::vesper_fiber_park(ctx);
+        let signal = vesper_fiber_park(ctx);
         if signal == 0 {
             return EXIT_ABI_VIOLATION;
         }
@@ -434,7 +469,7 @@ fn scripted(ctx: u64, arg: u64) -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
     let mut result = script.result;
     if script.status == EXIT_COMPLETE {
         let mut frame = zeroed(load_word(ctx +% CTX_DATA_LEN));
-        let _ = SessionHost::copy_out(base, inout frame.as_slice_mut());
+        copy_out(base, inout frame.as_slice_mut());
         let mut hash = FNV_OFFSET;
         for i in 0..frame.len() {
             hash = (hash ^ widen_u64(frame.try_get(i).unwrap_or(0))) *% FNV_PRIME;
@@ -451,17 +486,17 @@ fn provide(input: u64) eff [Ffi[SessionHost]] {
         let path = temporary("-in");
         let made = sys_creat(in path);
         write_to(made, in INPUT.as_bytes());
-        let _ = SessionHost::close(made);
+        let _ = close(made);
         put(sys_open(in path), STDIN_FD);
         let _ = sys_unlink(in path);
     } else if input == INPUT_PIPE {
         let mut ends = ChunkSeq::new[u64]();
         ends.push(0);
-        let _ = SessionHost::pipe(inout ends.as_slice_mut());
+        let _ = pipe(inout ends.as_slice_mut());
         let pair = ends.try_get(0).unwrap_or(0);
         let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
         write_to(writer, in INPUT.as_bytes());
-        let _ = SessionHost::close(writer);
+        let _ = close(writer);
         put(wrapping_i32(wrapping_u32(pair)), STDIN_FD);
     } else if input == INPUT_NULL {
         put(sys_open(in bytes_of(NULL_PATH)), STDIN_FD);
@@ -480,7 +515,7 @@ fn observe(id: u64, input: u64, in descriptor: Slice[u8]) -> Seen
     let name = word_bytes(id);
     let made = sys_creat(in script_path);
     write_to(made, in name.as_slice());
-    let _ = SessionHost::close(made);
+    let _ = close(made);
     put(sys_open(in script_path), SCRIPT_FD);
     let _ = sys_unlink(in script_path);
     put(sys_creat(in log_path), LOG_FD);
@@ -494,16 +529,16 @@ fn observe(id: u64, input: u64, in descriptor: Slice[u8]) -> Seen
 
     let reads = if input == INPUT_MISSING { 0u32 } else { 1u32 };
     let status = if descriptor.is_empty() {
-        PulseRun::vesper_pulse_run_v2(scripted, FRAME_BYTES, ONE_SLOT, reads)
+        vesper_pulse_run_v2(scripted, FRAME_BYTES, ONE_SLOT, reads)
     } else {
-        PulseRun::vesper_pulse_run_typed_v2(scripted, FRAME_BYTES, ONE_SLOT, reads, in descriptor)
+        vesper_pulse_run_typed_v2(scripted, FRAME_BYTES, ONE_SLOT, reads, in descriptor)
     };
 
     put(stdin, STDIN_FD);
     put(stdout, STDOUT_FD);
     put(stderr, STDERR_FD);
-    let _ = SessionHost::close(SCRIPT_FD);
-    let _ = SessionHost::close(LOG_FD);
+    let _ = close(SCRIPT_FD);
+    let _ = close(LOG_FD);
 
     let log = take_file(in log_path);
     let mut resumes = ChunkSeq::new[u64]();
@@ -681,24 +716,24 @@ fn check_case(id: u64) -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
 fn check_nonblocking() -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
     let mut ends = ChunkSeq::new[u64]();
     ends.push(0);
-    let _ = SessionHost::pipe(inout ends.as_slice_mut());
+    let _ = pipe(inout ends.as_slice_mut());
     let pair = ends.try_get(0).unwrap_or(0);
     let reader = wrapping_i32(wrapping_u32(pair));
     let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
-    let _ = SessionHost::fcntl(reader, F_SETFL, O_NONBLOCK);
+    let _ = fcntl(reader, F_SETFL, O_NONBLOCK);
     let producer = sys_fork();
     if producer == 0 {
-        let _ = SessionHost::close(reader);
-        let _ = SessionHost::usleep(PRODUCER_DELAY_MICROSECONDS);
+        let _ = close(reader);
+        let _ = usleep(PRODUCER_DELAY_MICROSECONDS);
         write_to(writer, in PRODUCED.as_bytes());
-        let _ = SessionHost::exit_now(0);
+        exit_now(0);
     }
-    let _ = SessionHost::close(writer);
+    let _ = close(writer);
     let stdin = sys_dup(STDIN_FD);
     put(reader, STDIN_FD);
     let seen = observe(SCRIPT_NONBLOCKING, INPUT_READY, in "".as_bytes());
     put(stdin, STDIN_FD);
-    let _ = SessionHost::waitpid(producer, 0, 0);
+    let _ = waitpid(producer, 0, 0);
     let mut want = ChunkSeq::new[u64]();
     resume(inout want, VALUE, 5);
     resume(inout want, VALUE, 6);

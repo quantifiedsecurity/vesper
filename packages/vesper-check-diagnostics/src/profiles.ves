@@ -1,0 +1,856 @@
+// The built-in `IsaProfile` bound (manuscript §14.3). A function `f[P: IsaProfile]`
+// is checked once per profile its calls name, `P` replaced by the profile, and
+// at `Baseline128` when nothing calls it. A method call on a profile vector or
+// mask, `v.simd_eq(w)`, is the path call `VVec::simd_eq(v, w)`.
+//
+// The first profile is substituted in the function itself; each further one is
+// a copy. A copy has spans of its own, past the end of the source, as the
+// copies of `fn_instances.ves` do (`instanced_source`, `original_position`).
+// No unsubstituted function stays behind: passes scan whole arenas.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ArgNode,
+    Ast,
+    BoundNode,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    ExprNode,
+    FnNode,
+    GenericNode,
+    ItemNode,
+    TYPE_NAMED,
+    TraitRefNode,
+    TypeNode,
+    ast_clone_in_heap,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    type_at,
+};
+use @vesper/check-collect::name_text;
+use @vesper/check-core-typing::vectors::is_vector_operation;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::world::{
+    AVX2_PROFILE,
+    AVX512_PROFILE,
+    BASELINE_PROFILE,
+    ISA_PROFILE_BOUND,
+    RVV_PROFILE,
+    SVE_PROFILE,
+};
+use self::pact_ast::{clone_function, cloner_new, fn_at, substitute_in_place};
+
+const ITEM_FN: u8 = 2;
+const NO_INDEX: u64 = 18446744073709551615;
+
+// The profiles, by their index in an instance.
+const PROFILE_COUNT: u64 = 5;
+const BASELINE_INDEX: u64 = 0;
+
+const INSTANCE_SEPARATOR: Str = "$isa$";
+const PATH_SEPARATOR: Str = "::";
+const ACTIVE_MASK_OPERATION: Str = "active_mask";
+const LANES_OPERATION: Str = "lanes";
+pub const VECTOR_TYPE: Str = "VVec";
+pub const MASK_TYPE: Str = "VMask";
+
+pub const FAULT_NOT_A_PARAMETER: u8 = 0;
+pub const FAULT_BOUND_SHAPE: u8 = 1;
+pub const FAULT_PROFILE_REQUIRED: u8 = 2;
+
+pub copy struct ProfileFault {
+    kind: u8,
+    // The function, for `FAULT_PROFILE_REQUIRED`.
+    name: u32,
+    start: u32,
+    end: u32,
+}
+
+pub struct ProfileInstances {
+    pub module: Ast,
+    // `instanced_source`'s rows of the copies.
+    pub copies: ChunkSeq[u64],
+    // The items copies add before the item `builtin_from` names.
+    pub added_before: u64,
+}
+
+pub enum ProfileStage {
+    // No function has the bound.
+    ProfileNone,
+    ProfileRejected(ChunkSeq[ProfileFault]),
+    // A kernel this pass does not copy.
+    ProfileUnsupported,
+    ProfileLowered(ProfileInstances),
+}
+
+struct Kernels {
+    nodes: ChunkSeq[u32],
+    names: ChunkSeq[u32],
+    // The profile parameter's place among the generics, and its name.
+    positions: ChunkSeq[u64],
+    params: ChunkSeq[u32],
+}
+
+struct Plan {
+    kernels: Kernels,
+    // Per instance: its kernel, its profile, its function and its name. A
+    // kernel's first instance is the function itself.
+    of_kernel: ChunkSeq[u64],
+    of_profile: ChunkSeq[u64],
+    functions: ChunkSeq[u32],
+    names: ChunkSeq[u32],
+    // Per instance: the expressions its copy added, none for a first one.
+    expr_low: ChunkSeq[u64],
+    expr_high: ChunkSeq[u64],
+    // Calls written in the kernels and the instance each names, applied once
+    // every copy is made.
+    held_calls: ChunkSeq[u32],
+    held_instances: ChunkSeq[u64],
+    copies: ChunkSeq[u64],
+    // Where the next copy starts.
+    next_base: u64,
+    // The module's bounds as written; copies append theirs after them.
+    written_bounds: u64,
+    faults: ChunkSeq[ProfileFault],
+    unsupported: bool,
+}
+
+fn profile_name(index: u64) -> Str {
+    match index {
+        0 => BASELINE_PROFILE,
+        1 => AVX2_PROFILE,
+        2 => AVX512_PROFILE,
+        3 => SVE_PROFILE,
+        _ => RVV_PROFILE,
+    }
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+fn half(in words: Slice[u32], i: u64) -> u32 {
+    words.try_get(i).unwrap_or(none())
+}
+
+fn bound_at(in a: Ast, i: u64) -> BoundNode {
+    let id = a.m_bounds.try_get(i).unwrap_or(none());
+    a.bounds.get_or(
+        idx_from_raw[BoundNode](id),
+        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
+    )
+}
+
+fn trait_ref_at(in a: Ast, id: u32) -> TraitRefNode {
+    a.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](id),
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
+    )
+}
+
+fn generic_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics
+        .get_or(idx_from_raw[GenericNode](id), GenericNode { name: none(), bound: 0, row: false })
+}
+
+fn item_at(in a: Ast, id: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() })
+}
+
+fn is_profile_bound(in a: Ast, bound: BoundNode) -> bool {
+    let t = trait_ref_at(in a, bound.trait_ref);
+    t.package == none() && name_text(in a, t.name) == ISA_PROFILE_BOUND
+}
+
+fn has_profile_bound(in a: Ast) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if is_profile_bound(in a, bound_at(in a, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn kernel_named(in kernels: Kernels, name: u32) -> u64 {
+    for k in 0..kernels.names.len() {
+        if half(in kernels.names.as_slice(), k) == name {
+            return k;
+        }
+    }
+    NO_INDEX
+}
+
+// The function item `name`, or NONE.
+fn function_named(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, half(in a.m_items.as_slice(), i));
+        if item.kind == ITEM_FN && fn_at(in a, item.node).name == name {
+            return item.node;
+        }
+    }
+    none()
+}
+
+fn add_fault(inout plan.{faults}: Plan, kind: u8, name: u32, start: u32, end: u32) {
+    plan.faults.push(ProfileFault { kind, name, start, end });
+}
+
+fn find_kernels(in a: Ast, inout plan.{kernels, faults, unsupported}: Plan) {
+    for i in 0..a.m_bounds.len() {
+        let bound = bound_at(in a, i);
+        if !is_profile_bound(in a, bound) {
+            continue;
+        }
+        let node = function_named(in a, bound.owner);
+        let mut position = NO_INDEX;
+        if node != none() {
+            let generics = fn_at(in a, node).generics;
+            for g in 0..list_len(in a, generics) {
+                let declared = generic_at(in a, list_at(in a, generics, g));
+                if !declared.row && declared.name == bound.param {
+                    position = g;
+                    break;
+                }
+            }
+        }
+        if position == NO_INDEX {
+            add_fault(inout plan, FAULT_NOT_A_PARAMETER, none(), bound.start, bound.end);
+            continue;
+        }
+        if list_len(in a, trait_ref_at(in a, bound.trait_ref).args) != 0
+            || kernel_named(in plan.kernels, bound.owner) != NO_INDEX
+        {
+            add_fault(inout plan, FAULT_BOUND_SHAPE, none(), bound.start, bound.end);
+            continue;
+        }
+        plan.kernels.nodes.push(node);
+        plan.kernels.names.push(bound.owner);
+        plan.kernels.positions.push(position);
+        plan.kernels.params.push(bound.param);
+    }
+    // A copy takes its other bounds with it, but not their trait arguments.
+    for i in 0..a.m_bounds.len() {
+        let bound = bound_at(in a, i);
+        if !is_profile_bound(in a, bound)
+            && kernel_named(in plan.kernels, bound.owner) != NO_INDEX
+            && list_len(in a, trait_ref_at(in a, bound.trait_ref).args) != 0
+        {
+            plan.unsupported = true;
+        }
+    }
+}
+
+fn in_kernel(in a: Ast, in kernels: Kernels, position: u32) -> bool {
+    for k in 0..kernels.nodes.len() {
+        let f = fn_at(in a, half(in kernels.nodes.as_slice(), k));
+        if f.start <= position && position < f.end {
+            return true;
+        }
+    }
+    false
+}
+
+fn instance_of(in plan: Plan, kernel: u64, profile: u64) -> u64 {
+    for i in 0..plan.functions.len() {
+        if word(in plan.of_kernel.as_slice(), i) == kernel
+            && word(in plan.of_profile.as_slice(), i) == profile
+        {
+            return i;
+        }
+    }
+    NO_INDEX
+}
+
+fn profile_type(inout a.{names, types}: Ast, profile: u64) -> u32 {
+    let name = a.names.intern(in profile_name(profile)).id();
+    a.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }).raw()
+}
+
+// The generics of `f` without the profile parameter at `position`.
+fn other_generics(inout a: Ast, f: FnNode, position: u64) -> u32 {
+    let mark = a.list_mark();
+    for g in 0..list_len(in a, f.generics) {
+        if g != position {
+            let id = list_at(in a, f.generics, g);
+            a.list_word(id);
+        }
+    }
+    a.finish_list(mark)
+}
+
+fn has_instance(in plan: Plan, kernel: u64) -> bool {
+    for i in 0..plan.of_kernel.len() {
+        if word(in plan.of_kernel.as_slice(), i) == kernel {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_instance(
+    inout plan.{of_kernel, of_profile, functions, names, expr_low, expr_high}: Plan,
+    kernel: u64,
+    profile: u64,
+    function: u32,
+    name: u32,
+    low: u64,
+    high: u64,
+) -> u64 {
+    plan.of_kernel.push(kernel);
+    plan.of_profile.push(profile);
+    plan.functions.push(function);
+    plan.names.push(name);
+    plan.expr_low.push(low);
+    plan.expr_high.push(high);
+    plan.functions.len() -% 1
+}
+
+// The instance of `kernel` at `profile`, making it when there is none.
+fn request(inout a: Ast, inout plan: Plan, kernel: u64, profile: u64) -> u64 {
+    for i in 0..plan.functions.len() {
+        if word(in plan.of_kernel.as_slice(), i) == kernel
+            && word(in plan.of_profile.as_slice(), i) == profile
+        {
+            return i;
+        }
+    }
+    let node = half(in plan.kernels.nodes.as_slice(), kernel);
+    let f = fn_at(in a, node);
+    if !has_instance(in plan, kernel) {
+        return add_instance(inout plan, kernel, profile, node, f.name, 0, 0);
+    }
+    let position = word(in plan.kernels.positions.as_slice(), kernel);
+    let generics = other_generics(inout a, f, position);
+    let mut cl = cloner_new();
+    cl.substitute(half(in plan.kernels.params.as_slice(), kernel), profile_type(inout a, profile));
+    let base = plan.next_base;
+    cl.relocated(f.start, wrapping_u32(base));
+    let mut text = name_text(in a, f.name);
+    text.push_str(in INSTANCE_SEPARATOR);
+    text.push_str(in profile_name(profile));
+    let name = a.names.intern(in text.as_str()).id();
+    let length = widen_u64(f.end -% f.start);
+    plan.copies.push(widen_u64(f.start));
+    plan.copies.push(length);
+    plan.copies.push(base);
+    plan.next_base = base +% length +% 1;
+    let low = a.exprs.len();
+    let cloned = clone_function(inout a, inout cl, node, name, generics, none());
+    if cl.refused() {
+        plan.unsupported = true;
+    }
+    for i in 0..plan.written_bounds {
+        let bound = bound_at(in a, i);
+        if bound.owner != f.name || is_profile_bound(in a, bound) {
+            continue;
+        }
+        let copied = a.bounds.alloc(BoundNode {
+            param: bound.param,
+            trait_ref: bound.trait_ref,
+            start: wrapping_u32(base +% widen_u64(bound.start -% f.start)),
+            end: wrapping_u32(base +% widen_u64(bound.end -% f.start)),
+            owner: name,
+        })
+            .raw();
+        a.m_bounds.push(copied);
+    }
+    add_instance(inout plan, kernel, profile, cloned, name, low, a.exprs.len())
+}
+
+// The profile the type argument `t` names, where `param` stands for
+// `bound_profile`, or NO_INDEX.
+fn profile_of(in a: Ast, t: u32, param: u32, bound_profile: u64) -> u64 {
+    let node = type_at(in a, t);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return NO_INDEX;
+    }
+    if node.a == param {
+        return bound_profile;
+    }
+    let text = name_text(in a, node.a);
+    for p in 0..PROFILE_COUNT {
+        if text == profile_name(p) {
+            return p;
+        }
+    }
+    NO_INDEX
+}
+
+// The instance the call `id` of a kernel names by its profile argument, or
+// NO_INDEX when it is no such call.
+fn called_instance(inout a: Ast, inout plan: Plan, id: u32, param: u32, bound_profile: u64) -> u64 {
+    let call = expr_at(in a, id);
+    if call.kind != EX_CALL {
+        return NO_INDEX;
+    }
+    let callee = expr_at(in a, call.a);
+    if callee.kind != EX_NAME {
+        return NO_INDEX;
+    }
+    let kernel = kernel_named(in plan.kernels, callee.a);
+    if kernel == NO_INDEX {
+        return NO_INDEX;
+    }
+    let position = word(in plan.kernels.positions.as_slice(), kernel);
+    let profile = if position < list_len(in a, call.b) {
+        profile_of(in a, list_at(in a, call.b, position), param, bound_profile)
+    } else {
+        NO_INDEX
+    };
+    if profile == NO_INDEX {
+        add_fault(inout plan, FAULT_PROFILE_REQUIRED, callee.a, call.start, call.end);
+        return NO_INDEX;
+    }
+    request(inout a, inout plan, kernel, profile)
+}
+
+// Points the call `id` at `instance`, without its profile argument.
+fn retarget(inout a: Ast, in plan: Plan, id: u32, instance: u64) {
+    let call = expr_at(in a, id);
+    let position = word(
+        in plan.kernels.positions.as_slice(),
+        word(in plan.of_kernel.as_slice(), instance),
+    );
+    let types_mark = a.list_mark();
+    for i in 0..list_len(in a, call.b) {
+        if i != position {
+            let t = list_at(in a, call.b, i);
+            a.list_word(t);
+        }
+    }
+    let types = a.finish_list(types_mark);
+    let mut renamed = expr_at(in a, call.a);
+    renamed.a = half(in plan.names.as_slice(), instance);
+    let _ = a.exprs.set(idx_from_raw[ExprNode](call.a), renamed);
+    let mut plain = call;
+    plain.b = types;
+    let _ = a.exprs.set(idx_from_raw[ExprNode](id), plain);
+}
+
+fn path_of(in head: Str, in operation: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in head);
+    path.push_str(in PATH_SEPARATOR);
+    path.push_str(in operation);
+    path
+}
+
+// `P::active_mask` and `P::lanes` of the instance at `profile`.
+fn rename_profile_path(inout a: Ast, id: u32, param: u32, profile: u64) {
+    let node = expr_at(in a, id);
+    if node.kind != EX_NAME {
+        return;
+    }
+    let text = name_text(in a, node.a);
+    let head = name_text(in a, param);
+    let active = path_of(in head.as_str(), in ACTIVE_MASK_OPERATION);
+    let lanes = path_of(in head.as_str(), in LANES_OPERATION);
+    let operation = if text == active.as_str() {
+        ACTIVE_MASK_OPERATION
+    } else if text == lanes.as_str() {
+        LANES_OPERATION
+    } else {
+        return;
+    };
+    let path = path_of(in profile_name(profile), in operation);
+    let mut renamed = node;
+    renamed.a = a.names.intern(in path.as_str()).id();
+    let _ = a.exprs.set(idx_from_raw[ExprNode](id), renamed);
+}
+
+// Makes the instances the calls ask for: those of the calls outside the
+// kernels, those of each instance's own calls, and one for a kernel nothing
+// calls. `authored` expressions are the module's own.
+fn instantiate(inout a: Ast, inout plan: Plan, authored: u64) {
+    for id in 0..authored {
+        let call = expr_at(in a, wrapping_u32(id));
+        if !in_kernel(in a, in plan.kernels, call.start) {
+            let found = called_instance(inout a, inout plan, wrapping_u32(id), none(), NO_INDEX);
+            if found != NO_INDEX {
+                retarget(inout a, in plan, wrapping_u32(id), found);
+            }
+        }
+    }
+    let mut next: u64 = 0;
+    let mut uncalled: u64 = 0;
+    loop {
+        if next == plan.functions.len() {
+            while uncalled < plan.kernels.nodes.len() && has_instance(in plan, uncalled) {
+                uncalled = uncalled +% 1;
+            }
+            if uncalled == plan.kernels.nodes.len() {
+                break;
+            }
+            let _ = request(inout a, inout plan, uncalled, BASELINE_INDEX);
+        }
+        let kernel = word(in plan.of_kernel.as_slice(), next);
+        let param = half(in plan.kernels.params.as_slice(), kernel);
+        let profile = word(in plan.of_profile.as_slice(), next);
+        let low = word(in plan.expr_low.as_slice(), next);
+        let high = word(in plan.expr_high.as_slice(), next);
+        if low == high {
+            // The function itself: its calls change after the copies of it
+            // are made.
+            let f = fn_at(in a, half(in plan.functions.as_slice(), next));
+            for id in 0..authored {
+                let call = expr_at(in a, wrapping_u32(id));
+                if f.start <= call.start && call.start < f.end {
+                    let found = called_instance(
+                        inout a,
+                        inout plan,
+                        wrapping_u32(id),
+                        param,
+                        profile,
+                    );
+                    if found != NO_INDEX {
+                        plan.held_calls.push(wrapping_u32(id));
+                        plan.held_instances.push(found);
+                    }
+                }
+            }
+        } else {
+            for id in low..high {
+                rename_profile_path(inout a, wrapping_u32(id), param, profile);
+                let found = called_instance(
+                    inout a,
+                    inout plan,
+                    wrapping_u32(id),
+                    none(),
+                    NO_INDEX,
+                );
+                if found != NO_INDEX {
+                    retarget(inout a, in plan, wrapping_u32(id), found);
+                }
+            }
+        }
+        next = next +% 1;
+    }
+}
+
+// Substitutes each kernel's first profile in the function itself.
+fn substitute_firsts(inout a: Ast, inout plan: Plan, authored: u64) {
+    for i in 0..plan.held_calls.len() {
+        let id = half(in plan.held_calls.as_slice(), i);
+        retarget(inout a, in plan, id, word(in plan.held_instances.as_slice(), i));
+    }
+    for n in 0..plan.functions.len() {
+        if word(in plan.expr_low.as_slice(), n) != word(in plan.expr_high.as_slice(), n) {
+            continue;
+        }
+        let kernel = word(in plan.of_kernel.as_slice(), n);
+        let param = half(in plan.kernels.params.as_slice(), kernel);
+        let profile = word(in plan.of_profile.as_slice(), n);
+        let node = half(in plan.functions.as_slice(), n);
+        let f = fn_at(in a, node);
+        for id in 0..authored {
+            let expr = expr_at(in a, wrapping_u32(id));
+            if f.start <= expr.start && expr.start < f.end {
+                rename_profile_path(inout a, wrapping_u32(id), param, profile);
+            }
+        }
+        let mut cl = cloner_new();
+        cl.substitute(param, profile_type(inout a, profile));
+        substitute_in_place(inout a, inout cl, node);
+        if cl.refused() {
+            plan.unsupported = true;
+        }
+        let mut plain = f;
+        plain.generics = other_generics(
+            inout a,
+            f,
+            word(in plan.kernels.positions.as_slice(), kernel),
+        );
+        let _ = a.fns.set(idx_from_raw[FnNode](node), plain);
+    }
+}
+
+// Each kernel item is followed by its copies, and the profile bounds go.
+// Answers how many items that adds before `boundary`.
+fn place_copies(inout a: Ast, in plan: Plan, boundary: u64) -> u64 {
+    let mut kept = ChunkSeq::new[u32]();
+    let mut added: u64 = 0;
+    for i in 0..a.m_items.len() {
+        let id = half(in a.m_items.as_slice(), i);
+        let item = item_at(in a, id);
+        kept.push(id);
+        if item.kind != ITEM_FN {
+            continue;
+        }
+        for k in 0..plan.kernels.nodes.len() {
+            if half(in plan.kernels.nodes.as_slice(), k) != item.node {
+                continue;
+            }
+            for n in 0..plan.functions.len() {
+                if word(in plan.of_kernel.as_slice(), n) != k
+                    || word(in plan.expr_low.as_slice(), n) == word(in plan.expr_high.as_slice(), n)
+                {
+                    continue;
+                }
+                let node = half(in plan.functions.as_slice(), n);
+                kept.push(a.items.alloc(ItemNode { kind: ITEM_FN, node }).raw());
+                if i < boundary {
+                    added = added +% 1;
+                }
+            }
+        }
+    }
+    swap(inout a.m_items, inout kept);
+    drop_profile_bounds(inout a);
+    added
+}
+
+// Removes the `IsaProfile` bounds, leaving each kernel an unbounded generic
+// function. A reader of signatures alone may take `a` then: the native backend
+// specializes kernels from the source itself.
+pub fn drop_profile_bounds(inout a: Ast) {
+    let mut kept: u64 = 0;
+    for i in 0..a.m_bounds.len() {
+        if !is_profile_bound(in a, bound_at(in a, i)) {
+            let _ = a.m_bounds.try_set(kept, half(in a.m_bounds.as_slice(), i));
+            kept = kept +% 1;
+        }
+    }
+    a.m_bounds.truncate(kept);
+}
+
+// `a`, of `source_len` bytes of source, with its `IsaProfile` functions
+// checkable at each profile. `boundary` is the first item of the merged
+// builtin prelude.
+pub fn specialize_profiles(in a: Ast, source_len: u64, boundary: u64) -> ProfileStage {
+    if !has_profile_bound(in a) {
+        return ProfileStage::ProfileNone;
+    }
+    let mut copy = ast_clone_in_heap(in a);
+    let mut plan = Plan {
+        kernels: Kernels {
+            nodes: ChunkSeq::new[u32](),
+            names: ChunkSeq::new[u32](),
+            positions: ChunkSeq::new[u64](),
+            params: ChunkSeq::new[u32](),
+        },
+        of_kernel: ChunkSeq::new[u64](),
+        of_profile: ChunkSeq::new[u64](),
+        functions: ChunkSeq::new[u32](),
+        names: ChunkSeq::new[u32](),
+        expr_low: ChunkSeq::new[u64](),
+        expr_high: ChunkSeq::new[u64](),
+        held_calls: ChunkSeq::new[u32](),
+        held_instances: ChunkSeq::new[u64](),
+        copies: ChunkSeq::new[u64](),
+        next_base: source_len +% 1,
+        written_bounds: copy.m_bounds.len(),
+        faults: ChunkSeq::new[ProfileFault](),
+        unsupported: false,
+    };
+    find_kernels(in copy, inout plan);
+    if !plan.faults.is_empty() {
+        return ProfileStage::ProfileRejected(plan.faults);
+    }
+    if plan.unsupported {
+        return ProfileStage::ProfileUnsupported;
+    }
+    // The source still spells the profile parameters' names where no type
+    // node does once they are replaced.
+    for k in 0..plan.kernels.params.len() {
+        copy.shadowed.push(half(in plan.kernels.params.as_slice(), k));
+    }
+    let authored = copy.exprs.len();
+    instantiate(inout copy, inout plan, authored);
+    if !plan.faults.is_empty() {
+        return ProfileStage::ProfileRejected(plan.faults);
+    }
+    substitute_firsts(inout copy, inout plan, authored);
+    if plan.unsupported {
+        return ProfileStage::ProfileUnsupported;
+    }
+    let added_before = place_copies(inout copy, in plan, boundary);
+    let mut copies = ChunkSeq::new[u64]();
+    copies.extend(in plan.copies.as_slice());
+    ProfileStage::ProfileLowered(ProfileInstances { module: copy, copies, added_before })
+}
+
+// The length of the instance suffix (`$isa$Rvv1`) at `at` of `text`, or 0.
+fn suffix_length(in text: Slice[u8], at: u64) -> u64 {
+    let separator = INSTANCE_SEPARATOR.as_bytes();
+    let head = at +% separator.len();
+    if head > text.len() || !text[at..head].eq(in separator) {
+        return 0;
+    }
+    for p in 0..PROFILE_COUNT {
+        let name = profile_name(p).as_bytes();
+        let end = head +% name.len();
+        if end <= text.len() && text[head..end].eq(in name) {
+            return end -% at;
+        }
+    }
+    0
+}
+
+// A diagnostic text that names a copy, with the function's own name, or None
+// when it names no copy.
+pub fn authored_text(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut plain = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let skipped = suffix_length(in text, at);
+        if skipped == 0 {
+            plain.push(text.try_get(at).unwrap_or(0));
+            at = at +% 1;
+        } else {
+            at = at +% skipped;
+        }
+    }
+    if plain.len() == text.len() {
+        Option::None
+    } else {
+        Option::Some(plain)
+    }
+}
+
+// The text of a fault's E1404 row.
+pub fn fault_message(in a: Ast, fault: ProfileFault) -> String {
+    let mut text = String::new();
+    if fault.kind == FAULT_NOT_A_PARAMETER {
+        text.push_str(in "IsaProfile requires a function type parameter");
+    } else if fault.kind == FAULT_BOUND_SHAPE {
+        text.push_str(in "a kernel takes one IsaProfile bound without arguments");
+    } else {
+        text.push_str(in "'");
+        let name = name_text(in a, fault.name);
+        text.push_str(in name.as_str());
+        text.push_str(in "' requires an explicit ISA profile");
+    }
+    text
+}
+
+// The path a method call `method` of a profile vector (or `mask`) stands for,
+// or None when the type has no such operation.
+fn method_path(in a: Ast, mask: bool, method: u32) -> Option[String] {
+    let mut path = String::new();
+    path.push_str(in if mask { MASK_TYPE } else { VECTOR_TYPE });
+    path.push_str(in PATH_SEPARATOR);
+    let name = name_text(in a, method);
+    path.push_str(in name.as_str());
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in path.as_str().as_bytes());
+    if is_vector_operation(in bytes) {
+        Option::Some(path)
+    } else {
+        Option::None
+    }
+}
+
+fn names_profile_vector(in a: Ast) -> bool {
+    for i in 0..a.names.len() {
+        let text = name_text(in a, wrapping_u32(i));
+        let bytes = text.as_bytes();
+        for prefix in [VECTOR_TYPE, MASK_TYPE] {
+            let head = prefix.as_bytes();
+            if bytes.len() >= head.len() && bytes[0..head.len()].eq(in head) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `a` may call a method of a profile vector or mask: it names one of
+// their types and calls a method an operation of theirs has.
+pub fn may_call_vector_methods(in a: Ast) -> bool {
+    if !names_profile_vector(in a) {
+        return false;
+    }
+    for id in 0..a.exprs.len() {
+        let call = expr_at(in a, wrapping_u32(id));
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, call.a);
+        if callee.kind != EX_FIELD {
+            continue;
+        }
+        if method_path(in a, false, callee.b).is_some()
+            || method_path(in a, true, callee.b).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The words of one method call site: its span and whether the receiver is a
+// mask.
+pub const SITE_WORDS: u64 = 3;
+pub const SITE_END: u64 = 1;
+pub const SITE_MASK: u64 = 2;
+
+// `a` with the method calls at `sites` written as path calls, the receiver
+// first. None when none of them names an operation.
+pub fn vector_method_module(in a: Ast, in sites: ChunkSeq[u64]) -> Option[Ast] {
+    let mut copy = ast_clone_in_heap(in a);
+    let mut rewritten = false;
+    let count = copy.exprs.len();
+    for id in 0..count {
+        let call = expr_at(in copy, wrapping_u32(id));
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in copy, call.a);
+        if callee.kind != EX_FIELD {
+            continue;
+        }
+        let mut at: u64 = 0;
+        while at < sites.len() {
+            if word(in sites.as_slice(), at) == widen_u64(call.start)
+                && word(in sites.as_slice(), at +% SITE_END) == widen_u64(call.end)
+            {
+                break;
+            }
+            at = at +% SITE_WORDS;
+        }
+        if at >= sites.len() {
+            continue;
+        }
+        let Option::Some(path) = method_path(
+            in copy,
+            word(in sites.as_slice(), at +% SITE_MASK) != 0,
+            callee.b,
+        ) else {
+            continue;
+        };
+        let receiver = copy.args
+            .alloc(ArgNode { pass: TyPass::In, explicit: false, expr: callee.a, projections: 0 })
+            .raw();
+        let args_mark = copy.list_mark();
+        copy.list_word(receiver);
+        for i in 0..list_len(in copy, call.c) {
+            let arg = list_at(in copy, call.c, i);
+            copy.list_word(arg);
+        }
+        let args = copy.finish_list(args_mark);
+        let name = copy.names.intern(in path.as_str()).id();
+        let renamed = ExprNode {
+            kind: EX_NAME,
+            start: callee.start,
+            end: callee.end,
+            a: name,
+            b: none(),
+            c: none(),
+            d: none(),
+            e: none(),
+        };
+        let _ = copy.exprs.set(idx_from_raw[ExprNode](call.a), renamed);
+        let mut plain = call;
+        plain.c = args;
+        let _ = copy.exprs.set(idx_from_raw[ExprNode](wrapping_u32(id)), plain);
+        rewritten = true;
+    }
+    if rewritten {
+        Option::Some(copy)
+    } else {
+        Option::None
+    }
+}

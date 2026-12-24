@@ -1,6 +1,49 @@
 // Nonblocking TCP over the C library: listen, accept, wait and move bytes.
 
 // Why a socket call stopped. `errno` is the C library's.
+use @vesper/ffi::{OsError};
+use self::sys::beacon_net::{
+    AF_INET,
+    AF_INET6,
+    BoundAddress,
+    CLOCK_MONOTONIC,
+    CLOCK_REALTIME,
+    EAGAIN,
+    EINPROGRESS,
+    EINTR,
+    F_SETFL,
+    INET6_HEAD,
+    INET_HEAD,
+    IPPROTO_TCP,
+    MSG_DONTWAIT_NOSIGNAL,
+    O_NONBLOCK,
+    POLLERR,
+    POLLHUP,
+    POLLIN,
+    POLLOUT,
+    SOCK_STREAM,
+    SOL_SOCKET,
+    SO_ERROR,
+    SO_REUSEADDR,
+    TCP_NODELAY,
+    TimeSpec,
+    accept,
+    bind,
+    clock_gettime,
+    close,
+    connect,
+    fcntl,
+    getsockname,
+    getsockopt,
+    listen,
+    ntohs,
+    poll,
+    recv,
+    send,
+    setsockopt,
+    socket,
+};
+
 pub copy enum NetError {
     NetIo {
         errno: u32,
@@ -77,11 +120,7 @@ fn sockaddr(in address: Address) -> ChunkSeq[u8] {
     let mut raw = ChunkSeq::new[u8]();
     let size: u32 = if address.ipv6 { V6_BYTES } else { V4_BYTES };
     raw.resize(widen_u64(size), 0);
-    let head = if address.ipv6 {
-        BeaconNet::INET6_HEAD
-    } else {
-        BeaconNet::INET_HEAD
-    };
+    let head = if address.ipv6 { INET6_HEAD } else { INET_HEAD };
     put_le16(inout raw, 0, head);
     let port = widen_u64(address.port);
     let _ = raw.try_set(PORT_AT, wrapping_u8(port >> BYTE_BITS));
@@ -100,90 +139,70 @@ fn sockaddr(in address: Address) -> ChunkSeq[u8] {
 
 pub fn socket_close_fd(fd: i32) eff [Ffi[BeaconNet]] {
     if fd >= 0 {
-        let _ = BeaconNet::close(fd);
+        let _ = close(fd);
     }
 }
 
 // Listen on `address`. Port zero takes a free one.
 pub fn socket_listen(in address: Address) -> Result[Listener, NetError] eff [Ffi[BeaconNet]] {
-    let family = if address.ipv6 {
-        BeaconNet::AF_INET6
-    } else {
-        BeaconNet::AF_INET
-    };
-    let (fd, code) = BeaconNet::socket(wrapping_i32(widen_u64(family)), BeaconNet::SOCK_STREAM, 0);
+    let family = if address.ipv6 { AF_INET6 } else { AF_INET };
+    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(family)), SOCK_STREAM, 0));
     if fd < 0 {
         return Result::Err(NetError::NetIo { errno: code });
     }
     let enable = ENABLE;
-    let _ = BeaconNet::setsockopt(
-        fd,
-        BeaconNet::SOL_SOCKET,
-        BeaconNet::SO_REUSEADDR,
-        in enable,
-        OPTION_BYTES,
-    );
+    let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, in enable, OPTION_BYTES);
     let raw = sockaddr(in address);
-    let (bound, bind_code) = BeaconNet::bind(fd, in raw.as_slice());
+    let (bound, bind_code) = int_outcome(bind(fd, in raw.as_slice()));
     if bound < 0 {
         socket_close_fd(fd);
         return Result::Err(NetError::NetIo { errno: bind_code });
     }
-    let (listening, listen_code) = BeaconNet::listen(fd, BACKLOG);
+    let (listening, listen_code) = int_outcome(listen(fd, BACKLOG));
     if listening < 0 {
         socket_close_fd(fd);
         return Result::Err(NetError::NetIo { errno: listen_code });
     }
     let mut have = BoundAddress { head: 0, first: 0, second: 0, third: 0 };
     let mut size: u32 = V6_BYTES;
-    let (named, name_code) = BeaconNet::getsockname(fd, inout have, inout size);
+    let (named, name_code) = int_outcome(getsockname(fd, inout have, inout size));
     if named < 0 {
         socket_close_fd(fd);
         return Result::Err(NetError::NetIo { errno: name_code });
     }
     // Both families keep the port, in network order, after the family.
-    let port = BeaconNet::ntohs(wrapping_u16(have.head >> PORT_BITS));
+    let port = ntohs(wrapping_u16(have.head >> PORT_BITS));
     Result::Ok(Listener { fd, port })
 }
 
 // The next pending connection. Call it once the listener is readable.
 pub fn socket_accept(listener: i32) -> Result[i32, NetError] eff [Ffi[BeaconNet]] {
-    let (fd, code) = BeaconNet::accept(listener, 0, 0);
+    let (fd, code) = int_outcome(accept(listener, 0, 0));
     if fd < 0 {
         return Result::Err(NetError::NetIo { errno: code });
     }
     let enable = ENABLE;
-    let _ = BeaconNet::setsockopt(
-        fd,
-        BeaconNet::IPPROTO_TCP,
-        BeaconNet::TCP_NODELAY,
-        in enable,
-        OPTION_BYTES,
-    );
+    let _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES);
     Result::Ok(fd)
 }
 
 // Connect within `timeout_ms`.
 pub fn socket_connect(in address: Address, timeout_ms: i32) -> Result[i32, NetError]
     eff [Ffi[BeaconNet]] {
-    let family = if address.ipv6 {
-        BeaconNet::AF_INET6
-    } else {
-        BeaconNet::AF_INET
-    };
-    let (fd, code) = BeaconNet::socket(wrapping_i32(widen_u64(family)), BeaconNet::SOCK_STREAM, 0);
+    let family = if address.ipv6 { AF_INET6 } else { AF_INET };
+    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(family)), SOCK_STREAM, 0));
     if fd < 0 {
         return Result::Err(NetError::NetIo { errno: code });
     }
-    let (flagged, flag_code) = BeaconNet::fcntl(fd, BeaconNet::F_SETFL, BeaconNet::O_NONBLOCK);
+    let (flagged, flag_code) = int_outcome(fcntl(fd, F_SETFL, O_NONBLOCK));
     if flagged < 0 {
         socket_close_fd(fd);
         return Result::Err(NetError::NetIo { errno: flag_code });
     }
     let raw = sockaddr(in address);
-    let (done, connect_code) = BeaconNet::connect(fd, in raw.as_slice());
+    let (done, connect_code) = int_outcome(connect(fd, in raw.as_slice()));
     if done < 0 {
-        if connect_code != BeaconNet::EINPROGRESS && connect_code != BeaconNet::EINTR {
+        if connect_code != EINPROGRESS && connect_code != EINTR {
             socket_close_fd(fd);
             return Result::Err(NetError::NetIo { errno: connect_code });
         }
@@ -196,13 +215,7 @@ pub fn socket_connect(in address: Address, timeout_ms: i32) -> Result[i32, NetEr
         }
     }
     let enable = ENABLE;
-    let _ = BeaconNet::setsockopt(
-        fd,
-        BeaconNet::IPPROTO_TCP,
-        BeaconNet::TCP_NODELAY,
-        in enable,
-        OPTION_BYTES,
-    );
+    let _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES);
     Result::Ok(fd)
 }
 
@@ -219,13 +232,13 @@ fn connect_settled(fd: i32, timeout_ms: i32) -> Result[(), NetError] eff [Ffi[Be
     }
     let mut pending: i32 = 0;
     let mut size: u32 = OPTION_BYTES;
-    let (asked, code) = BeaconNet::getsockopt(
+    let (asked, code) = int_outcome(getsockopt(
         fd,
-        BeaconNet::SOL_SOCKET,
-        BeaconNet::SO_ERROR,
+        SOL_SOCKET,
+        SO_ERROR,
         inout pending,
         inout size,
-    );
+    ));
     if asked < 0 {
         return Result::Err(NetError::NetIo { errno: code });
     }
@@ -243,7 +256,7 @@ const NANOS_PER_MILLI: u64 = 1000000;
 // Milliseconds on a monotonic clock, zero if the clock fails.
 pub fn socket_now_ms() -> u64 eff [Ffi[BeaconNet]] {
     let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    let (read, _) = BeaconNet::clock_gettime(BeaconNet::CLOCK_MONOTONIC, inout ts);
+    let (read, _) = int_outcome(clock_gettime(CLOCK_MONOTONIC, inout ts));
     if read != 0 {
         return 0;
     }
@@ -254,7 +267,7 @@ pub fn socket_now_ms() -> u64 eff [Ffi[BeaconNet]] {
 // cannot be read.
 pub fn socket_now_secs() -> u64 eff [Ffi[BeaconNet]] {
     let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    let (read, _) = BeaconNet::clock_gettime(BeaconNet::CLOCK_REALTIME, inout ts);
+    let (read, _) = int_outcome(clock_gettime(CLOCK_REALTIME, inout ts));
     if read != 0 {
         return 0;
     }
@@ -281,10 +294,10 @@ pub fn wait_clear(inout set.{items}: WaitSet) {
 pub fn wait_add(inout set.{items}: WaitSet, fd: i32, reading: bool, writing: bool) -> u64 {
     let mut events: u16 = 0;
     if reading {
-        events = events | BeaconNet::POLLIN;
+        events = events | POLLIN;
     }
     if writing {
-        events = events | BeaconNet::POLLOUT;
+        events = events | POLLOUT;
     }
     let number = widen_u64(wrapping_u32(fd)) & LOW_WORD;
     set.items.push(number | widen_u64(events) << EVENTS_SHIFT);
@@ -294,8 +307,8 @@ pub fn wait_add(inout set.{items}: WaitSet, fd: i32, reading: bool, writing: boo
 // Wait up to `timeout_ms` for any descriptor. A signal ends the wait early.
 pub fn wait_poll(inout set.{items}: WaitSet, timeout_ms: i32) -> Result[(), NetError]
     eff [Ffi[BeaconNet]] {
-    let (ready, code) = BeaconNet::poll(inout set.items.as_slice_mut(), timeout_ms);
-    if ready < 0 && code != BeaconNet::EINTR {
+    let (ready, code) = int_outcome(poll(inout set.items.as_slice_mut(), timeout_ms));
+    if ready < 0 && code != EINTR {
         return Result::Err(NetError::NetIo { errno: code });
     }
     Result::Ok(())
@@ -307,7 +320,7 @@ fn returned(in set: WaitSet, index: u64) -> u16 {
 
 // A read would not block: input, a hangup or an error is waiting.
 pub fn wait_readable(in set: WaitSet, index: u64) -> bool {
-    (returned(in set, index) & (BeaconNet::POLLIN | BeaconNet::POLLHUP | BeaconNet::POLLERR)) != 0
+    (returned(in set, index) & (POLLIN | POLLHUP | POLLERR)) != 0
 }
 
 // Append what has arrived, at most `limit` bytes. Nothing arrived is `Ok`.
@@ -315,14 +328,14 @@ pub fn socket_receive(fd: i32, inout dst: ChunkSeq[u8], limit: u64) -> Result[()
     eff [Ffi[BeaconNet]] {
     let at = dst.len();
     dst.resize(at +% limit, 0);
-    let (n, code) = BeaconNet::recv(
+    let (n, code) = word_outcome(recv(
         fd,
         inout dst.as_slice_mut()[at..at +% limit],
-        BeaconNet::MSG_DONTWAIT_NOSIGNAL,
-    );
+        MSG_DONTWAIT_NOSIGNAL,
+    ));
     if n < 0 {
         dst.truncate(at);
-        if code == BeaconNet::EAGAIN || code == BeaconNet::EINTR {
+        if code == EAGAIN || code == EINTR {
             return Result::Ok(());
         }
         return Result::Err(NetError::NetIo { errno: code });
@@ -338,13 +351,9 @@ pub fn socket_receive(fd: i32, inout dst: ChunkSeq[u8], limit: u64) -> Result[()
 pub fn socket_transmit(fd: i32, in data: Slice[u8], inout sent: u64) -> Result[(), NetError]
     eff [Ffi[BeaconNet]] {
     while sent < data.len() {
-        let (n, code) = BeaconNet::send(
-            fd,
-            in data[sent..data.len()],
-            BeaconNet::MSG_DONTWAIT_NOSIGNAL,
-        );
+        let (n, code) = word_outcome(send(fd, in data[sent..data.len()], MSG_DONTWAIT_NOSIGNAL));
         if n < 0 {
-            if code == BeaconNet::EAGAIN || code == BeaconNet::EINTR {
+            if code == EAGAIN || code == EINTR {
                 break;
             }
             return Result::Err(NetError::NetIo { errno: code });
@@ -352,4 +361,22 @@ pub fn socket_transmit(fd: i32, in data: Slice[u8], inout sent: u64) -> Result[(
         sent = sent +% wrapping_u64(n);
     }
     Result::Ok(())
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

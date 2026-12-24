@@ -116,6 +116,7 @@ LOOM_CRATES = {
             name = "present_package",
             directory = "vesper/present",
             deps = [
+                "//packages/vesper-ffi:package",
                 "//packages/vesper-gpu-compute:package",
                 "//packages/vesper-pulse:package",
                 "//packages/vesper-std/env:package",

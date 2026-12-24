@@ -450,19 +450,19 @@ pub fn check_bundle_framing(in data: Slice[u8], target_count: u64, entry_count: 
     FRAME_OK
 }
 
-fn copy_subslice(in src: Slice[u8], off: u64, len: u64) -> ChunkSeq[u8] {
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new();
-    let mut i: u64 = 0;
-    while i < len {
-        buf.push(byte_at(in src, off +% i));
-        i = i +% 1;
-    }
-    buf
-}
-
 fn str_eq_lit(in doc: Doc, node_id: u64, in lit: Str) -> bool {
     let lit_bytes: Slice[u8] = lit.as_bytes();
     str_is(in doc, node_id, in lit_bytes)
+}
+
+// A target's Slang reflection, parsed once and then checked against any number
+// of wire records.
+pub struct Reflection {
+    doc: Doc,
+}
+
+pub fn parse_reflection(in reflection_json: Slice[u8]) -> Reflection {
+    Reflection { doc: parse(in reflection_json) }
 }
 
 // Verify Slang reflection JSON against an expected WireRecord.
@@ -477,7 +477,28 @@ pub fn verify_wire_record(
     in fields_packed: Slice[u8],
     field_count: u64,
 ) -> bool {
-    let doc: Doc = parse(in reflection_json);
+    let reflection = parse_reflection(in reflection_json);
+    verify_reflection(in reflection, in parameter, expected_size, in fields_packed, field_count)
+}
+
+// `verify_wire_record` over a parsed reflection.
+pub fn verify_reflection(
+    in reflection: Reflection,
+    in parameter: Slice[u8],
+    expected_size: u64,
+    in fields_packed: Slice[u8],
+    field_count: u64,
+) -> bool {
+    verify_document(in reflection.doc, in parameter, expected_size, in fields_packed, field_count)
+}
+
+fn verify_document(
+    in doc: Doc,
+    in parameter: Slice[u8],
+    expected_size: u64,
+    in fields_packed: Slice[u8],
+    field_count: u64,
+) -> bool {
     if failed(in doc) {
         return false;
     }
@@ -557,7 +578,7 @@ pub fn verify_wire_record(
         if (pos +% name_len) > packed_len {
             return false;
         }
-        let want_name_seq: ChunkSeq[u8] = copy_subslice(in fields_packed, pos, name_len);
+        let name_at = pos;
         pos = pos +% name_len;
 
         if (pos +% WORD_BYTES) > packed_len {
@@ -568,13 +589,12 @@ pub fn verify_wire_record(
         if (pos +% scalar_len) > packed_len {
             return false;
         }
-        let want_scalar_seq: ChunkSeq[u8] = copy_subslice(in fields_packed, pos, scalar_len);
+        let scalar_at = pos;
         pos = pos +% scalar_len;
 
         let actual: u64 = item(in doc, fields, fi);
         let actual_name: u64 = field(in doc, actual, in "name");
-        let want_name_slice: Slice[u8] = want_name_seq.as_slice();
-        if !str_is(in doc, actual_name, in want_name_slice) {
+        if !str_is(in doc, actual_name, in fields_packed[name_at..name_at +% name_len]) {
             return false;
         }
         let binding: u64 = field(in doc, actual, in "binding");
@@ -599,7 +619,6 @@ pub fn verify_wire_record(
         }
         let ty: u64 = field(in doc, actual, in "type");
         let ty_kind: u64 = field(in doc, ty, in "kind");
-        let want_scalar_slice: Slice[u8] = want_scalar_seq.as_slice();
         if str_eq_lit(in doc, ty_kind, in "vector") {
             match u64_value(in doc, field(in doc, ty, in "elementCount")) {
                 Option::Some(v) => {
@@ -610,7 +629,11 @@ pub fn verify_wire_record(
                 Option::None => return false,
             }
             let elem_ty: u64 = field(in doc, ty, in "elementType");
-            if !str_is(in doc, field(in doc, elem_ty, in "scalarType"), in want_scalar_slice) {
+            if !str_is(
+                in doc,
+                field(in doc, elem_ty, in "scalarType"),
+                in fields_packed[scalar_at..scalar_at +% scalar_len],
+            ) {
                 return false;
             }
         } else {
@@ -620,7 +643,11 @@ pub fn verify_wire_record(
             if !str_eq_lit(in doc, ty_kind, in "scalar") {
                 return false;
             }
-            if !str_is(in doc, field(in doc, ty, in "scalarType"), in want_scalar_slice) {
+            if !str_is(
+                in doc,
+                field(in doc, ty, in "scalarType"),
+                in fields_packed[scalar_at..scalar_at +% scalar_len],
+            ) {
                 return false;
             }
         }

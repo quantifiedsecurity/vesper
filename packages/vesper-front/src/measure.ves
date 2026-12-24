@@ -1,0 +1,74 @@
+// Reading a function's `decreases` clause back from its source, for the Lean
+// extraction. The parser has already checked the clause's shape and names.
+
+use self::diag::diags_new;
+use self::kinds::k_lower;
+use self::lex::{
+    lex_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+    token_end,
+    token_kind,
+    trivia_kind,
+};
+use self::parse::{hard_depth, parse_surface_tokens};
+use self::tree::{Event, NodeKind};
+use self::util::w32;
+
+// The words of one token in `measure_tokens`: whether it names a parameter,
+// then its byte range.
+pub const MEASURE_TOKEN_WORDS: u64 = 3;
+
+// The tokens after the `decreases` keyword of the function `source` declares,
+// `MEASURE_TOKEN_WORDS` each. Empty when it writes no clause.
+pub fn measure_tokens(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let mut diagnostics = diags_new();
+    let tokens = lex_with_limits(
+        in source,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    let parsed = parse_surface_tokens(
+        in source,
+        sink tokens,
+        sink diagnostics,
+        max_diagnostics(),
+        hard_depth(),
+        true,
+    );
+    let mut found = ChunkSeq::new[u64]();
+    let clause: u32 = Event::NodeStartBase +% NodeKind::DecreasesClause;
+    let mut depth: u64 = 0;
+    let mut keyword = true;
+    for event in parsed.ev {
+        if event == Event::NodeFinish {
+            if depth > 0 {
+                depth = depth -% 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else if event >= Event::NodeStartBase {
+            if depth > 0 || event == clause {
+                depth = depth +% 1;
+            }
+        } else if depth > 0 {
+            let token = widen_u64(event);
+            let kind = token_kind(in parsed.t, token);
+            if trivia_kind(kind) {
+                continue;
+            }
+            if keyword {
+                keyword = false;
+                continue;
+            }
+            found.push(if kind == k_lower() { 1 } else { 0 });
+            found.push(w32(in parsed.t.start, token));
+            found.push(token_end(in parsed.t, token));
+        }
+    }
+    found
+}

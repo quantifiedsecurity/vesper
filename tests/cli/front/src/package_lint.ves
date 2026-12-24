@@ -32,6 +32,9 @@ const ELEMENT_PACKAGE_SOURCE: Str = "packages/vesper-wasm-backend/src/element_co
 const ELEMENT_SOURCE: Str = "src/element_code.ves";
 const ENCODER_ADDITION: Str = "\npub struct LintPair { a: u64, b: u64 }\npub fn lint_bump(inout pair: LintPair) { pair.a = wrapping_add(pair.a, 1); }\n";
 const ENCODER_ROOT: Str = "use self::enc::{uleb_size};\npub fn main() -> u64 { uleb_size(1) }\n";
+// Effects that reach their function only through a method call under a handler,
+// whose own effect the calls do not raise; `idle` alone declares an unused one.
+const HANDLED_METHOD_ROOT: Str = "pub enum ProbeError { Bad }\npub enum DeepError { Deep }\npub struct Pool { n: u64 }\nimpl Pool {\npub fn probe(in self, x: u64) -> u64 eff [Fail[ProbeError]] { if x > self.n { Fail::raise(ProbeError::Bad); } x }\npub fn deep(in self, x: u64) -> u64 eff [Fail[DeepError]] { if x > self.n { Fail::raise(DeepError::Deep); } x }\n}\npub fn in_body(p: Pool, x: u64) -> u64 eff [Fail[DeepError]] { handle Fail[ProbeError] in { p.deep(p.probe(x)) } with { return v => v, raise(_, _) => 0, } }\npub fn in_return(p: Pool, x: u64) -> u64 eff [Fail[DeepError]] { handle Fail[ProbeError] in { p.probe(x) } with { return v => p.deep(v), raise(_, _) => 0, } }\npub fn in_clause(p: Pool, x: u64) -> u64 eff [Fail[DeepError]] { handle Fail[ProbeError] in { p.probe(x) } with { return v => v, raise(_, _) => p.deep(x), } }\npub fn idle(p: Pool, x: u64) -> u64 eff [Fail[DeepError]] { handle Fail[ProbeError] in { p.probe(x) } with { return v => v, raise(_, _) => 0, } }\n";
 // The checked UTF-8 constructor has a closed, empty effect row, and reads its
 // borrowed input.
 const DECODE_ROOT: Str = "pub fn decode(in bytes: Slice[u8]) -> Option[String] { String::from_utf8(in bytes) }\n";
@@ -48,6 +51,8 @@ const NOTHING_UNAVAILABLE: Str = "\"unavailable\": []";
 const CHECKED: Str = "\"status\": \"checked\"";
 const SAME_OPERANDS: Str = "L0601";
 const NARROW_PROJECTION: Str = "L0101";
+const UNUSED_EFFECT: Str = "L0102";
+const IDLE_FINDING: Str = "\"function\": \"idle\"";
 const UNRELATED_NAME: Str = "unrelated";
 const INVALID_STATUS: Str = "\"status\":\"invalid\"";
 const GRAPH_DETAIL: Str = "\"detail\":\"graph check failed: dh_lint_graph_check\"";
@@ -216,6 +221,23 @@ fn generic_method(inout context: Context, in directory: Str)
     has(inout context, in "a generic method", in typed, in SAME_OPERANDS);
 }
 
+fn handled_method(inout context: Context, in directory: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    package(in directory, in TYPED_MANIFEST, in HANDLED_METHOD_ROOT);
+    let typed = report(inout context, in directory, in ROOT_SOURCE);
+    complete(inout context, in "a method call under a handler", in typed);
+    has(inout context, in "a method call under a handler", in typed, in UNUSED_EFFECT);
+    has(inout context, in "a method call under a handler", in typed, in IDLE_FINDING);
+    lacks(inout context, in "a call in a body", in typed, in "\"function\": \"in_body\"");
+    lacks(
+        inout context,
+        in "a call in a return clause",
+        in typed,
+        in "\"function\": \"in_return\"",
+    );
+    lacks(inout context, in "a call in a clause", in typed, in "\"function\": \"in_clause\"");
+}
+
 fn declines(inout context: Context, in directory: Str)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     package(in directory, in DECLINE_MANIFEST, in BROKEN_ROOT);
@@ -242,5 +264,6 @@ pub fn check_package_lint(inout context: Context)
     let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     typed_package(inout context, in under(in directory.as_str(), in "typed").as_str());
     generic_method(inout context, in under(in directory.as_str(), in "generic").as_str());
+    handled_method(inout context, in under(in directory.as_str(), in "handled").as_str());
     declines(inout context, in under(in directory.as_str(), in "decline").as_str());
 }

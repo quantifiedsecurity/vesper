@@ -4,6 +4,48 @@
 //! raw host pointer. Machine code, continuation entry points, and drop plans
 //! belong to the caller.
 
+pub use self::sys::pulse_sys::{EBADF_ERR, F_GETFL, c_close, fcntl};
+use @vesper/ffi::OsError;
+use self::sys::pulse_sys::{
+    EAGAIN_ERR,
+    ECANCELED_ERR,
+    EEXIST_ERR,
+    EINTR_ERR,
+    EINVAL_ERR,
+    ENODEV_ERR,
+    ENOENT_ERR,
+    ENOTSUP_ERR,
+    ESPIPE_ERR,
+    EV_ADD,
+    EV_DELETE,
+    EV_ERROR,
+    EV_ONESHOT,
+    FD_CLOEXEC,
+    F_SETFD,
+    F_SETFL,
+    Kevent,
+    O_ACCMODE,
+    O_NONBLOCK,
+    O_RDONLY,
+    O_WRONLY,
+    PipeFds,
+    PollerStat,
+    S_IFMT,
+    S_IFREG,
+    Timespec,
+    c_read,
+    fstat,
+    kevent_apply,
+    kevent_wait_inf,
+    kevent_wait_ts,
+    kqueue,
+    pipe,
+    pread,
+    pwrite,
+    write,
+    write_byte,
+};
+
 pub copy struct FrameId {
     pub bits: u64,
 }
@@ -385,13 +427,13 @@ fn wrapping_i32_to_u32(v: i32) -> u32 {
 }
 
 pub fn kqueue_new() -> Option[KqueuePoller] eff [Ffi[PulseSys]] {
-    let (fd, _) = PulseSys::kqueue();
+    let (fd, _) = int_outcome(kqueue());
     if fd < 0 {
         return Option::None;
     }
-    let (rc, _) = PulseSys::fcntl(fd, PulseSys::F_SETFD, PulseSys::FD_CLOEXEC);
+    let (rc, _) = int_outcome(fcntl(fd, F_SETFD, FD_CLOEXEC));
     if rc < 0 {
-        let _ = PulseSys::close(fd);
+        let _ = c_close(fd);
         return Option::None;
     }
     Option::Some(KqueuePoller { fd })
@@ -399,12 +441,12 @@ pub fn kqueue_new() -> Option[KqueuePoller] eff [Ffi[PulseSys]] {
 
 pub fn kqueue_arm(in poller: KqueuePoller, fd: i32, interest: u32, token: u64) -> KqueueArmResult
     eff [Ffi[PulseSys]] {
-    let ev = make_kevent(fd, interest, PulseSys::EV_ADD | PulseSys::EV_ONESHOT, token);
-    let (rc, err) = PulseSys::kevent_apply(poller.fd, in ev, 1, 0, 0, 0);
+    let ev = make_kevent(fd, interest, EV_ADD | EV_ONESHOT, token);
+    let (rc, err) = int_outcome(kevent_apply(poller.fd, in ev, 1, 0, 0, 0));
     if rc >= 0 {
         return KqueueArmResult { status: 0, errno: 0 };
     }
-    if err == PulseSys::EINVAL_ERR || err == PulseSys::ENODEV_ERR || err == PulseSys::ENOTSUP_ERR {
+    if err == EINVAL_ERR || err == ENODEV_ERR || err == ENOTSUP_ERR {
         return KqueueArmResult { status: 1, errno: 0 };
     }
     KqueueArmResult { status: 2, errno: err }
@@ -412,8 +454,8 @@ pub fn kqueue_arm(in poller: KqueuePoller, fd: i32, interest: u32, token: u64) -
 
 pub fn kqueue_deregister(in poller: KqueuePoller, fd: i32, interest: u32) -> (bool, u32)
     eff [Ffi[PulseSys]] {
-    let ev = make_kevent(fd, interest, PulseSys::EV_DELETE, 0);
-    let (rc, err) = PulseSys::kevent_apply(poller.fd, in ev, 1, 0, 0, 0);
+    let ev = make_kevent(fd, interest, EV_DELETE, 0);
+    let (rc, err) = int_outcome(kevent_apply(poller.fd, in ev, 1, 0, 0, 0));
     if rc >= 0 { (true, 0) } else { (false, err) }
 }
 
@@ -421,7 +463,7 @@ pub fn kqueue_wait_one(in poller: KqueuePoller, timeout_ms: i32) -> KqueueWaitRe
     eff [Ffi[PulseSys]] {
     let mut ev = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 };
     let (rc, err) = if timeout_ms < 0 {
-        PulseSys::kevent_wait_inf(poller.fd, 0, 0, inout ev, 1, 0)
+        int_outcome(kevent_wait_inf(poller.fd, 0, 0, inout ev, 1, 0))
     } else {
         let mut secs: u64 = 0;
         let mut rem = widen_u64(wrapping_u32(wrapping_i64(timeout_ms)));
@@ -433,10 +475,10 @@ pub fn kqueue_wait_one(in poller: KqueuePoller, timeout_ms: i32) -> KqueueWaitRe
             rem = rem -% 1000;
         }
         let ts = Timespec { tv_sec: wrapping_i64(secs), tv_nsec: wrapping_i64(rem *% 1000000) };
-        PulseSys::kevent_wait_ts(poller.fd, 0, 0, inout ev, 1, in ts)
+        kevent_wait_ts(poller.fd, 0, 0, inout ev, 1, in ts)
     };
     if rc < 0 {
-        if err == PulseSys::EINTR_ERR {
+        if err == EINTR_ERR {
             return KqueueWaitResult { ok: true, fired: false, token: 0, errno: 0 };
         }
         return KqueueWaitResult { ok: false, fired: false, token: 0, errno: err };
@@ -448,7 +490,7 @@ pub fn kqueue_wait_one(in poller: KqueuePoller, timeout_ms: i32) -> KqueueWaitRe
 }
 
 pub fn kqueue_close(in poller: KqueuePoller) -> () eff [Ffi[PulseSys]] {
-    let _ = PulseSys::close(poller.fd);
+    let _ = c_close(poller.fd);
 }
 
 pub fn kqueue_pipe_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
@@ -462,7 +504,7 @@ pub fn kqueue_pipe_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
         return 1;
     }
     let mut fds = PipeFds { read_fd: -1, write_fd: -1 };
-    let (prc, _) = PulseSys::pipe(inout fds);
+    let (prc, _) = int_outcome(pipe(inout fds));
     if prc < 0 {
         kqueue_close(in poller);
         return 2;
@@ -470,29 +512,29 @@ pub fn kqueue_pipe_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
     let token: u64 = 1311768467463790320;
     let arm = kqueue_arm(in poller, fds.read_fd, 0, token);
     if arm.status != 0 {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         kqueue_close(in poller);
         return 3;
     }
     let w1 = kqueue_wait_one(in poller, 0);
     if !w1.ok || w1.fired {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         kqueue_close(in poller);
         return 4;
     }
     let b: u8 = 42;
-    let (wrc, _) = PulseSys::write_byte(fds.write_fd, in b, 1);
+    let (wrc, _) = word_outcome(write_byte(fds.write_fd, in b, 1));
     if wrc != 1 {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         kqueue_close(in poller);
         return 5;
     }
     let w2 = kqueue_wait_one(in poller, 1000);
-    let _ = PulseSys::close(fds.read_fd);
-    let _ = PulseSys::close(fds.write_fd);
+    let _ = c_close(fds.read_fd);
+    let _ = c_close(fds.write_fd);
     kqueue_close(in poller);
     if !w2.ok || !w2.fired || w2.token != token {
         return 6;
@@ -1698,7 +1740,7 @@ copy struct IoRequest {
 }
 
 // A finished request: `bytes` read or written when `ok`, else `errno`
-// (`PulseSys::ECANCELED_ERR` for a cancelled request). `start` and `len`
+// (`ECANCELED_ERR` for a cancelled request). `start` and `len`
 // name its buffer in the `KqueuePoll` that returned it: a successful read
 // is truncated to the bytes read; anything else keeps the buffer as
 // submitted.
@@ -1780,13 +1822,13 @@ pub fn kqueue_driver_new(entries: u32) -> Result[KqueueDriver, u32] eff [Ffi[Pul
     if entries == 0 {
         return Result::Err(io_error_invalid_entries());
     }
-    let (fd, err) = PulseSys::kqueue();
+    let (fd, err) = int_outcome(kqueue());
     if fd < 0 {
         return Result::Err(err);
     }
-    let (rc, ce) = PulseSys::fcntl(fd, PulseSys::F_SETFD, PulseSys::FD_CLOEXEC);
+    let (rc, ce) = int_outcome(fcntl(fd, F_SETFD, FD_CLOEXEC));
     if rc < 0 {
-        let _ = PulseSys::close(fd);
+        let _ = c_close(fd);
         return Result::Err(ce);
     }
     Result::Ok(KqueueDriver {
@@ -1847,14 +1889,14 @@ fn io_positional(inout d.{arena}: KqueueDriver, r: IoRequest) -> (bool, u64, u32
     let end = r.start +% r.len;
     loop {
         let (n, e) = if is_read(r.op) {
-            PulseSys::pread(r.fd, inout d.arena[r.start..end], wrapping_i64(r.offset))
+            word_outcome(pread(r.fd, inout d.arena[r.start..end], wrapping_i64(r.offset)))
         } else {
-            PulseSys::pwrite(r.fd, in d.arena[r.start..end], wrapping_i64(r.offset))
+            word_outcome(pwrite(r.fd, in d.arena[r.start..end], wrapping_i64(r.offset)))
         };
         if n >= 0 {
             return (true, wrapping_u64(n), 0);
         }
-        if e != PulseSys::EINTR_ERR {
+        if e != EINTR_ERR {
             return (false, 0, e);
         }
     }
@@ -1866,14 +1908,14 @@ fn io_streamed(inout d.{arena}: KqueueDriver, r: IoRequest) -> (bool, u64, u32)
     let end = r.start +% r.len;
     loop {
         let (n, e) = if is_read(r.op) {
-            PulseSys::read(r.fd, inout d.arena[r.start..end])
+            word_outcome(c_read(r.fd, inout d.arena[r.start..end]))
         } else {
-            PulseSys::write(r.fd, in d.arena[r.start..end])
+            word_outcome(write(r.fd, in d.arena[r.start..end]))
         };
         if n >= 0 {
             return (true, wrapping_u64(n), 0);
         }
-        if e != PulseSys::EINTR_ERR {
+        if e != EINTR_ERR {
             return (false, 0, e);
         }
     }
@@ -1883,17 +1925,13 @@ fn io_streamed(inout d.{arena}: KqueueDriver, r: IoRequest) -> (bool, u64, u32)
 // fired (and the kernel removed) but is not yet harvested is fine.
 fn io_deregister(in d: KqueueDriver, fd: i32, op: Operation) -> u32 eff [Ffi[PulseSys]] {
     let (ok, e) = kqueue_deregister(in d.poller, fd, op_interest(op));
-    if ok || e == PulseSys::ENOENT_ERR {
-        0
-    } else {
-        e
-    }
+    if ok || e == ENOENT_ERR { 0 } else { e }
 }
 
 // Add the one-shot `op` filter of `fd` with `token`: 0 or the errno.
 fn io_apply(in d: KqueueDriver, fd: i32, op: Operation, token: u64) -> u32 eff [Ffi[PulseSys]] {
-    let ev = make_kevent(fd, op_interest(op), PulseSys::EV_ADD | PulseSys::EV_ONESHOT, token);
-    let (rc, e) = PulseSys::kevent_apply(d.poller.fd, in ev, 1, 0, 0, 0);
+    let ev = make_kevent(fd, op_interest(op), EV_ADD | EV_ONESHOT, token);
+    let (rc, e) = int_outcome(kevent_apply(d.poller.fd, in ev, 1, 0, 0, 0));
     if rc >= 0 { 0 } else { e }
 }
 
@@ -1921,11 +1959,11 @@ pub fn io_regular_file(fd: i32) -> (bool, bool, u32) eff [Ffi[PulseSys]] {
         r15: 0,
         r16: 0,
     };
-    let (rc, e) = PulseSys::fstat(fd, inout st);
+    let (rc, e) = int_outcome(fstat(fd, inout st));
     if rc < 0 {
         return (false, false, e);
     }
-    (true, (widen_u32(st.st_mode) & PulseSys::S_IFMT) == PulseSys::S_IFREG, 0)
+    (true, (widen_u32(st.st_mode) & S_IFMT) == S_IFREG, 0)
 }
 
 // Register `fd` for `op`: status 0 Registered, 1 AlwaysReady (a regular
@@ -1961,7 +1999,7 @@ pub fn kqueue_driver_submit(
         return Result::Err(io_error_ids_exhausted());
     }
     let id = RequestId { bits: d.next };
-    let (flags, ferr) = PulseSys::fcntl(fd, PulseSys::F_GETFL, 0);
+    let (flags, ferr) = int_outcome(fcntl(fd, F_GETFL, 0));
     if flags < 0 {
         return Result::Err(ferr);
     }
@@ -1970,16 +2008,16 @@ pub fn kqueue_driver_submit(
     let r = IoRequest { id, fd, op, offset, token, start, len: buffer.len() };
     // Requests that can finish without readiness complete at the next
     // poll: a readiness event for them might never arrive.
-    let mode = flags & PulseSys::O_ACCMODE;
+    let mode = flags & O_ACCMODE;
     let wrong = if is_read(op) {
-        mode == PulseSys::O_WRONLY
+        mode == O_WRONLY
     } else {
-        mode == PulseSys::O_RDONLY
+        mode == O_RDONLY
     };
     if wrong || buffer.is_empty() {
         d.next = d.next +% 1;
         let c = if wrong {
-            io_finish(r, false, 0, PulseSys::EBADF_ERR)
+            io_finish(r, false, 0, EBADF_ERR)
         } else {
             io_finish(r, true, 0, 0)
         };
@@ -1991,7 +2029,7 @@ pub fn kqueue_driver_submit(
     // requests own distinct descriptors; raw ones can repeat, so refuse.
     if io_waiting_on(in d, fd, op) {
         d.arena.truncate(start);
-        return Result::Err(PulseSys::EEXIST_ERR);
+        return Result::Err(EEXIST_ERR);
     }
     let armed = io_arm(in d, fd, op, id.bits);
     if armed.status == 2 {
@@ -2009,14 +2047,10 @@ pub fn kqueue_driver_submit(
         // other than the requested offset.
         let _ = io_deregister(in d, fd, op);
         d.arena.truncate(start);
-        return Result::Err(PulseSys::ESPIPE_ERR);
+        return Result::Err(ESPIPE_ERR);
     }
-    if (flags & PulseSys::O_NONBLOCK) == 0 {
-        let (rc, e) = PulseSys::fcntl(
-            fd,
-            PulseSys::F_SETFL,
-            widen_i64(flags | PulseSys::O_NONBLOCK),
-        );
+    if (flags & O_NONBLOCK) == 0 {
+        let (rc, e) = int_outcome(fcntl(fd, F_SETFL, widen_i64(flags | O_NONBLOCK)));
         if rc < 0 {
             let _ = io_deregister(in d, fd, op);
             d.arena.truncate(start);
@@ -2076,7 +2110,7 @@ pub fn kqueue_driver_cancel(inout d: KqueueDriver, id: RequestId) -> Result[bool
         return Result::Err(e);
     }
     io_remove_waiting(inout d, i);
-    d.ready.push(io_finish(r, false, 0, PulseSys::ECANCELED_ERR));
+    d.ready.push(io_finish(r, false, 0, ECANCELED_ERR));
     Result::Ok(true)
 }
 
@@ -2121,12 +2155,12 @@ fn io_wait(in d: KqueueDriver, block: bool, inout fired: ChunkSeq[u64]) -> u32 e
         let mut ev = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 };
         let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
         let (rc, err) = if forever {
-            PulseSys::kevent_wait_inf(d.poller.fd, 0, 0, inout ev, 1, 0)
+            int_outcome(kevent_wait_inf(d.poller.fd, 0, 0, inout ev, 1, 0))
         } else {
-            PulseSys::kevent_wait_ts(d.poller.fd, 0, 0, inout ev, 1, in zero)
+            int_outcome(kevent_wait_ts(d.poller.fd, 0, 0, inout ev, 1, in zero))
         };
         if rc < 0 {
-            if err == PulseSys::EINTR_ERR {
+            if err == EINTR_ERR {
                 continue;
             }
             return err;
@@ -2134,7 +2168,7 @@ fn io_wait(in d: KqueueDriver, block: bool, inout fired: ChunkSeq[u64]) -> u32 e
         if rc == 0 {
             return first;
         }
-        if (ev.flags & PulseSys::EV_ERROR) != 0 && ev.data != 0 && first == 0 {
+        if (ev.flags & EV_ERROR) != 0 && ev.data != 0 && first == 0 {
             first = wrapping_u32(ev.data);
         }
         fired.push(ev.udata);
@@ -2152,7 +2186,7 @@ fn io_service(inout d: KqueueDriver, token: u64) -> u32 eff [Ffi[PulseSys]] {
     }
     let r = io_request_at(in d.waiting.as_slice(), i);
     let (ok, n, e) = io_streamed(inout d, r);
-    if !ok && e == PulseSys::EAGAIN_ERR {
+    if !ok && e == EAGAIN_ERR {
         let re = io_apply(in d, r.fd, r.op, r.id.bits);
         if re == 0 {
             return 0;
@@ -2247,6 +2281,24 @@ pub fn kqueue_driver_close(in d: KqueueDriver) -> u64 eff [Ffi[PulseSys]] {
         let _ = io_deregister(in d, r.fd, r.op);
     }
     let n = kqueue_driver_pending(in d);
-    let _ = PulseSys::close(d.poller.fd);
+    let _ = c_close(d.poller.fd);
     n
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

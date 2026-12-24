@@ -23,9 +23,10 @@ use @vesper-test/anvil::{
     POD_WORKSPACE_ROOT,
 };
 use @vesper-test/anvil-containers::recovery::{local_scope, owner_exited, read_owner};
-use @vesper-test/anvil-oci-bundle::remove_workspace;
+use @vesper-test/anvil-oci-bundle::{WorkspaceStat, flock, geteuid, remove_workspace, statx};
 use @vesper-test/anvil-oci-bundle::cgroup::{recover, valid_suite};
 use @vesper-test/anvil::lease_policy::reap_candidate;
+use @vesper/ffi::{OsError, c_str};
 
 const LOCK_EXCLUSIVE_NONBLOCK: i32 = 6;
 const PRIVATE_DIRECTORY_MODE: u16 = 0x41c0;
@@ -77,17 +78,14 @@ fn private_identity(fd: i32) -> Option[Identity] eff [Ffi[AnvilBundle]] {
         w30: 0,
         w31: 0,
     };
-    match AnvilBundle::statx(
-        fd,
-        in "".as_bytes(),
-        AT_EMPTY_PATH,
-        STATX_TYPE_MODE_UID_INODE,
-        inout st,
-    ) {
-        Result::Ok((0, _)) => {
+    let Option::Some(empty) = c_str(in "".as_bytes()) else {
+        return Option::None;
+    };
+    match statx(fd, in empty, AT_EMPTY_PATH, STATX_TYPE_MODE_UID_INODE, inout st) {
+        Result::Ok(_) => {
             if (st.mask & STATX_TYPE_MODE_UID_INODE) == STATX_TYPE_MODE_UID_INODE
                 && st.mode == PRIVATE_DIRECTORY_MODE
-                && st.uid == AnvilBundle::geteuid()
+                && st.uid == geteuid()
             {
                 Option::Some(Identity { dev: st.device, ino: st.inode })
             } else {
@@ -121,7 +119,7 @@ pub fn lock(in workspace: Str) -> Option[i32] eff [Ffi[StdFs], Ffi[AnvilBundle]]
         return Option::None;
     }
     if let Option::Some(identity) = private_identity(fd) {
-        let (status, _) = AnvilBundle::flock(fd, LOCK_EXCLUSIVE_NONBLOCK);
+        let (status, _) = int_outcome(flock(fd, LOCK_EXCLUSIVE_NONBLOCK));
         if status == 0 && matches_path(in workspace, identity) {
             return Option::Some(fd);
         }
@@ -273,7 +271,7 @@ fn reap_one(in workspace: Str, in tag: Str, in cgroup_root: Str) -> bool
 
 pub fn reclaim(in project: Str, in cgroup_root: Str) -> bool
     eff [Ffi[StdFs], Ffi[AnvilBundle], Fail[IoError]] {
-    if AnvilBundle::geteuid() == 0 {
+    if geteuid() == 0 {
         return false;
     }
     let scope = local_scope(in project);
@@ -297,4 +295,13 @@ pub fn reclaim(in project: Str, in cgroup_root: Str) -> bool
         }
     }
     removed
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

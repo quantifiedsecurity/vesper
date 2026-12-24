@@ -25,12 +25,15 @@ use @vesper/ast::{
     EffectsNode,
     ExprNode,
     FnNode,
+    PAT_CONSTRUCTOR,
     StmtNode,
     TypeNode,
     expr_at,
     list_at,
     list_len,
     lit_at,
+    param_at,
+    pat_at,
     type_at,
 };
 use @vesper/ast::lower::lower_source;
@@ -67,6 +70,11 @@ const E_RANGE: u8 = 19;
 const E_BREAK: u8 = 20;
 const E_RETURN: u8 = 21;
 const AT_NAMED: u8 = 1;
+
+// @vesper/ast statement and binding pattern kinds.
+const ST_LET: u8 = 1;
+const PAT_BIND: u8 = 2;
+const PAT_TUPLE: u8 = 4;
 
 // Profiles: 1 Baseline128, 2 Avx2, 3 Avx512, 4 Sve2, 5 Rvv1 (0 = none).
 const P_BASE: u8 = 1;
@@ -248,6 +256,9 @@ pub struct I {
     fn_profile_start: ChunkSeq[u64],
     fn_profile_count: ChunkSeq[u64],
     profiles: ChunkSeq[u8],
+    // the names bound around the expression being walked: such a name
+    // shadows a function or an operation of the same name
+    locals: ChunkSeq[u32],
     // the report
     r#out: ChunkSeq[u8],
     // symbols
@@ -285,6 +296,7 @@ fn i_new(inout ast.{names}: Ast) -> I {
         fn_profile_start: ChunkSeq::new[u64](),
         fn_profile_count: ChunkSeq::new[u64](),
         profiles: ChunkSeq::new[u8](),
+        locals: ChunkSeq::new[u32](),
         r#out: ChunkSeq::new[u8](),
         vec_name: ast.names.intern(in "Vec").id(),
         mask_name: ast.names.intern(in "Mask").id(),
@@ -371,6 +383,15 @@ impl I {
     // The function named `name`: its index + 1, or 0.
     fn function(in self, name: u32) -> u64 {
         self.fn_by_name.try_get(w64(name)).unwrap_or(0)
+    }
+
+    fn is_local(in self, name: u32) -> bool {
+        for i in 0..self.locals.len() {
+            if u32_at(in self.locals.as_slice(), i) == name {
+                return true;
+            }
+        }
+        false
     }
 
     fn adt(in self, name: u32) -> u64 {
@@ -1310,8 +1331,14 @@ fn expr_with_buffers(
         let callee = expr_at(in ast, node.a);
         if callee.kind == E_NAME {
             let callee_name = callee.a;
-            let intrinsic_class = intrinsic(in ast, callee_name);
-            let func = walk.function(callee_name);
+            // A local's call is judged by the row of its function type.
+            let local = walk.is_local(callee_name);
+            let intrinsic_class = if local {
+                0
+            } else {
+                intrinsic(in ast, callee_name)
+            };
+            let func = if local { 0 } else { walk.function(callee_name) };
             if intrinsic_class != 0 && intrinsic_class != I_UNKNOWN && func == 0 {
                 if intrinsic_class != I_ISA {
                     let result = walk.recorded(node.start, node.end);
@@ -1431,7 +1458,10 @@ fn expr_with_buffers(
         expr(inout ast, inout walk, node.a, in available);
     } else if kind == E_FOR {
         expr(inout ast, inout walk, node.b, in available);
+        let scope = walk.locals.len();
+        bind_pattern(in ast, inout walk, node.a);
         expr(inout ast, inout walk, node.c, in available);
+        walk.locals.truncate(scope);
     } else if kind == E_RANGE {
         expr(inout ast, inout walk, node.a, in available);
         expr(inout ast, inout walk, node.b, in available);
@@ -1442,15 +1472,24 @@ fn expr_with_buffers(
         // it a profile.
         own.clear();
         ast_row_profiles(in ast, node.d, inout own);
+        let scope = walk.locals.len();
+        bind_params(in ast, inout walk, node.a);
         expr(inout ast, inout walk, node.e, in own);
+        walk.locals.truncate(scope);
     } else if kind == E_HANDLE {
         if node.b != NONE {
             expr(inout ast, inout walk, node.c, in available);
         }
         expr(inout ast, inout walk, node.d, in available);
         for i in 0..list_len(in ast, node.e) {
-            let body = clause_at(in ast, list_at(in ast, node.e, i)).body;
-            expr(inout ast, inout walk, body, in available);
+            let clause = clause_at(in ast, list_at(in ast, node.e, i));
+            let scope = walk.locals.len();
+            bind_pattern(in ast, inout walk, node.b);
+            for j in 0..list_len(in ast, clause.pats) {
+                bind_pattern(in ast, inout walk, list_at(in ast, clause.pats, j));
+            }
+            expr(inout ast, inout walk, clause.body, in available);
+            walk.locals.truncate(scope);
         }
     } else if kind == E_TUPLE {
         for i in 0..list_len(in ast, node.a) {
@@ -1463,11 +1502,16 @@ fn expr_with_buffers(
             expr(inout ast, inout walk, child, in available);
         }
     } else if kind == E_BLOCK {
+        let scope = walk.locals.len();
         for i in 0..list_len(in ast, node.a) {
-            let stmt_value = stmt_at(in ast, list_at(in ast, node.a, i)).value;
-            expr(inout ast, inout walk, stmt_value, in available);
+            let stmt = stmt_at(in ast, list_at(in ast, node.a, i));
+            expr(inout ast, inout walk, stmt.value, in available);
+            if stmt.kind == ST_LET {
+                bind_pattern(in ast, inout walk, stmt.pat);
+            }
         }
         expr(inout ast, inout walk, node.b, in available);
+        walk.locals.truncate(scope);
     } else if kind == E_FIELD || kind == E_TRY {
         expr(inout ast, inout walk, node.a, in available);
     } else if kind == E_UNARY {
@@ -1494,10 +1538,56 @@ fn expr_with_buffers(
     } else if kind == E_MATCH {
         expr(inout ast, inout walk, node.a, in available);
         for i in 0..(list_len(in ast, node.b) >> 1) {
+            let scope = walk.locals.len();
+            bind_pattern(in ast, inout walk, list_at(in ast, node.b, i << 1));
             let child = list_at(in ast, node.b, (i << 1) +% 1);
             expr(inout ast, inout walk, child, in available);
+            walk.locals.truncate(scope);
         }
     }
+}
+
+// Binds the names the pattern `id` introduces.
+fn bind_pattern(in ast: Ast, inout walk.{locals}: I, id: u32) {
+    if id == NONE {
+        return;
+    }
+    let pat = pat_at(in ast, id);
+    if pat.kind == PAT_BIND {
+        walk.locals.push(pat.a);
+    } else if pat.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, pat.a) {
+            bind_pattern(in ast, inout walk, list_at(in ast, pat.a, i));
+        }
+    } else if pat.kind == PAT_CONSTRUCTOR {
+        // (name, pattern) pairs; an or-pattern holds its alternatives so.
+        for i in 0..(list_len(in ast, pat.b) >> 1) {
+            bind_pattern(in ast, inout walk, list_at(in ast, pat.b, (i << 1) +% 1));
+        }
+    }
+}
+
+fn bind_params(in ast: Ast, inout walk.{locals}: I, params: u32) {
+    for i in 0..list_len(in ast, params) {
+        walk.locals.push(param_at(in ast, list_at(in ast, params, i)).name);
+    }
+}
+
+// For each body expression of the tree's functions, one more than the
+// function's index in `ast.fns`; 0 elsewhere.
+fn owners_of_bodies(in ast: Ast) -> ChunkSeq[u32] {
+    let mut owners: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ast.fns.len() {
+        let body = fn_at(in ast, wrapping_u32(i)).body;
+        if body == NONE {
+            continue;
+        }
+        while owners.len() <= w64(body) {
+            owners.push(0);
+        }
+        let _ = owners.try_set(w64(body), wrapping_u32(i) +% 1);
+    }
+    owners
 }
 
 fn copy_u8(in seq: ChunkSeq[u8]) -> ChunkSeq[u8] {
@@ -1639,6 +1729,7 @@ pub fn isa_text_of(
             walk.r#out.extend(in "' with two parameters is reserved for vector types\n".as_bytes());
         }
     }
+    let owners = owners_of_bodies(in ast);
     for i in 0..fn_count {
         if u64_at(in bodies.as_slice(), i *% 3) == 0 {
             continue;
@@ -1661,6 +1752,11 @@ pub fn isa_text_of(
         }
         let mut available = take_vector[u8](inout walk.work.bytes);
         fn_profiles(in walk, i, inout available);
+        walk.locals.clear();
+        let owner = owners.try_get(w64(body)).unwrap_or(0);
+        if owner != 0 {
+            bind_params(in ast, inout walk, fn_at(in ast, owner -% 1).params);
+        }
         expr(inout ast, inout walk, body, in available);
         return_vector[u8](inout walk.work.bytes, sink available);
     }

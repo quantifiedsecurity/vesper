@@ -1,0 +1,104 @@
+// `vesper test` rebuilds its machine as a long test runs, to give back the
+// memory dropped values held. This one allocates enough for that to happen
+// several times, inside a handler, then checks every kind of value it made
+// beforehand.
+
+effect Tick {
+    fn tick() -> u64;
+}
+
+enum Shape {
+    Wide(u128, u128),
+    Named(String),
+}
+
+struct Row {
+    name: String,
+    cells: ChunkSeq[u64],
+    shape: Shape,
+}
+
+const ROWS: u64 = 200;
+const TURNS: u64 = 60000;
+
+fn wide(i: u64) -> u128 {
+    wrapping_mul(widen_u128(i), 92233720368547758089223372036854775807)
+}
+
+fn row(i: u64) -> Row {
+    let mut name = String::new();
+    name.push_str(in "row");
+    let mut cells = ChunkSeq::new[u64]();
+    for k in 0..4 {
+        cells.push(wrapping_add(i, k));
+    }
+    let mut shape = Shape::Wide(wide(i), wrapping_add(wide(i), 1));
+    if i % 3 == 0 {
+        let mut label = String::new();
+        label.push_str(in "shape");
+        shape = Shape::Named(label);
+    }
+    Row { name, cells, shape }
+}
+
+fn shape_holds(in shape: Shape, i: u64) -> bool {
+    match shape {
+        Shape::Wide(a, b) => a == wide(i) && b == wrapping_add(wide(i), 1),
+        Shape::Named(label) => label.len() == 5,
+    }
+}
+
+fn row_holds(in kept: Row, i: u64) -> bool {
+    kept.name.len() == 3
+        && kept.cells.len() == 4
+        && kept.cells.try_get(3).unwrap_or(0) == wrapping_add(i, 3)
+        && shape_holds(in kept.shape, i)
+}
+
+fn churn(turns: u64) -> u64 eff [Tick] {
+    let mut total: u64 = 0;
+    for _turn in 0..turns {
+        let mut scratch = ChunkSeq::new[u64]();
+        scratch.push(Tick::tick());
+        total = wrapping_add(total, scratch.try_get(0).unwrap_or(0));
+    }
+    total
+}
+
+fn survives() -> bool {
+    let mut rows = ChunkSeq::new[Row]();
+    let mut wides = ChunkSeq::new[u128]();
+    for i in 0..ROWS {
+        rows.push(row(i));
+        wides.push(wide(i));
+    }
+    let kept = wide(12345);
+    let total = handle Tick state s = 0 in {
+        churn(TURNS)
+    } with {
+        return (x, s) => x,
+        tick(s, k) => k(1, wrapping_add(s, 1)),
+    };
+    let mut good: u64 = 0;
+    for i in 0..ROWS {
+        if wides.try_get(i).unwrap_or(0) == wide(i) {
+            good = wrapping_add(good, 1);
+        }
+        match rows.try_get(i) {
+            Option::Some(found) => {
+                if row_holds(in found, i) {
+                    good = wrapping_add(good, 1);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    good == wrapping_add(ROWS, ROWS) && kept == wide(12345) && total == TURNS
+}
+
+fn main() -> bool { survives() }
+
+test {
+    @test
+    fn values_survive_reclaiming() -> bool { main() }
+}

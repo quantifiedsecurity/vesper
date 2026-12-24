@@ -4,7 +4,7 @@ The only permitted scripting for repository automation is native Aspect tasks wr
 
 This rule applies to GitHub Actions workflows, composite actions, BuildBuddy, and other configuration files. Keep scripting logic out of inline `run` and `script` blocks, heredocs, and interpreter command strings such as `python -c`, `bash -c`, and `pwsh -Command`. A step may invoke a native tool, Aspect task, or Windows PowerShell `.ps1` entry point directly. Put command sequences, conditionals, pipelines, and substitutions in the Aspect task or PowerShell file.
 
-The Repository automation policy check enforces new violations in CI. Run it locally with `aspect ci check-automation-policy -- --base origin/main`.
+The Repository automation policy check enforces new violations in CI. Run it locally with `aspect ci check-automation-policy -- --base origin/main`. The same check refuses a tracked path that Windows cannot check out: a reserved device name such as `aux` (with any extension), a character Windows forbids, a trailing dot or space, or two names that differ only by case.
 
 When migrating an existing script, update its callers and tests to use the replacement and remove the original script.
 

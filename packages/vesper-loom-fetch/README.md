@@ -1,0 +1,27 @@
+# @vesper/loom-fetch
+
+GET over HTTP/1.1, plain or in TLS 1.3, written in Vesper. It is how the Loom packages read files from a server.
+
+The fetcher authenticates the server and nothing else. A caller verifies what the bytes say, as `@vesper/loom-tuf` does with TUF metadata.
+
+Linux x86-64, Linux AArch64 and macOS AArch64 are supported. A program using the package links the C library through `vsys` (sockets, name resolution, the clock), `@vesper/crypto` (`vesper_crypto_sys`) and, through `@vesper/flux-tls`, the `vesper_warp_keys` library of `@vesper/warp-tls`.
+
+## API
+
+* `parse_url(text)` accepts `http[s]://host[:port]/path` and refuses credentials, a query and a fragment. `url_text(url)` is its canonical form.
+* `fetch(url, roots, agent, etag, limits)` sends one request on a connection of its own. A non-empty `etag` sends `If-None-Match`. `exchange` does the same over a connected descriptor the caller owns.
+* The `Response` holds the status, and for 200 the body and the entity tag. Any other status, redirects included, carries neither.
+* `fetch_cached(url, roots, agent, directory, limits)` keeps each tagged 200 response in `directory` and answers a 304 from it.
+* `Limits` holds the largest body, the time one connection attempt may take and the time one wait for the server may take.
+* `system_roots()` reads the operating system's certificate bundle, `roots_from_pem(pem)` takes another, and `no_roots()` serves `http`.
+
+## Behavior
+
+* An `https` server must present a chain that leads to one of the roots, for the URL's host name or IP address.
+* A body ends at its `Content-Length`, at its last chunk or where the connection closes. A TLS connection that closes without `close_notify` does not end a body.
+* Response headers, the body and the entity tag are all bounded. A connection serves one request.
+* A cache entry names its URL and the SHA-256 of its body. An entry that does not match is ignored, and the file is fetched again.
+
+## Tests
+
+`tests/executable/loom-fetch` runs canned replies over a socket pair, and loopback servers over TCP and TLS with ECDSA, Ed25519 and RSA certificates. It lists planted bugs in `mutants.json`.

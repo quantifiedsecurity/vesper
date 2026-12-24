@@ -1,6 +1,8 @@
 //! `@vesper/pulse` drivers under an outside event loop, which waits on the
 //! driver's descriptor instead of blocking in the driver's own poll. The exit
 //! status is 0 when every driver the host starts passes.
+use self::sys::outside_loop::{poll, write};
+use @vesper-test/pulse-native-files::{close_file, pipe_holding};
 use @vesper/pulse::{DriverKind, Operation, Preference};
 use @vesper/pulse::select::{
     AnyDriver,
@@ -15,7 +17,6 @@ use @vesper/pulse::select::{
     any_driver_submit,
     select_open,
 };
-use @vesper-test/pulse-native-files::{close_file, pipe_holding};
 
 const ENTRIES: u32 = 16;
 /// The `POLLIN` event, asked for in the third byte pair of a `pollfd` word and
@@ -42,7 +43,7 @@ const NOT_STARTED: u64 = 1;
 fn readable(fd: i32, timeout_ms: i32) -> bool eff [Ffi[OutsideLoop]] {
     let mut fds = ChunkSeq::new[u64]();
     fds.push(widen_u64(wrapping_u32(fd)) | POLL_ASK_READ);
-    let ready = OutsideLoop::poll(inout fds.as_slice_mut(), timeout_ms);
+    let ready = poll(inout fds.as_slice_mut(), timeout_ms);
     let seen = fds.try_get(0).unwrap_or(0) & POLL_SAW_READ;
     ready == 1 && seen != 0
 }
@@ -62,13 +63,8 @@ fn harvest(inout d: AnyDriver, fd: i32) -> AnyPoll eff [Ffi[PulseSys], Ffi[Outsi
 
 /// Submit a read of `len` bytes from the stream `file`: whether it was taken,
 /// and its id's cancellation when `cancel` is set.
-fn submit_read(
-    inout d: AnyDriver,
-    file: u64,
-    len: u64,
-    token: u64,
-    cancel: bool
-) -> bool eff [Ffi[PulseSys]] {
+fn submit_read(inout d: AnyDriver, file: u64, len: u64, token: u64, cancel: bool) -> bool
+    eff [Ffi[PulseSys]] {
     let mut buffer = ChunkSeq::new[u8]();
     buffer.resize(len, 0);
     let fd = wrapping_i32(wrapping_u32(file));
@@ -121,10 +117,8 @@ fn holds_ping(in polled: AnyPoll) -> bool {
     }
 }
 
-fn data_wakes(
-    inout d: AnyDriver,
-    fd: i32
-) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+fn data_wakes(inout d: AnyDriver, fd: i32) -> u64
+    eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
     let nothing = ChunkSeq::new[u8]();
     let pipe = pipe_holding(in nothing.as_slice());
     if !submit_read(inout d, pipe.read, PING.as_bytes().len(), DATA_TOKEN, false) {
@@ -138,7 +132,7 @@ fn data_wakes(
     if readable(fd, QUIET_MS) {
         return 4;
     }
-    let _ = OutsideLoop::write(wrapping_i32(wrapping_u32(pipe.write)), in PING.as_bytes());
+    let _ = write(wrapping_i32(wrapping_u32(pipe.write)), in PING.as_bytes());
     if !readable(fd, WAKE_MS) {
         return 5;
     }
@@ -157,10 +151,8 @@ fn data_wakes(
     0
 }
 
-fn cancel_wakes(
-    inout d: AnyDriver,
-    fd: i32
-) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+fn cancel_wakes(inout d: AnyDriver, fd: i32) -> u64
+    eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
     let nothing = ChunkSeq::new[u8]();
     let pipe = pipe_holding(in nothing.as_slice());
     if !submit_read(inout d, pipe.read, PING.as_bytes().len(), CANCEL_TOKEN, true) {
@@ -181,11 +173,8 @@ fn cancel_wakes(
 /// A read of nothing finishes without waiting for the stream. epoll finishes it
 /// as it is submitted, so only `any_driver_has_ready` reports it; the ring posts
 /// it like any other completion.
-fn empty_is_ready(
-    inout d: AnyDriver,
-    fd: i32,
-    kind: DriverKind
-) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+fn empty_is_ready(inout d: AnyDriver, fd: i32, kind: DriverKind) -> u64
+    eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
     let nothing = ChunkSeq::new[u8]();
     let pipe = pipe_holding(in nothing.as_slice());
     if !submit_read(inout d, pipe.read, 0, EMPTY_TOKEN, false) {
@@ -206,10 +195,8 @@ fn empty_is_ready(
     0
 }
 
-fn over(
-    inout d: AnyDriver,
-    kind: DriverKind
-) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+fn over(inout d: AnyDriver, kind: DriverKind) -> u64
+    eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
     let fd = match any_driver_pollable_fd(inout d) {
         Result::Ok(fd) => fd,
         Result::Err(_) => -1,

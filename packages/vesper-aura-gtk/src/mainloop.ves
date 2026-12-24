@@ -22,12 +22,20 @@
 //   block with `co_message_take`, or frees one it will not read with
 //   `co_message_discard`. A worker whose inbox is gone, or closed while it
 //   waits for I/O, stops and reports `broken`.
+use self::sys::aura_libc::{calloc, free, poll, read};
 use self::dispatch::{
+    SEND_FULL,
+    SEND_OK,
     dispatcher_from_word,
     dispatcher_is_open,
     dispatcher_send_word,
-    SEND_FULL,
-    SEND_OK,
+};
+use self::sys::aura_glib::{
+    g_atomic_pointer_get,
+    g_atomic_pointer_set,
+    g_get_monotonic_time,
+    g_main_context_iteration,
+    g_usleep,
 };
 
 const NULL: u64 = 0;
@@ -196,7 +204,7 @@ pub fn co_cancel_all[T: CoTask](inout co.{next, ready, waiting}: Co[T]) -> () {
 fn fd_readable(fd: i32) -> bool eff [Ffi[AuraLibc]] {
     let mut fds: [u64; 1] = [0; 1];
     fds[0] = (wrapping_u64(fd) & FD_MASK) | wrapping_shl_u64(POLLIN, POLL_EVENTS_SHIFT);
-    let found = AuraLibc::poll(inout fds[0..1], POLL_NOW);
+    let found = poll(inout fds[0..1], POLL_NOW);
     if found <= 0 {
         return false;
     }
@@ -300,7 +308,7 @@ pub fn co_dispatch[T: CoTask](
 // trap the caller.
 pub fn main_drain() -> () eff [Ffi[AuraGlib]] {
     for _ in 0..MAX_ITERATIONS_PER_DRAIN {
-        if AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE) == GBOOLEAN_FALSE {
+        if g_main_context_iteration(NULL, GBOOLEAN_FALSE) == GBOOLEAN_FALSE {
             break;
         }
     }
@@ -320,7 +328,7 @@ pub fn co_turn[T: CoTask](inout co: Co[T]) -> bool eff [Ffi[AuraGlib], Ffi[AuraL
         co.wait_us = co.config.min_wait_us;
     } else {
         co.stats.io_waits = co.stats.io_waits +% 1;
-        AuraGlib::g_usleep(co.wait_us);
+        g_usleep(co.wait_us);
         co.wait_us = backoff(co.wait_us, co.config.max_wait_us);
     }
     true
@@ -353,7 +361,7 @@ pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
         if resumed > 0 {
             wait_us = co.config.min_wait_us;
         } else {
-            AuraGlib::g_usleep(wait_us);
+            g_usleep(wait_us);
             wait_us = backoff(wait_us, co.config.max_wait_us);
         }
         loop {
@@ -381,7 +389,7 @@ pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
                     co_cancel_all(inout co);
                     return WorkerEnd { posted, broken: true };
                 }
-                AuraGlib::g_usleep(FULL_INBOX_RETRY_US);
+                g_usleep(FULL_INBOX_RETRY_US);
             }
         }
     }
@@ -393,7 +401,7 @@ fn payload_new(kind: u64, tag: u64, in bytes: Slice[u8]) -> u64 eff [Ffi[AuraGli
     let count = bytes.len();
     let words = PAYLOAD_HEADER_WORDS
         +% wrapping_shr_u64(count +% BYTE_INDEX_MASK, WORD_BYTES_SHIFT);
-    let block = AuraLibc::calloc(words, WORD_BYTES);
+    let block = calloc(words, WORD_BYTES);
     if block == NULL {
         return NULL;
     }
@@ -414,11 +422,11 @@ fn payload_new(kind: u64, tag: u64, in bytes: Slice[u8]) -> u64 eff [Ffi[AuraGli
 }
 
 fn payload_word(block: u64, index: u64) -> u64 eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_get(block +% (index *% WORD_BYTES))
+    g_atomic_pointer_get(block +% (index *% WORD_BYTES))
 }
 
 fn payload_set(block: u64, index: u64, value: u64) -> () eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_set(block +% (index *% WORD_BYTES), value);
+    g_atomic_pointer_set(block +% (index *% WORD_BYTES), value);
 }
 
 // Take the result a worker posted as `message`: its tag and bytes, or the
@@ -436,7 +444,7 @@ pub fn co_message_take(message: u64) -> CoOutput eff [Ffi[AuraGlib], Ffi[AuraLib
         let shift = (i & BYTE_INDEX_MASK) *% BYTE_BITS;
         bytes.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(shift))));
     }
-    AuraLibc::free(message);
+    free(message);
     if kind == PAYLOAD_FAILED {
         CoOutput::Failed(bytes)
     } else {
@@ -447,12 +455,12 @@ pub fn co_message_take(message: u64) -> CoOutput eff [Ffi[AuraGlib], Ffi[AuraLib
 // Free a posted result that will not be read, such as one still queued when
 // its inbox closes.
 pub fn co_message_discard(message: u64) -> () eff [Ffi[AuraLibc]] {
-    AuraLibc::free(message);
+    free(message);
 }
 
 // Microseconds on a monotonic clock, for deadlines.
 pub fn monotonic_micros() -> u64 eff [Ffi[AuraGlib]] {
-    wrapping_u64(AuraGlib::g_get_monotonic_time())
+    wrapping_u64(g_get_monotonic_time())
 }
 
 pub fn millis_to_micros(millis: u64) -> u64 {
@@ -471,7 +479,7 @@ pub fn co_read(fd: i32, max: u64) -> CoRead eff [Ffi[AuraLibc]] {
     for _ in 0..max {
         buf.push(0);
     }
-    let n = AuraLibc::read(fd, inout buf.as_slice_mut());
+    let n = read(fd, inout buf.as_slice_mut());
     if n < 0 {
         return CoRead { ok: false, bytes: ChunkSeq::new[u8]() };
     }

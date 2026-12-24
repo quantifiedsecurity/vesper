@@ -27,6 +27,7 @@ use @vesper/ast::{
     ExprNode,
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
+    FnNode,
     GenericNode,
     ImplNode,
     LIT_INT,
@@ -66,6 +67,7 @@ use @vesper/check-collect::{
 };
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::push_decimal;
+use @vesper/check-diagnostics::empty_effect_row;
 use @vesper/doc::pretty_json;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
@@ -2725,6 +2727,15 @@ fn qualified_order(
     indices
 }
 
+fn writes_empty_row(in a: Ast, in source: Slice[u8], f: FnNode) -> bool {
+    if f.body == none() {
+        return false;
+    }
+    let start = widen_u64(f.start);
+    let end = widen_u64(expr_at(in a, f.body).start);
+    start < end && end <= source.len() && empty_effect_row(in source[start..end])
+}
+
 fn put_capabilities(
     inout stack: ChunkSeq[u8],
     in target: Slice[u8],
@@ -2770,11 +2781,16 @@ fn put_capabilities(
         if row_len(in a, id) == 0 {
             put(inout o, in "{\"capability\":\"pure\",\"evidence\":\"checked row is eff []\"}");
         }
-        if !set_has(in names.as_slice(), in EFFECT_ALLOC.as_bytes()) {
+        // `Alloc` is ambient, so a row that leaves it out proves nothing by
+        // itself. A written `eff []` and a `Realtime` row forbid heap growth.
+        if !set_has(in names.as_slice(), in EFFECT_ALLOC.as_bytes())
+            && (set_has(in names.as_slice(), in EFFECT_REALTIME.as_bytes())
+                || writes_empty_row(in a, in source, f))
+        {
             separate_badge(inout o, start);
             put(
                 inout o,
-                in "{\"capability\":\"zero_alloc\",\"evidence\":\"Alloc is absent from the checked row\"}",
+                in "{\"capability\":\"zero_alloc\",\"evidence\":\"the checked row forbids heap growth\"}",
             );
         }
         put_linear_capability(inout o, start, in a, id, in flow, i);

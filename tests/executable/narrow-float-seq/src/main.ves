@@ -1,0 +1,138 @@
+// Sequences of `f32`, whose elements the native compiler stores in four bytes:
+// every read gives back the bits written. The exit status is the verdict: 0,
+// or a bit for each check that fails.
+
+// What a check that raises gives.
+const RAISED: u64 = 1;
+// Elements enough to grow the buffer several times.
+const MANY: u64 = 3000;
+
+fn bits(x: f32) -> u64 {
+    widen_u64(to_bits_f32(x))
+}
+
+fn value(i: u64) -> f32 {
+    from_bits_f32(wrapping_u32(1065353216 +% i))
+}
+
+fn is_value(held: Option[f32], want: f32) -> bool {
+    match held {
+        Option::Some(v) => bits(v) == bits(want),
+        Option::None => false,
+    }
+}
+
+fn double(inout v: f32) {
+    v = v * 2.0;
+}
+
+struct Pair {
+    x: f32,
+    y: f32,
+}
+
+fn element_checks() -> u64 eff [Fail[RuntimeError]] {
+    let mut failed: u64 = 0;
+    let mut s: ChunkSeq[f32] = ChunkSeq::new();
+    for i in 0..MANY {
+        s.push(value(i));
+    }
+    if !is_value(s.try_get(0), value(0)) || !is_value(s.try_get(2999), value(2999)) {
+        failed = failed | 1;
+    }
+    let set = s.try_set(1, -2.5);
+    if !set || !is_value(s.try_get(1), -2.5) || !is_value(s.try_get(2), value(2)) {
+        failed = failed | 2;
+    }
+    let first = s[0];
+    let third = s[2];
+    if bits(first) != bits(value(0)) || bits(third) != bits(value(2)) || s[1] >= 0.0 {
+        failed = failed | 4;
+    }
+    let mut seen: u64 = 0;
+    let mut i: u64 = 0;
+    for x in s {
+        if i != 1 && bits(x) == bits(value(i)) {
+            seen = seen +% 1;
+        }
+        i = i +% 1;
+    }
+    if seen != 2999 {
+        failed = failed | 8;
+    }
+    let view = s.as_slice();
+    let second = view[1];
+    if bits(second) != bits(-2.5) || !is_value(view.try_get(3), value(3)) {
+        failed = failed | 16;
+    }
+    let mut t: ChunkSeq[f32] = ChunkSeq::new();
+    t.extend(in s.as_slice());
+    let copied = t[2998];
+    if t.len() != MANY || bits(copied) != bits(value(2998)) || !is_value(t.last(), value(2999)) {
+        failed = failed | 32;
+    }
+    let taken = t.pop();
+    if !is_value(taken, value(2999)) || !is_value(t.last(), value(2998)) {
+        failed = failed | 64;
+    }
+    t.resize(3002, 1.5);
+    let filled = t[3001];
+    let kept = t[2998];
+    if bits(filled) != bits(1.5) || bits(kept) != bits(value(2998)) {
+        failed = failed | 128;
+    }
+    let pair = Pair { x: s[0], y: s[2] };
+    if bits(pair.x + pair.y) != bits(value(0) + value(2)) {
+        failed = failed | 256;
+    }
+    let mut zeros: ChunkSeq[f32] = ChunkSeq::new();
+    zeros.resize(5, 0.0);
+    zeros.push(-0.0);
+    if !is_value(zeros.try_get(4), 0.0) || !is_value(zeros.try_get(5), -0.0) {
+        failed = failed | 512;
+    }
+    let mut row: ChunkSeq[f32] = ChunkSeq::new();
+    row.push(1.0);
+    row.push(2.0);
+    row.push(3.0);
+    let written = row.try_set(0, 1.5);
+    let second = row.try_set(1, 4.0);
+    if !written || !second || !is_value(row.try_get(0), 1.5) || !is_value(row.try_get(1), 4.0) {
+        failed = failed | 1024;
+    }
+    match row.try_get_mut(2) {
+        Option::Some(x) => {
+            double(inout x);
+            double(inout x);
+        },
+        Option::None => {
+            failed = failed | 2048;
+        },
+    }
+    if !is_value(row.try_get(1), 4.0) || !is_value(row.try_get(2), 12.0) {
+        failed = failed | 2048;
+    }
+    let mut old: f32 = 0.0;
+    match row.try_get_mut(1) {
+        Option::Some(x) => {
+            old = replace(inout x, 0.25);
+        },
+        Option::None => {},
+    }
+    if bits(old) != bits(4.0)
+        || !is_value(row.try_get(1), 0.25)
+        || !is_value(row.try_get(2), 12.0)
+    {
+        failed = failed | 4096;
+    }
+    failed
+}
+
+fn main() -> i32 {
+    let failed: u64 = handle Fail[RuntimeError] in {
+        element_checks()
+    } with {
+        raise(_, _) => RAISED,
+    };
+    wrapping_i32(failed)
+}

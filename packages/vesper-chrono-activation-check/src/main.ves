@@ -2,9 +2,16 @@
 // it advances directly (a counter outside every fiber's stack), keeps scalars
 // on its stack across a yield and a read, and reports a result made of all of
 // them.
+use @vesper/ffi::{OsError};
+use @vesper/chrono::{ImageMismatch, RestoreFault};
 use @vesper/chrono-activation::{
     ANSWER_CANCELLED,
     ANSWER_VALUE,
+    Activation,
+    ActivationError,
+    ActivationPlacement,
+    ActivationRestored,
+    ActivationStep,
     IMAGE_ADDRESS_MISMATCH,
     IMAGE_ARGUMENT_MISMATCH,
     IMAGE_BAD_MAGIC,
@@ -15,11 +22,7 @@ use @vesper/chrono-activation::{
     IMAGE_NOT_FIXED_ADDRESS,
     IMAGE_STACK_SIZE,
     IMAGE_TRUNCATED,
-    Activation,
-    ActivationError,
-    ActivationPlacement,
-    ActivationRestored,
-    ActivationStep,
+    ImageSeal,
     activation_checkpoint,
     activation_data,
     activation_deliver,
@@ -31,9 +34,7 @@ use @vesper/chrono-activation::{
     activation_resume,
     activation_start,
     image_seal_new,
-    ImageSeal,
 };
-use @vesper/chrono::{ImageMismatch, RestoreFault};
 use @vesper/chrono::bundle::{Bundle, capture_bundle};
 use @vesper/chrono::checkpoint::{
     ActivationCheckpoint,
@@ -62,6 +63,7 @@ use @vesper/fiber-abi::{
     fiber_word,
     fibers_new,
 };
+use self::sys::check_sys::{address_of, calloc, load, store, write};
 
 const STDOUT: i32 = 1;
 const PASSED: Str = "activation checkpoint checks passed\n";
@@ -128,7 +130,7 @@ fn zeros(len: u64) -> ChunkSeq[u8] {
 
 fn clock_value(clock: u64) -> u64 eff [Ffi[CheckSys]] {
     let mut value: u64 = 0;
-    let _ = CheckSys::load(inout value, clock, WORD_BYTES);
+    let _ = load(inout value, clock, WORD_BYTES);
     value
 }
 
@@ -139,7 +141,7 @@ fn tick(ctx: u64) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys]] {
     let _ = entry_data_read(ctx, CLOCK_AT, inout address.as_slice_mut());
     let clock = read_word(in address.as_slice());
     let calls = clock_value(clock) +% 1;
-    let _ = CheckSys::store(clock, in calls, WORD_BYTES);
+    let _ = store(clock, in calls, WORD_BYTES);
     CLOCK_START +% calls
 }
 
@@ -250,16 +252,16 @@ fn make(inout fibers: Fibers, world: World, entry: u64, seed: u64, layout: Layou
 
 fn spawn(inout fibers: Fibers, world: World, seed: u64, layout: Layout) -> u64
     eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
-    make(inout fibers, world, CheckSys::address_of(pulse_read), seed, layout)
+    make(inout fibers, world, address_of(pulse_read), seed, layout)
 }
 
 fn spawn_other(inout fibers: Fibers, world: World, seed: u64, layout: Layout) -> u64
     eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
-    make(inout fibers, world, CheckSys::address_of(other_read), seed, layout)
+    make(inout fibers, world, address_of(other_read), seed, layout)
 }
 
 fn new_world(inout fibers: Fibers) -> World eff [Ffi[CheckSys], Ffi[FiberSys]] {
-    World { clock: CheckSys::calloc(1, WORD_BYTES), evidence: evidence(inout fibers) }
+    World { clock: calloc(1, WORD_BYTES), evidence: evidence(inout fibers) }
 }
 
 fn inbox() -> ChunkSeq[u8] {
@@ -1288,7 +1290,7 @@ fn suffix_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
     };
     // Replay reads the clock as the recorded run did.
     let replay_world = new_world(inout fibers);
-    let _ = CheckSys::store(replay_world.clock, in before, WORD_BYTES);
+    let _ = store(replay_world.clock, in before, WORD_BYTES);
     let fiber_46 = spawn(inout fibers, replay_world, SEED, floating());
     let restored = match replayed(inout fibers, in seal, in back, fiber_46) {
         Result::Ok(value) => value,
@@ -1384,10 +1386,19 @@ fn main() -> i64 eff [Ffi[activation_sys], Ffi[CheckSys], Ffi[FiberSys], Ffi[Swi
     if status != 0 {
         return wrapping_i64(status);
     }
-    let (written, _) = CheckSys::write(STDOUT, in PASSED.as_bytes());
+    let (written, _) = word_outcome(write(STDOUT, in PASSED.as_bytes()));
     if written == wrapping_i64(PASSED.len()) {
         0
     } else {
         99
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
 }

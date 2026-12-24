@@ -145,6 +145,7 @@ use self::bytes::{
     is_byte_code,
 };
 use self::frames::{copy_frames, scalar_frames};
+use self::gc::{can_compact, compacted};
 use self::observe::{
     MAX_KINDS,
     Obs,
@@ -380,7 +381,7 @@ pub copy struct Val {
     sym: u32,
 }
 
-copy struct Agg {
+pub copy struct Agg {
     ctor: u32,
     kid_start: u64,
     kid_count: u64,
@@ -440,7 +441,7 @@ pub copy struct Pm {
 // A `Write` place split at its dots: root, segments
 // `write_segs[seg_start..seg_start+seg_count]` and the compound operator's
 // code (0 for `=`).
-copy struct Wr {
+pub copy struct Wr {
     root: u32,
     seg_start: u64,
     seg_count: u64,
@@ -452,7 +453,7 @@ copy struct Wr {
 
 // An evidence entry: handler `serial` (installed at effect-table site
 // `site`) for every key it provides, or for `$effect:<effect>` only.
-copy struct Ev {
+pub copy struct Ev {
     serial: u64,
     site: u64,
     effect: u32,
@@ -470,7 +471,7 @@ const EV_ALL_KEYS: u32 = 4294967295;
 const EV_AT_CALL: u64 = NONE64;
 
 // A bound function value: function `callee` and its evidence.
-copy struct Bd {
+pub copy struct Bd {
     callee: u32,
     ev_start: u64,
     ev_count: u64,
@@ -478,7 +479,7 @@ copy struct Bd {
 
 // A closure: its effect-table site and captures
 // `clos_*[cap_start..cap_start + cap_count]`.
-copy struct Cl {
+pub copy struct Cl {
     site: u64,
     cap_start: u64,
     cap_count: u64,
@@ -488,7 +489,7 @@ copy struct Cl {
 }
 
 // A sequence: its elements `seq_items[at..at + len]`, with room for `cap`.
-copy struct Sq {
+pub copy struct Sq {
     buffer: u64,
     at: u64,
     len: u64,
@@ -505,7 +506,7 @@ pub copy struct Sl {
 // Write-back link for an `inout` slice view over a fixed-size array (`T_TUPLE`):
 // writes to sequence `seq` propagate to `cell` at path `arr_back_segs[seg_start..]`
 // plus element index `base_lo + view.start + i`.
-copy struct ArrBack {
+pub copy struct ArrBack {
     seq: u64,
     cell: u64,
     seg_start: u64,
@@ -524,7 +525,7 @@ pub copy struct Sr {
 // up, and the arena entries above the handler's levels, in the `k_*`
 // stores at `*_start`; the levels when it was captured; the handler's
 // stack index and the frame below it; its serial.
-copy struct Kt {
+pub copy struct Kt {
     frame_start: u64,
     val_start: u64,
     env_start: u64,
@@ -5802,8 +5803,9 @@ pub const AT_FETCH_OR: u64 = 8;
 pub const AT_FETCH_XOR: u64 = 9;
 
 // The hole operations the expansion of a module with destination holes calls
-// (preludes/holes.ves). A hole is the index of one slot of `kids`, which is
-// only ever appended to, so an address stays good for the whole run.
+// (preludes/holes.ves). A hole is the index of one slot of `kids`. Slots are
+// only appended, and compaction keeps every slot of a program with holes
+// (gc.ves), so an address stays good for the whole run.
 pub const AT_HOLE_ROOT: u64 = 10;
 pub const AT_HOLE_WRITE: u64 = 11;
 pub const AT_HOLE_TAKE: u64 = 12;
@@ -6487,6 +6489,12 @@ fn step(inout machine: M) {
                 return;
             }
         }
+        if write_row.seg_count != 0
+            && !write_row.element
+            && field_segment(in machine, u32_at(in machine.path, machine.path.len() -% 1))
+        {
+            new = without_evidence(inout machine, new);
+        }
         write_path(inout machine, env_entry.cell, new);
         result = unit();
     } else if op == Op::Unary {
@@ -6537,8 +6545,14 @@ fn step(inout machine: M) {
         let kid_start = machine.kids.len();
         for i in 0..n {
             let field_at = add(add(operand_at, DATA_FIELDS_AT), i *% DATA_FIELD_WORDS);
-            let value = get(inout machine, machine.program.op(inc(field_at)));
-            push_kid(inout machine, n32(machine.program.op(field_at)), value);
+            let mut value = get(inout machine, machine.program.op(inc(field_at)));
+            let name = n32(machine.program.op(field_at));
+            if (value.tag == T_CLOS || value.tag == T_BOUND)
+                && function_field(in machine, inst.ty, name)
+            {
+                value = without_evidence(inout machine, value);
+            }
+            push_kid(inout machine, name, value);
         }
         if machine.failed {
             return;
@@ -6973,11 +6987,45 @@ pub fn clear_entry_arguments(
 // Check after 8 MiB of temporary storage. A stack larger than the
 // available scratch range waits for enough room to move safely.
 const FRAME_SCRATCH_BYTES: u64 = 8388608;
+// A machine that keeps more than its stacks is compacted once it has
+// allocated this much, or as much again as it kept last time.
+const COMPACT_SCRATCH_BYTES: u64 = 268435456;
+// Where there is no Stage 2 heap, only the stores hold garbage: the machine
+// is compacted once its sequence elements and aggregate parts number this
+// many, or `COMPACT_STORE_GROWTH` times what it kept last time.
+const COMPACT_STORE_ROWS: u64 = 4194304;
+const COMPACT_STORE_GROWTH: u64 = 2;
+
+// What `drive_with_scratch` does about the heap's garbage.
+copy enum Reclaim {
+    // Nothing: the caller allocates between stops.
+    Keep,
+    // Rewrite the stacks of a scalar program (frames.ves).
+    Frames,
+    // Rebuild the whole machine and rewind the heap under the copy (gc.ves).
+    Compact,
+    // Rebuild the whole machine where replacing it frees the old one, as in a
+    // native build.
+    Stores,
+}
 
 pub fn drive(inout machine: M) {
     clear_entry_arguments(inout machine);
-    let compact = stage2_heap_mark() != 0 && scalar_frames(in machine);
-    drive_with_scratch(inout machine, compact);
+    let whole = !machine.foreign_host
+        && !machine.task_host
+        && !machine.probing
+        && machine.link_names.is_empty();
+    let mut reclaim = Reclaim::Keep;
+    if stage2_heap_mark() == 0 {
+        if whole {
+            reclaim = Reclaim::Stores;
+        }
+    } else if scalar_frames(in machine) {
+        reclaim = Reclaim::Frames;
+    } else if whole {
+        reclaim = Reclaim::Compact;
+    }
+    drive_with_scratch(inout machine, reclaim);
 }
 
 pub fn begin_entry(inout machine: M) {
@@ -7009,23 +7057,79 @@ pub fn entry_step(inout machine: M) -> bool {
 }
 
 pub fn drive_entry(inout machine: M) {
-    drive_with_scratch(inout machine, false)
+    drive_with_scratch(inout machine, Reclaim::Keep)
 }
 
-fn drive_with_scratch(inout machine: M, compact: bool) {
+fn store_rows(in m: M) -> u64 {
+    add(m.seq_items.len(), m.kids.len())
+}
+
+// Copies the live part of the machine to the heap's top, then, when it fits
+// below that copy, rewinds to `base` and copies it down. Everything a machine
+// refers to past `base` is rebuilt by the copy. Returns the copy's bytes.
+fn compact(inout machine: M, base: u64) -> u64 {
+    let top = stage2_heap_mark();
+    let mut moved = compacted(inout machine);
+    let used = stage2_heap_mark() -% top;
+    if used < (top -% base) {
+        stage2_heap_reset(base);
+        machine = compacted(inout moved);
+    } else {
+        machine = moved;
+    }
+    used
+}
+
+fn drive_with_scratch(inout machine: M, reclaim: Reclaim) {
     begin_entry(inout machine);
     let mut next: u64 = 0;
     let base = stage2_heap_mark();
-    if compact {
-        next = add(base, FRAME_SCRATCH_BYTES);
-    }
+    match reclaim {
+        Reclaim::Keep => {},
+        Reclaim::Frames => {
+            next = add(base, FRAME_SCRATCH_BYTES);
+        },
+        Reclaim::Compact => {
+            next = add(base, COMPACT_SCRATCH_BYTES);
+        },
+        Reclaim::Stores => {
+            next = COMPACT_STORE_ROWS;
+        },
+    };
     loop {
         if entry_step(inout machine) {
             break;
         }
+        if reclaim == Reclaim::Stores {
+            if store_rows(in machine) >= next && can_compact(in machine) {
+                let rebuilt = compacted(inout machine);
+                machine = rebuilt;
+                let grown = store_rows(in machine) *% COMPACT_STORE_GROWTH;
+                next = if grown > COMPACT_STORE_ROWS {
+                    grown
+                } else {
+                    COMPACT_STORE_ROWS
+                };
+            }
+            continue;
+        }
         if next != 0 && stage2_heap_mark() >= next {
             if machine.failed || machine.declined || machine.foreign_wait {
                 break;
+            }
+            if reclaim == Reclaim::Compact {
+                if !can_compact(in machine) {
+                    next = 0;
+                    continue;
+                }
+                let kept = compact(inout machine, base);
+                let room = if kept > COMPACT_SCRATCH_BYTES {
+                    kept
+                } else {
+                    COMPACT_SCRATCH_BYTES
+                };
+                next = add(stage2_heap_mark(), room);
+                continue;
             }
             if !machine.wides.is_empty()
                 || !machine.segs.is_empty()
@@ -8633,6 +8737,58 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
     let id = machine.bounds.len();
     machine.bounds.push(Bd { callee, ev_start: start, ev_count: count });
     Val { tag: T_BOUND, payload: id, sym: 0 }
+}
+
+// The function value `value` as a struct's field keeps it: without the
+// handlers it was made under, so a call through the field performs to the
+// handlers around the call (§4.2).
+fn without_evidence(inout machine: M, value: Val) -> Val {
+    if value.tag == T_CLOS {
+        let closure = cl_at(in machine, value.payload);
+        if closure.ev_count == 0 {
+            return value;
+        }
+        let id = machine.closures.len();
+        machine.closures.push(Cl {
+            site: closure.site,
+            cap_start: closure.cap_start,
+            cap_count: closure.cap_count,
+            ev_start: 0,
+            ev_count: 0,
+        });
+        return Val { tag: T_CLOS, payload: id, sym: 0 };
+    }
+    if value.tag == T_BOUND {
+        let bound = bd_at(in machine, value.payload);
+        return Val { tag: T_FN, payload: w(bound.callee), sym: 0 };
+    }
+    value
+}
+
+// Whether field `name` of the struct type `ty` is declared with a function
+// type: what it holds then has no handlers of its own.
+fn function_field(in machine: M, ty: u32, name: u32) -> bool {
+    let node = machine.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    let index = machine.ctx.world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = machine.ctx.world.adt(index);
+    if adt.is_enum || adt.vn != 1 {
+        return false;
+    }
+    let field = machine.ctx.world.find_field(machine.ctx.world.variant(w(adt.va)), name);
+    field != NONE32 && machine.ctx.types.kind(machine.ctx.world.field(w(field)).ty) == TyKind::Fn
+}
+
+// Whether the last segment of a written place names a struct's field rather
+// than a tuple's element, which is its number.
+fn field_segment(in machine: M, name: u32) -> bool {
+    let first = machine.ctx.names.byte(name, 0);
+    first < b'0' || first > b'9'
 }
 
 fn bd_at(in machine: M, id: u64) -> Bd {

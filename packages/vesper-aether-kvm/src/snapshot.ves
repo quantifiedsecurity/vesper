@@ -1,7 +1,25 @@
 // Seal a loaded PVH image once, then map private copies as guest RAM.
 // All mappings are page-aligned and owned by this single-vCPU runner.
-use super::pvh::load_elf;
+use @vesper/ffi::{c_str};
+use self::sys::kvm_host::{
+    close,
+    copy_bytes,
+    copy_resident,
+    fallocate,
+    fcntl,
+    ftruncate,
+    load,
+    map_checked,
+    memfd_create,
+    munmap,
+    pread,
+    pwrite,
+    store,
+    write_resident,
+};
 use super::{MAX_RAM_MIB, MIB};
+use super::outcome::{address_outcome, int_outcome, word_outcome};
+use super::pvh::load_elf;
 use super::trace::{EINTR, MAP_FAILED};
 use super::userfaultfd::EINVAL;
 
@@ -55,7 +73,7 @@ pub fn map_guest(fd: i32, capacity: u64, kind: GuestMapping) -> Result[u64, u32]
         return Result::Err(EINVAL);
     }
     let flags = mapping_flags(kind);
-    let (base, err) = KvmHost::map_checked(0, capacity, RW, flags, fd, 0);
+    let (base, err) = address_outcome(map_checked(0, capacity, RW, flags, fd, 0));
     if base == MAP_FAILED {
         Result::Err(err)
     } else {
@@ -109,23 +127,23 @@ pub fn snapshot_allocate(capacity: u64, huge: bool) -> Result[i32, SnapshotError
     }
     let extra: u32 = if huge { HUGETLB | HUGE_2MB } else { 0 };
     let flags = CLOEXEC | ALLOW_SEALING | extra;
-    let (fd, err) = match KvmHost::memfd_create(in SNAPSHOT.as_bytes(), flags) {
-        Result::Ok(pair) => pair,
-        Result::Err(_) => return Result::Err(SnapshotError::CreateMemfd(EINVAL)),
+    let Option::Some(name) = c_str(in SNAPSHOT.as_bytes()) else {
+        return Result::Err(SnapshotError::CreateMemfd(EINVAL));
     };
+    let (fd, err) = int_outcome(memfd_create(in name, flags));
     if fd < 0 {
         return Result::Err(SnapshotError::CreateMemfd(err));
     }
     // Populate every page, including holes in the source image.
     let size = wrapping_i64(capacity);
-    let (status, error) = KvmHost::ftruncate(fd, size);
+    let (status, error) = int_outcome(ftruncate(fd, size));
     if status != 0 {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
         return Result::Err(SnapshotError::ResizeMemfd(error));
     }
-    let (allocated, reason) = KvmHost::fallocate(fd, ALLOCATE, 0, size);
+    let (allocated, reason) = int_outcome(fallocate(fd, ALLOCATE, 0, size));
     if allocated != 0 {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
         return Result::Err(SnapshotError::AllocateMemfd(reason));
     }
     Result::Ok(fd)
@@ -162,7 +180,7 @@ const SEAL_PROBE: Str = "\x01";
 // The caller supplies a sealed memfd. A successful write means the
 // expected seal was ineffective. Report the actual errno on refusal.
 pub fn snapshot_try_write(fd: i32) -> Option[u32] eff [Ffi[KvmHost]] {
-    let (n, err) = KvmHost::pwrite(fd, in SEAL_PROBE.as_bytes(), 0);
+    let (n, err) = word_outcome(pwrite(fd, in SEAL_PROBE.as_bytes(), 0));
     if n < 0 {
         Option::Some(err)
     } else {
@@ -194,12 +212,12 @@ pub fn snapshot_copy_page(base: u64, capacity: u64, index: u64, in page: Slice[u
     eff [Ffi[KvmHost]] {
     match mapped_slot(base, capacity, index, page.len()) {
         Option::None => false,
-        Option::Some(dst) => KvmHost::copy_bytes(dst, in page) == dst,
+        Option::Some(dst) => copy_bytes(dst, in page) == dst,
     }
 }
 
 pub fn unmap_guest(base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
-    KvmHost::munmap(base, capacity) == 0
+    munmap(base, capacity) == 0
 }
 
 // The operation is synchronous. The caller provides a whole page,
@@ -217,7 +235,7 @@ pub fn snapshot_write_page(fd: i32, index: u64, in page: Slice[u8]) -> Result[()
             return Result::Ok(());
         }
         let offset = wrapping_i64(index *% PAGE +% at);
-        let (n, err) = KvmHost::pwrite(fd, in page[at..end], offset);
+        let (n, err) = word_outcome(pwrite(fd, in page[at..end], offset));
         if n == 0 {
             return Result::Err(0);
         }
@@ -238,7 +256,7 @@ fn write_pages(fd: i32, in table: Slice[u64]) -> Result[(), SnapshotError] eff [
         let mut at: u64 = 0;
         while at < PAGE {
             let offset = wrapping_i64(index *% PAGE +% at);
-            let (n, err) = KvmHost::write_resident(fd, src +% at, PAGE -% at, offset);
+            let (n, err) = word_outcome(write_resident(fd, src +% at, PAGE -% at, offset));
             if n < 0 && err == EINTR {
                 continue;
             }
@@ -263,7 +281,7 @@ fn map_pages(fd: i32, in table: Slice[u64]) -> Result[(), SnapshotError] eff [Ff
     for index in 0..table.len() {
         let src = table.try_get(index).unwrap_or(0);
         if src != 0 {
-            let _ = KvmHost::copy_resident(base +% index *% PAGE, src, PAGE);
+            let _ = copy_resident(base +% index *% PAGE, src, PAGE);
         }
     }
     let _ = unmap_guest(base, capacity);
@@ -304,14 +322,14 @@ pub fn snapshot_resident(
     match filled {
         Result::Ok(_) => {},
         Result::Err(error) => {
-            let _ = KvmHost::close(fd);
+            let _ = close(fd);
             return Result::Err(error);
         },
     }
     match snapshot_seal(fd) {
         Result::Ok(_) => Result::Ok((fd, huge)),
         Result::Err(error) => {
-            let _ = KvmHost::close(fd);
+            let _ = close(fd);
             Result::Err(error)
         },
     }
@@ -329,7 +347,7 @@ pub fn snapshot_read_page(fd: i32, index: u64, inout page: Slice[u8]) -> Result[
             return Result::Ok(());
         }
         let offset = wrapping_i64(index *% PAGE +% at);
-        let (n, err) = KvmHost::pread(fd, inout page[at..end], offset);
+        let (n, err) = word_outcome(pread(fd, inout page[at..end], offset));
         if n == 0 {
             return Result::Err(0);
         }
@@ -342,7 +360,7 @@ pub fn snapshot_read_page(fd: i32, index: u64, inout page: Slice[u8]) -> Result[
 }
 
 pub fn snapshot_seals(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
-    let (actual, err) = KvmHost::fcntl(fd, GET_SEALS, 0);
+    let (actual, err) = int_outcome(fcntl(fd, GET_SEALS, 0));
     if actual < 0 {
         Result::Err(SnapshotError::GetSeals(err))
     } else {
@@ -351,7 +369,7 @@ pub fn snapshot_seals(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] 
 }
 
 pub fn snapshot_seal(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
-    let (status, err) = KvmHost::fcntl(fd, ADD_SEALS, widen_i64(SEALS));
+    let (status, err) = int_outcome(fcntl(fd, ADD_SEALS, widen_i64(SEALS)));
     if status != 0 {
         return Result::Err(SnapshotError::AddSeals(err));
     }
@@ -368,7 +386,7 @@ pub fn snapshot_seal(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
 
 fn read_word(addr: u64) -> u64 eff [Ffi[KvmHost]] {
     let mut result: u64 = 0;
-    let _ = KvmHost::load(inout result, addr, WORD_BYTES);
+    let _ = load(inout result, addr, WORD_BYTES);
     result
 }
 
@@ -378,7 +396,7 @@ fn isolated(primary: u64, sibling: u64, offset: u64) -> bool eff [Ffi[KvmHost]] 
         return false;
     }
     let changed = ~initial;
-    let _ = KvmHost::store(sibling +% offset, in changed, WORD_BYTES);
+    let _ = store(sibling +% offset, in changed, WORD_BYTES);
     read_word(sibling +% offset) == changed && read_word(primary +% offset) == initial
 }
 
@@ -386,14 +404,14 @@ fn isolated(primary: u64, sibling: u64, offset: u64) -> bool eff [Ffi[KvmHost]] 
 // Only mappings of this new anonymous descriptor are ever modified.
 fn check_snapshot(fd: i32, capacity: u64, base: u64) -> Option[bool] eff [Ffi[KvmHost]] {
     let size = wrapping_i64(capacity);
-    let (shrink, _) = KvmHost::ftruncate(fd, 0);
-    let (grow, _) = KvmHost::ftruncate(fd, size +% size);
+    let (shrink, _) = int_outcome(ftruncate(fd, 0));
+    let (grow, _) = int_outcome(ftruncate(fd, size +% size));
     if shrink == 0 || grow == 0 {
         return Option::Some(false);
     }
     let shared = map_image(fd, capacity, GuestMapping::SharedWriter);
     if shared != MAP_FAILED {
-        let _ = KvmHost::munmap(shared, capacity);
+        let _ = munmap(shared, capacity);
         return Option::Some(false);
     }
     let sibling = map_image(fd, capacity, GuestMapping::PrivateCopy);
@@ -402,7 +420,7 @@ fn check_snapshot(fd: i32, capacity: u64, base: u64) -> Option[bool] eff [Ffi[Kv
         return Option::None;
     }
     let passed = isolated(base, sibling, 0) && isolated(base, sibling, capacity -% WORD_BYTES);
-    let _ = KvmHost::munmap(sibling, capacity);
+    let _ = munmap(sibling, capacity);
     Option::Some(passed)
 }
 
@@ -438,11 +456,11 @@ fn load_copy(
         match check_snapshot(fd, capacity, base) {
             Option::Some(true) => {},
             Option::Some(false) => {
-                let _ = KvmHost::munmap(base, capacity);
+                let _ = munmap(base, capacity);
                 return Load::Invalid;
             },
             Option::None => {
-                let _ = KvmHost::munmap(base, capacity);
+                let _ = munmap(base, capacity);
                 return Load::Unavailable;
             },
         }
@@ -459,7 +477,7 @@ fn build(capacity: u64, in elf: Slice[u8], in cmdline: Slice[u8], verify: bool, 
     };
     let image = load_copy(fd, capacity, in elf, in cmdline, verify);
     // The returned private mapping holds the file alive until munmap.
-    let _ = KvmHost::close(fd);
+    let _ = close(fd);
     image
 }
 

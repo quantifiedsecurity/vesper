@@ -1,5 +1,5 @@
 // Linux x86-64 and AArch64 live write-watch and checkpoint replay probe.
-use @vesper/chrono-watch::{WriteWatch, WatchStart, watch_start, watch_take, watch_end};
+use @vesper/ffi::{OsError};
 use @vesper/chrono-arena::{
     apply_delta,
     checkpoint_arena,
@@ -11,6 +11,8 @@ use @vesper/chrono-arena::{
     restore_arena,
     write_arena,
 };
+use @vesper/chrono-watch::{WatchStart, WriteWatch, watch_end, watch_start, watch_take};
+use self::sys::write_probe_sys::{copy_page, getpagesize, memset, mmap, munmap, write};
 
 const STDOUT: i32 = 1;
 const PASSED: Str = "userfaultfd dirty pages and rearm passed\n";
@@ -56,7 +58,7 @@ fn check_checkpoint(base: u64, size: u64, page: u64, in dirty: Slice[u64]) -> bo
             Option::None => return false,
         };
         let offset = widen_u64(id) *% page;
-        ProbeSys::copy_page(base +% offset, inout scratch[0..page]);
+        copy_page(base +% offset, inout scratch[0..page]);
         if write_arena(inout arena, offset, in scratch.as_slice()) != 0 {
             return false;
         }
@@ -103,9 +105,9 @@ fn check_watch(in watch: WriteWatch, base: u64, size: u64, page: u64) -> bool
     if before_error != 0 || initial.try_get(0) != Option::None {
         return false;
     }
-    let _ = ProbeSys::memset(second, 1, 1);
-    let _ = ProbeSys::memset(last, 1, 1);
-    let _ = ProbeSys::memset(second, 0, 1);
+    let _ = memset(second, 1, 1);
+    let _ = memset(last, 1, 1);
+    let _ = memset(second, 0, 1);
     let (error, dirty) = watch_take(in watch);
     if error != 0 || !check_checkpoint(base, size, page, in dirty.as_slice()) {
         return false;
@@ -128,14 +130,14 @@ fn fresh_watch(base: u64, size: u64) -> bool eff [Ffi[WatchSys]] {
 }
 
 fn report(in message: Slice[u8]) -> bool eff [Ffi[ProbeSys]] {
-    let (written, _) = ProbeSys::write(STDOUT, in message);
+    let (written, _) = word_outcome(write(STDOUT, in message));
     written == wrapping_i64(message.len())
 }
 
 fn main() -> i64 eff [Ffi[WatchSys], Ffi[ProbeSys]] {
-    let page = wrapping_u64(widen_i64(ProbeSys::getpagesize()));
+    let page = wrapping_u64(widen_i64(getpagesize()));
     let size = page *% PAGES;
-    let addr = ProbeSys::mmap(0, size, READ_WRITE, PRIVATE_ANON, -1, 0);
+    let addr = mmap(0, size, READ_WRITE, PRIVATE_ANON, -1, 0);
     if addr == MAP_FAILED {
         return 1;
     }
@@ -152,9 +154,18 @@ fn main() -> i64 eff [Ffi[WatchSys], Ffi[ProbeSys]] {
             }
         },
     };
-    let _ = ProbeSys::munmap(addr, size);
+    let _ = munmap(addr, size);
     if status == 0 && !report(in PASSED.as_bytes()) {
         return 1;
     }
     status
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

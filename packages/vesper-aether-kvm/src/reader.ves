@@ -2,7 +2,21 @@
 // or MISSING faults from an immutable page table or sealed image.
 // pthread_create publishes the input words. Only the worker writes
 // results and only the joining thread reads or frees them.
-use super::workers::{word, put, notify_stop};
+use super::outcome::{address_outcome, int_outcome, word_outcome};
+use self::sys::kvm_host::{
+    FaultPoll,
+    UffdCopy,
+    UffdMessage,
+    UffdRange,
+    c_next_fault,
+    map_checked,
+    munmap,
+    ppoll,
+    pthread_create,
+    pthread_join,
+    resolve_copy,
+    resolve_range,
+};
 use super::events::{
     EAGAIN,
     EVENT_MASK,
@@ -31,6 +45,7 @@ use super::uffd::{
     valid_session,
 };
 use super::userfaultfd::EINVAL;
+use super::workers::{notify_stop, put, word};
 
 pub copy struct FaultReader {
     pub thread: u64,
@@ -114,7 +129,7 @@ fn decode(exit: u64, detail: u64) -> ReaderResult {
 fn map_page(fd: i32, start: u64, length: u64, minor: bool, src: u64) -> u32 eff [Ffi[KvmHost]] {
     if src != 0 {
         let mut copy = UffdCopy { dst: start, src, length, mode: 0, copied: 0 };
-        let (rc, err) = KvmHost::resolve_copy(fd, COPY, inout copy);
+        let (rc, err) = int_outcome(resolve_copy(fd, COPY, inout copy));
         if rc != 0 {
             return err;
         }
@@ -126,7 +141,7 @@ fn map_page(fd: i32, start: u64, length: u64, minor: bool, src: u64) -> u32 eff 
     }
     let request = if minor { CONTINUE } else { ZERO_PAGE };
     let mut range = UffdRange { start, length, mode: 0, mapped: 0 };
-    let (rc, err) = KvmHost::resolve_range(fd, request, inout range);
+    let (rc, err) = int_outcome(resolve_range(fd, request, inout range));
     if rc != 0 {
         return err;
     }
@@ -164,7 +179,7 @@ fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]
                 stop_events: READABLE,
                 stop_revents: 0,
             };
-            let (ready, err) = KvmHost::ppoll(inout items, POLL_PAIR, 0, 0);
+            let (ready, err) = int_outcome(ppoll(inout items, POLL_PAIR, 0, 0));
             if ready < 0 {
                 if err == EINTR {
                     continue;
@@ -181,7 +196,7 @@ fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]
             draining = true;
         }
         let mut message = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
-        let (n, err) = KvmHost::next_fault(fd, inout message, MESSAGE_BYTES);
+        let (n, err) = word_outcome(c_next_fault(fd, inout message, MESSAGE_BYTES));
         if n < 0 {
             if err != EINTR && err != EAGAIN {
                 return fail(context, Exit::Read, widen_u64(err));
@@ -218,7 +233,7 @@ fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]
         let resolve_err = map_page(fd, start, granule, minor, src);
         if resolve_err == EEXIST {
             let mut range = UffdRange { start, length: granule, mode: 0, mapped: 0 };
-            let (wake, wake_err) = KvmHost::resolve_range(fd, WAKE, inout range);
+            let (wake, wake_err) = int_outcome(resolve_range(fd, WAKE, inout range));
             if wake != 0 {
                 return fail(context, Exit::Wake, widen_u64(wake_err));
             }
@@ -231,7 +246,7 @@ fn serve(context: u64, fd: i32, base: u64, length: u64) -> u64 eff [Ffi[KvmHost]
             zeroed = zeroed +% 1;
         }
         if offset == PAGE {
-            let (extra, map_err) = KvmHost::map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+            let (extra, map_err) = address_outcome(map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0));
             if extra == MAP_FAILED {
                 return fail(context, Exit::Mapping, widen_u64(map_err));
             }
@@ -258,8 +273,8 @@ fn reader(context: u64) -> u64 eff [Ffi[KvmHost]] {
     if result != Exit::Complete {
         // Release blocked touchers before the caller can join.
         let mut range = UffdRange { start: base, length, mode: 0, mapped: 0 };
-        let _ = KvmHost::resolve_range(fd, UNREGISTER, inout range);
-        let _ = KvmHost::resolve_range(fd, WAKE, inout range);
+        let _ = resolve_range(fd, UNREGISTER, inout range);
+        let _ = resolve_range(fd, WAKE, inout range);
     }
     result
 }
@@ -303,7 +318,7 @@ pub fn start_image_reader(session: FaultSession, image: u64) -> Result[FaultRead
 
 fn launch(session: FaultSession, table: u64, image: u64) -> Result[FaultReader, u32]
     eff [Ffi[KvmHost]] {
-    let (context, err) = KvmHost::map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+    let (context, err) = address_outcome(map_checked(0, PAGE, RW, PRIVATE_ANON, -1, 0));
     if context == MAP_FAILED {
         return Result::Err(err);
     }
@@ -316,9 +331,9 @@ fn launch(session: FaultSession, table: u64, image: u64) -> Result[FaultReader, 
     put(context +% Slot::Table, table);
     put(context +% Slot::Image, image);
     let mut thread: u64 = 0;
-    let rc = KvmHost::pthread_create(inout thread, 0, reader, context);
+    let rc = pthread_create(inout thread, 0, reader, context);
     if rc != 0 {
-        let _ = KvmHost::munmap(context, PAGE);
+        let _ = munmap(context, PAGE);
         return Result::Err(wrapping_u32(widen_i64(rc)));
     }
     Result::Ok(FaultReader { thread, context, stop: session.stop })
@@ -329,7 +344,7 @@ fn launch(session: FaultSession, table: u64, image: u64) -> Result[FaultReader, 
 pub fn join_reader(worker: FaultReader) -> ReaderResult eff [Ffi[KvmHost]] {
     let _ = notify_stop(worker.stop);
     let mut exit: u64 = 0;
-    let rc = KvmHost::pthread_join(worker.thread, inout exit);
+    let rc = pthread_join(worker.thread, inout exit);
     if rc != 0 {
         return ReaderResult::JoinFailed(rc);
     }
@@ -361,7 +376,7 @@ pub fn collect_reader(worker: FaultReader, inout order: Slice[u64]) -> bool eff 
             index = index +% 1;
             offset = offset +% WORD_BYTES;
         }
-        let _ = KvmHost::munmap(current, PAGE);
+        let _ = munmap(current, PAGE);
         current = next;
         offset = WORD_BYTES;
     }

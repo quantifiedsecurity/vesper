@@ -1,0 +1,204 @@
+// The `.vpkg` codec: files to archive bytes and back, and the archive's id.
+// Both directions hold the same rules, so what `encode` writes `decode`
+// reads, and nothing else.
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
+use @vesper/loom-cas-codec::id::{hex_into, object_hash};
+use self::fault::{VpkgError, VpkgFault, fault_at, fault_of, refuse_at};
+use self::files::{
+    Files,
+    MANIFEST_NAME,
+    byte,
+    clash,
+    data_end,
+    data_start,
+    file_count,
+    new_files,
+    order,
+    path_end,
+    path_start,
+    portable_path,
+    push_file,
+    same_text,
+};
+use self::tar::{
+    BLOCK_BYTES,
+    END_BLOCKS,
+    entry_bytes,
+    header_of,
+    padding,
+    path_of,
+    push_header,
+    size_of,
+};
+
+// The cap on a source blob, the compressed archive.
+pub const MAX_ARCHIVE_BYTES: u64 = 4194304;
+// The cap on the tar stream an archive expands to.
+pub const MAX_UNPACKED_BYTES: u64 = 67108864;
+pub const SOURCE_ID_PREFIX: Str = "b3v1:source:blob:";
+
+// The CAS domain and kind of a source blob (`@vesper/loom-cas-codec`).
+const SOURCE_DOMAIN: u8 = 1;
+const BLOB_KIND: u8 = 1;
+
+// The text id of the archive bytes: `b3v1:source:blob:<64 hex digits>`.
+pub fn source_id(in archive: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let digest = object_hash(SOURCE_DOMAIN, BLOB_KIND, in archive);
+    let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    id.extend(in SOURCE_ID_PREFIX.as_bytes());
+    hex_into(in digest.as_slice(), inout id);
+    id
+}
+
+// The rules on a set of paths: each portable, no two that could be one file,
+// and a manifest at the root.
+fn check_paths(in files: Files) eff [Fail[VpkgError]] {
+    let folded = order(in files, true);
+    let mut manifest = false;
+    for k in 0..folded.len() {
+        let i = folded.try_get(k).unwrap_or(0);
+        let path = files.paths[path_start(in files, i)..path_end(in files, i)];
+        if !portable_path(in path) {
+            refuse_at(VpkgFault::BadPath, in path);
+        }
+        if same_text(in path, in MANIFEST_NAME.as_bytes()) {
+            manifest = true;
+        }
+        if k > 0 {
+            let j = folded.try_get(k -% 1).unwrap_or(0);
+            let last = files.paths[path_start(in files, j)..path_end(in files, j)];
+            if clash(in last, in path) {
+                refuse_at(VpkgFault::PathClash, in path);
+            }
+        }
+    }
+    if !manifest {
+        Fail::raise(fault_of(VpkgFault::NoManifest));
+    }
+}
+
+fn tar_of(in files: Files) -> ChunkSeq[u8] eff [Fail[VpkgError]] {
+    let sorted = order(in files, false);
+    let end = BLOCK_BYTES *% END_BLOCKS;
+    let mut tar: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..sorted.len() {
+        let i = sorted.try_get(k).unwrap_or(0);
+        let path = files.paths[path_start(in files, i)..path_end(in files, i)];
+        let contents = files.data[data_start(in files, i)..data_end(in files, i)];
+        if tar.len() +% entry_bytes(contents.len()) +% end > MAX_UNPACKED_BYTES {
+            refuse_at(VpkgFault::UnpackedTooLarge, in path);
+        }
+        if !push_header(inout tar, in path, contents.len()) {
+            refuse_at(VpkgFault::PathTooLong, in path);
+        }
+        tar.extend(in contents);
+        let filled = tar.len() +% padding(contents.len());
+        tar.resize(filled, 0);
+    }
+    let total = tar.len() +% end;
+    tar.resize(total, 0);
+    tar
+}
+
+fn compress(in tar: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VpkgError]] {
+    handle Fail[CompressionError] in {
+        zstd_encode(in tar)
+    } with {
+        return v => v,
+        raise(_, _) => Fail::raise(fault_of(VpkgFault::BadCompression)),
+    }
+}
+
+fn expand(in archive: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VpkgError]] {
+    handle Fail[CompressionError] in {
+        zstd_decode(in archive, MAX_UNPACKED_BYTES)
+    } with {
+        return v => v,
+        raise(e, _) => match e {
+            CompressionError::ExpansionLimit => Fail::raise(fault_of(VpkgFault::UnpackedTooLarge)),
+            _ => Fail::raise(fault_of(VpkgFault::BadCompression)),
+        },
+    }
+}
+
+// The canonical `.vpkg` of `files`, whatever order they were pushed in.
+pub fn encode(in files: Files) -> ChunkSeq[u8] eff [Fail[VpkgError]] {
+    check_paths(in files);
+    let tar = tar_of(in files);
+    let archive = compress(in tar.as_slice());
+    if archive.len() > MAX_ARCHIVE_BYTES {
+        Fail::raise(fault_of(VpkgFault::ArchiveTooLarge));
+    }
+    archive
+}
+
+fn all_zero(in bytes: Slice[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if byte(in bytes, i) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// The files of a canonical tar stream, in its order.
+fn untar(in tar: Slice[u8]) -> Files eff [Fail[VpkgError]] {
+    let mut files = new_files();
+    let mut at: u64 = 0;
+    loop {
+        if tar.len() -% at < BLOCK_BYTES {
+            Fail::raise(fault_of(VpkgFault::NotCanonical));
+        }
+        let block = tar[at..at +% BLOCK_BYTES];
+        if all_zero(in block) {
+            if tar.len() -% at != BLOCK_BYTES *% END_BLOCKS || !all_zero(in tar[at..tar.len()]) {
+                Fail::raise(fault_of(VpkgFault::NotCanonical));
+            }
+            return files;
+        }
+        let path = path_of(in block);
+        let size = match size_of(in block) {
+            Option::Some(v) => v,
+            Option::None => Fail::raise(fault_at(VpkgFault::NotCanonical, in path.as_slice())),
+        };
+        if !same_text(in header_of(in path.as_slice(), size).as_slice(), in block) {
+            refuse_at(VpkgFault::NotCanonical, in path.as_slice());
+        }
+        at = at +% BLOCK_BYTES;
+        let left = tar.len() -% at;
+        if size > left || padding(size) > left -% size {
+            refuse_at(VpkgFault::NotCanonical, in path.as_slice());
+        }
+        let data_after = at +% size;
+        if !all_zero(in tar[data_after..data_after +% padding(size)]) {
+            refuse_at(VpkgFault::NotCanonical, in path.as_slice());
+        }
+        push_file(inout files, in path.as_slice(), in tar[at..data_after]);
+        at = data_after +% padding(size);
+    }
+}
+
+// Whether the files are stored in the order `encode` writes them.
+fn check_order(in files: Files) eff [Fail[VpkgError]] {
+    let sorted = order(in files, false);
+    for k in 0..sorted.len() {
+        if sorted.try_get(k).unwrap_or(0) != k {
+            Fail::raise(fault_of(VpkgFault::NotCanonical));
+        }
+    }
+}
+
+// The files of a `.vpkg`, checked: the tar stream is the canonical one of the
+// files it names and every path follows the package rules. The caller checks
+// the archive's `source_id` against the one it expects.
+pub fn decode(in archive: Slice[u8]) -> Files eff [Fail[VpkgError]] {
+    if archive.len() > MAX_ARCHIVE_BYTES {
+        Fail::raise(fault_of(VpkgFault::ArchiveTooLarge));
+    }
+    let tar = expand(in archive);
+    let files = untar(in tar.as_slice());
+    check_paths(in files);
+    check_order(in files);
+    files
+}

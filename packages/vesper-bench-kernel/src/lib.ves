@@ -2,6 +2,20 @@
 // Only accept trusted, host-linked compiler artifacts. The compiler must
 // vouch for the symbol and return kind together: dynamic loaders have no
 // way to inspect the signature. Never use client-supplied library paths.
+use @vesper/ffi::{c_str};
+use self::sys::bench_image::{
+    DoubleEntry,
+    KernelImageHandle,
+    RTLD_NOW,
+    SingleEntry,
+    WordEntry,
+    dlclose,
+    dlopen,
+    resolve_double,
+    resolve_single,
+    resolve_word,
+};
+
 pub const MAX_RUNS: u64 = 1000000;
 const WORD_BITS: u32 = 64;
 const ABSOLUTE_PATH: u8 = 47;
@@ -90,16 +104,20 @@ pub linear struct Kernel {
 
 fn resolve(in image: KernelImageHandle, in symbol: Slice[u8], kind: ReturnKind) -> Option[Target]
     eff [Ffi[BenchImage]] {
+    let symbol = match c_str(in symbol) {
+        Option::Some(symbol) => symbol,
+        Option::None => return Option::None,
+    };
     match kind {
-        ReturnKind::Word(tag) => match BenchImage::resolve_word(in image, in symbol) {
+        ReturnKind::Word(tag) => match resolve_word(in image, in symbol) {
             Result::Ok(Option::Some(f)) => Option::Some(Target::WordCall(f, tag)),
             _ => Option::None,
         },
-        ReturnKind::Single => match BenchImage::resolve_single(in image, in symbol) {
+        ReturnKind::Single => match resolve_single(in image, in symbol) {
             Result::Ok(Option::Some(f)) => Option::Some(Target::SingleCall(f)),
             _ => Option::None,
         },
-        ReturnKind::Double => match BenchImage::resolve_double(in image, in symbol) {
+        ReturnKind::Double => match resolve_double(in image, in symbol) {
             Result::Ok(Option::Some(f)) => Option::Some(Target::DoubleCall(f)),
             _ => Option::None,
         },
@@ -108,7 +126,11 @@ fn resolve(in image: KernelImageHandle, in symbol: Slice[u8], kind: ReturnKind) 
 
 // The word entry the library exports under `name`, if it does.
 fn getter(in image: KernelImageHandle, in name: Str) -> Option[WordEntry] eff [Ffi[BenchImage]] {
-    match BenchImage::resolve_word(in image, in name.as_bytes()) {
+    let symbol = match c_str(in name.as_bytes()) {
+        Option::Some(symbol) => symbol,
+        Option::None => return Option::None,
+    };
+    match resolve_word(in image, in symbol) {
         Result::Ok(Option::Some(f)) => Option::Some(f),
         _ => Option::None,
     }
@@ -132,7 +154,11 @@ pub fn load_linked(
     if path.try_get(0) != Option::Some(ABSOLUTE_PATH) {
         return Result::Err(KernelError::ImageUnavailable);
     }
-    let image = match BenchImage::dlopen(in path, BenchImage::RTLD_NOW) {
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => return Result::Err(KernelError::ImageUnavailable),
+    };
+    let image = match dlopen(in file, RTLD_NOW) {
         Result::Ok(Option::Some(handle)) => handle,
         Result::Ok(Option::None) => return Result::Err(KernelError::ImageUnavailable),
         Result::Err(_) => return Result::Err(KernelError::ImageUnavailable),
@@ -167,7 +193,7 @@ pub fn load_linked(
             })
         },
         Option::None => {
-            let _ = BenchImage::dlclose(sink image);
+            let _ = dlclose(sink image);
             Result::Err(KernelError::UnknownEntry)
         },
     }
@@ -184,7 +210,7 @@ pub fn unload(sink kernel: Kernel) -> Result[Unit, KernelError] eff [Ffi[BenchIm
         frees: _,
         bytes: _,
     } = kernel;
-    if BenchImage::dlclose(sink image) != 0 {
+    if dlclose(sink image) != 0 {
         return Result::Err(KernelError::CloseFailed);
     }
     Result::Ok(())
@@ -244,9 +270,9 @@ pub fn invoke(inout kernel.{runs, target}: Kernel) -> Result[Scalar, KernelError
     // Count the call even when the returned word is noncanonical.
     kernel.runs = kernel.runs +% 1;
     match kernel.target {
-        Target::WordCall(f, tag) => canonical(tag, BenchImage::WordEntry(f)),
-        Target::SingleCall(f) => Result::Ok(Scalar::Float32(BenchImage::SingleEntry(f))),
-        Target::DoubleCall(f) => Result::Ok(Scalar::Float(BenchImage::DoubleEntry(f))),
+        Target::WordCall(f, tag) => canonical(tag, f.call()),
+        Target::SingleCall(f) => Result::Ok(Scalar::Float32(f.call())),
+        Target::DoubleCall(f) => Result::Ok(Scalar::Float(f.call())),
     }
 }
 
@@ -257,7 +283,7 @@ pub fn alloc_ready(in kernel: Kernel) -> bool {
 
 fn word_of(entry: Option[WordEntry]) -> u64 eff [Ffi[BenchImage]] {
     match entry {
-        Option::Some(f) => wrapping_u64(BenchImage::WordEntry(f)),
+        Option::Some(f) => wrapping_u64(f.call()),
         Option::None => 0,
     }
 }

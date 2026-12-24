@@ -46,6 +46,7 @@ fn native<T: Abi + 'static>() -> bool {
         || id == TypeId::of::<i64>()
         || id == TypeId::of::<usize>()
         || id == TypeId::of::<isize>()
+        || id == TypeId::of::<f32>()
         || id == TypeId::of::<f64>();
     builtin && core::mem::size_of::<T>() == T::STRIDE
 }
@@ -54,7 +55,7 @@ fn native<T: Abi + 'static>() -> bool {
 /// raw access below relies on.
 fn check_layout<T: Abi>() {
     let ok = match T::STRIDE {
-        BYTE_STRIDE | U32_STRIDE => T::WORDS == 1,
+        BYTE_STRIDE | HALF_STRIDE | QUARTER_STRIDE => T::WORDS == 1,
         stride => T::WORDS >= 1 && stride == T::WORDS * WORD_BYTES,
     };
     assert!(
@@ -77,10 +78,8 @@ pub unsafe fn read_elem<T: Abi>(data: *const u8, i: usize) -> T {
         let at = data.add(i * T::STRIDE);
         match T::STRIDE {
             BYTE_STRIDE => T::get(&[u64::from(*at)]),
-            U32_STRIDE => T::get(&[u64::from(at.cast::<u32>().read_unaligned())]),
-            // Only the low half of the slot was written (little-endian
-            // targets put it first); never read the other four bytes.
-            WORD_BYTES if T::LOW_HALF => T::get(&[u64::from(at.cast::<u32>().read())]),
+            HALF_STRIDE => T::get(&[u64::from(at.cast::<u16>().read_unaligned())]),
+            QUARTER_STRIDE => T::get(&[u64::from(at.cast::<u32>().read_unaligned())]),
             _ => T::get(core::slice::from_raw_parts(at.cast::<u64>(), T::WORDS)),
         }
     }
@@ -96,11 +95,13 @@ pub unsafe fn write_elem<T: Abi>(data: *mut u8, i: usize, value: &T) {
     unsafe {
         let at = data.add(i * T::STRIDE);
         match T::STRIDE {
-            BYTE_STRIDE | U32_STRIDE => {
+            BYTE_STRIDE | HALF_STRIDE | QUARTER_STRIDE => {
                 let mut word = [0u64];
                 value.put(&mut word);
                 if T::STRIDE == BYTE_STRIDE {
                     *at = word[0] as u8;
+                } else if T::STRIDE == HALF_STRIDE {
+                    at.cast::<u16>().write_unaligned(word[0] as u16);
                 } else {
                     at.cast::<u32>().write_unaligned(word[0] as u32);
                 }

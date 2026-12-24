@@ -2,6 +2,29 @@
 // anonymous RAM from that image with UFFDIO_COPY/UFFDIO_ZEROPAGE.
 // Eager and recording sessions need only user-mode faults. A live guest
 // requires a userfaultfd opened with kernel fault support.
+use super::outcome::{address_outcome, int_outcome};
+use self::sys::kvm_host::{
+    PipeEnds,
+    UffdCopy,
+    UffdRange,
+    UffdRegister,
+    close,
+    copy_resident,
+    exit_child,
+    fork,
+    load,
+    map_checked,
+    memcmp,
+    memset,
+    mmap,
+    munmap,
+    pipe2,
+    resolve_copy,
+    resolve_range,
+    store,
+    waitpid,
+    watch,
+};
 use super::{MAX_RAM_MIB, MIB, O_CLOEXEC};
 use super::events::{
     EAGAIN,
@@ -126,7 +149,7 @@ pub fn uffd_register(fd: i32, start: u64, length: u64, minor: bool) -> Result[bo
     };
     let required = WAKE_OP | (if minor { CONTINUE_OP } else { COPY_ZERO_OPS });
     let mut range = UffdRegister { start, length, mode, ioctls: 0 };
-    let (status, error) = KvmHost::watch(fd, REGISTER, inout range);
+    let (status, error) = int_outcome(watch(fd, REGISTER, inout range));
     if status != 0 {
         return Result::Err(error);
     }
@@ -176,7 +199,7 @@ pub fn uffd_range(fd: i32, start: u64, length: u64, action: UffdAction) -> Resul
     let request = match action {
         UffdAction::CopyFrom(src) => {
             let mut copy = UffdCopy { dst: start, src, length, mode: 0, copied: 0 };
-            let (rc, err) = KvmHost::resolve_copy(fd, COPY, inout copy);
+            let (rc, err) = int_outcome(resolve_copy(fd, COPY, inout copy));
             return progress(rc, err, copy.copied, length);
         },
         UffdAction::ZeroPage => ZERO_PAGE,
@@ -185,7 +208,7 @@ pub fn uffd_range(fd: i32, start: u64, length: u64, action: UffdAction) -> Resul
         UffdAction::Unregister => UNREGISTER,
     };
     let mut range = UffdRange { start, length, mode: 0, mapped: 0 };
-    let (rc, err) = KvmHost::resolve_range(fd, request, inout range);
+    let (rc, err) = int_outcome(resolve_range(fd, request, inout range));
     let expected = if request == WAKE || request == UNREGISTER {
         0
     } else {
@@ -418,7 +441,7 @@ fn resolve_fault(fd: i32, region: Region, offset: u64, in zeros: Slice[u8]) -> O
     let src = region.source +% offset;
     let action = if region.mode == Restore::Minor {
         UffdAction::ContinueRange
-    } else if KvmHost::memcmp(src, in zeros) == 0 {
+    } else if memcmp(src, in zeros) == 0 {
         UffdAction::ZeroPage
     } else {
         UffdAction::CopyFrom(src)
@@ -568,12 +591,12 @@ pub fn prefetch_resident(
         Option::None => return Result::Err(EINVAL),
     };
     let bytes = BATCH_PAGES *% PAGE;
-    let (scratch, err) = KvmHost::map_checked(0, bytes, RW, PRIVATE_ANON, -1, 0);
+    let (scratch, err) = address_outcome(map_checked(0, bytes, RW, PRIVATE_ANON, -1, 0));
     if scratch == MAP_FAILED {
         return Result::Err(err);
     }
     let result = copy_runs(fd, base, scratch, in table, in runs.as_slice());
-    let _ = KvmHost::munmap(scratch, bytes);
+    let _ = munmap(scratch, bytes);
     result
 }
 
@@ -601,9 +624,9 @@ fn copy_runs(
             let dst = scratch +% offset *% PAGE;
             let src = table.try_get(start +% offset).unwrap_or(0);
             if src == 0 {
-                let _ = KvmHost::memset(dst, 0, PAGE);
+                let _ = memset(dst, 0, PAGE);
             } else {
-                let _ = KvmHost::copy_resident(dst, src, PAGE);
+                let _ = copy_resident(dst, src, PAGE);
             }
         }
         let dst = base +% start *% PAGE;
@@ -726,7 +749,7 @@ fn serve(
             if concurrent && events >= limit *% WORKERS {
                 return false;
             }
-            let _ = KvmHost::store(log +% events *% WORD_BYTES, in event, WORD_BYTES);
+            let _ = store(log +% events *% WORD_BYTES, in event, WORD_BYTES);
             events = events +% 1;
             if concurrent && flags == RACED {
                 continue;
@@ -739,7 +762,7 @@ fn serve(
 fn reap(pid: i32) -> bool eff [Ffi[KvmHost]] {
     let mut status: i32 = 0;
     loop {
-        let (result, err) = KvmHost::waitpid(pid, inout status, WAIT_OPTIONS);
+        let (result, err) = int_outcome(waitpid(pid, inout status, WAIT_OPTIONS));
         if result < 0 && err == EINTR {
             continue;
         }
@@ -791,14 +814,14 @@ fn populate(
     };
     let available = register(fd, region);
     if available != Option::Some(true) {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
         return available;
     }
     // A warm recording measures the second pass over the same mapping.
     if session == Session::RepeatPrefetch {
         let mut first = record.prefetch;
         if prefetch(fd, region, in runs, inout first) == Option::None {
-            let _ = KvmHost::close(fd);
+            let _ = close(fd);
             return Option::Some(false);
         }
     }
@@ -810,7 +833,7 @@ fn populate(
         || count == Option::Some(region.capacity / PAGE)
         || (recording && order.try_get(0) == Option::None)
     {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
         if recording && count != Option::None {
             if concurrent {
                 return Option::Some(concurrent_touch(region.base, in touches));
@@ -833,7 +856,7 @@ fn populate(
         MAP_FAILED
     };
     if recording && log == MAP_FAILED {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
         return Option::Some(false);
     }
     let started = start(fd, region, in runs, in order.as_slice(), log, session, inout service);
@@ -853,14 +876,14 @@ fn populate(
             region.capacity / PAGE,
             inout record,
         );
-    let _ = KvmHost::munmap(log, slots *% WORD_BYTES);
+    let _ = munmap(log, slots *% WORD_BYTES);
     Option::Some(ok)
 }
 
 fn visit(base: u64, in touches: Slice[u64]) eff [Ffi[KvmHost]] {
     let mut value: u64 = 0;
     for index in touches {
-        let _ = KvmHost::load(inout value, base +% index *% PAGE, 1);
+        let _ = load(inout value, base +% index *% PAGE, 1);
     }
 }
 
@@ -869,7 +892,7 @@ fn start_thread(fd: i32, region: Region, session: Session, inout service.{reader
     let stop = match new_stop() {
         Result::Ok(stop) => stop,
         Result::Err(_) => {
-            let _ = KvmHost::close(fd);
+            let _ = close(fd);
             return false;
         },
     };
@@ -890,8 +913,8 @@ fn start_thread(fd: i32, region: Region, session: Session, inout service.{reader
             true
         },
         Result::Err(_) => {
-            let _ = KvmHost::close(stop);
-            let _ = KvmHost::close(fd);
+            let _ = close(stop);
+            let _ = close(fd);
             false
         },
     }
@@ -928,16 +951,16 @@ pub fn finish_image(
                 _ => false,
             };
             let collected = collect_reader(job.worker, inout record.order.as_slice_mut());
-            let _ = KvmHost::close(job.worker.stop);
-            let _ = KvmHost::close(job.fd);
+            let _ = close(job.worker.stop);
+            let _ = close(job.fd);
             if job.image != 0 {
-                let _ = KvmHost::munmap(job.image, capacity);
+                let _ = munmap(job.image, capacity);
             }
             service.reader = Option::None;
             served && collected
         },
     };
-    let _ = KvmHost::munmap(base, capacity);
+    let _ = munmap(base, capacity);
     if ok {
         Option::Some(record)
     } else {
@@ -949,7 +972,7 @@ fn finish(inout service.{pid, stop}: Service) -> bool eff [Ffi[KvmHost]] {
     if service.pid < 0 {
         return true;
     }
-    let closed = KvmHost::close(service.stop);
+    let closed = close(service.stop);
     let ok = reap(service.pid);
     service.pid = -1;
     service.stop = -1;
@@ -968,14 +991,14 @@ fn start(
     let mut zeros = ChunkSeq::new[u8]();
     zeros.resize(PAGE, 0);
     let mut pipe = PipeEnds { reader: -1, writer: -1 };
-    let (opened, _) = KvmHost::pipe2(inout pipe, O_CLOEXEC);
+    let (opened, _) = int_outcome(pipe2(inout pipe, O_CLOEXEC));
     if opened != 0 {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
         return false;
     }
-    let pid = KvmHost::fork();
+    let pid = fork();
     if pid == 0 {
-        let _ = KvmHost::close(pipe.writer);
+        let _ = close(pipe.writer);
         let ok = serve(
             fd,
             pipe.reader,
@@ -986,15 +1009,15 @@ fn start(
             log,
             session,
         );
-        KvmHost::exit_child(if ok { 0 } else { 1 });
+        exit_child(if ok { 0 } else { 1 });
         return false;
     }
     // The child alone owns the userfaultfd. An error closes its last
     // reference and releases blocked faults before waitpid reports failure.
-    let _ = KvmHost::close(fd);
-    let _ = KvmHost::close(pipe.reader);
+    let _ = close(fd);
+    let _ = close(pipe.reader);
     if pid < 0 {
-        let _ = KvmHost::close(pipe.writer);
+        let _ = close(pipe.writer);
         return false;
     }
     service.pid = pid;
@@ -1019,7 +1042,7 @@ fn touch(
         let mut value: u64 = 0;
         let mut offset: u64 = 0;
         while offset < region.capacity {
-            let _ = KvmHost::load(inout value, region.base +% offset, 1);
+            let _ = load(inout value, region.base +% offset, 1);
             offset = offset +% PAGE;
         }
     }
@@ -1049,12 +1072,12 @@ pub fn restore(
         return Load::Loaded(source, entry);
     }
     let base = if mode == Restore::Missing {
-        KvmHost::mmap(0, capacity, RW, PRIVATE_ANON, -1, 0)
+        mmap(0, capacity, RW, PRIVATE_ANON, -1, 0)
     } else {
         source
     };
     if base == MAP_FAILED {
-        let _ = KvmHost::munmap(source, capacity);
+        let _ = munmap(source, capacity);
         return Load::Invalid;
     }
     let result = populate(
@@ -1066,12 +1089,12 @@ pub fn restore(
         inout service,
     );
     if mode == Restore::Missing && service.reader == Option::None {
-        let _ = KvmHost::munmap(source, capacity);
+        let _ = munmap(source, capacity);
     }
     if result == Option::Some(true) {
         return Load::Loaded(base, entry);
     }
-    let _ = KvmHost::munmap(base, capacity);
+    let _ = munmap(base, capacity);
     if result == Option::None {
         Load::Unavailable
     } else {

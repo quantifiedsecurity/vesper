@@ -23,6 +23,28 @@ use @vesper/pulse::select::{
     any_driver_submit,
     select_open,
 };
+use self::sys::pool_sys::{
+    INFINITE,
+    acquire_srw_lock_exclusive,
+    close_handle,
+    copy_in,
+    copy_out,
+    get_current_process,
+    get_current_thread,
+    get_process_affinity_mask,
+    get_process_heap,
+    heap_alloc,
+    heap_free,
+    initialize_condition_variable,
+    initialize_srw_lock,
+    load,
+    release_srw_lock_exclusive,
+    set_thread_affinity_mask,
+    sleep,
+    sleep_condition_variable_srw,
+    store,
+    wake_all_condition_variable,
+};
 
 const WORD_SIZE: u64 = 8;
 const US_PER_MS: u64 = 1000;
@@ -67,27 +89,27 @@ pub struct PoolOsDriver {
 }
 
 pub fn pool_alloc(bytes: u64) -> u64 eff [Ffi[PoolSys]] {
-    PoolSys::HeapAlloc(PoolSys::GetProcessHeap(), HEAP_ZERO_MEMORY, bytes)
+    heap_alloc(get_process_heap(), HEAP_ZERO_MEMORY, bytes)
 }
 
 pub fn pool_free(address: u64) eff [Ffi[PoolSys]] {
-    let _ = PoolSys::HeapFree(PoolSys::GetProcessHeap(), 0, address);
+    let _ = heap_free(get_process_heap(), 0, address);
 }
 
 pub fn pool_get(address: u64) -> u64 eff [Ffi[PoolSys]] {
     let mut value: u64 = 0;
-    PoolSys::load(inout value, address, WORD_SIZE);
+    load(inout value, address, WORD_SIZE);
     value
 }
 
 pub fn pool_put(address: u64, value: u64) eff [Ffi[PoolSys]] {
-    PoolSys::store(address, in value, WORD_SIZE);
+    store(address, in value, WORD_SIZE);
 }
 
 /// Copy `bytes` to `address`.
 pub fn pool_copy_in(address: u64, in bytes: Slice[u8]) eff [Ffi[PoolSys]] {
     if bytes.len() > 0 {
-        PoolSys::copy_in(address, in bytes);
+        copy_in(address, in bytes);
     }
 }
 
@@ -95,46 +117,46 @@ pub fn pool_copy_in(address: u64, in bytes: Slice[u8]) eff [Ffi[PoolSys]] {
 pub fn pool_copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[PoolSys]] {
     let length = bytes.len();
     if length > 0 {
-        let _ = PoolSys::copy_out(inout bytes, address, length);
+        let _ = copy_out(inout bytes, address, length);
     }
 }
 
 pub fn pool_lock_init(mutex: u64) eff [Ffi[PoolSys]] {
-    PoolSys::InitializeSRWLock(mutex);
+    initialize_srw_lock(mutex);
 }
 
 pub fn pool_lock(mutex: u64) eff [Ffi[PoolSys]] {
-    PoolSys::AcquireSRWLockExclusive(mutex);
+    acquire_srw_lock_exclusive(mutex);
 }
 
 pub fn pool_unlock(mutex: u64) eff [Ffi[PoolSys]] {
-    PoolSys::ReleaseSRWLockExclusive(mutex);
+    release_srw_lock_exclusive(mutex);
 }
 
 pub fn pool_cond_init(cond: u64) eff [Ffi[PoolSys]] {
-    PoolSys::InitializeConditionVariable(cond);
+    initialize_condition_variable(cond);
 }
 
 pub fn pool_cond_broadcast(cond: u64) eff [Ffi[PoolSys]] {
-    PoolSys::WakeAllConditionVariable(cond);
+    wake_all_condition_variable(cond);
 }
 
 pub fn pool_cond_wait(cond: u64, mutex: u64) eff [Ffi[PoolSys]] {
-    let _ = PoolSys::SleepConditionVariableSRW(cond, mutex, PoolSys::INFINITE, 0);
+    let _ = sleep_condition_variable_srw(cond, mutex, INFINITE, 0);
 }
 
 /// Wait at most `ms` milliseconds.
 pub fn pool_cond_wait_ms(cond: u64, mutex: u64, ms: u64) eff [Ffi[PoolSys]] {
-    let _ = PoolSys::SleepConditionVariableSRW(cond, mutex, wrapping_u32(ms), 0);
+    let _ = sleep_condition_variable_srw(cond, mutex, wrapping_u32(ms), 0);
 }
 
 /// Sleep for `us` microseconds, rounded up to whole milliseconds.
 pub fn pool_sleep_us(us: u64) eff [Ffi[PoolSys]] {
-    PoolSys::Sleep(wrapping_u32((us +% US_PER_MS -% 1) / US_PER_MS));
+    sleep(wrapping_u32((us +% US_PER_MS -% 1) / US_PER_MS));
 }
 
 pub fn pool_close(file: u64) eff [Ffi[PoolSys]] {
-    let _ = PoolSys::CloseHandle(file);
+    let _ = close_handle(file);
 }
 
 /// The number of cores `mask` allows.
@@ -175,12 +197,12 @@ fn nth_core(mask: u64, index: u64) -> (u64, u64) {
 pub fn pool_pin(index: u64) -> Option[u64] eff [Ffi[PoolSys]] {
     let mut allowed: u64 = 0;
     let mut system: u64 = 0;
-    let process = PoolSys::GetCurrentProcess();
-    if PoolSys::GetProcessAffinityMask(process, inout allowed, inout system) == 0 {
+    let process = get_current_process();
+    if get_process_affinity_mask(process, inout allowed, inout system) == 0 {
         return Option::None;
     }
     let (mask, core) = nth_core(allowed, index);
-    if mask == 0 || PoolSys::SetThreadAffinityMask(PoolSys::GetCurrentThread(), mask) == 0 {
+    if mask == 0 || set_thread_affinity_mask(get_current_thread(), mask) == 0 {
         Option::None
     } else {
         Option::Some(core)

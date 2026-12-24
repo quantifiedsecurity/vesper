@@ -1,0 +1,428 @@
+// A package directory to its files, and an archive back to a directory.
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    create_dir,
+    create_dir_all_path,
+    create_new,
+    invalid_input,
+    kind_dir,
+    kind_file,
+    kind_symlink,
+    raise_kind,
+    read_path_limit,
+    remove_dir_all,
+    symlink_metadata_path,
+};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use self::archive::{MAX_UNPACKED_BYTES, decode, encode};
+use self::fault::{VpkgError, VpkgFault, fault_at, fault_of, io_fault, refuse_at};
+use self::files::{
+    Files,
+    MANIFEST_NAME,
+    SEPARATOR,
+    byte,
+    data_end,
+    data_start,
+    file_count,
+    new_files,
+    path_end,
+    path_start,
+    portable_path,
+    push_file,
+    same_text,
+    sorted,
+};
+use self::ignore::{Rules, add_rules, ignored, new_rules};
+use self::tar::entry_bytes;
+
+const IGNORE_FILE: Str = ".gitignore";
+const REPOSITORY: Str = ".git";
+// A linked worktree's `.git` file, and the repository file that names the
+// shared repository from the worktree's own.
+const GIT_DIR_LINE: Str = "gitdir: ";
+const COMMON_DIR_FILE: Str = "commondir";
+const EXCLUDE_FILE: Str = "info/exclude";
+// Version control, tool state and archives: left out wherever they are.
+const TRANSIENT_NAMES: Str = ".git .hg .jj .svn .lake .vesper .DS_Store";
+const ARCHIVE_SUFFIX: Str = ".vpkg";
+// Build output, left out at the package root only.
+const BUILD_DIRECTORIES: Str = "target buck-out";
+// Bazel's links into its output tree.
+const BAZEL_LINK_PREFIX: Str = "bazel-";
+// An ignore file or worktree pointer is read up to this size.
+const MAX_CONTROL_BYTES: u64 = 1048576;
+const BACKSLASH: u8 = 92;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const COLON: u8 = 58;
+
+fn joined(in directory: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    if !directory.is_empty() && !name.is_empty() {
+        r#out.push(SEPARATOR);
+    }
+    r#out.extend(in name);
+    r#out
+}
+
+fn exists(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let _ = symlink_metadata_path(in path);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// The contents of a control file, or nothing when there is none.
+fn control_file(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    if !exists(in path) {
+        return ChunkSeq::new[u8]();
+    }
+    read_path_limit(in path, MAX_CONTROL_BYTES)
+}
+
+// Whether `name` is one of the space-separated words of `list`.
+fn listed(in list: Str, in name: Slice[u8]) -> bool {
+    let words = list.as_bytes();
+    let mut from: u64 = 0;
+    for i in 0..words.len() +% 1 {
+        if i == words.len() || byte(in words, i) == SPACE {
+            if same_text(in words[from..i], in name) {
+                return true;
+            }
+            from = i +% 1;
+        }
+    }
+    false
+}
+
+fn ends_with(in name: Slice[u8], in suffix: Str) -> bool {
+    let want = suffix.as_bytes();
+    name.len() >= want.len() && same_text(in name[name.len() -% want.len()..name.len()], in want)
+}
+
+fn starts_with(in name: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    name.len() >= want.len() && same_text(in name[0..want.len()], in want)
+}
+
+// Whether an entry is left out whatever the ignore files say.
+fn transient(in name: Slice[u8], kind: u32, at_root: bool) -> bool {
+    listed(in TRANSIENT_NAMES, in name)
+        || (kind == kind_file() && ends_with(in name, ARCHIVE_SUFFIX))
+        || (at_root && kind == kind_dir() && listed(in BUILD_DIRECTORIES, in name))
+        || (at_root && kind == kind_symlink() && starts_with(in name, BAZEL_LINK_PREFIX))
+}
+
+fn without_line_end(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = text.len();
+    while end > 0
+        && (byte(in text, end -% 1) == LINE_FEED || byte(in text, end -% 1) == CARRIAGE_RETURN)
+    {
+        end = end -% 1;
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text[0..end]);
+    r#out
+}
+
+fn absolute(in path: Slice[u8]) -> bool {
+    byte(in path, 0) == SEPARATOR || byte(in path, 0) == BACKSLASH || byte(in path, 1) == COLON
+}
+
+// `path` as written in a file under `directory`.
+fn resolved(in directory: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    if absolute(in path) {
+        joined(in path, in "".as_bytes())
+    } else {
+        joined(in directory, in path)
+    }
+}
+
+// The repository's own exclude file, for the worktree at `root`.
+fn exclude_patterns(in root: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut repository = joined(in root, in REPOSITORY.as_bytes());
+    if symlink_metadata_path(in repository.as_slice()).kind == kind_file() {
+        let pointer = control_file(in repository.as_slice());
+        let line = without_line_end(in pointer.as_slice());
+        if !starts_with(in line.as_slice(), GIT_DIR_LINE) {
+            return ChunkSeq::new[u8]();
+        }
+        let start = GIT_DIR_LINE.as_bytes().len();
+        repository = resolved(in root, in line[start..line.len()]);
+        let common_at = joined(in repository.as_slice(), in COMMON_DIR_FILE.as_bytes());
+        let common = control_file(in common_at.as_slice());
+        if !common.is_empty() {
+            let shared = without_line_end(in common.as_slice());
+            repository = resolved(in repository.as_slice(), in shared.as_slice());
+        }
+    }
+    let exclude = joined(in repository.as_slice(), in EXCLUDE_FILE.as_bytes());
+    control_file(in exclude.as_slice())
+}
+
+// The length of the longest prefix of `path` that holds `.git`, or `path`'s
+// own length when none does.
+fn repository_root(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut end = path.len();
+    loop {
+        let candidate = joined(in path[0..end], in REPOSITORY.as_bytes());
+        if exists(in candidate.as_slice()) {
+            return end;
+        }
+        while end > 0 && !is_separator(byte(in path, end -% 1)) {
+            end = end -% 1;
+        }
+        if end <= 1 {
+            return path.len();
+        }
+        end = end -% 1;
+    }
+}
+
+// Canonical paths use `\` on Windows.
+fn is_separator(b: u8) -> bool {
+    b == SEPARATOR || b == BACKSLASH
+}
+
+fn add_ignore_file(inout rules: Rules, in directory: Slice[u8], in base: Slice[u8])
+    eff [Ffi[StdFs], Fail[IoError], Fail[VpkgError]] {
+    let path = joined(in directory, in IGNORE_FILE.as_bytes());
+    let source = control_file(in path.as_slice());
+    add_rules(inout rules, in base, in source.as_slice());
+}
+
+// Add the ignore rules that apply above the package: the repository's exclude
+// file and the `.gitignore` files from its root down to the package's parent.
+// The result is the package's path below the root (empty, or ending in `/`),
+// the base of the package's own patterns.
+fn outer_rules(inout rules: Rules, in directory: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[IoError], Fail[VpkgError]] {
+    let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let package = canonicalize_path(in directory);
+    let root = repository_root(in package.as_slice());
+    let top = package[0..root];
+    let marker = joined(in top, in REPOSITORY.as_bytes());
+    if exists(in marker.as_slice()) {
+        let exclude = exclude_patterns(in top);
+        add_rules(inout rules, in "".as_bytes(), in exclude.as_slice());
+    }
+    let mut end = root;
+    while end < package.len() {
+        add_ignore_file(inout rules, in package[0..end], in prefix.as_slice());
+        let from = end +% 1;
+        end = from;
+        while end < package.len() && !is_separator(byte(in package.as_slice(), end)) {
+            end = end +% 1;
+        }
+        prefix.extend(in package[from..end]);
+        prefix.push(SEPARATOR);
+    }
+    prefix
+}
+
+// Add the files below the package directory `relative` (empty for the package
+// root, whose path below the repository is `prefix`). `current` is the path
+// being worked on, for errors, and `used` the tar bytes of the files so far.
+fn walk_directory(
+    in directory: Slice[u8],
+    in prefix: Slice[u8],
+    in relative: Slice[u8],
+    inout rules: Rules,
+    inout files: Files,
+    inout current: ChunkSeq[u8],
+    inout used: u64,
+) eff [Ffi[StdFs], Fail[IoError], Fail[VpkgError]] {
+    let here = if relative.is_empty() {
+        joined(in directory, in "".as_bytes())
+    } else {
+        joined(in directory, in relative)
+    };
+    current = joined(in relative, in "".as_bytes());
+    let mut base = joined(in prefix, in "".as_bytes());
+    base.extend(in relative);
+    if !relative.is_empty() {
+        base.push(SEPARATOR);
+    }
+    add_ignore_file(inout rules, in here.as_slice(), in base.as_slice());
+    let entries = list_dir_path(in here.as_slice());
+    for i in 0..entry_count(in entries) {
+        let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        let kind = entry_kind(in entries, i);
+        if transient(in name, kind, relative.is_empty()) {
+            continue;
+        }
+        let child = joined(in relative, in name);
+        let mut matched = joined(in base.as_slice(), in "".as_bytes());
+        matched.extend(in name);
+        if ignored(in rules, in matched.as_slice(), kind == kind_dir()) {
+            continue;
+        }
+        current = joined(in child.as_slice(), in "".as_bytes());
+        let on_disk = joined(in directory, in child.as_slice());
+        if kind == kind_dir() {
+            // A directory with a manifest of its own is another package.
+            let manifest = joined(in on_disk.as_slice(), in MANIFEST_NAME.as_bytes());
+            if !exists(in manifest.as_slice()) {
+                walk_directory(
+                    in directory,
+                    in prefix,
+                    in child.as_slice(),
+                    inout rules,
+                    inout files,
+                    inout current,
+                    inout used,
+                );
+            }
+        } else if kind == kind_file() {
+            if !portable_path(in child.as_slice()) {
+                refuse_at(VpkgFault::BadPath, in child.as_slice());
+            }
+            let room = MAX_UNPACKED_BYTES -% used;
+            let contents = read_path_limit(in on_disk.as_slice(), room +% 1);
+            if entry_bytes(contents.len()) > room {
+                refuse_at(VpkgFault::UnpackedTooLarge, in child.as_slice());
+            }
+            used = used +% entry_bytes(contents.len());
+            push_file(inout files, in child.as_slice(), in contents.as_slice());
+        } else {
+            Fail::raise(fault_at(VpkgFault::NotAFile, in child.as_slice()));
+        }
+    }
+}
+
+// The walk of `collect`.
+fn walk_package(in directory: Slice[u8], inout files: Files, inout current: ChunkSeq[u8])
+    eff [Ffi[StdFs], Fail[IoError], Fail[VpkgError]] {
+    let mut rules = new_rules();
+    let prefix = outer_rules(inout rules, in directory);
+    let mut used: u64 = 0;
+    walk_directory(
+        in directory,
+        in prefix.as_slice(),
+        in "".as_bytes(),
+        inout rules,
+        inout files,
+        inout current,
+        inout used,
+    );
+}
+
+// `walk_package`, with a file system error handed back.
+fn try_walk(
+    in directory: Slice[u8],
+    inout files: Files,
+    inout current: ChunkSeq[u8],
+) -> Option[IoError] eff [Ffi[StdFs], Fail[VpkgError]] {
+    handle Fail[IoError] in {
+        walk_package(in directory, inout files, inout current);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// The files of the package at `directory` that its archive holds, in path
+// order: every regular file, without what `.gitignore` files leave out,
+// version control and build output, or packages nested inside it.
+pub fn collect(in directory: Slice[u8]) -> Files eff [Ffi[StdFs], Fail[VpkgError]] {
+    let mut files = new_files();
+    let mut current: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // A handler clause sees values as they were when its handler was entered,
+    // so the path is read out here, after the walk.
+    match try_walk(in directory, inout files, inout current) {
+        Option::Some(e) => Fail::raise(io_fault(e, in current.as_slice())),
+        Option::None => (),
+    }
+    sorted(in files)
+}
+
+// The canonical `.vpkg` of the package at `directory`.
+pub fn pack_dir(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[VpkgError]] {
+    let files = collect(in directory);
+    encode(in files)
+}
+
+// The text of a checked path, for the calls that take one.
+fn text_of(in bytes: Slice[u8]) -> String eff [Fail[IoError]] {
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => text,
+        Option::None => raise_kind(invalid_input()),
+    }
+}
+
+// Each file under `destination`. `current` is the path being written.
+fn write_files(in files: Files, in destination: Slice[u8], inout current: ChunkSeq[u8])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    for i in 0..file_count(in files) {
+        let path = files.paths[path_start(in files, i)..path_end(in files, i)];
+        current = joined(in path, in "".as_bytes());
+        let target = joined(in destination, in path);
+        let mut parent = target.len();
+        while parent > destination.len() && byte(in target.as_slice(), parent -% 1) != SEPARATOR {
+            parent = parent -% 1;
+        }
+        create_dir_all_path(in target[0..parent -% 1]);
+        let name = text_of(in target.as_slice());
+        // `create_new` never overwrites: two paths the file system takes for
+        // one fail here.
+        create_new(in name.as_str(), in files.data[data_start(in files, i)..data_end(in files, i)]);
+    }
+}
+
+fn try_write(
+    in files: Files,
+    in destination: Slice[u8],
+    inout current: ChunkSeq[u8],
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_files(in files, in destination, inout current);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Write the files of `archive` into `destination`, which must not exist.
+// The whole archive is checked first; a failure leaves nothing behind.
+pub fn unpack_into(in archive: Slice[u8], in destination: Str) eff [Ffi[StdFs], Fail[VpkgError]] {
+    let files = decode(in archive);
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    root.extend(in destination.as_bytes());
+    if exists(in root.as_slice()) {
+        Fail::raise(fault_at(VpkgFault::DestinationExists, in root.as_slice()));
+    }
+    handle Fail[IoError] in {
+        create_dir(in destination);
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(io_fault(e, in root.as_slice())),
+    }
+    let mut current: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let failed = try_write(in files, in root.as_slice(), inout current);
+    match failed {
+        Option::Some(e) => {
+            discard(in destination);
+            Fail::raise(io_fault(e, in current.as_slice()))
+        },
+        Option::None => (),
+    }
+}
+
+fn discard(in destination: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in destination);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}

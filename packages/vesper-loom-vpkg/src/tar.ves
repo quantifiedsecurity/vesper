@@ -1,0 +1,177 @@
+// The canonical tar header (POSIX ustar) of one regular file. Every field but
+// the path and the size is fixed, so a header has one encoding, and reading
+// one is building it again and comparing.
+use @vesper-std/sugar::guard;
+use self::files::{SEPARATOR, byte};
+
+pub const BLOCK_BYTES: u64 = 512;
+const BLOCK_MASK: u64 = BLOCK_BYTES - 1;
+// Two zero blocks end the stream.
+pub const END_BLOCKS: u64 = 2;
+
+pub const NAME_BYTES: u64 = 100;
+pub const PREFIX_BYTES: u64 = 155;
+pub const SIZE_AT: u64 = 124;
+pub const SIZE_DIGITS: u64 = 11;
+pub const PREFIX_AT: u64 = 345;
+const CHECKSUM_DIGITS: u64 = 6;
+const RESERVED_BYTES: u64 = 12;
+const OWNER_NAME_BYTES: u64 = 32;
+
+const MODE: Str = "0000644";
+const ZERO_NUMBER: Str = "0000000";
+const ZERO_TIME: Str = "00000000000";
+const BLANK_CHECKSUM: Str = "        ";
+const REGULAR_FILE: u8 = 48;
+const MAGIC: Str = "ustar";
+const VERSION: Str = "00";
+
+const OCTAL_BITS: u64 = 3;
+const OCTAL_MASK: u64 = 7;
+pub const DIGIT_ZERO: u8 = 48;
+const SPACE: u8 = 32;
+
+// How many bytes of `path` go in the prefix field: 0 when the whole path fits
+// the name field, else the shortest prefix that leaves a name that fits.
+// `None` when the path fits neither way.
+pub fn prefix_length(in path: Slice[u8]) -> Option[u64] {
+    let n = path.len();
+    if n <= NAME_BYTES {
+        return Option::Some(0);
+    }
+    for i in 0..n {
+        if byte(in path, i) == SEPARATOR && n -% i -% 1 <= NAME_BYTES {
+            if i > PREFIX_BYTES || i +% 1 == n {
+                return Option::None;
+            }
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn pad_to(inout r#out: ChunkSeq[u8], length: u64) {
+    r#out.resize(length, 0);
+}
+
+// Character `i` of the low `digits` octal digits of `value`, most significant
+// first.
+fn octal_digit(value: u64, digits: u64, i: u64) -> u8 {
+    let shift = (digits -% 1 -% i) *% OCTAL_BITS;
+    let digit = wrapping_shr_u64(value, wrapping_u32(shift)) & OCTAL_MASK;
+    DIGIT_ZERO +% wrapping_u8(digit)
+}
+
+fn push_octal(inout r#out: ChunkSeq[u8], value: u64, digits: u64) {
+    for i in 0..digits {
+        r#out.push(octal_digit(value, digits, i));
+    }
+}
+
+// The header of the file at `path` with `size` bytes, appended to `out`;
+// false when the path does not fit.
+pub fn push_header(inout r#out: ChunkSeq[u8], in path: Slice[u8], size: u64) -> bool {
+    guard let Option::Some(split) = prefix_length(in path) else {
+        return false;
+    };
+    let name_at = if split == 0 { 0 } else { split +% 1 };
+    let start = r#out.len();
+    r#out.extend(in path[name_at..path.len()]);
+    pad_to(inout r#out, start +% NAME_BYTES);
+    r#out.extend(in MODE.as_bytes());
+    r#out.push(0);
+    // uid, gid
+    r#out.extend(in ZERO_NUMBER.as_bytes());
+    r#out.push(0);
+    r#out.extend(in ZERO_NUMBER.as_bytes());
+    r#out.push(0);
+    push_octal(inout r#out, size, SIZE_DIGITS);
+    r#out.push(0);
+    r#out.extend(in ZERO_TIME.as_bytes());
+    r#out.push(0);
+    let checksum_at = r#out.len();
+    r#out.extend(in BLANK_CHECKSUM.as_bytes());
+    r#out.push(REGULAR_FILE);
+    // linkname
+    let after_type = r#out.len();
+    pad_to(inout r#out, after_type +% NAME_BYTES);
+    r#out.extend(in MAGIC.as_bytes());
+    r#out.push(0);
+    r#out.extend(in VERSION.as_bytes());
+    // uname, gname
+    let after_version = r#out.len();
+    pad_to(inout r#out, after_version +% OWNER_NAME_BYTES +% OWNER_NAME_BYTES);
+    // devmajor, devminor
+    r#out.extend(in ZERO_NUMBER.as_bytes());
+    r#out.push(0);
+    r#out.extend(in ZERO_NUMBER.as_bytes());
+    r#out.push(0);
+    let prefix_at = r#out.len();
+    r#out.extend(in path[0..split]);
+    pad_to(inout r#out, prefix_at +% PREFIX_BYTES +% RESERVED_BYTES);
+
+    // The checksum is the sum of the header with its own field blank.
+    let mut sum: u64 = 0;
+    for i in start..r#out.len() {
+        sum = sum +% widen_u64(byte(in r#out.as_slice(), i));
+    }
+    for i in 0..CHECKSUM_DIGITS {
+        let _ = r#out.try_set(checksum_at +% i, octal_digit(sum, CHECKSUM_DIGITS, i));
+    }
+    let _ = r#out.try_set(checksum_at +% CHECKSUM_DIGITS, 0);
+    let _ = r#out.try_set(checksum_at +% CHECKSUM_DIGITS +% 1, SPACE);
+    true
+}
+
+// The header of the file at `path` with `size` bytes; empty when the path does
+// not fit.
+pub fn header_of(in path: Slice[u8], size: u64) -> ChunkSeq[u8] {
+    let mut block: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let _ = push_header(inout block, in path, size);
+    block
+}
+
+// The number in the size field of the header `block`; `None` when the field
+// is not all octal digits.
+pub fn size_of(in block: Slice[u8]) -> Option[u64] {
+    let mut value: u64 = 0;
+    for i in 0..SIZE_DIGITS {
+        let digit = byte(in block, SIZE_AT +% i);
+        if digit < DIGIT_ZERO || digit > DIGIT_ZERO +% wrapping_u8(OCTAL_MASK) {
+            return Option::None;
+        }
+        value = (value << OCTAL_BITS) | widen_u64(digit -% DIGIT_ZERO);
+    }
+    Option::Some(value)
+}
+
+fn field_length(in block: Slice[u8], at: u64, limit: u64) -> u64 {
+    let mut n: u64 = 0;
+    while n < limit && byte(in block, at +% n) != 0 {
+        n = n +% 1;
+    }
+    n
+}
+
+// The path a header names: its prefix field, `/` and its name field.
+pub fn path_of(in block: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let prefix = field_length(in block, PREFIX_AT, PREFIX_BYTES);
+    if prefix > 0 {
+        path.extend(in block[(PREFIX_AT)..PREFIX_AT +% prefix]);
+        path.push(SEPARATOR);
+    }
+    let name = field_length(in block, 0, NAME_BYTES);
+    path.extend(in block[0..name]);
+    path
+}
+
+// The zero bytes that fill a file of `size` bytes to whole blocks.
+pub fn padding(size: u64) -> u64 {
+    (BLOCK_BYTES -% (size & BLOCK_MASK)) & BLOCK_MASK
+}
+
+// The stream bytes a file of `size` bytes takes, header included.
+pub fn entry_bytes(size: u64) -> u64 {
+    BLOCK_BYTES +% size +% padding(size)
+}

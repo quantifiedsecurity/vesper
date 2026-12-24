@@ -2327,7 +2327,7 @@ fn generator_function(inout p: P, method: bool) {
     let rows = p.rows_trail.len();
     let values = p.vals_trail.len();
     p.method_header = method;
-    function_header(inout p);
+    function_header(inout p, true);
     p.method_header = false;
     let bad = p.bad_param;
     let start = p.bad_start;
@@ -2358,7 +2358,7 @@ fn inline_generator(inout p: P) -> Ex {
 }
 
 // `Parser::function_header`; whether the function is generic.
-fn function_header(inout p: P) -> bool {
+fn function_header(inout p: P, generator: bool) -> bool {
     let measure = at_ghost_measure(in p);
     if at_ghost_fn(in p, 0) {
         trivia(inout p);
@@ -2383,6 +2383,7 @@ fn function_header(inout p: P) -> bool {
     }
     p.pending.clear();
     bind_rows(inout p, mark);
+    let open = idx(in p, 0);
     expect(inout p, k_l_paren());
     if measure && !at(in p, k_in()) {
         err(inout p, in "expected an 'in' parameter in a ghost measure");
@@ -2390,6 +2391,7 @@ fn function_header(inout p: P) -> bool {
     params(inout p, k_r_paren());
     let count = p.binds.len() -% mark;
     bind_values(inout p, mark);
+    let close = idx(in p, 0);
     expect(inout p, k_r_paren());
     if measure {
         if count != 1 {
@@ -2413,7 +2415,126 @@ fn function_header(inout p: P) -> bool {
         restricted(inout p);
         finish_node(inout p);
     }
+    if at_text(in p, 0, in decreases_word()) {
+        decreases_clause(inout p, open, close, generator || measure);
+    }
     generic
+}
+
+fn decreases_word() -> String { "decreases" }
+const MEASURE_WITHOUT_BODY: Str = "only a function with a body takes a `decreases` clause";
+const MEASURE_SHAPE: Str = "a `decreases` measure is built from unsigned integer parameters, integer literals, `+`, `-`, `*` and parentheses, with `,` between lexicographic components";
+
+// A function's termination measure, `decreases e1, e2`, compared
+// lexicographically. It names parameters only: lowering skips it, and the
+// Lean extraction proves that each recursive call makes it smaller.
+fn decreases_clause(inout p: P, open: u64, close: u64, bodiless: bool) {
+    let clause = idx(in p, 0);
+    trivia(inout p);
+    start_node(inout p, NodeKind::DecreasesClause);
+    bump(inout p);
+    let first = idx(in p, 0);
+    loop {
+        restricted(inout p);
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    let past = idx(in p, 0);
+    finish_node(inout p);
+    if bodiless || at(in p, k_semi()) {
+        measure_error(inout p, clause, in MEASURE_WITHOUT_BODY);
+        return;
+    }
+    let mut operand = true;
+    let mut depth: u64 = 0;
+    for i in first..past {
+        let k = tk(in p, i);
+        if trivia_kind(k) {
+            continue;
+        }
+        let fits = if operand {
+            if k == k_l_paren() {
+                depth = inc(depth);
+                true
+            } else {
+                operand = false;
+                k == k_int()
+                    || k == k_suffixed_int()
+                    || (k == k_lower() && unsigned_parameter(in p, i, open, close))
+            }
+        } else if k == k_r_paren() && depth > 0 {
+            depth = depth -% 1;
+            true
+        } else {
+            operand = true;
+            k == k_plus() || k == k_minus() || k == k_star() || (k == k_comma() && depth == 0)
+        };
+        if !fits {
+            measure_error(inout p, i, in MEASURE_SHAPE);
+            return;
+        }
+    }
+    if operand || depth != 0 {
+        measure_error(inout p, clause, in MEASURE_SHAPE);
+    }
+}
+
+fn measure_error(inout p: P, at_token: u64, in message: Str) {
+    let start = tstart(in p, at_token);
+    let end = tend(in p, at_token);
+    if diag_open(inout p, start, end) {
+        p.d.text.extend(in message.as_bytes());
+    }
+}
+
+// The non-trivia token after token `i`.
+fn following(in p: P, i: u64) -> u64 {
+    let mut j = inc(i);
+    while j < p.ntok && trivia_kind(tk(in p, j)) {
+        j = inc(j);
+    }
+    j
+}
+
+// Whether token `name` spells a parameter between the parentheses `open` and
+// `close` whose type is written as an unsigned integer and which has a value
+// on entry.
+fn unsigned_parameter(in p: P, name: u64, open: u64, close: u64) -> bool {
+    let sym = tsym(in p, name);
+    let mut depth: u64 = 0;
+    let mut previous = open;
+    for i in inc(open)..close {
+        let k = tk(in p, i);
+        if trivia_kind(k) {
+            continue;
+        }
+        if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
+            depth = inc(depth);
+        } else if is_closer(k) && depth > 0 {
+            depth = depth -% 1;
+        } else if depth == 0 && k == k_lower() && tsym(in p, i) == sym {
+            let before = tk(in p, previous);
+            let colon = following(in p, i);
+            if before != k_out() && colon < close && tk(in p, colon) == k_colon() {
+                let spelled = following(in p, colon);
+                let after = following(in p, spelled);
+                return spelled < close
+                    && unsigned_spelling(in p, spelled)
+                    && (after >= close || tk(in p, after) == k_comma());
+            }
+        }
+        previous = i;
+    }
+    false
+}
+
+fn unsigned_spelling(in p: P, i: u64) -> bool {
+    tok_is(in p, i, in "u8")
+        || tok_is(in p, i, in "u16")
+        || tok_is(in p, i, in "u32")
+        || tok_is(in p, i, in "u64")
+        || tok_is(in p, i, in "usize")
 }
 
 fn at_method(in p: P) -> bool {
@@ -2491,7 +2612,7 @@ fn function(inout p: P, op: bool) {
     let rows = p.rows_trail.len();
     let vals = p.vals_trail.len();
     let start = cur_start(in p);
-    let generic = function_header(inout p);
+    let generic = function_header(inout p, false);
     if p.editor && !op && p.hdr.is_empty() {
         header_note(inout p, start, p.d.code.len() == diags, !generic);
     }
@@ -3244,6 +3365,7 @@ fn where_clauses(inout p: P, predicates: bool) {
             || at(in p, k_l_brace())
             || at(in p, k_semi())
             || (predicates && at_text(in p, 0, in "ensures"))
+            || (predicates && at_text(in p, 0, in decreases_word()))
         {
             return;
         }
@@ -5818,7 +5940,7 @@ pub fn ranged_reset(inout p: P, sink t: Tokens) {
 // Whether the function is generic goes in `generic`.
 pub fn source_header(inout p: P, inout generic: bool) -> u64 {
     start_node(inout p, NodeKind::Module);
-    generic = function_header(inout p);
+    generic = function_header(inout p, false);
     if p.halted {
         return 1;
     }
@@ -6080,9 +6202,7 @@ fn consume_sugar_operator(inout p: P, end: u64) {
 // cannot close an outer header.
 fn dexpr(inout p: P) -> Ex {
     let header = p.no_struct;
-    if p.surface {
-        p.no_struct = false;
-    }
+    p.no_struct = false;
     let e = expr(inout p);
     p.no_struct = header;
     e
@@ -6734,8 +6854,20 @@ fn at_separator_text(in p: P) -> bool {
     true
 }
 
-// `Parser::sugar_hole`: `$name: sort`, `$..name: sort`, `$( .. ) sep? *`
-// or a pass-mode hole.
+// Whether a `$` stands among the tokens from index `from` up to the current
+// one.
+fn dollar_since(in p: P, from: u64) -> bool {
+    for i in from..idx(in p, 0) {
+        if tk(in p, i) == k_dollar() {
+            return true;
+        }
+    }
+    false
+}
+
+// `Parser::sugar_hole`: `$name: sort`, `$..name: sort`, a repetition
+// `$( .. ) sep? *` or `+`, an optional group `$( .. )?`, or a pass-mode
+// hole. An optional group holds fixed tokens only.
 fn sugar_hole(inout p: P, pass: bool, tag: bool) {
     trivia(inout p);
     start_node(inout p, NodeKind::SugarHole);
@@ -6747,18 +6879,27 @@ fn sugar_hole(inout p: P, pass: bool, tag: bool) {
         if pass {
             err(inout p, in "a repetition cannot have a pass mode");
         }
+        let group = idx(in p, 0);
         sugar_decl_group(inout p, k_l_paren(), true, true, tag);
         let k = kind(in p);
         let k1 = nth(in p, 1);
-        if !(k == k_plus() || k == k_star())
-            && (k1 == k_plus() || k1 == k_star())
-            && !at(in p, k_eof())
-            && at_separator_text(in p)
-        {
+        // `?` before `*` or `+` is that repetition's separator.
+        if k == k_question() && !(k1 == k_plus() || k1 == k_star()) {
+            if dollar_since(in p, group) {
+                err(inout p, in "an optional sugar group cannot hold a hole");
+            }
             bump(inout p);
-        }
-        if !(eat(inout p, k_star()) || eat(inout p, k_plus())) {
-            err(inout p, in "expected `*` or `+` after a sugar repetition");
+        } else {
+            if !(k == k_plus() || k == k_star())
+                && (k1 == k_plus() || k1 == k_star())
+                && !at(in p, k_eof())
+                && at_separator_text(in p)
+            {
+                bump(inout p);
+            }
+            if !(eat(inout p, k_star()) || eat(inout p, k_plus())) {
+                err(inout p, in "expected `*`, `+` or `?` after a sugar repetition");
+            }
         }
     } else {
         let sequence = eat(inout p, k_dot_dot());

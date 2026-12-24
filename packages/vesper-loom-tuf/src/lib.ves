@@ -1,8 +1,8 @@
 // @vesper/loom-tuf: verifies a target from a TUF repository, local or over
-// HTTP/1.1, and keeps the verified checkpoint in a private store. Vesper holds
+// HTTP or HTTPS, and keeps the verified checkpoint in a private store. Vesper holds
 // the whole verifier: bounded validation, the streaming JSON limiter, the
 // delegation graph checker, SHA-256, the Ed25519 role quorum, RFC 3339 time,
-// the fetch plan, the HTTP client over TCP, the directory snapshot and the
+// the fetch plan, the directory snapshot and the
 // checkpoint store with its exclusive lock.
 use self::checkpoint::parse_checkpoint_json as parse_checkpoint_json_impl;
 pub use self::ck::{
@@ -15,17 +15,8 @@ pub use self::ck::{
     ck_root_version,
 };
 pub use self::errors::{TufError, error_bytes, error_of, error_with, fail};
-pub use self::net::{
-    BaseUrl,
-    Resolved,
-    http_exchange,
-    http_get,
-    parse_base_url,
-    recv_some,
-    resolve,
-    send_all,
-    tcp_connect,
-};
+pub use self::url::parse_base_url;
+pub use @vesper/loom-fetch::{Roots, Url, roots_from_pem};
 pub use self::snapshot::{SnapshotLimits, Tree, absolute_path, new_tree, read_target, snapshot_tree};
 pub use self::store::{Store, store_close, store_commit, store_create, store_load, store_open};
 pub use self::update::{
@@ -48,6 +39,7 @@ pub use self::update::{
     instant_now,
     source_local,
     source_network,
+    source_trust,
     tree_add,
     tree_find,
     update,
@@ -66,6 +58,7 @@ use @vesper/crypto::{
     hash,
     rsa_verify,
 };
+use @vesper/loom-fetch::get_request;
 use self::checkpoint::{
     CK_ERR_OK,
     CK_OUT_BOOT_END,
@@ -95,7 +88,6 @@ use self::fetch::{
     ready_for_target,
     record_response,
 };
-use self::http::{http_feed, request_target};
 use self::scope::path_matches;
 use self::timestamp::{
     INSTANT_WORDS,
@@ -110,6 +102,9 @@ use self::timestamp::{
 
 // ---------------------------------------------------------------------------
 // Named protocol, ASCII, UTF-8, and limit constants.
+
+// How a network source names itself to a repository server.
+pub const AGENT: Str = "vesper-loom-tuf/0.1";
 
 const MAX_COMPONENT_BYTES: u64 = 255;
 const MAX_DIR_DEPTH_LIMIT: u64 = 128;
@@ -3708,7 +3703,7 @@ struct PackedMetadata {
 
 copy enum RootFields {
     Full,
-    Header,
+    HeaderOnly,
 }
 
 // A zero version denotes an invalid document. Valid versions are nonzero.
@@ -3719,7 +3714,7 @@ pub struct RootHeader {
 }
 
 pub fn tuf_root_header(in doc: ChunkSeq[u8]) -> RootHeader eff [Ffi[Crypto]] {
-    let root = match parse_root_fields(in doc, RootFields::Header) {
+    let root = match parse_root_fields(in doc, RootFields::HeaderOnly) {
         Option::Some(v) => v,
         Option::None =>
             return RootHeader { version: 0, consistent: false, expires: ChunkSeq::new[u8]() },
@@ -7970,21 +7965,6 @@ pub fn tuf_clock_time(before: bool, seconds: u64, nanos: u64) -> ChunkSeq[u8] {
     clock_time(before, seconds, nanos)
 }
 
-// HTTP/1.1 sans-I/O boundary. Each response starts with a zeroed
-// decoder. The caller keeps scratch between reads and discards all
-// previously returned body fragments on a terminal error.
-pub copy struct HttpDecoder {
-    phase: u64,
-    status: u64,
-    lines: u64,
-    header_bytes: u64,
-    line_len: u64,
-    received: u64,
-    remaining: u64,
-    has_length: bool,
-    chunked: bool,
-}
-
 const BYTE_FRAGMENT: u8 = 35;
 const BYTE_BACKTICK: u8 = 96;
 const RELATIVE_OK: u64 = 0;
@@ -8064,21 +8044,9 @@ pub fn tuf_http_path(in base: Str, in relative: Str) -> ChunkSeq[u8] {
     path
 }
 
+// The request a network source sends for `path`.
 pub fn tuf_http_get(in path: Str, in host: Str, port: u64) -> ChunkSeq[u8] {
-    let mut request = ChunkSeq::new[u8]();
-    if request_target(in path, in host, port) {
-        push_str_bytes(inout request, in "GET ");
-        push_str_bytes(inout request, in path);
-        push_str_bytes(inout request, in " HTTP/1.1\r\nHost: ");
-        push_str_bytes(inout request, in host);
-        request.push(BYTE_COLON);
-        push_u64_dec(inout request, port);
-        push_str_bytes(
-            inout request,
-            in "\r\nConnection: close\r\nUser-Agent: vesper-loom-tuf/0.1\r\n\r\n",
-        );
-    }
-    request
+    get_request(in path, in host, port, false, in AGENT, in "".as_bytes())
 }
 
 const CHECKPOINT_READ_STEP: u64 = 8192;
@@ -8167,16 +8135,6 @@ pub fn tuf_publish_checkpoint(
     }
     let _ = os_sync_dir(in directory, inout err);
     err
-}
-
-pub fn tuf_http_feed(
-    inout decoder: HttpDecoder,
-    inout scratch: Slice[u8],
-    in chunk: Slice[u8],
-    limit: u64,
-    inout body: ChunkSeq[u8],
-) -> u64 {
-    http_feed(inout decoder, inout scratch, in chunk, limit, inout body)
 }
 
 // A fetch plan determines only what to stage. It never authorizes

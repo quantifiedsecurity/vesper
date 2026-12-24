@@ -1,0 +1,93 @@
+// Why an archive could not be built, read or unpacked.
+use @vesper-std/fs::{IoError, error_text};
+
+pub copy enum VpkgFault {
+    // The compressed archive is over `MAX_ARCHIVE_BYTES`.
+    ArchiveTooLarge,
+    // The tar stream is over `MAX_UNPACKED_BYTES`.
+    UnpackedTooLarge,
+    // Not a zstd stream, or one that could not be written.
+    BadCompression,
+    // A tar stream that is not in the canonical form.
+    NotCanonical,
+    // A path a package cannot hold on every platform.
+    BadPath,
+    // A path too long for a tar header.
+    PathTooLong,
+    // Two paths that one file system could take for the same file.
+    PathClash,
+    // No `Loom.toml` at the package root.
+    NoManifest,
+    // A symbolic link or other entry that is not a regular file.
+    NotAFile,
+    // A `.gitignore` pattern with a POSIX character class.
+    UnsupportedPattern,
+    // The directory to unpack into is already there.
+    DestinationExists,
+    // A file system operation failed.
+    Io,
+}
+
+pub struct VpkgError {
+    pub fault: VpkgFault,
+    // The path at fault, or empty.
+    pub path: ChunkSeq[u8],
+    // The operating-system error of an `Io` fault.
+    pub io: IoError,
+}
+
+pub fn fault_at(kind: VpkgFault, in path: Slice[u8]) -> VpkgError {
+    let mut at: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    at.extend(in path);
+    VpkgError { fault: kind, path: at, io: IoError { kind: 0, os: 0 } }
+}
+
+pub fn fault_of(kind: VpkgFault) -> VpkgError {
+    VpkgError { fault: kind, path: ChunkSeq::new[u8](), io: IoError { kind: 0, os: 0 } }
+}
+
+pub fn io_fault(e: IoError, in path: Slice[u8]) -> VpkgError {
+    let mut at: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    at.extend(in path);
+    VpkgError { fault: VpkgFault::Io, path: at, io: e }
+}
+
+// Refuse the path `path`.
+pub fn refuse_at(kind: VpkgFault, in path: Slice[u8]) eff [Fail[VpkgError]] {
+    Fail::raise(fault_at(kind, in path));
+}
+
+fn reason(kind: VpkgFault) -> Str {
+    match kind {
+        VpkgFault::ArchiveTooLarge => "the compressed archive is over 4 MiB",
+        VpkgFault::UnpackedTooLarge => "the package's files are over 64 MiB",
+        VpkgFault::BadCompression => "not a valid zstd stream",
+        VpkgFault::NotCanonical => "not a canonical package archive",
+        VpkgFault::BadPath => "a package cannot hold this path",
+        VpkgFault::PathTooLong => "the path is too long for a tar header",
+        VpkgFault::PathClash => "clashes with another path on a case-insensitive file system",
+        VpkgFault::NoManifest => "the package has no Loom.toml",
+        VpkgFault::NotAFile => "not a regular file; a package holds no links or special files",
+        VpkgFault::UnsupportedPattern =>
+            "POSIX character classes in ignore patterns are not supported",
+        VpkgFault::DestinationExists => "the destination already exists",
+        VpkgFault::Io => "file system error",
+    }
+}
+
+// `e` as one line of text: the path, where there is one, and the reason.
+pub fn describe(in e: VpkgError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !e.path.is_empty() {
+        r#out.extend(in e.path.as_slice());
+        r#out.extend(in ": ".as_bytes());
+    }
+    match e.fault {
+        VpkgFault::Io => {
+            let text = error_text(e.io);
+            r#out.extend(in text.as_slice());
+        },
+        _ => r#out.extend(in reason(e.fault).as_bytes()),
+    }
+    r#out
+}

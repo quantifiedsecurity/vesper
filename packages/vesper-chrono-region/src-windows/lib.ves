@@ -7,6 +7,37 @@
 // Every function that returns a `u64` status returns 0 or an operating system
 // error number.
 
+use @vesper/ffi::OsError;
+use self::sys::tracked_sys::{
+    ERROR_INVALID_PARAMETER,
+    ERROR_NOT_ENOUGH_MEMORY,
+    HEAP_ZERO_MEMORY,
+    MEM_COMMIT,
+    MEM_RELEASE,
+    MEM_RESERVE,
+    MEM_WRITE_WATCH,
+    PAGE_READWRITE,
+    SystemInfo,
+    WRITE_WATCH_FLAG_RESET,
+    acquire_srw_lock_exclusive,
+    copy,
+    get_current_process,
+    get_process_heap,
+    get_system_info,
+    get_write_watch,
+    heap_alloc,
+    heap_free,
+    load_bytes,
+    load_word,
+    release_srw_lock_exclusive,
+    reset_write_watch,
+    rtl_zero_memory,
+    store_bytes,
+    store_word,
+    virtual_alloc,
+    virtual_free,
+};
+
 const OK: u64 = 0;
 // The limit of the Unix implementation's `region_new`, which this one does
 // not have.
@@ -36,25 +67,25 @@ const SNAPSHOT_HEADER_BYTES: u64 = 24;
 
 fn load(address: u64) -> u64 eff [Ffi[TrackedSys]] {
     let mut word: u64 = 0;
-    TrackedSys::load_word(inout word, address, WORD_BYTES);
+    load_word(inout word, address, WORD_BYTES);
     word
 }
 
 fn store(address: u64, value: u64) eff [Ffi[TrackedSys]] {
-    TrackedSys::store_word(address, in value, WORD_BYTES);
+    store_word(address, in value, WORD_BYTES);
 }
 
 fn allocate(len: u64) -> u64 eff [Ffi[TrackedSys]] {
-    TrackedSys::HeapAlloc(TrackedSys::GetProcessHeap(), TrackedSys::HEAP_ZERO_MEMORY, len)
+    heap_alloc(get_process_heap(), HEAP_ZERO_MEMORY, len)
 }
 
 fn release(address: u64) eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::HeapFree(TrackedSys::GetProcessHeap(), 0, address);
+    let _ = heap_free(get_process_heap(), 0, address);
 }
 
 fn load_into(address: u64, inout bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
-    let process = TrackedSys::GetCurrentProcess();
-    let (copied, error) = TrackedSys::load_bytes(process, address, inout bytes, ANY_ADDRESS);
+    let process = get_current_process();
+    let (copied, error) = bool_outcome(load_bytes(process, address, inout bytes, ANY_ADDRESS));
     if copied == 0 {
         return widen_u64(error);
     }
@@ -63,7 +94,7 @@ fn load_into(address: u64, inout bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] 
 
 pub fn region_page_size() -> u64 eff [Ffi[TrackedSys]] {
     let mut info = SystemInfo { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0 };
-    TrackedSys::GetSystemInfo(inout info);
+    get_system_info(inout info);
     wrapping_shr_u64(info.w0, PAGE_SIZE_SHIFT)
 }
 
@@ -72,26 +103,26 @@ pub fn region_page_size() -> u64 eff [Ffi[TrackedSys]] {
 pub fn region_new(len: u64, inout handle: u64) -> u64 eff [Ffi[TrackedSys]] {
     let page = region_page_size();
     if len == 0 || len > MAX_U64 -% page {
-        return TrackedSys::ERROR_INVALID_PARAMETER;
+        return ERROR_INVALID_PARAMETER;
     }
     let mapped = (len +% page -% 1) & (MAX_U64 ^ (page -% 1));
-    let (base, error) = TrackedSys::VirtualAlloc(
+    let (base, error) = size_outcome(virtual_alloc(
         ANY_ADDRESS,
         mapped,
-        TrackedSys::MEM_RESERVE | TrackedSys::MEM_COMMIT | TrackedSys::MEM_WRITE_WATCH,
-        TrackedSys::PAGE_READWRITE,
-    );
+        MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+        PAGE_READWRITE,
+    ));
     if base == 0 {
         return widen_u64(error);
     }
     // Windows materialises a demand-zero page on its first access, a read
     // included, and the watch reports that page as written; writing every
     // page now keeps later reads out of the record.
-    TrackedSys::RtlZeroMemory(base, mapped);
+    rtl_zero_memory(base, mapped);
     let record = allocate(REGION_BYTES);
     if record == 0 {
-        let _ = TrackedSys::VirtualFree(base, 0, TrackedSys::MEM_RELEASE);
-        return TrackedSys::ERROR_NOT_ENOUGH_MEMORY;
+        let _ = virtual_free(base, 0, MEM_RELEASE);
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     store(record +% REGION_BASE, base);
     store(record +% REGION_LEN, mapped);
@@ -103,7 +134,7 @@ pub fn region_new(len: u64, inout handle: u64) -> u64 eff [Ffi[TrackedSys]] {
 
 // Release the region. No thread may still be writing to it.
 pub fn region_free(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::VirtualFree(load(handle +% REGION_BASE), 0, TrackedSys::MEM_RELEASE);
+    let _ = virtual_free(load(handle +% REGION_BASE), 0, MEM_RELEASE);
     release(handle);
     OK
 }
@@ -127,7 +158,7 @@ pub fn region_faults(handle: u64) -> u64 {
 
 // Start an epoch: forget every recorded write and track from now.
 pub fn region_arm(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
-    let (failed, error) = TrackedSys::ResetWriteWatch(region_base(handle), region_len(handle));
+    let (failed, error) = count_outcome(reset_write_watch(region_base(handle), region_len(handle)));
     if failed != 0 {
         return widen_u64(error);
     }
@@ -147,18 +178,18 @@ pub fn region_take_dirty(handle: u64, inout pages: ChunkSeq[u64]) -> u64 eff [Ff
     let capacity = wrapping_shr_u64(len, shift);
     let addresses = allocate(capacity *% WORD_BYTES);
     if addresses == 0 {
-        return TrackedSys::ERROR_NOT_ENOUGH_MEMORY;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     let mut count = capacity;
     let mut granularity: u32 = 0;
-    let (status, error) = TrackedSys::GetWriteWatch(
-        TrackedSys::WRITE_WATCH_FLAG_RESET,
+    let (status, error) = count_outcome(get_write_watch(
+        WRITE_WATCH_FLAG_RESET,
         base,
         len,
         addresses,
         inout count,
         inout granularity,
-    );
+    ));
     if status != 0 {
         release(addresses);
         return widen_u64(error);
@@ -182,7 +213,7 @@ fn outside(handle: u64, offset: u64, len: u64) -> bool eff [Ffi[TrackedSys]] {
 // Fill `bytes` from the region at `offset`.
 pub fn region_read(handle: u64, offset: u64, inout bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
     if outside(handle, offset, bytes.len()) {
-        return TrackedSys::ERROR_INVALID_PARAMETER;
+        return ERROR_INVALID_PARAMETER;
     }
     load_into(region_base(handle) +% offset, inout bytes)
 }
@@ -190,9 +221,9 @@ pub fn region_read(handle: u64, offset: u64, inout bytes: Slice[u8]) -> u64 eff 
 // Copy `bytes` into the region at `offset`, tracked like any other store.
 pub fn region_write(handle: u64, offset: u64, in bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
     if outside(handle, offset, bytes.len()) {
-        return TrackedSys::ERROR_INVALID_PARAMETER;
+        return ERROR_INVALID_PARAMETER;
     }
-    TrackedSys::store_bytes(region_base(handle) +% offset, in bytes);
+    store_bytes(region_base(handle) +% offset, in bytes);
     OK
 }
 
@@ -206,25 +237,25 @@ pub fn snapshot_new(handle: u64, offset: u64, len: u64, inout snapshot: u64) -> 
         || (offset & page_mask) != 0
         || (len & page_mask) != 0
     {
-        return TrackedSys::ERROR_INVALID_PARAMETER;
+        return ERROR_INVALID_PARAMETER;
     }
     let record = allocate(SNAPSHOT_HEADER_BYTES +% len);
     if record == 0 {
-        return TrackedSys::ERROR_NOT_ENOUGH_MEMORY;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     // The zeroed lock word is an unlocked `SRWLOCK`.
     store(record +% SNAPSHOT_REFS, 1);
     store(record +% SNAPSHOT_LEN, len);
-    TrackedSys::copy(record +% SNAPSHOT_HEADER_BYTES, region_base(handle) +% offset, len);
+    copy(record +% SNAPSHOT_HEADER_BYTES, region_base(handle) +% offset, len);
     snapshot = record;
     OK
 }
 
 // Another reference to the same immutable bytes.
 pub fn snapshot_share(snapshot: u64, inout shared: u64) -> u64 eff [Ffi[TrackedSys]] {
-    TrackedSys::AcquireSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    acquire_srw_lock_exclusive(snapshot +% SNAPSHOT_LOCK);
     store(snapshot +% SNAPSHOT_REFS, load(snapshot +% SNAPSHOT_REFS) +% 1);
-    TrackedSys::ReleaseSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    release_srw_lock_exclusive(snapshot +% SNAPSHOT_LOCK);
     shared = snapshot;
     OK
 }
@@ -239,18 +270,45 @@ pub fn snapshot_read(snapshot: u64, offset: u64, inout bytes: Slice[u8]) -> u64
     eff [Ffi[TrackedSys]] {
     let len = load(snapshot +% SNAPSHOT_LEN);
     if offset > len || bytes.len() > len -% offset {
-        return TrackedSys::ERROR_INVALID_PARAMETER;
+        return ERROR_INVALID_PARAMETER;
     }
     load_into(snapshot +% SNAPSHOT_HEADER_BYTES +% offset, inout bytes)
 }
 
 pub fn snapshot_free(snapshot: u64) -> u64 eff [Ffi[TrackedSys]] {
-    TrackedSys::AcquireSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    acquire_srw_lock_exclusive(snapshot +% SNAPSHOT_LOCK);
     let remaining = load(snapshot +% SNAPSHOT_REFS) -% 1;
     store(snapshot +% SNAPSHOT_REFS, remaining);
-    TrackedSys::ReleaseSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    release_srw_lock_exclusive(snapshot +% SNAPSHOT_LOCK);
     if remaining == 0 {
         release(snapshot);
     }
     OK
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn count_outcome(outcome: Result[u32, OsError]) -> (u32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn size_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
 }

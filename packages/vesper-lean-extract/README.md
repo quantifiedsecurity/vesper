@@ -27,6 +27,8 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
 4. **Module.** Definitions are ordered by their strongly connected
    components. Recursive functions get `$fuel` companions, structural folds
    or checked `termination_by` definitions, and a totality report.
+   A function with a `decreases` clause is always a `termination_by`
+   definition over the written measure, and Lean must prove it.
    Contracts become `$contract` and `$admissible` propositions. Definitions
    that cannot be executed are listed as omitted.
 
@@ -78,4 +80,6 @@ then per function its generics).
 
 A function whose types Lean cannot represent (128-bit fields, rows,
 effectful function fields, names Lean cannot spell) is refused with an
-error; the first error ends the extraction.
+error; the first error ends the extraction. So is a function with a
+`decreases` clause that has a loop or returns before its tail expression,
+or that is mutually recursive with a function without one.

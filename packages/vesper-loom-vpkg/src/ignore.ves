@@ -1,0 +1,355 @@
+// `.gitignore` patterns, as git reads them (gitignore(5)): the last pattern
+// that matches a path decides it, `!` takes a path back, a trailing `/`
+// matches only directories, and a `/` elsewhere ties the pattern to the
+// directory of its file. `*`, `?` and `[...]` stay within one name; `**`
+// spans directories.
+use self::fault::{VpkgError, VpkgFault, fault_at};
+use self::files::{SEPARATOR, byte, same_text};
+
+const NEGATED: u8 = 1;
+const DIRECTORY_ONLY: u8 = 2;
+// Matched against the path below the pattern's directory, not the name alone.
+const ANCHORED: u8 = 4;
+
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const BANG: u8 = 33;
+const HASH: u8 = 35;
+const STAR: u8 = 42;
+const DASH: u8 = 45;
+const COLON: u8 = 58;
+const QUESTION: u8 = 63;
+const CLASS_OPEN: u8 = 91;
+const ESCAPE: u8 = 92;
+const CLASS_CLOSE: u8 = 93;
+const CARET: u8 = 94;
+
+const BOM_BYTES: u64 = 3;
+const BOM_0: u8 = 239;
+const BOM_1: u8 = 187;
+const BOM_2: u8 = 191;
+
+// The patterns read so far, lowest precedence first. Rule `r` has the flags
+// `flags[r]`, applies below the directory `bases[base_start..base_ends[r]]`
+// (empty, or ending in `/`) and has the name patterns up to `rule_ends[r]`,
+// pattern `p` being `text[..pattern_ends[p]]` from the end of the one before.
+pub struct Rules {
+    pub text: ChunkSeq[u8],
+    pub pattern_ends: ChunkSeq[u64],
+    pub rule_ends: ChunkSeq[u64],
+    pub bases: ChunkSeq[u8],
+    pub base_ends: ChunkSeq[u64],
+    pub flags: ChunkSeq[u8],
+}
+
+pub fn new_rules() -> Rules {
+    Rules {
+        text: ChunkSeq::new[u8](),
+        pattern_ends: ChunkSeq::new[u64](),
+        rule_ends: ChunkSeq::new[u64](),
+        bases: ChunkSeq::new[u8](),
+        base_ends: ChunkSeq::new[u64](),
+        flags: ChunkSeq::new[u8](),
+    }
+}
+
+fn at(in ends: Slice[u64], i: u64) -> u64 {
+    ends.try_get(i).unwrap_or(0)
+}
+
+fn before(in ends: Slice[u64], i: u64) -> u64 {
+    if i == 0 { 0 } else { at(in ends, i -% 1) }
+}
+
+// `[[:alpha:]]` and the like.
+fn has_posix_class(in pattern: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i +% 1 < pattern.len() {
+        if byte(in pattern, i) == CLASS_OPEN && byte(in pattern, i +% 1) == COLON {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+fn push_pattern(inout rules.{text, pattern_ends}: Rules, in pattern: Slice[u8]) {
+    rules.text.extend(in pattern);
+    rules.pattern_ends.push(rules.text.len());
+}
+
+// One line of an ignore file whose directory is `base`.
+fn add_line(inout rules: Rules, in base: Slice[u8], in line: Slice[u8]) eff [Fail[VpkgError]] {
+    let mut end = line.len();
+    if end > 0 && byte(in line, end -% 1) == CARRIAGE_RETURN {
+        end = end -% 1;
+    }
+    // Trailing spaces count only when escaped.
+    while end > 0
+        && byte(in line, end -% 1) == SPACE
+        && !(end > 1 && byte(in line, end -% 2) == ESCAPE)
+    {
+        end = end -% 1;
+    }
+    if end == 0 || byte(in line, 0) == HASH {
+        return;
+    }
+    let mut start: u64 = 0;
+    let mut flags: u8 = 0;
+    if byte(in line, 0) == BANG {
+        flags = NEGATED;
+        start = 1;
+    }
+    while end > start && byte(in line, end -% 1) == SEPARATOR {
+        flags = flags | DIRECTORY_ONLY;
+        end = end -% 1;
+    }
+    for i in start..end {
+        if byte(in line, i) == SEPARATOR {
+            flags = flags | ANCHORED;
+        }
+    }
+    while start < end && byte(in line, start) == SEPARATOR {
+        start = start +% 1;
+    }
+    if start == end {
+        return;
+    }
+    let pattern = line[start..end];
+    if has_posix_class(in pattern) {
+        Fail::raise(fault_at(VpkgFault::UnsupportedPattern, in pattern));
+    }
+    let mut from: u64 = 0;
+    let mut names: u64 = 0;
+    let mut spans_last = false;
+    for i in 0..pattern.len() +% 1 {
+        if i == pattern.len() || byte(in pattern, i) == SEPARATOR {
+            let name = pattern[from..i];
+            spans_last = spans(in name);
+            push_pattern(inout rules, in name);
+            names = names +% 1;
+            from = i +% 1;
+        }
+    }
+    // `a/**` matches what is inside `a`, not `a` itself.
+    if spans_last && names > 1 {
+        let one: [u8; 1] = [STAR];
+        push_pattern(inout rules, in one[0..1]);
+    }
+    rules.rule_ends.push(rules.pattern_ends.len());
+    rules.bases.extend(in base);
+    rules.base_ends.push(rules.bases.len());
+    rules.flags.push(flags);
+}
+
+// Add the patterns of the ignore file `source`, found in the directory `base`
+// (empty, or ending in `/`).
+pub fn add_rules(inout rules: Rules, in base: Slice[u8], in source: Slice[u8])
+    eff [Fail[VpkgError]] {
+    let mut from: u64 = 0;
+    if byte(in source, 0) == BOM_0 && byte(in source, 1) == BOM_1 && byte(in source, 2) == BOM_2 {
+        from = BOM_BYTES;
+    }
+    let mut i = from;
+    while i <= source.len() {
+        if i == source.len() || byte(in source, i) == LINE_FEED {
+            add_line(inout rules, in base, in source[from..i]);
+            from = i +% 1;
+        }
+        i = i +% 1;
+    }
+}
+
+// Whether the name pattern is `**` (or more stars), which spans any number of
+// directories.
+fn spans(in pattern: Slice[u8]) -> bool {
+    for i in 0..pattern.len() {
+        if byte(in pattern, i) != STAR {
+            return false;
+        }
+    }
+    pattern.len() >= 2
+}
+
+// The pattern element at `p` against the byte `c`: the position after the
+// element when it matches, else 0 (no element ends at 0).
+fn element(in pattern: Slice[u8], p: u64, c: u8) -> u64 {
+    let first = byte(in pattern, p);
+    if first == QUESTION {
+        return p +% 1;
+    }
+    if first == CLASS_OPEN {
+        return class(in pattern, p, c);
+    }
+    if first == ESCAPE {
+        if p +% 1 < pattern.len() && byte(in pattern, p +% 1) == c {
+            return p +% 2;
+        }
+        return 0;
+    }
+    if first == c { p +% 1 } else { 0 }
+}
+
+// A `[...]` element. An unterminated one matches nothing, as in git.
+fn class(in pattern: Slice[u8], p: u64, c: u8) -> u64 {
+    let mut i = p +% 1;
+    let negated = byte(in pattern, i) == BANG || byte(in pattern, i) == CARET;
+    if negated {
+        i = i +% 1;
+    }
+    let mut found = false;
+    let mut first = true;
+    loop {
+        if i >= pattern.len() {
+            return 0;
+        }
+        if byte(in pattern, i) == CLASS_CLOSE && !first {
+            break;
+        }
+        first = false;
+        if byte(in pattern, i) == ESCAPE {
+            i = i +% 1;
+        }
+        let low = byte(in pattern, i);
+        let mut high = low;
+        if i +% 2 < pattern.len()
+            && byte(in pattern, i +% 1) == DASH
+            && byte(in pattern, i +% 2) != CLASS_CLOSE
+        {
+            i = i +% 2;
+            if byte(in pattern, i) == ESCAPE {
+                i = i +% 1;
+            }
+            high = byte(in pattern, i);
+        }
+        if c >= low && c <= high {
+            found = true;
+        }
+        i = i +% 1;
+    }
+    if found != negated { i +% 1 } else { 0 }
+}
+
+// Whether one name matches one name pattern.
+fn name_matches(in pattern: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut p: u64 = 0;
+    let mut n: u64 = 0;
+    // Where to resume after the last `*`, and the name position it has
+    // consumed up to.
+    let mut starred = false;
+    let mut resume: u64 = 0;
+    let mut consumed: u64 = 0;
+    while n < name.len() {
+        if p < pattern.len() && byte(in pattern, p) == STAR {
+            p = p +% 1;
+            starred = true;
+            resume = p;
+            consumed = n;
+        } else {
+            let next = if p < pattern.len() {
+                element(in pattern, p, byte(in name, n))
+            } else {
+                0
+            };
+            if next != 0 {
+                p = next;
+                n = n +% 1;
+            } else if starred {
+                consumed = consumed +% 1;
+                n = consumed;
+                p = resume;
+            } else {
+                return false;
+            }
+        }
+    }
+    while p < pattern.len() && byte(in pattern, p) == STAR {
+        p = p +% 1;
+    }
+    p == pattern.len()
+}
+
+// The end of the name that starts at `from`.
+fn name_end(in path: Slice[u8], from: u64) -> u64 {
+    let mut i = from;
+    while i < path.len() && byte(in path, i) != SEPARATOR {
+        i = i +% 1;
+    }
+    i
+}
+
+// Whether the names of `path` match the name patterns `first..last`, with
+// `**` standing for any number of names.
+fn path_matches(in rules: Rules, first: u64, last: u64, in path: Slice[u8]) -> bool {
+    let past = path.len() +% 1;
+    let mut p = first;
+    let mut n: u64 = 0;
+    let mut starred = false;
+    let mut resume = first;
+    let mut consumed: u64 = 0;
+    while n < past {
+        let from = before(in rules.pattern_ends.as_slice(), p);
+        let to = at(in rules.pattern_ends.as_slice(), p);
+        if p < last && spans(in rules.text[from..to]) {
+            p = p +% 1;
+            starred = true;
+            resume = p;
+            consumed = n;
+        } else {
+            let end = name_end(in path, n);
+            if p < last && name_matches(in rules.text[from..to], in path[n..end]) {
+                p = p +% 1;
+                n = end +% 1;
+            } else if starred {
+                consumed = name_end(in path, consumed) +% 1;
+                n = consumed;
+                p = resume;
+            } else {
+                return false;
+            }
+        }
+    }
+    while p < last {
+        let from = before(in rules.pattern_ends.as_slice(), p);
+        let to = at(in rules.pattern_ends.as_slice(), p);
+        if !spans(in rules.text[from..to]) {
+            return false;
+        }
+        p = p +% 1;
+    }
+    true
+}
+
+// Whether the rules leave out `path`, a file or (`directory`) a directory.
+// What an ignored directory holds is never asked about: the walk stops there.
+pub fn ignored(in rules: Rules, in path: Slice[u8], directory: bool) -> bool {
+    let mut r = rules.flags.len();
+    while r > 0 {
+        r = r -% 1;
+        let flags = rules.flags.try_get(r).unwrap_or(0);
+        if (flags & DIRECTORY_ONLY) != 0 && !directory {
+            continue;
+        }
+        let from = before(in rules.base_ends.as_slice(), r);
+        let to = at(in rules.base_ends.as_slice(), r);
+        let length = to -% from;
+        if path.len() <= length || !same_text(in path[0..length], in rules.bases[from..to]) {
+            continue;
+        }
+        let mut below = length;
+        if (flags & ANCHORED) == 0 {
+            for i in length..path.len() {
+                if byte(in path, i) == SEPARATOR {
+                    below = i +% 1;
+                }
+            }
+        }
+        let first = before(in rules.rule_ends.as_slice(), r);
+        let last = at(in rules.rule_ends.as_slice(), r);
+        if path_matches(in rules, first, last, in path[below..path.len()]) {
+            return (flags & NEGATED) == 0;
+        }
+    }
+    false
+}

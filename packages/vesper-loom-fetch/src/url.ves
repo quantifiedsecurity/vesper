@@ -1,0 +1,228 @@
+// `http` and `https` URLs: a host, an optional port and a path. The
+// normalizations of the URL standard that matter here are kept: the host is
+// lowercased, an empty path is `/`, dot segments are resolved and the path is
+// percent-encoded. Credentials, a query and a fragment are refused.
+use self::ascii::{
+    BYTE_AT,
+    BYTE_BACKTICK,
+    BYTE_COLON,
+    BYTE_DEL,
+    BYTE_DOT,
+    BYTE_GT,
+    BYTE_HASH,
+    BYTE_LBRACE,
+    BYTE_LBRACKET,
+    BYTE_LT,
+    BYTE_NINE,
+    BYTE_PERCENT,
+    BYTE_QUESTION,
+    BYTE_QUOTE,
+    BYTE_RBRACE,
+    BYTE_RBRACKET,
+    BYTE_SLASH,
+    BYTE_SPACE,
+    BYTE_ZERO,
+    DECIMAL,
+    byte_at,
+    eq_ignore_case,
+    find_byte,
+    lowercase,
+};
+
+pub const HTTP_PORT: u64 = 80;
+pub const HTTPS_PORT: u64 = 443;
+pub const MAX_PORT: u64 = 65535;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_DIGITS_BASE: u8 = 10;
+// `'A' - 10`: the offset from a nibble above 9 to its upper-case letter.
+const HEX_LETTER_OFFSET: u8 = 55;
+
+// Where a server serves a file: `http[s]://host[:port]/path`.
+pub struct Url {
+    pub secure: bool,
+    pub host: ChunkSeq[u8],
+    pub port: u64,
+    pub path: ChunkSeq[u8],
+}
+
+pub copy enum UrlFault {
+    // Not `scheme://authority/path`, or a port that is no port number.
+    NotAUrl,
+    // A scheme other than `http` and `https`: `url_scheme` names it.
+    UnknownScheme,
+    UrlCredentials,
+    UrlNoHost,
+    // A query or a fragment.
+    UrlExtras,
+}
+
+// The scheme of `text` in lower case: the bytes before the first colon.
+pub fn url_scheme(in text: Slice[u8]) -> ChunkSeq[u8] {
+    lowercase(in text[0..find_byte(in text, BYTE_COLON, 0)])
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < HEX_DIGITS_BASE {
+        BYTE_ZERO +% n
+    } else {
+        HEX_LETTER_OFFSET +% n
+    }
+}
+
+// Controls, space, DEL, non-ASCII and the characters the URL standard's path
+// set encodes travel as `%XX`.
+fn percent_path(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    for i in 0..raw.len() {
+        let b = byte_at(in raw, i);
+        if b <= BYTE_SPACE
+            || b >= BYTE_DEL
+            || b == BYTE_QUOTE
+            || b == BYTE_LT
+            || b == BYTE_GT
+            || b == BYTE_BACKTICK
+            || b == BYTE_LBRACE
+            || b == BYTE_RBRACE
+        {
+            path.push(BYTE_PERCENT);
+            path.push(hex_digit(b >> NIBBLE_BITS));
+            path.push(hex_digit(b & NIBBLE_MASK));
+        } else {
+            path.push(b);
+        }
+    }
+    path
+}
+
+// Drop `.` and `..` segments of an absolute path, as the URL standard does.
+fn remove_dots(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::with_capacity[u8](path.len());
+    let mut i: u64 = 1;
+    let n = path.len();
+    let mut trailing = false;
+    while i <= n {
+        let end = find_byte(in path, BYTE_SLASH, i);
+        let seg = path[i..end];
+        trailing = false;
+        if seg.len() == 1 && byte_at(in seg, 0) == BYTE_DOT {
+            trailing = end >= n;
+        } else if seg.len() == 2
+            && byte_at(in seg, 0) == BYTE_DOT
+            && byte_at(in seg, 1) == BYTE_DOT
+        {
+            // Remove the previous segment and its leading slash.
+            let mut keep = result.len();
+            while keep > 0 {
+                keep = keep -% 1;
+                if result.try_get(keep).unwrap_or(0) == BYTE_SLASH {
+                    break;
+                }
+            }
+            result.truncate(keep);
+            trailing = end >= n;
+        } else {
+            result.push(BYTE_SLASH);
+            result.extend(in seg);
+        }
+        i = end +% 1;
+    }
+    if result.is_empty() || trailing {
+        result.push(BYTE_SLASH);
+    }
+    result
+}
+
+fn parse_port(in digits: Slice[u8], default_port: u64) -> Option[u64] {
+    if digits.is_empty() {
+        return Option::Some(default_port);
+    }
+    let mut value: u64 = 0;
+    for i in 0..digits.len() {
+        let b = byte_at(in digits, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return Option::None;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% BYTE_ZERO);
+        if value > MAX_PORT {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+pub fn parse_url(in text: Slice[u8]) -> Result[Url, UrlFault] {
+    let colon = find_byte(in text, BYTE_COLON, 0);
+    if colon >= text.len() {
+        return Result::Err(UrlFault::NotAUrl);
+    }
+    let scheme = text[0..colon];
+    let secure = eq_ignore_case(in scheme, in "https");
+    if !secure && !eq_ignore_case(in scheme, in "http") {
+        return Result::Err(UrlFault::UnknownScheme);
+    }
+    if colon +% 2 >= text.len()
+        || byte_at(in text, colon +% 1) != BYTE_SLASH
+        || byte_at(in text, colon +% 2) != BYTE_SLASH
+    {
+        return Result::Err(UrlFault::NotAUrl);
+    }
+    let authority_start = colon +% 3;
+    let mut authority_end = authority_start;
+    while authority_end < text.len() {
+        let b = byte_at(in text, authority_end);
+        if b == BYTE_SLASH || b == BYTE_QUESTION || b == BYTE_HASH {
+            break;
+        }
+        authority_end = authority_end +% 1;
+    }
+    let authority = text[authority_start..authority_end];
+    if find_byte(in authority, BYTE_AT, 0) < authority.len() {
+        return Result::Err(UrlFault::UrlCredentials);
+    }
+    // A bracketed host keeps its colons.
+    let mut host_end = authority.len();
+    let mut search_from: u64 = 0;
+    if byte_at(in authority, 0) == BYTE_LBRACKET {
+        let close = find_byte(in authority, BYTE_RBRACKET, 0);
+        host_end = if close < authority.len() {
+            close +% 1
+        } else {
+            authority.len()
+        };
+        search_from = host_end;
+    }
+    let mut port_start = authority.len();
+    let port_colon = find_byte(in authority, BYTE_COLON, search_from);
+    if port_colon < authority.len() {
+        port_start = port_colon +% 1;
+        host_end = port_colon;
+    }
+    let host_raw = authority[0..host_end];
+    if host_raw.is_empty() {
+        return Result::Err(UrlFault::UrlNoHost);
+    }
+    let default_port = if secure { HTTPS_PORT } else { HTTP_PORT };
+    let Option::Some(port) = parse_port(
+        in authority[port_start..authority.len()],
+        default_port,
+    ) else {
+        return Result::Err(UrlFault::NotAUrl);
+    };
+    let host = lowercase(in host_raw);
+    let raw_path = text[authority_end..text.len()];
+    if find_byte(in raw_path, BYTE_QUESTION, 0) < raw_path.len()
+        || find_byte(in raw_path, BYTE_HASH, 0) < raw_path.len()
+    {
+        return Result::Err(UrlFault::UrlExtras);
+    }
+    let encoded = if raw_path.is_empty() {
+        let mut slash = ChunkSeq::new[u8]();
+        slash.push(BYTE_SLASH);
+        slash
+    } else {
+        percent_path(in raw_path)
+    };
+    let path = remove_dots(in encoded.as_slice());
+    Result::Ok(Url { secure, host, port, path })
+}

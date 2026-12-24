@@ -1,6 +1,24 @@
 // The listener: a loopback socket that answers ApiVersions with the versions
 // the client asks about and every other request with `REPLY_BODY`.
 // What a request is answered with, after its correlation id.
+use @vesper/ffi::{OsError};
+use self::sys::listener::{
+    ADDRESS_HEAD,
+    PollItem,
+    READABLE_HIGH,
+    READABLE_LOW,
+    SockAddr,
+    accept,
+    bind,
+    close_socket,
+    getsockname,
+    listen,
+    poll_one,
+    recv,
+    send,
+    socket,
+};
+
 pub const REPLY_BODY: Str = "flux-cluster-reply";
 
 const AF_INET: i32 = 2;
@@ -45,21 +63,21 @@ const METADATA_MIN_VERSION: u64 = 0;
 const METADATA_MAX_VERSION: u64 = 8;
 
 fn readable(fd: u64) -> bool eff [Ffi[Listener]] {
-    let mut item = PollItem { w0: fd | Listener::READABLE_LOW, w1: Listener::READABLE_HIGH };
-    let (ready, _) = Listener::poll_one(inout item, 1, WAIT_MILLIS);
+    let mut item = PollItem { w0: fd | READABLE_LOW, w1: READABLE_HIGH };
+    let (ready, _) = int_outcome(poll_one(inout item, 1, WAIT_MILLIS));
     ready > 0
 }
 
 // Listen on a port of the loopback interface the system picks: the port, or 0.
 pub fn open_listener(inout fd: u64) -> u64 eff [Ffi[Listener]] {
-    let (socket, _) = Listener::socket(AF_INET, SOCK_STREAM, DEFAULT_PROTOCOL);
+    let (socket, _) = int_outcome(socket(AF_INET, SOCK_STREAM, DEFAULT_PROTOCOL));
     if socket < 0 {
         return 0;
     }
     fd = widen_u64(wrapping_u32(socket));
     let mut address = ChunkSeq::new[u8]();
     // The family word as the host stores it: low byte first.
-    let head = widen_u64(widen_u32(Listener::ADDRESS_HEAD));
+    let head = widen_u64(widen_u32(ADDRESS_HEAD));
     address.push(wrapping_u8(wrapping_u32(head & BYTE_MASK)));
     address.push(wrapping_u8(wrapping_u32(head >> BYTE_BITS)));
     address.push(0);
@@ -71,11 +89,11 @@ pub fn open_listener(inout fd: u64) -> u64 eff [Ffi[Listener]] {
     for _ in 0..ADDRESS_PADDING {
         address.push(0);
     }
-    let (bound, _) = Listener::bind(fd, in address.as_slice());
-    let (listening, _) = Listener::listen(fd, BACKLOG);
+    let (bound, _) = int_outcome(bind(fd, in address.as_slice()));
+    let (listening, _) = int_outcome(listen(fd, BACKLOG));
     let mut named = SockAddr { w0: 0, w1: 0 };
     let mut size = ADDRESS_SIZE;
-    let (found, _) = Listener::getsockname(fd, inout named, inout size);
+    let (found, _) = int_outcome(getsockname(fd, inout named, inout size));
     if bound != 0 || listening != 0 || found != 0 {
         return 0;
     }
@@ -85,7 +103,7 @@ pub fn open_listener(inout fd: u64) -> u64 eff [Ffi[Listener]] {
 }
 
 pub fn close_listener(fd: u64) eff [Ffi[Listener]] {
-    let _ = Listener::close_socket(fd);
+    let _ = close_socket(fd);
 }
 
 fn byte_at(in bytes: Slice[u8], at: u64) -> u64 {
@@ -159,7 +177,7 @@ fn answer(fd: u64) -> bool eff [Ffi[Listener]] {
         if !readable(fd) {
             return false;
         }
-        let (got, _) = Listener::recv(fd, inout chunk.as_slice_mut(), NO_FLAGS);
+        let (got, _) = int_outcome(recv(fd, inout chunk.as_slice_mut(), NO_FLAGS));
         if got <= 0 {
             return true;
         }
@@ -170,7 +188,7 @@ fn answer(fd: u64) -> bool eff [Ffi[Listener]] {
             && pending.len() >= LENGTH_BYTES +% number(in pending.as_slice(), 0, LENGTH_BYTES)
         {
             let frame = reply(in pending.as_slice());
-            let (sent, _) = Listener::send(fd, in frame.as_slice(), NO_FLAGS);
+            let (sent, _) = int_outcome(send(fd, in frame.as_slice(), NO_FLAGS));
             if widen_u64(wrapping_u32(sent)) != frame.len() {
                 return false;
             }
@@ -185,16 +203,25 @@ pub fn serve(listener: u64) -> bool eff [Ffi[Listener]] {
         if !readable(listener) {
             return false;
         }
-        let (accepted, _) = Listener::accept(listener, NO_ADDRESS, NO_ADDRESS);
+        let (accepted, _) = int_outcome(accept(listener, NO_ADDRESS, NO_ADDRESS));
         if accepted < 0 {
             return false;
         }
         let fd = widen_u64(wrapping_u32(accepted));
         let answered = answer(fd);
-        let _ = Listener::close_socket(fd);
+        let _ = close_socket(fd);
         if !answered {
             return false;
         }
     }
     true
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

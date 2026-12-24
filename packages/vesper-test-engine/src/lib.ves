@@ -29,6 +29,7 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-diagnostics::CheckedFields;
 use @vesper/cli-commands::join;
 use @vesper/driver-front::assemble::assembled_words_from;
+use @vesper/driver-front::check::check;
 use @vesper/driver-front::front::{
     SUGAR_EXPANDED,
     SUGAR_NONE,
@@ -43,6 +44,7 @@ use @vesper/driver-front::front::{
 use @vesper/driver-front::host::{
     HostSession,
     VsysLibrary,
+    dh_check_fields,
     dh_file_text,
     dh_first_diagnostic,
     dh_has_vsys,
@@ -398,7 +400,7 @@ fn case_prefix(
 // functions (`drop` lists their items).
 // The entry of the wrapper `prefix` of the test `name`, qualified as the
 // test's own entry is.
-fn entry_bytes(in entry_prefix: Slice[u8], in prefix: Str, in name: Slice[u8]) -> ChunkSeq[u8] {
+pub fn entry_bytes(in entry_prefix: Slice[u8], in prefix: Str, in name: Slice[u8]) -> ChunkSeq[u8] {
     let mut entry = ChunkSeq::new[u8]();
     if entry_prefix.is_empty() {
         entry.extend(in prefix.as_bytes());
@@ -1236,7 +1238,7 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
         dh_set_explain(inout plain);
     }
     let mut refusal = ChunkSeq::new[u8]();
-    if !load_quietly(inout plain, in root, ChunkSeq::new[SourceOverlay](), inout refusal) {
+    if !load_quietly(inout plain, in root, true, ChunkSeq::new[SourceOverlay](), inout refusal) {
         return declined_load(in o, "the package does not load clean", in plain, in refusal);
     }
     let listing = dh_root_files(in plain);
@@ -1262,7 +1264,7 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
             dh_set_explain(inout reloaded);
         }
         let mut again = ChunkSeq::new[u8]();
-        if !load_quietly(inout reloaded, in root, sink overlays, inout again) {
+        if !load_quietly(inout reloaded, in root, true, sink overlays, inout again) {
             return declined_load(
                 in o,
                 "the package does not load clean with its `@case` wrappers",
@@ -1567,6 +1569,147 @@ fn case_overlays(
     (overlays, wrapped)
 }
 
+// A module of a package as this engine runs it, for a caller that picks the
+// functions to run itself (@vesper/cli's fuzz server).
+pub struct PackageModule {
+    // The program of the whole package.
+    pub program: L,
+    // The text `entry_bytes` takes to name a function of the module in
+    // `program`.
+    pub prefix: ChunkSeq[u8],
+}
+
+pub enum ModuleLoad {
+    ModuleLoaded(PackageModule),
+    // The first diagnostic of the load, or why it gives no program.
+    ModuleRefused(ChunkSeq[u8]),
+}
+
+fn module_refused(in why: Str) -> ModuleLoad {
+    ModuleLoad::ModuleRefused(text_of(in why))
+}
+
+pub enum ModuleCheck {
+    ModuleClean,
+    // Why the package does not load.
+    ModuleUnloaded(ChunkSeq[u8]),
+    // The checker's diagnostics: their count and fields.
+    ModuleDiagnosed(u64, ChunkSeq[u8]),
+    ModuleUnchecked,
+}
+
+// The checker's answer, as `vesper check` gives it, for the package at `root`
+// with its source module at `path`. The arguments are those of `load_module`.
+pub fn check_package_module(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    in text: Slice[u8],
+) -> ModuleCheck eff [Ffi[StdFs]] {
+    let mut session = host_session_new();
+    if let Option::Some(why) = load_overlaid(inout session, in root, in path, in text, false) {
+        return ModuleCheck::ModuleUnloaded(why);
+    }
+    // The quiet check answers its number of diagnostics, or a negative
+    // status when the checker declines.
+    let status = check(inout session);
+    if status < 0 {
+        return ModuleCheck::ModuleUnchecked;
+    }
+    if status == 0 {
+        return ModuleCheck::ModuleClean;
+    }
+    ModuleCheck::ModuleDiagnosed(wrapping_u64(status), dh_check_fields(in session))
+}
+
+// Loads the package quietly with `text`, unless empty, as the source of its
+// module at `path`. None when the load ends clean, else why it does not.
+fn load_overlaid(
+    inout session: HostSession,
+    in root: Slice[u8],
+    in path: Slice[u8],
+    in text: Slice[u8],
+    include_tests: bool,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let display = display_in(in root, in path);
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    if !text.is_empty() {
+        let mut replacement = ChunkSeq::new[u8]();
+        replacement.extend(in text);
+        overlays.push(SourceOverlay {
+            path: join(in root, in display.as_slice(), false),
+            text: replacement,
+        });
+    }
+    let mut refusal = ChunkSeq::new[u8]();
+    if !load_quietly(inout session, in root, include_tests, sink overlays, inout refusal) {
+        let mut detail = dh_first_diagnostic(in session);
+        if detail.is_empty() {
+            detail = dh_text(in session);
+        }
+        if detail.is_empty() {
+            detail = refusal;
+        }
+        return Option::Some(detail);
+    }
+    if !lists_module(in session, in root, in display.as_slice()) {
+        return Option::Some(text_of(in "the file is no module of the package"));
+    }
+    Option::None
+}
+
+// The program of the package at `root`, with `text`, unless empty, as the
+// source of its module at `path`; both paths are in the form `probe` takes
+// and returns. The package is not checked: `check_package_module` does that.
+pub fn load_module(in root: Slice[u8], in path: Slice[u8], in text: Slice[u8]) -> ModuleLoad
+    eff [Ffi[StdFs]] {
+    let display = display_in(in root, in path);
+    let mut session = host_session_new();
+    if let Option::Some(why) = load_overlaid(inout session, in root, in path, in text, true) {
+        return ModuleLoad::ModuleRefused(why);
+    }
+    // A `.vsys` call needs a library table, which only the test run builds.
+    if dh_has_vsys(in session) {
+        return module_refused(in "the package calls `.vsys` libraries");
+    }
+    guard let Option::Some(joined) = dh_session_text(in session) else {
+        return module_refused(in "the package load kept no source");
+    };
+    guard let Option::Some(merged) = dh_session_ast(in session, in joined.as_str()) else {
+        return module_refused(in "the package load kept no module");
+    };
+    let program = match lowered_program_of(in joined.as_str(), in merged) {
+        Option::Some(l) => l,
+        Option::None => match lowered_package_pass(in joined.as_str(), in merged) {
+            Option::Some((l, _)) => l,
+            Option::None => return module_refused(in "the package does not lower"),
+        },
+    };
+    let name = manifest_name(in root);
+    let prefix = entry_prefix(in name.as_slice(), in display.as_slice());
+    ModuleLoad::ModuleLoaded(PackageModule { program, prefix })
+}
+
+// Whether the loaded package lists the source `display` among its modules.
+fn lists_module(in session: HostSession, in root: Slice[u8], in display: Slice[u8]) -> bool {
+    let listing = dh_root_files(in session);
+    let listed = listing.as_slice();
+    let shown = package_display(in root);
+    let count = listed.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let len = listed.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES;
+        let full = listed[at..(at +% len)];
+        at = at +% len;
+        if let Option::Some(offset) = below_root(in shown.as_slice(), in full) {
+            if same_bytes(in full[offset..full.len()], in display) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Loads the package at `root` with its test blocks and no diagnostics
 // printed: false when the load does not end clean (a package with errors,
 // a `.vsys` library or a graph this host does not read is declined), with
@@ -1574,6 +1717,7 @@ fn case_overlays(
 fn load_quietly(
     inout session: HostSession,
     in root: Slice[u8],
+    include_tests: bool,
     sink overlays: ChunkSeq[SourceOverlay],
     inout why: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
@@ -1583,7 +1727,7 @@ fn load_quietly(
         false,
         in "".as_bytes(),
         false,
-        true,
+        include_tests,
         sink overlays,
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {

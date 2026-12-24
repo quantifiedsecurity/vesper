@@ -1,6 +1,45 @@
 // The Stage 2 runner's system layer on macOS AArch64, over the C library. A path is
 // the address of a NUL-terminated string, a file a descriptor, and a failed
 // call answers `errno` in the Linux numbers of @vesper/host-types.
+pub use self::sys::stage2_os::{create_thread};
+use self::sys::stage2_os::{
+    Half,
+    c_rename,
+    c_stat,
+    c_write_half,
+    clock_gettime,
+    close,
+    closedir,
+    copy,
+    errno_address,
+    fill,
+    fsync,
+    getrusage,
+    lstat,
+    mkdir,
+    mmap,
+    open,
+    opendir,
+    pread,
+    pthread_attr_destroy,
+    pthread_attr_init,
+    pthread_attr_setstacksize,
+    pthread_join,
+    pthread_mutex_init,
+    pthread_mutex_lock,
+    pthread_mutex_unlock,
+    pwrite,
+    read_half,
+    readdir,
+    realloc,
+    rmdir,
+    strdup,
+    strerror,
+    strlen,
+    unlink,
+    usleep,
+    write,
+};
 use @vesper/host-types::{MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK, NOT_EMPTY};
 use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_byte};
 
@@ -8,30 +47,30 @@ const HALF_BYTES: u64 = 4;
 const CALL_FAILED: i32 = 0;
 
 pub fn c_length(address: u64) -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::strlen(address)
+    strlen(address)
 }
 
 pub fn copy_memory(destination: u64, source: u64, size: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::copy(destination, source, size);
+    let _ = copy(destination, source, size);
 }
 
 pub fn reallocate(address: u64, size: u64) -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::realloc(address, size)
+    realloc(address, size)
 }
 
 pub fn duplicate_string(address: u64) -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::strdup(address)
+    strdup(address)
 }
 
 pub fn half_at(address: u64) -> u32 eff [Ffi[Stage2Os]] {
     let mut half = Half { value: 0 };
-    let _ = Stage2Os::read_half(inout half, address, HALF_BYTES);
+    let _ = read_half(inout half, address, HALF_BYTES);
     half.value
 }
 
 pub fn write_half(address: u64, value: u32) eff [Ffi[Stage2Os]] {
     let half = Half { value };
-    let _ = Stage2Os::write_half(address, in half, HALF_BYTES);
+    let _ = c_write_half(address, in half, HALF_BYTES);
 }
 
 // Threads and locks.
@@ -42,7 +81,7 @@ const MUTEX_BYTES: u64 = 64;
 // `pthread_create` answers an `int`: the low half of the register.
 const STATUS_MASK: u64 = 4294967295;
 
-// What `Stage2Os::create_thread` is called with for a thread on a `stack`
+// What `create_thread` is called with for a thread on a `stack`
 // bytes stack: here the thread's handle and its attributes.
 pub copy struct ThreadRequest {
     first: u64,
@@ -53,8 +92,8 @@ pub copy struct ThreadRequest {
 pub fn thread_request(stack: u64) -> ThreadRequest eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let handle = allocate(1, ATTRIBUTE_BYTES);
     let attributes = allocate(1, ATTRIBUTE_BYTES);
-    let _ = Stage2Os::pthread_attr_init(attributes);
-    let _ = Stage2Os::pthread_attr_setstacksize(attributes, stack);
+    let _ = pthread_attr_init(attributes);
+    let _ = pthread_attr_setstacksize(attributes, stack);
     ThreadRequest { first: handle, second: attributes, flags: 0 }
 }
 
@@ -67,7 +106,7 @@ pub fn thread_handle(in request: ThreadRequest, result: u64) -> u64
     } else {
         0
     };
-    let _ = Stage2Os::pthread_attr_destroy(request.second);
+    let _ = pthread_attr_destroy(request.second);
     release(request.second);
     release(request.first);
     handle
@@ -75,25 +114,25 @@ pub fn thread_handle(in request: ThreadRequest, result: u64) -> u64
 
 // Waits for a thread to end and releases its handle.
 pub fn join_thread(handle: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::pthread_join(handle, 0);
+    let _ = pthread_join(handle, 0);
 }
 
 pub fn new_lock() -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let mutex = allocate(1, MUTEX_BYTES);
-    let _ = Stage2Os::pthread_mutex_init(mutex, 0);
+    let _ = pthread_mutex_init(mutex, 0);
     mutex
 }
 
 pub fn take_lock(mutex: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::pthread_mutex_lock(mutex);
+    let _ = pthread_mutex_lock(mutex);
 }
 
 pub fn give_lock(mutex: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::pthread_mutex_unlock(mutex);
+    let _ = pthread_mutex_unlock(mutex);
 }
 
 pub fn sleep_micros(microseconds: u32) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::usleep(microseconds);
+    let _ = usleep(microseconds);
 }
 
 // Pages.
@@ -109,9 +148,9 @@ const MAP_FAILED: u64 = 18446744073709551615;
 // `MADV_DONTNEED` keeps the contents here, so fresh anonymous pages replace
 // the range.
 pub fn release_pages(address: u64, length: u64) eff [Ffi[Stage2Os]] {
-    let mapped = Stage2Os::mmap(address, length, PROTECT_READ_WRITE, MAP_REPLACE, NO_FILE, 0);
+    let mapped = mmap(address, length, PROTECT_READ_WRITE, MAP_REPLACE, NO_FILE, 0);
     if mapped == MAP_FAILED {
-        let _ = Stage2Os::fill(address, 0, length);
+        let _ = fill(address, 0, length);
     }
 }
 
@@ -142,7 +181,7 @@ pub copy struct Usage {
 
 pub fn now_millis() -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let time = allocate(1, TIMESPEC_BYTES);
-    let _ = Stage2Os::clock_gettime(CLOCK_MONOTONIC, time);
+    let _ = clock_gettime(CLOCK_MONOTONIC, time);
     let millis = word_at(time) *% MILLIS_PER_SECOND
         +% word_at(time +% TIMESPEC_NANOS) / NANOS_PER_MILLI;
     release(time);
@@ -155,7 +194,7 @@ fn timeval_millis(at: u64) -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
 
 pub fn process_usage() -> Usage eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let record = allocate(1, RUSAGE_BYTES);
-    let _ = Stage2Os::getrusage(RUSAGE_SELF, record);
+    let _ = getrusage(RUSAGE_SELF, record);
     let found = Usage {
         cpu_millis: timeval_millis(record +% RUSAGE_USER)
             +% timeval_millis(record +% RUSAGE_SYSTEM),
@@ -233,7 +272,7 @@ pub copy struct Listed {
 
 // The system's own number for the call that just failed.
 fn system_error() -> u64 eff [Ffi[Stage2Os]] {
-    widen_u64(half_at(Stage2Os::errno_address()))
+    widen_u64(half_at(errno_address()))
 }
 
 // Its Linux number: they differ only for a directory that is not empty, among
@@ -266,8 +305,8 @@ pub copy struct Failure {
 
 pub fn last_failure() -> Failure eff [Ffi[Stage2Os]] {
     let code = system_error();
-    let text = Stage2Os::strerror(wrapping_i32(code));
-    Failure { code, text, bytes: Stage2Os::strlen(text) }
+    let text = strerror(wrapping_i32(code));
+    Failure { code, text, bytes: strlen(text) }
 }
 
 pub fn open_file(
@@ -287,7 +326,7 @@ pub fn open_file(
     if exclusive {
         flags = flags | O_EXCL;
     }
-    let fd = Stage2Os::open(path, flags | O_CLOEXEC, FILE_MODE);
+    let fd = open(path, flags | O_CLOEXEC, FILE_MODE);
     if fd < 0 {
         return Result::Err(error_number());
     }
@@ -295,21 +334,21 @@ pub fn open_file(
 }
 
 pub fn close_file(file: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::close(wrapping_i32(file));
+    let _ = close(wrapping_i32(file));
 }
 
 pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, u64]
     eff [Ffi[Stage2Os]] {
-    moved(Stage2Os::pread(wrapping_i32(file), buffer, length, wrapping_i64(offset)))
+    moved(pread(wrapping_i32(file), buffer, length, wrapping_i64(offset)))
 }
 
 pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, u64]
     eff [Ffi[Stage2Os]] {
-    moved(Stage2Os::pwrite(wrapping_i32(file), buffer, length, wrapping_i64(offset)))
+    moved(pwrite(wrapping_i32(file), buffer, length, wrapping_i64(offset)))
 }
 
 pub fn sync_file(file: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
-    checked(Stage2Os::fsync(wrapping_i32(file)))
+    checked(fsync(wrapping_i32(file)))
 }
 
 // Writes some of the bytes to standard output, or to standard error.
@@ -320,16 +359,16 @@ pub fn write_stream(error: bool, address: u64, length: u64) -> Result[u64, u64]
     } else {
         STANDARD_OUTPUT
     };
-    moved(Stage2Os::write(fd, address, length))
+    moved(write(fd, address, length))
 }
 
 pub fn status_of(path: u64, follow: bool) -> Result[Status, u64]
     eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let buffer = allocate(1, STAT_BYTES);
     let status = if follow {
-        Stage2Os::stat(path, buffer)
+        c_stat(path, buffer)
     } else {
-        Stage2Os::lstat(path, buffer)
+        lstat(path, buffer)
     };
     if status != 0 {
         let code = error_number();
@@ -349,23 +388,23 @@ pub fn status_of(path: u64, follow: bool) -> Result[Status, u64]
 }
 
 pub fn make_directory(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
-    checked(Stage2Os::mkdir(path, DIRECTORY_MODE))
+    checked(mkdir(path, DIRECTORY_MODE))
 }
 
 pub fn remove_directory(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
-    checked(Stage2Os::rmdir(path))
+    checked(rmdir(path))
 }
 
 pub fn remove_file(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
-    checked(Stage2Os::unlink(path))
+    checked(unlink(path))
 }
 
 pub fn move_path(from: u64, to: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
-    checked(Stage2Os::rename(from, to))
+    checked(c_rename(from, to))
 }
 
 pub fn open_listing(path: u64) -> Result[u64, u64] eff [Ffi[Stage2Os]] {
-    let directory = Stage2Os::opendir(path);
+    let directory = opendir(path);
     if directory == 0 {
         return Result::Err(error_number());
     }
@@ -387,8 +426,8 @@ fn mode_of(kind: u8) -> u64 {
 // The next entry, `.` and `..` among them; `None` past the last.
 pub fn next_listed(listing: u64) -> Result[Option[Listed], u64]
     eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    write_half(Stage2Os::errno_address(), 0);
-    let record = Stage2Os::readdir(listing);
+    write_half(errno_address(), 0);
+    let record = readdir(listing);
     if record == 0 {
         let code = error_number();
         if code != 0 {
@@ -399,12 +438,12 @@ pub fn next_listed(listing: u64) -> Result[Option[Listed], u64]
     let name = record +% DIRENT_NAME;
     let listed = Listed {
         name,
-        bytes: Stage2Os::strlen(name),
+        bytes: strlen(name),
         mode: mode_of(byte_at(record +% DIRENT_TYPE)),
     };
     Result::Ok(Option::Some(listed))
 }
 
 pub fn close_listing(listing: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::closedir(listing);
+    let _ = closedir(listing);
 }

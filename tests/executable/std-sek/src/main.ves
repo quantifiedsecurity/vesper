@@ -1,7 +1,8 @@
 // Exercises `@vesper-std/collections::sek` against a flat `ChunkSeq` that
 // holds the same elements: pushes and pops at both ends, snapshots, cuts,
-// joins, range folds, appends to a snapshot and random operations. The exit status is the number of
-// the first check that does not hold, or 0.
+// joins, range folds, appends to a snapshot, random operations and the parallel
+// map, filter and reduce. The exit status is the number of the first check that
+// does not hold, or 0.
 use @vesper-std/collections::sek::{LocalSnap, Sek, SeqSnap, sek_new};
 
 const CHECK_PUSH_AND_POP_BOTH_ENDS: i32 = 1;
@@ -11,6 +12,13 @@ const CHECK_REPEATED_CONCAT_STAYS_DENSE: i32 = 4;
 const CHECK_FOLD_RANGE: i32 = 5;
 const CHECK_RANDOM_OPERATIONS: i32 = 6;
 const CHECK_APPEND_TO_SNAPSHOT: i32 = 7;
+const CHECK_PARALLEL_RESULTS: i32 = 8;
+const CHECK_PARALLEL_OVERLAPS: i32 = 9;
+
+// Elements enough to cut a parallel operation into all of its parts.
+const PARALLEL_LENGTH: u64 = 20000;
+// The spins a part waits for another before it gives up.
+const PATIENCE: u64 = 2000000000;
 
 fn matches_model(in seq: Sek[u64], in model: Slice[u64]) -> bool {
     if seq.len() != model.len() || !seq.is_well_formed() {
@@ -328,6 +336,74 @@ fn test_random_operations(seed: u64) -> bool {
     true
 }
 
+fn even_values(count: u64) -> ChunkSeq[u64] {
+    let mut model = ChunkSeq::new[u64]();
+    for i in 0..count {
+        if (i & 1) == 0 {
+            model.push(i);
+        }
+    }
+    model
+}
+
+// `par_map`, `par_filter` and `par_reduce` against the same work in order, on
+// `count` elements. The reduction is not commutative, so it also checks that
+// parts are joined in order.
+fn test_parallel_results(count: u64) -> bool {
+    let snap = filled(0, count).freeze();
+    let offset: u64 = 7;
+    let mapped: SeqSnap[u64] = snap.par_map(|v: u64| -> u64 {
+        wrapping_add(v, offset)
+    });
+    if !snapshot_matches(in mapped, in counting(offset, count).as_slice()) {
+        return false;
+    }
+    let kept = snap.par_filter(|v: u64| -> bool {
+        (v & 1) == 0
+    });
+    let evens = even_values(count);
+    if !snapshot_matches(in kept, in evens.as_slice()) {
+        return false;
+    }
+    // The last element that is not zero: associative, with 0 as its unit.
+    let last = snap.par_reduce(
+        0u64,
+        |a: u64, b: u64| -> u64 {
+            if b == 0 { a } else { b }
+        },
+    );
+    let expected = if count == 0 { 0 } else { count -% 1 };
+    let sum = snap.par_reduce(0u64, |a: u64, b: u64| -> u64 {
+        wrapping_add(a, b)
+    });
+    last == expected && sum == ((count *% expected) / 2)
+}
+
+// Spins until `flag` is set; false when it never is.
+fn wait_for(in flag: Atomic[u64]) -> bool {
+    let mut spins: u64 = 0;
+    while flag.load(MemoryOrder::SeqCst) == 0 && spins < PATIENCE {
+        spins = spins +% 1;
+    }
+    spins < PATIENCE
+}
+
+// The first element waits for the last, which a schedule in order never
+// reaches while the first is waiting.
+fn test_parallel_parts_overlap() -> bool {
+    let snap = filled(0, PARALLEL_LENGTH).freeze();
+    let reached = Atomic::new(0u64);
+    let met = snap.par_filter(
+        |v: u64| -> bool {
+            if v == PARALLEL_LENGTH -% 1 {
+                reached.store(1, MemoryOrder::SeqCst);
+            }
+            v != 0 || wait_for(in reached)
+        },
+    );
+    met.len() == PARALLEL_LENGTH
+}
+
 fn main() -> i32 {
     if !test_push_and_pop_both_ends(0) {
         return CHECK_PUSH_AND_POP_BOTH_ENDS;
@@ -433,6 +509,18 @@ fn main() -> i32 {
     }
     if !test_random_operations(4) {
         return CHECK_RANDOM_OPERATIONS;
+    }
+    if !test_parallel_results(0) {
+        return CHECK_PARALLEL_RESULTS;
+    }
+    if !test_parallel_results(100) {
+        return CHECK_PARALLEL_RESULTS;
+    }
+    if !test_parallel_results(PARALLEL_LENGTH) {
+        return CHECK_PARALLEL_RESULTS;
+    }
+    if !test_parallel_parts_overlap() {
+        return CHECK_PARALLEL_OVERLAPS;
     }
     0
 }

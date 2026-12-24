@@ -1,8 +1,31 @@
 // Linux x86-64 and AArch64 asynchronous userfaultfd WP for a private mapping
 // owned by the caller. Register and collect only while the mapping is live.
 // Quiesce its writers during collection and close the watch exactly once.
+use @vesper/ffi::{OsError, c_str};
+use self::sys::watch_abi::SYS_USERFAULTFD;
+use self::sys::watch_sys::{
+    Region,
+    Scan,
+    UffdApi,
+    UffdProtect,
+    UffdRegister,
+    c_open,
+    c_region,
+    close,
+    free,
+    getpagesize,
+    malloc,
+    negotiate,
+    protect,
+    scan,
+    syscall,
+    watch,
+};
+
 const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
 const PAGEMAP: Str = "/proc/self/pagemap";
+// What `open_pagemap` answers for a name C cannot take.
+const NO_PATH: i32 = -2;
 const READ_CLOEXEC: i32 = 0x80000;
 const API: u64 = 0xaa;
 const WP_ASYNC_UNPOPULATED: u64 = 0xa000;
@@ -39,13 +62,22 @@ pub copy enum WatchStart {
 
 fn arm(fd: i32, start: u64, length: u64) -> u32 eff [Ffi[WatchSys]] {
     let mut range = UffdProtect { start, length, mode: WP_ENABLE };
-    let (rc, error) = WatchSys::protect(fd, WRITEPROTECT, inout range);
+    let (rc, error) = int_outcome(protect(fd, WRITEPROTECT, inout range));
     if rc == 0 { 0 } else { error }
+}
+
+// The descriptor and error number of opening the pagemap, or `NO_PATH` when its
+// name cannot be passed to C.
+fn open_pagemap() -> (i32, u32) eff [Ffi[WatchSys]] {
+    match c_str(in PAGEMAP.as_bytes()) {
+        Option::Some(path) => int_outcome(c_open(in path, READ_CLOEXEC, 0)),
+        Option::None => (NO_PATH, 0),
+    }
 }
 
 fn register(fd: i32, base: u64, size: u64, page: u64) -> WatchStart eff [Ffi[WatchSys]] {
     let mut api = UffdApi { api: API, features: WP_ASYNC_UNPOPULATED, ioctls: 0 };
-    let (rc, error) = WatchSys::negotiate(fd, NEGOTIATE, inout api);
+    let (rc, error) = int_outcome(negotiate(fd, NEGOTIATE, inout api));
     if rc != 0 {
         return WatchStart::Unavailable(error);
     }
@@ -53,33 +85,31 @@ fn register(fd: i32, base: u64, size: u64, page: u64) -> WatchStart eff [Ffi[Wat
         return WatchStart::Unavailable(EOPNOTSUPP);
     }
     let mut range = UffdRegister { start: base, length: size, mode: WP_REGISTER, ioctls: 0 };
-    let (registered, reg_error) = WatchSys::watch(fd, REGISTER, inout range);
+    let (registered, reg_error) = int_outcome(watch(fd, REGISTER, inout range));
     if registered != 0 {
         return WatchStart::SetupFailed(reg_error);
     }
-    let map = match WatchSys::open(in PAGEMAP.as_bytes(), READ_CLOEXEC, 0) {
-        Result::Ok((descriptor, open_error)) => {
-            if descriptor < 0 {
-                return WatchStart::Unavailable(open_error);
-            }
-            descriptor
-        },
-        Result::Err(_) => return WatchStart::SetupFailed(EINVAL),
-    };
+    let (map, open_error) = open_pagemap();
+    if map == NO_PATH {
+        return WatchStart::SetupFailed(EINVAL);
+    }
+    if map < 0 {
+        return WatchStart::Unavailable(open_error);
+    }
     let arm_error = arm(fd, base, size);
     if arm_error != 0 {
-        let _ = WatchSys::close(map);
+        let _ = close(map);
         return WatchStart::SetupFailed(arm_error);
     }
     WatchStart::Ready(WriteWatch { fd, map, base, size, page })
 }
 
 pub fn watch_start(base: u64, size: u64) -> WatchStart eff [Ffi[WatchSys]] {
-    let page = wrapping_u64(widen_i64(WatchSys::getpagesize()));
+    let page = wrapping_u64(widen_i64(getpagesize()));
     if size == 0 || base +% size <= base || ((base | size) & (page -% 1)) != 0 {
         return WatchStart::SetupFailed(EINVAL);
     }
-    let (raw, error) = WatchSys::syscall(WatchAbi::SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
+    let (raw, error) = word_outcome(syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY));
     if raw < 0 {
         return WatchStart::Unavailable(error);
     }
@@ -88,7 +118,7 @@ pub fn watch_start(base: u64, size: u64) -> WatchStart eff [Ffi[WatchSys]] {
     match result {
         WatchStart::Ready(_) => (),
         _ => {
-            let _ = WatchSys::close(fd);
+            let _ = close(fd);
         },
     };
     result
@@ -123,7 +153,7 @@ fn collect(map: i32, vector: u64, base: u64, end: u64, page: u64) -> Result[Chun
             any_mask: 0,
             return_mask: WRITTEN,
         };
-        let (n, error) = WatchSys::scan(map, PAGEMAP_SCAN, inout arg);
+        let (n, error) = int_outcome(scan(map, PAGEMAP_SCAN, inout arg));
         if n < 0 {
             return Result::Err(error);
         }
@@ -139,7 +169,7 @@ fn collect(map: i32, vector: u64, base: u64, end: u64, page: u64) -> Result[Chun
         for i in 0..count {
             let mut region = Region { start: 0, end: 0, categories: 0 };
             let address = vector +% (i *% REGION_BYTES);
-            let _ = WatchSys::region(inout region, address, REGION_BYTES);
+            let _ = c_region(inout region, address, REGION_BYTES);
             if !valid_region(in region, lower, arg.walk_end, mask) {
                 return Result::Err(EIO);
             }
@@ -159,12 +189,12 @@ fn collect(map: i32, vector: u64, base: u64, end: u64, page: u64) -> Result[Chun
 // after validating all output ranges and the final walk position.
 // Return (errno, page indices). The sequence is empty on failure.
 pub fn watch_take(in watch: WriteWatch) -> (u32, ChunkSeq[u64]) eff [Ffi[WatchSys]] {
-    let vector = WatchSys::malloc(SCAN_BATCH *% REGION_BYTES);
+    let vector = malloc(SCAN_BATCH *% REGION_BYTES);
     if vector == 0 {
         return (ENOMEM, ChunkSeq::new[u64]());
     }
     let result = collect(watch.map, vector, watch.base, watch.base +% watch.size, watch.page);
-    WatchSys::free(vector);
+    free(vector);
     match result {
         Result::Err(error) => (error, ChunkSeq::new[u64]()),
         Result::Ok(pages) => {
@@ -180,8 +210,8 @@ pub fn watch_take(in watch: WriteWatch) -> (u32, ChunkSeq[u64]) eff [Ffi[WatchSy
 // Closing the last userfaultfd unregisters its mappings. A fiber that
 // exited may already have unmapped its stack, so issue no range ioctl.
 pub fn watch_end(in watch: WriteWatch) -> bool eff [Ffi[WatchSys]] {
-    let closed_map = WatchSys::close(watch.map);
-    let closed_fd = WatchSys::close(watch.fd);
+    let closed_map = close(watch.map);
+    let closed_fd = close(watch.fd);
     closed_map == 0 && closed_fd == 0
 }
 
@@ -235,5 +265,23 @@ test {
         }
         span.end = walk -% 1;
         !valid_region(in span, page, walk, mask)
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
 }

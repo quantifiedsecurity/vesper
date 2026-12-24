@@ -10,6 +10,7 @@ use @vesper/cranelift-native::api::{
     Value,
     ins_atomic_cas,
     ins_atomic_load,
+    ins_atomic_rmw,
     ins_atomic_store,
     ins_iconst,
     ins_ireduce,
@@ -20,20 +21,36 @@ use @vesper/cranelift-native::api::{
     ty_i64,
     ty_i8,
 };
+use @vesper/codegen-numeric::atomic_ops::{AR_ADD, AR_AND, AR_OR, AR_SUB, AR_XCHG, AR_XOR};
 use @vesper/vsys::module_memory::{
     ADDRESS,
+    ADD_32,
+    ADD_64,
+    AND_32,
+    AND_64,
+    LINK_INTO,
+    LINK_RAW,
+    LINK_WRAP,
     LOAD_16,
     LOAD_32,
     LOAD_64,
     LOAD_8,
+    OR_32,
+    OR_64,
     STORE_16,
     STORE_32,
     STORE_64,
     STORE_8,
+    SUB_32,
+    SUB_64,
     SWAP_32,
     SWAP_64,
     UNVIEW,
     VIEW,
+    XCHG_32,
+    XCHG_64,
+    XOR_32,
+    XOR_64,
 };
 
 // What a reserved name does, or `MaNone` for a symbol C defines.
@@ -49,7 +66,10 @@ pub copy enum MemoryAccess {
     MaStore64,
     MaSwap32,
     MaSwap64,
-    // The address of a sequence's data, or of a new view.
+    // A read-modify-write of a word, by the `atomic_rmw` op it holds.
+    MaUpdate32(u32),
+    MaUpdate64(u32),
+    // The address of a sequence's data, of a new view, or a handle's word.
     MaFirst,
     // The release of a view, which leaves the memory mapped.
     MaRelease,
@@ -76,7 +96,36 @@ pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
         MemoryAccess::MaSwap32
     } else if name.eq(in SWAP_64.as_bytes()) {
         MemoryAccess::MaSwap64
-    } else if name.eq(in ADDRESS.as_bytes()) || name.eq(in VIEW.as_bytes()) {
+    } else if name.eq(in ADD_32.as_bytes()) {
+        MemoryAccess::MaUpdate32(AR_ADD)
+    } else if name.eq(in SUB_32.as_bytes()) {
+        MemoryAccess::MaUpdate32(AR_SUB)
+    } else if name.eq(in AND_32.as_bytes()) {
+        MemoryAccess::MaUpdate32(AR_AND)
+    } else if name.eq(in OR_32.as_bytes()) {
+        MemoryAccess::MaUpdate32(AR_OR)
+    } else if name.eq(in XOR_32.as_bytes()) {
+        MemoryAccess::MaUpdate32(AR_XOR)
+    } else if name.eq(in XCHG_32.as_bytes()) {
+        MemoryAccess::MaUpdate32(AR_XCHG)
+    } else if name.eq(in ADD_64.as_bytes()) {
+        MemoryAccess::MaUpdate64(AR_ADD)
+    } else if name.eq(in SUB_64.as_bytes()) {
+        MemoryAccess::MaUpdate64(AR_SUB)
+    } else if name.eq(in AND_64.as_bytes()) {
+        MemoryAccess::MaUpdate64(AR_AND)
+    } else if name.eq(in OR_64.as_bytes()) {
+        MemoryAccess::MaUpdate64(AR_OR)
+    } else if name.eq(in XOR_64.as_bytes()) {
+        MemoryAccess::MaUpdate64(AR_XOR)
+    } else if name.eq(in XCHG_64.as_bytes()) {
+        MemoryAccess::MaUpdate64(AR_XCHG)
+    } else if name.eq(in ADDRESS.as_bytes())
+        || name.eq(in VIEW.as_bytes())
+        || name.eq(in LINK_WRAP.as_bytes())
+        || name.eq(in LINK_RAW.as_bytes())
+        || name.eq(in LINK_INTO.as_bytes())
+    {
         MemoryAccess::MaFirst
     } else if name.eq(in UNVIEW.as_bytes()) {
         MemoryAccess::MaRelease
@@ -86,8 +135,9 @@ pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
 }
 
 // The access `access` on the call's arguments `args`, each a 64-bit word: the
-// address, then for a store the value and for a swap the expected and the new
-// value. Answers the value read, or 0 for a store, as a 64-bit word.
+// address, then for a store the value, for a compare-and-swap the expected and
+// the new value, and for a read-modify-write its operand. Answers the value
+// read, or 0 for a store, as a 64-bit word.
 pub fn emit_memory_access(inout b.{raw}: Builder, access: MemoryAccess, args: Slice[u32]) -> Value {
     let address = Value { id: args.try_get(0).unwrap_or(0) };
     let first = Value { id: args.try_get(1).unwrap_or(0) };
@@ -111,6 +161,14 @@ pub fn emit_memory_access(inout b.{raw}: Builder, access: MemoryAccess, args: Sl
             ins_uextend(inout b, ty_i64(), previous)
         },
         MemoryAccess::MaSwap64 => ins_atomic_cas(inout b, mem_trusted(), address, first, second),
+        MemoryAccess::MaUpdate32(op) => {
+            let operand = ins_ireduce(inout b, ty_i32(), first);
+            let previous = ins_atomic_rmw(inout b, op, ty_i32(), mem_trusted(), address, operand);
+            ins_uextend(inout b, ty_i64(), previous)
+        },
+        MemoryAccess::MaUpdate64(op) => {
+            ins_atomic_rmw(inout b, op, ty_i64(), mem_trusted(), address, first)
+        },
         MemoryAccess::MaFirst => address,
         MemoryAccess::MaRelease | MemoryAccess::MaNone => ins_iconst(inout b, ty_i64(), 0),
     }

@@ -1,9 +1,29 @@
 // Mapped AF_XDP socket and queues. Registration uses aligned frames.
+pub use self::sys::xdp_sys::{c_configure, c_write};
+use @vesper/ffi::{OsError, c_str};
+use self::sys::xdp_atomic::{load, store};
+use self::sys::xdp_sys::{
+    Offsets,
+    UmemReg,
+    XdpAddress,
+    allocate,
+    bcopy,
+    c_bind,
+    c_close,
+    c_register,
+    c_send,
+    getsockopt,
+    if_nametoindex,
+    memcpy,
+    recv,
+    release,
+    socket,
+};
 pub use @vesper/warp-umem::{UmemConfig};
 use @vesper/warp-umem::config_validate;
 use @vesper/warp-xdp-codec::{ADDRESS_STRIDE, DESCRIPTOR_BYTES, ring_bytes, write_desc};
 use @vesper/warp-xdp-codec::datagram::UNAVAILABLE as NONE;
-use self::queue::{Layout, completion, fill, receive, pending, replay_queue, send, send_frame};
+use self::queue::{Layout, completion, fill, pending, receive, replay_queue, send, send_frame};
 const PASSED: Str = "AF_XDP descriptor replay passed\n";
 const STDOUT: i32 = 1;
 pub const ACQUIRE: i32 = 2;
@@ -61,7 +81,7 @@ const MAP_FAILED: u64 = 0xffffffffffffffff;
 const MSG_DONTWAIT: i32 = 64;
 
 fn configure(fd: i32, option: i32, count: u32) -> bool eff [Ffi[XdpSys]] {
-    let (rc, _) = XdpSys::configure(fd, SOL_XDP, option, in count, U32_BYTES);
+    let (rc, _) = int_outcome(c_configure(fd, SOL_XDP, option, in count, U32_BYTES));
     rc == 0
 }
 
@@ -73,7 +93,7 @@ fn bind_queue(fd: i32, index: u32, queue: u32, flags: u16) -> u32 eff [Ffi[XdpSy
         queue_id: queue,
         shared: 0,
     };
-    let (rc, errno) = XdpSys::bind(fd, in addr, ADDRESS_BYTES);
+    let (rc, errno) = int_outcome(c_bind(fd, in addr, ADDRESS_BYTES));
     if rc == 0 { 0 } else { errno }
 }
 
@@ -85,7 +105,7 @@ pub linear struct XdpRing {
 }
 
 fn map(fd: i32, offset: i64, length: u64, mode: i32) -> Option[XdpRing] eff [Ffi[XdpSys]] {
-    let address = XdpSys::allocate(0, length, READ_WRITE, mode, fd, offset);
+    let address = allocate(0, length, READ_WRITE, mode, fd, offset);
     if address == MAP_FAILED {
         return Option::None;
     }
@@ -94,7 +114,7 @@ fn map(fd: i32, offset: i64, length: u64, mode: i32) -> Option[XdpRing] eff [Ffi
 
 fn unmap(sink ring: XdpRing) eff [Ffi[XdpSys]] {
     let XdpRing { address, length } = ring;
-    let _ = XdpSys::release(address, length);
+    let _ = release(address, length);
 }
 
 fn ring(fd: i32, offset: i64, layout: Layout, stride: u64) -> Option[XdpRing]
@@ -113,9 +133,9 @@ fn ring(fd: i32, offset: i64, layout: Layout, stride: u64) -> Option[XdpRing]
     match map(fd, offset, len, SHARED) {
         Option::None => Option::None,
         Option::Some(mapped) => {
-            let head = Atomic::load(mapped.address +% layout.head, ACQUIRE);
-            let tail = Atomic::load(mapped.address +% layout.tail, ACQUIRE);
-            let _ = Atomic::load(mapped.address +% layout.flags, ACQUIRE);
+            let head = load(mapped.address +% layout.head, ACQUIRE);
+            let tail = load(mapped.address +% layout.tail, ACQUIRE);
+            let _ = load(mapped.address +% layout.flags, ACQUIRE);
             if head == tail {
                 Option::Some(mapped)
             } else {
@@ -136,7 +156,7 @@ fn configure_umem(fd: i32, address: u64, length: u64, config: UmemConfig) -> Opt
         flags: 0,
         tx_metadata_len: 0,
     };
-    let (rc, _) = XdpSys::register(fd, SOL_XDP, UMEM_REG, in reg, REG_BYTES);
+    let (rc, _) = int_outcome(c_register(fd, SOL_XDP, UMEM_REG, in reg, REG_BYTES));
     if rc != 0
         || !configure(fd, FILL_RING, config.fill_size)
         || !configure(fd, COMPLETION_RING, config.completion_size)
@@ -164,7 +184,7 @@ fn configure_umem(fd: i32, address: u64, length: u64, config: UmemConfig) -> Opt
         completion_flags: 0,
     };
     let mut size = OFFSETS_BYTES;
-    let (read, _) = XdpSys::getsockopt(fd, SOL_XDP, OFFSETS, inout off, inout size);
+    let (read, _) = int_outcome(getsockopt(fd, SOL_XDP, OFFSETS, inout off, inout size));
     if read == 0 && size == OFFSETS_BYTES {
         Option::Some(off)
     } else {
@@ -417,6 +437,17 @@ pub fn xdp_open(in interface: Slice[u8], queue: u32) -> Result[Socket, OpenError
     xdp_open_configured(in interface, queue, xdp_defaults())
 }
 
+// The index of the interface named `name`, or 0 when there is none.
+fn interface_index(in name: Slice[u8]) -> u32 eff [Ffi[XdpSys]] {
+    match c_str(in name) {
+        Option::Some(text) => match if_nametoindex(in text) {
+            Result::Ok(index) => index,
+            Result::Err(_) => 0,
+        },
+        Option::None => 0,
+    }
+}
+
 pub fn xdp_open_configured(
     in interface: Slice[u8],
     queue: u32,
@@ -425,30 +456,27 @@ pub fn xdp_open_configured(
     if !xdp_valid(config) {
         return Result::Err(OpenError::SetupFailed);
     }
-    let (fd, _) = XdpSys::socket(AF_XDP, SOCK_RAW_CLOEXEC, 0);
+    let (fd, _) = int_outcome(socket(AF_XDP, SOCK_RAW_CLOEXEC, 0));
     if fd < 0 {
         return Result::Err(OpenError::Unavailable);
     }
-    let index = match XdpSys::if_nametoindex(in interface) {
-        Result::Ok(i) => i,
-        Result::Err(_) => 0,
-    };
+    let index = interface_index(in interface);
     if index == 0 {
-        let _ = XdpSys::close(fd);
+        let _ = c_close(fd);
         return Result::Err(OpenError::SetupFailed);
     }
     let len = widen_u64(config.frame_count) *% widen_u64(config.frame_size);
     let memory = match map(-1, 0, len, PRIVATE_ANON) {
         Option::Some(m) => m,
         Option::None => {
-            let _ = XdpSys::close(fd);
+            let _ = c_close(fd);
             return Result::Err(OpenError::SetupFailed);
         },
     };
     let off = match configure_umem(fd, memory.address, memory.length, config) {
         Option::Some(v) => v,
         Option::None => {
-            let _ = XdpSys::close(fd);
+            let _ = c_close(fd);
             unmap(sink memory);
             return Result::Err(OpenError::SetupFailed);
         },
@@ -456,7 +484,7 @@ pub fn xdp_open_configured(
     match activate(fd, sink memory, in off, config) {
         Option::Some(s) => bind_socket(sink s, index, queue),
         Option::None => {
-            let _ = XdpSys::close(fd);
+            let _ = c_close(fd);
             Result::Err(OpenError::SetupFailed)
         },
     }
@@ -481,7 +509,7 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
         zero_copy,
     } = socket;
     if fd != REPLAY_FD {
-        let _ = XdpSys::close(fd);
+        let _ = c_close(fd);
     }
     unmap(sink completion_ring);
     unmap(sink fill_ring);
@@ -719,7 +747,7 @@ fn wake_result(rc: i64, errno: u32) -> Wake {
 
 pub fn xdp_wake_tx(in socket: Socket) -> Wake eff [Ffi[XdpSys]] {
     // The bind flags omit XDP_USE_NEED_WAKEUP, so always kick TX.
-    let (n, errno) = XdpSys::send(socket.fd, in "".as_bytes(), MSG_DONTWAIT);
+    let (n, errno) = word_outcome(c_send(socket.fd, in "".as_bytes(), MSG_DONTWAIT));
     wake_result(n, errno)
 }
 
@@ -731,11 +759,11 @@ pub fn xdp_wake(in socket: Socket) -> bool eff [Ffi[XdpSys]] {
 }
 
 pub fn xdp_wake_rx(in socket: Socket) -> Wake eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let flags = Atomic::load(socket.fill_ring.address +% socket.fill_layout.flags, ACQUIRE);
+    let flags = load(socket.fill_ring.address +% socket.fill_layout.flags, ACQUIRE);
     if (flags & NEED_WAKEUP) == 0 {
         return Wake::IdleRx;
     }
-    let (n, errno) = XdpSys::recv(socket.fd, 0, 0, MSG_DONTWAIT);
+    let (n, errno) = word_outcome(recv(socket.fd, 0, 0, MSG_DONTWAIT));
     wake_result(n, errno)
 }
 
@@ -827,9 +855,9 @@ fn replay_wake(in socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
         return false;
     }
     let flags = socket.fill_ring.address +% socket.fill_layout.flags;
-    Atomic::store(flags, NEED_WAKEUP, RELEASE);
+    store(flags, NEED_WAKEUP, RELEASE);
     let rx = xdp_wake_rx(in socket);
-    Atomic::store(flags, 0, RELEASE);
+    store(flags, 0, RELEASE);
     rx == Wake::WakeFailed(EBADF)
         && xdp_wake_rx(in socket) == Wake::IdleRx
         && xdp_wake_tx(in socket) == Wake::WakeFailed(EBADF)
@@ -875,12 +903,12 @@ pub fn replay() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
         0x80706050,
     )
         && !write_desc(inout encoded.as_slice_mut(), 4081, 0, 1, 0);
-    let _ = XdpSys::memcpy(mapped.address, in encoded.as_slice());
-    Atomic::store(mapped.address, 1, RELEASE);
-    let producer = Atomic::load(mapped.address, ACQUIRE);
+    let _ = memcpy(mapped.address, in encoded.as_slice());
+    store(mapped.address, 1, RELEASE);
+    let producer = load(mapped.address, ACQUIRE);
     let mut received = ChunkSeq::new[u8]();
     received.resize(length, 0);
-    XdpSys::bcopy(mapped.address, inout received.as_slice_mut());
+    bcopy(mapped.address, inout received.as_slice_mut());
     let queues = match map(-1, 0, length *% REPLAY_CHUNKS, PRIVATE_ANON) {
         Option::None => false,
         Option::Some(memory) => {
@@ -899,7 +927,7 @@ pub fn replay() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
 }
 
 fn report(in message: Slice[u8]) -> bool eff [Ffi[XdpSys]] {
-    let (written, _) = XdpSys::write(STDOUT, in message);
+    let (written, _) = word_outcome(c_write(STDOUT, in message));
     written == wrapping_i64(message.len())
 }
 
@@ -909,4 +937,22 @@ pub fn replay_report() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
         && self::queue::replay_raw_frame()
         && self::queue::replay_configured()
         && report(in PASSED.as_bytes())
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

@@ -1,0 +1,238 @@
+// The files of one package: a list of paths and contents, the order they are
+// archived in and the rules their paths follow.
+use @vesper/loom-cas-codec::name::name_code;
+
+pub const MANIFEST_NAME: Str = "Loom.toml";
+// The directory a package may not carry: unpacked, it could run hooks.
+const VCS_DIRECTORY: Str = ".git";
+
+pub const SEPARATOR: u8 = 47;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+
+// Entry `i` has the path `paths[path_start(i)..path_end(i)]`, relative to the
+// package root and separated by `/`, and the contents
+// `data[data_start(i)..data_end(i)]`.
+pub struct Files {
+    pub paths: ChunkSeq[u8],
+    pub path_ends: ChunkSeq[u64],
+    pub data: ChunkSeq[u8],
+    pub data_ends: ChunkSeq[u64],
+}
+
+pub fn new_files() -> Files {
+    Files {
+        paths: ChunkSeq::new[u8](),
+        path_ends: ChunkSeq::new[u64](),
+        data: ChunkSeq::new[u8](),
+        data_ends: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn push_file(inout files: Files, in path: Slice[u8], in contents: Slice[u8]) {
+    files.paths.extend(in path);
+    files.path_ends.push(files.paths.len());
+    files.data.extend(in contents);
+    files.data_ends.push(files.data.len());
+}
+
+pub fn file_count(in files: Files) -> u64 {
+    files.path_ends.len()
+}
+
+fn at(in ends: Slice[u64], i: u64) -> u64 {
+    ends.try_get(i).unwrap_or(0)
+}
+
+pub fn path_start(in files: Files, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        at(in files.path_ends.as_slice(), i -% 1)
+    }
+}
+
+pub fn path_end(in files: Files, i: u64) -> u64 {
+    at(in files.path_ends.as_slice(), i)
+}
+
+pub fn data_start(in files: Files, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        at(in files.data_ends.as_slice(), i -% 1)
+    }
+}
+
+pub fn data_end(in files: Files, i: u64) -> u64 {
+    at(in files.data_ends.as_slice(), i)
+}
+
+pub fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+pub fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte(in a, i) != byte(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= UPPER_A && b <= UPPER_Z {
+        b +% CASE_OFFSET
+    } else {
+        b
+    }
+}
+
+// Whether `path` is one every platform can hold: `/`-separated UTF-8 names
+// that are each a portable file name (no `.` or `..`, no Windows device name
+// or reserved character), none of them `.git`.
+pub fn portable_path(in path: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i == path.len() || byte(in path, i) == SEPARATOR {
+            let name = path[start..i];
+            if name_code(in name) != 0 || same_folded(in name, in VCS_DIRECTORY.as_bytes()) {
+                return false;
+            }
+            if i == path.len() {
+                return true;
+            }
+            start = i +% 1;
+        }
+        i = i +% 1;
+    }
+}
+
+fn same_folded(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if lower(byte(in a, i)) != lower(byte(in b, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// A path byte as a sort key. Folded order ignores ASCII case and puts `/`
+// first, so that a path sits next to whatever it could clash with.
+fn key(b: u8, folded: bool) -> u8 {
+    if !folded {
+        b
+    } else if b == SEPARATOR {
+        0
+    } else {
+        lower(b)
+    }
+}
+
+// Whether entry `x` sorts before entry `y`.
+fn before(in files: Files, x: u64, y: u64, folded: bool) -> bool {
+    let a = path_start(in files, x);
+    let b = path_start(in files, y);
+    let m = path_end(in files, x) -% a;
+    let n = path_end(in files, y) -% b;
+    let shorter = if m < n { m } else { n };
+    for i in 0..shorter {
+        let p = key(byte(in files.paths.as_slice(), a +% i), folded);
+        let q = key(byte(in files.paths.as_slice(), b +% i), folded);
+        if p != q {
+            return p < q;
+        }
+    }
+    m < n
+}
+
+// The entry indices in ascending order of their paths (a merge sort).
+pub fn order(in files: Files, folded: bool) -> ChunkSeq[u64] {
+    let n = file_count(in files);
+    let mut from: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        from.push(i);
+    }
+    let mut width: u64 = 1;
+    while width < n {
+        let mut to: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+        let mut low: u64 = 0;
+        while low < n {
+            let middle = if low +% width < n { low +% width } else { n };
+            let high = if middle +% width < n {
+                middle +% width
+            } else {
+                n
+            };
+            let mut i = low;
+            let mut j = middle;
+            while i < middle || j < high {
+                let left = at(in from.as_slice(), i);
+                let right = at(in from.as_slice(), j);
+                if j >= high || (i < middle && !before(in files, right, left, folded)) {
+                    to.push(left);
+                    i = i +% 1;
+                } else {
+                    to.push(right);
+                    j = j +% 1;
+                }
+            }
+            low = high;
+        }
+        from = to;
+        width = width +% width;
+    }
+    from
+}
+
+// Whether paths `p` and `q`, neighbours in folded order, could be taken for
+// one file: they differ only by case at some component, or one is a file
+// where the other needs a directory.
+pub fn clash(in p: Slice[u8], in q: Slice[u8]) -> bool {
+    let shorter = if p.len() < q.len() { p.len() } else { q.len() };
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        let p_ends = i == p.len() || byte(in p, i) == SEPARATOR;
+        let q_ends = i == q.len() || byte(in q, i) == SEPARATOR;
+        if p_ends && q_ends {
+            // One component, equal ignoring case.
+            if !same_text(in p[start..i], in q[start..i]) {
+                return true;
+            }
+            if i == p.len() || i == q.len() {
+                return true;
+            }
+            start = i +% 1;
+        } else if p_ends || q_ends || i >= shorter {
+            return false;
+        } else if lower(byte(in p, i)) != lower(byte(in q, i)) {
+            return false;
+        }
+        i = i +% 1;
+    }
+}
+
+// `files` with its entries in ascending byte order of their paths.
+pub fn sorted(in files: Files) -> Files {
+    let indices = order(in files, false);
+    let mut r#out = new_files();
+    for k in 0..indices.len() {
+        let i = at(in indices.as_slice(), k);
+        push_file(
+            inout r#out,
+            in files.paths[path_start(in files, i)..path_end(in files, i)],
+            in files.data[data_start(in files, i)..data_end(in files, i)],
+        );
+    }
+    r#out
+}

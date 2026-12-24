@@ -87,6 +87,11 @@ const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
 // The `StdFs` wire struct of `fs-wasip2-wasm32.vsys` (#1996).
 const FS_META: Str = "FsMeta";
+const FS_FILE: Str = "FsFile";
+const FS_DIR: Str = "FsDir";
+// What a mounted module's library `StdFs` adds to the names of the same three
+// types (`fs_type_name`). Its wire struct names the fields `f0` to `f3`.
+const FS_MOUNTED_SUFFIX: Str = "__StdFs";
 pub const WASI_PROCESS_CLOCK: Str = "StdProcess::vstd_proc_monotonic_ns";
 pub const WASI_STDIN_READ: Str = "StdProcess::vstd_stdin_read";
 pub const WASI_RECEIPT_CHECK: Str = "StdProcess::vstd_check_receipt";
@@ -562,6 +567,19 @@ pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u3
             }
         }
     }
+}
+
+// The name of the `std/fs` type `base` as its module spells it:
+// `<base>__StdFs` when the module is mounted. It is built from parts because a
+// string literal is a name in the AST, and a build of this compiler must not
+// see a mounted name mentioned in its own sources.
+fn fs_type_name(in base: Str, mounted: bool) -> String {
+    let mut name = String::new();
+    name.push_str(in base);
+    if mounted {
+        name.push_str(in FS_MOUNTED_SUFFIX);
+    }
+    name
 }
 
 fn mod_asts_mention(in mods: Slice[AssembledModule], in name: Str) -> bool {
@@ -1228,32 +1246,38 @@ fn add_ffi_op(
 // Declares `wire struct FsMeta { size: u64, mtime_s: i64, mtime_ns: u32,
 // kind: u32 }` of `fs-wasip2-wasm32.vsys` as a struct, the struct Rust's
 // FFI lowering appends (`Generated::append`), so the Wasm backend can build
-// and read it (#1996). The loader only lists a `.vsys` file's type names.
+// and read it (#1996). The loader only lists a `.vsys` file's type names. A
+// mounted module's wire struct has the same fields under positional names.
 fn add_fs_meta_adt(
     inout names: Names,
     inout types: Types,
     inout world.{adts, by_name, fields, variants, k}: World,
     sym: u32,
+    mounted: bool,
 ) {
     let k = world.k;
+    let size = if mounted { "f0" } else { "size" };
+    let mtime_s = if mounted { "f1" } else { "mtime_s" };
+    let mtime_ns = if mounted { "f2" } else { "mtime_ns" };
+    let kind = if mounted { "f3" } else { "kind" };
     let fa = n32(world.fields.len());
     world.fields.push(Field {
-        name: names.intern(in "size".as_bytes()),
+        name: names.intern(in size.as_bytes()),
         ty: types.named0(k.u64_),
         modality: 0,
     });
     world.fields.push(Field {
-        name: names.intern(in "mtime_s".as_bytes()),
+        name: names.intern(in mtime_s.as_bytes()),
         ty: types.named0(k.i64_),
         modality: 0,
     });
     world.fields.push(Field {
-        name: names.intern(in "mtime_ns".as_bytes()),
+        name: names.intern(in mtime_ns.as_bytes()),
         ty: types.named0(k.u32_),
         modality: 0,
     });
     world.fields.push(Field {
-        name: names.intern(in "kind".as_bytes()),
+        name: names.intern(in kind.as_bytes()),
         ty: types.named0(k.u32_),
         modality: 0,
     });
@@ -2062,12 +2086,20 @@ pub fn complete_declarations(
     let bool_t = types.named0(world.k.bool_);
     let unit_t = types.unit;
     let slice_u8_t = types.named1(names.intern(in "Slice".as_bytes()), u8_t);
-    let fs_file_t = types.named0(names.intern(in "FsFile".as_bytes()));
-    let fs_dir_t = types.named0(names.intern(in "FsDir".as_bytes()));
-    let fs_meta_sym = names.intern(in FS_META.as_bytes());
+    // Only the generated source of a mounted `std/fs` module names these.
+    let mounted_meta = fs_type_name(in FS_META, true);
+    let mounted_fs = mod_asts_mention(in mods.as_slice(), in mounted_meta.as_str());
+    let fs_file = fs_type_name(in FS_FILE, mounted_fs);
+    let fs_dir = fs_type_name(in FS_DIR, mounted_fs);
+    let fs_meta = fs_type_name(in FS_META, mounted_fs);
+    let fs_file_t = types.named0(names.intern(in fs_file.as_str().as_bytes()));
+    let fs_dir_t = types.named0(names.intern(in fs_dir.as_str().as_bytes()));
+    let fs_meta_sym = names.intern(in fs_meta.as_str().as_bytes());
     let fs_meta_t = types.named0(fs_meta_sym);
-    if mod_asts_mention(in mods.as_slice(), in FS_META) && world.lookup(fs_meta_sym) == NONE32 {
-        add_fs_meta_adt(inout names, inout types, inout world, fs_meta_sym);
+    if mod_asts_mention(in mods.as_slice(), in fs_meta.as_str())
+        && world.lookup(fs_meta_sym) == NONE32
+    {
+        add_fs_meta_adt(inout names, inout types, inout world, fs_meta_sym, mounted_fs);
     }
     let opt_fs_file_t = types.named1(opt_sym, fs_file_t);
     let opt_fs_dir_t = types.named1(opt_sym, fs_dir_t);

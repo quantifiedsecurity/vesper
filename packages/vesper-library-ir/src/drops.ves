@@ -17,6 +17,12 @@
 // temporaries sorted by value id. A block's exit state is stored as words
 // (`put_state`), whose equality is the Rust state's equality.
 //
+// A generic function's graph is planned once for all its instances. Where a
+// call gives it a type that holds a `Box` (`boxed_instances`), a value of one
+// of its type parameters is planned as a `Box` holder is. Each instance's
+// trailer has those types substituted, and the backend releases the values
+// whose type holds a `Box`.
+//
 // A lent closure's body borrows its captures (`World::lent_closures`):
 // the checker's rule (a closure literal passed to an `in` parameter whose
 // function type is not `copy`) is applied to the calls input's expression
@@ -43,8 +49,16 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{World, constructor, field_step};
 use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
-use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
-use self::facts::{FactNames, fact_names, is_drop_leaf, pattern_end, scrutinees, type_contains_leaf};
+use @vesper/place-ir::codes::{Op, PARAM_DROP, Pat, Tag, Term, drop_kind};
+use self::facts::{
+    FactNames,
+    fact_names,
+    is_drop_leaf,
+    mentions_param,
+    pattern_end,
+    scrutinees,
+    type_contains_leaf,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -275,14 +289,22 @@ pub struct Dx {
     // The `.vsys` handle types with a drop import whose drops are planned
     // in place of `Box[T]`'s; empty when `Box` drops are planned.
     handles: ChunkSeq[u32],
+    // The type parameters of the function being planned whose values are
+    // planned as `Box` holders (`boxed_instances`).
+    params: ChunkSeq[u32],
 }
 
 const ASKED_NO: u8 = 1;
 const ASKED_YES: u8 = 2;
 
-fn holds_box(inout t: Types, in wd: World, inout dx.{boxed, handles}: Dx, ty: u32) -> bool {
+fn holds_box(inout t: Types, in wd: World, inout dx.{boxed, handles, params}: Dx, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
+    }
+    // The cache is for the whole program, and the parameters are one
+    // function's.
+    if !dx.params.is_empty() && mentions_param(in t, ty, in dx.params) {
+        return true;
     }
     let known = u8_at(in dx.boxed, w(ty));
     if known != 0 {
@@ -1048,7 +1070,7 @@ fn live_out(in cx: Cx, b: u64, v: u64) -> bool {
 fn live_inputs(
     inout t: Types,
     in wd: World,
-    inout dx.{boxed, handles}: Dx,
+    inout dx.{boxed, handles, params}: Dx,
     in p: Program,
     inout cx: Cx,
 ) {
@@ -1263,7 +1285,7 @@ fn owns_path(in cx: Cx, in s: St, i: u64, path: PRef) -> bool {
 fn droppable(
     inout t: Types,
     in wd: World,
-    inout dx.{boxed, handles}: Dx,
+    inout dx.{boxed, handles, params}: Dx,
     in cx: Cx,
     in s: St,
     i: u64,
@@ -2173,8 +2195,9 @@ fn put_drop(
     in ar: ChunkSeq[u32],
     k: u64,
 ) {
-    let kind = u8_at(in plan.kind, k);
-    p.put(widen_u64(kind), Tag::Raw);
+    let marked = widen_u64(u8_at(in plan.kind, k));
+    p.put(marked, Tag::Raw);
+    let kind = drop_kind(marked);
     if kind == DropKind::Place {
         p.put(u64_at(in plan.val, k), Tag::Name);
         let path = pref_at(in plan.path.as_slice(), k);
@@ -2503,7 +2526,7 @@ fn lent_risk(
     inout t: Types,
     in names: Names,
     in wd: World,
-    inout dx.{boxed, handles}: Dx,
+    inout dx.{boxed, handles, params}: Dx,
     in cx: Cx,
 ) -> bool {
     if !names.has_prefix(cx.f.name, in CLOSURE_PREFIX.as_bytes()) {
@@ -2671,6 +2694,7 @@ pub fn fail_exit_drops(
         never: wd.k.never,
         collect_abort: true,
         handles: ChunkSeq::new[u32](),
+        params: ChunkSeq::new[u32](),
     };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
@@ -2787,6 +2811,7 @@ pub fn handle_drop_plan(
         never: wd.k.never,
         collect_abort: false,
         handles: owned,
+        params: ChunkSeq::new[u32](),
     };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
@@ -2883,6 +2908,7 @@ pub fn program_holds_box(in p: Program, inout names: Names, inout t: Types, in w
         never: wd.k.never,
         collect_abort: false,
         handles: ChunkSeq::new[u32](),
+        params: ChunkSeq::new[u32](),
     };
     let mut cx = cx_new(0, p.function(0));
     for fi in 0..nf {
@@ -2903,7 +2929,7 @@ pub fn program_holds_box(in p: Program, inout names: Names, inout t: Types, in w
 fn function_holds_box(
     inout t: Types,
     in wd: World,
-    inout dx.{boxed, handles}: Dx,
+    inout dx.{boxed, handles, params}: Dx,
     in p: Program,
     f: FnRow,
     in cx: Cx,
@@ -2929,6 +2955,157 @@ fn function_holds_box(
     false
 }
 
+// The type parameters of the function `calls` knows as `at`, into `params`.
+fn type_params(in calls: Calls, at: u32, inout params: ChunkSeq[u32]) {
+    params.clear();
+    if at == NONE32 {
+        return;
+    }
+    let info = calls.fn_info(at);
+    for k in 0..info.generic_count {
+        params.push(calls.generic(add(w(info.generic_start), w(k))));
+    }
+}
+
+// Marks the drops of `plan` that the type parameters alone added.
+fn mark_param_drops(
+    inout t: Types,
+    in wd: World,
+    in handles: ChunkSeq[u32],
+    in params: ChunkSeq[u32],
+    in types: ChunkSeq[u32],
+    inout kinds: ChunkSeq[u8],
+) {
+    if params.is_empty() {
+        return;
+    }
+    for k in 0..kinds.len() {
+        let ty = u32_at(in types, k);
+        if mentions_param(in t, ty, in params)
+            && !type_contains_leaf(inout t, in wd, ty, in handles)
+        {
+            let ok = kinds.try_set(k, u8_at(in kinds, k) +% wrapping_u8(PARAM_DROP));
+        }
+    }
+}
+
+// Per function of `p`, 1 for a generic one that some call gives a type that
+// holds a `Box`, directly or through such a generic caller.
+fn boxed_instances(
+    inout t: Types,
+    in wd: World,
+    inout dx.{boxed, handles, params}: Dx,
+    in p: Program,
+    in calls: Calls,
+) -> ChunkSeq[u8] {
+    let nf = p.fn_count();
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.resize(nf, 0);
+    // name symbol -> function index + 1
+    let mut by_name = take_vector[u64](inout t.work.words);
+    for fi in 0..nf {
+        let name = w(p.function(fi).name);
+        grow(inout by_name, name);
+        let ok = by_name.try_set(name, inc(fi));
+    }
+    let mut caller = take_vector[u32](inout t.work.ids);
+    loop {
+        let mut changed = false;
+        for fi in 0..nf {
+            let f = p.function(fi);
+            caller.clear();
+            if u8_at(in flags, fi) != 0 {
+                type_params(in calls, calls.function(f.name), inout caller);
+            }
+            for b in f.b0..add(f.b0, f.bc) {
+                let bk = p.block(b);
+                for i in bk.i0..add(bk.i0, bk.ic) {
+                    let inst = p.inst(i);
+                    if inst.op != Op::Call {
+                        continue;
+                    }
+                    let callee = n32(p.op(inst.a));
+                    let at = calls.function(callee);
+                    if at == NONE32 || calls.fn_info(at).generic_count == 0 {
+                        continue;
+                    }
+                    let target = u64_at(in by_name, w(callee));
+                    if target == 0 || u8_at(in flags, target -% 1) != 0 {
+                        continue;
+                    }
+                    let site = calls.call_row(inst.s0, inst.s1);
+                    for j in 0..site.pair_count {
+                        let ty = calls.pair_ty(add(w(site.pair_start), w(j)));
+                        if holds_box(inout t, in wd, inout dx, ty)
+                            || mentions_param(in t, ty, in caller)
+                        {
+                            let ok = flags.try_set(target -% 1, 1);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return_vector[u64](inout t.work.words, sink by_name);
+    return_vector[u32](inout t.work.ids, sink caller);
+    flags
+}
+
+// A field path of `box_paths`, its names at `path_at` of the names it was
+// given, and the type of the field.
+pub copy struct BoxPath {
+    path_at: u64,
+    path_n: u64,
+    ty: u32,
+}
+
+// The parts of a value of `ty` that a drop of the whole releases for its
+// boxes: a struct's or tuple's fields that hold a `Box`, or the value itself.
+// Each path is `prefix_n` names of `names_at` from `prefix_at`, then the
+// field names below `ty`.
+pub fn box_paths(
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32,
+    inout names_at: ChunkSeq[u32],
+    prefix_at: u64,
+    prefix_n: u64,
+    inout r#out: ChunkSeq[BoxPath],
+) {
+    let fx = fact_names(inout names);
+    let mut dx = Dx {
+        boxed: ChunkSeq::new[u8](),
+        fx,
+        never: wd.k.never,
+        collect_abort: false,
+        handles: ChunkSeq::new[u32](),
+        params: ChunkSeq::new[u32](),
+    };
+    let moved: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
+    let below = remaining_paths(
+        inout t,
+        inout names,
+        in wd,
+        inout dx,
+        inout names_at,
+        ty,
+        in moved,
+    );
+    let prefix = PRef { a: prefix_at, n: prefix_n };
+    for k in 0..below.len() {
+        let path = pref_at(in below.as_slice(), k);
+        let field = resolve(inout t, in names, in wd, in names_at, ty, path);
+        let full = concat(inout names_at, prefix, path);
+        r#out.push(BoxPath { path_at: full.a, path_n: full.n, ty: field });
+    }
+}
+
 // `fip::elaborate_non_fip_drops` over `p` (a world with the `Box`
 // prelude): the status.
 pub fn elaborate_drops(
@@ -2948,6 +3125,7 @@ pub fn elaborate_drops(
         never: wd.k.never,
         collect_abort: false,
         handles: ChunkSeq::new[u32](),
+        params: ChunkSeq::new[u32](),
     };
     let nf = p.fn_count();
     // check every function first: a refusal leaves `p` unchanged
@@ -2965,11 +3143,16 @@ pub fn elaborate_drops(
         }
         uses.push(u);
     }
+    let instances = boxed_instances(inout t, in wd, inout dx, in p, in calls);
     for fi in 0..nf {
         let f = p.function(fi);
         let at = calls.function(f.name);
         if at != NONE32 && calls.fn_info(at).fip {
             continue;
+        }
+        dx.params.clear();
+        if u8_at(in instances, fi) != 0 {
+            type_params(in calls, at, inout dx.params);
         }
         let mut cx = cx_new(fi, f);
         header_words(in p, f, inout cx);
@@ -2995,6 +3178,7 @@ pub fn elaborate_drops(
         if !solved || !edges_placeable(in p, f, in plan, in joins) {
             plan = plan_new();
         }
+        mark_param_drops(inout t, in wd, in dx.handles, in dx.params, in plan.ty, inout plan.kind);
         write_plan(inout t.work, inout p, fi, inout plan, in cx.ar);
         return_vector[u64](inout t.work.words, sink joins);
     }

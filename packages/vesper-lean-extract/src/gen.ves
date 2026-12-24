@@ -125,6 +125,7 @@ use self::build::{
     D_DEF,
     K_DECREASING,
     K_DEF,
+    K_MEASURED,
     K_PARTIAL,
     K_STRUCTURAL,
     MONAD_PARAM,
@@ -172,6 +173,7 @@ use self::emit::{
     variant_of,
 };
 use self::fn_input::{Fns, Sig, SlotAlias};
+use self::input::{Measure, Measures};
 use self::tm::{
     anonymous,
     app,
@@ -297,6 +299,8 @@ pub struct Y {
     ast: Ast,
     fip: bool,
     infer: u32,
+    // the written `decreases` measures, by function name
+    measures: Measures,
 }
 
 pub const SCALAR_REFUSAL: Str = "Lean extraction requires a checked CFG for inlined scalar constants";
@@ -7592,6 +7596,10 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
 
 pub fn termination(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Termination {
     let fallback = Termination { kind: K_PARTIAL, parameter: 0 };
+    // A written measure replaces the inferred one.
+    if ctx.measures.find(func.name) != Option::None {
+        return Termination { kind: K_MEASURED, parameter: 0 };
+    }
     let body = counter_tail(in ctx.ast, func.body);
     if body == NONE || func.polymorphic || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0 {
         return fallback;
@@ -7618,6 +7626,53 @@ pub fn termination(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Te
         }
     }
     Termination { kind: K_DECREASING, parameter: edge.parameter }
+}
+
+const MEASURE_OPEN: Str = "(";
+const MEASURE_CLOSE: Str = ")";
+const MEASURE_SPACE: Str = " ";
+const MEASURE_NAME_OPEN: Str = "«";
+const MEASURE_NAME_CLOSE: Str = "».toNat";
+const MEASURE_UNKNOWN_NAME: Str = "a `decreases` measure names a parameter the extracted function does not have";
+
+// The `termination_by` term of a written measure: its tokens in parentheses,
+// each parameter read as the natural number of its binder. A comma leaves a
+// tuple, which Lean compares lexicographically.
+fn measure_term(
+    inout builder.{err, failed, names}: B,
+    in ctx: Y,
+    func: SrcFn,
+    written: Measure,
+    polymorphic: bool,
+) -> u32 {
+    let mut term = ChunkSeq::new[u8]();
+    put(inout term, in MEASURE_OPEN);
+    for i in written.start..add(written.start, written.count) {
+        let token = ctx.measures.token(i);
+        if i != written.start {
+            put(inout term, in MEASURE_SPACE);
+        }
+        if !token.parameter {
+            builder.names.write(token.text, inout term);
+            continue;
+        }
+        let mut found = false;
+        for j in 0..func.param_count {
+            if ctx.ast.param_name(func, j) == token.text {
+                let lean_name = builder.local_symbol(polymorphic, token.text);
+                put(inout term, in MEASURE_NAME_OPEN);
+                builder.names.write(lean_name, inout term);
+                put(inout term, in MEASURE_NAME_CLOSE);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            builder.fail(in MEASURE_UNKNOWN_NAME);
+        }
+    }
+    put(inout term, in MEASURE_CLOSE);
+    builder.names.intern(in term.as_slice())
 }
 
 // `Generator::function(f)` as a module of one definition
@@ -7852,6 +7907,10 @@ pub fn function(
         builder.w(measure.kind);
         if measure.kind == K_DECREASING {
             builder.w(measure.parameter);
+        }
+        if let Option::Some(written) = ctx.measures.find(func.name) {
+            let term = measure_term(inout builder, in ctx, func, written, polymorphic);
+            builder.sym(term);
         }
         builder.name(func.name);
     }

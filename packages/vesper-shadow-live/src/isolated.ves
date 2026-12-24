@@ -141,18 +141,22 @@ pub fn isolated_work(
     }
 }
 
-fn observe(
-    side: copy fn(in u64, in ChunkSeq[u8]) -> u64 eff [
-        Ffi[isolation_sys],
-        Fail[RuntimeError],
-        Fail[ArithOverflow]
-    ],
-    in ctx: u64,
-    in input: ChunkSeq[u8],
-) -> Outcome[u64] eff [Ffi[isolation_sys]] {
+// Which implementation of `IsolatedWork` to call.
+copy enum Side {
+    Legacy,
+    Replacement,
+}
+
+// Calls one side of `w`. The call is made here, not through a parameter: a
+// function stored in a field runs under the handlers around its call.
+fn observe(in w: IsolatedWork, side: Side, in input: ChunkSeq[u8]) -> Outcome[u64]
+    eff [Ffi[isolation_sys]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            Outcome::Returned[u64](side(in ctx, in input))
+            Outcome::Returned[u64](match side {
+                Side::Legacy => (w.legacy)(in w.ctx, in input),
+                Side::Replacement => (w.replacement)(in w.ctx, in input),
+            })
         } with {
             return v => v,
             raise(_, _) => Outcome::Failed[u64](PanicKind::ArithmeticFault),
@@ -194,9 +198,9 @@ fn isolated_body(r: Reporter, in w: IsolatedWork)
                 exit_now(REFUSED_EXIT);
             },
             Option::Some(saved) => {
-                let l = observe(w.legacy, in w.ctx, in input);
+                let l = observe(in w, Side::Legacy, in input);
                 restore_rights(saved);
-                let rep = observe(w.replacement, in w.ctx, in input);
+                let rep = observe(in w, Side::Replacement, in input);
                 if !same_outcome(l, rep) {
                     send(r, encode_progress(n, PROGRESS_DIVERGED));
                     let frame = encode_pair(l, rep);

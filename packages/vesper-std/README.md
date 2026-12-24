@@ -10,7 +10,7 @@ ceiling.
 | Package | Directory | Contents |
 |---|---|---|
 | `@vesper-std/core` | `core/` | `min`, `max`, `clamp`, `swap`, `ordering_sign`, `reverse`, `then_cmp`; modules `option`, `result`, `mem`, `scratch`, `holding`, `pulse`, `txn`, `chorus`, `secret`, `fip`, `silicon`, `focus`, `pact`, `retry`, `iter`, `config`, `transition`, `anvil` |
-| `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots; module `sek`: `Sek[T]` double-ended chunked sequence (`push_back`, `push_front`, `pop_back`, `pop_front`, `get`, `set`, `split_off`, `concat`, `fold_range`, `freeze`), its persistent snapshot `SeqSnap[T]` (`get`, `len`, `clone`, `thaw`, `fold_range`, `uncontended`) and `LocalSnap[T]`, a snapshot on one thread (`get`, `len`, `clone`, `pushed`, `contend`, `fold_range`) |
+| `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots; module `sek`: `Sek[T]` double-ended chunked sequence (`push_back`, `push_front`, `pop_back`, `pop_front`, `get`, `set`, `split_off`, `concat`, `fold_range`, `freeze`), its persistent snapshot `SeqSnap[T]` (`get`, `len`, `clone`, `thaw`, `fold_range`, `uncontended`, `par_map`, `par_filter`, `par_reduce`) and `LocalSnap[T]`, a snapshot on one thread (`get`, `len`, `clone`, `pushed`, `contend`, `fold_range`) |
 | `@vesper-std/fmt` | `fmt/` | `write_u64`, `write_i64`, `write_hex_u64`, `write_u64_radix`, `write_bool`, `write_bytes`, `parse_u64`, `parse_i64`, `parse_u64_radix` (`ParseIntError`), `fnv1a64`, `fmt` tag sugar; module `text`: `push_u64`, `push_i64`, `push_hex_u64`, `push_u64_radix`, `push_bool` (append to a `String`), `u64_to_string`, `i64_to_string`, `parse_u64_str`, `parse_i64_str`, `parse_u64_radix_str` (from a `Str`) |
 | `@vesper-std/bytes` | `bytes/` | `read_u8`, `read_{u16,u32,u64,i64}_{le,be}` (an `Option`), `push_*` (append to a `ChunkSeq[u8]`), `put_*` (overwrite in a `Slice[u8]`, `false` when out of range); module `ascii`: ASCII byte constants by name (`SPACE`, `DIGIT_ZERO`, `OPEN_BRACE`, ...); module `bits`: `bits` bitfield tag sugar; module `lit`: `Ipv4Addr`, `Regex`, and `hex`, `bytes`, `dur`, `ip`, `re` literal tag sugars |
 | `@vesper-std/num` | `num/` | numbers every package means the same way: `WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK`, `DECIMAL_BASE`; declares no capabilities |
@@ -211,7 +211,13 @@ the call. Import `Stream` alongside the source to call `.next()` or use
   `AppendBuffer`: `pushed` returns a longer sequence and writes into the tail
   in place unless another snapshot has appended there, and a full tail joins
   the snapshot. A `LocalSnap` is `pinned`; `contend` copies its tail into a
-  `SeqSnap`, which can cross threads.
+  `SeqSnap`, which can cross threads. `par_map`, `par_filter` and `par_reduce`
+  on a `SeqSnap` halve it into up to eight parts of at most 1024 elements or an
+  eighth of the length, and run the halves with `Pulse::scope`, on threads in a
+  native build. The function they take only reads what it captures, and the one
+  given to `par_reduce` is associative with `identity` as its unit. When a
+  closure literal alone decides `par_map`'s element type, a native build needs
+  it written, as in `let doubled: SeqSnap[u64] = snap.par_map(..)`.
 - **Inside `inout` methods** code uses `try_get`/`try_set`, because an
   abortable effect may not cross a live `inout` loan (E0402).
 - **Strings.** `fmt` writes ASCII into `ChunkSeq[u8]`; module `fmt::text`

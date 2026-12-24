@@ -1,0 +1,70 @@
+// A package directory: checked, packed into its `.vpkg` and reported, without
+// what its `.gitignore` leaves out.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, create_dir_all, exists};
+use @vesper-test/blackbox::Completion;
+use @vesper/json-doc::json::{is_true, root, unique_field};
+use self::project::{Project, exited, join, manifest, matches, put, refused, report, run, stored};
+
+const VERSION: Str = "0.1.0";
+const PACKAGE: Str = "@test/package";
+const SOURCES: Str = "src";
+const LIBRARY: Str = "src/lib.ves";
+const ANSWER: Str = "pub fn answer() -> i64 { 42 }\n";
+const WRONG: Str = "pub fn answer() -> i64 { true }\n";
+const IGNORE: Str = ".gitignore";
+const IGNORED: Str = "notes.txt\n";
+const NOTES: Str = "notes.txt";
+const ARCHIVE: Str = "package.vpkg";
+const PUBLISH: Str = "publish\0.\0--vpkg\0package.vpkg\0--store\0cas-store\0-o\0publish-receipt.json\0--json\0";
+const AGAIN: Str = "publish\0.\0--json\0";
+const GATED: Str = "publish\0.\0--initial\0";
+const TYPECHECK: Str = "typecheck_error";
+
+fn packed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let doc = match report(in p, in PUBLISH, true) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let top = root(in doc);
+    let cas = unique_field(in doc, top, in "cas");
+    matches(in doc, top, in "status", in "packaged")
+        && matches(in doc, top, in "package", in PACKAGE)
+        && matches(in doc, top, in "version", in VERSION)
+        && is_true(in doc, unique_field(in doc, cas, in "source_newly_stored"))
+        && stored(in p)
+}
+
+// The receipt names the library and not the ignored file.
+fn listed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in p, in AGAIN) {
+        Option::Some(output) =>
+            exited(in output, true)
+                && find(in output.stdout_bytes.as_slice(), in LIBRARY.as_bytes()) != Option::None
+                && find(in output.stdout_bytes.as_slice(), in NOTES.as_bytes()) == Option::None,
+        Option::None => false,
+    }
+}
+
+pub fn directory(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in "", in "");
+    let sources = join(in p.work.as_str(), in SOURCES);
+    create_dir_all(in sources.as_str());
+    put(in p, in LIBRARY, in ANSWER);
+    put(in p, in IGNORE, in IGNORED);
+    put(in p, in NOTES, in "private\n");
+    let archive = join(in p.work.as_str(), in ARCHIVE);
+    if !packed(in p) || !exists(in archive.as_str()) || !listed(in p) {
+        return false;
+    }
+    // The single-source gates do not apply to a directory.
+    match run(in p, in GATED) {
+        Option::Some(output) => if !exited(in output, false) {
+            return false;
+        },
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in WRONG);
+    refused(in p, in AGAIN, in TYPECHECK)
+}

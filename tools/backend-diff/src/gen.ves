@@ -24,6 +24,18 @@ const T_ARRAY: u64 = 9;
 const T_POINT: u64 = 10;
 // The first of the vector types, one for each entry of `Lane`.
 const T_VECTOR: u64 = 11;
+// A struct that holds a closure.
+const T_STEP: u64 = 15;
+// An enum with lazy variants.
+const T_THUNK: u64 = 16;
+// The first of the sequences of packed options, one for each `PACKED_` kind.
+const T_PACKED: u64 = 17;
+
+// Packed option element types: over u8, u16 and u32.
+const PACKED_BYTE: u64 = 0;
+const PACKED_HALF: u64 = 1;
+const PACKED_QUAD: u64 = 2;
+const PACKED_TYPES: u64 = 3;
 
 // Vector lane types: u32x4, u8x16, u64x2, i64x2.
 const LANE_U32: u64 = 0;
@@ -47,6 +59,13 @@ const MAX_HELPERS: u64 = 3;
 const BOXED_PERCENT: u64 = 50;
 const NODES_PER_FUNCTION: u64 = 40;
 const ARRAY_LENGTH: u64 = 4;
+// How often a program that owns boxes also uses destination holes, writes
+// through `inout` box patterns and lazy variants that own memory.
+const NEWEST_PERCENT: u64 = 30;
+const SCALAR_FORMS: u64 = 5;
+const STATEMENT_FORMS: u64 = 36;
+// Lengths a packed sequence is resized to, enough to span several chunks.
+const RESIZE_LIMIT: u64 = 200;
 // Separates the items of `one_of`.
 const SEPARATOR: u8 = 44;
 const MIX_MULTIPLIER: u64 = 31;
@@ -90,6 +109,8 @@ struct Gen {
     // Whether the program has types that own a `Box`. `vesper run` answers only
     // programs without them, so half the seeds leave them out.
     boxed: bool,
+    // Whether the program has the constructs the native build declines.
+    newest: bool,
 }
 
 fn w(inout g.{text}: Gen, s: Str) {
@@ -566,8 +587,66 @@ fn owned_read(inout g: Gen) -> bool {
     }
 }
 
+fn packed_prefix(kind: u64) -> Str {
+    if kind == PACKED_BYTE {
+        "byte"
+    } else if kind == PACKED_HALF {
+        "half"
+    } else {
+        "quad"
+    }
+}
+
+// Calls a closure held in a struct, or reads a sequence of packed options.
+fn held_read(inout g: Gen, form: u64, depth: u64) -> bool {
+    if form == 3 {
+        if g.fixed_only {
+            return false;
+        }
+        return match find(inout g, T_STEP, false, false) {
+            Option::Some(i) => {
+                if odds(inout g, 50) {
+                    w(inout g, "(");
+                    use_var(inout g, i);
+                    w(inout g, ".next)(");
+                } else {
+                    w(inout g, "apply_step(");
+                    use_var(inout g, i);
+                    w(inout g, ", ");
+                }
+                u64_expr(inout g, depth);
+                w(inout g, ")");
+                true
+            },
+            Option::None => false,
+        };
+    }
+    let kind = roll(inout g, PACKED_TYPES);
+    match find(inout g, T_PACKED +% kind, false, false) {
+        Option::Some(i) => {
+            w(inout g, packed_prefix(kind));
+            if odds(inout g, 70) {
+                w(inout g, "_get(in ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+                let slot = roll(inout g, 8);
+                num(inout g, slot);
+            } else {
+                w(inout g, "_sum(in ");
+                use_var(inout g, i);
+            }
+            w(inout g, ")");
+            true
+        },
+        Option::None => false,
+    }
+}
+
 fn scalar_read(inout g: Gen, depth: u64) -> bool {
-    let form = roll(inout g, 3);
+    let form = roll(inout g, SCALAR_FORMS);
+    if form >= 3 {
+        return held_read(inout g, form, depth);
+    }
     if form == 0 {
         match find(inout g, T_ARRAY, false, false) {
             Option::Some(i) => {
@@ -1322,11 +1401,16 @@ fn consume_owned(inout g: Gen) {
 
 fn node_statement(inout g: Gen) {
     let node = fresh(inout g);
-    w(inout g, "let ");
+    w(inout g, if g.newest { "let mut " } else { "let " });
     name(inout g, node);
     w(inout g, " = mk_node(");
     u64_expr(inout g, 2);
     w(inout g, ");\n");
+    if g.newest && odds(inout g, 50) {
+        w(inout g, "bump_node(inout ");
+        name(inout g, node);
+        w(inout g, ");\n");
+    }
     if odds(inout g, 40) {
         mix(inout g, "node_peek(in ");
         name(inout g, node);
@@ -1375,17 +1459,16 @@ fn consume_seq(inout g: Gen) {
     }
 }
 
-fn new_closure(inout g: Gen) {
-    let id = fresh(inout g);
+// A closure of one `u64` that captures only variables that never change.
+fn closure_literal(inout g: Gen) {
     let parameter = fresh(inout g);
-    w(inout g, "let ");
-    name(inout g, id);
-    w(inout g, " = |");
+    w(inout g, "|");
     name(inout g, parameter);
     w(inout g, ": u64| -> u64 { ");
     let saved_scalar = g.scalar_only;
     let saved_fixed = g.fixed_only;
     let saved_effects = g.effects;
+    let saved_closure = g.in_closure;
     g.scalar_only = true;
     g.fixed_only = true;
     g.effects = 0;
@@ -1397,9 +1480,280 @@ fn new_closure(inout g: Gen) {
     g.scalar_only = saved_scalar;
     g.fixed_only = saved_fixed;
     g.effects = saved_effects;
-    g.in_closure = false;
-    w(inout g, " };\n");
+    g.in_closure = saved_closure;
+    w(inout g, " }");
+}
+
+fn new_closure(inout g: Gen) {
+    let id = fresh(inout g);
+    w(inout g, "let ");
+    name(inout g, id);
+    w(inout g, " = ");
+    closure_literal(inout g);
+    w(inout g, ";\n");
     declare(inout g, id, T_FN, false);
+}
+
+fn step_value(inout g: Gen) {
+    if odds(inout g, 50) {
+        w(inout g, "mk_step(");
+        u64_expr(inout g, 2);
+        w(inout g, ")");
+    } else {
+        // A struct literal cannot stand in an `if` condition, even nested.
+        w(inout g, "held_step(");
+        closure_literal(inout g);
+        w(inout g, ", ");
+        u64_expr(inout g, 2);
+        w(inout g, ")");
+    }
+}
+
+// Makes, replaces, boxes or collects structs that hold closures.
+fn step_statement(inout g: Gen) {
+    let form = roll(inout g, 4);
+    if form == 0 {
+        match find(inout g, T_STEP, true, true) {
+            Option::Some(i) => {
+                set_hidden(inout g, i, true);
+                use_var(inout g, i);
+                w(inout g, " = ");
+                step_value(inout g);
+                w(inout g, ";\n");
+                set_hidden(inout g, i, false);
+                return;
+            },
+            Option::None => {},
+        }
+    }
+    if form == 1 {
+        let steps = fresh(inout g);
+        let index = fresh(inout g);
+        let step = fresh(inout g);
+        let bound = 1 +% roll(inout g, 6);
+        w(inout g, "{\nlet mut ");
+        name(inout g, steps);
+        w(inout g, " = ChunkSeq::new[Step]();\nfor ");
+        name(inout g, index);
+        w(inout g, " in 0u64..");
+        num(inout g, bound);
+        w(inout g, " {\n");
+        name(inout g, steps);
+        w(inout g, ".push(mk_step(");
+        name(inout g, index);
+        w(inout g, " *% ");
+        u64_expr(inout g, 1);
+        w(inout g, "));\n}\nfor ");
+        name(inout g, step);
+        w(inout g, " in ");
+        name(inout g, steps);
+        w(inout g, " {\n");
+        mix(inout g, "apply_step(");
+        name(inout g, step);
+        w(inout g, ", ");
+        u64_expr(inout g, 2);
+        w(inout g, ");\n}\n};\n");
+        return;
+    }
+    if form == 2 && g.boxed {
+        let step = fresh(inout g);
+        w(inout g, "{\nlet Box(");
+        name(inout g, step);
+        w(inout g, ") = Box::new(");
+        step_value(inout g);
+        w(inout g, ");\n");
+        mix(inout g, "apply_step(");
+        name(inout g, step);
+        w(inout g, ", ");
+        u64_expr(inout g, 2);
+        w(inout g, ");\n};\n");
+        return;
+    }
+    let id = fresh(inout g);
+    w(inout g, "let mut ");
+    name(inout g, id);
+    w(inout g, " = ");
+    step_value(inout g);
+    w(inout g, ";\n");
+    declare(inout g, id, T_STEP, true);
+}
+
+fn thunk_value(inout g: Gen) {
+    let form = roll(inout g, if g.newest { 6 } else { 4 });
+    if form == 0 {
+        w(inout g, "mk_thunk(");
+        u64_expr(inout g, 2);
+        w(inout g, ")");
+    } else if form == 1 {
+        two_args(inout g, "Thunk::Chain(", 2);
+    } else if form == 2 {
+        w(inout g, "Thunk::Halve(");
+        u64_expr(inout g, 2);
+        w(inout g, ")");
+    } else if form == 3 {
+        w(inout g, "Thunk::Double(");
+        u64_expr(inout g, 2);
+        w(inout g, ")");
+    } else if form == 4 {
+        w(inout g, "Thunk::Total(mk_seq(");
+        u64_expr(inout g, 2);
+        w(inout g, " % 6))");
+    } else {
+        w(inout g, "Thunk::Open(Box::new(");
+        u64_expr(inout g, 2);
+        w(inout g, "))");
+    }
+}
+
+// Makes a lazy value, or forces one. One that no statement forces is dropped
+// unforced.
+fn thunk_statement(inout g: Gen) {
+    let form = roll(inout g, 5);
+    if form <= 1 {
+        match find(inout g, T_THUNK, false, true) {
+            Option::Some(i) => {
+                mix(inout g, "force(sink ");
+                use_var(inout g, i);
+                w(inout g, ");\n");
+                set_moved(inout g, i);
+                return;
+            },
+            Option::None => {},
+        }
+    }
+    if form == 2 {
+        mix(inout g, "held(sink Held::Later(");
+        u64_expr(inout g, 2);
+        w(inout g, "));\n");
+        return;
+    }
+    let id = fresh(inout g);
+    w(inout g, "let ");
+    name(inout g, id);
+    w(inout g, " = ");
+    thunk_value(inout g);
+    w(inout g, ";\n");
+    declare(inout g, id, T_THUNK, false);
+}
+
+// An element for a packed sequence, now and then the value that stands for
+// `None`.
+fn packed_argument(inout g: Gen, kind: u64) {
+    if odds(inout g, 20) {
+        w(
+            inout g,
+            if kind == PACKED_BYTE {
+                "u8::MAX"
+            } else if kind == PACKED_HALF {
+                "0u16"
+            } else {
+                "u32::MAX"
+            },
+        );
+        return;
+    }
+    w(
+        inout g,
+        if kind == PACKED_BYTE {
+            "wrapping_u8("
+        } else if kind == PACKED_HALF {
+            "wrapping_u16("
+        } else {
+            "wrapping_u32("
+        },
+    );
+    u64_expr(inout g, 2);
+    w(inout g, ")");
+}
+
+// Makes a sequence of packed options, or writes one.
+fn packed_statement(inout g: Gen) {
+    let kind = roll(inout g, PACKED_TYPES);
+    match find(inout g, T_PACKED +% kind, true, false) {
+        Option::Some(i) => {
+            // The write borrows the sequence, so its arguments do not name it.
+            set_hidden(inout g, i, true);
+            let form = roll(inout g, 4);
+            if form <= 1 {
+                w(inout g, packed_prefix(kind));
+                w(inout g, "_push(inout ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+            } else if form == 2 {
+                mix(inout g, packed_prefix(kind));
+                w(inout g, "_set(inout ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+                let slot = roll(inout g, 8);
+                num(inout g, slot);
+                w(inout g, ", ");
+            } else {
+                w(inout g, packed_prefix(kind));
+                w(inout g, "_resize(inout ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+                let length = roll(inout g, RESIZE_LIMIT);
+                num(inout g, length);
+                w(inout g, ", ");
+            }
+            packed_argument(inout g, kind);
+            w(inout g, ");\n");
+            set_hidden(inout g, i, false);
+        },
+        Option::None => {
+            let id = fresh(inout g);
+            w(inout g, "let mut ");
+            name(inout g, id);
+            w(inout g, " = ");
+            w(inout g, packed_prefix(kind));
+            w(inout g, "_new();\n");
+            declare(inout g, id, T_PACKED +% kind, true);
+        },
+    }
+}
+
+// A write through an `inout` box, or a value built through destination holes.
+fn newest_statement(inout g: Gen) {
+    let form = roll(inout g, 3);
+    if form == 0 {
+        let boxed = fresh(inout g);
+        let taken = fresh(inout g);
+        w(inout g, "{\nlet mut ");
+        name(inout g, boxed);
+        w(inout g, " = Box::new(");
+        u64_expr(inout g, 2);
+        w(inout g, ");\nbump_box(inout ");
+        name(inout g, boxed);
+        w(inout g, ", ");
+        u64_expr(inout g, 2);
+        w(inout g, ");\nlet Box(");
+        name(inout g, taken);
+        w(inout g, ") = ");
+        name(inout g, boxed);
+        w(inout g, ";\n");
+        mix(inout g, "");
+        name(inout g, taken);
+        w(inout g, ";\n};\n");
+    } else if form == 1 {
+        mix(inout g, "chain_sum(in chain(");
+        let length = roll(inout g, 6);
+        num(inout g, length);
+        w(inout g, "), ");
+        u64_expr(inout g, 2);
+        w(inout g, ");\n");
+    } else {
+        let id = fresh(inout g);
+        w(inout g, "let mut ");
+        name(inout g, id);
+        w(inout g, " = hole_point(");
+        u64_expr(inout g, 2);
+        w(inout g, ", ");
+        typed_expr(inout g, T_U32, 2);
+        w(inout g, ", ");
+        typed_expr(inout g, T_I64, 2);
+        w(inout g, ");\n");
+        declare(inout g, id, T_POINT, true);
+    }
 }
 
 // A closure that writes a surrounding variable while nothing else names it.
@@ -1535,7 +1889,7 @@ fn statement(inout g: Gen) {
         return;
     }
     g.nodes = g.nodes -% 1;
-    let form = roll(inout g, 30);
+    let form = roll(inout g, STATEMENT_FORMS);
     if form <= 3 {
         let_scalar(inout g);
     } else if form <= 5 {
@@ -1582,6 +1936,14 @@ fn statement(inout g: Gen) {
         w(inout g, ");\n");
     } else if (g.effects & E_VECTOR) != 0 && form == 28 {
         vector_statement(inout g);
+    } else if form == 30 {
+        step_statement(inout g);
+    } else if form == 31 || form == 32 {
+        thunk_statement(inout g);
+    } else if form == 33 || form == 34 {
+        packed_statement(inout g);
+    } else if form == 35 && g.newest {
+        newest_statement(inout g);
     } else {
         mix(inout g, "");
         u64_expr(inout g, MAX_DEPTH);
@@ -1740,7 +2102,160 @@ fn owned_preamble(inout g.{text}: Gen) {
     );
 }
 
-fn preamble(inout g.{boxed, text}: Gen) {
+// The sequence of packed options over one unsigned type, and the functions that
+// read and write it. A function that holds a refined value is checked by the
+// source contract prover, which declines shifts and conversions, so the
+// sequence stays behind a struct.
+fn packed_preamble(inout g.{text}: Gen, prefix: Str, alias: Str, scalar: Str, none: Str) {
+    w(inout g, "@sentinel_packed\ntype ");
+    w(inout g, alias);
+    w(inout g, " = {\n    v: ");
+    w(inout g, scalar);
+    w(inout g, " | v != ");
+    w(inout g, none);
+    w(inout g, "\n};\n\nstruct ");
+    w(inout g, alias);
+    w(inout g, "s {\n    words: ChunkSeq[Option[");
+    w(inout g, alias);
+    w(inout g, "]],\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_new() -> ");
+    w(inout g, alias);
+    w(inout g, "s {\n    let words: ChunkSeq[Option[");
+    w(inout g, alias);
+    w(inout g, "]] = ChunkSeq::new();\n    ");
+    w(inout g, alias);
+    w(inout g, "s { words }\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_of(v: ");
+    w(inout g, scalar);
+    w(inout g, ") -> Option[");
+    w(inout g, alias);
+    w(inout g, "] {\n    if v != ");
+    w(inout g, none);
+    w(inout g, " {\n        Option::Some(v)\n    } else {\n        Option::None\n    }\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_number(o: Option[");
+    w(inout g, alias);
+    w(
+        inout g,
+        "]) -> u64 {\n    match o {\n        Option::Some(n) => widen_u64(n),\n        Option::None => 1000,\n    }\n}\n\nfn ",
+    );
+    w(inout g, prefix);
+    w(inout g, "_push(inout s: ");
+    w(inout g, alias);
+    w(inout g, "s, v: ");
+    w(inout g, scalar);
+    w(inout g, ") {\n    s.words.push(");
+    w(inout g, prefix);
+    w(inout g, "_of(v));\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_resize(inout s: ");
+    w(inout g, alias);
+    w(inout g, "s, n: u64, v: ");
+    w(inout g, scalar);
+    w(inout g, ") {\n    s.words.resize(n, ");
+    w(inout g, prefix);
+    w(inout g, "_of(v));\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_set(inout s: ");
+    w(inout g, alias);
+    w(inout g, "s, i: u64, v: ");
+    w(inout g, scalar);
+    w(inout g, ") -> u64 {\n    if s.words.try_set(i, ");
+    w(inout g, prefix);
+    w(inout g, "_of(v)) { 1 } else { 0 }\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_get(in s: ");
+    w(inout g, alias);
+    w(
+        inout g,
+        "s, i: u64) -> u64 {\n    match s.words.try_get(i) {\n        Option::Some(held) => ",
+    );
+    w(inout g, prefix);
+    w(inout g, "_number(held),\n        Option::None => 2000,\n    }\n}\n\nfn ");
+    w(inout g, prefix);
+    w(inout g, "_sum(in s: ");
+    w(inout g, alias);
+    w(
+        inout g,
+        "s) -> u64 {\n    let mut t: u64 = 0;\n    for i in 0..s.words.len() {\n        t = t *% 31 +% ",
+    );
+    w(inout g, prefix);
+    w(inout g, "_get(in s, i);\n    }\n    t\n}\n\n");
+}
+
+// Closures held in structs, lazy variants and packed options.
+fn held_preamble(inout g.{newest, text}: Gen) {
+    w(inout g, "struct Step {\n    next: copy fn(u64) -> u64,\n    scale: u64,\n}\n\n");
+    w(
+        inout g,
+        "fn mk_step(k: u64) -> Step {\n    Step { next: |x: u64| x *% 3 +% k, scale: k }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn held_step(next: copy fn(u64) -> u64, scale: u64) -> Step {\n    Step { next: next, scale: scale }\n}\n\nfn apply_step(step: Step, x: u64) -> u64 {\n    (step.next)(x) +% step.scale\n}\n\n",
+    );
+    w(
+        inout g,
+        "affine enum Thunk {\n    Now(u64),\n    lazy Double(x: u64) => Thunk::Now(x *% 2),\n    lazy Halve(x: u64) => Thunk::Now(half_or(x, 3)),\n    lazy Chain(a: u64, b: u64) => Thunk::Double(a +% b),\n",
+    );
+    if g.newest {
+        w(
+            inout g,
+            "    lazy Total(s: ChunkSeq[u64]) => Thunk::Now(seq_sum(sink s)),\n    lazy Open(b: Box[u64]) => Thunk::Now(unbox(sink b)),\n}\n\nfn unbox(sink b: Box[u64]) -> u64 {\n    let Box(v) = b;\n    v\n}\n\n",
+        );
+    } else {
+        w(inout g, "}\n\n");
+    }
+    w(
+        inout g,
+        "fn mk_thunk(k: u64) -> Thunk {\n    match k % 4 {\n        0 => Thunk::Now(k),\n        1 => Thunk::Double(k),\n        2 => Thunk::Halve(k),\n        _ => Thunk::Chain(k, k >> 7),\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn force(sink t: Thunk) -> u64 {\n    match t {\n        Thunk::Now(v) => v,\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "affine enum Held[T] {\n    Ready(T),\n    lazy Later(x: T) => Held::Ready(x),\n}\n\nfn held(sink h: Held[u64]) -> u64 {\n    match h {\n        Held::Ready(v) => v,\n    }\n}\n\n",
+    );
+    packed_preamble(inout g, "byte", "Byte", "u8", "u8::MAX");
+    packed_preamble(inout g, "half", "Half", "u16", "0");
+    packed_preamble(inout g, "quad", "Quad", "u32", "u32::MAX");
+}
+
+// Writes through `inout` box patterns and values built through destination
+// holes.
+fn newest_preamble(inout g.{text}: Gen) {
+    w(
+        inout g,
+        "fn bump_box(inout p: Box[u64], by: u64) {\n    match p {\n        Box(inout x) => x = x +% by,\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn bump_node(inout n: Node) {\n    match n {\n        Node::Pair(Box(inout x), _) => x = x +% 5,\n        _ => {},\n    }\n}\n\n",
+    );
+    w(inout g, "enum Chain {\n    End,\n    Link(u64, Box[Chain]),\n}\n\n");
+    w(
+        inout g,
+        "fn chain_fill(sink end: Hole[Chain], x: u64, n: u64) {\n    if x < n {\n        let (head, tail) = fill_ctor(sink end, Chain::Link);\n        fill_leaf(sink head, x);\n        let (next,) = fill_ctor(sink tail, Box);\n        chain_fill(sink next, x +% 1, n);\n    } else {\n        fill_ctor(sink end, Chain::End);\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn chain(n: u64) -> Chain {\n    open_hole[Chain](|sink d| chain_fill(sink d, 0, n))\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn chain_sum(in c: Chain, sum: u64) -> u64 {\n    match c {\n        Chain::End => sum,\n        Chain::Link(x, rest) => match rest {\n            Box(tail) => chain_sum(in tail, sum *% 7 +% x),\n        },\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn hole_point(a: u64, b: u32, c: i64) -> Point {\n    open_hole[Point](|sink d| {\n        let (pa, pb, pc) = fill_ctor(sink d, Point);\n        fill_leaf(sink pa, a);\n        fill_leaf(sink pb, b);\n        fill_leaf(sink pc, c);\n    })\n}\n\n",
+    );
+}
+
+fn preamble(inout g.{boxed, newest, text}: Gen) {
     w(
         inout g,
         "copy enum Shape {\n    Dot,\n    Line(u64),\n    Rect(u32, u8),\n    At(Point),\n}\n\n",
@@ -1798,8 +2313,12 @@ fn preamble(inout g.{boxed, text}: Gen) {
         inout g,
         "fn fold(x: u64) -> u64 {\n    x ^ (x >> 8) ^ (x >> 16) ^ (x >> 24) ^ (x >> 32) ^ (x >> 40) ^ (x >> 48) ^ (x >> 56)\n}\n\n",
     );
+    held_preamble(inout g);
     if g.boxed {
         owned_preamble(inout g);
+    }
+    if g.newest {
+        newest_preamble(inout g);
     }
 }
 
@@ -1814,7 +2333,7 @@ fn main_function(inout g: Gen) {
         if effects == 0 {
             "fn main() -> u64"
         } else {
-            "fn body() -> u64"
+            "fn vectored() -> u64"
         },
     );
     effect_row(inout g, effects);
@@ -1825,7 +2344,7 @@ fn main_function(inout g: Gen) {
     if effects != 0 {
         w(
             inout g,
-            "\nfn main() -> u64 {\n    if Isa::supported[Baseline128]() {\n        body()\n    } else {\n        0\n    }\n}\n",
+            "\nfn main() -> u64 {\n    if Isa::supported[Baseline128]() {\n        vectored()\n    } else {\n        0\n    }\n}\n",
         );
     }
 }
@@ -1849,11 +2368,13 @@ pub fn program(seed: u64) -> ChunkSeq[u8] {
         option_body: false,
         in_closure: false,
         boxed: false,
+        newest: false,
     };
     w(inout g, "// backend-diff seed ");
     num(inout g, seed);
     w(inout g, "\n");
     g.boxed = odds(inout g, BOXED_PERCENT);
+    g.newest = g.boxed && odds(inout g, NEWEST_PERCENT);
     preamble(inout g);
     let helpers = roll(inout g, MAX_HELPERS +% 1);
     for k in 0..helpers {
@@ -1877,6 +2398,7 @@ pub fn program(seed: u64) -> ChunkSeq[u8] {
         option_body: _,
         in_closure: _,
         boxed: _,
+        newest: _,
     } = g;
     text
 }

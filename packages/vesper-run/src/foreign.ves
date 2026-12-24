@@ -75,6 +75,7 @@ use @vesper/ffi-lowering::{
     VT_UNIT,
     read_library,
 };
+use @vesper/vsys::module_memory::{LINK_INTO, LINK_RAW, LINK_WRAP};
 use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, wrap};
 use self::machine::{
     M,
@@ -164,6 +165,9 @@ pub struct ForeignCall {
     // the answer is `Err(ForeignInvalid { raw })`.
     refused: bool,
     refused_at: u64,
+    // A carrier import of a `sys module` resource: the handle is its carrier's
+    // word, so `raw` already holds the result and no C is called.
+    copies: bool,
     // After the call: the raw result word, the OS error, and the C string a
     // `CStr` or `CWStr` result points at, without the terminator (`has_text`).
     raw: u64,
@@ -187,6 +191,7 @@ pub fn call_new() -> ForeignCall {
         param_lens: ChunkSeq::new[u64](),
         refused: false,
         refused_at: 0,
+        copies: false,
         raw: 0,
         os_error: 0,
         has_text: false,
@@ -266,6 +271,13 @@ pub fn call_symbol(in machine: M, call: ForeignCall) -> ChunkSeq[u8] {
     link_symbol(in machine, machine.fs.fun(call.fun))
 }
 
+// Whether `symbol` names a carrier import, which no library defines.
+fn is_carrier_import(in symbol: Slice[u8]) -> bool {
+    symbol.eq(in LINK_WRAP.as_bytes())
+        || symbol.eq(in LINK_RAW.as_bytes())
+        || symbol.eq(in LINK_INTO.as_bytes())
+}
+
 fn link_symbol(in machine: M, fun: Fun) -> ChunkSeq[u8] {
     if fun.link != NONE32 {
         return desc_bytes(in machine, fun.link);
@@ -294,8 +306,9 @@ pub fn library_symbols(in machine: M, index: u64) -> ChunkSeq[ChunkSeq[u8]] {
     let lib = machine.fs.lib(index);
     for i in 0..lib.fun_count {
         let fun = machine.fs.fun(add(lib.fun_start, i));
-        if !fun.indirect {
-            symbols.push(link_symbol(in machine, fun));
+        let symbol = link_symbol(in machine, fun);
+        if !fun.indirect && !is_carrier_import(in symbol.as_slice()) {
+            symbols.push(sink symbol);
         }
     }
     symbols
@@ -1098,6 +1111,10 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
         push_decimal(inout text, MAX_WORDS);
         host_failure(inout machine, in text);
     }
+    if is_carrier_import(in link_symbol(in machine, fun).as_slice()) {
+        call.copies = true;
+        call.raw = u64_at(in call.words, 0);
+    }
     call
 }
 
@@ -1236,7 +1253,8 @@ fn foreign_value(inout machine: M, lib: u64, fun: Fun, in call: ForeignCall) -> 
         return result_val(inout machine, true, handle);
     }
     if t.tag == VT_NONNULL {
-        if raw == 0 {
+        // A carried resource's word may be 0, which the module checked.
+        if raw == 0 && !call.copies {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put(inout message, "a ForeignVal[NonNull[");
             let desc_text = desc_bytes(in machine, t.name);

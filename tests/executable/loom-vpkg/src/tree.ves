@@ -1,0 +1,247 @@
+// Which files of a package directory the archive takes, and unpacking.
+use self::check::{Report, check, check_bytes, same};
+use @vesper-std/fs::{IoError, canonicalize, create_dir_all, create_new, read};
+use @vesper-test/blackbox::scratch::{ScratchDir, ScratchError, close, open, path};
+use @vesper/loom-vpkg::{
+    Files,
+    VpkgError,
+    VpkgFault,
+    collect,
+    encode,
+    file_count,
+    pack_dir,
+    path_end,
+    path_start,
+    unpack_into,
+};
+use self::codec::fault_number;
+
+const MANIFEST: Str = "[package]\nname = \"@demo/tree\"\nversion = \"0.1.0\"\n";
+
+fn under(in root: Str, in name: Str) -> String {
+    let mut full = String::new();
+    full.push_str(root);
+    full.push_str("/");
+    full.push_str(name);
+    full
+}
+
+fn directory(in root: Str, in name: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let full = under(root, name);
+    create_dir_all(in full.as_str());
+}
+
+fn file(in root: Str, in name: Str, in contents: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let full = under(root, name);
+    create_new(in full.as_str(), in contents.as_bytes());
+}
+
+// A repository holding one package, with what a package directory gathers.
+fn fixture(in root: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    directory(root, ".git/info");
+    file(root, ".git/info/exclude", "excluded.txt\n");
+    file(root, ".gitignore", "# the repository's\n*.log\n/pkg/outer-only\n!pkg/never\n");
+    directory(root, "pkg/src/deep/deeper");
+    file(root, "pkg/Loom.toml", MANIFEST);
+    file(root, "pkg/src/lib.ves", "pub fn one() -> u64 { 1 }\n");
+    file(
+        root,
+        "pkg/.gitignore",
+        "secret?.key\n!keep.log\nbuild/\n/top-only\nsrc/**/*.tmp\ndocs/**\n**/cache\nv[0-9].bin\n\\#hash\ntrailing   \n!docs/readme\n",
+    );
+    file(root, "pkg/excluded.txt", "x");
+    file(root, "pkg/outer-only", "x");
+    file(root, "pkg/noise.log", "x");
+    file(root, "pkg/keep.log", "kept");
+    file(root, "pkg/secret1.key", "x");
+    file(root, "pkg/secret12.key", "kept");
+    directory(root, "pkg/build");
+    file(root, "pkg/build/out", "x");
+    file(root, "pkg/src/build", "kept: a file, and the pattern names a directory");
+    file(root, "pkg/top-only", "x");
+    file(root, "pkg/src/top-only", "kept");
+    file(root, "pkg/src/a.tmp", "x");
+    file(root, "pkg/src/deep/deeper/b.tmp", "x");
+    file(root, "pkg/src/deep/cache", "x");
+    directory(root, "pkg/docs");
+    file(root, "pkg/docs/page", "x");
+    file(root, "pkg/v7.bin", "x");
+    file(root, "pkg/vx.bin", "kept");
+    file(root, "pkg/#hash", "x");
+    file(root, "pkg/trailing", "x");
+    // Left out whatever the patterns say.
+    directory(root, "pkg/src/.git");
+    file(root, "pkg/src/.git/config", "x");
+    directory(root, "pkg/target");
+    file(root, "pkg/target/bin", "x");
+    directory(root, "pkg/src/target");
+    file(root, "pkg/src/target/kept", "kept");
+    file(root, "pkg/old.vpkg", "x");
+    // A nested package.
+    directory(root, "pkg/inner");
+    file(root, "pkg/inner/Loom.toml", MANIFEST);
+    file(root, "pkg/inner/lib.ves", "x");
+}
+
+// The collected paths, one per line.
+fn listing(in files: Files) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..file_count(in files) {
+        r#out.extend(in files.paths[path_start(in files, i)..path_end(in files, i)]);
+        r#out.push(10);
+    }
+    r#out
+}
+
+const TAKEN: Str = ".gitignore\nLoom.toml\ndocs/readme\nkeep.log\nsecret12.key\nsrc/build\nsrc/lib.ves\nsrc/target/kept\nsrc/top-only\nvx.bin\n";
+
+fn tree_checks(inout report: Report, in root: Str)
+    eff [Ffi[StdFs], Fail[IoError], Fail[VpkgError]] {
+    fixture(root);
+    file(root, "pkg/docs/readme", "kept: taken back");
+    let package = under(root, "pkg");
+    let files = collect(in package.as_bytes());
+    let got = listing(in files);
+    // `docs/**` leaves `docs` itself in, so `!docs/readme` takes a file back.
+    check_bytes(inout report, in got.as_slice(), in TAKEN.as_bytes(), "the files of the package");
+
+    let archive = pack_dir(in package.as_bytes());
+    let direct = encode(in files);
+    check(inout report, same(in archive.as_slice(), in direct.as_slice()), "packing a directory");
+
+    let unpacked = under(root, "unpacked");
+    unpack_into(in archive.as_slice(), in unpacked.as_str());
+    let library = under(unpacked.as_str(), "src/target/kept");
+    let written = read(in library.as_str());
+    check_bytes(inout report, in written.as_slice(), in "kept".as_bytes(), "an unpacked file");
+    let repacked = pack_dir(in unpacked.as_bytes());
+    // The unpacked tree has its `.gitignore` and none of what it leaves out.
+    check(
+        inout report,
+        same(in repacked.as_slice(), in archive.as_slice()),
+        "an unpacked package packs to the same archive",
+    );
+
+    let again = unpack_fault(in archive.as_slice(), in unpacked.as_str());
+    check(
+        inout report,
+        again == fault_number(VpkgFault::DestinationExists),
+        "unpacking over a directory",
+    );
+
+    directory(root, "posix");
+    file(root, "posix/Loom.toml", MANIFEST);
+    file(root, "posix/.gitignore", "file[[:digit:]]\n");
+    let posix = under(root, "posix");
+    check(
+        inout report,
+        collect_fault(in posix.as_str()) == fault_number(VpkgFault::UnsupportedPattern),
+        "a POSIX class is refused, not misread",
+    );
+    directory(root, "unreadable/sub/.gitignore");
+    file(root, "unreadable/Loom.toml", MANIFEST);
+    let unreadable = under(root, "unreadable");
+    check_bytes(
+        inout report,
+        collect_path(in unreadable.as_str()).as_slice(),
+        in "sub".as_bytes(),
+        "a file system error names where it happened",
+    );
+    let absent = under(root, "absent");
+    check(
+        inout report,
+        collect_fault(in absent.as_str()) == fault_number(VpkgFault::Io),
+        "a directory that is not there",
+    );
+}
+
+fn unpack_fault(in archive: Slice[u8], in destination: Str) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[VpkgError] in {
+        unpack_into(in archive, in destination);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => fault_number(e.fault),
+    }
+}
+
+fn collect_fault(in directory: Str) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[VpkgError] in {
+        let _ = collect(in directory.as_bytes());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => fault_number(e.fault),
+    }
+}
+
+// The path of the fault of collecting `directory`.
+fn collect_path(in directory: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[VpkgError] in {
+        let _ = collect(in directory.as_bytes());
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => copy_of(in e.path.as_slice()),
+    }
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn run_in(inout report: Report, in root: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[VpkgError] in {
+        tree_in(inout report, root)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn tree_in(inout report: Report, in root: Str) -> bool eff [Ffi[StdFs], Fail[VpkgError]] {
+    handle Fail[IoError] in {
+        tree_checks(inout report, root);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// The current directory, absolute, as the scratch helper wants it.
+fn here() -> Option[String] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let found = canonicalize(in ".");
+        String::from_utf8(in found.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn in_scratch(inout report: Report, in parent: Str) eff [Ffi[StdFs]] {
+    match open(in parent) {
+        Result::Ok(scratch) => {
+            let root = path(in scratch);
+            let ran = run_in(inout report, root.as_str());
+            check(inout report, ran, "the directory checks ran");
+            let closed = close(sink scratch);
+            let removed = match closed {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            };
+            check(inout report, removed, "the scratch directory is removed");
+        },
+        Result::Err(_) => check(inout report, false, "a scratch directory"),
+    }
+}
+
+pub fn tree_tests(inout report: Report) eff [Ffi[StdFs]] {
+    match here() {
+        Option::Some(parent) => in_scratch(inout report, parent.as_str()),
+        Option::None => check(inout report, false, "the current directory"),
+    }
+}

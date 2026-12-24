@@ -16,6 +16,7 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/cli-engine-commands::emit_host_triple;
 use @vesper/cli-platform::native_effect;
 use @vesper/driver::{
+    Args,
     Options,
     cmd_build,
     cmd_emit,
@@ -24,6 +25,8 @@ use @vesper/driver::{
     has,
     is,
     lib_has_instances,
+    parse,
+    parsed_ok,
     slot_codegen,
     slot_entry,
     slot_format,
@@ -55,6 +58,7 @@ use @vesper/driver-front::{
     step_with,
     text,
     value,
+    warn_unchecked_build,
     world_decls,
     write_output,
 };
@@ -705,46 +709,101 @@ fn retry_package_check(in s: HostSession, in o: Options, code: i64, base: u64) -
     retry_loaded_package(in session, in o, code)
 }
 
-fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
-    // The compiler loader installs width intrinsics and sugar policy metadata
-    // absent from the driver's merged module. Load the whole package afresh.
-    let path = value(in o, slot_input());
-    let target = value(in o, slot_target());
-    guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
-        return pass_failed(in s, code);
-    };
+// What the Stage 2 front answers about a package.
+enum Stage2Front {
+    Stage2Clean,
+    // Its diagnostics.
+    Stage2Errors(ChunkSeq[u8]),
+    Stage2Declined,
+}
+
+// The Stage 2 front over the package at `path`: the compiler loader installs
+// width intrinsics and sugar policy metadata absent from the driver's merged
+// module, so it loads the whole package afresh. A package with `.vsys`
+// libraries (`libraries`) is declined when their sources cannot be read.
+fn stage2_front(
+    in path: Slice[u8],
+    in os: Slice[u8],
+    in target: Slice[u8],
+    libraries: bool,
+) -> Stage2Front eff [Ffi[StdFs]] {
     let mut graph: Option[PackageGraph] = Option::None;
     guard let Option::Some(sources) = foreign_inputs_with_discovery(
-        in path.as_slice(),
-        in os.as_slice(),
-        in target.as_slice(),
+        in path,
+        in os,
+        in target,
         inout graph,
     ) else {
-        return pass_failed(in s, code);
+        return Stage2Front::Stage2Declined;
     };
-    if dh_has_vsys(in s) && sources.is_empty() {
-        return pass_failed(in s, code);
+    if libraries && sources.is_empty() {
+        return Stage2Front::Stage2Declined;
     }
     let mut why = ChunkSeq::new[u8]();
     let lowered = stage2_lower_dir_for_evaluation(
-        in path.as_slice(),
-        in os.as_slice(),
+        in path,
+        in os,
         in sources,
         in graph,
         false,
         inout why,
     );
     if !why.is_empty() {
-        return error(in why.as_slice());
+        return Stage2Front::Stage2Errors(why);
     }
     if lowered.is_none() {
+        return Stage2Front::Stage2Declined;
+    }
+    Stage2Front::Stage2Clean
+}
+
+fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
+    let path = value(in o, slot_input());
+    let target = value(in o, slot_target());
+    guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
         return pass_failed(in s, code);
+    };
+    match stage2_front(
+        in path.as_slice(),
+        in os.as_slice(),
+        in target.as_slice(),
+        dh_has_vsys(in s),
+    ) {
+        Stage2Front::Stage2Errors(why) => error(in why.as_slice()),
+        Stage2Front::Stage2Declined => pass_failed(in s, code),
+        Stage2Front::Stage2Clean => if dh_report_checked_package(in s, in path.as_slice()) {
+            0
+        } else {
+            pass_failed(in s, code)
+        },
     }
-    if dh_report_checked_package(in s, in path.as_slice()) {
-        0
-    } else {
-        pass_failed(in s, code)
+}
+
+// The check of a package with `.vsys` libraries that needs the Stage 2 front,
+// before `vesper build` (`BuildCheck::BuildNeedsStage2`): the exit code when
+// it reports errors. A package it declines too is built with the warning,
+// which gives `why`.
+pub fn check_build_with_stage2(in args: Args, in why: Slice[u8]) -> Option[i64] eff [Ffi[StdFs]] {
+    let p = parse(in args);
+    if p.status != parsed_ok() {
+        return Option::None;
     }
+    let o = p.options;
+    let path = value(in o, slot_input());
+    let target = value(in o, slot_target());
+    guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
+        warn_unchecked_build(in why);
+        return Option::None;
+    };
+    let mark = stage2_heap_mark();
+    let mut found: Option[i64] = Option::None;
+    match stage2_front(in path.as_slice(), in os.as_slice(), in target.as_slice(), true) {
+        Stage2Front::Stage2Errors(errors) => found = Option::Some(error(in errors.as_slice())),
+        Stage2Front::Stage2Declined => warn_unchecked_build(in why),
+        Stage2Front::Stage2Clean => (),
+    }
+    stage2_heap_reset(mark);
+    found
 }
 
 // The exit code of a compile command, through the front.

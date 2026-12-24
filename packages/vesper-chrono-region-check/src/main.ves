@@ -1,5 +1,6 @@
 // The live checks of the region fault handler. Each exits the program with its
 // number when it fails.
+use @vesper/ffi::{OsError};
 use @vesper/chrono-region::{
     REGION_CAPACITY,
     REGION_LIMIT,
@@ -12,6 +13,35 @@ use @vesper/chrono-region::{
     region_take_dirty,
 };
 use @vesper/chrono-tracked::{TrackedError, new_unarmed, tracked_close};
+use self::sys::thread_sys::{
+    MAP_PAGE,
+    REPORTS_RESETHAND,
+    SA_FLAGS_AT,
+    SA_FLAGS_BYTES,
+    SA_RESETHAND,
+    SIGBUS,
+    SI_ADDR_AT,
+    STRAY_PAGE,
+    alarm,
+    fork,
+    free,
+    leave,
+    load_word,
+    malloc,
+    memset,
+    mmap,
+    mprotect,
+    pthread_create,
+    pthread_join,
+    raise,
+    sched_yield,
+    sigaction_raw,
+    signal,
+    signal_full,
+    store_word,
+    waitpid,
+    write,
+};
 
 const STDOUT: i32 = 1;
 const SIGSEGV: i32 = 11;
@@ -44,7 +74,7 @@ const JOB_PAGE: u64 = 16;
 
 fn word(address: u64) -> u64 eff [Ffi[ThreadSys]] {
     let mut value: u64 = 0;
-    ThreadSys::load_word(address, inout value, WORD_BYTES);
+    load_word(address, inout value, WORD_BYTES);
     value
 }
 
@@ -52,19 +82,19 @@ fn put(address: u64, value: u64) eff [Ffi[ThreadSys]] {
     // The imports store bytes: write the word low byte first.
     for i in 0..WORD_BYTES {
         let byte = wrapping_shr_u64(value, wrapping_u32(i *% WORD_BYTES)) & 255;
-        let _ = ThreadSys::memset(address +% i, wrapping_i32(wrapping_i64(byte)), 1);
+        let _ = memset(address +% i, wrapping_i32(wrapping_i64(byte)), 1);
     }
 }
 
 // Wait for the gate, then store into every page of the region.
 fn writer(job: u64) -> u64 eff [Ffi[ThreadSys]] {
     while word(job +% JOB_GATE) == 0 {
-        let _ = ThreadSys::sched_yield();
+        let _ = sched_yield();
     }
     let base = word(job +% JOB_BASE);
     let page = word(job +% JOB_PAGE);
     for i in 0..PAGES {
-        let _ = ThreadSys::memset(base +% i *% page, 1, 1);
+        let _ = memset(base +% i *% page, 1, 1);
     }
     0
 }
@@ -79,7 +109,7 @@ fn race(job: u64) -> bool eff [Ffi[ThreadSys]] {
     let mut threads = list(WRITERS);
     for _ in 0..WRITERS {
         let mut tid: u64 = 0;
-        if ThreadSys::pthread_create(inout tid, 0, writer, job) != 0 {
+        if pthread_create(inout tid, 0, writer, job) != 0 {
             break;
         }
         threads.push(tid);
@@ -88,7 +118,7 @@ fn race(job: u64) -> bool eff [Ffi[ThreadSys]] {
     let mut joined = threads.len() == WRITERS;
     for tid in threads.as_slice() {
         let mut result: u64 = 0;
-        joined = ThreadSys::pthread_join(tid, inout result) == 0 && joined;
+        joined = pthread_join(tid, inout result) == 0 && joined;
     }
     joined
 }
@@ -128,11 +158,11 @@ fn simultaneous_faults_are_exact() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]]
     if region_new(PAGES *% page, inout region) != OK {
         return false;
     }
-    let job = ThreadSys::malloc(JOB_BYTES);
+    let job = malloc(JOB_BYTES);
     put(job +% JOB_BASE, region_base(region));
     put(job +% JOB_PAGE, page);
     let passed = rounds(region, job);
-    ThreadSys::free(job);
+    free(job);
     let _ = region_free(region);
     passed
 }
@@ -198,14 +228,14 @@ fn sent_signal_still_ends_the_process() -> bool eff [Ffi[TrackedSys], Ffi[Thread
     if region_new(region_page_size(), inout region) != OK {
         return false;
     }
-    let child = ThreadSys::fork();
+    let child = fork();
     if child == 0 {
-        let _ = ThreadSys::raise(SIGSEGV);
-        ThreadSys::leave(0);
+        let _ = raise(SIGSEGV);
+        leave(0);
     }
     let mut status: u64 = 0;
     let passed = child > 0
-        && ThreadSys::waitpid(child, inout status, 0) == child
+        && waitpid(child, inout status, 0) == child
         && (status & ENDING_SIGNAL) == wrapping_u64(widen_i64(SIGSEGV));
     let _ = region_free(region);
     passed
@@ -225,18 +255,18 @@ enum Scenario {
 // not be run. A child has no handler but the parent's, and the parent has made
 // no region yet.
 fn in_child(scenario: Scenario) -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
-    let child = ThreadSys::fork();
+    let child = fork();
     if child == 0 {
-        let _ = ThreadSys::alarm(HANG_SECONDS);
+        let _ = alarm(HANG_SECONDS);
         let failed = match scenario {
             Scenario::SentSignal => tracked_after_a_sent_signal(),
             Scenario::RepairedFault => tracked_after_a_repaired_fault(),
             Scenario::OneDelivery => killed_after_one_delivery(),
         };
-        ThreadSys::leave(wrapping_i32(wrapping_i64(failed)));
+        leave(wrapping_i32(wrapping_i64(failed)));
     }
     let mut status: u64 = 0;
-    if child > 0 && ThreadSys::waitpid(child, inout status, 0) == child {
+    if child > 0 && waitpid(child, inout status, 0) == child {
         status
     } else {
         NOT_RUN
@@ -245,7 +275,7 @@ fn in_child(scenario: Scenario) -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
 
 // Whether a store into an armed region is still recorded.
 fn still_tracks(region: u64) -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
-    let _ = ThreadSys::memset(region_base(region), 1, 1);
+    let _ = memset(region_base(region), 1, 1);
     let mut pages = list(1);
     region_take_dirty(region, inout pages) == OK && pages.len() == 1
 }
@@ -256,79 +286,77 @@ fn armed_region(inout region: u64) -> bool eff [Ffi[TrackedSys]] {
 
 // A sent `SIGSEGV` reaches the earlier handler, and writes are still tracked.
 fn tracked_after_a_sent_signal() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
-    let _ = ThreadSys::signal(SIGSEGV, earlier);
+    let _ = signal(SIGSEGV, earlier);
     let mut region: u64 = 0;
     if !armed_region(inout region) {
         return 1;
     }
-    let _ = ThreadSys::raise(SIGSEGV);
+    let _ = raise(SIGSEGV);
     if still_tracks(region) { 0 } else { 2 }
 }
 
-// An earlier handler that repairs a fault at `ThreadSys::STRAY_PAGE`, and nothing else.
+// An earlier handler that repairs a fault at `STRAY_PAGE`, and nothing else.
 fn repair(sig: i32, info: u64, context: u64) eff [Ffi[ThreadSys]] {
-    if word(info +% ThreadSys::SI_ADDR_AT) != ThreadSys::STRAY_PAGE {
-        ThreadSys::leave(WRONG_ADDRESS);
+    if word(info +% SI_ADDR_AT) != STRAY_PAGE {
+        leave(WRONG_ADDRESS);
     }
-    let _ = ThreadSys::mprotect(ThreadSys::STRAY_PAGE, WORD_BYTES, PROT_READ_WRITE);
+    let _ = mprotect(STRAY_PAGE, WORD_BYTES, PROT_READ_WRITE);
 }
 
 // An earlier handler that repairs nothing.
 fn give_up(sig: i32, info: u64, context: u64) {}
 
 fn map_stray_page() -> bool eff [Ffi[ThreadSys]] {
-    ThreadSys::mmap(ThreadSys::STRAY_PAGE, WORD_BYTES, PROT_NONE, ThreadSys::MAP_PAGE, NO_FILE, 0)
-        == ThreadSys::STRAY_PAGE
+    mmap(STRAY_PAGE, WORD_BYTES, PROT_NONE, MAP_PAGE, NO_FILE, 0) == STRAY_PAGE
 }
 
 // A fault that is not a region's reaches the earlier handler with its address;
 // the store then succeeds, and writes are still tracked without arming again.
 fn tracked_after_a_repaired_fault() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     // Linux raises `SIGSEGV` for a protected page, macOS `SIGBUS`.
-    let _ = ThreadSys::signal_full(SIGSEGV, repair);
-    let _ = ThreadSys::signal_full(ThreadSys::SIGBUS, repair);
+    let _ = signal_full(SIGSEGV, repair);
+    let _ = signal_full(SIGBUS, repair);
     let mut region: u64 = 0;
     if !armed_region(inout region) || !map_stray_page() {
         return 1;
     }
-    let _ = ThreadSys::memset(ThreadSys::STRAY_PAGE, 1, 1);
+    let _ = memset(STRAY_PAGE, 1, 1);
     if still_tracks(region) { 0 } else { 2 }
 }
 
 // Give the handler of `sig` one delivery, as `SA_RESETHAND` does.
 fn once(sig: i32, action: u64) -> bool eff [Ffi[ThreadSys]] {
-    let _ = ThreadSys::signal_full(sig, give_up);
-    if ThreadSys::sigaction_raw(sig, 0, action) != 0 {
+    let _ = signal_full(sig, give_up);
+    if sigaction_raw(sig, 0, action) != 0 {
         return false;
     }
     let mut flags: u64 = 0;
-    let flags_at = action +% ThreadSys::SA_FLAGS_AT;
-    ThreadSys::load_word(flags_at, inout flags, ThreadSys::SA_FLAGS_BYTES);
-    let wanted = flags | ThreadSys::SA_RESETHAND;
-    ThreadSys::store_word(in wanted, flags_at, ThreadSys::SA_FLAGS_BYTES);
-    ThreadSys::sigaction_raw(sig, action, 0) == 0
+    let flags_at = action +% SA_FLAGS_AT;
+    load_word(flags_at, inout flags, SA_FLAGS_BYTES);
+    let wanted = flags | SA_RESETHAND;
+    store_word(in wanted, flags_at, SA_FLAGS_BYTES);
+    sigaction_raw(sig, action, 0) == 0
 }
 
 // A handler for one delivery that repairs nothing gets one: the fault then
 // ends the process. Returns only when that does not happen.
 fn killed_after_one_delivery() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
-    let action = ThreadSys::malloc(ACTION_BYTES);
-    if !once(SIGSEGV, action) || !once(ThreadSys::SIGBUS, action) {
+    let action = malloc(ACTION_BYTES);
+    if !once(SIGSEGV, action) || !once(SIGBUS, action) {
         return 1;
     }
     let mut region: u64 = 0;
     if !armed_region(inout region) || !map_stray_page() {
         return 2;
     }
-    let _ = ThreadSys::memset(ThreadSys::STRAY_PAGE, 1, 1);
+    let _ = memset(STRAY_PAGE, 1, 1);
     3
 }
 
 fn ended_by_a_fault(status: u64) -> bool {
     let ending = status & ENDING_SIGNAL;
     status != NOT_RUN
-        && (ending == wrapping_u64(widen_i64(SIGSEGV))
-            || ending == wrapping_u64(widen_i64(ThreadSys::SIGBUS)))
+        && (ending == wrapping_u64(widen_i64(SIGSEGV)) || ending == wrapping_u64(widen_i64(SIGBUS)))
 }
 
 fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
@@ -341,7 +369,7 @@ fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     }
     // Where the flag is not reported, the region's handler cannot know that the
     // earlier one was for one delivery.
-    if ThreadSys::REPORTS_RESETHAND != 0 && !ended_by_a_fault(in_child(Scenario::OneDelivery)) {
+    if REPORTS_RESETHAND != 0 && !ended_by_a_fault(in_child(Scenario::OneDelivery)) {
         return 6;
     }
     if !simultaneous_faults_are_exact() {
@@ -353,10 +381,19 @@ fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     if !sent_signal_still_ends_the_process() {
         return 3;
     }
-    let (written, _) = ThreadSys::write(STDOUT, in PASSED.as_bytes());
+    let (written, _) = word_outcome(write(STDOUT, in PASSED.as_bytes()));
     if written == wrapping_i64(PASSED.len()) {
         0
     } else {
         1
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
 }

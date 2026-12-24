@@ -1,6 +1,9 @@
 // Runs the cases of @vesper/chrono-capture and @vesper/chrono-perf and compares
 // the transcript, one `case: answer` line each, with data/capture.golden (see
 // Loom.toml). A difference prints the transcript on stderr and exits 1.
+use @vesper/ffi::{OsError, c_str};
+use @vesper-std/fmt::{write_bool, write_bytes, write_i64, write_str, write_u64};
+use @vesper-std/process::{arg, child_id, command, release, spawn, wait};
 use @vesper/chrono-capture::{
     CaptureConfig,
     CaptureError,
@@ -12,8 +15,6 @@ use @vesper/chrono-capture::{
     default_config,
     probe,
 };
-use @vesper-std/fmt::{write_bool, write_bytes, write_i64, write_str, write_u64};
-use @vesper-std/process::{arg, child_id, command, release, spawn, wait};
 use @vesper/chrono-perf::{
     CaptureResult,
     CaptureStart,
@@ -27,6 +28,24 @@ use @vesper/chrono-perf::{
     perf_release,
     perf_setup,
     perf_snapshot,
+};
+use self::sys::capture_test::{
+    DIRECTORY_MODE,
+    FILE_MODE,
+    O_READ_WRITE,
+    O_WRITE_CREATE_TRUNCATE,
+    close,
+    dup,
+    ftruncate,
+    getpid,
+    memfd_create,
+    mkdir,
+    open,
+    pread,
+    pwrite,
+    rmdir,
+    unlink,
+    write,
 };
 
 // Offsets in `struct perf_event_mmap_page`.
@@ -122,20 +141,25 @@ fn row_i64(inout run: Run, in name: Str, value: i64) {
 }
 
 fn make_dir(inout run: Run, in path: Slice[u8]) eff [Ffi[CaptureTest]] {
-    let _ = CaptureTest::mkdir(in path, CaptureTest::DIRECTORY_MODE);
+    match c_str(in path) {
+        Option::Some(name) => {
+            let _ = mkdir(in name, DIRECTORY_MODE);
+        }
+        Option::None => (),
+    }
     run.made.push(copy_of(in path));
 }
 
 fn write_file(inout run: Run, in path: Slice[u8], in data: Slice[u8]) eff [Ffi[CaptureTest]] {
-    match CaptureTest::open(in path, CaptureTest::O_WRITE_CREATE_TRUNCATE, CaptureTest::FILE_MODE) {
-        Result::Ok(pair) => {
-            let (fd, _) = pair;
+    match c_str(in path) {
+        Option::Some(name) => {
+            let (fd, _) = int_outcome(open(in name, O_WRITE_CREATE_TRUNCATE, FILE_MODE));
             if data.len() != 0 {
-                let _ = CaptureTest::pwrite(fd, in data, 0);
+                let _ = pwrite(fd, in data, 0);
             }
-            let _ = CaptureTest::close(fd);
-        },
-        Result::Err(_) => (),
+            let _ = close(fd);
+        }
+        Option::None => (),
     }
     run.made.push(copy_of(in path));
 }
@@ -146,8 +170,13 @@ fn write_text(inout run: Run, in path: Slice[u8], in data: Str) eff [Ffi[Capture
 }
 
 fn remove_path(in path: Slice[u8]) eff [Ffi[CaptureTest]] {
-    let _ = CaptureTest::unlink(in path);
-    let _ = CaptureTest::rmdir(in path);
+    match c_str(in path) {
+        Option::Some(name) => {
+            let _ = unlink(in name);
+            let _ = rmdir(in name);
+        }
+        Option::None => (),
+    }
 }
 
 fn pmu_name(pmu: TracePmu) -> Str {
@@ -507,18 +536,18 @@ fn capture_cases(inout run: Run, in root: Slice[u8])
 // A memory file of `RING_PAGES` pages, or -1.
 fn ring_file(page: u64) -> i32 eff [Ffi[CaptureTest]] {
     let name = text_of(in "rings");
-    match CaptureTest::memfd_create(in name.as_slice(), 0) {
-        Result::Ok(pair) => {
-            let (fd, _) = pair;
-            let _ = CaptureTest::ftruncate(fd, wrapping_i64(page *% RING_PAGES));
+    match c_str(in name.as_slice()) {
+        Option::Some(name) => {
+            let (fd, _) = int_outcome(memfd_create(in name, 0));
+            let _ = ftruncate(fd, wrapping_i64(page *% RING_PAGES));
             fd
-        },
-        Result::Err(_) => -1,
+        }
+        Option::None => -1,
     }
 }
 
 fn put_bytes(fd: i32, at: u64, in data: Slice[u8]) eff [Ffi[CaptureTest]] {
-    let _ = CaptureTest::pwrite(fd, in data, wrapping_i64(at));
+    let _ = pwrite(fd, in data, wrapping_i64(at));
 }
 
 fn put_text(fd: i32, at: u64, in data: Str) eff [Ffi[CaptureTest]] {
@@ -537,7 +566,7 @@ fn put_word(fd: i32, at: u64, value: u64) eff [Ffi[CaptureTest]] {
 fn get_word(fd: i32, at: u64) -> u64 eff [Ffi[CaptureTest]] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(WORD_BYTES, 0);
-    let _ = CaptureTest::pread(fd, inout bytes[0..WORD_BYTES], wrapping_i64(at));
+    let _ = pread(fd, inout bytes[0..WORD_BYTES], wrapping_i64(at));
     let mut value: u64 = 0;
     for i in 0..WORD_BYTES {
         let byte = byte_at(in bytes.as_slice(), i);
@@ -549,7 +578,7 @@ fn get_word(fd: i32, at: u64) -> u64 eff [Ffi[CaptureTest]] {
 fn is_closed(fd: i32) -> bool eff [Ffi[CaptureTest]] {
     let mut byte = ChunkSeq::new[u8]();
     byte.push(0);
-    let (count, _) = CaptureTest::pread(fd, inout byte[0..1], 0);
+    let (count, _) = word_outcome(pread(fd, inout byte[0..1], 0));
     count < 0
 }
 
@@ -612,7 +641,7 @@ fn result_name(in result: CaptureResult) -> ChunkSeq[u8] {
 fn drain_row(inout run: Run, in name: Str, fd: i32)
     eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
-    let (kept, _) = CaptureTest::dup(fd);
+    let (kept, _) = int_outcome(dup(fd));
     let session = match perf_attach(widen_i64(kept), 1, 1) {
         CaptureStart::Ready(s) => s,
         _ => return row_text(inout run, in name, in "not attached"),
@@ -650,7 +679,7 @@ fn drain_row(inout run: Run, in name: Str, fd: i32)
 }
 
 fn close_file(fd: i32) eff [Ffi[CaptureTest]] {
-    let _ = CaptureTest::close(fd);
+    let _ = close(fd);
 }
 
 fn aux_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
@@ -764,12 +793,12 @@ fn attach_row(inout run: Run, in name: Str, fd: i32, data_pages: u64, aux_pages:
 
 fn open_null() -> i32 eff [Ffi[CaptureTest]] {
     let path = text_of(in DEV_NULL);
-    match CaptureTest::open(in path.as_slice(), CaptureTest::O_READ_WRITE, 0) {
-        Result::Ok(pair) => {
-            let (fd, _) = pair;
+    match c_str(in path.as_slice()) {
+        Option::Some(name) => {
+            let (fd, _) = int_outcome(open(in name, O_READ_WRITE, 0));
             fd
-        },
-        Result::Err(_) => -1,
+        }
+        Option::None => -1,
     }
 }
 
@@ -843,7 +872,7 @@ fn setup_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[
 // Only the named child is watched, and its status stays for its owner.
 fn child_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
-    let mine = wrapping_u32(widen_i64(CaptureTest::getpid()));
+    let mine = wrapping_u32(widen_i64(getpid()));
     wait_error_row(inout run, in "drain pid 0", ring_file(page), 0);
     wait_error_row(inout run, in "drain pid top", ring_file(page), U32_TOP);
     wait_error_row(inout run, in "drain own pid", ring_file(page), mine);
@@ -930,14 +959,14 @@ fn attribute_cases(inout run: Run, in root: Slice[u8])
     attribute_row(inout run, in "attribute path with nul", in nul.as_slice());
     attribute_row(inout run, in "attribute directory", in root);
 
-    let mine = wrapping_u64(widen_i64(CaptureTest::getpid()));
+    let mine = wrapping_u64(widen_i64(getpid()));
     row_bool(inout run, in "open unknown type", perf_open(4294967295, 0, 1, mine) < 0);
     row_bool(inout run, in "open unknown pid", perf_open(0, 0, 1, NO_SUCH_PID) < 0);
 }
 
 pub fn main() -> u64 eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let mut run = Run { report: ChunkSeq::new[u8](), made: ChunkSeq::new[ChunkSeq[u8]]() };
-    let pid = widen_i64(CaptureTest::getpid());
+    let pid = widen_i64(getpid());
     let mut base = text_of(in "/tmp/vesper-chrono-capture-");
     write_i64(inout base, pid);
     make_dir(inout run, in base.as_slice());
@@ -967,6 +996,24 @@ pub fn main() -> u64 eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess
         return 0;
     }
     let report = copy_of(in run.report.as_slice());
-    let _ = CaptureTest::write(STDERR, in report.as_slice());
+    let _ = write(STDERR, in report.as_slice());
     1
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

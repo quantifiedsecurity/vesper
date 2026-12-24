@@ -1,0 +1,116 @@
+// Generic functions that own values of their type parameters, each called with
+// types that hold a `Box` and with types that hold none. The caller checks that
+// the frees of a run equal its allocations.
+
+const LINKS: i64 = 8;
+const SHORT: i64 = 3;
+const ITEMS: u64 = 5;
+
+enum List {
+    Nil,
+    Cons(i64, Box[List]),
+}
+
+struct Wrap[T] {
+    v: T,
+    n: u64,
+}
+
+struct Both {
+    seq: ChunkSeq[u64],
+    one: Box[u64],
+}
+
+fn range(x: i64, n: i64) -> List {
+    if x < n {
+        List::Cons(x, Box::new(range(x +% 1, n)))
+    } else {
+        List::Nil
+    }
+}
+
+fn items() -> ChunkSeq[u64] {
+    let mut s = ChunkSeq::new[u64]();
+    for i in 0..ITEMS {
+        s.push(i);
+    }
+    s
+}
+
+fn bound[T: mod affine](sink value: T) {
+    let held = value;
+}
+
+fn unused[T: mod affine](sink value: T) {}
+
+fn forwarded[T: mod affine](sink value: T) {
+    unused(sink value);
+}
+
+fn pass[T: mod affine](sink value: T) -> T {
+    value
+}
+
+fn second[A: mod affine, B: mod affine](sink a: A, sink b: B) -> B {
+    b
+}
+
+fn pick[T: mod affine](first: bool, sink a: T, sink b: T) -> T {
+    if first { a } else { b }
+}
+
+fn wrapped[T: mod affine](sink value: T) -> u64 {
+    let w = Wrap { v: value, n: 1 };
+    w.n
+}
+
+// A function that can fail releases its value where it returns. The frees of
+// its failure exits are not counted: no call here fails.
+fn checked[T: mod affine](sink value: T, ok: bool) -> u64 eff [Fail[u64]] {
+    if ok { 1 } else { Fail::raise(2u64) }
+}
+
+fn succeeded() -> u64 {
+    handle Fail[u64] in {
+        checked(sink range(0, LINKS), true)
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    }
+}
+
+fn owned() {
+    let _ = succeeded();
+    bound(sink range(0, LINKS));
+    unused(sink range(0, LINKS));
+    forwarded(sink range(0, LINKS));
+    bound(sink pass(sink range(0, LINKS)));
+    bound(sink second(sink range(0, SHORT), sink range(0, LINKS)));
+    bound(sink pick(true, sink range(0, LINKS), sink range(0, SHORT)));
+    bound(sink pick(false, sink range(0, LINKS), sink range(0, SHORT)));
+    bound(sink Wrap { v: range(0, LINKS), n: 1 });
+    let n = wrapped(sink range(0, LINKS));
+    bound(sink Both { seq: items(), one: Box::new(n) });
+    bound(sink Option::Some(range(0, SHORT)));
+    bound(sink Box::new(range(0, SHORT)));
+}
+
+// The same functions for types with no `Box`, which release nothing or only
+// their sequences.
+fn unboxed() {
+    bound(sink 1u64);
+    unused(sink 2u64);
+    forwarded(sink items());
+    bound(sink pass(sink items()));
+    let kept = second(sink items(), sink 3u64);
+    bound(sink pick(true, sink items(), sink items()));
+    let n = wrapped(sink items());
+    bound(sink Wrap { v: kept, n });
+}
+
+pub fn generic_drops(rounds: u64) {
+    for _ in 0..rounds {
+        owned();
+        unboxed();
+    }
+}

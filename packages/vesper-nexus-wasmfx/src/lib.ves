@@ -18,6 +18,7 @@
 // A Wasmtime built without stack switching still accepts the configuration,
 // compiles and instantiates the module, and aborts the process at the first
 // switch, so the probe makes that call in a child process.
+use @vesper/ffi::OsError;
 use @vesper/wasmtime::{
     CoreFailure,
     StoreLimits,
@@ -30,8 +31,20 @@ use @vesper/wasmtime::{
     new_store,
     new_values,
     release,
+    wasm_config_new,
+    wasm_engine_delete,
+    wasm_engine_new_with_config,
+    wasmtime_config_wasm_exceptions_set,
+    wasmtime_config_wasm_function_references_set,
+    wasmtime_config_wasm_stack_switching_set,
+    wasmtime_linker_delete,
+    wasmtime_linker_new,
+    wasmtime_module_delete,
+    wasmtime_store_context,
+    wasmtime_store_delete,
     wat_to_wasm,
 };
+use self::sys::nexus_probe::{close, exit_process, fork, waitpid};
 
 // What the probe configures, for reports.
 pub const PROBE_CONFIG: Str = "wasmtime 51.0.1, Cranelift, wasm_function_references, wasm_exceptions, wasm_stack_switching";
@@ -48,7 +61,7 @@ const FAILED_CALL: i32 = 255;
 const SIGNAL_VALUES: i32 = 128;
 const EXIT_SHIFT: i32 = 256;
 // `EINTR`, the same on Linux and macOS.
-const INTERRUPTED: i32 = 4;
+const INTERRUPTED: u32 = 4;
 const STANDARD_ERROR: i32 = 2;
 
 pub enum WasmFxSupport {
@@ -71,11 +84,11 @@ fn unavailable(stage: Str, in reason: Slice[u8]) -> WasmFxSupport {
 }
 
 fn stack_switching_engine() -> u64 eff [Ffi[Wasmtime]] {
-    let config = Wasmtime::wasm_config_new();
-    Wasmtime::wasmtime_config_wasm_function_references_set(config, ENABLED);
-    Wasmtime::wasmtime_config_wasm_exceptions_set(config, ENABLED);
-    Wasmtime::wasmtime_config_wasm_stack_switching_set(config, ENABLED);
-    Wasmtime::wasm_engine_new_with_config(config)
+    let config = wasm_config_new();
+    wasmtime_config_wasm_function_references_set(config, ENABLED);
+    wasmtime_config_wasm_exceptions_set(config, ENABLED);
+    wasmtime_config_wasm_stack_switching_set(config, ENABLED);
+    wasm_engine_new_with_config(config)
 }
 
 // Calls the export in a child process, so that a Wasmtime that cannot switch
@@ -83,15 +96,15 @@ fn stack_switching_engine() -> u64 eff [Ffi[Wasmtime]] {
 fn call_in_child(context: u64, function: u64) -> WasmFxSupport
     eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let result = new_values(1);
-    let (child, _) = NexusProbe::fork();
+    let (child, _) = int_outcome(fork());
     if child == 0 {
         // The abort it may die of would print a panic message.
-        let _ = NexusProbe::close(STANDARD_ERROR);
+        let _ = close(STANDARD_ERROR);
         let exit = match call_function(context, function, 0, 0, result, 1) {
             Option::Some(_) => FAILED_CALL,
             Option::None => wrapping_i32(i32_of(result)),
         };
-        NexusProbe::_exit(exit);
+        exit_process(exit);
     }
     release(result);
     if child < 0 {
@@ -99,9 +112,9 @@ fn call_in_child(context: u64, function: u64) -> WasmFxSupport
     }
     let mut status: i32 = 0;
     let mut waited: i32 = -1;
-    let mut errno: i32 = INTERRUPTED;
+    let mut errno: u32 = INTERRUPTED;
     while waited < 0 && errno == INTERRUPTED {
-        let (found, failed) = NexusProbe::waitpid(child, inout status, 0);
+        let (found, failed) = int_outcome(waitpid(child, inout status, 0));
         waited = found;
         errno = failed;
     }
@@ -154,14 +167,14 @@ pub fn wasmfx_probe() -> WasmFxSupport eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[
     let wasm = match wat_to_wasm(in source.as_bytes()) {
         Result::Ok(bytes) => bytes,
         Result::Err(message) => {
-            Wasmtime::wasm_engine_delete(engine);
+            wasm_engine_delete(engine);
             return unavailable("assemble: ", in message.as_slice());
         },
     };
     let module = match compile_module(engine, in wasm.as_slice()) {
         Result::Ok(found) => found,
         Result::Err(message) => {
-            Wasmtime::wasm_engine_delete(engine);
+            wasm_engine_delete(engine);
             return unavailable("compile: ", in message.as_slice());
         },
     };
@@ -178,14 +191,23 @@ pub fn wasmfx_probe() -> WasmFxSupport eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[
     let found = if store == 0 {
         unavailable("store: ", in "no store".as_bytes())
     } else {
-        let context = Wasmtime::wasmtime_store_context(store);
-        let linker = Wasmtime::wasmtime_linker_new(engine);
+        let context = wasmtime_store_context(store);
+        let linker = wasmtime_linker_new(engine);
         let support = run_module(engine, context, linker, module);
-        Wasmtime::wasmtime_linker_delete(linker);
-        Wasmtime::wasmtime_store_delete(store);
+        wasmtime_linker_delete(linker);
+        wasmtime_store_delete(store);
         support
     };
-    Wasmtime::wasmtime_module_delete(module);
-    Wasmtime::wasm_engine_delete(engine);
+    wasmtime_module_delete(module);
+    wasm_engine_delete(engine);
     found
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

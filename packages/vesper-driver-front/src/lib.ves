@@ -50,6 +50,7 @@ use self::host::{
     HostSession,
     dh_adopt_inline_imports,
     dh_adopt_standalone_imports,
+    dh_build_needs_package_check,
     dh_check_libraries,
     dh_close,
     dh_front_begin,
@@ -934,11 +935,23 @@ const TARGET_BPF: Str = "bpf";
 // Why a package with `.vsys` libraries is built without a verdict (#9249).
 const UNCHECKED_LIBRARIES: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
 
+// What the check before a package's build found.
+pub enum BuildCheck {
+    // The build goes on: the package is clean, is not for this check, or is
+    // one the check declines.
+    BuildProceeds,
+    // The check reported errors: the exit code.
+    BuildFails(i64),
+    // The check of a package with `.vsys` libraries needs the Stage 2 front,
+    // which the CLI runs: why this check declined it.
+    BuildNeedsStage2(ChunkSeq[u8]),
+}
+
 // The whole-program check that runs before a package's executable or
-// component is built, over the sources the build's target selects: `Some(exit
-// code)` when the check reported errors (the same diagnostics `vesper check`
-// prints), `None` when the package is clean or is not for this check (a
-// library, another target, a load error or a program Stage 2's checker
+// component is built, over the sources the build's target selects:
+// `BuildFails` when the check reported errors (the same diagnostics `vesper
+// check` prints), `BuildProceeds` when the package is clean or is not for this
+// check (a library, another target, a load error or a program Stage 2's checker
 // declines: the build answers those itself). A package with `.vsys` imports
 // that the check declines is built with a warning. A program that `check`
 // rejects, such as an unhandled `Fail` in `main`, is reported here rather than
@@ -947,26 +960,26 @@ const UNCHECKED_LIBRARIES: Str = "vesper: warning: the check declined this packa
 // A component's sources are the `src-wasip2` ones, whose effect rows can
 // differ from the host's: the wasm backend traps on a call whose caller does
 // not name an effect the callee performs, so every entry is checked.
-pub fn check_package_build(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
     let o = p.options;
     if o.command != cmd_build() || lib_mode(in o) {
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
     let target = value(in o, slot_target());
     if is_freestanding(in target.as_slice()) || is(in o, slot_target(), in TARGET_BPF) {
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
     let component = is_wasi_target(has(in o, slot_target()), in target.as_slice());
     if !component && !is(in o, slot_entry(), in BUILD_ENTRY) {
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
     let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
     let mark = stage2_heap_mark();
     let found = package_check_code(in o);
@@ -974,27 +987,32 @@ pub fn check_package_build(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[St
     found
 }
 
-fn package_check_code(in o: Options) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]] {
     let rec = record(in o);
     let mut s = host_session_new();
     if !s.open(in rec.as_slice()) {
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
     let loaded = load_input(inout s, in o, inout source, inout package);
     if loaded != 0 {
         dh_close(in s);
-        return Option::Some(loaded);
+        return BuildCheck::BuildFails(loaded);
     }
     if dh_has_vsys(in s) {
         let r = dh_check_libraries(inout s);
-        let mut found: Option[i64] = Option::None;
+        let mut found = BuildCheck::BuildProceeds;
         if r > 0 {
-            found = Option::Some(count_error(r, in "semantic error(s)"));
+            found = BuildCheck::BuildFails(count_error(r, in "semantic error(s)"));
         } else if r != 0 {
-            // A declined package still builds; the warning says so.
-            warn_unchecked(in s);
+            let why = text(in s);
+            if dh_build_needs_package_check(in s) {
+                found = BuildCheck::BuildNeedsStage2(why);
+            } else {
+                // A declined package still builds; the warning says so.
+                warn_unchecked_build(in why.as_slice());
+            }
         }
         dh_close(in s);
         return found;
@@ -1002,26 +1020,25 @@ fn package_check_code(in o: Options) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]
     let r = check(inout s);
     if is_failure(r) {
         dh_close(in s);
-        return Option::None;
+        return BuildCheck::BuildProceeds;
     }
-    let mut found: Option[i64] = Option::None;
+    let mut found = BuildCheck::BuildProceeds;
     if r > 0 {
         emit_diagnostics(in s);
-        found = Option::Some(count_error(r, in "semantic error(s)"));
+        found = BuildCheck::BuildFails(count_error(r, in "semantic error(s)"));
     }
     dh_close(in s);
     found
 }
 
-// The session's decline, which says why when asked (`VESPER_DECLINE_WHY`),
-// after the warning.
-fn warn_unchecked(in s: HostSession) eff [Ffi[StdFs]] {
-    let why = text(in s);
+// The warning for a package with libraries that no check answers, then the
+// decline, which says why when asked (`VESPER_DECLINE_WHY`).
+pub fn warn_unchecked_build(in why: Slice[u8]) eff [Ffi[StdFs]] {
     let line = fmt{
         new;
         write_str(in UNCHECKED_LIBRARIES),
         write_str(in "\nvesper: "),
-        write_bytes(in why.as_slice()),
+        write_bytes(in why),
         write_str(in "\n")
     };
     print(stderr_stream(), in line.as_slice());

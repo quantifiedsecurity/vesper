@@ -16,11 +16,19 @@
 // a time, into the items of the next level. Two items that are adjacent at one
 // level together hold more than one item's capacity, which bounds the depth
 // by a logarithm of the length.
+//
+// `SeqSnap` also has `par_map`, `par_filter` and `par_reduce`, which cut the
+// snapshot into up to eight parts and run them with `Pulse::scope`: on threads
+// in a native build, and in order on targets without threads.
+use @vesper-std/core::pulse::Pulse;
 
 const LEAF_CHUNK_CAP: u64 = 128;
 const NODE_CHUNK_CAP: u64 = 16;
 // A snapshot of at most this many elements is one exact array.
 const SHORT_SEQ_LIMIT: u64 = 32;
+// A parallel operation halves a range that holds more than this many elements,
+// at most three times over.
+const PAR_GRAIN: u64 = 1024;
 
 // A circular buffer of at most `LEAF_CHUNK_CAP` elements. `data` is allocated
 // by the first push and holds `LEAF_CHUNK_CAP` slots from then on.
@@ -1648,6 +1656,28 @@ impl [T: mod copy + portable + uncontended] SeqSnap[T] {
         acc
     }
 
+    // The results of `f` on each element, in order. Parts of the snapshot run
+    // at once, so calls of `f` overlap and come in no particular order. A
+    // native build needs `U` written when a closure literal alone decides it:
+    // `let doubled: SeqSnap[u64] = snap.par_map(..)`.
+    pub fn par_map[U: mod copy + portable + uncontended](in self, in f: fn(T) -> U) -> SeqSnap[U] {
+        par_map_8[T, U](in self, 0, self.len(), in f).freeze()
+    }
+
+    // The elements `keep` answers `true` for, in order. Parts of the snapshot
+    // run at once, so calls of `keep` overlap and come in no particular order.
+    pub fn par_filter(in self, in keep: fn(T) -> bool) -> SeqSnap[T] {
+        par_filter_8(in self, 0, self.len(), in keep).freeze()
+    }
+
+    // The elements combined with `combine`, or `identity` when there are none.
+    // `combine` must be associative and `identity` its unit: parts of the
+    // snapshot run at once, each starting from `identity`, and `combine` joins
+    // their results in order.
+    pub fn par_reduce(in self, identity: T, in combine: fn(T, T) -> T) -> T {
+        par_reduce_8(in self, 0, self.len(), identity, in combine)
+    }
+
     // The same elements as a snapshot that stays on this thread, which appends
     // without copying them.
     pub fn uncontended(in self) -> LocalSnap[T] {
@@ -1678,6 +1708,284 @@ impl [T: mod copy + portable + uncontended] SeqSnap[T] {
             },
         }
     }
+}
+
+// Each parallel operation is a `_run` over one part and three functions that
+// each halve a range and run both halves at once, so that `_8` has up to eight
+// parts. A native build cannot compile a generic recursive function that takes a
+// function. The arms of a scope capture their own handle, `both`, because the
+// checker refuses a closure that captures a borrowed snapshot.
+fn par_map_run[T: mod copy + portable + uncontended, U: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in f: fn(T) -> U,
+) -> Sek[U] {
+    let mut acc = sek_new[U]();
+    let mut i = lo;
+    let mut run = ChunkSeq::new[T]();
+    loop {
+        if i >= hi {
+            break;
+        }
+        run.clear();
+        snap.run_from(i, hi, inout run);
+        if run.is_empty() {
+            break;
+        }
+        for k in 0..run.len() {
+            match run.try_get(k) {
+                Option::Some(v) => {
+                    acc.push_back(f(v));
+                }
+                Option::None => {}
+            }
+        }
+        i = i +% run.len();
+    }
+    acc
+}
+
+fn par_map_2[T: mod copy + portable + uncontended, U: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in f: fn(T) -> U,
+) -> Sek[U] {
+    if hi -% lo <= PAR_GRAIN {
+        return par_map_run[T, U](in snap, lo, hi, in f);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_map_run[T, U](in both, lo, mid, in f),
+        || par_map_run[T, U](in both, mid, hi, in f),
+    );
+    let mut joined = left;
+    joined.concat(sink right);
+    joined
+}
+
+fn par_map_4[T: mod copy + portable + uncontended, U: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in f: fn(T) -> U,
+) -> Sek[U] {
+    if hi -% lo <= PAR_GRAIN {
+        return par_map_run[T, U](in snap, lo, hi, in f);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_map_2[T, U](in both, lo, mid, in f),
+        || par_map_2[T, U](in both, mid, hi, in f),
+    );
+    let mut joined = left;
+    joined.concat(sink right);
+    joined
+}
+
+fn par_map_8[T: mod copy + portable + uncontended, U: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in f: fn(T) -> U,
+) -> Sek[U] {
+    if hi -% lo <= PAR_GRAIN {
+        return par_map_run[T, U](in snap, lo, hi, in f);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_map_4[T, U](in both, lo, mid, in f),
+        || par_map_4[T, U](in both, mid, hi, in f),
+    );
+    let mut joined = left;
+    joined.concat(sink right);
+    joined
+}
+
+fn par_filter_run[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in keep: fn(T) -> bool,
+) -> Sek[T] {
+    let mut acc = sek_new[T]();
+    let mut i = lo;
+    let mut run = ChunkSeq::new[T]();
+    loop {
+        if i >= hi {
+            break;
+        }
+        run.clear();
+        snap.run_from(i, hi, inout run);
+        if run.is_empty() {
+            break;
+        }
+        for k in 0..run.len() {
+            match run.try_get(k) {
+                Option::Some(v) => {
+                    if keep(v) {
+                        acc.push_back(v);
+                    }
+                }
+                Option::None => {}
+            }
+        }
+        i = i +% run.len();
+    }
+    acc
+}
+
+fn par_filter_2[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in keep: fn(T) -> bool,
+) -> Sek[T] {
+    if hi -% lo <= PAR_GRAIN {
+        return par_filter_run(in snap, lo, hi, in keep);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_filter_run(in both, lo, mid, in keep),
+        || par_filter_run(in both, mid, hi, in keep),
+    );
+    let mut joined = left;
+    joined.concat(sink right);
+    joined
+}
+
+fn par_filter_4[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in keep: fn(T) -> bool,
+) -> Sek[T] {
+    if hi -% lo <= PAR_GRAIN {
+        return par_filter_run(in snap, lo, hi, in keep);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_filter_2(in both, lo, mid, in keep),
+        || par_filter_2(in both, mid, hi, in keep),
+    );
+    let mut joined = left;
+    joined.concat(sink right);
+    joined
+}
+
+fn par_filter_8[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    in keep: fn(T) -> bool,
+) -> Sek[T] {
+    if hi -% lo <= PAR_GRAIN {
+        return par_filter_run(in snap, lo, hi, in keep);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_filter_4(in both, lo, mid, in keep),
+        || par_filter_4(in both, mid, hi, in keep),
+    );
+    let mut joined = left;
+    joined.concat(sink right);
+    joined
+}
+
+fn par_reduce_run[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    identity: T,
+    in combine: fn(T, T) -> T,
+) -> T {
+    let mut acc = identity;
+    let mut i = lo;
+    let mut run = ChunkSeq::new[T]();
+    loop {
+        if i >= hi {
+            break;
+        }
+        run.clear();
+        snap.run_from(i, hi, inout run);
+        if run.is_empty() {
+            break;
+        }
+        for k in 0..run.len() {
+            match run.try_get(k) {
+                Option::Some(v) => {
+                    acc = combine(acc, v);
+                }
+                Option::None => {}
+            }
+        }
+        i = i +% run.len();
+    }
+    acc
+}
+
+fn par_reduce_2[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    identity: T,
+    in combine: fn(T, T) -> T,
+) -> T {
+    if hi -% lo <= PAR_GRAIN {
+        return par_reduce_run(in snap, lo, hi, identity, in combine);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_reduce_run(in both, lo, mid, identity, in combine),
+        || par_reduce_run(in both, mid, hi, identity, in combine),
+    );
+    combine(left, right)
+}
+
+fn par_reduce_4[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    identity: T,
+    in combine: fn(T, T) -> T,
+) -> T {
+    if hi -% lo <= PAR_GRAIN {
+        return par_reduce_run(in snap, lo, hi, identity, in combine);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_reduce_2(in both, lo, mid, identity, in combine),
+        || par_reduce_2(in both, mid, hi, identity, in combine),
+    );
+    combine(left, right)
+}
+
+fn par_reduce_8[T: mod copy + portable + uncontended](
+    in snap: SeqSnap[T],
+    lo: u64,
+    hi: u64,
+    identity: T,
+    in combine: fn(T, T) -> T,
+) -> T {
+    if hi -% lo <= PAR_GRAIN {
+        return par_reduce_run(in snap, lo, hi, identity, in combine);
+    }
+    let mid = lo +% (hi -% lo) / 2;
+    let both = snap.clone();
+    let (left, right) = Pulse::scope(
+        || par_reduce_4(in both, lo, mid, identity, in combine),
+        || par_reduce_4(in both, mid, hi, identity, in combine),
+    );
+    combine(left, right)
 }
 
 // A persistent sequence that appends at the back and stays on one thread: a

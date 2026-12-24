@@ -103,6 +103,13 @@ fn strip_comments(source: &str) -> String {
     out
 }
 
+/// A declaration line without a leading attribute list such as `@[simp] `.
+fn strip_attributes(line: &str) -> &str {
+    line.strip_prefix("@[")
+        .and_then(|rest| rest.split_once("] "))
+        .map_or(line, |(_, declaration)| declaration)
+}
+
 /// Fully qualified names of every `theorem` declaration, tracking
 /// `namespace`/`end` blocks.
 fn declared_theorems(code: &str) -> Vec<String> {
@@ -115,7 +122,7 @@ fn declared_theorems(code: &str) -> Vec<String> {
             if namespaces.last().map(String::as_str) == Some(ns.trim()) {
                 namespaces.pop();
             }
-        } else if let Some(rest) = line.strip_prefix("theorem ") {
+        } else if let Some(rest) = strip_attributes(line).strip_prefix("theorem ") {
             let name: String = rest
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\''))

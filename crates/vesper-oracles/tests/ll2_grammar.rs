@@ -1088,6 +1088,7 @@ pub fn normative_ll2_grammar() -> Grammar {
                 n("EffClauseOpt"),
                 n("WhereClauseOpt"),
                 n("EnsuresClauseOpt"),
+                n("DecreasesClauseOpt"),
                 n("Block"),
             ],
         ),
@@ -1196,6 +1197,16 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("Constraint", vec![n("RefinePred")]),
         p("EnsuresClauseOpt", vec![t("ensures"), n("RefinePred")]),
         p("EnsuresClauseOpt", vec![]),
+        p(
+            "DecreasesClauseOpt",
+            vec![t("decreases"), n("RefinePred"), n("DecreasesTail")],
+        ),
+        p("DecreasesClauseOpt", vec![]),
+        p(
+            "DecreasesTail",
+            vec![t(","), n("RefinePred"), n("DecreasesTail")],
+        ),
+        p("DecreasesTail", vec![]),
         p("RefinePred", vec![t("RefineToken")]),
         // ==================== 5. TYPES, REFINEMENTS & GRADED EFFECT ROWS =======
         p("Type", vec![n("SubsetRefType")]),

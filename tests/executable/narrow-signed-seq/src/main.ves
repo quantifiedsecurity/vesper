@@ -1,0 +1,232 @@
+// Sequences of `i8`, `i16` and `i32`, whose elements the native compiler stores
+// at their own width: every read gives back the value written, sign included.
+// The exit status is the verdict: 0, or a bit for each check that fails.
+
+const BYTE_LOW: i8 = -128;
+const HALF_LOW: i16 = -32768;
+const WORD_LOW: i32 = -2147483648;
+// What `word_checks` gives when a check of its raises.
+const RAISED: u64 = 1;
+
+// Whether `held` is `Some(want)`.
+fn is_byte(held: Option[i8], want: i8) -> bool {
+    match held {
+        Option::Some(v) => v == want,
+        Option::None => false,
+    }
+}
+
+fn is_half(held: Option[i16], want: i16) -> bool {
+    match held {
+        Option::Some(v) => v == want,
+        Option::None => false,
+    }
+}
+
+fn is_word(held: Option[i32], want: i32) -> bool {
+    match held {
+        Option::Some(v) => v == want,
+        Option::None => false,
+    }
+}
+
+fn byte_checks() -> bool {
+    let mut s: ChunkSeq[i8] = ChunkSeq::new();
+    s.push(-1);
+    s.push(BYTE_LOW);
+    s.push(127);
+    s.resize(6, -3);
+    let mut ok = is_byte(s.try_get(0), -1) && is_byte(s.try_get(1), BYTE_LOW);
+    ok = ok && is_byte(s.try_get(2), 127) && is_byte(s.try_get(5), -3);
+    let set = s.try_set(2, -2);
+    ok = ok && set && is_byte(s.try_get(2), -2) && is_byte(s.try_get(1), BYTE_LOW);
+    let mut sum: i64 = 0;
+    for x in s {
+        sum = sum +% widen_i64(x);
+    }
+    ok = ok && sum == -140;
+    let view = s.as_slice();
+    ok = ok && is_byte(view.try_get(1), BYTE_LOW);
+    ok && is_byte(s.pop(), -3)
+}
+
+fn half_checks() -> bool {
+    let mut s: ChunkSeq[i16] = ChunkSeq::new();
+    s.push(-1);
+    s.push(HALF_LOW);
+    s.push(32767);
+    s.resize(6, -3);
+    let mut ok = is_half(s.try_get(0), -1) && is_half(s.try_get(1), HALF_LOW);
+    ok = ok && is_half(s.try_get(2), 32767) && is_half(s.try_get(5), -3);
+    let set = s.try_set(2, -2);
+    ok = ok && set && is_half(s.try_get(2), -2) && is_half(s.try_get(1), HALF_LOW);
+    let mut sum: i64 = 0;
+    for x in s {
+        sum = sum +% widen_i64(x);
+    }
+    ok = ok && sum == -32780;
+    let view = s.as_slice();
+    ok = ok && is_half(view.try_get(1), HALF_LOW);
+    ok && is_half(s.pop(), -3)
+}
+
+struct Held {
+    bytes: ChunkSeq[i8],
+    halves: ChunkSeq[i16],
+    words: ChunkSeq[i32],
+}
+
+// Whether every element of `halves` is negative and they add up to `want`.
+fn negative_total(halves: Slice[i16], want: i64) -> bool {
+    let mut total: i64 = 0;
+    let mut negative = true;
+    for x in halves {
+        negative = negative && x < 0;
+        total = total +% widen_i64(x);
+    }
+    negative && total == want
+}
+
+// Elements used where they are read, with no local between.
+fn direct_checks() -> bool {
+    let mut held = Held {
+        bytes: ChunkSeq::new(),
+        halves: ChunkSeq::new(),
+        words: ChunkSeq::new(),
+    };
+    held.bytes.push(-100);
+    held.halves.push(-30000);
+    held.halves.push(-2);
+    held.words.push(-2000000000);
+    let wide = match held.bytes.try_get(0) {
+        Option::Some(v) => widen_i64(v),
+        Option::None => 0,
+    };
+    let mut ok = wide == -100;
+    ok = ok && is_byte(held.bytes.try_get(0), -100);
+    ok = ok && is_half(held.halves.try_get(0), -30000);
+    ok = ok && is_word(held.words.try_get(0), -2000000000);
+    ok && negative_total(held.halves.as_slice(), -30002)
+}
+
+fn widened(x: i32) -> i64 {
+    widen_i64(x)
+}
+
+struct Pair {
+    byte: i8,
+    half: i16,
+    word: i32,
+}
+
+// Indexed elements used as operands, arguments and fields.
+fn index_checks() -> u64 eff [Fail[RuntimeError]] {
+    let mut bytes: ChunkSeq[i8] = ChunkSeq::new();
+    let mut halves: ChunkSeq[i16] = ChunkSeq::new();
+    let mut words: ChunkSeq[i32] = ChunkSeq::new();
+    bytes.push(-100);
+    halves.push(-30000);
+    words.push(-2000000000);
+    words.push(-7);
+    let mut failed: u64 = 0;
+    if widen_i64(bytes[0]) != -100 || widen_i64(halves[0]) != -30000 {
+        failed = failed | 1;
+    }
+    if !(bytes[0] < 0 && halves[0] < 0 && words[0] < words[1]) {
+        failed = failed | 2;
+    }
+    if words[0] / 2 != -1000000000 || widened(words[1]) != -7 {
+        failed = failed | 4;
+    }
+    let pair = Pair { byte: bytes[0], half: halves[0], word: words[0] };
+    if widen_i64(pair.byte) != -100 || widen_i64(pair.half) != -30000 {
+        failed = failed | 8;
+    }
+    if widen_i64(pair.word) != -2000000000 {
+        failed = failed | 16;
+    }
+    failed
+}
+
+fn word_checks() -> u64 eff [Fail[RuntimeError]] {
+    let mut failed: u64 = 0;
+    let mut s: ChunkSeq[i32] = ChunkSeq::new();
+    for _ in 0..3000 {
+        s.push(-5);
+    }
+    s.try_set(0, -1);
+    s.try_set(1, WORD_LOW);
+    s.try_set(2, 2147483647);
+    if !is_word(s.try_get(0), -1) || !is_word(s.try_get(1), WORD_LOW) {
+        failed = failed | 1;
+    }
+    if !is_word(s.try_get(2), 2147483647) || !is_word(s.try_get(2999), -5) {
+        failed = failed | 2;
+    }
+    let first = s[0];
+    let low = s[1];
+    if first != -1 || low != WORD_LOW || low >= 0 {
+        failed = failed | 4;
+    }
+    let mut sum: i64 = 0;
+    for x in s {
+        sum = sum +% widen_i64(x);
+    }
+    if sum != -14987 {
+        failed = failed | 8;
+    }
+    let view = s.as_slice();
+    let second = view[1];
+    let fourth = view[3];
+    if second != WORD_LOW || widen_i64(fourth) != -5 {
+        failed = failed | 16;
+    }
+    let mut t: ChunkSeq[i32] = ChunkSeq::new();
+    t.extend(in s.as_slice());
+    let copied = t[1];
+    if t.len() != 3000 || copied != WORD_LOW || !is_word(t.last(), -5) {
+        failed = failed | 32;
+    }
+    let taken = t.pop();
+    let tail = t[2998];
+    if !is_word(taken, -5) || tail != -5 {
+        failed = failed | 64;
+    }
+    let stored = t.try_set(5, first);
+    let written = t[5];
+    let halved = copied / 2;
+    if !stored || written != -1 || halved != -1073741824 {
+        failed = failed | 128;
+    }
+    failed
+}
+
+fn main() -> i32 {
+    let mut verdict: i32 = 0;
+    if !byte_checks() {
+        verdict = verdict | 1;
+    }
+    if !half_checks() {
+        verdict = verdict | 2;
+    }
+    let failed: u64 = handle Fail[RuntimeError] in {
+        word_checks()
+    } with {
+        raise(_, _) => RAISED,
+    };
+    if failed != 0 {
+        verdict = verdict | 4;
+    }
+    if !direct_checks() {
+        verdict = verdict | 8;
+    }
+    let indexed: u64 = handle Fail[RuntimeError] in {
+        index_checks()
+    } with {
+        raise(_, _) => RAISED,
+    };
+    if indexed != 0 {
+        verdict = verdict | 16;
+    }
+    verdict
+}

@@ -1,6 +1,44 @@
 // The Stage 2 runner's system layer on Windows x86-64, over kernel32 and the C
 // runtime. A path is the address of a NUL-terminated UTF-8 string, a file a
 // handle, and a failed call answers an `errno` of @vesper/host-types.
+pub use self::sys::stage2_os::{create_thread};
+use self::sys::stage2_os::{
+    Half,
+    Overlapped,
+    acquire_srw_lock_exclusive,
+    c_read_file,
+    c_write_file,
+    c_write_half,
+    close_handle,
+    copy,
+    create_directory_w,
+    create_file_w,
+    delete_file_w,
+    fill,
+    find_close,
+    find_first_file_w,
+    find_next_file_w,
+    flush_file_buffers,
+    format_message_a,
+    get_file_information_by_handle,
+    get_file_information_by_handle_ex,
+    get_last_error,
+    get_std_handle,
+    get_tick_count64,
+    initialize_srw_lock,
+    move_file_ex_w,
+    multi_byte_to_wide_char,
+    read_half,
+    realloc,
+    release_srw_lock_exclusive,
+    remove_directory_w,
+    sleep,
+    strdup,
+    strlen,
+    wait_for_single_object,
+    wide_char_to_multi_byte,
+    write_handle,
+};
 use @vesper/host-types::{
     ACCESS_DENIED,
     EXISTS,
@@ -19,30 +57,30 @@ const HALF_BYTES: u64 = 4;
 const HALF_BITS: u32 = 32;
 
 pub fn c_length(address: u64) -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::strlen(address)
+    strlen(address)
 }
 
 pub fn copy_memory(destination: u64, source: u64, size: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::copy(destination, source, size);
+    let _ = copy(destination, source, size);
 }
 
 pub fn reallocate(address: u64, size: u64) -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::realloc(address, size)
+    realloc(address, size)
 }
 
 pub fn duplicate_string(address: u64) -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::strdup(address)
+    strdup(address)
 }
 
 pub fn half_at(address: u64) -> u32 eff [Ffi[Stage2Os]] {
     let mut half = Half { value: 0 };
-    let _ = Stage2Os::read_half(inout half, address, HALF_BYTES);
+    let _ = read_half(inout half, address, HALF_BYTES);
     half.value
 }
 
 pub fn write_half(address: u64, value: u32) eff [Ffi[Stage2Os]] {
     let half = Half { value };
-    let _ = Stage2Os::write_half(address, in half, HALF_BYTES);
+    let _ = c_write_half(address, in half, HALF_BYTES);
 }
 
 // Threads and locks.
@@ -54,7 +92,7 @@ const WAIT_FOREVER: u32 = 4294967295;
 const LOCK_BYTES: u64 = 8;
 const MICROS_PER_MILLI: u32 = 1000;
 
-// What `Stage2Os::create_thread` is called with for a thread on a `stack`
+// What `create_thread` is called with for a thread on a `stack`
 // bytes stack: here no security attributes, the size and its meaning.
 pub copy struct ThreadRequest {
     first: u64,
@@ -74,33 +112,33 @@ pub fn thread_handle(in _request: ThreadRequest, result: u64) -> u64 {
 
 // Waits for a thread to end and releases its handle.
 pub fn join_thread(handle: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::WaitForSingleObject(handle, WAIT_FOREVER);
-    let _ = Stage2Os::CloseHandle(handle);
+    let _ = wait_for_single_object(handle, WAIT_FOREVER);
+    let _ = close_handle(handle);
 }
 
 pub fn new_lock() -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let lock = allocate(1, LOCK_BYTES);
-    Stage2Os::InitializeSRWLock(lock);
+    initialize_srw_lock(lock);
     lock
 }
 
 pub fn take_lock(lock: u64) eff [Ffi[Stage2Os]] {
-    Stage2Os::AcquireSRWLockExclusive(lock);
+    acquire_srw_lock_exclusive(lock);
 }
 
 pub fn give_lock(lock: u64) eff [Ffi[Stage2Os]] {
-    Stage2Os::ReleaseSRWLockExclusive(lock);
+    release_srw_lock_exclusive(lock);
 }
 
 pub fn sleep_micros(microseconds: u32) eff [Ffi[Stage2Os]] {
-    Stage2Os::Sleep((microseconds +% MICROS_PER_MILLI -% 1) / MICROS_PER_MILLI);
+    sleep((microseconds +% MICROS_PER_MILLI -% 1) / MICROS_PER_MILLI);
 }
 
 // Pages.
 
 // Zero-fills a range. The pages stay committed.
 pub fn release_pages(address: u64, length: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::fill(address, 0, length);
+    let _ = fill(address, 0, length);
 }
 
 // Large pages need a privilege the runner does not ask for.
@@ -114,7 +152,7 @@ pub copy struct Usage {
 }
 
 pub fn now_millis() -> u64 eff [Ffi[Stage2Os]] {
-    Stage2Os::GetTickCount64()
+    get_tick_count64()
 }
 
 // Processor time and resident memory are not measured here: both are 0.
@@ -260,7 +298,7 @@ fn errno_of_code(code: u32) -> u64 {
 }
 
 fn error_number() -> u64 eff [Ffi[Stage2Os]] {
-    errno_of_code(Stage2Os::GetLastError())
+    errno_of_code(get_last_error())
 }
 
 fn checked(status: i32) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
@@ -279,11 +317,11 @@ pub copy struct Failure {
 
 // The text stays allocated: the caller reports it and ends the run.
 pub fn last_failure() -> Failure eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    let code = Stage2Os::GetLastError();
+    let code = get_last_error();
     let text = allocate(1, MESSAGE_BYTES);
     let room = wrapping_u32(MESSAGE_BYTES);
     let mut bytes = widen_u64(
-        Stage2Os::FormatMessageA(FORMAT_FROM_SYSTEM, 0, code, 0, text, room, 0),
+        format_message_a(FORMAT_FROM_SYSTEM, 0, code, 0, text, room, 0),
     );
     while bytes > 0 {
         let last = byte_at(text +% bytes -% 1);
@@ -298,9 +336,9 @@ pub fn last_failure() -> Failure eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
 // A UTF-16 copy of the UTF-8 string at `path`, for the caller to release; 0
 // when it is not UTF-8.
 fn wide_of(path: u64) -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    let room = Stage2Os::strlen(path) +% 1;
+    let room = strlen(path) +% 1;
     let wide = allocate(room, UNIT_BYTES);
-    let written = Stage2Os::MultiByteToWideChar(
+    let written = multi_byte_to_wide_char(
         UTF8,
         0,
         path,
@@ -321,7 +359,7 @@ fn open_handle(path: u64, access: u32, disposition: u32, flags: u32) -> Result[u
     if wide == 0 {
         return Result::Err(INVALID_ARGUMENT);
     }
-    let file = Stage2Os::CreateFileW(wide, access, SHARE_ALL, 0, disposition, flags, 0);
+    let file = create_file_w(wide, access, SHARE_ALL, 0, disposition, flags, 0);
     let code = if file == INVALID_HANDLE {
         error_number()
     } else {
@@ -361,7 +399,7 @@ pub fn open_file(
 }
 
 pub fn close_file(file: u64) eff [Ffi[Stage2Os]] {
-    let _ = Stage2Os::CloseHandle(file);
+    let _ = close_handle(file);
 }
 
 // The most of `length` bytes one call is asked to move.
@@ -380,7 +418,7 @@ fn transferred(write: bool, done: i32, moved: u32) -> Result[u64, u64] eff [Ffi[
     if done != 0 {
         return Result::Ok(widen_u64(moved));
     }
-    let code = Stage2Os::GetLastError();
+    let code = get_last_error();
     if !write && (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) {
         return Result::Ok(0);
     }
@@ -395,7 +433,7 @@ pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, 
     eff [Ffi[Stage2Os]] {
     let mut count = Half { value: 0 };
     let mut overlapped = place(offset);
-    let done = Stage2Os::ReadFile(file, buffer, asked_of(length), inout count, inout overlapped);
+    let done = c_read_file(file, buffer, asked_of(length), inout count, inout overlapped);
     transferred(false, done, count.value)
 }
 
@@ -403,18 +441,18 @@ pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64,
     eff [Ffi[Stage2Os]] {
     let mut count = Half { value: 0 };
     let mut overlapped = place(offset);
-    let done = Stage2Os::WriteFile(file, buffer, asked_of(length), inout count, inout overlapped);
+    let done = c_write_file(file, buffer, asked_of(length), inout count, inout overlapped);
     transferred(true, done, count.value)
 }
 
 pub fn sync_file(file: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
-    checked(Stage2Os::FlushFileBuffers(file))
+    checked(flush_file_buffers(file))
 }
 
 // Writes some of the bytes to standard output, or to standard error.
 pub fn write_stream(error: bool, address: u64, length: u64) -> Result[u64, u64]
     eff [Ffi[Stage2Os]] {
-    let stream = Stage2Os::GetStdHandle(
+    let stream = get_std_handle(
         if error {
             STANDARD_ERROR
         } else {
@@ -422,7 +460,7 @@ pub fn write_stream(error: bool, address: u64, length: u64) -> Result[u64, u64]
         }
     );
     let mut count = Half { value: 0 };
-    let done = Stage2Os::write_handle(stream, address, asked_of(length), inout count, 0);
+    let done = write_handle(stream, address, asked_of(length), inout count, 0);
     transferred(true, done, count.value)
 }
 
@@ -447,7 +485,7 @@ fn mode_of(attributes: u32, tag: u32) -> u64 {
 
 fn reparse_tag(file: u64) -> u32 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let buffer = allocate(1, TAG_BYTES);
-    let read = Stage2Os::GetFileInformationByHandleEx(
+    let read = get_file_information_by_handle_ex(
         file,
         TAG_INFORMATION,
         buffer,
@@ -474,7 +512,7 @@ pub fn status_of(path: u64, follow: bool) -> Result[Status, u64]
         Result::Err(errno) => return Result::Err(errno),
     };
     let buffer = allocate(1, INFORMATION_BYTES);
-    if Stage2Os::GetFileInformationByHandle(file, buffer) == 0 {
+    if get_file_information_by_handle(file, buffer) == 0 {
         let errno = error_number();
         release(buffer);
         close_file(file);
@@ -505,21 +543,21 @@ pub fn status_of(path: u64, follow: bool) -> Result[Status, u64]
 
 pub fn make_directory(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let wide = wide_of(path);
-    let done = checked(Stage2Os::CreateDirectoryW(wide, 0));
+    let done = checked(create_directory_w(wide, 0));
     release(wide);
     done
 }
 
 pub fn remove_directory(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let wide = wide_of(path);
-    let done = checked(Stage2Os::RemoveDirectoryW(wide));
+    let done = checked(remove_directory_w(wide));
     release(wide);
     done
 }
 
 pub fn remove_file(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let wide = wide_of(path);
-    let done = checked(Stage2Os::DeleteFileW(wide));
+    let done = checked(delete_file_w(wide));
     release(wide);
     done
 }
@@ -527,7 +565,7 @@ pub fn remove_file(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os], Ffi[Wasmt
 pub fn move_path(from: u64, to: u64) -> Result[bool, u64] eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let old = wide_of(from);
     let new = wide_of(to);
-    let done = checked(Stage2Os::MoveFileExW(old, new, MOVE_REPLACE));
+    let done = checked(move_file_ex_w(old, new, MOVE_REPLACE));
     release(old);
     release(new);
     done
@@ -535,9 +573,9 @@ pub fn move_path(from: u64, to: u64) -> Result[bool, u64] eff [Ffi[Stage2Os], Ff
 
 pub fn open_listing(path: u64) -> Result[u64, u64] eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let suffix = EVERY_ENTRY.as_bytes();
-    let length = Stage2Os::strlen(path);
+    let length = strlen(path);
     let pattern = allocate(1, length +% suffix.len() +% 1);
-    let _ = Stage2Os::copy(pattern, path, length);
+    let _ = copy(pattern, path, length);
     for i in 0..suffix.len() {
         if let Option::Some(byte) = suffix.try_get(i) {
             write_byte(pattern +% length +% i, byte);
@@ -546,7 +584,7 @@ pub fn open_listing(path: u64) -> Result[u64, u64] eff [Ffi[Stage2Os], Ffi[Wasmt
     let wide = wide_of(pattern);
     release(pattern);
     let data = allocate(1, FIND_BYTES);
-    let search = Stage2Os::FindFirstFileW(wide, data);
+    let search = find_first_file_w(wide, data);
     let errno = if search == INVALID_HANDLE {
         error_number()
     } else {
@@ -570,8 +608,8 @@ pub fn next_listed(listing: u64) -> Result[Option[Listed], u64]
     eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let data = word_at(listing +% LISTING_DATA);
     let pending = word_at(listing +% LISTING_PENDING) != 0;
-    if !pending && Stage2Os::FindNextFileW(word_at(listing +% LISTING_SEARCH), data) == 0 {
-        let code = Stage2Os::GetLastError();
+    if !pending && find_next_file_w(word_at(listing +% LISTING_SEARCH), data) == 0 {
+        let code = get_last_error();
         if code == ERROR_NO_MORE_FILES {
             return Result::Ok(Option::None);
         }
@@ -579,7 +617,7 @@ pub fn next_listed(listing: u64) -> Result[Option[Listed], u64]
     }
     write_word(listing +% LISTING_PENDING, 0);
     let name = word_at(listing +% LISTING_NAME);
-    let written = Stage2Os::WideCharToMultiByte(
+    let written = wide_char_to_multi_byte(
         UTF8,
         0,
         data +% FIND_NAME,
@@ -590,14 +628,14 @@ pub fn next_listed(listing: u64) -> Result[Option[Listed], u64]
         0,
     );
     if written == 0 {
-        return Result::Err(errno_of_code(Stage2Os::GetLastError()));
+        return Result::Err(errno_of_code(get_last_error()));
     }
     let mode = mode_of(half_at(data), half_at(data +% FIND_TAG));
-    Result::Ok(Option::Some(Listed { name, bytes: Stage2Os::strlen(name), mode }))
+    Result::Ok(Option::Some(Listed { name, bytes: strlen(name), mode }))
 }
 
 pub fn close_listing(listing: u64) eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    let _ = Stage2Os::FindClose(word_at(listing +% LISTING_SEARCH));
+    let _ = find_close(word_at(listing +% LISTING_SEARCH));
     release(word_at(listing +% LISTING_DATA));
     release(word_at(listing +% LISTING_NAME));
     release(listing);

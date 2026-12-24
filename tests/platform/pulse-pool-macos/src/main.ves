@@ -32,7 +32,10 @@ use @vesper/pulse-pool::{
     pool_worker,
     pool_worker_close,
 };
+use self::sys::pool_threads::{PoolPipeEnds, pipe, pthread_create, pthread_join, usleep, write};
 
+// The thread attributes: the defaults.
+const NO_ATTRIBUTES: u64 = 0;
 const KIND_LOOP: u64 = 0;
 const KIND_PIPE_READER: u64 = 1;
 const KIND_CANCELLER: u64 = 2;
@@ -157,7 +160,6 @@ fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u
     eff [Ffi[PoolSys], Ffi[PoolThreads]] {
     pool_prepare(pool);
     let mut threads = ChunkSeq::new[u64]();
-    let none: Option[u64] = Option::None;
     for i in 0..workers {
         let mut thread: u64 = 0;
         let context = pool_thread_context(pool, i);
@@ -166,11 +168,11 @@ fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u
             Option::None => false,
         };
         let code = if is_broken {
-            PoolThreads::pthread_create(inout thread, in none, broken_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, broken_worker, context)
         } else if kind == WORKER_LOOP {
-            PoolThreads::pthread_create(inout thread, in none, loop_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, loop_worker, context)
         } else {
-            PoolThreads::pthread_create(inout thread, in none, os_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, os_worker, context)
         };
         if code != 0 {
             pool_thread_failed(pool, i, context, THREAD_FAILED);
@@ -185,7 +187,7 @@ fn join(in threads: ChunkSeq[u64]) eff [Ffi[PoolThreads]] {
     for i in 0..threads.len() {
         let thread = threads.try_get(i).unwrap_or(0);
         let mut result: usize = 0;
-        let _ = PoolThreads::pthread_join(thread, inout result);
+        let _ = pthread_join(thread, inout result);
     }
 }
 
@@ -229,7 +231,7 @@ fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThrea
     pool_hold_open(pool);
     let threads = start(pool, 4, WORKER_OS, Option::None);
     let _ = pool_wait_started(pool);
-    let _ = PoolThreads::usleep(IDLE_PAUSE_US);
+    let _ = usleep(IDLE_PAUSE_US);
     for t in 0..64 {
         let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_COMPUTE, t, t % 3));
     }
@@ -244,11 +246,11 @@ fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThrea
 /// A pipe holding `byte`, or with nothing to read for `None`: its reader.
 fn pipe_holding(byte: Option[u8]) -> Option[u64] eff [Ffi[PoolThreads]] {
     let mut ends = PoolPipeEnds { reader: 0, writer: 0 };
-    if PoolThreads::pipe(inout ends) != 0 {
+    if pipe(inout ends) != 0 {
         return Option::None;
     }
     if let Option::Some(value) = byte {
-        if PoolThreads::write(ends.writer, in one(value).as_slice()) != 1 {
+        if write(ends.writer, in one(value).as_slice()) != 1 {
             return Option::None;
         }
     }

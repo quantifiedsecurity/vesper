@@ -20,7 +20,7 @@
 //
 // LEB128 numbers, and texts as their length and bytes.
 
-use @vesper/check-data::names::{ESCROW_MEM, REAPER_GRADES, reaper_grade};
+use @vesper/check-data::names::{ALLOC_EFFECT, ESCROW_MEM, REAPER_GRADES, reaper_grade};
 use @vesper/cli-commands::json_string;
 
 const NONE: u64 = 18446744073709551615;
@@ -172,6 +172,8 @@ pub struct World {
     fn_start: ChunkSeq[u64],
     fn_len: ChunkSeq[u64],
     fn_at: ChunkSeq[u64],
+    // Whether a source declaration gives `Alloc` operations.
+    heap_operations: bool,
 }
 
 pub fn function_count(in w: World) -> u64 {
@@ -190,8 +192,9 @@ pub fn world_of(sink b: ChunkSeq[u8]) -> World {
     let mut fn_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut fn_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut fn_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    scan(in b.as_slice(), inout fn_start, inout fn_len, inout fn_at);
-    World { b, fn_start, fn_len, fn_at }
+    let mut heap_operations = false;
+    scan(in b.as_slice(), inout fn_start, inout fn_len, inout fn_at, inout heap_operations);
+    World { b, fn_start, fn_len, fn_at, heap_operations }
 }
 
 // Each function's key and the position of its signature.
@@ -200,6 +203,7 @@ fn scan(
     inout fn_start: ChunkSeq[u64],
     inout fn_len: ChunkSeq[u64],
     inout fn_at: ChunkSeq[u64],
+    inout heap_operations: bool,
 ) {
     let mut p: u64 = 0;
     let adts = num(in s, inout p);
@@ -230,10 +234,13 @@ fn scan(
         }
     }
     for _ in 0..effs {
-        text(in s, inout p);
+        let (start, len) = text(in s, inout p);
         num(in s, inout p);
         skip_generics(in s, inout p);
         let n = num(in s, inout p);
+        if n != 0 && is_name(in s, start, len, in ALLOC_EFFECT) {
+            heap_operations = true;
+        }
         for _ in 0..n {
             text(in s, inout p);
             num(in s, inout p);
@@ -364,18 +371,24 @@ fn quarantine_name(in b: Slice[u8], start: u64, len: u64) -> bool {
 }
 
 // A checked quarantine bound is a static requirement, not an unhandled
-// operation. The declaration stream keeps it for interface consumers.
+// operation, and an `Alloc` with no operations asks only for the heap, which
+// the process supplies. The declaration stream keeps both for interface
+// consumers.
 pub fn has_effects(in w: World, p: u64) -> bool {
     let b = w.b.as_slice();
     let mut q = effects_at(in b, p);
     let instances = num(in b, inout q);
     for _ in 0..instances {
-        num(in b, inout q);
+        let labeled = num(in b, inout q);
         let (start, len) = text(in b, inout q);
-        if !quarantine_name(in b, start, len) {
+        let args = num(in b, inout q);
+        let heap = labeled == 0
+            && args == 0
+            && !w.heap_operations
+            && is_name(in b, start, len, in ALLOC_EFFECT);
+        if !heap && !quarantine_name(in b, start, len) {
             return true;
         }
-        let args = num(in b, inout q);
         for _ in 0..args {
             skip_ty(in b, inout q);
         }

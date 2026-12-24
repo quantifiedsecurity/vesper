@@ -20,7 +20,7 @@ use self::verifier_source::verifier_source;
 use @vesper-std/sugar::guard;
 use @vesper-std/sugar::guard;
 use @vesper/check-data::input::put_world;
-use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::names::{ALLOC_EFFECT, Names, names_new};
 use @vesper/check-data::types::{
     EffNode,
     FAIL_NAME,
@@ -1483,6 +1483,41 @@ fn entry_has_pulse_session(in lw: Lowered, in roots: Slice[u8]) -> bool {
 const FOREIGN_EFFECT: Str = "Ffi$";
 const TRACE_EFFECT: Str = "Trace";
 
+// A closed row without its `Alloc` entries that have no operations: the
+// process supplies the heap, so they ask nothing of a caller, whatever else
+// the row holds.
+fn without_heap(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u32) -> u32 {
+    let row = lw.low.ctx.types.row(id);
+    if row.tail != 0 || row.n == 0 {
+        return id;
+    }
+    let mut args = take_vector[u32](inout lw.low.ctx.types.work.ids);
+    let mut kept = ChunkSeq::new[EffNode]();
+    for i in 0..widen_u64(row.n) {
+        let e = lw.low.ctx.types.effect_at(add(widen_u64(row.a), i));
+        if e.n == 0 && e.label == 0 && lw.low.ctx.names.spells(e.name, in ALLOC_EFFECT.as_bytes()) {
+            let index = lw.low.ast.effect_index(e.name);
+            if index == NONE64 || lw.low.ast.effect_decl(index).op_count == 0 {
+                continue;
+            }
+        }
+        let start = n32(args.len());
+        for j in 0..widen_u64(e.n) {
+            args.push(u32_at(in lw.low.ctx.types.items, add(widen_u64(e.a), j)));
+        }
+        kept.push(EffNode { name: e.name, label: e.label, a: start, n: e.n });
+    }
+    let result = if kept.len() == widen_u64(row.n) {
+        id
+    } else if kept.is_empty() {
+        lw.low.ctx.types.empty_row
+    } else {
+        lw.low.ctx.types.mk_row(in kept, in args, 0)
+    };
+    return_vector[u32](inout lw.low.ctx.types.work.ids, sink args);
+    result
+}
+
 fn native_call_row(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u32) -> u32 {
     let row = lw.low.ctx.types.row(id);
     if row.tail != 0 || row.n == 0 {
@@ -1548,6 +1583,7 @@ fn effect_types(
             Option::None => (0, 0),
         };
         let abi = if native_entry {
+            let row = without_heap(inout lw, row);
             native_call_row(inout lw, row)
         } else {
             row

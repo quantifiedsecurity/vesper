@@ -56,6 +56,9 @@ use @vesper/aura-gtk::{
     atspi_has,
     atspi_text_blank,
     audit,
+    c_close,
+    c_make_pipe,
+    calloc,
     clear_css,
     click,
     close,
@@ -85,6 +88,12 @@ use @vesper/aura-gtk::{
     dispatcher_word,
     event_text,
     focus_widget,
+    free,
+    g_atomic_pointer_get,
+    g_atomic_pointer_set,
+    g_thread_join,
+    g_thread_new,
+    g_usleep,
     image_channel,
     image_compare,
     image_from_pixels,
@@ -99,6 +108,7 @@ use @vesper/aura-gtk::{
     inbox_poll_batch,
     inbox_stats,
     inbox_try_recv,
+    intern,
     layout_none,
     list_stats,
     live_widgets,
@@ -127,6 +137,7 @@ use @vesper/aura-gtk::{
     tolerance_exact,
     type_text,
     visible_rows,
+    write,
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -1454,8 +1465,8 @@ const DISPATCH_LAST_MESSAGE: u64 = 7;
 // A sender thread: `data` points at the dispatcher word and the base of the
 // messages it sends.
 fn sender(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let dispatcher = AuraGlib::g_atomic_pointer_get(data);
-    let base = AuraGlib::g_atomic_pointer_get(data +% WORD_BYTES_PROBE);
+    let dispatcher = g_atomic_pointer_get(data);
+    let base = g_atomic_pointer_get(data +% WORD_BYTES_PROBE);
     for i in 0..DISPATCH_PER_SENDER {
         let _ = dispatcher_send_word(dispatcher, base +% i);
     }
@@ -1535,13 +1546,10 @@ fn run_senders(in tx: Dispatcher) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi
     let mut threads: [u64; DISPATCH_SENDERS] = [0; 4];
     let mut args: [u64; DISPATCH_SENDERS] = [0; 4];
     for t in 0..DISPATCH_SENDERS {
-        let arg = AuraLibc::calloc(DISPATCH_ARG_WORDS, WORD_BYTES_PROBE);
-        AuraGlib::g_atomic_pointer_set(arg, dispatcher_word(in tx));
-        AuraGlib::g_atomic_pointer_set(arg +% WORD_BYTES_PROBE, t *% DISPATCH_SENDER_STRIDE);
-        let thread = match AuraGlib::g_thread_new(in "aura-sender".as_bytes(), sender, arg) {
-            Result::Ok(h) => h,
-            Result::Err(_) => NO_THREAD,
-        };
+        let arg = calloc(DISPATCH_ARG_WORDS, WORD_BYTES_PROBE);
+        g_atomic_pointer_set(arg, dispatcher_word(in tx));
+        g_atomic_pointer_set(arg +% WORD_BYTES_PROBE, t *% DISPATCH_SENDER_STRIDE);
+        let thread = g_thread_new(intern(in "aura-sender".as_bytes()), sender, arg);
         if thread == NO_THREAD {
             return failure(in "a sender thread did not start");
         }
@@ -1549,8 +1557,8 @@ fn run_senders(in tx: Dispatcher) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi
         args[t] = arg;
     }
     for i in 0..DISPATCH_SENDERS {
-        let _ = AuraGlib::g_thread_join(threads[i]);
-        AuraLibc::free(args[i]);
+        let _ = g_thread_join(threads[i]);
+        free(args[i]);
     }
     true
 }
@@ -2373,7 +2381,7 @@ copy struct Pipe {
 
 fn make_pipe() -> Option[Pipe] eff [Ffi[AuraLibc]] {
     let mut fds: u64 = 0;
-    if AuraLibc::make_pipe(inout fds, PIPE_CLOEXEC) != 0 {
+    if c_make_pipe(inout fds, PIPE_CLOEXEC) != 0 {
         return Option::None;
     }
     Option::Some(Pipe {
@@ -2395,11 +2403,11 @@ fn pipe_text(tag: u64) -> Str {
 }
 
 fn arg_get(block: u64, index: u64) -> u64 eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_get(block +% (index *% WORD_BYTES_PROBE))
+    g_atomic_pointer_get(block +% (index *% WORD_BYTES_PROBE))
 }
 
 fn arg_set(block: u64, index: u64, value: u64) -> () eff [Ffi[AuraGlib]] {
-    AuraGlib::g_atomic_pointer_set(block +% (index *% WORD_BYTES_PROBE), value);
+    g_atomic_pointer_set(block +% (index *% WORD_BYTES_PROBE), value);
 }
 
 // A writer thread: after a delay it writes its text to the pipe and closes it.
@@ -2408,25 +2416,22 @@ fn pipe_writer(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let fd = wrapping_i32(arg_get(data, WRITER_FD_WORD));
     let tag = arg_get(data, WRITER_TAG_WORD);
     let delay = arg_get(data, WRITER_DELAY_WORD);
-    AuraGlib::g_usleep(delay);
-    let _ = AuraLibc::write(fd, in pipe_text(tag).as_bytes());
-    let _ = AuraLibc::close(fd);
+    g_usleep(delay);
+    let _ = write(fd, in pipe_text(tag).as_bytes());
+    let _ = c_close(fd);
     NO_THREAD_RESULT
 }
 
 // Start a writer thread; the argument block is freed by `join_writer`.
 fn start_writer(fd: i32, tag: u64, delay_us: u64) -> Option[Writer]
     eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let arg = AuraLibc::calloc(WRITER_ARG_WORDS, WORD_BYTES_PROBE);
+    let arg = calloc(WRITER_ARG_WORDS, WORD_BYTES_PROBE);
     arg_set(arg, WRITER_FD_WORD, wrapping_u64(fd));
     arg_set(arg, WRITER_TAG_WORD, tag);
     arg_set(arg, WRITER_DELAY_WORD, delay_us);
-    let thread = match AuraGlib::g_thread_new(in "aura-writer".as_bytes(), pipe_writer, arg) {
-        Result::Ok(h) => h,
-        Result::Err(_) => NO_THREAD,
-    };
+    let thread = g_thread_new(intern(in "aura-writer".as_bytes()), pipe_writer, arg);
     if thread == NO_THREAD {
-        AuraLibc::free(arg);
+        free(arg);
         return Option::None;
     }
     Option::Some(Writer { thread, arg })
@@ -2438,8 +2443,8 @@ copy struct Writer {
 }
 
 fn join_writer(w: Writer) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let _ = AuraGlib::g_thread_join(w.thread);
-    AuraLibc::free(w.arg);
+    let _ = g_thread_join(w.thread);
+    free(w.arg);
 }
 
 fn pulse_schedule() -> CoSchedule {
@@ -2586,8 +2591,8 @@ fn pulse_co_edges() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
         Option::Some(p) => p,
         Option::None => return failure(in "a pipe was not made"),
     };
-    let _ = AuraLibc::close(gone.read);
-    let _ = AuraLibc::close(gone.write);
+    let _ = c_close(gone.read);
+    let _ = c_close(gone.write);
     co_spawn(inout closed, job_read(gone.read, 0));
     let deadline = monotonic_micros() +% PULSE_TIMEOUT_US;
     loop {
@@ -2612,7 +2617,7 @@ fn pulse_co_edges() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
         Option::None => return failure(in "a pipe was not made"),
     };
     for _ in 0..DRAIN_BYTES {
-        let _ = AuraLibc::write(full.write, in DRAIN_FILL.as_bytes());
+        let _ = write(full.write, in DRAIN_FILL.as_bytes());
     }
     co_spawn(inout fair, job_spin(1, SPIN_FIRST_TAG));
     co_spawn(inout fair, job_drain(full.read, DRAIN_BYTES, DRAIN_TAG));
@@ -2633,8 +2638,8 @@ fn pulse_co_edges() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
             _ => break,
         }
     }
-    let _ = AuraLibc::close(full.read);
-    let _ = AuraLibc::close(full.write);
+    let _ = c_close(full.read);
+    let _ = c_close(full.write);
     if !spun || drained {
         return failure(in "a readable task held back its sibling");
     }
@@ -2692,16 +2697,13 @@ fn pulse_worker(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
 
 fn start_worker(dispatcher: u64, mode: u64, fd: i32) -> Option[Writer]
     eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let arg = AuraLibc::calloc(WORKER_ARG_WORDS, WORD_BYTES_PROBE);
+    let arg = calloc(WORKER_ARG_WORDS, WORD_BYTES_PROBE);
     arg_set(arg, WORKER_DISPATCHER_WORD, dispatcher);
     arg_set(arg, WORKER_MODE_WORD, mode);
     arg_set(arg, WORKER_FD_WORD, wrapping_u64(fd));
-    let thread = match AuraGlib::g_thread_new(in "aura-pulse".as_bytes(), pulse_worker, arg) {
-        Result::Ok(h) => h,
-        Result::Err(_) => NO_THREAD,
-    };
+    let thread = g_thread_new(intern(in "aura-pulse".as_bytes()), pulse_worker, arg);
     if thread == NO_THREAD {
-        AuraLibc::free(arg);
+        free(arg);
         return Option::None;
     }
     Option::Some(Writer { thread, arg })
@@ -2709,8 +2711,8 @@ fn start_worker(dispatcher: u64, mode: u64, fd: i32) -> Option[Writer]
 
 // Join a worker; its result, as `pulse_worker` encodes it.
 fn join_worker(w: Writer) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let result = AuraGlib::g_thread_join(w.thread);
-    AuraLibc::free(w.arg);
+    let result = g_thread_join(w.thread);
+    free(w.arg);
     result
 }
 
@@ -2752,7 +2754,7 @@ fn pulse_worker_checks() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] 
         }
         let batch = inbox_poll_batch(in inbox, DISPATCH_BATCH);
         if batch.is_empty() {
-            AuraGlib::g_usleep(WORKER_MIN_WAIT_US);
+            g_usleep(WORKER_MIN_WAIT_US);
         }
         got.extend(in batch.as_slice());
     }
@@ -2775,10 +2777,7 @@ fn pulse_worker_checks() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] 
                     seen_read = true;
                 } else if result.tag >= WORKER_FIRST_SPIN_TAG
                     && result.tag < WORKER_FIRST_SPIN_TAG +% WORKER_SPINS
-                    && same_bytes(
-                        in result.bytes.as_slice(),
-                        in tag_bytes(result.tag).as_slice(),
-                    )
+                    && same_bytes(in result.bytes.as_slice(), in tag_bytes(result.tag).as_slice())
                 {
                     spins = spins +% 1;
                 }
@@ -2798,7 +2797,7 @@ fn pulse_worker_checks() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] 
     }
     dispatcher_drop(sink tx);
     inbox_drop(sink inbox);
-    let _ = AuraLibc::close(p.read);
+    let _ = c_close(p.read);
     pulse_worker_stops() && pulse_co_edges()
 }
 
@@ -2834,7 +2833,7 @@ fn pulse_worker_stops() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
         Option::Some(w) => w,
         Option::None => return failure(in "the waiting worker did not start"),
     };
-    AuraGlib::g_usleep(WORKER_SILENT_WAIT_US);
+    g_usleep(WORKER_SILENT_WAIT_US);
     let started = monotonic_micros();
     // Closing the inbox is what the worker notices; the pipe stays silent.
     let _ = inbox_close(in silent);
@@ -2845,8 +2844,8 @@ fn pulse_worker_stops() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
     }
     dispatcher_drop(sink tx2);
     inbox_drop(sink silent);
-    let _ = AuraLibc::close(quiet.read);
-    let _ = AuraLibc::close(quiet.write);
+    let _ = c_close(quiet.read);
+    let _ = c_close(quiet.write);
     true
 }
 

@@ -1,6 +1,22 @@
 // @export abi 4
 // A borrowed Linux UDP socket. One operation always corresponds
 // to one datagram, including an empty datagram. The host retains fd ownership.
+use @vesper/ffi::{OsError};
+use self::sys::warp_udp::{
+    InetAddress,
+    c_bind,
+    c_close,
+    c_send,
+    getsockname,
+    htonl,
+    htons,
+    ntohl,
+    ntohs,
+    recv,
+    recvfrom,
+    sendto,
+    socket,
+};
 pub use @vesper/warp-xdp-codec::{xdp_slot, xdp_receive, xdp_transmit};
 const MSG_TRUNC: i32 = 32;
 const EINTR: u32 = 4;
@@ -47,7 +63,7 @@ pub fn udp_send(fd: i32, in datagram: Slice[u8]) -> u64 eff [Ffi[WarpUdp], Fail[
         Fail::raise(DatagramError::BadDatagramSize);
     }
     loop {
-        let (n, code) = WarpUdp::send(fd, in datagram, 0);
+        let (n, code) = word_outcome(c_send(fd, in datagram, 0));
         if n >= 0 {
             return sent(n, datagram.len());
         }
@@ -64,7 +80,7 @@ pub fn udp_receive(fd: i32, inout dst: Slice[u8]) -> u64 eff [Ffi[WarpUdp], Fail
         Fail::raise(DatagramError::BadDatagramSize);
     }
     loop {
-        let (n, code) = WarpUdp::recv(fd, inout dst, MSG_TRUNC);
+        let (n, code) = word_outcome(recv(fd, inout dst, MSG_TRUNC));
         if n >= 0 {
             return received(n, dst.len());
         }
@@ -156,20 +172,20 @@ fn blank() -> InetAddress {
 
 fn encode(peer: UdpPeer) -> InetAddress eff [Ffi[WarpUdp], Fail[DatagramError]] {
     let mut address = blank();
-    address.port = WarpUdp::htons(peer.port);
+    address.port = htons(peer.port);
     if peer.ipv6 {
         address.family = AF_INET6;
-        address.first = WarpUdp::htonl(peer.first);
-        address.second = WarpUdp::htonl(peer.second);
-        address.third = WarpUdp::htonl(peer.third);
-        address.fourth = WarpUdp::htonl(peer.fourth);
+        address.first = htonl(peer.first);
+        address.second = htonl(peer.second);
+        address.third = htonl(peer.third);
+        address.fourth = htonl(peer.fourth);
         address.scope_id = peer.scope_id;
     } else {
         if peer.scope_id != 0 || peer.second != 0 || peer.third != 0 || peer.fourth != 0 {
             Fail::raise(DatagramError::BadAddress);
         }
         address.family = AF_INET;
-        address.ipv4_or_flow = WarpUdp::htonl(peer.first);
+        address.ipv4_or_flow = htonl(peer.first);
     }
     address
 }
@@ -178,9 +194,9 @@ fn decode(in addr: InetAddress, len: u32) -> UdpPeer eff [Ffi[WarpUdp], Fail[Dat
     if addr.family == AF_INET && len == SOCKADDR_IN {
         return UdpPeer {
             ipv6: false,
-            port: WarpUdp::ntohs(addr.port),
+            port: ntohs(addr.port),
             scope_id: 0,
-            first: WarpUdp::ntohl(addr.ipv4_or_flow),
+            first: ntohl(addr.ipv4_or_flow),
             second: 0,
             third: 0,
             fourth: 0,
@@ -191,19 +207,19 @@ fn decode(in addr: InetAddress, len: u32) -> UdpPeer eff [Ffi[WarpUdp], Fail[Dat
     }
     UdpPeer {
         ipv6: true,
-        port: WarpUdp::ntohs(addr.port),
+        port: ntohs(addr.port),
         scope_id: addr.scope_id,
-        first: WarpUdp::ntohl(addr.first),
-        second: WarpUdp::ntohl(addr.second),
-        third: WarpUdp::ntohl(addr.third),
-        fourth: WarpUdp::ntohl(addr.fourth),
+        first: ntohl(addr.first),
+        second: ntohl(addr.second),
+        third: ntohl(addr.third),
+        fourth: ntohl(addr.fourth),
     }
 }
 
 pub fn udp_local(fd: i32) -> UdpPeer eff [Ffi[WarpUdp], Fail[DatagramError]] {
     let mut addr = blank();
     let mut len = SOCKADDR_IN6;
-    let (n, code) = WarpUdp::getsockname(fd, inout addr, inout len);
+    let (n, code) = int_outcome(getsockname(fd, inout addr, inout len));
     if n != 0 {
         Fail::raise(DatagramError::SocketFailure { errno: code });
     }
@@ -218,7 +234,7 @@ pub fn udp_send_to(fd: i32, peer: UdpPeer, in datagram: Slice[u8]) -> u64
     let addr = encode(peer);
     let len = if peer.ipv6 { SOCKADDR_IN6 } else { SOCKADDR_IN };
     loop {
-        let (n, code) = WarpUdp::sendto(fd, in datagram, 0, in addr, len);
+        let (n, code) = word_outcome(sendto(fd, in datagram, 0, in addr, len));
         if n >= 0 {
             return sent(n, datagram.len());
         }
@@ -236,7 +252,7 @@ pub fn udp_poll_from(fd: i32, inout dst: Slice[u8]) -> Option[ReceivedDatagram]
     loop {
         let mut addr = blank();
         let mut len = SOCKADDR_IN6;
-        let (n, code) = WarpUdp::recvfrom(fd, inout dst, MSG_TRUNC, inout addr, inout len);
+        let (n, code) = word_outcome(recvfrom(fd, inout dst, MSG_TRUNC, inout addr, inout len));
         if n >= 0 {
             let size = received(n, dst.len());
             let peer = decode(in addr, len);
@@ -277,13 +293,13 @@ pub fn udp_bind(peer: UdpPeer, nonblocking: bool) -> BoundSocket
     if nonblocking {
         kind = kind | SOCK_NONBLOCK;
     }
-    let (fd, code) = WarpUdp::socket(wrapping_i32(widen_u64(addr.family)), kind, 0);
+    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(addr.family)), kind, 0));
     if fd < 0 {
         Fail::raise(io_error(code));
     }
-    let (rc, error) = WarpUdp::bind(fd, in addr, size);
+    let (rc, error) = int_outcome(c_bind(fd, in addr, size));
     if rc != 0 {
-        let _ = WarpUdp::close(fd);
+        let _ = c_close(fd);
         Fail::raise(io_error(error));
     }
     BoundSocket { fd }
@@ -295,5 +311,23 @@ pub fn udp_descriptor(in socket: BoundSocket) -> i32 {
 
 pub fn udp_close(sink socket: BoundSocket) eff [Ffi[WarpUdp]] {
     let BoundSocket { fd } = socket;
-    let _ = WarpUdp::close(fd);
+    let _ = c_close(fd);
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

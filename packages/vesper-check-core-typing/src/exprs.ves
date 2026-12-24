@@ -195,12 +195,13 @@ use self::unhandled::{
     unhandled_at,
     unported_argument,
 };
-use self::vectors::vector_call;
+use self::vectors::{profile_method, vector_call};
 
 const NONE32: u32 = 4294967295;
 const HOLDS_FN_DEPTH_LIMIT: u64 = 64;
 const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable place";
 const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
+const E0403_ERASED_FIELD: Str = "E0403 this field would erase a handler's capability; a stored function takes the handlers around its call";
 // What a `break` or `continue` cannot leave (the loop checks'
 // `ControlFrame`): a closure or function body, a handled body or a
 // handler clause.
@@ -249,6 +250,7 @@ const REALTIME_EFFECT: Str = "Realtime";
 const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
 const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
+const CEILING_ALLOCATION: Str = "E0700 heap growth in a package whose `capability_ceiling` omits `Alloc`; add \"Alloc\" to `capability_ceiling` in Loom.toml";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
@@ -445,6 +447,11 @@ const STRING_CAPACITY: Str = "String::with_capacity";
 const STRING_UTF8: Str = "String::from_utf8";
 const STRING_CONCAT: Str = "String::concat";
 const STR_CONCAT: Str = "Str::concat";
+const SHARED_NEW: Str = "Shared::new";
+const APPEND_BUFFER_CAPACITY: Str = "AppendBuffer::with_capacity";
+// The hole blocks of the holes prelude: a block's root is a heap cell.
+const OPEN_HOLE: Str = "open_hole";
+const TRY_OPEN_HOLE: Str = "try_open_hole";
 // Flat 4-word record layout in `Ck.alloc_edges`: (caller, callee, start, end).
 const ALLOC_EDGE_CALLEE: u64 = 1;
 const ALLOC_EDGE_START: u64 = 2;
@@ -838,10 +845,17 @@ pub struct Ck {
     // The function being checked (its `fns` index).
     current: u32,
     zero_alloc: bool,
+    // Whether the function being checked is `@fip`, whose `Box` cells are the
+    // ones it consumes.
+    reusing: bool,
+    // Whether the function being checked belongs to a package whose
+    // `capability_ceiling` omits `Alloc`.
+    capped: bool,
     // Indexed by signature. Direct allocations are marked during checking and
-    // transitive zero-effect call edges are propagated once after convergence.
+    // transitive call edges are propagated once after convergence.
     allocating: ChunkSeq[bool],
     zero_alloc_fns: ChunkSeq[bool],
+    capped_fns: ChunkSeq[bool],
     alloc_edges: ChunkSeq[u64],
     checked_functions: ChunkSeq[CheckedFunction],
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
@@ -1195,8 +1209,11 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         inst_args: copy_seq[u32](in ck.inst_args),
         current: ck.current,
         zero_alloc: ck.zero_alloc,
+        reusing: ck.reusing,
+        capped: ck.capped,
         allocating: copy_seq[bool](in ck.allocating),
         zero_alloc_fns: copy_seq[bool](in ck.zero_alloc_fns),
+        capped_fns: copy_seq[bool](in ck.capped_fns),
         alloc_edges: copy_seq[u64](in ck.alloc_edges),
         checked_functions: checked_function_rows_clone(in ck.checked_functions.as_slice()),
         checked_spans: copy_seq[u64](in ck.checked_spans),
@@ -1664,8 +1681,11 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
         zero_alloc: false,
+        reusing: false,
+        capped: false,
         allocating: ChunkSeq::new[bool](),
         zero_alloc_fns: ChunkSeq::new[bool](),
+        capped_fns: ChunkSeq::new[bool](),
         alloc_edges: ChunkSeq::new[u64](),
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
@@ -4001,6 +4021,9 @@ fn function_value(inout ck: Ck, sig: FnSig) -> u32 {
             effs.push(EffNode { label: inst.label, name: inst.name, a: n32(args.len()), n: 0 });
             continue;
         }
+        if is_ambient_alloc(in ck, inst.name) {
+            continue;
+        }
         let latent = latent_capability(inout ck, sig.name, i, inst);
         from.push(function_capability(inout ck, sig.name, i));
         to.push(latent);
@@ -4048,6 +4071,13 @@ fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         let sig = ck.fsig(f_index);
         if sig.constant {
             return sig.inferred;
+        }
+        // A function taken as a value may be called wherever the value goes,
+        // so the function that takes it answers for its heap growth.
+        if prelude_allocates(in ck, sig.name) || lists_alloc(in ck, sig) {
+            heap_growth(inout ck, ex.start, ex.end);
+        } else {
+            alloc_edge(inout ck, f_index, ex.start, ex.end);
         }
         return function_value(inout ck, sig);
     }
@@ -4478,6 +4508,9 @@ fn construct(
             infer(inout ck.ctx.types, known, field.ty, value_ty, in generics, inout vars);
             let want = substitute(inout ck.ctx.types, field.ty, in vars);
             expect_type(inout ck, want, value_ty, ex.start, ex.end);
+            if erased_handler(inout ck, want, value_ty) {
+                error(inout ck, E0403_ERASED_FIELD, ex.start, ex.end);
+            }
         } else {
             fail(inout ck, "E0202 unknown field '$n'", w(field_name), 0, 0, ex.start, ex.end);
         }
@@ -6673,16 +6706,81 @@ fn fn_forbids_realtime_alloc(in ck: Ck, fn_idx: u32) -> bool {
 }
 
 pub fn check_realtime_allocation(inout ck: Ck, ex: Ex) {
+    heap_growth(inout ck, ex.start, ex.end);
+}
+
+// The current function grows the heap at `start..end`: an error where it
+// must not, and otherwise a fact its callers take on. A `@fip` function
+// builds its `Box` cells in the cells it consumes (`vesper-check-fip` refuses
+// every other allocation in one).
+pub fn heap_growth(inout ck: Ck, start: u64, end: u64) {
+    if ck.reusing {
+        return;
+    }
     if ck.allocating.try_get(w(ck.current)) == Option::Some(false) {
         let _ = ck.allocating.try_set(w(ck.current), true);
     }
     if ck.zero_alloc {
-        error(inout ck, FORBIDDEN_ALLOCATION, ex.start, ex.end);
+        error(inout ck, FORBIDDEN_ALLOCATION, start, end);
         return;
     }
     if fn_forbids_realtime_alloc(in ck, ck.current) {
-        error(inout ck, REALTIME_ALLOCATION, ex.start, ex.end);
+        error(inout ck, REALTIME_ALLOCATION, start, end);
+        return;
     }
+    if ck.capped {
+        error(inout ck, CEILING_ALLOCATION, start, end);
+    }
+}
+
+// Whether the effect `name` is an `Alloc` with no operations. Such an `Alloc`
+// is ambient: no row has to list it, and a row that does marks heap growth at
+// each use. An `Alloc` with operations is an ordinary effect.
+pub fn is_ambient_alloc(in ck: Ck, name: u32) -> bool {
+    name != NONE32
+        && name == ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes())
+        && effect_decl(in ck, name).op_count == 0
+}
+
+// Whether the row of `sig` lists the ambient `Alloc`: each use of the
+// function is heap growth where it is made.
+fn lists_alloc(in ck: Ck, sig: FnSig) -> bool {
+    for i in 0..w(sig.inst_count) {
+        if is_ambient_alloc(in ck, ck.inst(add(w(sig.inst_start), i)).name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The prelude functions that allocate. Their bodies are outside the module's
+// inference rounds, so a use of one is the allocation.
+fn prelude_allocates(in ck: Ck, name: u32) -> bool {
+    is_qualified(in ck, name, STRING_CAPACITY)
+        || is_qualified(in ck, name, STRING_UTF8)
+        || is_qualified(in ck, name, STRING_CONCAT)
+        || is_qualified(in ck, name, STR_CONCAT)
+        || is_qualified(in ck, name, SHARED_NEW)
+        || is_qualified(in ck, name, APPEND_BUFFER_CAPACITY)
+        || is_qualified(in ck, name, OPEN_HOLE)
+        || is_qualified(in ck, name, TRY_OPEN_HOLE)
+}
+
+// The current function uses the function `callee`, whose heap growth it
+// takes on once inference has converged.
+fn alloc_edge(
+    inout ck.{alloc_edges, allocating, current, reusing}: Ck,
+    callee: u32,
+    start: u64,
+    end: u64,
+) {
+    if ck.allocating.is_empty() || ck.reusing || callee == NONE32 || ck.current == NONE32 {
+        return;
+    }
+    ck.alloc_edges.push(w(ck.current));
+    ck.alloc_edges.push(w(callee));
+    ck.alloc_edges.push(start);
+    ck.alloc_edges.push(end);
 }
 
 fn propagate_realtime_allocations(inout ck: Ck) {
@@ -6709,13 +6807,21 @@ fn propagate_realtime_allocations(inout ck: Ck) {
         if ck.allocating.try_get(callee) == Option::Some(true) {
             let is_zero = ck.zero_alloc_fns.try_get(caller) == Option::Some(true);
             let is_rt = !is_zero && fn_forbids_realtime_alloc(in ck, n32(caller));
-            if is_zero || is_rt {
+            // A capped caller of a capped callee adds nothing: the callee
+            // reports its own growth.
+            let is_capped = !is_zero
+                && !is_rt
+                && ck.capped_fns.try_get(caller) == Option::Some(true)
+                && ck.capped_fns.try_get(callee) == Option::Some(false);
+            if is_zero || is_rt || is_capped {
                 let start = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_START);
                 let end = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_END);
                 let code = if is_zero {
                     FORBIDDEN_ALLOCATION
-                } else {
+                } else if is_rt {
                     REALTIME_ALLOCATION
+                } else {
+                    CEILING_ALLOCATION
                 };
                 error(inout ck, code, start, end);
             }
@@ -7017,6 +7123,10 @@ pub fn require_effect(inout ck: Ck, request: Inst) {
     // Built-in capability effects constrain callees, not callers: they are
     // never requested from the caller's row (`is_capability_effect`).
     if is_capability_effect(in ck, request.name) {
+        return;
+    }
+    if is_ambient_alloc(in ck, request.name) {
+        heap_growth(inout ck, ck.request_start, ck.request_end);
         return;
     }
     let depth = ck.frames.len();
@@ -8259,6 +8369,10 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         }
         return for_body(inout ck, ex, element);
     }
+    // A constant array is a value: its copy elements are read by index.
+    if constant_type(in ck, ex.x) != NONE32 {
+        return for_constant_array(inout ck, ex);
+    }
     // A field path of a binding (`g.operations`) is a place too.
     if iter.kind == E_FIELD {
         return for_field_place(inout ck, ex);
@@ -8370,6 +8484,27 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         // Reading a bounded byte view by index is a shared read of it.
         let read = if interval { iter.x } else { ex.x };
         let set = ck.shared_view_args.try_set(w(read), true);
+    }
+    for_body(inout ck, ex, element)
+}
+
+// A `for` over a constant array of copy elements; any other constant skips
+// the function.
+fn for_constant_array(inout ck: Ck, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let declared = constant_type(in ck, ex.x);
+    let element = array_element(in ck, declared);
+    if element == NONE32
+        || unresolved(in ck.ctx.types, element)
+        || mode(in ck, element) != TyMode::Copy
+    {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip || actual != declared {
+        ck.skip = true;
+        return hole;
     }
     for_body(inout ck, ex, element)
 }
@@ -9054,6 +9189,10 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         }
         let value_ex = ck.ex(ex.z);
         expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
+        // A field, not the local itself, which keeps its value's type.
+        if !path.is_empty() && erased_handler(inout ck, expected, actual) {
+            error(inout ck, E0403_ERASED_FIELD, value_ex.start, value_ex.end);
+        }
     }
     if ck.skip {
         return hole;
@@ -9417,6 +9556,10 @@ fn require_value_effect(inout ck: Ck, request: Inst, call: Ex) {
     if is_capability_effect(in ck, request.name) {
         return;
     }
+    if is_ambient_alloc(in ck, request.name) {
+        heap_growth(inout ck, call.start, call.end);
+        return;
+    }
     let found = active_cap(inout ck, request);
     if ck.skip {
         return;
@@ -9474,6 +9617,36 @@ fn scoped_label(in ck: Ck, label: u32) -> bool {
     starts_with(in text, FNCAP_PREFIX) || starts_with(in text, HANDLER_CAP_PREFIX)
 }
 
+// Whether `value_ty` holds a `handle` block's capability that `want` does not
+// hold. A struct field of such a type would keep a closure without the
+// capability it captured: a stored function takes the handlers around the
+// call, never those around the place it was written.
+fn erased_handler(inout ck: Ck, want: u32, value_ty: u32) -> bool {
+    let mut held: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    bound_capabilities(inout ck, value_ty, inout held);
+    let mut found: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    if !held.is_empty() {
+        bound_capabilities(inout ck, want, inout found);
+    }
+    let mut erased = false;
+    for k in 0..held.len() {
+        let label = u32_at(in held, k);
+        if handle_block_label(in ck, label) && !has_label(in found, label) {
+            erased = true;
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink held);
+    return_vector[u32](inout ck.work.ids, sink found);
+    erased
+}
+
+// Whether the label (symbol + 1) `label` names a `handle` block's capability.
+fn handle_block_label(in ck: Ck, label: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(label -% 1, inout text);
+    starts_with(in text, HANDLER_CAP_PREFIX)
+}
+
 // `apply_args`' E0401 for a function argument: how many effects of the argument's
 // function type that the closed row of the parameter's function type does
 // not permit (by effect, and by label unless the parameter's has none).
@@ -9498,7 +9671,7 @@ fn unpermitted_effects(in ck: Ck, target: u32, actual: u32) -> u64 {
                 permitted = true;
             }
         }
-        if !permitted {
+        if !permitted && !is_ambient_alloc(in ck, eff.name) {
             count = inc(count);
         }
     }
@@ -10348,6 +10521,14 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         declared
     };
     let known = ck.ctx.world.k;
+    // A method of a profile vector or mask is typed as the path call the
+    // checker writes it as before it types the module again.
+    if !ck.skip && receiver_ty != hole {
+        let vector_ty = profile_method(inout ck, ex, callee, receiver_ty, expected);
+        if vector_ty != NONE32 {
+            return vector_ty;
+        }
+    }
     if !ck.skip
         && ck.ctx.names.spells(callee.y, in "to_bits".as_bytes())
         && (is_named(in ck, receiver_ty, known.f32_)
@@ -10635,7 +10816,13 @@ fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str) -> bool {
     if callee.y != ck.ctx.names.lookup(in method.as_bytes()) {
         return false;
     }
-    let peeked = peek_type(inout ck, callee.x);
+    // A constant has no binding to peek at.
+    let constant = constant_type(in ck, callee.x);
+    let peeked = if constant != NONE32 {
+        constant
+    } else {
+        peek_type(inout ck, callee.x)
+    };
     let ty = if peeked == ck.ctx.types.infer && !ck.skip {
         nullary_call_result(in ck, callee.x)
     } else {
@@ -10858,26 +11045,14 @@ fn apply_specialized(
         return hole;
     }
     set_request(inout ck, ex);
-    // Prelude constructors and concatenation grow a String in their
-    // bodies, which are outside the module's inference rounds. Record other
-    // zero-effect call edges so allocation propagation runs once after
-    // inference converges instead of re-checking every function per hop.
-    if !ck.allocating.is_empty() && sig.inst_count == 0 {
-        if is_qualified(in ck, sig.name, STRING_CAPACITY)
-            || is_qualified(in ck, sig.name, STRING_UTF8)
-            || is_qualified(in ck, sig.name, STRING_CONCAT)
-            || is_qualified(in ck, sig.name, STR_CONCAT)
-        {
-            check_realtime_allocation(inout ck, ex);
-        } else {
-            let callee = fn_index(in ck, sig.name);
-            if callee != NONE32 && ck.current != NONE32 {
-                ck.alloc_edges.push(w(ck.current));
-                ck.alloc_edges.push(w(callee));
-                ck.alloc_edges.push(ex.start);
-                ck.alloc_edges.push(ex.end);
-            }
-        }
+    // Record call edges so allocation propagation runs once after inference
+    // converges instead of re-checking every function per hop. A callee whose
+    // row lists `Alloc` is charged by the row requirement below instead.
+    if prelude_allocates(in ck, sig.name) {
+        check_realtime_allocation(inout ck, ex);
+    } else if !lists_alloc(in ck, sig) {
+        let callee = fn_index(in ck, sig.name);
+        alloc_edge(inout ck, callee, ex.start, ex.end);
     }
     enter_regions(inout ck, sig, ex, false);
     if !ck.frames.is_empty() || handler_observing(in ck) {
@@ -12221,16 +12396,29 @@ pub fn free_typing_garbage(base: u64, sink ck: Ck) -> Ck {
 // still reads may be allocated above it); `NO_HEAP_MARK` disables this.
 pub fn check_exprs_from(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck, base: u64) {
     let empty = ChunkSeq::new[u64]();
-    check_exprs_with_budgets(inout reader, in bytes, inout ck, base, in empty.as_slice());
+    check_exprs_with_budgets(
+        inout reader,
+        in bytes,
+        inout ck,
+        base,
+        in empty.as_slice(),
+        in empty.as_slice(),
+        in empty.as_slice(),
+    );
 }
 
-// The caller keeps these declaration offsets below the compaction mark.
+// `zero_alloc`, `reusing` and `capped` hold the declaration offsets of the
+// functions that must not grow the heap, of the `@fip` functions, and of the
+// functions whose package's `capability_ceiling` omits `Alloc`. The caller
+// keeps them below the compaction mark.
 pub fn check_exprs_with_budgets(
     inout reader: Reader,
     in bytes: Slice[u8],
     inout ck: Ck,
     base: u64,
     in zero_alloc: Slice[u64],
+    in reusing: Slice[u64],
+    in capped: Slice[u64],
 ) {
     read_fns(inout reader, in bytes, inout ck);
     let method_count = reader.word(in bytes);
@@ -12257,9 +12445,11 @@ pub fn check_exprs_with_budgets(
     // checked function's result changes. Over an input that already holds
     // the checked world's results, one round suffices.
     let out_mark = ck.r#out.len();
-    if !zero_alloc.is_empty() || has_realtime_function(in ck) {
+    if !zero_alloc.is_empty() || !capped.is_empty() || has_realtime_function(in ck) {
         ck.allocating.resize(ck.fns.len(), false);
         ck.zero_alloc_fns.resize(ck.fns.len(), false);
+        ck.capped_fns.truncate(0);
+        ck.capped_fns.resize(ck.fns.len(), false);
     }
     let mut round: u64 = 0;
     let mut compacted_at = stage2_heap_mark();
@@ -12302,8 +12492,28 @@ pub fn check_exprs_with_budgets(
                     let _ = ck.zero_alloc_fns.try_set(w(zsig), true);
                 }
             }
+            for offset in reusing {
+                if offset == start {
+                    ck.reusing = true;
+                    break;
+                }
+            }
+            for offset in capped {
+                if offset == start {
+                    ck.capped = true;
+                    break;
+                }
+            }
+            if ck.capped {
+                let capped_sig = fn_index(in ck, name);
+                if capped_sig != NONE32 {
+                    let _ = ck.capped_fns.try_set(w(capped_sig), true);
+                }
+            }
             check_function(inout ck, name, start, end, u32_at(in bodies, i), u32_at(in firsts, i));
             ck.zero_alloc = false;
+            ck.reusing = false;
+            ck.capped = false;
             let sig_index = fn_index(in ck, name);
             if !ck.skip
                 && sig_index != NONE32

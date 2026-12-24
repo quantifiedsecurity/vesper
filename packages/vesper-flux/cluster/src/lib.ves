@@ -1034,7 +1034,8 @@ struct Msg {
     epoch: u64,
     from: u64,
     exchange: u64,
-    // A resync with a committed epoch.
+    // A resync with a committed epoch, or an acknowledgement from a worker
+    // that skipped a checkpoint.
     flag: bool,
     manifest: ChunkSeq[u8],
     channel: ChunkSeq[u8],
@@ -1394,6 +1395,9 @@ struct Worker {
     // The barrier whose keyed state this worker already sent out.
     migrated_out: Option[u64],
     migration_in: ChunkSeq[Incoming],
+    // A commit overtook one of its snapshots, so its later manifests are
+    // written on another checkpoint than those of the worker it replaced.
+    skipped: bool,
 }
 
 fn at_least(value: Option[u64], bound: u64) -> bool {
@@ -1440,6 +1444,8 @@ struct Coordinator {
     committed_workers: u64,
     committed_global: ChunkSeq[u8],
     resync: bool,
+    // Workers whose acknowledgements say they skipped a checkpoint.
+    skipped: ChunkSeq[u64],
     // Checkpoints of the new layout's changed workers during a rescale.
     migrated: ChunkSeq[Entry],
     reconfiguring: bool,
@@ -1475,6 +1481,7 @@ fn coordinator_new(in outbox: MemorySink, resync: bool) -> Coordinator {
         committed_workers,
         committed_global,
         resync,
+        skipped: ChunkSeq::new[u64](),
         migrated: ChunkSeq::new[Entry](),
         reconfiguring: false,
         reconfiguring_step: 0,
@@ -1643,6 +1650,12 @@ fn last_epoch(in s: State) -> u64 {
     s.epochs -% 1
 }
 
+// The layout a worker resumes under from a commit before `start`. A step after
+// the last epoch never applies, so a commit of the last epoch keeps its layout.
+fn resume_layout(in s: State, start: u64) -> Layout {
+    layout_at(in s.sched, smaller(start, last_epoch(in s)))
+}
+
 fn rescales_after(in s: State, barrier: u64) -> bool {
     barrier < last_epoch(in s) && gen_at(in s.sched, barrier +% 1) > gen_at(in s.sched, barrier)
 }
@@ -1701,6 +1714,21 @@ fn runs(in s: State, in worker: Worker, w: u64, epoch: u64) -> bool {
 
 fn is_barrier(in env: Env, in s: State, epoch: u64) -> bool eff [Fail[ClusterError]] {
     remainder(checked_add(epoch, 1), env.cfg.checkpoint_interval) == 0 || epoch == last_epoch(in s)
+}
+
+// The first epoch from `epoch` on that closes a checkpoint interval.
+fn barrier_from(epoch: u64, interval: u64) -> u64 {
+    saturating(epoch, interval -% 1 -% remainder(epoch, interval))
+}
+
+// The first barrier epoch after `last_snapshot`. A barrier a peer resends to a
+// replaced worker can arrive behind a later one already in flight, so a worker
+// snapshots its barriers in epoch order and processes no epoch past the one
+// it has yet to snapshot.
+fn due_barrier(in env: Env, in s: State, last_snapshot: Option[u64]) -> u64
+    eff [Fail[ClusterError]] {
+    let from = next_epoch_of(last_snapshot);
+    smaller(barrier_from(from, env.cfg.checkpoint_interval), last_epoch(in s))
 }
 
 fn timestamp(epoch: u64) -> i64 eff [Fail[ClusterError]] {
@@ -2515,6 +2543,7 @@ fn fresh_worker(
         migrated_manifest: ChunkSeq::new[u8](),
         migrated_out: Option::None,
         migration_in: ChunkSeq::new[Incoming](),
+        skipped: false,
     }
 }
 
@@ -2567,7 +2596,7 @@ fn restored_worker(in env: Env, inout s: State, w: u64) -> Worker
     let window = sink_window(in s);
     let layout = match window {
         Option::Some(b) => layout_at(in s.sched, b),
-        Option::None => layout_at(in s.sched, start),
+        Option::None => resume_layout(in s, start),
     };
     let mut worker = if w >= layout.workers {
         idle_worker(in env, in s, w, known)
@@ -3266,7 +3295,7 @@ fn recover_cluster(in env: Env, inout s: State)
     if s.outbox.record.len() > 0 {
         let record = sink_record(in s);
         let global = read_global(in env, inout s, in record.global.as_slice());
-        let target = layout_at(in s.sched, start);
+        let target = resume_layout(in s, start);
         if !same_layout(in global.layout, in target) {
             let Moved { workers, manifest } = rescale_from(in env, inout s, in global, in target);
             moved = workers;
@@ -3283,6 +3312,7 @@ fn start_workers(in env: Env, inout s: State, sink moved: ChunkSeq[Restored], re
     eff [Ffi[StdFs], Ffi[Blake3], Fail[ClusterError]] {
     let known = sink_known(in s);
     let start = next_epoch_of(known);
+    let live = resume_layout(in s, start).workers;
     let mut rest = moved;
     // Taken from the end, so put the first worker's state last.
     let mut reversed = ChunkSeq::new[Restored]();
@@ -3294,7 +3324,7 @@ fn start_workers(in env: Env, inout s: State, sink moved: ChunkSeq[Restored], re
     }
     let mut slots = ChunkSeq::new[Slot]();
     for w in 0..s.coord_id {
-        let active = w < n_at(in s.sched, start);
+        let active = w < live;
         let mut worker = if rescaled && active {
             match reversed.pop() {
                 Option::Some(r) => {
@@ -3395,6 +3425,7 @@ fn acknowledge(inout s: State, inout worker: Worker, now: u64, w: u64, after: u6
     let entry = entry_of(in worker.acked, at);
     let from = next_epoch_of(worker.known);
     let mut msg = message(MSG_ACK, after, w);
+    msg.flag = worker.skipped;
     msg.manifest = bytes_copy(in entry.manifest.as_slice());
     msg.channel = bytes_copy(in entry.channel.as_slice());
     for i in 0..worker.outputs.len() {
@@ -3512,6 +3543,13 @@ fn trim(inout worker: Worker, committed: u64) {
         return;
     }
     worker.known = Option::Some(committed);
+    // The commit covers a snapshot of an epoch this worker has processed. Its
+    // peers drop the barriers they sent for it, so the worker must not wait
+    // for them.
+    if worker.next_epoch > committed && !at_least(worker.last_snapshot, committed) {
+        worker.last_snapshot = Option::Some(committed);
+        worker.skipped = true;
+    }
     keep_sent_past(inout worker.sent, committed);
     keep_outputs_past(inout worker.outputs, committed);
     keep_entries_past(inout worker.acked, committed);
@@ -4053,6 +4091,9 @@ fn try_migrate(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u
     if !ready {
         return false;
     }
+    if holds {
+        hold_joiners(inout s, w, g, new.workers, after);
+    }
     let keyed = keyed_nodes(in env);
     let pairs = wrapping_shr_u64(keyed.len(), 1);
     let sets = integrals(in worker.exec);
@@ -4098,6 +4139,22 @@ fn add_message_set(inout parts: ChunkSeq[Msg], dest: u64, width: u64) {
     match parts.try_get_mut(dest) {
         Option::Some(m) => m.sets.push(ZSet { width, cells: ChunkSeq::new[i64]() }),
         Option::None => {},
+    }
+}
+
+// Give every worker joining at step `g` a hold at epoch `at`, the first of the
+// next layout of `joined` workers. An old worker does this before it takes part
+// in the step, so no hold passes `at` while a joining worker still waits for
+// its state. A worker without a hold that is past the step has retired since.
+fn hold_joiners(inout s: State, w: u64, g: u64, joined: u64, at: u64) eff [Fail[ClusterError]] {
+    for p in 0..joined {
+        if p != w {
+            let mut peer = take_worker(inout s, p);
+            if !peer.held && peer.generation <= g {
+                acquire(inout s, inout peer, at);
+            }
+            put_worker(inout s, p, sink peer);
+        }
     }
 }
 
@@ -4381,7 +4438,10 @@ fn try_snapshot(in env: Env, inout s: State, inout worker: Worker, w: u64, now: 
         Option::None => {},
     }
     // A worker waiting for migrated state has nothing to snapshot yet.
-    if !any || worker.generation != gen_at(in s.sched, b) {
+    if !any
+        || worker.generation != gen_at(in s.sched, b)
+        || b > due_barrier(in env, in s, worker.last_snapshot)
+    {
         return false;
     }
     if env.cfg.mode == ALIGNED {
@@ -4477,7 +4537,7 @@ fn drop_inbox(inout inboxes: ChunkSeq[Inbox], epoch: u64) {
 fn try_process(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
     eff [Fail[ClusterError]] {
     let epoch = worker.next_epoch;
-    if !runs(in s, in worker, w, epoch) {
+    if !runs(in s, in worker, w, epoch) || epoch > due_barrier(in env, in s, worker.last_snapshot) {
         return false;
     }
     let layout = layout_at(in s.sched, epoch);
@@ -4678,6 +4738,9 @@ fn receive_acknowledgement(in env: Env, inout s: State, in msg: Msg) eff [Fail[C
     if worker >= n {
         refused(Violation::MalformedAcknowledgement);
     }
+    if msg.flag && !contains(in s.coord.skipped.as_slice(), worker) {
+        s.coord.skipped.push(worker);
+    }
     let committed = committed_epoch(in s.coord);
     for i in 0..msg.epochs.len() {
         let epoch = word(in msg.epochs.as_slice(), i);
@@ -4712,9 +4775,11 @@ fn receive_acknowledgement(in env: Env, inout s: State, in msg: Msg) eff [Fail[C
         },
         Option::None => {},
     }
-    // An unaligned snapshot point depends on timing, so a replaced worker may
-    // acknowledge a different, equally valid checkpoint. The first wins.
-    if state == HELD_SAME || (state == HELD_DIFFERENT && env.cfg.mode == UNALIGNED) {
+    // A replaced worker may acknowledge a different, equally valid checkpoint:
+    // an unaligned snapshot point depends on timing, and a manifest depends on
+    // the checkpoints written before it. The first wins.
+    let may_differ = env.cfg.mode == UNALIGNED || contains(in s.coord.skipped.as_slice(), worker);
+    if state == HELD_SAME || (state == HELD_DIFFERENT && may_differ) {
         s.duplicates = s.duplicates +% 1;
     } else if state == HELD_DIFFERENT {
         refused(Violation::NondeterministicCheckpoint);
@@ -4772,6 +4837,9 @@ fn decide(in env: Env, inout s: State, after: u64) -> Option[u64] {
             let last = step_at(in s.sched, s.sched.steps.len() -% 1);
             b = larger(b, saturating(last, interval));
         }
+        // A step runs at a barrier. A commit of an earlier run's last epoch
+        // can leave the lease between two.
+        b = barrier_from(b, interval);
         // A manifest records at most `MAX_DECISIONS` decisions.
         if m != workers_of(in s.sched, s.sched.steps.len())
             && b < last_epoch(in s)

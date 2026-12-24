@@ -121,6 +121,7 @@ use @vesper/sundance::terms::{
     prove_under_within,
     term,
     truth,
+    wide_constant,
 };
 use @vesper/sundance::word_proof::opposite;
 use self::ghost::{erased, marked};
@@ -137,6 +138,18 @@ const WRAP_ADD: Str = "wrapping_add";
 const WRAP_SUB: Str = "wrapping_sub";
 const WRAP_MUL: Str = "wrapping_mul";
 const COMPLEMENT: Str = "~";
+const SHIFT_LEFT: Str = "<<";
+const SHIFT_RIGHT: Str = ">>";
+const SHIFT_LEFT_ASSIGN: Str = "<<=";
+const SHIFT_RIGHT_ASSIGN: Str = ">>=";
+const WRAPPING_U8: Str = "wrapping_u8";
+const WRAPPING_U16: Str = "wrapping_u16";
+const WRAPPING_U32: Str = "wrapping_u32";
+const WRAPPING_U64: Str = "wrapping_u64";
+const WRAPPING_I8: Str = "wrapping_i8";
+const WRAPPING_I16: Str = "wrapping_i16";
+const WRAPPING_I32: Str = "wrapping_i32";
+const WRAPPING_I64: Str = "wrapping_i64";
 const ADD: Str = "+";
 const SUB: Str = "-";
 const MUL: Str = "*";
@@ -178,10 +191,13 @@ const I8_NAME: Str = "i8";
 const I16_NAME: Str = "i16";
 const I32_NAME: Str = "i32";
 const I64_NAME: Str = "i64";
+const U128_NAME: Str = "u128";
+const I128_NAME: Str = "i128";
 const BYTE_BITS: u64 = 8;
 const HALF_BITS: u64 = 16;
 const SINGLE_BITS: u64 = 32;
 const DOUBLE_BITS: u64 = 64;
+const QUAD_BITS: u64 = 128;
 const SUBSET_ARGS: u64 = 3;
 const PREDICATE_ARG: u64 = 2;
 const BINDER_ARG: u64 = 1;
@@ -328,6 +344,11 @@ const LOOP_MAX_QUALIFIERS: u64 = 128;
 // The state a loop invariant speaks about: the written locals, the next
 // iteration index, the range bounds and the locals' values at entry.
 const LOOP_FIXED_VARS: u64 = 3;
+// A loop that provably runs at most this many times is executed one
+// iteration at a time, which is exact. The total caps the iterations one
+// function may unroll, nested loops included.
+const LOOP_UNROLL_MAX: u64 = 16;
+const LOOP_UNROLL_TOTAL: u64 = 256;
 
 copy struct Shape {
     kind: u64,
@@ -406,6 +427,8 @@ struct Prover {
     // Set once a loop has been summarised by its invariant: that state holds
     // more than the real executions, so a counterexample may be spurious.
     approximate: bool,
+    // Loop iterations executed one by one so far.
+    unrolled: u64,
     // A parameter with a postcondition has been written, so an abort now
     // leaves the caller a state that postcondition must cover.
     dirty: bool,
@@ -514,6 +537,12 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
     }
     if named(in a, sym, in I64_NAME) || named(in a, sym, in ISIZE_NAME) {
         return integer(KIND_SIGNED, DOUBLE_BITS);
+    }
+    if named(in a, sym, in U128_NAME) {
+        return integer(KIND_UNSIGNED, QUAD_BITS);
+    }
+    if named(in a, sym, in I128_NAME) {
+        return integer(KIND_SIGNED, QUAD_BITS);
     }
     unknown_shape()
 }
@@ -1779,29 +1808,38 @@ fn fit(inout p.{wires, ctx}: Prover, v: Val, want: Shape) -> Val {
     }
     let negative = v.width == NEGATIVE;
     let magnitude = v.at;
-    let mask = if want.width == DOUBLE_BITS {
+    // A literal's magnitude is one limb, so it always fits a wider word, and
+    // only a negative one has bits in the limb above.
+    let wide = want.width > DOUBLE_BITS;
+    let bits = if wide { DOUBLE_BITS } else { want.width };
+    let mask = if bits == DOUBLE_BITS {
         18446744073709551615
     } else {
-        wrapping_shl_u64(1, wrapping_u32(want.width)) -% 1
+        wrapping_shl_u64(1, wrapping_u32(bits)) -% 1
     };
-    let top = wrapping_shl_u64(1, wrapping_u32(want.width -% 1));
+    let top = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
     let pattern = if want.kind == KIND_UNSIGNED {
         if negative || magnitude > mask {
             return unknown();
         }
         magnitude
     } else if negative {
-        if magnitude > top {
+        if !wide && magnitude > top {
             return unknown();
         }
         (0 -% magnitude) & mask
     } else {
-        if magnitude >= top {
+        if !wide && magnitude >= top {
             return unknown();
         }
         magnitude
     };
-    match constant(in p.ctx, want.kind, want.width, pattern) {
+    let above = if negative && magnitude != 0 {
+        18446744073709551615
+    } else {
+        0
+    };
+    match wide_constant(in p.ctx, want.kind, want.width, pattern, above) {
         Option::Some(t) => intern(inout p, in t),
         Option::None => unknown(),
     }
@@ -1941,7 +1979,12 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
     };
     let result = match binary(inout p.ctx, op, in x, in y) {
         Option::Some(t) => t,
-        Option::None => return unknown(),
+        // A divisor too wide for the division circuit.
+        Option::None => return if op == Op::TermDiv || op == Op::TermRem {
+            opaque_value(inout p, shape_of(l), true)
+        } else {
+            unknown()
+        },
     };
     // Prove definedness BEFORE adding it to the continuing path. A proof
     // of the postcondition alone cannot discharge an overflow effect.
@@ -3251,6 +3294,9 @@ fn binary_value(
     depth: u64,
 ) -> Val {
     let e = expr_at(in a, id);
+    if named(in a, e.a, in SHIFT_LEFT) || named(in a, e.a, in SHIFT_RIGHT) {
+        return shift_value(in a, inout p, inout fr, in entry, e, want, depth);
+    }
     let op = match op_of(in a, e.a) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -3287,6 +3333,63 @@ fn binary_value(
     left = fit(inout p, left, width);
     right = fit(inout p, right, width);
     apply(inout p, op, left, right, fr.reach, id)
+}
+
+// The value of an operation the prover has no model of: any value of its
+// shape. A refutation may rest on that freedom, so from here on one declines
+// instead of failing. `fallible`: the operation can abort, which a path that
+// still owes a written parameter its postcondition must not.
+fn opaque_value(
+    inout p.{approximate, ctx, declined, dirty, wires}: Prover,
+    s: Shape,
+    fallible: bool,
+) -> Val {
+    if fallible && p.dirty {
+        p.declined = true;
+        return unknown();
+    }
+    p.approximate = true;
+    fresh_val(inout p, s)
+}
+
+// Whether the expression `id` is an integer literal below `width`: a shift by
+// it cannot abort.
+fn literal_below(in a: Ast, id: u32, width: u64) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in a, e.a);
+    lit.kind == LIT_INT && !lit.neg && lit.hi == 0 && lit.bits < width
+}
+
+fn shift_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    want: Shape,
+    depth: u64,
+) -> Val {
+    let left = evaluate(in a, inout p, inout fr, in entry, e.b, want, depth);
+    if p.declined {
+        return unknown();
+    }
+    let s = if typed(shape_of(left)) {
+        shape_of(left)
+    } else {
+        want
+    };
+    // Such a literal has no effect to step.
+    let within = literal_below(in a, e.c, s.width);
+    if !within {
+        let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
+    }
+    if p.declined || !typed(s) {
+        return unknown();
+    }
+    opaque_value(inout p, s, !within)
 }
 
 // `a && b` evaluates `b` only where `a` holds, so the facts `b` brings
@@ -3400,12 +3503,16 @@ fn assign_value(
         if !typed(s) {
             return unknown();
         }
-        value = fit(inout p, value, s);
-        let op = match compound_of(in a, e.a) {
-            Option::Some(v) => v,
-            Option::None => return unknown(),
-        };
-        value = apply(inout p, op, current, value, fr.reach, none());
+        if named(in a, e.a, in SHIFT_LEFT_ASSIGN) || named(in a, e.a, in SHIFT_RIGHT_ASSIGN) {
+            value = opaque_value(inout p, s, !literal_below(in a, e.c, s.width));
+        } else {
+            value = fit(inout p, value, s);
+            let op = match compound_of(in a, e.a) {
+                Option::Some(v) => v,
+                Option::None => return unknown(),
+            };
+            value = apply(inout p, op, current, value, fr.reach, none());
+        }
         if !same_shape(shape_of(value), s) {
             return unknown();
         }
@@ -5107,7 +5214,8 @@ fn dropped_exchange(in a: Ast, stmt: StmtNode) -> bool {
 
 // What a `let` without a value holds in place of an initializer.
 fn destination_marker(in a: Ast, e: ExprNode) -> bool {
-    named(in a, e.a, in OUT_STORAGE)
+    // Only these kinds keep a symbol in `a`; a call's `a` is its callee.
+    (e.kind == EX_UNARY || e.kind == EX_NAME) && named(in a, e.a, in OUT_STORAGE)
 }
 
 fn block_value(
@@ -5608,6 +5716,136 @@ fn inference_round(
     !p.declined
 }
 
+// `locals` with each scalar replaced by an unconstrained value of its shape.
+fn with_fresh_scalars(
+    inout p.{ctx, wires}: Prover,
+    in locals: ChunkSeq[Local],
+) -> ChunkSeq[Local] {
+    let mut fresh = ChunkSeq::new[Local]();
+    for l in locals.as_slice() {
+        let v = fresh_val(inout p, shape_of(l.val));
+        if v.kind == V_UNKNOWN {
+            fresh.push(l);
+        } else {
+            fresh.push(Local { name: l.name, val: v });
+        }
+    }
+    fresh
+}
+
+// The smallest `n` up to `LOOP_UNROLL_MAX` for which every path that reaches
+// `for i in lo..hi` has an empty range or `hi - lo <= n`.
+fn trip_bound(inout p: Prover, lo: Val, hi: Val, s: Shape, reach: u64) -> Option[u64] {
+    let low = term_of(in p, lo)?;
+    let high = term_of(in p, hi)?;
+    let empty = binary(inout p.ctx, Op::TermLe, in high, in low)?;
+    let empty_wire = holds(inout p.ctx, in empty)?;
+    let diff = binary(inout p.ctx, Op::TermSub, in high, in low)?;
+    // Counts down from the largest, so a loop with no small bound costs one
+    // query.
+    let mut best: Option[u64] = Option::None;
+    for k in 0..(LOOP_UNROLL_MAX +% 1) {
+        let n = LOOP_UNROLL_MAX -% k;
+        let limit = constant(in p.ctx, s.kind, s.width, n)?;
+        let within = binary(inout p.ctx, Op::TermLe, in diff, in limit)?;
+        let within_wire = holds(inout p.ctx, in within)?;
+        let claim = lit_or(inout p.ctx, empty_wire, within_wire)?;
+        let goal = from_literal(in p.ctx, claim, truth(in p.ctx));
+        let verdict = prove_under_within(
+            inout p.ctx,
+            reach,
+            in goal,
+            MAX_QUERY_GATES,
+            DEFAULT_PROOF_BUDGET,
+        );
+        if verdict != PROVED {
+            break;
+        }
+        best = Option::Some(n);
+    }
+    best
+}
+
+// `for i in lo..hi` with at most `n` iterations: each is the body under the
+// guard `index < hi`, merged like the arm of an `if` with no `else`.
+fn unrolled_for(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    pat: u32,
+    body: u32,
+    lo: Val,
+    hi: Val,
+    s: Shape,
+    n: u64,
+    depth: u64,
+) -> Val {
+    let one = match constant(in p.ctx, s.kind, s.width, 1) {
+        Option::Some(t) => intern(inout p, in t),
+        Option::None => return unknown(),
+    };
+    let mut index = lo;
+    for _ in 0..n {
+        let below = apply(inout p, Op::TermLt, index, hi, fr.reach, none());
+        let guard = match term_of(in p, below) {
+            Option::Some(t) => t.bits.try_get(0).unwrap_or(p.ctx.falsity),
+            Option::None => return unknown(),
+        };
+        let outer = fr.reach;
+        let saved = fr.locals.len();
+        let before_locals = copy_locals(in fr.locals.as_slice());
+        fr.reach = match lit_and(inout p.ctx, outer, guard) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        disown(inout p, pat);
+        fr.locals.push(Local { name: pat, val: index });
+        let _ = evaluate(in a, inout p, inout fr, in entry, body, unknown_shape(), depth);
+        fr.locals.truncate(saved);
+        let reach_body = fr.reach;
+        let ran_locals = copy_locals(in fr.locals.as_slice());
+        restore(inout fr.locals, in before_locals.as_slice());
+        let skipped_reach = match lit_and(inout p.ctx, outer, opposite(guard)) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if p.declined || p.failure.is_some() {
+            return unknown();
+        }
+        fr.reach = match lit_or(inout p.ctx, reach_body, skipped_reach) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if fr.locals.len() != ran_locals.len() {
+            return unknown();
+        }
+        for i in 0..ran_locals.len() {
+            let ran = ran_locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+            let skipped = fr.locals.try_get(i).unwrap_or(ran);
+            if !same_val(ran.val, skipped.val) {
+                let merged = merge_val(inout p, guard, ran.val, skipped.val);
+                if merged.kind == V_UNKNOWN {
+                    return unknown();
+                }
+                let _ = fr.locals.try_set(i, Local { name: ran.name, val: merged });
+            }
+        }
+        // An exhausted range stays exhausted: the index only moves on the
+        // paths that ran this iteration, so a skipped step cannot wrap it
+        // back below the bound.
+        let next = apply(inout p, Op::TermAdd, index, one, reach_body, none());
+        if next.kind == V_UNKNOWN {
+            return unknown();
+        }
+        index = merge_val(inout p, guard, next, index);
+        if index.kind == V_UNKNOWN {
+            return unknown();
+        }
+    }
+    unit()
+}
+
 // `for i in lo..hi { body }`. The body may write locals of the enclosing
 // function. Its invariant comes from a finite qualifier set filtered by
 // Houdini rounds (@vesper/sundance::refine): every candidate that holds at
@@ -5646,6 +5884,27 @@ fn for_value(
     if !same_shape(shape_of(lo), s) || !same_shape(shape_of(hi), s) {
         return unknown();
     }
+    // A loop with a small provable trip count is executed, not summarised.
+    if p.unrolled < LOOP_UNROLL_TOTAL {
+        if let Option::Some(n) = trip_bound(inout p, lo, hi, s, fr.reach) {
+            if (p.unrolled +% n) <= LOOP_UNROLL_TOTAL {
+                p.unrolled = p.unrolled +% n;
+                return unrolled_for(
+                    in a,
+                    inout p,
+                    inout fr,
+                    in entry,
+                    pat.a,
+                    e.c,
+                    lo,
+                    hi,
+                    s,
+                    n,
+                    depth,
+                );
+            }
+        }
+    }
     let outer = fr.reach;
     let saved = fr.locals.len();
     let before = copy_locals(in fr.locals);
@@ -5661,6 +5920,10 @@ fn for_value(
         p.quiet = was_quiet;
         return unknown();
     }
+    // Every scalar local starts from a value of its own, so that a copy
+    // between locals that hold the same value still shows as a write.
+    let starts = with_fresh_scalars(inout p, in before);
+    restore(inout fr.locals, in starts);
     disown(inout p, pat.a);
     fr.locals.push(Local { name: pat.a, val: probe_k });
     let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
@@ -5671,7 +5934,8 @@ fn for_value(
     for i in 0..saved {
         let now = fr.locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
         let was = before.try_get(i).unwrap_or(now);
-        if !same_val(now.val, was.val) {
+        let start = starts.try_get(i).unwrap_or(now);
+        if !same_val(now.val, start.val) {
             slots.push(i);
             names.push(was.name);
             entry_vals.push(was.val);
@@ -7535,6 +7799,79 @@ fn widening_shape(in a: Ast, callee: u32) -> Shape {
     unknown_shape()
 }
 
+// The integer type a `wrapping_*` conversion returns, or no type.
+fn wrapping_shape(in a: Ast, callee: u32) -> Shape {
+    if named(in a, callee, in WRAPPING_U8) {
+        return integer(KIND_UNSIGNED, BYTE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_U16) {
+        return integer(KIND_UNSIGNED, HALF_BITS);
+    }
+    if named(in a, callee, in WRAPPING_U32) {
+        return integer(KIND_UNSIGNED, SINGLE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_U64) {
+        return integer(KIND_UNSIGNED, DOUBLE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I8) {
+        return integer(KIND_SIGNED, BYTE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I16) {
+        return integer(KIND_SIGNED, HALF_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I32) {
+        return integer(KIND_SIGNED, SINGLE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I64) {
+        return integer(KIND_SIGNED, DOUBLE_BITS);
+    }
+    unknown_shape()
+}
+
+// The one argument as a `target`, keeping its low bits.
+fn wrapping_cast(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    target: Shape,
+    depth: u64,
+) -> Val {
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, unknown_shape(), depth);
+    if p.declined || (value.kind != KIND_UNSIGNED && value.kind != KIND_SIGNED) {
+        return unknown();
+    }
+    resized(inout p, value, target)
+}
+
+// The bits of the integer `value` as a `target`: its low bits, and past its
+// width its top bit when signed, zeros when not.
+fn resized(inout p: Prover, value: Val, target: Shape) -> Val {
+    let from = match term_of(in p, value) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let fill = if value.kind == KIND_SIGNED {
+        match from.bits.try_get(from.bits.len() -% 1) {
+            Option::Some(sign) => sign,
+            Option::None => return unknown(),
+        }
+    } else {
+        p.ctx.falsity
+    };
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..target.width {
+        bits.push(from.bits.try_get(i).unwrap_or(fill));
+    }
+    let cast = term(target.kind, sink bits, from.defined);
+    intern(inout p, in cast)
+}
+
 // The one argument extended to `target`: a signed value by its top bit, an
 // unsigned one by zeros. A conversion that could change the value declines.
 fn widening_call(
@@ -7558,25 +7895,7 @@ fn widening_call(
     {
         return unknown();
     }
-    let narrow = match term_of(in p, value) {
-        Option::Some(v) => v,
-        Option::None => return unknown(),
-    };
-    let mut bits = ChunkSeq::new[u64]();
-    bits.extend(in narrow.bits.as_slice());
-    let fill = if value.kind == KIND_SIGNED {
-        match narrow.bits.try_get(narrow.bits.len() -% 1) {
-            Option::Some(top) => top,
-            Option::None => return unknown(),
-        }
-    } else {
-        p.ctx.falsity
-    };
-    for i in value.width..target.width {
-        bits.push(fill);
-    }
-    let wide = term(target.kind, sink bits, narrow.defined);
-    intern(inout p, in wide)
+    resized(inout p, value, target)
 }
 
 fn builtin_call(
@@ -7598,6 +7917,10 @@ fn builtin_call(
     let target = widening_shape(in a, callee.a);
     if typed(target) && list_len(in a, e.c) == 1 {
         return widening_call(in a, inout p, inout fr, in entry, e, target, depth);
+    }
+    let cast = wrapping_shape(in a, callee.a);
+    if typed(cast) && list_len(in a, e.c) == 1 {
+        return wrapping_cast(in a, inout p, inout fr, in entry, e, cast, depth);
     }
     let op = match op_of(in a, callee.a) {
         Option::Some(v) => v,
@@ -8066,6 +8389,7 @@ fn verify_function(
         declined: false,
         quiet: false,
         approximate: false,
+        unrolled: 0,
         dirty: false,
         failure: Option::None,
         result: result_shape,

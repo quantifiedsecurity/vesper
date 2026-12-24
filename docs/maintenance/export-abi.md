@@ -31,8 +31,8 @@ Values cross the boundary as eight-byte words:
 - An enum is a tag word (the variant index) followed by the variant's fields.
 - A `ChunkSeq[T]` and a `Box[T]` are one word, a pointer. The sequence header
   it points to is `{len, cap, data}`; `data` holds `len` elements packed at
-  their stride (1 byte for `u8` and `bool`, 4 for `u32`, otherwise
-  the element's words).
+  their stride (1 byte for `u8`, `i8` and `bool`, 2 for `u16` and
+  `i16`, 4 for `u32`, `i32` and `f32`, otherwise the element's words).
 - A `Slice[T]` is the three-word view `{header, start, len}`.
 - A `String` is the three-word value `{len, cap, data}` of UTF-8 bytes,
   which is also a valid `ChunkSeq[u8]` header. A `Str` view is

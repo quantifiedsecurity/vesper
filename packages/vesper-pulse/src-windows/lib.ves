@@ -4,6 +4,25 @@
 //! raw host pointer. Machine code, continuation entry points, and drop plans
 //! belong to the caller.
 
+use @vesper/ffi::{CStr, OsError, c_str};
+use self::sys::pulse_sys::{
+    AssociateWaitPacket,
+    CancelWaitPacket,
+    CreateWaitPacket,
+    INVALID_HANDLE_VALUE,
+    KEY_POSTED,
+    WAIT_TIMEOUT_ERR,
+    close_handle,
+    create_io_completion_port,
+    free_library,
+    get_queued_completion_status,
+    load_library_ex_a,
+    post_queued_completion_status,
+    resolve_associate_wait_packet,
+    resolve_cancel_wait_packet,
+    resolve_create_wait_packet,
+};
+
 pub copy struct FrameId {
     pub bits: u64,
 }
@@ -369,7 +388,7 @@ pub fn iocp_new() -> Option[IocpPort] eff [Ffi[PulseSys]] {
 }
 
 pub fn iocp_new_checked() -> Result[IocpPort, u32] eff [Ffi[PulseSys]] {
-    let (h, error) = PulseSys::CreateIoCompletionPort(PulseSys::INVALID_HANDLE_VALUE, 0, 0, 1);
+    let (h, error) = size_outcome(create_io_completion_port(INVALID_HANDLE_VALUE, 0, 0, 1));
     if h == 0 {
         return Result::Err(error);
     }
@@ -378,13 +397,18 @@ pub fn iocp_new_checked() -> Result[IocpPort, u32] eff [Ffi[PulseSys]] {
 
 pub fn iocp_associate(in port: IocpPort, file_handle: u64, key: u64) -> (bool, u32)
     eff [Ffi[PulseSys]] {
-    let (h, error) = PulseSys::CreateIoCompletionPort(file_handle, port.port, key, 0);
+    let (h, error) = size_outcome(create_io_completion_port(file_handle, port.port, key, 0));
     if h == 0 { (false, error) } else { (true, 0) }
 }
 
 pub fn iocp_post(in port: IocpPort, bytes: u32, key: u64, overlapped: u64) -> (bool, u32)
     eff [Ffi[PulseSys]] {
-    let (rc, error) = PulseSys::PostQueuedCompletionStatus(port.port, bytes, key, overlapped);
+    let (rc, error) = bool_outcome(post_queued_completion_status(
+        port.port,
+        bytes,
+        key,
+        overlapped,
+    ));
     if rc == 0 { (false, error) } else { (true, 0) }
 }
 
@@ -392,17 +416,17 @@ pub fn iocp_poll_one(in port: IocpPort, timeout_ms: u32) -> IocpPollResult eff [
     let mut bytes: u32 = 0;
     let mut key: u64 = 0;
     let mut overlapped: u64 = 0;
-    let (rc, err) = PulseSys::GetQueuedCompletionStatus(
+    let (rc, err) = bool_outcome(get_queued_completion_status(
         port.port,
         inout bytes,
         inout key,
         inout overlapped,
         timeout_ms,
-    );
+    ));
     if rc != 0 {
         return IocpPollResult { ok: true, fired: true, bytes, key, overlapped, win32_err: 0 };
     }
-    if overlapped == 0 && err == PulseSys::WAIT_TIMEOUT_ERR {
+    if overlapped == 0 && err == WAIT_TIMEOUT_ERR {
         return IocpPollResult {
             ok: true,
             fired: false,
@@ -416,7 +440,7 @@ pub fn iocp_poll_one(in port: IocpPort, timeout_ms: u32) -> IocpPollResult eff [
 }
 
 pub fn iocp_close(in port: IocpPort) -> () eff [Ffi[PulseSys]] {
-    let _ = PulseSys::CloseHandle(port.port);
+    let _ = close_handle(port.port);
 }
 
 const IOCP_NTDLL: Str = "ntdll.dll";
@@ -439,6 +463,14 @@ pub copy enum IocpEventError {
     WaitPacketAssociateFailed(i32),
 }
 
+// A DLL or function name as the C string the loader takes.
+fn system_name(in name: Str) -> Result[CStr, IocpEventError] {
+    match c_str(in name.as_bytes()) {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => Result::Err(IocpEventError::WaitPacketUnavailable),
+    }
+}
+
 fn open_event_watch(
     module: u64,
     in port: IocpPort,
@@ -446,50 +478,29 @@ fn open_event_watch(
     key: u64,
     token: u64,
 ) -> Result[IocpEventWatch, IocpEventError] eff [Ffi[PulseSys]] {
-    let create = match PulseSys::resolve_create_wait_packet(
-        module,
-        in IOCP_CREATE_WAIT_PACKET.as_bytes(),
-    ) {
+    let create_name = system_name(in IOCP_CREATE_WAIT_PACKET)?;
+    let create = match resolve_create_wait_packet(module, in create_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
     };
-    let associate = match PulseSys::resolve_associate_wait_packet(
-        module,
-        in IOCP_ASSOCIATE_WAIT_PACKET.as_bytes(),
-    ) {
+    let associate_name = system_name(in IOCP_ASSOCIATE_WAIT_PACKET)?;
+    let associate = match resolve_associate_wait_packet(module, in associate_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
     };
-    let cancel = match PulseSys::resolve_cancel_wait_packet(
-        module,
-        in IOCP_CANCEL_WAIT_PACKET.as_bytes(),
-    ) {
+    let cancel_name = system_name(in IOCP_CANCEL_WAIT_PACKET)?;
+    let cancel = match resolve_cancel_wait_packet(module, in cancel_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
     };
     let mut packet = 0;
-    let status = PulseSys::CreateWaitPacket(
-        create,
-        inout packet,
-        IOCP_WAIT_PACKET_MAXIMUM_ALLOWED,
-        0,
-    );
+    let status = create.call(inout packet, IOCP_WAIT_PACKET_MAXIMUM_ALLOWED, 0);
     if status < 0 || packet == 0 {
         return Result::Err(IocpEventError::WaitPacketCreateFailed(status));
     }
-    let status = PulseSys::AssociateWaitPacket(
-        associate,
-        packet,
-        port.port,
-        event,
-        key,
-        token,
-        0,
-        0,
-        0,
-    );
+    let status = associate.call(packet, port.port, event, key, token, 0, 0, 0);
     if status < 0 {
-        let _ = PulseSys::CloseHandle(packet);
+        let _ = close_handle(packet);
         return Result::Err(IocpEventError::WaitPacketAssociateFailed(status));
     }
     Result::Ok(IocpEventWatch { packet, module, cancel })
@@ -503,7 +514,8 @@ pub fn iocp_watch_event(
     key: u64,
     token: u64,
 ) -> Result[IocpEventWatch, IocpEventError] eff [Ffi[PulseSys]] {
-    let module = match PulseSys::LoadLibraryExA(in IOCP_NTDLL.as_bytes(), 0, IOCP_SEARCH_SYSTEM32) {
+    let library_name = system_name(in IOCP_NTDLL)?;
+    let module = match load_library_ex_a(in library_name, 0, IOCP_SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
     };
@@ -513,7 +525,7 @@ pub fn iocp_watch_event(
     match open_event_watch(module, in port, event, key, token) {
         Result::Ok(watch) => Result::Ok(watch),
         Result::Err(error) => {
-            let _ = PulseSys::FreeLibrary(module);
+            let _ = free_library(module);
             Result::Err(error)
         },
     }
@@ -527,10 +539,10 @@ pub fn iocp_close_event_watch(sink watch: IocpEventWatch, delivered: bool) -> i3
     let status = if delivered {
         0
     } else {
-        PulseSys::CancelWaitPacket(cancel, packet, IOCP_REMOVE_SIGNALED_PACKET)
+        cancel.call(packet, IOCP_REMOVE_SIGNALED_PACKET)
     };
-    let _ = PulseSys::CloseHandle(packet);
-    let _ = PulseSys::FreeLibrary(module);
+    let _ = close_handle(packet);
+    let _ = free_library(module);
     status
 }
 
@@ -777,19 +789,14 @@ pub fn iocp_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
         return 1;
     }
     let token: u64 = 1311768467463790320;
-    let (posted, _) = iocp_post(in port, 64, PulseSys::KEY_POSTED, token);
+    let (posted, _) = iocp_post(in port, 64, KEY_POSTED, token);
     if !posted {
         iocp_close(in port);
         return 2;
     }
     let p1 = iocp_poll_one(in port, 1000);
     iocp_close(in port);
-    if !p1.ok
-        || !p1.fired
-        || p1.bytes != 64
-        || p1.key != PulseSys::KEY_POSTED
-        || p1.overlapped != token
-    {
+    if !p1.ok || !p1.fired || p1.bytes != 64 || p1.key != KEY_POSTED || p1.overlapped != token {
         return 3;
     }
     100
@@ -1975,5 +1982,23 @@ pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
         workers: wstats,
         trace: replace(inout pool.trace, ChunkSeq::new()),
         abandoned: pool.live,
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn size_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
     }
 }

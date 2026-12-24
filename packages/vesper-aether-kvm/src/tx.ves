@@ -1,13 +1,6 @@
 // Single-vCPU split and packed rings. KVM has stopped this vCPU, so guest RAM
 // stays stable throughout validation, payload copy and used publication.
-use super::packed::{
-    packed_index,
-    packed_advance,
-    packed_publish,
-    packed_interrupt,
-    PACKED_EVENT_BYTES,
-    PACKED_EVENT_ALIGN,
-};
+use self::sys::kvm_host::{bcopy, copy_bytes, store};
 use @vesper/aether-mmio::{
     MMIO_F_EVENT_IDX,
     MMIO_F_INDIRECT_DESC,
@@ -43,6 +36,14 @@ use super::nic::{
     pending,
     receive,
     submit,
+};
+use super::packed::{
+    PACKED_EVENT_ALIGN,
+    PACKED_EVENT_BYTES,
+    packed_advance,
+    packed_index,
+    packed_interrupt,
+    packed_publish,
 };
 use super::socket::{Socket, socket_full, socket_pending, socket_rx, socket_tx};
 
@@ -250,7 +251,7 @@ fn read_chain(
             batch.writes.push(Scatter { gpa, start, end: reply_end });
         } else {
             batch.bytes.resize(at +% size, 0);
-            KvmHost::bcopy(base +% gpa, inout batch.bytes[at..at +% size]);
+            bcopy(base +% gpa, inout batch.bytes[at..at +% size]);
         }
     }
     if reply_end -% reply != writable {
@@ -308,7 +309,7 @@ fn snapshot_table(
     }
     let at = n *% VQ_DESCRIPTOR_BYTES +% available_bytes(n, packed);
     mem.resize(at +% bytes, 0);
-    KvmHost::bcopy(base +% gpa, inout mem[at..at +% bytes]);
+    bcopy(base +% gpa, inout mem[at..at +% bytes]);
     mem.try_write_u64_le(offset, at);
     tables.push(Table { gpa, bytes });
     true
@@ -348,7 +349,7 @@ fn publish(base: u64, q: MmioQueue, packed: bool, index: u64, result: Used) eff 
     let used = base +% q.device;
     let entry = result.id | wrapping_shl_u64(result.written, USED_LENGTH_SHIFT);
     let slot = index & (n -% 1);
-    let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
+    let _ = store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
 }
 
 // Compute the end of one RX frame in the contiguous response buffer.
@@ -493,7 +494,7 @@ fn complete(
                 break;
             }
             let end = if span.end < limit { span.end } else { limit };
-            let _ = KvmHost::copy_bytes(base +% span.gpa, in batch.response[span.start..end]);
+            let _ = copy_bytes(base +% span.gpa, in batch.response[span.start..end]);
         }
         // IN_ORDER writes just the last id/length at the first slot
         // of each batch. A partial reply closes its batch immediately.
@@ -510,7 +511,7 @@ fn complete(
     }
     if !packed {
         let next = (cursor +% count) & VQ_INDEX_MASK;
-        let _ = KvmHost::store(base +% q.device +% RING_INDEX, in next, AVAIL_STRIDE);
+        let _ = store(base +% q.device +% RING_INDEX, in next, AVAIL_STRIDE);
     }
     Option::Some((count, slots))
 }
@@ -553,8 +554,8 @@ pub fn transmit(
     let end = driver +% available_bytes(n, packed);
     let mut mem = ChunkSeq::new[u8]();
     mem.resize(end, 0);
-    KvmHost::bcopy(base +% q.desc, inout mem[0..driver]);
-    KvmHost::bcopy(base +% q.driver, inout mem[driver..end]);
+    bcopy(base +% q.desc, inout mem[0..driver]);
+    bcopy(base +% q.driver, inout mem[driver..end]);
     let flags = mem.try_read_u16_le(driver).unwrap_or(0);
     let regions = contiguous_ram(capacity);
     let mut busy = ChunkSeq::new[u8]();
@@ -695,7 +696,7 @@ pub fn transmit(
     let event_idx = (features & MMIO_F_EVENT_IDX) != 0;
     if packed {
         let zero: u64 = 0;
-        let _ = KvmHost::store(base +% q.device, in zero, PACKED_EVENT_BYTES);
+        let _ = store(base +% q.device, in zero, PACKED_EVENT_BYTES);
         let mode = mem.try_read_u16_le(driver +% EVENT_BYTES).unwrap_or(0);
         let interrupt = packed_interrupt(cursor, slots, n, flags, mode, event_idx);
         return Option::Some((count, packed_advance(cursor, slots, n), interrupt));
@@ -704,7 +705,7 @@ pub fn transmit(
     if event_idx {
         let event = mem.try_read_u16_le(end -% EVENT_BYTES).unwrap_or(0);
         let at = base +% q.device +% used_bytes(n, packed) -% EVENT_BYTES;
-        let _ = KvmHost::store(at, in next, EVENT_BYTES);
+        let _ = store(at, in next, EVENT_BYTES);
         return Option::Some((count, next, need_event(widen_u64(event), next, count)));
     }
     Option::Some((count, next, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))

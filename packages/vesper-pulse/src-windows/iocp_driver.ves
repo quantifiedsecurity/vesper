@@ -23,6 +23,7 @@
 // can be bound to one port for life: a value some driver of this process bound
 // before is rebound with `FileReplaceCompletionInformation`, and a handle that
 // another port owns and no driver bound is refused.
+use @vesper/ffi::{OsError, c_str};
 use self::{Operation, RequestId};
 use self::iocp_packet::{KEY_KERNEL, iocp_packet_matches, iocp_posted_key};
 use self::iocp_policy::{
@@ -95,6 +96,53 @@ use self::iocp_registry::{
     users_remove,
     write_half,
     write_word,
+};
+use self::sys::pulse_sys::{
+    CreateNtFile,
+    INVALID_HANDLE_VALUE,
+    QueryInformationFile,
+    SetInformationFile,
+    SocketControl,
+    SocketMode,
+    SocketOption,
+    SocketTransfer,
+    StatusToDosError,
+    WsaLastError,
+    acquire_srw_lock_exclusive,
+    c_read_file,
+    cancel_io_ex,
+    cancel_synchronous_io,
+    close_handle,
+    create_event_a,
+    create_file_a,
+    create_io_completion_port,
+    create_named_pipe_a,
+    create_thread,
+    device_io_control,
+    free_library,
+    get_bytes,
+    get_current_process_id,
+    get_file_type,
+    get_named_pipe_info,
+    get_overlapped_result,
+    get_queued_completion_status_ex,
+    load_library_ex_a,
+    post_queued_completion_status,
+    put_bytes,
+    release_srw_lock_exclusive,
+    resolve_create_nt_file,
+    resolve_getsockopt,
+    resolve_ioctlsocket,
+    resolve_query_information_file,
+    resolve_set_information_file,
+    resolve_socket_transfer,
+    resolve_status_to_dos_error,
+    resolve_wsa_get_last_error,
+    resolve_wsa_ioctl,
+    set_event,
+    set_file_completion_notification_modes,
+    wait_for_single_object,
+    write_file,
 };
 
 // Failure codes: a Win32 error, or one of these, which stand for the failures
@@ -311,7 +359,7 @@ copy struct Winsock {
     mode: SocketMode,
     recv: SocketTransfer,
     send: SocketTransfer,
-    last: SocketError,
+    last: WsaLastError,
 }
 
 copy struct Socket {
@@ -425,32 +473,28 @@ fn remove_request(inout d.{requests}: IocpDriver, i: u64) {
 }
 
 fn load_nt() -> Option[NtApi] eff [Ffi[PulseSys]] {
-    let module = match PulseSys::LoadLibraryExA(in NTDLL.as_bytes(), 0, SEARCH_SYSTEM32) {
+    let library_name = c_str(in NTDLL.as_bytes())?;
+    let module = match load_library_ex_a(in library_name, 0, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         _ => return Option::None,
     };
-    let query = match PulseSys::resolve_query_information_file(
-        module,
-        in "NtQueryInformationFile".as_bytes(),
-    ) {
+    let query_name = c_str(in "NtQueryInformationFile".as_bytes())?;
+    let query = match resolve_query_information_file(module, in query_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let set = match PulseSys::resolve_set_information_file(
-        module,
-        in "NtSetInformationFile".as_bytes(),
-    ) {
+    let set_name = c_str(in "NtSetInformationFile".as_bytes())?;
+    let set = match resolve_set_information_file(module, in set_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let create = match PulseSys::resolve_create_nt_file(module, in "NtCreateFile".as_bytes()) {
+    let create_name = c_str(in "NtCreateFile".as_bytes())?;
+    let create = match resolve_create_nt_file(module, in create_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let dos = match PulseSys::resolve_status_to_dos_error(
-        module,
-        in "RtlNtStatusToDosError".as_bytes(),
-    ) {
+    let dos_name = c_str(in "RtlNtStatusToDosError".as_bytes())?;
+    let dos = match resolve_status_to_dos_error(module, in dos_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
@@ -458,34 +502,41 @@ fn load_nt() -> Option[NtApi] eff [Ffi[PulseSys]] {
 }
 
 fn load_winsock() -> Option[Winsock] eff [Ffi[PulseSys]] {
-    let module = match PulseSys::LoadLibraryExA(in WINSOCK.as_bytes(), 0, SEARCH_SYSTEM32) {
+    let library_name = c_str(in WINSOCK.as_bytes())?;
+    let module = match load_library_ex_a(in library_name, 0, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         _ => return Option::None,
     };
     if module == 0 {
         return Option::None;
     }
-    let option = match PulseSys::resolve_getsockopt(module, in "getsockopt".as_bytes()) {
+    let option_name = c_str(in "getsockopt".as_bytes())?;
+    let option = match resolve_getsockopt(module, in option_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let control = match PulseSys::resolve_wsa_ioctl(module, in "WSAIoctl".as_bytes()) {
+    let control_name = c_str(in "WSAIoctl".as_bytes())?;
+    let control = match resolve_wsa_ioctl(module, in control_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let mode = match PulseSys::resolve_ioctlsocket(module, in "ioctlsocket".as_bytes()) {
+    let mode_name = c_str(in "ioctlsocket".as_bytes())?;
+    let mode = match resolve_ioctlsocket(module, in mode_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let recv = match PulseSys::resolve_socket_transfer(module, in "recv".as_bytes()) {
+    let recv_name = c_str(in "recv".as_bytes())?;
+    let recv = match resolve_socket_transfer(module, in recv_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let send = match PulseSys::resolve_socket_transfer(module, in "send".as_bytes()) {
+    let send_name = c_str(in "send".as_bytes())?;
+    let send = match resolve_socket_transfer(module, in send_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
-    let last = match PulseSys::resolve_wsa_get_last_error(module, in "WSAGetLastError".as_bytes()) {
+    let last_name = c_str(in "WSAGetLastError".as_bytes())?;
+    let last = match resolve_wsa_get_last_error(module, in last_name) {
         Result::Ok(Option::Some(method)) => method,
         _ => return Option::None,
     };
@@ -496,7 +547,7 @@ fn status_code(nt: NtApi, status: i32) -> u32 eff [Ffi[PulseSys]] {
     if status == STATUS_CANCELLED {
         return io_error_cancelled();
     }
-    PulseSys::StatusToDosError(nt.dos, status)
+    nt.dos.call(status)
 }
 
 // A driver of at most `entries` requests, or `Err` with the error.
@@ -508,21 +559,21 @@ pub fn iocp_driver_new(entries: u32) -> Result[IocpDriver, u32] eff [Ffi[PulseSy
         Option::Some(nt) => nt,
         Option::None => return Result::Err(io_error_missing_system()),
     };
-    let (port, error) = PulseSys::CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 1);
+    let (port, error) = size_outcome(create_io_completion_port(INVALID_HANDLE, 0, 0, 1));
     if port == 0 {
         return Result::Err(error);
     }
     let registry = match registry_open() {
         Result::Ok(registry) => registry,
         Result::Err(e) => {
-            let _ = PulseSys::CloseHandle(port);
+            let _ = close_handle(port);
             return Result::Err(e);
         },
     };
     let events = block_alloc(widen_u64(BATCH) *% ENTRY_BYTES);
     if events == 0 {
         registry_close(registry);
-        let _ = PulseSys::CloseHandle(port);
+        let _ = close_handle(port);
         return Result::Err(io_error_missing_system());
     }
     Result::Ok(IocpDriver {
@@ -605,9 +656,9 @@ fn sync_transfer(file: u64, read: bool, data: u64, len: u64, offset: u64) -> Out
     let size = wrapping_u32(if len > DWORD_MAX { DWORD_MAX } else { len });
     let count = block +% OVERLAPPED_BYTES;
     let (rc, error) = if read {
-        PulseSys::ReadFile(file, data, size, count, block)
+        bool_outcome(c_read_file(file, data, size, count, block))
     } else {
-        PulseSys::WriteFile(file, data, size, count, block)
+        bool_outcome(write_file(file, data, size, count, block))
     };
     let bytes = read_half(count);
     block_free(block);
@@ -623,7 +674,7 @@ fn finished_outcome(read: bool, ok: bool, bytes: u32, error: u32) -> Outcome {
 
 fn overlapped_result(file: u64, read: bool, block: u64) -> Outcome eff [Ffi[PulseSys]] {
     let mut bytes: u32 = 0;
-    let (rc, error) = PulseSys::GetOverlappedResult(file, block, inout bytes, 0);
+    let (rc, error) = bool_outcome(get_overlapped_result(file, block, inout bytes, 0));
     finished_outcome(read, rc != 0, bytes, error)
 }
 
@@ -635,9 +686,9 @@ fn start_overlapped(r: IocpRequest) -> Option[Outcome] eff [Ffi[PulseSys]] {
     let size = wrapping_u32(r.len);
     let read = reading(r.op);
     let (rc, error) = if read {
-        PulseSys::ReadFile(r.file, data, size, 0, r.block)
+        bool_outcome(c_read_file(r.file, data, size, 0, r.block))
     } else {
-        PulseSys::WriteFile(r.file, data, size, 0, r.block)
+        bool_outcome(write_file(r.file, data, size, 0, r.block))
     };
     let ok = rc != 0;
     let code = if ok { 0 } else { error };
@@ -655,10 +706,10 @@ fn start_overlapped(r: IocpRequest) -> Option[Outcome] eff [Ffi[PulseSys]] {
 fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] {
     // Sockets report `FILE_TYPE_PIPE` but are not named pipes. Checking this
     // first keeps Winsock calls off files and pipes.
-    if PulseSys::GetFileType(file) != FILE_TYPE_PIPE {
+    if get_file_type(file) != FILE_TYPE_PIPE {
         return Option::None;
     }
-    if PulseSys::GetNamedPipeInfo(file, 0, 0, 0, 0) != 0 {
+    if get_named_pipe_info(file, 0, 0, 0, 0) != 0 {
         return Option::None;
     }
     let winsock = match d.winsock {
@@ -670,21 +721,13 @@ fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] 
         return Option::None;
     }
     write_half(block +% SOCKET_OPTION_SIZE, SO_TYPE_BYTES);
-    let kind = PulseSys::SocketOption(
-        winsock.option,
-        file,
-        SOL_SOCKET,
-        SO_TYPE,
-        block,
-        block +% SOCKET_OPTION_SIZE,
-    );
+    let kind = winsock.option.call(file, SOL_SOCKET, SO_TYPE, block, block +% SOCKET_OPTION_SIZE);
     if kind == SOCKET_ERROR {
         block_free(block);
         return Option::None;
     }
     write_word(block, 0);
-    let rc = PulseSys::SocketControl(
-        winsock.control,
+    let rc = winsock.control.call(
         file,
         SIO_BASE_HANDLE,
         0,
@@ -704,7 +747,7 @@ fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] 
 }
 
 fn winsock_error(winsock: Winsock) -> u32 eff [Ffi[PulseSys]] {
-    let error = PulseSys::SocketError(winsock.last);
+    let error = winsock.last.call();
     wrapping_u32(widen_i64(error))
 }
 
@@ -715,7 +758,7 @@ fn set_mode(winsock: Winsock, socket: u64, nonblocking: bool) -> u32 eff [Ffi[Pu
         return io_error_missing_system();
     }
     write_half(block, if nonblocking { 1 } else { 0 });
-    let rc = PulseSys::SocketMode(winsock.mode, socket, FIONBIO, block);
+    let rc = winsock.mode.call(socket, FIONBIO, block);
     let error = if rc == SOCKET_ERROR {
         winsock_error(winsock)
     } else {
@@ -729,7 +772,7 @@ fn transfer_once(winsock: Winsock, socket: u64, read: bool, data: u64, len: u64)
     eff [Ffi[PulseSys]] {
     let size = wrapping_i32(wrapping_i64(if len > INT_MAX { INT_MAX } else { len }));
     let method = if read { winsock.recv } else { winsock.send };
-    let n = PulseSys::SocketTransfer(method, socket, data, size, 0);
+    let n = method.call(socket, data, size, 0);
     if n == SOCKET_ERROR {
         return failed(winsock_error(winsock));
     }
@@ -806,14 +849,8 @@ fn synchronous(in d: IocpDriver, file: u64) -> Result[bool, u32] eff [Ffi[PulseS
     if block == 0 {
         return Result::Err(io_error_missing_system());
     }
-    let status = PulseSys::QueryInformationFile(
-        d.nt.query,
-        file,
-        block,
-        block +% FILE_INFO,
-        MODE_INFO_BYTES,
-        FILE_MODE_INFORMATION,
-    );
+    let status = d.nt.query
+        .call(file, block, block +% FILE_INFO, MODE_INFO_BYTES, FILE_MODE_INFORMATION);
     let mode = read_half(block +% FILE_INFO);
     block_free(block);
     if status < 0 {
@@ -830,8 +867,7 @@ fn replace_completion(nt: NtApi, file: u64, port: u64) -> i32 eff [Ffi[PulseSys]
     }
     write_word(block +% INFO_PORT, port);
     write_word(block +% INFO_KEY, KEY_KERNEL);
-    let status = PulseSys::SetInformationFile(
-        nt.set,
+    let status = nt.set.call(
         file,
         block,
         block +% FILE_INFO,
@@ -853,10 +889,10 @@ fn pipe_pair(registry: Registry, writer_flags: u32) -> Result[IocpPipe, u32] eff
     let number = pipe_number(registry);
     registry_unlock(registry);
     let mut numbers = ChunkSeq::new[u64]();
-    numbers.push(widen_u64(PulseSys::GetCurrentProcessId()));
+    numbers.push(widen_u64(get_current_process_id()));
     numbers.push(number);
     let name = name_block(in PIPE_NAME.as_bytes(), in numbers.as_slice());
-    let (reader, error) = PulseSys::CreateNamedPipeA(
+    let (reader, error) = handle_outcome(create_named_pipe_a(
         name,
         PIPE_ACCESS_INBOUND_OVERLAPPED_FIRST,
         PIPE_BYTE_REJECT_REMOTE,
@@ -865,14 +901,14 @@ fn pipe_pair(registry: Registry, writer_flags: u32) -> Result[IocpPipe, u32] eff
         PIPE_BUFFER,
         0,
         0,
-    );
+    ));
     if reader == INVALID_HANDLE {
         block_free(name);
         return Result::Err(error);
     }
     // The client connected by opening, so the server end needs no
     // `ConnectNamedPipe`.
-    let (writer, open_error) = PulseSys::CreateFileA(
+    let (writer, open_error) = handle_outcome(create_file_a(
         name,
         GENERIC_WRITE,
         0,
@@ -880,10 +916,10 @@ fn pipe_pair(registry: Registry, writer_flags: u32) -> Result[IocpPipe, u32] eff
         OPEN_EXISTING,
         writer_flags,
         0,
-    );
+    ));
     block_free(name);
     if writer == INVALID_HANDLE {
-        let _ = PulseSys::CloseHandle(reader);
+        let _ = close_handle(reader);
         return Result::Err(open_error);
     }
     Result::Ok(IocpPipe { reader, writer })
@@ -918,13 +954,13 @@ pub fn iocp_pipe_write(writer: u64, byte: u8) -> u32 eff [Ffi[PulseSys]] {
         return io_error_missing_system();
     }
     write_half(block, widen_u32(byte));
-    let (rc, error) = PulseSys::WriteFile(writer, block, 1, block +% WAKE_WRITTEN, 0);
+    let (rc, error) = bool_outcome(write_file(writer, block, 1, block +% WAKE_WRITTEN, 0));
     block_free(block);
     if rc == 0 { error } else { 0 }
 }
 
 pub fn iocp_close_handle(file: u64) eff [Ffi[PulseSys]] {
-    let _ = PulseSys::CloseHandle(file);
+    let _ = close_handle(file);
 }
 
 // Whether this OS can rebind a handle to another completion port
@@ -941,22 +977,22 @@ fn rebinds(registry: Registry, nt: NtApi) -> bool eff [Ffi[PulseSys]] {
         Result::Ok(pipe) => pipe,
         Result::Err(_) => return false,
     };
-    let (first, _) = PulseSys::CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 1);
-    let (second, _) = PulseSys::CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 1);
+    let (first, _) = size_outcome(create_io_completion_port(INVALID_HANDLE, 0, 0, 1));
+    let (second, _) = size_outcome(create_io_completion_port(INVALID_HANDLE, 0, 0, 1));
     let mut moves = false;
     if first != 0 && second != 0 {
-        let (bound, _) = PulseSys::CreateIoCompletionPort(pipe.reader, first, KEY_KERNEL, 0);
+        let (bound, _) = size_outcome(create_io_completion_port(pipe.reader, first, KEY_KERNEL, 0));
         if bound != 0 {
             moves = replace_completion(nt, pipe.reader, second) >= 0;
         }
     }
-    let _ = PulseSys::CloseHandle(pipe.reader);
-    let _ = PulseSys::CloseHandle(pipe.writer);
+    let _ = close_handle(pipe.reader);
+    let _ = close_handle(pipe.writer);
     if first != 0 {
-        let _ = PulseSys::CloseHandle(first);
+        let _ = close_handle(first);
     }
     if second != 0 {
-        let _ = PulseSys::CloseHandle(second);
+        let _ = close_handle(second);
     }
     rebind_record(registry, if moves { 1 } else { 2 });
     moves
@@ -991,7 +1027,7 @@ fn bind_locked(inout d: IocpDriver, file: u64) -> u32 eff [Ffi[PulseSys]] {
         binding_hold(d.registry, file);
         return 0;
     }
-    let (created, error) = PulseSys::CreateIoCompletionPort(file, d.port, KEY_KERNEL, 0);
+    let (created, error) = size_outcome(create_io_completion_port(file, d.port, KEY_KERNEL, 0));
     let ok = created != 0;
     let step = iocp_binding_step(
         known.known,
@@ -1036,7 +1072,10 @@ fn associate(inout d: IocpDriver, file: u64) -> u32 eff [Ffi[PulseSys]] {
     if error != 0 {
         return error;
     }
-    let (rc, mode_error) = PulseSys::SetFileCompletionNotificationModes(file, SKIP_PORT_AND_EVENT);
+    let (rc, mode_error) = bool_outcome(set_file_completion_notification_modes(
+        file,
+        SKIP_PORT_AND_EVENT,
+    ));
     if rc == 0 {
         release_binding(in d, file);
         return mode_error;
@@ -1056,14 +1095,13 @@ fn open_afd(nt: NtApi) -> Result[u64, u32] eff [Ffi[PulseSys]] {
     if block == 0 {
         return Result::Err(io_error_missing_system());
     }
-    PulseSys::put_bytes(block +% AFD_NAME_AT, in wide.as_slice());
+    put_bytes(block +% AFD_NAME_AT, in wide.as_slice());
     let length = wrapping_u32(wide.len());
     write_half(block, length | wrapping_shl_u32(length, NAME_MAXIMUM_SHIFT));
     write_word(block +% NAME_BUFFER, block +% AFD_NAME_AT);
     write_half(block +% ATTRIBUTES, OBJECT_ATTRIBUTES_BYTES);
     write_word(block +% ATTRIBUTES_NAME, block);
-    let status = PulseSys::CreateNtFile(
-        nt.create,
+    let status = nt.create.call(
         block +% AFD_HANDLE,
         SYNCHRONIZE,
         block +% ATTRIBUTES,
@@ -1093,16 +1131,16 @@ fn afd_handle(inout d: IocpDriver) -> Result[u64, u32] eff [Ffi[PulseSys]] {
         Result::Ok(afd) => afd,
         Result::Err(e) => return Result::Err(e),
     };
-    let (port, error) = PulseSys::CreateIoCompletionPort(afd, d.port, KEY_KERNEL, 0);
+    let (port, error) = size_outcome(create_io_completion_port(afd, d.port, KEY_KERNEL, 0));
     if port == 0 {
-        let _ = PulseSys::CloseHandle(afd);
+        let _ = close_handle(afd);
         return Result::Err(error);
     }
     // Keep packets on success (a poll can finish at once); skip only the
     // handle's event.
-    let (rc, mode_error) = PulseSys::SetFileCompletionNotificationModes(afd, SKIP_EVENT);
+    let (rc, mode_error) = bool_outcome(set_file_completion_notification_modes(afd, SKIP_EVENT));
     if rc == 0 {
-        let _ = PulseSys::CloseHandle(afd);
+        let _ = close_handle(afd);
         return Result::Err(mode_error);
     }
     d.afd = afd;
@@ -1122,7 +1160,7 @@ fn arm(afd: u64, block: u64, base: u64, read: bool) -> u32 eff [Ffi[PulseSys]] {
     write_half(block +% POLL_EVENTS, wrapping_u32(iocp_afd_interest(read)));
     write_half(block +% POLL_STATUS, 0);
     let info = block +% POLL_TIMEOUT;
-    let (rc, error) = PulseSys::DeviceIoControl(
+    let (rc, error) = bool_outcome(device_io_control(
         afd,
         IOCTL_AFD_POLL,
         info,
@@ -1131,7 +1169,7 @@ fn arm(afd: u64, block: u64, base: u64, read: bool) -> u32 eff [Ffi[PulseSys]] {
         POLL_BYTES,
         0,
         block,
-    );
+    ));
     // A poll that finished at once still queues its packet: the AFD handle
     // does not skip the port on success.
     if rc != 0 || error == ERROR_IO_PENDING {
@@ -1168,17 +1206,17 @@ fn start_socket(
 // Run one job per wake-up until told to quit.
 fn offload_entry(job: u64) -> u32 eff [Ffi[PulseSys]] {
     loop {
-        let _ = PulseSys::WaitForSingleObject(read_word(job +% JOB_EVENT), INFINITE);
+        let _ = wait_for_single_object(read_word(job +% JOB_EVENT), INFINITE);
         if read_word(job +% JOB_QUIT) != 0 {
             break;
         }
-        PulseSys::AcquireSRWLockExclusive(job +% JOB_LOCK);
+        acquire_srw_lock_exclusive(job +% JOB_LOCK);
         let id = read_word(job +% JOB_ID);
         let skip = read_word(job +% JOB_CANCELLED) == id;
         if !skip {
             write_word(job +% JOB_CURRENT, id);
         }
-        PulseSys::ReleaseSRWLockExclusive(job +% JOB_LOCK);
+        release_srw_lock_exclusive(job +% JOB_LOCK);
         let overlapped = read_word(job +% JOB_OVERLAPPED);
         let port = read_word(job +% JOB_PORT);
         let outcome = if skip {
@@ -1192,15 +1230,15 @@ fn offload_entry(job: u64) -> u32 eff [Ffi[PulseSys]] {
                 read_word(job +% JOB_OFFSET),
             )
         };
-        PulseSys::AcquireSRWLockExclusive(job +% JOB_LOCK);
+        acquire_srw_lock_exclusive(job +% JOB_LOCK);
         write_word(job +% JOB_CURRENT, 0);
         write_word(job +% JOB_CANCELLED, 0);
-        PulseSys::ReleaseSRWLockExclusive(job +% JOB_LOCK);
+        release_srw_lock_exclusive(job +% JOB_LOCK);
         // The result is written before its packet, so a poll always finds it.
         write_word(job +% JOB_OK, if outcome.ok { 1 } else { 0 });
         write_word(job +% JOB_VALUE, outcome.value);
         let key = read_word(job +% JOB_KEY);
-        let _ = PulseSys::PostQueuedCompletionStatus(port, 0, key, overlapped);
+        let _ = post_queued_completion_status(port, 0, key, overlapped);
     }
     0
 }
@@ -1220,16 +1258,16 @@ fn start_offloader(inout d: IocpDriver) -> Result[Unit, u32] eff [Ffi[PulseSys]]
     if job == 0 {
         return Result::Err(io_error_missing_system());
     }
-    let (event, event_error) = PulseSys::CreateEventA(0, 0, 0, 0);
+    let (event, event_error) = size_outcome(create_event_a(0, 0, 0, 0));
     if event == 0 {
         block_free(job);
         return Result::Err(event_error);
     }
     write_word(job +% JOB_EVENT, event);
     write_word(job +% JOB_PORT, d.port);
-    let (thread, thread_error) = PulseSys::CreateThread(0, 0, offload_entry, job, 0, 0);
+    let (thread, thread_error) = size_outcome(create_thread(0, 0, offload_entry, job, 0, 0));
     if thread == 0 {
-        let _ = PulseSys::CloseHandle(event);
+        let _ = close_handle(event);
         block_free(job);
         return Result::Err(thread_error);
     }
@@ -1258,7 +1296,7 @@ fn offload(inout d: IocpDriver, r: IocpRequest) -> Result[u64, u32] eff [Ffi[Pul
     write_word(o.job +% JOB_OFFSET, r.offset);
     write_word(o.job +% JOB_OVERLAPPED, r.block);
     write_word(o.job +% JOB_KEY, iocp_posted_key(r.id.bits));
-    let _ = PulseSys::SetEvent(read_word(o.job +% JOB_EVENT));
+    let _ = set_event(read_word(o.job +% JOB_EVENT));
     Result::Ok(index)
 }
 
@@ -1274,7 +1312,7 @@ fn let_go(in d: IocpDriver, r: IocpRequest) eff [Ffi[PulseSys]] {
 
 fn post(in d: IocpDriver, id: RequestId, block: u64) -> u32 eff [Ffi[PulseSys]] {
     let key = iocp_posted_key(id.bits);
-    let (rc, error) = PulseSys::PostQueuedCompletionStatus(d.port, 0, key, block);
+    let (rc, error) = bool_outcome(post_queued_completion_status(d.port, 0, key, block));
     if rc == 0 { error } else { 0 }
 }
 
@@ -1330,7 +1368,7 @@ fn prepare_file(inout d: IocpDriver, r: IocpRequest) -> Result[IocpRequest, u32]
         Result::Ok(sync) => sync,
         Result::Err(e) => return Result::Err(e),
     };
-    let disk = sync && PulseSys::GetFileType(r.file) == FILE_TYPE_DISK;
+    let disk = sync && get_file_type(r.file) == FILE_TYPE_DISK;
     let room = sync
         && iocp_can_offload(
             idle_offloader(in d) != d.offloaders.len(),
@@ -1396,7 +1434,7 @@ pub fn iocp_driver_submit(
         return Result::Err(io_error_missing_system());
     }
     if len > 0 {
-        PulseSys::put_bytes(block +% BLOCK_DATA, in buffer);
+        put_bytes(block +% BLOCK_DATA, in buffer);
     }
     let id = RequestId { bits: d.next };
     let mut r = no_request();
@@ -1474,7 +1512,7 @@ fn finish(
     let start = data.len();
     if len > 0 {
         data.resize(start +% len, 0);
-        PulseSys::get_bytes(inout data[start..start +% len], r.block +% BLOCK_DATA, len);
+        get_bytes(inout data[start..start +% len], r.block +% BLOCK_DATA, len);
     }
     block_free(r.block);
     completions.push(IoCompletion {
@@ -1584,16 +1622,16 @@ fn complete(
 
 fn cancel_offloaded(in d: IocpDriver, r: IocpRequest) eff [Ffi[PulseSys]] {
     let o = offloader_at(in d, r.thread);
-    PulseSys::AcquireSRWLockExclusive(o.job +% JOB_LOCK);
+    acquire_srw_lock_exclusive(o.job +% JOB_LOCK);
     let running = read_word(o.job +% JOB_CURRENT) == r.id.bits;
     if iocp_cancel_offload_action(running) == CANCEL_OFFLOAD_SYNC_IO {
         // Cancels the thread's pending synchronous I/O, which is this
         // request's while the job lock is held.
-        let _ = PulseSys::CancelSynchronousIo(o.thread);
+        let _ = cancel_synchronous_io(o.thread);
     } else {
         write_word(o.job +% JOB_CANCELLED, r.id.bits);
     }
-    PulseSys::ReleaseSRWLockExclusive(o.job +% JOB_LOCK);
+    release_srw_lock_exclusive(o.job +% JOB_LOCK);
 }
 
 fn mark_cancelling(inout d.{requests}: IocpDriver, i: u64, on: bool) {
@@ -1642,7 +1680,7 @@ pub fn iocp_driver_cancel(inout d: IocpDriver, id: RequestId) -> Result[bool, u3
         // ready completes cancelled instead of re-arming.
         mark_cancelling(inout d, i, true);
     }
-    let (rc, error) = PulseSys::CancelIoEx(target, r.block);
+    let (rc, error) = bool_outcome(cancel_io_ex(target, r.block));
     let outcome = iocp_cancel_io_ex_result(rc != 0, rc == 0 && error == ERROR_NOT_FOUND);
     if outcome == CANCEL_IO_OK {
         if action == CANCEL_STATE_KERNEL {
@@ -1708,14 +1746,14 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
         let retrying = retry_sync_cancels(in d);
         let timeout = wrapping_u32(iocp_poll_timeout_ms(wait, retrying));
         let mut count: u32 = 0;
-        let (rc, port_error) = PulseSys::GetQueuedCompletionStatusEx(
+        let (rc, port_error) = bool_outcome(get_queued_completion_status_ex(
             d.port,
             d.events,
             BATCH,
             inout count,
             timeout,
             0,
-        );
+        ));
         if rc == 0 {
             if port_error == WAIT_TIMEOUT {
                 if wait {
@@ -1758,10 +1796,10 @@ fn stop_offloaders(in d: IocpDriver) eff [Ffi[PulseSys]] {
         let o = offloader_at(in d, i);
         let event = read_word(o.job +% JOB_EVENT);
         write_word(o.job +% JOB_QUIT, 1);
-        let _ = PulseSys::SetEvent(event);
-        let _ = PulseSys::WaitForSingleObject(o.thread, INFINITE);
-        let _ = PulseSys::CloseHandle(o.thread);
-        let _ = PulseSys::CloseHandle(event);
+        let _ = set_event(event);
+        let _ = wait_for_single_object(o.thread, INFINITE);
+        let _ = close_handle(o.thread);
+        let _ = close_handle(event);
         block_free(o.job);
     }
 }
@@ -1797,16 +1835,43 @@ pub fn iocp_driver_close(sink d: IocpDriver) -> u64 eff [Ffi[PulseSys]] {
         block_free(d.events);
     }
     if d.afd != 0 {
-        let _ = PulseSys::CloseHandle(d.afd);
+        let _ = close_handle(d.afd);
     }
-    let _ = PulseSys::CloseHandle(d.port);
+    let _ = close_handle(d.port);
     registry_close(d.registry);
     match d.winsock {
         Option::Some(winsock) => {
-            let _ = PulseSys::FreeLibrary(winsock.module);
+            let _ = free_library(winsock.module);
         },
         Option::None => {},
     }
-    let _ = PulseSys::FreeLibrary(d.nt.module);
+    let _ = free_library(d.nt.module);
     abandoned
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn handle_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (INVALID_HANDLE_VALUE, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn size_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
 }

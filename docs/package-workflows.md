@@ -28,6 +28,30 @@ Release policy version 1 compares SemVer precedence, so changing build metadata 
 
 The versioned release report contains the comparison, required/actual bump, acceptance and policy issues. An accepted intentional major release may still require downstream migration: breaking witnesses and required reborrow adapters remain in the report. This does not make it source-compatible or publish the package, and it does not establish source identity, provenance or executable ABI compatibility.
 
+## Package archives
+
+```sh
+vesper publish path/to/package --vpkg /tmp/package.vpkg
+vesper publish path/to/package --store /tmp/cas -o /tmp/receipt.json --json
+```
+
+Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. It uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds. The release gates (`--initial`, `--baseline`, audits, proofs, attestations) apply to a source file only, and a directory refuses their options.
+
+The archive is a `ustar` tar stream compressed with zstd. Its entries are regular files in byte order of their paths, with mode `0644` and zero modification time, owner and group, so the same files give the same bytes. `source_id` is `b3v1:source:blob:` followed by the BLAKE3 object hash of those bytes. An archive is at most 4 MiB, and 64 MiB unpacked.
+
+Every regular file under the directory goes in, except:
+
+- files that a `.gitignore` file or the repository's `.git/info/exclude` leaves out, including the `.gitignore` files above the package up to the repository root;
+- `.git`, `.hg`, `.jj`, `.svn`, `.lake`, `.vesper` and `.DS_Store` entries, and `*.vpkg` files;
+- `target` and `buck-out` directories and `bazel-*` links at the package root;
+- directories with a `Loom.toml` of their own, which are separate packages.
+
+The ignore files decide this on their own: git's index and global excludes file are not read, so a file that git tracks in spite of an ignore rule is left out. POSIX character classes such as `[[:digit:]]` in a pattern are refused.
+
+Packing fails on a symbolic link or special file that is not left out, on a path that is not portable (a reserved character or device name, or one too long for a `ustar` header), and on two paths that differ only in ASCII case.
+
+`@vesper/loom-vpkg` also reads archives. `decode` accepts only the canonical form, and `unpack_into` writes it into a directory that does not exist yet, leaving nothing behind on failure. Neither one checks the `source_id`: the caller compares it with the one it expects.
+
 ## Offline resolution
 
 ```sh

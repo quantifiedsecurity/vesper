@@ -5,8 +5,8 @@ The GTK 4 backend for the `vesper-aura` transactional `Backend` contract
 reorders and tears down real GTK 4 widgets from Aura reconciliation plans and
 routes GTK signals back to the host by handler key. The package calls GTK 4,
 GLib, GObject, GIO and libc directly through `.vsys` bindings
-(`gtk-linux.vsys`, `glib-linux.vsys`, `gobject-linux.vsys`, `gio-linux.vsys`,
-`libc-linux.vsys`), with no Rust or C in between.
+(`sys/gtk.vsys`, `sys/glib.vsys`, `sys/gobject.vsys`, `sys/gio.vsys`,
+`sys/libc.vsys`), with no Rust or C in between.
 
 ## Layout
 

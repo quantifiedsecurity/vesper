@@ -2,13 +2,43 @@
 //! runtime calls and its final report showed, then its compensation steps.
 //! The replay runs the same session and compares number by number. A replay
 //! that observes anything else exits nonzero.
+use @vesper/ffi::{OsError, c_str};
+use @vesper/fiber-abi::{
+    EXIT_ABI_VIOLATION,
+    EXIT_CANCELLED,
+    EXIT_COMPLETE,
+    EXIT_FAILED,
+    Fibers,
+    RESUME_CANCELLED,
+    RESUME_ERROR,
+    RESUME_VALUE,
+    WORD_FIBER_ID,
+    entry_data_read,
+    entry_data_write,
+    entry_park,
+    entry_resume_value,
+    entry_set_result,
+    evidence_free,
+    evidence_new,
+    fiber_create,
+    fiber_destroy,
+    fiber_word,
+};
 use @vesper/pulse-native::{
     Completion,
     Completions,
     Driver,
     EscrowPool,
+    FAILURE_FAULT,
+    FAULT_IO_TO_YIELD,
+    FAULT_NO_FIBER,
+    INCOMPLETE_DRIVER,
+    INCOMPLETE_LOST,
+    INCOMPLETE_RETAINED,
+    INCOMPLETE_STALLED,
     Incomplete,
     NativeRuntime,
+    NoReaper,
     Reap,
     ReapToken,
     Reaper,
@@ -43,36 +73,8 @@ use @vesper/pulse-native::{
     runtime_take_retained,
     runtime_tick,
     runtime_with_escrow,
-    FAILURE_FAULT,
-    FAULT_IO_TO_YIELD,
-    FAULT_NO_FIBER,
-    INCOMPLETE_DRIVER,
-    INCOMPLETE_LOST,
-    INCOMPLETE_RETAINED,
-    INCOMPLETE_STALLED,
-    NoReaper,
 };
-use @vesper/fiber-abi::{
-    EXIT_ABI_VIOLATION,
-    EXIT_CANCELLED,
-    EXIT_COMPLETE,
-    EXIT_FAILED,
-    Fibers,
-    RESUME_CANCELLED,
-    RESUME_ERROR,
-    RESUME_VALUE,
-    WORD_FIBER_ID,
-    entry_data_read,
-    entry_data_write,
-    entry_park,
-    entry_resume_value,
-    entry_set_result,
-    evidence_free,
-    evidence_new,
-    fiber_create,
-    fiber_destroy,
-    fiber_word,
-};
+use self::sys::replay_host::{address_of, handle_of, open};
 
 // What an entry of the trace starts with.
 const SAW_POLL: u64 = 1;
@@ -457,7 +459,7 @@ struct Session {
 }
 
 fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
-    eff [Fail[RuntimeError]] {
+    eff [Ffi[FiberSys], Ffi[PulseSys], Ffi[ReplayHost], Ffi[Switch], Fail[RuntimeError]] {
     let digits = 1 +% below(inout s.rng, OPERATION_MASK +% 1);
     let mut arg: u64 = 0;
     let mut place: u64 = 1;
@@ -474,15 +476,7 @@ fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
         file = Option::Some(s.regular);
     }
     let kind = below(inout s.rng, 4);
-    let fiber = fiber_create(
-        inout rt.fibers,
-        ReplayHost::address_of(program),
-        arg,
-        s.evidence,
-        0,
-        FRAME,
-        0,
-    );
+    let fiber = fiber_create(inout rt.fibers, address_of(program), arg, s.evidence, 0, FRAME, 0);
     let index = driver.ids.len();
     let id = fiber_word(in rt.fibers, fiber, WORD_FIBER_ID);
     if kind == KIND_LEASED && s.with_escrow {
@@ -593,7 +587,7 @@ fn run(
     inout rt: NativeRuntime,
     inout driver: Fixture,
     inout reaper: Compensation,
-) -> bool eff [Fail[RuntimeError]] {
+) -> bool eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let initial = 1 +% below(inout s.rng, 4);
     for _n in 0..initial {
         spawn_one(inout s, inout rt, inout driver);
@@ -623,7 +617,12 @@ fn run(
             }
         } else {
             let wait = below(inout s.rng, 2) == 1;
-            let (ok, value) = match runtime_tick(inout rt, inout driver, inout reaper, wait) {
+            let (ok, value): (u64, u64) = match runtime_tick(
+                inout rt,
+                inout driver,
+                inout reaper,
+                wait,
+            ) {
                 Result::Ok(ran) => (1, if ran { 1 } else { 0 }),
                 Result::Err(errno) => (0, widen_u64(errno)),
             };
@@ -678,7 +677,7 @@ fn run(
 
 /// Everything session `seed` observed, or `None` if it could not run.
 fn session(seed: u64, regular: u64, special: u64) -> Option[ChunkSeq[u64]]
-    eff [Fail[RuntimeError]] {
+    eff [Ffi[ReplayHost], Ffi[PulseSys], Ffi[FiberSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut rng = rng_new(seed);
     let with_escrow = below(inout rng, 3) == 0;
     let mut fibers: u64 = 0;
@@ -775,19 +774,20 @@ fn same(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> bool {
 }
 
 /// Open a path for reading and return the word a driver names it by, or 0.
-fn open_path(in path: Str) -> u64 {
-    match ReplayHost::open(in path.as_bytes(), O_RDONLY, 0) {
-        Result::Ok((fd, _errno)) => if fd < 0 {
-            0
-        } else {
-            wrapping_u64(ReplayHost::handle_of(widen_i64(fd)))
-        },
-        Result::Err(_) => 0,
+fn open_path(in path: Str) -> u64 eff [Ffi[ReplayHost]] {
+    let Option::Some(name) = c_str(in path.as_bytes()) else {
+        return 0;
+    };
+    let (fd, _) = int_outcome(open(in name, O_RDONLY, 0));
+    if fd < 0 {
+        0
+    } else {
+        wrapping_u64(handle_of(widen_i64(fd)))
     }
 }
 
 /// Open the first of two paths that opens, or 0.
-fn open_either(in path: Str, in other: Str) -> u64 {
+fn open_either(in path: Str, in other: Str) -> u64 eff [Ffi[ReplayHost]] {
     let file = open_path(in path);
     if file != 0 { file } else { open_path(in other) }
 }
@@ -834,11 +834,12 @@ impl Driver for Scripted {
 }
 
 /// A fiber of `rt` running `code`, over one parking handler of its own.
-fn scripted_fiber(inout rt: NativeRuntime, code: u64) -> u64 {
+fn scripted_fiber(inout rt: NativeRuntime, code: u64) -> u64
+    eff [Ffi[FiberSys], Ffi[ReplayHost], Ffi[Switch]] {
     let mut effects = ChunkSeq::new[u32]();
     effects.push(PARKING_EFFECT);
     let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
-    let address = ReplayHost::address_of(program);
+    let address = address_of(program);
     let fiber = fiber_create(inout rt.fibers, address, code, evidence, 0, FRAME, 0);
     let _ = evidence_free(inout rt.fibers, evidence);
     fiber
@@ -849,7 +850,7 @@ fn drain_reason[R: Reaper](
     inout rt: NativeRuntime,
     inout driver: Scripted,
     inout reaper: R,
-) -> (u64, u64) eff [Fail[RuntimeError]] {
+) -> (u64, u64) eff [Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     match runtime_drain(inout rt, inout driver, inout reaper, SCENARIO_BUDGET, false) {
         Result::Ok(_done) => (DRAINED, 0),
         Result::Err(stopped) => (stopped.reason, stopped.fibers.len()),
@@ -873,7 +874,8 @@ fn first_retained(in taken: ChunkSeq[Retained]) -> u64 {
 
 /// A read completion for a task parked on a yield faults it. The task is
 /// retained, leaves the live set, and its owner can be taken once.
-fn retained_fault() -> bool eff [Fail[RuntimeError]] {
+fn retained_fault() -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -925,7 +927,8 @@ fn retained_fault() -> bool eff [Fail[RuntimeError]] {
 }
 
 /// The same fault on a task outside the scope destroys it.
-fn unscoped_fault() -> bool eff [Fail[RuntimeError]] {
+fn unscoped_fault() -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -946,7 +949,8 @@ fn unscoped_fault() -> bool eff [Fail[RuntimeError]] {
 }
 
 /// A completion for a task that never existed is a fault of its own.
-fn foreign_completion() -> bool eff [Fail[RuntimeError]] {
+fn foreign_completion() -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -967,7 +971,8 @@ fn foreign_completion() -> bool eff [Fail[RuntimeError]] {
 
 /// A faulted task with a lease cannot leave the runtime. Discarding it hands
 /// its cell to the reaper, and the drain reports it lost.
-fn leased_fault() -> bool eff [Fail[RuntimeError]] {
+fn leased_fault() -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let pool = match escrow_admit(POOL_ID, PAYLOAD_BYTES, 1, PAYLOAD_BYTES, 1) {
         Option::Some(pool) => pool,
         Option::None => {
@@ -1009,7 +1014,8 @@ fn leased_fault() -> bool eff [Fail[RuntimeError]] {
 }
 
 /// A request the driver accepts and forgets leaves its task stalled.
-fn forgotten_request(file: u64) -> bool eff [Fail[RuntimeError]] {
+fn forgotten_request(file: u64) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -1030,7 +1036,8 @@ fn forgotten_request(file: u64) -> bool eff [Fail[RuntimeError]] {
     ok
 }
 
-fn scripted_faults(regular: u64) -> bool eff [Fail[RuntimeError]] {
+fn scripted_faults(regular: u64) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     retained_fault()
         && unscoped_fault()
         && foreign_completion()
@@ -1038,7 +1045,7 @@ fn scripted_faults(regular: u64) -> bool eff [Fail[RuntimeError]] {
         && forgotten_request(regular)
 }
 
-pub fn main() -> u64 {
+pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[ReplayHost], Ffi[FiberSys], Ffi[Switch]] {
     let text = golden().as_bytes();
     let regular = open_either(in PROGRAM_PATH, in WINDOWS_PROGRAM_PATH);
     let special = open_either(in NULL_PATH, in WINDOWS_NULL_PATH);
@@ -1069,4 +1076,13 @@ pub fn main() -> u64 {
         }
     }
     EXIT_MATCH
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

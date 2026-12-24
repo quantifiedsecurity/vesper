@@ -50,7 +50,20 @@ use @vesper/pulse-pool::{
     pool_worker_close,
 };
 use @vesper/pulse::select::{DriverSelection, any_driver_close, select_open};
+use self::sys::replay_os::{
+    ReplayPipe,
+    close,
+    dup,
+    memfd_create,
+    pipe,
+    pthread_create,
+    pthread_join,
+    usleep,
+    write,
+};
 
+// The thread attributes: the defaults.
+const NO_ATTRIBUTES: u64 = 0;
 const KIND_LOOP: u64 = 0;
 const KIND_FILE: u64 = 1;
 const KIND_PIPE_READER: u64 = 2;
@@ -172,7 +185,7 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
     }
     if fiber.w5 == KIND_WRITER {
         let byte = one(tag);
-        let _ = ReplayOs::write(wrapping_i32(wrapping_i64(fiber.w6)), in byte.as_slice());
+        let _ = write(wrapping_i32(wrapping_i64(fiber.w6)), in byte.as_slice());
         return PoolStep::PoolComplete(one(tag));
     }
     if fiber.w5 == KIND_CHILD {
@@ -187,7 +200,7 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
             if pool_live(owner) == 1 {
                 return PoolStep::PoolComplete(one(tag));
             }
-            let _ = ReplayOs::usleep(CHILD_WAIT_PAUSE_US);
+            let _ = usleep(CHILD_WAIT_PAUSE_US);
         }
         return PoolStep::PoolFail(one(tag));
     }
@@ -290,7 +303,6 @@ fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u
     eff [Ffi[PoolSys], Ffi[ReplayOs]] {
     pool_prepare(pool);
     let mut threads = ChunkSeq::new[u64]();
-    let none: Option[u64] = Option::None;
     for i in 0..workers {
         let mut thread: u64 = 0;
         let context = pool_thread_context(pool, i);
@@ -299,15 +311,15 @@ fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u
             Option::None => false,
         };
         let code = if is_broken {
-            ReplayOs::pthread_create(inout thread, in none, broken_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, broken_worker, context)
         } else if kind == WORKER_LOOP {
-            ReplayOs::pthread_create(inout thread, in none, loop_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, loop_worker, context)
         } else if kind == WORKER_EPOLL {
-            ReplayOs::pthread_create(inout thread, in none, epoll_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, epoll_worker, context)
         } else if kind == WORKER_URING {
-            ReplayOs::pthread_create(inout thread, in none, uring_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, uring_worker, context)
         } else {
-            ReplayOs::pthread_create(inout thread, in none, os_worker, context)
+            pthread_create(inout thread, NO_ATTRIBUTES, os_worker, context)
         };
         if code != 0 {
             pool_thread_failed(pool, i, context, wrapping_u32(wrapping_u64(widen_i64(code))));
@@ -321,7 +333,7 @@ fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u
 fn join(in threads: Slice[u64]) eff [Ffi[ReplayOs]] {
     for i in 0..threads.len() {
         let mut result: usize = 0;
-        let _ = ReplayOs::pthread_join(threads.try_get(i).unwrap_or(0), inout result);
+        let _ = pthread_join(threads.try_get(i).unwrap_or(0), inout result);
     }
 }
 
@@ -522,7 +534,7 @@ fn typed_errors(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys]] {
 
 /// Spawns 150 fibers into the pool its argument names.
 fn burst(argument: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
-    let word = widen_usize(argument);
+    let word = widen_u64(argument);
     let index = word & THREAD_INDEX_MASK;
     let pool = Pool { base: word -% index };
     for k in 0..150 {
@@ -534,12 +546,9 @@ fn burst(argument: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
 
 fn burst_from(pool: Pool, threads: u64) eff [Ffi[ReplayOs]] {
     let mut spawners = ChunkSeq::new[u64]();
-    let none: Option[u64] = Option::None;
     for t in 0..threads {
         let mut thread: u64 = 0;
-        if ReplayOs::pthread_create(inout thread, in none, burst, wrapping_usize(pool.base +% t))
-            == 0
-        {
+        if pthread_create(inout thread, NO_ATTRIBUTES, burst, wrapping_usize(pool.base +% t)) == 0 {
             spawners.push(thread);
         }
     }
@@ -551,7 +560,7 @@ fn drain(pool: Pool) eff [Ffi[PoolSys], Ffi[ReplayOs]] {
         if pool_live(pool) == 0 {
             break;
         }
-        let _ = ReplayOs::usleep(CHILD_WAIT_PAUSE_US);
+        let _ = usleep(CHILD_WAIT_PAUSE_US);
     }
 }
 
@@ -565,11 +574,11 @@ fn idle_pool(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repl
     pool_hold_open(pool);
     let threads = start(pool, 4, WORKER_OS, Option::None);
     let _ = pool_wait_started(pool);
-    let _ = ReplayOs::usleep(IDLE_PAUSE_US);
+    let _ = usleep(IDLE_PAUSE_US);
     burst_from(pool, 3);
     drain(pool);
     // Idle again, then a second burst: the same workers pick it up.
-    let _ = ReplayOs::usleep(IDLE_PAUSE_US);
+    let _ = usleep(IDLE_PAUSE_US);
     burst_from(pool, 3);
     pool_close_open(pool);
     join(in threads.as_slice());
@@ -702,7 +711,7 @@ fn retired_pool(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
 /// only the child can satisfy.
 fn kept_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let mut ends = ReplayPipe { reader: 0, writer: 0 };
-    if ReplayOs::pipe(inout ends) != 0 {
+    if pipe(inout ends) != 0 {
         return;
     }
     let pool = match pool_new(config_of(1, 3, true)) {
@@ -714,7 +723,7 @@ fn kept_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
     let _ = pool_spawn(pool_spawner(pool), in reader);
     let threads = start(pool, 1, WORKER_OS, Option::None);
     let _ = pool_wait_started(pool);
-    let _ = ReplayOs::usleep(IDLE_PAUSE_US);
+    let _ = usleep(IDLE_PAUSE_US);
     let mut writer = fiber_of(KIND_WRITER, 1, 0);
     writer.w6 = wrapping_u64(widen_i64(ends.writer));
     // What a resumption on worker 0 carries.
@@ -725,8 +734,8 @@ fn kept_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
         words(inout buf, in "parked worker woken");
     }
     let _ = pool_destroy(pool);
-    let _ = ReplayOs::close(ends.reader);
-    let _ = ReplayOs::close(ends.writer);
+    let _ = close(ends.reader);
+    let _ = close(ends.writer);
 }
 
 fn contended(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
@@ -777,7 +786,7 @@ fn files_on(file: u64, kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
 /// workers parked in their drivers.
 fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let mut ends = ReplayPipe { reader: 0, writer: 0 };
-    if ReplayOs::pipe(inout ends) != 0 {
+    if pipe(inout ends) != 0 {
         return 0;
     }
     let pool = match pool_new(config_of(3, 1, true)) {
@@ -787,7 +796,7 @@ fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repla
     // A driver watches a descriptor once, so every reader gets its own.
     let mut copies = ChunkSeq::new[i32]();
     for t in 0..6 {
-        let copy = ReplayOs::dup(ends.reader);
+        let copy = dup(ends.reader);
         copies.push(copy);
         let mut reader = fiber_of(KIND_PIPE_READER, t, 0);
         reader.w6 = wrapping_u64(widen_i64(copy));
@@ -802,10 +811,10 @@ fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repla
     };
     let _ = pool_destroy(pool);
     for i in 0..copies.len() {
-        let _ = ReplayOs::close(copies.try_get(i).unwrap_or(0));
+        let _ = close(copies.try_get(i).unwrap_or(0));
     }
-    let _ = ReplayOs::close(ends.reader);
-    let _ = ReplayOs::close(ends.writer);
+    let _ = close(ends.reader);
+    let _ = close(ends.writer);
     completed
 }
 
@@ -870,12 +879,12 @@ fn pinned_cores(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
 /// A memory file holding `FILE_BYTES` bytes of the repeating pattern.
 fn pattern_file() -> i32 eff [Ffi[ReplayOs]] {
     let name = one(0);
-    let file = ReplayOs::memfd_create(in name.as_slice(), 0);
+    let file = memfd_create(in name.as_slice(), 0);
     let mut bytes = ChunkSeq::new[u8]();
     for i in 0..FILE_BYTES {
         bytes.push(wrapping_u8(i % FILE_PERIOD));
     }
-    let _ = ReplayOs::write(file, in bytes.as_slice());
+    let _ = write(file, in bytes.as_slice());
     file
 }
 
@@ -896,7 +905,7 @@ pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     contended(inout buf);
     every_driver(inout buf, file);
     pinned_cores(inout buf);
-    let _ = ReplayOs::write(1, in buf.as_slice());
+    let _ = write(1, in buf.as_slice());
     let recorded = include_str("data/threads.golden");
     let expected = recorded.as_bytes();
     if buf.len() != expected.len() {

@@ -1,0 +1,341 @@
+// The archive codec: the canonical form, and what it refuses.
+use self::check::{Report, check, check_bytes, same};
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
+use @vesper/loom-vpkg::{
+    Files,
+    VpkgError,
+    VpkgFault,
+    data_end,
+    data_start,
+    decode,
+    encode,
+    file_count,
+    new_files,
+    path_end,
+    path_start,
+    push_file,
+    source_id,
+};
+
+const EXPAND_LIMIT: u64 = 1048576;
+const BLOCK: u64 = 512;
+const NAME_BYTES: u64 = 100;
+const MTIME_AT: u64 = 136;
+const CHECKSUM_AT: u64 = 148;
+const CHECKSUM_DIGITS: u64 = 6;
+const CHECKSUM_FIELD: u64 = 8;
+const OCTAL_BITS: u64 = 3;
+const OCTAL_MASK: u64 = 7;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_ONE: u8 = 49;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+
+// A number for each fault, to compare them.
+pub fn fault_number(kind: VpkgFault) -> u64 {
+    match kind {
+        VpkgFault::ArchiveTooLarge => 1,
+        VpkgFault::UnpackedTooLarge => 2,
+        VpkgFault::BadCompression => 3,
+        VpkgFault::NotCanonical => 4,
+        VpkgFault::BadPath => 5,
+        VpkgFault::PathTooLong => 6,
+        VpkgFault::PathClash => 7,
+        VpkgFault::NoManifest => 8,
+        VpkgFault::NotAFile => 9,
+        VpkgFault::UnsupportedPattern => 10,
+        VpkgFault::DestinationExists => 11,
+        VpkgFault::Io => 12,
+    }
+}
+
+// The id of the archive of `sample`, as recorded: it changes only if the
+// canonical bytes do, on every platform alike.
+fn recorded_id() -> ChunkSeq[u8] {
+    let text = include_str("data/sample.golden").as_bytes();
+    let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(NEWLINE);
+        if byte == NEWLINE {
+            break;
+        }
+        id.push(byte);
+    }
+    id
+}
+
+fn add(inout files: Files, in path: Str, in contents: Str) {
+    push_file(inout files, in path.as_bytes(), in contents.as_bytes());
+}
+
+fn sample() -> Files {
+    let mut files = new_files();
+    add(inout files, "src/lib.ves", "pub fn one() -> u64 { 1 }\n");
+    add(inout files, "a/c", "");
+    add(inout files, "Loom.toml", "[package]\nname = \"@demo/one\"\n");
+    add(inout files, "a.b", "dot sorts before slash\n");
+    files
+}
+
+// The fault of encoding `files`, or 0.
+fn encode_fault(in files: Files) -> u64 {
+    handle Fail[VpkgError] in {
+        let _ = encode(in files);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => fault_number(e.fault),
+    }
+}
+
+fn decode_fault(in archive: Slice[u8]) -> u64 {
+    handle Fail[VpkgError] in {
+        let _ = decode(in archive);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => fault_number(e.fault),
+    }
+}
+
+// One file beside a manifest.
+fn with_path(in path: Str) -> Files {
+    let mut files = new_files();
+    add(inout files, "Loom.toml", "");
+    add(inout files, path, "x");
+    files
+}
+
+fn refuses_path(inout report: Report, in path: Str, kind: VpkgFault) eff [Ffi[StdFs]] {
+    let files = with_path(path);
+    check(inout report, encode_fault(in files) == fault_number(kind), path);
+}
+
+fn path_is(in files: Files, i: u64, in want: Str) -> bool {
+    same(in files.paths[path_start(in files, i)..path_end(in files, i)], in want.as_bytes())
+}
+
+fn expanded(in archive: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[CompressionError] in {
+        zstd_decode(in archive, EXPAND_LIMIT)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn packed(in tar: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[CompressionError] in {
+        zstd_encode(in tar)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn set(inout bytes: ChunkSeq[u8], i: u64, b: u8) {
+    let _ = bytes.try_set(i, b);
+}
+
+// Rewrite the checksum of the header block at the start of `tar`.
+fn reseal(inout tar: ChunkSeq[u8]) {
+    for i in 0..CHECKSUM_FIELD {
+        set(inout tar, CHECKSUM_AT +% i, SPACE);
+    }
+    let mut sum: u64 = 0;
+    for i in 0..BLOCK {
+        sum = sum +% widen_u64(tar.try_get(i).unwrap_or(0));
+    }
+    for i in 0..CHECKSUM_DIGITS {
+        let shift = (CHECKSUM_DIGITS -% 1 -% i) *% OCTAL_BITS;
+        let digit = wrapping_shr_u64(sum, wrapping_u32(shift)) & OCTAL_MASK;
+        set(inout tar, CHECKSUM_AT +% i, DIGIT_ZERO +% wrapping_u8(digit));
+    }
+    set(inout tar, CHECKSUM_AT +% CHECKSUM_DIGITS, 0);
+}
+
+// A copy of `tar` with the first header naming `path`, correctly summed.
+fn renamed(in tar: Slice[u8], in path: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in tar);
+    for i in 0..NAME_BYTES {
+        set(inout r#out, i, path.as_bytes().try_get(i).unwrap_or(0));
+    }
+    reseal(inout r#out);
+    r#out
+}
+
+fn round_trip(inout report: Report) eff [Ffi[StdFs], Ffi[Blake3], Fail[VpkgError]] {
+    let files = sample();
+    let archive = encode(in files);
+    let id = source_id(in archive.as_slice());
+    let recorded = recorded_id();
+    check_bytes(inout report, in id.as_slice(), in recorded.as_slice(), "the sample's id");
+    let back = decode(in archive.as_slice());
+    check(inout report, file_count(in back) == 4, "four files come back");
+    check(
+        inout report,
+        path_is(in back, 0, "Loom.toml")
+            && path_is(in back, 1, "a.b")
+            && path_is(in back, 2, "a/c")
+            && path_is(in back, 3, "src/lib.ves"),
+        "files are in byte order of their paths",
+    );
+    check(
+        inout report,
+        same(
+            in back.data[data_start(in back, 1)..data_end(in back, 1)],
+            in "dot sorts before slash\n".as_bytes(),
+        ),
+        "contents come back",
+    );
+    let again = encode(in back);
+    check(
+        inout report,
+        same(in again.as_slice(), in archive.as_slice()),
+        "one set of files has one archive",
+    );
+}
+
+// Streams that are tar but not the canonical one.
+fn hostile_streams(inout report: Report) eff [Ffi[StdFs], Fail[VpkgError]] {
+    let files = with_path("b");
+    let archive = encode(in files);
+    let tar = expanded(in archive.as_slice());
+    let not_canonical = fault_number(VpkgFault::NotCanonical);
+
+    // The first entry is Loom.toml, so renaming it to sort after `b` also
+    // loses the manifest.
+    let escape = renamed(in tar.as_slice(), "../Loom.toml");
+    let escape_packed = packed(in escape.as_slice());
+    check(
+        inout report,
+        decode_fault(in escape_packed.as_slice()) == fault_number(VpkgFault::BadPath),
+        "a path that leaves the package",
+    );
+    let rooted = renamed(in tar.as_slice(), "/etc/passwd");
+    let rooted_packed = packed(in rooted.as_slice());
+    check(
+        inout report,
+        decode_fault(in rooted_packed.as_slice()) == fault_number(VpkgFault::BadPath),
+        "an absolute path",
+    );
+
+    let mut timed = ChunkSeq::new[u8]();
+    timed.extend(in tar.as_slice());
+    set(inout timed, MTIME_AT, DIGIT_ONE);
+    reseal(inout timed);
+    let timed_packed = packed(in timed.as_slice());
+    check(
+        inout report,
+        decode_fault(in timed_packed.as_slice()) == not_canonical,
+        "a modification time",
+    );
+
+    let mut longer = ChunkSeq::new[u8]();
+    longer.extend(in tar.as_slice());
+    let padded = longer.len() +% BLOCK;
+    longer.resize(padded, 0);
+    let longer_packed = packed(in longer.as_slice());
+    check(
+        inout report,
+        decode_fault(in longer_packed.as_slice()) == not_canonical,
+        "a third end block",
+    );
+
+    let short_packed = packed(in tar[0..tar.len() -% BLOCK]);
+    check(
+        inout report,
+        decode_fault(in short_packed.as_slice()) == not_canonical,
+        "a missing end block",
+    );
+
+    // The entries of `b` then Loom.toml.
+    let entry = BLOCK;
+    let second = BLOCK +% BLOCK;
+    let mut swapped = ChunkSeq::new[u8]();
+    swapped.extend(in tar[entry..entry +% second]);
+    swapped.extend(in tar[0..entry]);
+    swapped.extend(in tar[entry +% second..tar.len()]);
+    let swapped_packed = packed(in swapped.as_slice());
+    check(
+        inout report,
+        decode_fault(in swapped_packed.as_slice()) == not_canonical,
+        "entries out of order",
+    );
+
+    check(
+        inout report,
+        decode_fault(in "not an archive".as_bytes()) == fault_number(VpkgFault::BadCompression),
+        "bytes that are not zstd",
+    );
+    check(
+        inout report,
+        decode_fault(in archive[0..archive.len() -% 1]) == fault_number(VpkgFault::BadCompression),
+        "a truncated archive",
+    );
+}
+
+fn refusals(inout report: Report) eff [Ffi[StdFs], Fail[VpkgError]] {
+    let empty = new_files();
+    check(
+        inout report,
+        encode_fault(in empty) == fault_number(VpkgFault::NoManifest),
+        "no manifest",
+    );
+    refuses_path(inout report, "../x", VpkgFault::BadPath);
+    refuses_path(inout report, "a/./x", VpkgFault::BadPath);
+    refuses_path(inout report, "/x", VpkgFault::BadPath);
+    refuses_path(inout report, "a//x", VpkgFault::BadPath);
+    refuses_path(inout report, "a\\x", VpkgFault::BadPath);
+    refuses_path(inout report, "c:x", VpkgFault::BadPath);
+    refuses_path(inout report, "CON.txt", VpkgFault::BadPath);
+    refuses_path(inout report, "a/.GIT/config", VpkgFault::BadPath);
+    refuses_path(inout report, "loom.toml", VpkgFault::PathClash);
+
+    let mut file_and_directory = with_path("a");
+    add(inout file_and_directory, "a.b", "");
+    add(inout file_and_directory, "a/b", "");
+    check(
+        inout report,
+        encode_fault(in file_and_directory) == fault_number(VpkgFault::PathClash),
+        "a file where another path needs a directory",
+    );
+    let mut cases = with_path("Src/one");
+    add(inout cases, "src/two", "");
+    check(
+        inout report,
+        encode_fault(in cases) == fault_number(VpkgFault::PathClash),
+        "directories that differ by case",
+    );
+    let mut twice = with_path("x");
+    add(inout twice, "x", "");
+    check(
+        inout report,
+        encode_fault(in twice) == fault_number(VpkgFault::PathClash),
+        "one path twice",
+    );
+
+    // 101 bytes in one name fit neither field; after a `/` they fit both.
+    let whole = "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890";
+    refuses_path(inout report, whole, VpkgFault::PathTooLong);
+    let split = "0123456789012345678901234567890123456789/01234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    let long = with_path(split);
+    let archive = encode(in long);
+    let back = decode(in archive.as_slice());
+    check(inout report, path_is(in back, 0, split), "a path split across the two fields");
+}
+
+pub fn codec_tests(inout report: Report) eff [Ffi[StdFs], Ffi[Blake3]] {
+    let ran = handle Fail[VpkgError] in {
+        round_trip(inout report);
+        hostile_streams(inout report);
+        refusals(inout report);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    check(inout report, ran, "the codec checks ran");
+}

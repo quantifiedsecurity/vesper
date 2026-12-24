@@ -75,6 +75,8 @@ const BOOL_BYTES: u64 = 1;
 const C_BOOL32_BYTES: u64 = 4;
 const F32_BYTES: u64 = 4;
 const F64_BYTES: u64 = 8;
+// What precedes each alternative of a `_Generic`.
+const ALTERNATIVE_BOUNDARY: Str = ", ";
 // How deeply a signature's types may refer to one another.
 const MAX_SIGNATURE_DEPTH: u64 = 64;
 
@@ -530,8 +532,7 @@ fn is_string_array(in ir: SysModuleIr, ty: u64) -> bool {
 
 fn takes_string_array(in ir: SysModuleIr, fun: SysFun) -> bool {
     for i in 0..fun.params.count {
-        let param = param_at(in ir, fun.params.start +% i);
-        if is_string_array(in ir, param.ty) && !has_c_name(in ir, param.name) {
+        if is_string_array(in ir, param_at(in ir, fun.params.start +% i).ty) {
             return true;
         }
     }
@@ -973,6 +974,42 @@ fn put_alternative(
     put(inout condition, "): 1, ");
 }
 
+// Whether `text` holds `part`.
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for at in 0..(text.len() -% part.len() +% 1) {
+        if text[at..(at +% part.len())].eq(in part) {
+            return true;
+        }
+    }
+    false
+}
+
+// Appends the alternative for one spelling of `fun`'s strings unless
+// `condition` lists it already: a `@link_name` spelling fixes a type, so two
+// spellings can agree, and a `_Generic` lists a type once.
+fn put_new_alternative(
+    inout w: Writer,
+    inout condition: ChunkSeq[u8],
+    in written: SysModuleIr,
+    module: Module,
+    fun: SysFun,
+    symbol: SysName,
+    constness: Constness,
+    strings: Constness,
+) eff [Fail[ModuleError]] {
+    let mut listed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout listed, ALTERNATIVE_BOUNDARY);
+    put_alternative(inout w, inout listed, in written, module, fun, symbol, constness, strings);
+    if !holds(in condition.as_slice(), in listed.as_slice()) {
+        let skip = ALTERNATIVE_BOUNDARY.len();
+        let written_length = listed.len();
+        condition.extend(in listed[skip..written_length]);
+    }
+}
+
 // Each spelling of `fun` that the headers may declare: a returned string and
 // an array of strings vary apart.
 fn put_alternatives(
@@ -987,9 +1024,18 @@ fn put_alternatives(
 ) eff [Fail[ModuleError]] {
     let declared = Constness::AsDeclared;
     let mutable = Constness::AsMutable;
-    put_alternative(inout w, inout condition, in written, module, fun, symbol, declared, declared);
+    put_new_alternative(
+        inout w,
+        inout condition,
+        in written,
+        module,
+        fun,
+        symbol,
+        declared,
+        declared,
+    );
     if arrays {
-        put_alternative(
+        put_new_alternative(
             inout w,
             inout condition,
             in written,
@@ -1001,7 +1047,7 @@ fn put_alternatives(
         );
     }
     if returned {
-        put_alternative(
+        put_new_alternative(
             inout w,
             inout condition,
             in written,
@@ -1013,7 +1059,7 @@ fn put_alternatives(
         );
     }
     if returned && arrays {
-        put_alternative(
+        put_new_alternative(
             inout w,
             inout condition,
             in written,

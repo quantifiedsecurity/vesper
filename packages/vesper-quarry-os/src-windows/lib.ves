@@ -3,7 +3,39 @@
 // is its handle as a non-negative number, and a failed call answers
 // `GetLastError`'s code. Windows has no `O_DIRECT` here and flushes no
 // directories.
+use @vesper/ffi::{CWStr, OsError, c_wstr};
 use @vesper-std/fs::{IoError, wide_path};
+use self::sys::quarry_os::{
+    END_OF_FILE_INFORMATION,
+    ERROR_HANDLE_EOF,
+    ERROR_INVALID_NAME,
+    ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION,
+    FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL,
+    FILE_BEGIN,
+    FILE_SHARE_ALL,
+    GENERIC_READ,
+    GENERIC_WRITE,
+    INVALID_FILE_ATTRIBUTES,
+    INVALID_HANDLE_VALUE,
+    LOCK_ALL_BYTES,
+    LOCK_EXCLUSIVE_NOWAIT,
+    OPEN_ALWAYS,
+    QuarryOverlapped,
+    close_handle,
+    create_directory_w,
+    create_file_w,
+    delete_file_w,
+    flush_file_buffers,
+    get_file_attributes_w,
+    get_file_size_ex,
+    lock_file_ex,
+    set_file_information_by_handle,
+    set_file_pointer_ex,
+    win32_read_file,
+    win32_write_file,
+};
 
 const BACKSLASH: u8 = 92;
 const SLASH: u8 = 47;
@@ -65,43 +97,58 @@ fn wide(in path: Slice[u8]) -> Result[ChunkSeq[u16], u32] {
         units
     } with {
         return v => v,
-        raise(_, _) => Result::Err(QuarryOs::ERROR_INVALID_NAME),
+        raise(_, _) => Result::Err(ERROR_INVALID_NAME),
+    }
+}
+
+// The code of a failed call, as `GetLastError` numbers it.
+fn code_of(failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+// A `BOOL` call's answer and error code: the value and 0, or 0 and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, code_of(failure)),
+    }
+}
+
+// `units` as Windows reads them, or `None` when they hold a NUL.
+fn c_path(in units: Slice[u16]) -> Result[CWStr, u32] {
+    match c_wstr(in units) {
+        Option::Some(name) => Result::Ok(name),
+        Option::None => Result::Err(ERROR_INVALID_NAME),
     }
 }
 
 // Opens `path` for reading and writing, creating it when missing.
 pub fn os_open_file(in path: Slice[u8]) -> Result[i64, u32] eff [Ffi[QuarryOs]] {
     let units = wide(in path)?;
-    match QuarryOs::CreateFileW(
-        in units.as_slice(),
-        QuarryOs::GENERIC_READ | QuarryOs::GENERIC_WRITE,
-        QuarryOs::FILE_SHARE_ALL,
+    let name = c_path(in units.as_slice())?;
+    match create_file_w(
+        in name,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_ALL,
         0,
-        QuarryOs::OPEN_ALWAYS,
-        QuarryOs::FILE_ATTRIBUTE_NORMAL,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
         0,
     ) {
-        Result::Ok((handle, code)) => {
-            if handle == QuarryOs::INVALID_HANDLE_VALUE {
-                return Result::Err(code);
-            }
-            Result::Ok(wrapping_i64(handle))
-        },
-        Result::Err(_) => Result::Err(QuarryOs::ERROR_INVALID_NAME),
+        Result::Ok(handle) => Result::Ok(wrapping_i64(handle)),
+        Result::Err(failure) => Result::Err(code_of(failure)),
     }
 }
 
 pub fn os_close(file: i64) eff [Ffi[QuarryOs]] {
     if file >= 0 {
-        let _ = QuarryOs::CloseHandle(wrapping_u64(file));
+        let _ = close_handle(wrapping_u64(file));
     }
 }
 
-fn is_directory(in units: Slice[u16]) -> bool eff [Ffi[QuarryOs]] {
-    match QuarryOs::GetFileAttributesW(in units) {
-        Result::Ok((attributes, _)) =>
-            attributes != QuarryOs::INVALID_FILE_ATTRIBUTES
-                && (attributes & QuarryOs::FILE_ATTRIBUTE_DIRECTORY) != 0,
+fn is_directory(in name: CWStr) -> bool eff [Ffi[QuarryOs]] {
+    match get_file_attributes_w(in name) {
+        Result::Ok(attributes) => (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
         Result::Err(_) => false,
     }
 }
@@ -109,20 +156,17 @@ fn is_directory(in units: Slice[u16]) -> bool eff [Ffi[QuarryOs]] {
 // Makes one directory: whether it did not exist before.
 pub fn os_make_directory(in path: Slice[u8]) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
     let units = wide(in path)?;
-    match QuarryOs::CreateDirectoryW(in units.as_slice(), 0) {
-        Result::Ok((made, code)) => {
-            if made != 0 {
-                return Result::Ok(true);
-            }
-            // As `create_dir_all`: any failure on an existing directory,
-            // such as access denied on a volume's root, is not one.
-            if is_directory(in units.as_slice()) {
-                return Result::Ok(false);
-            }
-            Result::Err(code)
-        },
-        Result::Err(_) => Result::Err(QuarryOs::ERROR_INVALID_NAME),
+    let name = c_path(in units.as_slice())?;
+    let (made, code) = bool_outcome(create_directory_w(in name, 0));
+    if made != 0 {
+        return Result::Ok(true);
     }
+    // As `create_dir_all`: any failure on an existing directory, such as
+    // access denied on a volume's root, is not one.
+    if is_directory(in name) {
+        return Result::Ok(false);
+    }
+    Result::Err(code)
 }
 
 // Windows makes a new name durable with the file, and `FsDevice` flushes no
@@ -131,7 +175,7 @@ pub fn os_syncs_directories() -> bool { false }
 
 // Never called: `os_syncs_directories` is false.
 pub fn os_open_directory(in path: Slice[u8]) -> Result[i64, u32] {
-    Result::Err(QuarryOs::ERROR_INVALID_NAME)
+    Result::Err(ERROR_INVALID_NAME)
 }
 
 // The exclusive lock of `LockFileEx` on the whole file, without waiting: false
@@ -144,18 +188,18 @@ pub fn os_lock(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
         offset_high: 0,
         event: 0,
     };
-    let (locked, code) = QuarryOs::LockFileEx(
+    let (locked, code) = bool_outcome(lock_file_ex(
         wrapping_u64(file),
-        QuarryOs::LOCK_EXCLUSIVE_NOWAIT,
+        LOCK_EXCLUSIVE_NOWAIT,
         0,
-        QuarryOs::LOCK_ALL_BYTES,
-        QuarryOs::LOCK_ALL_BYTES,
+        LOCK_ALL_BYTES,
+        LOCK_ALL_BYTES,
         inout overlapped,
-    );
+    ));
     if locked != 0 {
         return Result::Ok(true);
     }
-    if code == QuarryOs::ERROR_LOCK_VIOLATION || code == QuarryOs::ERROR_IO_PENDING {
+    if code == ERROR_LOCK_VIOLATION || code == ERROR_IO_PENDING {
         return Result::Ok(false);
     }
     Result::Err(code)
@@ -163,7 +207,7 @@ pub fn os_lock(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
 
 pub fn os_length(file: i64) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
     let mut size: i64 = 0;
-    let (ok, code) = QuarryOs::GetFileSizeEx(wrapping_u64(file), inout size);
+    let (ok, code) = bool_outcome(get_file_size_ex(wrapping_u64(file), inout size));
     if ok == 0 {
         return Result::Err(code);
     }
@@ -171,12 +215,12 @@ pub fn os_length(file: i64) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
 }
 
 pub fn os_seek(file: i64, offset: u64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
-    let (ok, code) = QuarryOs::SetFilePointerEx(
+    let (ok, code) = bool_outcome(set_file_pointer_ex(
         wrapping_u64(file),
         wrapping_i64(offset),
         0,
-        QuarryOs::FILE_BEGIN,
-    );
+        FILE_BEGIN,
+    ));
     if ok == 0 {
         return Result::Err(code);
     }
@@ -195,9 +239,11 @@ fn transfer_length(length: u64) -> u64 {
 pub fn os_read(file: i64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
     let count = transfer_length(buf.len());
     let mut got: u32 = 0;
-    let (ok, code) = QuarryOs::ReadFile(wrapping_u64(file), inout buf[0..count], inout got, 0);
+    let (ok, code) = bool_outcome(
+        win32_read_file(wrapping_u64(file), inout buf[0..count], inout got, 0),
+    );
     if ok == 0 {
-        if code == QuarryOs::ERROR_HANDLE_EOF {
+        if code == ERROR_HANDLE_EOF {
             return Result::Ok(0);
         }
         return Result::Err(code);
@@ -209,7 +255,9 @@ pub fn os_read(file: i64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[Qua
 pub fn os_write(file: i64, in data: Slice[u8]) -> Result[u64, u32] eff [Ffi[QuarryOs]] {
     let count = transfer_length(data.len());
     let mut wrote: u32 = 0;
-    let (ok, code) = QuarryOs::WriteFile(wrapping_u64(file), in data[0..count], inout wrote, 0);
+    let (ok, code) = bool_outcome(
+        win32_write_file(wrapping_u64(file), in data[0..count], inout wrote, 0),
+    );
     if ok == 0 {
         return Result::Err(code);
     }
@@ -223,11 +271,11 @@ pub fn os_set_len(file: i64, length: u64) -> Result[bool, u32] eff [Ffi[QuarryOs
         let shift = wrapping_u32(i *% BYTE_BITS);
         information.push(wrapping_u8(wrapping_shr_u64(length, shift) & BYTE_MASK));
     }
-    let (ok, code) = QuarryOs::SetFileInformationByHandle(
+    let (ok, code) = bool_outcome(set_file_information_by_handle(
         wrapping_u64(file),
-        QuarryOs::END_OF_FILE_INFORMATION,
+        END_OF_FILE_INFORMATION,
         in information.as_slice(),
-    );
+    ));
     if ok == 0 {
         return Result::Err(code);
     }
@@ -236,7 +284,7 @@ pub fn os_set_len(file: i64, length: u64) -> Result[bool, u32] eff [Ffi[QuarryOs
 
 // Flushes the file to the medium.
 pub fn os_sync(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
-    let (ok, code) = QuarryOs::FlushFileBuffers(wrapping_u64(file));
+    let (ok, code) = bool_outcome(flush_file_buffers(wrapping_u64(file)));
     if ok == 0 {
         return Result::Err(code);
     }
@@ -246,8 +294,11 @@ pub fn os_sync(file: i64) -> Result[bool, u32] eff [Ffi[QuarryOs]] {
 // Removes the file at `path`; a failure is ignored.
 pub fn os_remove(in path: Slice[u8]) eff [Ffi[QuarryOs]] {
     match wide(in path) {
-        Result::Ok(units) => {
-            let _ = QuarryOs::DeleteFileW(in units.as_slice());
+        Result::Ok(units) => match c_wstr(in units.as_slice()) {
+            Option::Some(name) => {
+                let _ = delete_file_w(in name);
+            },
+            Option::None => {},
         },
         Result::Err(_) => {},
     }
@@ -257,7 +308,7 @@ pub fn os_remove(in path: Slice[u8]) eff [Ffi[QuarryOs]] {
 pub fn os_direct_available() -> bool { false }
 
 pub fn os_open_direct(in path: Slice[u8], create: bool) -> Result[i64, u32] {
-    Result::Err(QuarryOs::ERROR_INVALID_NAME)
+    Result::Err(ERROR_INVALID_NAME)
 }
 
 pub fn os_read_direct(file: i64, offset: u64, inout buf: ChunkSeq[u8]) -> DirectOutcome {

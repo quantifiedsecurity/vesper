@@ -28,6 +28,7 @@ use @vesper/nexus::{
     blob_image_reclaim,
 };
 use @vesper/wasmtime::{
+    ComponentFunction,
     EngineSettings,
     Pending,
     StoreLimits,
@@ -52,6 +53,15 @@ use @vesper/wasmtime::{
     start_call,
     trap_kind,
     value_at,
+    wasm_engine_delete,
+    wasmtime_component_delete,
+    wasmtime_component_linker_delete,
+    wasmtime_component_linker_new,
+    wasmtime_context_set_epoch_deadline,
+    wasmtime_engine_increment_epoch,
+    wasmtime_error_delete,
+    wasmtime_store_context,
+    wasmtime_store_delete,
     wat_to_wasm,
     yield_every,
 };
@@ -185,11 +195,11 @@ fn open_host(capacity: u64, epoch_limit: Option[u64]) -> NexusHost
     if engine == 0 {
         return Fail::raise(CONFIG);
     }
-    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let linker = wasmtime_component_linker_new(engine);
     let state = new_state(capacity);
     if state == 0 || !define_host(linker, state) {
-        Wasmtime::wasmtime_component_linker_delete(linker);
-        Wasmtime::wasm_engine_delete(engine);
+        wasmtime_component_linker_delete(linker);
+        wasm_engine_delete(engine);
         if state != 0 {
             release(state);
         }
@@ -269,7 +279,7 @@ fn busy(in live: Slice[Guest], tenant: u64) -> bool {
 
 // Gives up on a guest that could not start.
 fn abandon(state: u64, store: u64, tenant: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    Wasmtime::wasmtime_store_delete(store);
+    wasmtime_store_delete(store);
     let _ = reclaim_tenant(state, tenant);
 }
 
@@ -311,14 +321,14 @@ pub fn nexus_instantiate(
     if store == 0 {
         return Fail::raise(CONFIG);
     }
-    let context = Wasmtime::wasmtime_store_context(store);
+    let context = wasmtime_store_context(store);
     let fueled = set_fuel(context, budget);
     if fueled != 0 {
-        Wasmtime::wasmtime_error_delete(fueled);
-        Wasmtime::wasmtime_store_delete(store);
+        wasmtime_error_delete(fueled);
+        wasmtime_store_delete(store);
         return Fail::raise(CONFIG);
     }
-    Wasmtime::wasmtime_context_set_epoch_deadline(context, h.epoch_limit.unwrap_or(NO_DEADLINE));
+    wasmtime_context_set_epoch_deadline(context, h.epoch_limit.unwrap_or(NO_DEADLINE));
     enter(h.state, tenant);
     let instance = match instantiate(h.linker, context, compiled) {
         Result::Ok(made) => made,
@@ -478,7 +488,7 @@ pub fn nexus_destroy(inout h.{live, progress.remaining, state}: NexusHost, id: u
             h.live.try_set(index, last);
         }
     }
-    Wasmtime::wasmtime_store_delete(guest.store);
+    wasmtime_store_delete(guest.store);
     let (ended, freed) = reclaim_tenant(h.state, guest.tenant);
     PluginState {
         id: guest.id,
@@ -717,7 +727,7 @@ pub fn nexus_dispatch(
         Option::None => return Fail::raise(FINISHED),
     }
     if h.epoch_limit.is_some() {
-        Wasmtime::wasmtime_engine_increment_epoch(h.engine);
+        wasmtime_engine_increment_epoch(h.engine);
     }
     h.progress.epoch = epoch +% 1;
     if event.status != PREEMPTED {
@@ -767,14 +777,14 @@ pub fn close_nexus_host(
 ) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let _ = nexus_cancel(inout h);
     while let Option::Some(guest) = h.live.pop() {
-        Wasmtime::wasmtime_store_delete(guest.store);
+        wasmtime_store_delete(guest.store);
     }
     for i in 0..h.components.len() {
         if let Option::Some(component) = h.components.try_get(i) {
-            Wasmtime::wasmtime_component_delete(component);
+            wasmtime_component_delete(component);
         }
     }
-    Wasmtime::wasmtime_component_linker_delete(h.linker);
-    Wasmtime::wasm_engine_delete(h.engine);
+    wasmtime_component_linker_delete(h.linker);
+    wasm_engine_delete(h.engine);
     release(h.state);
 }

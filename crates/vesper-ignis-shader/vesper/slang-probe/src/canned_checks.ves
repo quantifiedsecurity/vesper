@@ -18,14 +18,17 @@ use @vesper/ignis-slang::{
     GuestOutput,
     SlangError,
     add_entry,
+    add_field,
     close_compiler,
     compile,
     delete_guest,
     load_guest,
     new_entries,
+    new_wire_record,
     open_compiler,
     run_guest,
     spirv,
+    verify,
 };
 use self::canned::{bundle_of, compute_module, from_file, writer};
 use self::support::{
@@ -45,7 +48,11 @@ use self::support::{
 
 const ENTRY: Str = "integrate";
 const SOURCE: Str = "void integrate() {}";
-const REFLECTION: Str = "{\"entryPoints\":[{\"name\":\"integrate\",\"stage\":\"compute\"}]}";
+const REFLECTION: Str = "{\"parameters\":[{\"name\":\"particles\",\"type\":{\"resultType\":{\"fields\":[{\"name\":\"mass\",\"type\":{\"kind\":\"scalar\",\"scalarType\":\"float32\"},\"binding\":{\"kind\":\"uniform\",\"offset\":0,\"size\":4}}],\"sizes\":[{\"kind\":\"uniform\",\"value\":4}]}}}],\"entryPoints\":[{\"name\":\"integrate\",\"stage\":\"compute\"}]}";
+// The layout `REFLECTION` gives its parameter, and an offset it does not.
+const PARAMETER: Str = "particles";
+const RECORD_BYTES: u64 = 4;
+const MISPLACED: u64 = 4;
 const ECHO_ARGUMENTS: u64 = 2;
 const ECHO_INPUT: Str = "hello";
 const EXIT_STATUS: u64 = 3;
@@ -104,6 +111,19 @@ fn repeated() -> Entries {
     entries
 }
 
+// Whether the bundle accepts a record whose only field sits at `offset`.
+fn laid_out(in answer: Result[Bundle, SlangError], offset: u64) -> bool {
+    let mut record = new_wire_record(PARAMETER, RECORD_BYTES);
+    add_field(inout record, "mass", offset, RECORD_BYTES, "float32", 1);
+    match answer {
+        Result::Ok(bundle) => match verify(in bundle, in record) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
 fn store_checks(
     inout compiler: Compiler,
     in store: Slice[u8],
@@ -113,6 +133,8 @@ fn store_checks(
     let entries = one_entry(ENTRY);
     let first = ask(inout compiler, in entries, SELECT_VULKAN);
     let mut ok = check("the guest runs once", fuel_of(in first) > 0);
+    ok = check("the laid out record", laid_out(in first, 0)) && ok;
+    ok = check("a misplaced record", !laid_out(in first, MISPLACED)) && ok;
     let words = match first {
         Result::Ok(bundle) => match spirv(in bundle, ENTRY) {
             Result::Ok(found) => found.len(),

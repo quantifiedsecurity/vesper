@@ -2043,9 +2043,21 @@ pub fn is_wide_kind(kind: u64) -> bool {
     kind == KIND_WIDE_I128 || kind == KIND_WIDE_U128
 }
 
+// The lane of the element a narrow view holds as `held`: an `f32`, else a
+// word.
+fn narrow_lane(inout b.{raw}: Builder, held: Value) -> u64 {
+    if value_type(inout b, held).code == TyCode::F32 {
+        LANE_F32
+    } else {
+        LANE_I64
+    }
+}
+
 // `seq_load_elem` of a register element at `addr`, `stride` bytes wide.
 fn load_elem(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Value {
-    if stride == STRIDE_BYTE {
+    if lane == LANE_F32 {
+        ins_load(inout b, ty_f32(), PLAIN, addr, 0)
+    } else if stride == STRIDE_BYTE {
         ins_uload8(inout b, ty_i64(), PLAIN, addr, 0)
     } else if stride == STRIDE_HALF {
         ins_uload16(inout b, ty_i64(), PLAIN, addr, 0)
@@ -3727,7 +3739,9 @@ impl Body {
         let (home, stride) = self.narrow_home(l);
         if home != invalid() {
             let pointer = use_var(inout b, Var { id: home });
-            return load_elem(inout b, pointer, stride, LANE_I64);
+            let held = use_var(inout b, var_at(in self.locals, l));
+            let lane = narrow_lane(inout b, held);
+            return load_elem(inout b, pointer, stride, lane);
         }
         let local_var = var_at(in self.locals, l);
         let raw = use_var(inout b, local_var);
@@ -4808,8 +4822,11 @@ impl Body {
         } else if result == FOREIGN_RESULT_FLOAT {
             raw
         } else if result == FOREIGN_RESULT_NONNULL_HANDLE {
-            // The library promised a handle: `NULL` breaks the promise.
-            ins_trapz(inout b, raw, trap_user(NULL_HANDLE_TRAP));
+            // The library promised a handle: `NULL` breaks the promise. The
+            // word of a carried handle may be 0.
+            if !accesses {
+                ins_trapz(inout b, raw, trap_user(NULL_HANDLE_TRAP));
+            }
             if scalar == 0 {
                 raw
             } else {
@@ -6546,7 +6563,6 @@ impl Body {
             return vector_slice_io(
                 inout self.vector_batch,
                 inout self.call_args,
-                inout self.vector_mask,
                 inout b,
                 in m,
                 elem,
@@ -7474,17 +7490,18 @@ impl Body {
         let pointer = use_var(inout b, Var { id: address });
         let kind = at64(in self.kinds.as_slice(), l);
         let value = body_coerce(inout b, value, kind, self.optimize);
-        let current = load_elem(inout b, pointer, stride, LANE_I64);
+        let lane = narrow_lane(inout b, value);
+        let current = load_elem(inout b, pointer, stride, lane);
         let scratch = self.uninit_storage(inout b, in m, widen_u64(WORD_BYTES));
         ins_store(inout b, PLAIN, current, scratch, 0);
-        let old = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let old = ins_load(inout b, lane_type(lane), PLAIN, scratch, 0);
         let narrowed = body_coerce(inout b, value, kind, self.optimize);
         ins_store(inout b, PLAIN, narrowed, scratch, 0);
-        let stored = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let stored = ins_load(inout b, lane_type(lane), PLAIN, scratch, 0);
         def_var(inout b, var_at(in self.locals, l), stored);
         let home = use_var(inout b, Var { id: address });
         self.store_elem(inout b, home, stored, stride, kind);
-        let back = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let back = ins_load(inout b, lane_type(lane), PLAIN, scratch, 0);
         let home2 = use_var(inout b, Var { id: address });
         self.store_elem(inout b, home2, back, stride, kind);
         old

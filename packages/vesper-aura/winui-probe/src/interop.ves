@@ -1,3 +1,19 @@
+pub use self::sys::aura_package_graph::{
+    DemoMessage,
+    InterfaceId,
+    decode_pointer,
+    destroy_window,
+    dispatch_message_w,
+    encode_initialization,
+    get_current_thread_id,
+    get_message_w,
+    kill_timer,
+    post_quit_message,
+    set_timer,
+    translate_message,
+};
+pub use self::sys::aura_win_rt::{windows_delete_string};
+use @vesper/ffi::c_wstr;
 use self::constants::{
     CALLCONV_STDCALL,
     CREATE_STRING_VALUE_OFFSET,
@@ -15,12 +31,37 @@ use self::constants::{
     VARIANT_UI8,
     WORD_BYTES,
 };
+use self::sys::aura_com::{
+    ArgumentAddresses,
+    ArgumentTypes,
+    Variant64,
+    call_with_out_pointer,
+    call_with_two_pointers,
+    disp_call_func,
+};
+use self::sys::aura_package_graph::{
+    ComArgument,
+    InterfaceId,
+    copy_interface_id,
+    copy_word,
+    get_current_process,
+    get_process_heap,
+    heap_alloc,
+    heap_free,
+    read_process_memory,
+    rtl_move_memory,
+};
+use self::sys::aura_win_rt::{
+    ActivationFactoryId,
+    ro_activate_instance,
+    ro_get_activation_factory,
+    windows_compare_string_ordinal,
+    windows_create_string,
+    windows_delete_string,
+};
 
-pub fn succeeded(status: Result[i32, ForeignInvalid]) -> bool {
-    match status {
-        Result::Ok(code) => code >= 0,
-        Result::Err(_) => false,
-    }
+pub fn succeeded(status: i32) -> bool {
+    status >= 0
 }
 
 pub fn ascii_wide(in text: Str) -> ChunkSeq[u16] {
@@ -38,7 +79,11 @@ pub fn ascii_wide(in text: Str) -> ChunkSeq[u16] {
 pub fn class_string(in name: Str, length: u32) -> Option[u64] eff [Ffi[AuraWinRt]] {
     let wide = ascii_wide(in name);
     let mut class_name = NULL;
-    if !succeeded(AuraWinRt::WindowsCreateString(in wide.as_slice(), length, inout class_name)) {
+    let text = match c_wstr(in wide.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return Option::None,
+    };
+    if !succeeded(windows_create_string(in text, length, inout class_name)) {
         return Option::None;
     }
     Option::Some(class_name)
@@ -46,7 +91,7 @@ pub fn class_string(in name: Str, length: u32) -> Option[u64] eff [Ffi[AuraWinRt
 
 pub fn release_interface(object: u64) -> bool eff [Ffi[AuraCom]] {
     let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
-    AuraCom::DispCallFunc(
+    disp_call_func(
         object,
         IUNKNOWN_RELEASE_OFFSET_X64,
         CALLCONV_STDCALL,
@@ -68,7 +113,7 @@ pub fn call_action(object: u64, offset: u64) -> bool eff [Ffi[AuraCom]] {
 
 pub fn call_action_hresult(object: u64, offset: u64) -> Option[u32] eff [Ffi[AuraCom]] {
     let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
-    let call = AuraCom::DispCallFunc(
+    let call = disp_call_func(
         object,
         offset,
         CALLCONV_STDCALL,
@@ -87,33 +132,25 @@ pub fn call_action_hresult(object: u64, offset: u64) -> Option[u32] eff [Ffi[Aur
 
 pub fn store_argument(address: u64, value: u64) eff [Ffi[AuraPackageGraph]] {
     let argument = ComArgument { header: widen_u64(VARIANT_UI8), value, record_info: 0 };
-    AuraPackageGraph::RtlMoveMemory(address, in argument, VARIANT_BYTES);
+    rtl_move_memory(address, in argument, VARIANT_BYTES);
 }
 
 pub fn read_pointer(address: u64) -> u64 eff [Ffi[AuraPackageGraph]] {
     let mut value = NULL;
-    if AuraPackageGraph::ReadProcessMemory(
-        AuraPackageGraph::GetCurrentProcess(),
-        address,
-        inout value,
-        WORD_BYTES,
-        NULL,
-    )
-        == 0
-    {
+    if read_process_memory(get_current_process(), address, inout value, WORD_BYTES, NULL) == 0 {
         return NULL;
     }
     value
 }
 
 pub fn write_word(address: u64, value: u64) eff [Ffi[AuraPackageGraph]] {
-    AuraPackageGraph::CopyWord(address, in value, WORD_BYTES);
+    copy_word(address, in value, WORD_BYTES);
 }
 
 pub fn call_two_words(object: u64, offset: u64, first: u64, second: u64) -> bool
     eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
-    let heap = AuraPackageGraph::GetProcessHeap();
-    let base = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES +% VARIANT_BYTES);
+    let heap = get_process_heap();
+    let base = heap_alloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES +% VARIANT_BYTES);
     if base == NULL {
         return false;
     }
@@ -123,7 +160,7 @@ pub fn call_two_words(object: u64, offset: u64, first: u64, second: u64) -> bool
     let types = ArgumentTypes { first: VARIANT_UI8, second: VARIANT_UI8 };
     let addresses = ArgumentAddresses { first: base, second: next };
     let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
-    let call = AuraCom::CallWithTwoPointers(
+    let call = call_with_two_pointers(
         object,
         offset,
         CALLCONV_STDCALL,
@@ -133,14 +170,14 @@ pub fn call_two_words(object: u64, offset: u64, first: u64, second: u64) -> bool
         in addresses,
         inout result,
     );
-    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, base);
+    let _ = heap_free(heap, DEFAULT_OPTIONS, base);
     call >= 0 && (result.value & HRESULT_FAILURE) == 0
 }
 
 pub fn call_word_out(object: u64, offset: u64, input: u64) -> Option[u64]
     eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
-    let heap = AuraPackageGraph::GetProcessHeap();
-    let output = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, WORD_BYTES);
+    let heap = get_process_heap();
+    let output = heap_alloc(heap, HEAP_ZERO_MEMORY, WORD_BYTES);
     if output == NULL {
         return Option::None;
     }
@@ -150,15 +187,15 @@ pub fn call_word_out(object: u64, offset: u64, input: u64) -> Option[u64]
     } else {
         Option::None
     };
-    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, output);
+    let _ = heap_free(heap, DEFAULT_OPTIONS, output);
     value
 }
 
 pub fn query_interface(object: u64, iid: InterfaceId) -> u64
     eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
-    let heap = AuraPackageGraph::GetProcessHeap();
+    let heap = get_process_heap();
     let size = (VARIANT_BYTES +% VARIANT_BYTES) +% (GUID_BYTES +% WORD_BYTES);
-    let first = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, size);
+    let first = heap_alloc(heap, HEAP_ZERO_MEMORY, size);
     if first == NULL {
         return NULL;
     }
@@ -167,11 +204,11 @@ pub fn query_interface(object: u64, iid: InterfaceId) -> u64
     let output = guid +% GUID_BYTES;
     store_argument(first, guid);
     store_argument(second, output);
-    AuraPackageGraph::CopyInterfaceId(guid, in iid, GUID_BYTES);
+    copy_interface_id(guid, in iid, GUID_BYTES);
     let types = ArgumentTypes { first: VARIANT_UI8, second: VARIANT_UI8 };
     let addresses = ArgumentAddresses { first, second };
     let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
-    let call = AuraCom::CallWithTwoPointers(
+    let call = call_with_two_pointers(
         object,
         0,
         CALLCONV_STDCALL,
@@ -186,7 +223,7 @@ pub fn query_interface(object: u64, iid: InterfaceId) -> u64
     } else {
         NULL
     };
-    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, first);
+    let _ = heap_free(heap, DEFAULT_OPTIONS, first);
     interface
 }
 
@@ -197,15 +234,15 @@ pub fn call_pointer(object: u64, offset: u64, value: u64) -> bool
 
 pub fn call_scalar(object: u64, offset: u64, value: u64, argument_type: u16) -> bool
     eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
-    let heap = AuraPackageGraph::GetProcessHeap();
-    let argument = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES);
+    let heap = get_process_heap();
+    let argument = heap_alloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES);
     if argument == NULL {
         return false;
     }
     let variant = ComArgument { header: widen_u64(argument_type), value, record_info: 0 };
-    AuraPackageGraph::RtlMoveMemory(argument, in variant, VARIANT_BYTES);
+    rtl_move_memory(argument, in variant, VARIANT_BYTES);
     let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
-    let call = AuraCom::CallWithOutPointer(
+    let call = call_with_out_pointer(
         object,
         offset,
         CALLCONV_STDCALL,
@@ -215,7 +252,7 @@ pub fn call_scalar(object: u64, offset: u64, value: u64, argument_type: u16) -> 
         in argument,
         inout result,
     );
-    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, argument);
+    let _ = heap_free(heap, DEFAULT_OPTIONS, argument);
     call >= 0 && (result.value & HRESULT_FAILURE) == 0
 }
 
@@ -231,8 +268,8 @@ pub fn call_out_pointer(object: u64, offset: u64) -> u64 eff [Ffi[AuraCom], Ffi[
 
 pub fn call_out_value(object: u64, offset: u64) -> Option[u64]
     eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
-    let heap = AuraPackageGraph::GetProcessHeap();
-    let argument = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES +% WORD_BYTES);
+    let heap = get_process_heap();
+    let argument = heap_alloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES +% WORD_BYTES);
     if argument == NULL {
         return Option::None;
     }
@@ -240,7 +277,7 @@ pub fn call_out_value(object: u64, offset: u64) -> Option[u64]
     store_argument(argument, output);
     let argument_type = VARIANT_UI8;
     let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
-    let call = AuraCom::CallWithOutPointer(
+    let call = call_with_out_pointer(
         object,
         offset,
         CALLCONV_STDCALL,
@@ -255,7 +292,7 @@ pub fn call_out_value(object: u64, offset: u64) -> Option[u64]
     } else {
         Option::None
     };
-    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, argument);
+    let _ = heap_free(heap, DEFAULT_OPTIONS, argument);
     instance
 }
 
@@ -265,8 +302,8 @@ pub fn activate(in name: Str) -> u64 eff [Ffi[AuraWinRt]] {
         Option::None => return NULL,
     };
     let mut control = NULL;
-    let status = AuraWinRt::RoActivateInstance(class_name, inout control);
-    let _ = AuraWinRt::WindowsDeleteString(class_name);
+    let status = ro_activate_instance(class_name, inout control);
+    let _ = windows_delete_string(class_name);
     if status >= 0 { control } else { NULL }
 }
 
@@ -281,8 +318,8 @@ pub fn boxed_string(string: u64) -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[A
         second: PROPERTY_VALUE_STATICS_IID_HIGH,
     };
     let mut factory = NULL;
-    let status = AuraWinRt::RoGetActivationFactory(class, in iid, inout factory);
-    let _ = AuraWinRt::WindowsDeleteString(class);
+    let status = ro_get_activation_factory(class, in iid, inout factory);
+    let _ = windows_delete_string(class);
     if status < 0 || factory == NULL {
         return NULL;
     }
@@ -296,7 +333,7 @@ pub fn boxed_string(string: u64) -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[A
 
 pub fn same_native_text(first: u64, second: u64) -> bool eff [Ffi[AuraWinRt]] {
     let mut ordering: i32 = 0;
-    AuraWinRt::WindowsCompareStringOrdinal(first, second, inout ordering) >= 0 && ordering == 0
+    windows_compare_string_ordinal(first, second, inout ordering) >= 0 && ordering == 0
 }
 
 pub fn release_if_present(object: u64) eff [Ffi[AuraCom]] {

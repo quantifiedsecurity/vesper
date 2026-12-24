@@ -11,6 +11,8 @@ use @vesper-std/fs::{
     close_reader,
     error_text,
     is_executable_path,
+    kind_dir,
+    metadata_path,
     open_reader,
     read_chunk,
 };
@@ -43,6 +45,16 @@ use @vesper/loom-cas-codec::IdErr;
 use @vesper/loom-cas-codec::id::parse_id;
 use @vesper/loom-cas-codec::name::name_code;
 use @vesper/loom-trust::verify;
+use @vesper/loom-vpkg::{
+    VpkgError,
+    collect,
+    describe,
+    encode,
+    file_count,
+    path_end,
+    path_start,
+    source_id,
+};
 use @vesper/manifest-core::parse_manifest;
 use @vesper/manifest-core::json_text::{
     NONE,
@@ -107,7 +119,7 @@ use @vesper/tool-kit::{
 };
 use @vesper/tool-kit::json_out::json_out;
 
-const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
+const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n  vesper publish <PACKAGE_DIR> [--vpkg <out.vpkg>] [--store <cas_dir>] [-o <receipt.json>] [--json]\n\nA PACKAGE_DIR is checked and packed into its canonical .vpkg source archive, without the files\nits .gitignore files leave out; nothing is uploaded. The release gates below apply to a SOURCE.ves.\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  --vpkg <out.vpkg>            Write the package archive of a PACKAGE_DIR atomically\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
 
 // The words of one `@vesper/semver` issue record that locate its caller
 // witness in the pool (offset, then length; zero length means no witness).
@@ -157,6 +169,7 @@ const FLAG_ARTIFACT: Str = "--artifact";
 const FLAG_AT: Str = "--at";
 const FLAG_STORE: Str = "--store";
 const FLAG_OUTPUT: Str = "-o";
+const FLAG_VPKG: Str = "--vpkg";
 const DEFAULT_MANIFEST: Str = "Loom.toml";
 
 const OPTION_START: u8 = 45;
@@ -220,6 +233,7 @@ struct Options {
     at: Text,
     store: Text,
     output: Text,
+    vpkg: Text,
     json: bool,
 }
 
@@ -250,6 +264,7 @@ fn new_options() -> Options {
         at: no_text(),
         store: no_text(),
         output: no_text(),
+        vpkg: no_text(),
         json: false,
     }
 }
@@ -381,7 +396,8 @@ fn parse_options(
         source.text,
         store,
         theorems,
-        timeout
+        timeout,
+        vpkg
     }: Options,
     inout message: ChunkSeq[u8],
 ) -> Parsed {
@@ -609,6 +625,17 @@ fn parse_options(
             ) {
                 return Parsed::Failed;
             }
+        } else if is(in text, FLAG_VPKG) {
+            if !take_unique(
+                in args,
+                inout i,
+                inout o.vpkg,
+                FLAG_VPKG,
+                "--vpkg requires an archive output path",
+                inout message,
+            ) {
+                return Parsed::Failed;
+            }
         } else if is(in text, FLAG_OUTPUT) {
             if !take_unique(
                 in args,
@@ -649,6 +676,10 @@ fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
 fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if !o.source.set {
         requires(inout message, in "publish requires a .ves entry source file; see publish --help");
+        return false;
+    }
+    if o.vpkg.set {
+        requires(inout message, in "--vpkg applies to a package directory, not a source file");
         return false;
     }
     if o.initial && (o.baseline.set || o.old_version.set) {
@@ -2233,6 +2264,291 @@ fn cas_ingest(
     true
 }
 
+// ---------------------------------------------------------- package archive
+
+const CHECK_COMMAND: Str = "check";
+const PACKAGE_MANIFEST: Str = "Loom.toml";
+const SOURCE_FILE_OPTIONS: Str = "a package directory takes only --vpkg, --store, -o and --json";
+
+fn is_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        metadata_path(in path).kind == kind_dir()
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Whether any option of the single-source gates was given.
+fn has_source_options(in o: Options) -> bool {
+    o.manifest.set
+        || o.initial
+        || o.baseline.set
+        || o.old_version.set
+        || o.solution.set
+        || o.advisories.set
+        || o.audit_policy.set
+        || o.olean_root.set
+        || o.olean_module.set
+        || !o.theorems.is_empty()
+        || !o.allowed_axioms.is_empty()
+        || o.lean.set
+        || o.timeout.set
+        || o.expected.set
+        || o.policy.set
+        || o.bundle.set
+        || o.artifact.set
+        || o.at.set
+}
+
+// `vesper check` of the package; false with the compiler's report written to
+// standard error, or the error in `message`.
+fn package_checks(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut compiler: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !locate(inout compiler) {
+        put(inout message, in COMPILER_NOT_FOUND);
+        return false;
+    }
+    let mut c = command_path(in compiler.as_slice());
+    arg_bytes(inout c, in CHECK_COMMAND.as_bytes());
+    arg_bytes(inout c, in directory);
+    let mut passed = false;
+    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let failure: Option[IoError] = handle Fail[IoError] in {
+        let finished = output(sink c);
+        passed = success(finished.status);
+        report.extend(in finished.stdout.as_slice());
+        report.extend(in finished.stderr.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    match failure {
+        Option::Some(e) => {
+            let text = error_text(e);
+            message.extend(in compiler.as_slice());
+            put(inout message, in ": ");
+            message.extend(in text.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    if !passed {
+        report_error(in report.as_slice());
+    }
+    passed
+}
+
+// The package's files packed: the archive and the paths it holds, one a line.
+fn packed(in directory: Slice[u8], inout archive: ChunkSeq[u8], inout names: ChunkSeq[u8])
+    eff [Ffi[StdFs], Fail[VpkgError]] {
+    let files = collect(in directory);
+    archive = encode(in files);
+    for i in 0..file_count(in files) {
+        names.extend(in files.paths[path_start(in files, i)..path_end(in files, i)]);
+        names.push(LINE_FEED);
+    }
+}
+
+// `packed`, or false with the refusal in `message`.
+fn pack(
+    in directory: Slice[u8],
+    inout archive: ChunkSeq[u8],
+    inout names: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let refusal: ChunkSeq[u8] = handle Fail[VpkgError] in {
+        packed(in directory, inout archive, inout names);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => describe(in e),
+    };
+    if refusal.is_empty() {
+        return true;
+    }
+    message.extend(in directory);
+    put(inout message, in ": ");
+    message.extend(in refusal.as_slice());
+    false
+}
+
+// The receipt's `files` array of the newline-terminated `names`.
+fn names_json(inout r#out: ChunkSeq[u8], in names: Slice[u8]) {
+    r#out.push(ARRAY_START);
+    let mut from: u64 = 0;
+    for i in 0..names.len() {
+        if byte_of(in names, i) == LINE_FEED {
+            if from != 0 {
+                r#out.push(COMMA);
+            }
+            json_text(inout r#out, in names[from..i]);
+            from = i +% 1;
+        }
+    }
+    r#out.push(ARRAY_END);
+}
+
+fn store_archive(
+    in store: Slice[u8],
+    in archive: Slice[u8],
+    inout report: ChunkSeq[u8],
+    inout code: u64,
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let opened = store_open(in store, STORE_DURABLE);
+    if !is_ok(in opened.as_slice()) {
+        let text = error_text_of(in opened.as_slice());
+        code = error_exit(in text.as_slice());
+        return false;
+    }
+    let root = opened[0..(opened.len() -% 1)];
+    let stored = store_put_blob(in root, STORE_DURABLE, STORE_DOMAIN_SOURCE, in archive);
+    if !is_ok(in stored.as_slice()) {
+        let text = error_text_of(in stored.as_slice());
+        code = error_exit(in text.as_slice());
+        return false;
+    }
+    put(inout report, in "{\"store\":");
+    json_text(inout report, in store);
+    cas_member(inout report, in "source", in stored.as_slice());
+    report.push(OBJECT_END);
+    true
+}
+
+// `vesper publish <PACKAGE_DIR>`: check the package, build its archive and
+// report it, writing it where `--vpkg` and `--store` say.
+fn publish_package(in o: Options) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
+    if has_source_options(in o) {
+        return error_exit(in SOURCE_FILE_OPTIONS.as_bytes());
+    }
+    let directory = o.source.text.as_slice();
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut manifest_path = copy_of(in directory);
+    manifest_path.push(SLASH);
+    manifest_path.extend(in PACKAGE_MANIFEST.as_bytes());
+    let mut manifest_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text(
+        in manifest_path.as_slice(),
+        MAX_SMALL_JSON_BYTES,
+        in "manifest",
+        inout manifest_source,
+        inout message,
+    ) {
+        return error_exit(in message.as_slice());
+    }
+    let mut manifest_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let start = message.len();
+    message.extend(in manifest_path.as_slice());
+    put(inout message, in ": invalid manifest: ");
+    if !parse_manifest(in manifest_source.as_slice(), inout manifest_json, inout message) {
+        return error_exit(in message.as_slice());
+    }
+    message.truncate(start);
+    let manifest = release_of(in manifest_json.as_slice());
+
+    if !package_checks(in directory, inout message) {
+        if !message.is_empty() {
+            return error_exit(in message.as_slice());
+        }
+        message.extend(in directory);
+        put(inout message, in ": the package does not check");
+        return reject(o.json, in "typecheck_error", in message.as_slice(), in "".as_bytes());
+    }
+    let mut archive: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !pack(in directory, inout archive, inout names, inout message) {
+        return reject(o.json, in "package_rejected", in message.as_slice(), in "".as_bytes());
+    }
+    let id = source_id(in archive.as_slice());
+
+    let mut cas_report: ChunkSeq[u8] = message_of(in JSON_NULL);
+    if o.store.set {
+        cas_report.clear();
+        let mut code: u64 = 0;
+        if !store_archive(
+            in o.store.text.as_slice(),
+            in archive.as_slice(),
+            inout cas_report,
+            inout code,
+        ) {
+            return code;
+        }
+    }
+    if o.vpkg.set
+        && !atomic_write(in o.vpkg.text.as_slice(), in archive.as_slice(), inout message)
+    {
+        return error_exit(in message.as_slice());
+    }
+
+    let mut receipt: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout receipt, in "{\"schema_version\":");
+    push_decimal(inout receipt, SCHEMA_VERSION);
+    put(inout receipt, in ",\"status\":\"packaged\",\"package\":");
+    json_text(inout receipt, in manifest.name.as_slice());
+    put(inout receipt, in ",\"version\":");
+    json_text(inout receipt, in manifest.version.as_slice());
+    put(inout receipt, in ",\"source_id\":");
+    json_text(inout receipt, in id.as_slice());
+    put(inout receipt, in ",\"archive_bytes\":");
+    push_decimal(inout receipt, archive.len());
+    put(inout receipt, in ",\"files\":");
+    names_json(inout receipt, in names.as_slice());
+    put(inout receipt, in ",\"cas\":");
+    receipt.extend(in cas_report.as_slice());
+    receipt.push(OBJECT_END);
+
+    if o.output.set {
+        let pretty = pretty_sorted(in receipt.as_slice());
+        if !atomic_write(in o.output.text.as_slice(), in pretty.as_slice(), inout message) {
+            return error_exit(in message.as_slice());
+        }
+    }
+    if o.json {
+        if !print_document(in receipt.as_slice()) {
+            return EXIT_PANIC;
+        }
+    } else {
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout line, in "vesper publish packaged: ");
+        line.extend(in manifest.name.as_slice());
+        line.push(SPACE);
+        line.extend(in manifest.version.as_slice());
+        put(inout line, in "\n  source:    ");
+        line.extend(in id.as_slice());
+        put(inout line, in "\n  archive:   ");
+        push_decimal(inout line, archive.len());
+        put(inout line, in " bytes, holding:\n");
+        // Every path, so that nothing is published unseen.
+        let mut at_start = true;
+        for i in 0..names.len() {
+            let b = byte_of(in names.as_slice(), i);
+            if at_start {
+                put(inout line, in "    ");
+            }
+            line.push(b);
+            at_start = b == LINE_FEED;
+        }
+        if o.vpkg.set {
+            put(inout line, in "  written:   ");
+            line.extend(in o.vpkg.text.as_slice());
+            line.push(LINE_FEED);
+        }
+        if o.store.set {
+            put(inout line, in CAS_STORE_LINE);
+            line.extend(in o.store.text.as_slice());
+            line.push(LINE_FEED);
+        }
+        if !print(in line.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    EXIT_OK
+}
+
 fn run(in args: Arguments) -> u64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let mut o = new_options();
@@ -2246,6 +2562,9 @@ fn run(in args: Arguments) -> u64
         },
         Parsed::Failed => return error_exit(in message.as_slice()),
         Parsed::Ready => (),
+    }
+    if o.source.set && is_directory(in o.source.text.as_slice()) {
+        return publish_package(in o);
     }
     if !validate_options(in o, inout message) {
         return error_exit(in message.as_slice());

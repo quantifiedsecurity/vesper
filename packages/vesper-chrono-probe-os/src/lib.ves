@@ -1,8 +1,10 @@
 // The Linux mechanisms tracked arenas do not rely on. A probe of the soft-dirty
 // bits clears them for the whole process, which is why arenas protect their own
 // mappings instead.
+use @vesper/ffi::{OsError, c_str};
 use @vesper/chrono-region::{region_base, region_free, region_new, region_page_size, region_write};
 use @vesper/chrono-watch::{WatchStart, watch_end, watch_start, watch_take};
+use self::sys::probe_sys::{O_RDONLY, O_WRONLY, c_open, close, pread, write};
 
 pub const TRACKING_USERFAULTFD: u64 = 0;
 pub const TRACKING_MPROTECT: u64 = 1;
@@ -86,9 +88,9 @@ fn watched(mechanism: u64, handle: u64) -> TrackingProbe eff [Ffi[TrackedSys], F
 
 // The descriptor and error number of opening `path`.
 fn open(in path: Slice[u8], flags: i32) -> (i32, u32) eff [Ffi[ProbeSys]] {
-    match ProbeSys::open(in path, flags, 0) {
-        Result::Ok(opened) => opened,
-        Result::Err(_) => (-1i32, wrapping_u32(EIO)),
+    match c_str(in path) {
+        Option::Some(name) => int_outcome(c_open(in name, flags, 0)),
+        Option::None => (-1i32, wrapping_u32(EIO)),
     }
 }
 
@@ -97,7 +99,7 @@ fn pagemap_entry(fd: i32, address: u64, page: u64) -> Result[u64, u64] eff [Ffi[
     let mut bytes = zeros(PAGEMAP_ENTRY_BYTES);
     let index = wrapping_shr_u64(address, trailing_zeros_u64(page));
     let offset = wrapping_i64(index *% PAGEMAP_ENTRY_BYTES);
-    let (got, error) = ProbeSys::pread(fd, inout bytes.as_slice_mut(), offset);
+    let (got, error) = word_outcome(pread(fd, inout bytes.as_slice_mut(), offset));
     if got != PAGEMAP_ENTRY_READ {
         return Result::Err(if got < 0 { errno_of(error) } else { EIO });
     }
@@ -105,14 +107,14 @@ fn pagemap_entry(fd: i32, address: u64, page: u64) -> Result[u64, u64] eff [Ffi[
 }
 
 fn clear_soft_dirty() -> u64 eff [Ffi[ProbeSys]] {
-    let (fd, error) = open(in CLEAR_REFS_PATH.as_bytes(), ProbeSys::O_WRONLY);
+    let (fd, error) = open(in CLEAR_REFS_PATH.as_bytes(), O_WRONLY);
     if fd < 0 {
         return errno_of(error);
     }
     let mut four = ChunkSeq::new[u8]();
     four.push(CLEAR_SOFT_DIRTY);
-    let (wrote, write_error) = ProbeSys::write(fd, in four.as_slice());
-    let _ = ProbeSys::close(fd);
+    let (wrote, write_error) = word_outcome(write(fd, in four.as_slice()));
+    let _ = close(fd);
     if wrote == 1 {
         0
     } else if wrote < 0 {
@@ -132,14 +134,14 @@ fn soft_dirty_bit(handle: u64) -> Result[bool, u64] eff [Ffi[ProbeSys], Ffi[Trac
     if cleared_error != 0 {
         return Result::Err(cleared_error);
     }
-    let (fd, error) = open(in PAGEMAP_PATH.as_bytes(), ProbeSys::O_RDONLY);
+    let (fd, error) = open(in PAGEMAP_PATH.as_bytes(), O_RDONLY);
     if fd < 0 {
         return Result::Err(errno_of(error));
     }
     let before = pagemap_entry(fd, address, page);
     let _ = write_one(handle);
     let after = pagemap_entry(fd, address, page);
-    let _ = ProbeSys::close(fd);
+    let _ = close(fd);
     let clear = wrapping_shr_u64(before?, SOFT_DIRTY_SHIFT) & 1 == 0;
     let set = wrapping_shr_u64(after?, SOFT_DIRTY_SHIFT) & 1 == 1;
     Result::Ok(clear && set)
@@ -164,5 +166,23 @@ pub fn optional_probes(inout probes: ChunkSeq[TrackingProbe])
     if region_new(region_page_size(), inout handle) == 0 {
         probes.push(soft_dirty(handle));
         let _ = region_free(handle);
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
 }

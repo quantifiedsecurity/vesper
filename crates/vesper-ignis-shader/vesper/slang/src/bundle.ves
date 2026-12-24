@@ -1,6 +1,13 @@
 // The bundle of one compilation: every target's reflection and one code blob
 // per entry, read out of the frame `decode_bundle` returns.
-use @vesper/ignis-shader::{TARGET_HLSL, TARGET_METAL, TARGET_SPIRV, verify_wire_record};
+use @vesper/ignis-shader::{
+    Reflection,
+    TARGET_HLSL,
+    TARGET_METAL,
+    TARGET_SPIRV,
+    parse_reflection,
+    verify_reflection,
+};
 use self::error::{ErrorKind, SlangError, error};
 
 // A frame word, and where the targets start: after the status and the count.
@@ -29,6 +36,8 @@ pub struct Bundle {
     pub fuel_consumed: Option[u64],
     pub entries: Entries,
     pub frame: ChunkSeq[u8],
+    // Each target's reflection, parsed, in target order.
+    pub reflections: ChunkSeq[Reflection],
 }
 
 // A host record a shader's parameter must be laid out as.
@@ -157,6 +166,14 @@ fn blob_of(in bundle: Bundle, index: u64, blob: u64) -> ChunkSeq[u8] {
     bytes
 }
 
+// Parses each target's reflection, so `verify` does not parse it per record.
+pub fn parse_reflections(inout bundle: Bundle) {
+    for index in 0..target_count(in bundle) {
+        let text = blob_of(in bundle, index, 0);
+        bundle.reflections.push(parse_reflection(in text.as_slice()));
+    }
+}
+
 // The JSON text of Slang's reflection for a target, with the `stage` of every
 // entry point present.
 pub fn reflection(in bundle: Bundle, kind: u64) -> Option[ChunkSeq[u8]] {
@@ -210,14 +227,19 @@ fn target_name(kind: u64) -> Str {
 // uploaded: the first target that disagrees is the failure.
 pub fn verify(in bundle: Bundle, in record: WireRecord) -> Result[u64, SlangError] {
     for index in 0..target_count(in bundle) {
-        let described = blob_of(in bundle, index, 0);
-        if !verify_wire_record(
-            in described.as_slice(),
-            in record.parameter.as_slice(),
-            record.size,
-            in record.fields.as_slice(),
-            record.field_count,
-        ) {
+        let fits = handle Fail[RuntimeError] in {
+            verify_reflection(
+                in bundle.reflections[index],
+                in record.parameter.as_slice(),
+                record.size,
+                in record.fields.as_slice(),
+                record.field_count,
+            )
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+        if !fits {
             let mut failure = error(ErrorKind::Wire, target_name(target_kind(in bundle, index)));
             failure.message.extend(in DISAGREES.as_bytes());
             failure.message.extend(in record.parameter.as_slice());

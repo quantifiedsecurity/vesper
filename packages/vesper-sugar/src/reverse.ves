@@ -102,6 +102,7 @@ use self::reverse_repeat::{
     terminal_scope,
     tree_source_extents,
     variable_extents,
+    without_optional_groups,
 };
 use self::reverse_tail::{TailFold, graph_expansions_equivalent, tail_tokens_match};
 use self::scope::{ScopeJump, recover_scope_jumps};
@@ -266,6 +267,11 @@ fn spend(inout work: u64, amount: u64) -> bool {
 
 fn fragment(in source: ChunkSeq[u8], in cst: Cst, node: u64) -> ChunkSeq[u8] {
     range_of(in source, inc(sig_start(in cst, node)), sub(n_end(in cst, node), 1))
+}
+
+// A rule's pattern as inversion reads it: without its optional groups.
+fn rule_pattern(in source: ChunkSeq[u8], in cst: Cst, node: u64) -> ChunkSeq[u8] {
+    without_optional_groups(in fragment(in source, in cst, node))
 }
 
 fn hole_at(in holes: Slice[Hole], i: u64) -> Hole {
@@ -437,7 +443,7 @@ fn compile_rule(
     if p.len() != 1 || t.len() != 1 {
         return Option::None;
     }
-    let pattern = fragment(in source, in cst, w64(in p, 0));
+    let pattern = rule_pattern(in source, in cst, w64(in p, 0));
     let template = fragment(in source, in cst, w64(in t, 0));
     let scope_tail = checked_candidate && terminal_scope(in pattern);
     if scope_tail && (expression || item) {
@@ -2851,7 +2857,7 @@ fn compile_decl_rules(
         }
         let pattern = children_of(in cst, rule_node, NodeKind::SugarPattern);
         let extents = if checked_candidate && pattern.len() == 1 {
-            variable_extents(in fragment(in source, in cst, w64(in pattern, 0)))
+            variable_extents(in rule_pattern(in source, in cst, w64(in pattern, 0)))
         } else {
             0
         };
@@ -2863,7 +2869,7 @@ fn compile_decl_rules(
         if extents != 0 && spend(inout work, shape_source.len()) {
             let template = children_of(in cst, rule_node, NodeKind::SugarTemplate);
             if template.len() == 1 {
-                let pat = fragment(in source, in cst, w64(in pattern, 0));
+                let pat = rule_pattern(in source, in cst, w64(in pattern, 0));
                 let body = fragment(in source, in cst, w64(in template, 0));
                 if extents == FOREST_EXTENT {
                     if let Option::Some(normalized) = opaque_splices(in pat, true) {
@@ -3986,7 +3992,7 @@ fn declaration_inverse(
                 for clause in clauses.as_slice() {
                     let pat = children_of(in cst, clause, NodeKind::SugarPattern);
                     if pat.len() == 1
-                        && variable_extents(in fragment(in declaration, in cst, w64(in pat, 0)))
+                        && variable_extents(in rule_pattern(in declaration, in cst, w64(in pat, 0)))
                             == FOREST_EXTENT
                     {
                         return DeclarationInverse::InverseStructural(1);
@@ -4470,6 +4476,21 @@ test {
         );
         has_variadic_folds(in repeated_matches, in "pack!(1,2,3)")
             && has_variadic_folds(in sequence_matches, in "pack!(1, 2, 3)")
+    }
+
+    fn test_checked_candidates_invert_past_an_optional_group() -> bool {
+        let mut code = source(
+            in "sugar pack: call { rule (pack!($($item:expr),* $(,)?)) => { helpers::build($($item),*) } }"
+        );
+        code.extend(in " fn build() { helpers::build(1, 2, 3); helpers::build(); }".as_bytes());
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let matches = reverse_matches_with_imports_checked_candidates(
+            in code,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK,
+        );
+        has_variadic_folds(in matches, in "pack!(1,2,3)")
     }
 
     fn test_checked_candidate_replays_ragged_nested_repetitions() -> bool {

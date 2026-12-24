@@ -6,6 +6,7 @@ use self::signal::{Signal, compile_waker, signal_guest};
 use @vesper/stage2-os::{
     Usage,
     advise_huge_pages,
+    create_thread,
     current_rss_kib,
     join_thread,
     now_millis,
@@ -16,7 +17,9 @@ use @vesper/stage2-os::{
     thread_request,
 };
 use @vesper/wasmtime::{
+    ByteVector,
     CoreFailure,
+    OutWord,
     allocate,
     byte_at,
     bytes_at,
@@ -32,6 +35,48 @@ use @vesper/wasmtime::{
     release,
     set_i32,
     shared_memory_extern,
+    wasm_config_new,
+    wasm_engine_delete,
+    wasm_engine_new_with_config,
+    wasm_externtype_as_memorytype_const,
+    wasm_externtype_kind,
+    wasm_functype_delete,
+    wasm_functype_new,
+    wasm_functype_results,
+    wasm_importtype_module,
+    wasm_importtype_name,
+    wasm_importtype_type,
+    wasm_importtype_vec_delete,
+    wasm_valtype_new,
+    wasm_valtype_vec_new,
+    wasmtime_caller_context,
+    wasmtime_config_cache_config_load,
+    wasmtime_config_epoch_interruption_set,
+    wasmtime_config_memory_reservation_set,
+    wasmtime_config_parallel_compilation_set,
+    wasmtime_config_shared_memory_set,
+    wasmtime_config_wasm_gc_set,
+    wasmtime_config_wasm_multi_memory_set,
+    wasmtime_config_wasm_tail_call_set,
+    wasmtime_config_wasm_threads_set,
+    wasmtime_context_set_epoch_deadline,
+    wasmtime_engine_increment_epoch,
+    wasmtime_func_type,
+    wasmtime_instance_export_get,
+    wasmtime_linker_define_func,
+    wasmtime_linker_delete,
+    wasmtime_linker_new,
+    wasmtime_memorytype_is64,
+    wasmtime_memorytype_isshared,
+    wasmtime_module_delete,
+    wasmtime_module_imports,
+    wasmtime_sharedmemory_data,
+    wasmtime_sharedmemory_data_size,
+    wasmtime_sharedmemory_delete,
+    wasmtime_sharedmemory_new,
+    wasmtime_store_context,
+    wasmtime_store_delete,
+    wasmtime_store_new,
     word_at,
     write_word,
 };
@@ -191,22 +236,22 @@ fn text_of(words: Str) -> ChunkSeq[u8] {
 
 fn engine_config(in options: Options, threaded: bool) -> u64
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
-    let config = Wasmtime::wasm_config_new();
+    let config = wasm_config_new();
     if config == 0 {
         return 0;
     }
-    Wasmtime::wasmtime_config_wasm_threads_set(config, 1);
-    Wasmtime::wasmtime_config_shared_memory_set(config, 1);
-    Wasmtime::wasmtime_config_wasm_multi_memory_set(config, 1);
-    Wasmtime::wasmtime_config_wasm_tail_call_set(config, 1);
-    Wasmtime::wasmtime_config_wasm_gc_set(config, 1);
+    wasmtime_config_wasm_threads_set(config, 1);
+    wasmtime_config_shared_memory_set(config, 1);
+    wasmtime_config_wasm_multi_memory_set(config, 1);
+    wasmtime_config_wasm_tail_call_set(config, 1);
+    wasmtime_config_wasm_gc_set(config, 1);
     // The epoch interrupt is the trap protocol's stop for running threads: a
     // module that never spawns one needs no epoch checks, which cost speed in
     // every loop and call.
-    Wasmtime::wasmtime_config_epoch_interruption_set(config, if threaded { 1 } else { 0 });
-    Wasmtime::wasmtime_config_parallel_compilation_set(config, 1);
+    wasmtime_config_epoch_interruption_set(config, if threaded { 1 } else { 0 });
+    wasmtime_config_parallel_compilation_set(config, 1);
     if options.cache {
-        let error = Wasmtime::wasmtime_config_cache_config_load(config, 0);
+        let error = wasmtime_config_cache_config_load(config, 0);
         if error != 0 {
             let mut line = text_of(CACHE_UNAVAILABLE);
             let message = error_message(error);
@@ -217,7 +262,7 @@ fn engine_config(in options: Options, threaded: bool) -> u64
         }
     }
     if options.memory_reservation != 0 {
-        Wasmtime::wasmtime_config_memory_reservation_set(config, options.memory_reservation);
+        wasmtime_config_memory_reservation_set(config, options.memory_reservation);
     }
     config
 }
@@ -235,7 +280,7 @@ pub fn prepare(in options: Options, in bytes: Slice[u8]) -> Result[Prepared, Chu
     let engine = if config == 0 {
         0
     } else {
-        Wasmtime::wasm_engine_new_with_config(config)
+        wasm_engine_new_with_config(config)
     };
     if engine == 0 {
         return Result::Err(text_of("engine: Wasmtime refused the configuration"));
@@ -253,7 +298,7 @@ pub fn prepare(in options: Options, in bytes: Slice[u8]) -> Result[Prepared, Chu
             )
         },
         Result::Err(message) => {
-            Wasmtime::wasm_engine_delete(engine);
+            wasm_engine_delete(engine);
             let mut line = text_of("module: ");
             let words = message.as_slice();
             append(inout line, in words);
@@ -263,8 +308,8 @@ pub fn prepare(in options: Options, in bytes: Slice[u8]) -> Result[Prepared, Chu
 }
 
 pub fn release_prepared(in prepared: Prepared) eff [Ffi[Wasmtime]] {
-    Wasmtime::wasmtime_module_delete(prepared.module);
-    Wasmtime::wasm_engine_delete(prepared.engine);
+    wasmtime_module_delete(prepared.module);
+    wasm_engine_delete(prepared.engine);
 }
 
 // ---------------------------------------------------------------------------
@@ -283,19 +328,19 @@ fn memory_import(in imports: ByteVector, name: Str) -> u64
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     for index in 0..imports.size {
         let import_type = word_at(imports.data +% index *% POINTER_BYTES);
-        let module = name_bytes(Wasmtime::wasm_importtype_module(import_type));
-        let field_name = name_bytes(Wasmtime::wasm_importtype_name(import_type));
+        let module = name_bytes(wasm_importtype_module(import_type));
+        let field_name = name_bytes(wasm_importtype_name(import_type));
         let module_words = module.as_slice();
         let field_words = field_name.as_slice();
         if !module_words.eq(in ENV_MODULE.as_bytes()) || !field_words.eq(in name.as_bytes()) {
             continue;
         }
-        let kind = Wasmtime::wasm_importtype_type(import_type);
-        if Wasmtime::wasm_externtype_kind(kind) != EXTERNTYPE_MEMORY {
+        let kind = wasm_importtype_type(import_type);
+        if wasm_externtype_kind(kind) != EXTERNTYPE_MEMORY {
             continue;
         }
-        let memory_type = Wasmtime::wasm_externtype_as_memorytype_const(kind);
-        if Wasmtime::wasmtime_memorytype_isshared(memory_type) != 0 {
+        let memory_type = wasm_externtype_as_memorytype_const(kind);
+        if wasmtime_memorytype_isshared(memory_type) != 0 {
             return memory_type;
         }
     }
@@ -308,7 +353,7 @@ fn new_shared_memory(engine: u64, memory_type: u64) -> Result[u64, ChunkSeq[u8]]
         return Result::Ok(0);
     }
     let mut memory = OutWord { value: 0 };
-    let error = Wasmtime::wasmtime_sharedmemory_new(engine, memory_type, inout memory);
+    let error = wasmtime_sharedmemory_new(engine, memory_type, inout memory);
     if error != 0 {
         return Result::Err(error_message(error));
     }
@@ -319,13 +364,13 @@ fn new_shared_memory(engine: u64, memory_type: u64) -> Result[u64, ChunkSeq[u8]]
 fn create_memories(run: u64) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let engine = field(run, RUN_ENGINE);
     let mut imports = ByteVector { size: 0, data: 0 };
-    Wasmtime::wasmtime_module_imports(field(run, RUN_MODULE), inout imports);
+    wasmtime_module_imports(field(run, RUN_MODULE), inout imports);
     let mut world_type = memory_import(in imports, MEM_WORLD);
     if world_type == 0 {
         world_type = memory_import(in imports, MEM_SINGLE);
     }
     let slabs_type = memory_import(in imports, MEM_SLABS);
-    let wide = world_type != 0 && Wasmtime::wasmtime_memorytype_is64(world_type) != 0;
+    let wide = world_type != 0 && wasmtime_memorytype_is64(world_type) != 0;
     set_field(run, RUN_WIDE, if wide { 1 } else { 0 });
     let failure = match new_shared_memory(engine, world_type) {
         Result::Ok(world) => {
@@ -340,12 +385,12 @@ fn create_memories(run: u64) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[Was
         },
         Result::Err(message) => Option::Some(message),
     };
-    Wasmtime::wasm_importtype_vec_delete(inout imports);
+    wasm_importtype_vec_delete(inout imports);
     failure
 }
 
 fn value_type(letter: u8) -> u64 eff [Ffi[Wasmtime]] {
-    Wasmtime::wasm_valtype_new(
+    wasm_valtype_new(
         if letter == WIDE_LETTER {
             KIND_I64
         } else {
@@ -365,7 +410,7 @@ fn fill_types(inout vector: ByteVector, letters: Str) eff [Ffi[Wasmtime], Ffi[Wa
             write_word(array +% at *% POINTER_BYTES, value_type(letter));
         }
     }
-    Wasmtime::wasm_valtype_vec_new(inout vector, count, array);
+    wasm_valtype_vec_new(inout vector, count, array);
     release(array);
 }
 
@@ -390,8 +435,8 @@ fn define(
     let mut result_types = ByteVector { size: 0, data: 0 };
     fill_types(inout param_types, params);
     fill_types(inout result_types, results);
-    let function_type = Wasmtime::wasm_functype_new(inout param_types, inout result_types);
-    let error = Wasmtime::wasmtime_linker_define_func(
+    let function_type = wasm_functype_new(inout param_types, inout result_types);
+    let error = wasmtime_linker_define_func(
         field(run, RUN_LINKER),
         in module.as_bytes(),
         in name.as_bytes(),
@@ -400,7 +445,7 @@ fn define(
         data,
         0,
     );
-    Wasmtime::wasm_functype_delete(function_type);
+    wasm_functype_delete(function_type);
     if error != 0 {
         failure = Option::Some(error_message(error));
     }
@@ -411,7 +456,7 @@ fn define(
 fn build_linker(run: u64, records: u64) -> Option[ChunkSeq[u8]]
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let engine = field(run, RUN_ENGINE);
-    let linker = Wasmtime::wasmtime_linker_new(engine);
+    let linker = wasmtime_linker_new(engine);
     set_field(run, RUN_LINKER, linker);
     let mut used: u64 = 0;
     let mut failure: Option[ChunkSeq[u8]] = Option::None;
@@ -662,10 +707,10 @@ fn build_linker(run: u64, records: u64) -> Option[ChunkSeq[u8]]
     if let Option::Some(message) = failure {
         return Option::Some(message);
     }
-    let store = Wasmtime::wasmtime_store_new(engine, 0, 0);
-    let context = Wasmtime::wasmtime_store_context(store);
+    let store = wasmtime_store_new(engine, 0, 0);
+    let context = wasmtime_store_context(store);
     let refused = define_memories(run, context);
-    Wasmtime::wasmtime_store_delete(store);
+    wasmtime_store_delete(store);
     refused
 }
 
@@ -716,12 +761,12 @@ fn decommit(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage
     } else if offset % PAGE_BYTES != 0 || length % PAGE_BYTES != 0 {
         append_range(inout message, offset, length);
         append_str(inout message, " is not page-aligned");
-    } else if offset +% length > Wasmtime::wasmtime_sharedmemory_data_size(memory) {
+    } else if offset +% length > wasmtime_sharedmemory_data_size(memory) {
         append_range(inout message, offset, length);
         append_str(inout message, " is past the memory");
     } else {
         if length > 0 {
-            let start = Wasmtime::wasmtime_sharedmemory_data(memory) +% offset;
+            let start = wasmtime_sharedmemory_data(memory) +% offset;
             release_pages(start, length);
         }
         return;
@@ -752,7 +797,7 @@ pub fn host_call(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nre
     let mut call = Call {
         run,
         caller,
-        context: Wasmtime::wasmtime_caller_context(caller),
+        context: wasmtime_caller_context(caller),
         args,
         results,
         trap: 0,
@@ -785,7 +830,7 @@ fn abort(run: u64, in message: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     unlock(run);
     signal_guest(run, in Signal::Trapped);
     if field(run, RUN_THREADED) != 0 {
-        Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
+        wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
     }
 }
 
@@ -809,7 +854,7 @@ fn fail_thread(run: u64, tid: u64, in message: Slice[u8])
 fn export_of(context: u64, instance: u64, in name: Slice[u8]) -> u64
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let item = allocate(1, EXTERN_BYTES);
-    if Wasmtime::wasmtime_instance_export_get(context, instance, in name, item) == 0 {
+    if wasmtime_instance_export_get(context, instance, in name, item) == 0 {
         release(item);
         return 0;
     }
@@ -836,9 +881,9 @@ fn result_count(context: u64, item: u64) -> u64 eff [Ffi[Wasmtime], Ffi[Wasmtime
     if function == 0 {
         return 0;
     }
-    let function_type = Wasmtime::wasmtime_func_type(context, function);
-    let count = word_at(Wasmtime::wasm_functype_results(function_type));
-    Wasmtime::wasm_functype_delete(function_type);
+    let function_type = wasmtime_func_type(context, function);
+    let count = word_at(wasm_functype_results(function_type));
+    wasm_functype_delete(function_type);
     count
 }
 
@@ -909,14 +954,14 @@ fn run_worker(context: u64, instance: u64, tid: u64, start: u64) -> Option[Chunk
 // Runs one thread to its end. Any failure aborts the whole run.
 fn run_thread(run: u64, tid: u64, start: u64)
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
-    let store = Wasmtime::wasmtime_store_new(field(run, RUN_ENGINE), 0, 0);
+    let store = wasmtime_store_new(field(run, RUN_ENGINE), 0, 0);
     if store == 0 {
         fail_thread(run, tid, in "Wasmtime made no store".as_bytes());
         return;
     }
-    let context = Wasmtime::wasmtime_store_context(store);
+    let context = wasmtime_store_context(store);
     if field(run, RUN_THREADED) != 0 {
-        Wasmtime::wasmtime_context_set_epoch_deadline(context, EPOCH_TRAP_TICKS);
+        wasmtime_context_set_epoch_deadline(context, EPOCH_TRAP_TICKS);
     }
     let failure = match instantiate_module(
         field(run, RUN_LINKER),
@@ -938,7 +983,7 @@ fn run_thread(run: u64, tid: u64, start: u64)
         let text = message.as_slice();
         fail_thread(run, tid, in text);
     }
-    Wasmtime::wasmtime_store_delete(store);
+    wasmtime_store_delete(store);
 }
 
 pub fn thread_main(record: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
@@ -955,7 +1000,7 @@ fn start_thread(run: u64, tid: u64, start: u64) -> u64 eff [Ffi[WasmtimeMemory],
     set_field(record, THREAD_TID, tid);
     set_field(record, THREAD_START, start);
     let request = thread_request(THREAD_STACK_BYTES);
-    let result = Stage2Os::create_thread(
+    let result = create_thread(
         request.first,
         request.second,
         thread_main,
@@ -1038,7 +1083,7 @@ fn shutdown_workers(run: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage
                 lock(run);
                 set_field(run, RUN_ABORTED, 1);
                 unlock(run);
-                Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
+                wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
                 signal_guest(run, in Signal::Wake);
             }
             sleep_micros(JOIN_POLL_MICROS);
@@ -1055,11 +1100,11 @@ fn advise_growth(run: u64, inout advised: u64)
     if world == 0 {
         return;
     }
-    let size = Wasmtime::wasmtime_sharedmemory_data_size(world);
+    let size = wasmtime_sharedmemory_data_size(world);
     if size -% advised < HUGE_PAGE_BATCH {
         return;
     }
-    let data = Wasmtime::wasmtime_sharedmemory_data(world);
+    let data = wasmtime_sharedmemory_data(world);
     advise_huge_pages(data +% advised, size -% advised);
     advised = size;
 }
@@ -1089,7 +1134,7 @@ fn watch_entry(run: u64, thread: u64, in options: Options, started: u64, cpu_sta
         // repeat both until it returns.
         if aborted(run) {
             signal_guest(run, in Signal::Wake);
-            Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
+            wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
         }
         if options.sample_millis != 0 {
             let wall = now_millis() -% started;
@@ -1139,17 +1184,17 @@ fn end_run(run: u64, records: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[
     drop_handles(run);
     let linker = field(run, RUN_LINKER);
     if linker != 0 {
-        Wasmtime::wasmtime_linker_delete(linker);
+        wasmtime_linker_delete(linker);
     }
     for memory in 0..2 {
         let found = field(run, if memory == 0 { RUN_WORLD } else { RUN_SLABS });
         if found != 0 {
-            Wasmtime::wasmtime_sharedmemory_delete(found);
+            wasmtime_sharedmemory_delete(found);
         }
     }
     let waker = field(run, RUN_WAKER);
     if waker != 0 {
-        Wasmtime::wasmtime_module_delete(waker);
+        wasmtime_module_delete(waker);
     }
     release(records);
     release(field(run, RUN_WORKERS));

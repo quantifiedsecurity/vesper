@@ -58,6 +58,7 @@ use @vesper/check-data::util::{
     take_vector,
     work_vectors,
 };
+use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/cli-commands::{join, parent};
 use @vesper/driver::triple::{
     driver_target_os,
@@ -238,6 +239,8 @@ struct Ld {
     mods: ChunkSeq[u64],
     // The indices of the modules only their own package may import.
     private_mods: ChunkSeq[u64],
+    // The packages whose `capability_ceiling` omits `Alloc`.
+    capped_pkgs: ChunkSeq[u64],
     // Module path segments (start, end).
     segs: ChunkSeq[u64],
     // The packages being loaded, outermost first.
@@ -767,39 +770,46 @@ const SHARED_HANDOFF_PACKAGE: Str = "@vesper-std/sync";
 const PACKAGE_TABLE: Str = "package";
 const CEILING_KEY_NAME: Str = "capability_ceiling";
 const RAW_SHARED_CAPABILITY: Str = "SyncRaw";
+// The heap effect. A package whose `capability_ceiling` omits it grows no
+// heap (`E0401`, reported by the check).
+const HEAP_CAPABILITY: Str = "Alloc";
 const SHARED_HEAD: Str = "Shared";
 const INTO_RAW_NAME: Str = "into_raw";
 const FROM_RAW_NAME: Str = "from_raw";
 
 fn shared_handoff_admitted(in name: Slice[u8], in manifest: Slice[u8]) -> bool {
-    if eq(in name, in SHARED_HANDOFF_PACKAGE.as_bytes()) {
-        return true;
-    }
+    eq(in name, in SHARED_HANDOFF_PACKAGE.as_bytes())
+        || ceiling_lists(in manifest, in RAW_SHARED_CAPABILITY) == Option::Some(true)
+}
+
+// Whether the manifest's `capability_ceiling` lists `capability`, or `None`
+// when the manifest declares no ceiling.
+fn ceiling_lists(in manifest: Slice[u8], in capability: Str) -> Option[bool] {
     let doc = parse(in manifest);
     let root = match doc.root_id() {
         Option::Some(id) => id,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     let package = match doc.field(root, in PACKAGE_TABLE) {
         Option::Some(id) => id,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     let ceiling = match doc.field(package, in CEILING_KEY_NAME) {
         Option::Some(id) => id,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     let entries = match doc.array_values(ceiling) {
         Option::Some(ids) => ids,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     for id in entries.as_slice() {
         if let Option::Some(entry) = doc.string_bytes(id) {
-            if eq(in entry.as_slice(), in RAW_SHARED_CAPABILITY.as_bytes()) {
-                return true;
+            if eq(in entry.as_slice(), in capability.as_bytes()) {
+                return Option::Some(true);
             }
         }
     }
-    false
+    Option::Some(false)
 }
 
 // The first token at or after `i` that is not trivia.
@@ -2485,6 +2495,9 @@ fn package_with_buffers(
     }
     let index = np;
     let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
+    if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
+        l.capped_pkgs.push(index);
+    }
     if index == ROOT_PACKAGE {
         l.standard_anchor.extend(in dir);
     }
@@ -3363,7 +3376,8 @@ fn foreign_type_rows(in l: Ld, np: u64) -> ChunkSeq[u64] {
 }
 
 // The graph's bytes `HostSession::assembled` takes: the input, then the `.vsys` libraries, the
-// objects and the original texts of the modules whose sugar was expanded.
+// objects, the original texts of the modules whose sugar was expanded and the
+// files of the packages whose `capability_ceiling` omits `Alloc`.
 fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
     let t = l.t.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3418,6 +3432,19 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
                 )
             ],
         );
+    }
+    let mut capped: u64 = 0;
+    for m in 0..l.mods.len() / MODULE {
+        if listed(in l.capped_pkgs.as_slice(), w(in l.mods.as_slice(), m *% MODULE)) {
+            capped = capped +% 1;
+        }
+    }
+    put(inout o, capped);
+    for m in 0..l.mods.len() / MODULE {
+        let a = m *% MODULE;
+        if listed(in l.capped_pkgs.as_slice(), w(in l.mods.as_slice(), a)) {
+            put(inout o, w(in l.mods.as_slice(), a +% MOD_FILE));
+        }
     }
     o
 }
@@ -5431,6 +5458,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         files: ChunkSeq::new[u64](),
         mods: ChunkSeq::new[u64](),
         private_mods: ChunkSeq::new[u64](),
+        capped_pkgs: ChunkSeq::new[u64](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
         vsys: ChunkSeq::new[u64](),
@@ -5897,6 +5925,16 @@ fn read_graph_internal(
                 return sugar_error(in l, in sugars);
             },
         }
+    }
+    // A graph whose modules use destination holes is assembled with them
+    // declared (manuscript 4.4).
+    match declare_graph_holes(in graph_bytes.as_slice()) {
+        GraphHoles::GraphWithoutHoles => {},
+        GraphHoles::GraphHolesRefused(message) => return GraphRead::GraphLoadFailed(message),
+        GraphHoles::GraphHolesDeclared(declared) => {
+            assembly = assembly_begin_tests_bytes(in declared.as_slice(), tests_package);
+            graph_bytes = declared;
+        },
     }
     keep_legacy_macro_errors(in l, inout assembly, in graph_bytes.as_slice(), in tests_package);
     if !lint_path.is_empty()

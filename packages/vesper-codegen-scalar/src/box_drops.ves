@@ -7,8 +7,9 @@
 use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::default_type;
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
-use @vesper/library-ir::drops::{AbortDrop, fail_exit_drops};
+use @vesper/library-ir::drops::{AbortDrop, BoxPath, box_paths, fail_exit_drops};
 use @vesper/place-ir::{FnRow, Program};
+use @vesper/place-ir::codes::{PARAM_DROP, drop_kind};
 use super::Gen;
 use super::body::Header;
 
@@ -18,6 +19,8 @@ const BLOCK_ENTRY: u64 = 2;
 const TEMP_WORDS: u64 = 3;
 const PLACE_WORDS: u64 = 4;
 const PLACE_PATH: u64 = 2;
+// The words of an `OtherFields` drop: kind, value, type and the field kept.
+const OTHER_WORDS: u64 = 4;
 const ABSENT: u64 = 18446744073709551615;
 
 pub const INST_FREE_BOX_LOCAL: u64 = 150;
@@ -46,6 +49,17 @@ enum Source: _ {
     Place = 1,
 }
 
+// `DropKind::OtherFields`, which only a `PARAM_DROP` release may name here:
+// it is left.
+const OTHER_FIELDS: u64 = 2;
+
+// What scheduling one release decides.
+enum Fate: _ {
+    Kept = 0,
+    Skipped = 1,
+    Refused = 2,
+}
+
 pub copy struct Release {
     block: u64,
     point: u64,
@@ -65,6 +79,9 @@ pub copy struct Release {
     tree_len: u64,
     offset: u64,
     source: u64,
+    // Planned only for a type parameter's value (`PARAM_DROP`): skipped
+    // where the instance cannot release it.
+    optional: bool,
 }
 
 // The releases of a function, with the words of the drop trees they name and
@@ -90,6 +107,21 @@ impl Schedule {
 pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
     let (valid, any, _) = decode_releases(in p, p.function(fi), false);
     valid && any
+}
+
+// Whether every release of graph `f` is of a type parameter's value: a graph
+// expanded in a caller, which runs none of its releases, leaves those.
+pub fn only_param_releases(in p: Program, f: FnRow) -> bool {
+    let (valid, _, schedule) = decode_releases(in p, f, true);
+    if !valid {
+        return false;
+    }
+    for release in schedule.releases.as_slice() {
+        if !release.optional {
+            return false;
+        }
+    }
+    true
 }
 
 // The gate validates the entire trailer without building the schedule.
@@ -147,10 +179,21 @@ fn scan_releases(
                 if add(at, TEMP_WORDS) > end {
                     return false;
                 }
-                let kind = p.op(at);
+                let marked = p.op(at);
+                let optional = marked >= PARAM_DROP;
+                let kind = drop_kind(marked);
                 let id = p.op(inc(at));
                 let mut field_path = ABSENT;
                 let mut path_n: u64 = 0;
+                // Only a type parameter's value is left unreleased: the
+                // program builder's own such drop refuses the body.
+                if kind == OTHER_FIELDS && optional {
+                    at = add(at, OTHER_WORDS);
+                    if at > end {
+                        return false;
+                    }
+                    continue;
+                }
                 if kind == Source::Place {
                     let path = p.op(add(at, PLACE_PATH));
                     if path >= p.path_count() {
@@ -188,6 +231,7 @@ fn scan_releases(
                     tree_len: 0,
                     offset: ABSENT,
                     source: Source::Value,
+                    optional,
                 });
             }
         }
@@ -206,6 +250,49 @@ impl Gen {
         false
     }
 
+    // A generic graph's trailer lists its values of a type parameter, whose
+    // types an instance has substituted. A value whose type holds no box is
+    // not released here, and a local struct or tuple is released by the fields
+    // that hold one, as in a graph written for the type: the sequence drop
+    // slots free its other fields.
+    fn instance_releases(inout self.{ctx}, inout schedule.{names, releases}: Schedule) {
+        let mut kept = ChunkSeq::new[Release]();
+        let mut paths = ChunkSeq::new[BoxPath]();
+        for i in 0..schedule.releases.len() {
+            let release = match schedule.releases.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => break,
+            };
+            let ty = default_type(inout self.ctx.types, n32(release.ty));
+            if !contains_box(inout self.ctx, ty) {
+                continue;
+            }
+            if release.kind != Source::Place {
+                kept.push(release);
+                continue;
+            }
+            paths.clear();
+            box_paths(
+                inout self.ctx.types,
+                inout self.ctx.names,
+                in self.ctx.world,
+                ty,
+                inout schedule.names,
+                release.path_at,
+                release.path_n,
+                inout paths,
+            );
+            for field in paths.as_slice() {
+                let mut part = release;
+                part.path_at = field.path_at;
+                part.path_n = field.path_n;
+                part.ty = widen_u64(field.ty);
+                kept.push(part);
+            }
+        }
+        schedule.releases = kept;
+    }
+
     fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: Schedule) -> bool {
         if f.tn != 0 && !self.program.trailer_plain(f) {
             let (valid, _, decoded) = decode_releases(in self.program, f, true);
@@ -214,16 +301,22 @@ impl Gen {
             }
             schedule.releases = decoded.releases;
             schedule.names = decoded.names;
+            self.instance_releases(inout schedule);
         }
+        let leaf = self.ctx.world.boxes_active()
+            && (!h.fails.is_empty() || self.nested_depth != 0)
+            && (self.has_leaf_box(in h.vty)
+                || self.has_leaf_box(in h.lty)
+                || self.has_leaf_box(in h.pty));
         if self.ctx.world.boxes_active()
             && (!h.fails.is_empty() || self.nested_depth != 0)
-            && (!schedule.releases.is_empty()
-                || self.has_leaf_box(in h.vty)
-                || self.has_leaf_box(in h.lty)
-                || self.has_leaf_box(in h.pty))
+            && (leaf || !schedule.releases.is_empty())
         {
+            // A function that released nothing but type parameters' values
+            // before its failure exits are planned may leave those too.
+            let strict = leaf || has_required(in schedule);
             let mut drops = ChunkSeq::new[AbortDrop]();
-            if !fail_exit_drops(
+            if fail_exit_drops(
                 in self.program,
                 self.fi,
                 inout self.ctx.names,
@@ -232,27 +325,29 @@ impl Gen {
                 inout drops,
                 inout schedule.names,
             ) {
+                for d in drops.as_slice() {
+                    schedule.releases.push(Release {
+                        block: d.block,
+                        point: Point::Abort,
+                        instruction: d.instruction,
+                        kind: if d.place {
+                            Source::Place
+                        } else {
+                            Source::Value
+                        },
+                        id: d.id,
+                        ty: widen_u64(d.ty),
+                        path_at: d.path_at,
+                        path_n: d.path_n,
+                        tree_at: 0,
+                        tree_len: 0,
+                        offset: ABSENT,
+                        source: Source::Value,
+                        optional: !strict,
+                    });
+                }
+            } else if strict {
                 return false;
-            }
-            for d in drops.as_slice() {
-                schedule.releases.push(Release {
-                    block: d.block,
-                    point: Point::Abort,
-                    instruction: d.instruction,
-                    kind: if d.place {
-                        Source::Place
-                    } else {
-                        Source::Value
-                    },
-                    id: d.id,
-                    ty: widen_u64(d.ty),
-                    path_at: d.path_at,
-                    path_n: d.path_n,
-                    tree_at: 0,
-                    tree_len: 0,
-                    offset: ABSENT,
-                    source: Source::Value,
-                });
             }
         }
         let mut kept: u64 = 0;
@@ -261,138 +356,166 @@ impl Gen {
                 Option::Some(x) => x,
                 Option::None => return false,
             };
-            let place = release.kind == Source::Place;
-            let id = if place {
-                self.body_local(in h, release.id)
-            } else {
-                self.body_value(in h, release.id)
-            };
-            if id == ABSENT {
+            let fate = self.schedule_release(in h, release, kept, inout schedule);
+            if fate == Fate::Kept {
+                kept = inc(kept);
+            } else if fate == Fate::Refused && !release.optional {
                 return false;
             }
-            let ty = if place {
-                widen_u64(self.body_local_type(in h, id))
-            } else {
-                u64_at(in h.vty, id)
-            };
-            let mut actual = default_type(inout self.ctx.types, n32(ty));
-            let declared = default_type(inout self.ctx.types, n32(release.ty));
-            let projected = release.path_n != 0;
-            let mut offset: u64 = 0;
-            let mut direct = true;
-            if projected {
-                let owner = actual;
-                if !self.body_field_path(
-                    owner,
-                    in schedule.names,
-                    release.path_at,
-                    release.path_n,
-                    inout offset,
-                    inout actual,
-                    inout direct,
-                ) {
-                    return false;
-                }
-            }
-            if actual != declared {
-                return false;
-            }
-            // A whole sequence local with an owned slot already releases
-            // its elements through that slot's validated drop tree.
-            if place
-                && !projected
-                && self.body_seq_type(actual)
-                && self.body_box_elem(actual)
-                && self.body_drop_bit(u64_at(in h.lname, id)) != 0
-            {
-                continue;
-            }
-            // A whole struct or enum is released through its drop tree.
-            let whole_value = !self.is_box(actual);
-            if whole_value
-                && !type_needs_drop(inout self.ctx, actual)
-                && !contains_box(inout self.ctx, actual)
-            {
-                return false;
-            }
-            release.id = id;
-            let mut tree = false;
-            // Whether the tree starts at the base of the value's storage and
-            // names the field's offset itself.
-            let mut based = false;
-            if whole_value {
-                release.tree_at = schedule.trees.len();
-                if !self.body_struct_release_tree(actual, projected, inout schedule.trees) {
-                    // An enum, or a field stored inline, that owns nothing but
-                    // boxes is released where it is.
-                    schedule.trees.truncate(release.tree_at);
-                    let field = if projected {
-                        Option::Some(offset)
-                    } else {
-                        Option::None
-                    };
-                    if release.point == Point::Abort
-                        || (projected && direct)
-                        || !self.body_held_boxes_tree(actual, field, inout schedule.trees)
-                    {
-                        return false;
-                    }
-                    based = true;
-                }
-                tree = true;
-            } else {
-                let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
-                if self.body_is_object(inner) {
-                    return false;
-                }
-                let nested = contains_box(inout self.ctx, inner);
-                // A `Shared` release decrements the count and an `AtomicBox`
-                // release reads the cell, so only its drop tree can release
-                // either: never a plain free. On an abort path only a
-                // `Shared` release has an armed drop tree.
-                let counted = self.is_shared(actual);
-                let shared = counted || self.is_atomic_box(actual);
-                if (release.point != Point::Abort || counted)
-                    && (shared || projected || nested || type_needs_drop(inout self.ctx, inner))
-                {
-                    release.tree_at = schedule.trees.len();
-                    tree = self.body_release_tree(actual, inout schedule.trees);
-                    if !tree {
-                        schedule.trees.truncate(release.tree_at);
-                    }
-                }
-                if !tree && (shared || projected || nested) {
-                    return false;
-                }
-            }
-            if tree {
-                release.tree_len = schedule.trees.len() -% release.tree_at;
-                release.offset = if direct || based { ABSENT } else { offset };
-                release.kind = if release.point == Point::Abort {
-                    INST_ARM_DROP_BOXED
-                } else {
-                    INST_DROP_BOXED
-                };
-                release.source = if place { Source::Place } else { Source::Value };
-            } else {
-                release.kind = if release.point == Point::Abort {
-                    if place {
-                        INST_ARM_BOX_LOCAL
-                    } else {
-                        INST_ARM_BOX_VALUE
-                    }
-                } else if place {
-                    INST_FREE_BOX_LOCAL
-                } else {
-                    INST_FREE_BOX_VALUE
-                };
-            }
-            schedule.releases[? kept] = release;
-            kept = inc(kept);
         }
         schedule.releases.truncate(kept);
         true
     }
+
+    // How release `found` of the body `h` is emitted: a kept one is written
+    // to `schedule.releases` at `slot` with its drop tree in `schedule.trees`.
+    fn schedule_release(
+        inout self,
+        in h: Header,
+        found: Release,
+        slot: u64,
+        inout schedule.{names, releases, trees}: Schedule,
+    ) -> u8 {
+        let mut release = found;
+        let place = release.kind == Source::Place;
+        let id = if place {
+            self.body_local(in h, release.id)
+        } else {
+            self.body_value(in h, release.id)
+        };
+        if id == ABSENT {
+            return Fate::Refused;
+        }
+        let ty = if place {
+            widen_u64(self.body_local_type(in h, id))
+        } else {
+            u64_at(in h.vty, id)
+        };
+        let mut actual = default_type(inout self.ctx.types, n32(ty));
+        let declared = default_type(inout self.ctx.types, n32(release.ty));
+        let projected = release.path_n != 0;
+        let mut offset: u64 = 0;
+        let mut direct = true;
+        if projected {
+            let owner = actual;
+            if !self.body_field_path(
+                owner,
+                in schedule.names,
+                release.path_at,
+                release.path_n,
+                inout offset,
+                inout actual,
+                inout direct,
+            ) {
+                return Fate::Refused;
+            }
+        }
+        if actual != declared {
+            return Fate::Refused;
+        }
+        // A whole sequence local with an owned slot already releases
+        // its elements through that slot's validated drop tree.
+        if place
+            && !projected
+            && self.body_seq_type(actual)
+            && self.body_box_elem(actual)
+            && self.body_drop_bit(u64_at(in h.lname, id)) != 0
+        {
+            return Fate::Skipped;
+        }
+        // A whole struct or enum is released through its drop tree.
+        let whole_value = !self.is_box(actual);
+        if whole_value
+            && !type_needs_drop(inout self.ctx, actual)
+            && !contains_box(inout self.ctx, actual)
+        {
+            return Fate::Refused;
+        }
+        release.id = id;
+        let mut tree = false;
+        // Whether the tree starts at the base of the value's storage and
+        // names the field's offset itself.
+        let mut based = false;
+        if whole_value {
+            release.tree_at = schedule.trees.len();
+            if !self.body_struct_release_tree(actual, projected, inout schedule.trees) {
+                // An enum, or a field stored inline, that owns nothing but
+                // boxes is released where it is.
+                schedule.trees.truncate(release.tree_at);
+                let field = if projected {
+                    Option::Some(offset)
+                } else {
+                    Option::None
+                };
+                if release.point == Point::Abort
+                    || (projected && direct)
+                    || !self.body_held_boxes_tree(actual, field, inout schedule.trees)
+                {
+                    return Fate::Refused;
+                }
+                based = true;
+            }
+            tree = true;
+        } else {
+            let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
+            if self.body_is_object(inner) {
+                return Fate::Refused;
+            }
+            let nested = contains_box(inout self.ctx, inner);
+            // A `Shared` release decrements the count and an `AtomicBox`
+            // release reads the cell, so only its drop tree can release
+            // either: never a plain free. On an abort path only a
+            // `Shared` release has an armed drop tree.
+            let counted = self.is_shared(actual);
+            let shared = counted || self.is_atomic_box(actual);
+            if (release.point != Point::Abort || counted)
+                && (shared || projected || nested || type_needs_drop(inout self.ctx, inner))
+            {
+                release.tree_at = schedule.trees.len();
+                tree = self.body_release_tree(actual, inout schedule.trees);
+                if !tree {
+                    schedule.trees.truncate(release.tree_at);
+                }
+            }
+            if !tree && (shared || projected || nested) {
+                return Fate::Refused;
+            }
+        }
+        if tree {
+            release.tree_len = schedule.trees.len() -% release.tree_at;
+            release.offset = if direct || based { ABSENT } else { offset };
+            release.kind = if release.point == Point::Abort {
+                INST_ARM_DROP_BOXED
+            } else {
+                INST_DROP_BOXED
+            };
+            release.source = if place { Source::Place } else { Source::Value };
+        } else {
+            release.kind = if release.point == Point::Abort {
+                if place {
+                    INST_ARM_BOX_LOCAL
+                } else {
+                    INST_ARM_BOX_VALUE
+                }
+            } else if place {
+                INST_FREE_BOX_LOCAL
+            } else {
+                INST_FREE_BOX_VALUE
+            };
+        }
+        schedule.releases[? slot] = release;
+        Fate::Kept
+    }
+}
+
+// Whether `schedule` has a release that no instance may leave.
+fn has_required(in schedule: Schedule) -> bool {
+    for release in schedule.releases.as_slice() {
+        if !release.optional {
+            return true;
+        }
+    }
+    false
 }
 
 // Pop after the complete instruction, including any receiver replay or

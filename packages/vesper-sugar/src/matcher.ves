@@ -108,6 +108,8 @@ const OP_HOLE: u8 = 1;
 const OP_TAIL: u8 = 2;
 const OP_REPEAT: u8 = 3;
 const OP_NEXT: u8 = 4;
+// An optional group `$( .. )?`: `a` is the op after the group.
+const OP_OPTIONAL: u8 = 5;
 
 // Hole sorts.
 const S_OTHER: u8 = 0;
@@ -597,6 +599,14 @@ fn op_kind(in matcher: Mx, pc: u64) -> u8 {
     }
 }
 
+// Whether `tok`, the token after a group's `)`, makes the group optional.
+// `?` before `*` or `+` is that repetition's separator.
+pub fn optional_quantifier(in toks: Toks, tok: u64) -> bool {
+    kind(in toks, tok) == k_question()
+        && kind(in toks, inc(tok)) != k_star()
+        && kind(in toks, inc(tok)) != k_plus()
+}
+
 // `compile`: false (and the refusal) for a malformed rule.
 fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -> bool {
     // Open repetition groups: the op of each `Repeat` and the token index
@@ -615,6 +625,21 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
             group_ops.truncate(sub(group_ops.len(), 1));
             group_ends.truncate(sub(group_ends.len(), 1));
             tok = inc(tok);
+            if optional_quantifier(in pattern_toks, tok) {
+                for pc in inc(begin)..op_count(in matcher) {
+                    if op_kind(in matcher, pc) != OP_LITERAL {
+                        fail(
+                            inout matcher,
+                            in "an optional sugar group cannot hold a hole".as_bytes(),
+                        );
+                        return false;
+                    }
+                }
+                matcher.ops.try_set(begin *% 3, widen_u64(OP_OPTIONAL));
+                matcher.ops.try_set(inc(begin *% 3), op_count(in matcher));
+                tok = inc(tok);
+                continue;
+            }
             let sep = if kind(in pattern_toks, tok) == k_star()
                 || kind(in pattern_toks, tok) == k_plus()
             {
@@ -1429,6 +1454,13 @@ pub fn match_rule_encoded(
                 if log == NONE {
                     return refused(in matcher);
                 }
+                pc = inc(pc);
+            } else if op == OP_OPTIONAL {
+                // Try the group first; the state past it is the fallback.
+                if !spend(inout matcher, inc(frame_count)) {
+                    return refused(in matcher);
+                }
+                push_state(inout matcher, a, pos, log, NONE, 0, 0, in frames, frame_count);
                 pc = inc(pc);
             } else if op == OP_HOLE {
                 let sequence = b == 1;

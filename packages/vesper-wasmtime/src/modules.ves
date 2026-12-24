@@ -3,6 +3,24 @@
 // and a value (`wasmtime_val_t`) in structures that Vesper holds by address;
 // free each with `release` once its store no longer needs it. Arrays of
 // values come from `new_values`, and numbers are all they may hold.
+use self::sys::wasmtime_api::{
+    ByteVector,
+    OutWord,
+    wasm_byte_vec_delete,
+    wasm_memorytype_delete,
+    wasm_trap_delete,
+    wasm_trap_message,
+    wasmtime_func_call,
+    wasmtime_instance_export_get,
+    wasmtime_linker_define,
+    wasmtime_linker_instantiate,
+    wasmtime_memory_data,
+    wasmtime_memory_data_size,
+    wasmtime_memory_new,
+    wasmtime_memorytype_new,
+    wasmtime_module_new,
+    wasmtime_trap_code,
+};
 use self::error::{TrapKind, error_message};
 use self::memory::{
     allocate,
@@ -52,7 +70,7 @@ pub struct CoreFailure {
 pub fn compile_module(engine: u64, in bytes: Slice[u8]) -> Result[u64, ChunkSeq[u8]]
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let mut module = OutWord { value: 0 };
-    let error = Wasmtime::wasmtime_module_new(engine, in bytes, inout module);
+    let error = wasmtime_module_new(engine, in bytes, inout module);
     if error != 0 {
         return Result::Err(error_message(error));
     }
@@ -64,7 +82,7 @@ pub fn compile_module(engine: u64, in bytes: Slice[u8]) -> Result[u64, ChunkSeq[
 pub fn new_memory(context: u64, pages: u64) -> Result[u64, ChunkSeq[u8]]
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let mut memory_type = OutWord { value: 0 };
-    let refused = Wasmtime::wasmtime_memorytype_new(
+    let refused = wasmtime_memorytype_new(
         pages,
         HAS_MAXIMUM,
         pages,
@@ -78,8 +96,8 @@ pub fn new_memory(context: u64, pages: u64) -> Result[u64, ChunkSeq[u8]]
     }
     let item = allocate(1, EXTERN_BYTES);
     write_byte(item, EXTERN_MEMORY);
-    let error = Wasmtime::wasmtime_memory_new(context, memory_type.value, item +% EXTERN_HANDLE);
-    Wasmtime::wasm_memorytype_delete(memory_type.value);
+    let error = wasmtime_memory_new(context, memory_type.value, item +% EXTERN_HANDLE);
+    wasm_memorytype_delete(memory_type.value);
     if error != 0 {
         release(item);
         return Result::Err(error_message(error));
@@ -113,7 +131,7 @@ pub fn define_extern(
     name: Str,
     item: u64,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let error = Wasmtime::wasmtime_linker_define(
+    let error = wasmtime_linker_define(
         linker,
         context,
         in module.as_bytes(),
@@ -145,13 +163,13 @@ fn named_trap(code: u64) -> TrapKind {
 // Takes `trap`, which is not 0.
 fn trap_failure(trap: u64) -> CoreFailure eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let mut code = OutWord { value: 0 };
-    let kind = if Wasmtime::wasmtime_trap_code(trap, inout code) != 0 {
+    let kind = if wasmtime_trap_code(trap, inout code) != 0 {
         named_trap(code.value)
     } else {
         TrapKind::Unnamed
     };
     let mut text = ByteVector { size: 0, data: 0 };
-    Wasmtime::wasm_trap_message(trap, inout text);
+    wasm_trap_message(trap, inout text);
     // The text of a trap, unlike that of an error, ends in a NUL byte.
     let length = if text.size > 0 && byte_at(text.data +% (text.size -% 1)) == 0 {
         text.size -% 1
@@ -159,8 +177,8 @@ fn trap_failure(trap: u64) -> CoreFailure eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
         text.size
     };
     let message = bytes_at(text.data, length);
-    Wasmtime::wasm_byte_vec_delete(inout text);
-    Wasmtime::wasm_trap_delete(trap);
+    wasm_byte_vec_delete(inout text);
+    wasm_trap_delete(trap);
     CoreFailure { trap: kind, message }
 }
 
@@ -183,13 +201,7 @@ pub fn instantiate_module(linker: u64, context: u64, module: u64) -> Result[u64,
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let instance = allocate(1, INSTANCE_BYTES);
     let mut trap = OutWord { value: 0 };
-    let error = Wasmtime::wasmtime_linker_instantiate(
-        linker,
-        context,
-        module,
-        instance,
-        inout trap,
-    );
+    let error = wasmtime_linker_instantiate(linker, context, module, instance, inout trap);
     match failure_of(error, trap.value) {
         Option::Some(failure) => {
             release(instance);
@@ -203,12 +215,7 @@ pub fn instantiate_module(linker: u64, context: u64, module: u64) -> Result[u64,
 pub fn exported_extern(context: u64, instance: u64, name: Str) -> Option[u64]
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let item = allocate(1, EXTERN_BYTES);
-    let found = Wasmtime::wasmtime_instance_export_get(
-        context,
-        instance,
-        in name.as_bytes(),
-        item,
-    );
+    let found = wasmtime_instance_export_get(context, instance, in name.as_bytes(), item);
     if found == 0 {
         release(item);
         return Option::None;
@@ -250,15 +257,7 @@ pub fn call_function(
         return Option::Some(unnamed_failure(NOT_A_FUNCTION));
     }
     let mut trap = OutWord { value: 0 };
-    let error = Wasmtime::wasmtime_func_call(
-        context,
-        function,
-        args,
-        nargs,
-        results,
-        nresults,
-        inout trap,
-    );
+    let error = wasmtime_func_call(context, function, args, nargs, results, nresults, inout trap);
     failure_of(error, trap.value)
 }
 
@@ -291,7 +290,7 @@ pub fn memory_size(context: u64, item: u64) -> u64 eff [Ffi[Wasmtime], Ffi[Wasmt
     if !is_memory(item) {
         return 0;
     }
-    Wasmtime::wasmtime_memory_data_size(context, item +% EXTERN_HANDLE)
+    wasmtime_memory_data_size(context, item +% EXTERN_HANDLE)
 }
 
 fn inside(context: u64, item: u64, offset: u64, bytes: u64) -> bool
@@ -307,7 +306,7 @@ pub fn read_memory(context: u64, item: u64, offset: u64, bytes: u64) -> Option[C
     if !inside(context, item, offset, bytes) {
         return Option::None;
     }
-    let data = Wasmtime::wasmtime_memory_data(context, item +% EXTERN_HANDLE);
+    let data = wasmtime_memory_data(context, item +% EXTERN_HANDLE);
     Option::Some(bytes_at(data +% offset, bytes))
 }
 
@@ -318,7 +317,7 @@ pub fn write_memory(context: u64, item: u64, offset: u64, in bytes: Slice[u8]) -
     if !inside(context, item, offset, bytes.len()) {
         return false;
     }
-    let data = Wasmtime::wasmtime_memory_data(context, item +% EXTERN_HANDLE);
+    let data = wasmtime_memory_data(context, item +% EXTERN_HANDLE);
     write_bytes(data +% offset, in bytes);
     true
 }

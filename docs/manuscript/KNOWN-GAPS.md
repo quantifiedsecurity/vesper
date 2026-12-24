@@ -72,12 +72,16 @@ carry a capability out of a handler whose clause resumes; a package `check`
 passes such a program and `run` and `build` refuse it
 ([#9108](https://github.com/robot-head/vesper/issues/9108)).
 `vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
-the `abandon` operations in a single-file module, with no hole ages: a block's
-value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
-performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
-value. `vesper run` and `vesper build`, native and `wasm32-wasip2`, execute the holes
-of a single-file module. A Wasm module that uses holes is unoptimized and
-reclaims no heap. A package types no hole operation and `reuse_hole` is
+the `abandon` operations in a single-file module and in a package, with no hole
+ages: a block's value and error hold no `linear` value, an `open_hole` or
+`try_open_hole` body performs no effect but `Alloc`, and a `try_open_hole` body
+captures no `linear` value. `vesper run` and `vesper build`, native and
+`wasm32-wasip2`, execute the holes. In a package, `fill_ctor` of a constructor
+another module declares needs the types of its fields imported and a type name
+that only one module declares, and a module that declares or imports one of the
+hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
+it a function resets the heap only when no argument can hold a hole or a
+callback and it performs no effect but `Fail` and host effects. `reuse_hole` is
 missing.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
@@ -138,12 +142,14 @@ bit-blasting, bounded qualifier inference and loop verification conditions,
 apart from the shipped checker.
 
 The refinement solver covers less than the logic of Section 4.5
-([#9907](https://github.com/robot-head/vesper/issues/9907)). Its terms
-are at most 64 bits wide, so the checker declines `u128` refinements. Its
-proof budget leaves some true bounds undecided, among them some products of two
-variables, and an undecided obligation is rejected. `vesper semver` compares
-constant integer ranges itself, calls no solver and builds no witness from a
-solver model.
+([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
+`i128` term adds, subtracts, compares and applies bitwise operators, and has
+no circuit for multiplication, division or remainder, so the checker declines
+a refinement that needs one, or that writes a literal past `u64::MAX`. Its
+proof budget leaves some true bounds undecided, among them some products of
+two variables, and an undecided obligation is rejected. `vesper semver`
+compares constant integer ranges itself, calls no solver and builds no witness
+from a solver model.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -227,7 +233,12 @@ open between the specification and the shipped self-hosted toolchain.
 `@vesper-std/collections::sek` implements that tree as a library. Its
 snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
-shared block. It has no `par_map`, `par_filter` or `par_reduce` reductions. Also open are
+shared block. Its `par_map`, `par_filter` and `par_reduce` split a snapshot by
+index into at most eight parts, not by `split` and `concat` of the tree, and take
+pure functions with no effect row. The native build does not compile a generic
+function that takes a function value and is recursive, or whose type argument
+only a closure literal decides
+([#9918](https://github.com/robot-head/vesper/issues/9918)). Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
@@ -326,13 +337,12 @@ sparse index, checks a registry countersignature, verifies transparency-log
 inclusion, reads a C2SP checkpoint or witness cosignature, or applies
 `[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
 packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
-`effective_capabilities` or `provenance`. `@vesper/loom-tuf` fetches over plain
-HTTP only, so it cannot reach an `https` registry.
+`effective_capabilities` or `provenance`.
 
-`vesper publish` is an offline gate over one source file: it builds no `.vpkg`
-archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
-login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+No tool uploads a package, and the release gates of `vesper publish` apply to one
+source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
+`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 

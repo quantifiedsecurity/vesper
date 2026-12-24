@@ -4,6 +4,105 @@
 //! raw host pointer. Machine code, continuation entry points, and drop plans
 //! belong to the caller.
 
+pub use self::sys::pulse_sys::{EBADF_ERR, F_GETFL, c_close, fcntl};
+use @vesper/ffi::OsError;
+use self::sys::pulse_sys::{
+    CPU_SET_BYTES,
+    CpuSet,
+    Cqe,
+    EAGAIN_ERR,
+    ECANCELED_ERR,
+    EFD_CLOEXEC_NONBLOCK,
+    EINTR_ERR,
+    ENOMEM_ERR,
+    EPERM_ERR,
+    EPOLLIN,
+    EPOLLONESHOT,
+    EPOLLOUT,
+    EPOLLRDHUP,
+    EPOLL_CLOEXEC,
+    EPOLL_CTL_ADD,
+    EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD,
+    EPOLL_DATA_WORD,
+    ESPIPE_ERR,
+    EpollEvent,
+    FUTEX_WAIT_PRIVATE,
+    FUTEX_WAKE_PRIVATE,
+    F_SETFL,
+    IORING_ENTER_GETEVENTS,
+    IORING_FEAT_NODROP,
+    IORING_FEAT_SINGLE_MMAP,
+    IORING_OFF_CQ_RING,
+    IORING_OFF_SQES,
+    IORING_OFF_SQ_RING,
+    IORING_OP_ASYNC_CANCEL,
+    IORING_OP_READ,
+    IORING_OP_READ_FIXED,
+    IORING_OP_WRITE,
+    IORING_OP_WRITE_FIXED,
+    IORING_REGISTER_BUFFERS,
+    IORING_REGISTER_EVENTFD,
+    IORING_SQ_CQ_OVERFLOW,
+    MAP_SHARED_POPULATE,
+    O_ACCMODE,
+    O_NONBLOCK,
+    O_RDONLY,
+    O_WRONLY,
+    PROT_READ_WRITE,
+    PipeFds,
+    PthreadAttr,
+    SYS_FUTEX,
+    SYS_IO_URING_ENTER,
+    SYS_IO_URING_REGISTER,
+    SYS_IO_URING_SETUP,
+    Sqe,
+    ThreadId,
+    ThreadName,
+    Timespec,
+    UringIoVec,
+    UringParams,
+    c_read,
+    epoll_create1,
+    epoll_ctl_add_mod,
+    epoll_ctl_del,
+    epoll_wait,
+    eventfd,
+    free,
+    futex_wait_call,
+    futex_wake_call,
+    get_bytes,
+    get_cqe,
+    get_word,
+    malloc,
+    memalign,
+    mmap,
+    munmap,
+    pipe2,
+    pread,
+    pthread_attr_destroy,
+    pthread_attr_init,
+    pthread_attr_setstacksize,
+    pthread_create,
+    pthread_detach,
+    pthread_join,
+    pthread_self,
+    pthread_setname_np,
+    put_bytes,
+    put_sqe,
+    put_word,
+    pwrite,
+    ring_fence,
+    sched_getaffinity,
+    sched_setaffinity,
+    uring_enter,
+    uring_register,
+    uring_register_buffers,
+    uring_setup,
+    write,
+    write_byte,
+};
+
 pub copy struct FrameId {
     pub bits: u64,
 }
@@ -367,18 +466,18 @@ pub copy struct EpollWaitResult {
 }
 
 fn epoll_mask(interest: u32) -> u32 {
-    let base = PulseSys::EPOLLONESHOT | PulseSys::EPOLLRDHUP;
+    let base = EPOLLONESHOT | EPOLLRDHUP;
     if interest == 0 {
-        base | PulseSys::EPOLLIN
+        base | EPOLLIN
     } else {
-        base | PulseSys::EPOLLOUT
+        base | EPOLLOUT
     }
 }
 
 fn make_epoll_event(events: u32, token: u64) -> EpollEvent {
     let lo = wrapping_u32(token);
     let hi = wrapping_u32(wrapping_shr_u64(token, 32));
-    if PulseSys::EPOLL_DATA_WORD == 1 {
+    if EPOLL_DATA_WORD == 1 {
         EpollEvent { w0: events, w1: lo, w2: hi, w3: 0 }
     } else {
         EpollEvent { w0: events, w1: 0, w2: lo, w3: hi }
@@ -386,7 +485,7 @@ fn make_epoll_event(events: u32, token: u64) -> EpollEvent {
 }
 
 fn epoll_event_token(ev: EpollEvent) -> u64 {
-    let (lo, hi) = if PulseSys::EPOLL_DATA_WORD == 1 {
+    let (lo, hi) = if EPOLL_DATA_WORD == 1 {
         (ev.w1, ev.w2)
     } else {
         (ev.w2, ev.w3)
@@ -395,7 +494,7 @@ fn epoll_event_token(ev: EpollEvent) -> u64 {
 }
 
 pub fn epoll_new() -> Option[EpollPoller] eff [Ffi[PulseSys]] {
-    let (fd, _) = PulseSys::epoll_create1(PulseSys::EPOLL_CLOEXEC);
+    let (fd, _) = int_outcome(epoll_create1(EPOLL_CLOEXEC));
     if fd < 0 {
         return Option::None;
     }
@@ -405,11 +504,11 @@ pub fn epoll_new() -> Option[EpollPoller] eff [Ffi[PulseSys]] {
 pub fn epoll_arm(in poller: EpollPoller, fd: i32, interest: u32, token: u64) -> EpollArmResult
     eff [Ffi[PulseSys]] {
     let ev = make_epoll_event(epoll_mask(interest), token);
-    let (rc, err) = PulseSys::epoll_ctl_add_mod(poller.fd, PulseSys::EPOLL_CTL_ADD, fd, in ev);
+    let (rc, err) = int_outcome(epoll_ctl_add_mod(poller.fd, EPOLL_CTL_ADD, fd, in ev));
     if rc >= 0 {
         return EpollArmResult { status: 0, errno: 0 };
     }
-    if err == PulseSys::EPERM_ERR {
+    if err == EPERM_ERR {
         return EpollArmResult { status: 1, errno: 0 };
     }
     EpollArmResult { status: 2, errno: err }
@@ -418,21 +517,21 @@ pub fn epoll_arm(in poller: EpollPoller, fd: i32, interest: u32, token: u64) -> 
 pub fn epoll_rearm(in poller: EpollPoller, fd: i32, interest: u32, token: u64) -> (bool, u32)
     eff [Ffi[PulseSys]] {
     let ev = make_epoll_event(epoll_mask(interest), token);
-    let (rc, err) = PulseSys::epoll_ctl_add_mod(poller.fd, PulseSys::EPOLL_CTL_MOD, fd, in ev);
+    let (rc, err) = int_outcome(epoll_ctl_add_mod(poller.fd, EPOLL_CTL_MOD, fd, in ev));
     if rc >= 0 { (true, 0) } else { (false, err) }
 }
 
 pub fn epoll_release(in poller: EpollPoller, fd: i32) -> (bool, u32) eff [Ffi[PulseSys]] {
-    let (rc, err) = PulseSys::epoll_ctl_del(poller.fd, PulseSys::EPOLL_CTL_DEL, fd, 0);
+    let (rc, err) = int_outcome(epoll_ctl_del(poller.fd, EPOLL_CTL_DEL, fd, 0));
     if rc >= 0 { (true, 0) } else { (false, err) }
 }
 
 pub fn epoll_wait_one(in poller: EpollPoller, timeout_ms: i32) -> EpollWaitResult
     eff [Ffi[PulseSys]] {
     let mut ev = EpollEvent { w0: 0, w1: 0, w2: 0, w3: 0 };
-    let (rc, err) = PulseSys::epoll_wait(poller.fd, inout ev, 1, timeout_ms);
+    let (rc, err) = int_outcome(epoll_wait(poller.fd, inout ev, 1, timeout_ms));
     if rc < 0 {
-        if err == PulseSys::EINTR_ERR {
+        if err == EINTR_ERR {
             return EpollWaitResult { ok: true, fired: false, token: 0, events: 0, errno: 0 };
         }
         return EpollWaitResult { ok: false, fired: false, token: 0, events: 0, errno: err };
@@ -450,7 +549,7 @@ pub fn epoll_wait_one(in poller: EpollPoller, timeout_ms: i32) -> EpollWaitResul
 }
 
 pub fn epoll_close(in poller: EpollPoller) -> () eff [Ffi[PulseSys]] {
-    let _ = PulseSys::close(poller.fd);
+    let _ = c_close(poller.fd);
 }
 
 pub fn epoll_pipe_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
@@ -465,7 +564,7 @@ pub fn epoll_pipe_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
         return 1;
     }
     let mut fds = PipeFds { read_fd: -1, write_fd: -1 };
-    let (prc, _) = PulseSys::pipe2(inout fds, PulseSys::EPOLL_CLOEXEC);
+    let (prc, _) = int_outcome(pipe2(inout fds, EPOLL_CLOEXEC));
     if prc < 0 {
         epoll_close(in poller);
         return 2;
@@ -473,37 +572,37 @@ pub fn epoll_pipe_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
     let token: u64 = 1311768467463790320;
     let arm = epoll_arm(in poller, fds.read_fd, 0, token);
     if arm.status != 0 {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         epoll_close(in poller);
         return 3;
     }
     // Before writing, pipe read end is not ready.
     let w1 = epoll_wait_one(in poller, 0);
     if !w1.ok || w1.fired {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         epoll_close(in poller);
         return 4;
     }
     let b: u8 = 42;
-    let (wrc, _) = PulseSys::write_byte(fds.write_fd, in b, 1);
+    let (wrc, _) = word_outcome(write_byte(fds.write_fd, in b, 1));
     if wrc != 1 {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         epoll_close(in poller);
         return 5;
     }
     let w2 = epoll_wait_one(in poller, 1000);
     if !w2.ok || !w2.fired || w2.token != token {
-        let _ = PulseSys::close(fds.read_fd);
-        let _ = PulseSys::close(fds.write_fd);
+        let _ = c_close(fds.read_fd);
+        let _ = c_close(fds.write_fd);
         epoll_close(in poller);
         return 6;
     }
     let (rel_ok, _) = epoll_release(in poller, fds.read_fd);
-    let _ = PulseSys::close(fds.read_fd);
-    let _ = PulseSys::close(fds.write_fd);
+    let _ = c_close(fds.read_fd);
+    let _ = c_close(fds.write_fd);
     epoll_close(in poller);
     if !rel_ok {
         return 7;
@@ -1709,7 +1808,7 @@ copy struct IoRequest {
 }
 
 // A finished request: `bytes` read or written when `ok`, else `errno`
-// (`PulseSys::ECANCELED_ERR` for a cancelled request). `start` and `len`
+// (`ECANCELED_ERR` for a cancelled request). `start` and `len`
 // name its buffer in the `EpollPoll` that returned it: a successful read
 // is truncated to the bytes read; anything else keeps the buffer as
 // submitted.
@@ -1789,7 +1888,7 @@ pub fn epoll_driver_new(entries: u32) -> Result[EpollDriver, u32] eff [Ffi[Pulse
     if entries == 0 {
         return Result::Err(io_error_invalid_entries());
     }
-    let (fd, err) = PulseSys::epoll_create1(PulseSys::EPOLL_CLOEXEC);
+    let (fd, err) = int_outcome(epoll_create1(EPOLL_CLOEXEC));
     if fd < 0 {
         return Result::Err(err);
     }
@@ -1850,14 +1949,14 @@ fn io_positional(inout d.{arena}: EpollDriver, r: IoRequest) -> (bool, u64, u32)
     let end = r.start +% r.len;
     loop {
         let (n, e) = if is_read(r.op) {
-            PulseSys::pread(r.fd, inout d.arena[r.start..end], wrapping_i64(r.offset))
+            word_outcome(pread(r.fd, inout d.arena[r.start..end], wrapping_i64(r.offset)))
         } else {
-            PulseSys::pwrite(r.fd, in d.arena[r.start..end], wrapping_i64(r.offset))
+            word_outcome(pwrite(r.fd, in d.arena[r.start..end], wrapping_i64(r.offset)))
         };
         if n >= 0 {
             return (true, wrapping_u64(n), 0);
         }
-        if e != PulseSys::EINTR_ERR {
+        if e != EINTR_ERR {
             return (false, 0, e);
         }
     }
@@ -1868,14 +1967,14 @@ fn io_streamed(inout d.{arena}: EpollDriver, r: IoRequest) -> (bool, u64, u32) e
     let end = r.start +% r.len;
     loop {
         let (n, e) = if is_read(r.op) {
-            PulseSys::read(r.fd, inout d.arena[r.start..end])
+            word_outcome(c_read(r.fd, inout d.arena[r.start..end]))
         } else {
-            PulseSys::write(r.fd, in d.arena[r.start..end])
+            word_outcome(write(r.fd, in d.arena[r.start..end]))
         };
         if n >= 0 {
             return (true, wrapping_u64(n), 0);
         }
-        if e != PulseSys::EINTR_ERR {
+        if e != EINTR_ERR {
             return (false, 0, e);
         }
     }
@@ -1906,7 +2005,7 @@ pub fn epoll_driver_submit(
         return Result::Err(io_error_ids_exhausted());
     }
     let id = RequestId { bits: d.next };
-    let (flags, ferr) = PulseSys::fcntl(fd, PulseSys::F_GETFL, 0);
+    let (flags, ferr) = int_outcome(fcntl(fd, F_GETFL, 0));
     if flags < 0 {
         return Result::Err(ferr);
     }
@@ -1915,16 +2014,16 @@ pub fn epoll_driver_submit(
     let r = IoRequest { id, fd, op, offset, token, start, len: buffer.len() };
     // Requests that can finish without readiness complete at the next
     // poll: a readiness event for them might never arrive.
-    let mode = flags & PulseSys::O_ACCMODE;
+    let mode = flags & O_ACCMODE;
     let wrong = if is_read(op) {
-        mode == PulseSys::O_WRONLY
+        mode == O_WRONLY
     } else {
-        mode == PulseSys::O_RDONLY
+        mode == O_RDONLY
     };
     if wrong || buffer.is_empty() {
         d.next = d.next +% 1;
         let c = if wrong {
-            io_finish(r, false, 0, PulseSys::EBADF_ERR)
+            io_finish(r, false, 0, EBADF_ERR)
         } else {
             io_finish(r, true, 0, 0)
         };
@@ -1947,14 +2046,10 @@ pub fn epoll_driver_submit(
         // other than the requested offset.
         let _ = io_deregister(in d, fd);
         d.arena.truncate(start);
-        return Result::Err(PulseSys::ESPIPE_ERR);
+        return Result::Err(ESPIPE_ERR);
     }
-    if (flags & PulseSys::O_NONBLOCK) == 0 {
-        let (rc, e) = PulseSys::fcntl(
-            fd,
-            PulseSys::F_SETFL,
-            widen_i64(flags | PulseSys::O_NONBLOCK),
-        );
+    if (flags & O_NONBLOCK) == 0 {
+        let (rc, e) = int_outcome(fcntl(fd, F_SETFL, widen_i64(flags | O_NONBLOCK)));
         if rc < 0 {
             let _ = io_deregister(in d, fd);
             d.arena.truncate(start);
@@ -2003,7 +2098,7 @@ pub fn epoll_driver_cancel(inout d: EpollDriver, id: RequestId) -> Result[bool, 
         return Result::Err(e);
     }
     io_remove_waiting(inout d, i);
-    d.ready.push(io_finish(r, false, 0, PulseSys::ECANCELED_ERR));
+    d.ready.push(io_finish(r, false, 0, ECANCELED_ERR));
     Result::Ok(true)
 }
 
@@ -2046,9 +2141,9 @@ fn io_wait(in d: EpollDriver, block: bool) -> (ChunkSeq[u64], u32) eff [Ffi[Puls
             return (fired, 0);
         }
         let mut ev = EpollEvent { w0: 0, w1: 0, w2: 0, w3: 0 };
-        let (rc, err) = PulseSys::epoll_wait(d.poller.fd, inout ev, 1, timeout);
+        let (rc, err) = int_outcome(epoll_wait(d.poller.fd, inout ev, 1, timeout));
         if rc < 0 {
-            if err == PulseSys::EINTR_ERR {
+            if err == EINTR_ERR {
                 continue;
             }
             return (fired, err);
@@ -2071,7 +2166,7 @@ fn io_service(inout d: EpollDriver, token: u64) -> u32 eff [Ffi[PulseSys]] {
     }
     let r = io_request_at(in d.waiting.as_slice(), i);
     let (ok, n, e) = io_streamed(inout d, r);
-    if !ok && e == PulseSys::EAGAIN_ERR {
+    if !ok && e == EAGAIN_ERR {
         let (rearmed, re) = epoll_rearm(in d.poller, r.fd, op_interest(r.op), r.id.bits);
         if rearmed {
             return 0;
@@ -2179,7 +2274,7 @@ pub fn epoll_driver_close(in d: EpollDriver) -> u64 eff [Ffi[PulseSys]] {
         let _ = io_deregister(in d, io_request_at(in d.waiting.as_slice(), i).fd);
     }
     let n = epoll_driver_pending(in d);
-    let _ = PulseSys::close(d.poller.fd);
+    let _ = c_close(d.poller.fd);
     n
 }
 
@@ -2190,7 +2285,7 @@ const F_DUPFD_CLOEXEC: i32 = 1030;
 // A new descriptor, closed on exec, for the open file behind `fd`, or `Err`
 // with the errno.
 pub fn io_duplicate_fd(fd: i32) -> Result[i32, u32] eff [Ffi[PulseSys]] {
-    let (duplicate, e) = PulseSys::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    let (duplicate, e) = int_outcome(fcntl(fd, F_DUPFD_CLOEXEC, 0));
     if duplicate < 0 {
         return Result::Err(e);
     }
@@ -2198,7 +2293,7 @@ pub fn io_duplicate_fd(fd: i32) -> Result[i32, u32] eff [Ffi[PulseSys]] {
 }
 
 pub fn io_close_fd(fd: i32) eff [Ffi[PulseSys]] {
-    let _ = PulseSys::close(fd);
+    let _ = c_close(fd);
 }
 
 // The io_uring completion driver (`uring.rs`).
@@ -2209,7 +2304,7 @@ pub fn io_close_fd(fd: i32) eff [Ffi[PulseSys]] {
 // copied out at completion. The submission and completion rings and the
 // submission entries are `mmap`ed from the ring descriptor; ring indices
 // and entries are read and written with `memcpy`, ordered by
-// `PulseSys::ring_fence` (acquire after reading an index the kernel
+// `ring_fence` (acquire after reading an index the kernel
 // writes, release before publishing one). Request ids are never reused,
 // and a cancellation's own completion carries the request id with bit 63
 // set, so it never passes for the request's completion. Entries are queued
@@ -2329,13 +2424,13 @@ fn uring_region_bytes(pages: u64) -> u64 {
 // Register `bytes` at `base` as buffer 0 of the ring: 0 or the errno.
 fn uring_register_region(fd: i32, base: u64, bytes: u64) -> u32 eff [Ffi[PulseSys]] {
     let region = UringIoVec { base, len: bytes };
-    let (rc, e) = PulseSys::uring_register_buffers(
-        PulseSys::SYS_IO_URING_REGISTER,
+    let (rc, e) = word_outcome(uring_register_buffers(
+        SYS_IO_URING_REGISTER,
         widen_i64(fd),
-        PulseSys::IORING_REGISTER_BUFFERS,
+        IORING_REGISTER_BUFFERS,
         in region,
         1,
-    );
+    ));
     if rc < 0 { e } else { 0 }
 }
 
@@ -2346,12 +2441,12 @@ fn uring_fixed_bytes() -> u64 {
 fn uring_register_slab(fd: i32, inout free_slots: ChunkSeq[u64]) -> u64 eff [Ffi[PulseSys]] {
     // O_DIRECT checks the kernel-facing address, not the caller's slice.
     // Align the slab so every slot starts on a block boundary.
-    let base = PulseSys::memalign(FIXED_SLOT_BYTES, uring_fixed_bytes());
+    let base = memalign(FIXED_SLOT_BYTES, uring_fixed_bytes());
     if base == 0 {
         return 0;
     }
     if uring_register_region(fd, base, uring_fixed_bytes()) != 0 {
-        let _ = PulseSys::free(base);
+        let _ = free(base);
         return 0;
     }
     for slot in 0..FIXED_SLOTS {
@@ -2369,7 +2464,7 @@ fn uring_release_buffer(inout d.{fixed_base, fixed_free, pages}: UringDriver, bu
     if d.fixed_base != 0 && (buf -% d.fixed_base) < uring_region_bytes(d.pages) {
         d.fixed_free.push(buf);
     } else {
-        let _ = PulseSys::free(buf);
+        let _ = free(buf);
     }
 }
 
@@ -2413,30 +2508,30 @@ fn uring_u64_remove(inout seq: ChunkSeq[u64], v: u64) -> bool {
 
 fn uring_get_word(address: u64) -> u32 eff [Ffi[PulseSys]] {
     let mut w: u32 = 0;
-    let _ = PulseSys::get_word(inout w, address, 4);
+    let _ = get_word(inout w, address, 4);
     w
 }
 
 fn uring_put_word(address: u64, w: u32) eff [Ffi[PulseSys]] {
-    let _ = PulseSys::put_word(address, in w, 4);
+    let _ = put_word(address, in w, 4);
 }
 
 fn uring_unmap(address: u64, len: u64) eff [Ffi[PulseSys]] {
     if len > 0 {
-        let _ = PulseSys::munmap(address, len);
+        let _ = munmap(address, len);
     }
 }
 
 // A mapping of the ring descriptor at `offset`, or `Err` with the errno.
 fn uring_map(fd: i32, len: u64, offset: i64) -> Result[u64, u32] eff [Ffi[PulseSys]] {
-    let (address, e) = PulseSys::mmap(
+    let (address, e) = address_outcome(mmap(
         0,
         len,
-        PulseSys::PROT_READ_WRITE,
-        PulseSys::MAP_SHARED_POPULATE,
+        PROT_READ_WRITE,
+        MAP_SHARED_POPULATE,
         fd,
         offset,
-    );
+    ));
     if address == 18446744073709551615 {
         return Result::Err(e);
     }
@@ -2467,14 +2562,14 @@ pub fn uring_driver_new_pages(pages: u32) -> Result[UringDriver, u32] eff [Ffi[P
     };
     let count = widen_u64(pages);
     let bytes = uring_region_bytes(count);
-    let (base, e) = PulseSys::mmap(
+    let (base, e) = address_outcome(mmap(
         0,
         bytes,
-        PulseSys::PROT_READ_WRITE,
+        PROT_READ_WRITE,
         MAP_PRIVATE_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB,
         NO_FILE,
         0,
-    );
+    ));
     if base == MAP_FAILED {
         let _ = uring_driver_close(inout d);
         return Result::Err(e);
@@ -2529,53 +2624,49 @@ fn uring_ring_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] 
         cq_user_lo: 0,
         cq_user_hi: 0,
     };
-    let (rc, err) = PulseSys::uring_setup(
-        PulseSys::SYS_IO_URING_SETUP,
-        widen_u64(entries),
-        inout p,
-    );
+    let (rc, err) = word_outcome(uring_setup(SYS_IO_URING_SETUP, widen_u64(entries), inout p));
     if rc < 0 {
         return Result::Err(err);
     }
     let fd = wrapping_i32(rc);
-    if (p.features & PulseSys::IORING_FEAT_NODROP) == 0 {
-        let _ = PulseSys::close(fd);
+    if (p.features & IORING_FEAT_NODROP) == 0 {
+        let _ = c_close(fd);
         return Result::Err(io_error_unsupported());
     }
     let sq_len = widen_u64(p.sq_array) +% (widen_u64(p.sq_entries) *% 4);
     let cq_len = widen_u64(p.cq_cqes) +% (widen_u64(p.cq_entries) *% 16);
-    let single = (p.features & PulseSys::IORING_FEAT_SINGLE_MMAP) != 0;
+    let single = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
     let sq_map_len = if single && cq_len > sq_len {
         cq_len
     } else {
         sq_len
     };
-    let sq_map = match uring_map(fd, sq_map_len, PulseSys::IORING_OFF_SQ_RING) {
+    let sq_map = match uring_map(fd, sq_map_len, IORING_OFF_SQ_RING) {
         Result::Ok(a) => a,
         Result::Err(e) => {
-            let _ = PulseSys::close(fd);
+            let _ = c_close(fd);
             return Result::Err(e);
         },
     };
     let (cq_map, cq_map_len) = if single {
         (sq_map, 0)
     } else {
-        match uring_map(fd, cq_len, PulseSys::IORING_OFF_CQ_RING) {
+        match uring_map(fd, cq_len, IORING_OFF_CQ_RING) {
             Result::Ok(a) => (a, cq_len),
             Result::Err(e) => {
                 uring_unmap(sq_map, sq_map_len);
-                let _ = PulseSys::close(fd);
+                let _ = c_close(fd);
                 return Result::Err(e);
             },
         }
     };
     let sqes_len = widen_u64(p.sq_entries) *% 64;
-    let sqes = match uring_map(fd, sqes_len, PulseSys::IORING_OFF_SQES) {
+    let sqes = match uring_map(fd, sqes_len, IORING_OFF_SQES) {
         Result::Ok(a) => a,
         Result::Err(e) => {
             uring_unmap(cq_map, cq_map_len);
             uring_unmap(sq_map, sq_map_len);
-            let _ = PulseSys::close(fd);
+            let _ = c_close(fd);
             return Result::Err(e);
         },
     };
@@ -2619,7 +2710,7 @@ pub fn uring_driver_pending(in d: UringDriver) -> u64 {
 // Queued entries the kernel has not taken yet.
 fn uring_queued(in d: UringDriver) -> u32 eff [Ffi[PulseSys]] {
     let head = uring_get_word(d.sq_head);
-    PulseSys::ring_fence();
+    ring_fence();
     (d.tail -% head)
 }
 
@@ -2627,21 +2718,21 @@ fn uring_queued(in d: UringDriver) -> u32 eff [Ffi[PulseSys]] {
 // many completions: 0 or the errno.
 fn uring_submit_entries(in d: UringDriver, want: u64) -> u32 eff [Ffi[PulseSys]] {
     let queued = uring_queued(in d);
-    let overflow = (uring_get_word(d.sq_flags) & PulseSys::IORING_SQ_CQ_OVERFLOW) != 0;
+    let overflow = (uring_get_word(d.sq_flags) & IORING_SQ_CQ_OVERFLOW) != 0;
     let flags = if want > 0 || overflow {
-        PulseSys::IORING_ENTER_GETEVENTS
+        IORING_ENTER_GETEVENTS
     } else {
         0
     };
-    let (rc, e) = PulseSys::uring_enter(
-        PulseSys::SYS_IO_URING_ENTER,
+    let (rc, e) = word_outcome(uring_enter(
+        SYS_IO_URING_ENTER,
         widen_i64(d.fd),
         widen_u64(queued),
         want,
         flags,
         0,
         0,
-    );
+    ));
     if rc < 0 { e } else { 0 }
 }
 
@@ -2658,9 +2749,9 @@ fn uring_push(inout d: UringDriver, sqe: Sqe) -> u32 eff [Ffi[PulseSys]] {
         }
     }
     let slot = d.tail & d.sq_mask;
-    let _ = PulseSys::put_sqe(d.sqes +% (widen_u64(slot) *% 64), in sqe, 64);
+    let _ = put_sqe(d.sqes +% (widen_u64(slot) *% 64), in sqe, 64);
     uring_put_word(d.sq_array +% (widen_u64(slot) *% 4), slot);
-    PulseSys::ring_fence();
+    ring_fence();
     d.tail = d.tail +% 1;
     uring_put_word(d.sq_tail, d.tail);
     0
@@ -2690,14 +2781,14 @@ fn uring_signal(fd: i32) eff [Ffi[PulseSys]] {
     let mut one: ChunkSeq[u8] = ChunkSeq::new[u8]();
     one.resize(8, 0);
     let _ok = one.try_set(0, 1);
-    let _ = PulseSys::write(fd, in one.as_slice());
+    let _ = write(fd, in one.as_slice());
 }
 
 // Reset the eventfd's counter (nothing signalled is fine).
 fn uring_drain(fd: i32) eff [Ffi[PulseSys]] {
     let mut counter: ChunkSeq[u8] = ChunkSeq::new[u8]();
     counter.resize(8, 0);
-    let _ = PulseSys::read(fd, inout counter[0..8]);
+    let _ = c_read(fd, inout counter[0..8]);
 }
 
 // With an outside loop waiting on the eventfd, nothing else would hand
@@ -2759,28 +2850,28 @@ pub fn uring_driver_submit(
         fixed
     } else if len != 0 && len % DIRECT_IO_SECTOR_BYTES == 0 {
         // A full ring or a large request must preserve the same alignment.
-        PulseSys::memalign(FIXED_SLOT_BYTES, len)
+        memalign(FIXED_SLOT_BYTES, len)
     } else {
-        PulseSys::malloc(if len == 0 { 1 } else { len })
+        malloc(if len == 0 { 1 } else { len })
     };
     if buf == 0 {
-        return Result::Err(PulseSys::ENOMEM_ERR);
+        return Result::Err(ENOMEM_ERR);
     }
     if len > 0 {
-        let _ = PulseSys::put_bytes(buf, in buffer);
+        let _ = put_bytes(buf, in buffer);
     }
     let id = RequestId { bits: d.next };
     d.next = d.next +% 1;
     let opcode = if fixed != 0 {
         if is_read(op) {
-            PulseSys::IORING_OP_READ_FIXED
+            IORING_OP_READ_FIXED
         } else {
-            PulseSys::IORING_OP_WRITE_FIXED
+            IORING_OP_WRITE_FIXED
         }
     } else if is_read(op) {
-        PulseSys::IORING_OP_READ
+        IORING_OP_READ
     } else {
-        PulseSys::IORING_OP_WRITE
+        IORING_OP_WRITE
     };
     let pushed = uring_push(
         inout d,
@@ -2815,14 +2906,7 @@ pub fn uring_driver_cancel(inout d: UringDriver, id: RequestId) -> Result[bool, 
     {
         return Result::Ok(false);
     }
-    let sqe = uring_sqe(
-        PulseSys::IORING_OP_ASYNC_CANCEL,
-        -1,
-        0,
-        id.bits,
-        0,
-        id.bits | uring_cancel_bit(),
-    );
+    let sqe = uring_sqe(IORING_OP_ASYNC_CANCEL, -1, 0, id.bits, 0, id.bits | uring_cancel_bit());
     let e = uring_push(inout d, sqe);
     if e != 0 {
         return Result::Err(e);
@@ -2860,19 +2944,19 @@ pub fn uring_driver_eventfd(inout d.{eventfd, fd}: UringDriver) -> Result[i32, u
     if d.eventfd >= 0 {
         return Result::Ok(d.eventfd);
     }
-    let (efd, e) = PulseSys::eventfd(0, PulseSys::EFD_CLOEXEC_NONBLOCK);
+    let (efd, e) = int_outcome(eventfd(0, EFD_CLOEXEC_NONBLOCK));
     if efd < 0 {
         return Result::Err(e);
     }
-    let (rc, re) = PulseSys::uring_register(
-        PulseSys::SYS_IO_URING_REGISTER,
+    let (rc, re) = word_outcome(uring_register(
+        SYS_IO_URING_REGISTER,
         widen_i64(d.fd),
-        PulseSys::IORING_REGISTER_EVENTFD,
+        IORING_REGISTER_EVENTFD,
         in efd,
         1,
-    );
+    ));
     if rc < 0 {
-        let _ = PulseSys::close(efd);
+        let _ = c_close(efd);
         return Result::Err(re);
     }
     uring_signal(efd);
@@ -2922,9 +3006,9 @@ fn uring_complete(
     }
     let _popped = d.requests.pop();
     let interrupted = uring_u64_remove(inout d.cancel_requested, r.id.bits)
-        && res == (0 -% wrapping_i32(PulseSys::EINTR_ERR));
+        && res == (0 -% wrapping_i32(EINTR_ERR));
     let (ok, bytes, errno) = if interrupted {
-        (false, 0, PulseSys::ECANCELED_ERR)
+        (false, 0, ECANCELED_ERR)
     } else if res < 0 {
         (false, 0, wrapping_u32(0 -% widen_i64(res)))
     } else if wrapping_u64(widen_i64(res)) > r.len {
@@ -2936,7 +3020,7 @@ fn uring_complete(
     let at = r#out.data.len();
     r#out.data.resize(at +% keep, 0);
     if keep > 0 {
-        let _ = PulseSys::get_bytes(r.buf, inout r#out.data[at..(at +% keep)]);
+        let _ = get_bytes(r.buf, inout r#out.data[at..(at +% keep)]);
     }
     uring_release_buffer(inout d, r.buf);
     r#out.completions.push(IoCompletion {
@@ -2973,7 +3057,7 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
     };
     loop {
         let e = uring_submit_entries(in d, want);
-        if e == PulseSys::EINTR_ERR {
+        if e == EINTR_ERR {
             continue;
         }
         if e != 0 {
@@ -2988,7 +3072,7 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
     }
     let head = uring_get_word(d.cq_head);
     let tail = uring_get_word(d.cq_tail);
-    PulseSys::ring_fence();
+    ring_fence();
     let mut events: ChunkSeq[Cqe] = ChunkSeq::new[Cqe]();
     let mut i = head;
     loop {
@@ -2997,11 +3081,11 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
         }
         let mut cqe = Cqe { user_data: 0, res: 0, flags: 0 };
         let slot = i & d.cq_mask;
-        let _ = PulseSys::get_cqe(inout cqe, d.cqes +% (widen_u64(slot) *% 16), 16);
+        let _ = get_cqe(inout cqe, d.cqes +% (widen_u64(slot) *% 16), 16);
         events.push(cqe);
         i = i +% 1;
     }
-    PulseSys::ring_fence();
+    ring_fence();
     uring_put_word(d.cq_head, tail);
     for k in 0..events.len() {
         let c = match events.try_get(k) {
@@ -3072,16 +3156,16 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
     uring_unmap(d.cq_map, d.cq_map_len);
     uring_unmap(d.sq_map, d.sq_map_len);
     if d.eventfd >= 0 {
-        let _ = PulseSys::close(d.eventfd);
+        let _ = c_close(d.eventfd);
     }
-    let _ = PulseSys::close(d.fd);
+    let _ = c_close(d.fd);
     // The last terminal CQE returns the last slot. Never free a slab
     // containing even one subrange the kernel could still access.
     if d.pages != 0 && d.fixed_free.len() == d.pages {
         uring_unmap(d.fixed_base, uring_region_bytes(d.pages));
         d.fixed_base = 0;
     } else if d.pages == 0 && d.fixed_base != 0 && d.fixed_free.len() == FIXED_SLOTS {
-        let _ = PulseSys::free(d.fixed_base);
+        let _ = free(d.fixed_base);
         d.fixed_base = 0;
     }
     kept
@@ -3105,13 +3189,13 @@ pub fn futex_wait(addr: u64, expected: u32, timeout_ns: u64) -> u32 eff [Ffi[Pul
         tv_sec: wrapping_i64(secs),
         tv_nsec: wrapping_i64(timeout_ns -% (secs *% NANOS_PER_SECOND)),
     };
-    let (rc, err) = PulseSys::futex_wait_call(
-        PulseSys::SYS_FUTEX,
+    let (rc, err) = word_outcome(futex_wait_call(
+        SYS_FUTEX,
         addr,
-        PulseSys::FUTEX_WAIT_PRIVATE,
+        FUTEX_WAIT_PRIVATE,
         widen_i64(expected),
         in ts,
-    );
+    ));
     if rc < 0 {
         return err;
     }
@@ -3120,12 +3204,12 @@ pub fn futex_wait(addr: u64, expected: u32, timeout_ns: u64) -> u32 eff [Ffi[Pul
 
 // Wake every sleeper on the word at `addr`; returns how many woke.
 pub fn futex_wake_all(addr: u64) -> u64 eff [Ffi[PulseSys]] {
-    let (rc, _err) = PulseSys::futex_wake_call(
-        PulseSys::SYS_FUTEX,
+    let (rc, _err) = word_outcome(futex_wake_call(
+        SYS_FUTEX,
         addr,
-        PulseSys::FUTEX_WAKE_PRIVATE,
+        FUTEX_WAKE_PRIVATE,
         2147483647,
-    );
+    ));
     if rc < 0 {
         return 0;
     }
@@ -3194,11 +3278,7 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
         w14: 0,
         w15: 0,
     };
-    let (rc, _err) = PulseSys::sched_getaffinity(
-        THIS_THREAD,
-        PulseSys::CPU_SET_BYTES,
-        inout allowed,
-    );
+    let (rc, _err) = int_outcome(sched_getaffinity(THIS_THREAD, CPU_SET_BYTES, inout allowed));
     if rc < 0 {
         return NO_CORE;
     }
@@ -3240,7 +3320,7 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
         w14: cpu_only_bit(chosen, 14),
         w15: cpu_only_bit(chosen, 15),
     };
-    let (src, _serr) = PulseSys::sched_setaffinity(THIS_THREAD, PulseSys::CPU_SET_BYTES, in only);
+    let (src, _serr) = int_outcome(sched_setaffinity(THIS_THREAD, CPU_SET_BYTES, in only));
     if src < 0 {
         return NO_CORE;
     }
@@ -3259,7 +3339,7 @@ const WAKE_BYTE_COUNT: u64 = 1;
 
 pub fn wake_pipe_open() -> u64 eff [Ffi[PulseSys]] {
     let mut fds = PipeFds { read_fd: -1, write_fd: -1 };
-    let (rc, err) = PulseSys::pipe2(inout fds, PulseSys::EPOLL_CLOEXEC);
+    let (rc, err) = int_outcome(pipe2(inout fds, EPOLL_CLOEXEC));
     if rc < 0 {
         return WAKE_PIPE_FAILED | widen_u64(err);
     }
@@ -3271,7 +3351,7 @@ pub fn wake_pipe_open() -> u64 eff [Ffi[PulseSys]] {
 // pipe is full, EPIPE when its read end is closed).
 pub fn wake_pipe_write(fd: i32) -> u32 eff [Ffi[PulseSys]] {
     let byte: u8 = WAKE_BYTE;
-    let (rc, err) = PulseSys::write_byte(fd, in byte, WAKE_BYTE_COUNT);
+    let (rc, err) = word_outcome(write_byte(fd, in byte, WAKE_BYTE_COUNT));
     if rc < 0 {
         return err;
     }
@@ -3292,18 +3372,18 @@ fn thread_errno(rc: i32) -> u64 {
 // THREAD_FAILED with the errno (EAGAIN when the system is out of threads).
 pub fn thread_spawn(entry: u64, arg: u64, stack_bytes: u64) -> u64 eff [Ffi[PulseSys]] {
     let mut attr = PthreadAttr { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0 };
-    let irc = PulseSys::pthread_attr_init(inout attr);
+    let irc = pthread_attr_init(inout attr);
     if irc != 0 {
         return THREAD_FAILED | thread_errno(irc);
     }
-    let src = PulseSys::pthread_attr_setstacksize(inout attr, stack_bytes);
+    let src = pthread_attr_setstacksize(inout attr, stack_bytes);
     if src != 0 {
-        let _ = PulseSys::pthread_attr_destroy(inout attr);
+        let _ = pthread_attr_destroy(inout attr);
         return THREAD_FAILED | thread_errno(src);
     }
     let mut tid = ThreadId { id: 0 };
-    let crc = PulseSys::pthread_create(inout tid, in attr, entry, arg);
-    let _ = PulseSys::pthread_attr_destroy(inout attr);
+    let crc = pthread_create(inout tid, in attr, entry, arg);
+    let _ = pthread_attr_destroy(inout attr);
     if crc != 0 {
         return THREAD_FAILED | thread_errno(crc);
     }
@@ -3312,18 +3392,45 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_bytes: u64) -> u64 eff [Ffi[Puls
 
 // Wait for the thread to finish; 0, or the errno.
 pub fn thread_join(thread: u64) -> u32 eff [Ffi[PulseSys]] {
-    wrapping_u32(thread_errno(PulseSys::pthread_join(thread, 0)))
+    wrapping_u32(thread_errno(pthread_join(thread, 0)))
 }
 
 // Let the thread free itself when it finishes; 0, or the errno.
 pub fn thread_detach(thread: u64) -> u32 eff [Ffi[PulseSys]] {
-    wrapping_u32(thread_errno(PulseSys::pthread_detach(thread)))
+    wrapping_u32(thread_errno(pthread_detach(thread)))
 }
 
 // Name the calling thread: the first 15 bytes of the name and a NUL, as the
 // two little-endian words `lo` and `hi`; 0, or the errno.
 pub fn thread_name_self(lo: u64, hi: u64) -> u32 eff [Ffi[PulseSys]] {
     let name = ThreadName { w0: lo, w1: hi };
-    let me = PulseSys::pthread_self();
-    wrapping_u32(thread_errno(PulseSys::pthread_setname_np(me, in name)))
+    let me = pthread_self();
+    wrapping_u32(thread_errno(pthread_setname_np(me, in name)))
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn address_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (MAP_FAILED, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

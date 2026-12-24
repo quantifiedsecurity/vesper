@@ -1,0 +1,266 @@
+// Fetches from loopback servers: TLS verification, the end of a TLS stream,
+// name resolution and the cache.
+use @vesper/loom-fetch::{
+    FetchError,
+    Limits,
+    Response,
+    Roots,
+    fetch,
+    fetch_cached,
+    no_roots,
+    roots_from_pem,
+    system_roots,
+};
+use @vesper-std/fs::sys::{
+    os_close,
+    os_create_private,
+    os_file_len,
+    os_list,
+    os_open,
+    os_read,
+    os_remove_dir,
+    os_remove_file,
+    os_write,
+};
+use self::canned::{bytes_of, push_number, url_of};
+use self::check::{Report, check, check_text};
+use self::serve::{ServerKind, finish_server, start_server};
+
+const IO_MS: u64 = 10000;
+const BIG_LIMIT: u64 = 1048576;
+const SMALL_LIMIT: u64 = 3;
+const AGENT: Str = "test/1";
+const SCRATCH: Str = "/tmp/vesper-loom-fetch-";
+const BYTE_SLASH: u8 = 47;
+const OPEN_READ: u32 = 0;
+
+fn test_roots() -> Roots {
+    match roots_from_pem(in include_str("data/ca.pem").as_bytes()) {
+        Result::Ok(roots) => roots,
+        Result::Err(_) => no_roots(),
+    }
+}
+
+fn url_text_of(in scheme: Str, in host: Str, port: u64, in path: Str) -> ChunkSeq[u8] {
+    let mut text = bytes_of(in scheme);
+    text.extend(in "://".as_bytes());
+    text.extend(in host.as_bytes());
+    text.extend(in ":".as_bytes());
+    push_number(inout text, port);
+    text.extend(in path.as_bytes());
+    text
+}
+
+// `status body`, or the error text.
+fn summary(sink result: Result[Response, FetchError]) -> ChunkSeq[u8] {
+    match result {
+        Result::Ok(response) => {
+            let mut text = ChunkSeq::new[u8]();
+            push_number(inout text, response.status);
+            text.extend(in " ".as_bytes());
+            text.extend(in response.body.as_slice());
+            text
+        },
+        Result::Err(error) => error.message,
+    }
+}
+
+// The message of a TLS failure names the port, which the server picked.
+fn without_endpoint(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    if message.len() > 4 && message[0..4].eq(in "TLS ".as_bytes()) {
+        for i in 0..(message.len() -% 1) {
+            if message[i..i +% 2].eq(in ": ".as_bytes()) {
+                start = i +% 2;
+                break;
+            }
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in message[start..message.len()]);
+    text
+}
+
+// Fetch `path` from a fresh server of `kind`.
+fn one(
+    in scheme: Str,
+    kind: ServerKind,
+    in host: Str,
+    in path: Str,
+    in roots: Roots,
+    limit: u64,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    let Option::Some(server) = start_server(kind, 1) else {
+        return bytes_of(in "no server");
+    };
+    let text = url_text_of(in scheme, in host, server.port, in path);
+    let url = url_of(in text.as_slice());
+    let limits = Limits { max_bytes: limit, connect_ms: IO_MS, io_ms: IO_MS };
+    let got = summary(sink fetch(in url, in roots, in AGENT, in "".as_bytes(), limits));
+    if !finish_server(in server) {
+        return bytes_of(in "server failed");
+    }
+    without_endpoint(in got.as_slice())
+}
+
+fn expect(inout report: Report, in what: Str, in got: Slice[u8], in want: Str) eff [Ffi[StdFs]] {
+    check_text(inout report, in what, in got, in want);
+}
+
+pub fn tls_tests(inout report: Report) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    let roots = test_roots();
+    let ok = "200 hello";
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/ok", in roots, BIG_LIMIT);
+    expect(inout report, in "ECDSA P-256", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::P384, in "127.0.0.1", in "/ok", in roots, BIG_LIMIT);
+    expect(inout report, in "ECDSA P-384", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::Edwards, in "127.0.0.1", in "/ok", in roots, BIG_LIMIT);
+    expect(inout report, in "Ed25519", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::Rsa, in "127.0.0.1", in "/ok", in roots, BIG_LIMIT);
+    expect(inout report, in "RSA-PSS", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::P256, in "localhost", in "/ok", in roots, BIG_LIMIT);
+    expect(inout report, in "a name is resolved and matched", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/chunked", in roots, BIG_LIMIT);
+    expect(inout report, in "chunked over TLS", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/close", in roots, BIG_LIMIT);
+    expect(inout report, in "close delimited with close_notify", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/cut", in roots, BIG_LIMIT);
+    expect(
+        inout report,
+        in "close delimited without close_notify",
+        in got.as_slice(),
+        in "malformed or truncated HTTP response",
+    );
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/ok", in roots, SMALL_LIMIT);
+    expect(inout report, in "limit over TLS", in got.as_slice(), in "HTTP response exceeds limit");
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/moved", in roots, BIG_LIMIT);
+    expect(inout report, in "redirect not followed", in got.as_slice(), in "302 ");
+
+    // 0.0.0.0 reaches the loopback server; the certificate does not name it.
+    let got = one(in "https", ServerKind::P256, in "0.0.0.0", in "/ok", in roots, BIG_LIMIT);
+    expect(
+        inout report,
+        in "certificate for another host",
+        in got.as_slice(),
+        in "the server certificate is not trusted for this host",
+    );
+    let other = match roots_from_pem(in include_str("data/other-ca.pem").as_bytes()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => no_roots(),
+    };
+    let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/ok", in other, BIG_LIMIT);
+    expect(
+        inout report,
+        in "untrusted certificate",
+        in got.as_slice(),
+        in "the server certificate is not trusted for this host",
+    );
+    let none = no_roots();
+    let got = one(in "http", ServerKind::Plain, in "127.0.0.1", in "/ok", in none, BIG_LIMIT);
+    expect(inout report, in "plain HTTP needs no roots", in got.as_slice(), in ok);
+    let got = one(in "https", ServerKind::Plain, in "127.0.0.1", in "/ok", in roots, BIG_LIMIT);
+    expect(
+        inout report,
+        in "a plain server is no TLS server",
+        in got.as_slice(),
+        in "bad record header",
+    );
+}
+
+pub fn root_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let refused = match roots_from_pem(in "not a certificate".as_bytes()) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    check(inout report, refused, in "a bundle without certificates is refused");
+    let found = match system_roots() {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    check(inout report, found, in "the system's roots load");
+}
+
+// Overwrite every entry of the cache with bytes that are no entry.
+// Change one byte of the cached body and nothing else, so only its digest can
+// tell that the entry is damaged.
+fn flip_last_byte(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let source = os_open(in path, OPEN_READ, inout err);
+    if source < 0 {
+        return;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(os_file_len(source), 0);
+    let _ = os_read(source, inout bytes, 0, inout err);
+    os_close(source);
+    if bytes.is_empty() {
+        return;
+    }
+    let last = bytes.len() -% 1;
+    let flipped = bytes.try_get(last).unwrap_or(0) ^ 1;
+    bytes.truncate(last);
+    bytes.push(flipped);
+    let _ = os_remove_file(in path, inout err);
+    let target = os_create_private(in path, inout err);
+    if target >= 0 {
+        let _ = os_write(target, in bytes.as_slice(), inout err);
+        os_close(target);
+    }
+}
+
+fn spoil(in directory: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut names = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut kinds = ChunkSeq::new[u32]();
+    let mut err: u64 = 0;
+    let _ = os_list(
+        in directory,
+        in "".as_bytes(),
+        inout names,
+        inout ends,
+        inout kinds,
+        inout err,
+    );
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in directory);
+        path.push(BYTE_SLASH);
+        path.extend(in names[start..end]);
+        start = end;
+        flip_last_byte(in path.as_slice());
+    }
+    ends.len()
+}
+
+fn cached(in text: Slice[u8], in roots: Roots, in directory: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let url = url_of(in text);
+    let limits = Limits { max_bytes: BIG_LIMIT, connect_ms: IO_MS, io_ms: IO_MS };
+    summary(sink fetch_cached(in url, in roots, in AGENT, in directory, limits))
+}
+
+pub fn cache_tests(inout report: Report)
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    let roots = test_roots();
+    let mut directory = bytes_of(in SCRATCH);
+    push_number(inout directory, widen_u64(wrapping_u32(HostTest::getpid())));
+    let mut err: u64 = 0;
+    let _ = os_remove_dir(in directory.as_slice(), true, inout err);
+    let Option::Some(server) = start_server(ServerKind::P256, 3) else {
+        check(inout report, false, in "cache server");
+        return;
+    };
+    let text = url_text_of(in "https", in "127.0.0.1", server.port, in "/etag");
+    let first = cached(in text.as_slice(), in roots, in directory.as_slice());
+    expect(inout report, in "first fetch", in first.as_slice(), in "200 tagged");
+    let second = cached(in text.as_slice(), in roots, in directory.as_slice());
+    expect(inout report, in "304 answered from the cache", in second.as_slice(), in "200 tagged");
+    let spoiled = spoil(in directory.as_slice());
+    check(inout report, spoiled == 1, in "one cache entry");
+    let third = cached(in text.as_slice(), in roots, in directory.as_slice());
+    expect(inout report, in "a damaged entry is not used", in third.as_slice(), in "200 fresh");
+    check(inout report, finish_server(in server), in "cache server answered");
+    let _ = os_remove_dir(in directory.as_slice(), true, inout err);
+}

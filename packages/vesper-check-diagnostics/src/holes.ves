@@ -15,7 +15,6 @@ use @vesper/ast::{
     AdtNode,
     ArgNode,
     Ast,
-    EffectNode,
     ExprNode,
     FieldNode,
     FnNode,
@@ -23,6 +22,7 @@ use @vesper/ast::{
     ItemNode,
     PatNode,
     TypeNode,
+    UseNameNode,
     VariantNode,
     expr_at,
     list_at,
@@ -52,8 +52,6 @@ const OPEN_HOLE: Str = "open_hole";
 const FILL_LEAF: Str = "fill_leaf";
 const FILL_CTOR: Str = "fill_ctor";
 const BOX_CTOR: Str = "Box";
-const ALLOC_EFFECT: Str = "Alloc";
-const ALLOC_ROW: Str = " eff [Alloc]";
 // The names of the fallible block, declared for a module that refers to one.
 const TOKEN_TYPE: Str = "Abandoned";
 const TRY_OPEN_HOLE: Str = "try_open_hole";
@@ -434,46 +432,18 @@ fn put_fill_name(inout text: String, in ctor: Str) {
     text.push_str(in ctor[from..ctor.len()]);
 }
 
-// Whether a function of the module declares `Alloc`. A block's body may then
-// allocate, and the block and each `Box` split declare the effect too.
-fn declares_allocation(in a: Ast) -> bool {
-    for i in 0..a.effect_nodes.len() {
-        let id = wrapping_u32(i);
-        let effect = a.effect_nodes.get_or(
-            idx_from_raw[EffectNode](id),
-            EffectNode { label: none(), name: none(), args: 0 },
-        );
-        if is_name(in a, effect.name, ALLOC_EFFECT) {
-            return true;
-        }
-    }
-    false
-}
-
 // `open_hole`, and `try_open_hole` for a fallible module. The body is a sink
 // callback or a callback that captures no linear value, so no hole and no
 // token of an outer block reaches an inner one's `Err`.
-fn put_row(inout text: String, allocates: bool) {
-    if allocates {
-        text.push_str(in ALLOC_ROW);
-    }
-}
-
-fn put_blocks(inout text: String, allocates: bool, fallible: bool) {
-    text.push_str(in "\nfn open_hole[T: mod affine](sink body: fn(sink Hole[T])");
-    put_row(inout text, allocates);
-    text.push_str(in ") -> T");
-    put_row(inout text, allocates);
+fn put_blocks(inout text: String, fallible: bool) {
+    text.push_str(in "\nfn open_hole[T: mod affine](sink body: fn(sink Hole[T])) -> T");
     text.push_str(in OPEN_HOLE_BODY);
     if !fallible {
         return;
     }
     text.push_str(
-        in "\nfn try_open_hole[T: mod affine, E: mod affine](body: fn(sink Hole[T]) -> Result[(), Abandoned[E]]",
+        in "\nfn try_open_hole[T: mod affine, E: mod affine](body: fn(sink Hole[T]) -> Result[(), Abandoned[E]]) -> Result[T, E]",
     );
-    put_row(inout text, allocates);
-    text.push_str(in ") -> Result[T, E]");
-    put_row(inout text, allocates);
     text.push_str(in TRY_OPEN_HOLE_BODY);
 }
 
@@ -501,7 +471,7 @@ fn is_named_field(in a: Ast, name: u32) -> bool {
 // The declaration of `ctor`'s fill function: it consumes the hole, writes the
 // constructor with every field blank and returns one hole for each field, in
 // declaration order.
-fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: bool) -> Option[()] {
+fn put_fill_function(inout text: String, in a: Ast, in ctor: Str) -> Option[()] {
     let is_box = ctor.len() == BOX_CTOR.len() && spelled(in ctor, 0, BOX_CTOR);
     let mut declared = String::new();
     let mut applied = String::new();
@@ -578,9 +548,6 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: boo
             text.push_str(in ",");
         }
         text.push_str(in ")");
-    }
-    if is_box {
-        put_row(inout text, allocates);
     }
     text.push_str(in " {\n    let Hole { hole_address } = hole;\n    hole_intrinsic__write[");
     text.push_str(in type_name.as_str());
@@ -712,9 +679,8 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     let mut fills = fills_of(in a);
     let mut text = String::new();
     let mut declarations = String::new();
-    let allocates = declares_allocation(in a);
     declarations.push_str(in holes_source());
-    put_blocks(inout declarations, allocates, fallible);
+    put_blocks(inout declarations, fallible);
     if fallible {
         declarations.push_str(in holes_fallible_source());
     }
@@ -759,7 +725,7 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
             return refused(in NOT_A_CONSTRUCTOR, start, end);
         }
         if first_fill(inout fills.declared, ctor_expr.a)
-            && put_fill_function(inout declarations, in a, in ctor.as_str(), allocates).is_none()
+            && put_fill_function(inout declarations, in a, in ctor.as_str()).is_none()
         {
             return refused(in UNSUPPORTED_FIELD, start, end);
         }
@@ -778,6 +744,601 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     text.push_str(in "\n");
     text.push_str(in declarations.as_str());
     HoleExpansion::HolesExpanded(text)
+}
+
+// A package graph's modules get the same expansion from the loaders, over the
+// encoded graph the assembler reads (@vesper/check-names-packages, load.ves):
+// each module's `fill_ctor` calls are renamed and its fill functions follow
+// it, and one generated module declares the rest for the whole graph.
+
+// The generated module's file, whose leading `$` keeps its names plain, and
+// its one path segment.
+const HOLES_FILE: Str = "$holes.ves";
+const HOLES_SEGMENT: Str = "$holes";
+const ROOT_INTRINSIC: Str = "hole_intrinsic__root";
+const GENERATED_MARKER: u8 = 36;
+// The graph's words are little-endian, and its strings are padded to a word.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+// What a module that bears on holes spells.
+const WORD_HOLE: Str = "Hole";
+const WORD_HOLE_PREFIX: Str = "hole_";
+const WORD_FILL_PREFIX: Str = "fill_";
+const WORD_TOKEN: Str = "Abandoned";
+const WORD_ABANDON: Str = "abandon";
+
+pub const AMBIGUOUS_CONSTRUCTOR: Str = "fill_ctor needs one type of this name in the package graph, or one declared in this module";
+pub const FIELD_NOT_IN_SCOPE: Str = "fill_ctor needs the types of the constructor's fields in scope: import them";
+
+pub enum GraphHoles {
+    // No module of the graph uses holes.
+    GraphWithoutHoles,
+    // One line naming the file, the line and the refusal.
+    GraphHolesRefused(ChunkSeq[u8]),
+    // The graph with its holes declared.
+    GraphHolesDeclared(ChunkSeq[u8]),
+}
+
+// One module of the encoded graph, as byte ranges of it: everything before the
+// text, the text, and the file it is from.
+copy struct GraphModule {
+    head_start: u64,
+    head_end: u64,
+    text_start: u64,
+    text_end: u64,
+    file: u64,
+}
+
+fn graph_word(in graph: Slice[u8], inout at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = widen_u64(graph.try_get(at +% k).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(k *% BYTE_BITS));
+    }
+    at = at +% WORD_BYTES;
+    value
+}
+
+fn graph_range(in graph: Slice[u8], inout at: u64) -> (u64, u64) {
+    let length = graph_word(in graph, inout at);
+    let start = at;
+    let padding = (WORD_BYTES -% (length % WORD_BYTES)) % WORD_BYTES;
+    at = at +% length +% padding;
+    (start, start +% length)
+}
+
+fn put_graph_word(inout r#out: ChunkSeq[u8], value: u64) {
+    for k in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(k *% BYTE_BITS)) & BYTE_MASK));
+    }
+}
+
+fn put_graph_text(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    put_graph_word(inout r#out, text.len());
+    r#out.extend(in text);
+    let padding = (WORD_BYTES -% (text.len() % WORD_BYTES)) % WORD_BYTES;
+    for _ in 0..padding {
+        r#out.push(0);
+    }
+}
+
+// Past the package table.
+fn skip_packages(in graph: Slice[u8], inout at: u64) {
+    let packages = graph_word(in graph, inout at);
+    for _ in 0..packages {
+        let _ = graph_range(in graph, inout at);
+        let dependencies = graph_word(in graph, inout at);
+        for _ in 0..dependencies {
+            let _ = graph_range(in graph, inout at);
+            let _ = graph_word(in graph, inout at);
+        }
+        let optional = graph_word(in graph, inout at);
+        for _ in 0..optional {
+            let _ = graph_range(in graph, inout at);
+        }
+    }
+}
+
+fn mentions(in text: Str, in word: Str) -> bool {
+    for i in 0..text.len() {
+        if spelled(in text, i, word) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bears_on_holes(in text: Str) -> bool {
+    mentions(in text, WORD_HOLE)
+        || mentions(in text, WORD_HOLE_PREFIX)
+        || mentions(in text, WORD_FILL_PREFIX)
+        || mentions(in text, WORD_TOKEN)
+        || mentions(in text, WORD_ABANDON)
+}
+
+// Whether the module imports `name`, or with `kind` any name of that kind.
+fn imports_name(in a: Ast, in word: Slice[u8]) -> bool {
+    for i in 0..a.use_names.len() {
+        let use_name = use_name_at(in a, i);
+        if same_name(in a, use_name.name, in word) {
+            return true;
+        }
+    }
+    false
+}
+
+fn imports_hole_names(in a: Ast) -> bool {
+    for i in 0..a.use_names.len() {
+        let use_name = use_name_at(in a, i);
+        if operation_kind(in a, use_name.name) != NO_NAME
+            || type_kind(in a, use_name.name) != NO_NAME
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn use_name_at(in a: Ast, i: u64) -> UseNameNode {
+    a.use_names.get_or(
+        idx_from_raw[UseNameNode](wrapping_u32(i)),
+        UseNameNode { name: none(), alias: none(), start: 0, end: 0 },
+    )
+}
+
+// The declaration of type `name` in the module, or `none()`.
+fn declared_adt(in a: Ast, in name: Slice[u8]) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item = item_of(in a, i);
+        if item.kind == I_ADT && same_name(in a, adt_of(in a, item.node).name, in name) {
+            return item.node;
+        }
+    }
+    none()
+}
+
+// A module's text, empty when it is not UTF-8 (the assembler refuses it).
+fn module_text(in graph: Slice[u8], module: GraphModule) -> String {
+    match String::from_utf8(in graph[module.text_start..module.text_end]) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+// The index of the one module of the graph that declares type `name`, or the
+// module count.
+fn declaring_module(
+    in graph: Slice[u8],
+    in modules: Slice[GraphModule],
+    in name: Slice[u8],
+) -> u64 {
+    let mut found = modules.len();
+    let Option::Some(word) = String::from_utf8(in name) else {
+        return found;
+    };
+    for i in 0..modules.len() {
+        let Option::Some(module) = modules.try_get(i) else {
+            continue;
+        };
+        let text = module_text(in graph, module);
+        if !mentions(in text.as_str(), word.as_str()) {
+            continue;
+        }
+        let a = lower_source(in text.as_str()).ast;
+        if declared_adt(in a, in name) != none() {
+            if found != modules.len() {
+                return modules.len();
+            }
+            found = i;
+        }
+    }
+    found
+}
+
+// Whether every type the fields of `ctor`, declared in `from`, are spelled
+// with is one the module `a` can spell too.
+fn fields_in_scope(
+    in graph: Slice[u8],
+    in modules: ChunkSeq[GraphModule],
+    in a: Ast,
+    in from: Ast,
+    in ctor: Str,
+) -> bool {
+    let Option::Some((adt, list, _)) = constructor_of(in from, in ctor) else {
+        return false;
+    };
+    for i in 0..list_len(in from, list) {
+        let id = list_at(in from, list, i);
+        let field = from.fields.get_or(
+            idx_from_raw[FieldNode](id),
+            FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 },
+        );
+        if !type_in_scope(in graph, in modules, in a, in from, field.ty) {
+            return false;
+        }
+    }
+    true
+}
+
+fn type_in_scope(
+    in graph: Slice[u8],
+    in modules: ChunkSeq[GraphModule],
+    in a: Ast,
+    in from: Ast,
+    t: u32,
+) -> bool {
+    let node = type_at(in from, t);
+    let list = if node.kind == T_NAMED {
+        let name = name_text(in from, node.a);
+        let word = name.as_str().as_bytes();
+        if declared_adt(in a, in word) == none()
+            && !imports_name(in a, in word)
+            && declaring_module(in graph, in modules.as_slice(), in word) != modules.len()
+        {
+            return false;
+        }
+        node.b
+    } else if node.kind == T_TUPLE {
+        node.a
+    } else {
+        return true;
+    };
+    for i in 0..list_len(in from, list) {
+        if !type_in_scope(in graph, in modules, in a, in from, list_at(in from, list, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// A module's text with its `fill_ctor` calls renamed and its fill functions
+// after it, or the refusal and where it is in the module.
+enum ModuleExpansion {
+    ExpansionRefused(Str, u64),
+    ModuleDeclared(String),
+}
+
+fn expand_module(
+    in graph: Slice[u8],
+    in modules: ChunkSeq[GraphModule],
+    in source: Str,
+    in a: Ast,
+) -> ModuleExpansion {
+    let mut fills = fills_of(in a);
+    let mut text = String::new();
+    let mut declarations = String::new();
+    let mut copied: u64 = 0;
+    // In source order, as `expand_holes` takes them.
+    for _ in 0..fills.calls.len() {
+        let mut next: u32 = none();
+        let mut at: u64 = source.len();
+        for i in 0..fills.calls.len() {
+            let id = fills.calls.try_get(i).unwrap_or(none());
+            let start = widen_u64(expr_at(in a, id).start);
+            if start >= copied && start < at {
+                next = id;
+                at = start;
+            }
+        }
+        if next == none() {
+            break;
+        }
+        let x = expr_at(in a, next);
+        let start = widen_u64(x.start);
+        let end = widen_u64(x.end);
+        if list_len(in a, x.c) != FILL_CTOR_ARGS || list_len(in a, x.b) != 0 {
+            return ModuleExpansion::ExpansionRefused(NOT_A_CONSTRUCTOR, start);
+        }
+        let first = argument_of(in a, x.c, 0);
+        let second = argument_of(in a, x.c, 1);
+        let ctor_expr = expr_at(in a, second.expr);
+        if ctor_expr.kind != X_NAME {
+            return ModuleExpansion::ExpansionRefused(NOT_A_CONSTRUCTOR, start);
+        }
+        let ctor = name_text(in a, ctor_expr.a);
+        let is_box = ctor.len() == BOX_CTOR.len() && spelled(in ctor.as_str(), 0, BOX_CTOR);
+        if first_fill(inout fills.declared, ctor_expr.a) {
+            let spelling = ctor.as_str().as_bytes();
+            let head = spelling[0..head_length(in ctor.as_str())];
+            let written = if is_box || declared_adt(in a, in head) != none() {
+                put_fill_function(inout declarations, in a, in ctor.as_str())
+            } else {
+                let at = declaring_module(in graph, in modules.as_slice(), in head);
+                let Option::Some(module) = modules.try_get(at) else {
+                    return ModuleExpansion::ExpansionRefused(AMBIGUOUS_CONSTRUCTOR, start);
+                };
+                let other_text = module_text(in graph, module);
+                let other = lower_source(in other_text.as_str()).ast;
+                if !fields_in_scope(in graph, in modules, in a, in other, in ctor.as_str()) {
+                    return ModuleExpansion::ExpansionRefused(FIELD_NOT_IN_SCOPE, start);
+                }
+                put_fill_function(inout declarations, in other, in ctor.as_str())
+            };
+            if written.is_none() {
+                return ModuleExpansion::ExpansionRefused(UNSUPPORTED_FIELD, start);
+            }
+        }
+        text.push_str(in source[copied..start]);
+        put_call(
+            inout text,
+            in source,
+            in ctor.as_str(),
+            start,
+            widen_u64(expr_at(in a, first.expr).end),
+            end,
+        );
+        copied = end;
+    }
+    text.push_str(in source[copied..source.len()]);
+    if !declarations.is_empty() {
+        text.push_str(in "\n");
+        text.push_str(in declarations.as_str());
+    }
+    ModuleExpansion::ModuleDeclared(text)
+}
+
+fn refused_line(
+    in graph: Slice[u8],
+    in message: Str,
+    path: (u64, u64),
+    module: GraphModule,
+    offset: u64,
+) -> ChunkSeq[u8] {
+    let (path_start, path_end) = path;
+    let mut line: u64 = 1;
+    for i in 0..offset {
+        if graph.try_get(module.text_start +% i) == Option::Some(LINE_END) {
+            line = line +% 1;
+        }
+    }
+    let mut number = String::new();
+    put_decimal(inout number, line);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in graph[path_start..path_end]);
+    r#out.extend(in ":".as_bytes());
+    r#out.extend(in number.as_str().as_bytes());
+    r#out.extend(in ": E0413 ".as_bytes());
+    r#out.extend(in message.as_bytes());
+    r#out
+}
+
+// Whether `a` declares the operations behind the expansion, so its code
+// holds hole slots: the optimizers know nothing of them.
+pub fn holds_hole_slots(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let item = item_of(in a, i);
+        if item.kind == I_FN && is_name(in a, fn_name_of(in a, item.node), ROOT_INTRINSIC) {
+            return true;
+        }
+    }
+    false
+}
+
+// The encoded graph with its holes declared, when a module uses them.
+pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
+    let mut at: u64 = 0;
+    skip_packages(in graph, inout at);
+    let files_at = at;
+    let file_count = graph_word(in graph, inout at);
+    let mut path_starts = ChunkSeq::new[u64]();
+    let mut path_ends = ChunkSeq::new[u64]();
+    let mut bases = ChunkSeq::new[u64]();
+    for _ in 0..file_count {
+        let (start, end) = graph_range(in graph, inout at);
+        path_starts.push(start);
+        path_ends.push(end);
+        bases.push(graph_word(in graph, inout at));
+    }
+    let module_count = graph_word(in graph, inout at);
+    let mut modules = ChunkSeq::new[GraphModule]();
+    for _ in 0..module_count {
+        let head_start = at;
+        let _ = graph_word(in graph, inout at);
+        let segments = graph_word(in graph, inout at);
+        for _ in 0..segments {
+            let _ = graph_range(in graph, inout at);
+        }
+        let file = graph_word(in graph, inout at);
+        let head_end = at;
+        let (text_start, text_end) = graph_range(in graph, inout at);
+        modules.push(GraphModule { head_start, head_end, text_start, text_end, file });
+    }
+    let rest = at;
+
+    // Which modules use holes, and what the blocks must declare for them.
+    let mut used = false;
+    let mut fallible = false;
+    let mut using = ChunkSeq::new[bool]();
+    for i in 0..modules.len() {
+        let Option::Some(module) = modules.try_get(i) else {
+            return GraphHoles::GraphWithoutHoles;
+        };
+        let path_start = path_starts.try_get(module.file).unwrap_or(0);
+        let generated = graph.try_get(path_start) == Option::Some(GENERATED_MARKER);
+        let text = module_text(in graph, module);
+        if generated || !bears_on_holes(in text.as_str()) {
+            using.push(false);
+            continue;
+        }
+        let a = lower_source(in text.as_str()).ast;
+        if declares(in a, PLAIN_NAME) || imports_hole_names(in a) {
+            using.push(false);
+            continue;
+        }
+        let tokens = refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME);
+        let uses = tokens || refers_to(in a, PLAIN_NAME);
+        using.push(uses);
+        used = used || uses;
+        fallible = fallible || tokens;
+    }
+    if !used {
+        return GraphHoles::GraphWithoutHoles;
+    }
+
+    // Each module's new text, and no module may make a hole by hand or name
+    // an operation behind them.
+    let mut texts = ChunkSeq::new[u8]();
+    let mut text_ends = ChunkSeq::new[u64]();
+    for i in 0..modules.len() {
+        let Option::Some(module) = modules.try_get(i) else {
+            return GraphHoles::GraphWithoutHoles;
+        };
+        let path_start = path_starts.try_get(module.file).unwrap_or(0);
+        let path = (path_start, path_ends.try_get(module.file).unwrap_or(0));
+        let text = module_text(in graph, module);
+        if graph.try_get(path_start) == Option::Some(GENERATED_MARKER)
+            || !bears_on_holes(in text.as_str())
+        {
+            keep_text(inout texts, inout text_ends, in text.as_str());
+            continue;
+        }
+        let a = lower_source(in text.as_str()).ast;
+        if declares(in a, PLAIN_NAME) || imports_hole_names(in a) {
+            keep_text(inout texts, inout text_ends, in text.as_str());
+            continue;
+        }
+        if let Option::Some((start, _)) = named_intrinsic(in a) {
+            return GraphHoles::GraphHolesRefused(
+                refused_line(in graph, INTRINSIC_NAMED, path, module, start),
+            );
+        }
+        if let Option::Some((start, _)) = made_by_hand(in a, fallible) {
+            return GraphHoles::GraphHolesRefused(
+                refused_line(in graph, MADE_BY_HAND, path, module, start),
+            );
+        }
+        if using.try_get(i) != Option::Some(true) {
+            keep_text(inout texts, inout text_ends, in text.as_str());
+            continue;
+        }
+        match expand_module(in graph, in modules, in text.as_str(), in a) {
+            ModuleExpansion::ExpansionRefused(message, offset) => {
+                return GraphHoles::GraphHolesRefused(
+                    refused_line(in graph, message, path, module, offset),
+                );
+            },
+            ModuleExpansion::ModuleDeclared(declared) =>
+                keep_text(inout texts, inout text_ends, in declared.as_str()),
+        }
+    }
+
+    let mut declarations = String::new();
+    declarations.push_str(in holes_source());
+    put_blocks(inout declarations, fallible);
+    if fallible {
+        declarations.push_str(in holes_fallible_source());
+    }
+    GraphHoles::GraphHolesDeclared(
+        encoded_with_holes(
+            in graph,
+            files_at,
+            rest,
+            in path_starts.as_slice(),
+            in path_ends.as_slice(),
+            in bases.as_slice(),
+            in modules.as_slice(),
+            in texts.as_slice(),
+            in text_ends.as_slice(),
+            in declarations.as_str(),
+        ),
+    )
+}
+
+// Adds the next module's new text to the buffer that holds them all.
+fn keep_text(inout texts: ChunkSeq[u8], inout ends: ChunkSeq[u64], in text: Str) {
+    texts.extend(in text.as_bytes());
+    ends.push(texts.len());
+}
+
+// The range of module `i`'s new text in that buffer.
+fn text_of(in ends: Slice[u64], i: u64) -> (u64, u64) {
+    let start = if i == 0 {
+        0
+    } else {
+        ends.try_get(i -% 1).unwrap_or(0)
+    };
+    (start, ends.try_get(i).unwrap_or(start))
+}
+
+// The graph with each module's text replaced, the files after a grown one
+// moved up, and the declarations module last.
+fn encoded_with_holes(
+    in graph: Slice[u8],
+    files_at: u64,
+    rest: u64,
+    in path_starts: Slice[u64],
+    in path_ends: Slice[u64],
+    in bases: Slice[u64],
+    in modules: Slice[GraphModule],
+    in texts: Slice[u8],
+    in text_ends: Slice[u64],
+    in declarations: Str,
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in graph[0..files_at]);
+    put_graph_word(inout r#out, bases.len() +% 1);
+    let mut end: u64 = 0;
+    for f in 0..bases.len() {
+        let base = bases.try_get(f).unwrap_or(0);
+        let mut moved = base;
+        let mut length: u64 = 0;
+        for i in 0..modules.len() {
+            let Option::Some(module) = modules.try_get(i) else {
+                continue;
+            };
+            let (from, to) = text_of(in text_ends, i);
+            let grown = to -% from;
+            if module.file == f {
+                length = length +% grown;
+            } else if bases.try_get(module.file).unwrap_or(0) < base {
+                moved = moved +% (grown -% (module.text_end -% module.text_start));
+            }
+        }
+        let start = path_starts.try_get(f).unwrap_or(0);
+        put_graph_text(inout r#out, in graph[start..path_ends.try_get(f).unwrap_or(0)]);
+        put_graph_word(inout r#out, moved);
+        if moved +% length +% 1 > end {
+            end = moved +% length +% 1;
+        }
+    }
+    put_graph_text(inout r#out, in HOLES_FILE.as_bytes());
+    put_graph_word(inout r#out, end);
+    put_graph_word(inout r#out, modules.len() +% 1);
+    for i in 0..modules.len() {
+        let Option::Some(module) = modules.try_get(i) else {
+            continue;
+        };
+        r#out.extend(in graph[module.head_start..module.head_end]);
+        let (from, to) = text_of(in text_ends, i);
+        put_graph_text(inout r#out, in texts[from..to]);
+    }
+    // The root package's, one segment deep, from the file just added.
+    put_graph_word(inout r#out, 0);
+    put_graph_word(inout r#out, 1);
+    put_graph_text(inout r#out, in HOLES_SEGMENT.as_bytes());
+    put_graph_word(inout r#out, bases.len());
+    put_graph_text(inout r#out, in declarations.as_bytes());
+    r#out.extend(in graph[rest..graph.len()]);
+    r#out
+}
+
+// The length of the head of `Enum::Variant`, or of the whole of a struct's
+// name.
+fn head_length(in ctor: Str) -> u64 {
+    let bytes = ctor.as_bytes();
+    let mut cut: u64 = 0;
+    while cut < ctor.len() && bytes.try_get(cut) != Option::Some(PATH_COLON) {
+        cut = cut +% 1;
+    }
+    cut
+}
+
+fn argument_of(in a: Ast, list: u32, i: u64) -> ArgNode {
+    a.args.get_or(
+        idx_from_raw[ArgNode](list_at(in a, list, i)),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+    )
 }
 
 test {
@@ -824,6 +1385,80 @@ test {
         let forged = "fn f() -> Hole[i64] { Hole { hole_address: 0 } }\n";
         match expand_holes(in forged.as_str()) {
             HoleExpansion::HolesRefused(message, start, end) => start < end,
+            _ => false,
+        }
+    }
+
+    // An encoded graph of one package: a module for each of `texts`, the first
+    // the root, in a file of its own.
+    fn graph_of(in first: Str, in second: Str) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        put_graph_word(inout graph, 1);
+        put_graph_text(inout graph, in "@t/p".as_bytes());
+        put_graph_word(inout graph, 0);
+        put_graph_word(inout graph, 0);
+        put_graph_word(inout graph, 2);
+        put_graph_text(inout graph, in "src/main.ves".as_bytes());
+        put_graph_word(inout graph, 0);
+        put_graph_text(inout graph, in "src/list.ves".as_bytes());
+        put_graph_word(inout graph, first.len() +% 1);
+        put_graph_word(inout graph, 2);
+        put_graph_word(inout graph, 0);
+        put_graph_word(inout graph, 0);
+        put_graph_word(inout graph, 0);
+        put_graph_text(inout graph, in first.as_bytes());
+        put_graph_word(inout graph, 0);
+        put_graph_word(inout graph, 1);
+        put_graph_text(inout graph, in "list".as_bytes());
+        put_graph_word(inout graph, 1);
+        put_graph_text(inout graph, in second.as_bytes());
+        put_graph_word(inout graph, 0);
+        graph
+    }
+
+    fn holds(in bytes: Slice[u8], in word: Str) -> bool {
+        let want = word.as_bytes();
+        for at in 0..bytes.len() {
+            let mut matched = bytes.len() -% at >= word.len();
+            for i in 0..word.len() {
+                matched = matched && bytes.try_get(at +% i) == want.try_get(i);
+            }
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_a_graph_without_holes_is_left_alone() -> bool {
+        let graph = graph_of(in "fn main() {}\n", in "pub enum L { Nil }\n");
+        match declare_graph_holes(in graph.as_slice()) {
+            GraphHoles::GraphWithoutHoles => true,
+            _ => false,
+        }
+    }
+
+    fn test_a_constructor_of_another_module_is_filled_where_it_is_called() -> bool {
+        let graph = graph_of(
+            in "use self::list::L;\nfn f(sink h: Hole[L]) { fill_ctor(sink h, L::Nil); }\n",
+            in "pub enum L { Nil }\n",
+        );
+        match declare_graph_holes(in graph.as_slice()) {
+            GraphHoles::GraphHolesDeclared(declared) =>
+                holds(in declared.as_slice(), "fn hole__L__Nil(sink hole: Hole[L]) ")
+                    && holds(in declared.as_slice(), "$holes.ves"),
+            _ => false,
+        }
+    }
+
+    fn test_a_hole_built_by_hand_in_a_package_is_refused() -> bool {
+        let graph = graph_of(
+            in "fn f(sink h: Hole[i64]) { fill_leaf(sink h, 1); }\n",
+            in "fn g() -> u64 {\n    Hole { hole_address: 0 };\n    0\n}\n",
+        );
+        match declare_graph_holes(in graph.as_slice()) {
+            GraphHoles::GraphHolesRefused(line) =>
+                holds(in line.as_slice(), "src/list.ves:2: E0413"),
             _ => false,
         }
     }

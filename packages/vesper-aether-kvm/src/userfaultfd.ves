@@ -1,5 +1,7 @@
 // Linux x86_64 and AArch64 userfaultfd(2), USERFAULTFD_IOC_NEW and UFFDIO_API.
 // The /dev descriptor is only used to obtain the new userfaultfd.
+use super::outcome::{int_outcome, open_path, word_outcome};
+use self::sys::kvm_host::{UffdApi, c_ioctl, close, getauxval, load, negotiate, syscall};
 use super::O_RDWR_CLOEXEC;
 
 const DEVICE: Str = "/dev/userfaultfd";
@@ -41,10 +43,10 @@ pub struct UffdFile {
 }
 
 fn userfaultfd_number() -> i64 eff [Ffi[KvmHost]] {
-    let platform = KvmHost::getauxval(AT_PLATFORM);
+    let platform = getauxval(AT_PLATFORM);
     let mut first: u64 = 0;
     if platform != 0 {
-        let _ = KvmHost::load(inout first, platform, 1);
+        let _ = load(inout first, platform, 1);
     }
     if first == PLATFORM_AARCH64 {
         SYS_USERFAULTFD_AARCH64
@@ -55,12 +57,12 @@ fn userfaultfd_number() -> i64 eff [Ffi[KvmHost]] {
 
 fn open_fd(kernel_faults: bool) -> Result[UffdFile, UffdError] eff [Ffi[KvmHost]] {
     let number = userfaultfd_number();
-    let (raw, first) = KvmHost::syscall(number, CLOEXEC_NONBLOCK);
+    let (raw, first) = word_outcome(syscall(number, CLOEXEC_NONBLOCK));
     if raw >= 0 {
         return Result::Ok(UffdFile { fd: wrapping_i32(raw), route: UffdRoute::Syscall });
     }
     if !kernel_faults {
-        let (user, _) = KvmHost::syscall(number, CLOEXEC_NONBLOCK | USER_MODE_ONLY);
+        let (user, _) = word_outcome(syscall(number, CLOEXEC_NONBLOCK | USER_MODE_ONLY));
         if user >= 0 {
             return Result::Ok(UffdFile {
                 fd: wrapping_i32(user),
@@ -68,13 +70,13 @@ fn open_fd(kernel_faults: bool) -> Result[UffdFile, UffdError] eff [Ffi[KvmHost]
             });
         }
     }
-    let dev = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
-        Result::Ok((dev, _)) => dev,
-        Result::Err(_) => -1,
+    let dev = match open_path(in DEVICE.as_bytes(), O_RDWR_CLOEXEC) {
+        Option::Some((dev, _)) => dev,
+        Option::None => -1,
     };
     if dev >= 0 {
-        let (fd, _) = KvmHost::ioctl(dev, NEW, wrapping_u64(CLOEXEC_NONBLOCK));
-        let _ = KvmHost::close(dev);
+        let (fd, _) = int_outcome(c_ioctl(dev, NEW, wrapping_u64(CLOEXEC_NONBLOCK)));
+        let _ = close(dev);
         if fd >= 0 {
             return Result::Ok(UffdFile { fd, route: UffdRoute::DevNode });
         }
@@ -122,10 +124,10 @@ pub fn ready_uffd(features: u64, kernel_faults: bool) -> Result[UffdFile, UffdEr
         Result::Ok(file) => file,
     };
     let mut api = UffdApi { api: API, features, ioctls: 0 };
-    let (rc, err) = KvmHost::negotiate(file.fd, NEGOTIATE, inout api);
+    let (rc, err) = int_outcome(negotiate(file.fd, NEGOTIATE, inout api));
     match validate(features, rc, err, in api) {
         Option::Some(error) => {
-            let _ = KvmHost::close(file.fd);
+            let _ = close(file.fd);
             Result::Err(error)
         },
         Option::None => Result::Ok(file),

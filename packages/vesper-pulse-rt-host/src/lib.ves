@@ -2,6 +2,20 @@
 //! of standard input it owns, read at an offset when it is a regular file and in order
 //! otherwise.
 
+use @vesper/ffi::OsError;
+use self::sys::session_os::{
+    EAGAIN_ERR,
+    EINTR_ERR,
+    F_DUPFD_CLOEXEC,
+    POLLIN,
+    PollFd,
+    close,
+    fcntl,
+    poll,
+    pread,
+    read,
+};
+
 const STDIN_FD: i32 = 0;
 /// What `input_open` returns when the input cannot be duplicated.
 const NO_INPUT: i64 = -1;
@@ -12,7 +26,7 @@ const EIO: u64 = 5;
 
 /// A duplicate of standard input, or a negative number when there is none to take.
 pub fn input_open() -> i64 eff [Ffi[SessionOs]] {
-    let (fd, _) = SessionOs::fcntl(STDIN_FD, SessionOs::F_DUPFD_CLOEXEC, 0);
+    let (fd, _) = int_outcome(fcntl(STDIN_FD, F_DUPFD_CLOEXEC, 0));
     if fd < 0 {
         return NO_INPUT;
     }
@@ -26,13 +40,13 @@ fn descriptor(source: i64) -> i32 {
 // Block until `fd` is readable (or hung up, or in error, which the next read reports). False
 // when waiting is not possible.
 fn wait_readable(fd: i32) -> bool eff [Ffi[SessionOs]] {
-    let mut fds = PollFd { fd, events: SessionOs::POLLIN, revents: 0 };
+    let mut fds = PollFd { fd, events: POLLIN, revents: 0 };
     loop {
-        let (ready, err) = SessionOs::poll(inout fds, 1, POLL_FOREVER);
+        let (ready, err) = int_outcome(poll(inout fds, 1, POLL_FOREVER));
         if ready >= 0 {
             return true;
         }
-        if err != SessionOs::EINTR_ERR {
+        if err != EINTR_ERR {
             return false;
         }
     }
@@ -45,18 +59,18 @@ pub fn input_read(source: i64, is_file: bool, inout buf: Slice[u8], offset: u64)
     let fd = descriptor(source);
     loop {
         let (n, err) = if is_file {
-            SessionOs::pread(fd, inout buf, wrapping_i64(offset))
+            word_outcome(pread(fd, inout buf, wrapping_i64(offset)))
         } else {
-            SessionOs::read(fd, inout buf)
+            word_outcome(read(fd, inout buf))
         };
         if n >= 0 {
             return n;
         }
-        if err == SessionOs::EINTR_ERR {
+        if err == EINTR_ERR {
             continue;
         }
         // An inherited nonblocking descriptor has nothing yet: wait for it.
-        if err == SessionOs::EAGAIN_ERR && wait_readable(fd) {
+        if err == EAGAIN_ERR && wait_readable(fd) {
             continue;
         }
         if err == 0 {
@@ -69,6 +83,24 @@ pub fn input_read(source: i64, is_file: bool, inout buf: Slice[u8], offset: u64)
 /// Close what `input_open` returned.
 pub fn input_close(source: i64) eff [Ffi[SessionOs]] {
     if source >= 0 {
-        let _ = SessionOs::close(descriptor(source));
+        let _ = close(descriptor(source));
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
 }

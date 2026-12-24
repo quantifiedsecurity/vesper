@@ -1,10 +1,17 @@
 // Maps anonymous memory, runs every accessor of `sys::memory`'s mapping over
-// it, and reads it in place through its view. The exit status is the number of the first check that fails, or 0.
-use self::sys::memory::{MAP_ANONYMOUS, MAP_PRIVATE, MS_SYNC, PROT_READ, PROT_WRITE, Region};
-use self::sys::memory::{mmap, msync, munmap};
+// it, reads it in place through its view, and counts signals in a region the
+// handler reaches by its address. The exit status is the number of the first check that fails, or 0.
+use self::sys::memory::{MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MS_SYNC, SIGUSR1};
+use self::sys::memory::{PROT_READ, PROT_WRITE, Region, mmap, msync, munmap, raise, signal};
 
 const PAGE: usize = 4096;
 const ANONYMOUS: i32 = -1;
+// Where the region a signal handler counts in is mapped, as the address
+// `from_raw` takes and the one `mmap` takes.
+const REGISTRY: u64 = 35184372088832;
+const REGISTRY_AT: usize = 35184372088832;
+// The address of the last 4096 bytes of the address space.
+const LAST_PAGE: u64 = 18446744073709547520;
 
 // The access of `region` at `offset` that must raise.
 fn refused(in region: Region, offset: u64) -> bool eff [Ffi[memory]] {
@@ -73,6 +80,103 @@ fn sum(in bytes: Slice[u8]) -> u64 {
     total
 }
 
+// Each read-modify-write answers what the cell held and leaves the result.
+fn updates(in region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    region.atomic_store_u32(16, 4294967295, MemoryOrder::Release);
+    if region.atomic_fetch_add_u32(16, 3, MemoryOrder::AcqRel) != 4294967295
+        || region.atomic_fetch_sub_u32(16, 1, MemoryOrder::AcqRel) != 2
+        || region.atomic_fetch_and_u32(16, 5, MemoryOrder::AcqRel) != 1
+        || region.atomic_fetch_or_u32(16, 6, MemoryOrder::AcqRel) != 1
+        || region.atomic_fetch_xor_u32(16, 2, MemoryOrder::AcqRel) != 7
+        || region.atomic_swap_u32(16, 9, MemoryOrder::AcqRel) != 5
+        || region.atomic_load_u32(16, MemoryOrder::Acquire) != 9
+        || region.atomic_load_u32(20, MemoryOrder::Acquire) != 0
+    {
+        return 20;
+    }
+    if region.atomic_fetch_add_u64(24, 4294967296, MemoryOrder::SeqCst) != 0
+        || region.atomic_fetch_sub_u64(24, 1, MemoryOrder::SeqCst) != 4294967296
+        || region.atomic_fetch_and_u64(24, 255, MemoryOrder::SeqCst) != 4294967295
+        || region.atomic_fetch_or_u64(24, 4294967296, MemoryOrder::SeqCst) != 255
+        || region.atomic_fetch_xor_u64(24, 1, MemoryOrder::SeqCst) != 4294967551
+        || region.atomic_swap_u64(24, 7, MemoryOrder::SeqCst) != 4294967550
+        || region.atomic_load_u64(24, MemoryOrder::SeqCst) != 7
+    {
+        return 21;
+    }
+    0
+}
+
+// Counts a delivery in the registry, which the handler knows only by address.
+fn on_signal(signum: i32) eff [Ffi[memory]] {
+    match Region::from_raw(REGISTRY, 8) {
+        Option::None => (),
+        Option::Some(registry) => {
+            handle Fail[RuntimeError] in {
+                let _ = registry.atomic_fetch_add_u32(0, 1, MemoryOrder::SeqCst);
+            } with {
+                return _ => (),
+                raise(_, _) => (),
+            };
+            let _ = registry.into_raw();
+        },
+    }
+}
+
+// Whether `from_raw` refuses the `byte_len` bytes at `base`.
+fn not_taken(base: u64, byte_len: u64) -> bool eff [Ffi[memory]] {
+    match Region::from_raw(base, byte_len) {
+        Option::None => true,
+        Option::Some(region) => {
+            let _ = region.into_raw();
+            false
+        },
+    }
+}
+
+// Whether `into_raw` gives back what `from_raw` took.
+fn round_trip(base: u64, byte_len: u64) -> bool eff [Ffi[memory]] {
+    match Region::from_raw(base, byte_len) {
+        Option::None => false,
+        Option::Some(region) => {
+            let (address, length) = region.into_raw();
+            address == base && length == byte_len
+        },
+    }
+}
+
+// Two deliveries reach the registry. `from_raw` refuses the address 0 and a
+// length that wraps the address space, and takes one that ends it.
+fn handled() -> i32 eff [Ffi[memory]] {
+    if !not_taken(0, 8) || !not_taken(LAST_PAGE, 4097) || !not_taken(18446744073709551615, 2) {
+        return 22;
+    }
+    if !round_trip(REGISTRY, 8) || !round_trip(LAST_PAGE, 4096) {
+        return 25;
+    }
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    let mapped = mmap(REGISTRY_AT, PAGE, PROT_READ | PROT_WRITE, flags, ANONYMOUS, 0);
+    let registry = match mapped {
+        Result::Ok(Option::Some(registry)) => registry,
+        Result::Ok(Option::None) => return 23,
+        Result::Err(_) => return 23,
+    };
+    let _ = signal(SIGUSR1, on_signal);
+    let _ = raise(SIGUSR1);
+    let _ = raise(SIGUSR1);
+    let delivered = handle Fail[RuntimeError] in {
+        registry.atomic_load_u32(0, MemoryOrder::Acquire)
+    } with {
+        return count => count,
+        raise(_, _) => 0,
+    };
+    let released = match munmap(sink registry) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if delivered == 2 && released { 0 } else { 24 }
+}
+
 // The view's slices read what the region's accessors wrote, and the region
 // comes back where it was.
 fn viewed(sink region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
@@ -117,6 +221,10 @@ fn exercise(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
     let second = words(inout region);
     if second != 0 {
         return second;
+    }
+    let third = updates(in region);
+    if third != 0 {
+        return third;
     }
     copies(inout region)
 }
@@ -163,7 +271,9 @@ pub fn main() -> i32 eff [Ffi[memory]] {
         13
     } else if !synced {
         14
-    } else {
+    } else if status != 0 {
         status
+    } else {
+        handled()
     }
 }

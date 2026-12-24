@@ -360,6 +360,35 @@ fn is_pass_modifier(in src: Slice[u8], in toks: ChunkSeq[Tok], idx: u64) -> bool
         || tok_is(in src, in toks, idx, in "sink")
 }
 
+// The token after the optional group `$( .. )?` that starts at `at`, if one
+// does. A Lean notation leaves the group out, as a use may.
+fn optional_group_end(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    at: u64,
+    pat_end: u64,
+) -> Option[u64] {
+    if !tok_is(in src, in toks, at, in "$") || !tok_is(in src, in toks, inc(at), in "(") {
+        return Option::None;
+    }
+    let mut depth: u64 = 0;
+    for i in inc(at)..pat_end {
+        if tok_is(in src, in toks, i, in "(") {
+            depth = inc(depth);
+        } else if tok_is(in src, in toks, i, in ")") {
+            depth = depth -% 1;
+            if depth == 0 {
+                let quantifier = inc(i);
+                if quantifier < pat_end && tok_is(in src, in toks, quantifier, in "?") {
+                    return Option::Some(inc(quantifier));
+                }
+                return Option::None;
+            }
+        }
+    }
+    Option::None
+}
+
 fn parse_pattern_items(
     in src: Slice[u8],
     in toks: ChunkSeq[Tok],
@@ -369,6 +398,10 @@ fn parse_pattern_items(
     let mut items = ChunkSeq::new[PatItem]();
     let mut i = pat_start;
     while i < pat_end {
+        if let Option::Some(after) = optional_group_end(in src, in toks, i, pat_end) {
+            i = after;
+            continue;
+        }
         if is_pass_modifier(in src, in toks, i)
             && add(i, 1) < pat_end
             && tok_is(in src, in toks, add(i, 1), in "$")
@@ -387,8 +420,8 @@ fn parse_pattern_items(
             cur = inc(cur);
             let mut hole_kind = if variadic { HOLE_STMTS } else { HOLE_EXPR };
             if add(cur, 1) <= pat_end && tok_is(in src, in toks, cur, in ":") {
-                let sort_tok =
-                    toks.try_get(add(cur, 1)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+                let sort_tok = toks.try_get(add(cur, 1))
+                    .unwrap_or(Tok { kind: 0, start: 0, end: 0 });
                 hole_kind = classify_hole_sort(in src, sort_tok.start, sort_tok.end, variadic);
                 cur = add(cur, 2);
             }
@@ -402,12 +435,7 @@ fn parse_pattern_items(
             continue;
         }
         let lit = toks.try_get(i).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
-        items.push(PatItem {
-            kind: PAT_ITEM_LIT,
-            hole_kind: 0,
-            start: lit.start,
-            end: lit.end,
-        });
+        items.push(PatItem { kind: PAT_ITEM_LIT, hole_kind: 0, start: lit.start, end: lit.end });
         i = inc(i);
     }
     items
@@ -462,10 +490,7 @@ fn detect_direct_app(
     app_args.clear();
     let mut lo = t_start;
     let mut hi = t_end;
-    if lo < hi
-        && tok_is(in src, in toks, lo, in "{")
-        && tok_is(in src, in toks, hi -% 1, in "}")
-    {
+    if lo < hi && tok_is(in src, in toks, lo, in "{") && tok_is(in src, in toks, hi -% 1, in "}") {
         lo = inc(lo);
         hi = hi -% 1;
     }
@@ -674,10 +699,7 @@ fn is_pipeline_template(
     }
     let mut lo = t_start;
     let mut hi = t_end;
-    if lo < hi
-        && tok_is(in src, in toks, lo, in "{")
-        && tok_is(in src, in toks, hi -% 1, in "}")
-    {
+    if lo < hi && tok_is(in src, in toks, lo, in "{") && tok_is(in src, in toks, hi -% 1, in "}") {
         lo = inc(lo);
         hi = hi -% 1;
     }
@@ -752,18 +774,10 @@ fn emit_one_rule(
 
     if is_infix && items.len() >= 3 {
         let lhs = items.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
-        let callee =
-            items.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let callee = items.try_get(2)
+            .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
         if has_try
-            && is_pipeline_template(
-                in src,
-                in toks,
-                tmpl_start,
-                tmpl_end,
-                in lhs,
-                in callee,
-                true,
-            )
+            && is_pipeline_template(in src, in toks, tmpl_start, tmpl_end, in lhs, in callee, true)
         {
             put_str(inout r#out, in "`(($");
             put_slice(inout r#out, in src, lhs.start, lhs.end);
@@ -771,8 +785,8 @@ fn emit_one_rule(
             put_slice(inout r#out, in src, callee.start, callee.end);
             put_str(inout r#out, in " __piped");
             for k in 3..items.len() {
-                let arg_it =
-                    items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+                let arg_it = items.try_get(k)
+                    .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
                 if arg_it.kind == PAT_ITEM_HOLE {
                     put_str(inout r#out, in " $");
                     put_slice(inout r#out, in src, arg_it.start, arg_it.end);
@@ -801,8 +815,8 @@ fn emit_one_rule(
             put_slice(inout r#out, in src, callee.start, callee.end);
             put_str(inout r#out, in " __piped");
             for k in 3..items.len() {
-                let arg_it =
-                    items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+                let arg_it = items.try_get(k)
+                    .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
                 if arg_it.kind == PAT_ITEM_HOLE {
                     put_str(inout r#out, in " $");
                     put_slice(inout r#out, in src, arg_it.start, arg_it.end);
@@ -824,7 +838,10 @@ fn emit_one_rule(
         }
     }
 
-    if has_raise && slice_eq(in src, sugar_name.start, sugar_name.end, in "ensure") && holes.len() == 3 {
+    if has_raise
+        && slice_eq(in src, sugar_name.start, sugar_name.end, in "ensure")
+        && holes.len() == 3
+    {
         let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
         let err = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
         let rest = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
@@ -872,12 +889,11 @@ fn emit_one_rule(
     if slice_eq(in src, sugar_name.start, sugar_name.end, in "while_verified") && holes.len() >= 3 {
         let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
         let inv = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
-        let body_hole = holes
-            .try_get(holes.len() -% 1)
+        let body_hole = holes.try_get(holes.len() -% 1)
             .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
         if holes.len() >= 4 {
-            let variant =
-                holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+            let variant = holes.try_get(2)
+                .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
             // Preserve condition, invariant, repeated execution, and termination measure.
             put_str(inout r#out, in "`(let rec __vesper_while : Nat -> Unit := fun __fuel => if $");
             put_slice(inout r#out, in src, cond.start, cond.end);
@@ -887,7 +903,10 @@ fn emit_one_rule(
             put_slice(inout r#out, in src, body_hole.start, body_hole.end);
             put_str(inout r#out, in "; match __fuel with | 0 => () | __next + 1 => have _ : $");
             put_slice(inout r#out, in src, variant.start, variant.end);
-            put_str(inout r#out, in " < __fuel + 1 := by decide; __vesper_while __next else have _ : $");
+            put_str(
+                inout r#out,
+                in " < __fuel + 1 := by decide; __vesper_while __next else have _ : $",
+            );
             put_slice(inout r#out, in src, inv.start, inv.end);
             put_str(inout r#out, in " := by decide; (); __vesper_while $");
             put_slice(inout r#out, in src, variant.start, variant.end);
@@ -916,8 +935,8 @@ fn emit_one_rule(
         put_str(inout r#out, in "`(");
         put_guillemet(inout r#out, in src, app.callee_start, app.callee_end);
         for k in 0..app.arg_count {
-            let arg =
-                app_args.try_get(add(app.arg_first, k)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            let arg = app_args.try_get(add(app.arg_first, k))
+                .unwrap_or(Tok { kind: 0, start: 0, end: 0 });
             put_str(inout r#out, in " $");
             put_slice(inout r#out, in src, arg.start, arg.end);
         }
@@ -937,8 +956,8 @@ fn emit_one_rule(
         }
         put_str(inout r#out, in "» : Lean.PrettyPrinter.Unexpander\n  | `($_");
         for k in 0..app.arg_count {
-            let arg =
-                app_args.try_get(add(app.arg_first, k)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+            let arg = app_args.try_get(add(app.arg_first, k))
+                .unwrap_or(Tok { kind: 0, start: 0, end: 0 });
             put_str(inout r#out, in " $");
             put_slice(inout r#out, in src, arg.start, arg.end);
         }
@@ -992,8 +1011,8 @@ fn append_notations_body(
             is_infix = true;
             let close_sort = find_matching_delim(in src, in toks, add(cur, 1), in "(", in ")");
             if add(cur, 4) < close_sort {
-                let band_tok =
-                    toks.try_get(add(cur, 4)).unwrap_or(Tok { kind: 0, start: 0, end: 0 });
+                let band_tok = toks.try_get(add(cur, 4))
+                    .unwrap_or(Tok { kind: 0, start: 0, end: 0 });
                 prec = band_precedence(in src, band_tok.start, band_tok.end);
             }
             cur = inc(close_sort);
@@ -1109,7 +1128,10 @@ pub fn extract_package_notations_bytes_with_import(
     let mut total: u64 = 0;
     for i in 0..sources.len() {
         if let Option::Some(module_src) = sources.try_get(i) {
-            total = add(total, append_notations_body(inout body, in module_src.as_slice(), true, i));
+            total = add(
+                total,
+                append_notations_body(inout body, in module_src.as_slice(), true, i),
+            );
         }
     }
     wrap_notations_module(in body, total, in defs_import)
@@ -1124,7 +1146,10 @@ pub fn extract_package_notations_bytes(in sources: Slice[ChunkSeq[u8]]) -> Chunk
 // Attach `import <notations_module>` immediately after `import Std\n` in an
 // extracted Lean 4 module (`Specs.lean` / `Proofs.lean` / single-file extract)
 // when `notations_module` is non-empty.
-pub fn attach_notations_import(in lean_module: Slice[u8], in notations_module: Str) -> ChunkSeq[u8] {
+pub fn attach_notations_import(
+    in lean_module: Slice[u8],
+    in notations_module: Str,
+) -> ChunkSeq[u8] {
     let mod_bytes = notations_module.as_bytes();
     let mut r#out = ChunkSeq::new[u8]();
     if mod_bytes.is_empty() {
@@ -1132,7 +1157,9 @@ pub fn attach_notations_import(in lean_module: Slice[u8], in notations_module: S
         return r#out;
     }
     let anchor = "import Std\n".as_bytes();
-    if lean_module.len() >= anchor.len() && slice_eq(in lean_module, 0, anchor.len(), in "import Std\n") {
+    if lean_module.len() >= anchor.len()
+        && slice_eq(in lean_module, 0, anchor.len(), in "import Std\n")
+    {
         r#out.extend(in anchor);
         put_str(inout r#out, in "import ");
         r#out.extend(in mod_bytes);
@@ -1186,9 +1213,26 @@ test {
         extract_notations_lean(in src).is_none()
     }
 
+    fn test_optional_groups_are_left_out_of_a_notation() -> bool {
+        let fixed = "@lean_notation\npub sugar pick: expr {\n    rule (pick $a:expr, $b:expr) => {\n        choose($a, $b)\n    }\n}\n";
+        let optional = "@lean_notation\npub sugar pick: expr {\n    rule (pick $a:expr, $b:expr $(,)?) => {\n        choose($a, $b)\n    }\n}\n";
+        let left = extract_notations_bytes_with_import(
+            in fixed.as_bytes(),
+            in "«MyPkg».Funs".as_bytes(),
+        );
+        let right = extract_notations_bytes_with_import(
+            in optional.as_bytes(),
+            in "«MyPkg».Funs".as_bytes(),
+        );
+        contains_str(in left.as_slice(), in "choose") && left.as_slice().eq(in right.as_slice())
+    }
+
     fn test_direct_app_and_pipeline_and_ensure_synthesize_notations_lean() -> bool {
         let src = "@lean_notation\npub sugar ct_if: expr emits eff [ConstTime] {\n    rule (ct_if $mask:expr $then_b:block else $else_b:block) => {\n        {\n            let t = $then_b;\n            let f = $else_b;\n            @vesper-vault/secret::ct_select($mask, t, f)\n        }\n    }\n}\n@lean_notation\npub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {\n    rule ($lhs:expr |?> $callee:ident($..args:args)) => {\n        {\n            let piped = $lhs?;\n            $callee(piped, $..args)\n        }\n    }\n}\n@lean_notation\npub sugar ensure: stmt emits eff [Fail] {\n    rule (ensure $cond:expr else $err:expr; $..rest:stmts) => {\n        if $cond { $..rest } else { let failure = $err; Fail::raise(failure) }\n    }\n}\n@lean_notation\npub sugar blend_ident: infix(`.+`, additive, left) {\n    rule ($lhs:expr .+ $rhs:ident) => {\n        combine($lhs, $rhs)\n    }\n}\n@lean_notation\npub sugar add_try: infix(`.?`, additive, left) {\n    rule ($a:expr .? $b:expr) => {\n        add($a?, $b)\n    }\n}\n";
-        let bytes = extract_notations_bytes_with_import(in src.as_bytes(), in "«MyPkg».Funs".as_bytes());
+        let bytes = extract_notations_bytes_with_import(
+            in src.as_bytes(),
+            in "«MyPkg».Funs".as_bytes(),
+        );
         let s = bytes.as_slice();
         contains_str(in s, in "import Lean\nimport «MyPkg».Funs\n")
             && contains_str(in s, in "namespace Vesper")

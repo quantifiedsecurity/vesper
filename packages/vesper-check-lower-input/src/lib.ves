@@ -92,6 +92,7 @@ use @vesper/ast::{
     trait_ref_pos_at,
     trait_ref_pos_count,
     type_at,
+    type_name,
 };
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
@@ -163,7 +164,9 @@ use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::output_probe;
+use @vesper/check-diagnostics::pact_ast::INSTANCE_INFIX;
 use @vesper/check-diagnostics::source_contracts::{Decision, erase_contracts, verify_contracts};
+use @vesper/front::measure::{MEASURE_TOKEN_WORDS, measure_tokens};
 use @vesper/check-diagnostics::linear::{
     FailUnwind,
     linear_proof,
@@ -561,6 +564,150 @@ fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> C
     lean_projection(in source, in a, generators)
 }
 
+// The written `decreases` measures, after the call section: the magic word,
+// the function count, then per function its name, its token count and per
+// token `MEASURE_PARAMETER` or `MEASURE_TEXT` and the spelling.
+pub const MEASURE_LEAN_SECTION_MAGIC: u64 = 0x4d454153_5552455f;
+pub const MEASURE_TEXT: u64 = 0;
+pub const MEASURE_PARAMETER: u64 = 1;
+const MEMBER_SEPARATOR: Str = "::";
+const MEASURE_KEYWORD: Str = "decreases";
+
+fn mentions_measure(in bytes: Slice[u8]) -> bool {
+    let keyword = MEASURE_KEYWORD.as_bytes();
+    if bytes.len() < keyword.len() {
+        return false;
+    }
+    for i in 0..(bytes.len() -% keyword.len() +% 1) {
+        if bytes[i..(i +% keyword.len())].eq(in keyword) {
+            return true;
+        }
+    }
+    false
+}
+
+// A literal's spelling without its type suffix.
+fn unsuffixed(in literal: Slice[u8]) -> Slice[u8] {
+    let mut end = 0u64;
+    while end < literal.len() {
+        let b = literal.try_get(end).unwrap_or(0);
+        if b == b'u' || b == b'i' {
+            break;
+        }
+        end = end +% 1;
+    }
+    literal[0..end]
+}
+
+// The type that declares each function of `a` as a method, by function index,
+// or `none()`. Extraction names a method `Type::method`.
+fn method_owners(in a: Ast) -> ChunkSeq[u32] {
+    let mut owners = ChunkSeq::new[u32]();
+    owners.resize(a.fns.len(), none());
+    for i in 0..a.impls.len() {
+        let Option::Some(block) = a.impls.at(i) else {
+            continue;
+        };
+        let owner = type_name(in a, block.ty);
+        for j in 0..list_len(in a, block.methods) {
+            let method = widen_u64(list_at(in a, block.methods, j));
+            let _ = owners.try_set(method, owner);
+        }
+    }
+    owners
+}
+
+// The name extraction gives the function `name` that `owner` declares.
+fn function_name(in a: Ast, owner: u32, name: u32) -> ChunkSeq[u8] {
+    let mut qualified = ChunkSeq::new[u8]();
+    if owner != none() {
+        qualified.extend(in name_text(in a, owner).as_bytes());
+        qualified.extend(in MEMBER_SEPARATOR.as_bytes());
+    }
+    qualified.extend(in name_text(in a, name).as_bytes());
+    qualified
+}
+
+// Whether `a` holds instances of the function called `name`. Such a function
+// is extracted through them, not under its own name, and each instance reads
+// the measure from the same declaration.
+fn has_instances(in a: Ast, in owners: Slice[u32], in name: Slice[u8]) -> bool {
+    let mut prefix = ChunkSeq::new[u8]();
+    prefix.extend(in name);
+    prefix.extend(in INSTANCE_INFIX.as_bytes());
+    for i in 0..a.fns.len() {
+        if let Option::Some(fun) = a.fns.at(i) {
+            let other = function_name(in a, owners.try_get(i).unwrap_or(none()), fun.name);
+            if other.len() >= prefix.len()
+                && starts_with_at(in other.as_slice(), 0, in prefix.as_slice())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn append_measures(in source: Str, in a: Ast, inout words: ChunkSeq[u64]) {
+    let bytes = source.as_bytes();
+    if word_at(in words.as_slice(), 0) != PRODUCED || !mentions_measure(in bytes) {
+        return;
+    }
+    let owners = method_owners(in a);
+    // The section is written in place and dropped again when no function has a
+    // clause.
+    let section = words.len();
+    words.push(MEASURE_LEAN_SECTION_MAGIC);
+    words.push(0);
+    let mut count: u64 = 0;
+    for i in 0..a.fns.len() {
+        let Option::Some(fun) = a.fns.at(i) else {
+            continue;
+        };
+        let start = widen_u64(fun.start);
+        let end = widen_u64(fun.end);
+        if start >= end || end > bytes.len() || !mentions_measure(in bytes[start..end]) {
+            continue;
+        }
+        let declaration = bytes[start..end];
+        let tokens = measure_tokens(in declaration);
+        if tokens.is_empty() {
+            continue;
+        }
+        count = count +% 1;
+        let name = function_name(in a, owners.try_get(i).unwrap_or(none()), fun.name);
+        put_pact_bytes(inout words, in name.as_slice());
+        words.push(
+            if has_instances(in a, in owners.as_slice(), in name.as_slice()) {
+                1
+            } else {
+                0
+            }
+        );
+        let total = tokens.len() / MEASURE_TOKEN_WORDS;
+        words.push(total);
+        for t in 0..total {
+            let base = t *% MEASURE_TOKEN_WORDS;
+            let parameter = word_at(in tokens.as_slice(), base) != 0;
+            let from = word_at(in tokens.as_slice(), base +% 1);
+            let to = word_at(in tokens.as_slice(), base +% 2);
+            let spelling = declaration[from..to];
+            if parameter {
+                words.push(MEASURE_PARAMETER);
+                put_pact_bytes(inout words, in spelling);
+            } else {
+                words.push(MEASURE_TEXT);
+                put_pact_bytes(inout words, in unsuffixed(in spelling));
+            }
+        }
+    }
+    if count == 0 {
+        words.resize(section, 0);
+        return;
+    }
+    let _ = words.try_set(section +% 1, count);
+}
+
 fn lean_projection(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64] {
     let mut code = PRODUCED;
     let mut t = match typed_of_kind(in source, in a, generators, inout code) {
@@ -578,7 +725,9 @@ fn lean_projection(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64]
             return status(code);
         },
     };
-    lean_lower_words_typed(inout t)
+    let mut words = lean_lower_words_typed(inout t);
+    append_measures(in source, in a, inout words);
+    words
 }
 
 // The module the Pact front end ends with for the lowered module `a` of
@@ -664,7 +813,9 @@ pub fn lean_lower_input_words_pact(in m: InjectedModule) -> ChunkSeq[u64] {
         Option::Some(t) => t,
         Option::None => return status(code),
     };
-    lean_lower_words_typed(inout t)
+    let mut words = lean_lower_words_typed(inout t);
+    append_measures(in m.text.as_str(), in m.module, inout words);
+    words
 }
 
 // `optimizer_types_lowered` of an elaborated module.
@@ -3404,14 +3555,22 @@ fn checked_all_expanded(in source: Str) -> CheckedFields {
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
     let mut retry = false;
-    checked_all_for_graph(in source, in a, inout retry)
+    let empty = ChunkSeq::new[u64]();
+    checked_all_for_graph(in source, in a, in empty.as_slice(), inout retry)
 }
 
 // Preserve the distinction between an unavailable front-end pass and an
 // ordinary source error, including a pass that declined after reporting one.
-pub fn checked_all_for_graph(in source: Str, in a: Ast, inout retry: bool) -> CheckedFields {
+// `capped` holds the source ranges, as start and end pairs, of the packages
+// whose `capability_ceiling` omits `Alloc`.
+pub fn checked_all_for_graph(
+    in source: Str,
+    in a: Ast,
+    in capped: Slice[u64],
+    inout retry: bool,
+) -> CheckedFields {
     let mut markers = ChunkSeq::new[u64]();
-    let fields = graph_before_markers(in source, in a, inout markers, inout retry);
+    let fields = graph_before_markers(in source, in a, in capped, inout markers, inout retry);
     with_marker_rows(sink fields, in markers)
 }
 
@@ -3423,16 +3582,18 @@ pub fn checked_before_markers(
     inout markers: ChunkSeq[u64],
 ) -> CheckedFields {
     let mut retry = false;
-    graph_before_markers(in source, in a, inout markers, inout retry)
+    let empty = ChunkSeq::new[u64]();
+    graph_before_markers(in source, in a, in empty.as_slice(), inout markers, inout retry)
 }
 
 fn graph_before_markers(
     in source: Str,
     in a: Ast,
+    in capped: Slice[u64],
     inout markers: ChunkSeq[u64],
     inout retry: bool,
 ) -> CheckedFields {
-    let (deferred, found) = checked_markers_for_graph(in source, in a, inout retry);
+    let (deferred, found) = checked_markers_for_graph(in source, in a, in capped, inout retry);
     markers = if !found.is_empty() && has_generator(in a) {
         ChunkSeq::new[u64]()
     } else {

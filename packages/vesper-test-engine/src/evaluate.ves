@@ -3,13 +3,23 @@
 // optimizer, the Place IR lowering, the IR optimizer), kept as one lowered
 // program that each test's entry runs on (`run_tests_on_world`).
 
-use @vesper/ast::{Ast, DYN_TYPE_NAME, TYPE_NAMED, type_at};
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ALIAS_PLAIN,
+    Ast,
+    DYN_TYPE_NAME,
+    TYPE_NAMED,
+    TypeAliasNode,
+    ast_clone_in_heap,
+    type_at,
+};
 use @vesper/ast::lower::lower_source_tests;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::lent_adapters::lent_adapter_module;
-use @vesper/check-diagnostics::source_contracts::contract_erased;
+use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_subset};
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
     TensorModule,
     checked_all_of,
@@ -234,7 +244,7 @@ fn optimized(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
 // The module `vesper run` lowers: the optimized parse when the optimizer
 // rewrote an expression, else the parse; a tensor module elaborated.
 fn lowered_module(in text: Str, in drop: Slice[u64]) -> Option[Ast] {
-    let parsed = contract_erased(sink parse_without(in text, in drop, ITEM_NONE))?;
+    let parsed = plain_module(sink parse_without(in text, in drop, ITEM_NONE))?;
     let (rewritten, changed) = match optimized(in text, sink parsed) {
         Option::Some(result) => result,
         Option::None => return Option::None,
@@ -242,7 +252,7 @@ fn lowered_module(in text: Str, in drop: Slice[u64]) -> Option[Ast] {
     let chosen = if changed {
         rewritten
     } else {
-        contract_erased(sink parse_without(in text, in drop, ITEM_NONE))?
+        plain_module(sink parse_without(in text, in drop, ITEM_NONE))?
     };
     match tensor_module_of(in chosen) {
         TensorModule::NotTensor => Option::Some(chosen),
@@ -265,6 +275,45 @@ fn word_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
     bytes
 }
 
+// `ast` without contracts or type aliases, or None when either stays. A
+// contract may rest on the predicate of an alias, as when a function returns
+// its refined argument, so the contracts go first. Contracts that cannot be
+// discharged beside an alias's predicate get a second try without it.
+fn plain_module(sink ast: Ast) -> Option[Ast] {
+    if ast.type_aliases.len() == 0 {
+        return contract_erased(sink ast);
+    }
+    if let Option::Some(erased) = contract_erased(sink ast_clone_in_heap(in ast)) {
+        if let Option::Some(plain) = alias_free(sink erased) {
+            return Option::Some(plain);
+        }
+    }
+    contract_erased(sink alias_free(sink ast)?)
+}
+
+// `ast` with its type aliases expanded, or None when they do not expand. Each
+// alias expands to its base type: a predicate is a claim the checks have
+// already read, and packing only changes the layout of an `Option` of the
+// alias, which the evaluator does not model.
+fn alias_free(sink ast: Ast) -> Option[Ast] {
+    if ast.type_aliases.len() == 0 {
+        return Option::Some(ast);
+    }
+    let mut plain = ast_clone_in_heap(in ast);
+    for i in 0..ast.type_aliases.len() {
+        if let Option::Some(alias) = ast.type_aliases.at(i) {
+            let mut row = alias;
+            row.niche = ALIAS_PLAIN;
+            let _ = plain.type_aliases.set(idx_from_raw[TypeAliasNode](wrapping_u32(i)), row);
+            erase_subset(in ast, inout plain, alias.ty);
+        }
+    }
+    match expand_type_aliases(in plain) {
+        AliasExpansion::AliasExpanded(expanded) => Option::Some(expanded),
+        _ => Option::None,
+    }
+}
+
 // The lowered, optimized program of `text`, or None when this host does not
 // lower it.
 pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
@@ -280,7 +329,9 @@ pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
 // The lowered, optimized program of the module `parsed`, whose spans index
 // `text`.
 pub fn lowered_program_of(in text: Str, in parsed: Ast) -> Option[L] {
-    let run = run_lowering_of(in text, in parsed);
+    // The lowering reads types without aliases or contracts, as for `vesper run`.
+    let module = plain_module(sink ast_clone_in_heap(in parsed))?;
+    let run = run_lowering_of(in text, in module);
     lowered_from_words(in run.words, in run.calls, !mentions_dyn(in parsed))
 }
 
@@ -303,7 +354,8 @@ pub fn lowered_package_pass(in text: Str, in parsed: Ast) -> Option[(L, String)]
     if mentions_dyn(in parsed) {
         return Option::None;
     }
-    let run = run_lower_input_package_of(in text, in parsed)?;
+    let module = plain_module(sink ast_clone_in_heap(in parsed))?;
+    let run = run_lower_input_package_of(in text, in module)?;
     let l = lowered_from_words(in run.words, in run.calls, true)?;
     Option::Some((l, run.text))
 }

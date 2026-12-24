@@ -1,13 +1,7 @@
-// Network host checks: base URLs, the HTTP exchange over a socket pair and a
-// loopback server in a forked child.
-use @vesper/loom-tuf::{BaseUrl, TufError, http_exchange, parse_base_url, resolve, tcp_connect};
-use @vesper-std/fs::sys::{os_close, os_read, os_write};
+// Network host checks: the base URLs of a repository.
+use @vesper/loom-tuf::{Url, parse_base_url};
 use self::check::{Report, check, check_text};
 use self::files::bytes_of;
-
-const IO_MS: u64 = 5000;
-const BIG_LIMIT: u64 = 1048576;
-const SMALL_LIMIT: u64 = 8;
 
 fn url_error(in text: Str) -> ChunkSeq[u8] {
     match parse_base_url(in text.as_bytes()) {
@@ -16,10 +10,11 @@ fn url_error(in text: Str) -> ChunkSeq[u8] {
     }
 }
 
-fn parsed(in text: Str) -> BaseUrl {
+fn parsed(in text: Str) -> Url {
     match parse_base_url(in text.as_bytes()) {
         Result::Ok(base) => base,
-        Result::Err(error) => BaseUrl { host: error.message, port: 0, path: ChunkSeq::new[u8]() },
+        Result::Err(error) =>
+            Url { secure: false, host: error.message, port: 0, path: ChunkSeq::new[u8]() },
     }
 }
 
@@ -33,12 +28,14 @@ pub fn url_tests(inout report: Report) eff [Ffi[StdFs]] {
     check_text(inout report, in "empty path is the root", in b.path.as_slice(), in "/");
     let c = parsed(in "http://h/a/./b/../c/");
     check_text(inout report, in "dot segments removed", in c.path.as_slice(), in "/a/c/");
-    let e1 = url_error(in "https://h/");
+    let d = parsed(in "https://h/");
+    check(inout report, d.secure && d.port == 443, in "https and its default port");
+    let e1 = url_error(in "ftp://h/");
     check_text(
         inout report,
-        in "https refused",
+        in "ftp refused",
         in e1.as_slice(),
-        in "unsupported TUF transport scheme: https",
+        in "unsupported TUF transport scheme: ftp",
     );
     let e2 = url_error(in "file:///tmp/repo");
     check_text(
@@ -67,93 +64,5 @@ pub fn url_tests(inout report: Report) eff [Ffi[StdFs]] {
         in "fragment refused",
         in e5.as_slice(),
         in "TUF base URL must not contain query or fragment",
-    );
-}
-
-// A connected pair: what is written to `b` is what `a` reads.
-fn pair() -> SocketPair eff [Ffi[HostTest]] {
-    let mut fds = SocketPair { a: -1, b: -1 };
-    let _ = HostTest::socketpair(HostTest::AF_UNIX, HostTest::SOCK_STREAM, 0, inout fds);
-    fds
-}
-
-fn put(fd: i32, in text: Str) eff [Ffi[StdFs]] {
-    let mut err: u64 = 0;
-    let _ = os_write(fd, in text.as_bytes(), inout err);
-}
-
-// The body of one canned response, or the error text.
-fn exchange(in reply: Str, limit: u64) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
-    let fds = pair();
-    put(fds.b, in reply);
-    let _ = HostTest::shutdown(fds.b, 1);
-    let host = bytes_of(in "127.0.0.1");
-    let path = bytes_of(in "/metadata/x.json");
-    let result = http_exchange(fds.a, in host.as_slice(), 80, in path.as_slice(), limit, IO_MS);
-    os_close(fds.a);
-    os_close(fds.b);
-    match result {
-        Result::Ok(Option::Some(body)) => body,
-        Result::Ok(Option::None) => bytes_of(in "<missing>"),
-        Result::Err(error) => error.message,
-    }
-}
-
-fn expect_exchange(inout report: Report, in what: Str, in reply: Str, limit: u64, in want: Str)
-    eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
-    let got = exchange(in reply, limit);
-    check_text(inout report, in what, in got.as_slice(), in want);
-}
-
-pub fn http_tests(inout report: Report) eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
-    expect_exchange(
-        inout report,
-        in "content length",
-        in "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        BIG_LIMIT,
-        in "hello",
-    );
-    expect_exchange(
-        inout report,
-        in "chunked",
-        in "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
-        BIG_LIMIT,
-        in "hello",
-    );
-    expect_exchange(
-        inout report,
-        in "404 is missing",
-        in "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-        BIG_LIMIT,
-        in "<missing>",
-    );
-    expect_exchange(
-        inout report,
-        in "500 is an error",
-        in "HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n",
-        BIG_LIMIT,
-        in "unexpected HTTP status 500",
-    );
-    expect_exchange(
-        inout report,
-        in "oversize length",
-        in "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhello",
-        SMALL_LIMIT,
-        in "HTTP response exceeds limit",
-    );
-    expect_exchange(
-        inout report,
-        in "truncated body",
-        in "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello",
-        BIG_LIMIT,
-        in "malformed or truncated HTTP response",
-    );
-    expect_exchange(
-        inout report,
-        in "garbage",
-        in "not http at all\r\n\r\n",
-        BIG_LIMIT,
-        in "malformed or truncated HTTP response",
     );
 }

@@ -1,0 +1,447 @@
+// TCP with deadlines. This module owns the descriptor: name resolution, a
+// connect deadline, a deadline on every read and write, and nothing else.
+// Every descriptor is non-blocking and every wait is a `poll`, so a stalled
+// peer ends in the configured time and never in a hang.
+use self::ascii::{
+    BYTE_COLON,
+    BYTE_DOT,
+    BYTE_LBRACKET,
+    BYTE_NINE,
+    BYTE_RBRACKET,
+    BYTE_RPAREN,
+    BYTE_ZERO,
+    DECIMAL,
+    byte_at,
+    push_decimal,
+};
+use @vesper-std/fs::sys::{os_close, os_error_message};
+use self::errors::FetchError;
+
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+// A deadline longer than `poll` takes in one call is waited out in steps.
+const MAX_POLL_MILLIS: u64 = 2000000000;
+const SOCKADDR_IN_BYTES: u64 = 16;
+const SOCKADDR_FAMILY_V4: u8 = 2;
+const IPV4_BYTES: u64 = 4;
+const IPV4_DOTS: u64 = 3;
+const OCTET_DIGITS: u64 = 3;
+const OCTET_MAX: u64 = 255;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+// The port follows the family in every socket address.
+const SOCKADDR_PORT_AT: u64 = 2;
+const INT_BYTES: u64 = 4;
+const POINTER_BYTES: u64 = 8;
+const LOW_HALF: u64 = 4294967295;
+// `getaddrinfo` could not be given the name: it holds a NUL byte.
+const UNRESOLVABLE: i32 = -1;
+
+// The bytes of an IPv4 literal `a.b.c.d`.
+fn parse_ipv4(in host: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut octets = ChunkSeq::new[u8]();
+    let mut value: u64 = 0;
+    let mut digits: u64 = 0;
+    for i in 0..host.len() {
+        let b = byte_at(in host, i);
+        if b == BYTE_DOT {
+            if digits == 0 || octets.len() >= IPV4_DOTS {
+                return Option::None;
+            }
+            octets.push(wrapping_u8(value));
+            value = 0;
+            digits = 0;
+        } else if b >= BYTE_ZERO && b <= BYTE_NINE {
+            // A leading zero is not a literal for `Ipv4Addr`.
+            if digits > 0 && value == 0 {
+                return Option::None;
+            }
+            value = value *% DECIMAL +% widen_u64(b -% BYTE_ZERO);
+            digits = digits +% 1;
+            if value > OCTET_MAX || digits > OCTET_DIGITS {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    if digits == 0 || octets.len() != IPV4_DOTS {
+        return Option::None;
+    }
+    octets.push(wrapping_u8(value));
+    Option::Some(octets)
+}
+
+fn sockaddr_v4(in octets: Slice[u8], port: u64) -> ChunkSeq[u8] {
+    let mut address = ChunkSeq::new[u8]();
+    if FetchSys::SOCKADDR_HAS_LENGTH != 0 {
+        address.push(wrapping_u8(SOCKADDR_IN_BYTES));
+        address.push(SOCKADDR_FAMILY_V4);
+    } else {
+        address.push(SOCKADDR_FAMILY_V4);
+        address.push(0);
+    }
+    address.push(wrapping_u8((port >> BYTE_BITS) & BYTE_MASK));
+    address.push(wrapping_u8(port & BYTE_MASK));
+    for k in 0..IPV4_BYTES {
+        address.push(byte_at(in octets, k));
+    }
+    address.resize(SOCKADDR_IN_BYTES, 0);
+    address
+}
+
+// The first address of a name: the socket address bytes and its family.
+pub struct Resolved {
+    pub address: ChunkSeq[u8],
+    pub family: i32,
+}
+
+fn os_message(e: u32) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    os_error_message(inout text, e);
+    text
+}
+
+// `host:port` for messages.
+pub fn endpoint_text(in host: Slice[u8], port: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in host);
+    text.push(BYTE_COLON);
+    push_decimal(inout text, port);
+    text
+}
+
+// The socket address of one `getaddrinfo` entry, with `port` set.
+fn entry_address(entry: u64, port: u64) -> Resolved eff [Ffi[StdFs]] {
+    let mut family_word: u64 = 0;
+    let _ = StdFs::read_word(inout family_word, entry +% FetchSys::AI_FAMILY, INT_BYTES);
+    let mut length_word: u64 = 0;
+    let _ = StdFs::read_word(inout length_word, entry +% FetchSys::AI_ADDRLEN, INT_BYTES);
+    let mut pointer: u64 = 0;
+    let _ = StdFs::read_word(inout pointer, entry +% FetchSys::AI_ADDR, POINTER_BYTES);
+    let size = length_word & LOW_HALF;
+    let mut address = ChunkSeq::new[u8]();
+    address.resize(size, 0);
+    StdFs::copy_from(pointer, inout address.as_slice_mut());
+    let family = wrapping_i32(family_word & LOW_HALF);
+    if size > SOCKADDR_PORT_AT +% 1 {
+        let _ = address.try_set(SOCKADDR_PORT_AT, wrapping_u8((port >> BYTE_BITS) & BYTE_MASK));
+        let _ = address.try_set(SOCKADDR_PORT_AT +% 1, wrapping_u8(port & BYTE_MASK));
+    }
+    Resolved { address, family }
+}
+
+fn next_entry(entry: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut next: u64 = 0;
+    let _ = StdFs::read_word(inout next, entry +% FetchSys::AI_NEXT, POINTER_BYTES);
+    next
+}
+
+// The system resolver's list for `host`, which `freeaddrinfo` releases.
+fn lookup(in host: Slice[u8], port: u64) -> Result[u64, FetchError] eff [Ffi[FetchSys]] {
+    let hints = FetchHints {
+        w0: 0,
+        w1: widen_u64(wrapping_u32(FetchSys::SOCK_STREAM)),
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+    };
+    let mut head: u64 = 0;
+    let status = match FetchSys::getaddrinfo(in host, in "".as_bytes(), in hints, inout head) {
+        Result::Ok(code) => code,
+        Result::Err(_) => UNRESOLVABLE,
+    };
+    if status != 0 || head == 0 {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "resolve ".as_bytes());
+        let endpoint = endpoint_text(in host, port);
+        text.extend(in endpoint.as_slice());
+        text.extend(in ": failed to lookup address information".as_bytes());
+        return Result::Err(FetchError { message: text });
+    }
+    Result::Ok(head)
+}
+
+// Resolve `host`: an IPv4 literal, else the system resolver's first answer
+// (`getaddrinfo` for stream sockets).
+pub fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, FetchError]
+    eff [Ffi[StdFs], Ffi[FetchSys]] {
+    match parse_ipv4(in host) {
+        Option::Some(octets) => {
+            return Result::Ok(Resolved {
+                address: sockaddr_v4(in octets.as_slice(), port),
+                family: FetchSys::AF_INET,
+            });
+        },
+        Option::None => {},
+    }
+    let head = lookup(in host, port)?;
+    let first = entry_address(head, port);
+    FetchSys::freeaddrinfo(head);
+    Result::Ok(first)
+}
+
+fn io_error(in what: Str, in endpoint: Slice[u8], e: u32) -> FetchError eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in what.as_bytes());
+    text.extend(in endpoint);
+    text.extend(in ": ".as_bytes());
+    let detail = os_message(e);
+    text.extend(in detail.as_slice());
+    text.extend(in " (os error ".as_bytes());
+    push_decimal(inout text, widen_u64(e));
+    text.push(BYTE_RPAREN);
+    FetchError { message: text }
+}
+
+fn timed_out(in what: Str, in endpoint: Slice[u8]) -> FetchError {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in what.as_bytes());
+    text.extend(in endpoint);
+    text.extend(in ": timed out".as_bytes());
+    FetchError { message: text }
+}
+
+// The poll timeout of `millis`, in the `i32` `poll` takes.
+fn poll_millis(millis: u64) -> i32 {
+    let step = if millis > MAX_POLL_MILLIS {
+        MAX_POLL_MILLIS
+    } else {
+        millis
+    };
+    wrapping_i32(step)
+}
+
+// Wait for `events` on `fd` for at most `millis` (every wait starts a full
+// deadline, as a socket receive timeout does). `Ok(false)` is a timeout.
+fn wait_ready(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[FetchSys]] {
+    loop {
+        let mut entry = FetchPoll { fd, events, revents: 0 };
+        let (r, e) = FetchSys::poll(inout entry, 1, poll_millis(millis));
+        if r < 0 {
+            if e == FetchSys::EINTR {
+                continue;
+            }
+            return Result::Err(e);
+        }
+        return Result::Ok(r > 0);
+    }
+}
+
+// Milliseconds on the monotonic clock.
+fn monotonic_millis() -> u64 eff [Ffi[FetchSys]] {
+    let mut ts = FetchTime { sec: 0, nsec: 0 };
+    let _ = FetchSys::clock_gettime(FetchSys::CLOCK_MONOTONIC, inout ts);
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// `wait_ready` with one deadline for the whole wait: a signal that interrupts
+// the poll costs only the time it took, not a fresh timeout.
+fn wait_until(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[FetchSys]] {
+    let started = monotonic_millis();
+    loop {
+        let spent = monotonic_millis() -% started;
+        let left = if spent < millis { millis -% spent } else { 0 };
+        let mut entry = FetchPoll { fd, events, revents: 0 };
+        let (r, e) = FetchSys::poll(inout entry, 1, poll_millis(left));
+        if r < 0 {
+            if e == FetchSys::EINTR {
+                continue;
+            }
+            return Result::Err(e);
+        }
+        if r == 0 && spent < millis && left > MAX_POLL_MILLIS {
+            continue;
+        }
+        return Result::Ok(r > 0);
+    }
+}
+
+// A connected, non-blocking descriptor to `resolved`, within `connect_ms`.
+pub fn tcp_connect(
+    in resolved: Resolved,
+    in endpoint: Slice[u8],
+    connect_ms: u64,
+) -> Result[i32, FetchError] eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let (fd, e) = FetchSys::socket(resolved.family, FetchSys::SOCK_STREAM, 0);
+    if fd < 0 {
+        return Result::Err(io_error(in "connect ", in endpoint, e));
+    }
+    let _ = FetchSys::fcntl(fd, FetchSys::F_SETFD, FetchSys::FD_CLOEXEC);
+    let (flags, fe) = FetchSys::fcntl(fd, FetchSys::F_SETFL, widen_i64(StdFs::O_NONBLOCK));
+    if flags < 0 {
+        os_close(fd);
+        return Result::Err(io_error(in "set non-blocking mode ", in endpoint, fe));
+    }
+    if FetchSys::SO_NOSIGPIPE != 0 {
+        let mut on = ChunkSeq::new[u8]();
+        on.push(1);
+        on.push(0);
+        on.push(0);
+        on.push(0);
+        let _ = FetchSys::setsockopt(
+            fd,
+            FetchSys::SOL_SOCKET,
+            FetchSys::SO_NOSIGPIPE,
+            in on.as_slice(),
+            4,
+        );
+    }
+    loop {
+        let (r, ce) = FetchSys::connect(
+            fd,
+            in resolved.address.as_slice(),
+            wrapping_u32(resolved.address.len()),
+        );
+        if r == 0 {
+            return Result::Ok(fd);
+        }
+        if ce == FetchSys::EINTR {
+            continue;
+        }
+        if ce != FetchSys::EINPROGRESS {
+            os_close(fd);
+            return Result::Err(io_error(in "connect ", in endpoint, ce));
+        }
+        break;
+    }
+    match wait_until(fd, FetchSys::POLLOUT, connect_ms) {
+        Result::Ok(true) => {},
+        Result::Ok(false) => {
+            os_close(fd);
+            return Result::Err(timed_out(in "connect ", in endpoint));
+        },
+        Result::Err(pe) => {
+            os_close(fd);
+            return Result::Err(io_error(in "connect ", in endpoint, pe));
+        },
+    }
+    let mut pending: i32 = 0;
+    let mut size: u32 = 4;
+    let (g, ge) = FetchSys::getsockopt(
+        fd,
+        FetchSys::SOL_SOCKET,
+        FetchSys::SO_ERROR,
+        inout pending,
+        inout size,
+    );
+    if g < 0 {
+        os_close(fd);
+        return Result::Err(io_error(in "connect ", in endpoint, ge));
+    }
+    if pending != 0 {
+        os_close(fd);
+        return Result::Err(io_error(in "connect ", in endpoint, wrapping_u32(pending)));
+    }
+    Result::Ok(fd)
+}
+
+// Send all of `data` within `io_ms` per wait.
+pub fn send_all(
+    fd: i32,
+    in data: Slice[u8],
+    io_ms: u64,
+    in endpoint: Slice[u8],
+) -> Result[bool, FetchError] eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let end = data.len();
+    let mut done: u64 = 0;
+    while done < end {
+        let (n, e) = FetchSys::send(fd, in data[done..end], FetchSys::MSG_NOSIGNAL);
+        if n > 0 {
+            done = done +% wrapping_u64(n);
+            continue;
+        }
+        if n < 0 && e == FetchSys::EINTR {
+            continue;
+        }
+        if n < 0 && e == FetchSys::EAGAIN {
+            match wait_ready(fd, FetchSys::POLLOUT, io_ms) {
+                Result::Ok(true) => continue,
+                Result::Ok(false) => {
+                    return Result::Err(timed_out(in "write HTTP request ", in endpoint));
+                },
+                Result::Err(pe) => {
+                    return Result::Err(io_error(in "write HTTP request ", in endpoint, pe));
+                },
+            }
+        }
+        return Result::Err(io_error(in "write HTTP request ", in endpoint, e));
+    }
+    Result::Ok(true)
+}
+
+// One read of up to `buf.len()` bytes: the count, 0 at end of stream.
+pub fn recv_some(
+    fd: i32,
+    inout buf: ChunkSeq[u8],
+    io_ms: u64,
+    in endpoint: Slice[u8],
+) -> Result[u64, FetchError] eff [Ffi[StdFs], Ffi[FetchSys]] {
+    loop {
+        let (n, e) = FetchSys::recv(fd, inout buf.as_slice_mut(), 0);
+        if n >= 0 {
+            return Result::Ok(wrapping_u64(n));
+        }
+        if e == FetchSys::EINTR {
+            continue;
+        }
+        if e == FetchSys::EAGAIN {
+            match wait_ready(fd, FetchSys::POLLIN, io_ms) {
+                Result::Ok(true) => continue,
+                Result::Ok(false) => {
+                    return Result::Err(timed_out(in "read HTTP response ", in endpoint));
+                },
+                Result::Err(pe) => {
+                    return Result::Err(io_error(in "read HTTP response ", in endpoint, pe));
+                },
+            }
+        }
+        return Result::Err(io_error(in "read HTTP response ", in endpoint, e));
+    }
+}
+
+// A host as a URL writes it, without the brackets of an IPv6 literal.
+pub fn bare_host(in host: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bare = ChunkSeq::new[u8]();
+    let n = host.len();
+    if n > 2 && byte_at(in host, 0) == BYTE_LBRACKET && byte_at(in host, n -% 1) == BYTE_RBRACKET {
+        bare.extend(in host[1..n -% 1]);
+    } else {
+        bare.extend(in host);
+    }
+    bare
+}
+
+// A connected descriptor to `host`: each address the resolver gives is tried
+// in turn, each within `connect_ms`, and the last failure is reported.
+pub fn dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, FetchError]
+    eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let endpoint = endpoint_text(in host, port);
+    let name = bare_host(in host);
+    match parse_ipv4(in name.as_slice()) {
+        Option::Some(_) => {
+            let resolved = resolve(in name.as_slice(), port)?;
+            return tcp_connect(in resolved, in endpoint.as_slice(), connect_ms);
+        },
+        Option::None => {},
+    }
+    let head = lookup(in name.as_slice(), port)?;
+    let mut entry = head;
+    loop {
+        let resolved = entry_address(entry, port);
+        match tcp_connect(in resolved, in endpoint.as_slice(), connect_ms) {
+            Result::Ok(fd) => {
+                FetchSys::freeaddrinfo(head);
+                return Result::Ok(fd);
+            },
+            Result::Err(error) => {
+                entry = next_entry(entry);
+                if entry == 0 {
+                    FetchSys::freeaddrinfo(head);
+                    return Result::Err(error);
+                }
+            },
+        }
+    }
+}

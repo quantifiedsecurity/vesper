@@ -4,7 +4,7 @@
 use @vesper-std/sugar::guard;
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/env::os;
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::{IoError, canonicalize_path, read_path};
 use @vesper-std/process::{read_wait, stdin_handle};
 use @vesper/ast::{Ast, EffectsNode, FnNode, ParamNode, expr_at, list_at, list_len, none, type_name};
 use @vesper/check-collect::{Collected, SRC_MODULE, collected, decls_bytes, entry_at, name_text};
@@ -62,14 +62,17 @@ use @vesper/run::{
 use @vesper/run-input::run_input_bytes;
 use @vesper/run::machine::{T_BOOL, display};
 use @vesper/sim-host::next_line;
+use @vesper/test-engine::{ModuleCheck, ModuleLoad, check_package_module, entry_bytes, load_module};
 use @vesper/test-engine::arbitrary::{DRAWN_WRAPPER, PROPERTY_WRAPPER, function_wrappers};
 use @vesper/test-engine::evaluate::parse_tests;
+use @vesper/test-engine::source::{Probe, probe};
 use @vesper/test-engine::tape::{
     CASE_DECLINED,
     CASE_FAILED,
     CASE_PASSED,
     fuzz_arguments,
     fuzz_case,
+    ir_bytes,
     tape_program,
 };
 
@@ -196,8 +199,9 @@ fn check_source(inout scratch: ChunkSeq[u8], in source: Str, batch: bool) -> Opt
     }
 }
 
-fn checked_names(inout scratch: ChunkSeq[u8], in source: Str) -> Option[ChunkSeq[u8]] {
-    let mut reply = check_source(inout scratch, in source, false)?;
+fn checked_names(inout scratch: ChunkSeq[u8], in home: Home, in source: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let mut reply = check_module(inout scratch, in home, in source)?;
     if !reply.is_empty() {
         return Option::Some(reply);
     }
@@ -259,6 +263,86 @@ fn carrier(in name: Slice[u8]) -> u8 {
 
 const UNKNOWN_CARRIER: u8 = 255;
 
+const NO_PACKAGE_NATIVE: Str = "native batch and native coverage take a file that imports no package";
+
+// Where the fuzzed file lives when it imports from its package. `root` is
+// empty for a file that is checked and lowered on its own.
+struct Home {
+    root: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+fn standalone() -> Home {
+    Home { root: ChunkSeq::new[u8](), path: ChunkSeq::new[u8]() }
+}
+
+// A file with a `use` under a package's `src/` is checked and lowered as a
+// module of that package.
+fn home_of(in path: Slice[u8], in source: Str) -> Home eff [Ffi[StdFs]] {
+    if parse_tests(in source).m_uses.is_empty() {
+        return standalone();
+    }
+    let mut full = ChunkSeq::new[u8]();
+    let unresolved = handle Fail[IoError] in {
+        full = canonicalize_path(in path);
+        false
+    } with {
+        return v => v,
+        raise(_e, _) => true,
+    };
+    if unresolved {
+        return standalone();
+    }
+    match probe(in full.as_slice()) {
+        Probe::ProbePackaged(root) => Home { root, path: full },
+        Probe::ProbeStandalone => standalone(),
+        Probe::ProbeFailed(_) => standalone(),
+    }
+}
+
+// An empty reply means `text`, as the fuzzed file, checks. None declines.
+fn check_module(inout scratch: ChunkSeq[u8], in home: Home, in text: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    if home.root.is_empty() {
+        return check_source(inout scratch, in text, false);
+    }
+    match check_package_module(
+        in home.root.as_slice(),
+        in home.path.as_slice(),
+        in text.as_bytes(),
+    ) {
+        ModuleCheck::ModuleClean => Option::Some(ChunkSeq::new[u8]()),
+        ModuleCheck::ModuleUnloaded(why) => Option::Some(error(in why.as_slice())),
+        ModuleCheck::ModuleDiagnosed(_, fields) => Option::Some(diagnostic(
+            inout scratch,
+            in fields.as_slice(),
+            in " semantic error(s); first: ",
+            false,
+        )),
+        ModuleCheck::ModuleUnchecked => Option::None,
+    }
+}
+
+// The program of the function `wrapper` + `name` of the fuzzed package
+// module, with `text`, unless empty, as the module's source.
+fn package_program(
+    in home: Home,
+    in text: Slice[u8],
+    in wrapper: Str,
+    in name: Str,
+    fuel: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    match load_module(in home.root.as_slice(), in home.path.as_slice(), in text) {
+        ModuleLoad::ModuleLoaded(module) => {
+            let mut loaded = module;
+            let bytes = entry_bytes(in loaded.prefix.as_slice(), in wrapper, in name.as_bytes());
+            let entry = String::from_utf8(in bytes.as_slice())?;
+            ir_bytes(inout loaded.program, in entry.as_str(), fuel)
+        },
+        ModuleLoad::ModuleRefused(_) => Option::None,
+    }
+}
+
 // The module's text with the property wrappers of `name`, or None when `name`
 // draws nothing.
 fn with_wrappers(in source: Str, in name: Str) -> Option[String] {
@@ -275,8 +359,9 @@ fn with_wrappers(in source: Str, in name: Str) -> Option[String] {
 
 // The answer to `target` for a function that draws from a tape: it takes no
 // carriers.
-fn tape_target(inout scratch: ChunkSeq[u8], in text: Str) -> Option[ChunkSeq[u8]] {
-    let reply = check_source(inout scratch, in text, false)?;
+fn tape_target(inout scratch: ChunkSeq[u8], in home: Home, in text: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let reply = check_module(inout scratch, in home, in text)?;
     if !reply.is_empty() {
         return Option::Some(reply);
     }
@@ -288,10 +373,11 @@ fn tape_target(inout scratch: ChunkSeq[u8], in text: Str) -> Option[ChunkSeq[u8]
 fn target(
     inout scratch: ChunkSeq[u8],
     in world: Collected,
+    in home: Home,
     in source: Str,
     in name: Str,
     in role: Str,
-) -> Option[ChunkSeq[u8]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     scratch.clear();
     put(inout scratch, in role);
     put(inout scratch, in " '");
@@ -309,7 +395,7 @@ fn target(
         return Option::Some(error(in scratch.as_slice()));
     }
     if let Option::Some(text) = with_wrappers(in source, in name) {
-        return tape_target(inout scratch, in text.as_str());
+        return tape_target(inout scratch, in home, in text.as_str());
     }
     let mut reply = ChunkSeq::new[u8]();
     put(inout reply, in "{\"carriers\":[");
@@ -418,6 +504,7 @@ struct Campaign {
     fuel: u64,
     entries: ChunkSeq[Entry],
     programs: ChunkSeq[u8],
+    home: Home,
 }
 
 fn string_of(inout scratch: ChunkSeq[u8], in doc: Doc, node: u64) -> Option[String] {
@@ -490,21 +577,25 @@ fn evaluate(
 }
 
 fn program_for(
-    inout session.{entries, programs, fuel, source}: Campaign,
+    inout session.{entries, programs, fuel, source, home}: Campaign,
     in name: Str,
     node: u32,
-) -> Option[Entry] {
+) -> Option[Entry] eff [Ffi[StdFs]] {
     for i in 0..session.entries.len() {
         let e = session.entries.try_get(i)?;
         if e.node == node && e.program == PROGRAM_CALL {
             return Option::Some(e);
         }
     }
-    let input = match run_input_bytes(in session.source.as_str(), in name, session.fuel) {
-        Option::Some(input) => input,
-        // The run lowering has no property built-ins, which a module may use
-        // beside a plain target; the test engine's lowering has them.
-        Option::None => tape_program(in session.source.as_str(), in name, session.fuel)?,
+    let input = if session.home.root.is_empty() {
+        match run_input_bytes(in session.source.as_str(), in name, session.fuel) {
+            Option::Some(input) => input,
+            // The run lowering has no property built-ins, which a module may
+            // use beside a plain target; the test engine's lowering has them.
+            Option::None => tape_program(in session.source.as_str(), in name, session.fuel)?,
+        }
+    } else {
+        package_program(in session.home, in "".as_bytes(), in "", in name, session.fuel)?
     };
     let start = session.programs.len();
     session.programs.extend(in input.as_slice());
@@ -515,11 +606,11 @@ fn program_for(
 
 // The cached program of the wrapper `kind` of the tape target `name`.
 fn tape_entry(
-    inout session.{entries, programs, fuel, source}: Campaign,
+    inout session.{entries, programs, fuel, source, home}: Campaign,
     in name: Str,
     node: u32,
     kind: u8,
-) -> Option[Entry] {
+) -> Option[Entry] eff [Ffi[StdFs]] {
     for i in 0..session.entries.len() {
         let e = session.entries.try_get(i)?;
         if e.node == node && e.program == kind {
@@ -527,16 +618,25 @@ fn tape_entry(
         }
     }
     let text = with_wrappers(in session.source.as_str(), in name)?;
-    let mut wrapper = String::new();
-    wrapper.push_str(
-        in if kind == PROGRAM_DRAWN {
-            DRAWN_WRAPPER
-        } else {
-            PROPERTY_WRAPPER
-        }
-    );
-    wrapper.push_str(in name);
-    let input = tape_program(in text.as_str(), in wrapper.as_str(), session.fuel)?;
+    let prefix = if kind == PROGRAM_DRAWN {
+        DRAWN_WRAPPER
+    } else {
+        PROPERTY_WRAPPER
+    };
+    let input = if session.home.root.is_empty() {
+        let mut wrapper = String::new();
+        wrapper.push_str(in prefix);
+        wrapper.push_str(in name);
+        tape_program(in text.as_str(), in wrapper.as_str(), session.fuel)?
+    } else {
+        package_program(
+            in session.home,
+            in text.as_str().as_bytes(),
+            in prefix,
+            in name,
+            session.fuel,
+        )?
+    };
     let start = session.programs.len();
     session.programs.extend(in input.as_slice());
     let e = Entry { node, program: kind, start, end: session.programs.len() };
@@ -675,9 +775,9 @@ fn check_batch(
 
 fn answer(
     inout work: RequestBuffers,
-    inout session.{entries, fuel, native, programs, source, world}: Campaign,
+    inout session.{entries, fuel, native, programs, source, world, home}: Campaign,
     in doc: Doc,
-) -> Option[ChunkSeq[u8]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let request = root(in doc);
     let op = field(in doc, request, "op");
     if str_is(in doc, op, in OP_CHECK.as_bytes()) {
@@ -688,7 +788,7 @@ fn answer(
         ) else {
             return Option::Some(missing(inout work.scratch, in "text"));
         };
-        return checked_names(inout work.scratch, in text.as_str());
+        return checked_names(inout work.scratch, in session.home, in text.as_str());
     }
     if str_is(in doc, op, in OP_COVERAGE_PROTECTED.as_bytes()) {
         return Option::Some(error(in NO_PROTECTED_SHADOW.as_bytes()));
@@ -697,6 +797,9 @@ fn answer(
     let batch = str_is(in doc, op, in OP_NATIVE.as_bytes());
     let draw = str_is(in doc, op, in OP_COVERAGE_RUN.as_bytes());
     if batch || draw || str_is(in doc, op, in OP_COVERAGE.as_bytes()) {
+        if !session.home.root.is_empty() {
+            return Option::Some(error(in NO_PACKAGE_NATIVE.as_bytes()));
+        }
         if batch && kind(in doc, field(in doc, request, OP_TAIL)) != STRING {
             return Option::Some(missing(inout work.scratch, in OP_TAIL));
         }
@@ -748,6 +851,7 @@ fn answer(
         return target(
             inout work.scratch,
             in session.world,
+            in session.home,
             in session.source.as_str(),
             in entry.as_str(),
             in role.as_str(),
@@ -921,7 +1025,8 @@ pub fn fuzz_serve(in path: Slice[u8], fuel: u64) -> i64
             return send(sink reply);
         },
     };
-    match check_source(inout bytes, in source.as_str(), false) {
+    let home = home_of(in path, in source.as_str());
+    match check_module(inout bytes, in home, in source.as_str()) {
         Option::Some(reply) => {
             if !reply.is_empty() {
                 return send(sink reply);
@@ -937,6 +1042,7 @@ pub fn fuzz_serve(in path: Slice[u8], fuel: u64) -> i64
         fuel,
         entries: ChunkSeq::new[Entry](),
         programs: ChunkSeq::new[u8](),
+        home,
     };
     let code = handle Fail[PrintFailed] in {
         serve(inout session)

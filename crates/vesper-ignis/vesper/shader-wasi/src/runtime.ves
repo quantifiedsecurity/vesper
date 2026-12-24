@@ -1,5 +1,38 @@
 // Wasmtime v51 Component Model host for the Ignis shader compiler.
+use self::sys::ignis_wasi_win32::{read_bytes, write_bytes};
 use @vesper/ignis-shader::dxc_protocol::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
+use self::sys::ignis_wasmtime::{
+    ByteVector,
+    ComponentFunction,
+    ComponentInstance,
+    ComponentValue,
+    wasi_config_new,
+    wasm_byte_vec_delete,
+    wasm_byte_vec_new_uninitialized,
+    wasm_config_new,
+    wasm_engine_delete,
+    wasm_engine_new_with_config,
+    wasmtime_component_delete,
+    wasmtime_component_export_index_delete,
+    wasmtime_component_func_call,
+    wasmtime_component_instance_get_export_index,
+    wasmtime_component_instance_get_func,
+    wasmtime_component_linker_add_wasip2,
+    wasmtime_component_linker_delete,
+    wasmtime_component_linker_instantiate,
+    wasmtime_component_linker_new,
+    wasmtime_component_new,
+    wasmtime_component_val_delete,
+    wasmtime_config_consume_fuel_set,
+    wasmtime_context_set_fuel,
+    wasmtime_context_set_wasi,
+    wasmtime_error_delete,
+    wasmtime_error_message,
+    wasmtime_store_context,
+    wasmtime_store_delete,
+    wasmtime_store_limiter,
+    wasmtime_store_new,
+};
 const COMPILE_EXPORT: Str = "compile";
 const VESPER_ENTRY_INTERFACE: Str = "vesper:program/entry@0.1.0";
 const VESPER_ENTRY_FUNCTION: Str = "main";
@@ -40,12 +73,7 @@ pub fn copy_runtime_bytes(address: u64, size: u64, limit: u64) -> Option[ChunkSe
         return Option::Some(bytes);
     }
     let mut read: u64 = 0;
-    let copied = IgnisWasiWin32::read_bytes(
-        CURRENT_PROCESS,
-        address,
-        inout bytes.as_slice_mut(),
-        inout read,
-    );
+    let copied = read_bytes(CURRENT_PROCESS, address, inout bytes.as_slice_mut(), inout read);
     if copied == 0 || read != size {
         return Option::None;
     }
@@ -54,10 +82,10 @@ pub fn copy_runtime_bytes(address: u64, size: u64, limit: u64) -> Option[ChunkSe
 
 fn runtime_error(error: u64) -> ShaderGuestError eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
     let mut message = ByteVector { size: 0, data: 0 };
-    IgnisWasmtime::wasmtime_error_message(error, inout message);
+    wasmtime_error_message(error, inout message);
     let bytes = copy_runtime_bytes(message.data, message.size, MAX_DIAGNOSTIC_BYTES);
-    IgnisWasmtime::wasm_byte_vec_delete(inout message);
-    IgnisWasmtime::wasmtime_error_delete(error);
+    wasm_byte_vec_delete(inout message);
+    wasmtime_error_delete(error);
     match bytes {
         Option::Some(value) => ShaderGuestError::RuntimeDiagnostic(value),
         Option::None => ShaderGuestError::WasiRuntimeUnavailable,
@@ -81,13 +109,8 @@ fn call_compile(
         pointer_pad: 0,
         private_pointer: 0,
     };
-    let found = IgnisWasmtime::wasmtime_component_instance_get_func(
-        in instance,
-        context,
-        index,
-        inout function,
-    );
-    IgnisWasmtime::wasmtime_component_export_index_delete(index);
+    let found = wasmtime_component_instance_get_func(in instance, context, index, inout function);
+    wasmtime_component_export_index_delete(index);
     if found == 0 {
         return Result::Err(ShaderGuestError::MissingCompileExport);
     }
@@ -96,7 +119,7 @@ fn call_compile(
 
 fn compiler_export_index(context: u64, in instance: ComponentInstance) -> u64
     eff [Ffi[IgnisWasmtime]] {
-    let direct = IgnisWasmtime::wasmtime_component_instance_get_export_index(
+    let direct = wasmtime_component_instance_get_export_index(
         in instance,
         context,
         0,
@@ -105,7 +128,7 @@ fn compiler_export_index(context: u64, in instance: ComponentInstance) -> u64
     if direct != 0 {
         return direct;
     }
-    let interface = IgnisWasmtime::wasmtime_component_instance_get_export_index(
+    let interface = wasmtime_component_instance_get_export_index(
         in instance,
         context,
         0,
@@ -114,13 +137,13 @@ fn compiler_export_index(context: u64, in instance: ComponentInstance) -> u64
     if interface == 0 {
         return 0;
     }
-    let entry = IgnisWasmtime::wasmtime_component_instance_get_export_index(
+    let entry = wasmtime_component_instance_get_export_index(
         in instance,
         context,
         interface,
         in VESPER_ENTRY_FUNCTION.as_bytes(),
     );
-    IgnisWasmtime::wasmtime_component_export_index_delete(interface);
+    wasmtime_component_export_index_delete(interface);
     entry
 }
 
@@ -130,17 +153,17 @@ fn call_compiler_function(
     request: Str,
 ) -> Result[ChunkSeq[u8], ShaderGuestError] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
     let mut bytes = ByteVector { size: 0, data: 0 };
-    IgnisWasmtime::wasm_byte_vec_new_uninitialized(inout bytes, request.as_bytes().len());
+    wasm_byte_vec_new_uninitialized(inout bytes, request.as_bytes().len());
     if bytes.size != 0 {
         let mut written = 0;
-        let copied = IgnisWasiWin32::write_bytes(
+        let copied = write_bytes(
             CURRENT_PROCESS,
             bytes.data,
             in request.as_bytes(),
             inout written,
         );
         if copied == 0 || written != bytes.size {
-            IgnisWasmtime::wasm_byte_vec_delete(inout bytes);
+            wasm_byte_vec_delete(inout bytes);
             return Result::Err(ShaderGuestError::WasiRuntimeUnavailable);
         }
     }
@@ -151,7 +174,7 @@ fn call_compiler_function(
         union_tail: 0,
     };
     let mut result = ComponentValue { kind_and_pad: VALUE_BOOL, size: 0, data: 0, union_tail: 0 };
-    let error = IgnisWasmtime::wasmtime_component_func_call(
+    let error = wasmtime_component_func_call(
         in function,
         context,
         in argument,
@@ -159,7 +182,7 @@ fn call_compiler_function(
         inout result,
         VALUE_COUNT,
     );
-    IgnisWasmtime::wasm_byte_vec_delete(inout bytes);
+    wasm_byte_vec_delete(inout bytes);
     let response = if error != 0 {
         Result::Err(runtime_error(error))
     } else if (result.kind_and_pad & VALUE_KIND_MASK) != VALUE_STRING {
@@ -170,7 +193,7 @@ fn call_compiler_function(
             Option::None => Result::Err(ShaderGuestError::InvalidCompileResponse),
         }
     };
-    IgnisWasmtime::wasmtime_component_val_delete(inout result);
+    wasmtime_component_val_delete(inout result);
     response
 }
 
@@ -181,7 +204,7 @@ fn instantiate(
     fuel: u64,
     request: Str,
 ) -> Result[ChunkSeq[u8], ShaderGuestError] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
-    IgnisWasmtime::wasmtime_store_limiter(
+    wasmtime_store_limiter(
         store,
         MAX_LINEAR_MEMORY_BYTES,
         MAX_TABLE_ELEMENTS,
@@ -189,28 +212,23 @@ fn instantiate(
         MAX_TABLES,
         MAX_MEMORIES,
     );
-    let context = IgnisWasmtime::wasmtime_store_context(store);
-    let fuel_error = IgnisWasmtime::wasmtime_context_set_fuel(context, fuel);
+    let context = wasmtime_store_context(store);
+    let fuel_error = wasmtime_context_set_fuel(context, fuel);
     if fuel_error != 0 {
         return Result::Err(runtime_error(fuel_error));
     }
     // The empty WASI configuration grants no preopens, inherited streams,
     // environment, network addresses, or name resolution.
-    let wasi = IgnisWasmtime::wasi_config_new();
+    let wasi = wasi_config_new();
     if wasi == 0 {
         return Result::Err(ShaderGuestError::WasiRuntimeUnavailable);
     }
-    let wasi_error = IgnisWasmtime::wasmtime_context_set_wasi(context, wasi);
+    let wasi_error = wasmtime_context_set_wasi(context, wasi);
     if wasi_error != 0 {
         return Result::Err(runtime_error(wasi_error));
     }
     let mut instance = ComponentInstance { store_id: 0, index: 0, pad: 0 };
-    let error = IgnisWasmtime::wasmtime_component_linker_instantiate(
-        linker,
-        context,
-        component,
-        inout instance,
-    );
+    let error = wasmtime_component_linker_instantiate(linker, context, component, inout instance);
     if error != 0 {
         return Result::Err(runtime_error(error));
     }
@@ -223,19 +241,19 @@ fn run_component(
     fuel: u64,
     request: Str,
 ) -> Result[ChunkSeq[u8], ShaderGuestError] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
-    let linker = IgnisWasmtime::wasmtime_component_linker_new(engine);
+    let linker = wasmtime_component_linker_new(engine);
     if linker == 0 {
         return Result::Err(ShaderGuestError::WasiRuntimeUnavailable);
     }
-    let error = IgnisWasmtime::wasmtime_component_linker_add_wasip2(linker);
+    let error = wasmtime_component_linker_add_wasip2(linker);
     let result = if error != 0 {
         Result::Err(runtime_error(error))
     } else {
-        let store = IgnisWasmtime::wasmtime_store_new(engine, 0, 0);
+        let store = wasmtime_store_new(engine, 0, 0);
         if store == 0 {
             Result::Err(ShaderGuestError::WasiRuntimeUnavailable)
         } else {
-            IgnisWasmtime::wasmtime_store_limiter(
+            wasmtime_store_limiter(
                 store,
                 MAX_LINEAR_MEMORY_BYTES,
                 MAX_TABLE_ELEMENTS,
@@ -244,11 +262,11 @@ fn run_component(
                 MAX_MEMORIES,
             );
             let outcome = instantiate(linker, store, component, fuel, request);
-            IgnisWasmtime::wasmtime_store_delete(store);
+            wasmtime_store_delete(store);
             outcome
         }
     };
-    IgnisWasmtime::wasmtime_component_linker_delete(linker);
+    wasmtime_component_linker_delete(linker);
     result
 }
 
@@ -287,24 +305,24 @@ pub fn run_shader_component(
     if !shader_component_header_valid(in component_bytes) {
         return Result::Err(ShaderGuestError::InvalidCompilerComponent);
     }
-    let config = IgnisWasmtime::wasm_config_new();
+    let config = wasm_config_new();
     if config == 0 {
         return Result::Err(ShaderGuestError::WasiRuntimeUnavailable);
     }
-    IgnisWasmtime::wasmtime_config_consume_fuel_set(config, 1);
-    let engine = IgnisWasmtime::wasm_engine_new_with_config(config);
+    wasmtime_config_consume_fuel_set(config, 1);
+    let engine = wasm_engine_new_with_config(config);
     if engine == 0 {
         return Result::Err(ShaderGuestError::WasiRuntimeUnavailable);
     }
     let mut component: u64 = 0;
-    let error = IgnisWasmtime::wasmtime_component_new(engine, in component_bytes, inout component);
+    let error = wasmtime_component_new(engine, in component_bytes, inout component);
     let result = if error != 0 {
         Result::Err(runtime_error(error))
     } else {
         let outcome = run_component(engine, component, fuel, request);
-        IgnisWasmtime::wasmtime_component_delete(component);
+        wasmtime_component_delete(component);
         outcome
     };
-    IgnisWasmtime::wasm_engine_delete(engine);
+    wasm_engine_delete(engine);
     result
 }

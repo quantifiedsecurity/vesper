@@ -11,6 +11,37 @@
 // asks (a blocking call would wait for a reply that thread must send).
 
 // `G_BUS_TYPE_SESSION`.
+use @vesper/ffi::{c_str};
+use self::sys::aura_gio::{
+    g_bus_get_sync,
+    g_dbus_connection_call,
+    g_dbus_connection_call_finish,
+    g_dbus_connection_new_for_address_sync,
+};
+use self::sys::aura_glib::{
+    g_async_queue_length,
+    g_async_queue_new,
+    g_async_queue_push,
+    g_async_queue_try_pop,
+    g_async_queue_unref,
+    g_atomic_pointer_set,
+    g_error_free,
+    g_main_context_iteration,
+    g_usleep,
+    g_variant_get_child_value,
+    g_variant_get_string,
+    g_variant_get_uint32,
+    g_variant_get_variant,
+    g_variant_n_children,
+    g_variant_new_string,
+    g_variant_new_tuple,
+    g_variant_type_free,
+    g_variant_type_new,
+    g_variant_unref,
+};
+use self::sys::aura_gobject::{g_object_ref, g_object_unref};
+use self::sys::aura_libc::{calloc, free, text_at};
+
 const BUS_SESSION: i32 = 2;
 // GDBusConnectionFlags: AUTHENTICATION_CLIENT (1) | MESSAGE_BUS_CONNECTION (8).
 const CONNECTION_CLIENT_BUS: i32 = 9;
@@ -111,8 +142,8 @@ pub struct AtspiTree {
 // The reply of a call arrives here: queue the result (kept alive) for the
 // waiter. The queue is the data word.
 fn async_done(source: u64, result: u64, queue: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
-    let _ = AuraGobject::g_object_ref(result);
-    AuraGlib::g_async_queue_push(queue, result);
+    let _ = g_object_ref(result);
+    g_async_queue_push(queue, result);
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
@@ -134,20 +165,34 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // Release the abandoned calls whose callback has delivered since: the late
 // result and the call's queue. A call still pending stays on the list.
 fn reclaim_abandoned(in client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
-    let pending = AuraGlib::g_async_queue_length(client.abandoned);
+    let pending = g_async_queue_length(client.abandoned);
     for _ in 0..pending {
-        let queue = AuraGlib::g_async_queue_try_pop(client.abandoned);
+        let queue = g_async_queue_try_pop(client.abandoned);
         if queue == NULL {
             break;
         }
-        let late = AuraGlib::g_async_queue_try_pop(queue);
+        let late = g_async_queue_try_pop(queue);
         if late == NULL {
-            AuraGlib::g_async_queue_push(client.abandoned, queue);
+            g_async_queue_push(client.abandoned, queue);
         } else {
-            AuraGobject::g_object_unref(late);
-            AuraGlib::g_async_queue_unref(queue);
+            g_object_unref(late);
+            g_async_queue_unref(queue);
         }
     }
+}
+
+// A string variant holding `text`, or NULL for text with a NUL.
+fn string_variant(in text: Slice[u8]) -> u64 eff [Ffi[AuraGlib]] {
+    match c_str(in text) {
+        Option::Some(text) => g_variant_new_string(in text),
+        Option::None => NULL,
+    }
+}
+
+// The address of the C string `variant` holds, valid until it is released.
+fn string_address(variant: u64) -> u64 eff [Ffi[AuraGlib]] {
+    let mut length: u64 = 0;
+    g_variant_get_string(variant, inout length)
 }
 
 // Call a method and wait for its reply, running the main loop meanwhile. The
@@ -168,68 +213,87 @@ fn dbus_call(
     in reply: Slice[u8],
 ) -> u64 eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject]] {
     reclaim_abandoned(client);
-    let queue = AuraGlib::g_async_queue_new();
-    let reply_type = match AuraGlib::g_variant_type_new(in reply) {
-        Result::Ok(t) => t,
-        Result::Err(_) => NULL,
+    let queue = g_async_queue_new();
+    let reply_type = match c_str(in reply) {
+        Option::Some(text) => g_variant_type_new(in text),
+        Option::None => NULL,
     };
-    let started = match AuraGio::g_dbus_connection_call(
-        connection,
-        in dest,
-        in path,
-        in iface,
-        in method,
-        parameters,
-        reply_type,
-        CALL_NONE,
-        wrapping_i32(client.rounds),
-        NULL,
-        async_done,
-        queue,
-    ) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false,
-    };
+    let names = [
+        string_variant(in dest),
+        string_variant(in path),
+        string_variant(in iface),
+        string_variant(in method),
+    ];
+    let started = names[0] != NULL && names[1] != NULL && names[2] != NULL && names[3] != NULL;
+    if started {
+        g_dbus_connection_call(
+            connection,
+            string_address(names[0]),
+            string_address(names[1]),
+            string_address(names[2]),
+            string_address(names[3]),
+            parameters,
+            reply_type,
+            CALL_NONE,
+            wrapping_i32(client.rounds),
+            NULL,
+            async_done,
+            queue,
+        );
+    }
+    for i in 0..4 {
+        if names[i] != NULL {
+            g_variant_unref(names[i]);
+        }
+    }
     if reply_type != NULL {
-        AuraGlib::g_variant_type_free(reply_type);
+        g_variant_type_free(reply_type);
     }
     if !started {
-        AuraGlib::g_async_queue_unref(queue);
+        g_async_queue_unref(queue);
         return NULL;
     }
     let mut result: u64 = NULL;
     for _ in 0..client.rounds {
-        let _ = AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE);
-        result = AuraGlib::g_async_queue_try_pop(queue);
+        let _ = g_main_context_iteration(NULL, GBOOLEAN_FALSE);
+        result = g_async_queue_try_pop(queue);
         if result != NULL {
             break;
         }
-        AuraGlib::g_usleep(POLL_MICROS);
+        g_usleep(POLL_MICROS);
     }
     if result == NULL {
-        AuraGlib::g_async_queue_push(client.abandoned, queue);
+        g_async_queue_push(client.abandoned, queue);
         return NULL;
     }
-    AuraGlib::g_async_queue_unref(queue);
+    g_async_queue_unref(queue);
     let mut error: u64 = NULL;
-    let value = AuraGio::g_dbus_connection_call_finish(connection, result, inout error);
-    AuraGobject::g_object_unref(result);
+    let value = g_dbus_connection_call_finish(connection, result, inout error);
+    g_object_unref(result);
     if error != NULL {
-        AuraGlib::g_error_free(error);
+        g_error_free(error);
     }
     value
+}
+
+// Append the text of the C string at `address`, without its NUL.
+pub fn extend_text(inout text: ChunkSeq[u8], address: u64) eff [Ffi[AuraLibc]] {
+    if let Option::Some(needle) = c_str(in "".as_bytes()) {
+        if let Option::Some(found) = text_at(address, in needle) {
+            let end = found.bytes.len() -% 1;
+            text.extend(in found.bytes.as_slice()[0..end]);
+        }
+    }
 }
 
 // Append the characters of the `s` or `o` variant `v` to `text`; true when it had any.
 fn append_string(v: u64, inout text: ChunkSeq[u8]) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let mut length: u64 = 0;
-    let address = AuraGlib::g_variant_get_string(v, inout length);
+    let address = g_variant_get_string(v, inout length);
     if address == NULL {
         return false;
     }
-    if let Result::Ok(Option::Some(chars)) = AuraLibc::text_at(address, in "".as_bytes()) {
-        text.extend(in chars.as_slice());
-    }
+    extend_text(inout text, address);
     true
 }
 
@@ -257,19 +321,19 @@ fn accessible_call(
 
 // The `Name` property of `(dest, path)`: `Properties.Get(Accessible, "Name")`.
 fn name_params() -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
-    let first = match AuraGlib::g_variant_new_string(in ACCESSIBLE.as_bytes()) {
-        Result::Ok(v) => v,
-        Result::Err(_) => NULL,
+    let first = match c_str(in ACCESSIBLE.as_bytes()) {
+        Option::Some(text) => g_variant_new_string(in text),
+        Option::None => NULL,
     };
-    let second = match AuraGlib::g_variant_new_string(in NAME_PROPERTY.as_bytes()) {
-        Result::Ok(v) => v,
-        Result::Err(_) => NULL,
+    let second = match c_str(in NAME_PROPERTY.as_bytes()) {
+        Option::Some(text) => g_variant_new_string(in text),
+        Option::None => NULL,
     };
-    let items = AuraLibc::calloc(PROPERTY_ARGUMENTS, WORD_BYTES);
-    AuraGlib::g_atomic_pointer_set(items, first);
-    AuraGlib::g_atomic_pointer_set(items +% WORD_BYTES, second);
-    let tuple = AuraGlib::g_variant_new_tuple(items, PROPERTY_ARGUMENTS);
-    AuraLibc::free(items);
+    let items = calloc(PROPERTY_ARGUMENTS, WORD_BYTES);
+    g_atomic_pointer_set(items, first);
+    g_atomic_pointer_set(items +% WORD_BYTES, second);
+    let tuple = g_variant_new_tuple(items, PROPERTY_ARGUMENTS);
+    free(items);
     tuple
 }
 
@@ -294,12 +358,12 @@ fn read_name(
     if reply == NULL {
         return false;
     }
-    let boxed = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
-    let inner = AuraGlib::g_variant_get_variant(boxed);
+    let boxed = g_variant_get_child_value(reply, REPLY_BODY);
+    let inner = g_variant_get_variant(boxed);
     let ok = append_string(inner, inout text);
-    AuraGlib::g_variant_unref(inner);
-    AuraGlib::g_variant_unref(boxed);
-    AuraGlib::g_variant_unref(reply);
+    g_variant_unref(inner);
+    g_variant_unref(boxed);
+    g_variant_unref(reply);
     ok
 }
 
@@ -308,9 +372,9 @@ fn read_name(
 pub fn atspi_connect(timeout_ms: u64) -> Result[AtspiClient, AtspiFault]
     eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     let mut error: u64 = NULL;
-    let session = AuraGio::g_bus_get_sync(BUS_SESSION, NULL, inout error);
+    let session = g_bus_get_sync(BUS_SESSION, NULL, inout error);
     if error != NULL {
-        AuraGlib::g_error_free(error);
+        g_error_free(error);
     }
     if session == NULL {
         return Result::Err(AtspiFault::Unavailable);
@@ -319,7 +383,7 @@ pub fn atspi_connect(timeout_ms: u64) -> Result[AtspiClient, AtspiFault]
         session,
         bus: NULL,
         rounds: timeout_ms,
-        abandoned: AuraGlib::g_async_queue_new(),
+        abandoned: g_async_queue_new(),
     };
     let reply = dbus_call(
         in client,
@@ -335,28 +399,28 @@ pub fn atspi_connect(timeout_ms: u64) -> Result[AtspiClient, AtspiFault]
         atspi_close(client);
         return Result::Err(AtspiFault::Unavailable);
     }
-    let field = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let field = g_variant_get_child_value(reply, REPLY_BODY);
     let mut address: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let found = append_string(field, inout address);
-    AuraGlib::g_variant_unref(field);
-    AuraGlib::g_variant_unref(reply);
+    g_variant_unref(field);
+    g_variant_unref(reply);
     if !found {
         atspi_close(client);
         return Result::Err(AtspiFault::Malformed);
     }
     let mut connect_error: u64 = NULL;
-    let bus = match AuraGio::g_dbus_connection_new_for_address_sync(
-        in address.as_slice(),
-        CONNECTION_CLIENT_BUS,
-        NULL,
-        NULL,
-        inout connect_error,
-    ) {
-        Result::Ok(b) => b,
-        Result::Err(_) => NULL,
+    let bus = match c_str(in address.as_slice()) {
+        Option::Some(text) => g_dbus_connection_new_for_address_sync(
+            in text,
+            CONNECTION_CLIENT_BUS,
+            NULL,
+            NULL,
+            inout connect_error,
+        ),
+        Option::None => NULL,
     };
     if connect_error != NULL {
-        AuraGlib::g_error_free(connect_error);
+        g_error_free(connect_error);
     }
     if bus == NULL {
         atspi_close(client);
@@ -369,21 +433,21 @@ pub fn atspi_connect(timeout_ms: u64) -> Result[AtspiClient, AtspiFault]
 // Consume the connection and release the session, bus and pending queues.
 pub fn atspi_close(client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     if client.bus != NULL {
-        AuraGobject::g_object_unref(client.bus);
+        g_object_unref(client.bus);
     }
-    AuraGobject::g_object_unref(client.session);
+    g_object_unref(client.session);
     // Give the callbacks of calls that timed out a last chance to deliver. A
     // call still pending after that keeps its queue (its callback may still run).
     for _ in 0..client.rounds {
         reclaim_abandoned(client);
-        if AuraGlib::g_async_queue_length(client.abandoned) == 0 {
+        if g_async_queue_length(client.abandoned) == 0 {
             break;
         }
-        let _ = AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE);
-        AuraGlib::g_usleep(POLL_MICROS);
+        let _ = g_main_context_iteration(NULL, GBOOLEAN_FALSE);
+        g_usleep(POLL_MICROS);
     }
-    if AuraGlib::g_async_queue_length(client.abandoned) == 0 {
-        AuraGlib::g_async_queue_unref(client.abandoned);
+    if g_async_queue_length(client.abandoned) == 0 {
+        g_async_queue_unref(client.abandoned);
     }
 }
 
@@ -416,13 +480,13 @@ fn push_children(
     if reply == NULL {
         return false;
     }
-    let array = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
-    let mut at = AuraGlib::g_variant_n_children(array);
+    let array = g_variant_get_child_value(reply, REPLY_BODY);
+    let mut at = g_variant_n_children(array);
     while at > 0 {
         at = at -% 1;
-        let item = AuraGlib::g_variant_get_child_value(array, at);
-        let bus = AuraGlib::g_variant_get_child_value(item, OBJECT_REF_BUS);
-        let object = AuraGlib::g_variant_get_child_value(item, OBJECT_REF_PATH);
+        let item = g_variant_get_child_value(array, at);
+        let bus = g_variant_get_child_value(item, OBJECT_REF_BUS);
+        let object = g_variant_get_child_value(item, OBJECT_REF_PATH);
         let bus_start = stack.text.len();
         let _ = append_string(bus, inout stack.text);
         let path_start = stack.text.len();
@@ -434,12 +498,12 @@ fn push_children(
             parent,
             depth,
         });
-        AuraGlib::g_variant_unref(object);
-        AuraGlib::g_variant_unref(bus);
-        AuraGlib::g_variant_unref(item);
+        g_variant_unref(object);
+        g_variant_unref(bus);
+        g_variant_unref(item);
     }
-    AuraGlib::g_variant_unref(array);
-    AuraGlib::g_variant_unref(reply);
+    g_variant_unref(array);
+    g_variant_unref(reply);
     true
 }
 
@@ -454,19 +518,19 @@ fn read_states(
     if reply == NULL {
         return false;
     }
-    let words = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
-    let count = AuraGlib::g_variant_n_children(words);
+    let words = g_variant_get_child_value(reply, REPLY_BODY);
+    let count = g_variant_n_children(words);
     let mut gathered: u64 = 0;
     for i in 0..STATE_WORDS {
         if i < count {
-            let one = AuraGlib::g_variant_get_child_value(words, i);
-            let value = widen_u64(AuraGlib::g_variant_get_uint32(one));
-            AuraGlib::g_variant_unref(one);
+            let one = g_variant_get_child_value(words, i);
+            let value = widen_u64(g_variant_get_uint32(one));
+            g_variant_unref(one);
             gathered = gathered | wrapping_shl_u64(value, wrapping_u32(i *% STATE_WORD_BITS));
         }
     }
-    AuraGlib::g_variant_unref(words);
-    AuraGlib::g_variant_unref(reply);
+    g_variant_unref(words);
+    g_variant_unref(reply);
     bits = gathered;
     true
 }
@@ -483,12 +547,12 @@ fn read_node(
     if reply == NULL {
         return false;
     }
-    let field = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let field = g_variant_get_child_value(reply, REPLY_BODY);
     let role_start = tree.text.len();
     let _ = append_string(field, inout tree.text);
     let role_len = (tree.text.len()) -% role_start;
-    AuraGlib::g_variant_unref(field);
-    AuraGlib::g_variant_unref(reply);
+    g_variant_unref(field);
+    g_variant_unref(reply);
     let mut bits: u64 = 0;
     if !read_states(in client, in dest, in path, inout bits) {
         return false;

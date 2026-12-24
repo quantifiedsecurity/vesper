@@ -1,6 +1,6 @@
 //! The runtime over the kernel's drivers. The exit status is 0 when every
 //! driver the host compiles passes.
-use @vesper/pulse::{DriverKind, Preference, driver_kind_compiled};
+use self::sys::kernel_host::{address_of};
 use @vesper-test/pulse-native-files::{close_file, data_file, null_file, pipe_holding};
 use @vesper/fiber-abi::{
     RESUME_VALUE,
@@ -11,6 +11,7 @@ use @vesper/fiber-abi::{
     evidence_new,
     fiber_create,
 };
+use @vesper/pulse::{DriverKind, Preference, driver_kind_compiled};
 use @vesper/pulse-native::{
     CANCEL_DURING_IO,
     EXIT_CANCELLED,
@@ -62,11 +63,11 @@ fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
 }
 
 /// A reading fiber of `rt`, over one parking handler of its own.
-fn reader(inout rt: NativeRuntime) -> u64 {
+fn reader(inout rt: NativeRuntime) -> u64 eff [Ffi[FiberSys], Ffi[KernelHost], Ffi[Switch]] {
     let mut effects = ChunkSeq::new[u32]();
     effects.push(PARKING_EFFECT);
     let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
-    let address = KernelHost::address_of(program);
+    let address = address_of(program);
     let fiber = fiber_create(inout rt.fibers, address, 0, evidence, 0, FRAME, 0);
     let _ = evidence_free(inout rt.fibers, evidence);
     fiber
@@ -82,7 +83,7 @@ fn read_once(
     count: u64,
     first: u8,
     second: u8,
-) -> bool eff [Fail[RuntimeError]] {
+) -> bool eff [Ffi[KernelHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut reaper = NoReaper {};
     let fiber = reader(inout rt);
     let _ = runtime_spawn(inout rt, fiber, Option::Some(file));
@@ -106,7 +107,7 @@ fn read_once(
 
 /// A read of a pipe nobody writes to stays in the kernel until cancelled.
 fn cancel_read(inout rt: NativeRuntime, inout driver: KernelDriver, file: u64) -> u64
-    eff [Fail[RuntimeError]] {
+    eff [Ffi[KernelHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     let mut reaper = NoReaper {};
     let fiber = reader(inout rt);
     let id = runtime_spawn(inout rt, fiber, Option::Some(file));
@@ -149,7 +150,15 @@ fn cancel_read(inout rt: NativeRuntime, inout driver: KernelDriver, file: u64) -
     0
 }
 
-fn checks(kind: DriverKind) -> u64 eff [Fail[RuntimeError]] {
+fn checks(kind: DriverKind) -> u64
+    eff [
+        Ffi[KernelHost],
+        Ffi[FiberSys],
+        Ffi[KernelFiles],
+        Ffi[PulseSys],
+        Ffi[Switch],
+        Fail[RuntimeError]
+    ] {
     let selection = match select_open(ENTRIES, Preference::Only(kind)) {
         Result::Ok(selection) => selection,
         Result::Err(_why) => {
@@ -213,7 +222,15 @@ fn checks(kind: DriverKind) -> u64 eff [Fail[RuntimeError]] {
 
 /// Check each driver the host's kernel offers: 0, the number of the first check
 /// that failed plus 100 for every kind before it, or `NO_DRIVER`.
-fn every_kind() -> u64 eff [Fail[RuntimeError]] {
+fn every_kind() -> u64
+    eff [
+        Ffi[KernelHost],
+        Ffi[FiberSys],
+        Ffi[KernelFiles],
+        Ffi[PulseSys],
+        Ffi[Switch],
+        Fail[RuntimeError]
+    ] {
     let mut kinds = ChunkSeq::new[DriverKind]();
     kinds.push(DriverKind::IoUring);
     kinds.push(DriverKind::Epoll);
@@ -233,7 +250,8 @@ fn every_kind() -> u64 eff [Fail[RuntimeError]] {
     if checked == 0 { NO_DRIVER } else { 0 }
 }
 
-pub fn main() -> u64 {
+pub fn main() -> u64
+    eff [Ffi[KernelHost], Ffi[FiberSys], Ffi[KernelFiles], Ffi[PulseSys], Ffi[Switch]] {
     handle Fail[RuntimeError] in {
         every_kind()
     } with {

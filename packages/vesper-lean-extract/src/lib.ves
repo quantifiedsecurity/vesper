@@ -51,6 +51,7 @@ use self::build::{
     D_OPTION,
     K_DECREASING,
     K_DEF,
+    K_MEASURED,
     K_PARTIAL,
     K_STRUCTURAL,
     builder,
@@ -81,10 +82,13 @@ use self::head::{
 };
 use self::input::{
     Effects,
+    Measures,
     PactDecls,
     effects_from_lowering,
+    empty_measures,
     empty_pact_decls,
     read_effects,
+    read_measures,
     read_optional_pact_decls,
 };
 use self::markers::{MacroMarkers, emit_markers, empty_markers};
@@ -413,7 +417,7 @@ pub fn extract_structured_functions(in input: Str) -> ChunkSeq[u64] {
     };
     let fip_ast = ast.fip;
     ast.declare_linear_effects(inout lean_builder);
-    let ctx = Y { env, ast, fip: fip_ast, infer };
+    let ctx = Y { env, ast, fip: fip_ast, infer, measures: empty_measures() };
     let mut gen = gen_new();
     let mut results = batch();
     for i in 0..ctx.ast.fns.len() {
@@ -610,6 +614,10 @@ fn checked_text(sink r#out: ChunkSeq[u8]) -> (bool, ChunkSeq[u8]) {
     (true, r#out)
 }
 
+const MEASURED_CFG_REFUSAL: Str = "Lean extraction of a function with a `decreases` clause requires no loops and a tail expression for returns";
+const UNPLACED_MEASURE: Str = "' writes a `decreases` measure that Lean extraction cannot apply to it\n";
+const UNMEASURED_CYCLE: Str = "' writes a `decreases` measure, but a function it recurses through has no terminating definition; give every function of the cycle a measure\n";
+
 fn module_bytes_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u8] {
     let markers = empty_markers();
     marked_module(in bytes, full, in markers)
@@ -638,6 +646,7 @@ fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> C
     let lifted = lift_closures(inout low, world_fn_count);
     let mut fns = fns_from_lowering(in low, in lifted, world_fn_count);
     read_calls(inout fns, inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
+    let measures = read_measures(inout reader, in bytes, inout low.ctx.names);
     let pact = read_optional_pact_decls(
         inout reader,
         in bytes,
@@ -655,6 +664,7 @@ fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> C
         in effects,
         in pact,
         in all_contracts,
+        sink measures,
         full,
         true,
         in markers,
@@ -684,6 +694,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         in effects,
         in empty_pact,
         in all_contracts,
+        empty_measures(),
         full,
         false,
         in markers,
@@ -699,6 +710,7 @@ fn module_bytes_core(
     in effects: Effects,
     in pact: PactDecls,
     in all_contracts: Contracts,
+    sink measures: Measures,
     full: bool,
     from_lowering: bool,
     in markers: MacroMarkers,
@@ -766,10 +778,28 @@ fn module_bytes_core(
     };
     let fip_ast = ast.fip;
     ast.declare_linear_effects(inout lean_builder);
-    let mut ctx = Y { env, ast, fip: fip_ast, infer };
+    let mut ctx = Y { env, ast, fip: fip_ast, infer, measures };
     let mut gen = gen_new();
     let mut defs = defs_new();
     let fn_count = ctx.ast.fns.len();
+    // A measure that names no function here would be dropped silently.
+    for k in 0..ctx.measures.len() {
+        let Option::Some(wanted) = ctx.measures.required(k) else {
+            continue;
+        };
+        let mut placed = false;
+        for i in 0..fn_count {
+            if ctx.ast.function(i).name == wanted {
+                placed = true;
+            }
+        }
+        if !placed {
+            put(inout r#out, in "error: '");
+            lean_builder.names.write(wanted, inout r#out);
+            put(inout r#out, in UNPLACED_MEASURE);
+            return r#out;
+        }
+    }
     // the executable definitions
     for i in 0..fn_count {
         let func = ctx.ast.function(i);
@@ -821,6 +851,15 @@ fn module_bytes_core(
             lean_builder.quiet = 0;
             gen.reset();
             let def_term = function(inout lean_builder, inout types, in ctx, inout gen, i);
+            // A measured function skips the CFG extractor, which alone takes
+            // loops and early returns.
+            if lean_builder.failed
+                && ctx.measures.find(func.name) != Option::None
+                && lean_builder.err.as_slice().eq(in LOOP_REFUSAL.as_bytes())
+            {
+                put_error(inout r#out, in MEASURED_CFG_REFUSAL.as_bytes());
+                return r#out;
+            }
             if lean_builder.failed {
                 put_error(inout r#out, in lean_builder.err.as_slice());
                 return r#out;
@@ -839,6 +878,12 @@ fn module_bytes_core(
         }
     }
     let exec = order(in lean_builder, in defs, 0, K_PARTIAL, true);
+    if let Option::Some(name) = exec.unmeasured {
+        put(inout r#out, in "error: '");
+        lean_builder.names.write(name, inout r#out);
+        put(inout r#out, in UNMEASURED_CYCLE);
+        return r#out;
+    }
     // the total companions of the recursive family
     gen.fuel = true;
     for i in 0..fn_count {
@@ -1066,7 +1111,7 @@ fn module_bytes_core(
     lean_builder.words.clear();
     let mut proof_count_at = module_header(inout lean_builder);
     for kind in exec.kinds {
-        if kind == K_DECREASING || kind == K_STRUCTURAL {
+        if kind == K_DECREASING || kind == K_STRUCTURAL || kind == K_MEASURED {
             lean_builder.fill(proof_count_at, 1);
             lean_builder.w(D_NONCOMPUTABLE_SECTION);
             proof_count_at = lean_builder.hole();

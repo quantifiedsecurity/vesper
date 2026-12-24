@@ -2,6 +2,7 @@
 // the number of the first check that failed.
 use self::budget::{budgeted};
 use @vesper/wasmtime::{
+    ComponentInstance,
     EngineSettings,
     HostResource,
     StoreLimits,
@@ -49,6 +50,19 @@ use @vesper/wasmtime::{
     trap_kind,
     value_at,
     variant_payload,
+    wasm_engine_delete,
+    wasmtime_component_delete,
+    wasmtime_component_linker_delete,
+    wasmtime_component_linker_instance_add_func,
+    wasmtime_component_linker_instance_add_resource,
+    wasmtime_component_linker_instance_delete,
+    wasmtime_component_linker_new,
+    wasmtime_component_resource_type_delete,
+    wasmtime_component_resource_type_new_host,
+    wasmtime_context_set_epoch_deadline,
+    wasmtime_engine_increment_epoch,
+    wasmtime_store_context,
+    wasmtime_store_delete,
     wat_to_wasm,
     word_at,
     write_word,
@@ -225,20 +239,20 @@ fn open(in wat: Slice[u8], epochs: bool) -> Option[World] eff [Ffi[Wasmtime], Ff
         Result::Err(_) => return Option::None,
     };
     let store = new_store(engine, in limits());
-    let context = Wasmtime::wasmtime_store_context(store);
+    let context = wasmtime_store_context(store);
     if set_fuel(context, FUEL) != 0 {
         return Option::None;
     }
-    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let linker = wasmtime_component_linker_new(engine);
     Option::Some(World { engine, store, context, component, linker })
 }
 
 fn close(sink world: World) eff [Ffi[Wasmtime]] {
     let World { engine, store, context: _, component, linker } = world;
-    Wasmtime::wasmtime_component_linker_delete(linker);
-    Wasmtime::wasmtime_store_delete(store);
-    Wasmtime::wasmtime_component_delete(component);
-    Wasmtime::wasm_engine_delete(engine);
+    wasmtime_component_linker_delete(linker);
+    wasmtime_store_delete(store);
+    wasmtime_component_delete(component);
+    wasm_engine_delete(engine);
 }
 
 // Calls the export `name`, answering the trap of a failure.
@@ -273,8 +287,7 @@ fn traps_with(sink failure: Option[ChunkSeq[u8]], in wanted: TrapKind) -> bool {
         Option::Some(message) => {
             let found = trap_kind(in message.as_slice());
             match (found, wanted) {
-                (TrapKind::OutOfFuel, TrapKind::OutOfFuel) => true,
-                (TrapKind::Interrupt, TrapKind::Interrupt) => true,
+                (TrapKind::OutOfFuel, TrapKind::OutOfFuel) | (TrapKind::Interrupt, TrapKind::Interrupt) => true,
                 _ => false,
             }
         },
@@ -329,12 +342,12 @@ fn epochs(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
         Option::Some(opened) => opened,
         Option::None => return 5,
     };
-    Wasmtime::wasmtime_context_set_epoch_deadline(world.context, 1);
+    wasmtime_context_set_epoch_deadline(world.context, 1);
     let instance = match instantiate(world.linker, world.context, world.component) {
         Result::Ok(made) => made,
         Result::Err(_) => return 5,
     };
-    Wasmtime::wasmtime_engine_increment_epoch(world.engine);
+    wasmtime_engine_increment_epoch(world.engine);
     let spun = run(world.context, in instance, "spin", 0, 0, 0, 0);
     if !traps_with(sink spun, in TrapKind::Interrupt) {
         return 5;
@@ -349,23 +362,11 @@ fn register(linker: u64, name: Str, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[W
         Result::Err(_) => return false,
     };
     let error = if name.as_bytes().eq(in SHOUT.as_bytes()) {
-        Wasmtime::wasmtime_component_linker_instance_add_func(
-            api,
-            in name.as_bytes(),
-            shout,
-            data,
-            0,
-        )
+        wasmtime_component_linker_instance_add_func(api, in name.as_bytes(), shout, data, 0)
     } else {
-        Wasmtime::wasmtime_component_linker_instance_add_func(
-            api,
-            in name.as_bytes(),
-            echo,
-            data,
-            0,
-        )
+        wasmtime_component_linker_instance_add_func(api, in name.as_bytes(), echo, data, 0)
     };
-    Wasmtime::wasmtime_component_linker_instance_delete(api);
+    wasmtime_component_linker_instance_delete(api);
     error == 0
 }
 
@@ -605,8 +606,8 @@ fn register_counters(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[Was
         Result::Ok(found) => found,
         Result::Err(_) => return false,
     };
-    let resource_type = Wasmtime::wasmtime_component_resource_type_new_host(COUNTER_TYPE);
-    let declared = Wasmtime::wasmtime_component_linker_instance_add_resource(
+    let resource_type = wasmtime_component_resource_type_new_host(COUNTER_TYPE);
+    let declared = wasmtime_component_linker_instance_add_resource(
         api,
         in "counter".as_bytes(),
         resource_type,
@@ -614,29 +615,29 @@ fn register_counters(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[Was
         data,
         0,
     );
-    Wasmtime::wasmtime_component_resource_type_delete(resource_type);
-    let made = Wasmtime::wasmtime_component_linker_instance_add_func(
+    wasmtime_component_resource_type_delete(resource_type);
+    let made = wasmtime_component_linker_instance_add_func(
         api,
         in "[constructor]counter".as_bytes(),
         make_counter,
         data,
         0,
     );
-    let read = Wasmtime::wasmtime_component_linker_instance_add_func(
+    let read = wasmtime_component_linker_instance_add_func(
         api,
         in "[method]counter.read".as_bytes(),
         read_counter,
         data,
         0,
     );
-    let consumed = Wasmtime::wasmtime_component_linker_instance_add_func(
+    let consumed = wasmtime_component_linker_instance_add_func(
         api,
         in "consume".as_bytes(),
         consume_counter,
         data,
         0,
     );
-    Wasmtime::wasmtime_component_linker_instance_delete(api);
+    wasmtime_component_linker_instance_delete(api);
     declared == 0 && made == 0 && read == 0 && consumed == 0
 }
 

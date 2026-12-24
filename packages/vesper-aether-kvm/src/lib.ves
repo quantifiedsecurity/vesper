@@ -1,4 +1,24 @@
 // Linux x86-64 KVM host.
+use self::outcome::{address_outcome, int_outcome, open_path, word_outcome};
+use self::sys::kvm_host::{
+    MemoryRegion,
+    PipeEnds,
+    Regs,
+    RunIo,
+    Sregs,
+    bcopy,
+    close,
+    dump,
+    load,
+    map_checked,
+    mmap,
+    munmap,
+    recv,
+    snapshot,
+    socketpair,
+    store,
+    write,
+};
 pub use self::error::{KvmError, Refusal, Operation};
 pub use @vesper/aether-boot::{KvmHostLimits, PlannedRegion};
 use @vesper/aether-boot::{
@@ -311,7 +331,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
             host.failure = KvmError::Kvm(Operation::RunCpu, err);
             return false;
         }
-        let _ = KvmHost::snapshot(inout header, area, IO_PREFIX);
+        let _ = snapshot(inout header, area, IO_PREFIX);
         host.failure = KvmError::UnexpectedExit(header.reason);
         if header.reason == EXIT_HLT {
             if !host.console {
@@ -339,7 +359,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
                     return false;
                 }
                 host.output.resize(at +% size, 0);
-                KvmHost::bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
+                bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
             }
             if !poll_network(inout devices, inout host.output)
                 || !poll_socket(inout devices, inout host.output)
@@ -368,7 +388,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
             return false;
         }
         let mut byte: u64 = 0;
-        let _ = KvmHost::load(inout byte, area +% header.data_offset, 1);
+        let _ = load(inout byte, area +% header.data_offset, 1);
         let value = if host.pvh {
             if seen == 0 { MAGIC_BYTE } else { INFO_VERSION }
         } else {
@@ -595,16 +615,16 @@ fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] 
 // as a real guest, including the writes on either side of the FLUSH.
 pub fn replay_block_image(read_only: bool) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
     let length = RAM_BYTES +% TRACE_LENGTH;
-    let (base, err) = KvmHost::map_checked(0, length, RW, PRIVATE_ANON, -1, 0);
+    let (base, err) = address_outcome(map_checked(0, length, RW, PRIVATE_ANON, -1, 0));
     if base == MAP_FAILED {
         return Result::Err(KvmError::Kvm(Operation::MapGuest, err));
     }
     if !load_guest(base) {
-        let _ = KvmHost::munmap(base, length);
+        let _ = munmap(base, length);
         return Result::Err(KvmError::LoadFailed);
     }
     let result = block_at(base, base +% RAM_BYTES, read_only);
-    let _ = KvmHost::munmap(base, length);
+    let _ = munmap(base, length);
     result
 }
 
@@ -656,7 +676,7 @@ fn local_exchange(ram: u64, area: u64, device: i32, peer: i32) -> bool eff [Ffi[
     if !complete(in host, status) {
         return false;
     }
-    let (n, _) = KvmHost::recv(peer, inout frame.as_slice_mut(), MSG_DONTWAIT | MSG_TRUNC);
+    let (n, _) = word_outcome(recv(peer, inout frame.as_slice_mut(), MSG_DONTWAIT | MSG_TRUNC));
     n == 20
         && frame.try_read_u32_le(0) == Option::Some(0x11223344)
         && frame.try_read_u64_le(4) == Option::Some(0x8877665544332211)
@@ -672,7 +692,7 @@ fn closed_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
     host.pvh = true;
     host.console = true;
     let mut pair = PipeEnds { reader: -1, writer: -1 };
-    let (rc, _) = KvmHost::socketpair(AF_UNIX, SOCK_STREAM | O_CLOEXEC, 0, inout pair);
+    let (rc, _) = int_outcome(socketpair(AF_UNIX, SOCK_STREAM | O_CLOEXEC, 0, inout pair));
     if rc != 0 {
         return false;
     }
@@ -680,12 +700,12 @@ fn closed_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
         .network
         .backend = NetworkBackend::LocalFrames([pair.reader, -1, -1, -1, -1, -1, -1, -1]);
     let rejected = !valid_backend(host.options.network);
-    let _ = KvmHost::close(pair.reader);
-    let _ = KvmHost::close(pair.writer);
+    let _ = close(pair.reader);
+    let _ = close(pair.writer);
     if !rejected {
         return false;
     }
-    let (created, _) = KvmHost::socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair);
+    let (created, _) = int_outcome(socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair));
     if created != 0 {
         return false;
     }
@@ -693,9 +713,9 @@ fn closed_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
         .network
         .backend = NetworkBackend::LocalFrames([pair.reader, -1, -1, -1, -1, -1, -1, -1]);
     let connected = valid_backend(host.options.network);
-    let _ = KvmHost::close(pair.writer);
+    let _ = close(pair.writer);
     let status = guest(inout host, TRACE_KVM, ram, 0);
-    let _ = KvmHost::close(pair.reader);
+    let _ = close(pair.reader);
     connected && complete(in host, status)
 }
 
@@ -749,19 +769,19 @@ fn control_exchange(ram: u64, area: u64, device: i32, peer: i32) -> bool eff [Ff
 
 fn local_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
     let mut pair = PipeEnds { reader: -1, writer: -1 };
-    let (rc, _) = KvmHost::socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair);
+    let (rc, _) = int_outcome(socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair));
     if rc != 0 {
         return false;
     }
     let ok = local_exchange(ram, area, pair.reader, pair.writer)
         && control_exchange(ram, area, pair.reader, pair.writer);
-    let _ = KvmHost::close(pair.reader);
-    let _ = KvmHost::close(pair.writer);
+    let _ = close(pair.reader);
+    let _ = close(pair.writer);
     ok
 }
 
 fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
-    let ram = KvmHost::mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
+    let ram = mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
     if ram == MAP_FAILED {
         return false;
     }
@@ -816,12 +836,12 @@ fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
         && replay_pvh(Fixture::SocketCustomStream, ram, area)
         && replay_pvh(Fixture::SocketCustomPacket, ram, area)
         && replay_pvh(Fixture::SocketShortRx, ram, area);
-    let _ = KvmHost::munmap(ram, RAM_BYTES);
+    let _ = munmap(ram, RAM_BYTES);
     passed
 }
 
 fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
-    let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
+    let area = mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
     if area == MAP_FAILED {
         return false;
     }
@@ -864,14 +884,14 @@ fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
         && replay_pvh(Fixture::PvhReversed, ram, area)
         && replay_pvh(Fixture::PvhExtraByte, ram, area)
         && replay_pvh(Fixture::PvhBadRegisters, ram, area);
-    let _ = KvmHost::munmap(area, TRACE_LENGTH);
+    let _ = munmap(area, TRACE_LENGTH);
     passed
 }
 
 pub fn report(in message: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
     let mut at: u64 = 0;
     while at < message.len() {
-        let (n, err) = KvmHost::write(STDOUT, in message[at..message.len()]);
+        let (n, err) = word_outcome(write(STDOUT, in message[at..message.len()]));
         if n < 0 && err == EINTR {
             continue;
         }
@@ -886,17 +906,17 @@ pub fn report(in message: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
 fn exercise(code: u64, data: u64, ram: u64) -> i64 eff [Ffi[KvmHost]] {
     let value = GUEST_BYTE;
     let program = PROGRAM;
-    let _ = KvmHost::store(code, in program, PROGRAM_BYTES);
-    let _ = KvmHost::store(data, in value, 1);
+    let _ = store(code, in program, PROGRAM_BYTES);
+    let _ = store(data, in value, 1);
     if !load_guest(ram) || !fixtures(code, data, ram) {
         return 1;
     }
     if !report(in PASSED.as_bytes()) {
         return 1;
     }
-    let fd = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
-        Result::Ok((fd, _)) => fd,
-        Result::Err(_) => return 1,
+    let fd = match open_path(in DEVICE.as_bytes(), O_RDWR_CLOEXEC) {
+        Option::Some((fd, _)) => fd,
+        Option::None => return 1,
     };
     if fd < 0 {
         return SKIP;
@@ -905,7 +925,7 @@ fn exercise(code: u64, data: u64, ram: u64) -> i64 eff [Ffi[KvmHost]] {
     let status = guest(inout host, fd, code, data);
     host.pvh = true;
     let pvh = guest(inout host, fd, ram, 0);
-    let _ = KvmHost::close(fd);
+    let _ = close(fd);
     if status == 1 || pvh == 1 {
         1
     } else if status == SKIP || pvh == SKIP {
@@ -916,25 +936,25 @@ fn exercise(code: u64, data: u64, ram: u64) -> i64 eff [Ffi[KvmHost]] {
 }
 
 pub fn smoke() -> i64 eff [Ffi[KvmHost]] {
-    let code = KvmHost::mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+    let code = mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
     if code == MAP_FAILED {
         return 1;
     }
-    let data = KvmHost::mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
+    let data = mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
     if data == MAP_FAILED {
-        let _ = KvmHost::munmap(code, PAGE);
+        let _ = munmap(code, PAGE);
         return 1;
     }
-    let ram = KvmHost::mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
+    let ram = mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
     let status: i64 = if ram == MAP_FAILED {
         1
     } else {
         let result = exercise(code, data, ram);
-        let _ = KvmHost::munmap(ram, RAM_BYTES);
+        let _ = munmap(ram, RAM_BYTES);
         result
     };
-    let _ = KvmHost::munmap(data, PAGE);
-    let _ = KvmHost::munmap(code, PAGE);
+    let _ = munmap(data, PAGE);
+    let _ = munmap(code, PAGE);
     status
 }
 
@@ -945,7 +965,7 @@ pub const MAX_ELF: u64 = 64 * MIB;
 fn dump_ram(base: u64, length: u64) -> i64 eff [Ffi[KvmHost]] {
     let mut at: u64 = 0;
     while at < length {
-        let (n, err) = KvmHost::dump(STDOUT, base +% at, length -% at);
+        let (n, err) = word_outcome(dump(STDOUT, base +% at, length -% at));
         if n < 0 && err == EINTR {
             continue;
         }
@@ -981,7 +1001,7 @@ fn start_pvh(
         Option::None => Result::Err(KvmError::HostUnavailable(Refusal::ApiVersion)),
         Option::Some(limits) => verified_run(sink host, fd, base, 0, limits, false),
     };
-    let _ = KvmHost::close(fd);
+    let _ = close(fd);
     result
 }
 
@@ -1063,13 +1083,13 @@ fn prepare(
             _ => image,
         }
     } else {
-        let address = KvmHost::mmap(0, capacity, RW, PRIVATE_ANON, -1, 0);
+        let address = mmap(0, capacity, RW, PRIVATE_ANON, -1, 0);
         if address == MAP_FAILED {
             return Load::Invalid;
         }
         match load_elf(address, capacity, in elf, in cmdline) {
             Option::None => {
-                let _ = KvmHost::munmap(address, capacity);
+                let _ = munmap(address, capacity);
                 return Load::Invalid;
             },
             Option::Some(entry) => Load::Loaded(address, entry),
@@ -1127,7 +1147,7 @@ fn record_session(
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, _) => {
-            let _ = KvmHost::munmap(base, options.capacity);
+            let _ = munmap(base, options.capacity);
             Result::Ok(record)
         },
     }
@@ -1189,7 +1209,7 @@ pub fn copy_image(
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, entry) => {
-            KvmHost::bcopy(base, inout ram);
+            bcopy(base, inout ram);
             match finish_image(inout service, base, options.capacity) {
                 Option::Some(_) => Result::Ok(entry),
                 Option::None => Result::Err(KvmError::LoadFailed),
@@ -1209,7 +1229,7 @@ pub fn dump_image(
         Load::Unavailable => SKIP,
         Load::Loaded(base, _) => {
             let status = dump_ram(base, options.capacity);
-            let _ = KvmHost::munmap(base, options.capacity);
+            let _ = munmap(base, options.capacity);
             status
         },
     }
@@ -1377,12 +1397,19 @@ pub fn replay_recorded_block(
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, _) => {
-            let (area, err) = KvmHost::map_checked(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
+            let (area, err) = address_outcome(map_checked(
+                0,
+                TRACE_LENGTH,
+                RW,
+                PRIVATE_ANON,
+                -1,
+                0,
+            ));
             let result = if area == MAP_FAILED {
                 Result::Err(KvmError::Kvm(Operation::MapGuest, err))
             } else {
                 let replay = block_at(base, area, read_only);
-                let _ = KvmHost::munmap(area, TRACE_LENGTH);
+                let _ = munmap(area, TRACE_LENGTH);
                 replay
             };
             finish_guest(sink result, inout service, base, RAM_BYTES)
@@ -1408,14 +1435,14 @@ fn replay_session(mode: Restore, session: Session) -> Result[FaultRecord, KvmErr
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, _) => {
-            let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
+            let area = mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
             let passed = area != MAP_FAILED
                 && replay_pvh(Fixture::Pvh, base, area)
                 && replay_pvh(Fixture::PackedTx, base, area)
                 && replay_pvh(Fixture::PackedBlock, base, area)
                 && replay_pvh(Fixture::Network, base, area);
             if area != MAP_FAILED {
-                let _ = KvmHost::munmap(area, TRACE_LENGTH);
+                let _ = munmap(area, TRACE_LENGTH);
             }
             match finish_image(inout service, base, RAM_BYTES) {
                 Option::Some(record) => {
@@ -1437,15 +1464,15 @@ fn replay_session(mode: Restore, session: Session) -> Result[FaultRecord, KvmErr
 pub const ENOENT: u32 = 2;
 
 fn open_device() -> Result[i32, KvmError] eff [Ffi[KvmHost]] {
-    match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
-        Result::Ok((fd, errno)) => if fd >= 0 {
+    match open_path(in DEVICE.as_bytes(), O_RDWR_CLOEXEC) {
+        Option::Some((fd, errno)) => if fd >= 0 {
             Result::Ok(fd)
         } else if errno == ENOENT {
             Result::Err(KvmError::HostUnavailable(Refusal::DeviceAbsent))
         } else {
             Result::Err(KvmError::HostUnavailable(Refusal::OpenRefused(errno)))
         },
-        Result::Err(_) => Result::Err(KvmError::LoadFailed),
+        Option::None => Result::Err(KvmError::LoadFailed),
     }
 }
 
@@ -1479,8 +1506,8 @@ fn built_in(
     } else {
         let program = PROGRAM;
         let byte = widen_u64(value);
-        let _ = KvmHost::store(base, in program, PROGRAM_BYTES);
-        let _ = KvmHost::store(data, in byte, 1);
+        let _ = store(base, in program, PROGRAM_BYTES);
+        let _ = store(data, in byte, 1);
         host.value = byte;
     }
     verified_run(sink host, kvm, base, data, limits, replayed)
@@ -1530,16 +1557,16 @@ fn execute(replayed: bool, kind: Fixture, value: u8) -> Result[GuestRun, KvmErro
         RAM_BYTES
     };
     let length = if replayed { ram +% TRACE_LENGTH } else { ram };
-    let (base, err) = KvmHost::map_checked(0, length, RW, PRIVATE_ANON, -1, 0);
+    let (base, err) = address_outcome(map_checked(0, length, RW, PRIVATE_ANON, -1, 0));
     let answer = if base == MAP_FAILED {
         Result::Err(KvmError::Kvm(Operation::MapGuest, err))
     } else {
         let result = built_in(fd, base, base +% ram, kind, replayed, value);
-        let _ = KvmHost::munmap(base, length);
+        let _ = munmap(base, length);
         result
     };
     if !replayed {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
     }
     answer
 }
@@ -1562,7 +1589,7 @@ pub fn probe_kvm() -> Result[KvmHostLimits, KvmError] eff [Ffi[KvmHost]] {
     };
     let mut h = driver(Fixture::Kernel, 0, 0, 0);
     let found = probe(inout h, fd);
-    let _ = KvmHost::close(fd);
+    let _ = close(fd);
     match found {
         Option::None => Result::Err(KvmError::HostUnavailable(Refusal::ApiVersion)),
         Option::Some(limits) => Result::Ok(limits),

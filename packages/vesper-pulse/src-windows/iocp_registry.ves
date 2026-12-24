@@ -9,6 +9,27 @@
 // process reads the same memory, and a named mutex guards it. The first driver
 // keeps the mapping's handle open, so the table lives as long as the process.
 
+use @vesper/ffi::OsError;
+use self::sys::pulse_sys::{
+    close_handle,
+    create_file_mapping_a,
+    create_mutex_a,
+    get_current_process_id,
+    get_half,
+    get_process_heap,
+    get_word,
+    heap_alloc,
+    heap_free,
+    map_view_of_file,
+    put_bytes,
+    put_half,
+    put_word,
+    release_mutex,
+    unmap_view_of_file,
+    virtual_alloc,
+    wait_for_single_object,
+};
+
 const INVALID_HANDLE: u64 = 0 -% 1;
 const PAGE_READWRITE: u32 = 4;
 const SEC_RESERVE: u32 = 67108864;
@@ -56,33 +77,33 @@ pub copy struct Binding {
 
 // A zeroed heap block of `size` bytes, or 0.
 pub fn block_alloc(size: u64) -> u64 eff [Ffi[PulseSys]] {
-    PulseSys::HeapAlloc(PulseSys::GetProcessHeap(), HEAP_ZERO_MEMORY, size)
+    heap_alloc(get_process_heap(), HEAP_ZERO_MEMORY, size)
 }
 
 pub fn block_free(block: u64) eff [Ffi[PulseSys]] {
     if block != 0 {
-        let _ = PulseSys::HeapFree(PulseSys::GetProcessHeap(), 0, block);
+        let _ = heap_free(get_process_heap(), 0, block);
     }
 }
 
 pub fn read_word(address: u64) -> u64 eff [Ffi[PulseSys]] {
     let mut value: u64 = 0;
-    PulseSys::get_word(inout value, address, 8);
+    get_word(inout value, address, 8);
     value
 }
 
 pub fn write_word(address: u64, value: u64) eff [Ffi[PulseSys]] {
-    PulseSys::put_word(address, in value, 8);
+    put_word(address, in value, 8);
 }
 
 pub fn read_half(address: u64) -> u32 eff [Ffi[PulseSys]] {
     let mut value: u32 = 0;
-    PulseSys::get_half(inout value, address, 4);
+    get_half(inout value, address, 4);
     value
 }
 
 pub fn write_half(address: u64, value: u32) eff [Ffi[PulseSys]] {
-    PulseSys::put_half(address, in value, 4);
+    put_half(address, in value, 4);
 }
 
 fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
@@ -117,14 +138,14 @@ pub fn name_block(in prefix: Slice[u8], in numbers: Slice[u64]) -> u64 eff [Ffi[
     }
     let block = block_alloc(NAME_BYTES);
     if block != 0 && text.len() < NAME_BYTES {
-        PulseSys::put_bytes(block, in text.as_slice());
+        put_bytes(block, in text.as_slice());
     }
     block
 }
 
 fn process_name(in prefix: Slice[u8]) -> u64 eff [Ffi[PulseSys]] {
     let mut numbers = ChunkSeq::new[u64]();
-    numbers.push(widen_u64(PulseSys::GetCurrentProcessId()));
+    numbers.push(widen_u64(get_current_process_id()));
     name_block(in prefix, in numbers.as_slice())
 }
 
@@ -133,68 +154,68 @@ fn process_name(in prefix: Slice[u8]) -> u64 eff [Ffi[PulseSys]] {
 pub fn registry_open() -> Result[Registry, u32] eff [Ffi[PulseSys]] {
     let mapping_name = process_name(in MAPPING_NAME.as_bytes());
     let mutex_name = process_name(in MUTEX_NAME.as_bytes());
-    let (mapping, mapped) = PulseSys::CreateFileMappingA(
+    let (mapping, mapped) = size_outcome(create_file_mapping_a(
         INVALID_HANDLE,
         0,
         PAGE_READWRITE | SEC_RESERVE,
         0,
         TABLE_BYTES,
         mapping_name,
-    );
-    let (mutex, locked) = PulseSys::CreateMutexA(0, 0, mutex_name);
+    ));
+    let (mutex, locked) = size_outcome(create_mutex_a(0, 0, mutex_name));
     block_free(mapping_name);
     block_free(mutex_name);
     if mapping == 0 {
         if mutex != 0 {
-            let _ = PulseSys::CloseHandle(mutex);
+            let _ = close_handle(mutex);
         }
         return Result::Err(mapped);
     }
     if mutex == 0 {
-        let _ = PulseSys::CloseHandle(mapping);
+        let _ = close_handle(mapping);
         return Result::Err(locked);
     }
-    let (view, viewed) = PulseSys::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    let (view, viewed) = size_outcome(map_view_of_file(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
     // The creator's handle stays open for the life of the process.
     if mapped == ERROR_ALREADY_EXISTS {
-        let _ = PulseSys::CloseHandle(mapping);
+        let _ = close_handle(mapping);
     }
     if view == 0 {
-        let _ = PulseSys::CloseHandle(mutex);
+        let _ = close_handle(mutex);
         return Result::Err(viewed);
     }
-    let (header, committed) = PulseSys::VirtualAlloc(
+    let (header, committed) = size_outcome(virtual_alloc(
         view,
         COMMIT_BYTES,
         MEM_COMMIT,
         PAGE_READWRITE,
-    );
+    ));
     if header == 0 {
-        let _ = PulseSys::UnmapViewOfFile(view);
-        let _ = PulseSys::CloseHandle(mutex);
+        let _ = unmap_view_of_file(view);
+        let _ = close_handle(mutex);
         return Result::Err(committed);
     }
     Result::Ok(Registry { view, mutex })
 }
 
 pub fn registry_close(registry: Registry) eff [Ffi[PulseSys]] {
-    let _ = PulseSys::UnmapViewOfFile(registry.view);
-    let _ = PulseSys::CloseHandle(registry.mutex);
+    let _ = unmap_view_of_file(registry.view);
+    let _ = close_handle(registry.mutex);
 }
 
 pub fn registry_lock(registry: Registry) eff [Ffi[PulseSys]] {
-    let _ = PulseSys::WaitForSingleObject(registry.mutex, INFINITE);
+    let _ = wait_for_single_object(registry.mutex, INFINITE);
 }
 
 pub fn registry_unlock(registry: Registry) eff [Ffi[PulseSys]] {
-    let _ = PulseSys::ReleaseMutex(registry.mutex);
+    let _ = release_mutex(registry.mutex);
 }
 
 // The address of `handle`'s entry, committing its page.
 fn entry_address(registry: Registry, handle: u64) -> u64 eff [Ffi[PulseSys]] {
     let index = wrapping_shr_u64(handle & IN_FLIGHT_MASK, HANDLE_SHIFT) & HANDLE_INDEX_MASK;
     let address = registry.view +% index *% ENTRY_BYTES;
-    let _ = PulseSys::VirtualAlloc(address, ENTRY_BYTES, MEM_COMMIT, PAGE_READWRITE);
+    let _ = virtual_alloc(address, ENTRY_BYTES, MEM_COMMIT, PAGE_READWRITE);
     address
 }
 
@@ -274,4 +295,13 @@ pub fn pipe_number(registry: Registry) -> u64 eff [Ffi[PulseSys]] {
     let next = read_word(at);
     write_word(at, next +% 1);
     next
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn size_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
 }

@@ -5,6 +5,7 @@
 // The planner and the verifier are the `tuf_*` functions of this package;
 // this module only moves bytes between them and the host.
 use self::{
+    AGENT,
     FetchPlan,
     tuf_artifact_plan,
     tuf_bound_json,
@@ -28,9 +29,20 @@ use self::{
     tuf_validate_limits,
     tuf_verified_fields,
 };
+use @vesper/loom-fetch::{
+    Limits as FetchLimits,
+    NOT_FOUND_STATUS,
+    OK_STATUS,
+    Response,
+    Roots,
+    Url,
+    fetch as fetch_url,
+    no_roots,
+    system_roots,
+};
 use self::ck::{Columns, ck_decode, ck_normalize, ck_root_version};
 use self::errors::{TufError, error_bytes, error_of, error_with, fail};
-use self::net::{BaseUrl, http_get, text_of};
+use self::fetch::push_u64_dec;
 use self::snapshot::{SnapshotLimits, Tree, join, new_tree, read_target, snapshot_tree};
 use self::store::{Store, store_close, store_commit, store_load};
 
@@ -231,16 +243,19 @@ pub struct Source {
     pub targets_dir: ChunkSeq[u8],
     pub metadata: Tree,
     pub script: Script,
-    pub metadata_base: BaseUrl,
-    pub targets_base: BaseUrl,
+    pub metadata_base: Url,
+    pub targets_base: Url,
+    // What `https` servers are verified against. Empty until the first such
+    // request, which takes the system's, or `source_trust`.
+    pub roots: Roots,
     pub connect_ms: u64,
     pub io_ms: u64,
     // Every name requested, one per line: what tests observe.
     pub requested: ChunkSeq[u8],
 }
 
-fn empty_base() -> BaseUrl {
-    BaseUrl { host: ChunkSeq::new[u8](), port: 0, path: ChunkSeq::new[u8]() }
+fn empty_base() -> Url {
+    Url { secure: false, host: ChunkSeq::new[u8](), port: 0, path: ChunkSeq::new[u8]() }
 }
 
 pub fn source_local(in metadata_dir: Slice[u8], in targets_dir: Slice[u8]) -> Source {
@@ -256,6 +271,7 @@ pub fn source_local(in metadata_dir: Slice[u8], in targets_dir: Slice[u8]) -> So
         script: new_script(),
         metadata_base: empty_base(),
         targets_base: empty_base(),
+        roots: no_roots(),
         connect_ms: 0,
         io_ms: 0,
         requested: ChunkSeq::new[u8](),
@@ -271,6 +287,7 @@ pub fn source_script(sink script: Script) -> Source {
         script,
         metadata_base: empty_base(),
         targets_base: empty_base(),
+        roots: no_roots(),
         connect_ms: 0,
         io_ms: 0,
         requested: ChunkSeq::new[u8](),
@@ -278,8 +295,8 @@ pub fn source_script(sink script: Script) -> Source {
 }
 
 pub fn source_network(
-    sink metadata_base: BaseUrl,
-    sink targets_base: BaseUrl,
+    sink metadata_base: Url,
+    sink targets_base: Url,
     connect_ms: u64,
     io_ms: u64,
 ) -> Source {
@@ -291,9 +308,39 @@ pub fn source_network(
         script: new_script(),
         metadata_base,
         targets_base,
+        roots: no_roots(),
         connect_ms,
         io_ms,
         requested: ChunkSeq::new[u8](),
+    }
+}
+
+// Verify `https` servers against `roots` in place of the system's.
+pub fn source_trust(inout source.{roots}: Source, sink roots: Roots) {
+    source.roots = roots;
+}
+
+// One GET from a repository: the body, or nothing for a 404.
+fn download(
+    in url: Url,
+    in roots: Roots,
+    limits: FetchLimits,
+) -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    match fetch_url(in url, in roots, in AGENT, in "".as_bytes(), limits) {
+        Result::Ok(response) => {
+            let Response { status, body, etag } = response;
+            if status == OK_STATUS {
+                return Result::Ok(Option::Some(body));
+            }
+            if status == NOT_FOUND_STATUS {
+                return Result::Ok(Option::None);
+            }
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in "unexpected HTTP status ".as_bytes());
+            push_u64_dec(inout text, status);
+            Result::Err(TufError { message: text })
+        },
+        Result::Err(error) => Result::Err(error_bytes(in error.message.as_slice())),
     }
 }
 
@@ -332,7 +379,7 @@ fn clock_text(in at: Instant) -> Result[String, TufError] {
     if text.is_empty() {
         return fail(in "system clock outside supported timestamp range");
     }
-    match text_of(in text.as_slice()) {
+    match String::from_utf8(in text.as_slice()) {
         Option::Some(string) => Result::Ok(string),
         Option::None => fail(in "system clock outside supported timestamp range"),
     }
@@ -341,7 +388,7 @@ fn clock_text(in at: Instant) -> Result[String, TufError] {
 // ----------------------------------------------------------------- text
 
 fn string_of(in bytes: Slice[u8]) -> Result[String, TufError] {
-    match text_of(in bytes) {
+    match String::from_utf8(in bytes) {
         Option::Some(text) => Result::Ok(text),
         Option::None => fail(in "invalid UTF-8"),
     }
@@ -654,18 +701,21 @@ fn fetch(
         metadata_base.host,
         metadata_base.path,
         metadata_base.port,
+        metadata_base.secure,
         mode,
         requested,
+        roots,
         script,
         targets_base.host,
         targets_base.path,
         targets_base.port,
+        targets_base.secure,
         targets_dir
     }: Source,
     kind: u64,
     in name: Slice[u8],
     limit: u64,
-) -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+) -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
     if source.mode == SOURCE_SCRIPT {
         return script_answer(inout source.script, kind, in name, limit);
     }
@@ -675,14 +725,17 @@ fn fetch(
     if source.mode == SOURCE_NETWORK {
         let mut host = ChunkSeq::new[u8]();
         let mut port: u64 = 0;
+        let mut secure = false;
         let mut base_path = ChunkSeq::new[u8]();
         if kind == KIND_METADATA {
             host.extend(in source.metadata_base.host.as_slice());
             port = source.metadata_base.port;
+            secure = source.metadata_base.secure;
             base_path.extend(in source.metadata_base.path.as_slice());
         } else {
             host.extend(in source.targets_base.host.as_slice());
             port = source.targets_base.port;
+            secure = source.targets_base.secure;
             base_path.extend(in source.targets_base.path.as_slice());
         }
         let base_text = string_of(in base_path.as_slice())?;
@@ -690,14 +743,18 @@ fn fetch(
         if path.is_empty() {
             return fail(in "invalid repository URL");
         }
-        return http_get(
-            in host.as_slice(),
-            port,
-            in path.as_slice(),
-            limit,
-            source.connect_ms,
-            source.io_ms,
-        );
+        if secure && source.roots.pem.is_empty() {
+            source.roots = match system_roots() {
+                Result::Ok(found) => found,
+                Result::Err(error) => return Result::Err(error_bytes(in error.message.as_slice())),
+            };
+        }
+        let limits = FetchLimits {
+            max_bytes: limit,
+            connect_ms: source.connect_ms,
+            io_ms: source.io_ms,
+        };
+        return download(in Url { secure, host, port, path }, in source.roots, limits);
     }
     if kind == KIND_METADATA {
         return Result::Ok(tree_find(in source.metadata, in name));
@@ -796,9 +853,8 @@ fn preflight_local(
         let doc = span(in source.metadata.docs.as_slice(), doc_start, doc_end);
         start = end;
         doc_start = doc_end;
-        let stem = match json_stem(in name.as_slice()) {
-            Option::Some(stem) => stem,
-            Option::None => return fail(in "metadata contains a non-JSON file"),
+        let Option::Some(stem) = json_stem(in name.as_slice()) else {
+            return fail(in "metadata contains a non-JSON file");
         };
         let _ = bound_json(in doc.as_slice(), in limits, in "invalid metadata JSON")?;
         let verdict = tuf_local_edges(inout graph, in stem, in doc, limits.roles);
@@ -978,7 +1034,7 @@ fn run_update(
     inout source: Source,
     inout gate: Sink,
     inout progress: Progress,
-) -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+) -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let limits = request.limits;
     let _ = check_limits(in limits)?;
     let local = source.mode == SOURCE_LOCAL;
@@ -1385,13 +1441,13 @@ fn dead_store() -> Store {
 // Verify one target against `source`. The attempt carries the authenticated
 // progress to retain, also when the result is an error. Nothing is persisted.
 pub fn verify(in request: Request, inout source: Source) -> Attempt
-    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let mut gate = sink_none(sink dead_store(), request.limits);
     run_attempt(in request, inout source, inout gate)
 }
 
 fn run_attempt(in request: Request, inout source: Source, inout gate: Sink) -> Attempt
-    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let mut progress = empty_progress();
     if source.mode != SOURCE_LOCAL && request.has_previous {
         keep(inout progress, in request.previous.as_slice());
@@ -1411,7 +1467,7 @@ pub fn update(
     in request: Request,
     inout source: Source,
     sink store: Store,
-) -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+) -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let mut held = store;
     let loaded = store_load(in held, request.limits.checkpoint_bytes);
     let committed = match loaded {

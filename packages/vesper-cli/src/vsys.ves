@@ -2,7 +2,11 @@
 // that names `headers`, writes the module's C11 probe (@vesper/vsys::
 // module_probe) and has a C compiler parse it. `check` and `build` never run a
 // C compiler; this command is for CI.
+//
+// `vesper vsys digest`: prints the BLAKE3 digest of a file, as a
+// `vsys_artifact` row of Loom.lock records it for an archive.
 use @vesper-std/fs::{IoError, error_text, read_path, write_stderr, write_stdout};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
 use @vesper-std/process::{
     arg_bytes,
     close_input,
@@ -24,6 +28,9 @@ use self::build::host_triple;
 const EXIT_OK: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 const VERIFY_HEADERS: Str = "verify-headers";
+const DIGEST: Str = "digest";
+// `digest` and the file.
+const DIGEST_ARGUMENTS: u64 = 2;
 const TARGET_OPTION: Str = "--target";
 const COMPILER_OPTION: Str = "--cc";
 const COMPILER_ARGUMENT_OPTION: Str = "--cc-arg";
@@ -49,7 +56,7 @@ const ASCII_ZERO: u8 = 48;
 const MAX_PACKAGES: u64 = 4096;
 // How long the compiler has to take the probe on its standard input.
 const INPUT_MILLIS: u64 = 60000;
-const USAGE: Str = "Usage: vesper vsys verify-headers [PACKAGE] [options]\n\nCheck each `[vsys.<name>]` module of a package that names `headers` against those C headers. PACKAGE is a directory with a Loom.toml, or the `@scope/name` of the current package or one of its path dependencies (default: .).\n\nOptions:\n  --target <triple>  Target to check (default: host). Its headers come from the C compiler\n  --cc <path>        C compiler that takes clang's options (default: clang)\n  --cc-arg <arg>     Passed to the compiler, such as --sysroot=DIR (repeatable)\n  --print            Print each probe and compile nothing\n";
+const USAGE: Str = "Usage: vesper vsys verify-headers [PACKAGE] [options]\n       vesper vsys digest <file>\n\n`digest` prints the BLAKE3 digest of <file> that a `vsys_artifact` row of Loom.lock records.\n\n`verify-headers`: check each `[vsys.<name>]` module of a package that names `headers` against those C headers. PACKAGE is a directory with a Loom.toml, or the `@scope/name` of the current package or one of its path dependencies (default: .).\n\nOptions:\n  --target <triple>  Target to check (default: host). Its headers come from the C compiler\n  --cc <path>        C compiler that takes clang's options (default: clang)\n  --cc-arg <arg>     Passed to the compiler, such as --sysroot=DIR (repeatable)\n  --print            Print each probe and compile nothing\n";
 
 struct Options {
     package: ChunkSeq[u8],
@@ -473,6 +480,21 @@ fn value_after(in args: Slice[ChunkSeq[u8]], i: u64) -> Option[ChunkSeq[u8]] {
     }
 }
 
+// The `digest` line of the file at `path`.
+fn print_digest(in path: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = match read_file(in path) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => return report(in path, in message.as_slice()),
+    };
+    let mut digest = String::new();
+    digest_hex(blake3(in bytes.as_slice()), inout digest);
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in digest.as_bytes());
+    put(inout line, "\n");
+    write_stdout(in line.as_slice());
+    EXIT_OK
+}
+
 // `vesper vsys ...` over the arguments after `vsys`.
 pub fn run_vsys(in args: Slice[ChunkSeq[u8]]) -> u64
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
@@ -485,6 +507,17 @@ pub fn run_vsys(in args: Slice[ChunkSeq[u8]]) -> u64
                 }
             },
             Option::None => (),
+        }
+    }
+    if let Option::Some(subcommand) = args.try_get(0) {
+        if eq(in subcommand.as_slice(), in DIGEST) {
+            if args.len() == DIGEST_ARGUMENTS {
+                if let Option::Some(path) = args.try_get(1) {
+                    return print_digest(in path.as_slice());
+                }
+            }
+            write_stderr(in USAGE.as_bytes());
+            return EXIT_FAILED;
         }
     }
     let verifies = match args.try_get(0) {

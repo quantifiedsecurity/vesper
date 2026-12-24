@@ -520,17 +520,6 @@ fn vendored_c_is_the_crate_version() {
 
 /// The JIT does not load hash-sys's C objects; it says to build instead.
 #[test]
-// Declined until the engine lands (#2922); remove this mark then.
-// Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
-#[cfg_attr(
-    any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-    ),
-    should_panic(expected = "not yet in the Rust-free vesper (#2922)")
-)]
 fn sys_jit_points_to_vesper_build() {
     if host_target().is_none() {
         return;
@@ -551,8 +540,8 @@ fn sys_jit_points_to_vesper_build() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     assert!(
-        err.contains("objects of @vesper-std/hash-sys")
-            && err.contains("only `vesper build` links"),
+        err.contains("library Blake3 links 'vesper_std_blake3'")
+            && err.contains("link it into an executable with `vesper build`"),
         "{err}"
     );
 }

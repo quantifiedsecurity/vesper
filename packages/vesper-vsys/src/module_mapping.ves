@@ -7,18 +7,30 @@ use self::module_ir::{SysModuleIr, SysScalar, resource_at, sentinel_at};
 use self::module_library::{put, put_name, put_number, put_sentinel};
 use self::module_memory::{
     ADDRESS,
+    ADD_32,
+    ADD_64,
+    AND_32,
+    AND_64,
     LOAD_16,
     LOAD_32,
     LOAD_64,
     LOAD_8,
+    OR_32,
+    OR_64,
     STORE_16,
     STORE_32,
     STORE_64,
     STORE_8,
+    SUB_32,
+    SUB_64,
     SWAP_32,
     SWAP_64,
     UNVIEW,
     VIEW,
+    XCHG_32,
+    XCHG_64,
+    XOR_32,
+    XOR_64,
 };
 
 // What the name of a mapping's view ends in.
@@ -60,6 +72,18 @@ pub fn put_mapping_imports(inout text_out: ChunkSeq[u8]) {
         in SWAP_64,
         in "mem_cas_u64__(address: u64, expected: u64, value: u64)",
     );
+    put_import(inout text_out, in ADD_32, in "mem_add_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in SUB_32, in "mem_sub_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in AND_32, in "mem_and_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in OR_32, in "mem_or_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in XOR_32, in "mem_xor_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in XCHG_32, in "mem_xchg_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in ADD_64, in "mem_add_u64__(address: u64, value: u64)");
+    put_import(inout text_out, in SUB_64, in "mem_sub_u64__(address: u64, value: u64)");
+    put_import(inout text_out, in AND_64, in "mem_and_u64__(address: u64, value: u64)");
+    put_import(inout text_out, in OR_64, in "mem_or_u64__(address: u64, value: u64)");
+    put_import(inout text_out, in XOR_64, in "mem_xor_u64__(address: u64, value: u64)");
+    put_import(inout text_out, in XCHG_64, in "mem_xchg_u64__(address: u64, value: u64)");
     put_import(inout text_out, in ADDRESS, in "mem_address__(nocapture in data: CData[u8])");
     put_import(
         inout text_out,
@@ -346,6 +370,76 @@ fn put_swap(inout text_out: ChunkSeq[u8], in module: Slice[u8], in ty: Str, byte
     put(inout text_out, "\n    }\n");
 }
 
+// `atomic_<name>_<ty>`, the read-modify-write whose import is `mem_<op>_<ty>__`:
+// it answers the value the cell held.
+fn put_update(
+    inout text_out: ChunkSeq[u8],
+    in module: Slice[u8],
+    in name: Str,
+    in op: Str,
+    in ty: Str,
+    bytes: u64,
+) {
+    put(inout text_out, "\n    pub fn atomic_");
+    put(inout text_out, name);
+    put(inout text_out, "_");
+    put(inout text_out, ty);
+    put(inout text_out, "(in self, byte_offset: u64, value: ");
+    put(inout text_out, ty);
+    put(inout text_out, ", order: MemoryOrder) -> ");
+    put(inout text_out, ty);
+    put_effects(inout text_out, in module);
+    put_narrowing(inout text_out, in ty);
+    put_access(inout text_out, in module, in op, in ty, bytes);
+    put(inout text_out, ", ");
+    put_widened(inout text_out, in ty, in "value");
+    put(inout text_out, ")");
+    if !is_word(in ty) {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "\n    }\n");
+}
+
+// `atomic_swap` and the `atomic_fetch_*` of the cells of type `ty`.
+fn put_updates(inout text_out: ChunkSeq[u8], in module: Slice[u8], in ty: Str, bytes: u64) {
+    put_update(inout text_out, in module, in "swap", in "xchg", in ty, bytes);
+    put_update(inout text_out, in module, in "fetch_add", in "add", in ty, bytes);
+    put_update(inout text_out, in module, in "fetch_sub", in "sub", in ty, bytes);
+    put_update(inout text_out, in module, in "fetch_and", in "and", in ty, bytes);
+    put_update(inout text_out, in module, in "fetch_or", in "or", in ty, bytes);
+    put_update(inout text_out, in module, in "fetch_xor", in "xor", in ty, bytes);
+}
+
+// `from_raw`, which takes a region that no import of this module returned, and
+// `into_raw`, which gives one up without releasing it.
+fn put_raw(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in module: Slice[u8]) {
+    let name = resource_at(in ir, item).name;
+    put(
+        inout text_out,
+        "\n    // The `byte_len` bytes at `base`, or `None` for an invalid address or a length\n",
+    );
+    put(
+        inout text_out,
+        "    // that wraps the address space. The program is trusted that the bytes stay\n",
+    );
+    put(inout text_out, "    // mapped while the value is used.\n");
+    put(inout text_out, "    pub fn from_raw(base: u64, byte_len: u64) -> Option[");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, "] eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n        if byte_len > 0 -% base {\n");
+    put(inout text_out, "            Option::None\n        } else {\n            option__");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, "(base, byte_len)\n        }\n    }\n");
+    put(
+        inout text_out,
+        "\n    // The region's address and length in bytes. The memory stays mapped.\n",
+    );
+    put(inout text_out, "    pub fn into_raw(sink self) -> (u64, u64) {\n        let ");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, " { base, byte_len } = self;\n        (base, byte_len)\n    }\n");
+}
+
 // The struct of the mapping at `item`, the function that makes an `Option` of
 // one, and its accessors.
 pub fn put_mapping_declaration(
@@ -421,6 +515,9 @@ pub fn put_mapping_declaration(
     }
     put_swap(inout text_out, in module, in "u32", 4);
     put_swap(inout text_out, in module, in "u64", 8);
+    put_updates(inout text_out, in module, in "u32", 4);
+    put_updates(inout text_out, in module, in "u64", 8);
+    put_raw(inout text_out, in ir, item, in module);
     put(
         inout text_out,
         "\n    pub fn copy_to_slice(in self, byte_offset: u64, inout to: Slice[u8])",

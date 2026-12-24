@@ -27,6 +27,8 @@ use @vesper/ast::{
     FnNode,
     GenericNode,
     ItemNode,
+    SUBSET_BASE_INDEX,
+    SUBSET_REFINEMENT_TYPE_NAME,
     TraitNode,
     TraitRefNode,
     VariantNode,
@@ -94,6 +96,14 @@ const DRAW_BYTES: Str = "draw_bytes";
 
 // The `@vesper/ast` expression kind of a name.
 const EXPR_NAME: u8 = 2;
+const EXPR_STRUCT: u8 = 4;
+// Stands before the name of a type a derived `Arbitrary` constructs when the
+// name does not start upper-case, as a package module's renamed type does not:
+// the parser reads a constructor only from an upper-case name.
+// `lowered_injection` takes it off again.
+const CONSTRUCTOR_MARK: Str = "Vesper_Drawn__";
+const UPPER_FIRST: u8 = 65;
+const UPPER_LAST: u8 = 90;
 
 // The struct's `memo_state`: unvisited, not conforming (also while the struct
 // is on the path), conforming.
@@ -815,13 +825,19 @@ fn put_drawn_variant(inout text: String, in a: Ast, adt: AdtNode, vid: u32) {
         put_type(inout text, in a, field_at(in a, list_at(in a, variant.fields, i)).ty);
         text.push_str(in " = arbitrary_value(); ");
     }
-    put_name(inout text, in a, adt.name);
     if adt.is_enum {
+        put_name(inout text, in a, adt.name);
         text.push_str(in "::");
         put_name(inout text, in a, variant.name);
         if count == 0 {
             return;
         }
+    } else {
+        let name = name_text(in a, adt.name);
+        if !starts_upper(in name.as_str()) {
+            text.push_str(in CONSTRUCTOR_MARK);
+        }
+        text.push_str(in name.as_str());
     }
     let named = variant.named;
     text.push_str(in if named { " { " } else { "(" });
@@ -946,13 +962,24 @@ fn no_derivation() -> Derivation {
 
 // ---------------------------------------------------------------- types
 
-// Whether `t` is a named or tuple type all the way down: the only types
-// the derive rules (and their messages) are ported for.
+// `t` without its subset refinements. A refinement only narrows the values of
+// its base type, so the derive rules ask about the base.
+fn unrefined(in a: Ast, t: u32) -> u32 {
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED && name_is(in a, n.a, SUBSET_REFINEMENT_TYPE_NAME) {
+        return unrefined(in a, list_at(in a, n.b, SUBSET_BASE_INDEX));
+    }
+    t
+}
+
+// Whether `t` is a named or tuple type all the way down, under any
+// refinement: the only types the derive rules (and their messages) are ported
+// for.
 fn plain_type(in a: Ast, t: u32) -> bool {
     if t == none() {
         return false;
     }
-    let n = type_at(in a, t);
+    let n = type_at(in a, unrefined(in a, t));
     if n.kind == T_NAMED {
         for i in 0..list_len(in a, n.b) {
             if !plain_type(in a, list_at(in a, n.b, i)) {
@@ -986,8 +1013,8 @@ fn same_type_list(in a: Ast, x: u32, y: u32) -> bool {
 
 // Structural equality of two plain types.
 fn same_type(in a: Ast, x: u32, y: u32) -> bool {
-    let p = type_at(in a, x);
-    let q = type_at(in a, y);
+    let p = type_at(in a, unrefined(in a, x));
+    let q = type_at(in a, unrefined(in a, y));
     if p.kind != q.kind {
         return false;
     }
@@ -1011,7 +1038,7 @@ fn put_type_list(inout text: String, in a: Ast, list: u32) {
 
 // `Type`'s `Display`.
 pub fn put_type(inout text: String, in a: Ast, t: u32) {
-    let n = type_at(in a, t);
+    let n = type_at(in a, unrefined(in a, t));
     if n.kind == T_NAMED {
         let name = name_text(in a, n.a);
         text.push_str(in name.as_str());
@@ -1029,7 +1056,7 @@ pub fn put_type(inout text: String, in a: Ast, t: u32) {
 
 // `mentions_name`: whether `t` names `name`.
 fn mentions_name(in a: Ast, t: u32, name: u32) -> bool {
-    let n = type_at(in a, t);
+    let n = type_at(in a, unrefined(in a, t));
     if n.kind == T_NAMED {
         if n.a == name {
             return true;
@@ -1166,7 +1193,7 @@ fn user_impl(in a: Ast, in rules: Rules, which: u64, ty: u32) -> bool {
 // `copy_type`: whether `ty` is certainly copy (the tuple conformances bound
 // their elements by `mod copy`), within the generics `generics`.
 fn copy_type(in a: Ast, in rules: Rules, ty: u32, generics: u32) -> bool {
-    let n = type_at(in a, ty);
+    let n = type_at(in a, unrefined(in a, ty));
     if n.kind == T_NAMED {
         if list_len(in a, n.b) == 0 {
             match generic_named(in a, generics, n.a) {
@@ -1236,6 +1263,7 @@ fn type_conforms(
     generics: u32,
     inout memo: ChunkSeq[u8],
 ) -> bool {
+    let ty = unrefined(in a, ty);
     let n = type_at(in a, ty);
     if n.kind == T_TUPLE {
         let count = list_len(in a, n.a);
@@ -1381,19 +1409,13 @@ fn derivable(in a: Ast) -> Derivation {
                     result.unsupported = true;
                 }
                 rules.structs.push(it.node);
-                let fields = struct_fields(in a, adt);
-                for j in 0..list_len(in a, fields) {
-                    if !plain_type(in a, field_at(in a, list_at(in a, fields, j)).ty) {
-                        result.unsupported = true;
-                    }
-                }
             }
         } else if it.kind == I_CONFORMANCE {
             let c = conf_at(in a, it.node);
             if c.model != none() {
                 continue;
             }
-            if !plain_type(in a, c.self_ty) {
+            if !plain_type(in a, c.self_ty) || unrefined(in a, c.self_ty) != c.self_ty {
                 result.unsupported = true;
             }
             let r = trait_ref_at(in a, c.trait_ref);
@@ -1464,15 +1486,14 @@ fn derivable(in a: Ast) -> Derivation {
         memo.resize(rules.structs.len(), MEMO_NEW);
         let mut bad = list_len(in a, fields);
         for j in 0..list_len(in a, fields) {
+            let ty = field_at(in a, list_at(in a, fields, j)).ty;
+            // The rules are ported for plain types alone. Only the fields of a
+            // struct that asks are read, so no other struct's matter.
+            if !plain_type(in a, ty) {
+                result.unsupported = true;
+            }
             if bad == list_len(in a, fields)
-                && !type_conforms(
-                    in a,
-                    in rules,
-                    which,
-                    field_at(in a, list_at(in a, fields, j)).ty,
-                    adt.generics,
-                    inout memo,
-                )
+                && !type_conforms(in a, in rules, which, ty, adt.generics, inout memo)
             {
                 bad = j;
             }
@@ -1729,7 +1750,12 @@ pub fn builtins_of(in source: Str) -> Builtins {
         return Builtins::NotInjected;
     }
     let derivation = if builtin {
-        derivable(in a)
+        // The derive rules read the field types, so an alias among them is
+        // followed.
+        match expanded_for_prelude(in source, in a) {
+            Option::Some(expanded) => derivable(in expanded),
+            Option::None => derivable(in a),
+        }
     } else {
         no_derivation()
     };
@@ -1951,6 +1977,45 @@ fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
 
 // ---------------------------------------------------------------- lowering
 
+fn starts_upper(in name: Str) -> bool {
+    match name.as_bytes().try_get(0) {
+        Option::Some(b) => b >= UPPER_FIRST && b <= UPPER_LAST,
+        Option::None => false,
+    }
+}
+
+// Takes `CONSTRUCTOR_MARK` off the struct literals of the lowered injection.
+fn unmark_constructors(inout a: Ast) {
+    for i in 0..a.exprs.len() {
+        let id = idx_from_raw[ExprNode](wrapping_u32(i));
+        if let Option::Some(e) = a.exprs.get(id) {
+            if e.kind != EXPR_STRUCT {
+                continue;
+            }
+            let marked = name_text(in a, e.a);
+            if !starts_with_text(in marked.as_bytes(), in CONSTRUCTOR_MARK) {
+                continue;
+            }
+            let text = marked.as_str();
+            let mut name = String::new();
+            let from = CONSTRUCTOR_MARK.len();
+            let to = text.len();
+            name.push_str(in text[from..to]);
+            let renamed = ExprNode {
+                kind: e.kind,
+                start: e.start,
+                end: e.end,
+                a: a.names.intern(in name.as_str()).id(),
+                b: e.b,
+                c: e.c,
+                d: e.d,
+                e: e.e,
+            };
+            let _ = a.exprs.set(id, renamed);
+        }
+    }
+}
+
 // `builtin_from` of an injection with no `Ordering` item (never, once the
 // fixed prelude is appended).
 const NO_ITEM: u64 = 18446744073709551615;
@@ -1965,6 +2030,9 @@ pub fn lowered_injection(
     property: bool,
 ) -> (Ast, u64) {
     let mut a = lowered;
+    if property {
+        unmark_constructors(inout a);
+    }
     let mut items = ChunkSeq::new[u32]();
     let mut builtin_from = NO_ITEM;
     for i in 0..a.m_items.len() {

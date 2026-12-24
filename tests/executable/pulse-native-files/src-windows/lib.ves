@@ -1,5 +1,8 @@
 //! The files a driver reads on Windows, each named by its handle.
 
+use @vesper/ffi::{OsError, c_str};
+use self::sys::kernel_files::{close_handle, create_file_a, create_pipe, delete_file_a, write_file};
+
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const SHARE_READ_WRITE_DELETE: u32 = 7;
@@ -18,15 +21,10 @@ pub struct PipeEnds {
 
 fn open_path(in path: Str, access: u32, disposition: u32, flags: u32) -> u64
     eff [Ffi[KernelFiles]] {
-    match KernelFiles::CreateFileA(
-        in path.as_bytes(),
-        access,
-        SHARE_READ_WRITE_DELETE,
-        0,
-        disposition,
-        flags,
-        0,
-    ) {
+    let Option::Some(name) = c_str(in path.as_bytes()) else {
+        return 0;
+    };
+    match create_file_a(in name, access, SHARE_READ_WRITE_DELETE, 0, disposition, flags, 0) {
         Result::Ok(handle) => handle,
         Result::Err(_) => 0,
     }
@@ -34,7 +32,7 @@ fn open_path(in path: Str, access: u32, disposition: u32, flags: u32) -> u64
 
 fn write_all(handle: u64, in data: Slice[u8]) eff [Ffi[KernelFiles]] {
     let mut written = 0u64;
-    let _ = KernelFiles::WriteFile(handle, in data, inout written, 0);
+    let _ = write_file(handle, in data, inout written, 0);
 }
 
 /// A regular file holding `data`, open for overlapped reading and already
@@ -42,9 +40,11 @@ fn write_all(handle: u64, in data: Slice[u8]) eff [Ffi[KernelFiles]] {
 pub fn data_file(in data: Slice[u8]) -> u64 eff [Ffi[KernelFiles]] {
     let made = open_path(in DATA_PATH, GENERIC_WRITE, CREATE_ALWAYS, ATTRIBUTE_NORMAL);
     write_all(made, in data);
-    let _ = KernelFiles::CloseHandle(made);
+    let _ = close_handle(made);
     let file = open_path(in DATA_PATH, GENERIC_READ, OPEN_EXISTING, FLAG_OVERLAPPED);
-    let _ = KernelFiles::DeleteFileA(in DATA_PATH.as_bytes());
+    if let Option::Some(name) = c_str(in DATA_PATH.as_bytes()) {
+        let _ = delete_file_a(in name);
+    }
     file
 }
 
@@ -56,7 +56,7 @@ pub fn null_file() -> u64 eff [Ffi[KernelFiles]] {
 pub fn pipe_holding(in data: Slice[u8]) -> PipeEnds eff [Ffi[KernelFiles]] {
     let mut read = 0u64;
     let mut write = 0u64;
-    let (made, _error) = KernelFiles::CreatePipe(inout read, inout write, 0, 0);
+    let (made, _error) = bool_outcome(create_pipe(inout read, inout write, 0, 0));
     if made == 0 {
         return PipeEnds { read: 0, write: 0 };
     }
@@ -65,5 +65,14 @@ pub fn pipe_holding(in data: Slice[u8]) -> PipeEnds eff [Ffi[KernelFiles]] {
 }
 
 pub fn close_file(file: u64) eff [Ffi[KernelFiles]] {
-    let _ = KernelFiles::CloseHandle(file);
+    let _ = close_handle(file);
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
 }

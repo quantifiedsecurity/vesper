@@ -1,5 +1,5 @@
 // Source-contract terms over the certified word builders. A term is a Boolean
-// or a fixed-width integer (at most 64 bits) whose wires live in one shared
+// or a fixed-width integer (at most 128 bits) whose wires live in one shared
 // AIG, together with a literal that says when its checked arithmetic is
 // defined. `prove` asks the certified solver whether the assumptions force a
 // goal, so a PROVED answer rests on a replayed refutation. This is the term
@@ -22,7 +22,10 @@ use self::word_proof::{
 pub const KIND_BOOL: u64 = 0;
 pub const KIND_UNSIGNED: u64 = 1;
 pub const KIND_SIGNED: u64 = 2;
-pub const MAX_TERM_WIDTH: u64 = 64;
+pub const MAX_TERM_WIDTH: u64 = 128;
+// The widest word one certified circuit takes. A wider term is built from a
+// low limb of this width and the high limb above it.
+const LIMB_BITS: u64 = 64;
 // Fresh variables are drawn from a fixed input budget, because a builder
 // fixes its input count when it is created.
 pub const DEFAULT_INPUT_BITS: u64 = 512;
@@ -146,14 +149,21 @@ pub fn from_literal(in ctx: Context, wire: u64, defined: u64) -> Term {
     make(KIND_BOOL, sink bits, defined)
 }
 
-// `value` holds the low bits of the two's-complement pattern.
+// `value` holds the low bits of the two's-complement pattern. The bits past
+// the first limb are zero.
 pub fn constant(in ctx: Context, kind: u64, width: u64, value: u64) -> Option[Term] {
+    wide_constant(in ctx, kind, width, value, 0)
+}
+
+// The constant whose two's-complement pattern is `high` above `low`.
+pub fn wide_constant(in ctx: Context, kind: u64, width: u64, low: u64, high: u64) -> Option[Term] {
     if width == 0 || width > MAX_TERM_WIDTH || kind == KIND_BOOL {
         return Option::None;
     }
     let mut bits = ChunkSeq::new[u64]();
     for i in 0..width {
-        bits.push(lit(in ctx, (wrapping_shr_u64(value, wrapping_u32(i)) & 1) == 1));
+        let limb = if i < LIMB_BITS { low } else { high };
+        bits.push(lit(in ctx, (wrapping_shr_u64(limb, wrapping_u32(i % LIMB_BITS)) & 1) == 1));
     }
     Option::Some(make(kind, sink bits, truth(in ctx)))
 }
@@ -208,9 +218,136 @@ fn extend(in ctx: Context, in a: Term, width: u64) -> ChunkSeq[u64] {
     bits
 }
 
+// The `count` wires of `bits` from `start`.
+fn limb(in bits: Slice[u64], start: u64, count: u64) -> ChunkSeq[u64] {
+    let mut wires = ChunkSeq::new[u64]();
+    for i in 0..count {
+        wires.push(bits.try_get(start +% i).unwrap_or(0));
+    }
+    wires
+}
+
+fn low_limb(in bits: Slice[u64]) -> ChunkSeq[u64] {
+    limb(in bits, 0, LIMB_BITS)
+}
+
+fn high_limb(in bits: Slice[u64]) -> ChunkSeq[u64] {
+    limb(in bits, LIMB_BITS, bits.len() -% LIMB_BITS)
+}
+
+fn joined(in low: ChunkSeq[u64], in high: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut wires = result_copy(in low);
+    wires.extend(in high.as_slice());
+    wires
+}
+
+pub fn words_equal(inout g: Builder, in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> Option[u64] {
+    if a.len() <= LIMB_BITS {
+        return predicate(inout g, in a, in b, false);
+    }
+    let low_a = low_limb(in a.as_slice());
+    let low_b = low_limb(in b.as_slice());
+    let high_a = high_limb(in a.as_slice());
+    let high_b = high_limb(in b.as_slice());
+    let low = predicate(inout g, in low_a, in low_b, false)?;
+    let high = predicate(inout g, in high_a, in high_b, false)?;
+    conjunction(inout g, low, high)
+}
+
+// `a < b`. The high limbs decide, with the sign; equal high limbs leave it to
+// the low limbs, which carry no sign.
+fn words_less(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    signed: bool,
+) -> Option[u64] {
+    if a.len() <= LIMB_BITS {
+        return word_predicate(inout g, in a, in b, true, signed);
+    }
+    let low_a = low_limb(in a.as_slice());
+    let low_b = low_limb(in b.as_slice());
+    let high_a = high_limb(in a.as_slice());
+    let high_b = high_limb(in b.as_slice());
+    let below = word_predicate(inout g, in high_a, in high_b, true, signed)?;
+    let level = predicate(inout g, in high_a, in high_b, false)?;
+    let under = word_predicate(inout g, in low_a, in low_b, true, false)?;
+    let tied = conjunction(inout g, level, under)?;
+    Option::Some(opposite(conjunction(inout g, opposite(below), opposite(tied))?))
+}
+
+fn words_select(
+    inout g: Builder,
+    guard: u64,
+    in yes: ChunkSeq[u64],
+    in no: ChunkSeq[u64],
+) -> Option[ChunkSeq[u64]] {
+    if yes.len() <= LIMB_BITS {
+        return select_word(inout g, guard, in yes, in no);
+    }
+    let low_yes = low_limb(in yes.as_slice());
+    let low_no = low_limb(in no.as_slice());
+    let high_yes = high_limb(in yes.as_slice());
+    let high_no = high_limb(in no.as_slice());
+    let low = select_word(inout g, guard, in low_yes, in low_no)?;
+    let high = select_word(inout g, guard, in high_yes, in high_no)?;
+    Option::Some(joined(in low, in high))
+}
+
+// `op` over words of any term width. Past one limb, addition and subtraction
+// pass the low limb's carry or borrow into the high limb, bitwise operators
+// act on each limb, and there is no circuit for the others.
+fn words_combine(
+    inout g: Builder,
+    falsity: u64,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    op: Operator,
+) -> Option[ChunkSeq[u64]] {
+    if a.len() <= LIMB_BITS {
+        return combine(inout g, in a, in b, op);
+    }
+    let low_a = low_limb(in a.as_slice());
+    let low_b = low_limb(in b.as_slice());
+    let high_a = high_limb(in a.as_slice());
+    let high_b = high_limb(in b.as_slice());
+    let adds = op == Operator::WordAdd;
+    let carries = adds || op == Operator::WordSub;
+    let bitwise = op == Operator::WordAnd || op == Operator::WordOr || op == Operator::WordXor;
+    if !carries && !bitwise {
+        return Option::None;
+    }
+    let low = combine(inout g, in low_a, in low_b, op)?;
+    let high = combine(inout g, in high_a, in high_b, op)?;
+    if bitwise {
+        return Option::Some(joined(in low, in high));
+    }
+    // The carry or borrow out of the low limb follows from its top bits alone,
+    // which unit propagation settles for bounded words without a comparator.
+    let last = LIMB_BITS -% 1;
+    let x = low_a.try_get(last)?;
+    let y = low_b.try_get(last)?;
+    let result = low.try_get(last)?;
+    // The sum of x, y and a carry is `result`, and so is the difference of x, y
+    // and a borrow. Two generating bits carry out alone, one passes it on.
+    let first = if adds { x } else { opposite(x) };
+    let passed = if adds { opposite(result) } else { result };
+    let both_set = conjunction(inout g, first, y)?;
+    let neither = conjunction(inout g, opposite(first), opposite(y))?;
+    let through = conjunction(inout g, opposite(neither), passed)?;
+    let carry = opposite(conjunction(inout g, opposite(both_set), opposite(through))?);
+    let mut step = ChunkSeq::new[u64]();
+    step.resize(high.len(), falsity);
+    if !step.try_set(0, carry) {
+        return Option::None;
+    }
+    let carried = combine(inout g, in high, in step, op)?;
+    Option::Some(joined(in low, in carried))
+}
+
 fn is_zero(inout ctx: Context, in bits: ChunkSeq[u64]) -> Option[u64] {
     let zero = zeros(in ctx, bits.len());
-    predicate(inout ctx.g, in bits, in zero, false)
+    words_equal(inout ctx.g, in bits, in zero)
 }
 
 pub fn logical_not(in a: Term) -> Option[Term] {
@@ -237,20 +374,20 @@ pub fn negate(inout ctx: Context, in a: Term) -> Option[Term] {
 }
 
 fn word_op(
-    inout ctx.{g}: Context,
+    inout ctx.{g, falsity}: Context,
     in a: Term,
     in b: Term,
     op: Operator,
     defined: u64,
 ) -> Option[Term] {
-    let bits = combine(inout ctx.g, in a.bits, in b.bits, op)?;
+    let bits = words_combine(inout ctx.g, ctx.falsity, in a.bits, in b.bits, op)?;
     Option::Some(make(a.kind, sink bits, defined))
 }
 
 fn magnitude(inout ctx: Context, in a: Term) -> Option[ChunkSeq[u64]] {
     let zero = zeros(in ctx, a.bits.len());
-    let negated = combine(inout ctx.g, in zero, in a.bits, Operator::WordSub)?;
-    select_word(inout ctx.g, top(in a), in negated, in a.bits)
+    let negated = words_combine(inout ctx.g, ctx.falsity, in zero, in a.bits, Operator::WordSub)?;
+    words_select(inout ctx.g, top(in a), in negated, in a.bits)
 }
 
 fn signed_negate(inout ctx: Context, in bits: ChunkSeq[u64]) -> Option[ChunkSeq[u64]] {
@@ -279,6 +416,9 @@ fn signed_division(
 }
 
 fn division(inout ctx: Context, in a: Term, in b: Term, remainder: bool) -> Option[Term] {
+    if a.bits.len() > LIMB_BITS {
+        return Option::None;
+    }
     let nonzero = opposite(is_zero(inout ctx, in b.bits)?);
     let mut defined = both(inout ctx, a.defined, b.defined)?;
     defined = both(inout ctx, defined, nonzero)?;
@@ -307,8 +447,8 @@ fn division(inout ctx: Context, in a: Term, in b: Term, remainder: bool) -> Opti
     Option::Some(make(a.kind, sink bits, defined))
 }
 
-// The literal that holds when `a op b` does not overflow. The words are at
-// most 64 bits wide, so the usual wider-sum trick is only used for products.
+// The literal that holds when `a op b` does not overflow. A sum may be as wide
+// as a term gets, so the usual wider-sum trick is only used for products.
 fn no_overflow(
     inout ctx: Context,
     op: Op,
@@ -322,9 +462,9 @@ fn no_overflow(
     }
     if !signed {
         let wrapped = if op == Op::TermAdd {
-            word_predicate(inout ctx.g, in result, in a.bits, true, false)?
+            words_less(inout ctx.g, in result, in a.bits, false)?
         } else {
-            word_predicate(inout ctx.g, in a.bits, in b.bits, true, false)?
+            words_less(inout ctx.g, in a.bits, in b.bits, false)?
         };
         return Option::Some(opposite(wrapped));
     }
@@ -343,6 +483,9 @@ fn no_overflow(
 
 // Only decode wires that are the builder's own Boolean constants.
 fn known_factor(in ctx: Context, in value: Term) -> Option[u64] {
+    if value.bits.len() > LIMB_BITS {
+        return Option::None;
+    }
     let mut n = 0u64;
     for i in 0..value.bits.len() {
         let wire = value.bits.try_get(i)?;
@@ -363,7 +506,7 @@ fn fits_factor(inout ctx: Context, in x: Term, factor: u64) -> Option[u64] {
         return Option::Some(truth(in ctx));
     }
     let width = x.bits.len();
-    let maximum = wrapping_shr_u64(~0u64, wrapping_u32(MAX_TERM_WIDTH -% width));
+    let maximum = wrapping_shr_u64(~0u64, wrapping_u32(LIMB_BITS -% width));
     let bound = constant(in ctx, KIND_UNSIGNED, width, maximum / factor)?;
     let exceeds = word_predicate(inout ctx.g, in bound.bits, in x.bits, true, false)?;
     Option::Some(opposite(exceeds))
@@ -376,7 +519,7 @@ fn no_product_overflow(
     in result: ChunkSeq[u64],
 ) -> Option[u64] {
     let width = a.bits.len();
-    if a.kind == KIND_UNSIGNED && width <= MAX_TERM_WIDTH {
+    if a.kind == KIND_UNSIGNED && width <= LIMB_BITS {
         if let Option::Some(right) = known_factor(in ctx, in b) {
             return fits_factor(inout ctx, in a, right);
         }
@@ -447,18 +590,14 @@ pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term
     let signed = a.kind == KIND_SIGNED;
     let defined = both(inout ctx, a.defined, b.defined)?;
     let compared = match op {
-        Op::TermEq => Option::Some(predicate(inout ctx.g, in a.bits, in b.bits, false)?),
-        Op::TermNe => Option::Some(opposite(predicate(inout ctx.g, in a.bits, in b.bits, false)?)),
-        Op::TermLt =>
-            Option::Some(word_predicate(inout ctx.g, in a.bits, in b.bits, true, signed)?),
-        Op::TermGt =>
-            Option::Some(word_predicate(inout ctx.g, in b.bits, in a.bits, true, signed)?),
-        Op::TermLe => Option::Some(opposite(
-            word_predicate(inout ctx.g, in b.bits, in a.bits, true, signed)?
-        )),
-        Op::TermGe => Option::Some(opposite(
-            word_predicate(inout ctx.g, in a.bits, in b.bits, true, signed)?
-        )),
+        Op::TermEq => Option::Some(words_equal(inout ctx.g, in a.bits, in b.bits)?),
+        Op::TermNe => Option::Some(opposite(words_equal(inout ctx.g, in a.bits, in b.bits)?)),
+        Op::TermLt => Option::Some(words_less(inout ctx.g, in a.bits, in b.bits, signed)?),
+        Op::TermGt => Option::Some(words_less(inout ctx.g, in b.bits, in a.bits, signed)?),
+        Op::TermLe =>
+            Option::Some(opposite(words_less(inout ctx.g, in b.bits, in a.bits, signed)?)),
+        Op::TermGe =>
+            Option::Some(opposite(words_less(inout ctx.g, in a.bits, in b.bits, signed)?)),
         _ => Option::None,
     };
     if let Option::Some(wire) = compared {
@@ -481,7 +620,7 @@ pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term
         Op::TermMul => Operator::WordMultiply,
         _ => return Option::None,
     };
-    let bits = combine(inout ctx.g, in a.bits, in b.bits, operator)?;
+    let bits = words_combine(inout ctx.g, ctx.falsity, in a.bits, in b.bits, operator)?;
     let fits = no_overflow(inout ctx, op, in a, in b, in bits)?;
     Option::Some(make(a.kind, sink bits, both(inout ctx, defined, fits)?))
 }
@@ -491,7 +630,7 @@ pub fn ite(inout ctx.{g}: Context, guard: u64, in yes: Term, in no: Term) -> Opt
     if yes.kind != no.kind || yes.bits.len() != no.bits.len() {
         return Option::None;
     }
-    let bits = select_word(inout ctx.g, guard, in yes.bits, in no.bits)?;
+    let bits = words_select(inout ctx.g, guard, in yes.bits, in no.bits)?;
     let from_yes = both(inout ctx, guard, yes.defined)?;
     let from_no = both(inout ctx, opposite(guard), no.defined)?;
     let chosen = either(inout ctx, from_yes, from_no)?;
@@ -599,6 +738,8 @@ pub fn prove_within(
 }
 
 test {
+    use self::refine::DEFAULT_PROOF_BUDGET;
+
     const WIDTH: u64 = 8;
 
     fn start() -> Option[Context] {
@@ -833,5 +974,138 @@ test {
             return false;
         };
         prove(inout ctx, in guarded) == PROVED && prove(inout ctx, in unguarded) == REFUTED
+    }
+
+    const WIDE: u64 = 128;
+    const ALL_ONES: u64 = 18446744073709551615;
+
+    fn wide(in ctx: Context, kind: u64, low: u64, high: u64) -> Term {
+        match wide_constant(in ctx, kind, WIDE, low, high) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    // Whether `op(a, b)` is exactly the constant `want`.
+    fn gives(inout ctx: Context, op: Op, in a: Term, in b: Term, in want: Term) -> bool {
+        let Option::Some(got) = binary(inout ctx, op, in a, in b) else {
+            return false;
+        };
+        let Option::Some(same) = binary(inout ctx, Op::TermEq, in got, in want) else {
+            return false;
+        };
+        prove(inout ctx, in same) == PROVED
+    }
+
+    fn holds_of(inout ctx: Context, op: Op, in a: Term, in b: Term, want: u64) -> bool {
+        let Option::Some(claim) = binary(inout ctx, op, in a, in b) else {
+            return false;
+        };
+        prove(inout ctx, in claim) == want
+    }
+
+    fn test_wide_words_carry_and_borrow_between_limbs() -> bool {
+        let Option::Some(mut ctx) = start() else {
+            return false;
+        };
+        let low = wide(in ctx, KIND_UNSIGNED, ALL_ONES, 0);
+        let one = wide(in ctx, KIND_UNSIGNED, 1, 0);
+        let above = wide(in ctx, KIND_UNSIGNED, 0, 1);
+        gives(inout ctx, Op::TermAdd, in low, in one, in above)
+            && gives(inout ctx, Op::TermSub, in above, in one, in low)
+            && gives(
+                inout ctx,
+                Op::TermBitXor,
+                in low,
+                in above,
+                in wide(in ctx, KIND_UNSIGNED, ALL_ONES, 1),
+            )
+            && holds_of(inout ctx, Op::TermLt, in low, in above, PROVED)
+            && holds_of(inout ctx, Op::TermLt, in above, in low, REFUTED)
+    }
+
+    fn test_wide_signed_words_order_by_their_sign() -> bool {
+        let Option::Some(mut ctx) = start() else {
+            return false;
+        };
+        let minus_one = wide(in ctx, KIND_SIGNED, ALL_ONES, ALL_ONES);
+        let zero = wide(in ctx, KIND_SIGNED, 0, 0);
+        let one = wide(in ctx, KIND_SIGNED, 1, 0);
+        holds_of(inout ctx, Op::TermLt, in minus_one, in zero, PROVED)
+            && holds_of(inout ctx, Op::TermGt, in minus_one, in one, REFUTED)
+            && gives(inout ctx, Op::TermAdd, in minus_one, in one, in zero)
+    }
+
+    fn test_wide_bounded_words_are_proved() -> bool {
+        let Option::Some(mut ctx) = start() else {
+            return false;
+        };
+        let Option::Some(x) = fresh(inout ctx, KIND_UNSIGNED, WIDE) else {
+            return false;
+        };
+        let Option::Some(y) = fresh(inout ctx, KIND_UNSIGNED, WIDE) else {
+            return false;
+        };
+        let bound = wide(in ctx, KIND_UNSIGNED, 1000, 0);
+        let Option::Some(x_small) = binary(inout ctx, Op::TermLe, in x, in bound) else {
+            return false;
+        };
+        let Option::Some(y_below) = binary(inout ctx, Op::TermLe, in y, in x) else {
+            return false;
+        };
+        if !assume(inout ctx, in x_small) || !assume(inout ctx, in y_below) {
+            return false;
+        }
+        let Option::Some(sum) = binary(inout ctx, Op::TermWrapAdd, in x, in y) else {
+            return false;
+        };
+        let Option::Some(gap) = binary(inout ctx, Op::TermWrapSub, in x, in y) else {
+            return false;
+        };
+        let twice = wide(in ctx, KIND_UNSIGNED, 2000, 0);
+        searched(inout ctx, Op::TermLe, in sum, in twice)
+            && searched(inout ctx, Op::TermLe, in gap, in bound)
+    }
+
+    // Whether `op(a, b)` is proved under the source verifier's search budget.
+    fn searched(inout ctx: Context, op: Op, in a: Term, in b: Term) -> bool {
+        let Option::Some(claim) = binary(inout ctx, op, in a, in b) else {
+            return false;
+        };
+        prove_within(inout ctx, in claim, MAX_QUERY_GATES, DEFAULT_PROOF_BUDGET) == PROVED
+    }
+
+    fn test_wide_arithmetic_is_checked() -> bool {
+        let Option::Some(mut ctx) = start() else {
+            return false;
+        };
+        let Option::Some(x) = fresh(inout ctx, KIND_UNSIGNED, WIDE) else {
+            return false;
+        };
+        let one = wide(in ctx, KIND_UNSIGNED, 1, 0);
+        let Option::Some(next) = binary(inout ctx, Op::TermAdd, in x, in one) else {
+            return false;
+        };
+        // The largest value has no successor.
+        if !holds_of(inout ctx, Op::TermGt, in next, in x, REFUTED) {
+            return false;
+        }
+        let hundred = wide(in ctx, KIND_UNSIGNED, 100, 0);
+        let Option::Some(small) = binary(inout ctx, Op::TermLt, in x, in hundred) else {
+            return false;
+        };
+        // Wide products and quotients have no circuit.
+        let no_product = match binary(inout ctx, Op::TermMul, in x, in one) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        let no_quotient = match binary(inout ctx, Op::TermDiv, in x, in one) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        no_product
+            && no_quotient
+            && assume(inout ctx, in small)
+            && holds_of(inout ctx, Op::TermGt, in next, in x, PROVED)
     }
 }

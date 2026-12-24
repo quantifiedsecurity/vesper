@@ -1,0 +1,182 @@
+// The entity-tag cache: one file per URL, holding the last 200 response that
+// carried a tag. An entry is only served when the server answers 304 to its
+// tag, and only when its bytes still match the digest written with them. The
+// cache is no authority: a caller verifies what it fetches as before.
+//
+// An entry is four lines, then the body: the format, the URL, the tag and the
+// SHA-256 of the body in hex.
+use self::ascii::{BYTE_COLON, BYTE_LF, BYTE_SLASH, find_byte, push_decimal, push_hex_byte};
+use @vesper-std/fs::sys::{
+    os_close,
+    os_create_dir,
+    os_create_private,
+    os_remove_file,
+    os_rename,
+    os_unique,
+    os_write,
+};
+use @vesper/crypto::{CryptoError, HashAlg, hash};
+use self::client::{Limits, Response, fetch};
+use self::errors::{FetchError, fetch_error};
+use self::http::{MAX_HEADER_BYTES, NOT_MODIFIED_STATUS, OK_STATUS, usable_etag};
+use self::trust::{Roots, read_bounded};
+use self::url::Url;
+
+const FORMAT: Str = "vesper-loom-fetch 1";
+const TEMPORARY: Str = ".tmp";
+
+struct Entry {
+    etag: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+}
+
+// The canonical text of a URL, which names its cache entry.
+pub fn url_text(in url: Url) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if url.secure {
+        text.extend(in "https://".as_bytes());
+    } else {
+        text.extend(in "http://".as_bytes());
+    }
+    text.extend(in url.host.as_slice());
+    text.push(BYTE_COLON);
+    push_decimal(inout text, url.port);
+    text.extend(in url.path.as_slice());
+    text
+}
+
+fn digest_hex(in data: Slice[u8]) -> Result[ChunkSeq[u8], FetchError] eff [Ffi[Crypto]] {
+    let digest: Result[ChunkSeq[u8], CryptoError] = handle Fail[CryptoError] in {
+        hash(HashAlg::Sha256, in data)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match digest {
+        Result::Ok(bytes) => {
+            let mut text = ChunkSeq::new[u8]();
+            for i in 0..bytes.len() {
+                push_hex_byte(inout text, bytes.try_get(i).unwrap_or(0));
+            }
+            Result::Ok(text)
+        },
+        Result::Err(_) => Result::Err(fetch_error(in "cryptographic operation failed")),
+    }
+}
+
+// The line of `data` at `at`, moving `at` past it. Empty when there is none.
+fn take_line(in data: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    let end = find_byte(in data, BYTE_LF, at);
+    if end < data.len() {
+        line.extend(in data[at..end]);
+        at = end +% 1;
+    } else {
+        at = data.len();
+    }
+    line
+}
+
+// The entry of `key` at `path`, if it is whole and its body within `max_bytes`.
+fn load(in path: Slice[u8], in key: Slice[u8], max_bytes: u64) -> Option[Entry]
+    eff [Ffi[StdFs], Ffi[Crypto]] {
+    // The lines above the body are no longer than a response header block.
+    let limit = max_bytes +% MAX_HEADER_BYTES +% key.len();
+    let data = read_bounded(in path, limit);
+    let mut at: u64 = 0;
+    let format = take_line(in data.as_slice(), inout at);
+    let url = take_line(in data.as_slice(), inout at);
+    let etag = take_line(in data.as_slice(), inout at);
+    let digest = take_line(in data.as_slice(), inout at);
+    if !format.as_slice().eq(in FORMAT.as_bytes())
+        || !url.as_slice().eq(in key)
+        || !usable_etag(in etag.as_slice())
+        || data.len() -% at > max_bytes
+    {
+        return Option::None;
+    }
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in data[at..data.len()]);
+    match digest_hex(in body.as_slice()) {
+        Result::Ok(actual) => {
+            if !actual.as_slice().eq(in digest.as_slice()) {
+                return Option::None;
+            }
+        },
+        Result::Err(_) => return Option::None,
+    }
+    Option::Some(Entry { etag, body })
+}
+
+// Write the entry beside its place and rename it over. A failure leaves the
+// cache as it was: the fetch has already succeeded.
+fn store(in path: Slice[u8], in key: Slice[u8], in response: Response)
+    eff [Ffi[StdFs], Ffi[Crypto]] {
+    let digest = match digest_hex(in response.body.as_slice()) {
+        Result::Ok(text) => text,
+        Result::Err(_) => return,
+    };
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in FORMAT.as_bytes());
+    data.push(BYTE_LF);
+    data.extend(in key);
+    data.push(BYTE_LF);
+    data.extend(in response.etag.as_slice());
+    data.push(BYTE_LF);
+    data.extend(in digest.as_slice());
+    data.push(BYTE_LF);
+    data.extend(in response.body.as_slice());
+    let mut staging = ChunkSeq::new[u8]();
+    staging.extend(in path);
+    staging.extend(in TEMPORARY.as_bytes());
+    push_decimal(inout staging, os_unique(0));
+    let mut err: u64 = 0;
+    let fd = os_create_private(in staging.as_slice(), inout err);
+    if fd < 0 {
+        return;
+    }
+    let written = os_write(fd, in data.as_slice(), inout err) == 0;
+    os_close(fd);
+    if !written || os_rename(in staging.as_slice(), in path, inout err) != 0 {
+        let _ = os_remove_file(in staging.as_slice(), inout err);
+    }
+}
+
+// `fetch` through the cache in `directory`, which is made if it is missing. A
+// 304 is answered as the 200 it stands for, from the cache.
+pub fn fetch_cached(
+    in url: Url,
+    in roots: Roots,
+    in agent: Str,
+    in directory: Slice[u8],
+    limits: Limits,
+) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let key = url_text(in url);
+    let name = digest_hex(in key.as_slice())?;
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory);
+    path.push(BYTE_SLASH);
+    path.extend(in name.as_slice());
+    let mut err: u64 = 0;
+    let _ = os_create_dir(in directory, true, inout err);
+    match load(in path.as_slice(), in key.as_slice(), limits.max_bytes) {
+        Option::Some(entry) => {
+            let response = fetch(in url, in roots, in agent, in entry.etag.as_slice(), limits)?;
+            if response.status == NOT_MODIFIED_STATUS {
+                let Entry { etag, body } = entry;
+                return Result::Ok(Response { status: OK_STATUS, body, etag });
+            }
+            if response.status == OK_STATUS && !response.etag.is_empty() {
+                store(in path.as_slice(), in key.as_slice(), in response);
+            }
+            Result::Ok(response)
+        },
+        Option::None => {
+            let response = fetch(in url, in roots, in agent, in "".as_bytes(), limits)?;
+            if response.status == OK_STATUS && !response.etag.is_empty() {
+                store(in path.as_slice(), in key.as_slice(), in response);
+            }
+            Result::Ok(response)
+        },
+    }
+}

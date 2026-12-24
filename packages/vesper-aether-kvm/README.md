@@ -1,7 +1,7 @@
 # Aether Linux KVM host
 
 `@vesper/aether-kvm` runs on Linux x86-64. It uses the `Ffi[KvmHost]`
-capability and the Linux ABI in `kvm-linux.vsys`. The procfs probes also
+capability and the Linux ABI in `sys/kvm_host.vsys`. The procfs probes also
 use `Ffi[StdFs]`. Import it from a sibling package with this Loom dependency.
 
 ```toml

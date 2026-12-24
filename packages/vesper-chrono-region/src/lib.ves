@@ -21,6 +21,55 @@
 // Every function that returns a `u64` status returns 0 or an operating system
 // error number.
 
+use @vesper/ffi::OsError;
+use self::sys::tracked_sys::{
+    MAP_FAILED,
+    CHECKS_FAULT_CODE,
+    EBUSY,
+    EEXIST,
+    EINVAL,
+    ENOMEM,
+    MAP_REGION,
+    MAP_REGISTRY,
+    MCONTEXT_POINTER_AT,
+    PC_AT,
+    PROT_READ,
+    PROT_WRITE,
+    REGISTRY_ADDRESS,
+    SA_FLAGS_AT,
+    SA_FLAGS_BYTES,
+    SA_NODEFER,
+    SA_ONSTACK,
+    SA_RESETHAND,
+    SA_SIGINFO,
+    SC_PAGESIZE,
+    SEGV_ACCERR,
+    SIGBUS,
+    SIGSEGV,
+    SI_ADDR_AT,
+    SI_CODE_AT,
+    calloc,
+    copy,
+    free,
+    load_bytes,
+    load_word,
+    malloc,
+    memset,
+    mmap,
+    mprotect,
+    munmap,
+    pthread_mutex_init,
+    pthread_mutex_lock,
+    pthread_mutex_unlock,
+    raise,
+    sched_yield,
+    sigaction_raw,
+    signal,
+    store_bytes,
+    store_word,
+    sysconf,
+};
+
 const OK: u64 = 0;
 // `region_new`'s status when `REGION_CAPACITY` regions are live: a value that
 // no operating system error number takes.
@@ -52,10 +101,9 @@ const INSTRUCTION_ABORT: u64 = 32;
 const DATA_ABORT: u64 = 36;
 
 const SIG_ERR: u64 = 18446744073709551615;
-const MAP_FAILED: u64 = 18446744073709551615;
 const NO_FILE: i32 = -1;
 
-// The registry is at `TrackedSys::REGISTRY_ADDRESS`, far from where the
+// The registry is at `REGISTRY_ADDRESS`, far from where the
 // loader, the heap and `mmap` place memory; each target's declarations pick it.
 const REGISTRY_BYTES: u64 = 1048576;
 // Registry offsets: the state word, the number of slots ever used, the signal
@@ -101,16 +149,16 @@ const SNAPSHOT_HEADER_BYTES: u64 = 16;
 
 fn load(address: u64) -> u64 eff [Ffi[TrackedSys]] {
     let mut word: u64 = 0;
-    TrackedSys::load_word(address, inout word, WORD_BYTES);
+    load_word(address, inout word, WORD_BYTES);
     word
 }
 
 fn store(address: u64, value: u64) eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::store_word(address, in value, WORD_BYTES);
+    let _ = store_word(address, in value, WORD_BYTES);
 }
 
 pub fn region_page_size() -> u64 eff [Ffi[TrackedSys]] {
-    let size = TrackedSys::sysconf(TrackedSys::SC_PAGESIZE);
+    let size = sysconf(SC_PAGESIZE);
     // `sysconf` answers -1, all bits set, when it cannot tell.
     if size == MAP_FAILED {
         MIN_PAGE_BYTES
@@ -120,23 +168,23 @@ pub fn region_page_size() -> u64 eff [Ffi[TrackedSys]] {
 }
 
 fn slot_address(index: u64) -> u64 {
-    TrackedSys::REGISTRY_ADDRESS +% SLOTS_AT +% index *% SLOT_BYTES
+    REGISTRY_ADDRESS +% SLOTS_AT +% index *% SLOT_BYTES
 }
 
 // ------------------------------------------------------------- the handler
 
 // Whether `kill`, `raise` or their like sent the signal, not an instruction.
 fn is_sent(info: u64, context: u64) -> bool eff [Ffi[TrackedSys]] {
-    let code = load(info +% TrackedSys::SI_CODE_AT) & LOW_32_BITS;
+    let code = load(info +% SI_CODE_AT) & LOW_32_BITS;
     if code == 0 || code > MAX_FAULT_CODE {
         return true;
     }
-    if TrackedSys::CHECKS_FAULT_CODE != 0 || load(info +% TrackedSys::SI_ADDR_AT) != 0 {
+    if CHECKS_FAULT_CODE != 0 || load(info +% SI_ADDR_AT) != 0 {
         return false;
     }
     // macOS gives a sent signal a fault's code and address 0, as an access to
     // address 0 has. Only the access leaves an abort at 0 in the exception state.
-    let machine = load(context +% TrackedSys::MCONTEXT_POINTER_AT);
+    let machine = load(context +% MCONTEXT_POINTER_AT);
     let syndrome = load(machine +% MACOS_SYNDROME_AT) & LOW_32_BITS;
     let class = wrapping_shr_u64(syndrome, EXCEPTION_CLASS_SHIFT);
     load(machine +% MACOS_FAULT_ADDRESS_AT) != 0
@@ -145,22 +193,22 @@ fn is_sent(info: u64, context: u64) -> bool eff [Ffi[TrackedSys]] {
 
 // Whether the fault is an access to a mapped page that forbids it.
 fn is_protection(sig: i32, info: u64) -> bool eff [Ffi[TrackedSys]] {
-    if TrackedSys::CHECKS_FAULT_CODE == 0 {
+    if CHECKS_FAULT_CODE == 0 {
         return true;
     }
-    let code = load(info +% TrackedSys::SI_CODE_AT) & LOW_32_BITS;
-    sig == TrackedSys::SIGSEGV && code == TrackedSys::SEGV_ACCERR
+    let code = load(info +% SI_CODE_AT) & LOW_32_BITS;
+    sig == SIGSEGV && code == SEGV_ACCERR
 }
 
 // Whether the fault is the fetch of an instruction from `address`: a region is
 // not executable, so unprotecting it would fault again for ever.
 fn is_fetch(context: u64, address: u64) -> bool eff [Ffi[TrackedSys]] {
-    let base = if TrackedSys::MCONTEXT_POINTER_AT == 0 {
+    let base = if MCONTEXT_POINTER_AT == 0 {
         context
     } else {
-        load(context +% TrackedSys::MCONTEXT_POINTER_AT)
+        load(context +% MCONTEXT_POINTER_AT)
     };
-    let pc = load(base +% TrackedSys::PC_AT);
+    let pc = load(base +% PC_AT);
     let shift = trailing_zeros_u64(MIN_PAGE_BYTES);
     wrapping_shr_u64(pc, shift) == wrapping_shr_u64(address, shift)
 }
@@ -168,7 +216,7 @@ fn is_fetch(context: u64, address: u64) -> bool eff [Ffi[TrackedSys]] {
 // Record and unprotect the tracked page holding `address`; false when no
 // region holds it or the page cannot be unprotected.
 fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
-    let used = load(TrackedSys::REGISTRY_ADDRESS +% USED_AT);
+    let used = load(REGISTRY_ADDRESS +% USED_AT);
     for i in 0..used {
         let slot = slot_address(i);
         let start = load(slot +% SLOT_START);
@@ -179,12 +227,12 @@ fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
             if load(slot +% SLOT_START) == start {
                 let index = wrapping_shr_u64(address -% start, trailing_zeros_u64(page));
                 // Threads that fault on one page at once store the same byte.
-                let _ = TrackedSys::memset(dirty +% index, 1, 1);
-                let (status, _) = TrackedSys::mprotect(
+                let _ = memset(dirty +% index, 1, 1);
+                let (status, _) = int_outcome(mprotect(
                     start +% index *% page,
                     page,
-                    TrackedSys::PROT_READ | TrackedSys::PROT_WRITE,
-                );
+                    PROT_READ | PROT_WRITE,
+                ));
                 return status == 0;
             }
         }
@@ -194,7 +242,7 @@ fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
 
 // Give the signal to the action that was installed before.
 fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], Ffi[Chain]] {
-    let previous = TrackedSys::REGISTRY_ADDRESS +% if sig == TrackedSys::SIGSEGV {
+    let previous = REGISTRY_ADDRESS +% if sig == SIGSEGV {
         PREVIOUS_SEGV_AT
     } else {
         PREVIOUS_BUS_AT
@@ -202,13 +250,9 @@ fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], 
     let handler = load(previous);
     if handler > IGNORE_HANDLER {
         let mut flags: u64 = 0;
-        TrackedSys::load_word(
-            previous +% TrackedSys::SA_FLAGS_AT,
-            inout flags,
-            TrackedSys::SA_FLAGS_BYTES,
-        );
+        load_word(previous +% SA_FLAGS_AT, inout flags, SA_FLAGS_BYTES);
         // A handler for one delivery: the default action has the next one.
-        if (flags & TrackedSys::SA_RESETHAND) != 0 {
+        if (flags & SA_RESETHAND) != 0 {
             store(previous, 0);
         }
         Chain::call_previous(handler, sig, info, context);
@@ -220,9 +264,9 @@ fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], 
     // The default action, or a fault that was to be ignored, which the kernel
     // does not allow: restore it. The faulting instruction runs again, into
     // it; a sent signal has to be sent again.
-    let _ = TrackedSys::sigaction_raw(sig, previous, 0);
+    let _ = sigaction_raw(sig, previous, 0);
     if sent {
-        let _ = TrackedSys::raise(sig);
+        let _ = raise(sig);
     }
 }
 
@@ -231,7 +275,7 @@ fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], 
 fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys], Ffi[Chain]] {
     let sent = is_sent(info, context);
     if !sent {
-        let address = load(info +% TrackedSys::SI_ADDR_AT);
+        let address = load(info +% SI_ADDR_AT);
         if is_protection(sig, info) && !is_fetch(context, address) && service(address) {
             return;
         }
@@ -244,29 +288,29 @@ fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys], Ffi[Chain]]
 // Install `on_fault` for `sig`, saving the action it replaces at `previous`
 // and the one it installs at `own`.
 fn install(sig: i32, previous: u64, own: u64) -> u64 eff [Ffi[TrackedSys]] {
-    let (saved, save_error) = TrackedSys::sigaction_raw(sig, 0, previous);
+    let (saved, save_error) = int_outcome(sigaction_raw(sig, 0, previous));
     if saved != 0 {
         return widen_u64(save_error);
     }
     // `signal` takes the handler as a function; its action is then read back
     // to set the flags a handler of three arguments needs.
-    if TrackedSys::signal(sig, on_fault) == SIG_ERR {
-        return TrackedSys::EINVAL;
+    if signal(sig, on_fault) == SIG_ERR {
+        return EINVAL;
     }
-    let (read, read_error) = TrackedSys::sigaction_raw(sig, 0, own);
+    let (read, read_error) = int_outcome(sigaction_raw(sig, 0, own));
     if read != 0 {
         return widen_u64(read_error);
     }
-    let flags_at = own +% TrackedSys::SA_FLAGS_AT;
+    let flags_at = own +% SA_FLAGS_AT;
     let mut flags: u64 = 0;
-    TrackedSys::load_word(flags_at, inout flags, TrackedSys::SA_FLAGS_BYTES);
+    load_word(flags_at, inout flags, SA_FLAGS_BYTES);
     // Without `SA_NODEFER`, and with the signal in the mask `signal` sets, an
     // earlier handler that leaves by `longjmp` would leave it blocked, and
     // every later write to an armed page would end the process.
-    let _ = TrackedSys::memset(own +% SA_MASK_AT, 0, TrackedSys::SA_FLAGS_AT -% SA_MASK_AT);
-    let wanted = flags | (TrackedSys::SA_SIGINFO | TrackedSys::SA_ONSTACK | TrackedSys::SA_NODEFER);
-    let _ = TrackedSys::store_word(flags_at, in wanted, TrackedSys::SA_FLAGS_BYTES);
-    let (set, error) = TrackedSys::sigaction_raw(sig, own, 0);
+    let _ = memset(own +% SA_MASK_AT, 0, SA_FLAGS_AT -% SA_MASK_AT);
+    let wanted = flags | (SA_SIGINFO | SA_ONSTACK | SA_NODEFER);
+    let _ = store_word(flags_at, in wanted, SA_FLAGS_BYTES);
+    let (set, error) = int_outcome(sigaction_raw(sig, own, 0));
     if set != 0 {
         return widen_u64(error);
     }
@@ -274,52 +318,48 @@ fn install(sig: i32, previous: u64, own: u64) -> u64 eff [Ffi[TrackedSys]] {
 }
 
 fn install_handlers() -> u64 eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::pthread_mutex_init(TrackedSys::REGISTRY_ADDRESS +% MUTEX_AT, 0);
+    let _ = pthread_mutex_init(REGISTRY_ADDRESS +% MUTEX_AT, 0);
     let segv = install(
-        TrackedSys::SIGSEGV,
-        TrackedSys::REGISTRY_ADDRESS +% PREVIOUS_SEGV_AT,
-        TrackedSys::REGISTRY_ADDRESS +% OWN_SEGV_AT,
+        SIGSEGV,
+        REGISTRY_ADDRESS +% PREVIOUS_SEGV_AT,
+        REGISTRY_ADDRESS +% OWN_SEGV_AT,
     );
     if segv != OK {
         return segv;
     }
-    install(
-        TrackedSys::SIGBUS,
-        TrackedSys::REGISTRY_ADDRESS +% PREVIOUS_BUS_AT,
-        TrackedSys::REGISTRY_ADDRESS +% OWN_BUS_AT,
-    )
+    install(SIGBUS, REGISTRY_ADDRESS +% PREVIOUS_BUS_AT, REGISTRY_ADDRESS +% OWN_BUS_AT)
 }
 
 // Wait for the thread that mapped the registry to finish installing.
 fn wait_for_registry() -> u64 eff [Ffi[TrackedSys]] {
     for _ in 0..INSTALL_WAITS {
-        let state = load(TrackedSys::REGISTRY_ADDRESS +% STATE_AT);
+        let state = load(REGISTRY_ADDRESS +% STATE_AT);
         if state == STATE_READY {
             return OK;
         }
         if state == STATE_FAILED {
-            return TrackedSys::EINVAL;
+            return EINVAL;
         }
-        let _ = TrackedSys::sched_yield();
+        let _ = sched_yield();
     }
-    TrackedSys::EBUSY
+    EBUSY
 }
 
 // Map the registry and install the handlers, once per process: the thread
 // whose mapping lands at the registry's address installs.
 fn ensure_registry() -> u64 eff [Ffi[TrackedSys]] {
-    let (got, error) = TrackedSys::mmap(
-        TrackedSys::REGISTRY_ADDRESS,
+    let (got, error) = address_outcome(mmap(
+        REGISTRY_ADDRESS,
         REGISTRY_BYTES,
-        TrackedSys::PROT_READ | TrackedSys::PROT_WRITE,
-        TrackedSys::MAP_REGISTRY,
+        PROT_READ | PROT_WRITE,
+        MAP_REGISTRY,
         NO_FILE,
         0,
-    );
-    if got == TrackedSys::REGISTRY_ADDRESS {
+    ));
+    if got == REGISTRY_ADDRESS {
         let status = install_handlers();
         store(
-            TrackedSys::REGISTRY_ADDRESS +% STATE_AT,
+            REGISTRY_ADDRESS +% STATE_AT,
             if status == OK {
                 STATE_READY
             } else {
@@ -329,25 +369,25 @@ fn ensure_registry() -> u64 eff [Ffi[TrackedSys]] {
         return status;
     }
     if got != MAP_FAILED {
-        let _ = TrackedSys::munmap(got, REGISTRY_BYTES);
-    } else if error != TrackedSys::EEXIST {
+        let _ = munmap(got, REGISTRY_BYTES);
+    } else if error != EEXIST {
         return widen_u64(error);
     }
     wait_for_registry()
 }
 
 fn lock_registry() eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::pthread_mutex_lock(TrackedSys::REGISTRY_ADDRESS +% MUTEX_AT);
+    let _ = pthread_mutex_lock(REGISTRY_ADDRESS +% MUTEX_AT);
 }
 
 fn unlock_registry() eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::pthread_mutex_unlock(TrackedSys::REGISTRY_ADDRESS +% MUTEX_AT);
+    let _ = pthread_mutex_unlock(REGISTRY_ADDRESS +% MUTEX_AT);
 }
 
 // Publish a region in a free slot; its address, or 0 when every slot is taken.
 fn claim_slot(start: u64, len: u64, page: u64, dirty: u64) -> u64 eff [Ffi[TrackedSys]] {
     lock_registry();
-    let used = load(TrackedSys::REGISTRY_ADDRESS +% USED_AT);
+    let used = load(REGISTRY_ADDRESS +% USED_AT);
     let mut index: u64 = 0;
     while index < used && load(slot_address(index) +% SLOT_START) != 0 {
         index = index +% 1;
@@ -361,7 +401,7 @@ fn claim_slot(start: u64, len: u64, page: u64, dirty: u64) -> u64 eff [Ffi[Track
         // The start word publishes the slot, so it is written last.
         store(slot +% SLOT_START, start);
         if index == used {
-            store(TrackedSys::REGISTRY_ADDRESS +% USED_AT, used +% 1);
+            store(REGISTRY_ADDRESS +% USED_AT, used +% 1);
         }
     }
     unlock_registry();
@@ -374,26 +414,26 @@ fn claim_slot(start: u64, len: u64, page: u64, dirty: u64) -> u64 eff [Ffi[Track
 pub fn region_new(len: u64, inout handle: u64) -> u64 eff [Ffi[TrackedSys]] {
     let page = region_page_size();
     if len == 0 || len > MAP_FAILED -% page {
-        return TrackedSys::EINVAL;
+        return EINVAL;
     }
     let mapped = (len +% page -% 1) & (MAP_FAILED ^ (page -% 1));
     let installed = ensure_registry();
     if installed != OK {
         return installed;
     }
-    let (base, error) = TrackedSys::mmap(
+    let (base, error) = address_outcome(mmap(
         0,
         mapped,
-        TrackedSys::PROT_READ | TrackedSys::PROT_WRITE,
-        TrackedSys::MAP_REGION,
+        PROT_READ | PROT_WRITE,
+        MAP_REGION,
         NO_FILE,
         0,
-    );
+    ));
     if base == MAP_FAILED {
         return widen_u64(error);
     }
-    let dirty = TrackedSys::calloc(wrapping_shr_u64(mapped, trailing_zeros_u64(page)), 1);
-    let record = TrackedSys::malloc(REGION_BYTES);
+    let dirty = calloc(wrapping_shr_u64(mapped, trailing_zeros_u64(page)), 1);
+    let record = malloc(REGION_BYTES);
     let slot = if dirty != 0 && record != 0 {
         claim_slot(base, mapped, page, dirty)
     } else {
@@ -403,11 +443,11 @@ pub fn region_new(len: u64, inout handle: u64) -> u64 eff [Ffi[TrackedSys]] {
         let status = if dirty != 0 && record != 0 {
             REGION_LIMIT
         } else {
-            TrackedSys::ENOMEM
+            ENOMEM
         };
-        TrackedSys::free(dirty);
-        TrackedSys::free(record);
-        let _ = TrackedSys::munmap(base, mapped);
+        free(dirty);
+        free(record);
+        let _ = munmap(base, mapped);
         return status;
     }
     store(record +% REGION_BASE, base);
@@ -427,9 +467,9 @@ pub fn region_free(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
     lock_registry();
     store(slot +% SLOT_START, 0);
     unlock_registry();
-    let _ = TrackedSys::munmap(load(handle +% REGION_BASE), load(handle +% REGION_LEN));
-    TrackedSys::free(dirty);
-    TrackedSys::free(handle);
+    let _ = munmap(load(handle +% REGION_BASE), load(handle +% REGION_LEN));
+    free(dirty);
+    free(handle);
     OK
 }
 
@@ -457,7 +497,7 @@ fn marked_pages(dirty: u64, pages: u64) -> u64 eff [Ffi[TrackedSys]] {
         let rest = pages -% at;
         let width = if rest < WORD_BYTES { rest } else { WORD_BYTES };
         let mut word: u64 = 0;
-        TrackedSys::load_word(dirty +% at, inout word, width);
+        load_word(dirty +% at, inout word, width);
         marked = marked +% widen_u64(count_ones_u64(word));
         at = at +% width;
     }
@@ -478,7 +518,7 @@ pub fn region_faults(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
 }
 
 fn protect(address: u64, len: u64, prot: i32) -> u64 eff [Ffi[TrackedSys]] {
-    let (status, error) = TrackedSys::mprotect(address, len, prot);
+    let (status, error) = int_outcome(mprotect(address, len, prot));
     if status != 0 {
         return widen_u64(error);
     }
@@ -490,8 +530,8 @@ pub fn region_arm(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
     let pages = page_count(handle);
     let dirty = load(load(handle +% REGION_SLOT) +% SLOT_DIRTY);
     keep_faults(handle, dirty, pages);
-    let _ = TrackedSys::memset(dirty, 0, pages);
-    let status = protect(region_base(handle), region_len(handle), TrackedSys::PROT_READ);
+    let _ = memset(dirty, 0, pages);
+    let status = protect(region_base(handle), region_len(handle), PROT_READ);
     if status == OK {
         store(handle +% REGION_ARMED, 1);
     }
@@ -511,13 +551,13 @@ pub fn region_take_dirty(handle: u64, inout pages: ChunkSeq[u64]) -> u64 eff [Ff
     let dirty = load(load(handle +% REGION_SLOT) +% SLOT_DIRTY);
     let mut marks = ChunkSeq::with_capacity[u8](count);
     marks.resize(count, 0);
-    TrackedSys::load_bytes(dirty, inout marks.as_slice_mut());
+    load_bytes(dirty, inout marks.as_slice_mut());
     keep_faults(handle, dirty, count);
-    let _ = TrackedSys::memset(dirty, 0, count);
+    let _ = memset(dirty, 0, count);
     for i in 0..count {
         if marks.try_get(i).unwrap_or(0) != 0 {
             // Only written pages became writable; protect just those.
-            let status = protect(base +% i *% page, page, TrackedSys::PROT_READ);
+            let status = protect(base +% i *% page, page, PROT_READ);
             if status != OK {
                 return status;
             }
@@ -535,18 +575,18 @@ fn outside(handle: u64, offset: u64, len: u64) -> bool eff [Ffi[TrackedSys]] {
 // Fill `bytes` from the region at `offset`.
 pub fn region_read(handle: u64, offset: u64, inout bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
     if outside(handle, offset, bytes.len()) {
-        return TrackedSys::EINVAL;
+        return EINVAL;
     }
-    TrackedSys::load_bytes(region_base(handle) +% offset, inout bytes);
+    load_bytes(region_base(handle) +% offset, inout bytes);
     OK
 }
 
 // Copy `bytes` into the region at `offset`, tracked like any other store.
 pub fn region_write(handle: u64, offset: u64, in bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
     if outside(handle, offset, bytes.len()) {
-        return TrackedSys::EINVAL;
+        return EINVAL;
     }
-    let _ = TrackedSys::store_bytes(region_base(handle) +% offset, in bytes);
+    let _ = store_bytes(region_base(handle) +% offset, in bytes);
     OK
 }
 
@@ -562,15 +602,15 @@ pub fn snapshot_new(handle: u64, offset: u64, len: u64, inout snapshot: u64) -> 
         || (offset & page_mask) != 0
         || (len & page_mask) != 0
     {
-        return TrackedSys::EINVAL;
+        return EINVAL;
     }
-    let record = TrackedSys::malloc(SNAPSHOT_HEADER_BYTES +% len);
+    let record = malloc(SNAPSHOT_HEADER_BYTES +% len);
     if record == 0 {
-        return TrackedSys::ENOMEM;
+        return ENOMEM;
     }
     store(record +% SNAPSHOT_REFS, 1);
     store(record +% SNAPSHOT_LEN, len);
-    let _ = TrackedSys::copy(record +% SNAPSHOT_HEADER_BYTES, region_base(handle) +% offset, len);
+    let _ = copy(record +% SNAPSHOT_HEADER_BYTES, region_base(handle) +% offset, len);
     snapshot = record;
     OK
 }
@@ -594,9 +634,9 @@ pub fn snapshot_read(snapshot: u64, offset: u64, inout bytes: Slice[u8]) -> u64
     eff [Ffi[TrackedSys]] {
     let len = load(snapshot +% SNAPSHOT_LEN);
     if offset > len || bytes.len() > len -% offset {
-        return TrackedSys::EINVAL;
+        return EINVAL;
     }
-    TrackedSys::load_bytes(snapshot +% SNAPSHOT_HEADER_BYTES +% offset, inout bytes);
+    load_bytes(snapshot +% SNAPSHOT_HEADER_BYTES +% offset, inout bytes);
     OK
 }
 
@@ -606,7 +646,25 @@ pub fn snapshot_free(snapshot: u64) -> u64 eff [Ffi[TrackedSys]] {
     store(snapshot +% SNAPSHOT_REFS, remaining);
     unlock_registry();
     if remaining == 0 {
-        TrackedSys::free(snapshot);
+        free(snapshot);
     }
     OK
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn address_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (MAP_FAILED, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

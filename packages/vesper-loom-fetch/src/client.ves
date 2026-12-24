@@ -1,0 +1,387 @@
+// One GET: connect, handshake for `https`, send the request and decode the
+// response. A redirect is an ordinary status: it is never followed.
+use self::errors::{FetchError, fail_fetch, fetch_error};
+use @vesper-std/fs::sys::os_close;
+use @vesper/flux-tls::{
+    TlsClient,
+    TlsError,
+    tls_client_trusted,
+    tls_close,
+    tls_closed,
+    tls_connected,
+    tls_drain,
+    tls_feed,
+    tls_idle,
+    tls_send,
+    trust_pem,
+    trust_store_new,
+};
+use self::http::{
+    BAD_STATUS,
+    COMPLETE,
+    LIMIT,
+    MAX_HEADER_BYTES,
+    MISSING,
+    MORE,
+    OK_STATUS,
+    get_request,
+    http_decoder,
+    http_feed,
+};
+use self::net::{bare_host, dial, endpoint_text, recv_some, send_all};
+use self::trust::Roots;
+use self::url::Url;
+
+const READ_CHUNK_BYTES: u64 = 16384;
+// What a read left of the connection.
+const OPEN: u64 = 0;
+// The peer ended the stream, and for TLS said so with `close_notify`.
+const ENDED: u64 = 1;
+// A TLS stream that ended without `close_notify`: it may have been cut short.
+const CUT: u64 = 2;
+
+pub copy struct Limits {
+    // The most body bytes a response may carry.
+    pub max_bytes: u64,
+    // The most one connection attempt may take.
+    pub connect_ms: u64,
+    // The most one wait for the peer may take.
+    pub io_ms: u64,
+}
+
+// The status, and for 200 the body and the entity tag the server gave it. Any
+// other status carries neither.
+pub struct Response {
+    pub status: u64,
+    pub body: ChunkSeq[u8],
+    pub etag: ChunkSeq[u8],
+}
+
+struct Connection {
+    fd: i32,
+    secure: bool,
+    io_ms: u64,
+    endpoint: ChunkSeq[u8],
+    tls: TlsClient,
+}
+
+struct Chunk {
+    data: ChunkSeq[u8],
+    state: u64,
+}
+
+fn tls_reason(error: TlsError) -> Str {
+    match error {
+        TlsError::BadConfiguration => "invalid server name or trust roots",
+        TlsError::BadHeader => "bad record header",
+        TlsError::BadRecord => "bad record",
+        TlsError::BadHandshake => "unsupported or malformed handshake",
+        TlsError::CertificateMismatch => "the server certificate is not trusted for this host",
+        TlsError::SignatureMismatch => "bad server signature",
+        TlsError::FinishedMismatch => "bad handshake authentication",
+        TlsError::WrongTlsPhase => "data after the connection closed",
+        TlsError::CryptoFailure => "cryptographic operation failed",
+        TlsError::RecordLimit => "record limit reached",
+        TlsError::PeerAlert => "the server sent an alert",
+    }
+}
+
+fn tls_fault(in endpoint: Slice[u8], in reason: Str) -> FetchError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "TLS ".as_bytes());
+    message.extend(in endpoint);
+    message.extend(in ": ".as_bytes());
+    message.extend(in reason.as_bytes());
+    FetchError { message }
+}
+
+// Seconds since the Unix epoch, for certificate validity.
+fn unix_seconds() -> u64 eff [Ffi[FetchSys]] {
+    let mut ts = FetchTime { sec: 0, nsec: 0 };
+    let _ = FetchSys::clock_gettime(FetchSys::CLOCK_REALTIME, inout ts);
+    ts.sec
+}
+
+// Send what the TLS client has queued.
+fn flush(
+    inout tls.{outgoing}: TlsClient,
+    fd: i32,
+    io_ms: u64,
+    in endpoint: Slice[u8],
+) -> Result[bool, FetchError] eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let records = tls_drain(inout tls);
+    if records.is_empty() {
+        return Result::Ok(true);
+    }
+    send_all(fd, in records.as_slice(), io_ms, in endpoint)
+}
+
+// Decrypt what arrived.
+fn open_records(
+    inout connection.{endpoint, tls}: Connection,
+    in wire: Slice[u8],
+) -> Result[ChunkSeq[u8], FetchError] eff [Ffi[Crypto]] {
+    let opened: Result[ChunkSeq[u8], TlsError] = handle Fail[TlsError] in {
+        tls_feed(inout connection.tls, in wire)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match opened {
+        Result::Ok(data) => Result::Ok(data),
+        Result::Err(error) =>
+            Result::Err(tls_fault(in connection.endpoint.as_slice(), in tls_reason(error))),
+    }
+}
+
+fn receive(
+    inout connection.{endpoint, fd, io_ms, secure, tls}: Connection,
+    inout buf: ChunkSeq[u8],
+) -> Result[Chunk, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let count = recv_some(
+        connection.fd,
+        inout buf,
+        connection.io_ms,
+        in connection.endpoint.as_slice(),
+    )?;
+    if !connection.secure {
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in buf[0..count]);
+        let state = if count == 0 { ENDED } else { OPEN };
+        return Result::Ok(Chunk { data, state });
+    }
+    if count == 0 {
+        return Result::Ok(Chunk { data: ChunkSeq::new[u8](), state: CUT });
+    }
+    let data = open_records(inout connection, in buf[0..count])?;
+    let state = if tls_closed(in connection.tls) {
+        ENDED
+    } else {
+        OPEN
+    };
+    Result::Ok(Chunk { data, state })
+}
+
+fn handshake(
+    inout connection.{endpoint, fd, io_ms, secure, tls}: Connection
+) -> Result[bool, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let _ = flush(
+        inout connection.tls,
+        connection.fd,
+        connection.io_ms,
+        in connection.endpoint.as_slice(),
+    )?;
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(READ_CHUNK_BYTES, 0);
+    loop {
+        if tls_connected(in connection.tls) {
+            break;
+        }
+        let chunk = receive(inout connection, inout buf)?;
+        if chunk.state != OPEN || !chunk.data.is_empty() {
+            return Result::Err(tls_fault(
+                in connection.endpoint.as_slice(),
+                in "the server ended the handshake",
+            ));
+        }
+        // A handshake flight may queue a reply.
+        let _ = flush(
+            inout connection.tls,
+            connection.fd,
+            connection.io_ms,
+            in connection.endpoint.as_slice(),
+        )?;
+    }
+    Result::Ok(true)
+}
+
+fn secure_connection(
+    fd: i32,
+    in url: Url,
+    in roots: Roots,
+    io_ms: u64,
+) -> Result[Connection, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let endpoint = endpoint_text(in url.host.as_slice(), url.port);
+    let mut trust = trust_store_new(false);
+    if roots.pem.is_empty() || trust_pem(inout trust, in roots.pem.as_slice()) == 0 {
+        return Result::Err(tls_fault(in endpoint.as_slice(), in "no trusted root certificates"));
+    }
+    let name = bare_host(in url.host.as_slice());
+    let now = unix_seconds();
+    // No ALPN: a server that offers other protocols speaks HTTP/1.1 then.
+    let started: Result[TlsClient, TlsError] = handle Fail[TlsError] in {
+        tls_client_trusted(in name.as_slice(), in "".as_bytes(), inout trust, now)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let tls = match started {
+        Result::Ok(client) => client,
+        Result::Err(error) => {
+            return Result::Err(tls_fault(in endpoint.as_slice(), in tls_reason(error)));
+        },
+    };
+    let mut connection = Connection { fd, secure: true, io_ms, endpoint, tls };
+    let _ = handshake(inout connection)?;
+    Result::Ok(connection)
+}
+
+fn send_request(
+    inout connection.{endpoint, fd, io_ms, secure, tls}: Connection,
+    in request: Slice[u8],
+) -> Result[bool, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    if !connection.secure {
+        return send_all(
+            connection.fd,
+            in request,
+            connection.io_ms,
+            in connection.endpoint.as_slice(),
+        );
+    }
+    let queued: Result[(), TlsError] = handle Fail[TlsError] in {
+        tls_send(inout connection.tls, in request);
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match queued {
+        Result::Ok(_) => flush(
+            inout connection.tls,
+            connection.fd,
+            connection.io_ms,
+            in connection.endpoint.as_slice(),
+        ),
+        Result::Err(error) =>
+            Result::Err(tls_fault(in connection.endpoint.as_slice(), in tls_reason(error))),
+    }
+}
+
+fn status_only(status: u64) -> Response {
+    Response { status, body: ChunkSeq::new[u8](), etag: ChunkSeq::new[u8]() }
+}
+
+fn converse(
+    inout connection.{endpoint, fd, io_ms, secure, tls}: Connection,
+    in request: Slice[u8],
+    max_bytes: u64,
+) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let _ = send_request(inout connection, in request)?;
+    let mut decoder = http_decoder();
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(MAX_HEADER_BYTES, 0);
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(READ_CHUNK_BYTES, 0);
+    let mut body = ChunkSeq::new[u8]();
+    let mut etag = ChunkSeq::new[u8]();
+    let mut result = MORE;
+    while result == MORE {
+        let chunk = receive(inout connection, inout buf)?;
+        if !chunk.data.is_empty() {
+            result = http_feed(
+                inout decoder,
+                inout scratch.as_slice_mut(),
+                in chunk.data.as_slice(),
+                max_bytes,
+                inout body,
+                inout etag,
+            );
+        }
+        if result == MORE && chunk.state != OPEN {
+            if chunk.state == CUT {
+                break;
+            }
+            result = http_feed(
+                inout decoder,
+                inout scratch.as_slice_mut(),
+                in "".as_bytes(),
+                max_bytes,
+                inout body,
+                inout etag,
+            );
+        }
+    }
+    if result == COMPLETE && decoder.status == OK_STATUS {
+        return Result::Ok(Response { status: decoder.status, body, etag });
+    }
+    if result == MISSING || result == BAD_STATUS {
+        return Result::Ok(status_only(decoder.status));
+    }
+    if result == LIMIT {
+        return fail_fetch(in "HTTP response exceeds limit");
+    }
+    fail_fetch(in "malformed or truncated HTTP response")
+}
+
+// Say goodbye and erase the session's keys. The response is already decided, so
+// a peer that is gone changes nothing.
+fn finish(inout connection.{endpoint, fd, io_ms, secure, tls}: Connection)
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    if !connection.secure {
+        return;
+    }
+    handle Fail[TlsError] in {
+        tls_close(inout connection.tls);
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    };
+    let _ = flush(
+        inout connection.tls,
+        connection.fd,
+        connection.io_ms,
+        in connection.endpoint.as_slice(),
+    );
+}
+
+// A GET of `url` over `fd`, a connected non-blocking descriptor that stays the
+// caller's. `agent` names the caller to the server, and a non-empty `etag`
+// asks for the body only if the server's differs (304 when it does not).
+pub fn exchange(
+    fd: i32,
+    in url: Url,
+    in roots: Roots,
+    in agent: Str,
+    in etag: Slice[u8],
+    limits: Limits,
+) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let Option::Some(host) = String::from_utf8(in url.host.as_slice()) else {
+        return fail_fetch(in "invalid HTTP request target");
+    };
+    let Option::Some(path) = String::from_utf8(in url.path.as_slice()) else {
+        return fail_fetch(in "invalid HTTP request target");
+    };
+    let request = get_request(
+        in path.as_str(),
+        in host.as_str(),
+        url.port,
+        url.secure,
+        in agent,
+        in etag,
+    );
+    if request.is_empty() {
+        return fail_fetch(in "invalid HTTP request target");
+    }
+    let mut connection = if url.secure {
+        secure_connection(fd, in url, in roots, limits.io_ms)?
+    } else {
+        let endpoint = endpoint_text(in url.host.as_slice(), url.port);
+        Connection { fd, secure: false, io_ms: limits.io_ms, endpoint, tls: tls_idle() }
+    };
+    let reply = converse(inout connection, in request.as_slice(), limits.max_bytes);
+    finish(inout connection);
+    reply
+}
+
+// A GET of `url` on a connection of its own.
+pub fn fetch(
+    in url: Url,
+    in roots: Roots,
+    in agent: Str,
+    in etag: Slice[u8],
+    limits: Limits,
+) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let fd = dial(in url.host.as_slice(), url.port, limits.connect_ms)?;
+    let reply = exchange(fd, in url, in roots, in agent, in etag, limits);
+    os_close(fd);
+    reply
+}

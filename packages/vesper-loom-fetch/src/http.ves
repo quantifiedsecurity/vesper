@@ -1,0 +1,430 @@
+// Incremental HTTP/1.1 client for GET requests. One request per connection,
+// no redirects, and at most one framing method per body.
+use self::ascii::{
+    BYTE_BANG,
+    BYTE_COLON,
+    BYTE_CR,
+    BYTE_DEL,
+    BYTE_LF,
+    BYTE_LOWER_A,
+    BYTE_LOWER_F,
+    BYTE_NINE,
+    BYTE_SEMICOLON,
+    BYTE_SLASH,
+    BYTE_SPACE,
+    BYTE_TAB,
+    BYTE_UPPER_A,
+    BYTE_UPPER_F,
+    BYTE_ZERO,
+    DECIMAL,
+    byte_at,
+    eq_ignore_case,
+    push_decimal,
+};
+use self::url::{HTTPS_PORT, MAX_PORT};
+
+// What `http_feed` answers. A caller fails closed on any other value.
+pub const MORE: u64 = 0;
+pub const COMPLETE: u64 = 1;
+pub const MISSING: u64 = 2;
+pub const MALFORMED: u64 = 3;
+pub const LIMIT: u64 = 4;
+pub const BAD_STATUS: u64 = 5;
+const STATUS_LINE: u64 = 0;
+const HEADERS: u64 = 1;
+const FIXED_BODY: u64 = 2;
+const CLOSE_BODY: u64 = 3;
+const CHUNK_SIZE: u64 = 4;
+const CHUNK_BODY: u64 = 5;
+const CHUNK_CR: u64 = 6;
+const CHUNK_LF: u64 = 7;
+const TRAILERS: u64 = 8;
+const TERMINAL: u64 = 9;
+pub const OK_STATUS: u64 = 200;
+pub const NOT_MODIFIED_STATUS: u64 = 304;
+pub const NOT_FOUND_STATUS: u64 = 404;
+const MAX_HEADER_LINES: u64 = 128;
+pub const MAX_HEADER_BYTES: u64 = 16384;
+const MAX_ETAG_BYTES: u64 = 256;
+const HEX: u64 = 16;
+const MAX_WORD: u64 = 18446744073709551615;
+const HTTP_10: Str = "HTTP/1.0";
+const HTTP_11: Str = "HTTP/1.1";
+const CONTENT_LENGTH: Str = "content-length";
+const TRANSFER_ENCODING: Str = "transfer-encoding";
+const CHUNKED: Str = "chunked";
+const ETAG: Str = "etag";
+const CODE_DIGITS: u64 = 3;
+
+// The decoder's state. Each response starts with a zeroed one; the caller
+// keeps the scratch buffer between reads and discards all body bytes on a
+// terminal error.
+pub copy struct HttpDecoder {
+    pub phase: u64,
+    pub status: u64,
+    pub lines: u64,
+    pub header_bytes: u64,
+    pub line_len: u64,
+    pub received: u64,
+    pub remaining: u64,
+    pub has_length: bool,
+    pub chunked: bool,
+}
+
+pub fn http_decoder() -> HttpDecoder {
+    HttpDecoder {
+        phase: STATUS_LINE,
+        status: 0,
+        lines: 0,
+        header_bytes: 0,
+        line_len: 0,
+        received: 0,
+        remaining: 0,
+        has_length: false,
+        chunked: false,
+    }
+}
+
+fn safe_request_part(in part: Str) -> bool {
+    let bytes = part.as_bytes();
+    for i in 0..bytes.len() {
+        let b = byte_at(in bytes, i);
+        if b <= BYTE_SPACE || b >= BYTE_DEL {
+            return false;
+        }
+    }
+    bytes.len() > 0
+}
+
+pub fn request_target(in path: Str, in host: Str, port: u64) -> bool {
+    port > 0
+        && port <= MAX_PORT
+        && byte_at(in path.as_bytes(), 0) == BYTE_SLASH
+        && safe_request_part(in path)
+        && safe_request_part(in host)
+}
+
+fn is_exactly(in data: Slice[u8], in token: Str) -> bool {
+    data.eq(in token.as_bytes())
+}
+
+// Whether `etag` can be sent back in a request and kept in a cache: short,
+// visible ASCII.
+pub fn usable_etag(in etag: Slice[u8]) -> bool {
+    if etag.is_empty() || etag.len() > MAX_ETAG_BYTES {
+        return false;
+    }
+    for i in 0..etag.len() {
+        let b = byte_at(in etag, i);
+        if b < BYTE_BANG || b >= BYTE_DEL {
+            return false;
+        }
+    }
+    true
+}
+
+// The request for `path`, naming the port unless it is the one `https`
+// implies. `etag`, when not empty, makes the request conditional. Empty if any
+// part cannot go into a request line or header.
+pub fn get_request(
+    in path: Str,
+    in host: Str,
+    port: u64,
+    secure: bool,
+    in agent: Str,
+    in etag: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut request = ChunkSeq::new[u8]();
+    if !request_target(in path, in host, port)
+        || !safe_request_part(in agent)
+        || (etag.len() > 0 && !usable_etag(in etag))
+    {
+        return request;
+    }
+    request.extend(in "GET ".as_bytes());
+    request.extend(in path.as_bytes());
+    request.extend(in " HTTP/1.1\r\nHost: ".as_bytes());
+    request.extend(in host.as_bytes());
+    if !secure || port != HTTPS_PORT {
+        request.push(BYTE_COLON);
+        push_decimal(inout request, port);
+    }
+    request.extend(in "\r\nConnection: close\r\nUser-Agent: ".as_bytes());
+    request.extend(in agent.as_bytes());
+    if etag.len() > 0 {
+        request.extend(in "\r\nIf-None-Match: ".as_bytes());
+        request.extend(in etag);
+    }
+    request.extend(in "\r\n\r\n".as_bytes());
+    request
+}
+
+// Never saturate a peer-supplied length into an accepted value.
+fn number(in data: Slice[u8], base: u64, inout value: u64) -> bool {
+    let width = data.len();
+    if width == 0 {
+        return false;
+    }
+    let mut n: u64 = 0;
+    for i in 0..width {
+        let b = byte_at(in data, i);
+        let digit = if b >= BYTE_ZERO && b <= BYTE_NINE {
+            widen_u64(b -% BYTE_ZERO)
+        } else if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+            DECIMAL +% widen_u64(b -% BYTE_LOWER_A)
+        } else if b >= BYTE_UPPER_A && b <= BYTE_UPPER_F {
+            DECIMAL +% widen_u64(b -% BYTE_UPPER_A)
+        } else {
+            return false;
+        };
+        let cutoff = if base == HEX {
+            (MAX_WORD -% digit) / HEX
+        } else {
+            (MAX_WORD -% digit) / DECIMAL
+        };
+        if digit >= base || n > cutoff {
+            return false;
+        }
+        n = n *% base +% digit;
+    }
+    value = n;
+    true
+}
+
+fn status(inout d.{status, phase}: HttpDecoder, in line: Slice[u8]) -> u64 {
+    let protocol = HTTP_11.as_bytes();
+    let version_len = protocol.len();
+    let start = version_len +% 1;
+    let end = start +% CODE_DIGITS;
+    if line.len() < end
+        || byte_at(in line, version_len) != BYTE_SPACE
+        || (line.len() > end && byte_at(in line, end) != BYTE_SPACE)
+    {
+        return MALFORMED;
+    }
+    let version = line[0..version_len];
+    if !is_exactly(in version, in HTTP_11) && !is_exactly(in version, in HTTP_10) {
+        return MALFORMED;
+    }
+    if !number(in line[start..end], DECIMAL, inout d.status) {
+        return MALFORMED;
+    }
+    if d.status == NOT_FOUND_STATUS {
+        return MISSING;
+    }
+    if d.status != OK_STATUS {
+        return BAD_STATUS;
+    }
+    d.phase = HEADERS;
+    MORE
+}
+
+fn space(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB
+}
+
+fn header(
+    inout d.{chunked, has_length, lines, phase, remaining}: HttpDecoder,
+    in line: Slice[u8],
+    limit: u64,
+    inout etag: ChunkSeq[u8],
+) -> u64 {
+    d.lines = d.lines +% 1;
+    if d.lines > MAX_HEADER_LINES {
+        return LIMIT;
+    }
+    let length = line.len();
+    if length == 0 {
+        if d.phase == TRAILERS {
+            return COMPLETE;
+        }
+        if d.chunked {
+            d.phase = CHUNK_SIZE;
+        } else if d.has_length {
+            if d.remaining == 0 {
+                return COMPLETE;
+            }
+            d.phase = FIXED_BODY;
+        } else {
+            d.phase = CLOSE_BODY;
+        }
+        return MORE;
+    }
+    let mut colon: u64 = 0;
+    loop {
+        if colon >= length {
+            return MALFORMED;
+        }
+        let b = byte_at(in line, colon);
+        if b == BYTE_COLON {
+            break;
+        }
+        if b <= BYTE_SPACE || b >= BYTE_DEL {
+            return MALFORMED;
+        }
+        colon = colon +% 1;
+    }
+    if colon == 0 {
+        return MALFORMED;
+    }
+    let mut start = colon +% 1;
+    let mut end = length;
+    while start < end && space(byte_at(in line, start)) {
+        start = start +% 1;
+    }
+    while end > start && space(byte_at(in line, end -% 1)) {
+        end = end -% 1;
+    }
+    let name = line[0..colon];
+    let value = line[start..end];
+    if eq_ignore_case(in name, in CONTENT_LENGTH) {
+        if d.phase == TRAILERS
+            || d.has_length
+            || d.chunked
+            || !number(in value, DECIMAL, inout d.remaining)
+        {
+            return MALFORMED;
+        }
+        if d.remaining > limit {
+            return LIMIT;
+        }
+        d.has_length = true;
+    } else if eq_ignore_case(in name, in TRANSFER_ENCODING) {
+        if d.phase == TRAILERS
+            || d.has_length
+            || d.chunked
+            || !eq_ignore_case(in value, in CHUNKED)
+        {
+            return MALFORMED;
+        }
+        d.chunked = true;
+    } else if eq_ignore_case(in name, in ETAG)
+        && d.phase == HEADERS
+        && etag.is_empty()
+        && usable_etag(in value)
+    {
+        etag.extend(in value);
+    }
+    MORE
+}
+
+fn parse_line(
+    inout d.{chunked, has_length, lines, phase, remaining, status, received}: HttpDecoder,
+    in line: Slice[u8],
+    limit: u64,
+    inout etag: ChunkSeq[u8],
+) -> u64 {
+    if d.phase == STATUS_LINE {
+        return status(inout d, in line);
+    }
+    if d.phase == CHUNK_SIZE {
+        let mut end: u64 = 0;
+        while end < line.len() && byte_at(in line, end) != BYTE_SEMICOLON {
+            end = end +% 1;
+        }
+        if !number(in line[0..end], HEX, inout d.remaining) {
+            return MALFORMED;
+        }
+        if d.remaining > limit -% d.received {
+            return LIMIT;
+        }
+        d.phase = if d.remaining == 0 {
+            TRAILERS
+        } else {
+            CHUNK_BODY
+        };
+        return MORE;
+    }
+    header(inout d, in line, limit, inout etag)
+}
+
+// Empty input signals EOF. Only a close-delimited body may end at EOF.
+// Header and chunk lines can be split anywhere, including between CR/LF.
+pub fn http_feed(
+    inout d: HttpDecoder,
+    inout scratch: Slice[u8],
+    in chunk: Slice[u8],
+    limit: u64,
+    inout body: ChunkSeq[u8],
+    inout etag: ChunkSeq[u8],
+) -> u64 {
+    if d.phase >= TERMINAL || d.received > limit || d.line_len > scratch.len() {
+        return MALFORMED;
+    }
+    let size = chunk.len();
+    if size == 0 {
+        let complete = d.phase == CLOSE_BODY;
+        d.phase = TERMINAL;
+        return if complete { COMPLETE } else { MALFORMED };
+    }
+    let mut at: u64 = 0;
+    while at < size {
+        if d.phase == CLOSE_BODY || d.phase == FIXED_BODY || d.phase == CHUNK_BODY {
+            let available = size -% at;
+            let count = if d.phase != CLOSE_BODY && d.remaining < available {
+                d.remaining
+            } else {
+                available
+            };
+            if count > limit -% d.received {
+                return LIMIT;
+            }
+            body.extend(in chunk[at..at +% count]);
+            at = at +% count;
+            d.received = d.received +% count;
+            if d.phase != CLOSE_BODY {
+                d.remaining = d.remaining -% count;
+                if d.remaining == 0 {
+                    if d.phase == FIXED_BODY {
+                        d.phase = TERMINAL;
+                        return COMPLETE;
+                    }
+                    d.phase = CHUNK_CR;
+                }
+            }
+        } else {
+            let b = byte_at(in chunk, at);
+            at = at +% 1;
+            if d.phase == CHUNK_CR {
+                if b != BYTE_CR {
+                    return MALFORMED;
+                }
+                d.phase = CHUNK_LF;
+            } else if d.phase == CHUNK_LF {
+                if b != BYTE_LF {
+                    return MALFORMED;
+                }
+                d.phase = CHUNK_SIZE;
+            } else {
+                if d.phase != CHUNK_SIZE {
+                    if d.header_bytes >= MAX_HEADER_BYTES {
+                        return LIMIT;
+                    }
+                    d.header_bytes = d.header_bytes +% 1;
+                }
+                if b == BYTE_LF {
+                    if d.line_len == 0 || byte_at(in scratch, d.line_len -% 1) != BYTE_CR {
+                        return MALFORMED;
+                    }
+                    let end = d.line_len -% 1;
+                    d.line_len = 0;
+                    let result = parse_line(inout d, in scratch[0..end], limit, inout etag);
+                    if result != MORE {
+                        d.phase = TERMINAL;
+                        return result;
+                    }
+                } else {
+                    if d.line_len >= scratch.len() || d.line_len >= MAX_HEADER_BYTES {
+                        return LIMIT;
+                    }
+                    if d.line_len > 0 && byte_at(in scratch, d.line_len -% 1) == BYTE_CR {
+                        return MALFORMED;
+                    }
+                    scratch.try_set(d.line_len, b);
+                    d.line_len = d.line_len +% 1;
+                }
+            }
+        }
+    }
+    MORE
+}

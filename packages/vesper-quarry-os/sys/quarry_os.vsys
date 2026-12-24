@@ -1,0 +1,180 @@
+// @vesper/quarry-os's imports: the C library itself on Linux (x86-64 and
+// AArch64) and macOS (AArch64), and `kernel32` on Windows (x86-64). The Unix
+// systems share their declarations and differ in their constants. On Windows a
+// handle is a `u64`, a path is UTF-16, and a failed call's number is
+// `GetLastError`'s.
+sys module quarry_os capability QuarryOs;
+
+@cfg(any(os = "linux", os = "macos")) {
+    link system "c";
+
+    const O_RDONLY: i32 = 0;
+    const O_RDWR: i32 = 2;
+    const SEEK_SET: i32 = 0;
+    const SEEK_END: i32 = 2;
+    // `LOCK_EX | LOCK_NB`.
+    const LOCK_EXCLUSIVE_NOWAIT: i32 = 6;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 2;
+    const ENOENT: u32 = 2;
+    const EINTR: u32 = 4;
+    const EEXIST: u32 = 17;
+    const EISDIR: u32 = 21;
+
+    @link_name("open")
+    fn c_open(in path: CStr, flags: i32, ..., mode: i64) -> i32 @errno(when = ret < 0);
+    @link_name("read")
+    fn c_read(fd: i32, @len_elems(count) inout buf: *mut [u8], count: usize) -> i64
+        @errno(when = ret < 0);
+    @link_name("write")
+    fn c_write(fd: i32, @len_elems(count) in buf: *const [u8], count: usize) -> i64
+        @errno(when = ret < 0);
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 @errno(when = ret < 0);
+    fn ftruncate(fd: i32, length: i64) -> i32 @errno(when = ret < 0);
+    fn fsync(fd: i32) -> i32 @errno(when = ret < 0);
+    fn flock(fd: i32, operation: i32) -> i32 @errno(when = ret < 0);
+    fn fcntl(fd: i32, command: i32) -> i32 @errno(when = ret < 0);
+    @link_name("close")
+    fn c_close(fd: i32) -> i32;
+    @link_name("mkdir")
+    fn c_mkdir(in path: CStr, mode: u32) -> i32 @errno(when = ret < 0);
+    fn pread(fd: i32, @len_elems(count) inout buf: *mut [u8], count: usize, offset: i64) -> i64
+        @errno(when = ret < 0);
+    fn pwrite(fd: i32, @len_elems(count) in buf: *const [u8], count: usize, offset: i64) -> i64
+        @errno(when = ret < 0);
+    @link_name("unlink")
+    fn c_unlink(in path: CStr) -> i32 @errno(when = ret < 0);
+
+    // Page aligned scratch memory for `O_DIRECT` buffers.
+    linear extern mapping Aligned (invalid = -1);
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64)
+        -> Option[Aligned[bytes = len]] @errno(when = ret.is_none());
+    fn munmap(@map_base @map_len_bytes(len) sink region: Aligned, len: u64) -> i32;
+}
+
+@cfg(os = "linux") {
+    const O_CREAT: i32 = 64;
+    const O_CLOEXEC: i32 = 524288;
+    const MAP_ANONYMOUS: i32 = 32;
+    const EWOULDBLOCK: u32 = 11;
+    // 0: `fsync` is the durable flush, so `fcntl` is never called for one.
+    const F_FULLFSYNC: i32 = 0;
+}
+
+// `O_DIRECTORY` and `O_DIRECT` differ between the Linux architectures.
+@cfg(all(os = "linux", arch = "x86_64")) {
+    const O_DIRECTORY: i32 = 65536;
+    const O_DIRECT: i32 = 16384;
+}
+
+@cfg(all(os = "linux", arch = "aarch64")) {
+    const O_DIRECTORY: i32 = 16384;
+    const O_DIRECT: i32 = 65536;
+}
+
+@cfg(os = "macos") {
+    const O_CREAT: i32 = 512;
+    const O_DIRECTORY: i32 = 1048576;
+    const O_CLOEXEC: i32 = 16777216;
+    const MAP_ANONYMOUS: i32 = 4096;
+    const EWOULDBLOCK: u32 = 35;
+    // 0: macOS has no `O_DIRECT`, so all I/O is buffered.
+    const O_DIRECT: i32 = 0;
+    // `fsync` leaves data in the drive's cache; this `fcntl` command flushes
+    // it to the medium.
+    const F_FULLFSYNC: i32 = 51;
+}
+
+@cfg(os = "windows") {
+    link system "kernel32";
+
+    const INVALID_HANDLE_VALUE: u64 = 18446744073709551615;
+    const GENERIC_READ: u32 = 2147483648;
+    const GENERIC_WRITE: u32 = 1073741824;
+    // Read, write and delete, as a file is shared on Unix.
+    const FILE_SHARE_ALL: u32 = 7;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 128;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 16;
+    const INVALID_FILE_ATTRIBUTES: u32 = 4294967295;
+    // `LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY`.
+    const LOCK_EXCLUSIVE_NOWAIT: u32 = 3;
+    // Both halves of the locked length: the whole file.
+    const LOCK_ALL_BYTES: u32 = 4294967295;
+    const FILE_BEGIN: u32 = 0;
+    // `FileEndOfFileInfo` of `SetFileInformationByHandle`.
+    const END_OF_FILE_INFORMATION: u32 = 6;
+    const ERROR_HANDLE_EOF: u32 = 38;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+    const ERROR_INVALID_NAME: u32 = 123;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    // `OVERLAPPED` (32 bytes): offset 0 locks from the start of the file.
+    c struct QuarryOverlapped {
+        internal: u64,
+        internal_high: u64,
+        offset: u32,
+        offset_high: u32,
+        event: u64,
+    }
+
+    @link_name("CreateFileW")
+    fn create_file_w(
+        in name: CWStr,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> u64 @win32_error(when = ret == INVALID_HANDLE_VALUE);
+    @link_name("CloseHandle")
+    fn close_handle(file: u64) -> i32;
+    @link_name("CreateDirectoryW")
+    fn create_directory_w(in name: CWStr, security: u64) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetFileAttributesW")
+    fn get_file_attributes_w(in name: CWStr) -> u32
+        @win32_error(when = ret == INVALID_FILE_ATTRIBUTES);
+    @link_name("DeleteFileW")
+    fn delete_file_w(in name: CWStr) -> i32 @win32_error(when = ret == 0);
+    @link_name("LockFileEx")
+    fn lock_file_ex(
+        file: u64,
+        flags: u32,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        inout overlapped: *mut QuarryOverlapped,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("GetFileSizeEx")
+    fn get_file_size_ex(file: u64, inout size: *mut i64) -> i32 @win32_error(when = ret == 0);
+    @link_name("SetFilePointerEx")
+    fn set_file_pointer_ex(file: u64, distance: i64, new_position: u64, method: u32) -> i32
+        @win32_error(when = ret == 0);
+    @link_name("ReadFile")
+    fn win32_read_file(
+        file: u64,
+        @len_elems(count) inout buf: *mut [u8],
+        count: u32,
+        inout got: *mut u32,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("WriteFile")
+    fn win32_write_file(
+        file: u64,
+        @len_elems(count) in buf: *const [u8],
+        count: u32,
+        inout wrote: *mut u32,
+        overlapped: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("SetFileInformationByHandle")
+    fn set_file_information_by_handle(
+        file: u64,
+        class: u32,
+        @len_elems(count) in information: *const [u8],
+        count: u32,
+    ) -> i32 @win32_error(when = ret == 0);
+    @link_name("FlushFileBuffers")
+    fn flush_file_buffers(file: u64) -> i32 @win32_error(when = ret == 0);
+}

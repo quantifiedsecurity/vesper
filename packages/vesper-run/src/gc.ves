@@ -1,0 +1,662 @@
+// Compaction of a running machine. A sequence or aggregate the program has
+// dropped stays in the machine's stores, and a Stage 2 program's heap only
+// grows: every step leaves behind the records it replaced. `drive` rebuilds
+// the machine from time to time, and on that heap rewinds under the copy.
+//
+// Handles (the indices values hold) do not change. A sequence or aggregate
+// that no value reaches keeps its row, emptied, and gives up its elements.
+// A destination hole is a number that names a slot of `kids`, so a program
+// with hole operations keeps every slot, each one a root.
+// The values every other store holds are all roots, so what is kept is a
+// superset of what the program can still read.
+use @vesper/alloc::{Book};
+use @vesper/check-data::input::ctx_clone_in_heap;
+use @vesper/check-data::util::{add, copy_seq, inc, u64_at};
+use @vesper/ffi-lowering::s_new;
+use @vesper/place-ir::program_new;
+use self::frames::frame;
+use self::machine::{
+    AT_HOLE_ROOT,
+    Agg,
+    ArrBack,
+    Bd,
+    Cl,
+    En,
+    Ev,
+    Fi,
+    Fr,
+    Kt,
+    M,
+    NONE64,
+    Pm,
+    Sl,
+    Sq,
+    Sr,
+    T_DATA,
+    T_SEQ,
+    T_SLICE,
+    T_TUPLE,
+    Val,
+    Wr,
+    undef,
+};
+use self::observe::obs_copy;
+use self::regions::{Rb, RegionBuffer, Rm};
+use self::tiled::Ts;
+
+// A region's allocator book is not copied, so a program that has opened a
+// region keeps its garbage.
+pub fn can_compact(in m: M) -> bool {
+    m.books.is_empty() && m.book_spare.is_empty()
+}
+
+// The words of one entry of `atomic_fns`: a function and its `AT_*` code.
+const ATOMIC_ENTRY_WORDS: u64 = 2;
+const ATOMIC_CODE_WORD: u64 = 1;
+
+fn has_holes(in m: M) -> bool {
+    let mut at = ATOMIC_CODE_WORD;
+    while at < m.atomic_fns.len() {
+        if u64_at(in m.atomic_fns, at) >= AT_HOLE_ROOT {
+            return true;
+        }
+        at = add(at, ATOMIC_ENTRY_WORDS);
+    }
+    false
+}
+
+// What the values of the machine reach. `pending` holds the rows still to be
+// traced: a sequence as `2 * id`, an aggregate as `2 * id + 1`.
+struct Live {
+    seqs: ChunkSeq[u8],
+    aggs: ChunkSeq[u8],
+    slices: ChunkSeq[u8],
+    pending: ChunkSeq[u64],
+}
+
+const ROW_KINDS: u64 = 2;
+const AGG_ROW: u64 = 1;
+const LIVE: u8 = 1;
+
+fn no_value() -> Val {
+    Val { tag: 0, payload: 0, sym: 0 }
+}
+
+fn or_undef(found: Option[Val]) -> Val {
+    match found {
+        Option::Some(v) => v,
+        Option::None => undef(),
+    }
+}
+
+// `copy_seq` for 128-bit values. A sequence holds the address of each one, so
+// the copy makes each anew (a sum is a new value), and the native backend does
+// not build a sized sequence of them.
+fn wide_values(in source: Slice[u128]) -> ChunkSeq[u128] {
+    let mut copy = ChunkSeq::new[u128]();
+    for i in 0..source.len() {
+        copy.push(source.try_get(i).unwrap_or(0) +% 0);
+    }
+    copy
+}
+
+fn reach_seq(inout live.{seqs, pending}: Live, id: u64) {
+    if id >= live.seqs.len() || live.seqs.try_get(id).unwrap_or(0) == LIVE {
+        return;
+    }
+    let ok = live.seqs.try_set(id, LIVE);
+    live.pending.push(id *% ROW_KINDS);
+}
+
+fn reach_agg(inout live.{aggs, pending}: Live, id: u64) {
+    if id >= live.aggs.len() || live.aggs.try_get(id).unwrap_or(0) == LIVE {
+        return;
+    }
+    let ok = live.aggs.try_set(id, LIVE);
+    live.pending.push(add(id *% ROW_KINDS, AGG_ROW));
+}
+
+fn reach(in m: M, inout live: Live, v: Val) {
+    if v.tag == T_SEQ {
+        reach_seq(inout live, v.payload);
+    } else if v.tag == T_SLICE {
+        if v.payload < live.slices.len() {
+            let ok = live.slices.try_set(v.payload, LIVE);
+            if let Option::Some(view) = m.slices.try_get(v.payload) {
+                reach_seq(inout live, view.seq);
+            }
+        }
+    } else if (v.tag == T_TUPLE || v.tag == T_DATA) && v.payload != NONE64 {
+        reach_agg(inout live, v.payload);
+    }
+}
+
+fn reach_all(in m: M, inout live: Live, in values: Slice[Val]) {
+    for i in 0..values.len() {
+        reach(in m, inout live, or_undef(values.try_get(i)));
+    }
+}
+
+fn traced(in m: M) -> Live {
+    let mut live = Live {
+        seqs: ChunkSeq::new[u8](),
+        aggs: ChunkSeq::new[u8](),
+        slices: ChunkSeq::new[u8](),
+        pending: ChunkSeq::new[u64](),
+    };
+    live.seqs.resize(m.seqs.len(), 0);
+    live.aggs.resize(m.heap.len(), 0);
+    live.slices.resize(m.slices.len(), 0);
+    reach(in m, inout live, m.ret_value);
+    reach_all(in m, inout live, in m.vals.as_slice());
+    reach_all(in m, inout live, in m.cells.as_slice());
+    reach_all(in m, inout live, in m.arg_vals.as_slice());
+    reach_all(in m, inout live, in m.hcap_vals.as_slice());
+    reach_all(in m, inout live, in m.k_vals.as_slice());
+    reach_all(in m, inout live, in m.k_cells.as_slice());
+    reach_all(in m, inout live, in m.k_hvals.as_slice());
+    reach_all(in m, inout live, in m.clos_vals.as_slice());
+    reach_all(in m, inout live, in m.const_vals.as_slice());
+    if has_holes(in m) {
+        reach_all(in m, inout live, in m.kids.as_slice());
+    }
+    for i in 0..m.rboxes.len() {
+        if let Option::Some(boxed) = m.rboxes.try_get(i) {
+            reach(in m, inout live, boxed.value);
+        }
+    }
+    while let Option::Some(row) = live.pending.pop() {
+        let id = row / ROW_KINDS;
+        if row % ROW_KINDS == AGG_ROW {
+            if let Option::Some(agg) = m.heap.try_get(id) {
+                for i in 0..agg.kid_count {
+                    let kid = or_undef(m.kids.try_get(add(agg.kid_start, i)));
+                    reach(in m, inout live, kid);
+                }
+            }
+        } else if let Option::Some(seq) = m.seqs.try_get(id) {
+            let held = if seq.cap > seq.len { seq.cap } else { seq.len };
+            for i in 0..held {
+                let item = or_undef(m.seq_items.try_get(add(seq.at, i)));
+                reach(in m, inout live, item);
+            }
+        }
+    }
+    live
+}
+
+// Values are never changed in place, so a run of equal values shares one
+// record.
+fn push_copy(inout copy: ChunkSeq[Val], inout last: Val, v: Val) {
+    if v.tag != last.tag || v.payload != last.payload || v.sym != last.sym {
+        last = Val { tag: v.tag, payload: v.payload, sym: v.sym };
+    }
+    copy.push(last);
+}
+
+fn values(in source: Slice[Val]) -> ChunkSeq[Val] {
+    let mut copy = ChunkSeq::with_capacity[Val](source.len());
+    let mut last = no_value();
+    for i in 0..source.len() {
+        push_copy(inout copy, inout last, or_undef(source.try_get(i)));
+    }
+    copy
+}
+
+// Fills `rows` with the sequence rows and `items` with the elements of the
+// reached ones.
+fn sequences(in m: M, in live: Live, inout rows: ChunkSeq[Sq], inout items: ChunkSeq[Val]) {
+    let mut last = no_value();
+    let dead = Sq { at: 0, len: 0, cap: 0, buffer: NONE64 };
+    for i in 0..m.seqs.len() {
+        if let Option::Some(seq) = m.seqs.try_get(i) {
+            if live.seqs.try_get(i).unwrap_or(0) != LIVE {
+                rows.push(dead);
+                continue;
+            }
+            let held = if seq.cap > seq.len { seq.cap } else { seq.len };
+            let at = items.len();
+            for j in 0..held {
+                push_copy(inout items, inout last, or_undef(m.seq_items.try_get(add(seq.at, j))));
+            }
+            rows.push(Sq { at, len: seq.len, cap: seq.cap, buffer: seq.buffer });
+        }
+    }
+}
+
+// Fills `rows` with the aggregate rows, and `kids` and `names` with the
+// parts of the reached ones. With `in_place`, both stores are copied whole
+// and the rows keep their slots.
+fn aggregates(
+    in m: M,
+    in live: Live,
+    inout rows: ChunkSeq[Agg],
+    inout kids: ChunkSeq[Val],
+    inout names: ChunkSeq[u32],
+    in_place: bool,
+) {
+    let mut last = no_value();
+    if in_place {
+        for i in 0..m.kids.len() {
+            push_copy(inout kids, inout last, or_undef(m.kids.try_get(i)));
+            names.push(m.kid_names.try_get(i).unwrap_or(0));
+        }
+    }
+    let dead = Agg { ctor: 0, kid_start: 0, kid_count: 0 };
+    for i in 0..m.heap.len() {
+        if let Option::Some(agg) = m.heap.try_get(i) {
+            if live.aggs.try_get(i).unwrap_or(0) != LIVE {
+                rows.push(dead);
+                continue;
+            }
+            let mut kid_start = agg.kid_start;
+            if !in_place {
+                kid_start = kids.len();
+                for j in 0..agg.kid_count {
+                    let at = add(agg.kid_start, j);
+                    push_copy(inout kids, inout last, or_undef(m.kids.try_get(at)));
+                    names.push(m.kid_names.try_get(at).unwrap_or(0));
+                }
+            }
+            rows.push(Agg { ctor: agg.ctor, kid_start, kid_count: agg.kid_count });
+        }
+    }
+}
+
+fn slice_rows(in m: M, in live: Live) -> ChunkSeq[Sl] {
+    let mut copy = ChunkSeq::with_capacity[Sl](m.slices.len());
+    let dead = Sl { seq: 0, start: 0, len: 0 };
+    for i in 0..m.slices.len() {
+        if let Option::Some(view) = m.slices.try_get(i) {
+            if live.slices.try_get(i).unwrap_or(0) == LIVE {
+                copy.push(Sl { seq: view.seq, start: view.start, len: view.len });
+            } else {
+                copy.push(dead);
+            }
+        }
+    }
+    copy
+}
+
+fn frames(in source: Slice[Fr]) -> ChunkSeq[Fr] {
+    let mut copy = ChunkSeq::with_capacity[Fr](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(f) = source.try_get(i) {
+            copy.push(frame(f));
+        }
+    }
+    copy
+}
+
+fn environment(in source: Slice[En]) -> ChunkSeq[En] {
+    let mut copy = ChunkSeq::with_capacity[En](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(e) = source.try_get(i) {
+            copy.push(En {
+                name: e.name,
+                cell: e.cell,
+                seg_start: e.seg_start,
+                seg_count: e.seg_count,
+            });
+        }
+    }
+    copy
+}
+
+fn functions(in source: Slice[Fi]) -> ChunkSeq[Fi] {
+    let mut copy = ChunkSeq::with_capacity[Fi](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(f) = source.try_get(i) {
+            copy.push(Fi {
+                name: f.name,
+                param_start: f.param_start,
+                param_count: f.param_count,
+                bounds_at: f.bounds_at,
+                value_count: f.value_count,
+                first_block: f.first_block,
+                reached: f.reached,
+                pending_next: f.pending_next,
+                effects: f.effects,
+            });
+        }
+    }
+    copy
+}
+
+fn parameters(in source: Slice[Pm]) -> ChunkSeq[Pm] {
+    let mut copy = ChunkSeq::with_capacity[Pm](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(p) = source.try_get(i) {
+            copy.push(Pm { name: p.name, pass: p.pass, ty: p.ty });
+        }
+    }
+    copy
+}
+
+fn write_places(in source: Slice[Wr]) -> ChunkSeq[Wr] {
+    let mut copy = ChunkSeq::with_capacity[Wr](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(w) = source.try_get(i) {
+            copy.push(Wr {
+                root: w.root,
+                seg_start: w.seg_start,
+                seg_count: w.seg_count,
+                code: w.code,
+                element: w.element,
+            });
+        }
+    }
+    copy
+}
+
+fn continuations(in source: Slice[Kt]) -> ChunkSeq[Kt] {
+    let mut copy = ChunkSeq::with_capacity[Kt](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(k) = source.try_get(i) {
+            copy.push(Kt {
+                frame_start: k.frame_start,
+                val_start: k.val_start,
+                env_start: k.env_start,
+                cell_start: k.cell_start,
+                seg_start: k.seg_start,
+                hcap_start: k.hcap_start,
+                val_base: k.val_base,
+                env_base: k.env_base,
+                cell_base: k.cell_base,
+                seg_base: k.seg_base,
+                hcap_base: k.hcap_base,
+                depth: k.depth,
+                below: frame(k.below),
+                serial: k.serial,
+                taken: k.taken,
+                host: k.host,
+                snap_depth: k.snap_depth,
+            });
+        }
+    }
+    copy
+}
+
+fn closure_rows(in source: Slice[Cl]) -> ChunkSeq[Cl] {
+    let mut copy = ChunkSeq::with_capacity[Cl](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(c) = source.try_get(i) {
+            copy.push(Cl {
+                site: c.site,
+                cap_start: c.cap_start,
+                cap_count: c.cap_count,
+                ev_start: c.ev_start,
+                ev_count: c.ev_count,
+            });
+        }
+    }
+    copy
+}
+
+fn evidence(in source: Slice[Ev]) -> ChunkSeq[Ev] {
+    let mut copy = ChunkSeq::with_capacity[Ev](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(e) = source.try_get(i) {
+            copy.push(Ev {
+                serial: e.serial,
+                site: e.site,
+                effect: e.effect,
+                alias: e.alias,
+                label_alias: e.label_alias,
+            });
+        }
+    }
+    copy
+}
+
+fn bound_values(in source: Slice[Bd]) -> ChunkSeq[Bd] {
+    let mut copy = ChunkSeq::with_capacity[Bd](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(b) = source.try_get(i) {
+            copy.push(Bd { callee: b.callee, ev_start: b.ev_start, ev_count: b.ev_count });
+        }
+    }
+    copy
+}
+
+fn region_buffer_rows(in source: Slice[RegionBuffer]) -> ChunkSeq[RegionBuffer] {
+    let mut copy = ChunkSeq::with_capacity[RegionBuffer](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(b) = source.try_get(i) {
+            copy.push(RegionBuffer {
+                region: b.region,
+                slot: b.slot,
+                serial: b.serial,
+                stride: b.stride,
+                alignment: b.alignment,
+                capacity: b.capacity,
+            });
+        }
+    }
+    copy
+}
+
+fn back_links(in source: Slice[ArrBack]) -> ChunkSeq[ArrBack] {
+    let mut copy = ChunkSeq::with_capacity[ArrBack](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(b) = source.try_get(i) {
+            copy.push(ArrBack {
+                seq: b.seq,
+                cell: b.cell,
+                seg_start: b.seg_start,
+                seg_count: b.seg_count,
+                base_lo: b.base_lo,
+            });
+        }
+    }
+    copy
+}
+
+fn strings(in source: Slice[Sr]) -> ChunkSeq[Sr] {
+    let mut copy = ChunkSeq::with_capacity[Sr](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(s) = source.try_get(i) {
+            copy.push(Sr { at: s.at, len: s.len });
+        }
+    }
+    copy
+}
+
+fn region_boxes(in source: Slice[Rb]) -> ChunkSeq[Rb] {
+    let mut copy = ChunkSeq::with_capacity[Rb](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(b) = source.try_get(i) {
+            copy.push(Rb {
+                region: b.region,
+                slot: b.slot,
+                serial: b.serial,
+                value: Val { tag: b.value.tag, payload: b.value.payload, sym: b.value.sym },
+                present: b.present,
+                generation: b.generation,
+                vacant: b.vacant,
+                base: b.base,
+                len: b.len,
+            });
+        }
+    }
+    copy
+}
+
+fn region_marks(in source: Slice[Rm]) -> ChunkSeq[Rm] {
+    let mut copy = ChunkSeq::with_capacity[Rm](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(m) = source.try_get(i) {
+            copy.push(Rm { region: m.region, serial: m.serial, present: m.present });
+        }
+    }
+    copy
+}
+
+fn tiled_rows(in source: Slice[Ts]) -> ChunkSeq[Ts] {
+    let mut copy = ChunkSeq::with_capacity[Ts](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(t) = source.try_get(i) {
+            copy.push(Ts {
+                seq: t.seq,
+                adt: t.adt,
+                bound: t.bound,
+                region: t.region,
+                charged: t.charged,
+                row_charge: t.row_charge,
+            });
+        }
+    }
+    copy
+}
+
+// The machine rebuilt in the heap's current top, sharing nothing with `m`.
+// The program and the foreign libraries' state, which a run never changes,
+// move to it and leave `m` empty of them. Compacting the result again
+// allocates the same bytes.
+pub fn compacted(inout m: M) -> M {
+    let live = traced(in m);
+    let mut seq_rows = ChunkSeq::with_capacity[Sq](m.seqs.len());
+    let mut seq_items = ChunkSeq::new[Val]();
+    sequences(in m, in live, inout seq_rows, inout seq_items);
+    let mut heap = ChunkSeq::with_capacity[Agg](m.heap.len());
+    let mut kids = ChunkSeq::new[Val]();
+    let mut kid_names = ChunkSeq::new[u32]();
+    let holes = has_holes(in m);
+    aggregates(in m, in live, inout heap, inout kids, inout kid_names, holes);
+    let slices = slice_rows(in m, in live);
+    let mut next = M {
+        ctx: ctx_clone_in_heap(in m.ctx),
+        program: program_new(),
+        fuel: m.fuel,
+        entry: m.entry,
+        fns: functions(in m.fns.as_slice()),
+        params: parameters(in m.params.as_slice()),
+        fn_of: copy_seq[u32](in m.fn_of),
+        aux: copy_seq[u64](in m.aux),
+        writes: write_places(in m.writes.as_slice()),
+        write_segs: copy_seq[u32](in m.write_segs),
+        block_params: copy_seq[u64](in m.block_params),
+        type_kinds: copy_seq[u8](in m.type_kinds),
+        wides: wide_values(in m.wides.as_slice()),
+        short_syms: copy_seq[u32](in m.short_syms),
+        vals: values(in m.vals.as_slice()),
+        env: environment(in m.env.as_slice()),
+        cells: values(in m.cells.as_slice()),
+        segs: copy_seq[u32](in m.segs),
+        heap,
+        kids,
+        kid_names,
+        stack: frames(in m.stack.as_slice()),
+        frame: frame(m.frame),
+        ret_value: Val { tag: m.ret_value.tag, payload: m.ret_value.payload, sym: m.ret_value.sym },
+        control: m.control,
+        path: copy_seq[u32](in m.path),
+        pin_vals: copy_seq[u32](in m.pin_vals),
+        pin_cells: copy_seq[u64](in m.pin_cells),
+        pin_seg_starts: copy_seq[u64](in m.pin_seg_starts),
+        pin_seg_counts: copy_seq[u64](in m.pin_seg_counts),
+        pin_path: copy_seq[u32](in m.pin_path),
+        arg_vals: values(in m.arg_vals.as_slice()),
+        arg_roots: copy_seq[u64](in m.arg_roots),
+        arg_paths: copy_seq[u64](in m.arg_paths),
+        arg_elems: copy_seq[u64](in m.arg_elems),
+        arg_elem_segs: copy_seq[u32](in m.arg_elem_segs),
+        arg_passes: copy_seq[u64](in m.arg_passes),
+        failed: m.failed,
+        declined: m.declined,
+        uncaught_division: match m.uncaught_division {
+            Option::Some((a, b)) => Option::Some((a, b)),
+            Option::None => Option::None,
+        },
+        message: copy_seq[u8](in m.message),
+        sites: copy_seq[u64](in m.sites),
+        site_of: copy_seq[u64](in m.site_of),
+        key_overflow: m.key_overflow,
+        key_runtime: m.key_runtime,
+        pending: m.pending,
+        hcap_names: copy_seq[u32](in m.hcap_names),
+        hcap_vals: values(in m.hcap_vals.as_slice()),
+        cont_names: copy_seq[u32](in m.cont_names),
+        conts: continuations(in m.conts.as_slice()),
+        k_frames: frames(in m.k_frames.as_slice()),
+        k_vals: values(in m.k_vals.as_slice()),
+        k_env: environment(in m.k_env.as_slice()),
+        k_cells: values(in m.k_cells.as_slice()),
+        k_writebacks: copy_seq[u64](in m.k_writebacks),
+        k_segs: copy_seq[u32](in m.k_segs),
+        k_hnames: copy_seq[u32](in m.k_hnames),
+        k_hvals: values(in m.k_hvals.as_slice()),
+        k_serial: m.k_serial,
+        closures: closure_rows(in m.closures.as_slice()),
+        clos_names: copy_seq[u32](in m.clos_names),
+        clos_vals: values(in m.clos_vals.as_slice()),
+        clos_cells: copy_seq[u64](in m.clos_cells),
+        clos_seg_starts: copy_seq[u64](in m.clos_seg_starts),
+        clos_seg_counts: copy_seq[u64](in m.clos_seg_counts),
+        clos_holders: copy_seq[u64](in m.clos_holders),
+        clos_writers: copy_seq[u64](in m.clos_writers),
+        evs: evidence(in m.evs.as_slice()),
+        bounds: bound_values(in m.bounds.as_slice()),
+        h_serial: m.h_serial,
+        seqs: seq_rows,
+        seq_items,
+        region_buffers: region_buffer_rows(in m.region_buffers.as_slice()),
+        sequence_keys: copy_seq[u32](in m.sequence_keys),
+        slices,
+        arr_backs: back_links(in m.arr_backs.as_slice()),
+        arr_back_segs: copy_seq[u32](in m.arr_back_segs),
+        strs: strings(in m.strs.as_slice()),
+        str_bytes: copy_seq[u8](in m.str_bytes),
+        lit_strs: copy_seq[u64](in m.lit_strs),
+        some_sym: m.some_sym,
+        none_sym: m.none_sym,
+        fail_sym: m.fail_sym,
+        raise_sym: m.raise_sym,
+        overflow_sym: m.overflow_sym,
+        div_zero_sym: m.div_zero_sym,
+        index_sym: m.index_sym,
+        const_state: copy_seq[u8](in m.const_state),
+        const_vals: values(in m.const_vals.as_slice()),
+        ok_sym: m.ok_sym,
+        err_sym: m.err_sym,
+        zero_sym: m.zero_sym,
+        dot_sym: m.dot_sym,
+        obs: obs_copy(in m.obs),
+        vtab_sym: m.vtab_sym,
+        books: ChunkSeq::new[Book](),
+        book_spare: ChunkSeq::new[Book](),
+        book_ids: copy_seq[u64](in m.book_ids),
+        rboxes: region_boxes(in m.rboxes.as_slice()),
+        rmarks: region_marks(in m.rmarks.as_slice()),
+        tiles: tiled_rows(in m.tiles.as_slice()),
+        region_sym: m.region_sym,
+        index_field_sym: m.index_field_sym,
+        layouts: m.layouts.deep_clone_in_heap(),
+        canonical_nans: m.canonical_nans,
+        flushes: copy_seq[bool](in m.flushes),
+        float_modes: m.float_modes,
+        atomic_fns: copy_seq[u64](in m.atomic_fns),
+        vtab_starts: copy_seq[u64](in m.vtab_starts),
+        vtab_slots: copy_seq[u64](in m.vtab_slots),
+        slot_labels: copy_seq[u64](in m.slot_labels),
+        dyn_site: m.dyn_site,
+        fs: s_new(),
+        link_names: copy_seq[u8](in m.link_names),
+        link_starts: copy_seq[u64](in m.link_starts),
+        link_static: copy_seq[bool](in m.link_static),
+        foreign_host: m.foreign_host,
+        foreign_wait: m.foreign_wait,
+        foreign_effect: m.foreign_effect,
+        foreign_op: m.foreign_op,
+        task_host: m.task_host,
+        task_effects: copy_seq[u32](in m.task_effects),
+        probing: m.probing,
+        probe_hits: copy_seq[u32](in m.probe_hits),
+        probe_records: copy_seq[u64](in m.probe_records),
+        sym_nodes: copy_seq[u64](in m.sym_nodes),
+        sym_path: copy_seq[u64](in m.sym_path),
+    };
+    swap(inout next.program, inout m.program);
+    swap(inout next.fs, inout m.fs);
+    next
+}

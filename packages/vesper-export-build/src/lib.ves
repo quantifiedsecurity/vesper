@@ -151,9 +151,6 @@ const C_OBJECT: u64 = 12;
 const BOX_GENERIC: Str = "T";
 const BOX_FIELD: Str = "0";
 const MODE_COPY: u8 = 0;
-// A `.vsys` handle's one field (`ffi_lowering::HANDLE_FIELD`) and its type.
-const HANDLE_FIELD: Str = "$handle";
-const HANDLE_WORD: Str = "u64";
 const MODE_AFFINE: u8 = 1;
 const MODE_LINEAR: u8 = 2;
 // `Field.modality` for a field that inherits its component kind
@@ -428,7 +425,7 @@ impl Enc {
         if node.kind == TyKind::Named {
             let n = node.name;
             let arity = w(node.n);
-            if arity == 0 && is_handle_adt(in self.world, in self.names, n) {
+            if arity == 0 && is_handle_adt(in self.world, n) {
                 // A `.vsys` callback type is a copy handle.
                 let adt = self.world.adt(self.world.lookup(n));
                 class = if adt.mode == MODE_COPY {
@@ -1810,16 +1807,9 @@ fn add_instance(
 }
 
 // The handle types the imported `.vsys` libraries declare, as the FFI
-// lowering appends them (`types::Generated`): `struct <Name> { $handle: u64 }`
-// with the declared mode (copy for a `callback` type), span 0..0.
-fn add_handle_types(
-    inout world: World,
-    inout names: Names,
-    inout types: Types,
-    in imports: Slice[Descriptor],
-) {
-    let handle_field = names.intern(in HANDLE_FIELD.as_bytes());
-    let word = types.named0(names.intern(in HANDLE_WORD.as_bytes()));
+// lowering appends them (`types::Generated`): a carrier type of the declared
+// mode (copy for a `callback` type), span 0..0.
+fn add_handle_types(inout world: World, inout names: Names, in imports: Slice[Descriptor]) {
     for descriptor in imports {
         for h in 0..descriptor.handles.len() {
             let text = token(in descriptor.handles.as_slice(), h);
@@ -1828,50 +1818,16 @@ fn add_handle_types(
                 continue;
             }
             let mode = descriptor.handle_modes.try_get(h).unwrap_or(MODE_COPY);
-            let fa = n32(world.fields.len());
-            world.fields
-                .push(Field { name: handle_field, ty: word, modality: FIELD_INHERITS_MODE });
-            let va = n32(world.variants.len());
-            world.variants.push(Variant { name: sym, fa, fc: 1, named: true });
-            let idx = n32(world.adts.len());
-            world.adts.push(Adt {
-                name: sym,
-                mode,
-                ga: 0,
-                gn: 0,
-                va,
-                vn: 1,
-                is_enum: false,
-                tile: 0,
-                span_zero: true,
-            });
-            set_by_symbol(inout world.by_name, sym, inc32(idx));
+            world.add_carrier(sym, mode);
         }
     }
 }
 
-// Whether named type `n` (no arguments) is a `.vsys` handle: an ADT with a
-// `$handle` field (plan_words.rs `is_extern_handle`).
-fn is_handle_adt(in world: World, in names: Names, n: u32) -> bool {
+// Whether named type `n` (no arguments) is a `.vsys` handle
+// (`Adt::is_carrier`).
+fn is_handle_adt(in world: World, n: u32) -> bool {
     let ai = world.lookup(n);
-    if ai == NO_ADT {
-        return false;
-    }
-    let handle_field = names.lookup(in HANDLE_FIELD.as_bytes());
-    if handle_field == NONE32 {
-        return false;
-    }
-    let adt = world.adt(ai);
-    for v in 0..w(adt.vn) {
-        let variant = world.variant(add(w(adt.va), v));
-        for f in 0..w(variant.fc) {
-            let field = world.field(add(w(variant.fa), f));
-            if field.name == handle_field {
-                return true;
-            }
-        }
-    }
-    false
+    ai != NO_ADT && world.adt(ai).is_carrier()
 }
 
 // The target a native build for OS `os` lowers `.vsys` imports for: the
@@ -3149,7 +3105,7 @@ fn export_plan_input_discovered(
     // The export projection installs ABI-only declarations into its tables.
     // Shared native declarations always use the original tables.
     add_box_prelude(inout cp.world, inout cp.names, inout cp.types, in front.modules.as_slice());
-    add_handle_types(inout cp.world, inout cp.names, inout cp.types, in imports.as_slice());
+    add_handle_types(inout cp.world, inout cp.names, in imports.as_slice());
     // The root module's public names (not qualified), as collected symbols.
     let names = assembly_public_names(in front.assembly);
     let mut public = take_vector[bool](inout cp.types.work.flags);

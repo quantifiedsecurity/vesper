@@ -61,6 +61,8 @@ pub const L_SENTINEL: u8 = 4;
 const NICHE_PACKING: u64 = 1;
 // A word, which is a niche payload's size and an enum's tag size.
 const WORD_SIZE: u32 = 8;
+// The words of a carrier type's value.
+const CARRIER_WORDS: u64 = 1;
 // The words of a struct field of `fn` type: the address of the function's
 // code, then up to three captured words. A `fn` value anywhere else is one
 // word.
@@ -124,6 +126,38 @@ pub copy struct LMark {
 }
 
 impl Layouts {
+    // A copy in the heap's current top, sharing nothing with `self`.
+    pub fn deep_clone_in_heap(in self) -> Layouts {
+        let mut nodes = ChunkSeq::with_capacity[LNode](self.nodes.len());
+        for i in 0..self.nodes.len() {
+            if let Option::Some(node) = self.nodes.try_get(i) {
+                let LNode { ty, size, kind, a, n } = node;
+                nodes.push(LNode { ty, size, kind, a, n });
+            }
+        }
+        let mut fields = ChunkSeq::with_capacity[LField](self.fields.len());
+        for i in 0..self.fields.len() {
+            if let Option::Some(field) = self.fields.try_get(i) {
+                let LField { name, ty, offset, layout } = field;
+                fields.push(LField { name, ty, offset, layout });
+            }
+        }
+        let mut variants = ChunkSeq::with_capacity[LVariant](self.variants.len());
+        for i in 0..self.variants.len() {
+            if let Option::Some(variant) = self.variants.try_get(i) {
+                let LVariant { name, fa, fc, sentinel } = variant;
+                variants.push(LVariant { name, fa, fc, sentinel });
+            }
+        }
+        let mut err = ChunkSeq::new[u8]();
+        err.extend(in self.err.as_slice());
+        let mut seen = ChunkSeq::new[u32]();
+        seen.extend(in self.seen.as_slice());
+        let mut digits = ChunkSeq::new[u32]();
+        digits.extend(in self.digits.as_slice());
+        Layouts { nodes, fields, variants, err, seen, digits, high: self.high }
+    }
+
     pub fn node(in self, l: u32) -> LNode {
         match self.nodes.try_get(w(l)) {
             Option::Some(n) => n,
@@ -462,6 +496,15 @@ fn build(
         return ls.fail(in t, in names, "native layout is not defined for ", ty, "");
     }
     let a = wd.adt(ai);
+    // A carrier type (`Adt::is_carrier`) is the one word of its carrier.
+    if a.is_carrier() {
+        let word = word_tuple(inout t, k, CARRIER_WORDS);
+        let l = build(inout ls, inout t, inout names, in wd, word, inc(depth));
+        if l == NONE32 {
+            return NONE32;
+        }
+        return retag(inout ls, l, ty);
+    }
     // `Option` of a `@sentinel_packed` alias stores `None` as its witness.
     let witness = packed_option_witness(in t, in names, k, ty);
     if a.gn != n.n && witness.is_none() {

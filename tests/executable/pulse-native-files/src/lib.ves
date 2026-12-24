@@ -1,5 +1,8 @@
 //! The files a driver reads on Unix, each named by its descriptor.
 
+use @vesper/ffi::{OsError, c_str};
+use self::sys::kernel_files::{c_write, close, creat, open, pipe, unlink};
+
 const O_RDONLY: i32 = 0;
 /// Read and write for its owner.
 const DATA_MODE: i32 = 384;
@@ -14,26 +17,27 @@ pub struct PipeEnds {
 }
 
 fn open_path(in path: Str) -> u64 eff [Ffi[KernelFiles]] {
-    match KernelFiles::open(in path.as_bytes(), O_RDONLY, 0) {
-        Result::Ok((fd, _errno)) => if fd < 0 {
-            0
-        } else {
-            widen_u64(wrapping_u32(fd))
-        },
-        Result::Err(_) => 0,
+    let Option::Some(name) = c_str(in path.as_bytes()) else {
+        return 0;
+    };
+    let (fd, _) = int_outcome(open(in name, O_RDONLY, 0));
+    if fd < 0 {
+        0
+    } else {
+        widen_u64(wrapping_u32(fd))
     }
 }
 
 /// A regular file holding `data`, open for reading and already unlinked.
 pub fn data_file(in data: Slice[u8]) -> u64 eff [Ffi[KernelFiles]] {
-    let made = match KernelFiles::creat(in DATA_PATH.as_bytes(), DATA_MODE) {
-        Result::Ok((fd, _errno)) => fd,
-        Result::Err(_) => -1,
+    let Option::Some(name) = c_str(in DATA_PATH.as_bytes()) else {
+        return 0;
     };
-    let _ = KernelFiles::write(made, in data);
-    let _ = KernelFiles::close(made);
+    let (made, _) = int_outcome(creat(in name, DATA_MODE));
+    let _ = c_write(made, in data);
+    let _ = close(made);
     let file = open_path(in DATA_PATH);
-    let _ = KernelFiles::unlink(in DATA_PATH.as_bytes());
+    let _ = unlink(in name);
     file
 }
 
@@ -45,16 +49,25 @@ pub fn null_file() -> u64 eff [Ffi[KernelFiles]] {
 pub fn pipe_holding(in data: Slice[u8]) -> PipeEnds eff [Ffi[KernelFiles]] {
     let mut ends = ChunkSeq::new[u64]();
     ends.push(0);
-    if KernelFiles::pipe(inout ends.as_slice_mut()) != 0 {
+    if pipe(inout ends.as_slice_mut()) != 0 {
         return PipeEnds { read: 0, write: 0 };
     }
     let pair = ends.try_get(0).unwrap_or(0);
     let read = widen_u64(wrapping_u32(pair));
     let write = widen_u64(wrapping_u32(pair >> HALF_BITS));
-    let _ = KernelFiles::write(wrapping_i32(wrapping_u32(write)), in data);
+    let _ = c_write(wrapping_i32(wrapping_u32(write)), in data);
     PipeEnds { read, write }
 }
 
 pub fn close_file(file: u64) eff [Ffi[KernelFiles]] {
-    let _ = KernelFiles::close(wrapping_i32(wrapping_u32(file)));
+    let _ = close(wrapping_i32(wrapping_u32(file)));
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }

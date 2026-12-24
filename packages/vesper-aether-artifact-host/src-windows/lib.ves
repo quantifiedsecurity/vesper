@@ -1,5 +1,21 @@
 // The `kernel32` calls of a verified page read (Windows).
+use @vesper/ffi::{OsError, c_wstr};
 use @vesper-std/fs::{IoError, wide_path};
+use self::sys::artifact_file::{
+    FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ,
+    GENERIC_READ,
+    HandleInfo,
+    INVALID_HANDLE_VALUE,
+    OPEN_EXISTING,
+    close_handle,
+    create_file_w,
+    get_file_information_by_handle,
+    read_file,
+};
 
 // What the open file is.
 pub copy struct ArtifactFacts {
@@ -23,23 +39,24 @@ pub copy enum ArtifactOpen {
 const HIGH_WORD_SHIFT: u32 = 32;
 
 fn open_wide(in path: Slice[u16]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
-    match ArtifactFile::CreateFileW(
-        in path,
-        ArtifactFile::GENERIC_READ,
-        ArtifactFile::FILE_SHARE_READ,
-        0,
-        ArtifactFile::OPEN_EXISTING,
-        ArtifactFile::FILE_FLAG_OPEN_REPARSE_POINT,
-        0,
-    ) {
-        Result::Ok((handle, code)) => {
-            if handle == ArtifactFile::INVALID_HANDLE_VALUE {
-                ArtifactOpen::ArtifactOpenFailed(code)
-            } else {
-                ArtifactOpen::ArtifactOpened(handle)
-            }
-        }
-        Result::Err(_) => ArtifactOpen::ArtifactBadPath,
+    let Option::Some(name) = c_wstr(in path) else {
+        return ArtifactOpen::ArtifactBadPath;
+    };
+    let (handle, code) = handle_outcome(
+        create_file_w(
+            in name,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            0,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        ),
+    );
+    if handle == INVALID_HANDLE_VALUE {
+        ArtifactOpen::ArtifactOpenFailed(code)
+    } else {
+        ArtifactOpen::ArtifactOpened(handle)
     }
 }
 
@@ -71,16 +88,15 @@ pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[Artifact
         index_high: 0,
         index_low: 0,
     };
-    let (status, code) = ArtifactFile::GetFileInformationByHandle(handle, inout info);
+    let (status, code) = bool_outcome(get_file_information_by_handle(handle, inout info));
     if status == 0 {
         return Result::Err(code);
     }
-    let special = ArtifactFile::FILE_ATTRIBUTE_DIRECTORY
-        | ArtifactFile::FILE_ATTRIBUTE_REPARSE_POINT;
+    let special = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
     Result::Ok(
         ArtifactFacts {
             regular: (info.attributes & special) == 0,
-            writable: (info.attributes & ArtifactFile::FILE_ATTRIBUTE_READONLY) == 0,
+            writable: (info.attributes & FILE_ATTRIBUTE_READONLY) == 0,
             links: widen_u64(info.links),
             size: wrapping_shl_u64(widen_u64(info.size_high), HIGH_WORD_SHIFT)
                 | widen_u64(info.size_low),
@@ -91,7 +107,7 @@ pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[Artifact
 // One read into `buf`: the bytes read, 0 at the end of the file.
 pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
     let mut read: u32 = 0;
-    let (status, code) = ArtifactFile::ReadFile(handle, inout buf, inout read, 0);
+    let (status, code) = bool_outcome(read_file(handle, inout buf, inout read, 0));
     if status == 0 {
         return Result::Err(code);
     }
@@ -99,5 +115,23 @@ pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [F
 }
 
 pub fn close_object(handle: u64) eff [Ffi[ArtifactFile]] {
-    let _ = ArtifactFile::CloseHandle(handle);
+    let _ = close_handle(handle);
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn bool_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (0, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn handle_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (INVALID_HANDLE_VALUE, wrapping_u32(widen_i64(failure.code))),
+    }
 }

@@ -1,7 +1,27 @@
+use self::sys::kvm_host::{
+    KvmInterrupt,
+    MemoryRegion,
+    Regs,
+    Sregs,
+    c_ioctl,
+    c_region,
+    close,
+    copy_region,
+    copy_regs,
+    copy_sregs,
+    interrupt,
+    kvm_regs,
+    kvm_sregs,
+    load,
+    map_checked,
+    munmap,
+    store,
+};
 use super::{EXIT_HLT, EXIT_IO, GET_REGS, GET_SREGS};
 use super::block_guest::{BlockExit, PVH_BLOCK_HALT, block_exit, block_matches};
 use super::device::{Access, DeviceOptions, DeviceReport, EXIT_MMIO, default_devices};
 use super::error::{KvmError, Operation, Refusal};
+use super::outcome::{address_outcome, int_outcome};
 use super::pvh::{ENTRY_GPA, RAM_BYTES};
 
 // Ordered x86-64 UAPI fixtures for linux_host::run_port_write_guest.
@@ -222,12 +242,12 @@ fn size(request: u64) -> u64 {
 
 fn word(base: u64, offset: u64) -> u64 eff [Ffi[KvmHost]] {
     let mut result: u64 = 0;
-    let _ = KvmHost::load(inout result, base +% offset, WORD_BYTES);
+    let _ = load(inout result, base +% offset, WORD_BYTES);
     result
 }
 
 fn put(base: u64, offset: u64, value: u64) eff [Ffi[KvmHost]] {
-    let _ = KvmHost::store(base +% offset, in value, WORD_BYTES);
+    let _ = store(base +% offset, in value, WORD_BYTES);
 }
 
 // The following request numbers, byte offsets and expected field values
@@ -236,13 +256,13 @@ fn put(base: u64, offset: u64, value: u64) eff [Ffi[KvmHost]] {
 pub fn memory(inout h: Driver, fd: i32, request: u64, in region: MemoryRegion) -> i32
     eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, err) = KvmHost::region(fd, request, in region);
+        let (rc, err) = int_outcome(c_region(fd, request, in region));
         if rc != 0 {
             h.failure = KvmError::Kvm(Operation::SetRegion, err);
         }
         return rc;
     }
-    let _ = KvmHost::copy_region(h.area, in region, REGION_BYTES);
+    let _ = copy_region(h.area, in region, REGION_BYTES);
     let page_ok = if h.pvh {
         word(h.area, 16) == 2097152
     } else {
@@ -302,7 +322,7 @@ pub fn memory(inout h: Driver, fd: i32, request: u64, in region: MemoryRegion) -
 pub fn segments(inout h: Driver, fd: i32, request: u64, inout regs: Sregs) -> i32
     eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, err) = KvmHost::sregs(fd, request, inout regs);
+        let (rc, err) = int_outcome(kvm_sregs(fd, request, inout regs));
         if rc != 0 {
             let op = if request == GET_SREGS {
                 Operation::GetSegments
@@ -324,7 +344,7 @@ pub fn segments(inout h: Driver, fd: i32, request: u64, inout regs: Sregs) -> i3
             request == 0x8138ae83
         },
         WRITE_SEGMENTS => {
-            let _ = KvmHost::copy_sregs(h.area, in regs, SREGS_BYTES);
+            let _ = copy_sregs(h.area, in regs, SREGS_BYTES);
             let state = if h.pvh {
                 let mut flat = true;
                 for i in 1..FIRST_SYSTEM_SEGMENT {
@@ -371,7 +391,7 @@ pub fn segments(inout h: Driver, fd: i32, request: u64, inout regs: Sregs) -> i3
 pub fn registers(inout h: Driver, fd: i32, request: u64, inout regs: Regs) -> i32
     eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, err) = KvmHost::regs(fd, request, inout regs);
+        let (rc, err) = int_outcome(kvm_regs(fd, request, inout regs));
         if rc != 0 {
             let op = if request == GET_REGS {
                 Operation::GetRegisters
@@ -391,7 +411,7 @@ pub fn registers(inout h: Driver, fd: i32, request: u64, inout regs: Regs) -> i3
             request == 0x8090ae81
         },
         WRITE_GENERAL => {
-            let _ = KvmHost::copy_regs(h.area, in regs, REGS_BYTES);
+            let _ = copy_regs(h.area, in regs, REGS_BYTES);
             let entry = if h.pvh {
                 word(h.area, 8) == 0x6000 && word(h.area, 128) == 0x100000
             } else {
@@ -1781,7 +1801,7 @@ fn irq_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
 pub fn inject(inout h: Driver, fd: i32, request: u64, in value: KvmInterrupt) -> bool
     eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, err) = KvmHost::interrupt(fd, request, in value);
+        let (rc, err) = int_outcome(interrupt(fd, request, in value));
         if rc != 0 {
             h.failure = KvmError::Kvm(Operation::InjectInterrupt, err);
         }
@@ -1975,7 +1995,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     put(h.area, 4096, byte);
     if offset == TRACE_LENGTH -% 1 {
         // The first byte is correct. The count alone must reject this exit.
-        let _ = KvmHost::store(h.area +% offset, in byte, 1);
+        let _ = store(h.area +% offset, in byte, 1);
     }
     (0, 0)
 }
@@ -2002,7 +2022,7 @@ fn expected(in h: Driver, fd: i32, request: u64, argument: u64) -> bool {
 pub fn ioctl(inout h: Driver, fd: i32, request: u64, argument: u64) -> (i32, u32)
     eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, err) = KvmHost::ioctl(fd, request, argument);
+        let (rc, err) = int_outcome(c_ioctl(fd, request, argument));
         return (rc, err);
     }
     let index = event(in h);
@@ -2063,7 +2083,7 @@ pub fn ioctl(inout h: Driver, fd: i32, request: u64, argument: u64) -> (i32, u32
 pub fn map_run(inout h: Driver, fd: i32, length: u64, prot: i32, flags: i32) -> u64
     eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (address, err) = KvmHost::map_checked(0, length, prot, flags, fd, 0);
+        let (address, err) = address_outcome(map_checked(0, length, prot, flags, fd, 0));
         if address == MAP_FAILED {
             h.failure = KvmError::Kvm(Operation::MapCpu, err);
         }
@@ -2091,7 +2111,7 @@ pub fn map_run(inout h: Driver, fd: i32, length: u64, prot: i32, flags: i32) -> 
 
 pub fn unmap_run(inout h: Driver, addr: u64, length: u64) eff [Ffi[KvmHost]] {
     if live(in h) {
-        let _ = KvmHost::munmap(addr, length);
+        let _ = munmap(addr, length);
     } else {
         h.ok = h.ok && h.mapped && h.area == addr && length == TRACE_LENGTH;
         h.mapped = false;
@@ -2100,7 +2120,7 @@ pub fn unmap_run(inout h: Driver, addr: u64, length: u64) eff [Ffi[KvmHost]] {
 
 pub fn release(inout h: Driver, fd: i32) eff [Ffi[KvmHost]] {
     if live(in h) {
-        let _ = KvmHost::close(fd);
+        let _ = close(fd);
     } else if fd == TRACE_VCPU {
         h.ok = h.ok && h.cpu && !h.mapped;
         h.cpu = false;

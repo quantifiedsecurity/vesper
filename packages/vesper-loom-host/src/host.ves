@@ -37,6 +37,7 @@ use @vesper/wasi-host::{
     preopen,
 };
 use @vesper/wasmtime::{
+    ComponentFunction,
     EngineSettings,
     StoreLimits,
     TrapKind,
@@ -61,6 +62,13 @@ use @vesper/wasmtime::{
     save_component,
     scalar_of,
     set_fuel,
+    wasm_engine_delete,
+    wasmtime_component_delete,
+    wasmtime_component_linker_delete,
+    wasmtime_component_linker_new,
+    wasmtime_error_delete,
+    wasmtime_store_context,
+    wasmtime_store_delete,
 };
 use self::bytes::byte_at;
 use self::config::{Layout, OUTPUT_GUEST_PATH, ResourceLimits, StepConfig, validate};
@@ -138,24 +146,24 @@ struct Session {
     linker: u64,
 }
 
-fn close_session(sink session: Session) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system]] {
+fn close_session(sink session: Session) eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if session.store != 0 {
-        Wasmtime::wasmtime_store_delete(session.store);
+        wasmtime_store_delete(session.store);
     }
     if session.linker != 0 {
-        Wasmtime::wasmtime_component_linker_delete(session.linker);
+        wasmtime_component_linker_delete(session.linker);
     }
     if session.component != 0 {
-        Wasmtime::wasmtime_component_delete(session.component);
+        wasmtime_component_delete(session.component);
     }
     if session.engine != 0 {
-        Wasmtime::wasm_engine_delete(session.engine);
+        wasm_engine_delete(session.engine);
     }
     if session.probe_component != 0 {
-        Wasmtime::wasmtime_component_delete(session.probe_component);
+        wasmtime_component_delete(session.probe_component);
     }
     if session.probe_engine != 0 {
-        Wasmtime::wasm_engine_delete(session.probe_engine);
+        wasm_engine_delete(session.probe_engine);
     }
     if session.budget != 0 {
         delete_memory_budget(session.budget);
@@ -313,18 +321,18 @@ fn measure_start(
     component: u64,
     in settings: WasiConfig,
     in limits: ResourceLimits,
-) -> Start eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system]] {
+) -> Start eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let mut start = Start { exhausted: false, fuel: 0 };
     let wasi = new_wasi(in settings);
     let memory_bytes = limit_of(limits.max_memory_bytes);
     let store_limits = store_limits_of(in limits, memory_bytes);
     let store = new_store(engine, in store_limits);
-    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let linker = wasmtime_component_linker_new(engine);
     if wasi != 0 && store != 0 && define_wasi(linker, engine, component, wasi) {
-        let context = Wasmtime::wasmtime_store_context(store);
+        let context = wasmtime_store_context(store);
         let error = set_fuel(context, limits.fuel);
         if error != 0 {
-            Wasmtime::wasmtime_error_delete(error);
+            wasmtime_error_delete(error);
         } else {
             match instantiate_guest(linker, context, component) {
                 Result::Ok(instance) => {
@@ -336,9 +344,9 @@ fn measure_start(
             }
         }
     }
-    Wasmtime::wasmtime_component_linker_delete(linker);
+    wasmtime_component_linker_delete(linker);
     if store != 0 {
-        Wasmtime::wasmtime_store_delete(store);
+        wasmtime_store_delete(store);
     }
     if wasi != 0 {
         delete_wasi(wasi);
@@ -358,7 +366,7 @@ fn prepare(
     inout linker: u64,
     in layout: Layout,
     in config: StepConfig,
-) -> Option[SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system]] {
+) -> Option[SandboxError] eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let limits = config.limits;
     let settings = WasiConfig {
         wall_clock_ns: config.determinism.wall_clock_ns,
@@ -402,13 +410,13 @@ fn prepare(
     // This engine's instantiation also pays for copying the initial memory,
     // which is no larger than all the memory a run may have. `enter` sets the
     // fuel the guest has left once it is instantiated.
-    let context = Wasmtime::wasmtime_store_context(store);
+    let context = wasmtime_store_context(store);
     let error = set_fuel(context, capped_sum(limits.fuel, limits.max_memory_bytes));
     if error != 0 {
         let message = error_message(error);
         return Option::Some(message_error(SandboxCode::ScHost, "Host", in message.as_slice()));
     }
-    linker = Wasmtime::wasmtime_component_linker_new(engine);
+    linker = wasmtime_component_linker_new(engine);
     if !define_wasi(linker, engine, component, wasi) {
         return Option::Some(host_failure("cannot define WASI"));
     }
@@ -545,7 +553,7 @@ fn enter(
     interface: Str,
     version: u32,
 ) -> Result[ComponentFunction, SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let context = Wasmtime::wasmtime_store_context(session.store);
+    let context = wasmtime_store_context(session.store);
     let instance = match instantiate_guest(session.linker, context, session.component) {
         Result::Ok(instance) => instance,
         Result::Err(message) => {
@@ -605,7 +613,7 @@ fn call_run(
     args: u64,
     results: u64,
 ) -> Option[SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let context = Wasmtime::wasmtime_store_context(session.store);
+    let context = wasmtime_store_context(session.store);
     let error = call_guest(context, in run, args, 1, results, 1);
     if error != 0 {
         return Option::Some(call_failure(in session, in limits, error));
@@ -624,12 +632,12 @@ fn finish(
     in layout: Layout,
     in limits: ResourceLimits,
 ) -> Result[Usage, SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
-    let context = Wasmtime::wasmtime_store_context(store);
+    let context = wasmtime_store_context(store);
     let fuel_consumed = limits.fuel -% fuel_left(context);
     let peak_memory_bytes = memory_peak(budget);
     let stdout = captured_stdout(wasi);
     let stderr = captured_stderr(wasi);
-    Wasmtime::wasmtime_store_delete(store);
+    wasmtime_store_delete(store);
     store = 0;
     match scan_outputs(
         in layout.output_dir.as_slice(),
@@ -650,7 +658,7 @@ fn step_with(
     args: u64,
     results: u64,
 ) -> Result[StepReport, SandboxError]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system], Ffi[StdFs]] {
+    eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
     let limits = config.limits;
     match prepare(
         session.engine,
@@ -701,7 +709,7 @@ pub fn run_step(
     in config: StepConfig,
     in invocation: Invocation,
 ) -> Result[StepReport, SandboxError]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system], Ffi[StdFs]] {
+    eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
     let mut session = open_session(config.limits);
     let failed = load(
         session.engine,
@@ -746,7 +754,7 @@ fn quotation_with(
     args: u64,
     results: u64,
 ) -> Result[QuotationReport, QuotationFailure]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system], Ffi[StdFs]] {
+    eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
     let limits = config.limits;
     match prepare(
         session.engine,
@@ -798,7 +806,7 @@ pub fn run_quotation(
     in invocation: QuoteInvocation,
     quote_limits: QuoteLimits,
 ) -> Result[QuotationReport, QuotationFailure]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[wasi_system], Ffi[StdFs]] {
+    eff [Ffi[HostFiles], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
     let mut session = open_session(config.limits);
     let failed = load(
         session.engine,

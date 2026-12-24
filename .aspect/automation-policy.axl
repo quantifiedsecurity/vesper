@@ -1,4 +1,4 @@
-"""Reject newly introduced scripts and embedded workflow or configuration logic."""
+"""Reject new scripts, embedded workflow or configuration logic and paths Windows cannot check out."""
 
 load("./lib/process.axl", "capture", "command", "scratch_dir")
 
@@ -13,6 +13,44 @@ _COMMAND_KEYS = ["run", "script", "scripts", "command", "commands", "cmd", "entr
                  "before_script", "after_script", "build_command", "install_command", "deploy_command", "start_command", "test_command"]
 _SHELL_START = ["if", "then", "elif", "else", "fi", "for", "while", "until", "case", "esac", "function", "do", "done",
                 "export", "source", "eval", "trap", "set", "unset", "exit", "return", "cd", "local", "declare", "read", "[[", "."]
+
+# Device names Windows reserves in every directory, with or without an extension.
+_WINDOWS_DEVICES = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+_WINDOWS_PORTS = ["COM", "LPT"]
+_WINDOWS_PORT_NUMBERS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+_WINDOWS_FORBIDDEN_CHARACTERS = ["<", ">", ":", "\"", "\\", "|", "?", "*"]
+_FIRST_PRINTABLE_CODE = 32
+
+def _windows_name_reason(name):
+    stem = name.split(".")[0].rstrip(" ").upper()
+    if stem in _WINDOWS_DEVICES or any([stem == port + number for port in _WINDOWS_PORTS for number in _WINDOWS_PORT_NUMBERS]):
+        return "reserved Windows device name"
+    if any([char in _WINDOWS_FORBIDDEN_CHARACTERS or ord(char) < _FIRST_PRINTABLE_CODE for char in name.elems()]):
+        return "character Windows forbids in a file name"
+    if name.endswith(".") or name.endswith(" "):
+        return "Windows file names cannot end in a dot or a space"
+    return None
+
+def _windows_path_findings(paths):
+    """Every tracked path, and directory, that a Windows checkout cannot create."""
+    failures = []
+    spellings = {}
+    for path in paths:
+        prefix = ""
+        for name in path.split("/"):
+            prefix = prefix + "/" + name if prefix else name
+            folded = prefix.lower()
+            seen = spellings.get(folded)
+            if seen == prefix:
+                continue
+            if seen:
+                failures.append((prefix, "differs only by case from %r" % seen, ""))
+                continue
+            spellings[folded] = prefix
+            reason = _windows_name_reason(name)
+            if reason:
+                failures.append((prefix, reason, ""))
+    return failures
 
 def _basename(value):
     return value.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
@@ -243,6 +281,9 @@ def _text_violations(text):
 def _git(ctx, root, argv):
     return capture(ctx, "git", argv, root)
 
+def _tree_paths(ctx, root, revision):
+    return _git(ctx, root, ["ls-tree", "-r", "-z", "--full-tree", "--name-only", revision]).split("\x00")[:-1]
+
 def _revision(ctx, root, ref):
     return _git(ctx, root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"]).strip()
 
@@ -342,18 +383,23 @@ def _run(ctx):
     base, head = [_revision(ctx, root, ref) for ref in refs]
     base = _git(ctx, root, ["merge-base", base, head]).strip()
     failures = _inspect(ctx, root, base, head, scratch_dir(ctx, "vesper-automation-policy-"))
-    for path, reason, example in failures:
+    # The whole tree, not the change: a new name can collide with an old one.
+    unportable = _windows_path_findings(_tree_paths(ctx, root, head))
+    for path, reason, example in failures + unportable:
         detail = " (%s)" % repr(example[:160]) if example else ""
         ctx.std.io.stderr.write("%r: %s%s\n" % (path, reason, detail))
     if failures:
         ctx.std.io.stderr.write("Use an Aspect task written in AXL or a Windows PowerShell .ps1 entry point. See AGENTS.md.\n")
+    if unportable:
+        ctx.std.io.stderr.write("Rename these paths: a Windows checkout cannot create them.\n")
+    if failures or unportable:
         return 1
-    ctx.std.io.stdout.write("No new scripts or inline automation logic\n")
+    ctx.std.io.stdout.write("No new scripts or inline automation logic, and every path checks out on Windows\n")
     return 0
 
 check_automation_policy = task(
     kind = "check-automation-policy", group = ["ci"],
-    summary = "Reject new Python or shell scripts and inline automation logic",
+    summary = "Reject new scripts, inline automation logic and paths Windows cannot check out",
     implementation = _run, args = {"tool_args": args.trailing_var_args(description = _USAGE)},
 )
 
@@ -459,7 +505,23 @@ runs:
     for path, _, _ in found:
         actual[path] = actual.get(path, 0) + 1
     _expect(actual == want, "Expected %r, got %r" % (want, found))
-    ctx.std.io.stdout.write("Passed automation policy cases for Git additions, direct commands, interpreters and inline logic\n")
+    portable = ["a/aux_table.ves", "a/auxv.vsys", "a/com10.txt", "a/console/b c.txt", "a/.hidden", "a/B.txt", "c/b.txt"]
+    _expect(not _windows_path_findings(portable), "Portable paths were rejected: %r" % _windows_path_findings(portable))
+    unportable = [
+        "a/aux.vsys", "Nul/x", "a/com1", "a/LPT9 .log", "a/what?.txt", "a/colon:name", "a/tab\there", "a/dot.", "a/space /x",
+        "Dir/one", "dir/two", "a/Case.txt", "a/case.txt",
+    ]
+    found = [path for path, _, _ in _windows_path_findings(unportable)]
+    want = [
+        "a/aux.vsys", "Nul", "a/com1", "a/LPT9 .log", "a/what?.txt", "a/colon:name", "a/tab\there", "a/dot.", "a/space ",
+        "dir", "a/case.txt",
+    ]
+    _expect(found == want, "Expected %r, got %r" % (want, found))
+    _fixture_blob(ctx, root, "sys/aux.vsys", "")
+    reserved = _fixture_commit(ctx, root, "A reserved name")
+    _expect([path for path, _, _ in _windows_path_findings(_tree_paths(ctx, root, reserved))] == ["sys/aux.vsys"],
+            "A reserved name in a commit was not found")
+    ctx.std.io.stdout.write("Passed automation policy cases for Git additions, direct commands, interpreters, inline logic and Windows paths\n")
     return 0
 
 test_automation_policy = task(
