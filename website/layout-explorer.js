@@ -11,6 +11,10 @@ function pill(text, tone = "neutral") {
   return el("span", `dbg-pill dbg-pill-${tone}`, text);
 }
 
+function meta(text) {
+  return el("span", "dbg-meta", text);
+}
+
 function modeTone(mode) {
   if (mode === "linear") return "linear";
   if (mode === "copy") return "copy";
@@ -81,7 +85,7 @@ export function computeStructLayout(st, source = "") {
     const aligned = isWire ? offset : Math.ceil(offset / align) * align;
     const pad = aligned - offset;
     totalPadding += pad;
-    fields.push({ name: f.name, ty: f.ty, offset: aligned, size, paddingBefore: pad, isGhost: false, lane: f.lane });
+    fields.push({ name: f.name, ty: f.ty, offset, aligned, size, paddingBefore: pad, isGhost: false, lane: f.lane });
     offset = aligned + size;
   }
 
@@ -107,24 +111,23 @@ export function computeStructLayout(st, source = "") {
 export function renderArenaByteSlab(region) {
   const wrap = el("div", "le-arena-slab-wrap");
   const cap = Math.max(1, region.capacity || 64);
+  const used = region.used || 0;
+  const peak = region.peak || used;
 
-  // Cache-line / byte ruler header
   const ruler = el("div", "le-arena-ruler");
   ruler.append(
     el("span", "", "0x00"),
-    el("span", "", `cursor +0x${(region.used || 0).toString(16).toUpperCase()} (${region.used} B)`),
-    el("span", "", `peak ${region.peak || region.used} B / cap ${cap} B`),
+    el("span", "", `+0x${used.toString(16).toUpperCase()} \u00b7 ${used} B`),
+    el("span", "", `peak ${peak} / ${cap} B`),
   );
   wrap.append(ruler);
 
-  // Proportional slab bar
   const track = el("div", "le-arena-track");
 
-  // 64-byte L1 cache-line boundary ticks
   for (let cl = 64; cl < cap; cl += 64) {
     const tick = el("span", "le-cl-tick");
     tick.style.left = `${(cl / cap) * 100}%`;
-    tick.title = `64B L1 cache-line boundary (+0x${cl.toString(16).toUpperCase()})`;
+    tick.title = `64 B L1 cache-line boundary (+0x${cl.toString(16).toUpperCase()})`;
     track.append(tick);
   }
 
@@ -135,24 +138,22 @@ export function renderArenaByteSlab(region) {
     block.style.left = `${leftPct}%`;
     block.style.width = `${widthPct}%`;
     block.title = `Slot #${s.slotId} (${s.kind}): +0x${s.offset.toString(16).toUpperCase()}..${(s.offset + s.size).toString(16).toUpperCase()} (${s.size} B, ${s.status}) = ${s.value}`;
-    if (widthPct >= 10) {
-      block.append(el("span", "le-block-lbl", `#${s.slotId} ${s.size}B`));
+    if (widthPct >= 18) {
+      block.append(el("span", "le-block-lbl", `#${s.slotId} \u00b7 ${s.size}B`));
     }
     track.append(block);
   }
 
-  // LIFO Watermark pins
   for (const cp of (region.checkpoints || [])) {
     const pin = el("span", `dbg-cp-pin is-${cp.status}`);
     pin.style.left = `${Math.min(99, (cp.offset / cap) * 100)}%`;
-    pin.title = `Watermark #${cp.cpId} @ +0x${cp.offset.toString(16).toUpperCase()} (${cp.offset} B · ${cp.status})`;
+    pin.title = `Watermark #${cp.cpId} @ +0x${cp.offset.toString(16).toUpperCase()} (${cp.offset} B \u00b7 ${cp.status})`;
     track.append(pin);
   }
 
-  // Live O(1) bump cursor indicator
   const cursor = el("span", "le-bump-cursor");
-  cursor.style.left = `${Math.min(100, ((region.used || 0) / cap) * 100)}%`;
-  cursor.title = `O(1) bump cursor @ ${region.used} B`;
+  cursor.style.left = `${Math.min(100, (used / cap) * 100)}%`;
+  cursor.title = `O(1) bump cursor @ ${used} B`;
   track.append(cursor);
 
   wrap.append(track);
@@ -163,29 +164,33 @@ export function renderStructByteBar(layout) {
   const wrap = el("div", "le-byte-bar-wrap");
   const total = Math.max(1, layout.totalSize);
   const bar = el("div", "le-byte-bar");
-  const tones = ["teal", "blue", "amber", "purple", "accent"];
-  let colorIdx = 0;
+  const minVisualFlex = total * 0.085;
+  let stepIdx = 0;
 
   for (const f of layout.fields) {
     if (f.isGhost) continue;
     if (f.paddingBefore > 0) {
       const pad = el("div", "le-byte-seg is-pad");
-      pad.style.flex = String(f.paddingBefore);
+      pad.style.flex = String(Math.max(f.paddingBefore, minVisualFlex * 0.85));
       pad.title = `Alignment padding: ${f.paddingBefore} B`;
-      pad.textContent = `pad ${f.paddingBefore}B`;
+      pad.textContent = f.paddingBefore / total >= 0.1 ? `pad ${f.paddingBefore}B` : `${f.paddingBefore}B`;
       bar.append(pad);
     }
-    const seg = el("div", `le-byte-seg tone-${tones[colorIdx++ % tones.length]}`);
-    seg.style.flex = String(Math.max(1, f.size));
+    const toneCls = f.lane === "hot" ? "tone-hot" : (stepIdx++ % 2 === 0 ? "tone-even" : "tone-odd");
+    const seg = el("div", `le-byte-seg ${toneCls}`);
+    seg.style.flex = String(Math.max(f.size, minVisualFlex));
     seg.title = `${f.name}: ${f.ty} @ +${f.offset} B (${f.size} B)`;
-    seg.append(el("span", "le-seg-name", f.name), el("small", "le-seg-off", `+${f.offset} (${f.size}B)`));
+    seg.append(el("span", "le-seg-name", f.name));
+    if (f.size / total >= 0.14) {
+      seg.append(el("small", "le-seg-off", `+${f.offset} (${f.size}B)`));
+    }
     bar.append(seg);
   }
   if (layout.tailPad > 0) {
     const pad = el("div", "le-byte-seg is-pad");
-    pad.style.flex = String(layout.tailPad);
+    pad.style.flex = String(Math.max(layout.tailPad, minVisualFlex * 0.85));
     pad.title = `Tail stride padding: ${layout.tailPad} B`;
-    pad.textContent = `pad ${layout.tailPad}B`;
+    pad.textContent = layout.tailPad / total >= 0.1 ? `pad ${layout.tailPad}B` : `${layout.tailPad}B`;
     bar.append(pad);
   }
   if (layout.totalSize === 0) {
@@ -199,7 +204,7 @@ export function renderStructByteBar(layout) {
     const hotCols = layout.fields.filter(f => f.lane === "hot").map(f => f.name);
     const coldCols = layout.fields.filter(f => f.lane === "cold").map(f => f.name);
     const note = el("div", "le-tiled-note",
-      `tiled(${layout.tiled}) AoSoA: groups ${layout.tiled} contiguous [${hotCols.join(", ") || "hot"}] lanes per SIMD tile; cold [${coldCols.join(", ") || "meta"}] stored out-of-band.`);
+      `tiled(${layout.tiled}) AoSoA: groups ${layout.tiled} contiguous [${hotCols.join(", ") || "hot"}] lanes per SIMD tile; cold [${coldCols.join(", ") || "meta"}] stored out-of-band`);
     wrap.append(note);
   }
   return wrap;
@@ -211,27 +216,28 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
   const grid = el("div", "dbg-grid");
 
   const left = el("div", "dbg-col");
-  left.append(el("h4", "dbg-col-title", "Byte Layouts, Cache Lines & Niche Packing"));
+  left.append(el("h4", "dbg-col-title", "Byte layouts, cache lines, and niche packing"));
 
   for (const st of d.structs) {
     const layout = computeStructLayout(st, source);
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `struct ${st.name}`), pill(st.mode, modeTone(st.mode)));
-    if (layout.isWire) head.append(pill("wire (0 pad)", "amber"));
+    head.append(
+      el("code", "dbg-fn-name", `struct ${st.name}`),
+      st.mode === "linear" ? pill("linear", "linear") : meta(st.mode),
+    );
+    if (layout.isWire) head.append(pill("wire \u00b7 0 pad", "copy"));
     if (st.tiled) head.append(pill(`tiled(${st.tiled})`, "accent"));
-    head.append(el("span", "dbg-meta-right", `${layout.totalSize} B · align ${layout.align} B · ${layout.perCacheLine}/64B L1`));
-    card.append(head);
-
-    card.append(renderStructByteBar(layout));
+    head.append(el("span", "dbg-meta-right", `${layout.totalSize} B \u00b7 align ${layout.align} B \u00b7 ${layout.perCacheLine} / 64 B L1`));
+    card.append(head, renderStructByteBar(layout));
 
     const list = el("div", "dbg-fields");
     for (const f of layout.fields) {
       const r = el("div", "dbg-field-row");
       r.append(el("code", "dbg-field-name", f.name));
       if (f.isGhost) r.append(pill("ghost @0 (0 B)", "ghost"));
-      else r.append(pill(`+${f.offset}B (${f.size}B)`, "neutral"));
-      if (f.lane) r.append(pill(f.lane, f.lane === "hot" ? "amber" : "neutral"));
+      else r.append(meta(`+${f.offset} B \u00b7 ${f.size} B`));
+      if (f.lane) r.append(f.lane === "hot" ? pill("hot", "copy") : meta("cold"));
       r.append(el("code", "dbg-field-val", f.ty));
       list.append(r);
     }
@@ -242,10 +248,13 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
   for (const en of d.enums) {
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `enum ${en.name}`), pill(en.mode, modeTone(en.mode)));
+    head.append(
+      el("code", "dbg-fn-name", `enum ${en.name}`),
+      en.mode === "linear" ? pill("linear", "linear") : meta(en.mode),
+    );
     if (en.isRepr) {
       const rSz = PRIMITIVE_BYTES[en.reprType]?.[0] || 8;
-      head.append(pill(`repr ${en.reprType} (${rSz} B)`, "amber"));
+      head.append(meta(`repr ${en.reprType} (${rSz} B)`));
     }
     card.append(head);
     const list = el("div", "dbg-fields");
@@ -261,34 +270,37 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
     left.append(card);
   }
 
-  // Detect @sentinel_packed aliases in source
   for (const m of source.matchAll(/@sentinel_packed\s+type\s+(\w+)\s*=\s*\{\s*\w+\s*:\s*(\w+)\s*\|([^}]+)\}/g)) {
     const [, aliasName, baseTy, pred] = m;
     const sz = PRIMITIVE_BYTES[baseTy]?.[0] || 8;
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `@sentinel_packed ${aliasName}`), pill(`Option = ${sz} B (saves ${sz} B tag)`, "copy"));
-    head.append(el("span", "dbg-meta-right", `${Math.floor(64 / sz)} slots / 64B L1`));
+    head.append(el("code", "dbg-fn-name", `@sentinel_packed ${aliasName}`), pill(`Option = ${sz} B (saves ${sz} B)`, "copy"));
+    head.append(el("span", "dbg-meta-right", `${Math.floor(64 / sz)} / 64 B L1`));
     card.append(head);
-    card.append(el("code", "dbg-heap-val", `base ${baseTy} (${sz} B) · niche witness from (${pred.trim()})`));
+    card.append(el("code", "dbg-heap-val", `base ${baseTy} (${sz} B) \u00b7 niche witness (${pred.trim()})`));
     left.append(card);
   }
 
   for (const q of d.quotients) {
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `quotient ${q.name}`), pill(q.mode, modeTone(q.mode)), pill(`modulo ${q.eqFn}`, "ghost"));
+    head.append(
+      el("code", "dbg-fn-name", `quotient ${q.name}`),
+      q.mode === "linear" ? pill("linear", "linear") : meta(q.mode),
+      meta(`modulo ${q.eqFn}`),
+    );
     card.append(head);
-    card.append(el("code", "dbg-heap-val", `repr ${q.reprType} · @respects [${q.methods.join(", ")}]`));
+    card.append(el("code", "dbg-heap-val", `repr ${q.reprType} \u00b7 @respects [${q.methods.join(", ")}]`));
     left.append(card);
   }
 
   if (!left.querySelector(".dbg-card")) {
-    left.append(el("div", "dbg-card dbg-empty", "Primitive & standard-library layouts (ChunkSeq packs u8/i8/bool @ 1B, u16/i16 @ 2B, u32/i32/f32 @ 4B)."));
+    left.append(el("div", "dbg-card dbg-empty", "Primitive and standard-library layouts (ChunkSeq packs u8/i8/bool at 1 B, u16/i16 at 2 B, u32/i32/f32 at 4 B)"));
   }
 
   const right = el("div", "dbg-col");
-  right.append(el("h4", "dbg-col-title", "Modal Signatures, Projections & Effects"));
+  right.append(el("h4", "dbg-col-title", "Modal signatures, projections, and effects"));
 
   for (const fn of d.functions) {
     const card = el("div", "dbg-card");
@@ -298,9 +310,9 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
     if (fn.isRealtime) head.append(pill("@realtime", "amber"));
     if (fn.isGhost) head.append(pill("ghost @0", "ghost"));
     if (fn.isGen) head.append(pill("gen fn", "accent"));
-    if (fn.isTest) head.append(pill("@test", "copy"));
-    if (fn.eff) head.append(pill(`eff [${fn.eff}]`, "ghost"));
-    else head.append(pill("ambient / pure", "copy"));
+    if (fn.isTest) head.append(meta("@test"));
+    if (fn.eff) head.append(meta(`eff [${fn.eff}]`));
+    else head.append(meta("pure / ambient"));
     head.append(el("span", "dbg-meta-right", `-> ${fn.retType}`));
     card.append(head);
     if (fn.params.length) {
@@ -308,7 +320,9 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
       for (const p of fn.params) {
         const r = el("div", "dbg-field-row");
         r.append(el("code", "dbg-field-name", p.name));
-        r.append(pill(p.isGhost ? "ghost @0" : p.passMode, p.isGhost ? "ghost" : passTone(p.passMode)));
+        if (p.isGhost) r.append(pill("ghost @0", "ghost"));
+        else if (p.passMode === "inout" || p.passMode === "out" || p.passMode === "sink") r.append(pill(p.passMode, passTone(p.passMode)));
+        else r.append(meta(p.passMode));
         const projNote = p.projections ? `.{${p.projections.map(x => `${x.mode} ${x.field}`).join(", ")}} : ` : "";
         r.append(el("code", "dbg-field-val", projNote + (p.ty || "_")));
         list.append(r);
@@ -321,7 +335,7 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
   for (const ef of d.effects) {
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `effect ${ef.name}`), pill(ef.mode, modeTone(ef.mode)));
+    head.append(el("code", "dbg-fn-name", `effect ${ef.name}`), ef.mode === "linear" ? pill("linear", "linear") : meta(ef.mode));
     card.append(head);
     card.append(el("code", "dbg-heap-val", ef.alias ? `= ${ef.alias}` : ef.ops.join("; ")));
     right.append(card);
@@ -330,7 +344,7 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
   for (const sg of d.sugars) {
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `sugar ${sg.name}`), pill(sg.kind + (sg.infixOp ? ` ${sg.infixOp}` : ""), "accent"));
+    head.append(el("code", "dbg-fn-name", `sugar ${sg.name}`), meta(sg.kind + (sg.infixOp ? ` ${sg.infixOp}` : "")));
     card.append(head);
     right.append(card);
   }

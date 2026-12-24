@@ -7,14 +7,29 @@ function el(tag, className, text) {
   return node;
 }
 
+function rich(tag, className, text) {
+  const node = el(tag, className);
+  const parts = String(text || '').split(/`([^`]+)`/g);
+  parts.forEach((part, idx) => {
+    if (!part) return;
+    if (idx % 2 === 1) node.append(el('code', 'dbg-inline-code', part));
+    else node.append(document.createTextNode(part));
+  });
+  return node;
+}
+
 function pill(text, tone = 'neutral') {
   return el('span', `dbg-pill dbg-pill-${tone}`, text);
+}
+
+function meta(text) {
+  return el('span', 'dbg-meta', text);
 }
 
 export const MACRO_PRESETS = [
   {
     id: 'hygiene',
-    label: '1. Hygienic Gensym (No Caller Shadowing)',
+    label: '1. Hygienic gensym (no caller shadowing)',
     summary: 'Macro-introduced `total` becomes `total (hyg#1)` so caller `total = 1000` is never clobbered.',
     code: `sugar accumulate: call {
     rule (accumulate!($init:expr, $($x:expr),+)) => {
@@ -35,7 +50,7 @@ fn main() -> i64 {
   },
   {
     id: 'cbv',
-    label: '2. Call-By-Value Hoisting & Hygiene',
+    label: '2. Call-by-value hoisting and hygiene',
     summary: '`$val:expr` is hoisted into `$val (arg#1)` and template `cached` becomes `cached (hyg#1)` so side effects run once.',
     code: `sugar clamp_nonneg: call {
     rule (clamp_nonneg!($val:expr)) => {
@@ -60,8 +75,8 @@ fn main() -> i64 {
   },
   {
     id: 'multi',
-    label: '3. Multi-Site Expansion & Skip Macro',
-    summary: 'Step into `#1` or click `Skip Macro` to jump across distinct hygienic expansion blocks.',
+    label: '3. Multi-site expansion and skip macro',
+    summary: 'Step into `#1` or select `Skip macro` to jump across distinct hygienic expansion blocks.',
     code: `sugar weighted_pair: call {
     rule (weighted_pair!($a:expr, $b:expr, $w:expr)) => {
         {
@@ -128,8 +143,8 @@ export function evaluateProjectionRule(slotA, slotB, crossAbort) {
     return {
       ok: false,
       code: 'E0301',
-      rule: '[T-CallProj] Disjoint Place-Tree Rejection',
-      detail: `Path '${slotA.pass} ${slotA.path}' overlaps '${slotB.pass} ${slotB.path}' along a root-to-leaf ancestor chain, and at least one projection mutates or consumes.`,
+      rule: '[T-CallProj] Disjoint place-tree rejection',
+      detail: `Path \`${slotA.pass} ${slotA.path}\` overlaps \`${slotB.pass} ${slotB.path}\` along a root-to-leaf ancestor chain, and at least one projection mutates or consumes.`,
     };
   }
   const tokConsumedBeforeAbort = (slotA.path === 'b.audit_tok' || slotA.path === 'b') && slotA.pass === 'sink'
@@ -138,17 +153,17 @@ export function evaluateProjectionRule(slotA, slotB, crossAbort) {
     return {
       ok: false,
       code: 'E0402',
-      rule: '[T-AbortLinear] Linear Obligation Across Abortable Checkpoint',
-      detail: `Unconsumed linear fields on 'b' (including 'b.audit_tok' / 'b.net.*') remain live across an abortable '?' or 'eff [Fail]' checkpoint without an enclosing discharge handler.`,
+      rule: '[T-AbortLinear] Linear obligation across abortable checkpoint',
+      detail: `Unconsumed linear fields on \`b\` (including \`b.audit_tok\` and \`b.net.*\`) remain live across an abortable \`?\` or \`eff [Fail]\` checkpoint without an enclosing discharge handler.`,
     };
   }
   return {
     ok: true,
     code: 'OK',
-    rule: '[T-CallProj] Disjoint Sibling Proof Discharged',
+    rule: '[T-CallProj] Disjoint sibling proof discharged',
     detail: overlap
-      ? `Shared read-only 'in' projections on '${slotA.path}' and '${slotB.path}' may alias safely with zero clones.`
-      : `'${slotA.pass} ${slotA.path}' and '${slotB.pass} ${slotB.path}' occupy disjoint subtrees of FieldTree(b); single-pointer call runs with zero defensive copies.`,
+      ? `Shared read-only \`in\` projections on \`${slotA.path}\` and \`${slotB.path}\` may alias safely with zero clones.`
+      : `\`${slotA.pass} ${slotA.path}\` and \`${slotB.pass} ${slotB.path}\` occupy disjoint subtrees of \`FieldTree(b)\`; single-pointer call runs with zero defensive copies.`,
   };
 }
 
@@ -178,12 +193,12 @@ export function mountProjectionExplorer(host) {
     const passOpts = ['in', 'inout', 'out', 'sink'].map(v => ({ value: v, label: v }));
     const pathOpts = BROKER_PATHS.map(p => ({ value: p.path, label: p.label }));
 
-    const gA = el('label', 'exp-ctrl-group', 'Arg 1: ');
+    const gA = el('label', 'exp-ctrl-group', 'Arg 1 ');
     gA.append(
       makeSelect(passOpts, slotA.pass, v => { slotA.pass = v; render(); }),
       makeSelect(pathOpts, slotA.path, v => { slotA.path = v; render(); }),
     );
-    const gB = el('label', 'exp-ctrl-group', 'Arg 2: ');
+    const gB = el('label', 'exp-ctrl-group', 'Arg 2 ');
     gB.append(
       makeSelect(passOpts, slotB.pass, v => { slotB.pass = v; render(); }),
       makeSelect(pathOpts, slotB.path, v => { slotB.path = v; render(); }),
@@ -193,23 +208,21 @@ export function mountProjectionExplorer(host) {
     chk.type = 'checkbox';
     chk.checked = crossAbort;
     chk.onchange = () => { crossAbort = chk.checked; render(); };
-    chkWrap.append(chk, ' Follow with abortable parse_header()? (eff [Fail])');
+    chkWrap.append(chk, rich('span', '', 'Follow with abortable `parse_header()?` (`eff [Fail]`)'));
 
     controls.append(gA, gB, chkWrap);
 
     out.replaceChildren();
     const verdict = evaluateProjectionRule(slotA, slotB, crossAbort);
     const banner = el('div', `exp-verdict ${verdict.ok ? 'is-ok' : 'is-err'}`);
-    banner.append(
-      pill(verdict.code, verdict.ok ? 'copy' : 'linear'),
-      el('strong', '', verdict.rule),
-      el('span', '', verdict.detail),
-    );
+    const bodyText = el('div', 'exp-verdict-body');
+    bodyText.append(el('strong', '', `${verdict.rule} \u2014 `), rich('span', '', verdict.detail));
+    banner.append(pill(verdict.code, verdict.ok ? 'copy' : 'linear'), bodyText);
     out.append(banner);
 
     const grid = el('div', 'dbg-grid');
     const treeCard = el('div', 'dbg-card');
-    treeCard.append(el('div', 'dbg-card-head', 'FieldTree(b: linear Broker) Borrow State'));
+    treeCard.append(rich('div', 'dbg-card-title', 'Borrow state across `FieldTree(b: linear Broker)`'));
     const treeList = el('div', 'exp-ftree');
 
     for (const node of BROKER_PATHS) {
@@ -218,22 +231,26 @@ export function mountProjectionExplorer(host) {
       const conflict = hitA && hitB && !(slotA.pass === 'in' && slotB.pass === 'in');
       const depth = node.path.split('.').length - 1;
       const row = el('div', `exp-fnode ${conflict ? 'is-conflict' : hitA || hitB ? 'is-locked' : ''}`);
-      row.style.paddingLeft = `${12 + depth * 18}px`;
-      row.append(el('code', 'dbg-field-name', node.path), pill(node.mode, node.mode === 'linear' ? 'linear' : 'copy'));
-      if (conflict) row.append(pill(`CONFLICT (${slotA.pass} vs ${slotB.pass})`, 'linear'));
-      else {
-        if (node.path === slotA.path) row.append(pill(`Arg1: ${slotA.pass}`, slotA.pass === 'in' ? 'copy' : 'amber'));
-        else if (hitA) row.append(pill(`via Arg1 (${slotA.pass})`, 'neutral'));
-        if (node.path === slotB.path) row.append(pill(`Arg2: ${slotB.pass}`, slotB.pass === 'in' ? 'copy' : 'amber'));
-        else if (hitB) row.append(pill(`via Arg2 (${slotB.pass})`, 'neutral'));
-        if (!hitA && !hitB) row.append(pill('disjoint / free', 'neutral'));
+      row.style.paddingLeft = `${12 + depth * 16}px`;
+      row.append(
+        el('code', 'dbg-field-name', node.path),
+        node.mode === 'linear' ? pill('linear', 'linear') : meta('copy'),
+      );
+      if (conflict) {
+        row.append(pill(`conflict (${slotA.pass} vs ${slotB.pass})`, 'linear'));
+      } else {
+        if (node.path === slotA.path) row.append(pill(`arg 1: ${slotA.pass}`, slotA.pass === 'in' ? 'copy' : 'amber'));
+        else if (hitA) row.append(meta(`via arg 1 (${slotA.pass})`));
+        if (node.path === slotB.path) row.append(pill(`arg 2: ${slotB.pass}`, slotB.pass === 'in' ? 'copy' : 'amber'));
+        else if (hitB) row.append(meta(`via arg 2 (${slotB.pass})`));
+        if (!hitA && !hitB) row.append(meta('disjoint'));
       }
       treeList.append(row);
     }
     treeCard.append(treeList);
 
     const codeCard = el('div', 'dbg-card');
-    codeCard.append(el('div', 'dbg-card-head', 'Synthesized Call Site & Static Proof'));
+    codeCard.append(el('div', 'dbg-card-title', 'Synthesized call site and static proof'));
     const callCode = el('pre', 'exp-mini-code');
     const aSyntax = slotA.pass === 'in' ? slotA.path : `${slotA.pass} ${slotA.path}`;
     const bSyntax = slotB.pass === 'in' ? slotB.path : `${slotB.pass} ${slotB.path}`;
@@ -260,12 +277,12 @@ export function mountEffectRouterExplorer(host) {
   const SCENARIOS = [
     {
       id: 'prod',
-      label: '1. Stored Closure -> Prod Handler (0-Alloc Tail Resume)',
+      label: '1. Stored closure to prod handler (0-alloc tail resume)',
       ok: true,
       badge: '0 heap allocs',
       evReg: 'r15 / x28 -> EvidenceFrame(Audit -> prod_handler @ [rsp-0x28])',
       summary: 'A struct field `hook: fn(i64) -> i64 eff [Audit]` constructed outside any handler dynamically resolves `Audit::record` to the active call-site `handle` frame via the pinned evidence register (`r15` on x86_64, `x28` on AArch64). Because `resume(x + 100)` is in tail position, it compiles to a direct C-ABI function pointer call with zero continuation heap allocation.',
-      output: 'invoke_plugin(p, 7) under Prod Audit handler => 107',
+      output: 'invoke_plugin(p, 7) under prod Audit handler => 107',
       code: `effect Audit { fn record(code: i64) -> i64; }
 struct Plugin { hook: fn(i64) -> i64 eff [Audit] }
 
@@ -274,17 +291,17 @@ let p = Plugin { hook: fn(x: i64) -> i64 eff [Audit] { perform Audit::record(x) 
 
 // Dynamically routed at call site via pinned EvidenceVector register:
 let out = handle (p.hook)(7) with Audit {
-    record(code) => resume(code + 100) // tail-resumptive -> direct call!
+    record(code) => resume(code + 100) // tail-resumptive -> direct call
 };`,
     },
     {
       id: 'mock',
-      label: '2. Same Stored Closure -> Mock Handler Swap',
+      label: '2. Same stored closure to mock handler swap',
       ok: true,
-      badge: 'Dynamic Evidence Swap',
+      badge: 'Dynamic evidence swap',
       evReg: 'r15 / x28 -> EvidenceFrame(Audit -> mock_handler @ [rsp-0x28])',
       summary: 'Re-invoking the exact same `Plugin` instance inside a test `handle` swaps only the thread-local `EvidenceVector` entry for `Audit`. No closure reallocation, vtable indirection, or struct mutation occurs.',
-      output: 'invoke_plugin(p, 7) under Mock Audit handler => 70',
+      output: 'invoke_plugin(p, 7) under mock Audit handler => 70',
       code: `// Exact same p.hook binary closure pointer, new lexical handler frame:
 let mocked = handle (p.hook)(7) with Audit {
     record(code) => resume(code * 10)
@@ -292,12 +309,12 @@ let mocked = handle (p.hook)(7) with Audit {
     },
     {
       id: 'e0403',
-      label: '3. Escaping Handler Capture Refusal (E0403)',
+      label: '3. Escaping handler capture refusal (E0403)',
       ok: false,
-      badge: 'E0403 Rejected',
-      evReg: 'STATIC REFUSAL: stack prompt frame cannot outlive `handle` scope',
+      badge: 'E0403',
+      evReg: 'Static refusal: stack prompt frame cannot outlive handle scope',
       summary: 'If a closure captures a scoped handler capability bound by an enclosing `handle` and attempts to escape inside a returned struct or heap `Box`, Vesper rejects it statically with `E0403` rather than risking a dangling stack prompt pointer. Declare `eff [Audit]` on the stored function type instead so callers supply the handler at invocation time.',
-      output: 'error[E0403]: closure capturing scoped handler frame for `Audit` cannot escape `handle` block',
+      output: 'error[E0403]: closure capturing scoped handler frame for Audit cannot escape handle block',
       code: `let leaked = handle {
     // Attempt to freeze inner stack handler frame & return it outward:
     Plugin { hook: fn(x: i64) -> i64 eff [Audit] { perform Audit::record(x) } }
@@ -318,18 +335,18 @@ let mocked = handle (p.hook)(7) with Audit {
     body.replaceChildren();
 
     const banner = el('div', `exp-verdict ${cur.ok ? 'is-ok' : 'is-err'}`);
-    banner.append(pill(cur.badge, cur.ok ? 'copy' : 'linear'), el('span', '', cur.summary));
+    banner.append(pill(cur.badge, cur.ok ? 'copy' : 'linear'), rich('div', 'exp-verdict-body', cur.summary));
     body.append(banner);
 
     const grid = el('div', 'dbg-grid');
     const stackCard = el('div', 'dbg-card');
-    stackCard.append(el('div', 'dbg-card-head', 'Runtime Evidence Vector & Stack Frame Topology'));
+    stackCard.append(el('div', 'dbg-card-title', 'Runtime evidence vector and stack frame topology'));
     const frames = el('div', 'dbg-fields');
     for (const [k, v] of [
-      ['Evidence Register', cur.evReg],
-      ['Closure Representation', '{ code_ptr: fn_ptr, env_ptr: 0x0 } (16 B, handler-agnostic)'],
-      ['Continuation Cost', cur.ok ? '0 B heap (tail-resumptive direct call)' : 'Blocked at compile time (E0403)'],
-      ['Observed Result', cur.output],
+      ['Evidence register', cur.evReg],
+      ['Closure representation', '{ code_ptr: fn_ptr, env_ptr: 0x0 } (16 B, handler-agnostic)'],
+      ['Continuation cost', cur.ok ? '0 B heap (tail-resumptive direct call)' : 'Blocked at compile time (E0403)'],
+      ['Observed result', cur.output],
     ]) {
       const r = el('div', 'dbg-field-row');
       r.append(el('code', 'dbg-field-name', k), el('code', 'dbg-field-val', v));
@@ -338,7 +355,7 @@ let mocked = handle (p.hook)(7) with Audit {
     stackCard.append(frames);
 
     const codeCard = el('div', 'dbg-card');
-    codeCard.append(el('div', 'dbg-card-head', 'Vesper Source Pattern'));
+    codeCard.append(el('div', 'dbg-card-title', 'Vesper source pattern'));
     codeCard.append(el('pre', 'exp-mini-code', cur.code));
     grid.append(stackCard, codeCard);
     body.append(grid);

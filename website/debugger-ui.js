@@ -17,6 +17,16 @@ const KIND_LABELS = {
   stmt: 'step',
 };
 
+const TRANSPORT_PATHS = {
+  first: 'M6 6v12M18 6l-8 6 8 6V6Z',
+  prev: 'M19 12H5m6 6-6-6 6-6',
+  play: 'M7 5v14l12-7-12-7Z',
+  pause: 'M8 5v14M16 5v14',
+  into: 'M12 4v13m-5-5 5 5 5-5M5 20h14',
+  over: 'M4 16c2-6 12-6 15-1m0-5v5h-5M4 20h16',
+  out: 'M12 19V6m-5 5 5-5 5 5M5 20h14',
+};
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -24,16 +34,28 @@ function el(tag, className, text) {
   return node;
 }
 
+function transportIcon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  svg.setAttribute('class', 'dbg-ico');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', TRANSPORT_PATHS[name]);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.5');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path);
+  return svg;
+}
+
 function pill(text, tone = 'neutral') {
   return el('span', `dbg-pill dbg-pill-${tone}`, text);
 }
 
-function modeTone(mode) {
-  if (mode === 'linear') return 'linear';
-  if (mode === 'copy') return 'copy';
-  if (mode === 'affine') return 'affine';
-  if (mode === 'ghost') return 'ghost';
-  return 'neutral';
+function meta(text) {
+  return el('span', 'dbg-meta', text);
 }
 
 function passTone(pm) {
@@ -300,19 +322,34 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     const row = el('div', `dbg-var ${b.status === 'moved' ? 'is-moved' : ''} ${b.status === 'uninit' ? 'is-uninit' : ''} ${isHygienic ? 'is-hygienic' : ''}`);
     const head = el('div', 'dbg-var-head');
     head.append(el('code', 'dbg-var-name', b.name));
-    if (isHygienic) {
-      const p = pill(b.hygieneKind || 'hygienic', 'accent');
-      p.title = `Compiler gensym identifier: ${b.rawName}`;
-      head.append(p);
-    } else {
-      head.append(pill(b.ownership === 'ghost' ? 'ghost @0' : b.ownership, modeTone(b.ownership)));
-    }
-    if (b.passMode && b.passMode !== 'val') head.append(pill(b.passMode, passTone(b.passMode)));
-    if (b.status === 'moved') head.append(pill('moved', 'linear'));
-    else if (b.status === 'uninit') head.append(pill('uninit', 'amber'));
-    else if (b.locks) head.append(pill('borrowed', 'accent'));
 
-    const valSpan = el('code', 'dbg-var-val', b.status === 'moved' ? '<consumed>' : b.tree.display);
+    if (b.status === 'moved') {
+      head.append(pill('consumed', 'linear'));
+    } else if (isHygienic) {
+      const m = meta(b.hygieneKind || 'gensym');
+      m.title = `Compiler gensym identifier: ${b.rawName}`;
+      head.append(m);
+    } else if (b.ownership === 'linear') {
+      head.append(pill('linear', 'linear'));
+    } else if (b.ownership === 'ghost') {
+      head.append(pill('ghost @0', 'ghost'));
+    } else if (b.ownership && b.ownership !== 'copy') {
+      head.append(meta(b.ownership));
+    }
+
+    if (b.status !== 'moved' && b.passMode && b.passMode !== 'val') {
+      if (b.passMode === 'inout' || b.passMode === 'out' || b.passMode === 'sink') {
+        head.append(pill(b.passMode, passTone(b.passMode)));
+      } else {
+        head.append(meta(b.passMode));
+      }
+    }
+    if (b.status === 'uninit') head.append(pill('uninit', 'amber'));
+    else if (b.status !== 'moved' && b.locks && (!b.passMode || b.passMode === 'val')) {
+      head.append(meta('borrowed'));
+    }
+
+    const valSpan = el('code', 'dbg-var-val', b.status === 'moved' ? '\u2014' : b.tree.display);
     if (b.tree.ptr && b.status !== 'moved') valSpan.classList.add('is-ptr');
     head.append(valSpan);
     row.append(head);
@@ -325,11 +362,11 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
         if (ch.lock) fRow.classList.add(ch.lock === 'inout' || ch.lock === 'out' ? 'lock-write' : 'lock-read');
         fRow.append(el('code', 'dbg-field-name', `.${ch.name}`));
         if (ch.hidden) {
-          fRow.append(pill('repr hidden', 'ghost'));
+          fRow.append(meta('repr hidden'));
         } else if (ch.lock) {
           fRow.append(pill(`locked ${ch.lock}`, passTone(ch.lock)));
         } else if (anyLock) {
-          fRow.append(pill('free', 'neutral'));
+          fRow.append(meta('free'));
         }
         if (ch.children?.length) {
           const subText = ch.children.map(sc => {
@@ -355,12 +392,10 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       : null;
 
     expHead.append(
-      el('span', 'dbg-col-title', 'Expanded Hygienic Code (Running Live)'),
-      activeSite
-        ? pill(`sugar ${activeSite.sugarName} #${activeSite.id} \u00b7 expanded from surface L${activeSite.callLine}`, 'accent')
-        : pill('top-level / unexpanded statement', 'neutral'),
+      el('span', 'dbg-col-title', 'Expanded hygienic code'),
+      meta(activeSite ? `${activeSite.sugarName}#${activeSite.id} from L${activeSite.callLine}` : 'unexpanded frame'),
     );
-    const hideBtn = el('button', 'dbg-ctrl', 'Hide Expanded Code');
+    const hideBtn = el('button', 'dbg-ctrl', 'Hide');
     hideBtn.onclick = () => { showExpandedView = false; render(); };
     expHead.append(hideBtn);
     expWrap.append(expHead);
@@ -373,7 +408,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       const isCur = step?.expLine === ln;
       const row = el('div', `dbg-exp-line ${isCur ? 'is-active' : ''} ${inActiveSite ? 'in-site' : ''}`);
       row.append(el('span', 'dbg-exp-num', String(ln)), el('code', 'dbg-exp-txt', txt || ' '));
-      row.title = 'Click to jump debugger to this expanded line';
+      row.title = 'Jump debugger to this expanded line';
       row.onclick = () => {
         const idx = trace.steps.findIndex(s => s.expLine === ln);
         if (idx >= 0) goToStep(idx);
@@ -388,19 +423,19 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     const body = el('div', 'dbg-body');
     const sites = trace?.expansionSites || [];
     if (!sites.length) {
-      body.append(el('div', 'dbg-card dbg-empty', 'No sugar macro expansions in this program.'));
+      body.append(el('div', 'dbg-card dbg-empty', 'No sugar macro expansions in this program'));
       return body;
     }
 
     for (const site of sites) {
       const card = el('div', 'dbg-card dbg-macro-card');
       const head = el('div', 'dbg-card-head');
+      const kindInfo = site.kind + (site.infixOp ? ` (${site.infixOp})` : '');
       head.append(
-        el('code', 'dbg-fn-name', `Expansion #${site.id}: sugar ${site.sugarName}`),
-        pill(site.kind + (site.infixOp ? ` (${site.infixOp})` : ''), 'accent'),
-        pill(`surface L${site.callLine} -> expanded L${site.expStartLine}..${site.expEndLine}`, 'copy'),
+        el('code', 'dbg-fn-name', `sugar ${site.sugarName} #${site.id}`),
+        meta(`${kindInfo} \u00b7 L${site.callLine} \u2192 L${site.expStartLine}..${site.expEndLine}`),
       );
-      const jumpBtn = el('button', 'dbg-ctrl is-selected', 'Step Into Expansion');
+      const jumpBtn = el('button', 'dbg-ctrl is-selected dbg-push-right', 'Step into expansion');
       jumpBtn.onclick = () => {
         const firstIdx = trace.steps.findIndex(s => s.expansionId === site.id);
         showExpandedView = true;
@@ -413,7 +448,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
 
       const cols = el('div', 'dbg-grid');
       const cLeft = el('div', 'dbg-col');
-      cLeft.append(el('div', 'dbg-subtle', 'Surface Invocation & Pattern Captures'));
+      cLeft.append(el('div', 'dbg-card-title', 'Surface invocation and pattern captures'));
       const surfBox = el('pre', 'ce-code-out');
       surfBox.textContent = site.surfaceText;
       cLeft.append(surfBox);
@@ -422,20 +457,20 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
         const capList = el('div', 'dbg-fields');
         for (const c of site.captures) {
           const r = el('div', 'dbg-field-row');
-          r.append(el('code', 'dbg-field-name', c.name), pill(`:${c.frag}`, 'ghost'), el('code', 'dbg-field-val', c.code));
+          r.append(el('code', 'dbg-field-name', c.name), meta(`:${c.frag}`), el('code', 'dbg-field-val', c.code));
           capList.append(r);
         }
         cLeft.append(capList);
       }
       if (site.hygiene.length) {
-        cLeft.append(el('div', 'dbg-subtle', 'Hygienic Gensyms & Eager Argument Hoists'));
+        cLeft.append(el('div', 'dbg-card-title', 'Hygienic gensyms and eager argument hoists'));
         const hList = el('div', 'dbg-fields');
         for (const h of site.hygiene) {
           const r = el('div', 'dbg-field-row');
           r.append(
             el('code', 'dbg-field-name', h.orig),
-            pill(h.kind === 'local' ? 'hygienic local' : 'once-eval hoist', 'amber'),
-            el('code', 'dbg-field-val', `-> ${h.renamed}${h.code ? ' = ' + h.code : ''}`),
+            meta(h.kind === 'local' ? 'gensym' : 'once-eval hoist'),
+            el('code', 'dbg-field-val', `\u2192 ${h.renamed}${h.code ? ' = ' + h.code : ''}`),
           );
           hList.append(r);
         }
@@ -443,7 +478,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       }
 
       const cRight = el('div', 'dbg-col');
-      cRight.append(el('div', 'dbg-subtle', `Generated Vesper Code (L${site.expStartLine}..L${site.expEndLine})`));
+      cRight.append(el('div', 'dbg-card-title', `Generated Vesper code (L${site.expStartLine}..${site.expEndLine})`));
       const expBox = el('pre', 'ce-code-out');
       expBox.textContent = site.expandedText || '(inline expression)';
       cRight.append(expBox);
@@ -456,9 +491,9 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     if (request) {
       const wasmCard = el('div', 'dbg-card');
       const wHead = el('div', 'dbg-card-head');
-      wHead.append(el('code', 'dbg-fn-name', '@vesper/sugar Stage-2 Compiler Expansion'), pill('vesper-tour.wasm', 'ghost'));
+      wHead.append(el('code', 'dbg-fn-name', 'Stage-2 compiler expansion'), meta('vesper-tour.wasm'));
       if (!stage2ExpandedCache) {
-        const loadBtn = el('button', 'dbg-ctrl', 'Verify with Stage-2 Compiler');
+        const loadBtn = el('button', 'dbg-ctrl dbg-push-right', 'Verify with Stage-2 compiler');
         loadBtn.onclick = () => {
           loadBtn.disabled = true;
           loadBtn.textContent = 'Expanding\u2026';
@@ -473,7 +508,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
         wHead.append(loadBtn);
         wasmCard.append(wHead);
       } else {
-        wHead.append(pill(stage2ExpandedCache.ok ? 'verified' : 'info', stage2ExpandedCache.ok ? 'copy' : 'amber'));
+        wHead.append(pill(stage2ExpandedCache.ok ? 'verified' : 'diagnostic', stage2ExpandedCache.ok ? 'copy' : 'amber'));
         wasmCard.append(wHead);
         const preOut = el('pre', 'ce-code-out');
         preOut.textContent = (stage2ExpandedCache.output || '').trim();
@@ -489,7 +524,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     const body = el('div', 'dbg-body');
     if (!trace?.ok) {
       const errBox = el('div', 'dbg-banner is-error');
-      errBox.append(pill('error', 'linear'), el('span', 'dbg-summary', compilerDiag || trace?.error || 'Could not trace program.'));
+      errBox.append(pill('error', 'linear'), el('span', 'dbg-summary', compilerDiag || trace?.error || 'Could not trace program'));
       body.append(errBox);
       return body;
     }
@@ -504,16 +539,16 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     if (!step) return body;
 
     const banner = el('div', 'dbg-banner');
+    const locLabel = showExpandedView && step.expLine ? `L${step.line} \u00b7 exp L${step.expLine}` : `L${step.line}`;
+    const kindLabel = KIND_LABELS[step.kind] || step.kind;
     banner.append(
-      pill(`L${step.line}`, 'accent'),
-      ...(showExpandedView && step.expLine ? [pill(`exp L${step.expLine}`, 'ghost')] : []),
-      ...(step.sugarName ? [pill(`sugar ${step.sugarName}#${step.expansionId}`, 'amber')] : []),
-      pill(KIND_LABELS[step.kind] || step.kind, step.kind === 'effect' ? 'ghost' : step.kind === 'region' ? 'amber' : 'copy'),
+      pill(locLabel, 'accent'),
+      meta(step.sugarName ? `${kindLabel} \u00b7 sugar ${step.sugarName}#${step.expansionId}` : kindLabel),
       el('code', 'dbg-crumb', step.frames.map(f => f.name).join(' \u2192 ')),
       el('span', 'dbg-summary', step.summary),
     );
     if (trace.expansionSites?.length && !showExpandedView) {
-      const peekBtn = el('button', 'dbg-ctrl', 'Step Into Sugar');
+      const peekBtn = el('button', 'dbg-ctrl dbg-push-right', 'Step into sugar');
       peekBtn.onclick = () => { stopPlay(); stepIntoMacro(); };
       banner.append(peekBtn);
     }
@@ -526,7 +561,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     const grid = el('div', 'dbg-grid');
 
     const leftCol = el('div', 'dbg-col');
-    leftCol.append(el('h4', 'dbg-col-title', `Call Stack & Ownership (${step.frames.length})`));
+    leftCol.append(el('h4', 'dbg-col-title', `Call stack and ownership (${step.frames.length})`));
     const framesStack = [...step.frames].reverse();
     framesStack.forEach((fr, idx) => {
       const card = el('div', `dbg-card dbg-frame ${idx === 0 ? 'is-top' : ''}`);
@@ -554,29 +589,30 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
 
     const rightCol = el('div', 'dbg-col');
     const memCount = step.heap.length + step.regions.length + step.handlers.length;
-    rightCol.append(el('h4', 'dbg-col-title', `Heap, Arenas & Effects (${memCount})`));
+    rightCol.append(el('h4', 'dbg-col-title', `Heap, arenas, and effects (${memCount})`));
 
     if (!memCount) {
-      rightCol.append(el('div', 'dbg-card dbg-empty', 'Zero heap allocations, active regions, or effect handlers \u2014 all values live directly on the stack.'));
+      rightCol.append(el('div', 'dbg-card dbg-empty', 'Zero heap allocations, active regions, or effect handlers \u2014 all values live on the stack'));
     }
 
     for (const r of step.regions) {
       const card = el('div', 'dbg-card');
       const head = el('div', 'dbg-card-head');
-      head.append(el('code', 'dbg-fn-name', `region ${r.name}`), pill('bump arena', 'amber'));
       const pct = r.capacity > 0 ? Math.min(100, Math.round((r.used / r.capacity) * 100)) : 0;
-      head.append(el('span', 'dbg-meta-right', `${r.used} / ${r.capacity} B (${pct}%)`));
-      card.append(head);
-
-      card.append(renderArenaByteSlab(r));
+      head.append(
+        el('code', 'dbg-fn-name', `region ${r.name}`),
+        meta('arena'),
+        el('span', 'dbg-meta-right', `${r.used} / ${r.capacity} B (${pct}%)`),
+      );
+      card.append(head, renderArenaByteSlab(r));
 
       if (r.slots.length) {
         const slotsWrap = el('div', 'dbg-region-slots');
         for (const s of r.slots) {
           const sc = el('div', `dbg-slot is-${s.status}`);
           sc.append(
-            el('code', 'dbg-slot-off', `+0x${s.offset.toString(16)} (${s.size}B)`),
-            pill(s.status === 'live' ? s.kind : s.status, s.status === 'rewound' ? 'ghost' : s.status === 'taken' ? 'linear' : 'copy'),
+            el('code', 'dbg-slot-off', `+0x${s.offset.toString(16)} (${s.size} B)`),
+            s.status === 'live' ? meta(s.kind) : pill(s.status, s.status === 'rewound' ? 'ghost' : 'linear'),
             el('code', 'dbg-slot-val', s.value),
           );
           slotsWrap.append(sc);
@@ -591,7 +627,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       const head = el('div', 'dbg-card-head');
       head.append(
         el('code', 'dbg-fn-name', `handle ${h.label ? h.label + ': ' : ''}${h.effect}`),
-        pill('lexical handler', 'ghost'),
+        meta('handler'),
         el('span', 'dbg-meta-right', `${h.opsHandled} op${h.opsHandled === 1 ? '' : 's'}`),
       );
       card.append(head);
@@ -607,10 +643,10 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       const card = el('div', `dbg-card ${cell.alive ? '' : 'is-freed'}`);
       const head = el('div', 'dbg-card-head');
       head.append(el('code', 'dbg-fn-name', cell.label), el('code', 'dbg-addr', cell.addr));
-      if (!cell.alive) head.append(pill('freed', 'neutral'));
-      if (cell.reusedCount > 0) head.append(pill(`@fip reuse \u00d7${cell.reusedCount}`, 'copy'));
+      if (!cell.alive) head.append(meta('freed'));
+      if (cell.reusedCount > 0) head.append(pill(`@fip \u00d7${cell.reusedCount}`, 'copy'));
       if (cell.lazyState) head.append(pill(cell.lazyState, cell.lazyState.startsWith('WHNF') ? 'copy' : 'amber'));
-      if (cell.note && !cell.reusedCount) head.append(pill(cell.note, 'accent'));
+      if (cell.note && !cell.reusedCount) head.append(meta(cell.note));
       if (cell.kind === 'ChunkSeq') {
         head.append(el('span', 'dbg-meta-right', `len ${cell.len} / cap ${cell.cap}`));
         card.append(head);
@@ -645,61 +681,40 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
 
   function render() {
     if (!isOpen) return;
-    const toolbar = el('div', 'dbg-toolbar');
     const hasSteps = Boolean(trace?.ok && trace.steps?.length);
     const hasMacros = Boolean(trace?.expansionSites?.length);
 
-    if (hasSteps && activeTab === 'runtime') {
-      const mkBtn = (label, title, onClick, disabled = false, extraCls = '') => {
-        const b = el('button', `dbg-ctrl ${extraCls}`.trim(), label);
-        b.title = title;
-        b.disabled = disabled;
-        b.onclick = onClick;
-        return b;
-      };
-      toolbar.append(
-        mkBtn('\u23ee', 'Reset to start (Home)', () => { stopPlay(); goToStep(0); }, stepIdx === 0),
-        mkBtn('\u2190', 'Step back \u2014 time-travel reverse (\u2190)', () => { stopPlay(); stepPrevSurfaceOrInto(); }, stepIdx === 0),
-        mkBtn(playTimer ? '\u23f8' : '\u25b6', playTimer ? 'Pause (Space)' : 'Play / continue to breakpoint (Space)', togglePlay),
-        mkBtn('\u2193 Into', 'Step into call (\u2192)', () => { stopPlay(); stepNextSurfaceOrInto(); }, stepIdx >= trace.steps.length - 1),
-        mkBtn('\u21b7 Over', 'Step over call (Shift+\u2192)', () => { stopPlay(); stepOver(); }, stepIdx >= trace.steps.length - 1),
-        mkBtn('\u2191 Out', 'Step out of frame (Shift+\u2191)', () => { stopPlay(); stepOut(); }, stepIdx >= trace.steps.length - 1),
-      );
-      if (hasMacros) {
-        toolbar.append(
-          mkBtn(
-            showExpandedView ? 'Surface View' : 'Step Macro',
-            'Toggle expanded sugar/macro code view and step through generated hygienic statements',
-            () => { stopPlay(); showExpandedView = !showExpandedView; render(); },
-            false,
-            showExpandedView ? 'is-selected' : '',
-          ),
-        );
-        if (showExpandedView && trace.steps[stepIdx]?.expansionId) {
-          toolbar.append(
-            mkBtn('\u21b7 Skip Macro', 'Finish current macro expansion site', () => { stopPlay(); stepOverMacro(); }, stepIdx >= trace.steps.length - 1),
-          );
-        }
-      }
+    const topbar = el('div', 'dbg-topbar');
+    const tabs = el('div', 'dbg-tabs');
+    const makeTab = (id, label, countVal = null) => {
+      const btn = el('button', `dbg-tab ${activeTab === id ? 'active' : ''}`);
+      btn.append(document.createTextNode(label));
+      if (countVal !== null) btn.append(el('span', 'dbg-tab-count', String(countVal)));
+      return btn;
+    };
 
-      const scrubWrap = el('div', 'dbg-scrub');
-      const slider = el('input', 'dbg-slider');
-      slider.type = 'range';
-      slider.min = '0';
-      slider.max = String(trace.steps.length - 1);
-      slider.value = String(stepIdx);
-      slider.setAttribute('aria-label', 'Execution step timeline');
-      slider.oninput = () => { stopPlay(); goToStep(Number(slider.value)); };
-      const counter = el('span', 'dbg-step-count', `Step ${stepIdx + 1} / ${trace.steps.length}`);
-      scrubWrap.append(slider, counter);
-      toolbar.append(scrubWrap);
-    } else {
-      toolbar.append(el('span', 'dbg-subtle',
-        activeTab === 'macros' ? 'Hygienic token-tree sugar expansion & metavariable captures'
-          : activeTab === 'compiler' ? 'Stage-2 compiler capabilities, SIMD vector lowering & Lean 4 model'
-            : 'Byte layouts, cache-line density & modal parameter projections'));
+    if (hasSteps || !trace?.ok) {
+      const runTab = makeTab('runtime', hasSteps ? 'Debugger' : 'Diagnostics', hasSteps ? trace.steps.length : null);
+      runTab.onclick = () => { hoveredCompilerLine = null; activeTab = 'runtime'; render(); };
+      tabs.append(runTab);
     }
+    if (hasMacros) {
+      const macTab = makeTab('macros', 'Macros', trace.expansionSites.length);
+      macTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'macros'; render(); };
+      tabs.append(macTab);
+    }
+    if (trace?.declarations) {
+      const tyTab = makeTab('types', 'Layouts');
+      tyTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'types'; render(); };
+      tabs.append(tyTab);
 
+      const ceTab = makeTab('compiler', hasSimdConstructs(lastTracedSource) ? 'SIMD & compiler' : 'Compiler');
+      ceTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'compiler'; render(); };
+      tabs.append(ceTab);
+    }
+    topbar.append(tabs);
+
+    const topRight = el('div', 'dbg-topbar-right');
     if (trace?.entries?.length > 1) {
       const sel = el('select', 'dbg-entry-select');
       sel.setAttribute('aria-label', 'Select entry function');
@@ -715,41 +730,86 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
         recomputeTrace(selectedEntry);
         render();
       };
-      toolbar.append(sel);
+      topRight.append(sel);
     }
-
-    const tabs = el('div', 'dbg-tabs');
-    if (hasSteps || !trace?.ok) {
-      const runTab = el('button', `dbg-tab ${activeTab === 'runtime' ? 'active' : ''}`, hasSteps ? `Debugger (${trace.steps.length})` : 'Diagnostics');
-      runTab.onclick = () => { hoveredCompilerLine = null; activeTab = 'runtime'; render(); };
-      tabs.append(runTab);
-    }
-    if (hasMacros) {
-      const macTab = el('button', `dbg-tab ${activeTab === 'macros' ? 'active' : ''}`, `Macros (${trace.expansionSites.length})`);
-      macTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'macros'; render(); };
-      tabs.append(macTab);
-    }
-    if (trace?.declarations) {
-      const tyTab = el('button', `dbg-tab ${activeTab === 'types' ? 'active' : ''}`, 'Layouts & Types');
-      tyTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'types'; render(); };
-      tabs.append(tyTab);
-
-      const ceTab = el('button', `dbg-tab ${activeTab === 'compiler' ? 'active' : ''}`, hasSimdConstructs(lastTracedSource) ? 'SIMD & Compiler' : 'Compiler');
-      ceTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'compiler'; render(); };
-      tabs.append(ceTab);
-    }
-    toolbar.append(tabs);
-
-    const hint = breakpoints.size
-      ? `${breakpoints.size} breakpoint${breakpoints.size === 1 ? '' : 's'} active (click line numbers to toggle)`
-      : hasMacros && !showExpandedView
-        ? 'Tip: click Step Macro (or the Macros tab) to step line-by-line inside expanded sugar rules.'
-        : 'Tip: click any line number in the gutter to set a breakpoint, or use \u2190 / \u2192 keys to time-travel.';
-    const foot = el('div', 'dbg-foot');
-    foot.append(el('span', 'dbg-hint', hint));
     if (trace?.ok && trace.mode === 'trace') {
-      foot.append(el('code', 'dbg-final-out', `Result: ${trace.output}`));
+      topRight.append(el('code', 'dbg-final-out', `Result: ${trace.output}`));
     }
+    if (topRight.childNodes.length) topbar.append(topRight);
+
+    let toolbar = null;
+    if (hasSteps && activeTab === 'runtime') {
+      toolbar = el('div', 'dbg-toolbar');
+      const mkBtn = (icoName, label, title, onClick, disabled = false, extraCls = '') => {
+        const b = el('button', `dbg-ctrl ${label ? '' : 'is-icon'} ${extraCls}`.trim());
+        if (icoName) b.append(transportIcon(icoName));
+        if (label) b.append(document.createTextNode(label));
+        b.title = title;
+        b.setAttribute('aria-label', title);
+        b.disabled = disabled;
+        b.onclick = onClick;
+        return b;
+      };
+      const playGroup = el('div', 'dbg-btn-group');
+      playGroup.append(
+        mkBtn('first', '', 'Reset to start (Home)', () => { stopPlay(); goToStep(0); }, stepIdx === 0),
+        mkBtn('prev', '', 'Step back (\u2190)', () => { stopPlay(); stepPrevSurfaceOrInto(); }, stepIdx === 0),
+        mkBtn(playTimer ? 'pause' : 'play', '', playTimer ? 'Pause (Space)' : 'Play to breakpoint (Space)', togglePlay),
+      );
+      const stepGroup = el('div', 'dbg-btn-group');
+      stepGroup.append(
+        mkBtn('into', 'Into', 'Step into call (\u2192)', () => { stopPlay(); stepNextSurfaceOrInto(); }, stepIdx >= trace.steps.length - 1),
+        mkBtn('over', 'Over', 'Step over call (Shift+\u2192)', () => { stopPlay(); stepOver(); }, stepIdx >= trace.steps.length - 1),
+        mkBtn('out', 'Out', 'Step out of frame (Shift+\u2191)', () => { stopPlay(); stepOut(); }, stepIdx >= trace.steps.length - 1),
+      );
+      toolbar.append(playGroup, stepGroup);
+
+      if (hasMacros) {
+        toolbar.append(
+          mkBtn(
+            null,
+            showExpandedView ? 'Expanded' : 'Step macro',
+            'Toggle expanded hygienic macro statements',
+            () => { stopPlay(); showExpandedView = !showExpandedView; render(); },
+            false,
+            showExpandedView ? 'is-selected' : '',
+          ),
+        );
+        if (showExpandedView && trace.steps[stepIdx]?.expansionId) {
+          toolbar.append(
+            mkBtn(null, 'Skip macro', 'Finish current macro expansion site', () => { stopPlay(); stepOverMacro(); }, stepIdx >= trace.steps.length - 1),
+          );
+        }
+      }
+
+      const scrubWrap = el('div', 'dbg-scrub');
+      const slider = el('input', 'dbg-slider');
+      slider.type = 'range';
+      slider.min = '0';
+      slider.max = String(trace.steps.length - 1);
+      slider.value = String(stepIdx);
+      slider.setAttribute('aria-label', 'Execution step timeline');
+      slider.oninput = () => { stopPlay(); goToStep(Number(slider.value)); };
+      const counter = el('span', 'dbg-step-count', `${stepIdx + 1} / ${trace.steps.length}`);
+      scrubWrap.append(slider, counter);
+      toolbar.append(scrubWrap);
+    }
+
+    const foot = el('div', 'dbg-foot');
+    const hint = el('span', 'dbg-hint');
+    if (breakpoints.size) {
+      hint.textContent = `${breakpoints.size} breakpoint${breakpoints.size === 1 ? '' : 's'} active \u00b7 click gutter line numbers to toggle`;
+    } else {
+      hint.append(
+        document.createTextNode('Click gutter numbers for breakpoints \u00b7 '),
+        el('kbd', 'dbg-kbd', '\u2190'),
+        el('kbd', 'dbg-kbd', '\u2192'),
+        document.createTextNode(' step \u00b7 '),
+        el('kbd', 'dbg-kbd', 'Space'),
+        document.createTextNode(' play'),
+      );
+    }
+    foot.append(hint);
 
     let paneNode;
     if (activeTab === 'macros') paneNode = renderMacrosPane();
@@ -765,7 +825,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       paneNode = renderRuntimePane();
     }
 
-    panel.replaceChildren(toolbar, paneNode, foot);
+    panel.replaceChildren(topbar, ...(toolbar ? [toolbar] : []), paneNode, foot);
     syncLineHighlights();
   }
 

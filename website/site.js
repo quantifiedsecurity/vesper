@@ -30,7 +30,7 @@ const paths = {
   list: 'M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5',
   edit: 'm15 5 4 4M4 16 17 3q1-1 2 0l2 2q1 1 0 2L8 20l-5 1Z',
   format: 'M4 5h16M9 10h11M9 15h8M4 20h16M3 10l2.5 2.5L3 15',
-  issue: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 12h.01',
+  issue: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Zm-8 0a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
   left: 'M20 12H4m7 7-7-7 7-7',
   right: 'M4 12h16m-7-7 7 7-7 7',
   code: 'm7 7-5 5 5 5m10-10 5 5-5 5m-4-13-4 16',
@@ -55,7 +55,7 @@ function icon(name) {
   svg.setAttribute('aria-hidden', 'true');
   path.setAttribute('d', paths[name]);
   path.setAttribute('stroke', name === 'github' ? 'none' : 'currentColor');
-  path.setAttribute('stroke-width', name === 'issue' ? '2.4' : '1.75');
+  path.setAttribute('stroke-width', '1.5');
   path.setAttribute('stroke-linecap', 'round');
   path.setAttribute('stroke-linejoin', 'round');
   path.setAttribute('fill', name === 'github' ? 'currentColor' : 'none');

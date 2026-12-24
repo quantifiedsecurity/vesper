@@ -11,6 +11,10 @@ function pill(text, tone = "neutral") {
   return el("span", `dbg-pill dbg-pill-${tone}`, text);
 }
 
+function meta(text) {
+  return el("span", "dbg-meta", text);
+}
+
 export function hasSimdConstructs(source = "") {
   return /\b(IsaProfile|VVec|VMask|Vec::|Mask::|Isa::supported|Avx2|Avx512|Baseline128|Sve2|Rvv1|tiled\s*\()/.test(source);
 }
@@ -27,25 +31,25 @@ export function classifyFunctionCapabilities(fn, sourceLines = []) {
 
   if (hasExplicitEmptyEff) {
     badges.push({ label: "Zero-Alloc (eff [])", tone: "copy", detail: "Statically forbids global heap growth (E0401)" });
-    badges.push({ label: "Pure", tone: "copy", detail: "Empty lexical effect row" });
+    badges.push({ label: "pure", tone: "neutral", detail: "Empty lexical effect row" });
   } else if (fn.isFip) {
-    badges.push({ label: "Zero-Alloc (@fip)", tone: "copy", detail: "Reuses consumed Box cells in place (E0401 / E0801)" });
+    badges.push({ label: "Zero-alloc (@fip)", tone: "copy", detail: "Reuses consumed Box cells in place (E0401 / E0801)" });
   } else if (fn.isRealtime && !hasAlloc) {
-    badges.push({ label: "Zero-Alloc (@realtime)", tone: "amber", detail: "Hard-realtime bounded stack & zero heap growth" });
+    badges.push({ label: "Zero-alloc (@realtime)", tone: "amber", detail: "Hard-realtime bounded stack and zero heap growth" });
   } else if (hasAlloc) {
-    badges.push({ label: "Explicit eff [Alloc]", tone: "accent", detail: "Declares global heap growth explicitly" });
+    badges.push({ label: "eff [Alloc]", tone: "accent", detail: "Declares global heap growth explicitly" });
   } else {
-    badges.push({ label: "Ambient Alloc", tone: "neutral", detail: "May grow ChunkSeq / Box unless enclosed by a zero-heap boundary" });
+    badges.push({ label: "ambient alloc", tone: "neutral", detail: "May grow ChunkSeq / Box unless enclosed by a zero-heap boundary" });
   }
 
   if (hasFailOrCancel) {
-    badges.push({ label: "Abortable Checkpoint", tone: "linear", detail: "Live owned linear obligations forbidden across call (E0402)" });
+    badges.push({ label: "abortable checkpoint", tone: "linear", detail: "Live owned linear obligations forbidden across call (E0402)" });
   }
   if (hasIsa) {
-    badges.push({ label: "SIMD Isa-Gated", tone: "accent", detail: "Discharged at runtime by Isa::supported[P]()" });
+    badges.push({ label: "SIMD Isa-gated", tone: "accent", detail: "Discharged at runtime by Isa::supported[P]()" });
   }
   if (hasDecreases) {
-    badges.push({ label: "Lean Measure (decreases)", tone: "ghost", detail: "Erased in native code; extracts to Lean 4 termination_by" });
+    badges.push({ label: "Lean measure (decreases)", tone: "ghost", detail: "Erased in native code; extracts to Lean 4 termination_by" });
   }
   return badges;
 }
@@ -188,7 +192,7 @@ export function simulateSimdKernel({
     hitMask = rawEq.map((eq, i) => eq && activeMask[i]);
     outLanes = hitMask.map(b => (b ? 0xff : 0x00));
     const ones = hitMask.filter(Boolean).length;
-    scalarSummary = `hits.count_ones() = ${ones} matching active lanes (out of ${activeMask.filter(Boolean).length} active / ${width} hardware lanes)`;
+    scalarSummary = `hits.count_ones() = ${ones} matching active lanes (${activeMask.filter(Boolean).length} active / ${width} hardware lanes)`;
   } else if (opMode === "add_clamp") {
     hitMask = activeMask.slice();
     outLanes = data.map((v, i) => (activeMask[i] ? Math.min(255, v + (needle & 0xff)) : v));
@@ -228,11 +232,11 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
   function draw() {
     nav.replaceChildren();
     const tabs = [
-      ["audit", "Capability & Heap Audit"],
-      ...(simd.hasSimd ? [["simd", "SIMD Lowering & Lanes"]] : []),
-      ...(trace?.expansionSites?.length || /\bsugar\b/.test(source) ? [["expand", "Stage-2 Sugar Expand"]] : []),
-      ["lean", "Lean 4 Proof Model"],
-      ["check", "Stage-2 Borrow Check"],
+      ["audit", "Capability and heap audit"],
+      ...(simd.hasSimd ? [["simd", "SIMD lowering and lanes"]] : []),
+      ...(trace?.expansionSites?.length || /\bsugar\b/.test(source) ? [["expand", "Stage-2 sugar expand"]] : []),
+      ["lean", "Lean 4 proof model"],
+      ["check", "Stage-2 borrow check"],
     ];
     for (const [id, label] of tabs) {
       const b = el("button", `dbg-tab ${subMode === id ? "active" : ""}`, label);
@@ -245,7 +249,7 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
     if (subMode === "audit") {
       const fns = trace?.declarations?.functions || [];
       if (!fns.length) {
-        content.append(el("div", "dbg-card dbg-empty", "No function declarations found."));
+        content.append(el("div", "dbg-card dbg-empty", "No function declarations found"));
         return;
       }
       for (const fn of fns) {
@@ -256,7 +260,7 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
         card.append(head);
         const brow = el("div", "ce-badge-row");
         for (const b of classifyFunctionCapabilities(fn, lines)) {
-          const p = pill(b.label, b.tone);
+          const p = b.tone === "neutral" ? meta(b.label) : pill(b.label, b.tone);
           p.title = b.detail;
           brow.append(p);
         }
@@ -268,8 +272,8 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
 
     if (subMode === "simd") {
       const archBar = el("div", "ce-arch-bar");
-      archBar.append(el("span", "dbg-subtle", "Target ISA Backend:"));
-      for (const [k, lbl] of [["avx2", "x86_64 AVX2 (256b)"], ["neon", "AArch64 NEON (128b)"], ["sve2", "Arm SVE2 (Scalable VL)"], ["rvv1", "RISC-V RVV 1.0 (Scalable VL)"], ["wasm", "Wasm SIMD128"]]) {
+      archBar.append(el("span", "dbg-subtle", "Target ISA backend:"));
+      for (const [k, lbl] of [["avx2", "x86_64 AVX2 (256b)"], ["neon", "AArch64 NEON (128b)"], ["sve2", "Arm SVE2 (scalable VL)"], ["rvv1", "RISC-V RVV 1.0 (scalable VL)"], ["wasm", "Wasm SIMD128"]]) {
         const b = el("button", `dbg-ctrl ${targetArch === k ? "is-selected" : ""}`, lbl);
         b.onclick = () => { targetArch = k; draw(); };
         archBar.append(b);
@@ -279,24 +283,32 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
       const sim = simulateSimdKernel({ profile: targetArch === "avx2" ? "Avx2" : "Baseline128", needle: 36, maskLo: 0, maskHi: 6, opMode: "eq_count", inputBytes: Array(32).fill(36) });
       const regCard = el("div", "dbg-card");
       const rHead = el("div", "dbg-card-head");
-      rHead.append(el("code", "dbg-fn-name", `${sim.profile} Vector Register (${sim.bits}-bit · ${sim.width} × u8 lanes)`), pill("0 heap allocs", "copy"));
+      rHead.append(
+        el("span", "dbg-card-title", `${sim.profile} vector register (${sim.bits}-bit \u00b7 ${sim.width} \u00d7 u8 lanes)`),
+        pill("0 heap allocs", "copy"),
+      );
+      rHead.lastChild.classList.add("dbg-push-right");
       regCard.append(rHead);
       const strip = el("div", "ce-lane-grid");
       for (let i = 0; i < sim.width; i++) {
         const cell = el("div", `ce-lane ${sim.hitMask[i] ? "is-active" : "is-masked"}`);
-        cell.append(el("span", "ce-lane-idx", `L${i}`), el("code", "ce-lane-val", String(sim.data[i])), el("span", "ce-lane-bit", sim.activeMask[i] ? "M:1" : "M:0"));
+        cell.append(
+          el("span", "ce-lane-idx", String(i)),
+          el("code", "ce-lane-val", String(sim.data[i])),
+          el("span", "ce-lane-bit", sim.activeMask[i] ? "1" : "0"),
+        );
         strip.append(cell);
       }
       regCard.append(strip, el("div", "ce-simd-summary", sim.scalarSummary));
       content.append(regCard);
 
       const asmCard = el("div", "dbg-card");
-      asmCard.append(el("div", "dbg-card-head", "Lowered Vector Instructions (hover to highlight source line)"));
+      asmCard.append(el("div", "dbg-card-title", "Lowered vector instructions (hover to highlight source line)"));
       const asmList = el("div", "ce-asm-list");
       for (const ins of simd[targetArch]) {
         const row = el("div", "ce-asm-row");
         row.append(
-          pill(`L${ins.srcLine}`, "accent"),
+          meta(`L${ins.srcLine}`),
           el("code", "ce-asm-op", ins.op),
           el("code", "ce-asm-args", ins.args),
           el("span", "ce-asm-cmt", `// ${ins.comment}`),
@@ -310,16 +322,15 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
       return;
     }
 
-    // Live WASM query modes: expand | lean | check
     const modeKey = subMode;
     if (!request) {
-      content.append(el("div", "dbg-card dbg-empty", "Stage-2 WebAssembly worker unavailable in static preview."));
+      content.append(el("div", "dbg-card dbg-empty", "Stage-2 WebAssembly worker unavailable in static preview"));
       return;
     }
     if (!wasmCache[modeKey]) {
-      content.append(el("div", "dbg-card dbg-empty", `Querying self-hosted Stage-2 Vesper compiler (${modeKey})…`));
+      content.append(el("div", "dbg-card dbg-empty", `Querying self-hosted Stage-2 Vesper compiler (${modeKey})\u2026`));
       request(source, modeKey).then(res => {
-        wasmCache[modeKey] = res || { ok: false, output: "No response from compiler worker." };
+        wasmCache[modeKey] = res || { ok: false, output: "No response from compiler worker" };
         draw();
       }).catch(err => {
         wasmCache[modeKey] = { ok: false, output: String(err) };
@@ -331,12 +342,12 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
     const outCard = el("div", "dbg-card");
     const oHead = el("div", "dbg-card-head");
     oHead.append(
-      el("code", "dbg-fn-name", modeKey === "lean" ? "Mechanized Lean 4 Extraction" : modeKey === "expand" ? "@vesper/sugar Hygiene Expansion" : "@vesper/check-diagnostics Verdict"),
+      el("code", "dbg-fn-name", modeKey === "lean" ? "Mechanized Lean 4 extraction" : modeKey === "expand" ? "@vesper/sugar hygiene expansion" : "@vesper/check-diagnostics verdict"),
       pill(res.ok ? "verified" : "diagnostic", res.ok ? "copy" : "amber"),
     );
     outCard.append(oHead);
     const codeBox = el("pre", "ce-code-out");
-    codeBox.textContent = (res.output || "").trim() || (res.ok ? "OK" : "Mode unavailable for this snippet.");
+    codeBox.textContent = (res.output || "").trim() || (res.ok ? "OK" : "Mode unavailable for this snippet");
     outCard.append(codeBox);
     content.append(outCard);
   }
