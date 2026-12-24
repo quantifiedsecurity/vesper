@@ -246,6 +246,10 @@ export function serializeValueTree(v, heap, locks = null, prefix = '') {
     const cell = heap.get(v.heapId);
     return { display: `-> Seq#${v.heapId} (len ${cell?.items.length ?? 0})`, ptr: `Seq#${v.heapId}` };
   }
+  if (v.tag === 'append_buffer') {
+    const cell = heap.get(v.heapId);
+    return { display: `-> AppendBuffer#${v.heapId} (${cell?.items.length ?? 0}/${cell?.capacity ?? 0})`, ptr: `AppendBuffer#${v.heapId}` };
+  }
   if (v.tag === 'atomic' || v.tag === 'shared' || v.tag === 'hole') {
     return { display: `-> ${v.tag[0].toUpperCase() + v.tag.slice(1)}#${v.heapId}`, ptr: `${v.tag}#${v.heapId}` };
   }
@@ -345,6 +349,15 @@ export function captureSnapshot(tracer, line, kind, summary) {
         reusedCount: cell.reusedCount || 0,
         lazyState: isLazy ? 'thunk (unforced)' : wasForced ? 'WHNF (forced in-place)' : null,
         value: formatOutput(cell.value, tracer.heap),
+        note: cell.note || '',
+      };
+    }
+    if (cell.kind === 'AppendBuffer') {
+      return {
+        id: cell.id, label: `AppendBuffer#${cell.id}`, kind: 'AppendBuffer', addr: cell.addr, alive: cell.alive,
+        len: cell.items.length, cap: cell.capacity,
+        items: cell.items.slice(0, 16).map(x => formatOutput(x, tracer.heap)),
+        value: `[${cell.items.map(x => formatOutput(x, tracer.heap)).join(', ')}]`,
         note: cell.note || '',
       };
     }

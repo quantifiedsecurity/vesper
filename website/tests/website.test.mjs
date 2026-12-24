@@ -602,6 +602,8 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
     'pkgs/compiler.html',
     'pkgs/lanes.html',
     'pkgs/tool-fetch.html',
+    'pkgs/loom-sources.html',
+    'pkgs/loom-verify.html',
   ]) {
     const page = pages.get(representative);
     assert(page, `Missing representative library API page ${representative}`);
@@ -797,4 +799,26 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
     if ok && buf.as_slice().sum_be16() > 0 { 41 +% pos } else { 0 }
 }`);
   assert.equal(byteScanTrace.output, '42');
+
+  // 5. AppendBuffer::try_push, Shared raw/ptr_eq handles, and try_copy_within in debugger tracer
+  const appendSharedTrace = traceProgram(`fn main() -> u64 {
+    let buf = AppendBuffer::with_capacity(4);
+    let ok0 = buf.try_push(0, 10_u64);
+    let ok1 = buf.try_push(1, 20_u64);
+    let sh = Shared::new(12_u64);
+    let sh2 = Shared::from_raw(Shared::into_raw(sh.clone()));
+    let same = Shared::ptr_eq(in sh, in sh2);
+    let mut seq = ChunkSeq::new();
+    for v in [3_u64, 7_u64, 0_u64, 0_u64] {
+        seq.push(v);
+    }
+    let copied = seq.try_copy_within(0, 2, 2);
+    if ok0 && ok1 && same && copied {
+        (buf.get(0) ?? 0) +% (buf.get(1) ?? 0) +% sh2.load() +% ((seq.try_get(3) ?? 0) -% 7)
+    } else {
+        0
+    }
+}`);
+  assert.equal(appendSharedTrace.output, '42');
+  assert(appendSharedTrace.steps.some(st => st.heap.some(h => h.kind === 'AppendBuffer' && h.len === 2)));
 });

@@ -77,6 +77,28 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
     });
     return { tag: kind.toLowerCase(), heapId: id };
   }
+  if (path === 'Shared::ptr_eq') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'in');
+    const b = tracer.evalArgValue(argExprs[1], frame, 'in');
+    return mkBool(a.heapId === b.heapId);
+  }
+  if (path === 'Shared::into_raw') {
+    const s = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    return mkInt(BigInt(s.heapId), 'u64');
+  }
+  if (path === 'Shared::from_raw') {
+    const raw = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+    return { tag: 'shared', heapId: raw };
+  }
+  if (path === 'AppendBuffer::with_capacity') {
+    const cap = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+    const id = ++tracer.nextHeapId;
+    tracer.heap.set(id, {
+      id, kind: 'AppendBuffer', addr: `0x${(0x3800 + id * 0x20).toString(16)}`,
+      items: [], capacity: cap, alive: true, note: `cap=${cap}`,
+    });
+    return { tag: 'append_buffer', heapId: id };
+  }
   if (path === 'Option::Some' || path === 'Some') {
     return someVal(tracer.evalArgValue(argExprs[0], frame, 'sink'));
   }
@@ -417,8 +439,33 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
   }
 
   // Atomic methods
+  if (recvVal.tag === 'append_buffer') {
+    const cell = tracer.heap.get(recvVal.heapId);
+    if (method === 'clone') return { tag: 'append_buffer', heapId: recvVal.heapId };
+    if (method === 'len') return mkInt(BigInt(cell.items.length), 'u64');
+    if (method === 'capacity') return mkInt(BigInt(cell.capacity), 'u64');
+    if (method === 'try_push') {
+      const at = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const val = tracer.evalArgValue(argExprs[1], frame, 'sink');
+      if (at === cell.items.length && at < cell.capacity) {
+        cell.items.push(deepCloneValue(val));
+        cell.note = `${cell.items.length}/${cell.capacity}`;
+        return mkBool(true);
+      }
+      return mkBool(false);
+    }
+    if (method === 'get') {
+      const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      return idx >= 0 && idx < cell.items.length ? someVal(deepCloneValue(cell.items[idx])) : noneVal();
+    }
+  }
   if (recvVal.tag === 'atomic' || recvVal.tag === 'shared') {
     const cell = tracer.heap.get(recvVal.heapId);
+    if (method === 'clone' && recvVal.tag === 'shared') return { tag: 'shared', heapId: recvVal.heapId };
+    if (method === 'ptr_eq' && recvVal.tag === 'shared') {
+      const other = tracer.evalArgValue(argExprs[0], frame, 'in');
+      return mkBool(recvVal.heapId === other.heapId);
+    }
     if (method === 'load') return deepCloneValue(cell.value);
     if (method === 'store') {
       cell.value = deepCloneValue(tracer.evalArgValue(argExprs[0], frame, 'val'));
