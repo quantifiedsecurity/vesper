@@ -45,6 +45,7 @@ use @vesper/check-collect::codes::{
     X_NAME,
     X_STRUCT,
 };
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/preludes::{holes_fallible_source, holes_reuse_source, holes_source};
 
 const HOLE_TYPE: Str = "Hole";
@@ -263,7 +264,12 @@ fn declares(in a: Ast, kind: u64) -> bool {
 fn refers_to(in a: Ast, kind: u64) -> bool {
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, wrapping_u32(i));
-        if x.kind == X_NAME && operation_kind(in a, x.a) == kind {
+        if x.kind != X_CALL {
+            continue;
+        }
+        // An operation is used by calling it; a local may share its name.
+        let callee = expr_at(in a, x.a);
+        if callee.kind == X_NAME && operation_kind(in a, callee.a) == kind {
             return true;
         }
     }
@@ -1164,6 +1170,34 @@ pub fn holds_hole_slots(in a: Ast) -> bool {
     false
 }
 
+// The bits `module_use` answers with: the operations the module uses.
+const USES_PLAIN: u64 = 1;
+const USES_TOKENS: u64 = 2;
+const USES_CELLS: u64 = 4;
+
+// What the blocks must declare for `module`, from its own tree.
+fn module_use(in graph: Slice[u8], module: GraphModule) -> u64 {
+    let text = module_text(in graph, module);
+    if !bears_on_holes(in text.as_str()) {
+        return 0;
+    }
+    let a = lower_source(in text.as_str()).ast;
+    if declares(in a, PLAIN_NAME) || imports_hole_names(in a) {
+        return 0;
+    }
+    let mut found: u64 = 0;
+    if refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME) {
+        found = USES_TOKENS;
+    }
+    if reuses_cells(in a) {
+        found = found | USES_CELLS;
+    }
+    if found == 0 && refers_to(in a, PLAIN_NAME) {
+        found = USES_PLAIN;
+    }
+    found
+}
+
 // The encoded graph with its holes declared, when a module uses them.
 pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
     let mut at: u64 = 0;
@@ -1206,23 +1240,19 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
         };
         let path_start = path_starts.try_get(module.file).unwrap_or(0);
         let generated = graph.try_get(path_start) == Option::Some(GENERATED_MARKER);
-        let text = module_text(in graph, module);
-        if generated || !bears_on_holes(in text.as_str()) {
-            using.push(false);
-            continue;
-        }
-        let a = lower_source(in text.as_str()).ast;
-        if declares(in a, PLAIN_NAME) || imports_hole_names(in a) {
-            using.push(false);
-            continue;
-        }
-        let tokens = refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME);
-        let cells = reuses_cells(in a);
-        let uses = tokens || cells || refers_to(in a, PLAIN_NAME);
-        using.push(uses);
-        used = used || uses;
-        fallible = fallible || tokens;
-        reuse = reuse || cells;
+        // Under Stage 2's bump heap a module's tree stays until the heap is
+        // rewound, and only this word outlives it.
+        let mark = stage2_heap_mark();
+        let found = if generated {
+            0
+        } else {
+            module_use(in graph, module)
+        };
+        stage2_heap_reset(mark);
+        using.push(found != 0);
+        used = used || found != 0;
+        fallible = fallible || (found & USES_TOKENS) != 0;
+        reuse = reuse || (found & USES_CELLS) != 0;
     }
     if !used {
         return GraphHoles::GraphWithoutHoles;
@@ -1432,6 +1462,14 @@ test {
     fn test_a_module_that_declares_the_names_uses_no_holes() -> bool {
         let own = "struct Hole[T] { v: T }\nfn f(x: Hole[i64]) {}\n";
         match expand_holes(in own.as_str()) {
+            HoleExpansion::HolesAbsent => true,
+            _ => false,
+        }
+    }
+
+    fn test_a_local_named_like_an_operation_is_no_use_of_holes() -> bool {
+        let source = "fn f(xs: u64) -> u64 { let abandon = xs; let unbox = abandon; g(abandon, unbox) }\n";
+        match expand_holes(in source.as_str()) {
             HoleExpansion::HolesAbsent => true,
             _ => false,
         }
