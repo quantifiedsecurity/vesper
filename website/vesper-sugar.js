@@ -58,12 +58,18 @@ function parsePatternNodes(tokens, start, end) {
       const inner = parsePatternNodes(tokens, i + 2, closeIdx);
       let j = closeIdx + 1;
       let sep = null;
-      if (tokens[j] && !(tokens[j].value === '*' || tokens[j].value === '+')) {
-        sep = tokens[j];
+      let repOp = '*';
+      if (tokens[j]?.value === '?' && !(tokens[j + 1]?.value === '*' || tokens[j + 1]?.value === '+')) {
+        repOp = '?';
+        j++;
+      } else {
+        if (tokens[j] && !(tokens[j].value === '*' || tokens[j].value === '+')) {
+          sep = tokens[j];
+          j++;
+        }
+        repOp = tokens[j]?.value || '*';
         j++;
       }
-      const repOp = tokens[j]?.value || '*';
-      j++;
       nodes.push({ type: 'rep', inner, sep, repOp });
       i = j;
       continue;
@@ -199,21 +205,31 @@ function matchNodes(patNodes, tokens, start, limit) {
       env.frags.set(node.name, node.frag);
       pos = limit;
     } else if (node.type === 'rep') {
-      const items = [];
-      while (pos < limit) {
-        if (next?.type === 'lit' && tokens[pos]?.value === next.value) break;
-        // Find extent for one iteration
-        const iter = matchPrefix(node.inner, tokens, pos, limit, node.sep);
-        if (!iter) break;
-        items.push(iter.env);
-        pos = iter.end;
-        if (node.sep) {
-          if (pos < limit && tokens[pos].value === node.sep.value) pos++;
-          else break;
+      if (node.repOp === '?') {
+        const iter = matchPrefix(node.inner, tokens, pos, limit, null);
+        if (iter) pos = iter.end;
+      } else {
+        const items = [];
+        while (pos < limit) {
+          if (next?.type === 'lit' && tokens[pos]?.value === next.value) break;
+          // Find extent for one iteration
+          const iter = matchPrefix(node.inner, tokens, pos, limit, node.sep);
+          if (!iter) break;
+          items.push(iter.env);
+          pos = iter.end;
+          if (node.sep) {
+            if (pos < limit && tokens[pos].value === node.sep.value) {
+              const hasMore = matchPrefix(node.inner, tokens, pos + 1, limit, node.sep);
+              if (hasMore) pos++;
+              else break;
+            } else {
+              break;
+            }
+          }
         }
+        if (node.repOp === '+' && items.length === 0) return null;
+        env.reps.push(items);
       }
-      if (node.repOp === '+' && items.length === 0) return null;
-      env.reps.push(items);
     }
   }
   return pos === limit ? env : null;
@@ -434,33 +450,37 @@ function expandTokenList(tokens, rules, gensym, depth) {
     }
 
     // 2. `call`: `name!(...)`
-    const callRule = t.kind === 'ident' && tokens[i + 1]?.value === '!' && tokens[i + 2]?.value === '('
-      ? rules.find(r => r.kind === 'call' && r.name === t.value)
-      : null;
-    if (callRule) {
+    if (t.kind === 'ident' && tokens[i + 1]?.value === '!' && tokens[i + 2]?.value === '(') {
       const end = skipBalanced(tokens, i + 2);
-      const env = matchNodes(callRule.pat, tokens, i, end);
-      if (env) {
-        const inst = instantiateRule(callRule, env, t.line, gensym);
-        out.push(...expandTokenList(inst, rules, gensym, depth + 1));
-        i = end;
-        continue;
+      let matchedCall = false;
+      for (const callRule of rules.filter(r => r.kind === 'call' && r.name === t.value)) {
+        const env = matchNodes(callRule.pat, tokens, i, end);
+        if (env) {
+          const inst = instantiateRule(callRule, env, t.line, gensym);
+          out.push(...expandTokenList(inst, rules, gensym, depth + 1));
+          i = end;
+          matchedCall = true;
+          break;
+        }
       }
+      if (matchedCall) continue;
     }
 
     // 3. `tag`: `name{ ... }`
-    const tagRule = t.kind === 'ident' && tokens[i + 1]?.value === '{'
-      ? rules.find(r => r.kind === 'tag' && r.name === t.value)
-      : null;
-    if (tagRule) {
+    if (t.kind === 'ident' && tokens[i + 1]?.value === '{') {
       const end = skipBalanced(tokens, i + 1);
-      const env = matchNodes(tagRule.pat, tokens, i, end);
-      if (env) {
-        const inst = instantiateRule(tagRule, env, t.line, gensym);
-        out.push(...expandTokenList(inst, rules, gensym, depth + 1));
-        i = end;
-        continue;
+      let matchedTag = false;
+      for (const tagRule of rules.filter(r => r.kind === 'tag' && r.name === t.value)) {
+        const env = matchNodes(tagRule.pat, tokens, i, end);
+        if (env) {
+          const inst = instantiateRule(tagRule, env, t.line, gensym);
+          out.push(...expandTokenList(inst, rules, gensym, depth + 1));
+          i = end;
+          matchedTag = true;
+          break;
+        }
       }
+      if (matchedTag) continue;
     }
 
     // 4. `stmt` or `expr` prefix keyword rule (`rule.pat[0]` literal matches `t.value`)

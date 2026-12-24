@@ -1156,3 +1156,92 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Effect-free <code>?</code> lookup, owned <code>let ... else</code> extraction, and an in-place <a href="#packed-calibrator-example"><code>Box(inout held)</code></a> variant rewrite settle without heap reallocation.</figcaption>
 </figure>
+
+<h2 id="wave-164-pipeline">15. Audited delta pipeline: optional-group sugar + 2-byte ChunkSeq[i16] + eff [] decreases fold + call-site fn-field handlers</h2>
+<p>Our fifteenth architecture unites five language and layout guarantees in one end-to-end pipeline: an <strong>optional-group <a href="traits.html#kleene-fragments"><code>$(,)?</code></a> <code>sugar</code> constructor</strong> accepting trailing commas into a <strong>2-byte packed <a href="data.html#narrow-seq-widths-example"><code>ChunkSeq[i16]</code></a></strong>, a <strong>zero-heap <code>eff []</code> recursive fold</strong> with a <strong><code>decreases</code> termination measure</strong>, a <strong>delimited struct literal</strong> inside an <code>if</code> header, and a <strong>function-typed struct field (<a href="#wave-164-example"><code>fn(i64) -&gt; i64 eff [Audit]</code></a>)</strong> whose two calls route dynamically to distinct enclosing <code>handle</code> blocks:</p>
+<pre data-file="telemetry_pipeline_164.ves" id="wave-164-example" data-output="42"><code>effect Audit {
+    fn tag(v: i64) -&gt; i64;
+}
+
+copy struct Gate {
+    floor: i64,
+}
+
+struct AuditHook {
+    send: fn(i64) -&gt; i64 eff [Audit],
+}
+
+sugar delta_seq: expr {
+    rule (
+        delta_seq {
+            $($v:expr),* $(,)?
+        }
+    ) =&gt; {
+        {
+            let mut s = ChunkSeq::new[i16]();
+            $(s.push($v);)* s
+        }
+    }
+}
+
+fn fold_tail(in items: Slice[i16], left: u64, acc: i64) -&gt; i64 eff [] decreases left {
+    if left == 0 {
+        acc
+    } else {
+        let next = left -% 1;
+        let sample = widen_i64(items.try_get(next) ?? 0_i16);
+        fold_tail(in items, next, acc +% sample)
+    }
+}
+
+fn run_stage() -&gt; i64 eff [Audit] {
+    let deltas = delta_seq {
+        -6_i16,
+        14_i16,
+        8_i16,
+    };
+    let sum = fold_tail(in deltas.as_slice(), deltas.len(), 0);
+    let hook = AuditHook { send: |x: i64| Audit::tag(x) };
+    let boosted = if (Gate { floor: 12 }).floor &lt;= sum {
+        handle Audit in {
+            (hook.send)(sum)
+        } with {
+            return v =&gt; v,
+            tag(x, resume) =&gt; resume(x *% 2),
+        }
+    } else {
+        0
+    };
+    boosted +% (hook.send)(4)
+}
+
+fn main() -&gt; i64 {
+    handle Audit in {
+        run_stage()
+    } with {
+        return v =&gt; v,
+        tag(x, resume) =&gt; resume(x +% 6),
+    }
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Optional-group sugar building a 2-byte ChunkSeq[i16], folded under eff [] and decreases left, and routed through a stored fn field to inner and outer Audit handlers">
+    <rect x="12" y="18" width="204" height="96" rx="7" class="d-teal" />
+    <text x="114" y="42" text-anchor="middle" class="d-title">1. $(,)? Sugar + 2-B Seq</text>
+    <text x="114" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">[-6_i16, 14_i16, 8_i16,]</text>
+    <text x="114" y="88" text-anchor="middle" class="d-muted">2 B/elem ChunkSeq[i16]</text>
+    <line x1="216" y1="66" x2="244" y2="66" class="d-line-purple" />
+    <polygon points="244,66 236,62 236,70" class="d-head-purple" />
+    <rect x="246" y="18" width="194" height="96" rx="7" class="d-purple" />
+    <text x="343" y="42" text-anchor="middle" class="d-title">2. eff [] + decreases</text>
+    <text x="343" y="66" text-anchor="middle" class="d-mono-sm d-ink-purple">fold_tail -&gt; sum = 16</text>
+    <text x="343" y="88" text-anchor="middle" class="d-muted">0 heap allocs · Gate(12) &lt;= 16</text>
+    <line x1="440" y1="66" x2="468" y2="66" class="d-line-amber" />
+    <polygon points="468,66 460,62 460,70" class="d-head-amber" />
+    <rect x="470" y="18" width="198" height="96" rx="7" class="d-amber" />
+    <text x="569" y="42" text-anchor="middle" class="d-title">3. Call-Site fn Field</text>
+    <text x="569" y="66" text-anchor="middle" class="d-mono-sm d-ink-amber">inner (*2): 32 + outer (+6): 10</text>
+    <text x="569" y="88" text-anchor="middle" class="d-muted">(hook.send) · total = 42</text>
+  </svg>
+  <figcaption>Trailing-comma <code>sugar</code>, 2-byte <a href="data.html#narrow-seq-widths-example"><code>ChunkSeq[i16]</code></a> storage, a zero-heap <code>eff []</code> + <code>decreases</code> fold, and call-site effect handling on <a href="#wave-164-example"><code>(hook.send)(...)</code></a> compose cleanly.</figcaption>
+</figure>

@@ -387,7 +387,7 @@ class Parser {
         eff = this.ident();
       }
     }
-    if (this.eat('where')) {
+    if (this.at('where') || this.at('ensures') || this.at('decreases')) {
       while (!this.eof() && !this.at('{') && !this.at(';')) {
         if (this.at('(') || this.at('[')) this.skipBalancedGroup();
         else this.pos++;
@@ -698,7 +698,7 @@ class Parser {
     const generics = this.skipOptionalGenerics();
     const params = this.parseParams();
     let retType = '()';
-    if (this.eat('->')) retType = this.parseTypeString(new Set(['{', ';', 'where', 'eff_clause']));
+    if (this.eat('->')) retType = this.parseTypeString(new Set(['{', ';', 'where', 'ensures', 'decreases', 'eff_clause']));
     const eff = this.skipEffAndWhere();
     let body = null;
     if (this.at('{')) body = this.parseBlock();

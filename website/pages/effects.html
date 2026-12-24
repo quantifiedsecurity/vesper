@@ -403,3 +403,99 @@ fn run_traced() -&gt; u64 {
   </svg>
   <figcaption>Linear <code>ActiveSpan</code> handles prevent forgotten span closures, while requiring <code>use model</code> <a href="#trace-spans-example"><code>RedactedKey</code></a> blocks raw secrets from crossing into <code>TelemetryAttr</code> sinks.</figcaption>
 </figure>
+
+<h2 id="ambient-alloc">Ambient Alloc and the five zero-heap boundaries</h2>
+<p>Growing the global heap—through <a href="#ambient-alloc-example"><code>Box::new</code></a>, <a href="data.html#destination-holes"><code>open_hole</code></a> / <a href="data.html#destination-holes"><code>try_open_hole</code></a>, <a href="concurrency.html#atomics"><code>Atomic::new</code></a>, <a href="concurrency.html#atomics"><code>Shared::new</code></a>, or capacity-growing sequence and string operations (<a href="#ambient-alloc"><code>push</code></a>, <a href="#ambient-alloc"><code>with_capacity</code></a>, <a href="#ambient-alloc"><code>reserve</code></a>, <a href="#ambient-alloc"><code>resize</code></a>, <a href="#ambient-alloc"><code>extend</code></a>)—is the <code>Alloc</code> effect, and <code>Alloc</code> is <strong>ambient</strong>: functions without an <code>eff</code> clause (or whose row lists other effects) may grow the heap without spelling <code>Alloc</code>, while writing <a href="#ambient-alloc-example"><code>eff [Alloc]</code></a> documents heap growth explicitly and is supplied by the process on <code>main</code>. Five explicit boundaries forbid heap growth directly or transitively through any called or referenced function:</p>
+<ul>
+  <li><strong>Written empty row (<code>eff []</code>):</strong> Proves a function is pure and allocates zero global-heap bytes (<a href="#ambient-alloc"><code>E0401</code></a> on heap growth).</li>
+  <li><strong>Functional-in-place reuse (<code>@fip</code>):</strong> Rebuilds constructors inside consumed cells (<a href="#ambient-alloc"><code>E0401</code></a> on direct growth; <a href="#ambient-alloc"><code>E0801</code></a> when calling an allocating function).</li>
+  <li><strong>Hard-realtime frames (<code>@realtime</code> or <code>eff [Realtime]</code> without <code>Alloc</code>):</strong> Rejects heap growth on bounded-latency paths (<a href="#ambient-alloc"><code>E0401</code></a>).</li>
+  <li><strong>Zero-allocation unit tests (<a href="testing.html#unit"><code>@test(zero_alloc)</code></a>):</strong> Statically verifies that the tested call graph performs no heap growth (<a href="#ambient-alloc"><code>E0401</code></a>), even when the target function carries other effects.</li>
+  <li><strong>Freestanding package ceilings (<a href="packages.html#manifest"><code>capability_ceiling</code></a> omitting <code>Alloc</code>):</strong> Rejects heap growth across the entire package with <a href="packages.html#manifest"><code>E0700</code></a> while still letting it call non-allocating functions of a dependency that allocates.</li>
+</ul>
+<pre data-file="ambient_alloc_and_pure.ves" id="ambient-alloc-example" data-output="42"><code>fn scale_pure(x: u64, factor: u64) -&gt; u64 eff [] {
+    x *% factor
+}
+
+fn box_offset(v: u64) -&gt; u64 eff [Alloc] {
+    let Box(held) = Box::new(v);
+    held
+}
+
+fn apply_step(f: fn(u64) -&gt; u64, x: u64) -&gt; u64 {
+    f(x)
+}
+
+fn main() -&gt; u64 {
+    scale_pure(12, 3) +% apply_step(box_offset, 6)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 138" role="img" aria-label="Ambient Alloc default versus the five explicit zero-heap boundaries eff [], @fip, @realtime, @test(zero_alloc), and capability_ceiling">
+    <rect x="16" y="18" width="232" height="102" rx="8" class="d-blue" />
+    <text x="132" y="42" text-anchor="middle" class="d-title">Ambient Heap Default</text>
+    <text x="132" y="66" text-anchor="middle" class="d-mono-sm d-ink-blue">fn f(..) / eff [Fail] / eff [Alloc]</text>
+    <text x="132" y="88" text-anchor="middle" class="d-muted">Box::new · push · open_hole allowed</text>
+    <text x="132" y="106" text-anchor="middle" class="d-muted">process supplies Alloc to main</text>
+    <line x1="248" y1="69" x2="296" y2="69" class="d-line-teal" />
+    <polygon points="296,69 288,65 288,73" class="d-head-teal" />
+    <rect x="298" y="18" width="366" height="102" rx="8" class="d-teal" />
+    <text x="481" y="40" text-anchor="middle" class="d-title">Five Transitive Zero-Heap Boundaries</text>
+    <text x="481" y="64" text-anchor="middle" class="d-mono-sm d-ink-teal">1. eff [] (E0401)   2. @fip (E0401 / E0801)</text>
+    <text x="481" y="84" text-anchor="middle" class="d-mono-sm d-ink-teal">3. @realtime (E0401)   4. @test(zero_alloc)</text>
+    <text x="481" y="104" text-anchor="middle" class="d-mono-sm d-ink-amber">5. capability_ceiling without Alloc (E0700)</text>
+  </svg>
+  <figcaption>Omitting <code>Alloc</code> leaves ordinary code ergonomic, while <code>eff []</code>, <code>@fip</code>, <code>@realtime</code>, <a href="testing.html#unit"><code>@test(zero_alloc)</code></a>, and <a href="packages.html#manifest"><code>capability_ceiling</code></a> enforce transitive zero-heap guarantees.</figcaption>
+</figure>
+
+<h2 id="stored-fn-effects">Function values in struct fields and call-site effect routing</h2>
+<p>A function-typed struct field (<a href="#stored-fn-example"><code>put: fn(u64) -&gt; u64 eff [Log]</code></a>) names the effect row <a href="#stored-fn-example"><code>Log</code></a> and <strong>no handler</strong>. Calling <a href="#stored-fn-example"><code>(sink_cell.put)(8)</code></a> adds <a href="#stored-fn-example"><code>Log</code></a> to the caller’s effect row and dispatches operations to the <code>handle</code> block enclosing the <strong>call site</strong>—matching function parameters and <code>dyn</code> trait objects. Storing a closure that captures a lexical capability of an enclosing <code>handle</code> block into a function-typed field is rejected at compile time with <a href="#stored-fn-effects"><code>E0403</code></a> so handler capabilities cannot escape; a generic struct field (<a href="#stored-fn-effects"><code>put: F</code></a>) instead retains the capability inside its type parameter and stays confined to the handler block (<a href="#stored-fn-effects"><code>E0324</code></a>):</p>
+<pre data-file="stored_fn_call_site_handler.ves" id="stored-fn-example" data-output="42"><code>effect Log {
+    fn emit(code: u64) -&gt; u64;
+}
+
+struct TelemetrySink {
+    put: fn(u64) -&gt; u64 eff [Log],
+}
+
+fn sample_twice() -&gt; u64 eff [Log] {
+    let bias: u64 = 2;
+    let sink_cell = TelemetrySink { put: |x: u64| Log::emit(x +% bias) };
+    let inner = handle Log in {
+        (sink_cell.put)(8)
+    } with {
+        return v =&gt; v,
+        emit(c, resume) =&gt; resume(c *% 3),
+    };
+    inner +% (sink_cell.put)(0)
+}
+
+fn main() -&gt; u64 {
+    handle Log in {
+        sample_twice()
+    } with {
+        return v =&gt; v,
+        emit(c, resume) =&gt; resume(c +% 10),
+    }
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 136" role="img" aria-label="Function-typed struct field dispatching eff [Log] to the handler around each call site while E0403 blocks handler-captured closures">
+    <rect x="14" y="18" width="194" height="100" rx="7" class="d-panel" />
+    <text x="111" y="40" text-anchor="middle" class="d-title">TelemetrySink field</text>
+    <text x="111" y="64" text-anchor="middle" class="d-mono-sm d-ink-accent">fn(u64) -&gt; u64 eff [Log]</text>
+    <text x="111" y="84" text-anchor="middle" class="d-muted">names effect row only</text>
+    <text x="111" y="102" text-anchor="middle" class="d-mono-sm d-ink-err">handle capture -&gt; E0403</text>
+    <line x1="208" y1="46" x2="250" y2="46" class="d-line-teal" />
+    <polygon points="250,46 242,42 242,50" class="d-head-teal" />
+    <line x1="208" y1="90" x2="250" y2="90" class="d-line-amber" />
+    <polygon points="250,90 242,86 242,94" class="d-head-amber" />
+    <rect x="252" y="16" width="412" height="46" rx="6" class="d-teal" />
+    <text x="458" y="36" text-anchor="middle" class="d-mono-sm d-ink-teal">Inner handle Log (* 3): (sink_cell.put)(8) -&gt; 10 * 3 = 30</text>
+    <text x="458" y="53" text-anchor="middle" class="d-muted">reaches inner handler around call #1</text>
+    <rect x="252" y="72" width="412" height="46" rx="6" class="d-amber" />
+    <text x="458" y="92" text-anchor="middle" class="d-mono-sm d-ink-amber">Outer handle Log (+ 10): (sink_cell.put)(0) -&gt; 2 + 10 = 12</text>
+    <text x="458" y="109" text-anchor="middle" class="d-muted">reaches outer handler around call #2 · total = 42</text>
+  </svg>
+  <figcaption>Calling <a href="#stored-fn-example"><code>(sink_cell.put)(...)</code></a> routes <a href="#stored-fn-example"><code>Log::emit</code></a> to whichever <code>handle</code> block surrounds each call site, while <a href="#stored-fn-effects"><code>E0403</code></a> prevents handler-bound closures from escaping in function fields.</figcaption>
+</figure>

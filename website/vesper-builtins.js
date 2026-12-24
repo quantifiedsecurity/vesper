@@ -186,13 +186,39 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
     const prod = a * b;
     return { tag: 'tuple', items: [mkInt(BigInt.asUintN(64, prod), 'u64'), mkInt(BigInt.asUintN(64, prod >> 64n), 'u64')] };
   }
+  if (path === 'Isa::supported') {
+    return mkBool(true);
+  }
+  if (path === 'VVec::splat') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return { tag: 'array', vvec: true, elemTy: a.ty || 'u8', items: Array.from({ length: 16 }, () => deepCloneValue(a)) };
+  }
+  if (path.endsWith('::active_mask')) {
+    const lo = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+    const hi = Number(tracer.evalArgValue(argExprs[1], frame, 'val').val);
+    return { tag: 'array', vmask: true, items: Array.from({ length: 16 }, (_, i) => mkBool(i >= lo && i < hi)) };
+  }
+  if (path.endsWith('::lanes')) {
+    const m = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkInt(BigInt((m.items || []).length), 'u64');
+  }
   if (path === 'widen_u64') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
     return mkInt(BigInt.asUintN(64, BigInt(a.val)), 'u64');
   }
   if (path === 'widen_u128') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
-    return mkInt(BigInt.asUintN(64, BigInt(a.val)), 'u128');
+    return mkInt(BigInt.asUintN(128, BigInt(a.val)), 'u128');
+  }
+  if (path === 'widen_u32' || path === 'widen_u16') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const ty = path.slice(6);
+    return mkInt(BigInt.asUintN(ty === 'u32' ? 32 : 16, BigInt(a.val)), ty);
+  }
+  if (path === 'widen_i128' || path === 'widen_i64' || path === 'widen_i32' || path === 'widen_i16') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const ty = path.slice(6);
+    return mkInt(BigInt(a.val), ty);
   }
   if (path === 'widen_f32' || path === 'widen_f64' || path === 'nearest_f32' || path === 'nearest_f64') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
@@ -474,6 +500,29 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
       if (method.endsWith('_le')) bytes.reverse();
       for (let k = 0; k < 4; k++) backing.items[backing.start + off + k] = bytes[k];
       return mkBool(true);
+    }
+  }
+
+  if (recvVal?.vvec) {
+    if (method === 'simd_eq') {
+      const o = tracer.evalArgValue(argExprs[0], frame, 'val');
+      return { tag: 'array', vmask: true, items: recvVal.items.map((x, i) => mkBool(BigInt(x.val) === BigInt(o.items[i].val))) };
+    }
+    if (method === 'bit_xor') {
+      const o = tracer.evalArgValue(argExprs[0], frame, 'val');
+      return { tag: 'array', vvec: true, elemTy: recvVal.elemTy, items: recvVal.items.map((x, i) => mkInt(BigInt(x.val) ^ BigInt(o.items[i].val), recvVal.elemTy)) };
+    }
+    if (method === 'reduce_xor') {
+      return mkInt(recvVal.items.reduce((acc, x) => acc ^ BigInt(x.val), 0n), recvVal.elemTy);
+    }
+  }
+  if (recvVal?.vmask) {
+    if (method === 'and') {
+      const o = tracer.evalArgValue(argExprs[0], frame, 'val');
+      return { tag: 'array', vmask: true, items: recvVal.items.map((x, i) => mkBool(Boolean(x.val && o.items[i]?.val))) };
+    }
+    if (method === 'count_ones') {
+      return mkInt(BigInt(recvVal.items.filter(x => x.val).length), 'u64');
     }
   }
 

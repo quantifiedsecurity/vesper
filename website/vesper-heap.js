@@ -5,12 +5,21 @@ import {
 } from './vesper-runtime.js';
 
 export function indexProgram(tracer, ast) {
+  tracer.consts.set('u128::MAX', mkInt((1n << 128n) - 1n, 'u128'));
   tracer.consts.set('u64::MAX', mkInt(0xffff_ffff_ffff_ffffn, 'u64'));
   tracer.consts.set('u32::MAX', mkInt(0xffff_ffffn, 'u32'));
   tracer.consts.set('u16::MAX', mkInt(0xffffn, 'u16'));
   tracer.consts.set('u8::MAX', mkInt(0xffn, 'u8'));
+  tracer.consts.set('i128::MAX', mkInt((1n << 127n) - 1n, 'i128'));
+  tracer.consts.set('i128::MIN', mkInt(-(1n << 127n), 'i128'));
   tracer.consts.set('i64::MAX', mkInt(0x7fff_ffff_ffff_ffffn, 'i64'));
   tracer.consts.set('i64::MIN', mkInt(-0x8000_0000_0000_0000n, 'i64'));
+  tracer.consts.set('i32::MAX', mkInt(0x7fff_ffffn, 'i32'));
+  tracer.consts.set('i32::MIN', mkInt(-0x8000_0000n, 'i32'));
+  tracer.consts.set('i16::MAX', mkInt(0x7fffn, 'i16'));
+  tracer.consts.set('i16::MIN', mkInt(-0x8000n, 'i16'));
+  tracer.consts.set('i8::MAX', mkInt(0x7fn, 'i8'));
+  tracer.consts.set('i8::MIN', mkInt(-0x80n, 'i8'));
 
   for (const it of ast.items) {
     if (it.kind === 'struct') {
@@ -292,13 +301,19 @@ export function captureSnapshot(tracer, line, kind, summary) {
 
   const heap = [...tracer.heap.values()].map(cell => {
     if (cell.kind === 'ChunkSeq') {
+      const sample = cell.items[0];
+      const elemTy = sample?.ty || (sample?.tag === 'bool' ? 'bool' : '');
+      const stride = ['u8', 'i8', 'bool'].includes(elemTy) ? 1
+        : ['u16', 'i16'].includes(elemTy) ? 2
+          : ['u32', 'i32', 'f32'].includes(elemTy) ? 4 : null;
+      const strideNote = stride ? `${stride} B/elem packed stride` : '';
       return {
         id: cell.id, label: `Seq#${cell.id}`, kind: 'ChunkSeq', addr: cell.addr, alive: cell.alive,
         len: cell.items.length, cap: cell.cap,
         items: cell.items.slice(0, 16).map(x => formatOutput(x, tracer.heap)),
         truncated: cell.items.length > 16,
         slices: activeSlicesByHeap.get(cell.id) || [],
-        note: cell.note || '',
+        note: cell.note || strideNote,
       };
     }
     if (cell.kind === 'Box') {

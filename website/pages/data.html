@@ -56,6 +56,8 @@ fn same_port_prefix(a: EndpointKey, b: EndpointKey) -&gt; bool {
 </code></pre>
 <p>For closed wire discriminants and single-word tagged payloads, see <a href="#repr-enums">closed representation enums</a> (<a href="#repr-enum-example"><code>enum Opcode: repr u8</code></a>) and explicit <code>@sentinel</code> niche variants below.</p>
 
+<p>Trait derivation rules (<code>@derive</code>) look cleanly through refinement aliases, construct renamed package types in derived <a href="#updates-derives"><code>Arbitrary</code></a> implementations, and enforce plain-field restrictions only on structs that carry a <code>@derive</code> attribute.</p>
+
 <h2 id="enums">Algebraic enums: unit, tuple, and struct variants</h2>
 <p>An <code>enum</code> unites distinct states under one type, where each variant carries only the data valid in that state—unit variants carry nothing, tuple variants carry positional payloads, and brace variants carry named fields:</p>
 <pre data-file="reading.ves" id="reading-example" data-output="27"><code>copy enum Reading {
@@ -144,6 +146,30 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption><code>ChunkSeq</code> preserves the 1-, 2-, and 4-byte width of narrow <code>@sentinel_packed</code> aliases instead of widening elements to word pairs.</figcaption>
 </figure>
+
+<p>Plain scalar <code>ChunkSeq</code> buffers pack narrow signed integers and single-precision floats at their native byte width alongside unsigned integers and booleans—<strong>1 byte</strong> for <code>u8</code>, <code>i8</code>, and <code>bool</code>, <strong>2 bytes</strong> for <code>u16</code> and <code>i16</code>, and <strong>4 bytes</strong> for <code>u32</code>, <code>i32</code>, and <code>f32</code>—preserving sign extension across indexing, slices, and <a href="interop.html#targets"><code>vesper build --lib</code></a> C-ABI exports:</p>
+<pre data-file="narrow_sequence_widths.ves" id="narrow-seq-widths-example" data-output="42"><code>fn sum_halves(in halves: Slice[i16]) -&gt; i64 {
+    let mut total: i64 = 0;
+    for x in halves {
+        total +%= widen_i64(x);
+    }
+    total
+}
+
+fn main() -&gt; i64 {
+    let mut bytes = ChunkSeq::new[i8]();
+    bytes.push(-100_i8);
+    bytes.push(120_i8);
+    let mut halves = ChunkSeq::new[i16]();
+    halves.push(-300_i16);
+    halves.push(310_i16);
+    let mut words = ChunkSeq::new[i32]();
+    words.push(12_i32);
+    let b = widen_i64(bytes.try_get(0) ?? 0_i8) +% widen_i64(bytes.try_get(1) ?? 0_i8);
+    let w = widen_i64(words.try_get(0) ?? 0_i32);
+    b +% sum_halves(in halves.as_slice()) +% w
+}
+</code></pre>
 
 <h2 id="repr-enums">Closed representation enums and @sentinel single-word payloads</h2>
 <p>While open scalar value enums (<code>enum WireKind: _</code>) act as named integer constants that require a wildcard arm when matched as integers, a <strong>closed representation enum</strong> (<code>enum Name: repr T</code> over an integer kind <code>T</code>) defines a distinct, exhaustively matched algebraic type with checked boundary conversions:</p>
@@ -364,7 +390,7 @@ fn retag_head(inout count: Count, next_head: u64) {
 <ul>
   <li><code>open_hole</code> (or <code>reuse_hole</code> inside <code>@fip</code> functions) opens a block with a root <code>Hole[T]</code> that cannot escape the block’s return type or effect row.</li>
   <li><code>fill_ctor</code> writes a variant, struct, tuple, or <code>Box</code> tag into a hole and splits it into a tuple of child holes (such as <a href="#holes-example"><code>(head, tail)</code></a> for <a href="#holes-example"><code>List::Cons</code></a> and <a href="#holes-example"><code>(next,)</code></a> for <code>Box</code>), while <code>fill_leaf</code> moves a finished value into a slot.</li>
-  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>). Native builds (<code>vesper build</code>), <code>vesper run</code>, and <a href="interop.html#targets"><code>wasm32-wasip2</code></a> execute destination holes directly—walking the root’s drop tree on <code>Err</code> so already-written fields and nested <code>Box</code> subtrees release cleanly once while unwritten holes are skipped:</li>
+  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>). Native builds (<code>vesper build</code>), <code>vesper run</code>, and <a href="interop.html#targets"><code>wasm32-wasip2</code></a> execute destination holes directly—walking the root’s drop tree on <code>Err</code> so already-written fields and nested <code>Box</code> subtrees release cleanly once while unwritten holes are skipped, building across multi-module packages under <a href="effects.html#ambient-alloc">ambient <code>Alloc</code></a>, and resetting linear-memory scratch watermarks in functions that fill all of their own holes:</li>
 </ul>
 <pre data-file="destination_holes.ves" id="holes-example"><code>enum List {
     Nil,
@@ -452,6 +478,45 @@ fn scan_first_block(s: String) -&gt; u64 {
   <figcaption><a href="#layouts"><code>tiled(16) struct Particle</code></a> groups 16 hot <a href="#layouts"><code>x</code></a> and <a href="#layouts"><code>vx</code></a> lanes contiguously for unit-stride SIMD loads while keeping cold <a href="#layouts"><code>label</code></a> words out of the hot loop.</figcaption>
 </figure>
 <p>Pass SIMD and tiled modules to <a href="cli.html#check"><code>vesper check</code></a> or compile them to native AVX2 / NEON machine code with <a href="cli.html#run"><code>vesper build</code></a>. Collections of tiled records stored in <code>TiledSeq[T]</code> expose direct field-column operations via value-indexed method arguments—reading or writing one field lane with <code>col_get</code> and <code>col_set</code> (such as <a href="#layouts"><code>tiles.col_get[@weight](i)</code></a>) or loading a contiguous SIMD vector straight from a hot tile column with <code>load_tile_vec</code> across fixed and scalable vector profiles (<code>Baseline128</code>, <code>Avx2</code>, <code>Avx512</code>, <code>Sve2</code>, and <code>Rvv1</code>).</p>
+
+<h2 id="isa-profile-kernels">Profile-polymorphic IsaProfile SIMD kernels</h2>
+<p>Rather than duplicating vector loops per target width, a kernel parameterized over <a href="#isa-kernel-example"><code>[P: IsaProfile]</code></a> carries <a href="#isa-kernel-example"><code>eff [Isa[P]]</code></a> and operates on profile-sized vectors (<a href="#isa-kernel-example"><code>VVec[P, T]</code></a>) and lane masks (<a href="#isa-kernel-example"><code>VMask[P, T]</code></a>) via <a href="#isa-kernel-example"><code>VVec::splat[P, T]</code></a>, <a href="#isa-kernel-example"><code>P::active_mask[T](lo, hi)</code></a>, <a href="#isa-kernel-example"><code>P::lanes[T]</code></a>, and lane reductions (<a href="#isa-kernel-example"><code>simd_eq</code></a>, <a href="#isa-kernel-example"><code>bit_xor</code></a>, <a href="#isa-kernel-example"><code>reduce_xor</code></a>, <a href="#isa-kernel-example"><code>count_ones</code></a>). Runtime <a href="#isa-kernel-example"><code>Isa::supported[Avx2]()</code></a> and <a href="#isa-kernel-example"><code>Isa::supported[Baseline128]()</code></a> guards discharge the capability at the dispatch boundary:</p>
+<pre data-file="isa_profile_kernel.ves" id="isa-kernel-example"><code>fn mask_popcount[P: IsaProfile](seed: u8) -&gt; u64 eff [Isa[P]] {
+    let active: VMask[P, u8] = P::active_mask[u8](0, 6);
+    let lanes = VVec::splat[P, u8](seed);
+    let hits = lanes.simd_eq(lanes).and(active);
+    widen_u64(lanes.bit_xor(lanes).reduce_xor() +% seed) +% hits.count_ones()
+}
+
+fn dispatch_simd(seed: u8) -&gt; u64 {
+    if Isa::supported[Avx2]() {
+        mask_popcount[Avx2](seed)
+    } else if Isa::supported[Baseline128]() {
+        mask_popcount[Baseline128](seed)
+    } else {
+        widen_u64(seed)
+    }
+}
+
+fn main() -&gt; u64 {
+    dispatch_simd(36_u8)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 128" role="img" aria-label="Isa::supported runtime dispatch discharging eff [Isa[Avx2]] or eff [Isa[Baseline128]] into a single generic IsaProfile kernel">
+    <rect x="16" y="18" width="212" height="92" rx="7" class="d-blue" />
+    <text x="122" y="42" text-anchor="middle" class="d-title">dispatch_simd(seed)</text>
+    <text x="122" y="66" text-anchor="middle" class="d-mono-sm d-ink-blue">Isa::supported[Avx2]()</text>
+    <text x="122" y="86" text-anchor="middle" class="d-muted">discharges eff [Isa[P]]</text>
+    <line x1="228" y1="64" x2="270" y2="64" class="d-line-teal" />
+    <polygon points="270,64 262,60 262,68" class="d-head-teal" />
+    <rect x="272" y="18" width="392" height="92" rx="7" class="d-teal" />
+    <text x="468" y="42" text-anchor="middle" class="d-title">mask_popcount[P: IsaProfile] eff [Isa[P]]</text>
+    <text x="468" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">VVec::splat[P, u8] · P::active_mask[u8](0, 6)</text>
+    <text x="468" y="88" text-anchor="middle" class="d-muted">128-bit Baseline128 or 256-bit Avx2 from one body</text>
+  </svg>
+  <figcaption>A single <a href="#isa-kernel-example"><code>[P: IsaProfile]</code></a> kernel specializes cleanly across <a href="#isa-kernel-example"><code>Avx2</code></a> and <a href="#isa-kernel-example"><code>Baseline128</code></a> once <a href="#isa-kernel-example"><code>Isa::supported</code></a> establishes hardware support.</figcaption>
+</figure>
 
 <h2 id="shaped-tensors">Shaped tensors and linear paged KV-cache sessions</h2>
 <p>For machine-learning inference and numerical kernels, <code>Tensor[F32, [QH, D]]</code> and <code>Tensor[Bf16, [KV, D]]</code> encode element precision and symbolic dimension expressions directly in types. Paired with <code>KvCachePool</code>, each active attention sequence is represented by a <code>linear</code> handle (<code>ActiveKvSeq</code>, alongside page-level <code>KvPageLease</code> tokens and <code>KvOomError</code> outcomes) so paged device memory is guaranteed to be released on every normal and error path:</p>
