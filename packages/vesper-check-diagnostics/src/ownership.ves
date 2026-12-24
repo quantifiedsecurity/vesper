@@ -33,6 +33,7 @@ use @vesper/check-core-typing::exprs::{
     first_span,
     fn_index,
     index_spans,
+    is_foreign_operation,
     match_guard,
     place_of,
     region_block,
@@ -93,6 +94,7 @@ use self::linear::{
     FINDING_GUARD,
     FINDING_LENT_MOVE,
     FINDING_LENT_USE,
+    op_index,
     FINDING_LENT_WRITE,
     FINDING_LOAN,
     FINDING_LOOP_MOVE,
@@ -476,6 +478,45 @@ fn takes_receiver_head(in ck: Ck, f: u32, method: u32, receiver: u32) -> bool {
     want.kind == TyKind::Named && have.kind == TyKind::Named && want.name == have.name
 }
 
+// How closely a call's receiver narrows the methods of its name: to those that
+// take its type (`exact`), else to those of its type's name (`head`), else to
+// none of them, which leaves every method of the name.
+pub copy struct ReceiverMatch {
+    exact: bool,
+    head: bool,
+}
+
+pub fn receiver_match(in ck: Ck, range: MethodRange, method: u32, receiver: u32) -> ReceiverMatch {
+    if receiver == NONE32 {
+        return ReceiverMatch { exact: false, head: false };
+    }
+    for k in range.first..range.end {
+        if takes_receiver(in ck, u32_at(in ck.method_candidates, k), method, receiver) {
+            return ReceiverMatch { exact: true, head: false };
+        }
+    }
+    // A generic impl's receiver carries the impl's own type arguments, so
+    // only the type's name can match.
+    for k in range.first..range.end {
+        if takes_receiver_head(in ck, u32_at(in ck.method_candidates, k), method, receiver) {
+            return ReceiverMatch { exact: false, head: true };
+        }
+    }
+    ReceiverMatch { exact: false, head: false }
+}
+
+// Whether the match leaves the method `f` out of the call's candidates.
+pub fn excludes_method(
+    in ck: Ck,
+    matched: ReceiverMatch,
+    f: u32,
+    method: u32,
+    receiver: u32,
+) -> bool {
+    (matched.exact && !takes_receiver(in ck, f, method, receiver))
+        || (matched.head && !takes_receiver_head(in ck, f, method, receiver))
+}
+
 // Cache candidates by name only. Each call still resolves its own receiver.
 fn method_candidate(in ck: Ck, f: u32, method: u32) -> bool {
     let sig = ck.fsig(f);
@@ -512,39 +553,12 @@ pub fn method_range(inout ck: Ck, method: u32) -> MethodRange {
 // method of the same name. Unknown parameters conservatively take by value.
 fn method_pass_on(inout ck: Ck, method: u32, i: u64, receiver: u32) -> u8 {
     let range = method_range(inout ck, method);
-    let mut typed = false;
-    let mut by_head = false;
-    if receiver != NONE32 {
-        for k in range.first..range.end {
-            if takes_receiver(in ck, u32_at(in ck.method_candidates, k), method, receiver) {
-                typed = true;
-                break;
-            }
-        }
-        // A generic impl's receiver carries the impl's own type arguments, so
-        // only the type's name can match.
-        if !typed {
-            for k in range.first..range.end {
-                if takes_receiver_head(
-                    in ck,
-                    u32_at(in ck.method_candidates, k),
-                    method,
-                    receiver,
-                ) {
-                    by_head = true;
-                    break;
-                }
-            }
-        }
-    }
+    let matched = receiver_match(in ck, range, method, receiver);
     let mut found = false;
     let mut pass = P_IN;
     for k in range.first..range.end {
         let f = u32_at(in ck.method_candidates, k);
-        if typed && !takes_receiver(in ck, f, method, receiver) {
-            continue;
-        }
-        if by_head && !takes_receiver_head(in ck, f, method, receiver) {
+        if excludes_method(in ck, matched, f, method, receiver) {
             continue;
         }
         found = true;
@@ -807,6 +821,11 @@ fn lent_argument(in ck: Ck, argument: u32) -> Lent {
             let mut at = k;
             if callee.kind == E_NAME {
                 f = fn_index(in ck, callee.x);
+                // A foreign operation is typed by its signature, and C keeps
+                // no callback lent to it, so one may be lent on to it.
+                if f == NONE32 && is_foreign_operation(in ck, callee.x) {
+                    f = op_index(in ck, callee.x);
+                }
             } else {
                 let receiver = ex_type(in ck, callee.x);
                 f = method_fn(in ck, receiver, callee.y);

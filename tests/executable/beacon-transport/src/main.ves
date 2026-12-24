@@ -154,6 +154,14 @@ fn address(port: u16) -> Address {
     loopback(port)
 }
 
+// Whether no call waits. `Option::is_some` takes only values that copy.
+fn nothing_arrived(inout r: Receiver) -> bool {
+    match receiver_take(inout r) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
 // Alternate the two ends until the send stops waiting. The result is its
 // status, or `SEND_PENDING` when it never stopped.
 fn deliver(
@@ -380,12 +388,12 @@ fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     if !took_logs(inout r, 1, LOG_TIME) || !took_logs(inout r, 1, LOG_TIME) {
         return 6;
     }
-    if receiver_take(inout r).is_some() {
+    if !nothing_arrived(inout r) {
         return 7;
     }
     // A batch the decoder rejects: its payload is not an Arrow stream.
-    let bad: Str = "\x08\x07\x12\x09\x0a\x01x\x10\x1e\x1a\x02no";
-    if deliver(inout r, inout s, in bad.as_bytes()) != INVALID_ARGUMENT {
+    let bad: [u8; 13] = [8, 7, 18, 9, 10, 1, b'x', 16, 30, 26, 2, b'n', b'o'];
+    if deliver(inout r, inout s, in bad[0..13]) != INVALID_ARGUMENT {
         return 8;
     }
     sender_close(inout s);
@@ -400,24 +408,22 @@ fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
         MAX_MESSAGE,
         TIMEOUT_MS,
     );
-    let request: Str = "\x0a\x00";
-    if export(inout r, inout e, Service::ExportTraces, in request.as_bytes()) != OK {
+    let request: [u8; 2] = [10, 0];
+    if export(inout r, inout e, Service::ExportTraces, in request[0..2]) != OK {
         return 9;
     }
-    if !took_request(inout r, Service::ExportTraces, in request.as_bytes()) {
+    if !took_request(inout r, Service::ExportTraces, in request[0..2]) {
         return 10;
     }
     // The same connection carries the next export.
-    if export(inout r, inout e, Service::ExportLogs, in request.as_bytes()) != OK {
+    if export(inout r, inout e, Service::ExportLogs, in request[0..2]) != OK {
         return 11;
     }
-    if export(inout r, inout e, Service::ExportTraces, in request.as_bytes()) != OK {
+    if export(inout r, inout e, Service::ExportTraces, in request[0..2]) != OK {
         return 15;
     }
     // The queue is full, so the next export waits and then is refused.
-    if export(inout r, inout e, Service::ExportMetrics, in request.as_bytes())
-        != RESOURCE_EXHAUSTED
-    {
+    if export(inout r, inout e, Service::ExportMetrics, in request[0..2]) != RESOURCE_EXHAUSTED {
         return 12;
     }
     // A batch the full queue refuses answers with the receiver's status; its
@@ -445,7 +451,7 @@ fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     // however long the caller lets it wait.
     let before = socket_now_ms();
     for _ in 0..ROUNDS {
-        let code = exporter_step(inout e, Service::ExportMetrics, in request.as_bytes());
+        let code = exporter_step(inout e, Service::ExportMetrics, in request[0..2]);
         if code != SEND_PENDING {
             break;
         }
@@ -456,13 +462,13 @@ fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     if socket_now_ms() -% before >= PATIENT_MS {
         return 19;
     }
-    if !took_request(inout r, Service::ExportLogs, in request.as_bytes())
-        || !took_request(inout r, Service::ExportTraces, in request.as_bytes())
+    if !took_request(inout r, Service::ExportLogs, in request[0..2])
+        || !took_request(inout r, Service::ExportTraces, in request[0..2])
     {
         return 13;
     }
     receiver_stop(inout r);
-    if export(inout r, inout e, Service::ExportTraces, in request.as_bytes()) != UNAVAILABLE {
+    if export(inout r, inout e, Service::ExportTraces, in request[0..2]) != UNAVAILABLE {
         return 14;
     }
     exporter_close(inout e);
@@ -633,7 +639,7 @@ fn replay(inout r: Receiver, port: u16) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]
         Option::Some(arrival) =>
             arrival.service == Service::ExportLogs
                 && !arrival.request.is_empty()
-                && receiver_take(inout r).is_none(),
+                && nothing_arrived(inout r),
         Option::None => false,
     }
 }
@@ -802,7 +808,7 @@ fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto
     if deliver(inout r, inout s, in bytes.as_slice()) != INSECURE_AUTH {
         return 8;
     }
-    if receiver_take(inout r).is_some() {
+    if !nothing_arrived(inout r) {
         return 9;
     }
     0

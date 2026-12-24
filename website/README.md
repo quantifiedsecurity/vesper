@@ -24,7 +24,7 @@ The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML s
 
 - Edit [index.html](index.html) for the introduction, shared layout, and sidebar order. Each sidebar link corresponds to an HTML fragment under [pages](pages/) except the introduction. Examples and Playground use the same layout and appear in the top navigation.
 - Start a guide with one `h1` and a `p` with class `lead`. Give each `h2` a unique, stable `id` for the page outline and search results. Write links relative to the published page without a leading slash.
-- Wrap listings in `<pre><code>…</code></pre>`. Add `data-file="name.ves"` to the `pre` for a named Vesper listing. Add `data-output="42"` for a runnable example whose expected value is 42. Escape HTML characters in the code.
+- Wrap listings in `<pre><code>…</code></pre>`. Add `data-file="name.ves"` to the `pre` for a named Vesper listing. A listing named `name.vsys` that holds a `sys module` file is highlighted as `.vsys` v2. Add `data-output="42"` for a runnable example whose expected value is 42. Escape HTML characters in the code.
 - Run `vesper fmt` on Vesper examples before embedding them. Keep the final newline before `</code>` so the editor opens and resets to the formatted source. The website tests compare every named Vesper listing and download with the browser formatter.
 - Add moves to [redirects.txt](redirects.txt) with the old path and destination separated by a space. Keep fragments on the destination where appropriate.
 

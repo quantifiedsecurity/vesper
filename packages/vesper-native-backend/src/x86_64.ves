@@ -2542,15 +2542,33 @@ fn vector_insert(inout r#out: ChunkSeq[u8], dest: u8, source: u8, lane: u64, wid
         insert_word(inout r#out, dest, R11, word);
         return;
     }
+    // SSE2 has no `pinsrd` or `pinsrq`. A qword lane, or the low dword lane,
+    // goes through a scratch register and one merge; the other dword lanes
+    // take two word inserts.
+    if width == QWORD_BITS || (width == DWORD_BITS && lane == 0) {
+        float_bits(inout r#out, XMM_RIGHT_SCRATCH, source, width);
+        if lane != 0 {
+            packed_binary(inout r#out, PUNPCKLQDQ, dest, XMM_RIGHT_SCRATCH);
+        } else {
+            // The register form of `movsd` or `movss` keeps the other lanes.
+            r#out.push(
+                if width == QWORD_BITS {
+                    SCALAR_DOUBLE
+                } else {
+                    SCALAR_SINGLE
+                }
+            );
+            xmm_binary(inout r#out, MOV_SCALAR_LOAD, dest, XMM_RIGHT_SCRATCH);
+        }
+        return;
+    }
     let words = width / WORD_BITS;
     let first = lane *% words;
     insert_word(inout r#out, dest, source, first);
     if words > 1 {
-        binary(inout r#out, MOV_RM_R64, R11, source, width == QWORD_BITS);
-        for word in 1..words {
-            shift_right_lane(inout r#out, R11, WORD_BITS, width == QWORD_BITS);
-            insert_word(inout r#out, dest, R11, first +% word);
-        }
+        binary(inout r#out, MOV_RM_R64, R11, source, false);
+        shift_right_lane(inout r#out, R11, WORD_BITS, false);
+        insert_word(inout r#out, dest, R11, first +% 1);
     }
 }
 

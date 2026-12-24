@@ -2,9 +2,12 @@
   Small models of Vesper's functional-programming rules, and what they satisfy.
 
   The models are written here, apart from the compiler: nothing below is
-  extracted from, or checked against, an implementation. Each theorem relates
-  two separately defined things, such as a checking rule and a semantics, or a
-  translation and the program it translates.
+  extracted from an implementation.
+  `packages/vesper-stage2/proofs/LinearCorrespondence.lean` relates the hole
+  model of §2 to Stage 2's extracted ownership checks; the other models are
+  checked against no implementation. Each theorem relates two separately
+  defined things, such as a checking rule and a semantics, or a translation
+  and the program it translates.
 
   1. Usage grades (§3.1, §4.2): sub-usage is inclusion of the permitted use
      counts, and scaling an owned capture by many calls is `bottom` exactly
@@ -215,7 +218,6 @@ def exec (m : List Cell) : List HoleOp → List Cell
 inductive Value where
   | leaf (valueAge : Nat)
   | node (children : List Value)
-  deriving Repr
 
 /-- Read the value rooted at a cell. An unwritten cell reads as nothing. -/
 def readBack (m : List Cell) : Nat → Nat → Option Value

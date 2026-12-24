@@ -65,6 +65,7 @@ use @vesper/cranelift-native::api::{
     FuncId,
     FuncRef,
     Module,
+    SigId,
     SigRef,
     Slot,
     Ty,
@@ -99,6 +100,7 @@ use @vesper/cranelift-native::api::{
     declare_function,
     declare_var,
     def_var,
+    define_context_trampoline,
     define_data,
     define_function,
     define_function_bytes,
@@ -1460,6 +1462,10 @@ const WIRE_HEAD_WORDS: u64 = 2;
 // A function handed to C as a trampoline of a callback type: its word is the
 // callback's key, then come the callback's C signature words.
 const FOREIGN_PARAM_FUNCTION: u64 = 16;
+const FOREIGN_PARAM_ENV_FUNCTION: u64 = 19;
+const FOREIGN_PARAM_USERDATA: u64 = 20;
+// The words of one entry of `record_codes`.
+const RECORD_CODE_WORDS: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
 const FOREIGN_CARRIER_FLOAT: u64 = 65536;
 // The width of a callback signature word's float bits.
@@ -2673,6 +2679,9 @@ pub struct Body {
     // The closures made so far, each as its instruction, its capture count,
     // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The code of each record `INST_FN_ARGS` made for the call being emitted:
+    // its argument's position, then the function's id.
+    record_codes: ChunkSeq[u64],
     // The marks of `Pulse::scope` arms (`INST_FORK_MARK`): the sites numbered
     // so far, and `FORK_OPEN_WORDS` words for each fork whose arms are being
     // emitted.
@@ -3887,6 +3896,60 @@ impl Body {
         call_idx: u64,
         key: u64,
     ) -> Value {
+        let c_sig = self.callback_signature(inout m, inout w);
+        if call_idx >= self.callees.len() {
+            return Value { id: invalid() };
+        }
+        let word = at64(in self.callees.as_slice(), call_idx);
+        if (word & TRAMPOLINE_CALL) == 0 {
+            return Value { id: invalid() };
+        }
+        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+        match define_trampoline(inout m, target, key, c_sig) {
+            Option::Some(trampoline) => {
+                let f = m.import_function(inout b, trampoline);
+                ins_func_addr(inout b, module_pointer_type(in m), f)
+            }
+            Option::None => Value { id: invalid() },
+        }
+    }
+
+    // The address of the trampoline of the record that stands for argument
+    // `position` of the call, whose C parameter `context` is that record.
+    fn context_trampoline(
+        in self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        inout w: Words,
+        position: u64,
+        key: u64,
+        context: u64,
+    ) -> Value {
+        let c_sig = self.callback_signature(inout m, inout w);
+        let mut code = invalid();
+        for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
+            if at64(in self.record_codes.as_slice(), k *% RECORD_CODE_WORDS) == position {
+                code = wrapping_u32(at64(
+                    in self.record_codes.as_slice(),
+                    (k *% RECORD_CODE_WORDS) +% 1,
+                ));
+            }
+        }
+        if code == invalid() {
+            return Value { id: invalid() };
+        }
+        let target = FuncId { id: code };
+        match define_context_trampoline(inout m, target, key, c_sig, context) {
+            Option::Some(trampoline) => {
+                let f = m.import_function(inout b, trampoline);
+                ins_func_addr(inout b, module_pointer_type(in m), f)
+            }
+            Option::None => Value { id: invalid() },
+        }
+    }
+
+    // The C signature of a callback type, read from its words.
+    fn callback_signature(in self, inout m: Module, inout w: Words) -> SigId {
         let params = w.next();
         let c_sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
@@ -3916,21 +3979,7 @@ impl Body {
                 sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
             }
         }
-        if call_idx >= self.callees.len() {
-            return Value { id: invalid() };
-        }
-        let word = at64(in self.callees.as_slice(), call_idx);
-        if (word & TRAMPOLINE_CALL) == 0 {
-            return Value { id: invalid() };
-        }
-        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
-        match define_trampoline(inout m, target, key, c_sig) {
-            Option::Some(trampoline) => {
-                let f = m.import_function(inout b, trampoline);
-                ins_func_addr(inout b, module_pointer_type(in m), f)
-            }
-            Option::None => Value { id: invalid() },
-        }
+        c_sig
     }
 
     fn foreign(
@@ -4238,6 +4287,29 @@ impl Body {
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(trampoline.id);
+            } else if form == FOREIGN_PARAM_ENV_FUNCTION {
+                let context = w.next();
+                let trampoline = self.context_trampoline(
+                    inout b,
+                    inout m,
+                    inout w,
+                    k,
+                    scalar,
+                    context,
+                );
+                if is_invalid(trampoline) {
+                    return trampoline;
+                }
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                work.args.push(trampoline.id);
+            } else if form == FOREIGN_PARAM_USERDATA {
+                // The record of the function argument at `scalar`.
+                if scalar >= work.temps.len() {
+                    return Value { id: invalid() };
+                }
+                let record = use_var(inout b, Var { id: at32(in work.temps.as_slice(), scalar) });
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                work.args.push(record.id);
             } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
                 // struct (or the mapping handle) holds: its data, then its
@@ -11630,6 +11702,7 @@ impl Body {
     // struct takes, at its build or in a write of a field: their records have
     // the shape of its fields, which the instruction copies them into.
     fn fn_args(inout self, inout b: Builder, inout m: Module, inout w: Words, held: bool) -> bool {
+        self.record_codes.clear();
         let count = w.next();
         let mut values = checkout(inout self.free_words);
         let mut originals = checkout(inout self.free_ids);
@@ -11706,6 +11779,10 @@ impl Body {
             };
             if code.id == invalid() {
                 return false;
+            }
+            if !held {
+                self.record_codes.push(position);
+                self.record_codes.push(widen_u64(code.id));
             }
             let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
             let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
@@ -13699,6 +13776,7 @@ fn new_body(
         packed_slices: ChunkSeq::new[PackedArraySlice](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        record_codes: ChunkSeq::new[u64](),
         fork_sites: 0,
         fork_open: ChunkSeq::new[u64](),
         closure_homes: ChunkSeq::new[u64](),

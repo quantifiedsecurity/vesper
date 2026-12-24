@@ -1,5 +1,6 @@
 import LinearExtracted
 import MetatheoryUnified
+import FunctionalBehavior
 
 /-!
 Stage 2 calls the functions in linear_transfer.ves from linear.ves.
@@ -7,6 +8,12 @@ This module uses their freshly emitted definitions. The arena operations
 and traversal of already resolved record paths are from FieldMoves.
 The type and name lookups, translation from surface syntax to these
 paths, and machine code generation remain outside this correspondence.
+
+The last section ties the same decisions to the destination hole rules
+(§4.4). A hole is a linear value and each hole operation consumes one, so
+a walk that asks `use_whole` for every operation and `state_debt` at the
+end of every block accepts exactly the traces that the model of the rules
+in FunctionalBehavior accepts.
 -/
 
 namespace Vesper.LinearCorrespondence
@@ -311,3 +318,249 @@ theorem whole_exhaustion (events : List Bool) :
     exact ⟨movedWord, (uses_exact events).mpr (.inr ⟨rfl, moved⟩), movedDebt⟩
 
 end Vesper.LinearCorrespondence
+
+/-!
+## Destination holes
+
+`walkStep` is what the ownership decisions make of each hole operation. It
+states by hand which bindings an operation consumes and introduces, as the
+generated declarations of `open_hole`, `fill_ctor`, `fill_leaf` and
+`abandon` do. A hole is one owned linear binding. Abandoning it consumes it
+and leaves a token to be returned, which only a failing block does. A block
+ends when nothing of its scope is owed. The walk has no scope ages: a leaf
+value carries no hole, so it has age 0.
+-/
+
+namespace Vesper.HoleCorrespondence
+
+open Vesper.FunctionalBehavior
+open Vesper.LinearCorrespondence (liveWord movedWord whole_exact)
+
+/-- A hole binding and the token its abandonment went into. `scope` is the
+block the binding belongs to; `token` is `movedWord` when none is owed. -/
+structure Binding where
+  scope : Nat
+  sort : HoleSort
+  own : UInt64
+  token : UInt64
+
+structure Walk where
+  bindings : List Binding
+  depth : Nat
+
+def bind (scope : Nat) (sort : HoleSort) : Binding := ⟨scope, sort, liveWord, movedWord⟩
+
+/-- A `sink` use of a whole binding; a second one faults. -/
+def consume (own : UInt64) : Option UInt64 :=
+  if (use_whole own true).2 then none else some (use_whole own true).1
+
+/-- What a scope exit asks of one whole binding. -/
+def owed (own : UInt64) : Bool := state_debt own true
+
+def walkStep (w : Walk) : HoleOp → Option Walk
+  | .openScope sort => some ⟨w.bindings ++ [bind (w.depth + 1) sort], w.depth + 1⟩
+  | .closeScope =>
+    if 0 < w.depth ∧ w.bindings.all (fun b =>
+        (!owed b.own && !owed b.token) || decide (b.scope ≠ w.depth)) then
+      some ⟨w.bindings, w.depth - 1⟩
+    else none
+  | .fillCtor id sort n childSort =>
+    match w.bindings[id]? with
+    | none => none
+    | some b =>
+      if b.sort = sort then
+        (consume b.own).map fun own =>
+          ⟨w.bindings.set id { b with own := own } ++ List.replicate n (bind b.scope childSort),
+            w.depth⟩
+      else none
+  | .fillLeaf id sort _ =>
+    match w.bindings[id]? with
+    | none => none
+    | some b =>
+      if b.sort = sort then
+        (consume b.own).map fun own => ⟨w.bindings.set id { b with own := own }, w.depth⟩
+      else none
+  | .giveUp id =>
+    match w.bindings[id]? with
+    | none => none
+    | some b =>
+      (consume b.own).map fun own =>
+        ⟨w.bindings.set id { b with own := own, token := liveWord }, w.depth⟩
+  | .failScope =>
+    if 0 < w.depth ∧ w.bindings.all (fun b => !owed b.own || decide (b.scope ≠ w.depth)) then
+      some ⟨w.bindings.map (fun b =>
+        if b.scope = w.depth then { b with token := movedWord } else b), w.depth - 1⟩
+    else none
+
+def walkRun (w : Walk) : List HoleOp → Option Walk
+  | [] => some w
+  | op :: ops =>
+    match walkStep w op with
+    | none => none
+    | some w' => walkRun w' ops
+
+/-- No leaf written by `fill_leaf` carries a hole. -/
+def LeafFree : HoleOp → Prop
+  | .fillLeaf _ _ valueAge => valueAge = 0
+  | _ => True
+
+/-- The bindings that stand for one hole of the model. -/
+def binding (h : Hole) : Binding :=
+  ⟨h.age, h.sort,
+    if h.filled = false ∧ h.gave = .no then liveWord else movedWord,
+    if h.filled = false ∧ h.gave = .holding then liveWord else movedWord⟩
+
+def walkOf (s : Ctx) : Walk := ⟨s.holes.map binding, s.depth⟩
+
+theorem consume_live : consume liveWord = some movedWord := by
+  simp [consume, whole_exact, liveWord, movedWord, Vesper.MetatheoryUnified.FieldMoves.live,
+    Vesper.MetatheoryUnified.FieldMoves.moved, Vesper.MetatheoryUnified.FieldMoves.unknown]
+
+theorem consume_moved : consume movedWord = none := by
+  simp [consume, whole_exact, movedWord, Vesper.MetatheoryUnified.FieldMoves.live,
+    Vesper.MetatheoryUnified.FieldMoves.moved, Vesper.MetatheoryUnified.FieldMoves.unknown]
+
+theorem owed_live : owed liveWord = true := rfl
+
+theorem owed_moved : owed movedWord = false := rfl
+
+/-- The walk is the model of the rules seen through its bindings: on every
+operation it refuses exactly what the rules refuse, and otherwise reaches the
+bindings of the state the rules reach. -/
+theorem walkStep_exact (s : Ctx) (op : HoleOp) (leaf : LeafFree op) :
+    walkStep (walkOf s) op = (step s op).map walkOf := by
+  cases op with
+  | openScope sort =>
+    simp [walkStep, walkOf, step, binding, bind]
+  | closeScope =>
+    obtain ⟨holes, depth⟩ := s
+    have same : (fun h : Hole =>
+          (!owed (binding h).own && !owed (binding h).token) ||
+            decide ((binding h).scope ≠ depth)) =
+        fun h => h.filled || decide (h.gave = .released) || decide (h.age ≠ depth) := by
+      funext ⟨age, sort, filled, gave⟩
+      cases filled <;> cases gave <;> simp [binding, owed_live, owed_moved]
+    have all : (holes.map binding).all (fun b =>
+          (!owed b.own && !owed b.token) || decide (b.scope ≠ depth)) =
+        holes.all fun h => h.filled || decide (h.gave = .released) || decide (h.age ≠ depth) := by
+      rw [List.all_map, ← same]
+      rfl
+    rw [show walkOf ⟨holes, depth⟩ = ⟨holes.map binding, depth⟩ from rfl]
+    dsimp only [walkStep, step]
+    rw [all]
+    by_cases done : 0 < depth ∧
+        (holes.all fun h => h.filled || decide (h.gave = .released) || decide (h.age ≠ depth)) = true
+    · rw [ite_eq_left done, ite_eq_left done]
+      rfl
+    · rw [ite_eq_right done, ite_eq_right done]
+      rfl
+  | fillCtor id sort n childSort =>
+    simp only [walkStep, walkOf, step, List.getElem?_map]
+    cases s.holes[id]? with
+    | none => rfl
+    | some h =>
+      obtain ⟨age, holeSort, filled, gave⟩ := h
+      cases filled <;> cases gave <;> by_cases same : holeSort = sort <;>
+        simp [walkOf, binding, bind, same, consume_live, consume_moved, List.map_set]
+  | fillLeaf id sort valueAge =>
+    change valueAge = 0 at leaf
+    subst leaf
+    simp only [walkStep, walkOf, step, List.getElem?_map]
+    cases s.holes[id]? with
+    | none => rfl
+    | some h =>
+      obtain ⟨age, holeSort, filled, gave⟩ := h
+      cases filled <;> cases gave <;> by_cases same : holeSort = sort <;>
+        simp [walkOf, binding, same, consume_live, consume_moved, List.map_set]
+  | giveUp id =>
+    simp only [walkStep, walkOf, step, List.getElem?_map]
+    cases s.holes[id]? with
+    | none => rfl
+    | some h =>
+      obtain ⟨age, holeSort, filled, gave⟩ := h
+      cases filled <;> cases gave <;>
+        simp [walkOf, binding, consume_live, consume_moved, List.map_set]
+  | failScope =>
+    obtain ⟨holes, depth⟩ := s
+    have same : (fun h : Hole =>
+          !owed (binding h).own || decide ((binding h).scope ≠ depth)) =
+        fun h => h.filled || decide (h.gave ≠ .no) || decide (h.age ≠ depth) := by
+      funext ⟨age, sort, filled, gave⟩
+      cases filled <;> cases gave <;> simp [binding, owed_live, owed_moved]
+    have all : (holes.map binding).all (fun b => !owed b.own || decide (b.scope ≠ depth)) =
+        holes.all fun h => h.filled || decide (h.gave ≠ .no) || decide (h.age ≠ depth) := by
+      rw [List.all_map, ← same]
+      rfl
+    rw [show walkOf ⟨holes, depth⟩ = ⟨holes.map binding, depth⟩ from rfl]
+    dsimp only [walkStep, step]
+    rw [all]
+    by_cases done : 0 < depth ∧
+        (holes.all fun h => h.filled || decide (h.gave ≠ .no) || decide (h.age ≠ depth)) = true
+    · rw [ite_eq_left done, ite_eq_left done]
+      refine congrArg (fun bindings => some (⟨bindings, depth - 1⟩ : Walk)) ?_
+      change (holes.map binding).map _ = (holes.map (Hole.release depth)).map binding
+      rw [List.map_map, List.map_map]
+      refine List.map_congr_left fun h member => ?_
+      have consumed := List.all_eq_true.mp done.2 h member
+      obtain ⟨age, sort, filled, gave⟩ := h
+      by_cases here : age = depth
+      · cases filled <;> cases gave <;> simp [binding, Hole.release, here] at consumed ⊢
+      · simp [binding, Hole.release, here]
+    · rw [ite_eq_right done, ite_eq_right done]
+      rfl
+
+theorem walkRun_exact (s : Ctx) (ops : List HoleOp) (leaf : ∀ op ∈ ops, LeafFree op) :
+    walkRun (walkOf s) ops = (run s ops).map walkOf := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op ops ih =>
+    rw [walkRun, run, walkStep_exact s op (leaf op (by simp))]
+    cases step s op with
+    | none => rfl
+    | some t => exact ih t fun o member => leaf o (by simp [member])
+
+/-- The walk accepts exactly the leaf-free traces that the rules accept. -/
+theorem accepts_iff (ops : List HoleOp) (leaf : ∀ op ∈ ops, LeafFree op) :
+    (walkRun ⟨[], 0⟩ ops).isSome = (run ⟨[], 0⟩ ops).isSome := by
+  have exact := walkRun_exact ⟨[], 0⟩ ops leaf
+  change walkRun ⟨[], 0⟩ ops = _ at exact
+  rw [exact, Option.isSome_map]
+
+/-- A trace the walk accepts is one the rules accept, reaching the same
+bindings. -/
+theorem accepted_by_rules (ops : List HoleOp) (leaf : ∀ op ∈ ops, LeafFree op) (w : Walk)
+    (accepted : walkRun ⟨[], 0⟩ ops = some w) :
+    ∃ s, run ⟨[], 0⟩ ops = some s ∧ walkOf s = w := by
+  have exact := walkRun_exact ⟨[], 0⟩ ops leaf
+  change walkRun ⟨[], 0⟩ ops = _ at exact
+  rw [accepted] at exact
+  exact Option.map_eq_some_iff.mp exact.symm
+
+/-- When the walk lets a block return its value, every hole of that block which
+was not dropped with a failed block reads back whole. -/
+theorem accepted_block_reads (ops : List HoleOp) (leaf : ∀ op ∈ ops, LeafFree op)
+    (w w' : Walk) (accepted : walkRun ⟨[], 0⟩ ops = some w)
+    (closes : walkStep w .closeScope = some w') :
+    ∃ s, run ⟨[], 0⟩ ops = some s ∧ ∀ (i : Nat) (h : Hole), s.holes[i]? = some h →
+      h.age = s.depth → h.gave ≠ .released →
+      ∃ v, readBack (exec [] ops) (s.holes.length + 1) i = some v ∧ v.AllLe s.depth := by
+  obtain ⟨s, ran, rfl⟩ := accepted_by_rules ops leaf w accepted
+  refine ⟨s, ran, fun i h found here kept => ?_⟩
+  rw [walkStep_exact s .closeScope trivial] at closes
+  obtain ⟨s', closed, _⟩ := Option.map_eq_some_iff.mp closes
+  exact closed_block_reads ops s s' i h ran closed found here kept
+
+/-- After the outermost block no hole binding is owed, wherever the program
+carried the hole. -/
+theorem accepted_owes_nothing (ops : List HoleOp) (leaf : ∀ op ∈ ops, LeafFree op)
+    (w : Walk) (accepted : walkRun ⟨[], 0⟩ ops = some w) (outside : w.depth = 0) :
+    ∀ b ∈ w.bindings, 0 < b.scope → owed b.own = false := by
+  obtain ⟨s, ran, rfl⟩ := accepted_by_rules ops leaf w accepted
+  intro b member inner
+  obtain ⟨h, held, rfl⟩ := List.mem_map.mp member
+  obtain ⟨i, found⟩ := List.getElem?_of_mem held
+  have done := no_hole_outlives_its_block ops s ran outside i h found inner
+  obtain ⟨age, sort, filled, gave⟩ := h
+  cases filled <;> cases gave <;> simp [binding, owed_moved] at done ⊢
+
+end Vesper.HoleCorrespondence

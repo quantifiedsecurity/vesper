@@ -2184,9 +2184,35 @@ fn convert_word(inout b.{raw}: Builder, value: Value, ty: Ty, signed: bool) -> V
     }
 }
 
+// The context position of a callback without one.
+const NO_CONTEXT: u64 = 18446744073709551615;
+
 // C callback signatures are module-local. Construct the wrapper once per
 // (callee, callback type), extending arguments according to C's ABI.
 pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) -> Option[FuncId] {
+    define_shim(inout m, target, key, sig, NO_CONTEXT)
+}
+
+// A trampoline for a callback type whose C parameter `context` is the record
+// of a function value: `target`, the record's code, takes it first, then the
+// other parameters in order.
+pub fn define_context_trampoline(
+    inout m: Module,
+    target: FuncId,
+    key: u64,
+    sig: SigId,
+    context: u64,
+) -> Option[FuncId] {
+    define_shim(inout m, target, key, sig, context)
+}
+
+fn define_shim(
+    inout m: Module,
+    target: FuncId,
+    key: u64,
+    sig: SigId,
+    context: u64,
+) -> Option[FuncId] {
     for i in 0..m.trampolines.len() {
         match m.trampolines.try_get(i) {
             Option::Some(t) => if t.target == target.id && t.key == key {
@@ -2214,9 +2240,18 @@ pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) 
     args.reserve(w(c.pn));
     let missing = AbiParam { ty: NONE, ext: NONE };
     for i in 0..w(c.pn) {
-        let arg = block_param(inout b, block, n32(i));
+        let from = if context == NO_CONTEXT {
+            i
+        } else if i == 0 {
+            context
+        } else if i <= context {
+            i -% 1
+        } else {
+            i
+        };
+        let arg = block_param(inout b, block, n32(from));
         let ty = Ty { code: inner.try_get(i).unwrap_or(missing).ty };
-        let signed = outer.try_get(i).unwrap_or(missing).ext == Ext::Sext;
+        let signed = outer.try_get(from).unwrap_or(missing).ext == Ext::Sext;
         args.push(convert_word(inout b, arg, ty, signed).id);
     }
     let _ = ins_call(inout b, callee, in args.as_slice());

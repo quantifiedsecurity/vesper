@@ -1083,6 +1083,77 @@ fn field_args(in names: Names, in p: Program, f: FnRow, in defs: Defs, a: u64) -
     mask
 }
 
+// The function parameters of graph `f`, at the type arguments `vars`, when it
+// is `value_taking` and so has them as records' addresses.
+fn record_params(
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    in p: Program,
+    f: FnRow,
+    in vars: IVars,
+) -> ChunkSeq[u32] {
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if d.function(f.name) == NONE32 {
+        return r#out;
+    }
+    let conc = concrete(inout t, inout names, in d, f.name, in vars);
+    if !value_taking(inout t, in wd, in d, in conc) {
+        return r#out;
+    }
+    let mut i = inc(f.ha);
+    for j in 0..conc.params.len() {
+        if t.node(conc.param(j).ty).kind == TyKind::Fn {
+            r#out.push(n32(p.op(i)));
+        }
+        i = add(add(i, HEADER_PARAM_FIXED), p.op(add(i, HEADER_PARAM_PROJECTIONS)));
+    }
+    r#out
+}
+
+// The arguments of the call at operands `a` of graph `f` that pass on one of
+// `records`, the graph's parameters that are records' addresses, as a mask. An
+// inlined callee takes one as it takes a value read from a struct field.
+fn record_args(in p: Program, f: FnRow, in records: Slice[u32], a: u64) -> u64 {
+    let mut mask: u64 = 0;
+    if records.is_empty() {
+        return mask;
+    }
+    for j in 0..p.op(inc(a)) {
+        let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
+        if j < BOUND_BITS && record_value(in p, f, in records, p.op(inc(at))) {
+            mask = mask | wrapping_shl_u64(1, n32(j));
+        }
+    }
+    mask
+}
+
+// Whether value `v` of graph `f` reads one of `records`, which the graph does
+// not bind again.
+fn record_value(in p: Program, f: FnRow, in records: Slice[u32], v: u64) -> bool {
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if widen_u64(inst.dest) != v {
+                continue;
+            }
+            if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+                return false;
+            }
+            let name = p.op(inst.a);
+            for k in 0..records.len() {
+                if widen_u64(records.try_get(k).unwrap_or(NONE32)) == name {
+                    return bound_once(in p, f, name) == NONE64;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
 // Whether value `v` of graph `f` is read from a struct field, directly or
 // through a local bound once to such a read.
 fn field_value(in names: Names, in p: Program, f: FnRow, in defs: Defs, v: u64) -> bool {
@@ -1450,6 +1521,15 @@ fn plain_call(
         let at = add(w(site.pair_start), j);
         let ty = substitute(inout t, d.pair_ty(at), in subst);
         inst.insert(in names, d.pair_key(at), ty);
+    }
+    // A call the source does not spell, such as the step of a `for` loop over
+    // a stream, has no row: its type arguments are the instruction's, in the
+    // order of the callee's parameters.
+    if site.pair_count == 0 && ntypes != 0 && ntypes == w(info.generic_count) {
+        for j in 0..ntypes {
+            let ty = substitute(inout t, n32(p.op(add(inc(types_at), j))), in subst);
+            inst.insert(in names, d.generic(add(w(info.generic_start), j)), ty);
+        }
     }
     if !d.is_stub(callee)
         && (inst.len() != w(info.generic_count) || d.dyn_row(callee).pair_count > 0)
@@ -2010,6 +2090,7 @@ fn graph_calls(
 ) {
     let f = p.function(fi);
     let locals = header_locals(in p, f);
+    let records = record_params(inout t, inout names, in wd, in d, in p, f, in vars);
     let at = o.len();
     o.push(0);
     let mut n: u64 = 0;
@@ -2066,7 +2147,8 @@ fn graph_calls(
                     inc(w(target))
                 },
                 bound,
-                field_args(in names, in p, f, in defs, inst.a),
+                field_args(in names, in p, f, in defs, inst.a)
+                    | record_args(in p, f, in records.as_slice(), inst.a),
             ));
             n = inc(n);
         }

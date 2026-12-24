@@ -1,0 +1,490 @@
+// `extract`, `replace` and `shuffle` on scalable vectors, against scalar loops.
+// A literal lane index names any lane of the vector type, which holds as many as
+// the longest register. A lane past the register's reads as zero: `extract`
+// answers zero, a shuffled lane taken from there is zero, and a `replace` there
+// changes nothing a kernel can see.
+use self::integers::{AGREE, RESULT_DIFFERS, STORE_DIFFERS};
+use self::kernel::ABSENT;
+use self::operations::fold;
+
+// The lanes of the vector types: those of a 2048-bit register.
+const BYTE_CAPACITY: u64 = 256;
+const HALF_CAPACITY: u64 = 64;
+const WIDE_CAPACITY: u64 = 32;
+// What the inactive lanes of a load hold, what `replace` writes, and what `out`
+// holds where no lane is stored.
+const PASSTHRU: u64 = 5;
+const FIRST_WRITE: u64 = 77;
+const LAST_WRITE: u64 = 99;
+const SENTINEL: u64 = 238;
+// An element's value: its index, scattered.
+const SCATTER: u64 = 7;
+const SCATTER_RANGE: u64 = 101;
+
+fn element(seed: u64, i: u64) -> u64 {
+    (seed +% i *% SCATTER) % SCATTER_RANGE
+}
+
+// Lane `i` of a vector loaded from the first `n` elements into a register of
+// `width` lanes.
+fn loaded(seed: u64, n: u64, width: u64, i: u64) -> u64 {
+    if i >= width {
+        0
+    } else if i < n {
+        element(seed, i)
+    } else {
+        PASSTHRU
+    }
+}
+
+// The lane `shuffle` takes lane `k` from in the kernels below: neighbours
+// exchanged, with a few that reach across the whole vector.
+fn source(k: u64) -> u64 {
+    if k == 2 {
+        31
+    } else if k == 3 {
+        2
+    } else if k == 30 {
+        30
+    } else if k == 31 {
+        3
+    } else {
+        k ^ 1
+    }
+}
+
+fn kernel_u8[P: IsaProfile](in data: Slice[u8], inout r#out: Slice[u8], n: u64) -> u64
+    eff [Isa[P]] {
+    let mask: VMask[P, u8] = P::active_mask[u8](0, n);
+    let chunk = VVec::load_masked(in data, 0, mask, 5);
+    let changed = VVec::replace(VVec::replace(chunk, 3, 77), 255, 99);
+    let all: VMask[P, u8] = P::active_mask[u8](0, BYTE_CAPACITY);
+    VVec::store_masked(inout r#out, 0, all, changed);
+    let mut total = widen_u64(VVec::extract(chunk, 0));
+    total = fold(total, widen_u64(VVec::extract(chunk, 3)));
+    total = fold(total, widen_u64(VVec::extract(chunk, 17)));
+    total = fold(total, widen_u64(VVec::extract(chunk, 255)));
+    total = fold(total, widen_u64(VVec::extract(changed, 3)));
+    fold(total, widen_u64(VVec::extract(changed, 255)))
+}
+
+fn kernel_u32[P: IsaProfile](in data: Slice[u32], inout r#out: Slice[u32], n: u64) -> u64
+    eff [Isa[P]] {
+    let mask: VMask[P, u32] = P::active_mask[u32](0, n);
+    let chunk = VVec::load_masked(in data, 0, mask, 5);
+    let changed = VVec::replace(VVec::replace(chunk, 3, 77), 63, 99);
+    let all: VMask[P, u32] = P::active_mask[u32](0, HALF_CAPACITY);
+    VVec::store_masked(inout r#out, 0, all, changed);
+    let mut total = widen_u64(VVec::extract(chunk, 0));
+    total = fold(total, widen_u64(VVec::extract(chunk, 3)));
+    total = fold(total, widen_u64(VVec::extract(chunk, 17)));
+    total = fold(total, widen_u64(VVec::extract(chunk, 63)));
+    total = fold(total, widen_u64(VVec::extract(changed, 3)));
+    fold(total, widen_u64(VVec::extract(changed, 63)))
+}
+
+fn kernel_u64[P: IsaProfile](in data: Slice[u64], inout r#out: Slice[u64], n: u64) -> u64
+    eff [Isa[P]] {
+    let mask: VMask[P, u64] = P::active_mask[u64](0, n);
+    let chunk = VVec::load_masked(in data, 0, mask, PASSTHRU);
+    let changed = VVec::replace(VVec::replace(chunk, 3, FIRST_WRITE), 31, LAST_WRITE);
+    let moved = VVec::shuffle(
+        chunk,
+        1,
+        0,
+        31,
+        2,
+        5,
+        4,
+        7,
+        6,
+        9,
+        8,
+        11,
+        10,
+        13,
+        12,
+        15,
+        14,
+        17,
+        16,
+        19,
+        18,
+        21,
+        20,
+        23,
+        22,
+        25,
+        24,
+        27,
+        26,
+        29,
+        28,
+        30,
+        3,
+    );
+    let all: VMask[P, u64] = P::active_mask[u64](0, WIDE_CAPACITY);
+    VVec::store_masked(inout r#out, 0, all, changed);
+    VVec::store_masked(inout r#out, WIDE_CAPACITY, all, moved);
+    let mut total = VVec::extract(chunk, 0);
+    total = fold(total, VVec::extract(chunk, 3));
+    total = fold(total, VVec::extract(chunk, 17));
+    total = fold(total, VVec::extract(chunk, 31));
+    total = fold(total, VVec::extract(changed, 3));
+    fold(total, VVec::extract(changed, 31))
+}
+
+fn kernel_f32[P: IsaProfile](in data: Slice[f32], inout r#out: Slice[f32], n: u64) -> u64
+    eff [Isa[P]] {
+    let mask: VMask[P, f32] = P::active_mask[f32](0, n);
+    let chunk = VVec::load_masked(in data, 0, mask, 5.0);
+    let changed = VVec::replace(VVec::replace(chunk, 3, 77.0), 63, 99.0);
+    let all: VMask[P, f32] = P::active_mask[f32](0, HALF_CAPACITY);
+    VVec::store_masked(inout r#out, 0, all, changed);
+    let mut total = widen_u64(to_bits_f32(VVec::extract(chunk, 0)));
+    total = fold(total, widen_u64(to_bits_f32(VVec::extract(chunk, 17))));
+    total = fold(total, widen_u64(to_bits_f32(VVec::extract(chunk, 63))));
+    total = fold(total, widen_u64(to_bits_f32(VVec::extract(changed, 3))));
+    fold(total, widen_u64(to_bits_f32(VVec::extract(changed, 63))))
+}
+
+fn kernel_f64[P: IsaProfile](in data: Slice[f64], inout r#out: Slice[f64], n: u64) -> u64
+    eff [Isa[P]] {
+    let mask: VMask[P, f64] = P::active_mask[f64](0, n);
+    let chunk = VVec::load_masked(in data, 0, mask, 5.0);
+    let changed = VVec::replace(VVec::replace(chunk, 3, 77.0), 31, 99.0);
+    let moved = VVec::shuffle(
+        changed,
+        1,
+        0,
+        31,
+        2,
+        5,
+        4,
+        7,
+        6,
+        9,
+        8,
+        11,
+        10,
+        13,
+        12,
+        15,
+        14,
+        17,
+        16,
+        19,
+        18,
+        21,
+        20,
+        23,
+        22,
+        25,
+        24,
+        27,
+        26,
+        29,
+        28,
+        30,
+        3,
+    );
+    let all: VMask[P, f64] = P::active_mask[f64](0, WIDE_CAPACITY);
+    VVec::store_masked(inout r#out, 0, all, moved);
+    let mut total = to_bits_f64(VVec::extract(chunk, 0));
+    total = fold(total, to_bits_f64(VVec::extract(chunk, 17)));
+    total = fold(total, to_bits_f64(VVec::extract(chunk, 31)));
+    total = fold(total, to_bits_f64(VVec::extract(changed, 3)));
+    fold(total, to_bits_f64(VVec::extract(moved, 2)))
+}
+
+fn run_u8(sve: bool, in data: Slice[u8], inout r#out: Slice[u8], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_u8[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_u8[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+fn run_u32(sve: bool, in data: Slice[u32], inout r#out: Slice[u32], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_u32[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_u32[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+fn run_u64(sve: bool, in data: Slice[u64], inout r#out: Slice[u64], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_u64[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_u64[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+fn run_f32(sve: bool, in data: Slice[f32], inout r#out: Slice[f32], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_f32[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_f32[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+fn run_f64(sve: bool, in data: Slice[f64], inout r#out: Slice[f64], n: u64) -> u64 {
+    if sve {
+        if Isa::supported[Sve2]() {
+            kernel_f64[Sve2](in data, inout r#out, n)
+        } else {
+            ABSENT
+        }
+    } else if Isa::supported[Rvv1]() {
+        kernel_f64[Rvv1](in data, inout r#out, n)
+    } else {
+        ABSENT
+    }
+}
+
+// The value of lane `i` after `replace` wrote `FIRST_WRITE` at lane 3 and
+// `LAST_WRITE` at the last lane of the type.
+fn replaced(seed: u64, n: u64, width: u64, capacity: u64, i: u64) -> u64 {
+    if i >= width {
+        0
+    } else if i == 3 {
+        FIRST_WRITE
+    } else if i == capacity -% 1 {
+        LAST_WRITE
+    } else {
+        loaded(seed, n, width, i)
+    }
+}
+
+// The `u8` kernel on a vector of `width` lanes loaded from `n` elements.
+fn check_u8(sve: bool, width: u64, n: u64) -> u64 {
+    let seed = n;
+    let mut data = ChunkSeq::with_capacity[u8](n);
+    for i in 0..n {
+        data.push(wrapping_u8(element(seed, i)));
+    }
+    let mut stored = ChunkSeq::with_capacity[u8](BYTE_CAPACITY);
+    stored.resize(BYTE_CAPACITY, wrapping_u8(SENTINEL));
+    let mut want = loaded(seed, n, width, 0);
+    want = fold(want, loaded(seed, n, width, 3));
+    want = fold(want, loaded(seed, n, width, 17));
+    want = fold(want, loaded(seed, n, width, BYTE_CAPACITY -% 1));
+    want = fold(want, replaced(seed, n, width, BYTE_CAPACITY, 3));
+    want = fold(want, replaced(seed, n, width, BYTE_CAPACITY, BYTE_CAPACITY -% 1));
+    if run_u8(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..BYTE_CAPACITY {
+        let lane = if i < width {
+            replaced(seed, n, width, BYTE_CAPACITY, i)
+        } else {
+            SENTINEL
+        };
+        if widen_u64(stored.try_get(i).unwrap_or(0)) != lane {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+fn check_u32(sve: bool, width: u64, n: u64) -> u64 {
+    let seed = n;
+    let mut data = ChunkSeq::with_capacity[u32](n);
+    for i in 0..n {
+        data.push(wrapping_u32(element(seed, i)));
+    }
+    let mut stored = ChunkSeq::with_capacity[u32](HALF_CAPACITY);
+    stored.resize(HALF_CAPACITY, wrapping_u32(SENTINEL));
+    let mut want = loaded(seed, n, width, 0);
+    want = fold(want, loaded(seed, n, width, 3));
+    want = fold(want, loaded(seed, n, width, 17));
+    want = fold(want, loaded(seed, n, width, HALF_CAPACITY -% 1));
+    want = fold(want, replaced(seed, n, width, HALF_CAPACITY, 3));
+    want = fold(want, replaced(seed, n, width, HALF_CAPACITY, HALF_CAPACITY -% 1));
+    if run_u32(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..HALF_CAPACITY {
+        let lane = if i < width {
+            replaced(seed, n, width, HALF_CAPACITY, i)
+        } else {
+            SENTINEL
+        };
+        if widen_u64(stored.try_get(i).unwrap_or(0)) != lane {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+fn check_u64(sve: bool, width: u64, n: u64) -> u64 {
+    let seed = n;
+    let mut data = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        data.push(element(seed, i));
+    }
+    let mut stored = ChunkSeq::with_capacity[u64](WIDE_CAPACITY *% 2);
+    stored.resize(WIDE_CAPACITY *% 2, SENTINEL);
+    let mut want = loaded(seed, n, width, 0);
+    want = fold(want, loaded(seed, n, width, 3));
+    want = fold(want, loaded(seed, n, width, 17));
+    want = fold(want, loaded(seed, n, width, WIDE_CAPACITY -% 1));
+    want = fold(want, replaced(seed, n, width, WIDE_CAPACITY, 3));
+    want = fold(want, replaced(seed, n, width, WIDE_CAPACITY, WIDE_CAPACITY -% 1));
+    if run_u64(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..WIDE_CAPACITY {
+        let kept = if i < width {
+            replaced(seed, n, width, WIDE_CAPACITY, i)
+        } else {
+            SENTINEL
+        };
+        let moved = if i < width {
+            loaded(seed, n, width, source(i))
+        } else {
+            SENTINEL
+        };
+        if stored.try_get(i).unwrap_or(0) != kept
+            || stored.try_get(WIDE_CAPACITY +% i).unwrap_or(0) != moved
+        {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+// `value` as a float: the values here are small integers, so the sum is exact.
+fn float_f32(value: u64) -> f32 {
+    let mut x: f32 = 0.0;
+    for _ in 0..value {
+        x = x + 1.0;
+    }
+    x
+}
+
+fn float_f64(value: u64) -> f64 {
+    let mut x: f64 = 0.0;
+    for _ in 0..value {
+        x = x + 1.0;
+    }
+    x
+}
+
+fn bits_f32(value: u64) -> u64 {
+    widen_u64(to_bits_f32(float_f32(value)))
+}
+
+fn bits_f64(value: u64) -> u64 {
+    to_bits_f64(float_f64(value))
+}
+
+fn check_f32(sve: bool, width: u64, n: u64) -> u64 {
+    let seed = n;
+    let mut data = ChunkSeq::with_capacity[f32](n);
+    for i in 0..n {
+        data.push(float_f32(element(seed, i)));
+    }
+    let mut stored = ChunkSeq::with_capacity[f32](HALF_CAPACITY);
+    stored.resize(HALF_CAPACITY, float_f32(SENTINEL));
+    let mut want = bits_f32(loaded(seed, n, width, 0));
+    want = fold(want, bits_f32(loaded(seed, n, width, 17)));
+    want = fold(want, bits_f32(loaded(seed, n, width, HALF_CAPACITY -% 1)));
+    want = fold(want, bits_f32(replaced(seed, n, width, HALF_CAPACITY, 3)));
+    want = fold(want, bits_f32(replaced(seed, n, width, HALF_CAPACITY, HALF_CAPACITY -% 1)));
+    if run_f32(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..HALF_CAPACITY {
+        let lane = if i < width {
+            replaced(seed, n, width, HALF_CAPACITY, i)
+        } else {
+            SENTINEL
+        };
+        if widen_u64(to_bits_f32(stored.try_get(i).unwrap_or(0.0))) != bits_f32(lane) {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+// Lane `i` of the shuffled `f64` vector.
+fn moved_f64(seed: u64, n: u64, width: u64, i: u64) -> u64 {
+    if i < width {
+        replaced(seed, n, width, WIDE_CAPACITY, source(i))
+    } else {
+        0
+    }
+}
+
+fn check_f64(sve: bool, width: u64, n: u64) -> u64 {
+    let seed = n;
+    let mut data = ChunkSeq::with_capacity[f64](n);
+    for i in 0..n {
+        data.push(float_f64(element(seed, i)));
+    }
+    let mut stored = ChunkSeq::with_capacity[f64](WIDE_CAPACITY);
+    stored.resize(WIDE_CAPACITY, float_f64(SENTINEL));
+    let mut want = bits_f64(loaded(seed, n, width, 0));
+    want = fold(want, bits_f64(loaded(seed, n, width, 17)));
+    want = fold(want, bits_f64(loaded(seed, n, width, WIDE_CAPACITY -% 1)));
+    want = fold(want, bits_f64(replaced(seed, n, width, WIDE_CAPACITY, 3)));
+    want = fold(want, bits_f64(moved_f64(seed, n, width, 2)));
+    if run_f64(sve, in data.as_slice(), inout stored.as_slice_mut(), n) != want {
+        return RESULT_DIFFERS;
+    }
+    for i in 0..WIDE_CAPACITY {
+        let lane = if i < width {
+            bits_f64(moved_f64(seed, n, width, i))
+        } else {
+            bits_f64(SENTINEL)
+        };
+        if to_bits_f64(stored.try_get(i).unwrap_or(0.0)) != lane {
+            return STORE_DIFFERS;
+        }
+    }
+    AGREE
+}
+
+// Every lane type's kernel at `n` elements, on a register of `bytes`. The
+// answer is `AGREE`, or the outcome of the first kernel that differs.
+pub fn check_moves(sve: bool, bytes: u64, n: u64) -> u64 {
+    let outcomes = [
+        check_u8(sve, bytes, n),
+        check_u32(sve, bytes / 4, n),
+        check_u64(sve, bytes / 8, n),
+        check_f32(sve, bytes / 4, n),
+        check_f64(sve, bytes / 8, n),
+    ];
+    for kind in 0..5 {
+        if outcomes[kind] != AGREE {
+            return outcomes[kind] +% kind *% 10;
+        }
+    }
+    AGREE
+}

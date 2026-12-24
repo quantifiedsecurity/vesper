@@ -44,6 +44,9 @@
 //   caller passes a top-level function. It takes it at `eff [Ffi]`, so the
 //   function may call any foreign library. A `nocapture` callback is used only
 //   during the call; C may keep any other.
+// - A `nocapture` callback that `@userdata` couples to a pointer parameter.
+//   The wrapper takes it `inout`, so it may be a closure that writes what it
+//   captures, and takes neither context parameter.
 // - A `fnptr` value, a C function pointer C handed out. A result is an `Option`
 //   or `AssumeValid` of it, and the module exports its name with a `call`
 //   method. A `dynload` table is a `copy struct` of one such pointer per member,
@@ -71,9 +74,10 @@
 //   needs an error contract: the wrapper returns the error before the call for
 //   an empty buffer.
 //
-// `link wasm_import "vesper:std/host@0.1.0"` names the host functions that the
-// Wasm backend itself provides to the standard library. The library imports no
-// component interface, and declares a slice whose `usize` length is the next
+// `link wasm_import "vesper:std/host@0.1.0"` and `"vesper:run/foreign@0.1.0"`
+// name the host functions that the Wasm backend itself provides to the standard
+// library and to `vesper run`. The library imports no component interface of
+// its own, and declares a slice whose `usize` length is the next
 // parameter as one `CSlice`, which passes C the same two words: the backend
 // reads a host function's arguments as Vesper declares them.
 //
@@ -151,6 +155,7 @@ use self::module_wire::{
 };
 
 const STD_HOST_INTERFACE: Str = "vesper:std/host@0.1.0";
+const RUN_FOREIGN_INTERFACE: Str = "vesper:run/foreign@0.1.0";
 const RAW_IDENTIFIER: Str = "r#";
 // The zero digest of a library the system provides.
 const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
@@ -239,6 +244,12 @@ const ADDRESS_IDENTITY: Str = "memset";
 const ADDRESS_SUFFIX: Str = "__at";
 // The parameter a call through a function pointer takes the pointer in.
 const RECEIVER: Str = "self";
+
+// The name the library gives a callback's context parameter, and the parameter
+// of the function that carries the context to it. `@vesper/ffi-lowering` reads
+// the same name: the Vesper function type omits the context, and the backend
+// passes the closure's environment through it.
+const USERDATA_NAME: Str = "userdata__";
 // The C library a module with `link none` imports `ADDRESS_IDENTITY` from.
 const C_LIBRARY: Str = "c";
 const WINDOWS_C_LIBRARY: Str = "msvcrt";
@@ -733,8 +744,72 @@ fn callback_value(in ir: SysModuleIr, ty: u64) -> bool {
     }
 }
 
-// Whether a library can declare the callback `signature`.
-fn callback_mountable(in ir: SysModuleIr, signature: SysSignature) -> bool {
+// Whether a value of type `ty` is a pointer to `c_void` or `u8`.
+fn opaque_pointer(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    if node.kind != SysTypeKind::YtPointerConst && node.kind != SysTypeKind::YtPointerMut {
+        return false;
+    }
+    let pointee = type_at(in ir, node.inner);
+    pointee.kind == SysTypeKind::YtCVoid
+        || (pointee.kind == SysTypeKind::YtInteger && pointee.scalar == SysScalar::YcU8)
+}
+
+// The parameter of `signature` that receives a closure's context: its only
+// opaque pointer. SYS_NONE when it has none, or more than one.
+fn context_parameter(in ir: SysModuleIr, signature: SysSignature) -> u64 {
+    let mut found = SYS_NONE;
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        if opaque_pointer(in ir, param_at(in ir, i).ty) {
+            if found != SYS_NONE {
+                return SYS_NONE;
+            }
+            found = i;
+        }
+    }
+    found
+}
+
+// Whether parameter `index` of `fun` is the context of one of its callbacks.
+fn is_context(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if param.userdata_param != SYS_NONE && fun.params.start +% param.userdata_param == index {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `param` of `fun` is a callback with a context that takes a closure: C
+// keeps it only for the call, and it is the function's only such callback.
+fn context_callback(in ir: SysModuleIr, fun: SysFun, param: SysParameter) -> bool {
+    let declared = type_at(in ir, param.ty);
+    if param.mode != SysMode::YmNocapture
+        || param.once
+        || param.retains
+        || param.map_base
+        || param.map_length_param != SYS_NONE
+        || param.length != SysLengthUnit::YnUncoupled
+        || declared.kind != SysTypeKind::YtSignature
+    {
+        return false;
+    }
+    let mut callbacks: u64 = 0;
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        if param_at(in ir, i).userdata_param != SYS_NONE {
+            callbacks = callbacks +% 1;
+        }
+    }
+    let signature = signature_at(in ir, declared.item);
+    callbacks == 1
+        && context_parameter(in ir, signature) != SYS_NONE
+        && callback_mountable(in ir, signature, context_parameter(in ir, signature))
+}
+
+// Whether a library can declare the callback `signature`, whose parameter
+// `context` receives a closure's context (SYS_NONE when it has none).
+fn callback_mountable(in ir: SysModuleIr, signature: SysSignature, context: u64) -> bool {
     if !signature.callback
         || !(is_unit(in ir, signature.result) || callback_value(in ir, signature.result))
     {
@@ -742,7 +817,7 @@ fn callback_mountable(in ir: SysModuleIr, signature: SysSignature) -> bool {
     }
     for i in signature.params.start..signature.params.start +% signature.params.count {
         let param = param_at(in ir, i);
-        if param.mode != SysMode::YmUnmoded || !callback_value(in ir, param.ty) {
+        if param.mode != SysMode::YmUnmoded || (i != context && !callback_value(in ir, param.ty)) {
             return false;
         }
     }
@@ -779,6 +854,8 @@ copy enum Passing {
     PsValue,
     // A function C calls.
     PsCallback,
+    // The context of a callback, which the wrapper leaves to the backend.
+    PsContext,
     // A C function pointer C handed out, passed back to it.
     PsFnptr,
     // A mapping, whose address C receives.
@@ -916,6 +993,16 @@ fn pinned_passing(in ir: SysModuleIr, param: SysParameter) -> Passing {
 
 fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
     let param = param_at(in ir, index);
+    if is_context(in ir, fun, index) {
+        return Passing::PsContext;
+    }
+    if param.userdata_param != SYS_NONE {
+        return if context_callback(in ir, fun, param) {
+            Passing::PsCallback
+        } else {
+            Passing::PsRefused
+        };
+    }
     if type_at(in ir, param.ty).kind == SysTypeKind::YtMapping {
         let lent = param.mode == SysMode::YmUnmoded
             || param.mode == SysMode::YmIn
@@ -980,7 +1067,7 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
             || param.mode == SysMode::YmRetain;
         return if lent
             && !coupled
-            && callback_mountable(in ir, signature_at(in ir, declared.item))
+            && callback_mountable(in ir, signature_at(in ir, declared.item), SYS_NONE)
         {
             Passing::PsCallback
         } else {
@@ -1250,7 +1337,8 @@ fn pointer_call_passes(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
         | Passing::PsCWStr
         | Passing::PsCStrArray
         | Passing::PsLength
-        | Passing::PsCallback => false,
+        | Passing::PsCallback
+        | Passing::PsContext => false,
         _ => true,
     }
 }
@@ -1488,27 +1576,29 @@ fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
     false
 }
 
-// Whether the module links the standard library's host functions, which the
-// Wasm backend provides rather than a component.
-fn links_std_host(in ir: SysModuleIr) -> bool {
+// Whether the module links functions the Wasm backend itself provides, the
+// standard library's host or `vesper run`'s, rather than a component.
+fn links_backend_host(in ir: SysModuleIr) -> bool {
     match ir.links.try_get(0) {
         Option::Some(link) =>
             link.kind == SysLinkKind::YlWasmImport
-                && ir.arena[link.name.start..link.name.end].eq(in STD_HOST_INTERFACE.as_bytes()),
+                && (ir.arena[link.name.start..link.name.end].eq(in STD_HOST_INTERFACE.as_bytes())
+                    || ir.arena[link.name.start..link.name.end]
+                        .eq(in RUN_FOREIGN_INTERFACE.as_bytes())),
         Option::None => false,
     }
 }
 
 // Whether the module imports the functions of a component interface.
 fn links_component(in ir: SysModuleIr) -> bool eff [Fail[ModuleError]] {
-    library_kind(in ir) == SysLinkKind::YlWasmImport && !links_std_host(in ir)
+    library_kind(in ir) == SysLinkKind::YlWasmImport && !links_backend_host(in ir)
 }
 
 // Whether the library declares slice `index` of `fun` as a `CSlice`, which
 // carries the length that follows it.
 fn lends_slice(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
     let next = index +% 1;
-    if !links_std_host(in ir) || next >= fun.params.start +% fun.params.count {
+    if !links_backend_host(in ir) || next >= fun.params.start +% fun.params.count {
         return false;
     }
     match passing(in ir, fun, index) {
@@ -1549,14 +1639,20 @@ fn put_callback_declaration(
     put(inout text_out, "    callback ");
     put_callback_name(inout text_out, in ir, item, in module);
     put(inout text_out, "(");
+    let context = context_parameter(in ir, signature);
     for i in signature.params.start..signature.params.start +% signature.params.count {
         let param = param_at(in ir, i);
         if i != signature.params.start {
             put(inout text_out, ", ");
         }
-        put_name(inout text_out, in ir, param.name);
-        put(inout text_out, ": ");
-        put_spelled(inout text_out, library_type(in ir, param.ty));
+        if i == context {
+            put(inout text_out, USERDATA_NAME);
+            put(inout text_out, ": usize");
+        } else {
+            put_name(inout text_out, in ir, param.name);
+            put(inout text_out, ": ");
+            put_spelled(inout text_out, library_type(in ir, param.ty));
+        }
     }
     put(inout text_out, ") -> ForeignVal[");
     put_spelled(inout text_out, library_type(in ir, signature.result));
@@ -1568,10 +1664,16 @@ fn put_callback_declaration(
 fn put_callback_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
     let signature = signature_at(in ir, item);
     put(inout text_out, "fn(");
+    let context = context_parameter(in ir, signature);
+    let mut written = false;
     for i in signature.params.start..signature.params.start +% signature.params.count {
-        if i != signature.params.start {
+        if i == context {
+            continue;
+        }
+        if written {
             put(inout text_out, ", ");
         }
+        written = true;
         put_spelled(inout text_out, wrapper_type(in ir, param_at(in ir, i).ty));
     }
     put(inout text_out, ")");
@@ -1625,9 +1727,14 @@ fn put_library_parameter(
             },
         );
     }
-    put_name(inout text_out, in ir, param.name);
+    if let Passing::PsContext = kind {
+        put(inout text_out, USERDATA_NAME);
+    } else {
+        put_name(inout text_out, in ir, param.name);
+    }
     put(inout text_out, ": ");
     match kind {
+        Passing::PsContext => put(inout text_out, "usize"),
         Passing::PsSlice
         | Passing::PsResourceSlice
         | Passing::PsPinnedSlice
@@ -3050,6 +3157,15 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
                 put(inout text_out, "in ");
                 put_name(inout text_out, in ir, param.name);
             },
+            // A closure is lent for the call, and may write what it captures.
+            Passing::PsCallback => {
+                if param.userdata_param != SYS_NONE {
+                    put(inout text_out, "inout ");
+                }
+                put_name(inout text_out, in ir, param.name);
+            },
+            // The backend passes the closure's environment here.
+            Passing::PsContext => put(inout text_out, "0"),
             Passing::PsMapping =>
                 put_mapping_local(inout text_out, in ir, param.name, in MAPPING_ADDRESS_SUFFIX),
             Passing::PsValue => {
@@ -3790,7 +3906,7 @@ fn put_wrapper(
         let param = param_at(in ir, j);
         let kind = passing(in ir, fun, j);
         match kind {
-            Passing::PsLength | Passing::PsMapLength => continue,
+            Passing::PsLength | Passing::PsMapLength | Passing::PsContext => continue,
             _ => (),
         }
         if written {
@@ -3811,6 +3927,9 @@ fn put_wrapper(
             | Passing::PsPinnedPointer => put(inout text_out, declared_mode(in ir, fun, j)),
             Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
             Passing::PsMapping => put(inout text_out, mapping_mode(param)),
+            Passing::PsCallback => if param.userdata_param != SYS_NONE {
+                put(inout text_out, "inout ");
+            },
             _ => (),
         }
         put_name(inout text_out, in ir, param.name);

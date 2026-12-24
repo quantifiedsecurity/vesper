@@ -914,6 +914,39 @@ pub fn lookup_var(in tc: Tc, name: u32) -> u32 {
     NONE32
 }
 
+// Whether `argument` names a function of the package that takes no type
+// parameters, where the parameter type `formal` is a function type naming one
+// of the callee's parameters `gnames` that `vars` does not bind yet.
+fn is_open_function_argument(
+    inout tc: Tc,
+    in a: Ast,
+    argument: Ex,
+    formal: u32,
+    in vars: Vars,
+    in gnames: ChunkSeq[u32],
+) -> bool {
+    if argument.kind != X_NAME
+        || tc.types.kind(formal) != TyKind::Fn
+        || lookup_var(in tc, n32(argument.a)) != NONE32
+    {
+        return false;
+    }
+    let plain = match find_fn(in a, n32(argument.a)) {
+        Option::Some(g) => g.generic_count == 0,
+        Option::None => false,
+    };
+    if !plain {
+        return false;
+    }
+    let mut hint = vars_new();
+    for gi in 0..gnames.len() {
+        let name = u32_at(in gnames, gi);
+        let bound = vars.get(name);
+        hint.set(name, if bound == NONE32 { tc.infer_ty } else { bound });
+    }
+    substitute(inout tc.types, formal, in hint) != substitute(inout tc.types, formal, in vars)
+}
+
 // A monomorphic pure function supplies the closed type of an unannotated
 // binding or the actual row of an open callable parameter.
 fn inferred_function_item(inout tc.{types}: Tc, in a: Ast, name: u32, expected: u32) -> u32 {
@@ -4616,12 +4649,12 @@ fn check_fn_call_with_buffers(
                         && (argument.kind == X_STRUCT
                             || argument.kind == X_CALL
                             || argument.kind == X_MATCH
-                            || (argument.kind == X_CLOSURE && argument.n == 0))
+                            || argument.kind == X_CLOSURE)
                     {
                         // A callee's unbound parameters are holes in the
                         // contextual type. Constructor fields, the arguments
-                        // of a nested call, the arms of a `match` or the return
-                        // of a nullary callback supply the missing types.
+                        // of a nested call, the arms of a `match` or the types
+                        // of a closure supply the missing types.
                         let mut hint = vars_new();
                         for gi in 0..gnames.len() {
                             let name = u32_at(in gnames, gi);
@@ -4629,6 +4662,30 @@ fn check_fn_call_with_buffers(
                             hint.set(name, if bound == NONE32 { tc.infer_ty } else { bound });
                         }
                         pt = substitute(inout tc.types, pm.ty, in hint);
+                        if argument.kind == X_CLOSURE && f.generic_count > 0 {
+                            pt = normalize_associated(
+                                in tc.tr,
+                                in tc.names,
+                                inout tc.types,
+                                pt,
+                                ProjectionSite { span: e.s0, conf: NONE64, owner_fn: tc.cur_fn },
+                            );
+                        }
+                    }
+                    // A function named where a type argument is still open
+                    // has its own signature, which supplies that argument.
+                    if infer_remaining
+                        && f.generic_count > 0
+                        && is_open_function_argument(
+                            inout tc,
+                            in a,
+                            argument,
+                            pm.ty,
+                            in vars,
+                            in gnames,
+                        )
+                    {
+                        pt = tc.infer_ty;
                     }
                     check_argument_projection(inout tc, in a, e, ai, pm);
                     let parent = tc.pulse_child;

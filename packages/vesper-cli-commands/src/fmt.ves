@@ -37,6 +37,7 @@ use @vesper/fmt::{
     recovery_output,
     unified_diff,
 };
+use @vesper/vsys::module_format::{SysFileKind, SysFormatStatus, format_sys_module, sys_file_kind};
 use super::{
     Ascii,
     PrintFailed,
@@ -61,6 +62,7 @@ use super::{
     utf8,
 };
 
+const VSYS_EXTENSION: Str = ".vsys";
 const FMT_MAX_WALK_ENTRIES: u64 = 200000;
 const FMT_STATS: u64 = 5;
 // The CLI sets no byte limit of its own (#5718): reads and the formatter's
@@ -88,7 +90,7 @@ fn stat_has_edits() -> u64 { 3 }
 fn stat_edits() -> u64 { 4 }
 
 fn fmt_help() -> Str {
-    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
+    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves and .vsys files in\nsorted order without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nA .vsys `sys module` file is laid out the same way in every mode; a walk skips `sys library` files,\nwhich fmt does not format.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
 }
 
 // A list of paths in one byte arena: path `i` is `bytes[start(i)..ends[i]]`.
@@ -369,6 +371,24 @@ pub fn ves_name(in name: Slice[u8]) -> bool {
     n > extension.len() && eq(in name[(n -% extension.len())..n], in ".ves")
 }
 
+// `Path::extension() == Some("vsys")` of a file name.
+fn vsys_name(in name: Slice[u8]) -> bool {
+    let extension = VSYS_EXTENSION.as_bytes();
+    let n = name.len();
+    n > extension.len() && eq(in name[(n -% extension.len())..n], in VSYS_EXTENSION)
+}
+
+// Whether the file at `path` reads as a `sys library` file. A file that cannot
+// be read is not one, so that formatting it reports why.
+fn is_library_file(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[FmtStop] in {
+        sys_file_kind(in fmt_open(in path).bytes.as_slice()) == SysFileKind::YkiLibrary
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
 fn starts_with(in bytes: Slice[u8], in prefix: Str) -> bool {
     let prefix_bytes = prefix.as_bytes();
     if bytes.len() < prefix_bytes.len() {
@@ -387,7 +407,7 @@ fn skipped_dir(in name: Slice[u8]) -> bool {
     byte_at(in name, 0) == 46 || eq(in name, in "target") || starts_with(in name, in "bazel-")
 }
 
-// `walk`: the `.ves` files below `root` in sorted order, appended to
+// `walk`: the `.ves` and `sys module` files below `root` in sorted order, appended to
 // `files`; symbolic links are never followed. `walk_ok()`; `walk_failed()`
 // with `err` set when a directory cannot be read or the walk visits too
 // many entries; or `walk_delegate()` when a Windows name may have been
@@ -449,9 +469,13 @@ fn walk(
                         paths_push(inout subdirs, in child_path.as_slice());
                     }
                 }
-            } else if kind == kind_file() && ves_name(in name.as_slice()) {
+            } else if kind == kind_file()
+                && (ves_name(in name.as_slice()) || vsys_name(in name.as_slice()))
+            {
                 let child_path = join(in dir.as_slice(), in name.as_slice(), windows);
-                if !excluded(in excludes, in child_path.as_slice()) {
+                if !excluded(in excludes, in child_path.as_slice())
+                    && !(vsys_name(in name.as_slice()) && is_library_file(in child_path.as_slice()))
+                {
                     paths_push(inout files, in child_path.as_slice());
                 }
             }
@@ -670,7 +694,36 @@ fn fmt_run_failed(f: FmtFail) -> FmtRun {
     FmtRun { ok: false, fail: f, output: ChunkSeq::new[u8](), changed: false, edits: 0 }
 }
 
+// One run of the `sys module` layout, which every mode uses.
+fn sys_run(in text: Str) -> FmtRun {
+    let formatted = format_sys_module(in text.as_bytes());
+    let code = match formatted.status {
+        SysFormatStatus::YfFormatted => {
+            let changed = !eq(in formatted.output.as_slice(), in text);
+            let edits: u64 = if changed { 1 } else { 0 };
+            return FmtRun {
+                ok: true,
+                fail: FmtFail { code: 0, offset: 0 },
+                output: formatted.output,
+                changed,
+                edits,
+            };
+        },
+        SysFormatStatus::YfSyntax => FMT_E_SYNTAX,
+        SysFormatStatus::YfConservation => FMT_E_CONSERVATION,
+        SysFormatStatus::YfNotIdempotent => FMT_E_IDEMPOTENT,
+    };
+    fmt_run_failed(FmtFail { code, offset: formatted.offset })
+}
+
 fn fmt_run(in text: Str, mode: FormatMode) -> FmtRun {
+    let kind = sys_file_kind(in text.as_bytes());
+    if kind == SysFileKind::YkiModule {
+        return sys_run(in text);
+    }
+    if kind == SysFileKind::YkiLibrary {
+        return fmt_run_failed(FmtFail { code: FMT_E_SYS_LIBRARY, offset: 0 });
+    }
     if mode == FormatMode::Recovery {
         let r = format_recovery(
             in text,
@@ -730,6 +783,8 @@ const FMT_E_SYNTAX: u64 = 9;
 const FMT_E_MACRO: u64 = 10;
 const FMT_E_CONSERVATION: u64 = 11;
 const FMT_E_IDEMPOTENT: u64 = 12;
+// Not a formatter error: the source is a `sys library` file.
+const FMT_E_SYS_LIBRARY: u64 = 13;
 
 // The `Debug` text of a vesper_fmt `Error`.
 fn fmt_error_name(inout r#out: ChunkSeq[u8], code: u64, offset: u64) {
@@ -757,6 +812,8 @@ fn fmt_error_name(inout r#out: ChunkSeq[u8], code: u64, offset: u64) {
         "OpaqueMacro"
     } else if code == FMT_E_CONSERVATION {
         "Conservation"
+    } else if code == FMT_E_SYS_LIBRARY {
+        "`sys library` files are not formatted, only `sys module` files"
     } else {
         "NotIdempotent"
     };

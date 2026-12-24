@@ -62,7 +62,8 @@ cargo +1.100.0 clippy --workspace --locked --all-targets -- -D warnings
 cargo +1.100.0 test --workspace --locked
 ```
 
-Format Vesper sources with `vesper fmt` (`vesper fmt --check` to verify) and
+Format Vesper sources with `vesper fmt` (`vesper fmt --check` to verify), which
+also lays out `.vsys` `sys module` files, and
 lint them with `vesper lint <file> --json` or `aspect acceptance test-lint`.
 [AGENTS.md](AGENTS.md) lists the full set of checks to run before a push.
 

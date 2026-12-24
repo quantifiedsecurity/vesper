@@ -1,0 +1,920 @@
+// The canonical layout of a `sys module` file (`vesper fmt`).
+//
+// The layout is over the file's tokens and the comments between them. A
+// declaration is a line, with its attributes on lines of their own; the
+// members of a `c struct`, `c union`, `enum` or `flags` are a line each. A
+// parameter list, `@cfg(all(..))`, a link's options, an error contract's
+// arguments or a list of invalid values that does not fit in 100 columns has an
+// element a line; a signature's error contract moves to a line of its own
+// before its parameters break. Blank lines between declarations or members are
+// kept, one at most, and the text between `// fmt: off` and `// fmt: on` is
+// kept as written. Token and comment bytes are preserved; only the comma that
+// ends a list follows whether the list is broken.
+use self::module_error::ModuleError;
+use self::module_lex::{SysPunct, SysToken, SysTokenKind, tokenize};
+use self::module_parse::parse_declarations;
+use self::module_target::{SysArch, SysEnvironment, SysOs, SysTarget};
+
+const LINE_WIDTH: u64 = 100;
+const INDENT_WIDTH: u64 = 4;
+// The columns a list's comma takes, and those of the ` {` of a block.
+const COMMA_WIDTH: u64 = 1;
+const BRACE_WIDTH: u64 = 2;
+// The tokens of an attribute before its arguments: `@` and the name.
+const ATTRIBUTE_TOKENS: u64 = 2;
+// The own-line comments around text that is kept as written.
+const KEEP_FROM: Str = "// fmt: off";
+const KEEP_UNTIL: Str = "// fmt: on";
+
+// No bracket is open.
+const NO_BRACKET: u64 = 18446744073709551615;
+
+const ASCII_TAB: u8 = 9;
+const ASCII_NEWLINE: u8 = 10;
+const ASCII_RETURN: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+const ASCII_STAR: u8 = 42;
+const ASCII_SLASH: u8 = 47;
+// UTF-8 continuation bytes are 0x80..0xC0; they take no column of their own.
+const UTF8_CONTINUATION_START: u8 = 128;
+const UTF8_CONTINUATION_END: u8 = 192;
+
+pub copy enum SysFormatStatus {
+    YfFormatted,
+    // The file is not a `sys module` the parser reads.
+    YfSyntax,
+    // The layout would have changed a token or a comment.
+    YfConservation,
+    // Laying out the result again would change it.
+    YfNotIdempotent,
+}
+
+pub struct SysFormatted {
+    pub status: SysFormatStatus,
+    // `YfSyntax`: the byte the parser refused.
+    pub offset: u64,
+    // `YfFormatted`: the canonical text.
+    pub output: ChunkSeq[u8],
+}
+
+// A token, the bracket it pairs with and the comments before it.
+copy struct Piece {
+    kind: SysTokenKind,
+    punct: SysPunct,
+    start: u64,
+    end: u64,
+    partner: u64,
+    // One past the last comment before the token.
+    comments: u64,
+    // Whether a blank line separates the token from what is before it.
+    blank: bool,
+}
+
+copy struct Comment {
+    start: u64,
+    end: u64,
+    // Whether the comment shares its line with the token before it.
+    trailing: bool,
+    blank: bool,
+}
+
+struct Scan {
+    pieces: ChunkSeq[Piece],
+    comments: ChunkSeq[Comment],
+}
+
+struct Writer {
+    bytes: ChunkSeq[u8],
+    column: u64,
+    indent: u64,
+    // A line break, and a blank line with it, due before the next text.
+    breaking: bool,
+    blank: bool,
+    // Whether a blank line in the source may stay before the next text.
+    keep_blank: bool,
+    // The next comment to write.
+    comment: u64,
+}
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn end_piece() -> Piece {
+    Piece {
+        kind: SysTokenKind::YkEnd,
+        punct: SysPunct::YpNothing,
+        start: 0,
+        end: 0,
+        partner: 0,
+        comments: 0,
+        blank: false,
+    }
+}
+
+fn piece(in s: Scan, i: u64) -> Piece {
+    s.pieces.try_get(i).unwrap_or(end_piece())
+}
+
+fn punct_of(in s: Scan, i: u64) -> SysPunct {
+    let p = piece(in s, i);
+    if p.kind == SysTokenKind::YkPunct {
+        p.punct
+    } else {
+        SysPunct::YpNothing
+    }
+}
+
+fn is_word(in s: Scan, i: u64) -> bool {
+    piece(in s, i).kind == SysTokenKind::YkWord
+}
+
+fn word_is(in source: Slice[u8], in s: Scan, i: u64, in word: Str) -> bool {
+    let p = piece(in s, i);
+    p.kind == SysTokenKind::YkWord && source[p.start..p.end].eq(in word.as_bytes())
+}
+
+fn first_comment(in s: Scan, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        piece(in s, i -% 1).comments
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tokens and comments.
+
+// The bytes `start..end` between two tokens: whitespace and `//` comments.
+fn scan_gap(
+    in source: Slice[u8],
+    start: u64,
+    end: u64,
+    after_token: bool,
+    inout comments: ChunkSeq[Comment],
+) -> bool {
+    let mut at = start;
+    let mut newlines: u64 = 0;
+    let mut same_line = after_token;
+    while at < end {
+        let byte = byte_at(in source, at);
+        if byte == ASCII_NEWLINE {
+            newlines = newlines +% 1;
+            same_line = false;
+            at = at +% 1;
+        } else if byte == ASCII_SLASH {
+            let first = at;
+            while at < end && byte_at(in source, at) != ASCII_NEWLINE {
+                at = at +% 1;
+            }
+            let mut last = at;
+            while last > first && is_blank_byte(byte_at(in source, last -% 1)) {
+                last = last -% 1;
+            }
+            comments.push(
+                Comment { start: first, end: last, trailing: same_line, blank: newlines > 1 },
+            );
+            newlines = 0;
+        } else {
+            at = at +% 1;
+        }
+    }
+    newlines > 1
+}
+
+fn is_blank_byte(byte: u8) -> bool {
+    byte == ASCII_SPACE || byte == ASCII_TAB || byte == ASCII_RETURN
+}
+
+fn opens(punct: SysPunct) -> bool {
+    punct == SysPunct::YpLeftParen
+        || punct == SysPunct::YpLeftBracket
+        || punct == SysPunct::YpLeftBrace
+}
+
+fn closes(punct: SysPunct) -> bool {
+    punct == SysPunct::YpRightParen
+        || punct == SysPunct::YpRightBracket
+        || punct == SysPunct::YpRightBrace
+}
+
+// The tokens of a source that the parser has read, so its brackets pair.
+fn scan(in source: Slice[u8]) -> Scan eff [Fail[ModuleError]] {
+    let lexed = tokenize(in source);
+    let mut pieces: ChunkSeq[Piece] = ChunkSeq::new[Piece]();
+    let mut comments: ChunkSeq[Comment] = ChunkSeq::new[Comment]();
+    // The innermost bracket still open. Until its closer is read, an open
+    // bracket's `partner` holds the one outside it.
+    let mut open: u64 = NO_BRACKET;
+    let mut past: u64 = 0;
+    for i in 0..lexed.tokens.len() {
+        let token: SysToken = match lexed.tokens.try_get(i) {
+            Option::Some(found) => found,
+            Option::None => break,
+        };
+        let blank = scan_gap(in source, past, token.span.start, i != 0, inout comments);
+        let mut next = Piece {
+            kind: token.kind,
+            punct: token.punct,
+            start: token.span.start,
+            end: token.span.end,
+            partner: i,
+            comments: comments.len(),
+            blank,
+        };
+        if token.kind == SysTokenKind::YkPunct {
+            if opens(token.punct) {
+                next.partner = open;
+                open = i;
+            } else if closes(token.punct) {
+                match pieces.try_get(open) {
+                    Option::Some(found) => {
+                        let mut paired = found;
+                        next.partner = open;
+                        open = paired.partner;
+                        paired.partner = i;
+                        let _ = pieces.try_set(next.partner, paired);
+                    },
+                    Option::None => (),
+                }
+            }
+        }
+        past = token.span.end;
+        pieces.push(next);
+    }
+    Scan { pieces, comments }
+}
+
+// ---------------------------------------------------------------------------
+// The writer.
+
+fn columns_of(in bytes: Slice[u8]) -> u64 {
+    let mut columns: u64 = 0;
+    for i in 0..bytes.len() {
+        let byte = byte_at(in bytes, i);
+        if byte < UTF8_CONTINUATION_START || byte >= UTF8_CONTINUATION_END {
+            columns = columns +% 1;
+        }
+    }
+    columns
+}
+
+fn line_break(inout w.{breaking}: Writer) {
+    w.breaking = true;
+}
+
+// Writes `text`, after a space if `spaced` and no line break is due.
+fn put(
+    inout w.{blank, breaking, bytes, column, indent}: Writer,
+    in text: Slice[u8],
+    spaced: bool,
+) {
+    if w.breaking {
+        if !w.bytes.is_empty() {
+            w.bytes.push(ASCII_NEWLINE);
+            if w.blank {
+                w.bytes.push(ASCII_NEWLINE);
+            }
+        }
+        for _column in 0..w.indent {
+            w.bytes.push(ASCII_SPACE);
+        }
+        w.column = w.indent;
+        w.breaking = false;
+        w.blank = false;
+    } else if spaced && !w.bytes.is_empty() {
+        w.bytes.push(ASCII_SPACE);
+        w.column = w.column +% 1;
+    }
+    w.bytes.extend(in text);
+    w.column = w.column +% columns_of(in text);
+}
+
+// Writes the comments not yet written, up to comment `end`. A trailing comment
+// stays on the line of what was written last, ahead of a due break.
+fn write_comments_to(in source: Slice[u8], in s: Scan, inout w: Writer, end: u64) {
+    while w.comment < end {
+        let Option::Some(found) = s.comments.try_get(w.comment) else {
+            break;
+        };
+        w.comment = w.comment +% 1;
+        if found.trailing && !w.bytes.is_empty() {
+            w.bytes.push(ASCII_SPACE);
+            w.bytes.extend(in source[found.start..found.end]);
+        } else {
+            line_break(inout w);
+            if found.blank && w.keep_blank {
+                w.blank = true;
+            }
+            put(inout w, in source[found.start..found.end], false);
+            w.keep_blank = true;
+        }
+        line_break(inout w);
+    }
+}
+
+// Writes the comments before token `i` that are not yet written.
+fn write_comments(in source: Slice[u8], in s: Scan, inout w: Writer, i: u64) {
+    write_comments_to(in source, in s, inout w, piece(in s, i).comments);
+}
+
+fn write_piece(in source: Slice[u8], in s: Scan, inout w: Writer, i: u64, spaced: bool) {
+    write_comments(in source, in s, inout w, i);
+    let p = piece(in s, i);
+    if p.blank && w.keep_blank && w.breaking {
+        w.blank = true;
+    }
+    put(inout w, in source[p.start..p.end], spaced);
+    w.keep_blank = false;
+}
+
+fn put_comma(inout w.{blank, breaking, bytes, column, indent}: Writer) {
+    put(inout w, in ",".as_bytes(), false);
+}
+
+// ---------------------------------------------------------------------------
+// The spacing and the width of a run of tokens.
+
+// Whether token `k` is a `-`, `!` or `*` with no left operand.
+fn is_prefix(in source: Slice[u8], in s: Scan, k: u64) -> bool {
+    let punct = punct_of(in s, k);
+    if punct != SysPunct::YpMinus && punct != SysPunct::YpBang && punct != SysPunct::YpStar {
+        return false;
+    }
+    if k == 0 {
+        return true;
+    }
+    let before = punct_of(in s, k -% 1);
+    (before != SysPunct::YpNothing && !closes(before))
+        || word_is(in source, in s, k -% 1, in "where")
+}
+
+// Whether `(` at `k` opens the clause of a resource, an interface or an
+// opaque struct, which a space sets off from the name.
+fn opens_clause(in source: Slice[u8], in s: Scan, k: u64) -> bool {
+    punct_of(in s, k +% 2) == SysPunct::YpAssign
+        && (word_is(in source, in s, k +% 1, in "invalid")
+            || word_is(in source, in s, k +% 1, in "iid")
+            || word_is(in source, in s, k +% 1, in "size"))
+}
+
+fn follows_pointer_word(in source: Slice[u8], in s: Scan, k: u64) -> bool {
+    k >= 2
+        && punct_of(in s, k -% 2) == SysPunct::YpStar
+        && (word_is(in source, in s, k -% 1, in "const")
+            || word_is(in source, in s, k -% 1, in "mut")
+            || word_is(in source, in s, k -% 1, in "out"))
+}
+
+// Whether a space separates token `k` from the token before it.
+fn spaced_before(in source: Slice[u8], in s: Scan, k: u64) -> bool {
+    if k == 0 {
+        return false;
+    }
+    let punct = punct_of(in s, k);
+    if punct == SysPunct::YpRightParen
+        || punct == SysPunct::YpRightBracket
+        || punct == SysPunct::YpComma
+        || punct == SysPunct::YpSemicolon
+        || punct == SysPunct::YpColon
+        || punct == SysPunct::YpDot
+    {
+        return false;
+    }
+    let before = punct_of(in s, k -% 1);
+    if before == SysPunct::YpLeftParen
+        || before == SysPunct::YpLeftBracket
+        || before == SysPunct::YpDot
+        || before == SysPunct::YpAt
+        || is_prefix(in source, in s, k -% 1)
+    {
+        return false;
+    }
+    if punct == SysPunct::YpLeftParen {
+        return !is_word(in s, k -% 1) || opens_clause(in source, in s, k);
+    }
+    if punct == SysPunct::YpLeftBracket {
+        return !is_word(in s, k -% 1) || follows_pointer_word(in source, in s, k);
+    }
+    true
+}
+
+// Whether token `k` is a comma that ends its list.
+fn ends_list(in s: Scan, k: u64) -> bool {
+    punct_of(in s, k) == SysPunct::YpComma && closes(punct_of(in s, k +% 1))
+}
+
+// The columns the tokens `from..end` take on one line.
+fn flat_width(in source: Slice[u8], in s: Scan, from: u64, end: u64) -> u64 {
+    let mut width: u64 = 0;
+    for k in from..end {
+        if ends_list(in s, k) {
+            continue;
+        }
+        let p = piece(in s, k);
+        if spaced_before(in source, in s, k) {
+            width = width +% 1;
+        }
+        width = width +% columns_of(in source[p.start..p.end]);
+    }
+    width
+}
+
+// Whether a comment stands before any of the tokens `from..=last`.
+fn holds_comment(in s: Scan, from: u64, last: u64) -> bool {
+    piece(in s, last).comments > first_comment(in s, from)
+}
+
+fn names_contract(in source: Slice[u8], in s: Scan, k: u64) -> bool {
+    word_is(in source, in s, k, in "errno")
+        || word_is(in source, in s, k, in "direct_errno")
+        || word_is(in source, in s, k, in "neg_errno")
+        || word_is(in source, in s, k, in "win32_error")
+}
+
+// Whether token `k` of the run starting at `lo` opens a list that may have an
+// element a line.
+fn opens_list(in source: Slice[u8], in s: Scan, lo: u64, k: u64) -> bool {
+    let punct = punct_of(in s, k);
+    if k <= lo || piece(in s, k).partner == k +% 1 {
+        return false;
+    }
+    if punct == SysPunct::YpLeftBracket {
+        return punct_of(in s, k -% 1) == SysPunct::YpAssign;
+    }
+    if punct != SysPunct::YpLeftParen {
+        return false;
+    }
+    if piece(in s, k -% 1).kind == SysTokenKind::YkText {
+        return word_is(in source, in s, lo, in "link");
+    }
+    if word_is(in source, in s, k -% 1, in "all") || word_is(in source, in s, k -% 1, in "any") {
+        return true;
+    }
+    if k < 2 {
+        return false;
+    }
+    (punct_of(in s, k -% 2) == SysPunct::YpAt && names_contract(in source, in s, k -% 1))
+        || word_is(in source, in s, k -% 2, in "fn")
+        || word_is(in source, in s, k -% 2, in "fnptr")
+        || word_is(in source, in s, k -% 2, in "callback")
+}
+
+// The next comma outside brackets in `at..end`, else `end`.
+fn comma_from(in s: Scan, at: u64, end: u64) -> u64 {
+    let mut k = at;
+    while k < end {
+        let punct = punct_of(in s, k);
+        if punct == SysPunct::YpComma {
+            break;
+        }
+        k = if opens(punct) {
+            piece(in s, k).partner +% 1
+        } else {
+            k +% 1
+        };
+    }
+    k
+}
+
+// ---------------------------------------------------------------------------
+// Runs and lists.
+
+// Whether token `k` of the run starting at `lo` is the `@` of an error
+// contract after a signature.
+fn starts_contract(in source: Slice[u8], in s: Scan, lo: u64, k: u64) -> bool {
+    k > lo && punct_of(in s, k) == SysPunct::YpAt && names_contract(in source, in s, k +% 1)
+}
+
+// The error contract of the run `lo..hi` at or after `from`, else `hi`.
+fn contract_from(in source: Slice[u8], in s: Scan, lo: u64, from: u64, hi: u64) -> u64 {
+    for k in from..hi {
+        if starts_contract(in source, in s, lo, k) {
+            return k;
+        }
+    }
+    hi
+}
+
+// The tokens `lo..hi` of one declaration, member or list element, followed on
+// its line by `reserve` more columns.
+fn write_run(in source: Slice[u8], in s: Scan, inout w: Writer, lo: u64, hi: u64, reserve: u64) {
+    let base = w.indent;
+    let mut k = lo;
+    while k < hi {
+        if ends_list(in s, k) && !holds_comment(in s, k, k +% 1) {
+            k = k +% 1;
+            continue;
+        }
+        // An error contract that does not fit goes on the next line.
+        if starts_contract(in source, in s, lo, k) {
+            let needed = w.column +% 1 +% flat_width(in source, in s, k, hi) +% reserve;
+            if needed > LINE_WIDTH {
+                w.indent = base +% INDENT_WIDTH;
+                line_break(inout w);
+            }
+        }
+        write_piece(in source, in s, inout w, k, spaced_before(in source, in s, k));
+        if opens_list(in source, in s, lo, k) {
+            let close = piece(in s, k).partner;
+            // A contract after the list may move to its own line, so it does
+            // not count against the list.
+            let limit = contract_from(in source, in s, lo, close +% 1, hi);
+            let kept: u64 = if limit == hi { reserve } else { 0 };
+            let needed = w.column +% flat_width(in source, in s, k +% 1, limit) +% kept;
+            if needed > LINE_WIDTH || holds_comment(in s, k +% 1, close) {
+                write_broken(in source, in s, inout w, k);
+                k = close +% 1;
+                continue;
+            }
+        }
+        k = k +% 1;
+    }
+    w.indent = base;
+}
+
+// The elements of the list `open` opens, a line each, and its closing bracket.
+fn write_broken(in source: Slice[u8], in s: Scan, inout w: Writer, open: u64) {
+    let close = piece(in s, open).partner;
+    let base = w.indent;
+    w.indent = base +% INDENT_WIDTH;
+    let mut at = open +% 1;
+    while at < close {
+        let end = comma_from(in s, at, close);
+        line_break(inout w);
+        write_run(in source, in s, inout w, at, end, COMMA_WIDTH);
+        put_comma(inout w);
+        at = end +% 1;
+    }
+    write_comments(in source, in s, inout w, close);
+    w.indent = base;
+    line_break(inout w);
+    write_piece(in source, in s, inout w, close, false);
+}
+
+// ---------------------------------------------------------------------------
+// Declarations and members.
+
+// The token after the declaration, or the member, starting at `at`.
+fn element_end(in s: Scan, at: u64, end: u64, members: bool) -> u64 {
+    if members {
+        let comma = comma_from(in s, at, end);
+        return if comma < end { comma +% 1 } else { end };
+    }
+    let mut k = at;
+    while k < end {
+        let punct = punct_of(in s, k);
+        if punct == SysPunct::YpSemicolon {
+            return k +% 1;
+        }
+        if punct == SysPunct::YpLeftBrace {
+            return piece(in s, k).partner +% 1;
+        }
+        k = if opens(punct) {
+            piece(in s, k).partner +% 1
+        } else {
+            k +% 1
+        };
+    }
+    end
+}
+
+// The index of the comment before token `i` that reads `marker`, from `from`.
+fn marker_before(
+    in source: Slice[u8],
+    in s: Scan,
+    from: u64,
+    i: u64,
+    in marker: Str,
+) -> Option[u64] {
+    for c in from..piece(in s, i).comments {
+        match s.comments.try_get(c) {
+            Option::Some(found) => {
+                if !found.trailing && source[found.start..found.end].eq(in marker.as_bytes()) {
+                    return Option::Some(c);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+// Where `// fmt: off` stands before the element at `at`, writes the source
+// from there through `// fmt: on` (else through the last element) as it is and
+// answers the token the layout resumes at. Else answers `at`.
+fn write_kept(
+    in source: Slice[u8],
+    in s: Scan,
+    inout w: Writer,
+    at: u64,
+    end: u64,
+    members: bool,
+) -> u64 {
+    let Option::Some(off) = marker_before(in source, in s, w.comment, at, in KEEP_FROM) else {
+        return at;
+    };
+    let Option::Some(from) = s.comments.try_get(off) else {
+        return at;
+    };
+    // Both markers before one token keep no tokens.
+    if marker_before(in source, in s, off +% 1, at, in KEEP_UNTIL).is_some() {
+        return at;
+    }
+    let mut resume = element_end(in s, at, end, members);
+    let mut on: Option[u64] = Option::None;
+    loop {
+        on = marker_before(in source, in s, off +% 1, resume, in KEEP_UNTIL);
+        if on.is_some() || resume >= end {
+            break;
+        }
+        resume = element_end(in s, resume, end, members);
+    }
+    // The comments before the marker are laid out as usual.
+    write_comments_to(in source, in s, inout w, off);
+    line_break(inout w);
+    if from.blank && w.keep_blank {
+        w.blank = true;
+    }
+    let mut last = piece(in s, resume -% 1).end;
+    let mut written = piece(in s, resume -% 1).comments;
+    match on {
+        Option::Some(c) => match s.comments.try_get(c) {
+            Option::Some(found) => {
+                last = found.end;
+                written = c +% 1;
+            },
+            Option::None => (),
+        },
+        Option::None => (),
+    }
+    put(inout w, in source[from.start..last], false);
+    w.comment = written;
+    w.keep_blank = false;
+    line_break(inout w);
+    resume
+}
+
+// The declarations `lo..hi`.
+fn write_items(in source: Slice[u8], in s: Scan, inout w: Writer, lo: u64, hi: u64) {
+    let mut at = lo;
+    while at < hi {
+        line_break(inout w);
+        w.keep_blank = at != lo;
+        let resume = write_kept(in source, in s, inout w, at, hi, false);
+        if resume != at {
+            at = resume;
+            continue;
+        }
+        let end = element_end(in s, at, hi, false);
+        write_item(in source, in s, inout w, at, end);
+        // A blank line follows the `sys module` header.
+        if at == 0 && end < hi {
+            line_break(inout w);
+            w.blank = true;
+        }
+        at = end;
+    }
+}
+
+// One declaration or `@cfg` block, `lo..hi`, with its attributes.
+fn write_item(in source: Slice[u8], in s: Scan, inout w: Writer, lo: u64, hi: u64) {
+    let mut at = lo;
+    while punct_of(in s, at) == SysPunct::YpAt {
+        let mut next = at +% ATTRIBUTE_TOKENS;
+        if punct_of(in s, next) == SysPunct::YpLeftParen {
+            next = piece(in s, next).partner +% 1;
+        }
+        let block = punct_of(in s, next) == SysPunct::YpLeftBrace;
+        let reserve: u64 = if block { BRACE_WIDTH } else { 0 };
+        write_run(in source, in s, inout w, at, next, reserve);
+        at = next;
+        if block {
+            write_braces(in source, in s, inout w, at, false);
+            return ();
+        }
+        line_break(inout w);
+    }
+    let mut open = at;
+    while open < hi && punct_of(in s, open) != SysPunct::YpLeftBrace {
+        let punct = punct_of(in s, open);
+        open = if opens(punct) {
+            piece(in s, open).partner +% 1
+        } else {
+            open +% 1
+        };
+    }
+    if open >= hi {
+        write_run(in source, in s, inout w, at, hi, 0);
+        return ();
+    }
+    let members = word_is(in source, in s, at, in "c")
+        || word_is(in source, in s, at, in "enum")
+        || word_is(in source, in s, at, in "flags");
+    write_run(in source, in s, inout w, at, open, BRACE_WIDTH);
+    write_braces(in source, in s, inout w, open, members);
+}
+
+fn write_braces(in source: Slice[u8], in s: Scan, inout w: Writer, open: u64, members: bool) {
+    let close = piece(in s, open).partner;
+    write_piece(in source, in s, inout w, open, true);
+    if close == open +% 1 && !holds_comment(in s, close, close) {
+        write_piece(in source, in s, inout w, close, false);
+        return ();
+    }
+    w.indent = w.indent +% INDENT_WIDTH;
+    if members {
+        let mut at = open +% 1;
+        while at < close {
+            line_break(inout w);
+            w.keep_blank = at != open +% 1;
+            let resume = write_kept(in source, in s, inout w, at, close, true);
+            if resume != at {
+                at = resume;
+                continue;
+            }
+            let end = comma_from(in s, at, close);
+            write_run(in source, in s, inout w, at, end, COMMA_WIDTH);
+            put_comma(inout w);
+            at = end +% 1;
+        }
+    } else {
+        write_items(in source, in s, inout w, open +% 1, close);
+    }
+    w.keep_blank = close != open +% 1;
+    write_comments(in source, in s, inout w, close);
+    w.indent = w.indent -% INDENT_WIDTH;
+    line_break(inout w);
+    w.blank = false;
+    w.keep_blank = false;
+    write_piece(in source, in s, inout w, close, false);
+}
+
+// ---------------------------------------------------------------------------
+// The whole file.
+
+fn layout(in source: Slice[u8], in s: Scan) -> ChunkSeq[u8] {
+    let mut w = Writer {
+        bytes: ChunkSeq::new[u8](),
+        column: 0,
+        indent: 0,
+        breaking: false,
+        blank: false,
+        keep_blank: false,
+        comment: 0,
+    };
+    // The last piece is the end of the file, which holds its last comments.
+    let last = if s.pieces.is_empty() {
+        0
+    } else {
+        s.pieces.len() -% 1
+    };
+    write_items(in source, in s, inout w, 0, last);
+    w.keep_blank = true;
+    write_comments(in source, in s, inout w, last);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in w.bytes.as_slice());
+    r#out.push(ASCII_NEWLINE);
+    r#out
+}
+
+// The next token at or after `i` that is not a comma ending its list.
+fn significant(in s: Scan, i: u64) -> u64 {
+    let mut k = i;
+    while ends_list(in s, k) {
+        k = k +% 1;
+    }
+    k
+}
+
+// Whether two scanned sources hold the same tokens and comments.
+fn same_content(in a: Slice[u8], in left: Scan, in b: Slice[u8], in right: Scan) -> bool {
+    let mut i = significant(in left, 0);
+    let mut j = significant(in right, 0);
+    while i < left.pieces.len() && j < right.pieces.len() {
+        let x = piece(in left, i);
+        let y = piece(in right, j);
+        if !a[x.start..x.end].eq(in b[y.start..y.end]) {
+            return false;
+        }
+        i = significant(in left, i +% 1);
+        j = significant(in right, j +% 1);
+    }
+    if i < left.pieces.len() || j < right.pieces.len() {
+        return false;
+    }
+    if left.comments.len() != right.comments.len() {
+        return false;
+    }
+    for c in 0..left.comments.len() {
+        match (left.comments.try_get(c), right.comments.try_get(c)) {
+            (Option::Some(x), Option::Some(y)) => {
+                if !a[x.start..x.end].eq(in b[y.start..y.end]) {
+                    return false;
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn refused(status: SysFormatStatus, offset: u64) -> SysFormatted {
+    SysFormatted { status, offset, output: ChunkSeq::new[u8]() }
+}
+
+fn checked_layout(in source: Slice[u8]) -> SysFormatted eff [Fail[ModuleError]] {
+    // The parser reads every declaration's syntax, whatever its `@cfg` says,
+    // so any target serves.
+    let target = SysTarget {
+        os: SysOs::YoLinux,
+        arch: SysArch::YaX8664,
+        environment: SysEnvironment::YvGnu,
+    };
+    let _ir = parse_declarations(in source, target);
+    let before = scan(in source);
+    let output = layout(in source, in before);
+    let after = scan(in output.as_slice());
+    if !same_content(in source, in before, in output.as_slice(), in after) {
+        return refused(SysFormatStatus::YfConservation, 0);
+    }
+    let again = layout(in output.as_slice(), in after);
+    if !again.as_slice().eq(in output.as_slice()) {
+        return refused(SysFormatStatus::YfNotIdempotent, 0);
+    }
+    SysFormatted { status: SysFormatStatus::YfFormatted, offset: 0, output }
+}
+
+// The canonical text of a `sys module` source.
+pub fn format_sys_module(in source: Slice[u8]) -> SysFormatted {
+    handle Fail[ModuleError] in {
+        checked_layout(in source)
+    } with {
+        return v => v,
+        raise(e, _) => refused(SysFormatStatus::YfSyntax, e.span.start),
+    }
+}
+
+pub copy enum SysFileKind {
+    // A `sys module` file, which this layout is for.
+    YkiModule,
+    // A `sys library` file.
+    YkiLibrary,
+    YkiOther,
+}
+
+// What `source` opens as. It reads only the first two words.
+pub fn sys_file_kind(in source: Slice[u8]) -> SysFileKind {
+    let mut at: u64 = 0;
+    let first = next_word(in source, inout at);
+    if !source[first..at].eq(in "sys".as_bytes()) {
+        return SysFileKind::YkiOther;
+    }
+    let second = next_word(in source, inout at);
+    if source[second..at].eq(in "module".as_bytes()) {
+        SysFileKind::YkiModule
+    } else if source[second..at].eq(in "library".as_bytes()) {
+        SysFileKind::YkiLibrary
+    } else {
+        SysFileKind::YkiOther
+    }
+}
+
+// Skips whitespace and comments from `at`, then moves `at` past the next run
+// of other bytes and answers its start.
+fn next_word(in source: Slice[u8], inout at: u64) -> u64 {
+    let n = source.len();
+    loop {
+        if at >= n {
+            break;
+        }
+        let byte = byte_at(in source, at);
+        if byte == ASCII_NEWLINE || is_blank_byte(byte) {
+            at = at +% 1;
+        } else if byte == ASCII_SLASH && byte_at(in source, at +% 1) == ASCII_SLASH {
+            while at < n && byte_at(in source, at) != ASCII_NEWLINE {
+                at = at +% 1;
+            }
+        } else if byte == ASCII_SLASH && byte_at(in source, at +% 1) == ASCII_STAR {
+            at = at +% 2;
+            while at < n
+                && !(byte_at(in source, at) == ASCII_STAR
+                    && byte_at(in source, at +% 1) == ASCII_SLASH)
+            {
+                at = at +% 1;
+            }
+            at = if at < n { at +% 2 } else { n };
+        } else {
+            break;
+        }
+    }
+    let start = at;
+    while at < n {
+        let byte = byte_at(in source, at);
+        if byte == ASCII_NEWLINE || is_blank_byte(byte) {
+            break;
+        }
+        at = at +% 1;
+    }
+    start
+}

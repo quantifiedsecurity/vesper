@@ -256,9 +256,9 @@ function button(name, label, text) {
 
 const tokenPattern = /(?<comment>\/\/.*)|(?<string>r#+"[\s\S]*?"#+|r"(?:[^"\\])*"|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\])')|(?<name>r#[A-Za-z_]\w*)|(?<keyword>\b(?:pub|fn|gen|let|mut|const|if|else|match|for|while|loop|break|continue|in|inout|out|sink|uninit|return|yield|from|impl|trait|model|dyn|where|type|struct|enum|quotient|repr|modulo|clock|alias|capability|measure|emits|wire|extern|sys|nocapture|region|sugar|rule|macro|quote|use|eff|effect|handle|state|with|mod|linear|affine|copy|ghost|requires|ensures|escrow|reap|tiled|hot|cold|true|false|test)\b)|(?<type>\b(?:[ui]\d+|usize|isize|f32|f64|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?)(?:_?(?:[ui]\d+|f32|f64))?\b)|(?<name2>\b[a-z_]\w*\b)/g;
 const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['quotient', 'quotient'], ['effect', 'effect'], ['trait', 'trait'], ['model', 'model'], ['const', 'constant'], ['sugar', 'sugar'], ['macro', 'macro']]);
-function appendTokens(parent, text, link) {
+function appendTokens(parent, text, link, pattern = tokenPattern) {
   let cursor = 0;
-  for (const token of text.matchAll(tokenPattern)) {
+  for (const token of text.matchAll(pattern)) {
     const rawKind = Object.keys(token.groups).find(key => token.groups[key]);
     const kind = rawKind === 'name2' ? 'name' : rawKind;
     const span = element('span', kind, token[0]);
@@ -267,6 +267,22 @@ function appendTokens(parent, text, link) {
     cursor = token.index + token[0].length;
   }
   parent.append(text.slice(cursor));
+}
+
+// A `.vsys` v2 file has no reserved words: a word is a keyword only where the
+// parser reads it as one, so most alternatives look at a neighbor.
+const sysModule = /^(?:\s|\/\/.*)*sys\s+module\b/;
+const vsysPattern = /(?<comment>\/\/.*)|(?<string>"(?:\\.|[^"\\])*")|(?<number>\b(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|\d[\d_]*)\b)|(?<function>(?<=\b(?:fn|drop)\s+)[A-Za-z_]\w*|(?<=\.)is_(?:none|some)\b)|(?<keyword>@[A-Za-z_]\w*|(?<=\*\s*)(?:const|mut|out)\b|\bsys(?=\s+module\b)|(?<=\bsys\s+)module\b|\blink(?=\s+(?:system|dynamic|static|framework|wasm_import|bundled|none)\b)|(?<=\blink\s+)(?:system|dynamic|static|framework|wasm_import|bundled|none)\b|\bc(?=\s+(?:struct|union)\b)|(?<=\bc\s+)(?:struct|union)\b|\bopaque(?=\s+(?:type|c)\b)|\bextern(?=\s+(?:resource|mapping)\b)|(?<=\bextern\s+)(?:resource|mapping)\b|\b(?:capability|type|const|enum|flags|fnptr|callback|fn|interface|dynload|drop|as)(?=\s+[A-Za-z_])|\b(?:linear|affine|portable|pinned|contended|uncontended|in|inout|out|sink|nocapture|retain)(?=\s+[A-Za-z_])|\bwhere\b(?!\s*:)|\b(?:when|raw)(?=\s*=(?!=))|\bzero_first\b|\b(?:sizeof|alignof|offsetof|all|any|not)(?=\s*\())|(?<type>\b(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64|bool|c_bool32|c_void|c_char|c_schar|c_uchar|c_short|c_ushort|c_int|c_uint|c_long|c_ulong|c_size|c_ssize|c_wchar)\b(?!\s*:)|\b[A-Z]\w*\b)|(?<name>\b[A-Za-z_]\w*\b)/g;
+
+function paintSysModule(code) {
+  const source = code.textContent.replace(/\n$/, '');
+  code.replaceChildren();
+  source.split('\n').forEach((text, index) => {
+    const line = element('span', 'line');
+    line.dataset.number = index + 1;
+    appendTokens(line, text, undefined, vsysPattern);
+    code.append(line);
+  });
 }
 
 function highlight(code, definitions, symbols, listing) {
@@ -358,6 +374,9 @@ function createEditorView(editor) {
 
 const redraw = new WeakMap();
 async function linkListings() {
+  for (const code of all('pre[data-file$=".vsys"] code')) {
+    if (sysModule.test(code.textContent)) paintSysModule(code);
+  }
   const listings = all('pre[data-file$=".ves"] code, .source-note pre code:is([data-lang="rust"], [data-lang="vesper"])');
   if (!listings.length) return;
   let definitions;

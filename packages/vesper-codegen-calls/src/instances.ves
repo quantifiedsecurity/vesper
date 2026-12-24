@@ -34,6 +34,8 @@ const NONE32: u32 = 4294967295;
 // instances (#1246); only polymorphic recursion makes it unbounded, by
 // growing the type arguments.
 const MAX_NATIVE_INSTANCE_TYPE_SIZE: u64 = 256;
+// The method a `for` loop steps a stream through.
+const STREAM_STEP_METHOD: Str = "next";
 // `polymorphic_recursion_error`'s text around the cycle.
 const RECURSION_HEAD: Str = "native monomorphization of '";
 const RECURSION_CYCLE: Str = "' creates unboundedly many instances (polymorphic recursion through ";
@@ -840,14 +842,14 @@ pub fn function_value_instance(
 
 // Whether `func` takes function values and calls itself, so that no caller can
 // expand its whole body: it is a standalone instance, and a function value it
-// takes is the address of a record. Without effects or type parameters, its
-// function parameters taken `in` (`value_taking` of @vesper/codegen-scalar
-// answers the same).
+// takes is the address of a record. Without effects, its function parameters
+// taken `in` (`value_taking` of @vesper/codegen-scalar answers the same). An
+// instance of a generic function is one when the parameters declared functions
+// are the ones that are functions in it.
 pub fn value_taking(inout types: Types, in world: World, in calls: Calls, in func: Conc) -> bool {
     let info = calls.fn_info(func.func_index);
     let row = types.row(func.row);
-    if info.generic_count != 0
-        || info.body == NONE32
+    if info.body == NONE32
         || row.n != 0
         || row.tail != 0
         || contains_function(inout types, in world, func.result)
@@ -857,7 +859,14 @@ pub fn value_taking(inout types: Types, in world: World, in calls: Calls, in fun
     let mut takes_function = false;
     for i in 0..func.params.len() {
         let param = func.param(i);
-        if types.kind(param.ty) == TyKind::Fn {
+        let is_function = types.kind(param.ty) == TyKind::Fn;
+        if info.generic_count != 0
+            && is_function
+                != (types.kind(calls.param(add(w(info.param_start), i)).ty) == TyKind::Fn)
+        {
+            return false;
+        }
+        if is_function {
             if param.pass != TyPass::In {
                 return false;
             }
@@ -1444,6 +1453,56 @@ fn method_name(in names: Names, base: u32, method: u32) -> u32 {
     names.lookup(in text.as_slice())
 }
 
+// A `for` over a value of a generic type steps it through the type's `next`,
+// which no call in the source names: that instance takes its type arguments
+// from the iterated value.
+fn visit_stream_loop(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    in calls: Calls,
+    source: ExprNode,
+    in vars: IVars,
+    inout todo: Todo,
+) {
+    let source_ty = expr_type(in world, source);
+    if source_ty == NONE32 {
+        return;
+    }
+    let subst = vars.vars();
+    let ty = substitute(inout types, source_ty, in subst);
+    if types.kind(ty) != TyKind::Named || types.arity(ty) == 0 {
+        return;
+    }
+    let next = names.lookup(in STREAM_STEP_METHOD.as_bytes());
+    let target = method_name(in names, types.name(ty), next);
+    if target == NONE32 || calls.function(target) == NONE32 {
+        return;
+    }
+    let info = calls.fn_info(calls.function(target));
+    if info.param_count == 0 {
+        return;
+    }
+    let receiver = calls.param(w(info.param_start)).ty;
+    if types.kind(receiver) != TyKind::Named
+        || types.name(receiver) != types.name(ty)
+        || types.arity(receiver) != types.arity(ty)
+    {
+        return;
+    }
+    let mut instance = ivars_new();
+    for k in 0..types.arity(ty) {
+        let param = types.arg(receiver, k);
+        if types.kind(param) == TyKind::Named && types.arity(param) == 0 {
+            instance.insert(in names, types.name(param), types.arg(ty, k));
+        }
+    }
+    if instance.len() != w(info.generic_count) {
+        return;
+    }
+    todo.push(target, in instance);
+}
+
 // The callback of `visit` in `instances_for_entry`, at expression `i`.
 fn visit_node(
     inout types: Types,
@@ -1462,6 +1521,11 @@ fn visit_node(
             let none = ivars_new();
             todo.push(expr.sym, in none);
         }
+        return;
+    }
+    if expr.kind == ExprKind::For {
+        let source = calls.expr(inc(i));
+        visit_stream_loop(inout types, in names, in world, in calls, source, in vars, inout todo);
         return;
     }
     if expr.kind != ExprKind::Call {

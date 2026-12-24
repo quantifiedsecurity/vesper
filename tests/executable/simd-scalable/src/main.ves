@@ -1,10 +1,9 @@
 // Checks `@vesper/simd-host`'s vector operations on the running CPU against
 // `@vesper/simd::vvec`, the portable reference, at every register group and
 // with inputs that end at a guard page, and the source kernels of
-// src/kernel.ves, src/operations.ves, src/arithmetic.ves, src/integers.ves and
-// src/floats.ves against scalar loops.
+// src/kernel.ves, src/operations.ves, src/arithmetic.ves, src/integers.ves,
+// src/floats.ves and src/moves.ves against scalar loops.
 use self::kernel::{ABSENT, CHECKSUM_RADIX, mark_rvv, mark_sve};
-use self::sys::replay::{address_of, mprotect, write};
 use @vesper/simd-host::{
     Lmul,
     MASK_WORDS,
@@ -36,7 +35,9 @@ use @vesper/simd::vvec::{
 use self::arithmetic::{RESULTS, TALLY_PASSTHRU, tally_rvv, tally_sve};
 use self::floats::{check_f32, check_f64};
 use self::integers::{AGREE, check_i64, check_u32, check_u64};
+use self::moves::check_moves;
 use self::operations::{fold, mix_rvv, mix_sve};
+use self::sys::replay::{address_of, mprotect, write};
 
 const EXIT_FAILED: u64 = 1;
 const EXIT_ABSENT: u64 = 3;
@@ -564,6 +565,7 @@ fn wide_lanes(isa: u32, bytes: u64) -> bool eff [Ffi[ReplayLibc]] {
         ok = agreed(in "i64 lanes", check_i64(sve, wides, n, n), n) && ok;
         ok = agreed(in "f32 lanes", check_f32(sve, words, n, n), n) && ok;
         ok = agreed(in "f64 lanes", check_f64(sve, wides, n, n), n) && ok;
+        ok = agreed(in "moved lanes", check_moves(sve, bytes, n), n) && ok;
     }
     ok
 }
@@ -587,9 +589,12 @@ fn kernels(isa: u32, inout state: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC],
     }
     ok = wide_lanes(isa, width) && ok;
     let mut buffer = random_bytes(inout state, PAGE *% 3);
-    let base = ReplayLibc::address_of(in buffer.as_slice(), 0);
+    let base = match address_of(in buffer.as_slice(), 0) {
+        Result::Ok(base) => base,
+        Result::Err(_) => return fail(in "guard address", PAGE, 0),
+    };
     let page = PAGE *% 2 -% (base % PAGE);
-    if ReplayLibc::mprotect(base +% page, PAGE, PROT_NONE) != 0 {
+    if mprotect(base +% page, PAGE, PROT_NONE) != 0 {
         return fail(in "guard page", PAGE, 0);
     }
     for n in 0..KERNEL_LENGTHS {
@@ -597,7 +602,7 @@ fn kernels(isa: u32, inout state: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC],
         ok = check_tally(isa, width, in buffer[(page -% n)..page], n) && ok;
         ok = check_kernel(isa, inout buffer[(page -% n)..page], n) && ok;
     }
-    if ReplayLibc::mprotect(base +% page, PAGE, PROT_READ_WRITE) != 0 {
+    if mprotect(base +% page, PAGE, PROT_READ_WRITE) != 0 {
         return fail(in "guard removal", PAGE, 0);
     }
     ok

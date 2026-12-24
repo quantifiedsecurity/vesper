@@ -25,21 +25,20 @@ use @vesper/tool-kit::{
 use self::analyze::analyze_header;
 use self::model::{St, all_refusals, default_limits, error_kind_name, fns_row, intern, new_st};
 use self::rust::{analyze_rust_dir, analyze_rust_source};
-use self::synth::{SpecOptions, report, sys_spec, vesper_declarations};
+use self::synth::{
+    SpecOptions,
+    report,
+    supported_triple,
+    sys_spec,
+    upper_camel,
+    vesper_declarations,
+};
 use self::text::{BYTE_BACKSLASH, BYTE_DOT, Sp, is_alnum, put, put_u64, sp, sp_len};
 
-const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nLift a preprocessor-free C header (.h), a Rust crate directory (Cargo.toml + src/lib.rs)\nor a single Rust file (.rs) into Vesper declarations and a Bridge .vsys spec.\n\nOptions:\n  --source <path>        Legacy input (required)\n  -o <dir>               Output directory for <stem>.ves, <stem>.vsys and <stem>.migrate.txt\n  --library <Name>       .vsys library name (default: <Stem>Abi)\n  --target <triple>      .vsys target (default: x86_64-unknown-linux-gnu)\n  --link <mode>          static or dynamic (default: static)\n  --link-name <name>     Linked library name (default: the stem)\n  --artifact <file>      Library artifact whose BLAKE3 the .vsys pins (required for .vsys)\n  --pkg-config <req>     pkg-config requirement recorded in the .vsys\n\nWithout --artifact no .vsys is written: a spec must pin the real artifact digest.\n";
+const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nLift a preprocessor-free C header (.h), a Rust crate directory (Cargo.toml + src/lib.rs)\nor a single Rust file (.rs) into Vesper declarations and a `.vsys` module.\n\nOptions:\n  --source <path>        Legacy input (required)\n  -o <dir>               Output directory for <stem>.ves, <stem>.vsys and <stem>.migrate.txt\n  --library <Name>       Capability of the .vsys module (default: <Stem>Abi)\n  --target <triple>      Target the source is lifted for (default: x86_64-unknown-linux-gnu)\n  --link <mode>          static or dynamic (default: static)\n  --link-name <name>     Linked library name (default: the stem)\n  --artifact <file>      Library artifact whose BLAKE3 the .vsys records in a comment\n  --pkg-config <req>     pkg-config requirement of the library\n";
 
 const INVALID_UTF8: Str = "stream did not contain valid UTF-8";
 const DEFAULT_TRIPLE: Str = "x86_64-unknown-linux-gnu";
-const TRIPLE_LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
-const TRIPLE_LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
-const TRIPLE_DARWIN_AARCH64: Str = "aarch64-apple-darwin";
-const TRIPLE_WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
-const ABI_SYSV64: Str = "sysv64";
-const ABI_AAPCS64: Str = "aapcs64";
-const ABI_DARWIN64: Str = "darwin64";
-const ABI_WIN64: Str = "win64";
 const DIGEST_BYTES: u64 = 32;
 const BYTE_SLASH: u8 = 47;
 const BYTE_LF: u8 = 10;
@@ -63,27 +62,6 @@ struct Options {
     has_artifact: bool,
     pkg_config: ChunkSeq[u8],
     has_pkg: bool,
-}
-
-// `camel`: the alphanumeric words of `stem`, each with an upper-case first
-// letter.
-fn camel(in stem: Slice[u8]) -> ChunkSeq[u8] {
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut word_start = true;
-    for i in 0..stem.len() {
-        let c = byte_at(in stem, i);
-        if !is_alnum(c) {
-            word_start = true;
-            continue;
-        }
-        if word_start && c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z {
-            o.push(wrapping_u8((widen_u64(c) -% widen_u64(ASCII_CASE_GAP))));
-        } else {
-            o.push(c);
-        }
-        word_start = false;
-    }
-    o
 }
 
 fn line(in text: Slice[u8]) eff [Ffi[StdFs]] {
@@ -189,26 +167,6 @@ fn mkdir_attempt(in path: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
     }
 }
 
-fn triple_abi(in triple: Slice[u8], inout abi: ChunkSeq[u8]) -> bool {
-    if same(in triple, in TRIPLE_LINUX_X86_64.as_bytes()) {
-        abi.extend(in ABI_SYSV64.as_bytes());
-        return true;
-    }
-    if same(in triple, in TRIPLE_LINUX_AARCH64.as_bytes()) {
-        abi.extend(in ABI_AAPCS64.as_bytes());
-        return true;
-    }
-    if same(in triple, in TRIPLE_DARWIN_AARCH64.as_bytes()) {
-        abi.extend(in ABI_DARWIN64.as_bytes());
-        return true;
-    }
-    if same(in triple, in TRIPLE_WINDOWS_X86_64.as_bytes()) {
-        abi.extend(in ABI_WIN64.as_bytes());
-        return true;
-    }
-    false
-}
-
 // "<source>: <Kind> error[ at line N]: <message>".
 fn analysis_error(in st: St, in source: Slice[u8], inout error: ChunkSeq[u8]) {
     error.extend(in source);
@@ -307,8 +265,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
         put(inout error, in "migrate requires -o <dir>; see vesper migrate --help");
         return false;
     }
-    let mut abi: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !triple_abi(in o.triple.as_slice(), inout abi) {
+    if !supported_triple(in o.triple.as_slice()) {
         put(inout error, in "unsupported .vsys target '");
         error.extend(in o.triple.as_slice());
         put(
@@ -319,7 +276,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
     }
     let mut st = new_st(in "".as_bytes(), false);
     let attempted = handle Fail[u8] in {
-        migrate_source(in o, in abi.as_slice(), inout st, inout error)
+        migrate_source(in o, inout st, inout error)
     } with {
         return ok => Option::Some(ok),
         raise(_, _) => Option::None,
@@ -333,7 +290,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
     }
 }
 
-fn migrate_source(in o: Options, in abi: Slice[u8], inout st: St, inout error: ChunkSeq[u8]) -> bool
+fn migrate_source(in o: Options, inout st: St, inout error: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs], Fail[u8]] {
     let source = o.source.as_slice();
     let mut stem: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -388,7 +345,6 @@ fn migrate_source(in o: Options, in abi: Slice[u8], inout st: St, inout error: C
         in stem.as_slice(),
         in header.as_slice(),
         has_header,
-        in abi,
     )
 }
 
@@ -399,7 +355,6 @@ fn write_migration(
     in stem: Slice[u8],
     in header: Slice[u8],
     has_header: bool,
-    in abi: Slice[u8],
 ) -> bool eff [Ffi[StdFs], Fail[u8]] {
     let source = o.source.as_slice();
     let made = match mkdir_attempt(in o.outb.as_slice()) {
@@ -458,33 +413,31 @@ fn write_migration(
     put(inout w2, in "wrote ");
     w2.extend(in report_path.as_slice());
     line(in w2.as_slice());
-    if !o.has_artifact {
-        line(
-            in "no .vsys written: pass --artifact <library file> so the spec pins its BLAKE3 digest"
-                .as_bytes()
-        );
-        return true;
-    }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let got = read_file(in o.artifact.as_slice(), inout bytes, inout error);
-    if !got {
-        return false;
+    if o.has_artifact {
+        let got = read_file(in o.artifact.as_slice(), inout bytes, inout error);
+        if !got {
+            return false;
+        }
+        let mut hasher = blake3_new();
+        hasher.update(in bytes.as_slice());
+        bytes.clear();
+        hasher.finalize_xof(DIGEST_BYTES, inout bytes);
     }
-    let mut hasher = blake3_new();
-    hasher.update(in bytes.as_slice());
-    bytes.clear();
-    hasher.finalize_xof(DIGEST_BYTES, inout bytes);
+    let mut vsys_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    vsys_name.extend(in stem);
+    vsys_name.extend(in ".vsys".as_bytes());
     let mut library: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if o.has_library {
         library.extend(in o.library.as_slice());
     } else {
-        library.extend(in camel(in stem).as_slice());
+        library.extend(in upper_camel(in stem).as_slice());
         library.extend(in "Abi".as_bytes());
     }
     let options = SpecOptions {
         library: intern(inout st, in library.as_slice()),
         triple: intern(inout st, in o.triple.as_slice()),
-        abi: intern(inout st, in abi),
+        file: intern(inout st, in vsys_name.as_slice()),
         is_static: o.is_static,
         link_name: if o.has_link_name {
             intern(inout st, in o.link_name.as_slice())
@@ -495,13 +448,11 @@ fn write_migration(
         header: intern(inout st, in header),
         has_pkg: o.has_pkg,
         pkg_config: intern(inout st, in o.pkg_config.as_slice()),
+        has_digest: o.has_artifact,
     };
     let spec = sys_spec(inout st, in options, in bytes.as_slice());
     let spec_text = spec.text;
     let omitted = spec.omitted;
-    let mut vsys_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    vsys_name.extend(in stem);
-    vsys_name.extend(in ".vsys".as_bytes());
     let vsys_path = join(in o.outb.as_slice(), in vsys_name.as_slice());
     if !write_file(in vsys_path.as_slice(), in spec_text.as_slice(), inout error) {
         return false;

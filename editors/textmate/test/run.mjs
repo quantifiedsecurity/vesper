@@ -12,7 +12,7 @@
 //   cd editors/textmate/test && npm ci && npm test
 //
 // `npm test -- path.ves ...` checks only the given files and prints each
-// mismatch.
+// mismatch. The run ends with vsys.mjs, which checks the `.vsys` grammar.
 
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
@@ -264,7 +264,7 @@ assert(!generatorScopes[bareYieldIdent].includes(generatorScope), "= yield;");
 
 const args = process.argv.slice(2);
 const files = args.length
-  ? args
+  ? args.filter((file) => !file.endsWith(".vsys"))
   : execFileSync("git", ["ls-files", "*.ves"], { cwd: root, encoding: "utf8" })
       .split("\n")
       .filter(Boolean);
@@ -308,4 +308,6 @@ for (const rel of files) {
 console.log(
   `${files.length} files, ${checked} tokens, ${bad} mismatches in ${badFiles.length} files (${Date.now() - t0} ms)`,
 );
-process.exit(bad ? 1 : 0);
+if (bad) process.exitCode = 1;
+
+await import("./vsys.mjs");

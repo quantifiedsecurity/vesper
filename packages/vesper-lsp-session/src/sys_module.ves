@@ -1,0 +1,174 @@
+// The `publishDiagnostics` params of a `sys module` document: the `.vsys`
+// reader's refusal, or no diagnostics. The Vesper checker does not read it.
+use @vesper/lsp-publish::{checked_params, publish_params};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_dump::refusal_message;
+use @vesper/vsys::module_error::{ModuleError, refusal_code};
+use @vesper/vsys::module_parse::reads_as_sys_module;
+use @vesper/vsys::module_source::mount_of;
+use @vesper/vsys::module_target::{SysTarget, target_of};
+use self::lens::put_word;
+use self::publish::{TAG_PARSE, diagnostics_input, source_digest_hex};
+
+// The code of a refusal the manuscript does not number: the one the compiler
+// reports for a package file it cannot read.
+const UNNUMBERED_CODE: Str = "E0115";
+// The bits that mark a byte that continues a UTF-8 character, and their value.
+const UTF8_CONTINUATION_MASK: u8 = 0xc0;
+const UTF8_CONTINUATION: u8 = 0x80;
+
+fn inside_character(in source: Slice[u8], at: u64) -> bool {
+    match source.try_get(at) {
+        Option::Some(byte) => (byte & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION,
+        Option::None => false,
+    }
+}
+
+fn put_text(inout fields: ChunkSeq[u8], in text: Slice[u8]) {
+    put_word(inout fields, text.len());
+    fields.extend(in text);
+}
+
+// The one diagnostic of `error`, as `diagnostics_input` reads it: the count,
+// then the code, message, span, related labels and help. The reader's spans
+// are bytes, so one inside a character widens to the whole character.
+fn refusal_fields(in source: Slice[u8], error: ModuleError) -> ChunkSeq[u8] {
+    let code = refusal_code(error.refusal);
+    let mut start = error.span.start;
+    while start > 0 && inside_character(in source, start) {
+        start = start -% 1;
+    }
+    let mut end = error.span.end;
+    while inside_character(in source, end) {
+        end = end +% 1;
+    }
+    let mut fields = ChunkSeq::new[u8]();
+    put_word(inout fields, 1);
+    put_text(inout fields, in (if code == "" { UNNUMBERED_CODE } else { code }).as_bytes());
+    put_text(inout fields, in refusal_message(in source, error).as_slice());
+    put_word(inout fields, start);
+    put_word(inout fields, end);
+    put_word(inout fields, 0);
+    put_word(inout fields, 0);
+    fields
+}
+
+// What the compiler makes of a module: it mounts it, or refuses it with the
+// diagnostic whose fields these are.
+enum SysReading {
+    SysAccepted,
+    SysUnmountable(ChunkSeq[u8]),
+}
+
+fn read_module(in source: Slice[u8], target: SysTarget) -> SysReading {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in source, target);
+        // A loader names the module after its manifest entry; the name only
+        // spells the generated source, which the editor drops.
+        let _mounted = mount_of(in ir, in ir.arena[ir.name.start..ir.name.end], target);
+        SysReading::SysAccepted
+    } with {
+        return v => v,
+        raise(error, _) => SysReading::SysUnmountable(refusal_fields(in source, error)),
+    }
+}
+
+// The params for the `sys module` document `uri` (at `version`, with `text`),
+// read for the target `triple`, written to `params`; false for a triple the
+// reader does not know. `flags` are the client's `Publication` capabilities.
+pub fn publish_sys_module(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    in triple: Str,
+    inout params: ChunkSeq[u8],
+) -> bool {
+    let Option::Some(target) = target_of(in triple) else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    let hex = source_digest_hex(in bytes);
+    match read_module(in bytes, target) {
+        SysReading::SysAccepted => {
+            checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
+            true
+        },
+        SysReading::SysUnmountable(fields) => {
+            let input = diagnostics_input(
+                in uri.as_bytes(),
+                in bytes,
+                flags,
+                TAG_PARSE,
+                1,
+                in fields.as_slice(),
+            );
+            publish_params(
+                inout params,
+                in input.as_slice(),
+                in text,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes(),
+            )
+        },
+    }
+}
+
+test {
+    fn holds(in params: Slice[u8], in part: Str) -> bool {
+        let want = part.as_bytes();
+        if params.len() < want.len() {
+            return false;
+        }
+        for at in 0..((params.len() -% want.len()) +% 1) {
+            if params[at..(at +% want.len())].eq(in want) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn params_of(in text: Str) -> ChunkSeq[u8] {
+        let mut params = ChunkSeq::new[u8]();
+        let _answered = publish_sys_module(
+            in "file:///a.vsys",
+            1,
+            in text,
+            0,
+            in "x86_64-unknown-linux-gnu",
+            inout params,
+        );
+        params
+    }
+
+    fn publishes(in text: Str, in part: Str) -> bool {
+        let params = params_of(in text);
+        holds(in params.as_slice(), in part)
+    }
+
+    fn test_module_the_reader_accepts_is_checked() -> bool {
+        publishes(in "sys module a;\nconst X: u32 = 1;\n", in "\"diagnostics\":[]")
+    }
+
+    fn test_reader_refusal_is_published() -> bool {
+        let text = "sys module a;\nconst X: u32 = ;\n";
+        publishes(in text, in "\"message\":\"expected an expression\"")
+            && publishes(in text, in "\"code\":\"E0115\"")
+    }
+
+    fn test_numbered_refusal_keeps_its_code() -> bool {
+        publishes(in "sys module a;\nconst X: u8 = 256;\n", in "\"code\":\"E0842\"")
+    }
+
+    fn test_span_inside_a_character_covers_it() -> bool {
+        publishes(in "sys module a;\né\n", in "a byte that starts no token")
+    }
+
+    fn test_only_a_sys_library_is_left_to_the_checker() -> bool {
+        let uri = "file:///a.vsys".as_bytes();
+        reads_as_sys_module(in uri, in "sys modu".as_bytes())
+            && !reads_as_sys_module(in uri, in "sys library A {}".as_bytes())
+            && !reads_as_sys_module(in "file:///a.ves".as_bytes(), in "sys module a;".as_bytes())
+    }
+}

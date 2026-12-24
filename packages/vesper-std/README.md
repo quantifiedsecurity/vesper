@@ -215,9 +215,7 @@ the call. Import `Stream` alongside the source to call `.next()` or use
   on a `SeqSnap` halve it into up to eight parts of at most 1024 elements or an
   eighth of the length, and run the halves with `Pulse::scope`, on threads in a
   native build. The function they take only reads what it captures, and the one
-  given to `par_reduce` is associative with `identity` as its unit. When a
-  closure literal alone decides `par_map`'s element type, a native build needs
-  it written, as in `let doubled: SeqSnap[u64] = snap.par_map(..)`.
+  given to `par_reduce` is associative with `identity` as its unit.
 - **Inside `inout` methods** code uses `try_get`/`try_set`, because an
   abortable effect may not cross a live `inout` loan (E0402).
 - **Strings.** `fmt` writes ASCII into `ChunkSeq[u8]`; module `fmt::text`

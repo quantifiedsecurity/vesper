@@ -46,7 +46,7 @@ use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
 use self::columns::{Dictionaries, assemble, begin, dictionaries, finish};
 use self::plan::{Payload, TRACE_BYTES, otap_schema};
 use self::schema::{Column, Layout, Type, dictionary, empty, schema, skim_metadata};
-use self::table::{ColumnTable, Field, NULL_ENTRY, Slot, length};
+use self::table::{ColumnTable, Field, NULL_ENTRY, Slot, empty_slot, filled_slot};
 
 const PREFIX: u64 = 8;
 const ALIGNMENT: u64 = 8;
@@ -1464,16 +1464,16 @@ fn remember(inout book: Book, in s: Stream, col: Column, retained: u64, budget: 
     for row in 0..s.rows {
         let cell = scalar_range(in s, col, 0, 0, row);
         let start = book.bytes.len();
-        let len = match cell {
+        let slot = match cell {
             Option::Some(found) => {
                 used = used +% found.len;
                 check(used <= budget);
                 copy_cell(inout book.bytes, in s.values.as_slice(), found);
-                length(found.len)
+                filled_slot(start, found.len)
             },
-            Option::None => Option::None,
+            Option::None => empty_slot(start),
         };
-        book.entries.push(Slot { start, len });
+        book.entries.push(slot);
     }
     used
 }
@@ -1599,7 +1599,7 @@ fn cell(in reader: Reader, index: u64, row: u64, cursor: u64, inout dest: ChunkS
                     Option::Some(e) => e,
                     Option::None => Fail::raise(Error::InvalidIpc),
                 };
-                let len = match entry.len {
+                let len = match entry.value_len {
                     Option::Some(found) => found,
                     Option::None => return CELL_NULL,
                 };
@@ -1727,16 +1727,16 @@ pub fn reader_table(in reader: Reader, inout table: ColumnTable) -> bool {
 fn append_slot(inout table.{bytes, slots}: ColumnTable, in bytes: Slice[u8]) {
     let start = table.bytes.len();
     table.bytes.extend(in bytes);
-    table.slots.push(Slot { start, len: length(bytes.len()) });
+    table.slots.push(filled_slot(start, bytes.len()));
 }
 
 fn null_slot(inout table.{slots}: ColumnTable) {
-    table.slots.push(Slot { start: 0, len: Option::None });
+    table.slots.push(empty_slot(0));
 }
 
 fn slot_is_null(in table: ColumnTable, at: u64) -> bool {
     match table.slots.try_get(at) {
-        Option::Some(slot) => slot.len.is_none(),
+        Option::Some(slot) => slot.value_len.is_none(),
         Option::None => true,
     }
 }
@@ -1852,7 +1852,7 @@ fn extract_column(
         if orphaned || !valid(in reader.stream.values.as_slice(), mask, row) {
             null_slot(inout table);
         } else if structure {
-            table.slots.push(Slot { start: 0, len: length(0) });
+            table.slots.push(filled_slot(0, 0));
         } else if col.dictionary {
             let key = read(
                 in reader.stream.values.as_slice(),
@@ -1863,19 +1863,19 @@ fn extract_column(
                 Option::Some(e) => e,
                 Option::None => Fail::raise(Error::InvalidIpc),
             };
-            match entry.len {
+            match entry.value_len {
                 Option::Some(len) => {
-                    table.slots.push(Slot { start: base +% entry.start, len: length(len) });
+                    table.slots.push(filled_slot(base +% entry.start, len));
                 },
                 Option::None => {
-                    table.slots.push(Slot { start: NULL_ENTRY, len: Option::None });
+                    table.slots.push(empty_slot(NULL_ENTRY));
                 },
             }
         } else if col.tag == Type::List {
             let at = data.start +% row *% WORD;
             let lo = read(in reader.stream.values.as_slice(), at, WORD);
             let hi = read(in reader.stream.values.as_slice(), at +% WORD, WORD);
-            table.slots.push(Slot { start: lo, len: length(hi -% lo) });
+            table.slots.push(filled_slot(lo, hi -% lo));
         } else if col.tag == Type::Boolean {
             let start = table.bytes.len();
             table.bytes.push(
@@ -1885,7 +1885,7 @@ fn extract_column(
                     0
                 }
             );
-            table.slots.push(Slot { start, len: length(1) });
+            table.slots.push(filled_slot(start, 1));
         } else if col.width != 0 {
             let start = data.start +% row *% col.width;
             let end = start +% col.width;

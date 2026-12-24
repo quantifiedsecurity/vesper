@@ -1617,9 +1617,89 @@ fn interface_render(
     end_object(inout j);
     key(inout j, "external_types");
     begin_object(inout j);
+    if public_only {
+        external_types(inout j, in b, in x, in publics);
+    }
     end_object(inout j);
     end_object(inout j);
     j.r#out
+}
+
+fn put_decimal(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_RADIX {
+        put_decimal(inout r#out, n / DECIMAL_RADIX);
+    }
+    r#out.push(wrapping_u8(DIGIT_ZERO +% n % DECIMAL_RADIX));
+}
+
+// Whether `part` is in `text`.
+fn occurs(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at +% part.len() <= text.len() {
+        if cmp_bytes(in text, at, part.len(), in part, 0, part.len()) == 0 {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// The types the exports written to `j` name and the package does not export (a
+// dependency's, say), each with the arity and mode a release is held to.
+fn external_types(inout j: J, in b: Slice[u8], in x: X, in publics: Slice[u8]) {
+    let package = b[x.pkg_start..(x.pkg_start +% x.pkg_len)];
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut adts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for a in 0..x.adt_start.len() {
+        let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_id(
+            inout id,
+            in b,
+            in x,
+            "type",
+            word(in x.adt_start.as_slice(), a),
+            word(in x.adt_len.as_slice(), a),
+        );
+        // A builtin type is known to every reader.
+        if !occurs(in id.as_slice(), in package)
+            || dependency_declares(
+                in publics,
+                in "".as_bytes(),
+                in package,
+                in id.as_slice(),
+                0,
+                id.len(),
+            )
+        {
+            continue;
+        }
+        let mut quoted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str(inout quoted, in id.as_slice(), 0, id.len());
+        if occurs(in j.r#out.as_slice(), in quoted.as_slice()) {
+            starts.push(pool.len());
+            lens.push(id.len());
+            adts.push(a);
+            pool.extend(in id.as_slice());
+        }
+    }
+    let order = map_order(in pool.as_slice(), in starts, in lens);
+    for k in 0..order.len() {
+        let e = word(in order.as_slice(), k);
+        let a = word(in adts.as_slice(), e);
+        key_bytes(
+            inout j,
+            in pool.as_slice(),
+            word(in starts.as_slice(), e),
+            word(in lens.as_slice(), e),
+        );
+        begin_object(inout j);
+        key(inout j, "arity");
+        put_decimal(inout j.r#out, word(in x.adt_generics.as_slice(), a));
+        member(inout j, "mode", mode_name(word(in x.adt_mode.as_slice(), a)));
+        end_object(inout j);
+    }
 }
 
 fn export_keys(

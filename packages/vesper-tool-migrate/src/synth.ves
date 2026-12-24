@@ -11,18 +11,14 @@ use @vesper/migrate::{
     migrate_render_report_header,
     migrate_render_report_layout,
     migrate_render_report_refusal,
-    migrate_render_sys_value,
-    migrate_render_vsys_enum,
-    migrate_render_vsys_fn,
-    migrate_render_vsys_link_block,
-    migrate_render_vsys_param,
-    migrate_render_vsys_preamble,
-    migrate_render_vsys_wire_struct,
-    migrate_render_wire_field,
 };
-use @vesper/tool-kit::{byte_at, same};
+use @vesper/tool-kit::{byte_at, push_hex, same};
 use @vesper/vsys::{error_message, parse_library};
 use @vesper/vsys::lexer::{VsysError, default_limits};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_error::{ModuleError, refusal_text};
+use @vesper/vsys::module_source::mount_of;
+use @vesper/vsys::module_target::{SysTarget, target_of};
 use self::model::{
     ACCESS_IN,
     ACCESS_INOUT,
@@ -77,43 +73,50 @@ use self::model::{
     sysps_row,
     variants_row,
 };
-use self::text::{BYTE_BACKSLASH, Sp, put, put_signed128, put_u64, rem_nz, sp, sp_len, zeroed};
+use self::text::{
+    BYTE_UNDERSCORE,
+    Sp,
+    is_alnum,
+    put,
+    put_signed128,
+    put_u64,
+    rem_nz,
+    sp,
+    sp_len,
+    zeroed,
+};
 
 pub const SCHEMA: Str = "vesper.migrate/1";
 
+const TRIPLE_LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
+const TRIPLE_LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
+const TRIPLE_DARWIN_AARCH64: Str = "aarch64-apple-darwin";
+const TRIPLE_WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
+const ABI_SYSV64: Str = "sysv64";
+const ABI_AAPCS64: Str = "aapcs64";
+const ABI_DARWIN64: Str = "darwin64";
+const ABI_WIN64: Str = "win64";
+// The marks a mounted library holds where the build's target and ABI go.
+const TARGET_MARK: Str = "@TARGET@";
+const ABI_MARK: Str = "@ABI@";
 const MAX_LAYOUT_DEPTH: u64 = 128;
 const LAYOUT_FIELD_BUDGET: u64 = 65536;
 const BITS_PER_BYTE: u64 = 8;
 const RENDER_SLACK: u64 = 64;
 // Fixed text a renderer adds around the variable parts of its line or block.
-const PREAMBLE_SLACK: u64 = 256;
-const LINK_BLOCK_SLACK: u64 = 128;
-const VSYS_FN_SLACK: u64 = 32;
-const VSYS_ENUM_SLACK: u64 = 24;
-const VSYS_STRUCT_SLACK: u64 = 28;
 const DECL_ENUM_SLACK: u64 = 16;
 const DECL_FN_SLACK: u64 = 24;
 const REPORT_HEAD_SLACK: u64 = 16;
 const REPORT_FN_SLACK: u64 = 24;
 const REPORT_REFUSAL_SLACK: u64 = 16;
-const WIRE_INTEGER: u8 = 0;
-const WIRE_BYTES: u8 = 1;
-const WIRE_STRUCT: u8 = 3;
-const WIRE_NATIVE: u8 = 0;
-const VAL_UNIT: u8 = 0;
-const VAL_BOOL: u8 = 1;
-const VAL_NAMED: u8 = 2;
-const VAL_ADDRESS: u8 = 3;
-const VAL_NULLABLE_ADDRESS: u8 = 4;
-const PARAM_VALUE: u8 = 0;
-const PARAM_SLICE: u8 = 1;
-const PARAM_NULLABLE_SLICE: u8 = 2;
-const PARAM_POINTER: u8 = 3;
-const PARAM_NULLABLE_POINTER: u8 = 4;
-const LINK_STATIC: u8 = 1;
-const LINK_HEADER: u8 = 2;
-const LINK_PKG_CONFIG: u8 = 4;
 const SEPARATOR_BYTES: u64 = 2;
+// Upper- and lower-case ASCII letters.
+const ASCII_CASE_GAP: u8 = 32;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_Z: u8 = 122;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
 
 // Append the first `n` bytes of `buf`.
 fn take(inout o: ChunkSeq[u8], in buf: Slice[u8], n: u64) {
@@ -333,7 +336,8 @@ pub fn wire_sizes(inout st: St) -> ChunkSeq[Size] {
 }
 
 // `check_pointer_pointees`: refuse the `.vsys` signature of any function
-// whose struct pointee or struct slice element has no checked wire layout.
+// that passes a slice of structs, or a pointer to a struct with no checked
+// wire layout.
 pub fn check_pointer_pointees(inout st: St) {
     for i in 0..st.fns.len() {
         let f = fns_row(in st, i);
@@ -342,11 +346,15 @@ pub fn check_pointer_pointees(inout st: St) {
         }
         for k in 0..f.sn {
             let p = sysps_row(in st, (f.s0 +% k));
-            if p.kind == SP_VALUE || !p.pointee_struct {
+            if p.kind == SP_VALUE {
                 continue;
             }
+            if !p.pointee_struct {
+                continue;
+            }
+            let sliced = p.kind == SP_SLICE;
             let at = find_struct(in st, p.pointee_name);
-            if at < st.structs.len() && structs_row(in st, at).wire_ok {
+            if !sliced && at < st.structs.len() && structs_row(in st, at).wire_ok {
                 continue;
             }
             let mut item: Sp = item_of(inout st, in "fn", f.name);
@@ -359,9 +367,13 @@ pub fn check_pointer_pointees(inout st: St) {
             let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put(inout o, in "parameter `");
             put_sp(inout o, in st, p.name);
-            put(inout o, in "` points to struct `");
-            put_sp(inout o, in st, p.pointee_name);
-            put(inout o, in "` (one element or a slice), which has no checked wire layout");
+            if sliced {
+                put(inout o, in "` is a slice of structs, which `.vsys` cannot declare");
+            } else {
+                put(inout o, in "` points to struct `");
+                put_sp(inout o, in st, p.pointee_name);
+                put(inout o, in "`, which has no checked wire layout");
+            }
             let mut row = f;
             row.sys_ok = false;
             row.refusal = refusal(inout st, item, R_POINTER_PARAMETER, in o.as_slice());
@@ -381,36 +393,77 @@ fn origin_text(inout st: St) -> Sp {
     intern(inout st, in buf[0..n])
 }
 
-fn sys_value_text(inout st: St, v: SysVal) -> Sp {
-    let mut kind: u8 = VAL_UNIT;
-    let mut payload: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if v.kind == SV_BOOL {
-        kind = VAL_BOOL;
-    } else if v.kind == SV_SCALAR {
-        kind = VAL_NAMED;
-        put(inout payload, in scalar_name(v.scalar));
-    } else if v.kind == SV_ENUM {
-        kind = VAL_NAMED;
-        put_sp(inout payload, in st, v.name);
-    } else if v.kind == SV_ADDRESS {
-        kind = if v.nullable {
-            VAL_NULLABLE_ADDRESS
+// A C name as a `.vsys` type name, which starts with an upper-case letter:
+// the alphanumeric words of `name`, each with an upper-case first letter.
+pub fn upper_camel(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut word_start = true;
+    for i in 0..name.len() {
+        let c = byte_at(in name, i);
+        if !is_alnum(c) {
+            word_start = true;
+            continue;
+        }
+        if word_start && c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z {
+            o.push(wrapping_u8((widen_u64(c) -% widen_u64(ASCII_CASE_GAP))));
         } else {
-            VAL_ADDRESS
-        };
-        put(inout payload, in scalar_name(v.scalar));
+            o.push(c);
+        }
+        word_start = false;
     }
-    let mut buf = zeroed((payload.len() +% RENDER_SLACK));
-    let n = migrate_render_sys_value(kind, in payload.as_slice(), inout buf.as_slice_mut());
-    intern(inout st, in buf[0..n])
+    o
 }
 
-// The element or pointee type name of a `.vsys` pointer parameter.
-fn pointee_text(inout st.{arena}: St, p: SysParam) -> Sp {
-    if p.pointee_struct {
-        return p.pointee_name;
+// The module name of the library `name`: its letters in lower case, and `_`
+// for any other byte that is not a digit.
+pub fn module_of(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..name.len() {
+        let c = byte_at(in name, i);
+        if c >= BYTE_UPPER_A && c <= BYTE_UPPER_Z {
+            o.push(wrapping_u8((widen_u64(c) +% widen_u64(ASCII_CASE_GAP))));
+        } else if is_alnum(c) {
+            o.push(c);
+        } else {
+            o.push(BYTE_UNDERSCORE);
+        }
     }
-    intern_str(inout st, in scalar_name(p.pointee_scalar))
+    o
+}
+
+fn put_type_name(inout o: ChunkSeq[u8], in st: St, name: Sp) {
+    let spelled = upper_camel(in st.arena[name.a..name.b]);
+    o.extend(in spelled.as_slice());
+}
+
+// The `.vsys` type of the value `v`. A pointer C returns is its address.
+fn put_value_type(inout o: ChunkSeq[u8], in st: St, v: SysVal) {
+    if v.kind == SV_BOOL {
+        put(inout o, in "bool");
+    } else if v.kind == SV_SCALAR {
+        put(inout o, in scalar_name(v.scalar));
+    } else if v.kind == SV_ENUM {
+        put_type_name(inout o, in st, v.name);
+    } else {
+        put(inout o, in "usize");
+    }
+}
+
+// ` -> R` of a `.vsys` function, or nothing for `void`. A `bool` or `enum`
+// C returns may hold no value of the type, so the module checks it.
+fn put_result(inout o: ChunkSeq[u8], in st: St, v: SysVal) {
+    if v.kind == SV_UNIT {
+        return;
+    }
+    put(inout o, in " -> ");
+    let checked = v.kind == SV_BOOL || v.kind == SV_ENUM;
+    if checked {
+        put(inout o, in "Validated[");
+    }
+    put_value_type(inout o, in st, v);
+    if checked {
+        put(inout o, in "]");
+    }
 }
 
 fn access_keyword(a: u8) -> Str {
@@ -423,42 +476,68 @@ fn access_keyword(a: u8) -> Str {
     }
 }
 
-fn render_vsys_param(inout st: St, p: SysParam) -> Sp {
-    let name = text_of(in st, p.name);
-    let mut kind: u8 = PARAM_VALUE;
-    let mut acc: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut ty: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if p.kind == SP_VALUE {
-        let t = sys_value_text(inout st, p.value);
-        put_sp(inout ty, in st, t);
+// What C does with the pointee of a parameter passed with access `a`.
+fn pointer_keyword(a: u8) -> Str {
+    if a == ACCESS_IN {
+        "*const "
+    } else if a == ACCESS_INOUT {
+        "*mut "
     } else {
-        let t = pointee_text(inout st, p);
-        put_sp(inout ty, in st, t);
-        put(inout acc, in access_keyword(p.access));
-        if p.kind == SP_SLICE {
-            kind = if p.nullable {
-                PARAM_NULLABLE_SLICE
-            } else {
-                PARAM_SLICE
-            };
-        } else {
-            kind = if p.nullable {
-                PARAM_NULLABLE_POINTER
-            } else {
-                PARAM_POINTER
-            };
-        }
+        "*out "
     }
-    let cap = ((acc.len() +% name.len()) +% (ty.len() +% RENDER_SLACK));
-    let mut buf = zeroed(cap);
-    let n = migrate_render_vsys_param(
-        kind,
-        in acc.as_slice(),
-        in name.as_slice(),
-        in ty.as_slice(),
-        inout buf.as_slice_mut(),
-    );
-    intern(inout st, in buf[0..n])
+}
+
+fn put_pointee(inout o: ChunkSeq[u8], in st: St, p: SysParam) {
+    if p.pointee_struct {
+        put_type_name(inout o, in st, p.pointee_name);
+    } else {
+        put(inout o, in scalar_name(p.pointee_scalar));
+    }
+}
+
+// Parameter `p` of a `.vsys` function; a slice is its pointer and its length.
+// Whether `p` may be `NULL` in the source and `.vsys` cannot say so: an
+// optional buffer or an optional struct pointer.
+fn required_here(p: SysParam) -> bool {
+    p.kind != SP_VALUE && p.nullable && (p.kind == SP_SLICE || p.pointee_struct)
+}
+
+fn put_sys_param(inout o: ChunkSeq[u8], in st: St, p: SysParam) {
+    if p.kind == SP_VALUE {
+        put_sp(inout o, in st, p.name);
+        put(inout o, in ": ");
+        put_value_type(inout o, in st, p.value);
+        return;
+    }
+    if p.kind == SP_SLICE {
+        put(inout o, in "@len_elems(");
+        put_sp(inout o, in st, p.length_name);
+        put(inout o, in ") ");
+    }
+    put(inout o, in access_keyword(p.access));
+    put(inout o, in " ");
+    put_sp(inout o, in st, p.name);
+    put(inout o, in ": ");
+    let optional = p.nullable && !required_here(p);
+    if optional {
+        put(inout o, in "Option[");
+    }
+    put(inout o, in pointer_keyword(p.access));
+    if p.kind == SP_SLICE {
+        put(inout o, in "[");
+        put_pointee(inout o, in st, p);
+        put(inout o, in "]");
+    } else {
+        put_pointee(inout o, in st, p);
+    }
+    if optional {
+        put(inout o, in "]");
+    }
+    if p.kind == SP_SLICE {
+        put(inout o, in ", ");
+        put_sp(inout o, in st, p.length_name);
+        put(inout o, in ": usize");
+    }
 }
 
 fn render_variants(
@@ -503,17 +582,18 @@ fn insert_name(in st: St, inout set: ChunkSeq[Sp], n: Sp) -> bool {
     true
 }
 
-// Options of a synthesized `.vsys` library.
+// Options of a synthesized `.vsys` module.
 pub copy struct SpecOptions {
     pub library: Sp,
     pub triple: Sp,
-    pub abi: Sp,
+    pub file: Sp,
     pub is_static: bool,
     pub link_name: Sp,
     pub has_header: bool,
     pub header: Sp,
     pub has_pkg: bool,
     pub pkg_config: Sp,
+    pub has_digest: bool,
 }
 
 pub struct Spec {
@@ -521,180 +601,157 @@ pub struct Spec {
     pub omitted: u64,
 }
 
-fn wire_field_text(inout st: St, f: LField) -> Sp {
-    let mut kind: u8 = WIRE_INTEGER;
-    let mut num: u64 = 0;
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+// The `c struct` field type of `f`.
+fn put_field_type(inout o: ChunkSeq[u8], in st: St, f: LField) {
     if f.wk == WK_BYTES {
-        kind = WIRE_BYTES;
-        num = f.n;
+        put(inout o, in "[u8; ");
+        put_u64(inout o, f.n);
+        put(inout o, in "]");
     } else if f.wk == WK_STRUCT {
-        kind = WIRE_STRUCT;
-        put_sp(inout name, in st, f.sname);
+        put_type_name(inout o, in st, f.sname);
     } else {
-        num = f.bits;
+        put(inout o, in if f.signed { "i" } else { "u" });
+        put_u64(inout o, f.bits);
     }
-    let mut buf = zeroed((name.len() +% RENDER_SLACK));
-    let n = migrate_render_wire_field(
-        kind,
-        f.signed,
-        WIRE_NATIVE,
-        num,
-        in name.as_slice(),
-        inout buf.as_slice_mut(),
-    );
-    intern(inout st, in buf[0..n])
 }
 
-const KIND_SYNTAX: Str = "Syntax";
-const KIND_LIMIT: Str = "Limit";
-const KIND_TYPE: Str = "Type";
-const KIND_DUPLICATE: Str = "Duplicate";
-const KIND_UNSUPPORTED: Str = "Unsupported";
-const KIND_TARGET: Str = "Target";
-const KIND_LINK: Str = "Link";
 // The numbers `@vesper/vsys` gives the error kinds (`lexer.ves`).
-const VSYS_KIND_SYNTAX: u8 = 1;
-const VSYS_KIND_LIMIT: u8 = 2;
-const VSYS_KIND_TYPE: u8 = 3;
-const VSYS_KIND_DUPLICATE: u8 = 4;
-const VSYS_KIND_UNSUPPORTED: u8 = 5;
-const VSYS_KIND_TARGET: u8 = 6;
-const BYTE_QUOTE: u8 = 34;
-
-// The name of an error kind, as the tool's messages print it.
-fn kind_name(kind: u8) -> Str {
-    if kind == VSYS_KIND_SYNTAX {
-        return KIND_SYNTAX;
-    }
-    if kind == VSYS_KIND_LIMIT {
-        return KIND_LIMIT;
-    }
-    if kind == VSYS_KIND_TYPE {
-        return KIND_TYPE;
-    }
-    if kind == VSYS_KIND_DUPLICATE {
-        return KIND_DUPLICATE;
-    }
-    if kind == VSYS_KIND_UNSUPPORTED {
-        return KIND_UNSUPPORTED;
-    }
-    if kind == VSYS_KIND_TARGET {
-        return KIND_TARGET;
-    }
-    KIND_LINK
-}
-
-// `Error { kind: K, span: S..E, message: "M" }`: the kind, span and message of the
-// Bridge parser's refusal.
-fn put_rejection(inout o: ChunkSeq[u8], in text: Slice[u8], err: VsysError) {
-    let limits = default_limits();
-    let message = error_message(in text, limits, err);
-    put(inout o, in "Error { kind: ");
-    put(inout o, in kind_name(err.kind));
-    put(inout o, in ", span: ");
-    put_u64(inout o, err.start);
-    put(inout o, in "..");
-    put_u64(inout o, err.end);
-    put(inout o, in ", message: \"");
-    let bytes = message.as_slice();
-    for i in 0..bytes.len() {
-        let c = byte_at(in bytes, i);
-        if c == BYTE_QUOTE || c == BYTE_BACKSLASH {
-            o.push(BYTE_BACKSLASH);
-        }
-        o.push(c);
-    }
-    put(inout o, in "\" }");
-}
 
 fn raise_synthesis(inout st.{arena, err_kind, err_line, err_message}: St, message_start: u64)
     eff [Fail[u8]] {
     let _ignored: u8 = self::model::fail_since(inout st, E_SYNTHESIS, 0, message_start);
 }
 
-// A rejection of the `.vsys` text by the Bridge parser: `found`, and the error it raised.
-pub copy struct Rejection {
-    pub found: bool,
-    pub kind: u8,
-    pub start: u64,
-    pub end: u64,
-    pub code: u32,
-    pub a0: u64,
-    pub a1: u64,
-    pub b0: u64,
-    pub b1: u64,
-    pub c0: u64,
-    pub c1: u64,
-}
-
-fn no_rejection() -> Rejection {
-    Rejection {
-        found: false,
-        kind: 0,
-        start: 0,
-        end: 0,
-        code: 0,
-        a0: 0,
-        a1: 0,
-        b0: 0,
-        b1: 0,
-        c0: 0,
-        c1: 0,
+// Write to `library` the library the module `text` mounts for `target`, or
+// return why `@vesper/vsys` refuses the module.
+fn mounted_library(
+    in text: Slice[u8],
+    target: SysTarget,
+    inout library: ChunkSeq[u8],
+) -> ChunkSeq[u8] {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in text, target);
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        name.extend(in ir.arena[ir.name.start..ir.name.end]);
+        let mount = mount_of(in ir, in name.as_slice(), target);
+        library.extend(in mount.library.as_slice());
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(error, _) => {
+            let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout why, in refusal_text(error.refusal));
+            why
+        },
     }
 }
 
-// What the Bridge parser refuses the text with, if it does.
-fn bridge_check(in text: Slice[u8]) -> Rejection {
+// Why the compiler cannot read the mounted `library`, or nothing: the limits
+// on a library's declarations are its reader's.
+fn library_refusal(in library: Slice[u8]) -> ChunkSeq[u8] {
     handle Fail[VsysError] in {
         let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         let mut statically = false;
-        let _ = parse_library(in text, inout names, inout statically);
-        no_rejection()
+        let _ = parse_library(in library, inout names, inout statically);
+        ChunkSeq::new[u8]()
     } with {
         return v => v,
-        raise(e, _) => Rejection {
-            found: true,
-            kind: e.kind,
-            start: e.start,
-            end: e.end,
-            code: e.code,
-            a0: e.a0,
-            a1: e.a1,
-            b0: e.b0,
-            b1: e.b1,
-            c0: e.c0,
-            c1: e.c1,
-        }
+        raise(error, _) => error_message(in library, default_limits(), error),
     }
 }
 
-// The Bridge parser must accept what was synthesized, and its refusal is reported
-// when it does not.
-fn validate(inout st.{arena, err_kind, err_line, err_message}: St, in text: Slice[u8])
-    eff [Fail[u8]] {
-    let r = bridge_check(in text);
-    if r.found {
-        let err = VsysError {
-            kind: r.kind,
-            start: r.start,
-            end: r.end,
-            code: r.code,
-            a0: r.a0,
-            a1: r.a1,
-            b0: r.b0,
-            b1: r.b1,
-            c0: r.c0,
-            c1: r.c1,
-        };
+// `text` with each `mark` replaced by `value`, as mounting a module does.
+fn fill_mark(in text: Slice[u8], in mark: Slice[u8], in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut filled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let end = at +% mark.len();
+        if end <= text.len() && same(in text[at..end], in mark) {
+            filled.extend(in value);
+            at = end;
+        } else {
+            filled.push(byte_at(in text, at));
+            at = at +% 1;
+        }
+    }
+    filled
+}
+
+// The ABI of a triple sources are lifted for.
+fn abi_of(in triple: Slice[u8]) -> Str {
+    if same(in triple, in TRIPLE_LINUX_AARCH64.as_bytes()) {
+        return ABI_AAPCS64;
+    }
+    if same(in triple, in TRIPLE_DARWIN_AARCH64.as_bytes()) {
+        return ABI_DARWIN64;
+    }
+    if same(in triple, in TRIPLE_WINDOWS_X86_64.as_bytes()) {
+        return ABI_WIN64;
+    }
+    ABI_SYSV64
+}
+
+// The reader's target for `triple`, when sources are lifted for it.
+fn target_named(in triple: Slice[u8]) -> Option[SysTarget] {
+    if same(in triple, in TRIPLE_LINUX_X86_64.as_bytes()) {
+        return target_of(TRIPLE_LINUX_X86_64);
+    }
+    if same(in triple, in TRIPLE_LINUX_AARCH64.as_bytes()) {
+        return target_of(TRIPLE_LINUX_AARCH64);
+    }
+    if same(in triple, in TRIPLE_DARWIN_AARCH64.as_bytes()) {
+        return target_of(TRIPLE_DARWIN_AARCH64);
+    }
+    if same(in triple, in TRIPLE_WINDOWS_X86_64.as_bytes()) {
+        return target_of(TRIPLE_WINDOWS_X86_64);
+    }
+    Option::None
+}
+
+// Whether sources can be lifted for `triple`.
+pub fn supported_triple(in triple: Slice[u8]) -> bool {
+    match target_named(in triple) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// The module `text` must read and mount a library the compiler reads; the
+// first refusal is reported when it does not.
+fn check_module(
+    inout st.{arena, err_kind, err_line, err_message}: St,
+    in text: Slice[u8],
+    triple: Sp,
+) eff [Fail[u8]] {
+    let mut spelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    spelled.extend(in st.arena[triple.a..triple.b]);
+    let Option::Some(target) = target_named(in spelled.as_slice()) else {
+        return;
+    };
+    let mut library: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut why = mounted_library(in text, target, inout library);
+    if why.is_empty() {
+        let targeted = fill_mark(
+            in library.as_slice(),
+            in TARGET_MARK.as_bytes(),
+            in spelled.as_slice(),
+        );
+        let filled = fill_mark(
+            in targeted.as_slice(),
+            in ABI_MARK.as_bytes(),
+            in abi_of(in spelled.as_slice()).as_bytes(),
+        );
+        why = library_refusal(in filled.as_slice());
+    }
+    if !why.is_empty() {
         let message_start = st.arena.len();
         put(inout st.arena, in "synthesized .vsys was rejected by @vesper/vsys: ");
-        put_rejection(inout st.arena, in text, err);
+        st.arena.extend(in why.as_slice());
         raise_synthesis(inout st, message_start);
     }
 }
 
-// `sys_spec`: the `.vsys` text; the Bridge parser then re-validates it.
+// `sys_spec`: the `.vsys` module, which `@vesper/vsys` then reads.
 pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spec eff [Fail[u8]] {
     let mut any = false;
     for i in 0..st.fns.len() {
@@ -707,54 +764,62 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             inout st,
             E_SYNTHESIS,
             0,
-            in "no function has a C-ABI signature, and a .vsys library must declare at least one",
+            in "no function has a C-ABI signature, and a .vsys module must declare at least one",
         );
     }
     let origin_sp = origin_text(inout st);
     let origin = text_of(in st, origin_sp);
     let library = text_of(in st, opts.library);
-    let triple = text_of(in st, opts.triple);
-    let abi = text_of(in st, opts.abi);
-    let mut pbuf = zeroed(
-        (((PREAMBLE_SLACK +% SCHEMA.as_bytes().len()) +% origin.len())
-            +% ((library.len() +% triple.len()) +% abi.len()))
-    );
-    let pn = migrate_render_vsys_preamble(
-        in SCHEMA.as_bytes(),
-        in origin.as_slice(),
-        in library.as_slice(),
-        in triple.as_slice(),
-        in abi.as_slice(),
-        inout pbuf.as_slice_mut(),
-    );
+    let module = module_of(in library.as_slice());
     let link_name = text_of(in st, opts.link_name);
-    let header = text_of(in st, opts.header);
-    let pkg = text_of(in st, opts.pkg_config);
-    let mut flags: u8 = 0;
-    if opts.is_static {
-        flags = LINK_STATIC;
-    }
-    if opts.has_header {
-        flags = wrapping_u8(flags | LINK_HEADER);
-    }
-    if opts.has_pkg {
-        flags = wrapping_u8(flags | LINK_PKG_CONFIG);
-    }
-    let mut lbuf = zeroed(
-        ((LINK_BLOCK_SLACK +% link_name.len())
-            +% ((digest.len() +% digest.len()) +% (header.len() +% pkg.len())))
-    );
-    let ln = migrate_render_vsys_link_block(
-        flags,
-        in link_name.as_slice(),
-        in digest,
-        in header.as_slice(),
-        in pkg.as_slice(),
-        inout lbuf.as_slice_mut(),
-    );
     let mut outb: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    take(inout outb, in pbuf.as_slice(), pn);
-    take(inout outb, in lbuf.as_slice(), ln);
+    put(inout outb, in "// ");
+    put(inout outb, in SCHEMA);
+    put(inout outb, in ": synthesized by vesper migrate from ");
+    outb.extend(in origin.as_slice());
+    put(
+        inout outb,
+        in ".\n// Review every `assumed:` line; finite shadow tests do not prove equivalence.\n",
+    );
+    put(inout outb, in "// Lifted for ");
+    put_sp(inout outb, in st, opts.triple);
+    put(inout outb, in ". Mount it in Loom.toml:\n//   [vsys.");
+    outb.extend(in module.as_slice());
+    put(inout outb, in "]\n//   path = \"");
+    put_sp(inout outb, in st, opts.file);
+    put(inout outb, in "\"\n");
+    if opts.has_header {
+        put(inout outb, in "// Header: ");
+        put_sp(inout outb, in st, opts.header);
+        put(inout outb, in "\n");
+    }
+    if opts.has_pkg && opts.is_static {
+        put(inout outb, in "// pkg-config: ");
+        put_sp(inout outb, in st, opts.pkg_config);
+        put(inout outb, in "\n");
+    }
+    if opts.has_digest {
+        put(inout outb, in "// The library's digest is blake3:");
+        for i in 0..digest.len() {
+            push_hex(inout outb, widen_u64(byte_at(in digest, i)), HEX_DIGITS_PER_BYTE);
+        }
+        put(inout outb, in ".\n");
+    }
+    put(inout outb, in "sys module ");
+    outb.extend(in module.as_slice());
+    put(inout outb, in " capability ");
+    outb.extend(in library.as_slice());
+    put(inout outb, in ";\n\nlink ");
+    put(inout outb, in if opts.is_static { "static" } else { "dynamic" });
+    put(inout outb, in " \"");
+    outb.extend(in link_name.as_slice());
+    put(inout outb, in "\"");
+    if opts.has_pkg && !opts.is_static {
+        put(inout outb, in " (pkg_config = \"");
+        put_sp(inout outb, in st, opts.pkg_config);
+        put(inout outb, in "\")");
+    }
+    put(inout outb, in ";\n\n");
     let mut used_enums: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     let mut used_structs: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     let mut omitted: u64 = 0;
@@ -766,13 +831,32 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             continue;
         }
         for a in 0..f.an {
-            put(inout fns, in "    // assumed: ");
+            put(inout fns, in "// assumed: ");
             put_sp(inout fns, in st, st.assumptions.try_get((f.a0 +% a)).unwrap_or(sp(0, 0)));
             put(inout fns, in "\n");
         }
-        let mut pbuf2: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut pstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
-        let mut plens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        if f.res.kind == SV_ADDRESS {
+            put(inout fns, in "// assumed: the pointer it returns is used as its address");
+            put(
+                inout fns,
+                in if f.res.nullable {
+                    ", 0 for NULL\n"
+                } else {
+                    "\n"
+                },
+            );
+        }
+        for k in 0..f.sn {
+            let p = sysps_row(in st, (f.s0 +% k));
+            if required_here(p) {
+                put(inout fns, in "// note: `");
+                put_sp(inout fns, in st, p.name);
+                put(inout fns, in "` is required: `.vsys` has no optional form for it\n");
+            }
+        }
+        put(inout fns, in "fn ");
+        put_sp(inout fns, in st, f.name);
+        put(inout fns, in "(");
         for k in 0..f.sn {
             let p = sysps_row(in st, (f.s0 +% k));
             if p.kind == SP_VALUE {
@@ -782,31 +866,17 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             } else if p.pointee_struct {
                 insert_name(in st, inout used_structs, p.pointee_name);
             }
-            let text = render_vsys_param(inout st, p);
-            pstarts.push(pbuf2.len());
-            plens.push(sp_len(text));
-            put_sp(inout pbuf2, in st, text);
+            if k != 0 {
+                put(inout fns, in ", ");
+            }
+            put_sys_param(inout fns, in st, p);
         }
         if f.res.kind == SV_ENUM {
             insert_name(in st, inout used_enums, f.res.name);
         }
-        let res_sp = sys_value_text(inout st, f.res);
-        let res = text_of(in st, res_sp);
-        let fname = text_of(in st, f.name);
-        let cap = ((VSYS_FN_SLACK +% fname.len())
-            +% ((pbuf2.len() +% (f.sn *% SEPARATOR_BYTES)) +% res.len()));
-        let mut line = zeroed(cap);
-        let n = migrate_render_vsys_fn(
-            in fname.as_slice(),
-            in pbuf2.as_slice(),
-            in pstarts.as_slice(),
-            in plens.as_slice(),
-            in res.as_slice(),
-            inout line.as_slice_mut(),
-        );
-        return_vector[u64](inout st.words_work, sink pstarts);
-        return_vector[u64](inout st.words_work, sink plens);
-        take(inout fns, in line.as_slice(), n);
+        put(inout fns, in ")");
+        put_result(inout fns, in st, f.res);
+        put(inout fns, in ";\n");
     }
     for i in 0..st.enums.len() {
         let e = enums_row(in st, i);
@@ -817,23 +887,23 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
         let mut vstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
         let mut vlens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
         render_variants(in st, e, inout vbuf, inout vstarts, inout vlens);
-        let ename = text_of(in st, e.name);
-        let cname = scalar_name(e.carrier);
-        let cap = ((VSYS_ENUM_SLACK +% ename.len())
-            +% ((cname.as_bytes().len() +% vbuf.len()) +% (e.vc *% SEPARATOR_BYTES)));
-        let mut line = zeroed(cap);
-        let n = migrate_render_vsys_enum(
-            in ename.as_slice(),
-            in cname.as_bytes(),
-            in vbuf.as_slice(),
-            in vstarts.as_slice(),
-            in vlens.as_slice(),
-            inout line.as_slice_mut(),
-        );
+        put(inout outb, in "enum ");
+        put_type_name(inout outb, in st, e.name);
+        put(inout outb, in ": ");
+        put(inout outb, in scalar_name(e.carrier));
+        put(inout outb, in " { ");
+        for v in 0..vstarts.len() {
+            let start = vstarts.try_get(v).unwrap_or(0);
+            let end = start +% vlens.try_get(v).unwrap_or(0);
+            if v != 0 {
+                put(inout outb, in ", ");
+            }
+            outb.extend(in vbuf.as_slice()[start..end]);
+        }
+        put(inout outb, in " }\n");
         return_vector[u8](inout st.bytes_work, sink vbuf);
         return_vector[u64](inout st.words_work, sink vstarts);
         return_vector[u64](inout st.words_work, sink vlens);
-        take(inout outb, in line.as_slice(), n);
     }
     // Wire struct pointees and, transitively, the structs they contain.
     let mut pending: ChunkSeq[Sp] = take_vector[Sp](inout st.spans_work);
@@ -876,36 +946,22 @@ pub fn sys_spec(inout st: St, in opts: SpecOptions, in digest: Slice[u8]) -> Spe
             return fail(inout st, E_SYNTHESIS, 0, in o.as_slice());
         }
         let s = structs_row(in st, at);
-        let mut fbuf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut fstarts: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
-        let mut flens: ChunkSeq[u64] = take_vector[u64](inout st.words_work);
+        put(inout outb, in "c struct ");
+        put_type_name(inout outb, in st, n);
+        put(inout outb, in " { ");
         for k in 0..s.fc {
             let f = sfields_row(in st, (s.f0 +% k));
-            let start = fbuf.len();
-            put_sp(inout fbuf, in st, f.name);
-            put(inout fbuf, in ": ");
-            let w = wire_field_text(inout st, f);
-            put_sp(inout fbuf, in st, w);
-            fstarts.push(start);
-            flens.push((fbuf.len() -% start));
+            if k != 0 {
+                put(inout outb, in ", ");
+            }
+            put_sp(inout outb, in st, f.name);
+            put(inout outb, in ": ");
+            put_field_type(inout outb, in st, f);
         }
-        let sname = text_of(in st, n);
-        let cap = ((VSYS_STRUCT_SLACK +% sname.len()) +% (fbuf.len() +% (s.fc *% SEPARATOR_BYTES)));
-        let mut line = zeroed(cap);
-        let w = migrate_render_vsys_wire_struct(
-            in sname.as_slice(),
-            in fbuf.as_slice(),
-            in fstarts.as_slice(),
-            in flens.as_slice(),
-            inout line.as_slice_mut(),
-        );
-        return_vector[u64](inout st.words_work, sink fstarts);
-        return_vector[u64](inout st.words_work, sink flens);
-        take(inout outb, in line.as_slice(), w);
+        put(inout outb, in " }\n");
     }
     outb.extend(in fns.as_slice());
-    put(inout outb, in "}\n");
-    validate(inout st, in outb.as_slice());
+    check_module(inout st, in outb.as_slice(), opts.triple);
     Spec { text: outb, omitted }
 }
 

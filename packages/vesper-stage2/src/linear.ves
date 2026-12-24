@@ -271,6 +271,8 @@ pub enum LinearCode: _ {
     UndrainedFinish = 25,
     // E0302: a temporary linear value that is only borrowed.
     BorrowedTemporary = 26,
+    // E0305: a move of an element a `for` loop only lends.
+    BorrowedElement = 27,
 }
 
 copy struct Lb {
@@ -286,6 +288,8 @@ copy struct Lb {
     ty: u32,
     // Whether a pattern over this binding binds owned values.
     owned: bool,
+    // An element of the sequence a `for` loop reads, or part of one.
+    lent: bool,
     state: u64,
     // The bound on a sequence binding's elements (`@vesper/check-data::drain`).
     fill: u64,
@@ -542,6 +546,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
             region: false,
             ty: NONE32,
             owned: false,
+            lent: false,
             state: Own::Unknown,
             fill: FILL_UNKNOWN,
             s0: 0,
@@ -809,6 +814,7 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         region,
         ty,
         owned,
+        lent: false,
         state: Own::Live,
         fill: FILL_UNKNOWN,
         s0,
@@ -839,6 +845,21 @@ fn bind_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64, owned: bool) {
     } else if p.kind == Pat::Constructor {
         for i in 0..p.n {
             bind_pattern(inout c, inout lc, in a, a.px(add(p.b, inc(i *% PAIR_WORDS))), owned);
+        }
+    }
+}
+
+// The bindings from env[first..] are read in place from a sequence that
+// keeps them and drops them itself, so moving one would free it twice.
+fn lend_bindings(in c: Ctx, inout lc: Lc, first: u64) {
+    for i in first..lc.env.len() {
+        let mut b = binding(in lc, i);
+        if b.ty != NONE32
+            && mode_of(in c.types, in c.names, in c.world, b.ty, in lc.bounds) != TyMode::Copy
+        {
+            b.tracked = true;
+            b.lent = true;
+            let _ = lc.env.try_set(i, b);
         }
     }
 }
@@ -964,7 +985,12 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     if moving && b.tracked && !b.owned {
         b.s0 = e.s0;
         b.s1 = e.s1;
-        report(inout lc, LinearCode::BorrowedBox, b);
+        let code = if b.lent {
+            LinearCode::BorrowedElement
+        } else {
+            LinearCode::BorrowedBox
+        };
+        report(inout lc, code, b);
         return;
     }
     if moving && b.strict_linear && !b.owned {
@@ -1846,6 +1872,48 @@ fn owned_value(in lc: Lc, in a: Ast, id: u64) -> bool {
     i == NONE64 || binding(in lc, i).owned
 }
 
+// The lent loop element that `id` names a part of, through fields and
+// indexes, or NONE64.
+fn lent_binding(in lc: Lc, in a: Ast, id: u64) -> u64 {
+    let mut cur = id;
+    loop {
+        let e = a.ex(cur);
+        if e.kind == X_NAME {
+            let i = find(in lc, n32(e.a));
+            return if i != NONE64 && binding(in lc, i).lent {
+                i
+            } else {
+                NONE64
+            };
+        }
+        if e.kind != X_FIELD && e.kind != X_INDEX {
+            return NONE64;
+        }
+        cur = e.a;
+    }
+}
+
+// A part of a lent loop element taken by value: the sequence drops the
+// whole element, so a part that owns memory would be freed twice.
+fn check_lent_part(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    let i = lent_binding(in lc, in a, id);
+    let e = a.ex(id);
+    // An interval is a view, which owns nothing.
+    if i == NONE64 || (e.kind == X_INDEX && a.ex(e.b).kind == X_RANGE) {
+        return;
+    }
+    let ty = c.world.expr_type(e.s0, e.s1);
+    if ty == NONE32
+        || mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Copy
+    {
+        return;
+    }
+    let mut b = binding(in lc, i);
+    b.s0 = e.s0;
+    b.s1 = e.s1;
+    report(inout lc, LinearCode::BorrowedElement, b);
+}
+
 // Every binding a subtree names stops being checked (a construct the walk
 // does not follow).
 fn forget(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
@@ -2436,6 +2504,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             return;
         }
         walk_place_base(inout c, inout lc, in a, e.a);
+        if moving {
+            check_lent_part(in c, inout lc, in a, id);
+        }
         if moving
             && root != NONE32
             && (strict_linear_resource(in c, inout lc, ty)
@@ -2451,6 +2522,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             && strict_linear_item(in c, inout lc, c.world.expr_type(e.s0, e.s1))
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
+        }
+        if k == X_INDEX && moving {
+            check_lent_part(in c, inout lc, in a, id);
         }
         check_borrowed_temporary(in c, inout lc, in a, e.a);
         if k == X_INDEX {
@@ -2622,6 +2696,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);
+        let lent_value = lent_binding(in lc, in a, e.a) != NONE64;
         let value = a.ex(e.a);
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
@@ -2700,6 +2775,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 body
             };
             bind_pattern(inout c, inout lc, in a, pat, owned);
+            if lent_value {
+                lend_bindings(in c, inout lc, n);
+            }
             if popped != NONE32 && is_none_pattern(in c.names, in a, pat) {
                 set_fill(inout lc, popped, FILL_EMPTY);
             }
@@ -2721,7 +2799,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         lc.exclusive_match = outer_match;
         lc.dead = all_dead && e.n > 0;
     } else if k == X_LOOP {
-        walk_loop(inout c, inout lc, in a, NONE64, e.a, false, false, false);
+        walk_loop(inout c, inout lc, in a, NONE64, e.a, false, false, false, false);
     } else if k == X_FOR {
         let iter = a.ex(e.b);
         let site = stream_site(in lc, id);
@@ -2788,6 +2866,15 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             let name = c.names.intern(in ITERATED_REMAINDER.as_bytes());
             bind(in c, inout lc, name, iter_ty, true, iter.s0, iter.s1);
         }
+        // Over a sequence, slice or array the loop keeps the elements
+        // (manuscript, "Loops and early exits"): in a place, or in the
+        // hidden binding a temporary is evaluated into.
+        let owns_item = site.is_some() || remainder;
+        let lends_item = !owns_item
+            && iter_ty != NONE32
+            && (is_seq_type(in c, iter_ty)
+                || is_slice_type(in c, iter_ty)
+                || c.types.kind(iter_ty) == TyKind::Tuple);
         walk_loop(
             inout c,
             inout lc,
@@ -2795,8 +2882,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             e.a,
             e.c,
             true,
-            site.is_some() || remainder,
+            owns_item,
             must_exhaust || remainder,
+            lends_item,
         );
         lc.env.truncate(remainder_mark);
         lc.loans.truncate(loan_mark);
@@ -5546,6 +5634,7 @@ fn walk_loop(
     may_skip: bool,
     owns_item: bool,
     must_exhaust: bool,
+    lends_item: bool,
 ) {
     if lc.dead {
         return;
@@ -5565,6 +5654,9 @@ fn walk_loop(
     }
     if pattern != NONE64 {
         bind_pattern(inout c, inout lc, in a, pattern, owns_item);
+        if lends_item {
+            lend_bindings(in c, inout lc, outer);
+        }
     }
     walk(inout c, inout lc, in a, body, false);
     leave_loop(inout lc, false, a.ex(body));
@@ -6019,6 +6111,7 @@ fn check_linear_handler(
             region: false,
             ty: NONE32,
             owned: true,
+            lent: false,
             state: Own::Live,
             fill: FILL_UNKNOWN,
             s0: param.s0,
@@ -6682,6 +6775,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::BorrowedBox {
         r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::BorrowedElement {
+        r#out.extend(in "E0305: cannot move borrowed loop element '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::MovedPlace {

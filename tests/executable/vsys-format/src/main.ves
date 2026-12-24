@@ -1,0 +1,172 @@
+// Each case of the golden is a header `=== <name>`, a source, a `---` line and
+// the recorded answer: the canonical text, `refused <status> at <offset>`, or
+// `library` for a `sys library` source. A recorded canonical text must also be
+// its own layout. The exit status is the number of cases that differ; each of
+// those is printed.
+use @vesper-std/process::{stdout_handle, write_all};
+use @vesper/vsys::module_format::{SysFileKind, SysFormatStatus, format_sys_module, sys_file_kind};
+
+const NEWLINE: u8 = 10;
+const ZERO_DIGIT: u64 = 48;
+const DECIMAL: u64 = 10;
+const HEADER: Str = "=== ";
+const SEPARATOR: Str = "---";
+// The golden records at least this many cases.
+const LEAST_CASES: u64 = 12;
+// The exit statuses that are not a count of differing cases.
+const TOO_FEW_CASES: u64 = 250;
+const MOST_DIFFERENCES: u64 = 249;
+
+fn golden() -> Str {
+    include_str("data/vsys-format.golden")
+}
+
+// The end of the line starting at `start`.
+fn line_end(in text: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < text.len() && text.try_get(at).unwrap_or(NEWLINE) != NEWLINE {
+        at = at +% 1;
+    }
+    at
+}
+
+fn begins(in text: Slice[u8], start: u64, end: u64, in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if end -% start < bytes.len() {
+        return false;
+    }
+    text[start..(start +% bytes.len())].eq(in bytes)
+}
+
+struct Case {
+    name_start: u64,
+    name_end: u64,
+    source_start: u64,
+    source_end: u64,
+    expected_start: u64,
+    expected_end: u64,
+}
+
+// The case whose header line starts at `start`.
+fn case_at(in text: Slice[u8], start: u64) -> Case {
+    let name_end = line_end(in text, start);
+    let source_start = name_end +% 1;
+    let mut at = source_start;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        if end -% at == SEPARATOR.len() && begins(in text, at, end, in SEPARATOR) {
+            break;
+        }
+        at = end +% 1;
+    }
+    let source_end = at;
+    let expected_start = line_end(in text, at) +% 1;
+    let mut next = expected_start;
+    while next < text.len() {
+        let end = line_end(in text, next);
+        if begins(in text, next, end, in HEADER) {
+            break;
+        }
+        next = end +% 1;
+    }
+    Case {
+        name_start: start +% HEADER.len(),
+        name_end,
+        source_start,
+        source_end,
+        expected_start,
+        expected_end: next,
+    }
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout r#out, value / DECIMAL);
+    }
+    r#out.push(wrapping_u8(ZERO_DIGIT +% (value % DECIMAL)));
+}
+
+fn refusal(in status: Str, offset: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in "refused ".as_bytes());
+    r#out.extend(in status.as_bytes());
+    r#out.extend(in " at ".as_bytes());
+    push_decimal(inout r#out, offset);
+    r#out.push(NEWLINE);
+    r#out
+}
+
+fn answer(in source: Slice[u8]) -> ChunkSeq[u8] {
+    if sys_file_kind(in source) == SysFileKind::YkiLibrary {
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        r#out.extend(in "library\n".as_bytes());
+        return r#out;
+    }
+    let formatted = format_sys_module(in source);
+    match formatted.status {
+        SysFormatStatus::YfFormatted => formatted.output,
+        SysFormatStatus::YfSyntax => refusal(in "syntax", formatted.offset),
+        SysFormatStatus::YfConservation => refusal(in "conservation", formatted.offset),
+        SysFormatStatus::YfNotIdempotent => refusal(in "idempotence", formatted.offset),
+    }
+}
+
+fn show(in text: Slice[u8]) eff [Ffi[StdProcess]] {
+    match write_all(stdout_handle(), in text) {
+        Result::Ok(_) => (),
+        Result::Err(_) => (),
+    }
+}
+
+fn report(in text: Slice[u8], in c: Case, in got: Slice[u8]) eff [Ffi[StdProcess]] {
+    show(in "case ".as_bytes());
+    show(in text[c.name_start..c.name_end]);
+    show(in "\n".as_bytes());
+    show(in got);
+    show(in "end of case\n".as_bytes());
+}
+
+// Whether the case's answer is the recorded one, and a recorded canonical text
+// stays as it is.
+fn check(in text: Slice[u8], in c: Case) -> bool eff [Ffi[StdProcess]] {
+    let got = answer(in text[c.source_start..c.source_end]);
+    let expected = text[c.expected_start..c.expected_end];
+    if !got.as_slice().eq(in expected) {
+        report(in text, in c, in got.as_slice());
+        return false;
+    }
+    if !begins(in expected, 0, expected.len(), in "refused ")
+        && !begins(in expected, 0, expected.len(), in "library")
+    {
+        let again = answer(in expected);
+        if !again.as_slice().eq(in expected) {
+            report(in text, in c, in again.as_slice());
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdProcess]] {
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    let mut cases: u64 = 0;
+    let mut differences: u64 = 0;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        if begins(in text, at, end, in HEADER) {
+            let c = case_at(in text, at);
+            cases = cases +% 1;
+            if !check(in text, in c) && differences < MOST_DIFFERENCES {
+                differences = differences +% 1;
+            }
+            at = c.expected_end;
+        } else {
+            at = end +% 1;
+        }
+    }
+    if cases < LEAST_CASES {
+        return TOO_FEW_CASES;
+    }
+    differences
+}

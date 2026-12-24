@@ -19,6 +19,7 @@
 // fails, is declined, or reaches a library's operation.
 
 use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/ffi::c_str;
 use @vesper/run::{
     ForeignCall,
     M,
@@ -48,6 +49,58 @@ use @vesper/run::{
     run_foreign,
     take_foreign_call,
 };
+use self::sys::os::{
+    DARWIN,
+    RTLD_DEFAULT,
+    RTLD_GLOBAL,
+    RTLD_NOW,
+    Words0,
+    Words1,
+    Words10,
+    Words2,
+    Words3,
+    Words4,
+    Words5,
+    Words6,
+    Words7,
+    Words8,
+    Words9,
+    address_of,
+    dlerror,
+    dlopen,
+    dlsym_words0,
+    dlsym_words1,
+    dlsym_words10,
+    dlsym_words2,
+    dlsym_words3,
+    dlsym_words4,
+    dlsym_words5,
+    dlsym_words6,
+    dlsym_words7,
+    dlsym_words8,
+    dlsym_words9,
+    dup,
+    dup2,
+    errno_address,
+    fflush,
+    free,
+    libc_close,
+    malloc,
+    read_bytes,
+    string_length,
+    words0_at,
+    words10_at,
+    words1_at,
+    words2_at,
+    words3_at,
+    words4_at,
+    words5_at,
+    words6_at,
+    words7_at,
+    words8_at,
+    words9_at,
+    write_bytes,
+};
 
 // The link names of the libraries a native process already links.
 const PROCESS_LIBRARIES: Str = "c m pthread dl";
@@ -67,6 +120,9 @@ pub struct Strings {
     starts: ChunkSeq[u64],
     ends: ChunkSeq[u64],
 }
+
+// The size of C's `errno`, an `int`.
+const ERRNO_BYTES: u64 = 4;
 
 fn strings_new() -> Strings {
     Strings { data: ChunkSeq::new[u8](), starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() }
@@ -138,8 +194,27 @@ fn word(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
-// Calls the C function at `symbol` of `handle` (or, for a callback type's call, at
-// `address`) with `words`, which are `n` arguments: the raw result and the OS error.
+// What a call returned and the `errno` it left, which is read into `errno`.
+fn answered(result: u64, inout errno: ChunkSeq[u8]) -> (u64, u32) eff [Ffi[RunHost]] {
+    let address = errno_address();
+    read_bytes(address, inout errno[0..ERRNO_BYTES]);
+    (result, errno.as_slice().try_read_u32_le(0).unwrap_or(0))
+}
+
+// The address of `name` in `handle`, 0 when there is none or `name` holds a NUL.
+fn symbol_address(handle: u64, in name: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
+    match c_str(in name) {
+        Option::Some(name) => match address_of(handle, in name) {
+            Result::Ok(address) => address,
+            Result::Err(_) => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// Calls the C function at `symbol` of `handle` (or, for a function pointer's
+// call, at `address`) with `words`, which are `n` arguments: the raw result
+// and the OS error.
 fn call_words(
     n: u64,
     handle: u64,
@@ -147,230 +222,253 @@ fn call_words(
     in symbol: Slice[u8],
     in words: Slice[u64],
 ) -> Option[(u64, u32)] eff [Ffi[RunHost]] {
-    if n == 0 {
-        let target = if address != 0 {
-            RunHost::words0_at(address)
-        } else {
-            match RunHost::dlsym_words0(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+    match c_str(in symbol) {
+        Option::Some(name) => {
+            // Allocated before the call: an allocation can set `errno`.
+            let mut errno: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            errno.resize(ERRNO_BYTES, 0);
+            if n == 0 {
+                let target = if address != 0 {
+                    words0_at(address)
+                } else {
+                    match dlsym_words0(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(f.call(), inout errno)),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words0(f)),
-            Option::None => Option::None,
-        };
-    }
-    if n == 1 {
-        let target = if address != 0 {
-            RunHost::words1_at(address)
-        } else {
-            match RunHost::dlsym_words1(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 1 {
+                let target = if address != 0 {
+                    words1_at(address)
+                } else {
+                    match dlsym_words1(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) =>
+                        Option::Some(answered(f.call(word(in words, 0)), inout errno)),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words1(f, word(in words, 0))),
-            Option::None => Option::None,
-        };
-    }
-    if n == 2 {
-        let target = if address != 0 {
-            RunHost::words2_at(address)
-        } else {
-            match RunHost::dlsym_words2(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 2 {
+                let target = if address != 0 {
+                    words2_at(address)
+                } else {
+                    match dlsym_words2(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(word(in words, 0), word(in words, 1)),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) =>
-                Option::Some(RunHost::Words2(f, word(in words, 0), word(in words, 1))),
-            Option::None => Option::None,
-        };
-    }
-    if n == 3 {
-        let target = if address != 0 {
-            RunHost::words3_at(address)
-        } else {
-            match RunHost::dlsym_words3(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 3 {
+                let target = if address != 0 {
+                    words3_at(address)
+                } else {
+                    match dlsym_words3(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(word(in words, 0), word(in words, 1), word(in words, 2)),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words3(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 4 {
-        let target = if address != 0 {
-            RunHost::words4_at(address)
-        } else {
-            match RunHost::dlsym_words4(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 4 {
+                let target = if address != 0 {
+                    words4_at(address)
+                } else {
+                    match dlsym_words4(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words4(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 5 {
-        let target = if address != 0 {
-            RunHost::words5_at(address)
-        } else {
-            match RunHost::dlsym_words5(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 5 {
+                let target = if address != 0 {
+                    words5_at(address)
+                } else {
+                    match dlsym_words5(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                            word(in words, 4),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words5(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-                word(in words, 4),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 6 {
-        let target = if address != 0 {
-            RunHost::words6_at(address)
-        } else {
-            match RunHost::dlsym_words6(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 6 {
+                let target = if address != 0 {
+                    words6_at(address)
+                } else {
+                    match dlsym_words6(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                            word(in words, 4),
+                            word(in words, 5),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words6(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-                word(in words, 4),
-                word(in words, 5),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 7 {
-        let target = if address != 0 {
-            RunHost::words7_at(address)
-        } else {
-            match RunHost::dlsym_words7(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 7 {
+                let target = if address != 0 {
+                    words7_at(address)
+                } else {
+                    match dlsym_words7(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                            word(in words, 4),
+                            word(in words, 5),
+                            word(in words, 6),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words7(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-                word(in words, 4),
-                word(in words, 5),
-                word(in words, 6),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 8 {
-        let target = if address != 0 {
-            RunHost::words8_at(address)
-        } else {
-            match RunHost::dlsym_words8(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 8 {
+                let target = if address != 0 {
+                    words8_at(address)
+                } else {
+                    match dlsym_words8(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                            word(in words, 4),
+                            word(in words, 5),
+                            word(in words, 6),
+                            word(in words, 7),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words8(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-                word(in words, 4),
-                word(in words, 5),
-                word(in words, 6),
-                word(in words, 7),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 9 {
-        let target = if address != 0 {
-            RunHost::words9_at(address)
-        } else {
-            match RunHost::dlsym_words9(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 9 {
+                let target = if address != 0 {
+                    words9_at(address)
+                } else {
+                    match dlsym_words9(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                            word(in words, 4),
+                            word(in words, 5),
+                            word(in words, 6),
+                            word(in words, 7),
+                            word(in words, 8),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words9(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-                word(in words, 4),
-                word(in words, 5),
-                word(in words, 6),
-                word(in words, 7),
-                word(in words, 8),
-            )),
-            Option::None => Option::None,
-        };
-    }
-    if n == 10 {
-        let target = if address != 0 {
-            RunHost::words10_at(address)
-        } else {
-            match RunHost::dlsym_words10(handle, in symbol) {
-                Result::Ok(f) => f,
-                Result::Err(_) => Option::None,
+            if n == 10 {
+                let target = if address != 0 {
+                    words10_at(address)
+                } else {
+                    match dlsym_words10(handle, in name) {
+                        Result::Ok(f) => f,
+                        Result::Err(_) => Option::None,
+                    }
+                };
+                return match target {
+                    Option::Some(f) => Option::Some(answered(
+                        f.call(
+                            word(in words, 0),
+                            word(in words, 1),
+                            word(in words, 2),
+                            word(in words, 3),
+                            word(in words, 4),
+                            word(in words, 5),
+                            word(in words, 6),
+                            word(in words, 7),
+                            word(in words, 8),
+                            word(in words, 9),
+                        ),
+                        inout errno,
+                    )),
+                    Option::None => Option::None,
+                };
             }
-        };
-        return match target {
-            Option::Some(f) => Option::Some(RunHost::Words10(
-                f,
-                word(in words, 0),
-                word(in words, 1),
-                word(in words, 2),
-                word(in words, 3),
-                word(in words, 4),
-                word(in words, 5),
-                word(in words, 6),
-                word(in words, 7),
-                word(in words, 8),
-                word(in words, 9),
-            )),
-            Option::None => Option::None,
-        };
+            Option::None
+        },
+        Option::None => Option::None,
     }
-    Option::None
 }
 
 // Whether `name` is one of the space-separated `list`.
@@ -401,7 +499,7 @@ fn library_path(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     }
     path.extend(in LIBRARY_PREFIX.as_bytes());
     path.extend(in name);
-    if RunHost::DARWIN != 0 {
+    if DARWIN != 0 {
         path.extend(in DARWIN_LIBRARY_SUFFIX.as_bytes());
     } else {
         path.extend(in LIBRARY_SUFFIX.as_bytes());
@@ -415,13 +513,13 @@ fn open_library(
     inout host.{handles, names, paths, search}: HostState,
     in name: Slice[u8],
 ) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
-    let linked = if RunHost::DARWIN != 0 {
+    let linked = if DARWIN != 0 {
         listed(in name, in DARWIN_PROCESS_LIBRARIES)
     } else {
         listed(in name, in PROCESS_LIBRARIES)
     };
     if linked {
-        return Result::Ok(RunHost::RTLD_DEFAULT);
+        return Result::Ok(RTLD_DEFAULT);
     }
     for i in 0..host.names.count() {
         if host.names.data[host.names.start(i)..host.names.end(i)].eq(in name) {
@@ -442,33 +540,28 @@ fn open_library(
     for i in 0..candidates.count() {
         let from = candidates.start(i);
         let to = candidates.end(i);
-        let opened = RunHost::dlopen(
-            in candidates.data[from..to],
-            RunHost::RTLD_NOW | RunHost::RTLD_GLOBAL,
-        );
-        match opened {
-            Result::Ok(handle) => {
-                // dlopen returns a ForeignVal[u64]. Preserve the payload's
-                // copy mode when inserting the handle into the cache.
-                let address: u64 = handle;
-                if address != 0 {
-                    host.names.push(in name);
-                    host.handles.push(address);
-                    host.paths.push(in candidates.data[from..to]);
-                    return Result::Ok(address);
-                }
+        let opened = match c_str(in candidates.data[from..to]) {
+            Option::Some(path) => match dlopen(in path, RTLD_NOW | RTLD_GLOBAL) {
+                Result::Ok(handle) => handle,
+                Result::Err(_) => 0,
             },
-            Result::Err(_) => {},
+            Option::None => 0,
+        };
+        if opened != 0 {
+            host.names.push(in name);
+            host.handles.push(opened);
+            host.paths.push(in candidates.data[from..to]);
+            return Result::Ok(opened);
         }
         // dlerror's buffer belongs to the calling thread. Copy it before
         // attempting the next candidate.
-        let address = RunHost::dlerror();
+        let address = dlerror();
         let mut reason = ChunkSeq::new[u8]();
         if address != 0 {
-            let size = RunHost::string_length(address);
+            let size = string_length(address);
             if size != 0 {
                 reason.resize(size, 0);
-                let _ = RunHost::read_bytes(address, inout reason.as_slice_mut());
+                read_bytes(address, inout reason.as_slice_mut());
             }
         }
         if !tried.is_empty() {
@@ -567,10 +660,7 @@ fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi
         let symbols = library_symbols(in machine, lib);
         for i in 0..symbols.len() {
             if let Option::Some(symbol) = symbols.try_get(i) {
-                let address: u64 = match RunHost::dlsym(handle, in symbol.as_slice()) {
-                    Result::Ok(value) => value,
-                    Result::Err(_) => 0,
-                };
+                let address = symbol_address(handle, in symbol.as_slice());
                 if address == 0 {
                     why.extend(in "run: ".as_bytes());
                     why.extend(in name.as_slice());
@@ -592,16 +682,16 @@ fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi
 // Copies `data` into fresh C memory: its address, or 0.
 fn to_c(in data: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
     let size = if data.is_empty() { 1 } else { data.len() };
-    let address = RunHost::malloc(size);
+    let address = malloc(size);
     if address != 0 && !data.is_empty() {
-        let _ = RunHost::write_bytes(address, in data);
+        write_bytes(address, in data);
     }
     address
 }
 
 fn free_buffers(inout addresses: ChunkSeq[u64]) eff [Ffi[RunHost]] {
     for i in 0..addresses.len() {
-        RunHost::free(u64_at(in addresses, i));
+        free(u64_at(in addresses, i));
     }
     addresses.clear();
 }
@@ -660,7 +750,7 @@ fn copy_wide_string(address: u64, inout text: ChunkSeq[u8]) -> bool eff [Ffi[Run
     bytes.resize(UTF16_UNIT_BYTES, 0);
     let mut at = address;
     loop {
-        let _ = RunHost::read_bytes(at, inout bytes.as_slice_mut());
+        read_bytes(at, inout bytes.as_slice_mut());
         if bytes.as_slice().try_read_u16_le(0) == Option::Some(0) {
             return true;
         }
@@ -779,17 +869,17 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
                 let size = end -% start;
                 let mut back: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 back.resize(size, 0);
-                let _ = RunHost::read_bytes(u64_at(in host.buffers, i), inout back.as_slice_mut());
+                read_bytes(u64_at(in host.buffers, i), inout back.as_slice_mut());
                 for k in 0..size {
                     let ok = call.buf_data.try_set(add(start, k), u8_at(in back, k));
                 }
             }
         }
         if result_is_cstr(in machine, call) {
-            let len = RunHost::string_length(call.raw);
+            let len = string_length(call.raw);
             call.text.resize(len, 0);
             if len != 0 {
-                let _ = RunHost::read_bytes(call.raw, inout call.text.as_slice_mut());
+                read_bytes(call.raw, inout call.text.as_slice_mut());
             }
             call.has_text = true;
         } else if result_is_cwstr(in machine, call) {
@@ -880,19 +970,19 @@ impl HostState {
         in bytes: Slice[u8],
         in libraries: Slice[u64],
     ) -> RunOutput eff [Ffi[RunHost]] {
-        let saved = RunHost::dup(STDOUT_FD);
+        let saved = dup(STDOUT_FD);
         if saved < 0 {
             return self.evaluate(in bytes, in libraries);
         }
         // Whatever libc buffered so far belongs to the real stdout.
-        let _ = RunHost::fflush(ALL_STREAMS);
-        let _ = RunHost::dup2(STDERR_FD, STDOUT_FD);
+        let _ = fflush(ALL_STREAMS);
+        let _ = dup2(STDERR_FD, STDOUT_FD);
         let answer = self.evaluate(in bytes, in libraries);
         // `puts` and `printf` buffer when stdout is a pipe: flush them into
         // stderr before stdout is put back.
-        let _ = RunHost::fflush(ALL_STREAMS);
-        let _ = RunHost::dup2(saved, STDOUT_FD);
-        let _ = RunHost::close(saved);
+        let _ = fflush(ALL_STREAMS);
+        let _ = dup2(saved, STDOUT_FD);
+        let _ = libc_close(saved);
         answer
     }
 }
@@ -902,10 +992,7 @@ test {
         let mut host = jit_host_new();
         let mut why = ChunkSeq::new[u8]();
         let symbol = "strlen".as_bytes();
-        let address: u64 = match RunHost::dlsym(RunHost::RTLD_DEFAULT, in symbol) {
-            Result::Ok(value) => value,
-            Result::Err(_) => return false,
-        };
+        let address = symbol_address(RTLD_DEFAULT, in symbol);
         if address == 0 || !bind_symbol(inout host, in symbol, address, inout why) {
             return false;
         }
@@ -920,12 +1007,12 @@ test {
         args.push(bytes);
         let result = call_words(
             args.len(),
-            RunHost::RTLD_DEFAULT,
+            RTLD_DEFAULT,
             bound_address(in host, in symbol),
             in symbol,
             in args.as_slice(),
         );
-        RunHost::free(bytes);
+        free(bytes);
         match result {
             Option::Some((length, _)) => length == 5,
             Option::None => false,
@@ -992,7 +1079,7 @@ test {
         let terminator = wrapping_mul(4, UTF16_UNIT_BYTES);
         let copied_empty = copy_wide_string(wrapping_add(address, terminator), inout empty);
         let misaligned = copy_wide_string(wrapping_add(address, 1), inout empty);
-        RunHost::free(address);
+        free(address);
         copied && text.eq(in data[0..terminator]) && copied_empty && empty.len() == 0 && !misaligned
     }
 }

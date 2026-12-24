@@ -1,9 +1,9 @@
 // @vesper/run-host on wasm32-wasip2 (#6632, #8174): the same interface as src/.
 // A WASI component has its own linear memory and cannot load a native library,
 // so it asks its host to. Every operation of a library becomes a request frame
-// that `RunHost::exchange` hands to the host's `vesper:run/foreign` import; the
+// that `exchange` hands to the host's `vesper:run/foreign` import; the
 // host owns the native memory, copies each buffer in, calls the function,
-// and answers the result and the buffers C wrote, which `RunHost::next` reads
+// and answers the result and the buffers C wrote, which `next` reads
 // eight bytes at a time. The frames are documented in
 // packages/vesper-tool-wasi-host/src/foreign.ves.
 //
@@ -37,6 +37,7 @@ use @vesper/run::{
     run_foreign,
     take_foreign_call,
 };
+use self::sys::os::{exchange, next};
 
 // The reason a wasm32-wasip2 build gives for a `run` over `.vsys` libraries
 // when its host allows no native libraries.
@@ -171,15 +172,15 @@ fn get64(in bytes: Slice[u8], at: u64) -> u64 {
     bytes.try_read_u64_le(at).unwrap_or(0)
 }
 
-// One request and its reply: `RunHost::exchange` answers the reply's length
-// and `RunHost::next` reads it, eight bytes at a time.
-fn exchange(in request: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
-    let length = RunHost::exchange(in request);
+// One request and its reply: `exchange` answers the reply's length
+// and `next` reads it, eight bytes at a time.
+fn send_request(in request: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let length = exchange(in request);
     let mut reply = ChunkSeq::new[u8]();
     reply.resize(length, 0);
     let mut at: u64 = 0;
     while at < length {
-        let word = RunHost::next();
+        let word = next();
         let left = length -% at;
         if left >= U64_BYTES {
             let _ = reply.try_write_u64_le(at, word);
@@ -220,7 +221,7 @@ fn message_of(in reply: Slice[u8]) -> ChunkSeq[u8] {
 fn allowed() -> bool eff [Ffi[RunHost]] {
     let mut frame = ChunkSeq::new[u8]();
     put32(inout frame, OP_HELLO);
-    let reply = exchange(in frame.as_slice());
+    let reply = send_request(in frame.as_slice());
     status_of(in reply.as_slice()) == STATUS_OK
         && get32(in reply.as_slice(), REPLY_BODY) == PROTOCOL_VERSION
         && u8_at(in reply, add(REPLY_BODY, U32_BYTES)) != 0
@@ -256,7 +257,7 @@ fn open_library(
     for i in 0..host.search.count() {
         put_bytes(inout frame, in host.search.data[host.search.start(i)..host.search.end(i)]);
     }
-    let reply = exchange(in frame.as_slice());
+    let reply = send_request(in frame.as_slice());
     if status_of(in reply.as_slice()) != STATUS_OK {
         return Result::Err(message_of(in reply.as_slice()));
     }
@@ -295,7 +296,7 @@ fn bind(
     put32(inout frame, wrapping_u32(library));
     frame.push(if check { 1 } else { 0 });
     put_bytes(inout frame, in symbol);
-    let reply = exchange(in frame.as_slice());
+    let reply = send_request(in frame.as_slice());
     let status = status_of(in reply.as_slice());
     if status == STATUS_NOT_FOUND {
         return RunBound::RunBoundMissing;
@@ -495,7 +496,7 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
         }
     }
     let frame = call_frame(in machine, in call, indirect, target);
-    let reply = exchange(in frame.as_slice());
+    let reply = send_request(in frame.as_slice());
     let status = status_of(in reply.as_slice());
     if status != STATUS_OK {
         return message_of(in reply.as_slice());
@@ -593,7 +594,7 @@ fn stdout_aside(on: bool) eff [Ffi[RunHost]] {
     let mut frame = ChunkSeq::new[u8]();
     put32(inout frame, OP_STDOUT_ASIDE);
     frame.push(if on { 1 } else { 0 });
-    let _ = exchange(in frame.as_slice());
+    let _ = send_request(in frame.as_slice());
 }
 
 impl HostState {

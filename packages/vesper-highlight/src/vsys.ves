@@ -1,0 +1,512 @@
+// The Tier 0 classes of a `.vsys` v2 `sys module` file. Its tokens are those of
+// @vesper/vsys (`module_lex.ves`), kept lossless: space, comments and bytes the
+// reader refuses have spans too. A word of such a file is a keyword only where
+// the parser reads it as one (`module_parse.ves`), which the tokens around it
+// decide, so the classes hold for text that is still being typed.
+
+use self::{
+    CLASS_SHIFT,
+    C_COMMENT_TRIVIA,
+    C_FUNCTION_IDENT,
+    C_KEYWORD_CONTROL,
+    C_LITERAL_SCALAR,
+    C_MODAL_SPECIFIER,
+    C_PASS_MODE_IN,
+    C_PASS_MODE_INOUT,
+    C_PASS_MODE_SINK,
+    C_PUNCT_LIGATURE,
+    C_TYPE_NOMINAL,
+    C_WHITESPACE,
+    FLAGS_SHIFT,
+    F_LIGATURE,
+    F_RECOVERED,
+};
+
+const T_SPACE: u8 = 0;
+const T_COMMENT: u8 = 1;
+const T_WORD: u8 = 2;
+const T_LITERAL: u8 = 3;
+const T_PUNCT: u8 = 4;
+// A two-byte operator that the palettes draw as one ligature.
+const T_LIGATURE: u8 = 5;
+const T_BAD: u8 = 6;
+// What lies before the first token and after the last.
+const T_NONE: u8 = 7;
+
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const QUOTE: u8 = 34;
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const BACKSLASH: u8 = 92;
+const UNDERSCORE: u8 = 95;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+// A byte from here up belongs to a character outside ASCII.
+const NON_ASCII: u8 = 128;
+const ELLIPSIS_BYTES: u64 = 3;
+
+struct Lexed {
+    ends: ChunkSeq[u64],
+    kinds: ChunkSeq[u8],
+}
+
+// The tokens around one word, by their positions among the significant ones.
+struct Stream {
+    start: ChunkSeq[u64],
+    end: ChunkSeq[u64],
+    kind: ChunkSeq[u8],
+}
+
+fn byte_at(in src: Slice[u8], i: u64) -> u8 {
+    src.try_get(i).unwrap_or(0)
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE || (c >= TAB && c <= CARRIAGE_RETURN)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= ZERO && c <= NINE
+}
+
+fn is_word_start(c: u8) -> bool {
+    (c >= UPPER_A && c <= UPPER_Z) || (c >= LOWER_A && c <= LOWER_Z) || c == UNDERSCORE
+}
+
+fn is_word_byte(c: u8) -> bool {
+    is_word_start(c) || is_digit(c)
+}
+
+fn comment_at(in src: Slice[u8], i: u64) -> bool {
+    byte_at(in src, i) == SLASH && byte_at(in src, i +% 1) == SLASH
+}
+
+// The first byte at or after `i` that ends a line, or the source's end.
+fn line_end(in src: Slice[u8], i: u64) -> u64 {
+    let mut at = i;
+    while at < src.len() && byte_at(in src, at) != LINE_FEED {
+        at = at +% 1;
+    }
+    at
+}
+
+fn word_end(in src: Slice[u8], i: u64) -> u64 {
+    let mut at = i;
+    while at < src.len() && is_word_byte(byte_at(in src, at)) {
+        at = at +% 1;
+    }
+    at
+}
+
+// The byte after the string that opens at `i`: after its closing quote, or
+// where its line ends.
+fn string_end(in src: Slice[u8], i: u64) -> u64 {
+    let mut at = i +% 1;
+    while at < src.len() {
+        let c = byte_at(in src, at);
+        if c == LINE_FEED {
+            return at;
+        }
+        if c == QUOTE {
+            return at +% 1;
+        }
+        let escapes = c == BACKSLASH && byte_at(in src, at +% 1) != LINE_FEED;
+        at = if escapes { at +% 2 } else { at +% 1 };
+    }
+    src.len()
+}
+
+fn spelled(in src: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    let text = word.as_bytes();
+    if (end -% start) != text.len() {
+        return false;
+    }
+    for i in 0..text.len() {
+        if byte_at(in src, start +% i) != byte_at(in text, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn after_trivia(in src: Slice[u8], i: u64) -> u64 {
+    let mut at = i;
+    loop {
+        if at < src.len() && is_space(byte_at(in src, at)) {
+            at = at +% 1;
+        } else if comment_at(in src, at) {
+            at = line_end(in src, at);
+        } else {
+            return at;
+        }
+    }
+}
+
+// Whether `src` opens as a `sys module` file, which no Vesper source does.
+pub fn is_sys_module(in src: Slice[u8]) -> bool {
+    let first = after_trivia(in src, 0);
+    let first_end = word_end(in src, first);
+    let second = after_trivia(in src, first_end);
+    spelled(in src, first, first_end, in "sys")
+        && spelled(in src, second, word_end(in src, second), in "module")
+}
+
+fn is_ligature_pair(in src: Slice[u8], i: u64) -> bool {
+    let end = i +% 2;
+    end <= src.len()
+        && (spelled(in src, i, end, in "->")
+            || spelled(in src, i, end, in "==")
+            || spelled(in src, i, end, in "!=")
+            || spelled(in src, i, end, in "<=")
+            || spelled(in src, i, end, in ">=")
+            || spelled(in src, i, end, in "&&")
+            || spelled(in src, i, end, in "||"))
+}
+
+// A byte that is a punctuation token on its own.
+fn is_punct(c: u8) -> bool {
+    holds_byte(in "{}()[],;:=@.+-*/%&|^!<>".as_bytes(), c)
+}
+
+fn holds_byte(in bytes: Slice[u8], c: u8) -> bool {
+    for i in 0..bytes.len() {
+        if byte_at(in bytes, i) == c {
+            return true;
+        }
+    }
+    false
+}
+
+// The kind of the token at `i` and the byte after it.
+fn token_at(in src: Slice[u8], i: u64) -> (u8, u64) {
+    let c = byte_at(in src, i);
+    if is_space(c) {
+        let mut at = i +% 1;
+        while at < src.len() && is_space(byte_at(in src, at)) {
+            at = at +% 1;
+        }
+        (T_SPACE, at)
+    } else if comment_at(in src, i) {
+        (T_COMMENT, line_end(in src, i))
+    } else if is_word_start(c) {
+        (T_WORD, word_end(in src, i))
+    } else if is_digit(c) {
+        (T_LITERAL, word_end(in src, i))
+    } else if c == QUOTE {
+        (T_LITERAL, string_end(in src, i))
+    } else if c == DOT && byte_at(in src, i +% 1) == DOT && byte_at(in src, i +% 2) == DOT {
+        (T_PUNCT, i +% ELLIPSIS_BYTES)
+    } else if is_ligature_pair(in src, i) {
+        (T_LIGATURE, i +% 2)
+    } else if is_punct(c) {
+        (T_PUNCT, i +% 1)
+    } else {
+        // A character outside ASCII stays whole.
+        let mut at = i +% 1;
+        while c >= NON_ASCII && at < src.len() && byte_at(in src, at) >= NON_ASCII {
+            at = at +% 1;
+        }
+        (T_BAD, at)
+    }
+}
+
+fn lex(in src: Slice[u8]) -> Lexed {
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kinds: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < src.len() {
+        let (kind, end) = token_at(in src, at);
+        ends.push(end);
+        kinds.push(kind);
+        at = end;
+    }
+    Lexed { ends, kinds }
+}
+
+fn kind_of(in s: Stream, p: u64) -> u8 {
+    s.kind.try_get(p).unwrap_or(T_NONE)
+}
+
+fn is_at(in src: Slice[u8], in s: Stream, p: u64, in word: Str) -> bool {
+    match (s.start.try_get(p), s.end.try_get(p)) {
+        (Option::Some(start), Option::Some(end)) => spelled(in src, start, end, in word),
+        _ => false,
+    }
+}
+
+// Whether the token before position `p` is `word`; false at the start.
+fn follows(in src: Slice[u8], in s: Stream, p: u64, in word: Str) -> bool {
+    p > 0 && is_at(in src, in s, p -% 1, in word)
+}
+
+fn precedes(in src: Slice[u8], in s: Stream, p: u64, in word: Str) -> bool {
+    is_at(in src, in s, p +% 1, in word)
+}
+
+fn is_link_kind(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    is_at(in src, in s, p, in "system")
+        || is_at(in src, in s, p, in "dynamic")
+        || is_at(in src, in s, p, in "static")
+        || is_at(in src, in s, p, in "framework")
+        || is_at(in src, in s, p, in "wasm_import")
+        || is_at(in src, in s, p, in "bundled")
+        || is_at(in src, in s, p, in "none")
+}
+
+fn is_modality(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    is_at(in src, in s, p, in "linear")
+        || is_at(in src, in s, p, in "affine")
+        || is_at(in src, in s, p, in "portable")
+        || is_at(in src, in s, p, in "pinned")
+        || is_at(in src, in s, p, in "contended")
+        || is_at(in src, in s, p, in "uncontended")
+}
+
+// A word that introduces the name after it as a type.
+fn names_a_type(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    is_at(in src, in s, p, in "struct")
+        || is_at(in src, in s, p, in "union")
+        || is_at(in src, in s, p, in "type")
+        || is_at(in src, in s, p, in "enum")
+        || is_at(in src, in s, p, in "flags")
+        || is_at(in src, in s, p, in "fnptr")
+        || is_at(in src, in s, p, in "callback")
+        || is_at(in src, in s, p, in "resource")
+        || is_at(in src, in s, p, in "mapping")
+        || is_at(in src, in s, p, in "interface")
+        || is_at(in src, in s, p, in "dynload")
+        || is_at(in src, in s, p, in "module")
+        || is_at(in src, in s, p, in "capability")
+}
+
+fn is_c_type(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    is_at(in src, in s, p, in "c_char")
+        || is_at(in src, in s, p, in "c_schar")
+        || is_at(in src, in s, p, in "c_uchar")
+        || is_at(in src, in s, p, in "c_short")
+        || is_at(in src, in s, p, in "c_ushort")
+        || is_at(in src, in s, p, in "c_int")
+        || is_at(in src, in s, p, in "c_uint")
+        || is_at(in src, in s, p, in "c_long")
+        || is_at(in src, in s, p, in "c_ulong")
+        || is_at(in src, in s, p, in "c_size")
+        || is_at(in src, in s, p, in "c_ssize")
+        || is_at(in src, in s, p, in "c_wchar")
+        || is_at(in src, in s, p, in "c_bool32")
+        || is_at(in src, in s, p, in "c_void")
+}
+
+// The integer spellings of @vesper/vsys (`module_names.ves`) and its built-in
+// scalar types.
+fn is_primitive_type(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    is_at(in src, in s, p, in "u8")
+        || is_at(in src, in s, p, in "u16")
+        || is_at(in src, in s, p, in "u32")
+        || is_at(in src, in s, p, in "u64")
+        || is_at(in src, in s, p, in "usize")
+        || is_at(in src, in s, p, in "i8")
+        || is_at(in src, in s, p, in "i16")
+        || is_at(in src, in s, p, in "i32")
+        || is_at(in src, in s, p, in "i64")
+        || is_at(in src, in s, p, in "isize")
+        || is_at(in src, in s, p, in "f32")
+        || is_at(in src, in s, p, in "f64")
+        || is_at(in src, in s, p, in "bool")
+        || is_c_type(in src, in s, p)
+}
+
+// Whether the word at `p`, with a word after it, starts or continues a
+// declaration.
+fn is_declaration_word(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    let next = p +% 1;
+    let named = kind_of(in s, next) == T_WORD;
+    (is_at(in src, in s, p, in "sys") && precedes(in src, in s, p, in "module"))
+        || (is_at(in src, in s, p, in "module") && follows(in src, in s, p, in "sys"))
+        || (is_at(in src, in s, p, in "link") && is_link_kind(in src, in s, next))
+        || (follows(in src, in s, p, in "link") && is_link_kind(in src, in s, p))
+        || (is_at(in src, in s, p, in "c")
+            && (precedes(in src, in s, p, in "struct") || precedes(in src, in s, p, in "union")))
+        || (follows(in src, in s, p, in "c")
+            && (is_at(in src, in s, p, in "struct") || is_at(in src, in s, p, in "union")))
+        || (is_at(in src, in s, p, in "opaque")
+            && (precedes(in src, in s, p, in "type") || precedes(in src, in s, p, in "c")))
+        || (is_at(in src, in s, p, in "extern")
+            && (precedes(in src, in s, p, in "resource")
+                || precedes(in src, in s, p, in "mapping")))
+        || (follows(in src, in s, p, in "extern")
+            && (is_at(in src, in s, p, in "resource") || is_at(in src, in s, p, in "mapping")))
+        || (named
+            && (is_at(in src, in s, p, in "capability")
+                || is_at(in src, in s, p, in "type")
+                || is_at(in src, in s, p, in "const")
+                || is_at(in src, in s, p, in "enum")
+                || is_at(in src, in s, p, in "flags")
+                || is_at(in src, in s, p, in "fnptr")
+                || is_at(in src, in s, p, in "callback")
+                || is_at(in src, in s, p, in "fn")
+                || is_at(in src, in s, p, in "interface")
+                || is_at(in src, in s, p, in "dynload")
+                || is_at(in src, in s, p, in "drop")
+                || is_at(in src, in s, p, in "as")))
+}
+
+// The other words the parser reads as keywords.
+fn is_clause_word(in src: Slice[u8], in s: Stream, p: u64) -> bool {
+    let called = precedes(in src, in s, p, in "(");
+    (is_at(in src, in s, p, in "where") && !precedes(in src, in s, p, in ":"))
+        || (precedes(in src, in s, p, in "=")
+            && (is_at(in src, in s, p, in "when") || is_at(in src, in s, p, in "raw")))
+        || is_at(in src, in s, p, in "zero_first")
+        || (called
+            && (is_at(in src, in s, p, in "sizeof")
+                || is_at(in src, in s, p, in "alignof")
+                || is_at(in src, in s, p, in "offsetof")
+                || is_at(in src, in s, p, in "all")
+                || is_at(in src, in s, p, in "any")
+                || is_at(in src, in s, p, in "not")))
+}
+
+// The class of the pass mode at `p`, which is one only before a name.
+fn mode_class(in src: Slice[u8], in s: Stream, p: u64) -> Option[u64] {
+    if kind_of(in s, p +% 1) != T_WORD {
+        return Option::None;
+    }
+    if is_at(in src, in s, p, in "in") {
+        Option::Some(C_PASS_MODE_IN)
+    } else if is_at(in src, in s, p, in "inout") || is_at(in src, in s, p, in "out") {
+        Option::Some(C_PASS_MODE_INOUT)
+    } else if is_at(in src, in s, p, in "sink") {
+        Option::Some(C_PASS_MODE_SINK)
+    } else if is_at(in src, in s, p, in "nocapture") || is_at(in src, in s, p, in "retain") {
+        Option::Some(C_MODAL_SPECIFIER)
+    } else {
+        Option::None
+    }
+}
+
+// The class of the word at significant position `p`.
+fn word_class(in src: Slice[u8], in s: Stream, p: u64) -> u64 {
+    if follows(in src, in s, p, in "@") {
+        return C_KEYWORD_CONTROL;
+    }
+    // `*const`, `*mut` and `*out`.
+    if follows(in src, in s, p, in "*") {
+        if is_at(in src, in s, p, in "out") {
+            return C_PASS_MODE_INOUT;
+        }
+        if is_at(in src, in s, p, in "const") || is_at(in src, in s, p, in "mut") {
+            return C_KEYWORD_CONTROL;
+        }
+    }
+    if is_declaration_word(in src, in s, p) {
+        return C_KEYWORD_CONTROL;
+    }
+    if p > 0 {
+        let previous = p -% 1;
+        if is_at(in src, in s, previous, in "fn") || is_at(in src, in s, previous, in "drop") {
+            return C_FUNCTION_IDENT;
+        }
+        if names_a_type(in src, in s, previous) {
+            return C_TYPE_NOMINAL;
+        }
+    }
+    if is_modality(in src, in s, p) && kind_of(in s, p +% 1) == T_WORD {
+        return C_MODAL_SPECIFIER;
+    }
+    match mode_class(in src, in s, p) {
+        Option::Some(class) => return class,
+        Option::None => (),
+    }
+    if is_clause_word(in src, in s, p) {
+        return C_KEYWORD_CONTROL;
+    }
+    if follows(in src, in s, p, in ".") && precedes(in src, in s, p, in "(") {
+        return C_FUNCTION_IDENT;
+    }
+    let first = byte_at(in src, s.start.try_get(p).unwrap_or(0));
+    let upper = first >= UPPER_A && first <= UPPER_Z;
+    // A parameter, field or option name, whatever it spells.
+    if precedes(in src, in s, p, in ":") || precedes(in src, in s, p, in "=") {
+        return if upper {
+            C_TYPE_NOMINAL
+        } else {
+            C_PASS_MODE_IN
+        };
+    }
+    if upper
+        || is_primitive_type(in src, in s, p)
+        || follows(in src, in s, p, in ":")
+        || follows(in src, in s, p, in "->")
+    {
+        C_TYPE_NOMINAL
+    } else {
+        C_PASS_MODE_IN
+    }
+}
+
+fn significant(in src: Slice[u8], in lexed: Lexed) -> Stream {
+    let mut start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut end: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kind: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    for i in 0..lexed.ends.len() {
+        let token_end = lexed.ends.try_get(i).unwrap_or(0);
+        let k = lexed.kinds.try_get(i).unwrap_or(T_NONE);
+        if k != T_SPACE && k != T_COMMENT {
+            start.push(at);
+            end.push(token_end);
+            kind.push(k);
+        }
+        at = token_end;
+    }
+    Stream { start, end, kind }
+}
+
+// One `end | class << 32 | flags << 48` word per token, in source order, as
+// the classes of Vesper source are answered.
+pub fn sys_module_words(in src: Slice[u8]) -> ChunkSeq[u64] {
+    let lexed = lex(in src);
+    let s = significant(in src, in lexed);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut p: u64 = 0;
+    for i in 0..lexed.ends.len() {
+        let end = lexed.ends.try_get(i).unwrap_or(0);
+        let kind = lexed.kinds.try_get(i).unwrap_or(T_NONE);
+        let mut flags: u64 = 0;
+        let class = if kind == T_SPACE {
+            C_WHITESPACE
+        } else if kind == T_COMMENT {
+            C_COMMENT_TRIVIA
+        } else {
+            let class = if kind == T_WORD {
+                word_class(in src, in s, p)
+            } else if kind == T_LITERAL {
+                C_LITERAL_SCALAR
+            } else if kind == T_LIGATURE {
+                flags = F_LIGATURE;
+                C_PUNCT_LIGATURE
+            } else if kind == T_BAD {
+                flags = F_RECOVERED;
+                C_PUNCT_LIGATURE
+            } else if is_at(in src, in s, p, in "@") && kind_of(in s, p +% 1) == T_WORD {
+                // An attribute's marker goes with its name.
+                C_KEYWORD_CONTROL
+            } else {
+                C_PUNCT_LIGATURE
+            };
+            p = p +% 1;
+            class
+        };
+        words.push(
+            end | wrapping_shl_u64(class, CLASS_SHIFT) | wrapping_shl_u64(flags, FLAGS_SHIFT)
+        );
+    }
+    words
+}

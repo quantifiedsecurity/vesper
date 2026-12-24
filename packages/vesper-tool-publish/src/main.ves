@@ -119,7 +119,7 @@ use @vesper/tool-kit::{
 };
 use @vesper/tool-kit::json_out::json_out;
 
-const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n  vesper publish <PACKAGE_DIR> [--vpkg <out.vpkg>] [--store <cas_dir>] [-o <receipt.json>] [--json]\n\nA PACKAGE_DIR is checked and packed into its canonical .vpkg source archive, without the files\nits .gitignore files leave out; nothing is uploaded. The release gates below apply to a SOURCE.ves.\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  --vpkg <out.vpkg>            Write the package archive of a PACKAGE_DIR atomically\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
+const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n  vesper publish <PACKAGE_DIR> [--initial | --baseline <old.vhir> --old-version <semver>] [--vpkg <out.vpkg>] [--store <cas_dir>] [-o <receipt.json>] [--json]\n\nA PACKAGE_DIR is checked and packed into its canonical .vpkg source archive, without the files\nits .gitignore files leave out; nothing is uploaded. With a release mode, its interface is exported\nand passes the SemVer gate. The other gates below apply to a SOURCE.ves.\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  --vpkg <out.vpkg>            Write the package archive of a PACKAGE_DIR atomically\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
 
 // The words of one `@vesper/semver` issue record that locate its caller
 // witness in the pool (offset, then length; zero length means no witness).
@@ -672,6 +672,137 @@ fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// The SemVer gate of `interface_text` as version `version`, against the
+// baseline the options name or as a first release, written to `gate`. False
+// with the exit code in `code`.
+fn release_gate(
+    in o: Options,
+    in version: Slice[u8],
+    in interface_text: Slice[u8],
+    inout gate: ChunkSeq[u8],
+    inout code: u64,
+) -> bool eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.initial {
+        put(inout gate, in "{\"mode\":\"initial\",\"accepted\":true,\"version\":");
+        json_text(inout gate, in version);
+        gate.push(OBJECT_END);
+    } else {
+        let mut old_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_binary(
+            in o.baseline.text.as_slice(),
+            MAX_SOURCE_BYTES,
+            in "baseline interface",
+            inout old_bytes,
+            inout message,
+        ) {
+            code = error_exit(in message.as_slice());
+            return false;
+        }
+        let mut e = new_enc();
+        let mut old_detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_interface(in old_bytes.as_slice(), inout e, inout old_detail) {
+            message.clear();
+            message.extend(in o.baseline.text.as_slice());
+            put(inout message, in ": invalid baseline .vhir interface: ");
+            message.extend(in old_detail.as_slice());
+            code = error_exit(in message.as_slice());
+            return false;
+        }
+        let first = e.result;
+        let mut again: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_interface(in interface_text, inout e, inout again) {
+            message.clear();
+            put(inout message, in "publish facts: invalid interface: ");
+            message.extend(in again.as_slice());
+            code = error_exit(in message.as_slice());
+            return false;
+        }
+        let second = e.result;
+        old_bytes.clear();
+        let words = finish(inout e, first, second, inout old_bytes);
+        let q = compare(in words.as_slice(), in old_bytes.as_slice());
+        let old_version = o.old_version.text.as_slice();
+        let rel = release(in old_version, in version, q.class);
+        if rel.err != 0 {
+            let m = version_error(in rel, in old_version, in version);
+            code = error_exit(in m.as_slice());
+            return false;
+        }
+        let mut report = old_bytes;
+        report.clear();
+        json_release(inout report, in q, in rel);
+        let report_compact = compact(in report.as_slice());
+        let issues = release_issue_count(in rel);
+        if issues != 0 {
+            message.clear();
+            put(inout message, in "SemVer release gate rejected ");
+            put_range(
+                inout message,
+                in rel.pool,
+                word_at(in rel.words, REL_OLD_OFF),
+                word_at(in rel.words, REL_OLD_LEN),
+            );
+            put(inout message, in " -> ");
+            put_range(
+                inout message,
+                in rel.pool,
+                word_at(in rel.words, REL_NEW_OFF),
+                word_at(in rel.words, REL_NEW_LEN),
+            );
+            put(inout message, in " (required ");
+            let bump = class_debug(q.class);
+            message.extend(in bump.as_slice());
+            put(inout message, in " bump)");
+            let mut details = report;
+            details.clear();
+            put(inout details, in "{\"release_report\":");
+            details.extend(in report_compact.as_slice());
+            put(inout details, in ",\"caller_witnesses\":[");
+            let mut first_witness = true;
+            let found = q.issues.len() / ISSUE_WORDS;
+            for i in 0..found {
+                let k = i *% ISSUE_WORDS;
+                let at = word_at(in q.issues, k +% ISSUE_WITNESS_OFF);
+                let len = word_at(in q.issues, k +% ISSUE_WITNESS_LEN);
+                if len != 0 {
+                    if !first_witness {
+                        details.push(COMMA);
+                    }
+                    first_witness = false;
+                    json_text(inout details, in q.pool[at..(at +% len)]);
+                }
+            }
+            put(inout details, in "]}");
+            code = reject(
+                o.json,
+                in "semver_rejected",
+                in message.as_slice(),
+                in details.as_slice(),
+            );
+            return false;
+        }
+        gate = report_compact;
+    }
+    true
+}
+
+// Whether the options name exactly one release mode.
+fn release_mode_valid(in o: Options, inout message: ChunkSeq[u8]) -> bool {
+    if o.initial && (o.baseline.set || o.old_version.set) {
+        requires(inout message, in "--initial cannot be combined with --baseline or --old-version");
+        return false;
+    }
+    if !o.initial && (!o.baseline.set || !o.old_version.set) {
+        requires(
+            inout message,
+            in "publish requires either --initial or both --baseline and --old-version",
+        );
+        return false;
+    }
+    true
+}
+
 // The checks of `run` between the options and the first file read.
 fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if !o.source.set {
@@ -682,15 +813,7 @@ fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
         requires(inout message, in "--vpkg applies to a package directory, not a source file");
         return false;
     }
-    if o.initial && (o.baseline.set || o.old_version.set) {
-        requires(inout message, in "--initial cannot be combined with --baseline or --old-version");
-        return false;
-    }
-    if !o.initial && (!o.baseline.set || !o.old_version.set) {
-        requires(
-            inout message,
-            in "publish requires either --initial or both --baseline and --old-version",
-        );
+    if !release_mode_valid(in o, inout message) {
         return false;
     }
     if o.advisories.set != o.audit_policy.set {
@@ -1986,101 +2109,15 @@ fn execute(in o: Options) -> u64
 
     let mut semver_gate = manifest_source;
     semver_gate.clear();
-    if o.initial {
-        put(inout semver_gate, in "{\"mode\":\"initial\",\"accepted\":true,\"version\":");
-        json_text(inout semver_gate, in manifest.version.as_slice());
-        semver_gate.push(OBJECT_END);
-    } else {
-        let mut old_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_binary(
-            in o.baseline.text.as_slice(),
-            MAX_SOURCE_BYTES,
-            in "baseline interface",
-            inout old_bytes,
-            inout message,
-        ) {
-            return error_exit(in message.as_slice());
-        }
-        let mut e = new_enc();
-        let mut old_detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_interface(in old_bytes.as_slice(), inout e, inout old_detail) {
-            message.clear();
-            message.extend(in o.baseline.text.as_slice());
-            put(inout message, in ": invalid baseline .vhir interface: ");
-            message.extend(in old_detail.as_slice());
-            return error_exit(in message.as_slice());
-        }
-        let first = e.result;
-        let mut again: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_interface(in interface_text.as_slice(), inout e, inout again) {
-            message.clear();
-            put(inout message, in "publish facts: invalid interface: ");
-            message.extend(in again.as_slice());
-            return error_exit(in message.as_slice());
-        }
-        let second = e.result;
-        old_bytes.clear();
-        let words = finish(inout e, first, second, inout old_bytes);
-        let q = compare(in words.as_slice(), in old_bytes.as_slice());
-        let old_version = o.old_version.text.as_slice();
-        let rel = release(in old_version, in manifest.version.as_slice(), q.class);
-        if rel.err != 0 {
-            let m = version_error(in rel, in old_version, in manifest.version.as_slice());
-            return error_exit(in m.as_slice());
-        }
-        let mut report = old_bytes;
-        report.clear();
-        json_release(inout report, in q, in rel);
-        let report_compact = compact(in report.as_slice());
-        let issues = release_issue_count(in rel);
-        if issues != 0 {
-            message.clear();
-            put(inout message, in "SemVer release gate rejected ");
-            put_range(
-                inout message,
-                in rel.pool,
-                word_at(in rel.words, REL_OLD_OFF),
-                word_at(in rel.words, REL_OLD_LEN),
-            );
-            put(inout message, in " -> ");
-            put_range(
-                inout message,
-                in rel.pool,
-                word_at(in rel.words, REL_NEW_OFF),
-                word_at(in rel.words, REL_NEW_LEN),
-            );
-            put(inout message, in " (required ");
-            let bump = class_debug(q.class);
-            message.extend(in bump.as_slice());
-            put(inout message, in " bump)");
-            let mut details = report;
-            details.clear();
-            put(inout details, in "{\"release_report\":");
-            details.extend(in report_compact.as_slice());
-            put(inout details, in ",\"caller_witnesses\":[");
-            let mut first_witness = true;
-            let found = q.issues.len() / ISSUE_WORDS;
-            for i in 0..found {
-                let k = i *% ISSUE_WORDS;
-                let at = word_at(in q.issues, k +% ISSUE_WITNESS_OFF);
-                let len = word_at(in q.issues, k +% ISSUE_WITNESS_LEN);
-                if len != 0 {
-                    if !first_witness {
-                        details.push(COMMA);
-                    }
-                    first_witness = false;
-                    json_text(inout details, in q.pool[at..(at +% len)]);
-                }
-            }
-            put(inout details, in "]}");
-            return reject(
-                o.json,
-                in "semver_rejected",
-                in message.as_slice(),
-                in details.as_slice(),
-            );
-        }
-        semver_gate = report_compact;
+    let mut release_code: u64 = 0;
+    if !release_gate(
+        in o,
+        in manifest.version.as_slice(),
+        in interface_text.as_slice(),
+        inout semver_gate,
+        inout release_code,
+    ) {
+        return release_code;
     }
 
     let mut gates = SolutionGates { sbom: ChunkSeq::new[u8](), audit: ChunkSeq::new[u8]() };
@@ -2267,8 +2304,11 @@ fn cas_ingest(
 // ---------------------------------------------------------- package archive
 
 const CHECK_COMMAND: Str = "check";
+const EMIT_COMMAND: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const EMIT_INTERFACE: Str = "interface";
 const PACKAGE_MANIFEST: Str = "Loom.toml";
-const SOURCE_FILE_OPTIONS: Str = "a package directory takes only --vpkg, --store, -o and --json";
+const SOURCE_FILE_OPTIONS: Str = "a package directory takes only --initial, --baseline, --old-version, --vpkg, --store, -o and --json";
 
 fn is_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
@@ -2279,12 +2319,9 @@ fn is_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     }
 }
 
-// Whether any option of the single-source gates was given.
+// Whether any option of the single-source gates alone was given.
 fn has_source_options(in o: Options) -> bool {
     o.manifest.set
-        || o.initial
-        || o.baseline.set
-        || o.old_version.set
         || o.solution.set
         || o.advisories.set
         || o.audit_policy.set
@@ -2301,24 +2338,39 @@ fn has_source_options(in o: Options) -> bool {
         || o.at.set
 }
 
-// `vesper check` of the package; false with the compiler's report written to
-// standard error, or the error in `message`.
-fn package_checks(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+// `vesper check` of the package, or with `interface` the export of its
+// interface into `answer`. False with the compiler's report written to standard
+// error, or the error in `message`.
+fn ask_compiler(
+    in directory: Slice[u8],
+    interface: bool,
+    inout answer: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut compiler: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !locate(inout compiler) {
         put(inout message, in COMPILER_NOT_FOUND);
         return false;
     }
     let mut c = command_path(in compiler.as_slice());
-    arg_bytes(inout c, in CHECK_COMMAND.as_bytes());
+    if interface {
+        arg_bytes(inout c, in EMIT_COMMAND.as_bytes());
+        arg_bytes(inout c, in EMIT_FLAG.as_bytes());
+        arg_bytes(inout c, in EMIT_INTERFACE.as_bytes());
+    } else {
+        arg_bytes(inout c, in CHECK_COMMAND.as_bytes());
+    }
     arg_bytes(inout c, in directory);
     let mut passed = false;
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let failure: Option[IoError] = handle Fail[IoError] in {
         let finished = output(sink c);
         passed = success(finished.status);
-        report.extend(in finished.stdout.as_slice());
+        if interface && passed {
+            answer.extend(in finished.stdout.as_slice());
+        } else {
+            report.extend(in finished.stdout.as_slice());
+        }
         report.extend(in finished.stderr.as_slice());
         let none: Option[IoError] = Option::None;
         none
@@ -2427,6 +2479,11 @@ fn publish_package(in o: Options) -> u64
     }
     let directory = o.source.text.as_slice();
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // A release mode asks for the interface and its SemVer gate.
+    let released = o.initial || o.baseline.set || o.old_version.set;
+    if released && !release_mode_valid(in o, inout message) {
+        return error_exit(in message.as_slice());
+    }
     let mut manifest_path = copy_of(in directory);
     manifest_path.push(SLASH);
     manifest_path.extend(in PACKAGE_MANIFEST.as_bytes());
@@ -2450,7 +2507,8 @@ fn publish_package(in o: Options) -> u64
     message.truncate(start);
     let manifest = release_of(in manifest_json.as_slice());
 
-    if !package_checks(in directory, inout message) {
+    let mut answer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !ask_compiler(in directory, false, inout answer, inout message) {
         if !message.is_empty() {
             return error_exit(in message.as_slice());
         }
@@ -2465,16 +2523,63 @@ fn publish_package(in o: Options) -> u64
     }
     let id = source_id(in archive.as_slice());
 
+    let mut interface_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut semver_gate: ChunkSeq[u8] = message_of(in JSON_NULL);
+    let mut interface_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut interface_mif: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if released {
+        if !ask_compiler(in directory, true, inout interface_text, inout message) {
+            if !message.is_empty() {
+                return error_exit(in message.as_slice());
+            }
+            message.extend(in directory);
+            put(inout message, in ": cannot export the package's interface");
+            return reject(
+                o.json,
+                in "interface_unavailable",
+                in message.as_slice(),
+                in "".as_bytes(),
+            );
+        }
+        let mut release_code: u64 = 0;
+        semver_gate.clear();
+        if !release_gate(
+            in o,
+            in manifest.version.as_slice(),
+            in interface_text.as_slice(),
+            inout semver_gate,
+            inout release_code,
+        ) {
+            return release_code;
+        }
+        let hex = blob_hex(INTERFACE_BLOB_CONTEXT, in interface_text.as_slice());
+        interface_id = message_of(in INTERFACE_BLOB_PREFIX);
+        interface_id.extend(in hex.as_slice());
+        interface_mif = message_of(in MIF_PREFIX);
+        interface_mif.extend(in hex.as_slice());
+    }
+
     let mut cas_report: ChunkSeq[u8] = message_of(in JSON_NULL);
     if o.store.set {
         cas_report.clear();
         let mut code: u64 = 0;
-        if !store_archive(
-            in o.store.text.as_slice(),
-            in archive.as_slice(),
-            inout cas_report,
-            inout code,
-        ) {
+        let stored = if released {
+            cas_ingest(
+                in o.store.text.as_slice(),
+                in archive.as_slice(),
+                in interface_text.as_slice(),
+                inout cas_report,
+                inout code,
+            )
+        } else {
+            store_archive(
+                in o.store.text.as_slice(),
+                in archive.as_slice(),
+                inout cas_report,
+                inout code,
+            )
+        };
+        if !stored {
             return code;
         }
     }
@@ -2493,6 +2598,14 @@ fn publish_package(in o: Options) -> u64
     json_text(inout receipt, in manifest.version.as_slice());
     put(inout receipt, in ",\"source_id\":");
     json_text(inout receipt, in id.as_slice());
+    if released {
+        put(inout receipt, in ",\"interface_id\":");
+        json_text(inout receipt, in interface_id.as_slice());
+        put(inout receipt, in ",\"interface_mif\":");
+        json_text(inout receipt, in interface_mif.as_slice());
+        put(inout receipt, in ",\"semver_gate\":");
+        receipt.extend(in semver_gate.as_slice());
+    }
     put(inout receipt, in ",\"archive_bytes\":");
     push_decimal(inout receipt, archive.len());
     put(inout receipt, in ",\"files\":");
@@ -2519,6 +2632,10 @@ fn publish_package(in o: Options) -> u64
         line.extend(in manifest.version.as_slice());
         put(inout line, in "\n  source:    ");
         line.extend(in id.as_slice());
+        if released {
+            put(inout line, in "\n  interface: ");
+            line.extend(in interface_id.as_slice());
+        }
         put(inout line, in "\n  archive:   ");
         push_decimal(inout line, archive.len());
         put(inout line, in " bytes, holding:\n");

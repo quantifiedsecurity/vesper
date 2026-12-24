@@ -129,6 +129,9 @@ pub const TK_TUPLE: u8 = 1;
 // A function type: args are the parameters then the result; `name` is the
 // index of the parameters' passes in `fn_passes`.
 pub const TK_FN: u8 = 2;
+// The function type of a callback with a context: a `TK_FN` that a closure may
+// be, so its values are affine where a plain function's are copyable.
+pub const TK_CLOSURE: u8 = 3;
 
 // `FfiErrorKind`s this module raises.
 const K_DUPLICATE: u8 = 0;
@@ -881,8 +884,14 @@ impl S {
     pub fn dump_ty(inout self, ty: u32, depth: u64) {
         let node = self.tn(ty);
         self.indent(depth);
-        if node.kind == TK_FN {
-            self.put(in "T fn mode=copy");
+        if node.kind == TK_FN || node.kind == TK_CLOSURE {
+            self.put(
+                in if node.kind == TK_FN {
+                    "T fn mode=copy"
+                } else {
+                    "T fn mode=affine"
+                }
+            );
             self.nl();
             let param_count = node.n -% 1;
             for i in 0..param_count {
@@ -1798,6 +1807,44 @@ fn handle_pass(access: u8) -> u8 {
     }
 }
 
+// The name of the context parameter of a callback type, and of the function
+// parameter that passes C the context: the callback's Vesper function does not
+// take it, and may be a closure.
+const USERDATA_NAME: Str = "userdata__";
+
+// The position, after the pointer itself, of the context parameter of callback
+// type `name` of library row `lib`, or NONE64.
+fn userdata_position(in state: S, lib: u64, name: u32) -> u64 {
+    let lib_row = state.lib(lib);
+    for i in 0..lib_row.fun_count {
+        let func = state.fun(add(lib_row.fun_start, i));
+        if func.indirect && func.sym == name {
+            for j in 1..func.param_count {
+                let param = state.par(add(func.param_start, j));
+                if state.spells(param.name, in USERDATA_NAME.as_bytes()) {
+                    return j -% 1;
+                }
+            }
+        }
+    }
+    NONE64
+}
+
+// Whether the function parameter `param` of library `library` takes a closure:
+// C keeps it only for the call, and its callback type takes a context.
+pub fn callback_takes_context(in state: S, library: u32, param: u64) -> bool {
+    let p = state.par(param);
+    if p.retained {
+        return false;
+    }
+    for i in 0.. state.libs.len() {
+        if state.lib(i).name == library {
+            return userdata_position(in state, i, p.type_name) != NONE64;
+        }
+    }
+    false
+}
+
 // `Generated::callback_type`: the source type of a Vesper function C calls
 // as callback type `name` of library row `lib`, or NONE after writing the
 // error. Its parameters and result each cross as one C word or float, and
@@ -1821,8 +1868,13 @@ fn callback_type(inout state: S, lib: u64, name: u32) -> u32 {
     // nodes never appends a nested argument list.
     let start = state.type_args.len();
     let mut ok = true;
+    let mut kind = TK_FN;
     for j in 1..func.param_count {
         let param = state.par(add(func.param_start, j));
+        if state.spells(param.name, in USERDATA_NAME.as_bytes()) {
+            kind = TK_CLOSURE;
+            continue;
+        }
         if param.tag == P_VALUE && param.value_ty.tag == VT_SCALAR {
             let ty = state.ty_name(sym8(param.value_ty.scalar));
             state.type_args.push(ty);
@@ -1860,7 +1912,7 @@ fn callback_type(inout state: S, lib: u64, name: u32) -> u32 {
     for j in 1..func.param_count {
         state.fn_passes.push(PASS_IN);
     }
-    state.finish_type(TK_FN, n32(passes), start)
+    state.finish_type(kind, n32(passes), start)
 }
 
 // `Generated::compute_shape` of function row `fi`.
@@ -1944,6 +1996,10 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             shape_param.ty = callback_type(inout state, func.lib, param.type_name);
             if shape_param.ty == NONE {
                 return shape_err(inout state, mark);
+            }
+            // A closure is lent for the call, and may write what it captures.
+            if state.tn(shape_param.ty).kind == TK_CLOSURE {
+                shape_param.pass = PASS_INOUT;
             }
         } else if param.tag == P_PINNED {
             shape_param.pass = if param.access == A_IN {
@@ -3148,6 +3204,14 @@ pub const BODY_PARAM_FUNCTION: u64 = 16;
 // The address of a slice (`P_SLICE_DATA`): the tables of `BODY_PARAM_SLICE`,
 // one C argument.
 pub const BODY_PARAM_SLICE_DATA: u64 = 18;
+// A function handed to C as a trampoline that receives, in its context
+// parameter, the record of the function value: the callback's key, and as
+// tail words the context parameter's position, then those of
+// `BODY_PARAM_FUNCTION`.
+pub const BODY_PARAM_ENV_FUNCTION: u64 = 19;
+// The context pointer C hands the callback: the word is the position of the
+// `BODY_PARAM_ENV_FUNCTION` parameter whose record it is.
+pub const BODY_PARAM_USERDATA: u64 = 20;
 // Or-ed into a callback signature word of a float: the width is below it.
 pub const BODY_CARRIER_FLOAT: u64 = 65536;
 // A callback signature's result flag: nothing returned, or a value (then
@@ -3605,6 +3669,18 @@ fn callback_words(
     true
 }
 
+// The position of the parameter of the function of `count` parameters from
+// `start` whose callback type takes a context, or NONE64.
+fn env_function_param(in state: S, lib: u64, start: u64, count: u64) -> u64 {
+    for k in 0..count {
+        let p = state.par(add(start, k));
+        if p.tag == P_FUNCTION && userdata_position(in state, lib, p.type_name) != NONE64 {
+            return k;
+        }
+    }
+    NONE64
+}
+
 // `plan_probe::body_call` of operation `op` of `eff_name`: the C symbol a
 // direct call imports (NONE when the plan has no such operation), with
 // its words appended to `words`: BODY_CALL_DIRECT (BODY_CALL_INDIRECT for a
@@ -3688,7 +3764,15 @@ pub fn body_call(
     for k in 0..func.param_count {
         let form_at = words.len();
         let p = state.par(add(func.param_start, k));
-        if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
+        let context = if state.spells(p.name, in USERDATA_NAME.as_bytes()) {
+            env_function_param(in state, lib, func.param_start, func.param_count)
+        } else {
+            NONE64
+        };
+        if context != NONE64 {
+            words.push(BODY_PARAM_USERDATA);
+            words.push(context);
+        } else if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
             words.push(BODY_PARAM_SCALAR);
             words.push(body_scalar(p.value_ty.scalar));
         } else if p.tag == P_VALUE && p.value_ty.tag == VT_ENUM {
@@ -3817,8 +3901,18 @@ pub fn body_call(
         } else if p.tag == P_FUNCTION {
             // A function handed to C as a trampoline of a callback type.
             let mut key: u64 = 0;
+            let env_at = userdata_position(in state, lib, p.type_name);
+            if env_at != NONE64 {
+                enums.push(env_at);
+            }
             if callback_words(in state, lib, p.type_name, inout key, inout enums) {
-                words.push(BODY_PARAM_FUNCTION);
+                words.push(
+                    if env_at == NONE64 {
+                        BODY_PARAM_FUNCTION
+                    } else {
+                        BODY_PARAM_ENV_FUNCTION
+                    }
+                );
                 words.push(key);
             } else {
                 plain = false;

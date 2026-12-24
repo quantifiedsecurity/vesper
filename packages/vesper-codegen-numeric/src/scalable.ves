@@ -17,6 +17,7 @@ use @vesper/cranelift-native::api::{
     cc_eq,
     cc_ne,
     cc_uge,
+    cc_ugt,
     declare_function,
     define_function_bytes,
     import_function,
@@ -57,6 +58,7 @@ use @vesper/cranelift-native::api::{
     ty_f64,
     ty_i32,
     ty_i64,
+    ty_i8,
     vals1,
     vals2,
     vals3,
@@ -127,6 +129,7 @@ use super::shapes::{
     I_BINARY,
     I_COMPARE,
     I_CONVERT,
+    I_EXTRACT,
     I_MASK_ALL,
     I_MASK_ANY,
     I_MASK_BINARY,
@@ -136,8 +139,10 @@ use super::shapes::{
     I_NONE,
     I_NOT,
     I_REDUCE,
+    I_REPLACE,
     I_SELECT,
     I_SHIFT,
+    I_SHUFFLE,
     I_SPLAT,
     I_UNARY,
     P_RVV1,
@@ -695,6 +700,68 @@ fn mask_test(
     ins_uextend(inout builder, ty_i64(), flag)
 }
 
+// The bits of lane `i` in the slot at `vector`, in the low bits of an integer
+// register.
+fn load_lane(inout builder.{raw}: Builder, unit: Unit, vector: Value, i: u64) -> Value {
+    let width = lane_width(unit);
+    let offset = wrapping_i32((i *% width));
+    if width == WORD_BYTES {
+        return ins_load(inout builder, ty_i64(), PLAIN, vector, offset);
+    }
+    let ty = if width == F32_BYTES {
+        ty_i32()
+    } else {
+        ty_i8()
+    };
+    let lane = ins_load(inout builder, ty, PLAIN, vector, offset);
+    ins_uextend(inout builder, ty_i64(), lane)
+}
+
+// Write the low bits of `bits` to lane `i` of the slot at `vector`.
+fn store_lane(inout builder.{raw}: Builder, unit: Unit, vector: Value, i: u64, bits: Value) {
+    let width = lane_width(unit);
+    let lane = if width == WORD_BYTES {
+        bits
+    } else {
+        let ty = if width == F32_BYTES {
+            ty_i32()
+        } else {
+            ty_i8()
+        };
+        ins_ireduce(inout builder, ty, bits)
+    };
+    ins_store(inout builder, PLAIN, lane, vector, wrapping_i32((i *% width)));
+}
+
+// `bits` when lane `index` is one of the first `lanes`, else zero.
+fn zero_past(inout builder.{raw}: Builder, lanes: Value, index: u64, bits: Value) -> Value {
+    let zero = iconst(inout builder, 0);
+    let at = iconst(inout builder, wrapping_i64(index));
+    let held = ins_icmp(inout builder, cc_ugt(), lanes, at);
+    ins_select(inout builder, held, bits, zero)
+}
+
+// Lane `k` of the result is lane `i` of `vector`, where `i` is the constant `k`
+// of `request`, or zero when the register has no such lane. The vector's slot
+// holds every index the checker allows.
+fn shuffle(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    unit: Unit,
+    vector: Value,
+    in request: Slice[u64],
+    lanes: Value,
+) -> Value {
+    let made = vector_slot(inout builder, in module, unit);
+    for k in 0..unit.capacity {
+        let source = request.try_get(REQUEST_HEADER_WORDS +% k).unwrap_or(0);
+        let bits = load_lane(inout builder, unit, vector, source);
+        let kept = zero_past(inout builder, lanes, source, bits);
+        store_lane(inout builder, unit, made, k, kept);
+    }
+    made
+}
+
 // Whether the object's target has the instruction set `isa`.
 fn has_isa(in module: Module, isa: u64) -> bool {
     let arch = if isa == SCALABLE_RVV1 {
@@ -714,7 +781,7 @@ fn unreachable_result(
 ) -> Value {
     let zero = iconst(inout builder, 0);
     ins_trapz(inout builder, zero, trap_user(UNREACHABLE_TRAP));
-    if family == I_REDUCE {
+    if family == I_REDUCE || family == I_EXTRACT {
         lane_scalar(inout builder, unit, zero)
     } else {
         vx_alloc(inout builder, in module, wrapping_u32(slot_bytes(unit)), true)
@@ -801,12 +868,22 @@ pub fn scalable_lane_op(
     }
     let family = family_of(intrinsic);
     let op = op_of(intrinsic);
+    // The literal lane indices of `extract`, `replace` and `shuffle`.
+    let constants = first -% REQUEST_HEADER_WORDS;
+    let index = request.try_get(REQUEST_HEADER_WORDS).unwrap_or(0);
+    if (family == I_EXTRACT || family == I_REPLACE) && (constants == 0 || index >= capacity) {
+        return Option::None;
+    }
+    if family == I_SHUFFLE && constants != capacity {
+        return Option::None;
+    }
     let a = value_of_word(request.try_get(first).unwrap_or(0));
     let b = value_of_word(request.try_get(first +% 1).unwrap_or(0));
     let binary = family == I_BINARY
         || family == I_SHIFT
         || family == I_COMPARE
         || family == I_MASK_BINARY
+        || family == I_REPLACE
         || family == I_ACTIVE;
     if binary && count <= first +% 1 {
         return Option::None;
@@ -883,6 +960,20 @@ pub fn scalable_lane_op(
         mask_not(inout builder, in module, unit, a, lanes)
     } else if family == I_MASK_ANY || family == I_MASK_ALL {
         mask_test(inout builder, unit, a, lanes, family == I_MASK_ALL)
+    } else if family == I_EXTRACT {
+        let bits = load_lane(inout builder, unit, a, index);
+        let kept = zero_past(inout builder, lanes, index, bits);
+        lane_scalar(inout builder, unit, kept)
+    } else if family == I_REPLACE {
+        // A copy of the vector, then the lane. A write past the register's
+        // lanes is never read.
+        let copied = Unit { isa, elem: elem_bits_elem(elem), capacity };
+        let made = pair(inout builder, inout module, copied, OP_OR, lanes, a, a);
+        let bits = raw_bits(inout builder, unit, b);
+        store_lane(inout builder, unit, made, index, bits);
+        made
+    } else if family == I_SHUFFLE {
+        shuffle(inout builder, in module, unit, a, in request, lanes)
     } else if family == I_REDUCE {
         match reduce_op(op) {
             Option::Some(lane_op) => {

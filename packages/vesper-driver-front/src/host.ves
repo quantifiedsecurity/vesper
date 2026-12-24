@@ -160,7 +160,7 @@ use super::{
     value,
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
-use super::interface::interface_projections;
+use super::interface::{interface_projections, public_interface};
 use super::ir::{IrStatus, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
@@ -278,6 +278,9 @@ pub struct HostSession {
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
+    // The names of the root package's public items, each NUL-terminated:
+    // the package's own interface.
+    root_public: ChunkSeq[u8],
     sugar: ChunkSeq[u8],
     words: ChunkSeq[u64],
     expansion: ChunkSeq[u64],
@@ -330,6 +333,7 @@ pub fn host_session_new() -> HostSession {
         typer_check: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
+        root_public: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
         words: ChunkSeq::new[u64](),
         expansion: ChunkSeq::new[u64](),
@@ -956,6 +960,127 @@ fn session_text(in s: HostSession) -> Option[String] {
         return String::from_utf8(in source.as_slice());
     }
     String::from_utf8(in s.source.as_slice())
+}
+
+// Whether the session's input is a package.
+pub fn dh_packaged(in s: HostSession) -> bool {
+    s.packaged
+}
+
+// The interface of the loaded package's own modules under the name `package`,
+// left as the session's text.
+pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 {
+    match package_interface(in s, in package) {
+        Option::Some(json) => {
+            s.text = json;
+            PASS_DONE
+        },
+        Option::None => declined(inout s, WHY_WORLD_NO_DECLARATIONS),
+    }
+}
+
+fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    if has_generator(in parsed) {
+        return Option::None;
+    }
+    let d = match decls_bytes_of(in text.as_str(), sink parsed) {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    let w = world_of(sink d);
+    let input = interface_stream(in w, in package);
+    let joined = public_interface(in input.as_slice(), in s.root_public.as_slice());
+    Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
+}
+
+const NAME_QUOTE: u8 = b'"';
+const PATH_SEPARATOR: Str = "::";
+
+// Whether `text[at..]` starts with `expected`.
+fn holds_at(in text: Slice[u8], at: u64, in expected: Slice[u8]) -> bool {
+    at +% expected.len() <= text.len() && starts_with_prefix(in text[at..text.len()], in expected)
+}
+
+// The offset of the first `::` of `text` at or after `from`, or its length.
+fn separator_at(in text: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < text.len() && !holds_at(in text, at, in PATH_SEPARATOR.as_bytes()) {
+        at = at +% 1;
+    }
+    at
+}
+
+fn name_byte(in text: Slice[u8], at: u64) -> bool {
+    match text.try_get(at) {
+        Option::Some(c) =>
+            (c >= b'a' && c <= b'z')
+                || (c >= b'A' && c <= b'Z')
+                || (c >= b'0' && c <= b'9')
+                || c == b'_',
+        Option::None => false,
+    }
+}
+
+// The shown text of the pair whose mangled text is `name`, as its range.
+fn shown_of(in pairs: Slice[u8], in name: Slice[u8]) -> Option[(u64, u64)] {
+    let mut at: u64 = 0;
+    let count = read_word(in pairs, inout at);
+    for _ in 0..count {
+        let (mangled, mangled_end, shown, shown_end) = pair_at(in pairs, at);
+        if (mangled_end -% mangled) == name.len() && holds_at(in pairs, mangled, in name) {
+            return Option::Some((shown, shown_end));
+        }
+        at = shown_end;
+    }
+    Option::None
+}
+
+// A package's interface names each of its items `<package>::<kind>::<name>`,
+// where the checker's name joins the item's package, module path and name. Each
+// is written as the source names it: `@scope/dep::type::module::Item`.
+fn written_names(in json: Slice[u8], in package: Slice[u8], in pairs: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < json.len() {
+        let byte = json.try_get(at).unwrap_or(0);
+        r#out.push(byte);
+        at = at +% 1;
+        let kind_at = at +% package.len() +% PATH_SEPARATOR.len();
+        if byte != NAME_QUOTE
+            || !holds_at(in json, at, in package)
+            || !holds_at(in json, at +% package.len(), in PATH_SEPARATOR.as_bytes())
+        {
+            continue;
+        }
+        let kind_end = separator_at(in json, kind_at);
+        let name_at = kind_end +% PATH_SEPARATOR.len();
+        let mut name_end = name_at;
+        while name_byte(in json, name_end) {
+            name_end = name_end +% 1;
+        }
+        if name_end <= name_at {
+            continue;
+        }
+        let (shown, shown_end) = match shown_of(in pairs, in json[name_at..name_end]) {
+            Option::Some(range) => range,
+            Option::None => continue,
+        };
+        let owner_end = separator_at(in pairs[0..shown_end], shown);
+        r#out.extend(in pairs[shown..owner_end]);
+        r#out.extend(in PATH_SEPARATOR.as_bytes());
+        r#out.extend(in json[kind_at..kind_end]);
+        r#out.extend(in pairs[owner_end..shown_end]);
+        at = name_end;
+    }
+    r#out
 }
 
 // The text and AST of the session's loaded input, for engines that run it
@@ -1914,7 +2039,7 @@ impl HostSession {
 // The layout version of the assembled stream (`assembled_format` of
 // assemble.ves), and the tag of a stream that holds the assembly (a graph
 // handed back has the other).
-const ASSEMBLED_FORMAT: u64 = 2;
+const ASSEMBLED_FORMAT: u64 = 3;
 const ASSEMBLED_HERE: u64 = 0;
 // `dh_print`'s stream for stderr.
 const STREAM_STDERR: u32 = 2;
@@ -1955,6 +2080,7 @@ struct KeptAssembled {
     module: Ast,
     pairs: ChunkSeq[u8],
     sugar: ChunkSeq[u8],
+    own: ChunkSeq[u8],
 }
 
 // The three, copied above the stream's garbage (its word bytes, the
@@ -1966,26 +2092,32 @@ fn kept_assembled(
     sink module: Ast,
     in pairs: Slice[u8],
     in sugar: Slice[u8],
+    in own: Slice[u8],
 ) -> KeptAssembled {
     let top = stage2_heap_mark();
     let mut high_pairs = ChunkSeq::with_capacity[u8](pairs.len());
     high_pairs.extend(in pairs);
     let mut high_sugar = ChunkSeq::with_capacity[u8](sugar.len());
     high_sugar.extend(in sugar);
+    let mut high_own = ChunkSeq::with_capacity[u8](own.len());
+    high_own.extend(in own);
     if base == NO_HEAP_MARK || top < base {
-        return KeptAssembled { module, pairs: high_pairs, sugar: high_sugar };
+        return KeptAssembled { module, pairs: high_pairs, sugar: high_sugar, own: high_own };
     }
     let high = ast_clone_in_heap(in module);
     let need = stage2_heap_mark() -% top;
     if need > (top -% base) {
-        return KeptAssembled { module, pairs: high_pairs, sugar: high_sugar };
+        return KeptAssembled { module, pairs: high_pairs, sugar: high_sugar, own: high_own };
     }
     stage2_heap_reset(base);
     let mut low_pairs = ChunkSeq::with_capacity[u8](high_pairs.len());
     low_pairs.extend(in high_pairs.as_slice());
     let mut low_sugar = ChunkSeq::with_capacity[u8](high_sugar.len());
     low_sugar.extend(in high_sugar.as_slice());
-    KeptAssembled { module: ast_clone_in_heap(in high), pairs: low_pairs, sugar: low_sugar }
+    let mut low_own = ChunkSeq::with_capacity[u8](high_own.len());
+    low_own.extend(in high_own.as_slice());
+    let module = ast_clone_in_heap(in high);
+    KeptAssembled { module, pairs: low_pairs, sugar: low_sugar, own: low_own }
 }
 
 fn word_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
@@ -3954,6 +4086,7 @@ impl HostSession {
             merged,
             packaged,
             pairs,
+            root_public,
             sugar,
             text,
             vsys,
@@ -3996,6 +4129,13 @@ impl HostSession {
             let id = merged.names.intern(in name.as_str()).id();
             merged.m_public.push(id);
         }
+        let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let own_count = r.word(in bytes);
+        for _ in 0..own_count {
+            let (start, end) = read_range(in bytes, inout r.pos);
+            own.extend(in bytes[start..end]);
+            own.push(0);
+        }
         // The qualified pairs: each mangled name's text, then its shown text.
         let mut pairs: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -4023,10 +4163,12 @@ impl HostSession {
                 sink merged,
                 in sorted.as_slice(),
                 in kept_sugar.as_slice(),
+                in own.as_slice(),
             );
             self.merged.clear();
             self.merged.push(sink kept.module);
             self.pairs = kept.pairs;
+            self.root_public = kept.own;
             self.sugar.extend(in kept.sugar.as_slice());
             return PASS_DONE;
         }
