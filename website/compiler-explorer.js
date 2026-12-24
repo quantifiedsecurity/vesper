@@ -12,7 +12,7 @@ function pill(text, tone = "neutral") {
 }
 
 export function hasSimdConstructs(source = "") {
-  return /\b(IsaProfile|VVec|VMask|Vec::|Mask::|Isa::supported|Avx2|Baseline128|tiled\s*\()/.test(source);
+  return /\b(IsaProfile|VVec|VMask|Vec::|Mask::|Isa::supported|Avx2|Avx512|Baseline128|Sve2|Rvv1|tiled\s*\()/.test(source);
 }
 
 export function classifyFunctionCapabilities(fn, sourceLines = []) {
@@ -54,11 +54,15 @@ export function lowerSimdToTargets(source = "") {
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const avx2 = [];
   const neon = [];
+  const sve2 = [];
+  const rvv1 = [];
   const wasm = [];
 
-  const pushAll = (srcLine, a, n, w) => {
+  const pushAll = (srcLine, a, n, s, r, w) => {
     avx2.push({ pc: avx2.length, srcLine, ...a });
     neon.push({ pc: neon.length, srcLine, ...n });
+    sve2.push({ pc: sve2.length, srcLine, ...s });
+    rvv1.push({ pc: rvv1.length, srcLine, ...r });
     wasm.push({ pc: wasm.length, srcLine, ...w });
   };
 
@@ -67,28 +71,36 @@ export function lowerSimdToTargets(source = "") {
     const t = raw.trim();
     if (!t || t.startsWith("//")) return;
 
-    if (t.includes("Isa::supported[Avx2]")) {
+    if (t.includes("Isa::supported[")) {
       pushAll(ln,
         { op: "bt", args: "dword ptr [rip + __vesper_cpu_features], 5", comment: "CPUID.07H:EBX.AVX2[bit 5] -> discharge eff [Isa[Avx2]]" },
         { op: "adrp", args: "x8, __vesper_hwcap", comment: "AArch64 Baseline128 ASIMD always present -> fallthrough" },
+        { op: "tbz", args: "x8, #HWCAP2_SVE2, .Lfallback", comment: "AT_HWCAP2 SVE2 check -> discharge eff [Isa[Sve2]]" },
+        { op: "csrr", args: "t0, vlenb", comment: "RISC-V V-extension VL probe -> discharge eff [Isa[Rvv1]]" },
         { op: "i32.const", args: "1", comment: "Wasm SIMD128 fixed-width 128-bit target capability" },
       );
     } else if (t.includes("active_mask")) {
       pushAll(ln,
         { op: "vpcmpgtb", args: "ymm1, ymm_idx, ymm_lo_hi", comment: "build 32-lane byte predicate mask [lo..hi) in ymm1" },
         { op: "cmhi", args: "v1.16b, v_hi.16b, v_idx.16b", comment: "build 16-lane active byte mask [lo..hi) in v1.16b" },
+        { op: "whilelo", args: "p0.b, x_lo, x_hi", comment: "build hardware-VL scalable predicate p0.b for [lo..hi)" },
+        { op: "vsetvli", args: "t0, a_rem, e8, m1, ta, ma", comment: "strip-mine VL active lanes & materialize v0 mask" },
         { op: "i8x16.lt_u", args: "(v128.load idx_0_15) (i8x16.splat hi)", comment: "build 16-lane predicate mask in v1" },
       );
     } else if (t.includes("VVec::splat") || t.includes("Vec::splat")) {
       pushAll(ln,
         { op: "vpbroadcastb", args: "ymm0, edi", comment: "splat scalar byte across 32 lanes (256-bit YMM)" },
         { op: "dup", args: "v0.16b, w0", comment: "splat scalar byte across 16 lanes (128-bit NEON)" },
+        { op: "dup", args: "z0.b, w0", comment: "splat scalar across all VL scalable SVE2 lanes" },
+        { op: "vmv.v.x", args: "v1, a0", comment: "splat scalar across VL scalable RVV lanes" },
         { op: "i8x16.splat", args: "(local.get $seed)", comment: "splat scalar byte across 16 lanes (v128)" },
       );
     } else if (t.includes("load_masked")) {
       pushAll(ln,
         { op: "vmovdqu", args: "ymm2, ymmword ptr [rsi + rdx]", comment: "masked 32-byte vector load (fault-suppressed tail)" },
         { op: "ldr", args: "q2, [x0, x1]", comment: "16-byte aligned/unaligned vector load into v2.16b" },
+        { op: "ld1b", args: "{z2.b}, p0/z, [x0, x1]", comment: "predicated zeroing scalable load under p0" },
+        { op: "vle8.v", args: "v2, (a0), v0.t", comment: "masked unit-stride scalable RVV load under v0.t" },
         { op: "v128.load", args: "offset=0 (i32.add $ptr $off)", comment: "128-bit linear-memory vector load" },
       );
     }
@@ -96,6 +108,8 @@ export function lowerSimdToTargets(source = "") {
       pushAll(ln,
         { op: "vpcmpeqb", args: "ymm3, ymm0, ymm2", comment: "lane-wise byte equality -> 0xFF / 0x00 mask" },
         { op: "cmeq", args: "v3.16b, v0.16b, v2.16b", comment: "lane-wise 16-byte equality -> 0xFF / 0x00" },
+        { op: "cmpeq", args: "p1.b, p0/z, z0.b, z2.b", comment: "scalable predicated lane equality -> p1.b" },
+        { op: "vmseq.vv", args: "v3, v1, v2, v0.t", comment: "masked scalable lane equality -> mask reg v3" },
         { op: "i8x16.eq", args: "$v0 $v2", comment: "16-lane byte equality mask" },
       );
     }
@@ -103,6 +117,8 @@ export function lowerSimdToTargets(source = "") {
       pushAll(ln,
         { op: "vpand", args: "ymm3, ymm3, ymm1", comment: "intersect comparison hits with active_mask" },
         { op: "and", args: "v3.16b, v3.16b, v1.16b", comment: "mask off inactive tail lanes" },
+        { op: "and", args: "p1.b, p0/z, p1.b, p0.b", comment: "intersect scalable SVE2 predicate registers" },
+        { op: "vmand.mm", args: "v3, v3, v0", comment: "intersect RVV mask register with active v0" },
         { op: "v128.and", args: "$hits $active", comment: "bitwise AND lane predicate masks" },
       );
     }
@@ -110,6 +126,8 @@ export function lowerSimdToTargets(source = "") {
       pushAll(ln,
         { op: "vpxor", args: "ymm4, ymm0, ymm0", comment: "256-bit lane-wise bitwise XOR" },
         { op: "eor", args: "v4.16b, v0.16b, v0.16b", comment: "128-bit lane-wise bitwise EOR" },
+        { op: "eor", args: "z4.d, z0.d, z2.d", comment: "scalable VL-wide bitwise EOR" },
+        { op: "vxor.vv", args: "v4, v1, v2", comment: "scalable VL-wide bitwise XOR" },
         { op: "v128.xor", args: "$v0 $v0", comment: "128-bit lane-wise XOR" },
       );
     }
@@ -117,6 +135,8 @@ export function lowerSimdToTargets(source = "") {
       pushAll(ln,
         { op: "vextracti128", args: "xmm5, ymm4, 1 ; vpxor xmm4, xmm4, xmm5", comment: "tree-fold 32 lanes -> 8-bit XOR reduction" },
         { op: "ext", args: "v5.16b, v4.16b, v4.16b, #8 ; eor v4.8b, v4.8b, v5.8b", comment: "fold 16 lanes -> scalar XOR reduction" },
+        { op: "eorv", args: "b4, p0, z4.b", comment: "single-instruction SVE2 horizontal XOR across VL" },
+        { op: "vredxor.vs", args: "v5, v4, v_zero", comment: "RVV horizontal XOR reduction across VL" },
         { op: "i8x16.extract_lane_u", args: "0 (v128.xor_tree $v4)", comment: "horizontal 16-lane XOR fold" },
       );
     }
@@ -124,6 +144,8 @@ export function lowerSimdToTargets(source = "") {
       pushAll(ln,
         { op: "vpmovmskb", args: "eax, ymm3 ; popcnt eax, eax", comment: "extract 32-bit lane sign mask + hardware POPCNT" },
         { op: "ushr", args: "v3.16b, v3.16b, #7 ; addv b3, v3.16b", comment: "1-bit per true lane -> single-cycle horizontal ADDV" },
+        { op: "cntp", args: "x0, p0, p1.b", comment: "count active true predicate bits across hardware VL" },
+        { op: "vcpop.m", args: "a0, v3", comment: "count true mask bits across hardware VL" },
         { op: "i8x16.bitmask", args: "$hits -> i32.popcnt", comment: "extract 16-bit lane mask + i32.popcnt" },
       );
     }
@@ -131,12 +153,14 @@ export function lowerSimdToTargets(source = "") {
       pushAll(ln,
         { op: "vmovdqa", args: "ymm0, ymmword ptr [rdi + tile_hot_x]", comment: "contiguous 64B cache-line load of 16 hot AoSoA lanes (0 gather)" },
         { op: "ld1", args: "{v0.2d, v1.2d}, [x0]", comment: "contiguous hot-column tile load (cold label untouched)" },
+        { op: "ld1w", args: "{z0.s}, p0/z, [x0]", comment: "scalable SVE2 hot-column tile load (0 gather)" },
+        { op: "vle32.v", args: "v0, (a0)", comment: "scalable RVV hot-column tile load (0 gather)" },
         { op: "v128.load", args: "align=64 $tile_hot_x", comment: "contiguous SoA tile load" },
       );
     }
   });
 
-  return { avx2, neon, wasm, hasSimd: avx2.length > 0 };
+  return { avx2, neon, sve2, rvv1, wasm, hasSimd: avx2.length > 0 };
 }
 
 export function simulateSimdKernel({
@@ -245,7 +269,7 @@ export function renderInlineCompilerPane({ source, trace, request, onHighlightLi
     if (subMode === "simd") {
       const archBar = el("div", "ce-arch-bar");
       archBar.append(el("span", "dbg-subtle", "Target ISA Backend:"));
-      for (const [k, lbl] of [["avx2", "x86_64 AVX2 (256-bit YMM)"], ["neon", "AArch64 NEON (128-bit V0..V31)"], ["wasm", "Wasm SIMD128 (v128)"]]) {
+      for (const [k, lbl] of [["avx2", "x86_64 AVX2 (256b)"], ["neon", "AArch64 NEON (128b)"], ["sve2", "Arm SVE2 (Scalable VL)"], ["rvv1", "RISC-V RVV 1.0 (Scalable VL)"], ["wasm", "Wasm SIMD128"]]) {
         const b = el("button", `dbg-ctrl ${targetArch === k ? "is-selected" : ""}`, lbl);
         b.onclick = () => { targetArch = k; draw(); };
         archBar.append(b);

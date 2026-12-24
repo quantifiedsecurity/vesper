@@ -388,9 +388,9 @@ fn retag_head(inout count: Count, next_head: u64) {
 <h2 id="destination-holes">First-class linear destination holes and fallible construction</h2>
 <p>Difference lists, splay-tree partitions, and breadth-first tree builders construct top-down parent nodes before their child fields exist. A <strong>destination hole</strong> (<code>Hole[T]</code>, <a href="docs/chapter-04.html#ch-4-4">Chapter 4.4</a>) represents one unwritten slot as an unforgeable (<code>E0413</code>), age-graded <code>linear</code> value:</p>
 <ul>
-  <li><code>open_hole</code> opens a block with a root <code>Hole[T]</code> that cannot escape the block’s return type or effect row (while the specification also defines <code>reuse_hole</code> for in-place <code>@fip</code> cell reuse).</li>
+  <li><strong>Opening and zero-allocation <code>@fip</code> cell reuse (<a href="#reuse-hole-example"><code>unbox</code></a> and <code>reuse_hole</code>):</strong> <code>open_hole</code> opens a block with a root <code>Hole[T]</code> that cannot escape the block’s return type or effect row. Inside <code>@fip</code> or allocation-conscious builders, <a href="#reuse-hole-example"><code>let (value, slot) = unbox(sink b)</code></a> unpacks an owned <code>Box[T]</code> without allocating—moving its payload out alongside an unforgeable linear <a href="#reuse-hole-example"><code>ReuseSlot[T]</code></a> (<code>E0413</code>)—and <a href="#reuse-hole-example"><code>reuse_hole(sink slot, |sink d| ...)</code></a> constructs the replacement <code>Box[T]</code> directly in that existing heap cell! A <code>reuse_hole</code> or <code>open_hole</code> closure (like any inline <code>sink</code> callback passed to a total function that invokes it before branching) may also capture an owned <code>Box</code>.</li>
   <li><code>fill_ctor</code> writes a variant, struct, tuple, or <code>Box</code> tag into a hole and splits it into a tuple of child holes (such as <a href="#holes-example"><code>(head, tail)</code></a> for <a href="#holes-example"><code>List::Cons</code></a> and <a href="#holes-example"><code>(next,)</code></a> for <code>Box</code>), while <code>fill_leaf</code> moves a finished value into a slot. When splitting a constructor imported from another module in a package, bring its field types into scope under a uniquely declared type name.</li>
-  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>). Native builds (<code>vesper build</code>), <code>vesper run</code>, and <a href="interop.html#targets"><code>wasm32-wasip2</code></a> execute destination holes across both single files and multi-module packages under <a href="effects.html#ambient-alloc">ambient <code>Alloc</code></a>—walking the root’s drop tree on <code>Err</code> so already-written fields and nested <code>Box</code> subtrees release cleanly once while unwritten holes are skipped, and resetting Wasm linear-memory watermarks in hole-free-argument functions that perform only <code>Fail</code> and host effects:</li>
+  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>). Native builds (<code>vesper build</code>, which also support <a href="#destination-holes"><code>pop()</code></a> and deterministic drop on sequences of <code>Box</code> values and <code>Box</code>-holding structs), <code>vesper run</code>, and <a href="interop.html#targets"><code>wasm32-wasip2</code></a> execute destination holes across single files and multi-module packages under <a href="effects.html#ambient-alloc">ambient <code>Alloc</code></a>—walking the root’s drop tree on <code>Err</code> so already-written fields and nested <code>Box</code> subtrees release cleanly once while unwritten holes are skipped, and resetting Wasm linear-memory watermarks in hole-free-argument functions that perform only <code>Fail</code> and host effects:</li>
 </ul>
 <pre data-file="destination_holes.ves" id="holes-example"><code>enum List {
     Nil,
@@ -434,6 +434,51 @@ fn range_below(n: i64, limit: i64) -&gt; Result[List, i64] {
     <text x="364" y="108" class="d-muted">unfilled slot skipped → Err(x)</text>
   </svg>
   <figcaption><code>Hole[T]</code> threads an unwritten tail slot forward in $O(1)$ without reversing an accumulator list, while <code>abandon</code> discharges linear hole obligations safely on failure.</figcaption>
+</figure>
+<p>Select <strong>Inspect</strong> on the <code>@fip</code> example below to see <a href="#reuse-hole-example"><code>unbox</code></a> and <code>reuse_hole</code> unpack an owned <a href="#reuse-hole-example"><code>Box[Pair]</code></a> and rebuild its swapped fields inside the exact same heap cell with zero allocations:</p>
+<pre data-file="fip_unbox_reuse_hole.ves" id="reuse-hole-example"><code>struct Pair {
+    left: i64,
+    right: i64,
+}
+
+@fip
+fn swap_in_cell(sink pair: Box[Pair]) -&gt; Box[Pair] {
+    let (value, slot) = unbox(sink pair);
+    let Pair { left, right } = value;
+    reuse_hole(sink slot, |sink d| {
+        let (first, second) = fill_ctor(sink d, Pair);
+        fill_leaf(sink first, right);
+        fill_leaf(sink second, left);
+    })
+}
+
+fn main() -&gt; i64 {
+    let cell = Box::new(Pair { left: 12, right: 30 });
+    match swap_in_cell(sink cell) {
+        Box(Pair { left, right }) =&gt; (left -% right) +% 24,
+    }
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 124" role="img" aria-label="Zero-allocation @fip Box cell reuse via unbox yielding value and linear ReuseSlot consumed by reuse_hole and fill_ctor">
+    <rect x="14" y="18" width="190" height="88" rx="7" class="d-blue" />
+    <text x="109" y="42" text-anchor="middle" class="d-title">1. Owned Box @ 0x1010</text>
+    <text x="109" y="66" text-anchor="middle" class="d-mono-sm d-ink-blue">Pair { left: 12, right: 30 }</text>
+    <text x="109" y="86" text-anchor="middle" class="d-muted">sink pair consumed</text>
+    <line x1="204" y1="62" x2="238" y2="62" class="d-line-amber" />
+    <polygon points="238,62 230,58 230,66" class="d-head-amber" />
+    <rect x="240" y="18" width="202" height="88" rx="7" class="d-amber" />
+    <text x="341" y="42" text-anchor="middle" class="d-title">2. unbox(sink pair)</text>
+    <text x="341" y="66" text-anchor="middle" class="d-mono-sm d-ink-amber">(value, slot: ReuseSlot)</text>
+    <text x="341" y="86" text-anchor="middle" class="d-muted">linear cell token (E0413)</text>
+    <line x1="442" y1="62" x2="476" y2="62" class="d-line-teal" />
+    <polygon points="476,62 468,58 468,66" class="d-head-teal" />
+    <rect x="478" y="18" width="188" height="88" rx="7" class="d-teal" />
+    <text x="572" y="42" text-anchor="middle" class="d-title">3. reuse_hole (@fip)</text>
+    <text x="572" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">Pair { left: 30, right: 12 }</text>
+    <text x="572" y="86" text-anchor="middle" class="d-muted">same 0x1010 cell · 0 allocs</text>
+  </svg>
+  <figcaption><a href="#reuse-hole-example"><code>unbox</code></a> separates payload extraction from cell deallocation so <code>reuse_hole</code> can populate the existing allocation field by field under <code>@fip</code>.</figcaption>
 </figure>
 
 <h2 id="layouts">Tiled layouts, portable SIMD vectors, and shaped tensors</h2>
@@ -515,8 +560,9 @@ fn main() -&gt; u64 {
     <text x="468" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">VVec::splat[P, u8] · P::active_mask[u8](0, 6)</text>
     <text x="468" y="88" text-anchor="middle" class="d-muted">128-bit Baseline128 or 256-bit Avx2 from one body</text>
   </svg>
-  <figcaption>A single <a href="#isa-kernel-example"><code>[P: IsaProfile]</code></a> kernel specializes cleanly across <a href="#isa-kernel-example"><code>Avx2</code></a> and <a href="#isa-kernel-example"><code>Baseline128</code></a> once <a href="#isa-kernel-example"><code>Isa::supported</code></a> establishes hardware support.</figcaption>
+  <figcaption>A single <a href="#isa-kernel-example"><code>[P: IsaProfile]</code></a> kernel specializes cleanly across fixed-width and scalable hardware profiles once <a href="#isa-kernel-example"><code>Isa::supported</code></a> establishes hardware support.</figcaption>
 </figure>
+<p>Fixed-width 128-, 256-, and 512-bit profiles (<code>Baseline128</code>, <code>Avx2</code>, <code>Avx512</code>) lower through Cranelift and <a href="pkgs.html"><code>@vesper/cranelift-native</code></a>, while scalable <code>Sve2</code> and <code>Rvv1</code> profiles compile to native Arm SVE2 and RISC-V Vector 1.0 machine code (<a href="pkgs.html"><code>@vesper/simd-code</code></a>) across <code>u8</code>, <code>u32</code>, <code>u64</code>, <code>i64</code>, <code>f32</code>, and <code>f64</code> lanes—executing arithmetic, shifts, masked loads and stores (<a href="#isa-profile-kernels"><code>VVec::load_masked</code></a> / <a href="#isa-profile-kernels"><code>VVec::store_masked</code></a>), lane selections, and reductions at the CPU’s hardware vector length (<a href="#isa-kernel-example"><code>P::lanes[T](mask)</code></a>). Compare lowered <code>Avx2</code>, NEON, <code>Sve2</code>, <code>Rvv1</code>, and Wasm SIMD128 instructions side by side in the <a href="explorers.html#simd-explorer">Interactive SIMD &amp; Compiler Explorer</a>.</p>
 
 <h2 id="shaped-tensors">Shaped tensors and linear paged KV-cache sessions</h2>
 <p>For machine-learning inference and numerical kernels, <code>Tensor[F32, [QH, D]]</code> and <code>Tensor[Bf16, [KV, D]]</code> encode element precision and symbolic dimension expressions directly in types. Paired with <code>KvCachePool</code>, each active attention sequence is represented by a <code>linear</code> handle (<code>ActiveKvSeq</code>, alongside page-level <code>KvPageLease</code> tokens and <code>KvOomError</code> outcomes) so paged device memory is guaranteed to be released on every normal and error path:</p>

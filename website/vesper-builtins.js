@@ -278,24 +278,112 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
     if (path === 'trunc') return mkFloat(Math.trunc(x), ty);
     return mkFloat(x < 0 ? -Math.round(-x) : Math.round(x), ty);
   }
+  if (path === 'unbox') {
+    const b = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const cell = tracer.heap.get(b.heapId);
+    const inner = cell ? deepCloneValue(cell.value) : mkUnit();
+    if (cell) {
+      cell.alive = false;
+      cell.note = 'unboxed -> ReuseSlot';
+    }
+    return { tag: 'tuple', items: [inner, { tag: 'reuse_slot', heapId: b.heapId }] };
+  }
+  if (path === 'reuse_hole') {
+    const slot = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const fnVal = tracer.evalArgValue(argExprs[1], frame, 'sink');
+    const cell = tracer.heap.get(slot.heapId);
+    if (cell) {
+      cell.alive = true;
+      cell.reusedCount = (cell.reusedCount || 0) + 1;
+      cell.note = 'rebuilt via reuse_hole (@fip)';
+    }
+    const hole = {
+      tag: 'hole',
+      heapId: slot.heapId,
+      setter: v => { if (cell) cell.value = v; },
+    };
+    tracer.invokeCallable(fnVal, [{ mode: 'sink', value: hole }], frame.line);
+    return { tag: 'box', heapId: slot.heapId };
+  }
   if (path === 'try_open_hole' || path === 'open_hole') {
     const id = ++tracer.nextHeapId;
+    let built = mkUnit();
     tracer.heap.set(id, { id, kind: 'Hole', addr: `0x${(0x4000 + id * 0x10).toString(16)}`, value: mkStr('unfilled'), alive: true, note: 'destination hole' });
-    const h = { tag: 'hole', heapId: id };
+    const h = {
+      tag: 'hole',
+      heapId: id,
+      setter: v => {
+        built = v;
+        const c = tracer.heap.get(id);
+        if (c) { c.value = v; c.note = 'filled'; }
+      },
+    };
+    if (argExprs.length > 0) {
+      const fnVal = tracer.evalArgValue(argExprs[0], frame, 'sink');
+      const res = tracer.invokeCallable(fnVal, [{ mode: 'sink', value: h }], frame.line);
+      if (path === 'try_open_hole') {
+        return res?.tag === 'enum' && res.variant === 'Err' ? errVal(res.fields['0']) : okVal(built);
+      }
+      return built;
+    }
     return path === 'try_open_hole' ? okVal(h) : h;
+  }
+  if (path === 'fill_ctor') {
+    const h = tracer.evalArgValue(argExprs[0], frame, 'sink');
+    const ctorExpr = argExprs[1]?.expr || argExprs[1];
+    const ctorPath = ctorExpr?.name || ctorExpr?.path || '';
+    if (ctorPath === 'Box') {
+      const boxId = ++tracer.nextHeapId;
+      tracer.heap.set(boxId, { id: boxId, kind: 'Box', addr: `0x${(0x1000 + boxId * 0x10).toString(16)}`, value: mkUnit(), alive: true, reusedCount: 0, note: '' });
+      const boxVal = { tag: 'box', heapId: boxId };
+      if (h.setter) h.setter(boxVal);
+      const childHole = { tag: 'hole', heapId: boxId, setter: v => { tracer.heap.get(boxId).value = v; } };
+      return { tag: 'tuple', items: [childHole] };
+    }
+    const stDecl = tracer.structs.get(ctorPath);
+    if (stDecl) {
+      const fields = {};
+      for (const f of stDecl.fields) fields[f.name] = mkUnit();
+      const stVal = { tag: 'struct', typeName: stDecl.name, mode: stDecl.mode || 'affine', fields };
+      if (h.setter) h.setter(stVal);
+      const childHoles = stDecl.fields.filter(f => !f.isGhost).map(f => ({
+        tag: 'hole',
+        setter: v => { stVal.fields[f.name] = v; },
+      }));
+      return { tag: 'tuple', items: childHoles };
+    }
+    if (ctorPath.includes('::')) {
+      const [enName, varName] = ctorPath.split('::');
+      const enDecl = tracer.enums.get(enName);
+      const varDecl = enDecl?.variants?.find(v => v.name === varName);
+      const fields = {};
+      const arity = varDecl?.fields?.length || 0;
+      const enVal = { tag: 'enum', enumName: enName, variant: varName, mode: enDecl?.mode || 'affine', fields };
+      if (h.setter) h.setter(enVal);
+      const childHoles = Array.from({ length: arity }, (_, idx) => ({
+        tag: 'hole',
+        setter: v => { enVal.fields[String(idx)] = v; },
+      }));
+      return arity === 0 ? mkUnit() : { tag: 'tuple', items: childHoles };
+    }
+    return mkUnit();
   }
   if (path === 'fill_leaf') {
     const h = tracer.evalArgValue(argExprs[0], frame, 'sink');
     const v = tracer.evalArgValue(argExprs[1], frame, 'sink');
-    const cell = tracer.heap.get(h.heapId);
-    if (cell) { cell.value = v; cell.note = 'filled'; }
-    return v;
+    if (h.setter) h.setter(v);
+    else if (h.heapId) {
+      const cell = tracer.heap.get(h.heapId);
+      if (cell) { cell.value = v; cell.note = 'filled'; }
+    }
+    return mkUnit();
   }
   if (path === 'abandon') {
     const h = tracer.evalArgValue(argExprs[0], frame, 'sink');
-    const cell = tracer.heap.get(h.heapId);
+    const err = argExprs[1] ? tracer.evalArgValue(argExprs[1], frame, 'sink') : mkUnit();
+    const cell = h.heapId ? tracer.heap.get(h.heapId) : null;
     if (cell) { cell.alive = false; cell.note = 'abandoned cleanly'; }
-    return mkUnit();
+    return err;
   }
   return undefined;
 }

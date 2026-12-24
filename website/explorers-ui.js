@@ -287,6 +287,8 @@ function mountSimdCompilerExplorer(host, request) {
     for (const [id, lbl] of [
       ['avx2', 'x86_64 AVX2'],
       ['neon', 'AArch64 NEON'],
+      ['sve2', 'Arm SVE2 (Scalable)'],
+      ['rvv1', 'RISC-V RVV 1.0 (Scalable)'],
       ['wasm', 'Wasm SIMD128'],
       ['audit', 'Codex Zero-Heap Audit'],
       ['lean', 'Stage-2 Lean 4'],
