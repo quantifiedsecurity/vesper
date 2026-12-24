@@ -259,3 +259,60 @@ fn run_doorbell() -&gt; u64 {
     (sink bell).ring_and_close() +% 2
 }
 </code></pre>
+
+<h2 id="deterministic-drop">Constant-stack recursive teardown and sequence drop order</h2>
+<p>While <code>linear</code> values must be consumed explicitly, owned <code>affine</code> data—including deep recursive <code>Box</code> spines, generic type parameters instantiated with heap boxes, and growable <code>ChunkSeq</code> buffers—releases automatically and deterministically across normal scope exits, reassignments, handled <code>return</code> clauses, and <code>Fail</code> unwinds (<a href="docs/reference.html#ch-13-5">Chapter 13.5</a>):</p>
+<ul>
+  <li><strong>Constant-stack recursive release:</strong> Native drop glue unlinks recursive boxed enums and structs iteratively in $O(1)$ call-stack space rather than recursing down each <a href="#recursive-drop-example"><code>Box[Chain]</code></a> child, so freeing million-node linked lists or ASTs cannot overflow a fiber or thread stack.</li>
+  <li><strong>Reverse-index sequence teardown:</strong> Before freeing or overwriting an owned <code>ChunkSeq</code> buffer, Vesper drops each live <code>affine</code> element once from <a href="#deterministic-drop"><code>len - 1</code></a> down to <code>0</code> (releasing nested boxes inside struct or enum elements along the way, and skipping empty or drained buffers).</li>
+</ul>
+<pre data-file="recursive_chain_drop.ves" id="recursive-drop-example" data-output="42"><code>enum Chain {
+    End,
+    Link(u64, Box[Chain]),
+}
+
+fn build_chain(steps: u64, top: u64, sink acc: Chain) -&gt; Chain {
+    if steps == 0 {
+        Chain::Link(top, Box::new(sink acc))
+    } else {
+        build_chain(steps -% 1, top, Chain::Link(steps, Box::new(sink acc)))
+    }
+}
+
+fn head_or_zero(in c: Chain) -&gt; u64 {
+    match c {
+        Chain::End =&gt; 0,
+        Chain::Link(v, _) =&gt; v,
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut batch = ChunkSeq::new[Chain]();
+    batch.push(build_chain(4, 12, Chain::End));
+    batch.push(build_chain(4, 30, Chain::End));
+    let a = match batch.try_get(0) {
+        Option::Some(c) =&gt; head_or_zero(in c),
+        Option::None =&gt; 0,
+    };
+    let b = match batch.try_get(1) {
+        Option::Some(c) =&gt; head_or_zero(in c),
+        Option::None =&gt; 0,
+    };
+    a +% b
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 128" role="img" aria-label="Reverse-index ChunkSeq teardown from len-1 down to 0 paired with O(1) constant-stack iterative Box spine release">
+    <rect x="14" y="16" width="316" height="96" rx="7" class="d-blue" />
+    <text x="172" y="38" text-anchor="middle" class="d-title">1. ChunkSeq Reverse-Index Drop</text>
+    <text x="172" y="64" text-anchor="middle" class="d-mono-sm d-ink-blue">slot[len - 1] → ... → slot[1] → slot[0]</text>
+    <text x="172" y="88" text-anchor="middle" class="d-muted">LIFO element order · outer buffer freed last</text>
+    <line x1="330" y1="64" x2="362" y2="64" class="d-line-teal" />
+    <polygon points="362,64 354,60 354,68" class="d-head-teal" />
+    <rect x="364" y="16" width="302" height="96" rx="7" class="d-teal" />
+    <text x="515" y="38" text-anchor="middle" class="d-title">2. Iterative O(1)-Stack Spine Release</text>
+    <text x="515" y="64" text-anchor="middle" class="d-mono-sm d-ink-teal">Link(30) → Box → Link(1) → ... → End</text>
+    <text x="515" y="88" text-anchor="middle" class="d-muted">unlinks Box chain in loop · 0 stack growth</text>
+  </svg>
+  <figcaption>Scope exit drops <a href="#recursive-drop-example"><code>batch</code></a> from index <code>1</code> down to <code>0</code>, iteratively unlinking each <a href="#recursive-drop-example"><code>Chain</code></a> spine in constant stack space.</figcaption>
+</figure>
