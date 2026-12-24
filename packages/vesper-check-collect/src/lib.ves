@@ -67,7 +67,7 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
-use @vesper/ast::generators::{GeneratorShell, generator_shells};
+use @vesper/ast::generators::{GeneratorShell, generator_shell, generator_shells};
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/check-data::pack_text;
@@ -92,14 +92,7 @@ use @vesper/preludes::{
     trace_source,
     workers_source,
 };
-use self::boxes::{
-    box_dump,
-    needs_append_buffer,
-    needs_atomic_box,
-    needs_atomics,
-    needs_box,
-    needs_shared,
-};
+use self::boxes::{box_dump, prelude_needs};
 use self::codes::{
     APOSTROPHE,
     AP_CTOR,
@@ -158,6 +151,17 @@ use self::prelude::{
 };
 use self::regions::{builtin_region, needs_region, signature_uses_region};
 use self::secret::secret_source;
+use self::signature::{
+    blanket,
+    marked_heap_free,
+    put_adt_signature,
+    put_conformance,
+    put_effect_signature,
+    put_fn,
+    put_generator,
+    put_trait,
+};
+pub use self::signature::SIGNATURE_NAME_QUOTE;
 use self::trace::{asks_telemetrable, names_head, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
 
@@ -1353,16 +1357,17 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     let s_end = max32(w_end, prelude_end(in strings, s_shift, in defined));
     let a_shift = max32(s_end, module_last) +% 1;
     let mut asrc = String::new();
-    if needs_atomics(in module) {
+    let needs = prelude_needs(in module);
+    if needs.atomics {
         asrc.push_str(in atomics_source());
     }
-    if needs_shared(in module) {
+    if needs.shared {
         asrc.push_str(in shared_source());
     }
-    if needs_atomic_box(in module) {
+    if needs.atomic_box {
         asrc.push_str(in atomic_box_source());
     }
-    if needs_append_buffer(in module) {
+    if needs.append_buffer {
         asrc.push_str(in append_buffer_source());
     }
     if needs_workers(in uses, in module) {
@@ -1404,7 +1409,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     let none_defined = interner_new();
     collect_all(inout c, in s.base, SRC_BASE, 0, false, in none_defined);
     collect_all(inout c, in s.region, SRC_REGION, 0, false, in none_defined);
-    if needs_box(in s.module) {
+    if needs.boxes {
         let mut key = String::new();
         key.push_str(in "Box");
         let was = insert(inout c.adts, in key, Entry { src: SRC_BOX, node: none(), imp: none() });
@@ -2476,6 +2481,478 @@ pub fn has_generator(in a: Ast) -> bool {
     false
 }
 
+// ------------------------------------------------- interface declarations
+
+// The `WorldDecls` stream an interface export reads. It takes a module with
+// traits, conformances, trait bounds and generators, none of which the world
+// holds: `unrepresented_exports` lists what the export marks as outside its
+// schema.
+pub fn interface_declarations_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
+    if probe.m_model_uses.len() > 0
+        || needs_other_frontend_with_builtins(in source, in probe)
+        || wants_stream_prelude(in probe)
+        || passes_region_argument(in probe)
+    {
+        return Option::None;
+    }
+    Option::Some(checked_declarations(sink probe))
+}
+
+// A record of `unrepresented_exports` is a mark, the export's `kind::name` and
+// its signature, or else the reason it has none, each of the last two ended by
+// NUL.
+pub const EXPORT_ADDED: u8 = b'+';
+pub const EXPORT_REPLACED: u8 = b'=';
+pub const EXPORT_ADDED_SIGNATURE: u8 = b'*';
+pub const EXPORT_REPLACED_SIGNATURE: u8 = b'~';
+// Says of the function export `kind::name` that it does not grow the heap. Its
+// text is empty.
+pub const EXPORT_HEAP_FREE: u8 = b'!';
+// The written signature of a function, type or effect export, for one the
+// schema turns out not to describe.
+pub const EXPORT_FALLBACK_SIGNATURE: u8 = b'?';
+// The row entries that decide whether a function may grow the heap.
+const REALTIME_ROW_ENTRY: Str = "Realtime";
+const HEAP_ROW_ENTRY: Str = "Alloc";
+const GENERATOR_REASON: Str = "this generator's signature is not representable in this interface schema";
+const BOUND_REASON: Str = "trait bounds on this declaration are not representable in this interface schema";
+// Stands for the subject of a conformance for every type, in its export's
+// name. No type is named so.
+pub const BLANKET_SUBJECT: Str = "_";
+const TRAIT_REASON: Str = "this trait's signature is not representable in this interface schema";
+const CONFORMANCE_REASON: Str = "this conformance is not representable in this interface schema";
+const FN_KIND: Str = "fn::";
+const TYPE_KIND: Str = "type::";
+const EFFECT_KIND: Str = "effect::";
+const TRAIT_KIND: Str = "trait::";
+const MODEL_KIND: Str = "model::";
+const IMPL_KIND: Str = "impl::";
+// A lowered generator's `next` method answers `Option` of the item it yields.
+const STEP_METHOD: Str = "next";
+const ADT_MODE_LINEAR: u8 = 2;
+
+fn put_record(inout o: ChunkSeq[u8], mark: u8, in kind: Str, in name: Str, in text: Slice[u8]) {
+    o.push(mark);
+    o.extend(in kind.as_bytes());
+    o.extend(in name.as_bytes());
+    o.push(0);
+    o.extend(in text);
+    o.push(0);
+}
+
+// The name of function `f`: `Type::method` for a method of an `impl`.
+fn exported_fn_name(in a: Ast, f: u32) -> String {
+    let mut name = String::new();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_IMPL {
+            continue;
+        }
+        let block = impl_node(in a, it.node);
+        for j in 0..list_len(in a, block.methods) {
+            if list_at(in a, block.methods, j) == f {
+                let owner = type_name(in a, block.ty);
+                if owner != none() {
+                    name.push_str(in name_text(in a, owner).as_str());
+                    name.push_str(in MEMBER_SEPARATOR);
+                }
+            }
+        }
+    }
+    name.push_str(in name_text(in a, fn_node(in a, f).name).as_str());
+    name
+}
+
+// Whether function `f` is a lowered generator: it answers its frame.
+fn answers_frame(in a: Ast, f: u32) -> bool {
+    let head = type_name(in a, fn_node(in a, f).result);
+    if head == none() {
+        return false;
+    }
+    let text = name_text(in a, head);
+    starts_with_text(in text.as_bytes(), in GENERATOR_FRAME_PREFIX.as_bytes())
+}
+
+// The mode of the frame type `frame`: whether the generator is linear.
+fn frame_linear(in a: Ast, frame: u32) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == I_ADT {
+            let adt = adt_node(in a, it.node);
+            if adt.name == frame {
+                return adt.mode == ADT_MODE_LINEAR;
+            }
+        }
+    }
+    false
+}
+
+// The `next` method of the frame type `frame`, or `none()`.
+fn step_method(in a: Ast, frame: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_IMPL {
+            continue;
+        }
+        let block = impl_node(in a, it.node);
+        if type_name(in a, block.ty) != frame {
+            continue;
+        }
+        for j in 0..list_len(in a, block.methods) {
+            let method = list_at(in a, block.methods, j);
+            let name = name_text(in a, fn_node(in a, method).name);
+            if ends_with_text(in name.as_bytes(), in STEP_METHOD.as_bytes()) {
+                return method;
+            }
+        }
+    }
+    none()
+}
+
+// The signature of the lowered generator `f`: its parameters are the
+// constructor's, and its item and effects its step's.
+fn put_lowered_generator(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    f: u32,
+    in name: String,
+    in heap_free: Slice[bool],
+) -> bool {
+    let frame = type_name(in a, fn_node(in a, f).result);
+    let step = step_method(in a, frame);
+    if step == none() {
+        return false;
+    }
+    let answer = type_at(in a, fn_node(in a, step).result);
+    if list_len(in a, answer.b) != 1 {
+        return false;
+    }
+    let item = list_at(in a, answer.b, 0);
+    put_generator(inout o, in a, frame_linear(in a, frame), f, step, item, in name, in heap_free)
+}
+
+// Whether a trait bound belongs to `owner`.
+fn has_bounds(in a: Ast, in owner: String) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(bound) = a.bounds.at(widen_u64(word32(in a.m_bounds, i))) {
+            if bound.owner != none() {
+                let name = name_text(in a, bound.owner);
+                if same_text(in name.as_bytes(), in owner.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the row of function `f` lists `Realtime` without `Alloc`.
+fn realtime_without_alloc(in a: Ast, f: u32) -> bool {
+    let e = fn_node(in a, f).effects;
+    if e == none() {
+        return false;
+    }
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() });
+    let mut realtime = false;
+    for i in 0..list_len(in a, row.instances) {
+        let one = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        let name = name_text(in a, one.name);
+        if same_text(in name.as_bytes(), in REALTIME_ROW_ENTRY.as_bytes()) {
+            realtime = true;
+        } else if same_text(in name.as_bytes(), in HEAP_ROW_ENTRY.as_bytes()) {
+            return false;
+        }
+    }
+    realtime
+}
+
+// Which functions of `a`, by id, do not grow the heap: those `bounded` marks
+// for their header or their package, the `@fip` ones and the realtime ones.
+fn heap_free_fns(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[bool] {
+    let mut marked = ChunkSeq::new[bool]();
+    for i in 0..a.fns.items.len() {
+        let f = wrapping_u32(i);
+        marked.push(
+            marked_heap_free(in bounded, f)
+                || fn_node(in a, f).fip
+                || realtime_without_alloc(in a, f),
+        );
+    }
+    marked
+}
+
+// Records the function `f` when it is a generator or has trait bounds, and
+// otherwise whether it does not grow the heap.
+fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[bool]) {
+    // A deferred generator is recorded as one.
+    if generator_shell(in a, f).is_some() {
+        return;
+    }
+    let name = exported_fn_name(in a, f);
+    let generator = answers_frame(in a, f);
+    if !generator && !has_bounds(in a, in name) {
+        if marked_heap_free(in heap_free, f) {
+            put_record(inout o, EXPORT_HEAP_FREE, in FN_KIND, in name.as_str(), in "".as_bytes());
+        }
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "fn".as_bytes());
+        let outer = ChunkSeq::new[u32]();
+        if put_fn(inout text, in a, in outer, f, in name, in heap_free) {
+            put_record(
+                inout o,
+                EXPORT_FALLBACK_SIGNATURE,
+                in FN_KIND,
+                in name.as_str(),
+                in text.as_slice(),
+            );
+        }
+        return;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    let written = if generator {
+        put_lowered_generator(inout text, in a, f, in name, in heap_free)
+    } else {
+        text.extend(in "fn".as_bytes());
+        let outer = ChunkSeq::new[u32]();
+        put_fn(inout text, in a, in outer, f, in name, in heap_free)
+    };
+    if written {
+        put_record(
+            inout o,
+            EXPORT_REPLACED_SIGNATURE,
+            in FN_KIND,
+            in name.as_str(),
+            in text.as_slice(),
+        );
+        return;
+    }
+    let reason = if generator {
+        GENERATOR_REASON.as_bytes()
+    } else {
+        BOUND_REASON.as_bytes()
+    };
+    put_record(inout o, EXPORT_REPLACED, in FN_KIND, in name.as_str(), in reason);
+}
+
+// Records every generator and every function with a trait bound.
+fn put_fn_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == I_FN {
+            put_fn_record(inout o, in a, it.node, in heap_free);
+        } else if it.kind == I_IMPL {
+            let block = impl_node(in a, it.node);
+            for j in 0..list_len(in a, block.methods) {
+                put_fn_record(inout o, in a, list_at(in a, block.methods, j), in heap_free);
+            }
+        }
+    }
+}
+
+// Whether the trait `trait_ref` names is one declared here without `pub`.
+fn private_trait(in a: Ast, trait_ref: u32) -> bool {
+    let Option::Some(r) = a.trait_refs.get(idx_from_raw[TraitRefNode](trait_ref)) else {
+        return false;
+    };
+    let local = find_local_trait_node(in a, r.name);
+    local != none() && !trait_node(in a, local).public
+}
+
+// Records the conformance `conf` under `kind::name`, with its signature when
+// it has one.
+fn put_conformance_record(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    conf: ConfNode,
+    in kind: Str,
+    in name: Str,
+    in heap_free: Slice[bool],
+) {
+    let mut text = ChunkSeq::new[u8]();
+    if put_conformance(inout text, in a, conf, in heap_free) {
+        put_record(inout o, EXPORT_ADDED_SIGNATURE, in kind, in name, in text.as_slice());
+    } else {
+        put_record(inout o, EXPORT_ADDED, in kind, in name, in CONFORMANCE_REASON.as_bytes());
+    }
+}
+
+// The record of the type or effect `name`, whose signature `text` is when
+// `written`. A bounded one is compared by it.
+fn put_type_record(
+    inout o: ChunkSeq[u8],
+    bounded: bool,
+    written: bool,
+    in kind: Str,
+    in name: Str,
+    in text: Slice[u8],
+) {
+    if written {
+        let mark = if bounded {
+            EXPORT_REPLACED_SIGNATURE
+        } else {
+            EXPORT_FALLBACK_SIGNATURE
+        };
+        put_record(inout o, mark, in kind, in name, in text);
+    } else if bounded {
+        put_record(inout o, EXPORT_REPLACED, in kind, in name, in BOUND_REASON.as_bytes());
+    }
+}
+
+// Records every struct, enum and effect.
+fn put_type_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        let mut text = ChunkSeq::new[u8]();
+        if it.kind == I_ADT {
+            let node = adt_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let written = put_adt_signature(inout text, in a, node, in name);
+            let bounded = has_bounds(in a, in name);
+            put_type_record(
+                inout o,
+                bounded,
+                written,
+                in TYPE_KIND,
+                in name.as_str(),
+                in text.as_slice(),
+            );
+        } else if it.kind == I_EFFECT {
+            let node = effect_decl_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let written = put_effect_signature(inout text, in a, node, in name, in heap_free);
+            let bounded = has_bounds(in a, in name);
+            put_type_record(
+                inout o,
+                bounded,
+                written,
+                in EFFECT_KIND,
+                in name.as_str(),
+                in text.as_slice(),
+            );
+        }
+    }
+}
+
+// Records every deferred generator: one that borrows a parameter keeps the
+// declaration it was written with.
+fn put_deferred_generators(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+    let shells: ChunkSeq[GeneratorShell] = generator_shells(in a);
+    for i in 0..shells.len() {
+        if let Option::Some(shell) = shells.try_get(i) {
+            let name = exported_fn_name(in a, shell.id);
+            let mut text = ChunkSeq::new[u8]();
+            if put_generator(
+                inout text,
+                in a,
+                shell.mode == ADT_MODE_LINEAR,
+                shell.id,
+                shell.id,
+                fn_node(in a, shell.id).result,
+                in name,
+                in heap_free,
+            ) {
+                put_record(
+                    inout o,
+                    EXPORT_REPLACED_SIGNATURE,
+                    in FN_KIND,
+                    in name.as_str(),
+                    in text.as_slice(),
+                );
+            } else {
+                put_record(
+                    inout o,
+                    EXPORT_REPLACED,
+                    in FN_KIND,
+                    in name.as_str(),
+                    in GENERATOR_REASON.as_bytes(),
+                );
+            }
+        }
+    }
+}
+
+// The exports of `a` that are compared by their written signature: generators,
+// and functions, types and effects with a trait bound, replace their
+// declaration, and traits and conformances are added. A signature that cannot
+// be written is unrepresented. Every other function, type and effect has its
+// signature recorded to fall back on. `bounded` marks, by id, the
+// functions whose header or package forbids heap growth.
+pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let heap_free = heap_free_fns(in a, in bounded);
+    put_type_records(inout o, in a, in heap_free.as_slice());
+    put_fn_records(inout o, in a, in heap_free.as_slice());
+    put_deferred_generators(inout o, in a, in heap_free.as_slice());
+    for i in 0..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = item_node(in a, id);
+        if it.kind == I_TRAIT {
+            let node = trait_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let mut text = ChunkSeq::new[u8]();
+            if put_trait(inout text, in a, node, in heap_free.as_slice()) {
+                put_record(
+                    inout o,
+                    EXPORT_ADDED_SIGNATURE,
+                    in TRAIT_KIND,
+                    in name.as_str(),
+                    in text.as_slice(),
+                );
+            } else {
+                put_record(
+                    inout o,
+                    EXPORT_ADDED,
+                    in TRAIT_KIND,
+                    in name.as_str(),
+                    in TRAIT_REASON.as_bytes(),
+                );
+            }
+        } else if it.kind == I_CONFORMANCE && !generator_stream_conformance(in a, it.node) {
+            let conf = conf_node(in a, it.node);
+            // Nothing outside the package sees a private trait's conformances.
+            if private_trait(in a, conf.trait_ref) {
+                continue;
+            }
+            if conf.model != none() {
+                let name = name_text(in a, conf.model);
+                put_conformance_record(
+                    inout o,
+                    in a,
+                    conf,
+                    in MODEL_KIND,
+                    in name.as_str(),
+                    in heap_free.as_slice(),
+                );
+                continue;
+            }
+            let mut name = String::new();
+            let subject = type_name(in a, conf.self_ty);
+            if blanket(in a, conf) {
+                name.push_str(in BLANKET_SUBJECT);
+            } else if subject != none() {
+                name.push_str(in name_text(in a, subject).as_str());
+            }
+            name.push_str(in MEMBER_SEPARATOR);
+            if let Option::Some(r) = a.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) {
+                name.push_str(in name_text(in a, r.name).as_str());
+            }
+            put_conformance_record(
+                inout o,
+                in a,
+                conf,
+                in IMPL_KIND,
+                in name.as_str(),
+                in heap_free.as_slice(),
+            );
+        }
+    }
+    o
+}
+
 // The symbols that are a string literal's value. The name table holds them
 // beside the names, and a string that spells a generator's name is not one.
 fn string_values(in a: Ast) -> ChunkSeq[bool] {
@@ -2488,6 +2965,23 @@ fn string_values(in a: Ast) -> ChunkSeq[bool] {
         }
     }
     values
+}
+
+fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    a.len() == b.len() && starts_with_text(in a, in b)
+}
+
+fn ends_with_text(in text: Slice[u8], in suffix: Slice[u8]) -> bool {
+    if text.len() < suffix.len() {
+        return false;
+    }
+    let from = text.len() -% suffix.len();
+    for i in 0..suffix.len() {
+        if text.try_get(from +% i) != suffix.try_get(i) {
+            return false;
+        }
+    }
+    true
 }
 
 fn starts_with_text(in text: Slice[u8], in prefix: Slice[u8]) -> bool {

@@ -84,6 +84,7 @@ use @vesper/ast::generators::{generator_shells, has_push_shells, push_shells_vie
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
     RegionError,
+    formals as region_formals,
     passes_region_argument,
     region_argument_message,
     region_source_shift,
@@ -381,16 +382,17 @@ use @vesper/front::kinds::{
     k_eff,
     k_eq,
     k_fn,
+    k_l_brace,
     k_l_bracket,
     k_l_paren,
     k_lower,
+    k_r_brace,
     k_r_bracket,
     k_r_paren,
     k_true,
 };
 use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
 use @vesper/test-runner::attrs::extract_token_attrs;
-use @vesper/test-runner::discover::toks;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
     excludes_method,
@@ -1561,6 +1563,36 @@ fn spells_region_label(in body: Slice[u8], in ck: Ck, at: u64, count: u64) -> bo
     false
 }
 
+// Whether the call record at `at` of `ck.region_calls` passes every function
+// named `wanted` its own region parameters, in order. Instantiating such a
+// call renames nothing, so it captures nothing.
+fn passes_own_regions(in a: Ast, in ck: Ck, in wanted: Slice[u8], at: u64, count: u64) -> bool {
+    let mut found = false;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
+            let name = name_text(in a, f.name);
+            if !same_bytes(in name.as_bytes(), in wanted) {
+                continue;
+            }
+            let params = region_formals(in a, f);
+            if params.len() != count {
+                return false;
+            }
+            for k in 0..count {
+                let label = u32_at(in ck.region_calls, (at +% REGION_CALL_HEADER) +% k);
+                let mut spelled = ChunkSeq::new[u8]();
+                ck.ctx.names.write(label -% 1, inout spelled);
+                let param = name_text(in a, params.try_get(k).unwrap_or(NONE32));
+                if !same_bytes(in param.as_bytes(), in spelled.as_slice()) {
+                    return false;
+                }
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 // Whether a call that passes regions (`f[a: Region](..)`) names a region that
 // its callee's source spells: `Specializer::instantiate` rejects such an
 // argument as captured when the callee keeps a label or binds a value of that
@@ -1594,6 +1626,10 @@ fn region_capture_with_buffers(
         let count = widen_u64(u32_at(in ck.region_calls, at +% REGION_CALL_COUNT));
         let mut wanted = ChunkSeq::new[u8]();
         ck.ctx.names.write(callee, inout wanted);
+        if passes_own_regions(in a, in ck, in wanted.as_slice(), at, count) {
+            at = (at +% REGION_CALL_HEADER) +% count;
+            continue;
+        }
         seen.clear();
         pending.clear();
         for i in 0..a.fns.len() {
@@ -1895,7 +1931,6 @@ fn view_rewrite_first(in ck: Ck) -> bool {
 // first, and E0143/E0144 end the check before it.
 fn option_try_rewritable(in ck: Ck) -> bool {
     !ck.view_rewrite
-        && ck.box_coercions.is_empty()
         && !has_word(in ck.r#out.as_slice(), "E0143")
         && !has_word(in ck.r#out.as_slice(), "E0144")
 }
@@ -6484,62 +6519,123 @@ fn next_visible(in source: Slice[u8], from: u64) -> u64 {
     at
 }
 
-// Whether an `eff` of `header` may start an empty row: whitespace alone, or a
-// comment, stands between it, a `[` and a `]`. Most headers name an effect, so
-// this spares them the lexer.
-fn empty_row_text(in header: Slice[u8]) -> bool {
+// Where an `eff` of `header` at or after `from` may start an empty row:
+// whitespace alone, or a comment, stands between it, a `[` and a `]`. Most
+// headers name an effect, so this spares them the lexer.
+fn empty_row_text(in header: Slice[u8], from: u64) -> Option[u64] {
     let keyword = EFFECT_KEYWORD.as_bytes().len();
-    let mut at = 0u64;
+    let mut at = from;
     loop {
         if at >= header.len() {
-            return false;
+            return Option::None;
         }
         if !starts_with_at(in header, at, EFFECT_KEYWORD) {
             at = at +% 1;
             continue;
         }
-        at = at +% keyword;
-        let open = next_visible(in header, at);
+        let after = at +% keyword;
+        let open = next_visible(in header, after);
         let inside = next_visible(in header, open +% 1);
         if byte_at(in header, open) == SLASH_BYTE
             || (byte_at(in header, open) == OPEN_BRACKET_BYTE
                 && (byte_at(in header, inside) == CLOSE_BRACKET_BYTE
                     || byte_at(in header, inside) == SLASH_BYTE))
         {
-            return true;
+            return Option::Some(at);
         }
+        at = after;
     }
 }
 
+// Every `empty_row_text` of `source`, first to last.
+fn empty_row_texts(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    let mut from: u64 = 0;
+    while let Option::Some(at) = empty_row_text(in source, from) {
+        found.push(at);
+        from = at +% 1;
+    }
+    found
+}
+
+// Whether one of `texts` (`empty_row_texts`) lies in `start..end`.
+fn holds_empty_row_text(in texts: Slice[u64], start: u64, end: u64) -> bool {
+    let mut low: u64 = 0;
+    let mut high = texts.len();
+    while low < high {
+        let middle = low +% ((high -% low) / 2);
+        if texts.try_get(middle).unwrap_or(NONE64) < start {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    texts.try_get(low).unwrap_or(NONE64) < end
+}
+
+// How much of a header is lexed first. A generated function can span most of
+// its source, and the row is settled near the start.
+const HEADER_LEX_BYTES: u64 = 8192;
+// The tokens at the end of a cut header that the cut may have changed: the end
+// of the source and what stands before it.
+const CUT_TOKENS: u64 = 4;
+
 // Whether a function header writes `eff []` itself. The AST normalizes an
 // omitted row and an explicit eff [] to the same value, so this reads the
-// source. Ignore parameter and type argument lists. Each unparenthesized
-// function in the result type consumes its own row before the outer row.
+// source. Ignore parameter and type argument lists, and a body that follows
+// the header. Each unparenthesized function in the result type consumes its
+// own row before the outer row.
 pub fn empty_effect_row(in header: Slice[u8]) -> bool {
-    if !empty_row_text(in header) {
-        return false;
+    empty_row_text(in header, 0).is_some() && lexed_empty_row(in header)
+}
+
+// `empty_effect_row` of a header that holds an `empty_row_text`.
+fn lexed_empty_row(in header: Slice[u8]) -> bool {
+    let mut limit = HEADER_LEX_BYTES;
+    while limit < header.len() {
+        let mut errors = lex_diags_new();
+        let tokens = lex_raw(in header[0..limit], inout errors);
+        if tokens.limited {
+            // The lexer stops here in the whole header too.
+            return empty_row(in tokens, tokens.kind.len()).unwrap_or(false);
+        }
+        // The cut may change the last tokens, and one left open is an error.
+        if errors.code.is_empty() && tokens.kind.len() > CUT_TOKENS {
+            if let Option::Some(empty) = empty_row(in tokens, tokens.kind.len() -% CUT_TOKENS) {
+                return empty;
+            }
+        }
+        limit = limit *% 2;
     }
-    let tokens = toks(in header);
+    let mut errors = lex_diags_new();
+    let tokens = lex_raw(in header, inout errors);
+    empty_row(in tokens, tokens.kind.len()).unwrap_or(false)
+}
+
+// `empty_effect_row` over the first `count` tokens, or None where they do not
+// settle it.
+fn empty_row(in tokens: Tokens, count: u64) -> Option[bool] {
     let mut depth = 0u64;
     let mut result = false;
     let mut callbacks = 0u64;
     let mut outer_row = false;
     let mut opened = false;
-    for kind in tokens.kind.as_slice() {
+    for i in 0..count {
+        let kind = token_kind(in tokens, i);
         if trivia_kind(kind) {
             continue;
         }
         if opened {
-            return kind == k_r_bracket();
+            return Option::Some(kind == k_r_bracket());
         }
         if outer_row {
             if kind != k_l_bracket() {
-                return false;
+                return Option::Some(false);
             }
             opened = true;
-        } else if kind == k_l_paren() || kind == k_l_bracket() {
+        } else if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
             depth = depth +% 1;
-        } else if kind == k_r_paren() || kind == k_r_bracket() {
+        } else if kind == k_r_paren() || kind == k_r_bracket() || kind == k_r_brace() {
             depth = depth -% 1;
         } else if depth == 0 {
             if kind == k_arrow() {
@@ -6555,7 +6651,7 @@ pub fn empty_effect_row(in header: Slice[u8]) -> bool {
             }
         }
     }
-    false
+    Option::None
 }
 
 // The declaration offsets of the `@fip` functions.
@@ -6600,6 +6696,7 @@ fn capped_starts(in a: Ast, in ranges: Slice[u64]) -> ChunkSeq[u64] {
 fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
     let src = source.as_bytes();
+    let texts = empty_row_texts(in src);
     for f in a.fns.items.as_slice() {
         // `@fip` functions reuse consumed `Box` cells under `vesper-check-fip`
         // rather than performing fresh heap allocations.
@@ -6608,7 +6705,11 @@ fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
         }
         let start = w(f.start);
         let end = w(expr_at(in a, f.body).start);
-        if start < end && end <= src.len() && empty_effect_row(in src[start..end]) {
+        if start < end
+            && end <= src.len()
+            && holds_empty_row_text(in texts.as_slice(), start, end)
+            && lexed_empty_row(in src[start..end])
+        {
             starts.push(start);
         }
     }
@@ -6829,18 +6930,22 @@ pub fn answer_generator_step_queries(
 // Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
 // over a session of the module `original`), appending them to `answers`.
 // Calls in generic functions and calls Pact reports on stay queried, which
-// declines the function. Whether any call was answered.
+// declines the function. Whether any call was answered. `session_words`
+// keeps the session's input for the next round over the same module.
 fn answer_queries(
     in ck: Ck,
     in original: Ast,
+    inout session_words: ChunkSeq[u64],
     inout answers: ChunkSeq[u64],
     inout texts: ChunkSeq[u8],
 ) -> bool {
-    let words = match pact_session_input_words_of(in original) {
-        Option::Some(words) => words,
-        Option::None => return false,
-    };
-    let session_bytes = stream_bytes(in words, 0);
+    if session_words.is_empty() {
+        session_words = match pact_session_input_words_of(in original) {
+            Option::Some(words) => words,
+            Option::None => return false,
+        };
+    }
+    let session_bytes = stream_bytes(in session_words, 0);
     let mut session = session_open(in session_bytes.as_slice());
     if !session_is_ok(in session) {
         return false;
@@ -7033,7 +7138,8 @@ fn pact_failures(in source: Str, in a: Ast, inout d.{rels, rows, text}: Diags) -
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
     let (ck, _) = typed_run(in bytes, in answers, in texts, false);
-    if !answer_queries(in ck, in a, inout answers, inout texts) {
+    let mut session_words = ChunkSeq::new[u64]();
+    if !answer_queries(in ck, in a, inout session_words, inout answers, inout texts) {
         return false;
     }
     push_pact_lines(in texts.as_slice(), inout d)
@@ -7112,6 +7218,7 @@ fn typed_first(
             if !silent_stream_answers(in ck, inout answers, in texts.as_slice()) {
                 break;
             }
+            let refused = ck.ceiling_refused;
             let (next, _) = typed_run_with_budgets(
                 in bytes,
                 in answers,
@@ -7123,6 +7230,7 @@ fn typed_first(
                 in every.as_slice(),
             );
             ck = next;
+            ck.ceiling_refused = ck.ceiling_refused || refused;
         }
     }
     if resolving {
@@ -7164,6 +7272,7 @@ fn resolved_run(
     let mut ck = first;
     let mut part = false;
     let mut runs: u64 = 0;
+    let mut session_words = ChunkSeq::new[u64]();
     loop {
         let mut only = ChunkSeq::new[u32]();
         let settled = runs == MAX_RESOLVE_RUNS || ck.queries.is_empty();
@@ -7171,7 +7280,9 @@ fn resolved_run(
             // The functions outside the run may ask with its results, and a
             // whole run confirms that nothing is left to answer.
             part = false;
-        } else if settled || !answer_queries(in ck, in original, inout answers, inout texts) {
+        } else if settled
+            || !answer_queries(in ck, in original, inout session_words, inout answers, inout texts)
+        {
             if !part || !whole {
                 break;
             }
@@ -7186,6 +7297,10 @@ fn resolved_run(
         // The run that asked, and the session that answered it, are garbage
         // once the answers are in: only they and the later runs sit above
         // `base`.
+        if base != NO_HEAP_MARK {
+            session_words = ChunkSeq::new[u64]();
+        }
+        let refused = ck.ceiling_refused;
         free_superseded_run(base, inout answers, inout texts, inout only);
         let (next, _) = typed_run_with_budgets(
             in bytes,
@@ -7198,6 +7313,7 @@ fn resolved_run(
             in only.as_slice(),
         );
         ck = next;
+        ck.ceiling_refused = ck.ceiling_refused || refused;
     }
     ck
 }
@@ -7511,19 +7627,17 @@ fn scout_vector_methods(
     in original: Ast,
     resolving: bool,
 ) -> ChunkSeq[u64] {
-    let mut sites = ChunkSeq::new[u64]();
     let mut scratch = diags_new();
-    let FirstRun::Built(ck, _) = typed_first(
-        in source,
-        in a,
-        plain,
-        in original,
-        resolving,
-        false,
-        inout scratch,
-    ) else {
-        return sites;
-    };
+    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+        FirstRun::Built(ck, _) => vector_method_sites(in ck),
+        FirstRun::Finished(_) => ChunkSeq::new[u64](),
+    }
+}
+
+// The method calls of profile vectors and masks that the run `ck` settled:
+// start, end and whether it is a mask's.
+fn vector_method_sites(in ck: Ck) -> ChunkSeq[u64] {
+    let mut sites = ChunkSeq::new[u64]();
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind != E_CALL {
@@ -7581,20 +7695,84 @@ fn scout_words(
     resolving: bool,
 ) -> ChunkSeq[u64] {
     let mut scratch = diags_new();
-    let mut words = ChunkSeq::new[u64]();
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
-        FirstRun::Built(ck, _) => {
-            if !ck.option_tries.is_empty() && option_try_rewritable(in ck) {
-                words.push(SCOUT_REWRITE);
-                words.push(option_try_after(in a, in ck));
-                words.extend(in ck.option_tries.as_slice());
-                return words;
-            }
-        }
-        FirstRun::Finished(_) => (),
+        FirstRun::Built(ck, _) => try_words(in a, in ck),
+        FirstRun::Finished(_) => {
+            let mut words = ChunkSeq::new[u64]();
+            words.push(SCOUT_KEEP);
+            words
+        },
     }
-    words.push(SCOUT_KEEP);
+}
+
+// The verdict and tries of the typing run `ck` of `a`.
+fn try_words(in a: Ast, in ck: Ck) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    if !ck.option_tries.is_empty() && option_try_rewritable(in ck) {
+        words.push(SCOUT_REWRITE);
+        words.push(option_try_after(in a, in ck));
+        words.extend(in ck.option_tries.as_slice());
+    } else {
+        words.push(SCOUT_KEEP);
+    }
     words
+}
+
+// What the scouts of `rewritten_module` ask the first typing run of `a`.
+struct FirstAnswers {
+    // Whether a kept run answered: the scouts run themselves otherwise.
+    known: bool,
+    // `vector_method_scout`'s module, `scouted_tries`' words, and whether the
+    // run records struct updates.
+    vectors: Option[Ast],
+    tries: ChunkSeq[u64],
+    updates: bool,
+}
+
+fn no_answers(known: bool) -> FirstAnswers {
+    FirstAnswers { known, vectors: Option::None, tries: ChunkSeq::new[u64](), updates: false }
+}
+
+// The first typing run of `a`, for all the steps of `checked_typed` that ask
+// for it, with its answers: the checker's state and the input's type count,
+// None when the module does not reach the checker.
+fn first_run(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    in capped: Slice[u64],
+) -> (FirstAnswers, Option[(Ck, u64)]) {
+    let mut scratch = diags_new();
+    scratch.capped.extend(in capped);
+    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+        FirstRun::Built(ck, input_types) => {
+            let answers = run_answers(in a, in ck);
+            (answers, Option::Some((ck, input_types)))
+        },
+        FirstRun::Finished(_) => (no_answers(true), Option::None),
+    }
+}
+
+// The scouts type the module without the capability ceiling of `first_run`
+// (`capped`), so the run answers them only when the ceiling refused nothing.
+fn run_answers(in a: Ast, in ck: Ck) -> FirstAnswers {
+    if ck.ceiling_refused {
+        return no_answers(false);
+    }
+    let sites = vector_method_sites(in ck);
+    let vectors = if sites.is_empty() {
+        Option::None
+    } else {
+        vector_method_module(in a, in sites)
+    };
+    FirstAnswers {
+        known: true,
+        vectors,
+        tries: try_words(in a, in ck),
+        updates: !ck.struct_updates.is_empty(),
+    }
 }
 
 // `words` with the heap above `from` (the mark taken before they were built)
@@ -7621,6 +7799,147 @@ fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
     r#out
 }
 
+// The module the reference checker checks in place of `a`, with the first
+// span past the module its `for` loops were lowered in; None when it checks
+// `a` itself. `answers` are those of a kept first run.
+fn rewritten_module(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    second: bool,
+    loops_after: u64,
+    sink answers: FirstAnswers,
+    inout d: Diags,
+) -> Option[(Ast, u64)] {
+    let FirstAnswers { known, vectors, tries, updates } = answers;
+    // Method calls of profile vectors and masks are path calls. A scout run
+    // types their receivers; a receiver that is itself such a call settles on
+    // the next round.
+    if may_call_vector_methods(in a) {
+        let found = if known {
+            vectors
+        } else {
+            vector_method_scout(in source, in a, plain, in original, resolving)
+        };
+        if let Option::Some(rewritten) = found {
+            return Option::Some((rewritten, loops_after));
+        }
+    }
+    if second {
+        return Option::None;
+    }
+    // The reference checker checks the module again with each early-returning `?` as a match
+    // and return; its first round's diagnostics are dropped. A Pact module's
+    // first pass runs the same loop (`check_core_for_pact`) and hands the
+    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
+    // rewritten here.
+    if has_try(in a) {
+        let scouted = if known {
+            tries
+        } else {
+            scouted_tries(in source, in a, plain, in original, resolving)
+        };
+        if u64_at(in scouted, 0) == SCOUT_REWRITE {
+            let after = u64_at(in scouted, 1);
+            let first_try = SCOUT_WORDS;
+            let rewritten = desugar_option_tries(in a, in scouted[first_try..scouted.len()], after);
+            // The matches the rewrite adds have spans past every function;
+            // the linear proof of the function holding them walks them.
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
+            // The loops' spans start past the module as it was before this
+            // rewrite (the scout's `after` is that, unless an outer rewrite
+            // already recorded one).
+            return Option::Some((rewritten, recorded_span(loops_after, after)));
+        }
+    }
+    // The reference checker checks the module again with each struct update as a destructuring
+    // `let` and a construction. The first typing run is scouted first, with
+    // the heap it held freed again: both runs would not fit the heap of a
+    // large package. A Pact module's rewrite goes on under the same session
+    // (`original` names its declarations, which the rewrite does not touch),
+    // as the `?` rewrite does. The rewrite changes the run's state, so it
+    // types the module itself.
+    if has_struct_update(in a) && (!known || updates) {
+        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        if let Option::Some(rewritten) = found {
+            d.synthetic_from = after;
+            return Option::Some((rewritten, recorded_span(loops_after, after)));
+        }
+    }
+    // The reference checker checks the module again with each path through a sequence element
+    // as a match on an element view (`element_paths::desugar`). The scout run
+    // types the assignments and receivers on those paths (a read of one is
+    // typed in every run); a module with one it rewrites is checked again
+    // until none is left, the rewritten module's rows being the answer.
+    if has_element_chain(in a) {
+        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+        if let Option::Some(rewritten) = found {
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
+            return Option::Some((rewritten, recorded_span(loops_after, after)));
+        }
+    }
+    Option::None
+}
+
+// `recorded`, the first span past the module an outer rewrite recorded, or
+// `after` when none did.
+fn recorded_span(recorded: u64, after: u64) -> u64 {
+    if recorded != NONE64 { recorded } else { after }
+}
+
+// What `checked_typed` does with its module: check the rewritten one (with
+// its `loops_after`), go on from the typing run, or answer.
+enum FirstStep {
+    Rewritten(Ast, u64),
+    Typed(Ck, u64),
+    Finished(ChunkSeq[u8]),
+}
+
+fn first_step(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    second: bool,
+    loops_after: u64,
+    inout d: Diags,
+) -> FirstStep {
+    let asks = may_call_vector_methods(in a)
+        || (!second && (has_try(in a) || has_struct_update(in a)));
+    // A heap that frees by a mark can't hold the first run beside the next.
+    let (answers, kept) = if asks && stage2_heap_mark() == NO_HEAP_MARK {
+        first_run(in source, in a, plain, in original, resolving, in d.capped.as_slice())
+    } else {
+        (no_answers(false), Option::None)
+    };
+    let found = rewritten_module(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        second,
+        loops_after,
+        sink answers,
+        inout d,
+    );
+    if let Option::Some((rewritten, loops)) = found {
+        return FirstStep::Rewritten(rewritten, loops);
+    }
+    match kept {
+        Option::Some((ck, input_types)) => FirstStep::Typed(ck, input_types),
+        Option::None => {
+            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
+                FirstRun::Built(ck, input_types) => FirstStep::Typed(ck, input_types),
+                FirstRun::Finished(reason) => FirstStep::Finished(reason),
+            }
+        },
+    }
+}
+
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
 // `plain_conformance_module`, whose frontend syntax is already accounted for.
 // `original`, with `resolving`, is the module whose declarations the Pact
@@ -7641,57 +7960,17 @@ fn checked_typed(
     loops_after: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
-    // The reference checker checks the module again with each early-returning `?` as a match
-    // and return; its first round's diagnostics are dropped. A Pact module's
-    // first pass runs the same loop (`check_core_for_pact`) and hands the
-    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
-    // rewritten here.
-    // Method calls of profile vectors and masks are path calls. A scout run
-    // types their receivers; a receiver that is itself such a call settles on
-    // the next round.
-    if may_call_vector_methods(in a) {
-        match vector_method_scout(in source, in a, plain, in original, resolving) {
-            Option::Some(rewritten) => {
-                let kept = if !plain && !resolving {
-                    ast_clone_in_heap(in rewritten)
-                } else {
-                    ast_clone_in_heap(in original)
-                };
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    plain,
-                    in kept,
-                    resolving,
-                    scan_len,
-                    telemetry_injected,
-                    second,
-                    loops_after,
-                    inout d,
-                );
-            },
-            Option::None => (),
-        }
-    }
-    if !second && has_try(in a) {
-        let scouted = scouted_tries(in source, in a, plain, in original, resolving);
-        if u64_at(in scouted, 0) == SCOUT_REWRITE {
-            let after = u64_at(in scouted, 1);
-            let first_try = SCOUT_WORDS;
-            let rewritten = desugar_option_tries(in a, in scouted[first_try..scouted.len()], after);
-            // The matches the rewrite adds have spans past every function;
-            // the linear proof of the function holding them walks them.
-            if d.synthetic_from == NONE64 {
-                d.synthetic_from = after;
-            }
-            // The loops' spans start past the module as it was before this
-            // rewrite (the scout's `after` is that, unless an outer rewrite
-            // already recorded one).
-            let loops = if loops_after != NONE64 {
-                loops_after
-            } else {
-                after
-            };
+    match first_step(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        second,
+        loops_after,
+        inout d,
+    ) {
+        FirstStep::Rewritten(rewritten, loops) => {
             if !plain && !resolving {
                 return checked_typed(
                     in source,
@@ -7701,12 +7980,12 @@ fn checked_typed(
                     false,
                     scan_len,
                     telemetry_injected,
-                    false,
+                    second,
                     loops,
                     inout d,
                 );
             }
-            return checked_typed(
+            checked_typed(
                 in source,
                 in rewritten,
                 plain,
@@ -7714,120 +7993,48 @@ fn checked_typed(
                 resolving,
                 scan_len,
                 telemetry_injected,
-                false,
+                second,
                 loops,
                 inout d,
-            );
-        }
+            )
+        },
+        FirstStep::Typed(first, input_types) => {
+            let mut ck = first;
+            typed_answer(
+                in source,
+                in a,
+                plain,
+                in original,
+                resolving,
+                scan_len,
+                telemetry_injected,
+                second,
+                loops_after,
+                input_types,
+                inout ck,
+                inout d,
+            )
+        },
+        FirstStep::Finished(reason) => reason,
     }
-    // The reference checker checks the module again with each struct update as a destructuring
-    // `let` and a construction. The first typing run is scouted first, with
-    // the heap it held freed again: both runs would not fit the heap of a
-    // large package. A Pact module's rewrite goes on under the same session
-    // (`original` names its declarations, which the rewrite does not touch),
-    // as the `?` rewrite does.
-    if !second && has_struct_update(in a) {
-        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
-        match found {
-            Option::Some(rewritten) => {
-                d.synthetic_from = after;
-                let loops = if loops_after != NONE64 {
-                    loops_after
-                } else {
-                    after
-                };
-                if !plain && !resolving {
-                    return checked_typed(
-                        in source,
-                        in rewritten,
-                        false,
-                        in rewritten,
-                        false,
-                        scan_len,
-                        telemetry_injected,
-                        false,
-                        loops,
-                        inout d,
-                    );
-                }
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    plain,
-                    in original,
-                    resolving,
-                    scan_len,
-                    telemetry_injected,
-                    false,
-                    loops,
-                    inout d,
-                );
-            },
-            Option::None => (),
-        }
-    }
-    // The reference checker checks the module again with each path through a sequence element
-    // as a match on an element view (`element_paths::desugar`). The scout run
-    // types the assignments and receivers on those paths (a read of one is
-    // typed in every run); a module with one it rewrites is checked again
-    // until none is left, the rewritten module's rows being the answer.
-    if !second && has_element_chain(in a) {
-        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
-        match found {
-            Option::Some(rewritten) => {
-                d.synthetic_from = if d.synthetic_from != NONE64 {
-                    d.synthetic_from
-                } else {
-                    after
-                };
-                let loops = if loops_after != NONE64 {
-                    loops_after
-                } else {
-                    after
-                };
-                if !plain && !resolving {
-                    return checked_typed(
-                        in source,
-                        in rewritten,
-                        false,
-                        in rewritten,
-                        false,
-                        scan_len,
-                        telemetry_injected,
-                        false,
-                        loops,
-                        inout d,
-                    );
-                }
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    plain,
-                    in original,
-                    resolving,
-                    scan_len,
-                    telemetry_injected,
-                    false,
-                    loops,
-                    inout d,
-                );
-            },
-            Option::None => (),
-        }
-    }
-    let (first, input_types) = match typed_first(
-        in source,
-        in a,
-        plain,
-        in original,
-        resolving,
-        false,
-        inout d,
-    ) {
-        FirstRun::Built(ck, input_types) => (ck, input_types),
-        FirstRun::Finished(reason) => return reason,
-    };
-    let mut ck = first;
+}
+
+// `checked_typed` from the typing run `ck` of `a` on. The caller owns `ck`:
+// each of the many returns here would otherwise hold the code that drops it.
+fn typed_answer(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    scan_len: u64,
+    telemetry_injected: bool,
+    second: bool,
+    loops_after: u64,
+    input_types: u64,
+    inout ck: Ck,
+    inout d: Diags,
+) -> ChunkSeq[u8] {
     ck.synthetic_from = d.synthetic_from;
     if !marked_receivers_supported(in a, in ck) {
         return reason_text(in REASON_RECEIVER);
@@ -9630,6 +9837,13 @@ test {
                 in "struct Holder { bytes: ChunkSeq[u8] } fn take(sink bytes: ChunkSeq[u8]) {} fn f(sink h: Holder) { for i in 0..2 { take(sink h.bytes); } }",
                 in "E0312",
             )
+    }
+
+    fn test_a_while_loop_move_repeats() -> bool {
+        has_single_error(
+            in "struct Holder { bytes: ChunkSeq[u8] } fn take(sink bytes: ChunkSeq[u8]) {} fn f(sink h: Holder) { let mut i: u64 = 0; while i < 2 { take(sink h.bytes); i = i +% 1; } }",
+            in "E0312",
+        )
     }
 
     fn test_guarded_cases_do_not_prove_exhaustiveness() -> bool {

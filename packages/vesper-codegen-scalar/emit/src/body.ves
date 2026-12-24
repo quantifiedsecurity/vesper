@@ -1604,13 +1604,14 @@ fn make_argument_gap(inout args: ChunkSeq[u32], at: u64, count: u64) {
 const FOREIGN_REFUSAL: u64 = 1;
 // A validated result's words: the same six, then an enum's table.
 const FOREIGN_VALIDATED: u64 = 2;
-const FOREIGN_REFUSAL_WORDS: u64 = 6;
+const FOREIGN_REFUSAL_WORDS: u64 = 7;
 const REFUSAL_SIZE: u64 = 0;
 const REFUSAL_ERR: u64 = 1;
 const REFUSAL_ERR_OFFSET: u64 = 2;
 const REFUSAL_OK: u64 = 3;
 const REFUSAL_OK_OFFSET: u64 = 4;
 const REFUSAL_OK_SIZE: u64 = 5;
+const REFUSAL_TAG_BYTES: u64 = 6;
 // An `errno` import's pair words: its size, then the value's offset and
 // kind and the code's.
 const PAIR_WORDS: u64 = 5;
@@ -1859,7 +1860,7 @@ impl Words {
     fn skip_shape(inout self.{at}, count: u64) -> u64 {
         let start = self.at;
         if count != 0 {
-            self.at = self.at +% (count -% 1);
+            self.at = self.at +% count;
         }
         start
     }
@@ -2112,6 +2113,7 @@ fn load_elem(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Val
 struct OptionEdges {
     r#out: Value,
     some_tag: u64,
+    tag_bytes: u32,
     payload: u64,
     end: u64,
     size: u64,
@@ -3646,7 +3648,13 @@ impl Body {
             // payload. A packed sentinel enum's payload variant is every
             // word but its sentinels, which `tag` counts.
             let tag = w.next();
-            let actual = ins_load(inout b, ty_i64(), PLAIN, v, 0);
+            // Only a tag has a width of its own: a niche's or a packed
+            // payload's word is read whole.
+            let actual = if node == PNODE_TAG {
+                load_tag(inout b, PLAIN, v, wrapping_u32(w.next()))
+            } else {
+                ins_load(inout b, ty_i64(), PLAIN, v, 0)
+            };
             let differs = if node == PNODE_PAYLOAD {
                 let mut all = ins_iconst(inout b, ty_i8(), 1);
                 for i in 0..tag {
@@ -4362,6 +4370,7 @@ impl Body {
                 // `Some` flag and payload place of the `Option`, the payload
                 // word in a zeroed word of scratch, and `NULL` for `None`.
                 let some = w.next();
+                let tag_bytes = wrapping_u32(w.next());
                 let offset = w.next();
                 let writes = w.next();
                 let size = w.next();
@@ -4372,7 +4381,7 @@ impl Body {
                 let copy = self.storage(inout b, in m, size);
                 copy_bytes(inout b, value, copy, size);
                 let place = if writes != 0 { value } else { copy };
-                let tag = load_tag(inout b, PLAIN, place);
+                let tag = load_tag(inout b, PLAIN, place, tag_bytes);
                 let is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
                 let payload = ins_iadd_imm(inout b, place, wrapping_i64(offset));
                 let buffer = self.zeroed_word(inout b, in m);
@@ -4425,6 +4434,7 @@ impl Body {
                 // `(NULL, 0)` for a `None`.
                 let nullable = w.next();
                 let some = w.next();
+                let tag_bytes = wrapping_u32(w.next());
                 let some_offset = w.next();
                 let size = w.next();
                 let writes = w.next();
@@ -4448,7 +4458,7 @@ impl Body {
                 let place = if writes != 0 { value } else { copy };
                 let mut is_some = Value { id: invalid() };
                 let payload = if nullable != 0 {
-                    let tag = load_tag(inout b, PLAIN, place);
+                    let tag = load_tag(inout b, PLAIN, place, tag_bytes);
                     is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
                     ins_iadd_imm(inout b, place, wrapping_i64(some_offset))
                 } else {
@@ -4549,12 +4559,13 @@ impl Body {
             } else {
                 let value = if form == FOREIGN_PARAM_ENUM {
                     let count = w.next();
+                    let tag_bytes = wrapping_u32(w.next());
                     // `foreign_perform` evaluates the argument by value, so
                     // the enum is copied to storage of its own first.
                     let copy = self.storage(inout b, in m, FOREIGN_ENUM_BYTES);
                     let word = ins_load(inout b, ty_i64(), PLAIN, value, 0);
                     ins_store(inout b, PLAIN, word, copy, 0);
-                    let tag = load_tag(inout b, PLAIN, copy);
+                    let tag = load_tag(inout b, PLAIN, copy, tag_bytes);
                     let mut discriminant = ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()));
                     for ordinal in 1..count {
                         let hit = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(ordinal));
@@ -4591,6 +4602,7 @@ impl Body {
         let mut some: u64 = 0;
         let mut some_offset: u64 = 0;
         let mut none: u64 = 0;
+        let mut option_tag_bytes: u32 = WORD_BYTES;
         // A mapping result's element bytes and length argument.
         let mut mapping: u64 = 0;
         let option_pointer = result == FOREIGN_RESULT_OPTION_HANDLE
@@ -4601,6 +4613,7 @@ impl Body {
             some = w.next();
             some_offset = w.next();
             none = w.next();
+            option_tag_bytes = wrapping_u32(w.next());
             if result == FOREIGN_RESULT_OPTION_HANDLE {
                 mapping = w.next();
             }
@@ -4738,7 +4751,12 @@ impl Body {
                 ty_i64(),
                 wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_ERR)),
             );
-            store_tag(inout b, tag, slot);
+            store_tag(
+                inout b,
+                tag,
+                slot,
+                wrapping_u32(at64(in work.refusal.as_slice(), REFUSAL_TAG_BYTES)),
+            );
             ins_store(
                 inout b,
                 PLAIN,
@@ -4896,7 +4914,7 @@ impl Body {
             let some_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(some));
             let none_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none));
             let tag = ins_select(inout b, present, some_tag, none_tag);
-            store_tag(inout b, tag, ptr);
+            store_tag(inout b, tag, ptr, option_tag_bytes);
             ins_store(inout b, PLAIN, word, ptr, wrapping_i32(some_offset));
             ptr
         } else if result == FOREIGN_RESULT_SCALAR {
@@ -4966,7 +4984,12 @@ impl Body {
                 ty_i64(),
                 wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK)),
             );
-            store_tag(inout b, tag, slot);
+            store_tag(
+                inout b,
+                tag,
+                slot,
+                wrapping_u32(at64(in work.refusal.as_slice(), REFUSAL_TAG_BYTES)),
+            );
             let at = ins_iadd_imm(
                 inout b,
                 slot,
@@ -5124,7 +5147,7 @@ impl Body {
             wrapping_i64(at64(in refusal.as_slice(), REFUSAL_ERR)),
         );
         let tag = ins_select(inout b, valid, ok_tag, err_tag);
-        store_tag(inout b, tag, ptr);
+        store_tag(inout b, tag, ptr, wrapping_u32(at64(in refusal.as_slice(), REFUSAL_TAG_BYTES)));
         let payload = ins_select(inout b, valid, ok, word);
         ins_store(
             inout b,
@@ -5718,7 +5741,9 @@ impl Body {
         }
         if tag != NO_TAG {
             let t = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
-            store_tag(inout b, t, ptr);
+            // The record is at least a word of its own, so its tag is
+            // written whole.
+            store_tag(inout b, t, ptr, WORD_BYTES);
         }
         if index >= HANDLER_BASE {
             let depth = index -% HANDLER_BASE;
@@ -7159,6 +7184,7 @@ impl Body {
         let size = w.next();
         let some_tag = w.next();
         let none_tag = w.next();
+        let tag_bytes = wrapping_u32(w.next());
         let payload = w.next();
         let end = w.next();
         let store = w.next();
@@ -7169,6 +7195,7 @@ impl Body {
         let mut o = OptionEdges {
             r#out: Value { id: invalid() },
             some_tag,
+            tag_bytes,
             payload,
             end,
             size,
@@ -7196,7 +7223,7 @@ impl Body {
         ins_brif0(inout b, present, some, none);
         switch_to_block(inout b, none);
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none_tag));
-        store_tag(inout b, tag, r#out);
+        store_tag(inout b, tag, r#out, tag_bytes);
         if self.optimize {
             zero_bytes(inout b, r#out, widen_u64(WORD_BYTES), size);
         }
@@ -7234,7 +7261,7 @@ impl Body {
         }
         let r#out = o.r#out;
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(o.some_tag));
-        store_tag(inout b, tag, r#out);
+        store_tag(inout b, tag, r#out, o.tag_bytes);
         if self.optimize {
             let mut off = widen_u64(WORD_BYTES);
             loop {
@@ -10286,9 +10313,10 @@ impl Body {
             }
             // An enum's tag (#2654).
             let tag = w.next();
+            let tag_bytes = wrapping_u32(w.next());
             if tag != NO_TAG {
                 let word = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
-                store_tag(inout b, word, ptr);
+                store_tag(inout b, word, ptr, tag_bytes);
             }
             for k in 0..n {
                 let offset = w.next();
@@ -13422,8 +13450,9 @@ impl Body {
         offsets: u64,
     ) {
         self.call_args.clear();
-        self.call_args.push(load_tag(inout b, mem_trusted(), from).id);
-        for k in offsets..w.at {
+        let tag_bytes = wrapping_u32(w.arg(offsets));
+        self.call_args.push(load_tag(inout b, mem_trusted(), from, tag_bytes).id);
+        for k in (offsets +% 1)..w.at {
             let at = ins_iadd_imm(inout b, from, wrapping_i64(w.arg(k)));
             self.call_args.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
         }
@@ -14462,12 +14491,13 @@ fn emit_equal(
         return emit_equal_fields(inout args, inout b, inout w, n, a, bv);
     }
     if shape == SHAPE_ENUM {
+        let bytes = wrapping_u32(w.next());
         let nv = w.next();
         if nv == 0 {
             return ins_iconst(inout b, ty_i8(), 0);
         }
-        let at = load_tag(inout b, PLAIN, a);
-        let bt = load_tag(inout b, PLAIN, bv);
+        let at = load_tag(inout b, PLAIN, a, bytes);
+        let bt = load_tag(inout b, PLAIN, bv, bytes);
         let tags_eq = ins_icmp(inout b, cc_eq(), at, bt);
         let done = create_block(inout b);
         let joined = append_block_param(inout b, done, ty_i8());

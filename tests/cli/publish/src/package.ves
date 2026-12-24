@@ -40,6 +40,34 @@ const PATCH: Str = "0.1.1";
 // A module's item as the interface names it.
 const NESTED: Str = "@test/package::fn::util::double";
 const INTERFACE_PREFIX: Str = "b3v1:interface:blob:";
+const MARKED: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Item { pub n: u64 }\nimpl Named for Item { fn id(in self) -> u64 { self.n } }\npub fn named[T: Named](x: T) -> u64 { x.id() }\npub gen fn one() -> u64 { yield 1; }\n";
+// `MARKED` with other bodies and another name for the generic parameter.
+const REWRITTEN: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Item { pub n: u64 }\nimpl Named for Item { fn id(in self) -> u64 { self.n +% 0 } }\npub fn named[U: Named](y: U) -> u64 { y.id() }\npub gen fn one() -> u64 { yield 2; }\n";
+// `REWRITTEN` with a second trait method, which every implementer must write.
+const WIDENED: Str = "pub trait Named { fn id(in self) -> u64; fn twice(in self) -> u64; }\npub struct Item { pub n: u64 }\nimpl Named for Item { fn id(in self) -> u64 { self.n } fn twice(in self) -> u64 { self.n } }\npub fn named[U: Named](y: U) -> u64 { y.id() }\npub gen fn one() -> u64 { yield 2; }\n";
+const SIGNATURE: Str = "\"declaration\": \"signature\"";
+const TRAIT: Str = "@test/package::trait::Named";
+// A ceiling under which a function that writes no effect row may grow the heap.
+const HEAP: Str = "\"Alloc\"";
+const PROMISED: Str = "pub fn add(x: u64) -> u64 eff [] { x +% 1 }\n";
+// `PROMISED` without the promise not to grow the heap.
+const LOOSENED: Str = "pub fn add(x: u64) -> u64 { x +% 1 }\n";
+const HEAP_FREE: Str = "\"heap_free\": true";
+// Declarations the schema cannot describe: a bounded type, a named enum
+// payload and a function type with a row.
+const ONCE: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+// `ONCE` with another function, which a minor release may add.
+const ADDED: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\npub fn extra() -> u64 { 0 }\n";
+// `ONCE` with a conformance for every type, which clashes with a caller's own.
+const BLANKET: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\nimpl[T] Named for T { fn id(in self) -> u64 { 0 } }\n";
+// `ONCE` with a second field in the bounded type.
+const GROWN: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T, pub n: u64 }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+const MINOR: Str = "0.2.0";
+const NATIVE: Str = "use @vesper-std/env::var;\npub fn home() -> bool eff [Ffi[StdEnv]] {\n    match var(in \"HOME\") {\n        Option::Some(_) => true,\n        Option::None => false,\n    }\n}\n";
+const ENVIRONMENT: Str = "\"Ffi[StdEnv]\", \"Alloc\"";
+const LIBRARY_PACKAGE: Str = "[dependencies]\n\"@vesper-std/env\" = { version = \"^0.1\", path = \"";
+const LIBRARY_PATH: Str = "/packages/vesper-std/env\" }\n";
+const CAPABILITY: Str = "std/core::effect::Ffi[StdEnv]";
 const TYPECHECK: Str = "typecheck_error";
 const REJECTED: Str = "semver_rejected";
 
@@ -55,6 +83,128 @@ fn packed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] 
         && matches(in doc, top, in "version", in VERSION)
         && is_true(in doc, unique_field(in doc, cas, in "source_newly_stored"))
         && stored(in p)
+}
+
+// A public trait, implementation and generator are outside the interface
+// schema: the first release lists them, and a later one cannot be compared.
+fn marked(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in "", in "");
+    put(in p, in LIBRARY, in MARKED);
+    match run(in p, in INTERFACE) {
+        Option::Some(output) => {
+            if !exited(in output, true)
+                || find(in output.stdout_bytes.as_slice(), in TRAIT.as_bytes()) == Option::None
+                || find(in output.stdout_bytes.as_slice(), in SIGNATURE.as_bytes()) == Option::None
+            {
+                return false;
+            }
+            let file = join(in p.work.as_str(), in BASELINE);
+            write(in file.as_str(), in output.stdout_bytes.as_slice());
+        },
+        Option::None => return false,
+    }
+    match report(in p, in INITIAL, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    manifest(in p, in PATCH, in "", in "");
+    put(in p, in LIBRARY, in REWRITTEN);
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in WIDENED);
+    refused(in p, in UPGRADE, in REJECTED)
+}
+
+// Writes the interface of the package as the baseline, answering whether it
+// holds `expected`.
+fn baselined(in p: Project, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    match run(in p, in INTERFACE) {
+        Option::Some(output) => {
+            if !exited(in output, true)
+                || find(in output.stdout_bytes.as_slice(), in expected.as_bytes()) == Option::None
+            {
+                return false;
+            }
+            let file = join(in p.work.as_str(), in BASELINE);
+            write(in file.as_str(), in output.stdout_bytes.as_slice());
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// A release may not give up a promise not to grow the heap, whether a function
+// writes it or the package's ceiling makes it.
+fn promised(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in HEAP, in "");
+    put(in p, in LIBRARY, in PROMISED);
+    if !baselined(in p, in HEAP_FREE) {
+        return false;
+    }
+    manifest(in p, in PATCH, in HEAP, in "");
+    put(in p, in LIBRARY, in LOOSENED);
+    if !refused(in p, in UPGRADE, in REJECTED) {
+        return false;
+    }
+    manifest(in p, in VERSION, in "", in "");
+    if !baselined(in p, in HEAP_FREE) {
+        return false;
+    }
+    manifest(in p, in PATCH, in HEAP, in "");
+    refused(in p, in UPGRADE, in REJECTED)
+}
+
+// Declarations compared by their written signature can be released again, and
+// a change to one is major.
+fn signed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in HEAP, in "");
+    put(in p, in LIBRARY, in ONCE);
+    if !baselined(in p, in SIGNATURE) {
+        return false;
+    }
+    manifest(in p, in PATCH, in HEAP, in "");
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in GROWN);
+    if !refused(in p, in UPGRADE, in REJECTED) {
+        return false;
+    }
+    manifest(in p, in MINOR, in HEAP, in "");
+    put(in p, in LIBRARY, in ADDED);
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in BLANKET);
+    refused(in p, in UPGRADE, in REJECTED)
+}
+
+// The dependency table of a package that reaches a `.vsys` library.
+fn library_dependency(in p: Project) -> String {
+    let mut table = String::new();
+    table.push_str(in LIBRARY_PACKAGE);
+    table.push_str(in p.root_dir.as_str());
+    table.push_str(in LIBRARY_PATH);
+    table
+}
+
+// A package that reaches a `.vsys` library exports its interface.
+fn native(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dependency = library_dependency(in p);
+    manifest(in p, in VERSION, in ENVIRONMENT, in dependency.as_str());
+    put(in p, in LIBRARY, in NATIVE);
+    match run(in p, in INTERFACE) {
+        Option::Some(output) =>
+            exited(in output, true)
+                && find(in output.stdout_bytes.as_slice(), in CAPABILITY.as_bytes())
+                    != Option::None,
+        Option::None => false,
+    }
 }
 
 // The receipt names the library and not the ignored file.
@@ -136,9 +286,10 @@ pub fn directory(in p: Project) -> bool
         },
         Option::None => return false,
     }
-    if !released(in p) {
+    if !released(in p) || !marked(in p) || !promised(in p) || !signed(in p) || !native(in p) {
         return false;
     }
+    manifest(in p, in VERSION, in "", in "");
     put(in p, in LIBRARY, in WRONG);
     refused(in p, in AGAIN, in TYPECHECK)
 }

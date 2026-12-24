@@ -1,0 +1,233 @@
+// The offline check of a fetched source. A build reads a release's tree only
+// when the archive beside it hashes to the `source_id` `Loom.lock` records
+// and the tree holds exactly the files of that archive.
+use @vesper/loom-sources::{
+    Pinned,
+    digest_of,
+    root_releases,
+    selected_release,
+    source_archive,
+    source_tree,
+};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, kind_dir, kind_file, read_path_limit};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, walk_path};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper/loom-cas-codec::id::{context, hex_into};
+use @vesper/loom-vpkg::{
+    Files,
+    MAX_ARCHIVE_BYTES,
+    VpkgError,
+    data_end,
+    data_start,
+    decode,
+    file_count,
+    new_files,
+    path_end,
+    path_start,
+};
+
+// The CAS domain and kind of a source blob (`@vesper/loom-cas-codec`).
+const SOURCE_DOMAIN: u8 = 1;
+const BLOB_KIND: u8 = 1;
+const SEPARATOR: u8 = 47;
+const CHANGED: Str = ": the files under .vesper/sources are not the source Loom.lock records; run `vesper fetch`";
+
+// What the sources directory holds for a release.
+pub copy enum SourceState {
+    SourceSound,
+    SourceAbsent,
+    SourceChanged,
+}
+
+// A release a build may read.
+pub struct LockedSource {
+    pub directory: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+}
+
+fn read_file(in path: Slice[u8], limit: u64) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        (true, read_path_limit(in path, limit))
+    } with {
+        return r => r,
+        raise(_, _) => (false, ChunkSeq::new[u8]()),
+    }
+}
+
+fn files_of(in archive: Slice[u8]) -> (bool, Files) {
+    handle Fail[VpkgError] in {
+        (true, decode(in archive))
+    } with {
+        return r => r,
+        raise(_, _) => (false, new_files()),
+    }
+}
+
+fn entries_of(in tree: Slice[u8]) -> (bool, Entries) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        (true, walk_path(in tree))
+    } with {
+        return r => r,
+        raise(_, _) => (
+            false,
+            Entries {
+                bytes: ChunkSeq::new[u8](),
+                ends: ChunkSeq::new[u64](),
+                kinds: ChunkSeq::new[u32](),
+            },
+        ),
+    }
+}
+
+// Whether `archive` is the source blob with the hex digest `digest`.
+fn hashes_to(in archive: Slice[u8], in digest: Slice[u8]) -> bool {
+    let found = blake3_derive_key(in context(SOURCE_DOMAIN, BLOB_KIND), in archive);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(found, inout bytes);
+    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    hex_into(in bytes.as_slice(), inout hex);
+    hex.as_slice().eq(in digest)
+}
+
+// Whether a file from `first` on is inside `directory`.
+fn holds_below(in files: Files, first: u64, in directory: Slice[u8]) -> bool {
+    for k in first..file_count(in files) {
+        let path = files.paths[path_start(in files, k)..path_end(in files, k)];
+        if path.len() > directory.len()
+            && path[0..directory.len()].eq(in directory)
+            && path.try_get(directory.len()) == Option::Some(SEPARATOR)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the tree at `tree` holds the files of `files` and nothing else. A
+// walk lists paths in the byte order an archive keeps them in.
+fn tree_holds(in tree: Slice[u8], in files: Files) -> bool eff [Ffi[StdFs]] {
+    let (walked, entries) = entries_of(in tree);
+    if !walked {
+        return false;
+    }
+    let mut next: u64 = 0;
+    for i in 0..entry_count(in entries) {
+        let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        if entry_kind(in entries, i) == kind_dir() {
+            if !holds_below(in files, next, in name) {
+                return false;
+            }
+            continue;
+        }
+        if entry_kind(in entries, i) != kind_file()
+            || next >= file_count(in files)
+            || !name.eq(in files.paths[path_start(in files, next)..path_end(in files, next)])
+        {
+            return false;
+        }
+        let expected = files.data[data_start(in files, next)..data_end(in files, next)];
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        path.extend(in tree);
+        path.push(SEPARATOR);
+        path.extend(in name);
+        let (read, bytes) = read_file(in path.as_slice(), expected.len() +% 1);
+        if !read || !bytes.as_slice().eq(in expected) {
+            return false;
+        }
+        next = next +% 1;
+    }
+    next == file_count(in files)
+}
+
+// What `root`'s sources directory holds for the release with `digest`.
+pub fn verify_tree(in root: Slice[u8], in digest: Slice[u8]) -> SourceState eff [Ffi[StdFs]] {
+    let archive = source_archive(in root, in digest);
+    let tree = source_tree(in root, in digest);
+    if !is_file_path(in archive.as_slice()) || !is_dir_path(in tree.as_slice()) {
+        return SourceState::SourceAbsent;
+    }
+    let (read, bytes) = read_file(in archive.as_slice(), MAX_ARCHIVE_BYTES +% 1);
+    if !read || !hashes_to(in bytes.as_slice(), in digest) {
+        return SourceState::SourceChanged;
+    }
+    let (decoded, files) = files_of(in bytes.as_slice());
+    if !decoded || !tree_holds(in tree.as_slice(), in files) {
+        return SourceState::SourceChanged;
+    }
+    SourceState::SourceSound
+}
+
+fn refusal(in name: Slice[u8], in version: Slice[u8], in why: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in name);
+    r#out.extend(in " ".as_bytes());
+    r#out.extend(in version);
+    r#out.extend(in why.as_bytes());
+    r#out
+}
+
+// Why a build that reads `root`'s sources without the driver's load must not
+// run: a release `Loom.lock` records is unpacked there and does not verify. A
+// release that is not unpacked, or a root with no lockfile, holds nothing such
+// a build can read.
+pub fn changed_release(in root: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let releases = match root_releases(in root) {
+        Result::Ok(releases) => releases,
+        Result::Err(_) => return Option::None,
+    };
+    let rows = releases.as_slice();
+    for i in 0..rows.len() {
+        if let Option::Some(release) = rows.try_get(i) {
+            if let Option::Some(digest) = digest_of(in release.source_id.as_slice()) {
+                let tree = source_tree(in root, in digest.as_slice());
+                if is_dir_path(in tree.as_slice())
+                    && !is_sound(verify_tree(in root, in digest.as_slice()))
+                {
+                    return Option::Some(
+                        refusal(
+                            in release.name.as_slice(),
+                            in release.version.as_slice(),
+                            in CHANGED,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn is_sound(state: SourceState) -> bool {
+    match state {
+        SourceState::SourceSound => true,
+        _ => false,
+    }
+}
+
+// The verified source of the release of `name` that `releases` holds and that
+// satisfies `requirement`, or why there is none, as a message that begins with
+// `name`.
+pub fn locked_source(
+    in root: Slice[u8],
+    in releases: Slice[Pinned],
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+) -> Result[LockedSource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let selected = match selected_release(in releases, in name, in requirement) {
+        Result::Ok(selected) => selected,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let version = selected.version.as_slice();
+    let digest = selected.digest.as_slice();
+    match verify_tree(in root, in digest) {
+        SourceState::SourceSound => {
+            let mut found: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            found.extend(in version);
+            Result::Ok(LockedSource { directory: source_tree(in root, in digest), version: found })
+        },
+        SourceState::SourceAbsent => Result::Err(
+            refusal(in name, in version, in " is not fetched; run `vesper fetch`"),
+        ),
+        SourceState::SourceChanged => Result::Err(refusal(in name, in version, in CHANGED)),
+    }
+}

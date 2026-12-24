@@ -73,7 +73,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{constructor, has_linear_region_payload};
+use @vesper/check-data::world::{SpanRow, constructor, has_linear_region_payload, sort_span_rows};
 
 // `world::constructor` packs the variant index in its low 32 bits.
 const CTOR_LOW_HALF: u64 = 4294967295;
@@ -1090,7 +1090,8 @@ fn copy_binds(in binds: Slice[Bound]) -> ChunkSeq[Bound] {
 // linear (a call, constructor, tuple, block, `if` or `match`): a pending
 // argument may hold a linear temporary no binding names.
 fn function_has_linear(in ck: Ck, in st: Proof) -> bool {
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(st.scope, st.scope_end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let at = ck.ex_start(wrapping_u32(i));
         if at < st.scope || ck.ex_end(wrapping_u32(i)) > st.scope_end {
             continue;
@@ -1851,9 +1852,19 @@ pub fn push_span(inout spans: ChunkSeq[u64], start: u64, end: u64) {
 
 // Whether the operation at `ex` may fail.
 fn failing_op(in st: Proof, ex: Ex) -> bool {
-    for k in 0..span_count(in st.ops) {
-        if span_start(in st.ops, k) == ex.start && span_end(in st.ops, k) == ex.end {
+    let mut low: u64 = 0;
+    let mut high = span_count(in st.ops);
+    while low < high {
+        let mid = low +% ((high -% low) / 2);
+        let start = span_start(in st.ops, mid);
+        let end = span_end(in st.ops, mid);
+        if start == ex.start && end == ex.end {
             return true;
+        }
+        if start < ex.start || (start == ex.start && end < ex.end) {
+            low = mid +% 1;
+        } else {
+            high = mid;
         }
     }
     false
@@ -1874,16 +1885,15 @@ fn earlier_in_call(
     scope_end: u64,
 ) -> bool {
     let moved = ck.ex(e);
-    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    let mut link = ck.first_around(moved.start);
     loop {
-        if next >= ck.exs.len() {
+        let i = ck.next_around(inout link, moved.start, moved.end);
+        if i == NONE32 {
             break;
         }
-        let i = next;
-        next = ck.next_enclosing(i +% 1, moved.start, moved.end);
-        let around = ck.ex(wrapping_u32(i));
+        let around = ck.ex(i);
         if around.kind != E_CALL
-            || wrapping_u32(i) == e
+            || i == e
             || around.start < scope
             || (moved.end <= scope_end && around.end > scope_end)
         {
@@ -3697,7 +3707,8 @@ fn failed_stream(in ck: Ck, start: u64) -> bool {
 // Core typing checks break against the innermost loop frame. A return
 // can still leave every enclosing linear stream unexhausted.
 fn leaves_early(in ck: Ck, lp: Ex, unknown: bool) -> bool {
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(lp.start, lp.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let inner = ck.ex(wrapping_u32(i));
         if ((unknown && inner.kind == E_BREAK) || inner.kind == E_RETURN)
             && inner.start >= lp.start
@@ -3835,7 +3846,8 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
             return;
         }
     }
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(ex.start, ex.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let inner = ck.ex(wrapping_u32(i));
         if inner.start < ex.start || inner.end > ex.end {
             continue;
@@ -3856,7 +3868,8 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     // prelude parameters can share their byte ranges with source text.
     // The walk binds no closure parameter, so a followed body cannot be held to
     // the mode of a linear one (E0305 for moving a borrowed parameter).
-    for i in 0..ck.exs.len() {
+    inside = ck.inside(ex.start, ex.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let inner = ck.ex(wrapping_u32(i));
         if inner.start < ex.start || inner.end > ex.end || inner.kind != E_CLOSURE {
             continue;
@@ -3878,7 +3891,8 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
 // Whether the closure at `ex` has a `return`, `?` or handler of its own, or a
 // parameter that shadows a binding of the function.
 fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(ex.start, ex.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let inner = ck.ex(wrapping_u32(i));
         if inner.start < ex.start || inner.end > ex.end || inner.start == ex.start {
             continue;
@@ -4636,34 +4650,21 @@ fn rhs_consumes_binding(in ck: Ck, expr_id: u32, name: u32) -> bool {
     false
 }
 
-// What `linear_function` reads of the checker, flat: each read of an
-// expression, statement or parameter record copies it, and the question is
-// asked of every checked function over all of them.
+// What `linear_function` and `proof_run` read of the checker for every
+// function, sorted by span so that a function reads only its own rows.
 pub struct LinearFacts {
-    ex_starts: ChunkSeq[u64],
-    ex_ends: ChunkSeq[u64],
-    // The value and type of each `let` whose annotation is not left to inference.
-    let_values: ChunkSeq[u32],
-    let_types: ChunkSeq[u32],
-    // Start, end and type of each parameter.
-    params: ChunkSeq[u64],
+    // The span of the value of each `let` whose annotation is not left to
+    // inference, with the annotated type.
+    lets: ChunkSeq[SpanRow],
+    // Each parameter of the source, with its index in place of a type.
+    params: ChunkSeq[SpanRow],
+    // By parameter: the first and the last named function that declares it.
+    first_owners: ChunkSeq[u32],
+    last_owners: ChunkSeq[u32],
 }
 
-// The words of one parameter in `LinearFacts::params`.
-const PARAM_FACT_WIDTH: u64 = 3;
-const PARAM_FACT_END: u64 = 1;
-const PARAM_FACT_TYPE: u64 = 2;
-
 pub fn linear_facts(in ck: Ck, in user: ChunkSeq[u8]) -> LinearFacts {
-    let mut ex_starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
-    let mut ex_ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        ex_starts.push(ex.start);
-        ex_ends.push(ex.end);
-    }
-    let mut let_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut let_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut lets = ChunkSeq::new[SpanRow]();
     for i in 0..ck.stmts.len() {
         let s = match ck.stmts.try_get(i) {
             Option::Some(s) => s,
@@ -4672,32 +4673,91 @@ pub fn linear_facts(in ck: Ck, in user: ChunkSeq[u8]) -> LinearFacts {
         if !s.is_let || is_infer(in ck, s.ty) {
             continue;
         }
-        let_values.push(s.value);
-        let_types.push(s.ty);
+        // A value outside the expressions reads as an expression at 0..0.
+        let (start, end) = if widen_u64(s.value) < ck.exs.len() {
+            (ck.ex_start(s.value), ck.ex_end(s.value))
+        } else {
+            (0, 0)
+        };
+        lets.push(SpanRow { start, end, ty: s.ty });
     }
-    let mut params: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sort_span_rows(inout lets);
+    let mut params = ChunkSeq::new[SpanRow]();
     for i in 0..ck.params.len() {
-        if !marked(in user, wrapping_u32(i)) {
+        if marked(in user, wrapping_u32(i)) {
+            let p = ck.param(i);
+            params.push(SpanRow { start: p.start, end: p.end, ty: wrapping_u32(i) });
+        }
+    }
+    sort_span_rows(inout params);
+    let mut first_owners = ChunkSeq::new[u32]();
+    let mut last_owners = ChunkSeq::new[u32]();
+    first_owners.resize(ck.params.len(), NONE32);
+    last_owners.resize(ck.params.len(), NONE32);
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if sig.name == 0 {
             continue;
         }
-        let p = ck.param(i);
-        params.push(p.start);
-        params.push(p.end);
-        params.push(widen_u64(p.ty));
+        let first = widen_u64(sig.param_start);
+        for i in first..first +% widen_u64(sig.param_count) {
+            if first_owners.try_get(i) == Option::Some(NONE32) {
+                let _ = first_owners.try_set(i, wrapping_u32(f));
+            }
+            let _ = last_owners.try_set(i, wrapping_u32(f));
+        }
     }
-    LinearFacts { ex_starts, ex_ends, let_values, let_types, params }
+    LinearFacts { lets, params, first_owners, last_owners }
+}
+
+// The first of the sorted `rows` that starts at `start` or after it.
+fn first_from(in rows: Slice[SpanRow], start: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = rows.len();
+    while low < high {
+        let mid = low +% ((high -% low) / 2);
+        let before = match rows.try_get(mid) {
+            Option::Some(row) => row.start < start,
+            Option::None => false,
+        };
+        if before {
+            low = mid +% 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+// The rows inside `lo..hi`, in the order of what they hold.
+fn rows_inside(in rows: ChunkSeq[SpanRow], lo: u64, hi: u64) -> ChunkSeq[u32] {
+    let mut held = ChunkSeq::new[u32]();
+    for k in first_from(in rows.as_slice(), lo)..rows.len() {
+        let Option::Some(row) = rows.try_get(k) else {
+            break;
+        };
+        if row.start > hi {
+            break;
+        }
+        if row.end > hi {
+            continue;
+        }
+        held.push(row.ty);
+        let mut at = held.len() -% 1;
+        while at > 0 && u32_at(in held, at -% 1) > row.ty {
+            let _ = held.try_set(at, u32_at(in held, at -% 1));
+            at = at -% 1;
+        }
+        let _ = held.try_set(at, row.ty);
+    }
+    held
 }
 
 // Whether the checked function spanning `lo..hi` has an expression or a
 // parameter (its own or a closure's) that is linear, or a handler.
 pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) -> bool {
-    let mut next = ck.next_inside(0, lo, hi);
-    loop {
-        if next >= ck.exs.len() {
-            break;
-        }
-        let i = next;
-        next = ck.next_inside(i +% 1, lo, hi);
+    let mut inside = ck.inside(lo, hi);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let ex = ck.ex(wrapping_u32(i));
         // A handler binds its continuation, linear for a linear effect. A
         // capability effect has none: `Checker::handle` rejects it (E0701)
@@ -4728,31 +4788,16 @@ pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) ->
     }
     // A `let` whose annotation is linear binds a linear value whatever its value
     // is typed (an unknown annotated type, or a mismatched value).
-    for j in 0..facts.let_values.len() {
-        // A value outside the expressions reads as an expression at 0..0.
-        let value = widen_u64(u32_at(in facts.let_values, j));
-        let (start, end) = if value < facts.ex_starts.len() {
-            (u64_at(in facts.ex_starts, value), u64_at(in facts.ex_ends, value))
-        } else {
-            (0, 0)
-        };
-        let let_ty = u32_at(in facts.let_types, j);
-        if start >= lo
-            && end <= hi
-            && (lin_of(in ck, lo, let_ty) == LIN_YES || drop_of(inout ck, let_ty) == DROP_YES)
-        {
+    let lets = rows_inside(in facts.lets, lo, hi);
+    for ty in lets.as_slice() {
+        if lin_of(in ck, lo, ty) == LIN_YES || drop_of(inout ck, ty) == DROP_YES {
             return true;
         }
     }
-    // `linear_facts` keeps only the parameters of the source, so `i` is
-    // not an index into `ck.params`.
-    for i in 0..facts.params.len() / PARAM_FACT_WIDTH {
-        let base = i *% PARAM_FACT_WIDTH;
-        let p_ty = wrapping_u32(u64_at(in facts.params, base +% PARAM_FACT_TYPE));
-        if u64_at(in facts.params, base) >= lo
-            && u64_at(in facts.params, base +% PARAM_FACT_END) <= hi
-            && (lin_of(in ck, lo, p_ty) != LIN_NO || drop_of(inout ck, p_ty) != DROP_NO)
-        {
+    let params = rows_inside(in facts.params, lo, hi);
+    for i in params.as_slice() {
+        let ty = ck.param(widen_u64(i)).ty;
+        if lin_of(in ck, lo, ty) != LIN_NO || drop_of(inout ck, ty) != DROP_NO {
             return true;
         }
     }
@@ -4764,27 +4809,32 @@ pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) ->
 // declaration's span, so a span test alone binds the receivers of its sibling
 // methods (a `sink` receiver of `$generator_exhaust` among them) into this
 // function's proof.
-fn other_function_param(in ck: Ck, i: u64, signature: u32) -> bool {
-    for f in 0..ck.fns.len() {
-        if wrapping_u32(f) == signature {
-            continue;
-        }
-        let sig = ck.fsig(wrapping_u32(f));
-        let first = widen_u64(sig.param_start);
-        let last = first +% widen_u64(sig.param_count);
-        if sig.name != 0 && i >= first && i < last {
-            return true;
-        }
-    }
-    false
+fn other_function_param(in facts: LinearFacts, i: u32, signature: u32) -> bool {
+    let first = u32_at(in facts.first_owners, widen_u64(i));
+    let last = u32_at(in facts.last_owners, widen_u64(i));
+    first != NONE32 && (first != signature || last != signature)
 }
 
 // Core typing has finished emitting partial and overflow rows before
 // ownership starts. Proofs append other rows, so this snapshot stays valid.
+// The spans are sorted (`failing_op`).
 pub fn failing_operations(in ck: Ck) -> ChunkSeq[u64] {
-    let mut ops = row_spans(in ck, ROW_PARTIAL);
-    let overflow = row_spans(in ck, ROW_OVERFLOW);
-    ops.extend(in overflow.as_slice());
+    let mut rows = ChunkSeq::new[SpanRow]();
+    for kind in [ROW_PARTIAL, ROW_OVERFLOW] {
+        let spans = row_spans(in ck, kind);
+        for k in 0..span_count(in spans) {
+            rows.push(SpanRow {
+                start: span_start(in spans, k),
+                end: span_end(in spans, k),
+                ty: 0,
+            });
+        }
+    }
+    sort_span_rows(inout rows);
+    let mut ops = ChunkSeq::with_capacity[u64](rows.len() *% SPAN_WIDTH);
+    for row in rows.as_slice() {
+        push_span(inout ops, row.start, row.end);
+    }
     ops
 }
 
@@ -4792,14 +4842,14 @@ pub fn failing_operations(in ck: Ck) -> ChunkSeq[u64] {
 // Fail unwinds only after the entire function's ownership walk succeeds.
 pub fn linear_proof(
     inout ck: Ck,
-    in user: ChunkSeq[u8],
+    in facts: LinearFacts,
     in operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind],
 ) -> bool {
     let mut moves = handler_moves_new();
-    proof_run(inout ck, in user, in operations, lo, hi, inout unwinds, inout moves)
+    proof_run(inout ck, in facts, in operations, lo, hi, inout unwinds, inout moves)
 }
 
 // Appends to `moves` what each handler in the function at `lo..hi` moves out
@@ -4807,7 +4857,7 @@ pub fn linear_proof(
 // body) records nothing, so its handlers have no exact moves. Writes no rows.
 pub fn handler_moves_of(
     inout ck: Ck,
-    in user: ChunkSeq[u8],
+    in facts: LinearFacts,
     in operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
@@ -4816,7 +4866,7 @@ pub fn handler_moves_of(
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let mut found = handler_moves_new();
     let rows = ck.r#out.len();
-    if proof_run(inout ck, in user, in operations, lo, hi, inout unwinds, inout found) {
+    if proof_run(inout ck, in facts, in operations, lo, hi, inout unwinds, inout found) {
         append_moves(inout moves, in found);
     }
     ck.r#out.truncate(rows);
@@ -4843,39 +4893,27 @@ fn append_moves(inout into: HandlerMoves, in from: HandlerMoves) {
 // module per linear function: 2 MiB each, 1 GB on parse-words.
 fn last_expr_inside(in ck: Ck, lo: u64, hi: u64) -> u32 {
     let mut last = NONE32;
-    for i in 0..ck.exs.len() {
-        if ck.ex_start(wrapping_u32(i)) >= lo && ck.ex_end(wrapping_u32(i)) <= hi {
-            last = wrapping_u32(i);
-        }
+    let mut inside = ck.inside(lo, hi);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
+        last = wrapping_u32(i);
     }
     last
 }
 
 // Whether an expression inside `lo..hi` starts before `start`.
 fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
-    let mut i = ck.next_inside(0, lo, hi);
-    loop {
-        if i >= ck.exs.len() {
-            break;
-        }
+    let mut inside = ck.inside(lo, hi);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_start(wrapping_u32(i)) < start {
             return true;
         }
-        i = ck.next_inside(i +% 1, lo, hi);
     }
     false
 }
 
-// Use a scalar result for the scan. Materializing every ParamSig in
-// proof_run retains the entire table on Stage 2's heap per function.
-fn param_inside(in ck: Ck, i: u64, lo: u64, hi: u64) -> bool {
-    let p = ck.param(i);
-    p.start >= lo && p.end <= hi
-}
-
 fn proof_run(
     inout ck: Ck,
-    in user: ChunkSeq[u8],
+    in facts: LinearFacts,
     in operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
@@ -4937,14 +4975,12 @@ fn proof_run(
         frame_moves: ChunkSeq::new[u64](),
         done: handler_moves_new(),
     };
-    for i in 0..ck.params.len() {
-        if !marked(in user, wrapping_u32(i)) || !param_inside(in ck, i, lo, root.start) {
+    let params = rows_inside(in facts.params, lo, root.start);
+    for i in params.as_slice() {
+        if signature != NONE32 && other_function_param(in facts, i, signature) {
             continue;
         }
-        if signature != NONE32 && other_function_param(in ck, i, signature) {
-            continue;
-        }
-        let p = ck.param(i);
+        let p = ck.param(widen_u64(i));
         let lin = lin_of(in ck, lo, p.ty);
         let drop = drop_of(inout ck, p.ty);
         st.binds.push(Bound {

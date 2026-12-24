@@ -9,10 +9,14 @@
 // (packages/vesper-check-names-packages/src/load.ves), which the
 // assembler decodes.
 //
+// A dependency without `path`, and every dependency of a registry package,
+// is read offline from the sources `vesper fetch` wrote beside the root
+// manifest, after @vesper/loom-verify checks them against its `Loom.lock`.
+//
 // The manifest decode and validation and a dependency's version match are
 // @vesper/loom-calculus's (`loader`), and a `.vsys` library's type names and
 // link mode @vesper/vsys's (`parse_library`). The manifest errors
-// (a cycle, a registry dependency, a missing `Loom.toml`, another package's
+// (a cycle, a registry release that cannot be read, a missing `Loom.toml`, another package's
 // name, version or requirement, a manifest that does not read) and the
 // loader's own errors (an I/O error, a source over the parser's byte
 // budget, an `include_str` call the loader rejects) are reported here, as
@@ -50,6 +54,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/toml::parse;
+use @vesper/ast::text::push_string_literal;
 use @vesper/check-data::util::{
     WorkVectors,
     return_vector,
@@ -152,6 +157,8 @@ use @vesper/loom-calculus::loader::{
 use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
+use @vesper/loom-sources::{Pinned, root_releases};
+use @vesper/loom-verify::locked_source;
 use @vesper/sugar::driver::{
     HelperAlias,
     Imports,
@@ -245,6 +252,16 @@ struct Ld {
     segs: ChunkSeq[u64],
     // The packages being loaded, outermost first.
     stack: ChunkSeq[u64],
+    // The first package read: its directory and shown path. Its `Loom.lock`
+    // (read at most once, `lock_error` when it cannot be) selects every
+    // registry release.
+    root_dir: ChunkSeq[u8],
+    root_shown: ChunkSeq[u8],
+    lock_read: bool,
+    lock_error: ChunkSeq[u8],
+    locked: ChunkSeq[Pinned],
+    // Whether the package being read is a registry release.
+    in_registry: bool,
     // `.vsys` libraries: package (start, end), display (start, end), text
     // (start, end), first target, target count.
     vsys: ChunkSeq[u64],
@@ -365,6 +382,8 @@ const DIGIT_9: u8 = 57;
 const DECIMAL_BASE: u64 = 10;
 // A script's closure inputs: the field end, and the module path separator.
 const NUL: u8 = 0;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
 const MODULE_SEPARATOR: Str = "::";
 // `.ves`, the extension a module file's last name drops.
 const VES_EXT_LEN: u64 = 4;
@@ -480,7 +499,6 @@ const CYCLE: Str = "E0114";
 const INVALID_PACKAGE: Str = "E0115";
 
 // The message of a dependency with no `path`, after its name.
-const REGISTRY_DEPENDENCY: Str = " has no `path`; registry dependencies are not supported yet";
 
 // The manifest errors of `[package] vsys`, `vasm` and `objects` paths
 // (`package_vsys` and `package_objects`): each message is the field, the
@@ -1647,12 +1665,13 @@ fn declares_module(in l: Ld, first: u64, in name: Slice[u8]) -> bool {
     false
 }
 
-// The module `sys::name` of package `index`, with source `text`, shown as the
-// `.vsys` file it was read from.
-fn add_sys_module(
+// The module `first::second` of package `index` (only `first` when `second` is
+// empty), with source `text`, shown as `shown_file`.
+fn add_module(
     inout l.{files, mods, segs, t, private_mods}: Ld,
     index: u64,
-    in name: Slice[u8],
+    in first: Slice[u8],
+    in second: Slice[u8],
     in shown_file: Slice[u8],
     in text: Slice[u8],
     private: bool,
@@ -1661,12 +1680,14 @@ fn add_sys_module(
         l.private_mods.push(l.mods.len() / MODULE);
     }
     let first_seg = l.segs.len() / RANGE;
-    let (ss, se) = keep(inout l, in SYS_SEGMENT.as_bytes());
+    let (ss, se) = keep(inout l, in first);
     l.segs.push(ss);
     l.segs.push(se);
-    let (ns, ne) = keep(inout l, in name);
-    l.segs.push(ns);
-    l.segs.push(ne);
+    if !second.is_empty() {
+        let (ns, ne) = keep(inout l, in second);
+        l.segs.push(ns);
+        l.segs.push(ne);
+    }
     let (ds, de) = keep(inout l, in shown_file);
     let (ts, te) = keep(inout l, in text);
     let nf = l.files.len() / FILE;
@@ -1687,7 +1708,125 @@ fn add_sys_module(
     l.mods.push(index);
     l.mods.push(nf);
     l.mods.push(first_seg);
-    l.mods.push(2);
+    l.mods.push((l.segs.len() / RANGE) -% first_seg);
+}
+
+// `[embed]` (§11.3): each entry names a constant of the package's module
+// `self::embed` and the file whose text it holds.
+const EMBED_TABLE: Str = "embed";
+const EMBED_MODULE: Str = "embed";
+const EMBED_HEAD: Str = "pub const ";
+const EMBED_TYPE: Str = ": Str = ";
+const EMBED_END: Str = ";\n";
+const EMBED_FILE: Str = "$embed.ves";
+const INVALID_EMBED: Str = "[embed] maps upper-case constant names to relative file paths";
+const EMBED_TAKEN: Str = "a package with an [embed] table cannot have a module named embed";
+
+struct Embed {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+// Whether `name` is `[A-Z][A-Z0-9_]*`.
+fn is_constant_name(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let b = name.try_get(i).unwrap_or(0);
+        let letter = b >= UPPER_A && b <= UPPER_Z;
+        if !letter && (i == 0 || !((b >= DIGIT_0 && b <= DIGIT_9) || b == UNDERSCORE)) {
+            return false;
+        }
+    }
+    !name.is_empty()
+}
+
+// The manifest's `[embed]` entries, or `None` when one is not a constant name
+// with a relative path.
+fn embed_entries(in text: Slice[u8]) -> Option[ChunkSeq[Embed]] {
+    let mut embeds: ChunkSeq[Embed] = ChunkSeq::new[Embed]();
+    let doc = parse(in text);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(embeds),
+    };
+    let table = match doc.field(root, in EMBED_TABLE) {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(embeds),
+    };
+    if !doc.is_table(table) {
+        return Option::None;
+    }
+    let mut index: u64 = 0;
+    loop {
+        let Option::Some(name) = doc.entry_name(table, index) else {
+            return Option::Some(embeds);
+        };
+        let value = doc.entry_value(table, index)?;
+        let path = doc.string_bytes(value)?;
+        if !is_constant_name(in name.as_slice())
+            || path.is_empty()
+            || path.as_slice().try_get(0).unwrap_or(0) == SLASH
+        {
+            return Option::None;
+        }
+        embeds.push(sink Embed { name, path });
+        index = index +% 1;
+    }
+}
+
+// Whether package `index` has a module `embed` among those from `first_module`.
+fn embed_module_taken(in l: Ld, index: u64, first_module: u64) -> bool {
+    for k in first_module..l.mods.len() / MODULE {
+        let at = k *% MODULE;
+        if w(in l.mods.as_slice(), at) != index || w(in l.mods.as_slice(), at +% 3) != 1 {
+            continue;
+        }
+        let seg = w(in l.mods.as_slice(), at +% 2) *% RANGE;
+        let name = tx(in l, w(in l.segs.as_slice(), seg), w(in l.segs.as_slice(), seg +% 1));
+        if eq(in name.as_slice(), in EMBED_MODULE.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The source of a package's `embed` module, one string constant for each
+// `[embed]` file. Sets `l.failed` when a file cannot be read.
+fn embed_source(inout l: Ld, in dir: Slice[u8], in embeds: Slice[Embed]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for embed in embeds {
+        let path = join(in dir, in embed.path.as_slice(), l.windows);
+        let budget = l.lint_source_budget;
+        let contents = read_text_with_budget(inout l, in path.as_slice(), budget);
+        if l.failed {
+            return source;
+        }
+        source.extend(in EMBED_HEAD.as_bytes());
+        source.extend(in embed.name.as_slice());
+        source.extend(in EMBED_TYPE.as_bytes());
+        push_string_literal(inout source, in contents.as_slice());
+        source.extend(in EMBED_END.as_bytes());
+    }
+    source
+}
+
+// The package-private module `embed` of package `index`.
+fn add_embed_module(inout l: Ld, index: u64, in dir: Slice[u8], in embeds: Slice[Embed])
+    eff [Ffi[StdFs]] {
+    let source = embed_source(inout l, in dir, in embeds);
+    if l.failed {
+        return;
+    }
+    let shown = join(in dir, in EMBED_FILE.as_bytes(), l.windows);
+    add_module(
+        inout l,
+        index,
+        in EMBED_MODULE.as_bytes(),
+        in "".as_bytes(),
+        in shown.as_slice(),
+        in source.as_slice(),
+        true,
+    );
 }
 
 // What a `sys module` source mounts, or the text of its refusal.
@@ -1836,9 +1975,10 @@ fn mount_sys_modules(
                 file_shown.extend(in nshown);
                 push_path(inout file_shown, in ps, l.windows);
                 let shown_file = display(in file_shown.as_slice());
-                add_sys_module(
+                add_module(
                     inout l,
                     owner.index,
+                    in SYS_SEGMENT.as_bytes(),
                     in name.as_slice(),
                     in shown_file.as_slice(),
                     in mount.declarations.as_slice(),
@@ -2324,9 +2464,12 @@ fn load_standard_imports(
                 unix_zero(in dir.as_slice())
             };
             let already_standard = l.standard_profile;
+            let already_registry = l.in_registry;
             l.standard_profile = true;
+            l.in_registry = false;
             let dep = package(inout s, inout l, in dir.as_slice(), in shown.as_slice());
             l.standard_profile = already_standard;
+            l.in_registry = already_registry;
             if l.failed || dep == NO_PACKAGE {
                 return;
             }
@@ -2335,6 +2478,153 @@ fn load_standard_imports(
             add_dependency(inout l, owner, start, end, dep);
         }
     }
+}
+
+const NO_STANDARD_PACKAGE: Str = ": no standard package of that name is installed";
+const NO_SUITE_REGISTRY: Str = " has no `path`, and a lint suite reads no registry";
+
+// Where a dependency is read from.
+struct DependencySource {
+    dir: ChunkSeq[u8],
+    shown: ChunkSeq[u8],
+    // How an error about it spells the directory.
+    written: ChunkSeq[u8],
+    // The version Loom.lock records; empty when the lock does not select it.
+    version: ChunkSeq[u8],
+    registry: bool,
+    standard: bool,
+}
+
+fn record_root(inout l.{root_dir, root_shown}: Ld, in dir: Slice[u8], in shown: Slice[u8]) {
+    l.root_dir.clear();
+    if dir.is_empty() {
+        l.root_dir.extend(in ".".as_bytes());
+    } else {
+        l.root_dir.extend(in dir);
+    }
+    l.root_shown.clear();
+    l.root_shown.extend(in shown);
+}
+
+// An error about the dependency `name`, which reads after "dependency ".
+fn refused_source(in name: Slice[u8], in why: Slice[u8]) -> Result[DependencySource, ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in name);
+    r#out.extend(in why);
+    Result::Err(r#out)
+}
+
+// The directory a `path` dependency names.
+fn path_source(
+    in l: Ld,
+    in dir: Slice[u8],
+    in nshown: Slice[u8],
+    in name: Slice[u8],
+    in path: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    // `dir.join(path)` is `path` itself when it is absolute.
+    let dep_dir = dependency_dir(in dir, in path, l.windows);
+    let dep_manifest = join(in dep_dir.as_slice(), in "Loom.toml".as_bytes(), l.windows);
+    if !is_file_path(in dep_manifest.as_slice()) {
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in ": no Loom.toml in '".as_bytes());
+        why.extend(in path);
+        why.extend(in "'".as_bytes());
+        return refused_source(in name, in why.as_slice());
+    }
+    let mut written: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    written.extend(in path);
+    Result::Ok(
+        DependencySource {
+            shown: dependency_shown(in nshown, in path, l.windows),
+            dir: dep_dir,
+            written,
+            version: ChunkSeq::new[u8](),
+            registry: false,
+            standard: false,
+        },
+    )
+}
+
+// Where a dependency the lock selects is: a standard package of a registry
+// package in the standard catalog, any other release in the workspace's
+// sources.
+fn registry_source(
+    inout l: Ld,
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    if l.in_registry && name.len() > prefix.len() && eq(in name[0..prefix.len()], in prefix) {
+        let folder = name[prefix.len()..name.len()];
+        load_standard_root(inout l);
+        if l.standard_root.is_empty() || !standard_folder(in folder) {
+            return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
+        }
+        let dir = join(in l.standard_root.as_slice(), in folder, l.windows);
+        if !standard_manifest_matches(in l, in dir.as_slice(), in name) {
+            return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
+        }
+        let shown = if l.windows {
+            win_to_zero(in dir.as_slice())
+        } else {
+            unix_zero(in dir.as_slice())
+        };
+        let written = copy(in dir.as_slice(), 0, dir.len());
+        return Result::Ok(
+            DependencySource {
+                dir,
+                shown,
+                written,
+                version: ChunkSeq::new[u8](),
+                registry: false,
+                standard: true,
+            },
+        );
+    }
+    // A lint suite's root is made up, so no lockfile is beside it.
+    if l.root_dir.is_empty() {
+        return refused_source(in name, in NO_SUITE_REGISTRY.as_bytes());
+    }
+    if !l.lock_read {
+        l.lock_read = true;
+        match root_releases(in l.root_dir.as_slice()) {
+            Result::Ok(releases) => l.locked = releases,
+            Result::Err(why) => l.lock_error = why,
+        }
+    }
+    if !l.lock_error.is_empty() {
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in " comes from a registry, and ".as_bytes());
+        why.extend(in l.lock_error.as_slice());
+        return refused_source(in name, in why.as_slice());
+    }
+    let found = locked_source(
+        in l.root_dir.as_slice(),
+        in l.locked.as_slice(),
+        in name,
+        in requirement,
+    );
+    let release = match found {
+        Result::Ok(release) => release,
+        // The refusal begins with the release's name.
+        Result::Err(refusal) => return Result::Err(refusal),
+    };
+    // The source is under the root directory, so it is shown under the
+    // root's shown path.
+    let below = l.root_dir.len() +% 1;
+    let relative = release.directory[below..release.directory.len()];
+    let written = copy(in relative, 0, relative.len());
+    Result::Ok(
+        DependencySource {
+            shown: dependency_shown(in l.root_shown.as_slice(), in relative, l.windows),
+            dir: copy(in release.directory.as_slice(), 0, release.directory.len()),
+            written,
+            version: copy(in release.version.as_slice(), 0, release.version.len()),
+            registry: true,
+            standard: false,
+        },
+    )
 }
 
 // The package at raw directory `dir`, shown as the path `shown` (the
@@ -2509,6 +2799,10 @@ fn package_with_buffers(
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
         return NO_PACKAGE;
     }
+    let Option::Some(embeds) = embed_entries(in manifest_text.as_slice()) else {
+        fail_at(inout l, in manifest_path.as_slice(), in INVALID_EMBED.as_bytes());
+        return 0;
+    };
     let index = np;
     let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
     if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
@@ -2769,6 +3063,16 @@ fn package_with_buffers(
     mount_sys_modules(inout l, in lm, owner, first_module, in dir, in shown, in nshown.as_slice());
     if l.failed {
         return 0;
+    }
+    if !embeds.is_empty() {
+        if embed_module_taken(in l, index, first_module) {
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in EMBED_TAKEN.as_bytes());
+        } else {
+            add_embed_module(inout l, index, in dir, in embeds.as_slice());
+        }
+        if l.failed {
+            return 0;
+        }
     }
     let end_module = l.mods.len() / MODULE;
     // `[package] vsys`, then `[package] vasm`.
@@ -3054,6 +3358,9 @@ fn package_with_buffers(
     let (vs0, ve0) = keep(inout l, in lp[lm.version_start..lm.version_end]);
     l.pkgs.push(vs0);
     l.pkgs.push(ve0);
+    if index == 0 {
+        record_root(inout l, in dir, in nshown.as_slice());
+    }
     let shown_text = display(in shown);
     let (ss0, se0) = keep(inout l, in shown_text.as_slice());
     l.pkgs.push(ss0);
@@ -3084,31 +3391,31 @@ fn package_with_buffers(
             continue;
         }
         let path_seq = copy(in ms, ps, pe);
-        let path = path_seq.as_slice();
-        // A registry dependency is a manifest error.
-        if !has_path {
-            message.clear();
-            message.extend(in "dependency ".as_bytes());
-            message.extend(in dep_name);
-            message.extend(in REGISTRY_DEPENDENCY.as_bytes());
-            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
-            continue;
-        }
-        // `dir.join(path)` is `path` itself when it is absolute.
-        let dep_dir = dependency_dir(in dir, in path, l.windows);
-        let dep_manifest = join(in dep_dir.as_slice(), in "Loom.toml".as_bytes(), l.windows);
-        if !is_file_path(in dep_manifest.as_slice()) {
-            message.clear();
-            message.extend(in "dependency ".as_bytes());
-            message.extend(in dep_name);
-            message.extend(in ": no Loom.toml in '".as_bytes());
-            message.extend(in path);
-            message.extend(in "'".as_bytes());
-            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
-            continue;
-        }
-        let dep_shown = dependency_shown(in nshown.as_slice(), in path, l.windows);
-        let d = package(inout s, inout l, in dep_dir.as_slice(), in dep_shown.as_slice());
+        let requirement = ms[qs..qe];
+        // A registry package's own `path`s name its author's directories.
+        let source = if has_path && !l.in_registry {
+            path_source(in l, in dir, in nshown.as_slice(), in dep_name, in path_seq.as_slice())
+        } else {
+            registry_source(inout l, in dep_name, in requirement)
+        };
+        let source = match source {
+            Result::Ok(source) => source,
+            Result::Err(why) => {
+                message.clear();
+                message.extend(in "dependency ".as_bytes());
+                message.extend(in why.as_slice());
+                manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+                continue;
+            },
+        };
+        let path = source.written.as_slice();
+        let already_standard = l.standard_profile;
+        let already_registry = l.in_registry;
+        l.standard_profile = already_standard || source.standard;
+        l.in_registry = source.registry;
+        let d = package(inout s, inout l, in source.dir.as_slice(), in source.shown.as_slice());
+        l.standard_profile = already_standard;
+        l.in_registry = already_registry;
         if l.failed {
             return 0;
         }
@@ -3135,7 +3442,19 @@ fn package_with_buffers(
             w(in l.pkgs.as_slice(), (d *% PKG) +% PKG_VERSION_END),
         );
         let found = found_seq.as_slice();
-        let requirement = ms[qs..qe];
+        if !source.version.is_empty() && !eq(in source.version.as_slice(), in found) {
+            message.clear();
+            message.extend(in "dependency ".as_bytes());
+            message.extend(in dep_name);
+            message.extend(in ": '".as_bytes());
+            message.extend(in path);
+            message.extend(in "' is version ".as_bytes());
+            message.extend(in found);
+            message.extend(in ", but Loom.lock records ".as_bytes());
+            message.extend(in source.version.as_slice());
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+            continue;
+        }
         if !version_matches(in requirement, in found) {
             // The message shows both as `semver` displays them: the version
             // is its own text, the requirement its comparators (`1.2` is
@@ -5509,6 +5828,12 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         capped_pkgs: ChunkSeq::new[u64](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
+        root_dir: ChunkSeq::new[u8](),
+        root_shown: ChunkSeq::new[u8](),
+        lock_read: false,
+        lock_error: ChunkSeq::new[u8](),
+        locked: ChunkSeq::new[Pinned](),
+        in_registry: false,
         vsys: ChunkSeq::new[u64](),
         vt: ChunkSeq::new[u64](),
         objs: ChunkSeq::new[u64](),

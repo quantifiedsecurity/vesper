@@ -72,6 +72,7 @@ use self::includes::NOT_UTF8;
 use @vesper/driver::{package_diagnostics_json};
 // `--package` validation for `vesper emit --emit interface`.
 use @vesper/loom-calculus::{lock_graph_focus_error};
+use @vesper/loom-verify::changed_release;
 // A package directory's manifest name for `vesper emit --format interface`.
 use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load.
@@ -735,6 +736,11 @@ fn lean_emit(in o: Options) -> bool {
             || is(in o, slot_format(), in FORMAT_LEAN_REPORT))
 }
 
+// Whether `emit` asks for the interface export.
+fn interface_emit(in o: Options) -> bool {
+    o.command == cmd_emit() && is(in o, slot_format(), in "interface")
+}
+
 fn drive_front_with_jit(
     inout s: HostSession,
     in o: Options,
@@ -841,7 +847,9 @@ fn drive_front_with_jit(
             return FrontEnd::FrontChecked(source, held);
         }
         let extract = lean_emit(in o);
-        let checking = if extract {
+        let interface = interface_emit(in o);
+        // The extraction and the interface export read the checked module.
+        let checking = if extract || interface {
             step_vsys_extract()
         } else {
             step_vsys_run()
@@ -859,6 +867,15 @@ fn drive_front_with_jit(
         }
         if extract {
             return FrontEnd::FrontChecked(source, held);
+        }
+        if interface {
+            return FrontEnd::FrontDone(emit_interface(
+                inout s,
+                in o,
+                in source.as_slice(),
+                package,
+                held,
+            ));
         }
         return FrontEnd::FrontDone(0);
     }
@@ -928,7 +945,7 @@ fn drive_front_with_jit(
         }
         return FrontEnd::FrontDone(0);
     }
-    if c == cmd_emit() && is(in o, slot_format(), in "interface") {
+    if interface_emit(in o) {
         return FrontEnd::FrontDone(emit_interface(
             inout s,
             in o,
@@ -980,7 +997,14 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
         return BuildCheck::BuildProceeds;
     }
     let o = p.options;
-    if o.command != cmd_build() || lib_mode(in o) {
+    if o.command != cmd_build() {
+        return BuildCheck::BuildProceeds;
+    }
+    let refused = changed_sources(in o);
+    if let Option::Some(code) = refused {
+        return BuildCheck::BuildFails(code);
+    }
+    if lib_mode(in o) {
         return BuildCheck::BuildProceeds;
     }
     let target = value(in o, slot_target());
@@ -997,6 +1021,30 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     }
     let mark = stage2_heap_mark();
     let found = package_check_code(in o);
+    stage2_heap_reset(mark);
+    found
+}
+
+// What a build's refusal of a changed registry source begins with.
+const CHANGED_SOURCE: Str = "E0115: dependency ";
+
+// A library, freestanding, BPF or other-entry build reads a package's registry
+// sources without the load below, so every build refuses a changed one first.
+fn changed_sources(in o: Options) -> Option[i64] eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    if !is_package(in input.as_slice()) {
+        return Option::None;
+    }
+    let mark = stage2_heap_mark();
+    let found = match changed_release(in input.as_slice()) {
+        Option::Some(why) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in CHANGED_SOURCE.as_bytes());
+            message.extend(in why.as_slice());
+            Option::Some(error(in message.as_slice()))
+        },
+        Option::None => Option::None,
+    };
     stage2_heap_reset(mark);
     found
 }

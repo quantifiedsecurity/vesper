@@ -322,14 +322,18 @@ fn reaper(in a: Ast, owner: u32) -> u32 {
     if owner == none() {
         return none();
     }
-    let mut s = String::new();
-    s.push_str(in REAPER);
-    s.push_str(in name_text(in a, owner).as_str());
-    let found = symbol(in a, in s.as_str());
+    let found = named_reaper(in a, owner);
     if found != none() {
         return found;
     }
     module_reaper(in a, owner)
+}
+
+fn named_reaper(in a: Ast, owner: u32) -> u32 {
+    let mut s = String::new();
+    s.push_str(in REAPER);
+    s.push_str(in name_text(in a, owner).as_str());
+    symbol(in a, in s.as_str())
 }
 
 // The reaper of a type declared in a package module: both names carry the
@@ -368,6 +372,28 @@ fn names_reaper(in a: Ast, sym: u32) -> bool {
             }
         }
         if same {
+            return true;
+        }
+    }
+    false
+}
+
+// The types `module_reaper` finds a reaper for.
+fn reaped_types(in a: Ast) -> ChunkSeq[u32] {
+    let mut types = ChunkSeq::new[u32]();
+    for i in 0..a.fns.len() {
+        if let Option::Some(g) = a.fns.at(i) {
+            if list_len(in a, g.params) != 0 && names_reaper(in a, g.name) {
+                types.push(type_name(in a, param(in a, g.params, 0).ty));
+            }
+        }
+    }
+    types
+}
+
+fn holds(in names: ChunkSeq[u32], name: u32) -> bool {
+    for one in names.as_slice() {
+        if one == name {
             return true;
         }
     }
@@ -2695,23 +2721,40 @@ fn check_normal_exit_with_buffers(
 }
 
 fn projects(in a: Ast, op: ClauseNode) -> bool {
+    projects_one(in a, op, in projections(in a))
+}
+
+// The `resume` and `reap` fields read of a name anywhere in the unit.
+fn projections(in a: Ast) -> ChunkSeq[ExprNode] {
+    let mut found = ChunkSeq::new[ExprNode]();
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind == EX_FIELD
+            && expr_at(in a, x.a).kind == EX_NAME
+            && (name_is(in a, x.b, in RESUME) || name_is(in a, x.b, in REAP))
+        {
+            found.push(x);
+        }
+    }
+    found
+}
+
+// Whether the body of `op` reads one of `fields`, the unit's `projections`, of
+// its continuation.
+fn projects_one(in a: Ast, op: ClauseNode, in fields: ChunkSeq[ExprNode]) -> bool {
     let n = list_len(in a, op.pats);
     if n == 0 {
         return false;
     }
     let k = pat_at(in a, list_at(in a, op.pats, n -% 1));
     let body = expr_at(in a, op.body);
-    for i in 0..a.exprs.len() {
-        let x = expr_at(in a, n32(i));
-        if x.kind == EX_FIELD && x.start >= body.start && x.end <= body.end {
-            let base = expr_at(in a, x.a);
-            if k.kind == BIND
-                && base.kind == EX_NAME
-                && k.a == base.a
-                && (name_is(in a, x.b, in RESUME) || name_is(in a, x.b, in REAP))
-            {
-                return true;
-            }
+    for x in fields.as_slice() {
+        if x.start >= body.start
+            && x.end <= body.end
+            && k.kind == BIND
+            && k.a == expr_at(in a, x.a).a
+        {
+            return true;
         }
     }
     false
@@ -3541,9 +3584,10 @@ fn relevant(in a: Ast) -> bool {
     if a.clauses.len() != 0
         && (symbol(in a, in REAP) != none() || symbol(in a, in RESUME) != none())
     {
+        let fields = projections(in a);
         for i in 0..a.clauses.len() {
             if let Option::Some(op) = a.clauses.at(i) {
-                if projects(in a, op) {
+                if projects_one(in a, op, in fields) {
                     return true;
                 }
             }
@@ -3563,9 +3607,12 @@ fn relevant(in a: Ast) -> bool {
             }
         }
     }
+    let reaped = reaped_types(in a);
     for i in 0..a.adts.len() {
         if let Option::Some(t) = a.adts.at(i) {
-            if reaper(in a, t.name) != none() {
+            if t.name != none()
+                && (named_reaper(in a, t.name) != none() || holds(in reaped, t.name))
+            {
                 return true;
             }
         }

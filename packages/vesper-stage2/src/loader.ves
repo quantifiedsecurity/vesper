@@ -37,6 +37,7 @@ use @vesper/check-data::util::{
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/loom-sources::{Pinned, root_releases, selected_release, source_tree};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -475,7 +476,11 @@ fn normalize_dir(in base: Slice[u8], in rel: Slice[u8]) -> ChunkSeq[u8] {
 
 struct DepSpec {
     name: ChunkSeq[u8],
+    // Empty for a dependency without `path`, which the lockfile selects.
     path: ChunkSeq[u8],
+    // The `version` requirement, and whether `optional = true`.
+    requirement: ChunkSeq[u8],
+    optional: bool,
 }
 
 const OBJECT_LIST_END: u8 = 93;
@@ -514,6 +519,14 @@ struct Manifest {
     trusted: ChunkSeq[ChunkSeq[u8]],
     // `[vsys.<name>]`: the `sys module` files the package mounts.
     modules: ChunkSeq[SysModuleSpec],
+    // `[embed]`: the files compiled into the module `self::embed` (§11.3).
+    embeds: ChunkSeq[EmbedSpec],
+}
+
+// One `[embed]` entry: the constant's name and the file's path.
+struct EmbedSpec {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
 }
 
 // One `[vsys.<name>]` of a manifest: the module `sys::<name>` and its `.vsys`
@@ -656,7 +669,12 @@ const MANIFEST_MODULES_HEADER: Str = "[vsys]";
 const MANIFEST_MODULE_PREFIX: Str = "[vsys.";
 const MANIFEST_MODULES_SECTION: u8 = 4;
 const MANIFEST_MODULE_SECTION: u8 = 5;
+const MANIFEST_EMBED_HEADER: Str = "[embed]";
+const MANIFEST_EMBED_SECTION: u8 = 6;
 const MANIFEST_PATH_KEY: Str = "path";
+const MANIFEST_VERSION_KEY: Str = "version";
+const MANIFEST_OPTIONAL_KEY: Str = "optional";
+const MANIFEST_TRUE: Str = "true";
 const MANIFEST_SOURCES_KEY: Str = "c_sources";
 const MANIFEST_VISIBILITY_KEY: Str = "visibility";
 const MANIFEST_PUBLIC: Str = "pub";
@@ -685,6 +703,23 @@ fn inline_value(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> (u64, 
         }
         at = at +% 1;
     }
+}
+
+// Whether the inline table of `text[start..end]` sets `wanted` to `true`.
+fn inline_flag(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> bool {
+    let key = wanted.len();
+    let mut at = start;
+    while (at +% key) <= end {
+        if eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
+            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
+            if equals < end {
+                let (a, z) = trim_range(in text, equals +% 1, end);
+                return starts_with(in text[a..z], in MANIFEST_TRUE.as_bytes());
+            }
+        }
+        at = at +% 1;
+    }
+    false
 }
 
 fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in path: Slice[u8]) {
@@ -837,6 +872,37 @@ fn publish_modules(
     published
 }
 
+// Reads the `NAME = "path"` line of `[embed]` at `text[start..end]`.
+fn read_embed(in text: Slice[u8], start: u64, end: u64, inout embeds: ChunkSeq[EmbedSpec]) {
+    let equals = find_byte(in text, start, end, EQUALS_BYTE);
+    if equals >= end {
+        return;
+    }
+    let (ka, kz) = trim_range(in text, start, equals);
+    let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
+    if !ok {
+        return;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in text[ka..kz]);
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in text[a..z]);
+    embeds.push(sink EmbedSpec { name, path });
+}
+
+fn copy_embeds(in embeds: Slice[EmbedSpec]) -> ChunkSeq[EmbedSpec] {
+    let mut copied = ChunkSeq::with_capacity[EmbedSpec](embeds.len());
+    for embed in embeds {
+        copied.push(
+            sink EmbedSpec {
+                name: copy_bytes_seq(in embed.name),
+                path: copy_bytes_seq(in embed.path),
+            },
+        );
+    }
+    copied
+}
+
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut pkg_name = ChunkSeq::new[u8]();
     let mut deps = ChunkSeq::new[DepSpec]();
@@ -846,6 +912,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
     let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
     let mut modules = ChunkSeq::new[SysModuleSpec]();
+    let mut embeds = ChunkSeq::new[EmbedSpec]();
     let mut module_sources = ChunkSeq::new[ModuleSources]();
     let mut module_name = ChunkSeq::new[u8]();
     let mut public_modules = ChunkSeq::new[ChunkSeq[u8]]();
@@ -872,6 +939,8 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 sec = MANIFEST_VERIFY_SECTION;
             } else if eq_bytes(in line, in MANIFEST_MODULES_HEADER.as_bytes()) {
                 sec = MANIFEST_MODULES_SECTION;
+            } else if eq_bytes(in line, in MANIFEST_EMBED_HEADER.as_bytes()) {
+                sec = MANIFEST_EMBED_SECTION;
             } else if starts_with(in line, in MANIFEST_MODULE_PREFIX.as_bytes())
                 && line.len() > MANIFEST_MODULE_PREFIX.len()
                 && byte_at(in line, line.len() -% 1) == CLOSE_BRACKET
@@ -906,6 +975,8 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     pos = read_object_list(in text, eq +% 1, inout objects);
                 }
             }
+        } else if sec == MANIFEST_EMBED_SECTION {
+            read_embed(in text, la, lz, inout embeds);
         } else if sec == MANIFEST_VERIFY_SECTION {
             let eq = find_byte(in text, la, lz, 61);
             if eq < lz {
@@ -982,13 +1053,24 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     push_unique_name(inout dependency_names, in text[da..dz]);
                 }
                 let (pa, pz, found_path) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
+                let (ra, rz, found_version) = inline_value(
+                    in text,
+                    eq +% 1,
+                    lz,
+                    MANIFEST_VERSION_KEY,
+                );
+                let mut dn = ChunkSeq::new[u8]();
+                dn.extend(in text[da..dz]);
+                let mut dp = ChunkSeq::new[u8]();
                 if found_path {
-                    let mut dn = ChunkSeq::new[u8]();
-                    dn.extend(in text[da..dz]);
-                    let mut dp = ChunkSeq::new[u8]();
                     dp.extend(in text[pa..pz]);
-                    deps.push(sink DepSpec { name: dn, path: dp });
                 }
+                let mut requirement = ChunkSeq::new[u8]();
+                if found_version {
+                    requirement.extend(in text[ra..rz]);
+                }
+                let optional = inline_flag(in text, eq +% 1, lz, MANIFEST_OPTIONAL_KEY);
+                deps.push(sink DepSpec { name: dn, path: dp, requirement, optional });
             }
         }
     }
@@ -1007,7 +1089,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
         in public_modules.as_slice(),
         in workspace_modules.as_slice(),
     );
-    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules }
+    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules, embeds }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1133,6 +1215,8 @@ struct PkgNode {
     // The manifest's `[vsys.<name>]` modules, `path` joined to the package
     // directory.
     modules: ChunkSeq[SysModuleSpec],
+    // The `[embed]` entries, as written.
+    embeds: ChunkSeq[EmbedSpec],
 }
 
 pub struct PackageGraph {
@@ -1144,7 +1228,7 @@ pub struct PackageGraph {
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
     let mut packages = ChunkSeq::new[PkgNode]();
     let mut keys = package_keys();
-    match load_pkg_graph(in root_dir, inout keys, inout packages) {
+    match load_pkg_graph(in root_dir, false, inout keys, inout packages) {
         Option::Some(_) => Option::Some(PackageGraph {
             root: normalize_dir(in ".".as_bytes(), in root_dir),
             packages,
@@ -1354,6 +1438,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                     object_paths: copy_byte_seqs(in p.object_paths.as_slice()),
                     trusted_pins: copy_byte_seqs(in p.trusted_pins.as_slice()),
                     modules: copy_modules(in p.modules.as_slice()),
+                    embeds: copy_embeds(in p.embeds.as_slice()),
                 });
             },
             Option::None => {},
@@ -1638,13 +1723,29 @@ fn add_generated_modules(
 struct PackageKeys {
     directories: GraphKeys,
     names: GraphKeys,
+    // The first package read: its directory, whose `Loom.lock` (read at
+    // most once) selects every registry release.
+    root: ChunkSeq[u8],
+    lock_read: bool,
+    locked: ChunkSeq[Pinned],
 }
 
 fn package_keys() -> PackageKeys {
-    PackageKeys { directories: graph_keys(), names: graph_keys() }
+    PackageKeys {
+        directories: graph_keys(),
+        names: graph_keys(),
+        root: ChunkSeq::new[u8](),
+        lock_read: false,
+        locked: ChunkSeq::new[Pinned](),
+    }
 }
 
-fn record_package(inout keys: PackageKeys, index: u64, in dir: Slice[u8], in name: Slice[u8]) {
+fn record_package(
+    inout keys.{directories, names}: PackageKeys,
+    index: u64,
+    in dir: Slice[u8],
+    in name: Slice[u8],
+) {
     keys.directories.index_row(in dir, index);
     keys.names.index_row(in name, index);
 }
@@ -1658,8 +1759,13 @@ fn resolved_deps(in base: Slice[u8], in deps: Slice[DepSpec]) -> ChunkSeq[DepSpe
             Option::Some(d) => {
                 let mut name = ChunkSeq::new[u8]();
                 name.extend(in d.name.as_slice());
-                let path = normalize_dir(in base, in d.path.as_slice());
-                r#out.push(sink DepSpec { name, path });
+                let path = if d.path.is_empty() {
+                    ChunkSeq::new[u8]()
+                } else {
+                    normalize_dir(in base, in d.path.as_slice())
+                };
+                let requirement = copy_bytes_seq(in d.requirement);
+                r#out.push(sink DepSpec { name, path, requirement, optional: d.optional });
             },
             Option::None => {},
         }
@@ -1694,7 +1800,10 @@ fn override_deps(in pkgs: Slice[PkgNode], in name: Slice[u8], inout deps: ChunkS
                         n.extend(in d.name.as_slice());
                         let mut q = ChunkSeq::new[u8]();
                         q.extend(in d.path.as_slice());
-                        deps.push(sink DepSpec { name: n, path: q });
+                        let requirement = copy_bytes_seq(in d.requirement);
+                        deps.push(
+                            sink DepSpec { name: n, path: q, requirement, optional: d.optional },
+                        );
                     },
                     Option::None => {},
                 }
@@ -1704,8 +1813,49 @@ fn override_deps(in pkgs: Slice[PkgNode], in name: Slice[u8], inout deps: ChunkS
     }
 }
 
+// The directory of the release the lockfile selects for `dependency`. Every
+// build has checked the source there against the lockfile (`@vesper/loom-verify`).
+fn registry_directory(
+    in dependency: DepSpec,
+    inout keys.{root, lock_read, locked}: PackageKeys,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !keys.lock_read {
+        keys.lock_read = true;
+        match root_releases(in keys.root.as_slice()) {
+            Result::Ok(releases) => keys.locked = releases,
+            Result::Err(_) => {},
+        }
+    }
+    let found = selected_release(
+        in keys.locked.as_slice(),
+        in dependency.name.as_slice(),
+        in dependency.requirement.as_slice(),
+    );
+    match found {
+        Result::Ok(release) => Option::Some(
+            source_tree(in keys.root.as_slice(), in release.digest.as_slice()),
+        ),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The directory of a standard package that a registry package names.
+fn standard_directory(in name: Slice[u8], in keys: PackageKeys) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let root = standard_root(in keys.root.as_slice());
+    if root.is_empty() {
+        return Option::None;
+    }
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    Option::Some(join_path(in root.as_slice(), in name[prefix.len()..name.len()]))
+}
+
+// The graph of the package at `root_dir`. A `registry` package names its
+// author's directories in its `path`s, so the lockfile selects all of its
+// dependencies.
 fn load_pkg_graph(
     in root_dir: Slice[u8],
+    registry: bool,
     inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode],
 ) -> Option[u64] eff [Ffi[StdFs]] {
@@ -1721,6 +1871,10 @@ fn load_pkg_graph(
         return Option::None;
     };
     let manifest = parse_manifest(in mbytes.as_slice());
+    if pkgs.is_empty() {
+        keys.root.clear();
+        keys.root.extend(in norm.as_slice());
+    }
     let mut vsys_paths = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys_types = ChunkSeq::new[ChunkSeq[u8]]();
     for vi in 0..manifest.vsys.len() {
@@ -1782,6 +1936,7 @@ fn load_pkg_graph(
         object_paths: ChunkSeq::new[ChunkSeq[u8]](),
         trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
         modules: ChunkSeq::new[SysModuleSpec](),
+        embeds: ChunkSeq::new[EmbedSpec](),
     });
     let mut dep_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut dep_indices = ChunkSeq::new[u64]();
@@ -1794,7 +1949,25 @@ fn load_pkg_graph(
         let i = order.try_get(k).unwrap_or(0);
         match deps.try_get(i) {
             Option::Some(d) => {
-                match load_pkg_graph(in d.path.as_slice(), inout keys, inout pkgs) {
+                let selected = registry || d.path.is_empty();
+                if selected && d.optional {
+                    continue;
+                }
+                let standard = registry
+                    && starts_with(in d.name.as_slice(), in STANDARD_PACKAGE_PREFIX.as_bytes());
+                let loaded = if standard {
+                    let directory = standard_directory(in d.name.as_slice(), in keys)?;
+                    load_pkg_graph(in directory.as_slice(), false, inout keys, inout pkgs)
+                } else if selected {
+                    // A release that cannot be read fails the whole graph.
+                    let directory = registry_directory(in d, inout keys)?;
+                    Option::Some(
+                        load_pkg_graph(in directory.as_slice(), true, inout keys, inout pkgs)?,
+                    )
+                } else {
+                    load_pkg_graph(in d.path.as_slice(), false, inout keys, inout pkgs)
+                };
+                match loaded {
                     Option::Some(di) => {
                         let mut dn = ChunkSeq::new[u8]();
                         dn.extend(in d.name.as_slice());
@@ -1819,6 +1992,7 @@ fn load_pkg_graph(
             object_paths,
             trusted_pins: manifest.trusted,
             modules,
+            embeds: manifest.embeds,
         },
     );
     Option::Some(idx)
@@ -2456,7 +2630,7 @@ fn standard_dependency(
     if keys.names.find_row(in name) != Option::None {
         return keys.directories.find_row(in norm.as_slice());
     }
-    load_pkg_graph(in norm.as_slice(), inout keys, inout pkgs)
+    load_pkg_graph(in norm.as_slice(), false, inout keys, inout pkgs)
 }
 
 struct StandardRoot {
@@ -4915,6 +5089,22 @@ fn encode_graph_with_overlays(
             inout files,
             inout mods,
         );
+        let embedded = match pkgs.try_get(pi) {
+            Option::Some(p) => add_embed_module(
+                inout index,
+                pi,
+                in dir.as_slice(),
+                in p.embeds.as_slice(),
+                inout base_off,
+                inout files,
+                inout mods,
+                inout detail,
+            ),
+            Option::None => true,
+        };
+        if !embedded {
+            return Option::None;
+        }
         if next_edit < edits.len() {
             base_off = first_base;
             let owned_end = if pi == 0 { mods.len() } else { override_end };
@@ -5080,6 +5270,100 @@ fn add_sys_modules(
     }
 }
 
+// The module a package's `[embed]` files are compiled into, and the name its
+// diagnostics give the generated source.
+const EMBED_MODULE: Str = "embed";
+const EMBED_FILE: Str = "$embed.ves";
+const EMBED_HEAD: Str = "pub const ";
+const EMBED_TYPE: Str = ": Str = ";
+const EMBED_END: Str = ";\n";
+const EMBED_INVALID: Str = "[embed] maps upper-case constant names to relative file paths: ";
+const EMBED_UNREADABLE: Str = "cannot read the embedded file ";
+const EMBED_TAKEN: Str = "a package with an [embed] table cannot have a module named embed: ";
+
+// Whether `name` is `[A-Z][A-Z0-9_]*`.
+fn is_constant_name(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let b = byte_at(in name, i);
+        let letter = b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z;
+        let other = (b >= ASCII_DIGIT_FIRST && b <= ASCII_DIGIT_LAST) || b == ASCII_UNDERSCORE;
+        if !letter && (i == 0 || !other) {
+            return false;
+        }
+    }
+    !name.is_empty()
+}
+
+// Adds `self::embed`, one string constant for each `[embed]` file of the
+// package. False, with the reason in `detail`, when it cannot be built.
+fn add_embed_module(
+    inout index: ModuleKeys,
+    pkg_idx: u64,
+    in pkg_dir: Slice[u8],
+    in embeds: Slice[EmbedSpec],
+    inout base_off: u64,
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    inout detail: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    if embeds.is_empty() {
+        return true;
+    }
+    let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in EMBED_MODULE.as_bytes());
+    segs.push(sink name);
+    if known_module(inout index, pkg_idx, in segs) {
+        detail.extend(in EMBED_TAKEN.as_bytes());
+        detail.extend(in pkg_dir);
+        return false;
+    }
+    let mut source = ChunkSeq::new[u8]();
+    for embed in embeds {
+        if !is_constant_name(in embed.name.as_slice())
+            || embed.path.is_empty()
+            || byte_at(in embed.path.as_slice(), 0) == PATH_SLASH
+        {
+            detail.extend(in EMBED_INVALID.as_bytes());
+            detail.extend(in embed.name.as_slice());
+            return false;
+        }
+        let file = join_path(in pkg_dir, in embed.path.as_slice());
+        let Option::Some(contents) = try_read_file(in file.as_slice()) else {
+            detail.extend(in EMBED_UNREADABLE.as_bytes());
+            detail.extend(in file.as_slice());
+            return false;
+        };
+        source.extend(in EMBED_HEAD.as_bytes());
+        source.extend(in embed.name.as_slice());
+        source.extend(in EMBED_TYPE.as_bytes());
+        let literal = json_string(in contents.as_slice());
+        source.extend(in literal.as_slice());
+        source.extend(in EMBED_END.as_bytes());
+    }
+    let path = join_path(in pkg_dir, in EMBED_FILE.as_bytes());
+    let before = mods.len();
+    collect_mod_files(
+        inout index,
+        pkg_idx,
+        in pkg_dir,
+        in pkg_dir,
+        in segs,
+        in path.as_slice(),
+        sink source,
+        inout base_off,
+        inout files,
+        inout mods,
+    );
+    // Like a private `sys` module, dependents cannot import it.
+    if mods.len() > before {
+        if let Option::Some(entry) = mods.try_get_mut(before) {
+            entry.package_private = true;
+        }
+    }
+    true
+}
+
 // The one-module package of a standalone build, entirely in memory. Keep
 // the caller's opened file and path. Do not enumerate sibling sources or
 // accidentally discover a scratch directory's package or dependencies.
@@ -5109,6 +5393,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
         object_paths: ChunkSeq::new[ChunkSeq[u8]](),
         trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
         modules: ChunkSeq::new[SysModuleSpec](),
+        embeds: ChunkSeq::new[EmbedSpec](),
     });
     let mut files = ChunkSeq::new[FileEntry]();
     let mut display = ChunkSeq::new[u8]();
@@ -7150,6 +7435,7 @@ test {
             object_paths: ChunkSeq::new[ChunkSeq[u8]](),
             trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
             modules: ChunkSeq::new[SysModuleSpec](),
+            embeds: ChunkSeq::new[EmbedSpec](),
         }
     }
 

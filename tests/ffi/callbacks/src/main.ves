@@ -1,36 +1,56 @@
 // Converted from tests/ffi_callbacks.rs (`SOURCE`, `HOST_SOURCE`, the `dlopen` program).
 // Calling C function pointers through `.vsys` callback types (§16.3): a
-// loader declared twice with `#[link_name]` hands out typed pointers and
-// source calls them with `Lib::Name(f, args)`; an optional library loads
+// loader declared twice with `@link_name` hands out typed pointers and
+// source calls them with `pointer.call(args)`; an optional library loads
 // through `dlopen`/`dlsym` from libc; and C calls Vesper functions it was
 // lent (`nocapture`) or keeps (`retain`), from another thread. The package
 // runs as an executable (tests/cli/ffi-checks
 // links c/loader.c and c/host.c); `main` returns 0, or the number of the
 // first check that failed.
 
-fn get_add() -> Option[Add] eff [Ffi[Loader]] {
-    match Loader::lookup_add(in "add".as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => Option::None,
+use @vesper/ffi::c_str;
+use self::sys::dl::{dlopen, load_abs};
+use self::sys::host::{
+    bump,
+    bumped,
+    cell_add,
+    cell_free,
+    cell_get,
+    cell_new,
+    each,
+    fold,
+    on_signal,
+    raise_signal,
+};
+use self::sys::loader::{Add, apply, lookup_add, lookup_scale};
+
+fn add_named(in name: Str) -> Option[Add] eff [Ffi[Loader]] {
+    match c_str(in name.as_bytes()) {
+        Option::Some(string) => lookup_add(in string),
+        Option::None => Option::None,
     }
 }
 
 // 1401420: add(40, 2) scaled by 10, apply(add, 7) = 14 times 100000, and the
 // 1000 a lookup of a missing name contributes.
 fn loader() -> u64 eff [Ffi[Loader]] {
-    let missing = match Loader::lookup_add(in "nothing".as_bytes()) {
-        Result::Ok(Option::None) => 1000,
-        _ => 0,
+    let missing = match add_named(in "nothing") {
+        Option::None => 1000,
+        Option::Some(_) => 0,
     };
-    match get_add() {
+    match add_named(in "add") {
         Option::Some(f) => {
-            let scale = match Loader::lookup_scale(in "scale".as_bytes()) {
-                Result::Ok(s) => s,
-                Result::Err(_) => return 1,
+            let name = match c_str(in "scale".as_bytes()) {
+                Option::Some(name) => name,
+                Option::None => return 1,
             };
-            let sum = Loader::Add(f, 40, 2);
-            let scaled = Loader::Scale(scale, sum, 10);
-            let again = Loader::apply(f, 7);
+            let scale = match lookup_scale(in name) {
+                Option::Some(scale) => scale,
+                Option::None => return 1,
+            };
+            let sum = f.call(40, 2);
+            let scaled = scale.call(sum, 10);
+            let again = apply(f, 7);
             wrapping_add(wrapping_add(scaled, wrapping_mul(again, 100000)), missing)
         }
         Option::None => 2,
@@ -38,17 +58,25 @@ fn loader() -> u64 eff [Ffi[Loader]] {
 }
 
 // An optional library (graphics gap 7) needs no new link mode: libc's loader
-// and one typed `#[link_name = "dlsym"]` lookup per entry point, so nothing
+// and one typed `@link_name("dlsym")` lookup per entry point, so nothing
 // about the library is resolved at link time, and a missing library or symbol
 // is a `None` the program handles.
 fn abs_from(path: Slice[u8]) -> i64 eff [Ffi[Dl]] {
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => return -3,
+    };
+    let labs = match c_str(in "labs".as_bytes()) {
+        Option::Some(labs) => labs,
+        Option::None => return -3,
+    };
     // RTLD_NOW = 2.
-    match Dl::dlopen(in path, 2) {
-        Result::Ok(Option::Some(library)) => match Dl::load_abs(in library, in "labs".as_bytes()) {
-            Result::Ok(Option::Some(f)) => Dl::Abs(f, -41),
-            _ => -2,
+    match dlopen(in file, 2) {
+        Option::Some(library) => match load_abs(in library, in labs) {
+            Option::Some(f) => f.call(-41),
+            Option::None => -2,
         },
-        _ => -1,
+        Option::None => -1,
     }
 }
 
@@ -64,24 +92,24 @@ fn square_sum(acc: u64, i: u64) -> u64 {
 }
 
 fn handler(sig: i32) eff [Ffi[Host]] {
-    Host::bump(wrapping_u64(sig));
+    bump(wrapping_u64(sig));
 }
 
 // 1 + 4 + ... + 100 = 385 and 1 + 4 + 9 = 14, so 385 + 14 * 1000; the
 // handler ran for signals 7 and 5, so the C side counted 12.
 fn host() -> u64 eff [Ffi[Host]] {
-    let sum = Host::fold(square_sum, 10);
-    let again = Host::fold(square_sum, 3);
-    if Host::on_signal(handler) != 0 {
+    let sum = fold(square_sum, 10);
+    let again = fold(square_sum, 3);
+    if on_signal(handler) != 0 {
         return 1;
     }
-    if Host::raise_signal(7) != 0 {
+    if raise_signal(7) != 0 {
         return 2;
     }
-    if Host::raise_signal(5) != 0 {
+    if raise_signal(5) != 0 {
         return 3;
     }
-    if Host::bumped() != 12 {
+    if bumped() != 12 {
         return 4;
     }
     wrapping_add(sum, wrapping_mul(again, 1000))
@@ -89,17 +117,17 @@ fn host() -> u64 eff [Ffi[Host]] {
 
 // The callback adds `i` to the cell its context word names.
 fn visit(ctx: u64, i: u64) eff [Ffi[Host]] {
-    Host::cell_add(ctx, i);
+    cell_add(ctx, i);
 }
 
 // 0 + 1 + ... + 9 = 45, and the same total over a second, longer run.
 fn context() -> u64 eff [Ffi[Host]] {
-    let cell = Host::cell_new();
-    Host::each(cell, 10, visit);
-    let first = Host::cell_get(cell);
-    Host::each(cell, 5, visit);
-    let second = Host::cell_get(cell);
-    Host::cell_free(cell);
+    let cell = cell_new();
+    each(cell, 10, visit);
+    let first = cell_get(cell);
+    each(cell, 5, visit);
+    let second = cell_get(cell);
+    cell_free(cell);
     wrapping_add(wrapping_mul(first, 1000), second)
 }
 

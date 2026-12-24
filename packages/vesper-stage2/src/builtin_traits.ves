@@ -24,6 +24,7 @@ const B_PLUS: u8 = 43;
 const B_COMMA: u8 = 44;
 const B_SLASH: u8 = 47;
 const B_COLON: u8 = 58;
+const B_SEMI: u8 = 59;
 const B_AT: u8 = 64;
 const B_L_BRACKET: u8 = 91;
 const B_BACKSLASH: u8 = 92;
@@ -35,6 +36,11 @@ const B_R_PAREN: u8 = 41;
 
 // The trait a derive request names (`TRAIT_*`), or none.
 const TRAIT_NONE: u64 = 0;
+// A set of builtin names.
+const NAMED_EQ: u64 = 1;
+const NAMED_ORD: u64 = 2;
+const NAMED_HASH: u64 = 4;
+const NAMED_ORDERING: u64 = 8;
 const TRAIT_EQ: u64 = 1;
 const TRAIT_ORD: u64 = 2;
 const TRAIT_HASH: u64 = 3;
@@ -233,6 +239,19 @@ fn is_builtin_name(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
         || tok_is(in src, in t, i, "Ordering")
 }
 
+// The bit of builtin name `i` in a set of them.
+fn builtin_bit(in src: Slice[u8], in t: Tokens, i: u64) -> u64 {
+    if tok_is(in src, in t, i, "Eq") {
+        NAMED_EQ
+    } else if tok_is(in src, in t, i, "Ord") {
+        NAMED_ORD
+    } else if tok_is(in src, in t, i, "Hash") {
+        NAMED_HASH
+    } else {
+        NAMED_ORDERING
+    }
+}
+
 fn is_declaring(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
     tok_is(in src, in t, i, "trait")
         || tok_is(in src, in t, i, "enum")
@@ -277,6 +296,27 @@ fn names_builtin(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
         && (tok_is(in src, in t, next, "for") || tok_byte(in src, in t, next) == B_L_BRACKET)
 }
 
+// The builtin names that mean something else in this module: an import's, or
+// those of a type it declares (`extern type Hash`).
+fn shadowed_names(in src: Slice[u8], in t: Tokens) -> u64 {
+    let mut importing = false;
+    let mut names: u64 = 0;
+    for i in 0..tok_len(in t) {
+        if tok_is(in src, in t, i, "use") {
+            importing = true;
+        } else if tok_byte(in src, in t, i) == B_SEMI {
+            importing = false;
+        }
+        if !is_builtin_name(in src, in t, i) || is_path_sep(in src, in t, i +% 1) {
+            continue;
+        }
+        if importing || (i > 0 && tok_is(in src, in t, i -% 1, "type")) {
+            names = names | builtin_bit(in src, in t, i);
+        }
+    }
+    names
+}
+
 fn derive_at(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
     tok_byte(in src, in t, i) == B_AT
         && tok_is(in src, in t, i +% 1, "derive")
@@ -293,6 +333,7 @@ pub fn builtin_trait_use(
     let mut declared = false;
     let mut derives = false;
     let t = tokens(in src);
+    let shadowed = shadowed_names(in src, in t);
     for i in 0..tok_len(in t) {
         if derive_at(in src, in t, i) {
             named = true;
@@ -310,7 +351,7 @@ pub fn builtin_trait_use(
                 scope.hash = scope.hash || tr == TRAIT_HASH;
             }
         }
-        if names_builtin(in src, in t, i) {
+        if names_builtin(in src, in t, i) && (shadowed & builtin_bit(in src, in t, i)) == 0 {
             named = true;
         }
     }
@@ -831,4 +872,28 @@ fn emit_struct_derivation(
         inout buffers.body,
         false,
     );
+}
+
+test {
+    fn scanned(in source: Str) -> (bool, bool, bool) {
+        let mut scope = CoreTraitScope { eq: false, ord: false, hash: false, suffix: 0 };
+        builtin_trait_use(in source.as_bytes(), inout scope)
+    }
+
+    fn test_a_bound_names_the_builtin() -> bool {
+        scanned(in "fn f[K: Hash](in k: K) {}") == (true, false, false)
+    }
+
+    fn test_an_imported_type_is_not_the_builtin() -> bool {
+        scanned(in "use self::sys::{Block, Hash};\nfn f(in h: Hash) {}") == (false, false, false)
+    }
+
+    fn test_an_import_hides_only_its_own_name() -> bool {
+        scanned(in "use self::sys::Hash;\nfn f[K: Ord](in k: K, in h: Hash) {}")
+            == (true, false, false)
+    }
+
+    fn test_a_declared_foreign_type_is_not_the_builtin() -> bool {
+        scanned(in "fn close(sink h: Hash) {}\nlinear extern type Hash;") == (false, false, false)
+    }
 }

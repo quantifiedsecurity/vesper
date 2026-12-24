@@ -1,21 +1,30 @@
 // The source archives of the releases a lockfile holds. Each is downloaded
 // from its registry's `cas_url`, refused unless it hashes to the `source_id`
-// the registry signed, kept in the content store and unpacked beside it.
+// the registry signed, kept in the content store, and unpacked into the
+// workspace (`@vesper/loom-sources`), which is where a build reads it.
 use self::remote::{make_directories, url_of};
-use @vesper-std/fs::{IoError, error_text, exists, remove_dir_all, rename};
+use @vesper-std/fs::{
+    IoError,
+    error_text,
+    exists,
+    read_path_limit,
+    remove_dir_all,
+    rename,
+    replace_path,
+};
 use @vesper/cas-store::{is_ok, store_open, store_put_blob};
 use @vesper/cas-store::report::error_text_of;
 use @vesper/loom-fetch::{Limits, Roots, fetch};
 use @vesper/loom-registry::same_bytes;
-use @vesper/loom-vpkg::{
-    MAX_ARCHIVE_BYTES,
-    SOURCE_ID_PREFIX,
-    VpkgError,
-    VpkgFault,
-    describe,
-    source_id,
-    unpack_into,
+use @vesper/loom-sources::{
+    SOURCES_DIRECTORY,
+    SOURCE_SHARD_DIGITS,
+    digest_of,
+    source_archive,
+    source_tree,
 };
+use @vesper/loom-verify::{SourceState, verify_tree};
+use @vesper/loom-vpkg::{MAX_ARCHIVE_BYTES, VpkgError, VpkgFault, describe, source_id, unpack_into};
 use self::text::{about, about_bytes, copy_of, join, join_text, put_decimal};
 
 // The content store's domain for source blobs (`@vesper/loom-cas-codec`).
@@ -23,10 +32,11 @@ const SOURCE_DOMAIN: u8 = 1;
 const DURABLE: bool = true;
 // Where a registry's source blobs are, under its `cas_url`.
 const SOURCE_PATH: Str = "cas/b3v1/source";
-// Where unpacked sources are, under the store.
-const SOURCES_DIRECTORY: Str = "sources";
-// A digest's leading hex digits name the directory that holds it.
-const SHARD_DIGITS: u64 = 2;
+// Where the store keeps a source blob, under its root.
+const STORE_BLOBS: Str = "objects/v1/source/blob";
+// Keeps fetched sources out of the workspace's repository.
+const IGNORE_FILE: Str = ".gitignore";
+const IGNORE_ALL: Str = "*\n";
 // The names tried for the directory a source is unpacked into before it is
 // renamed into place.
 const PARTIAL_NAMES: u64 = 16;
@@ -46,15 +56,9 @@ pub struct Archive {
     pub source_id: ChunkSeq[u8],
 }
 
-// The digest of a source id, in hex.
-fn digest_of(in id: Slice[u8]) -> ChunkSeq[u8] {
-    let skip = SOURCE_ID_PREFIX.as_bytes().len();
-    copy_of(in id[skip..id.len()])
-}
-
-// `<base>/<first digits>/<digest>`.
+// `<base>/<first digits>/<digest>`, as registries and the store keep blobs.
 fn shard(in base: Slice[u8], in digest: Slice[u8]) -> ChunkSeq[u8] {
-    let folder = join(in base, in digest[0..SHARD_DIGITS]);
+    let folder = join(in base, in digest[0..SOURCE_SHARD_DIGITS]);
     join(in folder.as_slice(), in digest)
 }
 
@@ -165,12 +169,104 @@ fn place(
     Result::Err(about(in destination, in "remove the .partial- directories beside it"))
 }
 
-// Downloads and unpacks every archive the store at `store` does not hold.
-// Answers the directories it added.
+// Whether `bytes` are the archive the registry signed as `id`.
+fn is_source(in bytes: Slice[u8], in id: Slice[u8]) -> bool eff [Ffi[Blake3]] {
+    let found = source_id(in bytes);
+    same_bytes(in found.as_slice(), in id)
+}
+
+// The archive the store holds at `path`; empty when it holds none that reads.
+fn stored_archive(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path_limit(in path, MAX_ARCHIVE_BYTES +% 1)
+    } with {
+        return bytes => bytes,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The bytes of `archive`: the store's copy, else a download that the store
+// then keeps.
+fn archive_bytes(
+    in archive: Archive,
+    in digest: Slice[u8],
+    in roots: Roots,
+    in store: Slice[u8],
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    let blobs = join_text(in store, in STORE_BLOBS);
+    let kept = shard(in blobs.as_slice(), in digest);
+    let held = stored_archive(in kept.as_slice());
+    if is_source(in held.as_slice(), in archive.source_id.as_slice()) {
+        return Result::Ok(held);
+    }
+    let bytes = download(in archive, in digest, in roots)?;
+    if !is_source(in bytes.as_slice(), in archive.source_id.as_slice()) {
+        return Result::Err(
+            about(
+                in archive.subject.as_slice(),
+                in "the archive is not the source the registry signed",
+            ),
+        );
+    }
+    let stored = store_put_blob(in store, DURABLE, SOURCE_DOMAIN, in bytes.as_slice());
+    if !is_ok(in stored.as_slice()) {
+        let text = error_text_of(in stored.as_slice());
+        return Result::Err(about_bytes(in store, in text.as_slice()));
+    }
+    Result::Ok(bytes)
+}
+
+fn put_file(in path: Slice[u8], in bytes: Slice[u8]) -> Result[bool, ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let failure = handle Fail[IoError] in {
+        replace_path(in path, in bytes);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(error) = failure {
+        let reason = error_text(error);
+        return Result::Err(about_bytes(in path, in reason.as_slice()));
+    }
+    Result::Ok(true)
+}
+
+// Writes the archive and its unpacked tree into `workspace`, replacing
+// whatever is there.
+fn materialize(
+    in bytes: Slice[u8],
+    in digest: Slice[u8],
+    in subject: Slice[u8],
+    in workspace: Slice[u8],
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let sources = join_text(in workspace, in SOURCES_DIRECTORY);
+    let folder = join(in sources.as_slice(), in digest[0..SOURCE_SHARD_DIGITS]);
+    let _ = make_directories(in folder.as_slice())?;
+    let ignore = join_text(in sources.as_slice(), in IGNORE_FILE);
+    let _ = put_file(in ignore.as_slice(), in IGNORE_ALL.as_bytes())?;
+    let _ = put_file(in source_archive(in workspace, in digest).as_slice(), in bytes)?;
+    let destination = source_tree(in workspace, in digest);
+    let Option::Some(held) = String::from_utf8(in destination.as_slice()) else {
+        return Result::Err(about(in destination.as_slice(), in "the path is not UTF-8"));
+    };
+    if exists(in held.as_str()) {
+        discard(in held.as_str());
+    }
+    let _ = place(in bytes, in destination.as_slice(), in subject)?;
+    Result::Ok(destination)
+}
+
+// Makes the sources directory of `workspace` hold every archive in
+// `archives`, downloading what the store at `store` lacks. Answers the trees
+// it wrote.
 pub fn fetch_sources(
     in archives: Slice[Archive],
     in roots: Roots,
     in store: Slice[u8],
+    in workspace: Slice[u8],
 ) -> Result[ChunkSeq[ChunkSeq[u8]], ChunkSeq[u8]]
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let mut added: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
@@ -183,45 +279,29 @@ pub fn fetch_sources(
         return Result::Err(about_bytes(in store, in text.as_slice()));
     }
     let root = copy_of(in opened[0..(opened.len() -% 1)]);
-    let sources = join_text(in root.as_slice(), in SOURCES_DIRECTORY);
     for i in 0..archives.len() {
         if let Option::Some(archive) = archives.try_get(i) {
-            let digest = digest_of(in archive.source_id.as_slice());
-            let destination = shard(in sources.as_slice(), in digest.as_slice());
-            let Option::Some(held) = String::from_utf8(in destination.as_slice()) else {
-                return Result::Err(about(in store, in "the path is not UTF-8"));
+            let Option::Some(digest) = digest_of(in archive.source_id.as_slice()) else {
+                return Result::Err(
+                    about(in archive.subject.as_slice(), in "its source id is not a source digest"),
+                );
             };
-            if exists(in held.as_str()) {
+            if let SourceState::SourceSound = verify_tree(in workspace, in digest.as_slice()) {
                 continue;
             }
-            let bytes = download(in archive, in digest.as_slice(), in roots)?;
-            let id = source_id(in bytes.as_slice());
-            if !same_bytes(in id.as_slice(), in archive.source_id.as_slice()) {
-                return Result::Err(
-                    about(
-                        in archive.subject.as_slice(),
-                        in "the archive is not the source the registry signed",
-                    ),
-                );
-            }
-            let stored = store_put_blob(
+            let bytes = archive_bytes(
+                in archive,
+                in digest.as_slice(),
+                in roots,
                 in root.as_slice(),
-                DURABLE,
-                SOURCE_DOMAIN,
-                in bytes.as_slice(),
-            );
-            if !is_ok(in stored.as_slice()) {
-                let text = error_text_of(in stored.as_slice());
-                return Result::Err(about_bytes(in store, in text.as_slice()));
-            }
-            let folder = join(in sources.as_slice(), in digest[0..SHARD_DIGITS]);
-            let _ = make_directories(in folder.as_slice())?;
-            let _ = place(
-                in bytes.as_slice(),
-                in destination.as_slice(),
-                in archive.subject.as_slice(),
             )?;
-            added.push(sink destination);
+            let tree = materialize(
+                in bytes.as_slice(),
+                in digest.as_slice(),
+                in archive.subject.as_slice(),
+                in workspace,
+            )?;
+            added.push(sink tree);
         }
     }
     Result::Ok(added)

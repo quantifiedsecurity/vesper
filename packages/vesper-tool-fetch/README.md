@@ -17,5 +17,11 @@ it. The state directory defaults to `$HOME/.vesper/registry`.
 For each release the lockfile holds, it also downloads the source archive from
 the registry's `cas_url`, which is why `vesper fetch` runs again after a first
 `vesper resolve`. An archive that does not hash to the signed `source_id` is
-refused. The store defaults to `$HOME/.vesper/store`; a source is unpacked at
-`sources/<first two digits>/<digest>/` under it.
+refused. The store defaults to `$HOME/.vesper/store`, and holds each archive
+once for every workspace.
+
+The sources a build reads are beside the manifest, at
+`.vesper/sources/<first two digits>/<digest>/`, with the archive at
+`<digest>.vpkg` next to each. `vesper check`, `run`, `jit`, `build` and `emit`
+read them without the network, after checking them against `Loom.lock`. A
+source that a build refuses as changed is replaced by the next `vesper fetch`.

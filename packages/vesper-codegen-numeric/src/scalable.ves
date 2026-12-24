@@ -45,6 +45,7 @@ use @vesper/cranelift-native::api::{
     ins_uextend,
     ins_umax,
     ins_umin,
+    ins_ushr,
     isa_triple_arch,
     isa_triple_linux,
     linkage_import,
@@ -130,9 +131,12 @@ use super::shapes::{
     I_COMPARE,
     I_CONVERT,
     I_EXTRACT,
+    I_FROM,
+    I_IN_BOUNDS,
     I_MASK_ALL,
     I_MASK_ANY,
     I_MASK_BINARY,
+    I_MASK_BITMASK,
     I_MASK_COUNT,
     I_MASK_NOT,
     I_MUL_ADD,
@@ -675,6 +679,61 @@ fn mask_count(inout builder.{raw}: Builder, unit: Unit, bits: Value) -> Value {
     total
 }
 
+// Bit `i` of the result is lane `i` of the mask. The checker allows this only
+// for a type of at most 64 lanes.
+fn mask_bits(inout builder.{raw}: Builder, unit: Unit, bits: Value) -> Value {
+    let stride = mask_stride(unit);
+    if stride == 1 {
+        return load_word(inout builder, bits, 0);
+    }
+    let mut total = iconst(inout builder, 0);
+    for i in 0..unit.capacity {
+        let at = i *% stride;
+        let word = load_word(inout builder, bits, at / WORD_BITS);
+        let from = iconst(inout builder, wrapping_i64(at % WORD_BITS));
+        let low = ins_ushr(inout builder, word, from);
+        let bit = ins_band_imm(inout builder, low, 1);
+        let to = iconst(inout builder, wrapping_i64(i));
+        let placed = ins_ishl(inout builder, bit, to);
+        total = ins_bor(inout builder, total, placed);
+    }
+    total
+}
+
+// The mask of the lanes `i` among the register's `lanes` with
+// `offset + i < total`.
+fn active_mask(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    unit: Unit,
+    offset: Value,
+    total: Value,
+    lanes: Value,
+) -> Value {
+    let skipped = ins_umin(inout builder, offset, total);
+    let left = ins_isub(inout builder, total, skipped);
+    let count = ins_umin(inout builder, left, lanes);
+    prefix_mask(inout builder, in module, unit, count)
+}
+
+// The vector whose lane `i` is operand `i` of `request`. Operands past the
+// register's lanes are stored and never read.
+fn from_lanes(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    unit: Unit,
+    in request: Slice[u64],
+    first: u64,
+) -> Value {
+    let made = vector_slot(inout builder, in module, unit);
+    for i in 0..unit.capacity {
+        let value = value_of_word(request.try_get(first +% i).unwrap_or(0));
+        let bits = raw_bits(inout builder, unit, value);
+        store_lane(inout builder, unit, made, i, bits);
+    }
+    made
+}
+
 // 1 when any lane is set (`all` false), or when every lane of the register is
 // (`all` true), else 0.
 fn mask_test(
@@ -781,7 +840,9 @@ fn unreachable_result(
 ) -> Value {
     let zero = iconst(inout builder, 0);
     ins_trapz(inout builder, zero, trap_user(UNREACHABLE_TRAP));
-    if family == I_REDUCE || family == I_EXTRACT {
+    if family == I_MASK_BITMASK {
+        zero
+    } else if family == I_REDUCE || family == I_EXTRACT {
         lane_scalar(inout builder, unit, zero)
     } else {
         vx_alloc(inout builder, in module, wrapping_u32(slot_bytes(unit)), true)
@@ -877,6 +938,9 @@ pub fn scalable_lane_op(
     if family == I_SHUFFLE && constants != capacity {
         return Option::None;
     }
+    if family == I_FROM && count -% first != capacity {
+        return Option::None;
+    }
     let a = value_of_word(request.try_get(first).unwrap_or(0));
     let b = value_of_word(request.try_get(first +% 1).unwrap_or(0));
     let binary = family == I_BINARY
@@ -884,6 +948,7 @@ pub fn scalable_lane_op(
         || family == I_COMPARE
         || family == I_MASK_BINARY
         || family == I_REPLACE
+        || family == I_IN_BOUNDS
         || family == I_ACTIVE;
     if binary && count <= first +% 1 {
         return Option::None;
@@ -903,16 +968,21 @@ pub fn scalable_lane_op(
     if family == I_MASK_COUNT {
         return Option::Some(mask_count(inout builder, unit, a));
     }
+    if family == I_MASK_BITMASK {
+        return Option::Some(mask_bits(inout builder, unit, a));
+    }
     let lanes = register_lanes(inout builder, inout module, unit);
     let result = if family == I_SPLAT {
         let bits = raw_bits(inout builder, unit, a);
         splat(inout builder, inout module, unit, bits, lanes)
     } else if family == I_ACTIVE {
-        // Lanes `0..min(lanes, total - offset)`, none past `total`.
-        let skipped = ins_umin(inout builder, a, b);
-        let left = ins_isub(inout builder, b, skipped);
-        let count = ins_umin(inout builder, left, lanes);
-        prefix_mask(inout builder, in module, unit, count)
+        active_mask(inout builder, in module, unit, a, b, lanes)
+    } else if family == I_IN_BOUNDS {
+        // The text's length is the first word of its value.
+        let length = load_word(inout builder, a, 0);
+        active_mask(inout builder, in module, unit, b, length, lanes)
+    } else if family == I_FROM {
+        from_lanes(inout builder, in module, unit, in request, first)
     } else if family == I_COMPARE {
         compare(inout builder, inout module, unit, op, lanes, a, b)
     } else if family == I_BINARY {

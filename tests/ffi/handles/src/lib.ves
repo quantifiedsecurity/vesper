@@ -8,6 +8,20 @@
 // The worked example of opaque Bridge handles (§16.3): a stateful AEAD
 // sealer from aead.vsys, created once, used in place on packet buffers and
 // finalized exactly once on every path.
+use self::sys::aead::{
+    Sealer,
+    aead_open,
+    aead_probe,
+    aead_probe_live,
+    aead_reset,
+    aead_seal,
+    aead_seal_once,
+    aead_sealer_free,
+    aead_sealer_must,
+    aead_sealer_new,
+    aead_stat,
+};
+
 copy struct AuthError {
     code: u32,
 }
@@ -27,7 +41,7 @@ fn payload_sum(in p: Slice[u8]) -> u64 {
 
 // `in` lends the sealer; the caller keeps it, so failing here is fine.
 fn open_or_fail(in s: Sealer, inout p: Slice[u8]) -> u64 eff [Ffi[Aead], Fail[AuthError]] {
-    let code = Aead::aead_open(in s, inout p);
+    let code = aead_open(in s, inout p);
     if code != 0 {
         Fail::raise(AuthError { code: code })
     } else {
@@ -37,17 +51,17 @@ fn open_or_fail(in s: Sealer, inout p: Slice[u8]) -> u64 eff [Ffi[Aead], Fail[Au
 
 // Seal and open one packet; the sealer is finalized before returning.
 pub fn roundtrip() -> u64 eff [Ffi[Aead]] {
-    let mut s = match Aead::aead_sealer_new(7) {
+    let mut s = match aead_sealer_new(7) {
         Some(s) => s,
         None => return 1,
     };
     let mut p = packet(3);
     let before = payload_sum(in p[0..1200]);
-    let sealed = Aead::aead_seal(inout s, inout p.as_slice_mut());
+    let sealed = aead_seal(inout s, inout p.as_slice_mut());
     let changed = payload_sum(in p[0..1200]) != before;
-    let opened = Aead::aead_open(in s, inout p.as_slice_mut());
+    let opened = aead_open(in s, inout p.as_slice_mut());
     let same = payload_sum(in p[0..1200]) == before;
-    Aead::aead_sealer_free(sink s);
+    aead_sealer_free(sink s);
     if sealed == 0 && changed && opened == 0 && same {
         before
     } else {
@@ -58,19 +72,19 @@ pub fn roundtrip() -> u64 eff [Ffi[Aead]] {
 // A packet opened with the wrong key fails to open: the Fail exit is handled locally, the
 // sealer stays live across it and is finalized once afterwards.
 pub fn tampered() -> u64 eff [Ffi[Aead]] {
-    let mut s = match Aead::aead_sealer_new(9) {
+    let mut s = match aead_sealer_new(9) {
         Some(s) => s,
         None => return 1,
     };
-    let wrong = match Aead::aead_sealer_new(10) {
+    let wrong = match aead_sealer_new(10) {
         Some(w) => w,
         None => {
-            Aead::aead_sealer_free(sink s);
+            aead_sealer_free(sink s);
             return 1;
         },
     };
     let mut p = packet(5);
-    Aead::aead_seal(inout s, inout p.as_slice_mut());
+    aead_seal(inout s, inout p.as_slice_mut());
     // Opening with the wrong key fails the tag check.
     let result = handle Fail[AuthError] in {
         open_or_fail(in wrong, inout p.as_slice_mut())
@@ -78,22 +92,22 @@ pub fn tampered() -> u64 eff [Ffi[Aead]] {
         return v => v,
         raise(e, _) => wrapping_add(1000, widen_u64(e.code)),
     };
-    Aead::aead_sealer_free(sink wrong);
-    Aead::aead_sealer_free(sink s);
+    aead_sealer_free(sink wrong);
+    aead_sealer_free(sink s);
     result
 }
 
 // Early returns finalize on their own path.
 fn early(key: u64, stop: bool) -> u64 eff [Ffi[Aead]] {
-    let s = match Aead::aead_sealer_new(key) {
+    let s = match aead_sealer_new(key) {
         Some(s) => s,
         None => return 0,
     };
     if stop {
-        Aead::aead_sealer_free(sink s);
+        aead_sealer_free(sink s);
         return 1;
     }
-    Aead::aead_sealer_free(sink s);
+    aead_sealer_free(sink s);
     2
 }
 
@@ -102,23 +116,23 @@ pub fn paths() -> u64 eff [Ffi[Aead]] {
     let a = early(0, true);
     let b = early(11, true);
     let c = early(12, false);
-    let d: u64 = match Aead::aead_sealer_must(0) {
+    let d: u64 = match aead_sealer_must(0) {
         Ok(s) => {
-            Aead::aead_sealer_free(sink s);
+            aead_sealer_free(sink s);
             50
         },
         Err(e) => wrapping_add(e.raw, 70),
     };
-    let e: u64 = match Aead::aead_sealer_must(13) {
+    let e: u64 = match aead_sealer_must(13) {
         Ok(s) => {
-            Aead::aead_sealer_free(sink s);
+            aead_sealer_free(sink s);
             500
         },
         Err(_) => 900,
     };
     // An affine probe may simply be dropped.
-    let f: u64 = match Aead::aead_probe() {
-        Some(p) => Aead::aead_probe_live(in p),
+    let f: u64 = match aead_probe() {
+        Some(p) => aead_probe_live(in p),
         None => 0,
     };
     wrapping_add(
@@ -133,14 +147,14 @@ pub fn churn() -> u64 eff [Ffi[Aead]] {
     let mut p = packet(1);
     let n: u64 = 1000;
     for i in 0..n {
-        match Aead::aead_sealer_new(wrapping_add(i, 100)) {
+        match aead_sealer_new(wrapping_add(i, 100)) {
             Some(s) => {
                 let mut s = s;
                 sealed = wrapping_add(
                     sealed,
-                    widen_u64(Aead::aead_seal(inout s, inout p.as_slice_mut())),
+                    widen_u64(aead_seal(inout s, inout p.as_slice_mut())),
                 );
-                Aead::aead_sealer_free(sink s);
+                aead_sealer_free(sink s);
             },
             None => {},
         }
@@ -151,16 +165,16 @@ pub fn churn() -> u64 eff [Ffi[Aead]] {
 // The measured loops: N seals through one handle, or N stateless seals that
 // re-derive the key schedule every time.
 fn seal_n(n: u64) -> u64 eff [Ffi[Aead]] {
-    let mut s = match Aead::aead_sealer_new(21) {
+    let mut s = match aead_sealer_new(21) {
         Some(s) => s,
         None => return 0,
     };
     let mut p = packet(2);
     let mut bad: u64 = 0;
     for _ in 0..n {
-        bad = wrapping_add(bad, widen_u64(Aead::aead_seal(inout s, inout p.as_slice_mut())));
+        bad = wrapping_add(bad, widen_u64(aead_seal(inout s, inout p.as_slice_mut())));
     }
-    Aead::aead_sealer_free(sink s);
+    aead_sealer_free(sink s);
     wrapping_add(bad, p.sum_be16())
 }
 
@@ -168,7 +182,7 @@ fn seal_n_stateless(n: u64) -> u64 eff [Ffi[Aead]] {
     let mut p = packet(2);
     let mut bad: u64 = 0;
     for _ in 0..n {
-        bad = wrapping_add(bad, widen_u64(Aead::aead_seal_once(21, inout p.as_slice_mut())));
+        bad = wrapping_add(bad, widen_u64(aead_seal_once(21, inout p.as_slice_mut())));
     }
     wrapping_add(bad, p.sum_be16())
 }
@@ -185,7 +199,7 @@ pub fn seal_many_stateless() -> u64 eff [Ffi[Aead]] {
 // non-null pointer with length 0 (seal reports 2: shorter than a tag).
 pub fn empty() -> u64 eff [Ffi[Aead]] {
     let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    widen_u64(Aead::aead_seal_once(5, inout p.as_slice_mut()))
+    widen_u64(aead_seal_once(5, inout p.as_slice_mut()))
 }
 
 // The sum of the packet's big-endian 16-bit words after 20000 seals (the Rust model in
@@ -193,7 +207,7 @@ pub fn empty() -> u64 eff [Ffi[Aead]] {
 const SEALED_TWENTY_THOUSAND: u64 = 521505;
 
 fn stat(which: u64) -> u64 eff [Ffi[Aead]] {
-    Aead::aead_stat(which)
+    aead_stat(which)
 }
 
 // The entry gave `want`, created at least `least` sealers, and finalized
@@ -208,14 +222,14 @@ test {
     // sum_be16 of the 1200 payload bytes of seed 3: 600 * 0x0303.
     @test
     fn a_sealed_packet_opens_again() -> bool eff [Ffi[Aead]] {
-        Aead::aead_reset();
+        aead_reset();
         ends_once(roundtrip(), 462600, 1)
     }
 
     // The tag check fails with code 1 and the sealer stays live across the handled Fail.
     @test
     fn a_failed_open_finalizes_both_sealers() -> bool eff [Ffi[Aead]] {
-        Aead::aead_reset();
+        aead_reset();
         ends_once(tampered(), 1001, 2)
     }
 
@@ -223,19 +237,19 @@ test {
     // raw 0 (70), must(13) = 500, and the probe sees no live sealer.
     @test
     fn every_path_finalizes_its_sealer() -> bool eff [Ffi[Aead]] {
-        Aead::aead_reset();
+        aead_reset();
         ends_once(paths(), 780, 3)
     }
 
     @test
     fn a_thousand_sealers_each_finalized_once() -> bool eff [Ffi[Aead]] {
-        Aead::aead_reset();
+        aead_reset();
         ends_once(churn(), 0, 1000)
     }
 
     @test
     fn a_stateless_seal_matches_the_stateful_one() -> bool eff [Ffi[Aead]] {
-        Aead::aead_reset();
+        aead_reset();
         let stateful = seal_many();
         let stateless = seal_many_stateless();
         stateful == SEALED_TWENTY_THOUSAND && stateless == SEALED_TWENTY_THOUSAND
@@ -244,7 +258,7 @@ test {
     // seal reports 2, shorter than a tag, for an empty buffer.
     @test
     fn an_empty_buffer_reaches_c_with_length_zero() -> bool eff [Ffi[Aead]] {
-        Aead::aead_reset();
+        aead_reset();
         ends_once(empty(), 2, 0)
     }
 }

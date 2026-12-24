@@ -1,0 +1,807 @@
+// The canonical text of a trait, a conformance, a generator or a bounded
+// function, which the interface export records so that two releases can be
+// compared. Generic parameters are written by position, clauses whose order
+// does not matter are sorted, and the name of an item stands between
+// `SIGNATURE_NAME_QUOTE`s for the driver to write in full. Each function
+// answers `false` when the declaration has a part it cannot write.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    AdtNode,
+    AssocBindNode,
+    AssocDeclNode,
+    Ast,
+    BoundNode,
+    ConfNode,
+    EffectDeclNode,
+    EffectNode,
+    EffectsNode,
+    FieldNode,
+    FnNode,
+    GenericNode,
+    ParamNode,
+    TraitNode,
+    TraitRefNode,
+    TypeNode,
+    VariantNode,
+    WhereNode,
+    list_at,
+    list_len,
+    none,
+    type_at,
+};
+use @vesper/check-data::types::TyPass;
+use super::name_text;
+use super::codes::NO_MODALITY;
+
+pub const SIGNATURE_NAME_QUOTE: u8 = b'`';
+
+// `FieldNode` temperatures.
+const TEMPERATURE_HOT: u8 = 1;
+const TEMPERATURE_COLD: u8 = 2;
+
+// `TypeNode` kinds.
+const TYPE_NAMED: u8 = 1;
+const TYPE_TUPLE: u8 = 2;
+const TYPE_FUNCTION: u8 = 3;
+const TYPE_ROW: u8 = 4;
+const TYPE_PLACEHOLDER: u8 = 5;
+
+const MODE_COPY: u8 = 0;
+const MODE_AFFINE: u8 = 1;
+const MODE_LINEAR: u8 = 2;
+
+const SELF_NAME: Str = "self";
+const LIST_SEPARATOR: Str = ", ";
+const CLAUSE_SEPARATOR: Str = "; ";
+// A generic parameter is `$` and its position.
+const GENERIC_MARK: u8 = b'$';
+// The effect clause of a function that writes none.
+const NO_EFFECT_CLAUSE: Str = "?";
+// Follows the effect clause of a function that does not grow the heap.
+const HEAP_FREE_CLAUSE: Str = " !Alloc";
+const DECIMAL_RADIX: u64 = 10;
+
+// Texts written one after another, to be joined in byte order.
+struct Pieces {
+    text: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn pieces_new() -> Pieces {
+    Pieces { text: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
+}
+
+fn close_piece(inout p: Pieces) {
+    let end = p.text.len();
+    p.ends.push(end);
+}
+
+fn put(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn put_number(inout o: ChunkSeq[u8], v: u64) {
+    if v >= DECIMAL_RADIX {
+        put_number(inout o, v / DECIMAL_RADIX);
+    }
+    o.push(b'0' +% wrapping_u8(v % DECIMAL_RADIX));
+}
+
+fn byte_of(in s: ChunkSeq[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Whether the text at `a..ae` sorts before the text at `b..be`.
+fn sorts_before(in s: ChunkSeq[u8], a: u64, ae: u64, b: u64, be: u64) -> bool {
+    let mut i: u64 = 0;
+    while a +% i < ae && b +% i < be {
+        let x = byte_of(in s, a +% i);
+        let y = byte_of(in s, b +% i);
+        if x != y {
+            return x < y;
+        }
+        i = i +% 1;
+    }
+    ae -% a < be -% b
+}
+
+fn piece_start(in p: Pieces, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        p.ends.try_get(i -% 1).unwrap_or(0)
+    }
+}
+
+fn put_sorted(inout o: ChunkSeq[u8], in p: Pieces, in separator: Str) {
+    let count = p.ends.len();
+    let mut taken: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    taken.resize(count, false);
+    for round in 0..count {
+        let mut best = count;
+        for i in 0..count {
+            if taken.try_get(i).unwrap_or(true) {
+                continue;
+            }
+            if best == count
+                || sorts_before(
+                    in p.text,
+                    piece_start(in p, i),
+                    p.ends.try_get(i).unwrap_or(0),
+                    piece_start(in p, best),
+                    p.ends.try_get(best).unwrap_or(0),
+                )
+            {
+                best = i;
+            }
+        }
+        taken.try_set(best, true);
+        if round > 0 {
+            put(inout o, in separator);
+        }
+        for i in piece_start(in p, best)..p.ends.try_get(best).unwrap_or(0) {
+            o.push(byte_of(in p.text, i));
+        }
+    }
+}
+
+// The position of `sym` among the generic parameters in scope.
+fn position(in scope: ChunkSeq[u32], sym: u32) -> Option[u64] {
+    for i in 0..scope.len() {
+        if scope.try_get(i).unwrap_or(0) == sym {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn put_member(inout o: ChunkSeq[u8], in a: Ast, sym: u32) {
+    let name = name_text(in a, sym);
+    put(inout o, in name.as_str());
+}
+
+// A generic parameter by position, or else the name of an item.
+fn put_name(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], sym: u32) {
+    match position(in scope, sym) {
+        Option::Some(i) => {
+            o.push(GENERIC_MARK);
+            put_number(inout o, i);
+        },
+        Option::None => {
+            o.push(SIGNATURE_NAME_QUOTE);
+            put_member(inout o, in a, sym);
+            o.push(SIGNATURE_NAME_QUOTE);
+        },
+    }
+}
+
+fn put_mode(inout o: ChunkSeq[u8], mode: u8) {
+    if mode == MODE_COPY {
+        put(inout o, in "copy");
+    } else if mode == MODE_AFFINE {
+        put(inout o, in "affine");
+    } else if mode == MODE_LINEAR {
+        put(inout o, in "linear");
+    }
+}
+
+fn put_pass(inout o: ChunkSeq[u8], pass: u8) {
+    if pass == TyPass::In {
+        put(inout o, in "in ");
+    } else if pass == TyPass::Inout {
+        put(inout o, in "inout ");
+    } else if pass == TyPass::Out {
+        put(inout o, in "out ");
+    } else {
+        put(inout o, in "sink ");
+    }
+}
+
+fn put_types(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], list: u32) -> bool {
+    for i in 0..list_len(in a, list) {
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        if !put_type(inout o, in a, in scope, list_at(in a, list, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -> bool {
+    if t == none() {
+        put(inout o, in "()");
+        return true;
+    }
+    let node: TypeNode = type_at(in a, t);
+    if node.kind == TYPE_NAMED {
+        put_name(inout o, in a, in scope, node.a);
+        if list_len(in a, node.b) > 0 {
+            o.push(b'[');
+            if !put_types(inout o, in a, in scope, node.b) {
+                return false;
+            }
+            o.push(b']');
+        }
+        true
+    } else if node.kind == TYPE_TUPLE {
+        o.push(b'(');
+        if !put_types(inout o, in a, in scope, node.a) {
+            return false;
+        }
+        o.push(b')');
+        true
+    } else if node.kind == TYPE_FUNCTION {
+        put(inout o, in "fn ");
+        put_mode(inout o, wrapping_u8(node.d));
+        o.push(b'(');
+        for i in 0..(list_len(in a, node.a) >> 1) {
+            if i > 0 {
+                put(inout o, in LIST_SEPARATOR);
+            }
+            put_pass(inout o, wrapping_u8(list_at(in a, node.a, i *% 2)));
+            if !put_type(inout o, in a, in scope, list_at(in a, node.a, (i *% 2) +% 1)) {
+                return false;
+            }
+        }
+        put(inout o, in ") -> ");
+        if !put_type(inout o, in a, in scope, node.b) {
+            return false;
+        }
+        put_effects(inout o, in a, in scope, node.c)
+    } else if node.kind == TYPE_ROW {
+        put(inout o, in "row");
+        put_effects(inout o, in a, in scope, node.a)
+    } else if node.kind == TYPE_PLACEHOLDER {
+        put(inout o, in "_");
+        true
+    } else {
+        // A constant expression, a pattern or an integer argument.
+        false
+    }
+}
+
+// ` eff [..]`, its effects sorted, or ` eff ?` for a function that writes none.
+fn put_effects(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], e: u32) -> bool {
+    put(inout o, in " eff ");
+    if e == none() {
+        put(inout o, in NO_EFFECT_CLAUSE);
+        return true;
+    }
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() });
+    let mut effects = pieces_new();
+    for i in 0..list_len(in a, row.instances) {
+        let one = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        if one.label != none() {
+            put_member(inout effects.text, in a, one.label);
+            put(inout effects.text, in ": ");
+        }
+        put_name(inout effects.text, in a, in scope, one.name);
+        if list_len(in a, one.args) > 0 {
+            effects.text.push(b'[');
+            if !put_types(inout effects.text, in a, in scope, one.args) {
+                return false;
+            }
+            effects.text.push(b']');
+        }
+        close_piece(inout effects);
+    }
+    o.push(b'[');
+    put_sorted(inout o, in effects, in LIST_SEPARATOR);
+    if row.tail != none() {
+        put(inout o, in " | ");
+        put_name(inout o, in a, in scope, row.tail);
+    }
+    o.push(b']');
+    true
+}
+
+fn generic_at(in a: Ast, list: u32, i: u64) -> GenericNode {
+    a.generics.get_or(
+        idx_from_raw[GenericNode](list_at(in a, list, i)),
+        GenericNode { name: none(), bound: MODE_LINEAR, row: false },
+    )
+}
+
+// Adds the parameters of `list` to `scope` and writes `[$0: mode, ..]`.
+fn put_generics(inout o: ChunkSeq[u8], in a: Ast, inout scope: ChunkSeq[u32], list: u32) {
+    let count = list_len(in a, list);
+    if count == 0 {
+        return;
+    }
+    o.push(b'[');
+    for i in 0..count {
+        let g = generic_at(in a, list, i);
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        o.push(GENERIC_MARK);
+        put_number(inout o, scope.len());
+        scope.push(g.name);
+        put(inout o, in ": ");
+        if g.row {
+            put(inout o, in "row ");
+        }
+        put_mode(inout o, g.bound);
+    }
+    o.push(b']');
+}
+
+fn put_trait_ref(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -> bool {
+    let r = a.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](t),
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
+    );
+    put_name(inout o, in a, in scope, r.name);
+    if list_len(in a, r.args) > 0 {
+        o.push(b'[');
+        if !put_types(inout o, in a, in scope, r.args) {
+            return false;
+        }
+        o.push(b']');
+    }
+    true
+}
+
+// ` where ..`: the trait bounds `owner` declares, sorted.
+fn put_bounds(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], in owner: String) -> bool {
+    let mut bounds = pieces_new();
+    for i in 0..a.m_bounds.len() {
+        let id = a.m_bounds.try_get(i).unwrap_or(0);
+        let bound = a.bounds.get_or(
+            idx_from_raw[BoundNode](id),
+            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
+        );
+        if bound.owner == none()
+            || !same_text(in name_text(in a, bound.owner).as_str(), in owner.as_str())
+        {
+            continue;
+        }
+        put_name(inout bounds.text, in a, in scope, bound.param);
+        put(inout bounds.text, in ": ");
+        if !put_trait_ref(inout bounds.text, in a, in scope, bound.trait_ref) {
+            return false;
+        }
+        close_piece(inout bounds);
+    }
+    if bounds.ends.len() > 0 {
+        put(inout o, in " where ");
+        put_sorted(inout o, in bounds, in LIST_SEPARATOR);
+    }
+    true
+}
+
+fn same_text(in a: Str, in b: Str) -> bool {
+    let x = a.as_bytes();
+    let y = b.as_bytes();
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i) != y.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn param_of(in a: Ast, p: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](p),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0,
+        },
+    )
+}
+
+// `(pass name[.{paths}]: type, ..)`, where only `self` keeps its name.
+fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], list: u32) -> bool {
+    o.push(b'(');
+    for i in 0..list_len(in a, list) {
+        let p = param_of(in a, list_at(in a, list, i));
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        put_pass(inout o, p.pass);
+        let name = name_text(in a, p.name);
+        if same_text(in name.as_str(), in SELF_NAME) {
+            put(inout o, in SELF_NAME);
+        } else {
+            put(inout o, in "_");
+        }
+        let count = list_len(in a, p.projections);
+        if count > 0 {
+            // A path with its own passing mode keeps its place in the list.
+            let mut paths = pieces_new();
+            for k in 0..count {
+                let path = list_at(in a, p.projections, k);
+                for j in 0..list_len(in a, path) {
+                    if j > 0 {
+                        paths.text.push(b'.');
+                    }
+                    put_member(inout paths.text, in a, list_at(in a, path, j));
+                }
+                close_piece(inout paths);
+            }
+            put(inout o, in ".{");
+            put_sorted(inout o, in paths, in LIST_SEPARATOR);
+            o.push(b'}');
+            if p.projection_passes != 0 && list_len(in a, p.projection_passes) > 0 {
+                return false;
+            }
+        }
+        put(inout o, in ": ");
+        if !put_type(inout o, in a, in scope, p.ty) {
+            return false;
+        }
+    }
+    o.push(b')');
+    true
+}
+
+fn fn_of(in a: Ast, f: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](f),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0,
+        },
+    )
+}
+
+// The generics and parameters of function `f`.
+fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, inout scope: ChunkSeq[u32], f: u32) -> bool {
+    let node = fn_of(in a, f);
+    if node.fip {
+        put(inout o, in "fip ");
+    }
+    put_generics(inout o, in a, inout scope, node.generics);
+    put_params(inout o, in a, in scope, node.params)
+}
+
+// The effects of function `f` and the bounds `owner` declares. `heap_free`
+// says of the written function that it does not grow the heap.
+fn put_fn_tail(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in scope: ChunkSeq[u32],
+    f: u32,
+    in owner: String,
+    heap_free: bool,
+) -> bool {
+    let node = fn_of(in a, f);
+    if !put_effects(inout o, in a, in scope, node.effects) {
+        return false;
+    }
+    if heap_free {
+        put(inout o, in HEAP_FREE_CLAUSE);
+    }
+    put_bounds(inout o, in a, in scope, in owner)
+}
+
+// Whether `heap_free` marks function `f`.
+pub fn marked_heap_free(in heap_free: Slice[bool], f: u32) -> bool {
+    heap_free.try_get(widen_u64(f)) == Option::Some(true)
+}
+
+// A function's whole signature. `outer` holds the generic parameters of the
+// declaration around it.
+pub fn put_fn(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in outer: ChunkSeq[u32],
+    f: u32,
+    in owner: String,
+    in heap_free: Slice[bool],
+) -> bool {
+    let mut scope = ChunkSeq::new[u32]();
+    for i in 0..outer.len() {
+        scope.push(outer.try_get(i).unwrap_or(0));
+    }
+    if !put_fn_head(inout o, in a, inout scope, f) {
+        return false;
+    }
+    put(inout o, in " -> ");
+    if !put_type(inout o, in a, in scope, fn_of(in a, f).result) {
+        return false;
+    }
+    put_fn_tail(inout o, in a, in scope, f, in owner, marked_heap_free(in heap_free, f))
+}
+
+// `gen [linear](params) yields item eff [..]` of the generator `f`, whose
+// effects and bounds are those of its step method `step`.
+pub fn put_generator(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    linear: bool,
+    f: u32,
+    step: u32,
+    item: u32,
+    in owner: String,
+    in heap_free: Slice[bool],
+) -> bool {
+    put(inout o, in "gen ");
+    if linear {
+        put(inout o, in "linear ");
+    }
+    let mut scope = ChunkSeq::new[u32]();
+    if !put_fn_head(inout o, in a, inout scope, f) {
+        return false;
+    }
+    put(inout o, in " yields ");
+    if !put_type(inout o, in a, in scope, item) {
+        return false;
+    }
+    put_fn_tail(inout o, in a, in scope, step, in owner, marked_heap_free(in heap_free, f))
+}
+
+// ` { fn name..; .. }`, the methods of a trait or a conformance, sorted.
+fn put_methods(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in scope: ChunkSeq[u32],
+    in clauses: Pieces,
+    methods: u32,
+    in heap_free: Slice[bool],
+) -> bool {
+    let mut all = pieces_new();
+    for i in 0..clauses.text.len() {
+        all.text.push(byte_of(in clauses.text, i));
+    }
+    for i in 0..clauses.ends.len() {
+        all.ends.push(clauses.ends.try_get(i).unwrap_or(0));
+    }
+    for i in 0..list_len(in a, methods) {
+        let f = list_at(in a, methods, i);
+        let name = name_text(in a, fn_of(in a, f).name);
+        put(inout all.text, in "fn ");
+        put(inout all.text, in name.as_str());
+        if !put_fn(inout all.text, in a, in scope, f, in name, in heap_free) {
+            return false;
+        }
+        close_piece(inout all);
+    }
+    put(inout o, in " { ");
+    put_sorted(inout o, in all, in CLAUSE_SEPARATOR);
+    put(inout o, in " }");
+    true
+}
+
+pub fn put_trait(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    node: TraitNode,
+    in heap_free: Slice[bool],
+) -> bool {
+    let mut scope = ChunkSeq::new[u32]();
+    put(inout o, in "trait");
+    put_generics(inout o, in a, inout scope, node.generics);
+    let owner = name_text(in a, node.name);
+    if !put_bounds(inout o, in a, in scope, in owner) {
+        return false;
+    }
+    let mut types = pieces_new();
+    for i in 0..list_len(in a, node.assoc) {
+        let decl = a.assoc_decls.get_or(
+            idx_from_raw[AssocDeclNode](list_at(in a, node.assoc, i)),
+            AssocDeclNode { name: none(), bound: MODE_LINEAR, start: 0, end: 0 },
+        );
+        put(inout types.text, in "type ");
+        put_member(inout types.text, in a, decl.name);
+        put(inout types.text, in ": ");
+        put_mode(inout types.text, decl.bound);
+        close_piece(inout types);
+    }
+    put_methods(inout o, in a, in scope, in types, node.methods, in heap_free)
+}
+
+// Whether the conformance's subject is one of its own type parameters.
+pub fn blanket(in a: Ast, node: ConfNode) -> bool {
+    let subject: TypeNode = type_at(in a, node.self_ty);
+    if subject.kind != TYPE_NAMED {
+        return false;
+    }
+    for i in 0..list_len(in a, node.generics) {
+        if generic_at(in a, node.generics, i).name == subject.a {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn put_conformance(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    node: ConfNode,
+    in heap_free: Slice[bool],
+) -> bool {
+    let mut scope = ChunkSeq::new[u32]();
+    put(inout o, in "impl");
+    put_generics(inout o, in a, inout scope, node.generics);
+    put(inout o, in " ");
+    if !put_trait_ref(inout o, in a, in scope, node.trait_ref) {
+        return false;
+    }
+    put(inout o, in " for ");
+    if !put_type(inout o, in a, in scope, node.self_ty) {
+        return false;
+    }
+    let mut wheres = pieces_new();
+    for i in 0..list_len(in a, node.wheres) {
+        let clause = a.wheres.get_or(
+            idx_from_raw[WhereNode](list_at(in a, node.wheres, i)),
+            WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 },
+        );
+        if !put_type(inout wheres.text, in a, in scope, clause.ty) {
+            return false;
+        }
+        put(inout wheres.text, in ": ");
+        if !put_trait_ref(inout wheres.text, in a, in scope, clause.trait_ref) {
+            return false;
+        }
+        close_piece(inout wheres);
+    }
+    if wheres.ends.len() > 0 {
+        put(inout o, in " where ");
+        put_sorted(inout o, in wheres, in LIST_SEPARATOR);
+    }
+    let mut types = pieces_new();
+    for i in 0..list_len(in a, node.assoc) {
+        let bind = a.assoc_binds.get_or(
+            idx_from_raw[AssocBindNode](list_at(in a, node.assoc, i)),
+            AssocBindNode { name: none(), ty: none(), start: 0, end: 0 },
+        );
+        put(inout types.text, in "type ");
+        put_member(inout types.text, in a, bind.name);
+        put(inout types.text, in " = ");
+        if !put_type(inout types.text, in a, in scope, bind.ty) {
+            return false;
+        }
+        close_piece(inout types);
+    }
+    put_methods(inout o, in a, in scope, in types, node.methods, in heap_free)
+}
+
+// The name and type of each field of `variant`, with the field's written
+// mode and temperature. `named` sorts them by name; else they stand in
+// their order.
+fn put_fields(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in scope: ChunkSeq[u32],
+    variant: VariantNode,
+    named: bool,
+) -> bool {
+    let mut fields = pieces_new();
+    for i in 0..list_len(in a, variant.fields) {
+        let field = a.fields.get_or(
+            idx_from_raw[FieldNode](list_at(in a, variant.fields, i)),
+            FieldNode { name: none(), ty: none(), modality: NO_MODALITY, temperature: 0 },
+        );
+        if field.temperature == TEMPERATURE_HOT {
+            put(inout fields.text, in "hot ");
+        } else if field.temperature == TEMPERATURE_COLD {
+            put(inout fields.text, in "cold ");
+        }
+        if field.modality != NO_MODALITY {
+            put_mode(inout fields.text, field.modality);
+            fields.text.push(b' ');
+        }
+        if named {
+            put_member(inout fields.text, in a, field.name);
+            put(inout fields.text, in ": ");
+        }
+        if !put_type(inout fields.text, in a, in scope, field.ty) {
+            return false;
+        }
+        close_piece(inout fields);
+    }
+    if named {
+        put_sorted(inout o, in fields, in LIST_SEPARATOR);
+        return true;
+    }
+    let mut from = 0u64;
+    for i in 0..fields.ends.len() {
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        let end = fields.ends.try_get(i).unwrap_or(from);
+        for at in from..end {
+            o.push(byte_of(in fields.text, at));
+        }
+        from = end;
+    }
+    true
+}
+
+fn variant_of(in a: Ast, id: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](id),
+        VariantNode { name: none(), fields: 0, named: false },
+    )
+}
+
+// `struct` or `enum` with its mode, generics, members and the bounds `owner`
+// declares. Fields and variants are found by name, so they are sorted.
+pub fn put_adt_signature(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    node: AdtNode,
+    in owner: String,
+) -> bool {
+    let mut scope = ChunkSeq::new[u32]();
+    if node.wire {
+        put(inout o, in "wire ");
+    }
+    put_mode(inout o, node.mode);
+    if node.is_enum {
+        put(inout o, in " enum");
+    } else {
+        put(inout o, in " struct");
+    }
+    put_generics(inout o, in a, inout scope, node.generics);
+    if node.tiled {
+        put(inout o, in " tiled ");
+        put_number(inout o, widen_u64(node.tile_width));
+    }
+    let mut members = pieces_new();
+    for i in 0..list_len(in a, node.variants) {
+        let variant = variant_of(in a, list_at(in a, node.variants, i));
+        if !node.is_enum {
+            if !put_fields(inout members.text, in a, in scope, variant, true) {
+                return false;
+            }
+        } else {
+            put_member(inout members.text, in a, variant.name);
+            members.text.push(if variant.named { b'{' } else { b'(' });
+            if !put_fields(inout members.text, in a, in scope, variant, variant.named) {
+                return false;
+            }
+            members.text.push(if variant.named { b'}' } else { b')' });
+        }
+        close_piece(inout members);
+    }
+    put(inout o, in " { ");
+    put_sorted(inout o, in members, in CLAUSE_SEPARATOR);
+    put(inout o, in " }");
+    put_bounds(inout o, in a, in scope, in owner)
+}
+
+// `effect [linear]` with its generics, operations and bounds.
+pub fn put_effect_signature(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    node: EffectDeclNode,
+    in owner: String,
+    in heap_free: Slice[bool],
+) -> bool {
+    let mut scope = ChunkSeq::new[u32]();
+    if node.linear {
+        put(inout o, in "linear ");
+    }
+    put(inout o, in "effect");
+    put_generics(inout o, in a, inout scope, node.generics);
+    if !put_methods(inout o, in a, in scope, in pieces_new(), node.ops, in heap_free) {
+        return false;
+    }
+    put_bounds(inout o, in a, in scope, in owner)
+}

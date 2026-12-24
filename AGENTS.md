@@ -30,6 +30,8 @@ Before every push, format Vesper sources with `vesper fmt` (`vesper fmt --check`
 
 `vesper check` accepts some definitions that the native build refuses. Before merging a change, or a wave of changes, to packages that `packages/vesper-cli` depends on, run `aspect ci check-native-build` on the merged tree (`docs/bazel.md`, "Checking that the compiler still builds").
 
+The manuscript's proofs compile against source extracted from the compiler and the packages, so an ordinary source change can break them and with them the website deploy. Before merging a change, or a wave of changes, run `aspect manuscript check-proofs -- --lean LEAN --typst TYPST --vesper VESPER` on the merged tree, with Lean 4.35.0, Typst 0.15.1 and a `vesper` built from main. It extracts and compiles every proof and reports all failures at once. It takes about 15 minutes and needs a 16 GB machine. `aspect manuscript verify` also replays every proof in the kernel and audits its dependencies.
+
 Serialize merges that touch root `Cargo.toml`, `Cargo.lock`, or `crates/vesper-hybrid` so concurrent branches do not collide without a merge queue. Use `gh pr merge <num> --squash` for standard merges. A maintainer may explicitly approve merging before the BuildBuddy or automatic native platform checks are green. With that approval, use `gh pr merge <num> --admin --squash` if GitHub requires an override. Do not pass `--delete-branch`, which can fail local worktree cleanup.
 
 # Rust-exit rules

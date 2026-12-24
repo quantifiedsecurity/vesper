@@ -67,7 +67,7 @@ use @vesper/wasmtime::{
     word_at,
     write_word,
 };
-use self::modules::imported_memory;
+use self::modules::{imported_memory, present};
 use self::pending::yielding;
 
 const FUEL: u64 = 100000;
@@ -286,8 +286,15 @@ fn traps_with(sink failure: Option[ChunkSeq[u8]], in wanted: TrapKind) -> bool {
         Option::None => false,
         Option::Some(message) => {
             let found = trap_kind(in message.as_slice());
-            match (found, wanted) {
-                (TrapKind::OutOfFuel, TrapKind::OutOfFuel) | (TrapKind::Interrupt, TrapKind::Interrupt) => true,
+            match wanted {
+                TrapKind::OutOfFuel => match found {
+                    TrapKind::OutOfFuel => true,
+                    _ => false,
+                },
+                TrapKind::Interrupt => match found {
+                    TrapKind::Interrupt => true,
+                    _ => false,
+                },
                 _ => false,
             }
         },
@@ -309,7 +316,7 @@ fn calls_and_limits(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMe
     set_scalar(value_at(args, 0), in ValueKind::U32, 40);
     set_scalar(value_at(args, 1), in ValueKind::U32, 2);
     let added = run(world.context, in instance, "add", args, 2, results, 1);
-    if added.is_some() || scalar_of(results) != 42 {
+    if present(sink added) || scalar_of(results) != 42 {
         return 2;
     }
     let spent = FUEL -% fuel_left(world.context);
@@ -319,11 +326,11 @@ fn calls_and_limits(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMe
     // The store allows two pages: one more page fits, a second does not.
     set_scalar(args, in ValueKind::U32, 1);
     let first = run(world.context, in instance, "grow", args, 1, results, 1);
-    if first.is_some() || scalar_of(results) != 1 {
+    if present(sink first) || scalar_of(results) != 1 {
         return 3;
     }
     let second = run(world.context, in instance, "grow", args, 1, results, 1);
-    if second.is_some() || scalar_of(results) != 4294967295 {
+    if present(sink second) || scalar_of(results) != 4294967295 {
         return 3;
     }
     let spun = run(world.context, in instance, "spin", 0, 0, 0, 0);
@@ -402,7 +409,7 @@ fn host_calls(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]]
     let results = new_values(1);
     set_bytes(args, in ValueKind::Text, in "hey".as_bytes());
     let failed = run(world.context, in instance, "run", args, 1, results, 1);
-    if failed.is_some() {
+    if present(sink failed) {
         return 7;
     }
     let answer = string_of(results);
@@ -515,7 +522,7 @@ fn compound_values(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMem
     let results = new_values(1);
     set_arguments(args);
     let failed = run(world.context, in instance, ECHO, args, ECHOED, results, 1);
-    if failed.is_some() || !results_match(results) {
+    if present(sink failed) || !results_match(results) {
         return 10;
     }
     delete_values(args, ECHOED);
@@ -662,14 +669,14 @@ fn resources(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] 
     // Both reads and `consume` answer a counter's number.
     let second_counter = FIRST_COUNTER +% 1;
     let answered = FIRST_COUNTER +% second_counter +% FIRST_COUNTER;
-    if failed.is_some() || scalar_of(results) != answered {
+    if present(sink failed) || scalar_of(results) != answered {
         return 12;
     }
     // Only the dropped counter is destroyed: the other one is the host's now.
     if word_at(counter_word(data, DROPS)) != 1
         || word_at(counter_word(data, DROPPED_REP)) != second_counter
         || word_at(counter_word(data, CONSUMED_REP)) != FIRST_COUNTER
-        || take_host_resource(world.context, args).is_some()
+        || present(take_host_resource(world.context, args))
     {
         return 13;
     }
@@ -678,15 +685,14 @@ fn resources(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] 
     let made = HostResource { rep: wrapping_u32(FIRST_COUNTER), ty: COUNTER_TYPE, owned: true };
     if set_host_resource(world.context, results, in made) != 0
         || drop_resource(world.context, results) != 0
-        || take_host_resource(world.context, results).is_some()
+        || present(take_host_resource(world.context, results))
     {
         return 14;
     }
     if set_host_resource(world.context, results, in made) != 0
-        || take_host_resource(world.context, results)
-            .is_none()
-            // What was read is `false` now.
-    || scalar_of(results) != 0 || take_host_resource(world.context, results).is_some() {
+        || !present(take_host_resource(world.context, results))
+        // What was read is `false` now.
+    || scalar_of(results) != 0 || present(take_host_resource(world.context, results)) {
         return 14;
     }
     delete_values(args, 1);

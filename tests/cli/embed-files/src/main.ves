@@ -1,0 +1,144 @@
+// A package's `[embed]` table compiles a file from outside the package into
+// `self::embed` (§11.3): `check` accepts it and the built program holds the
+// file's exact text. A missing file and a module of the package's own named
+// `embed` are refused.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
+use @vesper-std/sugar::guard;
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const ROOT: Str = "/tmp";
+const ARG_VESPER: Str = "VESPER";
+// The host's program path, which the linker needs.
+const ARG_PATH: Str = "PATH";
+const ARG_CHECK: Str = "check";
+const ARG_BUILD: Str = "build";
+const ARG_OUTPUT: Str = "-o";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 262144;
+const FAILED: u64 = 1;
+const PACKAGE: Str = "app";
+const PACKAGE_SOURCES: Str = "app/src";
+const MANIFEST_PATH: Str = "app/Loom.toml";
+const MAIN_PATH: Str = "app/src/main.ves";
+const TAKEN_PATH: Str = "app/src/embed.ves";
+const SHARED: Str = "shared";
+const TEXT_PATH: Str = "shared/greeting.ves";
+const PROGRAM: Str = "program";
+const NOTHING: Str = "";
+// Quotes, backslashes, line breaks and a non-ASCII letter.
+const TEXT: Str = "pub fn greet() -> Str {\n\t\"h\\\\é\"\n}\n";
+const MANIFEST_HEAD: Str = "[package]\nname = \"@probe/embed\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[embed]\n";
+const PRESENT: Str = "GREETING = \"../shared/greeting.ves\"\n";
+const MISSING: Str = "GREETING = \"../shared/absent.ves\"\n";
+const MAIN: Str = "use self::embed::GREETING;\n\npub fn main() -> u64 {\n    if GREETING.as_bytes().eq(in \"pub fn greet() -> Str {\\n\\t\\\"h\\\\\\\\é\\\"\\n}\\n\".as_bytes()) { 0 } else { 1 }\n}\n";
+const EMPTY_MODULE: Str = "pub const OTHER: u64 = 1;\n";
+
+fn join(in base: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+// Whether `program` succeeds exactly when `succeeds`, run in `dir` with those
+// of `command`, `input` and `output` (as `-o output`) that are not empty.
+fn exits(
+    in program: Str,
+    in dir: Str,
+    command: Str,
+    input: Str,
+    output: Str,
+    succeeds: bool,
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Option::Some(search) = var(in ARG_PATH) {
+        if set_env(inout spec, in ARG_PATH, in search.as_str()) != Result::Ok(()) {
+            discard(sink spec);
+            return false;
+        }
+    }
+    if (command != NOTHING && add_arg(inout spec, in command) != Result::Ok(()))
+        || (input != NOTHING && add_arg(inout spec, in input) != Result::Ok(()))
+        || (output != NOTHING
+            && (add_arg(inout spec, in ARG_OUTPUT) != Result::Ok(())
+                || add_arg(inout spec, in output) != Result::Ok(())))
+    {
+        discard(sink spec);
+        return false;
+    }
+    let response = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = response.completion {
+        if status.exited && (status.code == 0) == succeeds {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in response.stdout_bytes.as_slice());
+        write_stderr(in response.stderr_bytes.as_slice());
+    } with {
+        return _v => false,
+        raise(_, _) => false,
+    }
+}
+
+fn scenario(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in dir, in PACKAGE_SOURCES).as_str());
+    create_dir_all(in join(in dir, in SHARED).as_str());
+    write(in join(in dir, in TEXT_PATH).as_str(), in TEXT.as_bytes());
+    write(in join(in dir, in MAIN_PATH).as_str(), in MAIN.as_bytes());
+    let mut manifest = String::new();
+    manifest.push_str(in MANIFEST_HEAD);
+    manifest.push_str(in PRESENT);
+    write(in join(in dir, in MANIFEST_PATH).as_str(), in manifest.as_bytes());
+    let package = join(in dir, in PACKAGE);
+    let program = join(in dir, in PROGRAM);
+    if !exits(in compiler, in dir, ARG_CHECK, package.as_str(), NOTHING, true)
+        || !exits(in compiler, in dir, ARG_BUILD, package.as_str(), program.as_str(), true)
+        || !exits(in program.as_str(), in dir, NOTHING, NOTHING, NOTHING, true)
+    {
+        return false;
+    }
+    write(in join(in dir, in TAKEN_PATH).as_str(), in EMPTY_MODULE.as_bytes());
+    if !exits(in compiler, in dir, ARG_CHECK, package.as_str(), NOTHING, false) {
+        return false;
+    }
+    let mut missing = String::new();
+    missing.push_str(in MANIFEST_HEAD);
+    missing.push_str(in MISSING);
+    write(in join(in dir, in MANIFEST_PATH).as_str(), in missing.as_bytes());
+    write(in join(in dir, in TAKEN_PATH).as_str(), in "".as_bytes());
+    exits(in compiler, in dir, ARG_CHECK, package.as_str(), NOTHING, false)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    guard let Option::Some(compiler) = var(in ARG_VESPER) else {
+        return FAILED;
+    };
+    let scratch = match open(in ROOT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        scenario(in compiler.as_str(), in dir.as_str())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && ok {
+        0
+    } else {
+        FAILED
+    }
+}

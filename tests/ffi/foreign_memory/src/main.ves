@@ -2,31 +2,75 @@
 // (`xsk.ves`, `jit_receives_into_a_pinned_umem_through_a_mapped_ring`,
 // `objects_receive_through_a_c_library_and_munmap`).
 // The worked example of foreign memory viewed in place (§16.3): an
-// AF_XDP-shaped receive ring. The UMEM is a `Pinned[u8]` whose address the
-// socket keeps; the ring is a mapping the socket owns. Vesper consumes
+// AF_XDP-shaped receive ring. The UMEM is a `PinnedBuf[u8]` whose address
+// the socket keeps; the ring is a mapping the socket owns. Vesper consumes
 // descriptors from the ring and checksums each frame where the kernel put
 // it, with no copy of either.
+use self::sys::xsk::{Ring, Socket, xsk_copy_out, xsk_kernel_rx, xsk_live, xsk_ring_map};
+use @vesper/ffi::PinnedBuf;
+use self::sys::xsk::{
+    xsk_ring_unmap,
+    xsk_rx_consumer,
+    xsk_rx_desc_addr,
+    xsk_rx_desc_len,
+    xsk_rx_producer,
+    xsk_rx_release,
+    xsk_socket_free,
+    xsk_socket_new,
+};
 
 // 16 frames of 2,048 bytes; the ring has 8 descriptors after its 64-byte
 // header. Arithmetic is wrapping, so no path can fail while a linear
 // socket, ring or UMEM is live.
 fn ring_bytes() -> u64 { 192 }
 
-fn umem() -> Pinned[u8] {
+fn ring_size() -> usize {
+    wrapping_usize(ring_bytes())
+}
+
+fn umem() -> PinnedBuf[u8] {
     let mut bytes = ChunkSeq::with_capacity[u8](32768);
     bytes.resize(32768, 0);
-    Pinned { data: bytes }
+    PinnedBuf::pin(sink bytes)
+}
+
+// The ring's words, or `None` outside the ring.
+fn load32(in ring: Ring, at: u64) -> Option[u32] eff [Ffi[Xsk]] {
+    handle Fail[RuntimeError] in {
+        Option::Some(ring.read_volatile_u32(at))
+    } with {
+        return word => word,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn load64(in ring: Ring, at: u64) -> Option[u64] eff [Ffi[Xsk]] {
+    handle Fail[RuntimeError] in {
+        Option::Some(ring.read_volatile_u64(at))
+    } with {
+        return word => word,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn store32(inout ring: Ring, at: u64, word: u32) eff [Ffi[Xsk]] {
+    handle Fail[RuntimeError] in {
+        ring.write_volatile_u32(at, word);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
 }
 
 // Consume every descriptor the kernel produced: checksum its frame in the
 // UMEM, then publish the new consumer index in the ring.
-fn consume(inout ring: Ring, in umem: Pinned[u8]) -> u64 {
+fn consume(inout ring: Ring, in umem: PinnedBuf[u8]) -> u64 eff [Ffi[Xsk]] {
     let frames = umem.data.as_slice();
-    let producer = match ring.data.try_read_u32_le(0) {
+    let producer = match load32(in ring, 0) {
         Some(p) => p,
         None => return 0,
     };
-    let mut consumer = match ring.data.try_read_u32_le(4) {
+    let mut consumer = match load32(in ring, 4) {
         Some(c) => c,
         None => return 0,
     };
@@ -36,11 +80,11 @@ fn consume(inout ring: Ring, in umem: Pinned[u8]) -> u64 {
             break;
         }
         let at = wrapping_add(64, wrapping_mul(16, widen_u64(consumer) & 7));
-        let addr = match ring.data.try_read_u64_le(at) {
+        let addr = match load64(in ring, at) {
             Some(a) => a,
             None => return 0,
         };
-        let len = match ring.data.try_read_u32_le(wrapping_add(at, 8)) {
+        let len = match load32(in ring, wrapping_add(at, 8)) {
             Some(l) => widen_u64(l),
             None => return 0,
         };
@@ -50,7 +94,7 @@ fn consume(inout ring: Ring, in umem: Pinned[u8]) -> u64 {
         }
         consumer = wrapping_add(consumer, 1);
     }
-    ring.data.try_write_u32_le(4, consumer);
+    store32(inout ring, 4, consumer);
     sum
 }
 
@@ -58,18 +102,18 @@ fn consume(inout ring: Ring, in umem: Pinned[u8]) -> u64 {
 // the kernel stops when Vesper has not caught up.
 pub fn rx(packets: u32) -> u64 eff [Ffi[Xsk]] {
     let mut umem = umem();
-    let mut socket = match Xsk::xsk_socket_new(inout umem, 2048) {
+    let mut socket = match xsk_socket_new(inout umem, 2048) {
         Some(s) => s,
         None => {
-            let Pinned { data } = umem;
+            let _ = umem.into_seq();
             return 1;
         }
     };
-    let mut ring = match Xsk::xsk_ring_map(in socket, ring_bytes()) {
+    let mut ring = match xsk_ring_map(in socket, ring_size()) {
         Some(r) => r,
         None => {
-            Xsk::xsk_socket_free(sink socket);
-            let Pinned { data } = umem;
+            xsk_socket_free(sink socket);
+            let _ = umem.into_seq();
             return 2;
         }
     };
@@ -80,7 +124,7 @@ pub fn rx(packets: u32) -> u64 eff [Ffi[Xsk]] {
             break;
         }
         let batch = if left < 5 { left } else { 5 };
-        let got = Xsk::xsk_kernel_rx(inout socket, batch);
+        let got = xsk_kernel_rx(inout socket, batch);
         sum = wrapping_add(sum, consume(inout ring, in umem));
         left = if got < left {
             wrapping_sub(left, got)
@@ -88,61 +132,59 @@ pub fn rx(packets: u32) -> u64 eff [Ffi[Xsk]] {
             0
         };
     }
-    Xsk::xsk_ring_unmap(sink ring);
-    Xsk::xsk_socket_free(sink socket);
+    xsk_ring_unmap(sink ring);
+    xsk_socket_free(sink socket);
     // Released: the UMEM's bytes are Vesper's again.
-    let Pinned { data } = umem;
+    let _ = umem.into_seq();
     sum
 }
 
 // A ring the socket refuses to map (too small) is `None`: `MAP_FAILED`.
 pub fn refused() -> u64 eff [Ffi[Xsk]] {
     let mut umem = umem();
-    let socket = match Xsk::xsk_socket_new(inout umem, 2048) {
+    let socket = match xsk_socket_new(inout umem, 2048) {
         Some(s) => s,
         None => {
-            let Pinned { data } = umem;
+            let _ = umem.into_seq();
             return 1;
         }
     };
-    let code = match Xsk::xsk_ring_map(in socket, 8) {
+    let code = match xsk_ring_map(in socket, 8) {
         Some(r) => {
-            Xsk::xsk_ring_unmap(sink r);
+            xsk_ring_unmap(sink r);
             2
         }
         None => 70,
     };
-    Xsk::xsk_socket_free(sink socket);
-    let Pinned { data } = umem;
-    wrapping_add(code, Xsk::xsk_live())
+    xsk_socket_free(sink socket);
+    let _ = umem.into_seq();
+    wrapping_add(code, xsk_live())
 }
 
-// A bound view of a mapping reads it in place; the mapping is released
-// once the view's block ends.
-pub fn view() -> u64 eff [Ffi[Xsk]] {
+// A bound view of a mapping reads it in place. Taking the view can raise, so
+// nothing but the ring is held by then.
+pub fn view() -> u64 eff [Ffi[Xsk], Fail[RuntimeError]] {
     let mut umem = umem();
-    let socket = match Xsk::xsk_socket_new(inout umem, 2048) {
+    let socket = match xsk_socket_new(inout umem, 2048) {
         Some(s) => s,
         None => {
-            let Pinned { data } = umem;
+            let _ = umem.into_seq();
             return 1;
         }
     };
-    let ring = match Xsk::xsk_ring_map(in socket, ring_bytes()) {
+    let ring = match xsk_ring_map(in socket, ring_size()) {
         Some(r) => r,
         None => {
-            Xsk::xsk_socket_free(sink socket);
-            let Pinned { data } = umem;
+            xsk_socket_free(sink socket);
+            let _ = umem.into_seq();
             return 2;
         }
     };
-    let n = {
-        let bytes = ring.data.as_slice();
-        wrapping_add(bytes.len(), bytes.sum_be16())
-    };
-    Xsk::xsk_ring_unmap(sink ring);
-    Xsk::xsk_socket_free(sink socket);
-    let Pinned { data } = umem;
+    xsk_socket_free(sink socket);
+    let _ = umem.into_seq();
+    let bytes = ring.view();
+    let n = wrapping_add(bytes.len(), bytes.data.sum_be16());
+    xsk_ring_unmap(sink bytes.unview());
     n
 }
 
@@ -158,39 +200,39 @@ pub fn rx_3() -> u64 eff [Ffi[Xsk]] {
 // and descriptor field is an import call, and every frame is copied into a
 // Vesper buffer before it is read.
 fn consume_copy(inout s: Socket, inout buf: ChunkSeq[u8]) -> u64 eff [Ffi[Xsk]] {
-    let producer = Xsk::xsk_rx_producer(in s);
-    let mut consumer = Xsk::xsk_rx_consumer(in s);
+    let producer = xsk_rx_producer(in s);
+    let mut consumer = xsk_rx_consumer(in s);
     let mut sum: u64 = 0;
     loop {
         if consumer == producer {
             break;
         }
-        let addr = Xsk::xsk_rx_desc_addr(in s, consumer);
-        let len = widen_u64(Xsk::xsk_rx_desc_len(in s, consumer));
+        let addr = xsk_rx_desc_addr(in s, consumer);
+        let len = widen_u64(xsk_rx_desc_len(in s, consumer));
         if len <= buf.len() {
-            Xsk::xsk_copy_out(in s, addr, inout buf[0..len]);
+            xsk_copy_out(in s, addr, inout buf[0..len]);
             sum = wrapping_add(sum, buf[0..len].sum_be16());
         }
         consumer = wrapping_add(consumer, 1);
     }
-    Xsk::xsk_rx_release(inout s, consumer);
+    xsk_rx_release(inout s, consumer);
     sum
 }
 
 pub fn rx_copy(packets: u32) -> u64 eff [Ffi[Xsk]] {
     let mut umem = umem();
-    let mut socket = match Xsk::xsk_socket_new(inout umem, 2048) {
+    let mut socket = match xsk_socket_new(inout umem, 2048) {
         Some(s) => s,
         None => {
-            let Pinned { data } = umem;
+            let _ = umem.into_seq();
             return 1;
         }
     };
-    let ring = match Xsk::xsk_ring_map(in socket, ring_bytes()) {
+    let ring = match xsk_ring_map(in socket, ring_size()) {
         Some(r) => r,
         None => {
-            Xsk::xsk_socket_free(sink socket);
-            let Pinned { data } = umem;
+            xsk_socket_free(sink socket);
+            let _ = umem.into_seq();
             return 2;
         }
     };
@@ -203,7 +245,7 @@ pub fn rx_copy(packets: u32) -> u64 eff [Ffi[Xsk]] {
             break;
         }
         let batch = if left < 5 { left } else { 5 };
-        let got = Xsk::xsk_kernel_rx(inout socket, batch);
+        let got = xsk_kernel_rx(inout socket, batch);
         sum = wrapping_add(sum, consume_copy(inout socket, inout buf));
         left = if got < left {
             wrapping_sub(left, got)
@@ -211,9 +253,9 @@ pub fn rx_copy(packets: u32) -> u64 eff [Ffi[Xsk]] {
             0
         };
     }
-    Xsk::xsk_ring_unmap(sink ring);
-    Xsk::xsk_socket_free(sink socket);
-    let Pinned { data } = umem;
+    xsk_ring_unmap(sink ring);
+    xsk_socket_free(sink socket);
+    let _ = umem.into_seq();
     sum
 }
 
@@ -251,11 +293,17 @@ pub fn main() -> u64 eff [Ffi[Xsk]] {
     if refused() != expected_refused() {
         return 4;
     }
-    if view() != expected_view() {
+    let viewed = handle Fail[RuntimeError] in {
+        view()
+    } with {
+        return n => n,
+        raise(_, _) => 0,
+    };
+    if viewed != expected_view() {
         return 5;
     }
     // Every socket and ring was released.
-    if Xsk::xsk_live() != 0 {
+    if xsk_live() != 0 {
         return 6;
     }
     0

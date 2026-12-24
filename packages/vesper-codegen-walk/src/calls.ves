@@ -1115,14 +1115,14 @@ fn record_params(
 // The arguments of the call at operands `a` of graph `f` that pass on one of
 // `records`, the graph's parameters that are records' addresses, as a mask. An
 // inlined callee takes one as it takes a value read from a struct field.
-fn record_args(in p: Program, f: FnRow, in records: Slice[u32], a: u64) -> u64 {
+fn record_args(in p: Program, f: FnRow, in defs: Defs, in records: Slice[u32], a: u64) -> u64 {
     let mut mask: u64 = 0;
     if records.is_empty() {
         return mask;
     }
     for j in 0..p.op(inc(a)) {
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
-        if j < BOUND_BITS && record_value(in p, f, in records, p.op(inc(at))) {
+        if j < BOUND_BITS && record_value(in p, f, in defs, in records, p.op(inc(at))) {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
     }
@@ -1131,24 +1131,19 @@ fn record_args(in p: Program, f: FnRow, in records: Slice[u32], a: u64) -> u64 {
 
 // Whether value `v` of graph `f` reads one of `records`, which the graph does
 // not bind again.
-fn record_value(in p: Program, f: FnRow, in records: Slice[u32], v: u64) -> bool {
-    for bi in f.b0..add(f.b0, f.bc) {
-        let block = p.block(bi);
-        for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if widen_u64(inst.dest) != v {
-                continue;
-            }
-            if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
-                return false;
-            }
-            let name = p.op(inst.a);
-            for k in 0..records.len() {
-                if widen_u64(records.try_get(k).unwrap_or(NONE32)) == name {
-                    return bound_once(in p, f, name) == NONE64;
-                }
-            }
-            return false;
+fn record_value(in p: Program, f: FnRow, in defs: Defs, in records: Slice[u32], v: u64) -> bool {
+    let ii = defs.maker(in p, f, v);
+    if ii == NO_INST {
+        return false;
+    }
+    let inst = p.inst(ii);
+    if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+        return false;
+    }
+    let name = p.op(inst.a);
+    for k in 0..records.len() {
+        if widen_u64(records.try_get(k).unwrap_or(NONE32)) == name {
+            return defs.once(in p, f, name) == NONE64;
         }
     }
     false
@@ -1337,7 +1332,7 @@ fn closure_graph_of(in p: Program, in names: Names, x: u64) -> u64 {
         let start = decimal_at(in text.as_slice(), inout at);
         at = inc(at);
         let end = decimal_at(in text.as_slice(), inout at);
-        if end == close && start > open && start < nearest {
+        if end <= close && start > open && start < nearest {
             found = fi;
             nearest = start;
         }
@@ -2148,7 +2143,7 @@ fn graph_calls(
                 },
                 bound,
                 field_args(in names, in p, f, in defs, inst.a)
-                    | record_args(in p, f, in records.as_slice(), inst.a),
+                    | record_args(in p, f, in defs, in records.as_slice(), inst.a),
             ));
             n = inc(n);
         }

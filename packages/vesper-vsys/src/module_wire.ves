@@ -1,5 +1,6 @@
-// The library's `wire struct` of a `c struct` that a function takes by pointer,
-// and the conversions between it and the module's `struct`.
+// The C layout of a `c struct` that a function takes by pointer: the library's
+// `wire struct` of one, the bytes of each element of a slice of them, and the
+// conversions between these and the module's `struct`.
 //
 // The `wire struct` has one integer field for each scalar the `c struct` holds,
 // those of nested structs and arrays included, and `ZeroPad` for the padding, so
@@ -31,6 +32,9 @@ const MAX_WIRE_FIELDS: u64 = 256;
 const FLOAT32_BYTES: u64 = 4;
 const FLOAT64_BYTES: u64 = 8;
 const BOOL32_BYTES: u64 = 4;
+const U16_BYTES: u64 = 2;
+const U32_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
 
 // Where the next field of a `wire struct` goes, and how many fields and
 // paddings it has so far.
@@ -364,6 +368,237 @@ pub fn put_wire_literal(
     put(inout text_out, " }");
 }
 
+// The bytes of a scalar of type `ty` in the sequence `bytes`, `offset` past
+// `base`: the unsigned integer of its width.
+fn put_byte_offset(inout text_out: ChunkSeq[u8], in base: Str, offset: u64) {
+    put(inout text_out, base);
+    put(inout text_out, " +% ");
+    put_count(inout text_out, offset);
+}
+
+fn unsigned_scalar(width: u64) -> SysScalar {
+    if width == 1 {
+        SysScalar::YcU8
+    } else if width == U16_BYTES {
+        SysScalar::YcU16
+    } else if width == U32_BYTES {
+        SysScalar::YcU32
+    } else {
+        SysScalar::YcU64
+    }
+}
+
+// The integer the value of a scalar of type `ty` is before it is written as
+// bytes: a float is written as its bits and a `bool` as 0 or 1.
+fn value_scalar(in ir: SysModuleIr, ty: u64) -> SysScalar {
+    match type_at(in ir, ty).kind {
+        SysTypeKind::YtFloat32 | SysTypeKind::YtFloat64 | SysTypeKind::YtBool =>
+            unsigned_scalar(wire_bytes(in ir, ty)),
+        _ => wire_scalar(in ir, ty),
+    }
+}
+
+// Writes the statements that store the value of type `ty` at `path` into
+// `wire`, `offset` past `base`.
+fn put_value_stores(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    inout path: ChunkSeq[u8],
+    in wire: ChunkSeq[u8],
+    in base: Str,
+    offset: u64,
+) {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtStruct {
+        let declaration = struct_at(in ir, node.item);
+        let mark = path.len();
+        for i in 0..declaration.fields.count {
+            let field = field_at(in ir, declaration.fields.start +% i);
+            put(inout path, ".");
+            put_field_name(inout path, in ir, field.name);
+            put_value_stores(
+                inout text_out,
+                in ir,
+                field.ty,
+                inout path,
+                in wire,
+                in base,
+                offset +% field.offset,
+            );
+            path.truncate(mark);
+        }
+        return;
+    }
+    if node.kind == SysTypeKind::YtArray {
+        let size = type_size(in ir, node.inner);
+        let mark = path.len();
+        for i in 0..node.length {
+            put(inout path, "[");
+            put_count(inout path, i);
+            put(inout path, "]");
+            put_value_stores(
+                inout text_out,
+                in ir,
+                node.inner,
+                inout path,
+                in wire,
+                in base,
+                offset +% i *% size,
+            );
+            path.truncate(mark);
+        }
+        return;
+    }
+    let width = wire_bytes(in ir, ty);
+    put(inout text_out, "                let _ = ");
+    text_out.extend(in wire.as_slice());
+    if width == 1 {
+        put(inout text_out, ".try_set(");
+    } else {
+        put(inout text_out, ".try_write_u");
+        put_count(inout text_out, width *% BYTE_BITS);
+        put(inout text_out, "_le(");
+    }
+    put_byte_offset(inout text_out, in base, offset);
+    put(inout text_out, ", ");
+    let converted = value_scalar(in ir, ty) != unsigned_scalar(width);
+    if converted {
+        put(inout text_out, "wrapping_");
+        put(inout text_out, scalar_name(unsigned_scalar(width)));
+        put(inout text_out, "(");
+    }
+    put_wire_scalar(inout text_out, in ir, ty, in path);
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, ");\n");
+}
+
+// The statements that store the struct at `item`, the value named `name`,
+// into the byte sequence `wire` from `base`.
+pub fn put_byte_stores(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    inout name: ChunkSeq[u8],
+    in wire: ChunkSeq[u8],
+    in base: Str,
+) {
+    let declaration = struct_at(in ir, item);
+    let mark = name.len();
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        put(inout name, ".");
+        put_field_name(inout name, in ir, field.name);
+        put_value_stores(
+            inout text_out,
+            in ir,
+            field.ty,
+            inout name,
+            in wire,
+            in base,
+            field.offset,
+        );
+        name.truncate(mark);
+    }
+}
+
+// The module's value of type `ty` from the bytes of `wire`, `offset` past
+// `base`.
+fn put_byte_value(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in wire: ChunkSeq[u8],
+    in base: Str,
+    offset: u64,
+) {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtStruct {
+        put_byte_struct(inout text_out, in ir, node.item, in wire, in base, offset);
+        return;
+    }
+    if node.kind == SysTypeKind::YtArray {
+        let size = type_size(in ir, node.inner);
+        put(inout text_out, "[");
+        for i in 0..node.length {
+            if i != 0 {
+                put(inout text_out, ", ");
+            }
+            put_byte_value(
+                inout text_out,
+                in ir,
+                node.inner,
+                in wire,
+                in base,
+                offset +% i *% size,
+            );
+        }
+        put(inout text_out, "]");
+        return;
+    }
+    let width = wire_bytes(in ir, ty);
+    let mut read: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read.extend(in wire.as_slice());
+    if width == 1 {
+        put(inout read, ".try_get(");
+    } else {
+        put(inout read, ".try_read_u");
+        put_count(inout read, width *% BYTE_BITS);
+        put(inout read, "_le(");
+    }
+    put_byte_offset(inout read, in base, offset);
+    put(inout read, ").unwrap_or(0)");
+    let converted = value_scalar(in ir, ty) != unsigned_scalar(width);
+    let mut word: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if converted {
+        put(inout word, "wrapping_");
+        put(inout word, scalar_name(value_scalar(in ir, ty)));
+        put(inout word, "(");
+    }
+    word.extend(in read.as_slice());
+    if converted {
+        put(inout word, ")");
+    }
+    put_module_scalar(inout text_out, in ir, ty, in word);
+}
+
+fn put_byte_struct(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in wire: ChunkSeq[u8],
+    in base: Str,
+    offset: u64,
+) {
+    let declaration = struct_at(in ir, item);
+    put_name(inout text_out, in ir, declaration.name);
+    put(inout text_out, " { ");
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        if i != 0 {
+            put(inout text_out, ", ");
+        }
+        put_field_name(inout text_out, in ir, field.name);
+        put(inout text_out, ": ");
+        put_byte_value(inout text_out, in ir, field.ty, in wire, in base, offset +% field.offset);
+    }
+    put(inout text_out, " }");
+}
+
+// `S { .. }`: the module's value of the struct at `item` whose bytes start at
+// `base` of `wire`.
+pub fn put_byte_literal(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in wire: ChunkSeq[u8],
+    in base: Str,
+) {
+    put_byte_struct(inout text_out, in ir, item, in wire, in base, 0);
+}
+
 // The module's value of type `ty` from the fields of `wire`, numbered by
 // `count`.
 fn put_module_value(
@@ -394,6 +629,17 @@ fn put_module_value(
     put(inout field, ".f");
     put_count(inout field, count);
     count = count +% 1;
+    put_module_scalar(inout text_out, in ir, ty, in field);
+}
+
+// The module's value of the scalar type `ty` that the integer `field` holds.
+fn put_module_scalar(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in field: ChunkSeq[u8],
+) {
+    let node = type_at(in ir, ty);
     match node.kind {
         SysTypeKind::YtFloat32 => {
             put(inout text_out, "from_bits_f32(");

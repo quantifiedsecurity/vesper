@@ -2,8 +2,10 @@
 // published tree, what it refuses from copies of it, and the release rows a
 // lockfile takes from the catalog. The exit status is the verdict.
 use @vesper/loom-calculus::lock_json::{solution_from_json};
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper/loom-sources::{locked_releases as locked_rows, source_archive, source_tree};
 use @vesper/loom-sync::{SyncRequest, fetch_sources, sync};
+use @vesper/loom-verify::{changed_release, locked_source};
 use @vesper/manifest-core::registry_releases::{add_releases, locked_releases};
 
 use self::check::{Report, check, exit_status, new_report};
@@ -35,7 +37,6 @@ const EXIT_NO_SERVER: u64 = 2;
 const FMT_SOURCE: Str = "2b35bf440f819cbbe13328c2b2a2e16b2214396a7cd6565482c4a13d4a46ece5";
 const YANKED_SOURCE: Str = "61032d7cf24315b95309e914c215c29641863e2cd7c10d35afd9fe476ffebd1c";
 const STR_SOURCE: Str = "916c3dbba691086c245643272e493480b17736d6d4d0ef3a7ace0c8be781e807";
-const SHARD_DIGITS: u64 = 2;
 const BYTE_SLASH: u8 = 47;
 
 const LIB_MANIFEST: Str = "[package]\nname = \"@me/lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = []\n\n[dependencies]\n\"@acme/str\" = { version = \"^1\" }\n";
@@ -194,9 +195,17 @@ fn yanked_lock() -> ChunkSeq[u8] {
     pinned
 }
 
-// One fetch of the catalog and then of the sources `lock` holds, into the
-// store numbered `store`. The text is the directories added, one a line.
-fn sources_of(in run: Run, mode: u64, state: u64, store: u64, in lock: Slice[u8]) -> Fetched
+// One fetch of the catalog and then of the sources `lock` holds, through the
+// store numbered `store` into the workspace numbered `work`. The text is the
+// directories written, one a line.
+fn sources_of(
+    in run: Run,
+    mode: u64,
+    state: u64,
+    store: u64,
+    work: u64,
+    in lock: Slice[u8],
+) -> Fetched
     eff [
         Ffi[StdFs],
         Ffi[TufSys],
@@ -219,10 +228,12 @@ fn sources_of(in run: Run, mode: u64, state: u64, store: u64, in lock: Slice[u8]
     let got = match sync(in request) {
         Result::Ok(synced) => {
             let into = numbered(in run.root.as_slice(), in "store", store);
+            let workspace = numbered(in run.root.as_slice(), in "work", work);
             match fetch_sources(
                 in synced.archives.as_slice(),
                 in synced.roots,
                 in into.as_slice(),
+                in workspace.as_slice(),
             ) {
                 Result::Ok(added) => {
                     let mut text = ChunkSeq::new[u8]();
@@ -243,20 +254,64 @@ fn sources_of(in run: Run, mode: u64, state: u64, store: u64, in lock: Slice[u8]
     got
 }
 
-// The manifest of the unpacked source `digest` in the store numbered `store`,
-// empty when it is not there.
-fn unpacked(in run: Run, store: u64, in digest: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
-    let mut path = numbered(in run.root.as_slice(), in "store", store);
-    path.extend(in "/sources/".as_bytes());
-    path.extend(in digest.as_bytes()[0..SHARD_DIGITS]);
+// The path of `file` in the source `digest` of the workspace numbered `work`.
+fn source_file(in run: Run, work: u64, in digest: Str, in file: Str) -> ChunkSeq[u8] {
+    let workspace = numbered(in run.root.as_slice(), in "work", work);
+    let mut path = source_tree(in workspace.as_slice(), in digest.as_bytes());
     path.push(BYTE_SLASH);
-    path.extend(in digest.as_bytes());
-    path.extend(in "/Loom.toml".as_bytes());
+    path.extend(in file.as_bytes());
+    path
+}
+
+fn archive_file(in run: Run, work: u64, in digest: Str) -> ChunkSeq[u8] {
+    let workspace = numbered(in run.root.as_slice(), in "work", work);
+    source_archive(in workspace.as_slice(), in digest.as_bytes())
+}
+
+// The manifest of the unpacked source `digest` in the workspace numbered
+// `work`, empty when it is not there.
+fn unpacked(in run: Run, work: u64, in digest: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = source_file(in run, work, in digest, in "Loom.toml");
     handle Fail[IoError] in {
         read_path(in path.as_slice())
     } with {
         return value => value,
         raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// What a build is told about `name` at `requirement`, from the workspace
+// numbered `work` and `lock`: the directory of its source, or why it has none.
+fn build_reads(
+    in run: Run,
+    work: u64,
+    in lock: Slice[u8],
+    in name: Str,
+    in requirement: Str,
+) -> Fetched eff [Ffi[StdFs]] {
+    let releases = match locked_rows(in lock) {
+        Result::Ok(releases) => releases,
+        Result::Err(message) => return Fetched { ok: false, text: message },
+    };
+    let workspace = numbered(in run.root.as_slice(), in "work", work);
+    match locked_source(
+        in workspace.as_slice(),
+        in releases.as_slice(),
+        in name.as_bytes(),
+        in requirement.as_bytes(),
+    ) {
+        Result::Ok(source) => Fetched { ok: true, text: source.directory },
+        Result::Err(message) => Fetched { ok: false, text: message },
+    }
+}
+
+// What a build that skips the driver's load is told about the workspace
+// numbered `work` before it reads any source.
+fn gate(in run: Run, work: u64) -> Fetched eff [Ffi[StdFs]] {
+    let workspace = numbered(in run.root.as_slice(), in "work", work);
+    match changed_release(in workspace.as_slice()) {
+        Option::Some(why) => Fetched { ok: false, text: why },
+        Option::None => Fetched { ok: true, text: ChunkSeq::new[u8]() },
     }
 }
 
@@ -271,7 +326,7 @@ fn source_cases(inout report: Report, in run: Run)
         Ffi[HostTest]
     ] {
     let lock = bytes_of(in include_str("data/Loom.lock"));
-    let first = sources_of(in run, PUBLISHED, 7, 1, in lock.as_slice());
+    let first = sources_of(in run, PUBLISHED, 7, 1, 1, in lock.as_slice());
     accepted(inout report, in "the locked releases' sources", in first);
     let fmt = unpacked(in run, 1, in FMT_SOURCE);
     let right = contains(in fmt.as_slice(), in "version = \"1.1.0\"");
@@ -279,14 +334,17 @@ fn source_cases(inout report: Report, in run: Run)
     let str = unpacked(in run, 1, in STR_SOURCE);
     let whole = contains(in str.as_slice(), in "name = \"@acme/str\"");
     check(inout report, whole, in "the unpacked @acme/str", in str.as_slice());
-    // A source the store holds is not asked for again.
-    let again = sources_of(in run, MISSING_ARCHIVE, 7, 1, in lock.as_slice());
+    // A workspace that holds its sources is left alone.
+    let again = sources_of(in run, MISSING_ARCHIVE, 7, 1, 1, in lock.as_slice());
     let kept = again.ok && again.text.is_empty();
     check(inout report, kept, in "a second fetch of sources", in again.text.as_slice());
+    // Another workspace takes them from the store.
+    let other_work = sources_of(in run, MISSING_ARCHIVE, 7, 1, 5, in lock.as_slice());
+    accepted(inout report, in "sources the store holds", in other_work);
     refused(
         inout report,
         in "an archive that is not the signed source",
-        in sources_of(in run, WRONG_ARCHIVE, 8, 2, in lock.as_slice()),
+        in sources_of(in run, WRONG_ARCHIVE, 8, 2, 2, in lock.as_slice()),
         in "the archive is not the source the registry signed",
     );
     let other = unpacked(in run, 2, in FMT_SOURCE);
@@ -294,15 +352,135 @@ fn source_cases(inout report: Report, in run: Run)
     refused(
         inout report,
         in "an archive the registry does not serve",
-        in sources_of(in run, MISSING_ARCHIVE, 9, 3, in lock.as_slice()),
+        in sources_of(in run, MISSING_ARCHIVE, 9, 3, 3, in lock.as_slice()),
         in "HTTP status 404",
     );
     let pinned = yanked_lock();
-    let held = sources_of(in run, PUBLISHED, 10, 4, in pinned.as_slice());
+    let held = sources_of(in run, PUBLISHED, 10, 4, 4, in pinned.as_slice());
     accepted(inout report, in "a locked yanked release's source", in held);
     let yanked = unpacked(in run, 4, in YANKED_SOURCE);
     let found = contains(in yanked.as_slice(), in "version = \"1.2.0\"");
     check(inout report, found, in "the unpacked yanked release", in yanked.as_slice());
+    verification_cases(inout report, in run, in lock.as_slice());
+}
+
+// Replaces the contents of a file a fetch wrote.
+fn overwrite(in path: Slice[u8], in data: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    }
+}
+
+// Puts @acme/str's archive and files where the workspace keeps the yanked
+// @acme/fmt, so that the archive and the tree agree with each other and only
+// the lockfile's digest tells them apart, then asks for that release.
+fn another_release(in run: Run, in lock: Slice[u8]) -> Fetched eff [Ffi[StdFs]] {
+    copy_file(
+        in archive_file(in run, 4, in STR_SOURCE).as_slice(),
+        in archive_file(in run, 4, in YANKED_SOURCE).as_slice(),
+    );
+    copy_file(
+        in source_file(in run, 4, in STR_SOURCE, in "Loom.toml").as_slice(),
+        in source_file(in run, 4, in YANKED_SOURCE, in "Loom.toml").as_slice(),
+    );
+    copy_file(
+        in source_file(in run, 4, in STR_SOURCE, in "src/lib.ves").as_slice(),
+        in source_file(in run, 4, in YANKED_SOURCE, in "src/lib.ves").as_slice(),
+    );
+    let pinned = yanked_lock();
+    build_reads(in run, 4, in pinned.as_slice(), in "@acme/fmt", in "^1")
+}
+
+fn copy_file(in from: Slice[u8], in to: Slice[u8]) eff [Ffi[StdFs]] {
+    let bytes = handle Fail[IoError] in {
+        read_path(in from)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    overwrite(in to, in bytes.as_slice());
+}
+
+// What a build accepts from a fetched workspace, before and after something
+// changes it, and how `vesper fetch` repairs it.
+fn verification_cases(inout report: Report, in run: Run, in lock: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[HostTest]
+    ] {
+    let sound = build_reads(in run, 1, in lock, in "@acme/fmt", in "^1.1");
+    accepted(inout report, in "a fetched source", in sound);
+    let beside = path_of(
+        in numbered(in run.root.as_slice(), in "work", 1).as_slice(),
+        in "Loom.lock",
+    );
+    write_file(in beside.as_slice(), in lock);
+    accepted(inout report, in "a build over fetched sources", in gate(in run, 1));
+    accepted(inout report, in "a build of a workspace with nothing fetched", in gate(in run, 9));
+    refused(
+        inout report,
+        in "a release the lockfile lacks",
+        in build_reads(in run, 1, in lock, in "@acme/other", in "^1"),
+        in "@acme/other has no release in Loom.lock",
+    );
+    refused(
+        inout report,
+        in "a requirement the locked version does not meet",
+        in build_reads(in run, 1, in lock, in "@acme/fmt", in "^2"),
+        in "does not satisfy ^2",
+    );
+    refused(
+        inout report,
+        in "a workspace that was never fetched",
+        in build_reads(in run, 9, in lock, in "@acme/fmt", in "^1"),
+        in "is not fetched",
+    );
+    let extra = source_file(in run, 1, in FMT_SOURCE, in "extra.ves");
+    write_file(in extra.as_slice(), in "pub fn extra() {}\n".as_bytes());
+    refused(
+        inout report,
+        in "a source with an added file",
+        in build_reads(in run, 1, in lock, in "@acme/fmt", in "^1"),
+        in "are not the source Loom.lock records",
+    );
+    refused(
+        inout report,
+        in "a build over an added file",
+        in gate(in run, 1),
+        in "are not the source Loom.lock records",
+    );
+    let repaired = sources_of(in run, MISSING_ARCHIVE, 7, 1, 1, in lock);
+    accepted(inout report, in "a fetch over a changed source", in repaired);
+    let again = build_reads(in run, 1, in lock, in "@acme/fmt", in "^1");
+    accepted(inout report, in "the repaired source", in again);
+    let manifest = source_file(in run, 1, in FMT_SOURCE, in "Loom.toml");
+    overwrite(in manifest.as_slice(), in "[package]\n".as_bytes());
+    refused(
+        inout report,
+        in "a source with a changed file",
+        in build_reads(in run, 1, in lock, in "@acme/fmt", in "^1"),
+        in "are not the source Loom.lock records",
+    );
+    refused(
+        inout report,
+        in "a build over a changed file",
+        in gate(in run, 1),
+        in "are not the source Loom.lock records",
+    );
+    refused(
+        inout report,
+        in "a changed archive",
+        in another_release(in run, lock),
+        in "are not the source Loom.lock records",
+    );
 }
 
 fn published_cases(inout report: Report, in run: Run)

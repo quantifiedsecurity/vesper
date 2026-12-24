@@ -4,6 +4,7 @@ use @vesper/cranelift-native::api::{
     Builder,
     Module,
     SigId,
+    Ty,
     Value,
     append_block_param,
     block_param,
@@ -161,14 +162,39 @@ pub fn alloc(inout b.{raw}: Builder, in m: Module, size: u32) -> Value {
 // Where an enum's tag word is in its storage.
 const TAG_OFFSET: i32 = 0;
 
-// An enum's tag word, read from its storage.
-pub fn load_tag(inout b.{raw}: Builder, flags: u32, ptr: Value) -> Value {
-    ins_load(inout b, ty_i64(), flags, ptr, TAG_OFFSET)
+// The type of a tag `bytes` wide in storage.
+fn tag_type(bytes: u32) -> Ty {
+    if bytes == 1 {
+        ty_i8()
+    } else if bytes == 2 {
+        ty_i16()
+    } else if bytes == 4 {
+        ty_i32()
+    } else {
+        ty_i64()
+    }
 }
 
-// An enum's tag word, written to its storage.
-pub fn store_tag(inout b.{raw}: Builder, tag: Value, ptr: Value) {
-    ins_store(inout b, PLAIN, tag, ptr, TAG_OFFSET);
+// An enum's tag, `bytes` wide in its storage, widened to a word. The load
+// has the type of the store, so that the code generator forwards one to
+// the other.
+pub fn load_tag(inout b.{raw}: Builder, flags: u32, ptr: Value, bytes: u32) -> Value {
+    let tag = ins_load(inout b, tag_type(bytes), flags, ptr, TAG_OFFSET);
+    if bytes == WORD_BYTES {
+        tag
+    } else {
+        ins_uextend(inout b, ty_i64(), tag)
+    }
+}
+
+// An enum's tag word, written `bytes` wide to its storage.
+pub fn store_tag(inout b.{raw}: Builder, tag: Value, ptr: Value, bytes: u32) {
+    let narrow = if bytes == WORD_BYTES {
+        tag
+    } else {
+        ins_ireduce(inout b, tag_type(bytes), tag)
+    };
+    ins_store(inout b, PLAIN, narrow, ptr, TAG_OFFSET);
 }
 
 // Zero `ptr` from byte `from` up to byte `size`, a word at a time.
@@ -446,115 +472,6 @@ pub fn seq_store_value(inout b: Builder, ptr: Value, raw: Value, e: ElemDesc, op
         let v = coerce(inout b, raw, e, optimize);
         ins_store(inout b, PLAIN, v, ptr, 0);
     }
-}
-
-pub fn seq_option_begin(
-    inout b.{raw}: Builder,
-    in m: Module,
-    present: Value,
-    opt_meta: u64,
-    some_tag: i64,
-    none_tag: i64,
-    optimize: bool,
-) -> (Value, Block, Block) {
-    let scalar = (opt_meta >> 32) != 0;
-    let opt_size = wrapping_u32(opt_meta & 0xffffffff);
-    if scalar {
-        let none = create_block(inout b);
-        let some = create_block(inout b);
-        let done = create_block(inout b);
-        append_block_param(inout b, done, ty_i64());
-        append_block_param(inout b, done, ty_i64());
-        ins_brif0(inout b, present, some, none);
-        switch_to_block(inout b, none);
-        let ntag = ins_iconst(inout b, ty_i64(), none_tag);
-        let z = zero(inout b);
-        let jargs = vals2(ntag, z);
-        ins_jump(inout b, done, in jargs.as_slice());
-        switch_to_block(inout b, some);
-        let _ = some_tag;
-        return (value_of_word(0), some, done);
-    }
-    let r#out = if optimize {
-        alloc_uninit(inout b, in m, opt_size)
-    } else {
-        alloc(inout b, in m, opt_size)
-    };
-    let none = create_block(inout b);
-    let some = create_block(inout b);
-    let done = create_block(inout b);
-    ins_brif0(inout b, present, some, none);
-    switch_to_block(inout b, none);
-    let ntag = ins_iconst(inout b, ty_i64(), none_tag);
-    store_tag(inout b, ntag, r#out);
-    if optimize {
-        let mut off: u32 = 8;
-        loop {
-            if off >= opt_size {
-                break;
-            }
-            let z = zero(inout b);
-            seq_set_word(inout b, r#out, wrapping_i32(widen_u64(off)), z);
-            off = (off +% 8);
-        }
-    }
-    ins_jump0(inout b, done);
-    switch_to_block(inout b, some);
-    let _ = some_tag;
-    (r#out, some, done)
-}
-
-pub fn seq_option_finish(
-    inout b: Builder,
-    r#out: Value,
-    done: Block,
-    value: Value,
-    e: ElemDesc,
-    opt_meta: u64,
-    some_tag: i64,
-    payload_off: u32,
-    optimize: bool,
-) -> Value {
-    let scalar = (opt_meta >> 32) != 0;
-    let opt_size = wrapping_u32(opt_meta & 0xffffffff);
-    if scalar {
-        let vt = value_type(inout b, value);
-        let v = if vt.code != ty_i64().code {
-            ins_uextend(inout b, ty_i64(), value)
-        } else {
-            value
-        };
-        let stag = ins_iconst(inout b, ty_i64(), some_tag);
-        let jargs = vals2(stag, v);
-        ins_jump(inout b, done, in jargs.as_slice());
-        switch_to_block(inout b, done);
-        return value_of_word(0);
-    }
-    let stag = ins_iconst(inout b, ty_i64(), some_tag);
-    store_tag(inout b, stag, r#out);
-    if optimize {
-        let end = if elem_is_f32(e) {
-            payload_off
-        } else {
-            (payload_off +% elem_size(e))
-        };
-        let mut off: u32 = 8;
-        loop {
-            if off >= opt_size {
-                break;
-            }
-            if off < payload_off || off >= end {
-                let z = zero(inout b);
-                seq_set_word(inout b, r#out, wrapping_i32(widen_u64(off)), z);
-            }
-            off = (off +% 8);
-        }
-    }
-    let slot = ins_iadd_imm(inout b, r#out, wrapping_i64(widen_u64(payload_off)));
-    seq_store_value(inout b, slot, value, e, optimize);
-    ins_jump0(inout b, done);
-    switch_to_block(inout b, done);
-    r#out
 }
 
 pub fn seq_copy(inout b.{raw}: Builder, dst: Value, src: Value, bytes: Value) {

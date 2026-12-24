@@ -11,7 +11,7 @@
 //! `madvise(MADV_DONTDUMP)` comes from `libc` on Linux and Android. Every
 //! `unsafe` block below states the invariant it relies on.
 //!
-//! C ABI (declared in `packages/vesper-crypto/crypto.vsys`):
+//! C ABI (declared in `packages/vesper-crypto/sys/crypto.vsys`):
 //! - [`vcr_pages_new`] maps `len` bytes. On failure it returns null and
 //!   writes a [`PAGES_FAIL_LEN`]-byte record into `fail`: a little-endian
 //!   `u32` [`FAIL_KIND_MAP`], [`FAIL_KIND_MLOCK`] or [`FAIL_KIND_ZERO_SIZE`]

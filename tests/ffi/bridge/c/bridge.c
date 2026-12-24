@@ -53,7 +53,7 @@ int32_t bridge_split(uint64_t value, bridge_pair *out) {
     return 1;
 }
 
-/* wire struct Hdr { magic: u32be, version: u8, tag: ByteArray[3], length: u64 } */
+/* `magic` is big-endian. */
 typedef struct bridge_hdr {
     uint8_t magic[4];
     uint8_t version;
@@ -77,22 +77,20 @@ void bridge_hdr_bump(bridge_hdr *h) {
     h->length *= 2;
 }
 
-/* wire struct Rec { id: u64, value: i64 }: the same layout as the source struct. */
+/* A record is two words of the source array. `size` is the array's bytes. */
 typedef struct bridge_rec { uint64_t id; int64_t value; } bridge_rec;
-int64_t bridge_rec_total(const bridge_rec *r, size_t n) {
+int64_t bridge_rec_total(const bridge_rec *r, size_t size) {
+    size_t n = size / sizeof *r;
     int64_t total = 0;
     for (size_t i = 0; i < n; ++i) total += (int64_t)r[i].id * r[i].value;
     return total;
 }
-void bridge_rec_scale(bridge_rec *r, size_t n, uint64_t k) {
+void bridge_rec_scale(bridge_rec *r, size_t size, uint64_t k) {
+    size_t n = size / sizeof *r;
     for (size_t i = 0; i < n; ++i) r[i].value *= (int64_t)k;
 }
 
-/* Nullable pointers and slices. */
-uint32_t bridge_opt_len(const uint8_t *data, size_t len) {
-    if (!data) return len == 0 ? 999 : 998;
-    return (uint32_t)len;
-}
+/* Nullable pointers. */
 uint32_t bridge_opt_get(const uint32_t *p) { return p ? *p : 0xffffffffu; }
 void bridge_opt_bump(uint32_t *p) { if (p) *p += 1; }
 

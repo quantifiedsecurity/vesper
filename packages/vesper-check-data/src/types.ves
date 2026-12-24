@@ -29,6 +29,9 @@ use self::util::{
 const NONE32: u32 = 4294967295;
 const HASH_OFFSET_BASIS: u64 = 14695981039346656037;
 const PAIR_ARITY: u32 = 2;
+// Parameter passes, as `Types::param_pass` gives them; 0 is `in`.
+const PASS_INOUT: u8 = 1;
+const PASS_SINK: u8 = 2;
 // Bits in half a u64 word, and its low half.
 const HALF_WORD_BITS: u64 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
@@ -988,6 +991,17 @@ pub fn has_option_args(in types: Types, in names: Names, ty: u32) -> bool {
 
 // `impl Display for Type`.
 pub fn display(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[u8]) {
+    render(in types, in names, ty, false, inout r#out);
+}
+
+// `display` with what two function types can differ in and `display` leaves
+// out: `copy`, the parameter passes and the effect row. For a mismatch whose
+// two sides otherwise read the same.
+pub fn display_exact(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[u8]) {
+    render(in types, in names, ty, true, inout r#out);
+}
+
+fn render(in types: Types, in names: Names, ty: u32, exact: bool, inout r#out: ChunkSeq[u8]) {
     let node = types.node(ty);
     match node.kind {
         0 => {
@@ -999,30 +1013,36 @@ pub fn display(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[
                 push_text(inout r#out, "packed ");
                 names.write(node.name, inout r#out);
                 r#out.push(91);
-                display(in types, in names, types.arg(ty, 0), inout r#out);
+                render(in types, in names, types.arg(ty, 0), exact, inout r#out);
                 r#out.push(93);
             } else if node.name == types.s_dyn && node.n == 1 {
                 push_text(inout r#out, "dyn ");
-                display(in types, in names, types.arg(ty, 0), inout r#out);
+                render(in types, in names, types.arg(ty, 0), exact, inout r#out);
             } else {
                 names.write(node.name, inout r#out);
                 if node.n > 0 {
                     r#out.push(91);
-                    display_list(in types, in names, ty, inout r#out);
+                    display_list(in types, in names, ty, exact, inout r#out);
                     r#out.push(93);
                 }
             }
         }
         2 => {
             r#out.push(40);
-            display_list(in types, in names, ty, inout r#out);
+            display_list(in types, in names, ty, exact, inout r#out);
             r#out.push(41);
         }
         3 => {
+            if exact && node.mode == TyMode::Copy {
+                push_text(inout r#out, "copy ");
+            }
             push_text(inout r#out, "fn(");
-            display_list(in types, in names, ty, inout r#out);
+            display_params(in types, in names, ty, exact, inout r#out);
             push_text(inout r#out, ") -> ");
-            display(in types, in names, node.r, inout r#out);
+            render(in types, in names, node.r, exact, inout r#out);
+            if exact {
+                display_effects(in types, in names, node.r2, inout r#out);
+            }
         }
         4 => {
             push_text(inout r#out, "eff ");
@@ -1034,14 +1054,78 @@ pub fn display(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[
     }
 }
 
-fn display_list(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[u8]) {
+fn display_list(in types: Types, in names: Names, ty: u32, exact: bool, inout r#out: ChunkSeq[u8]) {
     let node = types.node(ty);
     for i in 0..w(node.n) {
         if i > 0 {
             push_text(inout r#out, ", ");
         }
-        display(in types, in names, u32_at(in types.items, add(w(node.a), i)), inout r#out);
+        render(in types, in names, u32_at(in types.items, add(w(node.a), i)), exact, inout r#out);
     }
+}
+
+// The parameters of the function type `ty`, with their passes when `exact`.
+fn display_params(
+    in types: Types,
+    in names: Names,
+    ty: u32,
+    exact: bool,
+    inout r#out: ChunkSeq[u8],
+) {
+    let node = types.node(ty);
+    for i in 0..w(node.n) {
+        if i > 0 {
+            push_text(inout r#out, ", ");
+        }
+        if exact {
+            let pass = types.param_pass(ty, i);
+            if pass == PASS_INOUT {
+                push_text(inout r#out, "inout ");
+            } else if pass == PASS_SINK {
+                push_text(inout r#out, "sink ");
+            }
+        }
+        render(in types, in names, u32_at(in types.items, add(w(node.a), i)), exact, inout r#out);
+    }
+}
+
+// ` eff [..]` for a row that has effects or a tail.
+fn display_effects(in types: Types, in names: Names, row_id: u32, inout r#out: ChunkSeq[u8]) {
+    let row = types.row(row_id);
+    if row.n == 0 && row.tail == 0 {
+        return;
+    }
+    push_text(inout r#out, " eff [");
+    for i in 0..w(row.n) {
+        if i > 0 {
+            push_text(inout r#out, ", ");
+        }
+        let eff = types.effect_at(add(w(row.a), i));
+        names.write(eff.name, inout r#out);
+        if eff.n > 0 {
+            r#out.push(91);
+            for j in 0..w(eff.n) {
+                if j > 0 {
+                    push_text(inout r#out, ", ");
+                }
+                render(
+                    in types,
+                    in names,
+                    u32_at(in types.items, add(w(eff.a), j)),
+                    true,
+                    inout r#out,
+                );
+            }
+            r#out.push(93);
+        }
+    }
+    if row.tail != 0 {
+        if row.n > 0 {
+            push_text(inout r#out, ", ");
+        }
+        names.write(row.tail -% 1, inout r#out);
+    }
+    r#out.push(93);
 }
 
 fn debug_name(in names: Names, sym: u32, inout r#out: ChunkSeq[u8]) {

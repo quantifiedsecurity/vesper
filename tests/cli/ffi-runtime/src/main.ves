@@ -49,8 +49,11 @@ const MAIN: Str = "/src/main.ves";
 const LIBRARY: Str = "/src/lib.ves";
 const XSK: Str = "/sys/xsk.vsys";
 const AEAD: Str = "/sys/aead.vsys";
-const STATIC_LINK: Str = "link = \"static\"";
-const DYNAMIC_LINK: Str = "link = \"dynamic\"";
+const STATIC_LINK: Str = "link static";
+const SYSTEM_LINK: Str = "link system";
+const WORKSPACE_ARCHIVE: Str = "workspace_archive = true\n";
+// The fixtures' dependency path on `@vesper/ffi`, relative to the package.
+const FFI_PATH: Str = "../../../packages/vesper-ffi";
 const TEST_BLOCK: Str = "\ntest {";
 const ENTRY: Str = "\npub fn main() -> u64 eff [Ffi[Aead]] {\n    paths()\n}\n";
 const EVALUATE: Str = "\ntest {\n    @test fn receives() -> bool eff [Ffi[Xsk]] { rx_3() == 0 }\n}\n";
@@ -71,7 +74,7 @@ const REPORT_AFFINE: Str = "tests: 12 passed, 0 failed";
 const REPORT_HANDLES: Str = "tests: 6 passed, 0 failed";
 const NO_EVALUATOR: Str = "foreign memory";
 const NO_VERIFIED: Str = ".vsys imports";
-const NO_WASM: Str = "Ffi$Aead";
+const NO_WASM: Str = "a native C library cannot target wasm32";
 
 fn append(in base: Str, in suffix: Str) -> String {
     let mut result = String::new();
@@ -203,29 +206,44 @@ fn portion(inout bytes: ChunkSeq[u8], in data: Slice[u8], first: u64, end: u64) 
     }
 }
 
+// Writes the file at `from` to `to` with the first `old` replaced by `new`,
+// and answers false when it has none.
+fn rewrite(in from: Str, in to: Str, in old: Str, in new: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let data = read(in from);
+    let at = match find(in data.as_slice(), in old.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let mut changed = ChunkSeq::new[u8]();
+    portion(inout changed, in data.as_slice(), 0, at);
+    extend(inout changed, in new.as_bytes());
+    portion(inout changed, in data.as_slice(), at +% old.as_bytes().len(), data.len());
+    write(in to, in changed.as_slice());
+    true
+}
+
 fn project(in package: Str, in dir: Str, evaluator: bool) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     create_dir_all(in append(in dir, in SYSTEM).as_str());
     create_dir_all(in append(in dir, in SOURCE_DIRECTORY).as_str());
-    let _ = copy(
-        in append(in package, in MANIFEST).as_str(),
-        in append(in dir, in MANIFEST).as_str(),
-    );
+    let manifest = append(in dir, in MANIFEST);
+    let _ = copy(in append(in package, in MANIFEST).as_str(), in manifest.as_str());
     if evaluator {
-        let system = read(in append(in package, in XSK).as_str());
-        let at = match find(in system.as_slice(), in STATIC_LINK.as_bytes()) {
-            Option::Some(i) => i,
-            Option::None => return false,
-        };
-        let mut dynamic = ChunkSeq::new[u8]();
-        portion(inout dynamic, in system.as_slice(), 0, at);
-        extend(inout dynamic, in DYNAMIC_LINK.as_bytes());
-        portion(
-            inout dynamic,
-            in system.as_slice(),
-            at +% STATIC_LINK.as_bytes().len(),
-            system.len(),
-        );
-        write(in append(in dir, in XSK).as_str(), in dynamic.as_slice());
+        // The evaluator loads the library, so it is a shared one of the system,
+        // and the scratch package names `@vesper/ffi` by its full path.
+        let mut ffi = append(in package, in "/");
+        ffi.push_str(in FFI_PATH);
+        if !rewrite(in manifest.as_str(), in manifest.as_str(), in FFI_PATH, in ffi.as_str())
+            || !rewrite(in manifest.as_str(), in manifest.as_str(), in WORKSPACE_ARCHIVE, in "")
+            || !rewrite(
+                in append(in package, in XSK).as_str(),
+                in append(in dir, in XSK).as_str(),
+                in STATIC_LINK,
+                in SYSTEM_LINK,
+            )
+        {
+            return false;
+        }
         let mut source = read(in append(in package, in MAIN).as_str());
         extend(inout source, in EVALUATE.as_bytes());
         write(in append(in dir, in LIBRARY).as_str(), in source.as_slice());

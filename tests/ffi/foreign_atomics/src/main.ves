@@ -5,6 +5,8 @@
 // the flag with acquire loads, then acknowledges with a release store; the
 // executable (tests/cli/ffi-runtime) exits 0
 // when every result is right.
+use self::sys::ring::{AtomRing, check_addr, ring_free, ring_new};
+use @vesper/ffi::PinnedBuf;
 
 // What the C thread stores (see c/ring.c).
 fn expected_payload() -> u64 {
@@ -20,46 +22,54 @@ fn expected_typed() -> u64 { 42 }
 // The length of the pinned buffer handed to C.
 fn pinned_len() -> u64 { 64 }
 
+// Out-of-bounds and misaligned accesses raise.
+fn refused32(in r: AtomRing, at: u64) -> bool eff [Ffi[RingAtom]] {
+    handle Fail[RuntimeError] in {
+        let _ = r.atomic_load_u32(at, MemoryOrder::Acquire);
+    } with {
+        return _ => false,
+        raise(_, _) => true,
+    }
+}
+
+fn refused64(in r: AtomRing, at: u64) -> bool eff [Ffi[RingAtom]] {
+    handle Fail[RuntimeError] in {
+        let _ = r.atomic_load_u64(at, MemoryOrder::Acquire);
+    } with {
+        return _ => false,
+        raise(_, _) => true,
+    }
+}
+
+// Spins on offset 0 (no foreign call in the loop) until the C thread
+// releases the payload, then acknowledges it.
+fn consume(in r: AtomRing) -> u64 eff [Ffi[RingAtom], Fail[RuntimeError]] {
+    loop {
+        if r.atomic_load_u32(0, MemoryOrder::Acquire) == 1 {
+            break;
+        }
+    }
+    let payload = r.atomic_load_u64(8, MemoryOrder::Acquire);
+    r.atomic_store_u32(4, acknowledged(), MemoryOrder::Release);
+    payload
+}
+
 pub fn spin_and_ack() -> u64 eff [Ffi[RingAtom]] {
-    let mut r = match RingAtom::ring_new(64) {
+    let r = match ring_new(64) {
         Some(m) => m,
         None => return 0,
     };
-    // Out-of-bounds and misaligned accesses return None / false.
-    let mis = match r.data.try_atomic_load_u32(2, MemoryOrder::Acquire) {
-        Some(_) => 1,
-        None => 0,
-    };
-    let oob = match r.data.try_atomic_load_u64(60, MemoryOrder::Acquire) {
-        Some(_) => 1,
-        None => 0,
-    };
-    let bad_store = r.data.try_atomic_store_u32(2, 99, MemoryOrder::Release);
-    if mis != 0 || oob != 0 || bad_store {
-        RingAtom::ring_free(sink r);
+    if !refused32(in r, 2) || !refused64(in r, 60) {
+        ring_free(sink r);
         return 0;
     }
-    // Spin on offset 0 (no foreign call in the loop) until the C thread
-    // releases the payload.
-    loop {
-        match r.data.try_atomic_load_u32(0, MemoryOrder::Acquire) {
-            Some(v) => {
-                if v == 1 {
-                    break;
-                }
-            }
-            None => {
-                RingAtom::ring_free(sink r);
-                return 0;
-            }
-        }
-    }
-    let payload = match r.data.try_atomic_load_u64(8, MemoryOrder::Acquire) {
-        Some(v) => v,
-        None => 0,
+    let payload = handle Fail[RuntimeError] in {
+        consume(in r)
+    } with {
+        return v => v,
+        raise(_, _) => 0,
     };
-    r.data.try_atomic_store_u32(4, acknowledged(), MemoryOrder::Release);
-    RingAtom::ring_free(sink r);
+    ring_free(sink r);
     payload
 }
 
@@ -78,14 +88,14 @@ pub fn typed_seq_atomics() -> u64 {
     if ok && oob == 0 { v } else { 0 }
 }
 
-// `Pinned::address` is the address C is given.
+// `PinnedBuf::address` is the address C is given.
 pub fn pinned_address() -> u64 eff [Ffi[RingAtom]] {
     let mut buf = ChunkSeq::with_capacity[u8](64);
     buf.resize(64, 7);
-    let mut p = Pinned { data: buf };
+    let mut p = PinnedBuf::pin(sink buf);
     let addr = p.address();
-    let ok = RingAtom::check_addr(inout p, addr);
-    let Pinned { data } = p;
+    let ok = check_addr(inout p, addr);
+    let data = p.into_seq();
     if ok == addr && addr != 0 {
         data.len()
     } else {

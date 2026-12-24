@@ -25,7 +25,7 @@
 //               parameter * m]
 //   parameter  [pass, type, projection]
 //   projection All [0], Paths [1, m, path * m]; path [m, string * m]
-//   effects    [m, capability * m, r, row variable * r]
+//   effects    [m, capability * m, r, row variable * r, heap free]
 //   capability [identity, effect, resumption, has ceiling, ceiling,
 //               grade relation, m, argument type * m]
 //   type       Primitive [0, name], I64Range [1, min, max], U64Range
@@ -92,10 +92,11 @@ enum DeclTag: _ {
     Enum,
     Effect,
     Unsupported,
+    Signature,
 }
 
 // Declaration words, by kind (Function, Description: Function and
-// Unsupported; Generics, Mode, Fields: Struct; Generics, Mode, Open and the
+// Unsupported and Signature, whose text is the written signature; Generics, Mode, Fields: Struct; Generics, Mode, Open and the
 // entries: Enum; Generics, Sealed, Resumption and the entries: Effect).
 enum Decl: _ {
     Tag = 0,
@@ -480,6 +481,11 @@ fn row_count(in w: ChunkSeq[u64], e: u64) -> u64 {
 
 fn row_at(in w: ChunkSeq[u64], e: u64, k: u64) -> u64 {
     at(in w, row_base(in w, e), List::First +% k)
+}
+
+// Whether the function with effects `e` promises not to grow the heap.
+fn heap_free(in w: ChunkSeq[u64], e: u64) -> bool {
+    at(in w, row_base(in w, e), List::First +% row_count(in w, e)) != 0
 }
 
 fn cap_identity(in w: ChunkSeq[u64], c: u64) -> u64 {
@@ -1121,7 +1127,7 @@ fn validate(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], i: u64, side: u64)
                 }
                 validate_function(inout q, in w, in t, i, op, path, 0);
             }
-        } else {
+        } else if tag == DeclTag::Unsupported {
             let (mo, ml) = text_range(inout q, in w, in t, at(in w, d, Decl::Description));
             unsupported_range(inout q, path, mo, ml);
         }
@@ -1432,6 +1438,15 @@ fn function(
             "A caller grants exactly the old capability ceiling.",
         );
     }
+    if heap_free(in w, ea) && !heap_free(in w, eb) {
+        breaking(
+            inout q,
+            path,
+            "SV-EffRow",
+            "function may grow the heap",
+            "Call it from a function that declares `eff []`.",
+        );
+    }
     for k in 0..cap_count(in w, ea) {
         let o = cap_at(in w, ea, k);
         if cap_grade(in w, o) == Grade::Exact {
@@ -1637,7 +1652,18 @@ fn declaration(
         );
         return;
     }
-    if ta == DeclTag::Function {
+    if ta == DeclTag::Signature {
+        // Signatures are compared as written; equal texts are one string.
+        if at(in w, a, Decl::Description) != at(in w, b, Decl::Description) {
+            breaking(
+                inout q,
+                path,
+                "SV-Signature",
+                "public signature changed",
+                "A caller or implementer was written against the old signature.",
+            );
+        }
+    } else if ta == DeclTag::Function {
         function(
             inout q,
             in w,
@@ -1808,6 +1834,102 @@ fn new_q() -> Q {
     }
 }
 
+// What marks, in an export's name, a conformance for every type, and what
+// names a trait in its place. The trait's name follows either.
+const BLANKET_CONFORMANCE: Str = "::impl::_::";
+const TRAIT_EXPORT: Str = "::trait::";
+
+fn text_byte(in w: ChunkSeq[u64], in t: Slice[u8], id: u64, k: u64) -> Option[u8] {
+    if k < str_len(in w, id) {
+        t.try_get(str_off(in w, id) +% k)
+    } else {
+        Option::None
+    }
+}
+
+// Whether the string `id` holds `part` at `from`.
+fn holds_part(
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+    from: u64,
+    in part: Slice[u8],
+) -> bool {
+    for k in 0..part.len() {
+        if text_byte(in w, in t, id, from +% k) != part.try_get(k) {
+            return false;
+        }
+    }
+    true
+}
+
+// Where the export name `id` marks a conformance for every type, or `none()`.
+fn blanket_mark(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> u64 {
+    for from in 0..str_len(in w, id) {
+        if holds_part(in w, in t, id, from, in BLANKET_CONFORMANCE.as_bytes()) {
+            return from;
+        }
+    }
+    none()
+}
+
+// Whether export `other` is the trait that the conformance for every type
+// `name`, marked at `mark`, implements.
+fn is_trait_of(in w: ChunkSeq[u64], in t: Slice[u8], other: u64, name: u64, mark: u64) -> bool {
+    let tail = mark +% BLANKET_CONFORMANCE.len();
+    let trait_len = str_len(in w, name) -% tail;
+    if str_len(in w, other) != mark +% TRAIT_EXPORT.len() +% trait_len
+        || !holds_part(in w, in t, other, mark, in TRAIT_EXPORT.as_bytes())
+    {
+        return false;
+    }
+    for k in 0..mark {
+        if text_byte(in w, in t, other, k) != text_byte(in w, in t, name, k) {
+            return false;
+        }
+    }
+    let at = mark +% TRAIT_EXPORT.len();
+    for k in 0..trait_len {
+        if text_byte(in w, in t, other, at +% k) != text_byte(in w, in t, name, tail +% k) {
+            return false;
+        }
+    }
+    true
+}
+
+// A conformance for every type added for a trait that a caller may already
+// implement. One for a trait that is new in the same release clashes with
+// nothing.
+fn added_blankets(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], old: u64, new: u64) {
+    for k in 0..export_count(in w, new) {
+        let name = export_name(in w, new, k);
+        let mark = blanket_mark(in w, in t, name);
+        if mark == none() || find_export(in w, old, name) != none() {
+            continue;
+        }
+        let mut new_trait = false;
+        for j in 0..export_count(in w, new) {
+            let other = export_name(in w, new, j);
+            if is_trait_of(in w, in t, other, name, mark)
+                && find_export(in w, old, other) == none()
+            {
+                new_trait = true;
+                break;
+            }
+        }
+        if !new_trait {
+            let path = path_node(inout q, none(), PathKind::Root, name);
+            breaking(
+                inout q,
+                path,
+                "SV-Signature",
+                "conformance for every type added",
+                "A caller's own conformance to the trait clashes with it.",
+            );
+        }
+    }
+}
+
 // `compare(old, new)`.
 pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
     let mut q = new_q();
@@ -1850,6 +1972,7 @@ pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
             );
         }
     }
+    added_blankets(inout q, in w, in t, old, new);
     q.class = if has_unsupported(in q) {
         Class::Unknown
     } else if !q.found.is_empty() || !q.adapts.is_empty() {

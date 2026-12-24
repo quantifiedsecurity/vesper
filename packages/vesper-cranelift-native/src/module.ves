@@ -188,6 +188,10 @@ const ASCII_ZERO: u8 = 48;
 // The alignment of a function in .text.
 const X86_FUNCTION_ALIGNMENT: u64 = 16;
 const AARCH64_FUNCTION_ALIGNMENT: u64 = 4;
+// The farthest call an AArch64 object keeps in place. A `bl` reaches 128 MiB,
+// and the linker adds no stubs inside one section. The rest is room for the
+// functions that move between a caller and its callee.
+const AARCH64_CALL_SPAN: u64 = 125829120;
 
 // The object file format a module writes.
 pub const FORMAT_ELF: u64 = 0;
@@ -309,6 +313,13 @@ copy struct FuncDecl {
     dwarf: bool,
     unwind: u64,
     unwind_len: u64,
+}
+
+// The functions `Module::place_functions` moves, by index, and the size of
+// the code they are placed after.
+struct Far {
+    moved: ChunkSeq[bool],
+    middle: u64,
 }
 
 copy struct Anchor {
@@ -2060,6 +2071,115 @@ impl Module {
         true
     }
 
+    // Whether function `index` is laid out in declaration order.
+    fn in_order(in self, f: FuncDecl, index: u64, in from_bytes: Slice[bool]) -> bool {
+        !self.split && f.linkage != LINKAGE_IMPORT && !from_bytes.try_get(index).unwrap_or(false)
+    }
+
+    // The functions of an AArch64 object that some call, laid out in
+    // declaration order, is more than `span` bytes from, such as the runtime
+    // functions that follow a large program. Empty when there are none.
+    fn far_functions(in self, span: u64, in from_bytes: Slice[bool]) -> Far {
+        let mut far = Far { moved: ChunkSeq::new[bool](), middle: 0 };
+        if !self.aarch64 || self.split || self.code.len() <= span {
+            return far;
+        }
+        let mut starts = ChunkSeq::with_capacity[u64](self.funcs.len());
+        let mut end: u64 = 0;
+        let mut index: u64 = 0;
+        for f in self.funcs.as_slice() {
+            if self.in_order(f, index, in from_bytes) {
+                end = align_up(end, f.alignment);
+                starts.push(end);
+                end = end +% f.code_len;
+            } else {
+                starts.push(NO_SECTION);
+            }
+            index = index +% 1;
+        }
+        far.middle = end / 2;
+        index = 0;
+        for f in self.funcs.as_slice() {
+            let start = starts.try_get(index).unwrap_or(NO_SECTION);
+            index = index +% 1;
+            if start == NO_SECTION {
+                continue;
+            }
+            for r in 0..f.relocs {
+                let at = (f.reloc +% r) *% RECORD_WORDS;
+                if self.func_relocs.try_get(at +% PACKET_KIND) != Option::Some(PACKET_ARM64_CALL) {
+                    continue;
+                }
+                let target = self.func_relocs.try_get(at +% PACKET_TARGET).unwrap_or(NO_SECTION);
+                let to = starts.try_get(target).unwrap_or(NO_SECTION);
+                if to == NO_SECTION {
+                    continue;
+                }
+                let from = start +% self.func_relocs.try_get(at).unwrap_or(0);
+                let distance = if to > from { to -% from } else { from -% to };
+                if distance > span {
+                    if far.moved.is_empty() {
+                        far.moved.resize(starts.len(), false);
+                    }
+                    far.moved[? target] = true;
+                }
+            }
+        }
+        far
+    }
+
+    // Lays the functions out in declaration order, the `far` ones in the
+    // middle, where every call reaches them, and appends their offsets to
+    // `placement`.
+    fn place_functions(
+        in self,
+        inout layout: Layout,
+        inout placement: ChunkSeq[u64],
+        in from_bytes: Slice[bool],
+        in far: Far,
+    ) {
+        let funcs_at = placement.len();
+        placement.resize(funcs_at +% self.funcs.len(), 0);
+        let mut waiting = !far.moved.is_empty();
+        let mut index: u64 = 0;
+        for f in self.funcs.as_slice() {
+            if waiting && layout.size(SECTION_TEXT) >= far.middle {
+                self.place_far(inout layout, inout placement, funcs_at, in far);
+                waiting = false;
+            }
+            if self.in_order(f, index, in from_bytes)
+                && !far.moved.try_get(index).unwrap_or(false)
+            {
+                placement[? funcs_at +% index] = self.place_function(inout layout, f);
+            }
+            index = index +% 1;
+        }
+        if waiting {
+            self.place_far(inout layout, inout placement, funcs_at, in far);
+        }
+    }
+
+    fn place_far(
+        in self,
+        inout layout: Layout,
+        inout placement: ChunkSeq[u64],
+        funcs_at: u64,
+        in far: Far,
+    ) {
+        let mut index: u64 = 0;
+        for f in self.funcs.as_slice() {
+            if far.moved.try_get(index).unwrap_or(false) {
+                placement[? funcs_at +% index] = self.place_function(inout layout, f);
+            }
+            index = index +% 1;
+        }
+    }
+
+    fn place_function(in self, inout layout: Layout, f: FuncDecl) -> u64 {
+        let code = self.code.as_slice();
+        layout.place(SECTION_TEXT, f.alignment, f.code_len, in code, f.code, f.code_len)
+    }
+
     // Lays every defined function and data object out and reserves symbols
     // for the libcalls the code names: the number of libcalls named, or
     // NO_SECTION when a declaration is not defined or a packet is malformed.
@@ -2112,21 +2232,8 @@ impl Module {
         for id in self.byte_order.as_slice() {
             from_bytes[? w(id)] = true;
         }
-        let mut index = 0;
-        for f in self.funcs.as_slice() {
-            if self.split
-                || f.linkage == LINKAGE_IMPORT
-                || from_bytes.try_get(index).unwrap_or(false)
-            {
-                placement.push(0);
-            } else {
-                let code = self.code.as_slice();
-                placement.push(
-                    layout.place(SECTION_TEXT, f.alignment, f.code_len, in code, f.code, f.code_len)
-                );
-            }
-            index = index +% 1;
-        }
+        let far = self.far_functions(AARCH64_CALL_SPAN, in from_bytes.as_slice());
+        self.place_functions(inout layout, inout placement, in from_bytes.as_slice(), in far);
         if !self.split {
             for id in self.byte_order.as_slice() {
                 if let Option::Some(f) = self.funcs.try_get(w(id)) {
@@ -3251,6 +3358,7 @@ impl Module {
 }
 
 test {
+    use @vesper-std/sugar::guard;
     use @vesper/native-backend::{x86_64_windows_function};
     use @vesper/native-backend::scalar::{CALL, CALL_ARGUMENT, LIBCALL_TARGET_BASE, WINDOWS_ABI};
     use self::machine_cfg::{TARGET_AARCH64, TARGET_HARDWARE_FAULTS, TARGET_X86};
@@ -3299,9 +3407,16 @@ test {
     }
 
     fn object_with_sections(bits: u64, format: u64, split: bool, dwarf: bool) -> ChunkSeq[u8] {
+        match module_with_sections(bits, format, split, dwarf) {
+            Option::Some(m) => m.finish(),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn module_with_sections(bits: u64, format: u64, split: bool, dwarf: bool) -> Option[Module] {
         let mut m = match module_new_format(in "t".as_bytes(), bits, format) {
             Option::Some(x) => x,
-            Option::None => return ChunkSeq::new[u8](),
+            Option::None => return Option::None,
         };
         m.split = split;
         m.emit_dwarf = dwarf;
@@ -3325,17 +3440,17 @@ test {
         t.set_align(WORD_BYTES);
         t.func_addr(0, answer);
         if !m.define_data(table, sink t) {
-            return ChunkSeq::new[u8]();
+            return Option::None;
         }
         let mut c = data_new();
         c.zeroinit(WORD_BYTES);
         c.set_align(WORD_BYTES);
         if !m.define_data(counter, sink c) {
-            return ChunkSeq::new[u8]();
+            return Option::None;
         }
         let mut a = match m.builder_for(sig) {
             Option::Some(x) => x,
-            Option::None => return ChunkSeq::new[u8](),
+            Option::None => return Option::None,
         };
         let entry = a.create_block();
         a.switch_to_block(entry);
@@ -3344,27 +3459,27 @@ test {
         a.return_(in values.as_slice());
         a.seal_all_blocks();
         if !a.finalize() || !m.define_function(answer, sink a) {
-            return ChunkSeq::new[u8]();
+            return Option::None;
         }
         let mut b = match m.builder_for(sig) {
             Option::Some(x) => x,
-            Option::None => return ChunkSeq::new[u8](),
+            Option::None => return Option::None,
         };
         let callee = m.import_function(inout b, answer);
         let start = b.create_block();
         b.switch_to_block(start);
         let no_arguments = ChunkSeq::new[u32]();
         if b.call(callee, in no_arguments.as_slice()) != 1 {
-            return ChunkSeq::new[u8]();
+            return Option::None;
         }
         let mut results = ChunkSeq::new[u32]();
         results.push(b.inst_result(0));
         b.return_(in results.as_slice());
         b.seal_all_blocks();
         if !b.finalize() || !m.define_function(caller, sink b) {
-            return ChunkSeq::new[u8]();
+            return Option::None;
         }
-        m.finish()
+        Option::Some(m)
     }
 
     fn machine_of(in object: ChunkSeq[u8]) -> u64 {
@@ -3807,5 +3922,42 @@ test {
         }
         let object = m.finish();
         is_elf(in object) && contains(in object.as_slice(), in ".Lfn0".as_bytes())
+    }
+
+    // Where `caller` and the `answer` it calls land when a call may span
+    // `span` bytes, or `None` when the module is not made.
+    fn landed(bits: u64, span: u64) -> Option[(u64, u64)] {
+        guard let Option::Some(m) = module_with_sections(bits, FORMAT_ELF, false, true) else {
+            return Option::None;
+        };
+        let from_bytes = ChunkSeq::new[bool]();
+        let far = m.far_functions(span, in from_bytes.as_slice());
+        let mut layout = new_layout();
+        let mut placement = ChunkSeq::new[u64]();
+        m.place_functions(inout layout, inout placement, in from_bytes.as_slice(), in far);
+        Option::Some(
+            (
+                placement.try_get(1).unwrap_or(NO_SECTION),
+                placement.try_get(0).unwrap_or(NO_SECTION),
+            )
+        )
+    }
+
+    // Only a call that spans too much moves its callee, and only on AArch64.
+    @test
+    fn a_function_out_of_reach_moves() -> bool {
+        let kept = match landed(TARGET_AARCH64, AARCH64_CALL_SPAN) {
+            Option::Some((caller, answer)) => answer == 0 && caller > 0,
+            Option::None => false,
+        };
+        let moved = match landed(TARGET_AARCH64, 0) {
+            Option::Some((caller, answer)) => caller == 0 && answer > 0,
+            Option::None => false,
+        };
+        let elsewhere = match landed(TARGET_X86, 0) {
+            Option::Some((caller, answer)) => answer == 0 && caller > 0,
+            Option::None => false,
+        };
+        kept && moved && elsewhere
     }
 }

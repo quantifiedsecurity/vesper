@@ -6,32 +6,42 @@
 // executable (the replay `tests/cli/exec-1` builds and runs it) that exits 0
 // when every result is right, or with the number of the first that is not.
 
-// ----- `nocapture in argv: CStrList` -----------------------------------------
+use @vesper/ffi::{CStr, CWStr, c_str, c_wstr};
+use self::sys::libc::{free, malloc, snprintf, write};
+use self::sys::probe::{probe_argv, probe_str};
+use self::sys::wprobe::{check_wstr, probe_wstr};
 
-fn argv_bytes(which: u64) -> ChunkSeq[u8] {
-    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+// ----- `in argv: CStrArray` --------------------------------------------------
+
+fn push_string(inout strings: ChunkSeq[CStr], in text: Str) {
+    if let Option::Some(string) = c_str(in text.as_bytes()) {
+        strings.push(sink string);
+    }
+}
+
+fn argv_strings(which: u64) -> ChunkSeq[CStr] {
+    let mut strings = ChunkSeq::new[CStr]();
     if which == 1 {
-        s.push(97);
-        s.push(98);
-        s.push(0);
-        s.push(99);
-        s.push(0);
-        s.push(0);
-        s.push(100);
+        push_string(inout strings, in "ab");
+        push_string(inout strings, in "c");
+        push_string(inout strings, in "");
+        push_string(inout strings, in "d");
     }
     if which == 2 {
-        s.push(120);
-        s.push(0);
+        push_string(inout strings, in "x");
     }
-    s
+    strings
 }
 
 fn argv_run(which: u64) -> u64 eff [Ffi[Probe]] {
-    let s = argv_bytes(which);
-    Probe::probe_argv(in s.as_slice())
+    let strings = argv_strings(which);
+    match probe_argv(in strings.as_slice()) {
+        Result::Ok(total) => total,
+        Result::Err(_) => 1,
+    }
 }
 
-// ----- `-> ForeignVal[Option[CStr]]` ----------------------------------------
+// ----- `-> Option[CStr]` -----------------------------------------------------
 
 fn byte_sum(in s: Slice[u8]) -> u64 {
     let mut i: u64 = 0;
@@ -52,10 +62,10 @@ fn byte_sum(in s: Slice[u8]) -> u64 {
 }
 
 fn str_run(which: u64) -> u64 eff [Ffi[Probe]] {
-    match Probe::probe_str(which) {
+    match probe_str(which) {
         Option::Some(s) => wrapping_add(
             1000000,
-            wrapping_add(wrapping_mul(s.len(), 1000), byte_sum(in s.as_slice())),
+            wrapping_add(wrapping_mul(s.bytes.len() -% 1, 1000), byte_sum(in s.bytes.as_slice())),
         ),
         Option::None => 7,
     }
@@ -82,21 +92,22 @@ fn sum16(in s: Slice[u16]) -> u64 {
 }
 
 fn ret_hello() -> u64 eff [Ffi[WProbe]] {
-    match WProbe::probe_wstr(1) {
-        Option::Some(s) => wrapping_add(wrapping_mul(s.len(), 1000), sum16(in s.as_slice())),
+    match probe_wstr(1) {
+        Option::Some(s) =>
+            wrapping_add(wrapping_mul(s.units.len() -% 1, 1000), sum16(in s.units.as_slice())),
         Option::None => 7,
     }
 }
 
 fn ret_empty() -> u64 eff [Ffi[WProbe]] {
-    match WProbe::probe_wstr(2) {
-        Option::Some(s) => wrapping_add(1000000, s.len()),
+    match probe_wstr(2) {
+        Option::Some(s) => wrapping_add(1000000, s.units.len() -% 1),
         Option::None => 7,
     }
 }
 
 fn ret_null() -> u64 eff [Ffi[WProbe]] {
-    match WProbe::probe_wstr(0) {
+    match probe_wstr(0) {
         Option::Some(_) => 99,
         Option::None => 7,
     }
@@ -106,20 +117,21 @@ fn pass_ok() -> u64 eff [Ffi[WProbe]] {
     let mut s = ChunkSeq::new[u16]();
     s.push(104);
     s.push(105);
-    match WProbe::check_wstr(in s.as_slice()) {
-        Result::Ok(n) => n,
-        Result::Err(e) => wrapping_add(500, e.raw),
+    match c_wstr(in s.as_slice()) {
+        Option::Some(text) => check_wstr(in text),
+        Option::None => 99,
     }
 }
 
-fn pass_nul() -> u64 eff [Ffi[WProbe]] {
+// A string with a NUL of its own builds no `CWStr`.
+fn pass_nul() -> u64 {
     let mut s = ChunkSeq::new[u16]();
     s.push(104);
     s.push(0);
     s.push(105);
-    match WProbe::check_wstr(in s.as_slice()) {
-        Result::Ok(_) => 99,
-        Result::Err(e) => wrapping_add(500, e.raw),
+    match c_wstr(in s.as_slice()) {
+        Option::Some(_) => 99,
+        Option::None => 501,
     }
 }
 
@@ -151,8 +163,11 @@ fn digits(in buf: ChunkSeq[u8], n: u64) -> u64 {
 fn formatted() -> u64 eff [Ffi[LibC]] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     buf.resize(32, 0);
-    let format = "%ld:%ld".as_bytes();
-    match LibC::snprintf(inout buf.as_slice_mut(), in format, 4321, 98) {
+    let format = match c_str(in "%ld:%ld".as_bytes()) {
+        Option::Some(format) => format,
+        Option::None => return 1,
+    };
+    match snprintf(inout buf.as_slice_mut(), in format, 4321, 98) {
         Result::Ok(n) => digits(in buf, wrapping_u64(n)),
         Result::Err(_) => 1,
     }
@@ -171,10 +186,12 @@ fn count() -> u64 {
 
 // "hi from vesper\n" is 15 bytes, and `count` is 2.
 fn libc_calls() -> u64 eff [Ffi[LibC]] {
-    let p = LibC::malloc(16);
-    LibC::free(p);
-    let n = LibC::write(1, in "hi from vesper\n".as_bytes());
-    wrapping_add(wrapping_u64(n), count())
+    let p = malloc(16);
+    free(p);
+    match write(1, in "hi from vesper\n".as_bytes()) {
+        Result::Ok(n) => wrapping_add(wrapping_u64(n), count()),
+        Result::Err(_) => 0,
+    }
 }
 
 pub fn main() -> u64 eff [Ffi[Probe], Ffi[WProbe], Ffi[LibC]] {

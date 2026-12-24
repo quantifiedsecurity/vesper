@@ -151,6 +151,11 @@ handler-evidence slot model is proved; the actual allocation, aliasing and
 unwind sequences on each target are not checked. The native prototype needs a
 parking clock at each required depth.
 
+**Handlers in native builds.** A native build gives an operation to the
+innermost handler of its effect in the compiled code. It refuses a call that
+passes a closure written under a handler to a function that handles the same
+effect around a call of that closure, which `vesper run` executes (#10188).
+
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
 translation to circuits and a proof of source encoding are open.
@@ -349,10 +354,8 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
-  registry. The last five reject a dependency without `path` (`E0115`).
-- `vesper fetch` downloads and unpacks the source of each release `Loom.lock`
-  holds, and no command builds from it.
+- `vesper fetch` writes its own copy of each locked source into the workspace.
+  It makes no copy-on-write reflink to the content store.
 - `vesper-fetch` is not among the tools the compiler ships, and it builds on
   Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
   Windows bindings.
@@ -366,12 +369,15 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
-replay and attestation gates apply to one source file only, and a package with
-`.vsys` libraries, generators or traits has no interface export. There is no
-OIDC or WebAuthn exchange, no `vesper login`, `yank`, `owner` or `add` command,
-no registry service and no `[L-RegPublish]` implementation.
-`@vesper/loom-tuf`, `@vesper/loom-quorum`, `@vesper/loom-admission` and
-`@vesper/tool-publish` have no Lean refinement proofs.
+replay and attestation gates apply to one source file only. `vesper emit --emit
+interface` declines a package with a generator that borrows a parameter, so such
+a package cannot be published. A signature that holds a constant expression is
+not written, so a package that exports one cannot pass the gate after its first
+release. There is no OIDC or WebAuthn exchange, no `vesper login`, `yank`,
+`owner` or `add` command, no registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
+proofs.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and

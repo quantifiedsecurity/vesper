@@ -1,7 +1,7 @@
 // Takes one seed through the three backends and reports where they differ.
 
 use @vesper-std/fmt::{parse_u64, write_u64};
-use @vesper-std/fs::{IoError, exists, remove_file, write, write_stdout};
+use @vesper-std/fs::{IoError, create_dir_all, exists, remove_file, write, write_stdout};
 use self::answer::{Ending, Outcome, execute};
 use self::gen::program;
 
@@ -9,6 +9,11 @@ const BYTE_MASK: u64 = 255;
 // What valgrind exits with when it finds an invalid access or a leak.
 const MEMORY_ERROR: u64 = 99;
 const LINE_FEED: u8 = 10;
+// The program as a package, below the output directory.
+const PACKAGE_SOURCES: Str = "/pkg/src";
+const PACKAGE_MANIFEST_PATH: Str = "/pkg/Loom.toml";
+const PACKAGE_MAIN_PATH: Str = "/pkg/src/main.ves";
+const PACKAGE_MANIFEST: Str = "[package]\nname = \"@scratch/backend-diff\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n[dependencies]\n";
 // How much of a diagnostic a report line shows.
 const SHOWN_BYTES: u64 = 220;
 
@@ -281,7 +286,12 @@ fn native(
     let executable = joined(in tools.directory.as_str(), in "/p.exe");
     remove_if_there(in executable.as_str());
     let args = command_line("build", "p.ves", "-o", "p.exe", "", "");
-    let built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in args);
+    let mut built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in args);
+    // A build of one file declines constructs that a package build compiles.
+    if built.ending == Ending::Exited && built.code != 0 && declines(in built) {
+        let again = command_line("build", "pkg", "-o", "p.exe", "", "");
+        built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in again);
+    }
     if built.ending != Ending::Exited || built.code != 0 || !exists(in executable.as_str()) {
         if built.ending == Ending::Exited && declines(in built) {
             tally.native_declined = tally.native_declined +% 1;
@@ -332,7 +342,11 @@ fn component(
     let module = joined(in tools.directory.as_str(), in "/p.wasm");
     remove_if_there(in module.as_str());
     let args = command_line("build", "--target", "wasm32-wasip2", "p.ves", "-o", "p.wasm");
-    let built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in args);
+    let mut built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in args);
+    if built.ending == Ending::Exited && built.code != 0 && declines(in built) {
+        let again = command_line("build", "--target", "wasm32-wasip2", "pkg", "-o", "p.wasm");
+        built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in again);
+    }
     if built.ending != Ending::Exited || built.code != 0 || !exists(in module.as_str()) {
         if built.ending == Ending::Exited && declines(in built) {
             tally.wasm_declined = tally.wasm_declined +% 1;
@@ -372,11 +386,21 @@ fn values_line(a: Answer, b: Answer, c: Answer) -> ChunkSeq[u8] {
     line
 }
 
+fn write_package(in directory: Str, in source: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let sources = joined(in directory, in PACKAGE_SOURCES);
+    create_dir_all(in sources.as_str());
+    let manifest = joined(in directory, in PACKAGE_MANIFEST_PATH);
+    write(in manifest.as_str(), in PACKAGE_MANIFEST.as_bytes());
+    let main = joined(in directory, in PACKAGE_MAIN_PATH);
+    write(in main.as_str(), in source);
+}
+
 pub fn compare_seed(in tools: Tools, seed: u64, inout tally: Tally)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let source = program(seed);
     let path = joined(in tools.directory.as_str(), in "/p.ves");
     write(in path.as_str(), in source.as_slice());
+    write_package(in tools.directory.as_str(), in source.as_slice());
     tally.programs = tally.programs +% 1;
     let evaluated = evaluate(in tools, inout tally, seed, in source.as_slice());
     let executed = native(in tools, inout tally, seed, in source.as_slice());

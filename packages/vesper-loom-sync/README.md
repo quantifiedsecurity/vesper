@@ -6,7 +6,8 @@ catalog of the manifest's `path` packages and every registry release they can
 reach, with a `releases` row for each. It also lists the source archives of the
 releases the lockfile holds, which `fetch_sources` downloads, checks against
 their `source_id`, keeps in the content store (`@vesper/cas-store`) and unpacks
-(`@vesper/loom-vpkg`).
+(`@vesper/loom-vpkg`) into the workspace's `.vesper/sources`, where
+`@vesper/loom-verify` checks them again before a build reads them.
 
 A release is refused unless the registry countersigned its index record, the
 transparency log holds it under a checkpoint the witness policy accepts, and,

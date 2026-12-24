@@ -1,6 +1,7 @@
 // Helpers every table uses. Arithmetic on table indices stays far below
 // 2^32 and uses wrapping_* (checked `+` is a Fail effect).
 
+use @vesper/lanes::{LANES, map};
 use self::names::Names;
 
 // Shared wire tags and folded-value discriminants between Stage 2 constant
@@ -246,14 +247,29 @@ pub fn stage2_heap_swap(mark: u64) -> u64 {
 // or 0 where that is unknown (a native build).
 pub fn stage2_heap_limit() -> u64 { 0 }
 
+// `stage2_heap_mark` where the heap is the system allocator's.
+const NO_HEAP_MARK: u64 = 0;
+
+// The room a native heap answers. It has no end to budget against, and every
+// job's budget fits this one in each lane.
+const NATIVE_HEAP_ROOM: u64 = 1 << 48;
+
+fn native_heap() -> bool {
+    stage2_heap_mark() == NO_HEAP_MARK
+}
+
 // How many more bytes this thread's Stage 2 heap may take: up to the end of
 // a worker's slab in a threaded module, else up to the memory's maximum
-// pages. 0 where that is unknown (a native build).
-pub fn stage2_heap_room() -> u64 { 0 }
+// pages.
+pub fn stage2_heap_room() -> u64 {
+    if native_heap() { NATIVE_HEAP_ROOM } else { 0 }
+}
 
-// The calling thread participates. A nested job, a native build and a
-// compiler built by a seed without owned worker results all use one lane.
-pub fn stage2_lanes() -> u64 { 1 }
+// The calling thread participates. In a threaded module a nested job uses one
+// lane, and so does a compiler built by a seed without owned worker results.
+pub fn stage2_lanes() -> u64 {
+    if native_heap() { LANES } else { 1 }
+}
 
 // With only two participants each may need room for half of the program.
 pub const PAIR_LANES: u64 = 2;
@@ -269,12 +285,12 @@ pub fn stage2_limit_lanes(count: u64) {
 
 const HEAP_ALIGNMENT: u64 = 8;
 
-// The Wasm backend runs the callback with a private part of the caller's
-// heap. Unlike parallel_for scratch, its allocations live until the caller
-// resets that heap. Each invocation owns exactly one preallocated slot.
+// A native build runs the callback on `@vesper/lanes`. The Wasm backend runs
+// it with a private part of the caller's heap. Unlike parallel_for scratch,
+// its allocations live until the caller resets that heap. Each invocation owns exactly one preallocated slot.
 // Callbacks must budget their allocations against stage2_heap_room(), and
 // can leave None to request a serial retry in input order.
-pub fn stage2_map[A, T: mod affine](
+pub fn stage2_map[A: mod affine, T: mod affine](
     in data: A,
     n: u64,
     lane_bytes: u64,
@@ -286,7 +302,7 @@ pub fn stage2_map[A, T: mod affine](
 // For a join that reconstructs every live row (including nested records).
 // The map and its arena pointers expire at stage2_release_map. Only the
 // caller's new allocations and pre-existing input may survive the join.
-pub fn stage2_scratch_map[A, T: mod affine](
+pub fn stage2_scratch_map[A: mod affine, T: mod affine](
     in data: A,
     n: u64,
     lane_bytes: u64,
@@ -310,7 +326,7 @@ fn lane_fits_room(lane_bytes: u64, lanes: u64) -> bool {
     }
 }
 
-fn map_parts[A, T: mod affine](
+fn map_parts[A: mod affine, T: mod affine](
     in data: A,
     n: u64,
     lane_bytes: u64,
@@ -319,6 +335,9 @@ fn map_parts[A, T: mod affine](
 ) -> ChunkSeq[Option[T]] {
     let mut slots = ChunkSeq::with_capacity[Option[T]](n);
     let lanes = stage2_lanes();
+    if native_heap() {
+        return map[A, Option[T]](in data, n, body);
+    }
     if lanes > 1
         && n > 1
         && lane_bytes != 0
@@ -355,7 +374,7 @@ pub fn stage2_take_map[A, I: mod affine, T: mod affine](
 ) -> ChunkSeq[Option[T]] {
     let n = items.len();
     let mut slots = ChunkSeq::with_capacity[Option[T]](n);
-    let lanes = stage2_lanes();
+    let lanes = if native_heap() { 1 } else { stage2_lanes() };
     if lanes > 1 && n > 1 && lane_bytes != 0 && lane_bytes % HEAP_ALIGNMENT == 0 {
         for i in 0..n {
             slots.push(sink Option::None);
@@ -433,8 +452,13 @@ test {
     const TEST_MAP_ITEMS: u64 = 129;
     const TEST_RETRY: u64 = 7;
 
+    // A job of a threaded module sees one lane.
+    fn nested_lane() -> bool {
+        native_heap() || stage2_lanes() == 1
+    }
+
     fn map_payload(in data: ChunkSeq[u64], i: u64) -> Option[ChunkSeq[u64]] {
-        if stage2_lanes() != 1 || i == TEST_RETRY {
+        if !nested_lane() || i == TEST_RETRY {
             return Option::None;
         }
         let mut row = ChunkSeq::new[u64]();
@@ -593,7 +617,7 @@ test {
     ) -> Option[ChunkSeq[u64]] {
         let mut row = job?;
         let i = row.try_get(0)?;
-        if stage2_lanes() != 1 || data.try_get(i) != Option::Some(i +% 1) {
+        if !nested_lane() || data.try_get(i) != Option::Some(i +% 1) {
             return Option::None;
         }
         let _ = row.try_set(0, i +% 1);

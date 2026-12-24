@@ -737,7 +737,7 @@ fn random_ct_eq_and_zeroize() {
 #[test]
 fn symbols_cover_every_call() {
     let names: Vec<&str> = symbols().iter().map(|(n, _)| *n).collect();
-    let vsys = include_str!("../../../packages/vesper-crypto/crypto.vsys");
+    let vsys = include_str!("../../../packages/vesper-crypto/sys/crypto.vsys");
     let declared: Vec<&str> = vsys
         .lines()
         .filter_map(|l| l.trim().strip_prefix("fn "))
@@ -745,7 +745,7 @@ fn symbols_cover_every_call() {
         .collect();
     assert_eq!(
         names, declared,
-        "symbols() and crypto.vsys list the same calls in order"
+        "symbols() and sys/crypto.vsys list the same calls in order"
     );
 }
 

@@ -1,0 +1,93 @@
+// Sources that a backend once refused although `vesper run` takes them. Each
+// is built from the single file, as a user would build it: natively, where
+// the executable's exit status is `main`'s value, or for Wasm, where the build
+// alone is checked.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write, write_stderr};
+use @vesper-test/blackbox::{discard, run, set_env};
+use self::{BUILD, OUTPUT, TARGET, WASM, arg, command, exited, join};
+
+const NATIVE_OUTPUT: Str = "backend.out";
+const WASM_OUTPUT: Str = "backend.wasm";
+// The native link finds its tools on the search path.
+const PATH_VARIABLE: Str = "PATH";
+
+// A boxed function object, which needs the package compiler's object tables.
+const BOXED_FILE: Str = "boxed.ves";
+const BOXED: Str = "fn main() -> u64 {\n    let f: Box[dyn Fn(u64) -> u64] = Box::new(|v: u64| v +% 2);\n    f(1)\n}\n";
+const BOXED_STATUS: i64 = 3;
+
+// A trait conformance, which the declaration collector does not elaborate.
+const TRAIT_FILE: Str = "conformance.ves";
+const TRAIT: Str = "trait Scored {\n    fn score(self) -> u64;\n}\nstruct Point { v: u64 }\nimpl Scored for Point {\n    fn score(self) -> u64 {\n        self.v\n    }\n}\nfn total[T: Scored](t: T) -> u64 {\n    t.score()\n}\nfn main() -> u64 {\n    total(Point { v: 7 })\n}\n";
+const TRAIT_STATUS: i64 = 7;
+
+// A closure whose body ends at a parenthesis, short of the literal's end.
+const PARENS_FILE: Str = "parens.ves";
+const PARENS: Str = "fn once(f: fn @copy(u64) -> u64, x: u64) -> u64 {\n    f(x)\n}\nfn main() -> u64 {\n    let g = |v: u64| v +% (v *% v);\n    g(1) +% once(|v: u64| (v *% v), 3)\n}\n";
+const PARENS_STATUS: i64 = 11;
+
+// A callback that writes a variable, lent inside a handler.
+const LENT_FILE: Str = "lent.ves";
+const LENT: Str = "fn each(x: u64, inout f: fn(u64)) {\n    f(x);\n}\neffect Tick {\n    fn tick(x: u64) -> u64;\n}\nfn main() -> u64 {\n    handle Tick in {\n        let mut seen: u64 = 0;\n        each(1, |v: u64| {\n            seen = seen +% v;\n        });\n        seen\n    } with {\n        return v => v,\n        tick(x, k) => k(x),\n    }\n}\n";
+const LENT_STATUS: i64 = 1;
+
+// Whether `name`, holding `text`, builds for `wasm` or for the host.
+fn builds(in compiler: Str, in dir: Str, in name: Str, in text: Str, wasm: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in dir, in name);
+    write(in source.as_str(), in text.as_bytes());
+    let output = join(in dir, in if wasm { WASM_OUTPUT } else { NATIVE_OUTPUT });
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    let tools = match var(in PATH_VARIABLE) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    if set_env(inout spec, in PATH_VARIABLE, in tools.as_str()) != Result::Ok(())
+        || !arg(inout spec, in BUILD)
+        || (wasm && !(arg(inout spec, in TARGET) && arg(inout spec, in WASM)))
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in output.as_str())
+        || !arg(inout spec, in source.as_str())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    if !exited(in result, 0) {
+        write_stderr(in result.stderr_bytes.as_slice());
+        return false;
+    }
+    true
+}
+
+fn native(in compiler: Str, in dir: Str, in name: Str, in text: Str, status: i64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !builds(in compiler, in dir, in name, in text, false) {
+        return false;
+    }
+    let program = join(in dir, in NATIVE_OUTPUT);
+    let spec = match command(in program.as_str(), in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    match run(sink spec) {
+        Result::Ok(result) => exited(in result, status),
+        Result::Err(_) => false,
+    }
+}
+
+pub fn backends(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    native(in compiler, in dir, in BOXED_FILE, in BOXED, BOXED_STATUS)
+        && builds(in compiler, in dir, in BOXED_FILE, in BOXED, true)
+        && native(in compiler, in dir, in TRAIT_FILE, in TRAIT, TRAIT_STATUS)
+        && native(in compiler, in dir, in PARENS_FILE, in PARENS, PARENS_STATUS)
+        && builds(in compiler, in dir, in LENT_FILE, in LENT, true)
+}

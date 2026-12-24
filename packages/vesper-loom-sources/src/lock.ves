@@ -1,0 +1,138 @@
+// The registry releases a `Loom.lock` holds: its `releases` rows.
+use @vesper/loom-calculus::lock_json::solution_from_json;
+use @vesper-std/fs::{IoError, error_of, error_text, not_found, read_path_limit};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+
+const MAX_JSON_DEPTH: u64 = 16;
+const MAX_LOCK_NODES: u64 = 1048576;
+const MAX_JSON_STRING: u64 = 4096;
+// The largest lockfile read.
+const MAX_LOCK_BYTES: u64 = 4194304;
+const LOCK_FILE: Str = "/Loom.lock";
+
+const KEY_RELEASES: Str = "releases";
+const KEY_NAME: Str = "name";
+const KEY_VERSION: Str = "version";
+const KEY_SOURCE_ID: Str = "source_id";
+const NOT_A_LOCKFILE: Str = "the lockfile is too large";
+const NO_LOCKFILE: Str = "there is no Loom.lock beside the root manifest; run `vesper fetch` and `vesper resolve`";
+
+// A release a lockfile selects from a registry.
+pub struct Pinned {
+    pub name: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub source_id: ChunkSeq[u8],
+}
+
+fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+fn value_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = node(in doc, i);
+    if n.kind == SKind::Text {
+        r#out.extend(in doc.st[n.a..n.b]);
+    }
+    r#out
+}
+
+fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
+    let mut key = node(in doc, obj).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        if value_of(in doc, key).as_slice().eq(in name.as_bytes()) {
+            return value;
+        }
+        key = node(in doc, value).next;
+    }
+    SEED_NONE
+}
+
+fn text_member(in doc: SeedDoc, obj: u64, in name: Str) -> ChunkSeq[u8] {
+    let at = member(in doc, obj, in name);
+    if at == SEED_NONE {
+        return ChunkSeq::new[u8]();
+    }
+    value_of(in doc, at)
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
+}
+
+// The `releases` rows of a lockfile in canonical JSON.
+pub fn pinned_releases(in json: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_LOCK_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in json, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Result::Err(text_of(in NOT_A_LOCKFILE));
+    }
+    let mut r#out: ChunkSeq[Pinned] = ChunkSeq::new[Pinned]();
+    let list = member(in doc, 0, in KEY_RELEASES);
+    if list == SEED_NONE {
+        return Result::Ok(r#out);
+    }
+    let mut item = node(in doc, list).first;
+    while item != SEED_NONE {
+        r#out.push(
+            Pinned {
+                name: text_member(in doc, item, in KEY_NAME),
+                version: text_member(in doc, item, in KEY_VERSION),
+                source_id: text_member(in doc, item, in KEY_SOURCE_ID),
+            },
+        );
+        item = node(in doc, item).next;
+    }
+    Result::Ok(r#out)
+}
+
+// The `releases` rows of the lockfile text `lock`, as `vesper resolve`
+// writes it.
+pub fn locked_releases(in lock: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
+    let (ok, json) = solution_from_json(in lock);
+    if !ok {
+        return Result::Err(json);
+    }
+    pinned_releases(in json.as_slice())
+}
+
+fn read_lock(in path: Slice[u8]) -> (bool, IoError, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        (true, error_of(0), read_path_limit(in path, MAX_LOCK_BYTES +% 1))
+    } with {
+        return r => r,
+        raise(e, _) => (false, e, ChunkSeq::new[u8]()),
+    }
+}
+
+// The releases of the `Loom.lock` beside the manifest in `root`.
+pub fn root_releases(in root: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in root);
+    path.extend(in LOCK_FILE.as_bytes());
+    let (read, failure, bytes) = read_lock(in path.as_slice());
+    if !read {
+        if failure.kind == not_found() {
+            return Result::Err(text_of(in NO_LOCKFILE));
+        }
+        let mut why = text_of(in "cannot read Loom.lock: ");
+        let text = error_text(failure);
+        why.extend(in text.as_slice());
+        return Result::Err(why);
+    }
+    if bytes.len() > MAX_LOCK_BYTES {
+        return Result::Err(text_of(in NOT_A_LOCKFILE));
+    }
+    locked_releases(in bytes.as_slice())
+}

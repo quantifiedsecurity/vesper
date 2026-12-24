@@ -307,6 +307,9 @@ const BOX_NEW: Str = "Box::new";
 // is a product of two placeholders, one with this label and one labelled with the element's
 // type. Every element was built with the invariants of its type, so a read is any value of it.
 const SEQ_LABEL: u32 = 4294967291;
+// Marks the tag of an option value, so a method call on a receiver with no written
+// type, such as a loop's element or a `try_get`, is known to read an option.
+const OPTION_LABEL: u32 = 4294967290;
 const SEQ_KIDS: u64 = 2;
 // The kid whose label is the element's type.
 const SEQ_ELEMENT_KID: u64 = 1;
@@ -1695,7 +1698,7 @@ fn option_pack(
     let mark = p.pending_kids.len();
     p.pending_kids.push(tag);
     p.pending_kids.push(item);
-    p.pending_labels.push(none());
+    p.pending_labels.push(OPTION_LABEL);
     p.pending_labels.push(none());
     make_product(inout p, mark)
 }
@@ -5427,6 +5430,9 @@ struct LoopSite {
     hi: Val,
     shape: Shape,
     var: u32,
+    // What `var` holds: the index, or an element of this type when the loop
+    // runs over a sequence.
+    element: u32,
     body: u32,
     outer: u64,
 }
@@ -5692,8 +5698,17 @@ fn run_iteration(
     depth: u64,
 ) -> u64 {
     let saved = fr.locals.len();
+    let bound = if site.element == none() {
+        k
+    } else {
+        sequence_item(in a, inout p, site.outer, site.element)
+    };
+    if bound.kind == V_UNKNOWN {
+        p.declined = true;
+        return site.outer;
+    }
     disown(inout p, site.var);
-    fr.locals.push(Local { name: site.var, val: k });
+    fr.locals.push(Local { name: site.var, val: bound });
     fr.reach = site.outer;
     let _ = evaluate(in a, inout p, inout fr, in entry, site.body, unknown_shape(), depth);
     let after = fr.reach;
@@ -5897,31 +5912,57 @@ fn for_value(
     depth: u64,
 ) -> Val {
     let pat = pat_at(in a, e.a);
-    let range = expr_at(in a, e.b);
-    if pat.kind != PAT_BIND || range.kind != EX_RANGE || range.c != 0 {
-        return unknown();
-    }
-    let literal = shape(V_LITERAL, 0);
-    let mut lo = evaluate(in a, inout p, inout fr, in entry, range.a, literal, depth);
-    let mut hi = evaluate(in a, inout p, inout fr, in entry, range.b, literal, depth);
-    if p.declined {
-        return unknown();
-    }
-    let s = if typed(shape_of(lo)) {
-        shape_of(lo)
+    let element = sequence_receiver(in a, in p, in fr, e.b);
+    let mut lo = unknown();
+    let mut hi = unknown();
+    let mut s = shape(KIND_UNSIGNED, DOUBLE_BITS);
+    // The name each iteration binds, none for a wildcard over a sequence.
+    let mut var = none();
+    if element != none() {
+        // A sequence is walked as indices up to a length nothing is known
+        // about, with each element any value of its type.
+        if pat.kind == PAT_BIND {
+            var = pat.a;
+        } else if pat.kind != PAT_WILD {
+            return unknown();
+        }
+        let zero = match constant(in p.ctx, s.kind, s.width, 0) {
+            Option::Some(t) => t,
+            Option::None => return unknown(),
+        };
+        lo = intern(inout p, in zero);
+        hi = fresh_val(inout p, s);
+        if hi.kind == V_UNKNOWN {
+            return unknown();
+        }
     } else {
-        shape_of(hi)
-    };
-    if s.kind != KIND_UNSIGNED && s.kind != KIND_SIGNED {
-        return unknown();
-    }
-    lo = fit(inout p, lo, s);
-    hi = fit(inout p, hi, s);
-    if !same_shape(shape_of(lo), s) || !same_shape(shape_of(hi), s) {
-        return unknown();
+        let range = expr_at(in a, e.b);
+        if pat.kind != PAT_BIND || range.kind != EX_RANGE || range.c != 0 {
+            return unknown();
+        }
+        var = pat.a;
+        let literal = shape(V_LITERAL, 0);
+        lo = evaluate(in a, inout p, inout fr, in entry, range.a, literal, depth);
+        hi = evaluate(in a, inout p, inout fr, in entry, range.b, literal, depth);
+        if p.declined {
+            return unknown();
+        }
+        s = if typed(shape_of(lo)) {
+            shape_of(lo)
+        } else {
+            shape_of(hi)
+        };
+        if s.kind != KIND_UNSIGNED && s.kind != KIND_SIGNED {
+            return unknown();
+        }
+        lo = fit(inout p, lo, s);
+        hi = fit(inout p, hi, s);
+        if !same_shape(shape_of(lo), s) || !same_shape(shape_of(hi), s) {
+            return unknown();
+        }
     }
     // A loop with a small provable trip count is executed, not summarised.
-    if p.unrolled < LOOP_UNROLL_TOTAL {
+    if element == none() && p.unrolled < LOOP_UNROLL_TOTAL {
         if let Option::Some(n) = trip_bound(inout p, lo, hi, s, fr.reach) {
             if (p.unrolled +% n) <= LOOP_UNROLL_TOTAL {
                 p.unrolled = p.unrolled +% n;
@@ -5960,8 +6001,18 @@ fn for_value(
     // between locals that hold the same value still shows as a write.
     let starts = with_fresh_scalars(inout p, in before);
     restore(inout fr.locals, in starts);
-    disown(inout p, pat.a);
-    fr.locals.push(Local { name: pat.a, val: probe_k });
+    let bound = if element == none() {
+        probe_k
+    } else {
+        sequence_item(in a, inout p, fr.reach, element)
+    };
+    if bound.kind == V_UNKNOWN {
+        p.quiet = was_quiet;
+        p.declined = true;
+        return unknown();
+    }
+    disown(inout p, var);
+    fr.locals.push(Local { name: var, val: bound });
     let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
     fr.locals.truncate(saved);
     let mut slots = ChunkSeq::new[u64]();
@@ -6000,7 +6051,8 @@ fn for_value(
         lo: lo,
         hi: hi,
         shape: s,
-        var: pat.a,
+        var: var,
+        element: element,
         body: e.c,
         outer: outer,
     };
@@ -6658,10 +6710,23 @@ fn call_modelled(
                 }
                 method_call(in a, inout p, inout fr, in entry, e, method, callee.a, depth)
             },
-            Option::None => if option_typed(in a, callee.a, in fr, p.start, p.end, 0) {
-                option_method(in a, inout p, inout fr, in entry, e, callee, want, depth)
-            } else {
-                cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth)
+            Option::None => {
+                let typed_option = option_typed(in a, callee.a, in fr, p.start, p.end, 0);
+                if typed_option || option_method_name(in a, callee.b) {
+                    option_method(
+                        in a,
+                        inout p,
+                        inout fr,
+                        in entry,
+                        e,
+                        callee,
+                        typed_option,
+                        want,
+                        depth,
+                    )
+                } else {
+                    cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth)
+                }
             },
         };
     }
@@ -6882,18 +6947,8 @@ fn sequence_method(
             return unknown();
         }
         let present = fresh_val(inout p, shape(KIND_BOOL, 1));
-        let item = fresh_typed(in a, inout p, element, 0);
-        // The element's variants carry their predicates, as any value from outside does.
-        if present.kind == V_UNKNOWN
-            || item.kind == V_UNKNOWN
-            || !assume_fields(in a, inout p, fr.reach, item, element, 0)
-        {
-            return unknown();
-        }
-        let no_names = ChunkSeq::new[Local]();
-        if refined_option(in a, element)
-            && !assume_option(in a, inout p, fr.reach, item, element, in no_names)
-        {
+        let item = sequence_item(in a, inout p, fr.reach, element);
+        if present.kind == V_UNKNOWN || item.kind == V_UNKNOWN {
             return unknown();
         }
         return option_pack(inout p, present, item);
@@ -6912,8 +6967,31 @@ fn sequence_method(
     unknown()
 }
 
+// An element read from a sequence of `element`: any value of the type. The
+// element's variants carry their predicates, as any value from outside does.
+fn sequence_item(in a: Ast, inout p: Prover, reach: u64, element: u32) -> Val {
+    let item = fresh_typed(in a, inout p, element, 0);
+    if item.kind == V_UNKNOWN || !assume_fields(in a, inout p, reach, item, element, 0) {
+        return unknown();
+    }
+    let no_names = ChunkSeq::new[Local]();
+    if refined_option(in a, element)
+        && !assume_option(in a, inout p, reach, item, element, in no_names)
+    {
+        return unknown();
+    }
+    item
+}
+
+fn option_method_name(in a: Ast, name: u32) -> bool {
+    named(in a, name, in IS_SOME_METHOD)
+        || named(in a, name, in IS_NONE_METHOD)
+        || named(in a, name, in UNWRAP_OR_METHOD)
+}
+
 // A builtin method that reads an option: `is_some`, `is_none`, and `unwrap_or` of a scalar
-// payload.
+// or option payload. `typed_option` says the receiver's written type is an `Option`;
+// without one, its value must be marked as an option.
 fn option_method(
     in a: Ast,
     inout p: Prover,
@@ -6921,6 +6999,7 @@ fn option_method(
     in entry: ChunkSeq[Local],
     e: ExprNode,
     callee: ExprNode,
+    typed_option: bool,
     want: Shape,
     depth: u64,
 ) -> Val {
@@ -6928,6 +7007,11 @@ fn option_method(
         return unknown();
     }
     let option = evaluate(in a, inout p, inout fr, in entry, callee.a, unknown_shape(), depth);
+    if !typed_option
+        && (option.kind != V_PRODUCT || p.labels.try_get(option.at) != Option::Some(OPTION_LABEL))
+    {
+        return unknown();
+    }
     let present = match option_wire(in p, option) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -6974,6 +7058,10 @@ fn option_method(
     // `None` holds no payload, so the default is the result.
     if item.kind == V_LITERAL && item.width == ABSENT_PAYLOAD {
         return fit(inout p, other, hint);
+    }
+    // An option of an option: the two are merged part by part.
+    if item.kind == V_PRODUCT {
+        return merge_val(inout p, present, item, other);
     }
     let width = if typed(shape_of(item)) {
         shape_of(item)
@@ -8005,21 +8093,57 @@ pub fn refined_type(in a: Ast, ty: u32) -> bool {
     base(in a, plain) != plain
 }
 
+// Whether a parameter or result of type `ty` owes a predicate.
+fn owes_predicate(in a: Ast, ty: u32) -> bool {
+    refined_field(in a, ty) || (refined_fields(in a, ty, 0) && !packed_fields_only(in a, ty, 0))
+}
+
+// What `owes_predicate` answered for the types that are a name alone, by that
+// name: a module names the same types in most of its signatures.
+struct NamedTypes {
+    asked: ChunkSeq[bool],
+    owes: ChunkSeq[bool],
+}
+
+fn named_types_new() -> NamedTypes {
+    NamedTypes { asked: ChunkSeq::new[bool](), owes: ChunkSeq::new[bool]() }
+}
+
+impl NamedTypes {
+    fn owes_predicate(inout self, in a: Ast, ty: u32) -> bool {
+        let node = type_at(in a, ty);
+        if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+            return owes_predicate(in a, ty);
+        }
+        let name = widen_u64(node.a);
+        if self.asked.try_get(name).unwrap_or(false) {
+            return self.owes.try_get(name).unwrap_or(false);
+        }
+        let answer = owes_predicate(in a, ty);
+        if name >= self.asked.len() {
+            self.asked.resize(name +% 1, false);
+            self.owes.resize(name +% 1, false);
+        }
+        let _ = self.asked.try_set(name, true);
+        let _ = self.owes.try_set(name, answer);
+        answer
+    }
+}
+
 fn refined_signature(in a: Ast, f: FnNode) -> bool {
-    if refined_field(in a, f.result)
-        || (refined_fields(in a, f.result, 0) && !packed_fields_only(in a, f.result, 0))
-    {
+    let mut types = named_types_new();
+    refined_signature_with(in a, f, inout types)
+}
+
+fn refined_signature_with(in a: Ast, f: FnNode, inout types: NamedTypes) -> bool {
+    if types.owes_predicate(in a, f.result) {
         return true;
     }
     for i in 0..list_len(in a, f.params) {
         if let Option::Some(pm) = a.params.get(
             idx_from_raw[ParamNode](list_at(in a, f.params, i))
         ) {
-            if refined_field(in a, pm.ty)
-                || refined_field(in a, before(in a, pm.ty))
-                || before(in a, pm.ty) != pm.ty
-                || (refined_fields(in a, pm.ty, 0) && !packed_fields_only(in a, pm.ty, 0))
-            {
+            if before(in a, pm.ty) != pm.ty || types.owes_predicate(in a, pm.ty) {
                 return true;
             }
         }
@@ -8178,10 +8302,11 @@ struct Contracts {
 fn contracts_of(in a: Ast) -> Contracts {
     let mut functions = ChunkSeq::new[bool]();
     let mut names = no_names();
+    let mut types = named_types_new();
     for i in 0..a.fns.len() {
         let mut held = false;
         if let Option::Some(f) = a.fns.at(i) {
-            held = refined_signature(in a, f);
+            held = refined_signature_with(in a, f, inout types);
             if held {
                 add_name(inout names, f.name);
             }

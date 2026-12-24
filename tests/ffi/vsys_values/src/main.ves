@@ -5,6 +5,22 @@
 // over c/values.c: it exits 0 when every result is right, or with the number
 // of the first that is not.
 
+use @vesper/ffi::c_str;
+use self::sys::probe::{
+    State,
+    probe_calls,
+    probe_flip,
+    probe_get,
+    probe_len,
+    probe_make,
+    probe_next,
+    probe_not,
+    probe_stat,
+};
+
+// What `length` answers for a string that holds a NUL of its own.
+const REFUSED: u64 = 1000002;
+
 fn bytes(nul: bool) -> ChunkSeq[u8] {
     let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
     p.push(104);
@@ -17,26 +33,27 @@ fn bytes(nul: bool) -> ChunkSeq[u8] {
 }
 
 fn flip_true() -> u64 eff [Ffi[Probe]] {
-    match Probe::probe_not(true) {
+    match probe_not(true) {
         Result::Ok(b) => if b { 1 } else { 2 },
         Result::Err(_) => 3,
     }
 }
 
+fn length(in text: Slice[u8], scale: u32) -> u64 eff [Ffi[Probe]] {
+    match c_str(in text) {
+        Option::Some(string) => probe_len(in string, scale),
+        Option::None => REFUSED,
+    }
+}
+
 fn whole() -> u64 eff [Ffi[Probe]] {
     let p = bytes(false);
-    match Probe::probe_len(in p.as_slice(), 2) {
-        Result::Ok(n) => n,
-        Result::Err(e) => wrapping_add(1000000, e.raw),
-    }
+    length(in p.as_slice(), 2)
 }
 
 fn sub() -> u64 eff [Ffi[Probe], Fail[RuntimeError]] {
     let p = bytes(false);
-    match Probe::probe_len(in p[1..3], 1) {
-        Result::Ok(n) => n,
-        Result::Err(e) => wrapping_add(1000000, e.raw),
-    }
+    length(in p[1..3], 1)
 }
 
 fn part() -> u64 eff [Ffi[Probe]] {
@@ -50,47 +67,36 @@ fn part() -> u64 eff [Ffi[Probe]] {
 
 fn empty() -> u64 eff [Ffi[Probe]] {
     let p: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match Probe::probe_len(in p.as_slice(), 1) {
-        Result::Ok(n) => wrapping_add(n, 7),
-        Result::Err(e) => wrapping_add(1000000, e.raw),
-    }
+    wrapping_add(length(in p.as_slice(), 1), 7)
 }
 
 fn refused() -> u64 eff [Ffi[Probe]] {
     let p = bytes(true);
-    match Probe::probe_len(in p.as_slice(), 1) {
-        Result::Ok(n) => n,
-        Result::Err(e) => wrapping_add(1000000, e.raw),
-    }
+    length(in p.as_slice(), 1)
 }
 
 fn missing_path() -> u64 eff [Ffi[Probe]] {
-    let path = "vesper-no-such-dir/x".as_bytes();
-    match Probe::probe_stat(in path) {
-        Result::Ok(pair) => {
-            let (seen, code) = pair;
-            if seen != 0 && seen == code {
-                widen_u64(code)
-            } else {
-                wrapping_add(1000, widen_u64(code))
-            }
-        }
-        Result::Err(_) => 99999,
+    let path = match c_str(in "vesper-no-such-dir/x".as_bytes()) {
+        Option::Some(path) => path,
+        Option::None => return 99999,
+    };
+    match probe_stat(in path) {
+        Result::Ok(seen) => wrapping_add(1000, widen_u64(seen)),
+        Result::Err(error) => widen_u64(wrapping_u32(error.code)),
     }
 }
 
 fn non_null() -> u64 eff [Ffi[Probe]] {
-    let c = Probe::probe_make(41);
-    wrapping_add(Probe::probe_get(in c), 1)
+    let c = probe_make(41);
+    wrapping_add(probe_get(in c), 1)
 }
 
-fn errno_and_enum() -> u64 eff [Ffi[Probe]] {
-    let (r, _) = Probe::probe_flip(false);
-    let a = match r {
+fn flip_and_enum() -> u64 eff [Ffi[Probe]] {
+    let a = match probe_flip(false) {
         Result::Ok(b) => if b { 1 } else { 2 },
         Result::Err(_) => 3,
     };
-    let n = match Probe::probe_next(State::Idle) {
+    let n = match probe_next(State::Idle) {
         Result::Ok(State::Busy) => 10,
         Result::Ok(_) => 20,
         Result::Err(_) => 30,
@@ -114,11 +120,11 @@ pub fn main() -> u64 eff [Ffi[Probe]] {
         return 4;
     }
     // The NUL is at offset 2; C is not called.
-    let before = Probe::probe_calls();
-    if refused() != 1000002 {
+    let before = probe_calls();
+    if refused() != REFUSED {
         return 6;
     }
-    let after = Probe::probe_calls();
+    let after = probe_calls();
     if before != after {
         return 8;
     }
@@ -129,7 +135,7 @@ pub fn main() -> u64 eff [Ffi[Probe]] {
     if non_null() != 42 {
         return 10;
     }
-    if errno_and_enum() != 11 {
+    if flip_and_enum() != 11 {
         return 11;
     }
     0

@@ -1,0 +1,204 @@
+// Slices of `c struct`s: the bytes C reads and the elements it writes back.
+use @vesper/ffi::OsError;
+use self::sys::os::{
+    Color,
+    Inner,
+    POLLIN,
+    POLLOUT,
+    Perms,
+    PipeEnds,
+    PollFd,
+    Record,
+    Tagged,
+    close,
+    fill_fds,
+    pipe,
+    poll,
+    record_bytes,
+    records_from,
+    tagged_bytes,
+    write,
+};
+
+const RECORD_BYTES: u64 = 56;
+const TAGGED_BYTES: u64 = 12;
+const EINVAL: i32 = 22;
+const POLL_ENDS: u64 = 2;
+const NO_WAIT: i32 = 0;
+
+fn failed(result: Result[usize, OsError]) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+fn failed_write(result: Result[isize, OsError]) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+fn bytes_of(len: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(len, 0);
+    bytes
+}
+
+fn at(in bytes: ChunkSeq[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn first() -> Record {
+    Record {
+        a: 1,
+        b: 0x05040302,
+        c: [-2, 0x0706, 3],
+        inner: Inner { tag: 9, value: -1 },
+        d: -3,
+        e: 1.5,
+        g: -2.5,
+        f: 77,
+    }
+}
+
+fn layout() -> u64 eff [Ffi[os]] {
+    let mut records: ChunkSeq[Record] = ChunkSeq::new[Record]();
+    records.push(first());
+    let mut second = first();
+    second.a = 11;
+    second.f = 78;
+    records.push(second);
+    let mut bytes = bytes_of(RECORD_BYTES *% 2);
+    if failed(record_bytes(inout bytes.as_slice_mut(), in records.as_slice())) {
+        return 1;
+    }
+    // Each field at its C offset, and zeros for the padding.
+    if at(in bytes, 0) != 1 || at(in bytes, 1) != 0 || at(in bytes, 3) != 0 {
+        return 2;
+    }
+    if at(in bytes, 4) != 2 || at(in bytes, 7) != 5 {
+        return 3;
+    }
+    if at(in bytes, 8) != 254 || at(in bytes, 9) != 255 || at(in bytes, 10) != 6 {
+        return 4;
+    }
+    if at(in bytes, 14) != 9 || at(in bytes, 16) != 255 || at(in bytes, 24) != 253 {
+        return 5;
+    }
+    if at(in bytes, 34) != 192 || at(in bytes, 35) != 63 || at(in bytes, 47) != 192 {
+        return 6;
+    }
+    if at(in bytes, 48) != 77 || at(in bytes, RECORD_BYTES) != 11 {
+        return 7;
+    }
+    // What C writes comes back in the elements.
+    let mut copies: ChunkSeq[Record] = ChunkSeq::new[Record]();
+    copies.push(Record::zeroed());
+    copies.push(Record::zeroed());
+    if failed(records_from(inout copies.as_slice_mut(), in bytes.as_slice())) {
+        return 8;
+    }
+    let copy = match copies.try_get(1) {
+        Option::Some(copy) => copy,
+        Option::None => return 9,
+    };
+    if copy.a != 11 || copy.b != 0x05040302 || copy.c[0] != -2 || copy.c[1] != 0x0706 {
+        return 10;
+    }
+    if copy.inner.tag != 9 || copy.inner.value != -1 || copy.d != -3 {
+        return 11;
+    }
+    if copy.e != 1.5 || copy.g != -2.5 || copy.f != 78 {
+        return 12;
+    }
+    // Byte lengths that differ are refused before the call.
+    let mut short = bytes_of(RECORD_BYTES);
+    match record_bytes(inout short.as_slice_mut(), in records.as_slice()) {
+        Result::Ok(_) => return 13,
+        Result::Err(error) => if error.code != EINVAL {
+            return 14;
+        },
+    }
+    0
+}
+
+fn readable_only() -> u64 eff [Ffi[os]] {
+    let mut tagged: ChunkSeq[Tagged] = ChunkSeq::new[Tagged]();
+    tagged.push(Tagged { ready: true, color: Color::Red, perms: Perms::write() });
+    let mut bytes = bytes_of(TAGGED_BYTES);
+    if failed(tagged_bytes(inout bytes.as_slice_mut(), in tagged.as_slice())) {
+        return 20;
+    }
+    if at(in bytes, 0) != 1 || at(in bytes, 4) != 255 || at(in bytes, 7) != 255 {
+        return 21;
+    }
+    if at(in bytes, 8) != 0 || at(in bytes, 9) != 1 {
+        return 22;
+    }
+    0
+}
+
+fn polled() -> u64 eff [Ffi[os]] {
+    let mut ends: PipeEnds;
+    let opened = match pipe(out ends) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if !opened {
+        return 30;
+    }
+    let mut fds: ChunkSeq[PollFd] = ChunkSeq::new[PollFd]();
+    fds.push(PollFd { fd: ends.read, events: POLLIN, revents: 0 });
+    fds.push(PollFd { fd: ends.write, events: POLLOUT, revents: 0 });
+    // Nothing to read yet, so only the writing end is ready.
+    match poll(inout fds.as_slice_mut(), NO_WAIT) {
+        Result::Ok(ready) => if ready != 1 {
+            return 31;
+        },
+        Result::Err(_) => return 32,
+    }
+    let mut message = bytes_of(1);
+    if failed_write(write(ends.write, in message.as_slice())) {
+        return 33;
+    }
+    match poll(inout fds.as_slice_mut(), NO_WAIT) {
+        Result::Ok(ready) => if ready != 2 {
+            return 34;
+        },
+        Result::Err(_) => return 35,
+    }
+    for i in 0..POLL_ENDS {
+        let entry = match fds.try_get(i) {
+            Option::Some(entry) => entry,
+            Option::None => return 36,
+        };
+        if entry.revents != entry.events {
+            return 37;
+        }
+    }
+    let _ = close(ends.read);
+    let _ = close(ends.write);
+    // A slice of an inner part of the sequence, and an empty one.
+    let _ = fill_fds(inout fds[1..2], 0);
+    let _ = fill_fds(inout fds[0..0], 0);
+    let kept = fds.try_get(0).unwrap_or(PollFd::zeroed());
+    let cleared = fds.try_get(1).unwrap_or(kept);
+    if kept.events != POLLIN || cleared.events != 0 || cleared.fd != 0 {
+        return 38;
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[os]] {
+    let first_failure = layout();
+    if first_failure != 0 {
+        return first_failure;
+    }
+    let second_failure = readable_only();
+    if second_failure != 0 {
+        return second_failure;
+    }
+    polled()
+}

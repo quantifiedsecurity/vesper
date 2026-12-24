@@ -24,10 +24,10 @@
 //! that import it.
 //!
 //! ABI:
-//! - Vesper imports these functions through the `.vsys` library `Crypto` in
-//!   `packages/vesper-crypto/crypto.vsys`. A `CSlice[u8]` is a `(ptr, len)`
+//! - Vesper imports these functions through the `sys module` `crypto` in
+//!   `packages/vesper-crypto/sys/crypto.vsys`. A slice is a `(ptr, len)`
 //!   pair, a `u32`/`u64` is itself, and a handle is a pointer.
-//! - Four opaque handles, each a `linear extern type` on the Vesper side:
+//! - Four opaque handles, each a `linear extern resource` on the Vesper side:
 //!   [`Aead`] (an AEAD key schedule), [`Block`] (an AES block cipher key
 //!   schedule), [`Hash`] (a running SHA-2 state) and [`pages::Pages`]
 //!   (locked secret memory). Each has exactly one

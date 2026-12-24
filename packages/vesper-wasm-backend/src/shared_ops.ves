@@ -1,0 +1,332 @@
+// The `Shared` operations and the raw `AppendBuffer` operations. Each of their
+// prelude bodies only calls itself, so a call is lowered here. A handle is the
+// address of its enum block, which nothing frees or copies. A buffer's
+// sequence is sized for its capacity when it is made, so an append never moves
+// it.
+//
+// An element with blocks of its own is stored through an `in` handle, where no
+// heap mark sees it. So the sequence of such a buffer carries an arena after
+// its slots, one element's deep size for each, and an append copies the value
+// into its slot's part of the arena. The copy is as old as the buffer.
+
+use @vesper/check-data::types::TyKind;
+use @vesper/check-data::util::{add, inc, u32_at};
+use @vesper/place-ir::codes::Op;
+use self::err::{E_SHARED_HANDLE_COUNT, K_UNSUPPORTED, U_OPERATION, WErr, werr_syms};
+use self::lower::{L, checkout, recycle};
+use self::plan::{SH_ENUM, SH_STRUCT, SH_TUPLE};
+
+const SHARED_NEW: u64 = 1;
+const SHARED_CLONE: u64 = 2;
+const SHARED_PTR_EQ: u64 = 3;
+const APPEND_ITEMS: u64 = 4;
+const APPEND_FORGET: u64 = 5;
+// `strong_count` reads a reference count, which a Wasm block does not have.
+const SHARED_COUNTED: u64 = 6;
+// A handle's word is the block's address, so these give it back unchanged.
+const SHARED_INTO_RAW: u64 = 7;
+const SHARED_FROM_RAW: u64 = 8;
+// A `Shared` block: the variant tag, then the value.
+const SHARED_BLOCK_BYTES: u64 = 16;
+const SHARED_VALUE_OFFSET: u64 = 8;
+// `copy_bytes` of a type the value copier cannot bound.
+const UNBOUNDED: u64 = 18446744073709551615;
+// Deeper element types than this count as unbounded.
+const MAX_ELEMENT_DEPTH: u64 = 64;
+// The copier copies values at or above its mark: everything but the null block.
+const COPY_EVERY_BLOCK: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BUFFER_HEADER_BYTES: u64 = 8;
+const BUFFER_CAPACITY_SHIFT: i64 = 32;
+const OP_I64_EQ: u8 = 81;
+const OP_I64_GT_U: u8 = 86;
+const OP_I64_ADD: u8 = 124;
+const OP_I64_MUL: u8 = 126;
+const OP_I64_DIV_U: u8 = 128;
+const OP_I64_SHR_U: u8 = 136;
+const OP_I64_EXTEND_I32_U: u8 = 173;
+const OP_UNREACHABLE: u8 = 0;
+const OP_IF: u8 = 4;
+const OP_END: u8 = 11;
+
+impl L {
+    // Which operation `callee` is, or 0. A `Shared` or `AppendBuffer` that a
+    // program declares has methods that do something else first or never
+    // return.
+    fn shared_code(in self, callee: u32) -> u64 {
+        let code = if self.ctx.names.spells(callee, in "Shared::new".as_bytes()) {
+            SHARED_NEW
+        } else if self.ctx.names.spells(callee, in "Shared::clone".as_bytes()) {
+            SHARED_CLONE
+        } else if self.ctx.names.spells(callee, in "Shared::ptr_eq".as_bytes()) {
+            SHARED_PTR_EQ
+        } else if self.ctx.names.spells(callee, in "AppendBuffer::raw_items".as_bytes()) {
+            APPEND_ITEMS
+        } else if self.ctx.names.spells(callee, in "AppendBuffer::raw_forget".as_bytes()) {
+            APPEND_FORGET
+        } else if self.ctx.names.spells(callee, in "Shared::strong_count".as_bytes()) {
+            SHARED_COUNTED
+        } else if self.ctx.names.spells(callee, in "Shared::into_raw".as_bytes()) {
+            SHARED_INTO_RAW
+        } else if self.ctx.names.spells(callee, in "Shared::from_raw".as_bytes()) {
+            SHARED_FROM_RAW
+        } else {
+            0
+        };
+        if code == 0 || !self.only_calls_itself(callee) {
+            return 0;
+        }
+        code
+    }
+
+    // Whether function `name` is one block that starts, after its reads, by
+    // calling itself.
+    fn only_calls_itself(in self, name: u32) -> bool {
+        let found = self.ctx.ir.find(name);
+        if found == 0 {
+            return false;
+        }
+        let function = self.ctx.ir.program.function(found -% 1);
+        if function.bc != 1 {
+            return false;
+        }
+        let block = self.ctx.ir.program.block(function.b0);
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = self.ctx.ir.program.inst(i);
+            if inst.op == Op::Call {
+                return self.ctx.ir.word(inst.a) == widen_u64(name);
+            }
+            if inst.op != Op::Read {
+                return false;
+            }
+        }
+        false
+    }
+
+    // The bytes a deep copy of a value of `raw_ty` takes, or `UNBOUNDED`
+    // for one that holds a view, a function, a 128-bit integer or another
+    // value the copier does not size.
+    fn copy_bytes(inout self, raw_ty: u32, depth: u64) -> u64 eff [Fail[WErr]] {
+        let ty = self.ctx.default_ty(raw_ty);
+        if self.is_inline_scalar(ty) {
+            return 0;
+        }
+        if depth >= MAX_ELEMENT_DEPTH
+            || self.ctx.types.kind(ty) == TyKind::Named
+                && self.ctx.names.spells(self.ctx.types.name(ty), in "Shared".as_bytes())
+        {
+            return UNBOUNDED;
+        }
+        let shape = self.ctx.shape(ty);
+        if shape.kind == SH_TUPLE {
+            let mut fields = checkout(inout self.cur_fn.work.ids);
+            for i in 0..self.ctx.arity(shape.ty) {
+                fields.push(self.ctx.tuple_elem(shape.ty, i));
+            }
+            let bytes = self.fields_bytes(in fields, 0, depth);
+            recycle(inout self.cur_fn.work.ids, sink fields);
+            return bytes;
+        }
+        if shape.kind != SH_STRUCT && shape.kind != SH_ENUM {
+            return UNBOUNDED;
+        }
+        let is_enum = shape.kind == SH_ENUM;
+        let variants = if is_enum {
+            self.ctx.variant_count(shape)
+        } else {
+            1
+        };
+        let mut largest: u64 = 0;
+        for variant in 0..variants {
+            let mut fields = checkout(inout self.cur_fn.work.ids);
+            for i in 0..self.ctx.field_count(shape, variant) {
+                let (_name, field_ty) = self.ctx.variant_field(shape, variant, i);
+                fields.push(field_ty);
+            }
+            let tag = if is_enum { 1 } else { 0 };
+            let bytes = self.fields_bytes(in fields, tag, depth);
+            recycle(inout self.cur_fn.work.ids, sink fields);
+            if bytes == UNBOUNDED {
+                return UNBOUNDED;
+            }
+            if bytes > largest {
+                largest = bytes;
+            }
+        }
+        largest
+    }
+
+    // The bytes of one block of `fields` after `tag_words`, and of the blocks
+    // its fields name.
+    fn fields_bytes(inout self, in fields: ChunkSeq[u32], tag_words: u64, depth: u64) -> u64
+        eff [Fail[WErr]] {
+        let mut bytes = WORD_BYTES *% add(fields.len(), tag_words);
+        for i in 0..fields.len() {
+            let child = self.copy_bytes(u32_at(in fields, i), inc(depth));
+            if child == UNBOUNDED {
+                return UNBOUNDED;
+            }
+            bytes = add(bytes, child);
+        }
+        bytes
+    }
+
+    // What heap marks cannot see. `into_raw` hides a block's address in an
+    // integer, so a module that calls it sets `module_pins`, which resets no
+    // mark. An appended element that lives in blocks of its own sets
+    // `module_arenas` when it has a bounded size, which an arena can hold, and
+    // `module_pins` otherwise. A threaded module's allocator is not the plain
+    // bump pointer the copy uses.
+    pub fn plan_shared(inout self) eff [Fail[WErr]] {
+        for i in 0..self.plan.insts.len() {
+            let inst = self.plan.inst(i);
+            let code = self.shared_code(inst.base);
+            if code == SHARED_INTO_RAW {
+                self.module_pins = true;
+            }
+            if code != APPEND_ITEMS {
+                continue;
+            }
+            let (_passes, params) = self.params_of(inst.key);
+            for k in 0..params.len() {
+                let cell = self.ctx.default_ty(u32_at(in params, k));
+                let items = self.ctx.default_ty(self.ctx.types.arg(cell, 0));
+                let element = self.ctx.types.arg(items, 0);
+                let bytes = self.copy_bytes(element, 0);
+                if bytes == UNBOUNDED || bytes != 0 && self.ctx.facts.threads != 0 {
+                    self.module_pins = true;
+                } else if bytes != 0 {
+                    self.module_arenas = true;
+                }
+            }
+        }
+    }
+
+    // The arena bytes each slot of the sequence type `seq` carries in the
+    // append buffer function `name`, when that is the function being lowered.
+    fn arena_bytes(inout self, seq: u32, name: Str) -> u64 eff [Fail[WErr]] {
+        if !self.module_arenas
+            || self.module_pins
+            || !self.ctx.names.spells(self.cur_fn.inst.base, in name.as_bytes())
+        {
+            return 0;
+        }
+        let items = self.ctx.default_ty(seq);
+        self.copy_bytes(self.ctx.types.arg(items, 0), 0)
+    }
+
+    // The bytes each slot of a new sequence of type `seq` takes: its element's
+    // `stride`, and its part of the arena when the sequence is an append
+    // buffer's. Traps when `capacity` slots do not fit the address space.
+    pub fn slot_bytes(inout self, seq: u32, capacity: u32, stride: u64) -> u64 eff [Fail[WErr]] {
+        let arena = self.arena_bytes(seq, "AppendBuffer::with_capacity");
+        if arena == 0 {
+            return stride;
+        }
+        let per_slot = add(stride, arena);
+        self.cur_fn.code.get(capacity);
+        self.cur_fn.code.u64_const(self.cur_fn.code.view_addr_mask());
+        self.cur_fn.code.u64_const(per_slot);
+        self.cur_fn.code.op(OP_I64_DIV_U);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.op(OP_UNREACHABLE);
+        self.cur_fn.code.op(OP_END);
+        per_slot
+    }
+
+    // The word an append stores for `value` in slot `length` of `buffer`: the
+    // value, or its deep copy in that slot's part of the arena. The copy
+    // allocates there by pointing the heap at it for the call.
+    pub fn appended_value(
+        inout self,
+        seq: u32,
+        buffer: u32,
+        length: u32,
+        value: u32,
+        stride: u64,
+    ) -> u32 eff [Fail[WErr]] {
+        let arena = self.arena_bytes(seq, "AppendBuffer::try_push");
+        if arena == 0 {
+            return value;
+        }
+        let items = self.ctx.default_ty(seq);
+        let copy = self.copy_fn(self.ctx.types.arg(items, 0));
+        let top = self.local();
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.set(top);
+        // `buffer + header + capacity * stride + length * arena`.
+        self.cur_fn.code.get(buffer);
+        self.cur_fn.code.u64_const(BUFFER_HEADER_BYTES);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.get(buffer);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.load(0);
+        self.cur_fn.code.i64_const(BUFFER_CAPACITY_SHIFT);
+        self.cur_fn.code.op(OP_I64_SHR_U);
+        self.cur_fn.code.u64_const(stride);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.get(length);
+        self.cur_fn.code.u64_const(arena);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.global_set(self.heap);
+        let copied = self.local();
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.u64_const(COPY_EVERY_BLOCK);
+        self.cur_fn.code.u64_const(0);
+        self.cur_fn.code.call(copy);
+        self.cur_fn.code.set(copied);
+        self.cur_fn.code.get(top);
+        self.cur_fn.code.global_set(self.heap);
+        copied
+    }
+
+    fn shared_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool eff [Fail[WErr]] {
+        let code = self.shared_code(callee);
+        if code == 0 {
+            return false;
+        }
+        if code == SHARED_NEW {
+            let value = self.seq_val(operands, 0);
+            let block = self.alloc_block(SHARED_BLOCK_BYTES);
+            let tag = self.const_local(0);
+            self.store(block, 0, tag);
+            self.store(block, SHARED_VALUE_OFFSET, value);
+            self.set_value(dest_val, block);
+        } else if code == SHARED_CLONE || code == SHARED_INTO_RAW || code == SHARED_FROM_RAW {
+            let handle = self.seq_val(operands, 0);
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.get(handle);
+            self.cur_fn.code.set(dest);
+        } else if code == SHARED_PTR_EQ {
+            let left = self.seq_val(operands, 0);
+            let right = self.seq_val(operands, 1);
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.get(left);
+            self.cur_fn.code.get(right);
+            self.cur_fn.code.op(OP_I64_EQ);
+            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            self.cur_fn.code.set(dest);
+        } else if code == APPEND_ITEMS {
+            // The sequence in the cell, which keeps owning it.
+            let handle = self.seq_val(operands, 0);
+            let dest = self.dest(dest_val);
+            self.load(handle, SHARED_VALUE_OFFSET);
+            self.cur_fn.code.set(dest);
+        } else if code == APPEND_FORGET {
+            let zero = self.const_local(0);
+            self.set_value(dest_val, zero);
+        } else {
+            Fail::raise(werr_syms(
+                K_UNSUPPORTED,
+                U_OPERATION,
+                E_SHARED_HANDLE_COUNT,
+                self.cur_fn.inst.base,
+                callee,
+            ));
+        }
+        true
+    }
+}

@@ -831,6 +831,10 @@ pub struct Ck {
     ex_bounds: ChunkSeq[ExprBounds],
     // The bounds of each run of `EXPR_RUN_SIZE` expressions.
     ex_runs: ChunkSeq[ExprBounds],
+    // The last expression of each function's body, in the input's order.
+    body_ends: ChunkSeq[u32],
+    // Built once typing is done (`index_uses`).
+    pages: ExprPages,
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
     stmts: ChunkSeq[Stmt],
@@ -865,6 +869,9 @@ pub struct Ck {
     zero_alloc_fns: ChunkSeq[bool],
     capped_fns: ChunkSeq[bool],
     alloc_edges: ChunkSeq[u64],
+    // Whether the capability ceiling refused an allocation in any round.
+    // Nothing else tells a run with a ceiling from one without.
+    pub ceiling_refused: bool,
     checked_functions: ChunkSeq[CheckedFunction],
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
     // scans without a record copy per entry (a package checks thousands).
@@ -1138,8 +1145,11 @@ pub struct Ck {
     // Whether any function's result differs from the one the input holds. Then
     // its callers are to be checked with it.
     pub results_changed: bool,
-    // The place in the input of the function under check.
+    // The place in the input of the function under check, and the range of
+    // its expressions.
     place: u32,
+    pub body_first: u32,
+    pub body_end: u64,
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
     // The element view `match` scrutinees (`world.element_views`): per call
@@ -1213,6 +1223,13 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         callee_calls: copy_ids(in ck.callee_calls),
         ex_bounds: expr_bounds_rows_clone(in ck.ex_bounds.as_slice()),
         ex_runs: expr_bounds_rows_clone(in ck.ex_runs.as_slice()),
+        body_ends: copy_seq[u32](in ck.body_ends),
+        pages: ExprPages {
+            heads: copy_seq[u32](in ck.pages.heads),
+            lasts: copy_seq[u32](in ck.pages.lasts),
+            ids: copy_seq[u32](in ck.pages.ids),
+            links: copy_seq[u32](in ck.pages.links),
+        },
         kids: copy_seq[u32](in ck.kids),
         field_names: copy_seq[u32](in ck.field_names),
         stmts: stmt_rows_clone(in ck.stmts.as_slice()),
@@ -1237,6 +1254,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         zero_alloc_fns: copy_seq[bool](in ck.zero_alloc_fns),
         capped_fns: copy_seq[bool](in ck.capped_fns),
         alloc_edges: copy_seq[u64](in ck.alloc_edges),
+        ceiling_refused: ck.ceiling_refused,
         checked_functions: checked_function_rows_clone(in ck.checked_functions.as_slice()),
         checked_spans: copy_seq[u64](in ck.checked_spans),
         checked_index: span_index_clone(in ck.checked_index),
@@ -1348,6 +1366,8 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         only: copy_seq[u32](in ck.only),
         results_changed: ck.results_changed,
         place: ck.place,
+        body_first: ck.body_first,
+        body_end: ck.body_end,
         facts: facts_clone_in_heap(in ck.facts),
         views: copy_seq[u64](in ck.views),
         lent_gets: copy_seq[u64](in ck.lent_gets),
@@ -1690,6 +1710,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         callee_calls: empty_ids(0),
         ex_bounds: ChunkSeq::new[ExprBounds](),
         ex_runs: ChunkSeq::new[ExprBounds](),
+        body_ends: ChunkSeq::new[u32](),
+        pages: expr_pages_new(),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
         stmts: ChunkSeq::new[Stmt](),
@@ -1714,6 +1736,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         zero_alloc_fns: ChunkSeq::new[bool](),
         capped_fns: ChunkSeq::new[bool](),
         alloc_edges: ChunkSeq::new[u64](),
+        ceiling_refused: false,
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
         checked_index: empty_span_index(),
@@ -1825,6 +1848,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         only: ChunkSeq::new[u32](),
         results_changed: false,
         place: 0,
+        body_first: 0,
+        body_end: 0,
         facts: facts_new(),
         views: ChunkSeq::new[u64](),
         lent_gets: ChunkSeq::new[u64](),
@@ -1894,19 +1919,122 @@ fn widen_bounds(inout rows: ChunkSeq[ExprBounds], at: u64, in ex: Ex) {
 // ----- decoding --------------------------------------------------------------
 
 impl Ck {
-    // The next expression contained in lo..hi, or exs.len().
+    // Where a walk of the expressions contained in `lo..hi` begins and ends.
+    pub fn inside(in self, lo: u64, hi: u64) -> Inside {
+        if self.pages.heads.is_empty() {
+            return Inside { at: 0, limit: self.exs.len(), lo, hi };
+        }
+        let mut at = self.exs.len();
+        let mut limit: u64 = 0;
+        let first = source_page(lo);
+        let last = source_page(hi);
+        let pages = self.pages.heads.len();
+        let past = if last < pages { inc(last) } else { pages };
+        for page in first..past {
+            let head = u32_at(in self.pages.heads, page);
+            if head == NONE32 {
+                continue;
+            }
+            let id = w(u32_at(in self.pages.ids, w(head)));
+            if id < at {
+                at = id;
+            }
+            let end = inc(w(u32_at(in self.pages.lasts, page)));
+            if end > limit {
+                limit = end;
+            }
+        }
+        Inside { at, limit, lo, hi }
+    }
+
+    // The next expression of the walk, in expression order.
+    pub fn step_inside(in self, inout walk: Inside) -> Option[u64] {
+        let at = self.next_span(walk.at, walk.limit, walk.lo, walk.hi, false);
+        if at >= walk.limit {
+            return Option::None;
+        }
+        walk.at = inc(at);
+        Option::Some(at)
+    }
+
+    // The next expression from `from` on that is contained in lo..hi, or
+    // exs.len().
     pub fn next_inside(in self, from: u64, lo: u64, hi: u64) -> u64 {
-        self.next_span(from, lo, hi, false)
+        let mut walk = self.inside(lo, hi);
+        if walk.at < from {
+            walk.at = from;
+        }
+        self.step_inside(inout walk).unwrap_or(self.exs.len())
     }
 
+    // The expressions that can hold the expression `e` as an operand run from
+    // the one after it to before this one: `read_expr` appends an expression
+    // after its operands, and a body after all it holds.
+    pub fn holders_end(in self, e: u32) -> u64 {
+        let mut low: u64 = 0;
+        let mut high = self.body_ends.len();
+        while low < high {
+            let middle = low +% ((high -% low) / 2);
+            if u32_at(in self.body_ends, middle) < e {
+                low = inc(middle);
+            } else {
+                high = middle;
+            }
+        }
+        if low < self.body_ends.len() {
+            inc(w(u32_at(in self.body_ends, low)))
+        } else {
+            self.exs.len()
+        }
+    }
+
+    // Where the walk of the expressions around a span that starts at `lo`
+    // begins.
+    pub fn first_around(in self, lo: u64) -> u32 {
+        let page = source_page(lo);
+        if page < self.pages.heads.len() {
+            u32_at(in self.pages.heads, page)
+        } else {
+            NONE32
+        }
+    }
+
+    // The next expression that encloses `lo..hi`, in expression order, or
+    // NONE32.
+    pub fn next_around(in self, inout link: u32, lo: u64, hi: u64) -> u32 {
+        while link != NONE32 {
+            let id = u32_at(in self.pages.ids, w(link));
+            link = u32_at(in self.pages.links, w(link));
+            if self.ex_start(id) <= lo && self.ex_end(id) >= hi {
+                return id;
+            }
+        }
+        NONE32
+    }
+
+    // The next expression from `from` on that encloses lo..hi, or exs.len().
     pub fn next_enclosing(in self, from: u64, lo: u64, hi: u64) -> u64 {
-        self.next_span(from, lo, hi, true)
+        if self.pages.heads.is_empty() {
+            return self.next_span(from, self.exs.len(), lo, hi, true);
+        }
+        let mut link = self.first_around(lo);
+        loop {
+            let id = self.next_around(inout link, lo, hi);
+            if id == NONE32 {
+                return self.exs.len();
+            }
+            if w(id) >= from {
+                return w(id);
+            }
+        }
     }
 
-    fn next_span(in self, from: u64, lo: u64, hi: u64, enclosing: bool) -> u64 {
+    // The first expression of `from..limit` that is contained in lo..hi, or
+    // that encloses it, or `limit`.
+    fn next_span(in self, from: u64, limit: u64, lo: u64, hi: u64, enclosing: bool) -> u64 {
         let mut at = from;
         loop {
-            if at >= self.exs.len() {
+            if at >= limit {
                 break;
             }
             if at % EXPR_RUN_SIZE == 0 {
@@ -1933,7 +2061,7 @@ impl Ck {
             }
             at = inc(at);
         }
-        self.exs.len()
+        limit
     }
 
     // Scans over all expressions filter by kind first. Borrow a single
@@ -2122,6 +2250,67 @@ fn index_uses(inout ck: Ck) {
         }
         push_id(inout ck.name_previous, previous);
     }
+    ck.pages = index_pages(in ck.exs.as_slice());
+}
+
+// A walk of the expressions contained in `lo..hi`: the rest of them are in
+// `at..limit`.
+pub copy struct Inside {
+    at: u64,
+    limit: u64,
+    lo: u64,
+    hi: u64,
+}
+
+// The expressions that reach each source page, first to last: `heads` holds
+// the first link of a page and `lasts` its last expression, and a link has an
+// expression and the next link.
+pub struct ExprPages {
+    heads: ChunkSeq[u32],
+    lasts: ChunkSeq[u32],
+    ids: ChunkSeq[u32],
+    links: ChunkSeq[u32],
+}
+
+fn expr_pages_new() -> ExprPages {
+    ExprPages {
+        heads: ChunkSeq::new[u32](),
+        lasts: ChunkSeq::new[u32](),
+        ids: ChunkSeq::new[u32](),
+        links: ChunkSeq::new[u32](),
+    }
+}
+
+fn index_pages(in exs: Slice[Ex]) -> ExprPages {
+    let mut pages = expr_pages_new();
+    let mut id = exs.len();
+    while id > 0 {
+        id = id -% 1;
+        let (start, end) = match exs.try_get(id) {
+            Option::Some(ex) => (ex.start, ex.end),
+            Option::None => continue,
+        };
+        if end < start {
+            continue;
+        }
+        // The page of its end too: an empty span there is inside it.
+        let limit = inc(source_page(end));
+        for _ in pages.heads.len()..limit {
+            pages.heads.push(NONE32);
+            pages.lasts.push(NONE32);
+        }
+        for page in source_page(start)..limit {
+            let link = n32(pages.links.len());
+            let after = u32_at(in pages.heads, page);
+            if after == NONE32 {
+                let _ = pages.lasts.try_set(page, n32(id));
+            }
+            pages.links.push(after);
+            pages.ids.push(n32(id));
+            let _ = pages.heads.try_set(page, link);
+        }
+    }
+    pages
 }
 
 fn push_ex(
@@ -3105,6 +3294,24 @@ pub fn covering_signature(in ck: Ck, at: u64) -> u32 {
         }
     }
     sig
+}
+
+// The span of the last checked function that holds `lo..hi`.
+pub fn checked_function_around(in ck: Ck, lo: u64, hi: u64) -> Option[(u64, u64)] {
+    let mut found: Option[(u64, u64)] = Option::None;
+    let mut last: u64 = 0;
+    let mut link = first_span(in ck.checked_index, lo);
+    while link != NONE64 {
+        let base = u64_at(in ck.checked_index.offsets, link);
+        link = u64_at(in ck.checked_index.links, link);
+        let start = u64_at(in ck.checked_spans, base);
+        let end = u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_END));
+        if start <= lo && hi <= end && base >= last {
+            last = base;
+            found = Option::Some((start, end));
+        }
+    }
+    found
 }
 
 // Every checked function whose span holds `at`, once each. An inline
@@ -6780,6 +6987,7 @@ pub fn heap_growth(inout ck: Ck, start: u64, end: u64) {
         return;
     }
     if ck.capped {
+        ck.ceiling_refused = true;
         error(inout ck, CEILING_ALLOCATION, start, end);
     }
 }
@@ -6872,6 +7080,7 @@ fn propagate_realtime_allocations(inout ck: Ck) {
                 } else if is_rt {
                     REALTIME_ALLOCATION
                 } else {
+                    ck.ceiling_refused = true;
                     CEILING_ALLOCATION
                 };
                 error(inout ck, code, start, end);
@@ -12231,6 +12440,8 @@ fn run_body_once(
     ck.r#out.truncate(body_mark);
     // read_expr appends each parent after its children, so body is the
     // last expression owned by this function, even for probe retries.
+    ck.body_first = first;
+    ck.body_end = inc(w(body));
     clear_expression_facts(inout ck, first, inc(w(body)));
     let sig = ck.fsig(sig_index);
     for i in 0..w(sig.param_count) {
@@ -12542,6 +12753,7 @@ pub fn check_exprs_with_budgets(
         firsts.push(n32(ck.exs.len()));
         let body = read_expr(inout reader, in bytes, inout ck);
         bodies.push(body);
+        ck.body_ends.push(body);
         note_body(inout ck.facts, u32_at(in names, i), body);
     }
     // `check::check`'s inference loop: every function is checked with the

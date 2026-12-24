@@ -12,6 +12,7 @@ body (including loops), threads the effect tokens, and writes the program as
 |---|---|
 | `src/ast.ves` | `Ast`: the function table, effect operation signatures, and every body as post-order rows of expressions and patterns (`read_ast`) |
 | `src/ops.ves` | Pure resolvers for sequence, tiled sequence, vector, string and `Box` payload operations |
+| `src/captured_handlers.ves` | The native build's refusal of a closure that would run a captured operation under its callee's own handler |
 | `src/effect_args.ves` | Type arguments of effect operation calls written without them, taken from the checker's inference |
 | `src/lower.ves` | `L`, the lowering state (working blocks and instructions over one scratch operand pool, the name scopes as an undo trail), `expr`, `flush`, `lower_all` and token threading |
 | `src/recursive_state.ves`, `src/recursive_summary.ves` | Summaries of recursive state updates over bit-level word maps |

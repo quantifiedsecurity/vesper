@@ -6,6 +6,10 @@ _UNUSED = "effect E { fn e() -> i64; }\nfn pure() -> i64 eff [E] { 1 }\n"
 _SIMPLE = "fn main() -> i64 { 1 }\n"
 _BROKEN = "fn broken( {\n"
 _POLICY = "[lints.vesper]\nunused_effect_capability = \"%s\"\n"
+# The `Host` module of the callback test, and the manifest lines that mount a
+# copy of it.
+_HOST_MODULE = "tests/ffi/callbacks/sys/host.vsys"
+_HOST_TABLE = '[vsys.host]\npath = "host.vsys"\nworkspace_archive = true\n'
 _WIRE_FUNCTION_LIMIT = 256
 _WIRE_STRUCT_FIELDS = 128
 # The mapping fixture reads through this module.
@@ -95,12 +99,13 @@ def _foreign_continuation(ctx, cli, work, package):
     fs = ctx.std.fs
     folder = work + "/clock"
     fs.create_dir_all(folder + "/src")
-    fs.copy(ctx.std.env.aspect_root_dir() + "/tests/ffi/callbacks/sys/host.vsys", folder + "/host.vsys")
-    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[Host]", "Fail"]\nvsys = ["host.vsys"]\n')
+    fs.copy(ctx.std.env.aspect_root_dir() + "/" + _HOST_MODULE, folder + "/host.vsys")
+    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[Host]", "Fail"]\n' + _HOST_TABLE)
     path = folder + "/src/lib.ves"
     source = """
+use self::sys::host::bumped;
 linear effect Clock { fn now() -> u64; }
-fn read() -> u64 eff [Ffi[Host]] { Host::bumped() }
+fn read() -> u64 eff [Ffi[Host]] { bumped() }
 pub fn sample() -> u64 eff [Ffi[Host]] {
     handle Clock in {
         Clock::now()
@@ -121,7 +126,7 @@ pub trait ClockSource {
     fn read(in self) -> u64 eff [Ffi[Host]];
 }
 pub fn read_key[K: ClockSource](in source: K, inout extra: u64) -> u64 eff [Ffi[Host]] {
-    let _counter = Host::bumped();
+    let _counter = bumped();
     let _n = extra;
     source.read()
 }
@@ -133,7 +138,7 @@ pub fn read_key[K: ClockSource](in source: K, inout extra: u64) -> u64 eff [Ffi[
     if file["status"] != "checked" or file["skipped"] or spans != [(source + bounded).index("inout extra")]:
         fail("generic foreign call lost typed coverage: %s" % file)
     # A helper with a second, abortive effect must still be rejected.
-    fs.write(path, source.replace("[Ffi[Host]]", "[Ffi[Host], Fail[ArithOverflow]]").replace("Host::bumped()", "Host::bumped() + 1"))
+    fs.write(path, source.replace("[Ffi[Host]]", "[Ffi[Host], Fail[ArithOverflow]]").replace("{ bumped() }", "{ bumped() + 1 }"))
     error = _run(ctx, cli, work, ["clock", "--json"], 1)
     if error.get("status") != "invalid" or not any([reason in error.get("error", "") for reason in ["E0301", "type check declined or reported errors"]]):
         fail("unchecked continuation in a foreign helper: %s" % error)
@@ -240,21 +245,22 @@ def _retained_callbacks(ctx, cli, work, package):
     fs = ctx.std.fs
     folder = work + "/callbacks"
     fs.create_dir_all(folder + "/src")
-    fs.copy(ctx.std.env.aspect_root_dir() + "/tests/ffi/callbacks/sys/host.vsys", folder + "/host.vsys")
-    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[Host]"]\nvsys = ["host.vsys"]\n')
+    fs.copy(ctx.std.env.aspect_root_dir() + "/" + _HOST_MODULE, folder + "/host.vsys")
+    fs.write(folder + "/Loom.toml", package + 'capability_ceiling = ["Ffi[Host]"]\n' + _HOST_TABLE)
     path = folder + "/src/lib.ves"
-    entry = "pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(handler) }\n"
-    fs.write(path, "fn handler(sig: i32) { }\n" + entry)
+    imports = "use self::sys::host::on_signal;\n"
+    entry = "pub fn main() -> i32 eff [Ffi[Host]] { on_signal(handler) }\n"
+    fs.write(path, imports + "fn handler(sig: i32) { }\n" + entry)
     report = _run(ctx, cli, work, ["callbacks", "--json"], 0)
     if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
         fail("retained scalar callback lost typed coverage")
-    fs.write(path, "fn handler(sig: i32) { let value = Option::Some(sig); match value { Option::Some(n) => (), Option::None => (), } }\n" + entry)
+    fs.write(path, imports + "fn handler(sig: i32) { let value = Option::Some(sig); match value { Option::Some(n) => (), Option::None => (), } }\n" + entry)
     report = _run(ctx, cli, work, ["callbacks", "--json"], 0)
     if report["status"] != "passed" or report["files"][0]["report"]["skipped"]:
         fail("storage-free callback lost typed coverage")
     # Even a call one edge away may access thread-affine state.
     helper = "fn helper(sig: i32) { let t: TiledSeq[u64] = TiledSeq::new(); }\n"
-    fs.write(path, helper + "fn handler(sig: i32) { helper(sig); }\n" + entry)
+    fs.write(path, imports + helper + "fn handler(sig: i32) { helper(sig); }\n" + entry)
     if _run(ctx, cli, work, ["callbacks", "--json"], 1)["status"] != "invalid":
         fail("accepted a retained callback with a thread-affine callee")
 
@@ -323,9 +329,10 @@ pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
     }
 }
 """),
-        ("workers", "Host", "tests/ffi/callbacks/sys/host.vsys", """
+        ("workers", "Host", _HOST_MODULE, """
+use self::sys::host::bumped;
 fn worker(in data: u64, index: u64) eff [Ffi[Host]] {
-    let _x = Host::bumped();
+    let _x = bumped();
 }
 fn schedule(in data: u64) eff [Ffi[Host]] {
     parallel_for(in data, data, worker);
@@ -346,6 +353,9 @@ fn inspect(in mapping: CloneMemory) -> u8 eff [Ffi[SnapshotMem], Fail[RuntimeErr
         manifest = package
         if descriptor == _SNAPSHOT_MODULE:
             manifest += _mount_snapshot_module(fs, ctx.std.env.aspect_root_dir(), folder)
+        elif descriptor == _HOST_MODULE:
+            fs.copy(ctx.std.env.aspect_root_dir() + "/" + descriptor, folder + "/host.vsys")
+            manifest += 'capability_ceiling = ["Ffi[%s]"]\n' % library + _HOST_TABLE
         elif descriptor:
             fs.copy(ctx.std.env.aspect_root_dir() + "/" + descriptor, folder + "/lib.vsys")
             manifest += 'capability_ceiling = ["Ffi[%s]"]\nvsys = ["lib.vsys"]\n' % library

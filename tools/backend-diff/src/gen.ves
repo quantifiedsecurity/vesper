@@ -37,6 +37,12 @@ const PACKED_HALF: u64 = 1;
 const PACKED_QUAD: u64 = 2;
 const PACKED_TYPES: u64 = 3;
 
+// A sequence of boxes, a struct that stores an effectful closure, and a struct
+// that stores a sequence of boxed closures.
+const T_BOXES: u64 = 20;
+const T_PORT: u64 = 21;
+const T_BUS: u64 = 22;
+
 // Vector lane types: u32x4, u8x16, u64x2, i64x2.
 const LANE_U32: u64 = 0;
 const LANE_U8: u64 = 1;
@@ -63,9 +69,14 @@ const ARRAY_LENGTH: u64 = 4;
 // through `inout` box patterns and lazy variants that own memory.
 const NEWEST_PERCENT: u64 = 30;
 const SCALAR_FORMS: u64 = 5;
-const STATEMENT_FORMS: u64 = 36;
+const STATEMENT_FORMS: u64 = 46;
 // Lengths a packed sequence is resized to, enough to span several chunks.
 const RESIZE_LIMIT: u64 = 200;
+// How much a handler around a stored closure's call adds to what it performs.
+const HANDLER_BIAS: u64 = 100;
+const BUS_PERCENT: u64 = 50;
+// The most elements a new sequence of boxes or of stored closures holds.
+const LIST_LIMIT: u64 = 4;
 // Separates the items of `one_of`.
 const SEPARATOR: u8 = 44;
 const MIX_MULTIPLIER: u64 = 31;
@@ -111,6 +122,9 @@ struct Gen {
     boxed: bool,
     // Whether the program has the constructs the native build declines.
     newest: bool,
+    // Whether the program stores boxed closures in a sequence. The checker
+    // declines `?` in such a program.
+    bus: bool,
 }
 
 fn w(inout g.{text}: Gen, s: Str) {
@@ -1757,6 +1771,399 @@ fn newest_statement(inout g: Gen) {
     }
 }
 
+// A sequence of boxes: made, grown, popped, read, moved away or left to drop.
+fn boxes_statement(inout g: Gen) {
+    let form = roll(inout g, 8);
+    if form == 0 {
+        match find(inout g, T_BOXES, false, true) {
+            Option::Some(i) => {
+                if odds(inout g, 50) {
+                    mix(inout g, "boxes_drain(sink ");
+                    use_var(inout g, i);
+                    w(inout g, ");\n");
+                } else if odds(inout g, 50) {
+                    w(inout g, "if ");
+                    bool_expr(inout g, 2);
+                    w(inout g, " {\n");
+                    mix(inout g, "boxes_drain(sink ");
+                    use_var(inout g, i);
+                    w(inout g, ");\n} else {\n");
+                    mix(inout g, "1;\n}\n");
+                } else {
+                    mix(inout g, "shelf_sum(sink Shelf { list: ");
+                    use_var(inout g, i);
+                    w(inout g, ", one: Box::new(");
+                    u64_expr(inout g, 2);
+                    w(inout g, ") });\n");
+                }
+                set_moved(inout g, i);
+                return;
+            },
+            Option::None => {},
+        }
+    }
+    if form == 1 {
+        w(inout g, "{\nlet mut owners = mk_owners(");
+        u64_expr(inout g, 2);
+        w(inout g, " % ");
+        num(inout g, LIST_LIMIT);
+        w(inout g, ");\nowners.push(mk_owner(");
+        u64_expr(inout g, 2);
+        w(inout g, " % ");
+        num(inout g, LIST_LIMIT);
+        w(inout g, "));\n");
+        if odds(inout g, 50) {
+            mix(inout g, "pop_owner(inout owners);\n");
+        }
+        if odds(inout g, 50) {
+            mix(inout g, "owners_drain(sink owners);\n");
+        }
+        w(inout g, "};\n");
+        return;
+    }
+    match find(inout g, T_BOXES, true, false) {
+        Option::Some(i) => {
+            // The write borrows the sequence, so its arguments do not name it.
+            set_hidden(inout g, i, true);
+            if form <= 3 {
+                use_var(inout g, i);
+                w(inout g, ".push(Box::new(");
+                u64_expr(inout g, 2);
+                w(inout g, "));\n");
+            } else if form == 4 {
+                mix(inout g, "pop_box(inout ");
+                use_var(inout g, i);
+                w(inout g, ");\n");
+            } else if form == 5 {
+                w(inout g, "recount_last(inout ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+                u64_expr(inout g, 2);
+                w(inout g, ");\n");
+            } else if form == 6 {
+                mix(inout g, "boxes_peek(in ");
+                use_var(inout g, i);
+                w(inout g, ");\n");
+            } else {
+                mix(inout g, "");
+                use_var(inout g, i);
+                w(inout g, ".len();\n");
+            }
+            set_hidden(inout g, i, false);
+        },
+        Option::None => {
+            let id = fresh(inout g);
+            w(inout g, "let mut ");
+            name(inout g, id);
+            w(inout g, " = mk_boxes(");
+            u64_expr(inout g, 2);
+            w(inout g, " % ");
+            num(inout g, LIST_LIMIT);
+            w(inout g, ");\n");
+            declare(inout g, id, T_BOXES, true);
+        },
+    }
+}
+
+// The body of a closure stored or passed on: it captures only variables that
+// never change, and answers a `u64` over its parameter.
+fn lambda_body(inout g: Gen, parameter: u64, ty: u64, result: u64, depth: u64) {
+    let saved_scalar = g.scalar_only;
+    let saved_fixed = g.fixed_only;
+    let saved_effects = g.effects;
+    let saved_closure = g.in_closure;
+    g.scalar_only = true;
+    g.fixed_only = true;
+    g.effects = 0;
+    g.in_closure = true;
+    let mark = g.vars.len();
+    declare(inout g, parameter, ty, false);
+    typed_expr(inout g, result, depth);
+    g.vars.truncate(mark);
+    g.scalar_only = saved_scalar;
+    g.fixed_only = saved_fixed;
+    g.effects = saved_effects;
+    g.in_closure = saved_closure;
+}
+
+// A `Port`, whose closure performs `Tick` through the handler around the call.
+// Inside a handler a closure literal would capture it, so only `mk_port` is
+// written there.
+fn port_value(inout g: Gen) {
+    if g.handles > 0 || odds(inout g, 50) {
+        w(inout g, "mk_port(");
+        u64_expr(inout g, 2);
+        w(inout g, ")");
+        return;
+    }
+    let parameter = fresh(inout g);
+    w(inout g, "Port { put: |");
+    name(inout g, parameter);
+    w(inout g, ": u64| Tick::tick(");
+    lambda_body(inout g, parameter, T_U64, T_U64, 2);
+    w(inout g, "), bias: ");
+    u64_expr(inout g, 2);
+    w(inout g, " }");
+}
+
+// Calls a stored closure, under a handler of its own when the function around
+// the call performs no `Tick` or now and then anyway.
+fn port_call(inout g: Gen, port: u64, element: bool) {
+    let handled = (g.effects & E_TICK) == 0 || odds(inout g, 30);
+    mix(inout g, if handled { "(handle Tick in { " } else { "" });
+    // The checker declines a direct call of a loop element's closure.
+    let direct = !element && odds(inout g, 30);
+    w(inout g, if direct { "(" } else { "use_port(in " });
+    name(inout g, port);
+    w(inout g, if direct { ".put)(" } else { ", " });
+    u64_expr(inout g, 2);
+    w(inout g, ")");
+    if handled {
+        let got = fresh(inout g);
+        let sent = fresh(inout g);
+        let resume = fresh(inout g);
+        w(inout g, " } with { return ");
+        name(inout g, got);
+        w(inout g, " => ");
+        name(inout g, got);
+        w(inout g, ", tick(");
+        name(inout g, sent);
+        w(inout g, ", ");
+        name(inout g, resume);
+        w(inout g, ") => ");
+        if odds(inout g, 80) {
+            name(inout g, resume);
+            w(inout g, "(");
+            name(inout g, sent);
+            w(inout g, " +% ");
+            num(inout g, HANDLER_BIAS);
+            w(inout g, ")");
+        } else {
+            name(inout g, sent);
+            w(inout g, " *% 3");
+        }
+        w(inout g, " })");
+    }
+    w(inout g, ";\n");
+}
+
+fn port_statement(inout g: Gen) {
+    let form = roll(inout g, 4);
+    if form <= 1 {
+        match find(inout g, T_PORT, false, false) {
+            Option::Some(i) => {
+                let port = var_at(in g, i).id;
+                port_call(inout g, port, false);
+                return;
+            },
+            Option::None => {},
+        }
+    }
+    if form == 2 {
+        let ports = fresh(inout g);
+        let port = fresh(inout g);
+        w(inout g, "{\nlet mut ");
+        name(inout g, ports);
+        w(inout g, " = ChunkSeq::new[Port]();\n");
+        let count = 1 +% roll(inout g, LIST_LIMIT);
+        for i in 0..count {
+            name(inout g, ports);
+            w(inout g, ".push(");
+            port_value(inout g);
+            w(inout g, ");\n");
+        }
+        w(inout g, "for ");
+        name(inout g, port);
+        w(inout g, " in ");
+        name(inout g, ports);
+        w(inout g, " {\n");
+        port_call(inout g, port, true);
+        w(inout g, "}\n};\n");
+        return;
+    }
+    let id = fresh(inout g);
+    w(inout g, "let ");
+    name(inout g, id);
+    w(inout g, " = ");
+    port_value(inout g);
+    w(inout g, ";\n");
+    declare(inout g, id, T_PORT, false);
+}
+
+// A sequence of boxed closures that keep state, some of which own memory.
+fn bus_statement(inout g: Gen) {
+    match find(inout g, T_BUS, true, false) {
+        Option::Some(i) => {
+            set_hidden(inout g, i, true);
+            let form = roll(inout g, 5);
+            if form <= 1 {
+                mix(inout g, "fire_all(inout ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+                u64_expr(inout g, 2);
+                w(inout g, ");\n");
+            } else {
+                use_var(inout g, i);
+                w(inout g, ".handlers.push(");
+                if form == 2 {
+                    w(inout g, "counter(");
+                    u64_expr(inout g, 2);
+                    w(inout g, ")");
+                } else if form == 3 {
+                    w(inout g, "owning_counter(Box::new(");
+                    u64_expr(inout g, 2);
+                    w(inout g, "))");
+                } else {
+                    let parameter = fresh(inout g);
+                    w(inout g, "Box::new[dyn FnMut(u64) -> u64](|");
+                    name(inout g, parameter);
+                    w(inout g, ": u64| ");
+                    lambda_body(inout g, parameter, T_U64, T_U64, 2);
+                    w(inout g, ")");
+                }
+                w(inout g, ");\n");
+            }
+            set_hidden(inout g, i, false);
+        },
+        Option::None => {
+            let id = fresh(inout g);
+            w(inout g, "let mut ");
+            name(inout g, id);
+            w(
+                inout g,
+                " = Bus { handlers: ChunkSeq::new[Box[dyn FnMut(u64) -> u64]](), fired: 0 };\n",
+            );
+            declare(inout g, id, T_BUS, true);
+        },
+    }
+}
+
+fn scalar_name(ty: u64) -> Str {
+    if ty == T_I64 {
+        "i64"
+    } else if ty == T_U32 {
+        "u32"
+    } else if ty == T_U8 {
+        "u8"
+    } else {
+        "u64"
+    }
+}
+
+// A generic function given a callback: one lent `inout` that keeps a total,
+// one applied twice, or one whose result has another type.
+fn generic_statement(inout g: Gen) {
+    let form = roll(inout g, 3);
+    let ty = roll(inout g, 4);
+    if form == 0 {
+        let total = fresh(inout g);
+        let parameter = fresh(inout g);
+        w(inout g, "{\nlet mut ");
+        name(inout g, total);
+        w(inout g, ": u64 = 0;\neach_g[");
+        w(inout g, scalar_name(ty));
+        w(inout g, "](");
+        typed_expr(inout g, ty, 2);
+        w(inout g, ", ");
+        let count = roll(inout g, LIST_LIMIT);
+        num(inout g, count);
+        w(inout g, ", |");
+        name(inout g, parameter);
+        w(inout g, ": ");
+        w(inout g, scalar_name(ty));
+        w(inout g, "| {\n");
+        name(inout g, total);
+        w(inout g, " = ");
+        name(inout g, total);
+        w(inout g, " *% 7 +% ");
+        lambda_body(inout g, parameter, ty, T_U64, 2);
+        w(inout g, ";\n});\n");
+        mix(inout g, "");
+        name(inout g, total);
+        w(inout g, ";\n};\n");
+    } else if form == 1 {
+        let parameter = fresh(inout g);
+        mix(
+            inout g,
+            if ty == T_I64 {
+                "wrapping_u64(twice_g["
+            } else if ty == T_U64 {
+                "(twice_g["
+            } else {
+                "widen_u64(twice_g["
+            },
+        );
+        w(inout g, scalar_name(ty));
+        w(inout g, "](|");
+        name(inout g, parameter);
+        w(inout g, ": ");
+        w(inout g, scalar_name(ty));
+        w(inout g, "| ");
+        lambda_body(inout g, parameter, ty, ty, 2);
+        w(inout g, ", ");
+        typed_expr(inout g, ty, 2);
+        w(inout g, "));\n");
+    } else {
+        let parameter = fresh(inout g);
+        mix(inout g, "(if map_g[");
+        w(inout g, scalar_name(ty));
+        w(inout g, ", bool](|");
+        name(inout g, parameter);
+        w(inout g, ": ");
+        w(inout g, scalar_name(ty));
+        w(inout g, "| ");
+        lambda_body(inout g, parameter, ty, T_BOOL, 2);
+        w(inout g, ", ");
+        typed_expr(inout g, ty, 2);
+        w(inout g, ") { 3 } else { 5 });\n");
+    }
+}
+
+// `unbox` and `reuse_hole`: the next value is built in a box's cell.
+fn reuse_statement(inout g: Gen) {
+    let form = roll(inout g, if g.newest { 4 } else { 3 });
+    if form == 0 {
+        mix(inout g, "opened(recount(recount(Box::new(");
+        u64_expr(inout g, 2);
+        w(inout g, "), ");
+        u64_expr(inout g, 2);
+        w(inout g, "), ");
+        u64_expr(inout g, 2);
+        w(inout g, "));\n");
+    } else if form == 1 {
+        mix(inout g, "point_value(opened_point(turned(Box::new(mk_point(");
+        u64_expr(inout g, 2);
+        w(inout g, ", ");
+        typed_expr(inout g, T_U32, 2);
+        w(inout g, ", ");
+        typed_expr(inout g, T_I64, 2);
+        w(inout g, ")))));\n");
+    } else if form == 2 {
+        match find(inout g, T_BOXED, false, true) {
+            Option::Some(i) => {
+                let id = fresh(inout g);
+                w(inout g, "let ");
+                name(inout g, id);
+                w(inout g, " = reown(sink ");
+                use_var(inout g, i);
+                w(inout g, ", ");
+                u64_expr(inout g, 2);
+                w(inout g, ");\n");
+                set_moved(inout g, i);
+                declare(inout g, id, T_BOXED, false);
+            },
+            Option::None => new_box(inout g),
+        }
+    } else {
+        mix(inout g, "chain_sum(in bump_chain(chain(");
+        let length = roll(inout g, 6);
+        num(inout g, length);
+        w(inout g, ")), ");
+        u64_expr(inout g, 2);
+        w(inout g, ");\n");
+    }
+}
+
 // A closure that writes a surrounding variable while nothing else names it.
 fn writer_closure(inout g: Gen) {
     match find(inout g, T_U64, true, false) {
@@ -1867,7 +2274,8 @@ fn early_exit(inout g: Gen) {
         w(inout g, " { Fail::raise(");
         u64_expr(inout g, 2);
         w(inout g, "); };\n");
-    } else if g.option_body {
+    } else if g.option_body && !g.bus {
+        // The checker declines `?` in a program that boxes a closure.
         let id = fresh(inout g);
         w(inout g, "let ");
         name(inout g, id);
@@ -1945,6 +2353,16 @@ fn statement(inout g: Gen) {
         packed_statement(inout g);
     } else if form == 35 && g.newest {
         newest_statement(inout g);
+    } else if (form == 36 || form == 37) && g.boxed {
+        boxes_statement(inout g);
+    } else if form == 38 || form == 39 {
+        port_statement(inout g);
+    } else if form == 40 || form == 41 {
+        generic_statement(inout g);
+    } else if (form == 42 || form == 43) && g.boxed {
+        reuse_statement(inout g);
+    } else if (form == 44 || form == 45) && g.bus {
+        bus_statement(inout g);
     } else {
         mix(inout g, "");
         u64_expr(inout g, MAX_DEPTH);
@@ -2204,7 +2622,7 @@ fn held_preamble(inout g.{newest, text}: Gen) {
     if g.newest {
         w(
             inout g,
-            "    lazy Total(s: ChunkSeq[u64]) => Thunk::Now(seq_sum(sink s)),\n    lazy Open(b: Box[u64]) => Thunk::Now(unbox(sink b)),\n}\n\nfn unbox(sink b: Box[u64]) -> u64 {\n    let Box(v) = b;\n    v\n}\n\n",
+            "    lazy Total(s: ChunkSeq[u64]) => Thunk::Now(seq_sum(sink s)),\n    lazy Open(b: Box[u64]) => Thunk::Now(opened(sink b)),\n}\n\n",
         );
     } else {
         w(inout g, "}\n\n");
@@ -2256,7 +2674,111 @@ fn newest_preamble(inout g.{text}: Gen) {
     );
 }
 
-fn preamble(inout g.{boxed, newest, text}: Gen) {
+// Stored closures and generic functions that take callbacks.
+fn callback_preamble(inout g.{text}: Gen) {
+    w(inout g, "struct Port {\n    put: copy fn(u64) -> u64 eff [Tick],\n    bias: u64,\n}\n\n");
+    w(
+        inout g,
+        "fn mk_port(k: u64) -> Port {\n    Port { put: |x: u64| Tick::tick(x *% 5 +% k), bias: k }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn use_port(in p: Port, x: u64) -> u64 eff [Tick] {\n    (p.put)(x) +% p.bias\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn each_g[T: mod copy](x: T, n: u64, inout f: fn(T)) {\n    let mut i: u64 = 0;\n    loop {\n        if i >= n {\n            break;\n        }\n        f(x);\n        i = i +% 1;\n    }\n}\n\n",
+    );
+    w(inout g, "fn twice_g[T: mod copy](f: fn @copy(T) -> T, x: T) -> T {\n    f(f(x))\n}\n\n");
+    w(
+        inout g,
+        "fn map_g[T: mod copy, R: mod copy](f: fn @copy(T) -> R, x: T) -> R {\n    f(x)\n}\n\n",
+    );
+}
+
+// Sequences of boxes, cells reused by `reuse_hole`, and stored boxed closures.
+fn box_preamble(inout g.{bus, newest, text}: Gen) {
+    w(
+        inout g,
+        "fn mk_boxes(n: u64) -> ChunkSeq[Box[u64]] {\n    let mut s = ChunkSeq::new[Box[u64]]();\n    for i in 0..n {\n        s.push(Box::new(i *% 7 +% 3));\n    }\n    s\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn held_box(in b: Box[u64]) -> u64 {\n    match b {\n        Box(x) => x,\n    }\n}\n\n",
+    );
+    w(inout g, "fn opened(sink b: Box[u64]) -> u64 {\n    let Box(v) = b;\n    v\n}\n\n");
+    w(
+        inout g,
+        "fn boxes_peek(in s: ChunkSeq[Box[u64]]) -> u64 {\n    let mut t: u64 = 5;\n    for b in s {\n        t = t *% 13 +% held_box(in b);\n    }\n    t\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn pop_box(inout s: ChunkSeq[Box[u64]]) -> u64 {\n    match s.pop() {\n        Option::Some(b) => opened(sink b),\n        Option::None => 11,\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn recount(sink cell: Box[u64], by: u64) -> Box[u64] {\n    let (value, slot) = unbox(sink cell);\n    reuse_hole(sink slot, |sink d| fill_leaf(sink d, value +% by))\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn recount_last(inout s: ChunkSeq[Box[u64]], by: u64) {\n    match s.pop() {\n        Option::Some(b) => s.push(recount(sink b, by)),\n        Option::None => {},\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn boxes_drain(sink s: ChunkSeq[Box[u64]]) -> u64 {\n    let mut rest = s;\n    let mut t: u64 = 1;\n    loop {\n        if rest.len() == 0 {\n            break;\n        }\n        t = t *% 3 +% pop_box(inout rest);\n    }\n    t\n}\n\n",
+    );
+    w(
+        inout g,
+        "struct Shelf {\n    list: ChunkSeq[Box[u64]],\n    one: Box[u64],\n}\n\nfn shelf_sum(sink h: Shelf) -> u64 {\n    let Shelf { list, one } = h;\n    opened(sink one) *% 17 +% boxes_drain(sink list)\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn mk_owners(n: u64) -> ChunkSeq[Box[Owner]] {\n    let mut s = ChunkSeq::new[Box[Owner]]();\n    for i in 0..n {\n        s.push(mk_owner(i));\n    }\n    s\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn pop_owner(inout s: ChunkSeq[Box[Owner]]) -> u64 {\n    match s.pop() {\n        Option::Some(o) => eat_owner(sink o),\n        Option::None => 19,\n    }\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn owners_drain(sink s: ChunkSeq[Box[Owner]]) -> u64 {\n    let mut rest = s;\n    let mut t: u64 = 2;\n    loop {\n        if rest.len() == 0 {\n            break;\n        }\n        t = t *% 5 +% pop_owner(inout rest);\n    }\n    t\n}\n\n",
+    );
+    w(
+        inout g,
+        "fn turned(sink cell: Box[Point]) -> Box[Point] {\n    let (value, slot) = unbox(sink cell);\n    let Point { a, b, c } = value;\n    reuse_hole(sink slot, |sink d| {\n        let (pa, pb, pc) = fill_ctor(sink d, Point);\n        fill_leaf(sink pa, wrapping_u64(b));\n        fill_leaf(sink pb, wrapping_u32(a));\n        fill_leaf(sink pc, c);\n    })\n}\n\n",
+    );
+    w(inout g, "fn opened_point(sink b: Box[Point]) -> Point {\n    let Box(p) = b;\n    p\n}\n\n");
+    w(
+        inout g,
+        "fn reown(sink cell: Box[Owner], by: u64) -> Box[Owner] {\n    let (owner, slot) = unbox(sink cell);\n    let Owner { n, b, rows } = owner;\n    reuse_hole(sink slot, |sink d| {\n        let (pn, pb, prows) = fill_ctor(sink d, Owner);\n        fill_leaf(sink pn, n +% by);\n        fill_leaf(sink pb, sink b);\n        fill_leaf(sink prows, sink rows);\n    })\n}\n\n",
+    );
+    if g.newest {
+        w(
+            inout g,
+            "fn bump_chain(sink c: Chain) -> Chain {\n    match c {\n        Chain::End => Chain::End,\n        Chain::Link(x, rest) => {\n            let (tail, slot) = unbox(sink rest);\n            let next = reuse_hole(sink slot, |sink d| fill_leaf(sink d, bump_chain(sink tail)));\n            Chain::Link(x +% 1, next)\n        },\n    }\n}\n\n",
+        );
+    }
+    if g.bus {
+        w(
+            inout g,
+            "struct Bus {\n    handlers: ChunkSeq[Box[dyn FnMut(u64) -> u64]],\n    fired: u64,\n}\n\nfn counter(step: u64) -> Box[dyn FnMut(u64) -> u64] {\n    let mut n: u64 = 0;\n    Box::new(|v: u64| {\n        n = n +% step;\n        v +% n\n    })\n}\n\n",
+        );
+        w(
+            inout g,
+            "fn owning_counter(sink held: Box[u64]) -> Box[dyn FnMut(u64) -> u64] {\n    let mut n: u64 = 0;\n    Box::new(|v: u64| {\n        n = n +% held_box(in held);\n        v *% 3 +% n\n    })\n}\n\n",
+        );
+        w(
+            inout g,
+            "impl Bus {\n    fn fire(inout self, v: u64) -> u64 eff [Fail[RuntimeError]] {\n        let mut total: u64 = 0;\n        let mut i: u64 = 0;\n        loop {\n            if i >= self.handlers.len() {\n                break;\n            }\n            total = total *% 31 +% self.handlers[i](v);\n            i = i +% 1;\n        }\n        self.fired = self.fired +% 1;\n        total +% self.fired\n    }\n}\n\n",
+        );
+        w(
+            inout g,
+            "fn fire_all(inout bus: Bus, v: u64) -> u64 {\n    handle Fail[RuntimeError] in {\n        bus.fire(v)\n    } with {\n        return x => x,\n        raise(err, k) => 0,\n    }\n}\n\n",
+        );
+    }
+}
+
+fn preamble(inout g.{boxed, bus, newest, text}: Gen) {
     w(
         inout g,
         "copy enum Shape {\n    Dot,\n    Line(u64),\n    Rect(u32, u8),\n    At(Point),\n}\n\n",
@@ -2315,8 +2837,10 @@ fn preamble(inout g.{boxed, newest, text}: Gen) {
         "fn fold(x: u64) -> u64 {\n    x ^ (x >> 8) ^ (x >> 16) ^ (x >> 24) ^ (x >> 32) ^ (x >> 40) ^ (x >> 48) ^ (x >> 56)\n}\n\n",
     );
     held_preamble(inout g);
+    callback_preamble(inout g);
     if g.boxed {
         owned_preamble(inout g);
+        box_preamble(inout g);
     }
     if g.newest {
         newest_preamble(inout g);
@@ -2370,12 +2894,14 @@ pub fn program(seed: u64) -> ChunkSeq[u8] {
         in_closure: false,
         boxed: false,
         newest: false,
+        bus: false,
     };
     w(inout g, "// backend-diff seed ");
     num(inout g, seed);
     w(inout g, "\n");
     g.boxed = odds(inout g, BOXED_PERCENT);
     g.newest = g.boxed && odds(inout g, NEWEST_PERCENT);
+    g.bus = g.boxed && odds(inout g, BUS_PERCENT);
     preamble(inout g);
     let helpers = roll(inout g, MAX_HELPERS +% 1);
     for k in 0..helpers {
@@ -2400,6 +2926,7 @@ pub fn program(seed: u64) -> ChunkSeq[u8] {
         in_closure: _,
         boxed: _,
         newest: _,
+        bus: _,
     } = g;
     text
 }
