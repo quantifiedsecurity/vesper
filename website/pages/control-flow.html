@@ -282,14 +282,46 @@ fn main() -&gt; i64 {
     decode_frame(Option::Some(2), (HeaderCell::Present(20), HeaderCell::Present(20)))
 }
 </code></pre>
-<p>When a <code>let ... else</code> pattern destructures an owned aggregate with multiple fields (such as <a href="#let-else"><code>let Envelope::Sealed { left, right } = env else { return 0; };</code></a>), every bound field moves out cleanly into the continuing scope, while destructuring a borrowed scrutinee is prevented from moving owned fields out of the borrow.</p>
+<p>Because a <code>let ... else</code> statement gives its pattern bindings their own site distinct from the outer <code>let</code>, destructuring owned heap payloads—such as an <code>Option</code> holding multiple <code>ChunkSeq</code> or <code>Box</code> fields—moves every bound payload cleanly into the continuing scope without site-aliasing conflicts (<a href="#let-else-owned-example"><code>E0303</code></a>), while destructuring a borrowed scrutinee projects shared or mutable borrows without moving ownership out:</p>
+<pre data-file="let_else_owned_move.ves" id="let-else-owned-example" data-output="42"><code>struct PacketBatch {
+    lanes: ChunkSeq[u64],
+    bias: Box[u64],
+}
+
+fn make_batch(ready: bool) -&gt; Option[PacketBatch] {
+    if !ready {
+        return Option::None;
+    }
+    let mut seq = ChunkSeq::new[u64]();
+    seq.push(15);
+    seq.push(19);
+    Option::Some(PacketBatch { lanes: seq, bias: Box::new(8) })
+}
+
+fn main() -&gt; u64 {
+    let Option::Some(batch) = make_batch(true) else {
+        return 0;
+    };
+    let head = (batch.lanes.try_get(0) ?? 0) +% (batch.lanes.try_get(1) ?? 0);
+    let Box(offset) = batch.bias;
+    head +% offset
+}
+</code></pre>
 
 <h2 id="option-try">Effect-free ? propagation on Option</h2>
 <p>When a lookup chain returns <code>Option[T]</code> rather than <code>Result[T, E]</code>, postfix <code>?</code> unwraps each <code>Option::Some(v)</code> and returns <code>Option::None</code> immediately on the first missing step—keeping the signature completely free of <code>Fail</code> effects while still enforcing Vesper’s borrow-safety rules (rejecting <code>?</code> across an active <code>inout</code> loan):</p>
-<pre data-file="option_question_chain.ves" id="option-try-example"><code>fn sum_header_and_tail(in frame: Slice[u64]) -&gt; Option[u64] {
+<pre data-file="option_question_chain.ves" id="option-try-example" data-output="42"><code>fn sum_header_and_tail(in frame: Slice[u64]) -&gt; Option[u64] {
     let tail_index = frame.try_get(0)?;
     let head = frame.try_get(1)?;
     let tail = frame.try_get(tail_index)?;
     Option::Some(head +% tail)
+}
+
+fn main() -&gt; u64 {
+    let mut buf = ChunkSeq::new[u64]();
+    for v in [3, 12, 99, 30] {
+        buf.push(v);
+    }
+    sum_header_and_tail(in buf.as_slice()).unwrap_or(0)
 }
 </code></pre>

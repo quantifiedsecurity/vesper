@@ -630,12 +630,12 @@ export class Tracer {
       }
 
       case 'match': {
-        const place = expr.isInout ? this.resolvePlace(expr.scrut, frame) : null;
         const isScrutBorrow = expr.isInout || (
           expr.scrut.kind === 'path' && expr.scrut.segs.length === 1 &&
           ['in', 'inout'].includes(this.findBinding(frame, expr.scrut.segs[0])?.binding.passMode)
         );
-        const scrut = place ? place.get() : this.evalArgValue(expr.scrut, frame, isScrutBorrow ? 'in' : 'sink');
+        const place = isScrutBorrow ? this.resolvePlace(expr.scrut, frame) : null;
+        const scrut = place ? place.get() : this.evalArgValue(expr.scrut, frame, 'sink');
         for (const arm of expr.arms) {
           const matched = new Map();
           if (this.matchPattern(arm.pat, scrut, matched, { isBorrow: isScrutBorrow, place })) {

@@ -161,9 +161,17 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
     return mkInt(wrapInt(a.val, 'u8'), 'u8');
   }
-  if (path === 'saturating_i64') {
+  if (path.startsWith('saturating_') && intBounds(path.slice('saturating_'.length))) {
+    const ty = path.slice('saturating_'.length);
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
-    return mkInt(clampInt(a.val, 'i64'), 'i64');
+    if (a.tag === 'float') {
+      if (Number.isNaN(a.val)) return mkInt(0n, ty);
+      const { min, max } = intBounds(ty);
+      if (a.val >= Number(max)) return mkInt(max, ty);
+      if (a.val <= Number(min)) return mkInt(min, ty);
+      return mkInt(clampInt(BigInt(Math.trunc(a.val)), ty), ty);
+    }
+    return mkInt(clampInt(BigInt(a.val), ty), ty);
   }
   if (path === 'checked_add_u64') {
     const a = BigInt(tracer.evalArgValue(argExprs[0], frame, 'val').val);
@@ -178,13 +186,17 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
     const prod = a * b;
     return { tag: 'tuple', items: [mkInt(BigInt.asUintN(64, prod), 'u64'), mkInt(BigInt.asUintN(64, prod >> 64n), 'u64')] };
   }
+  if (path === 'widen_u64') {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    return mkInt(BigInt.asUintN(64, BigInt(a.val)), 'u64');
+  }
   if (path === 'widen_u128') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
     return mkInt(BigInt.asUintN(64, BigInt(a.val)), 'u128');
   }
-  if (path === 'widen_f64') {
+  if (path === 'widen_f32' || path === 'widen_f64' || path === 'nearest_f32' || path === 'nearest_f64') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
-    return mkFloat(Number(a.val), 'f64');
+    return mkFloat(Number(a.val), path.endsWith('f32') ? 'f32' : 'f64');
   }
   if (path === 'rotate_left' || path === 'rotate_right') {
     const v = tracer.evalArgValue(argExprs[0], frame, 'val');
@@ -199,15 +211,46 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
     const v = tracer.evalArgValue(argExprs[0], frame, 'val');
     return mkInt(f64ToBits(v.val), 'u64');
   }
+  if (path === 'to_bits_f32') {
+    const v = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const buf = new ArrayBuffer(4);
+    new DataView(buf).setFloat32(0, Number(v.val), true);
+    return mkInt(BigInt(new DataView(buf).getUint32(0, true)), 'u32');
+  }
+  if (path === 'f32::from_bits') {
+    const bits = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const buf = new ArrayBuffer(4);
+    new DataView(buf).setUint32(0, Number(BigInt(bits.val) & 0xffff_ffffn), true);
+    return mkFloat(new DataView(buf).getFloat32(0, true), 'f32');
+  }
   if (path === 'fma') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
     const b = tracer.evalArgValue(argExprs[1], frame, 'val');
     const c = tracer.evalArgValue(argExprs[2], frame, 'val');
     return mkFloat(Number(a.val) * Number(b.val) + Number(c.val), a.ty || 'f64');
   }
-  if (path === 'sqrt') {
+  if (path === 'min' || path === 'max') {
     const a = tracer.evalArgValue(argExprs[0], frame, 'val');
-    return mkFloat(Math.sqrt(Number(a.val)), a.ty || 'f64');
+    const b = tracer.evalArgValue(argExprs[1], frame, 'val');
+    const ty = a.ty || b.ty || 'f64';
+    if (Number.isNaN(a.val) || Number.isNaN(b.val)) return mkFloat(NaN, ty);
+    if (a.val === 0 && b.val === 0) {
+      const neg = Object.is(a.val, -0) || Object.is(b.val, -0);
+      const bothNeg = Object.is(a.val, -0) && Object.is(b.val, -0);
+      return mkFloat(path === 'min' ? (neg ? -0 : 0) : (bothNeg ? -0 : 0), ty);
+    }
+    return mkFloat(path === 'min' ? Math.min(a.val, b.val) : Math.max(a.val, b.val), ty);
+  }
+  if (['sqrt', 'abs', 'floor', 'ceil', 'trunc', 'round'].includes(path)) {
+    const a = tracer.evalArgValue(argExprs[0], frame, 'val');
+    const x = Number(a.val);
+    const ty = a.ty || 'f64';
+    if (path === 'sqrt') return mkFloat(Object.is(x, -0) ? -0 : Math.sqrt(x), ty);
+    if (path === 'abs') return mkFloat(Math.abs(x), ty);
+    if (path === 'floor') return mkFloat(Math.floor(x), ty);
+    if (path === 'ceil') return mkFloat(Math.ceil(x), ty);
+    if (path === 'trunc') return mkFloat(Math.trunc(x), ty);
+    return mkFloat(x < 0 ? -Math.round(-x) : Math.round(x), ty);
   }
   if (path === 'try_open_hole' || path === 'open_hole') {
     const id = ++tracer.nextHeapId;

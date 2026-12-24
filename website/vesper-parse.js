@@ -472,14 +472,16 @@ class Parser {
     return { kind: 'const', name, ty, expr, isPub, line };
   }
 
-  parseTypeAlias(line, isPub) {
+  parseTypeAlias(line, isPub, attrs = []) {
     this.expect('type');
     const name = this.ident();
     const generics = this.skipOptionalGenerics();
     let target = '';
-    if (this.eat('=')) target = this.parseTypeString(new Set([';']));
+    if (this.eat('=')) {
+      target = this.at('{') ? formatTypeTokens(this.skipBalancedGroup()) : this.parseTypeString(new Set([';']));
+    }
     this.eat(';');
-    return { kind: 'type_alias', name, generics, target, isPub, line };
+    return { kind: 'type_alias', name, generics, target, attrs, isPub, line };
   }
 
   parseStruct(line, attrs, mode, tiled, isPub) {

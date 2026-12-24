@@ -99,7 +99,51 @@ fn main() -&gt; i64 {
   </svg>
   <figcaption>Excluding <a href="#sentinel-packed"><code>u64::MAX</code></a> via refinement gives <code>@sentinel_packed</code> a verified niche for <code>None</code>, cutting <a href="#sentinel-packed"><code>Option[MemoRow]</code></a> from 16 bytes to 8 bytes.</figcaption>
 </figure>
-<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>. Native sequences store narrow <code>@sentinel_packed</code> options at their underlying 1-, 2-, or 4-byte alias stride rather than padding every element to 8 bytes.</p>
+<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>. When stored inside a <code>ChunkSeq</code>, narrow <code>@sentinel_packed</code> aliases pack at their underlying 1-, 2-, or 4-byte alias stride (<a href="#narrow-packed-example"><code>ChunkSeq[Option[PackedByte]]</code></a> at 1 byte per slot, <code>u16</code> aliases at 2 bytes, and <code>u32</code> aliases at 4 bytes)—fitting 64 optional byte slots into one 64-byte cache line without tag overhead:</p>
+<pre data-file="narrow_packed_options.ves" id="narrow-packed-example"><code>@sentinel_packed
+type PackedByte = {
+    v: u8 | v != u8::MAX
+};
+
+fn slot_or_none(v: u8) -&gt; Option[PackedByte] {
+    if v != u8::MAX {
+        Option::Some(v)
+    } else {
+        Option::None
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut table: ChunkSeq[Option[PackedByte]] = ChunkSeq::new();
+    table.resize(4, slot_or_none(u8::MAX));
+    let _ = table.try_set(0, slot_or_none(14_u8));
+    let _ = table.try_set(2, slot_or_none(28_u8));
+    let mut sum: u64 = 0;
+    for i in 0..table.len() {
+        match table.try_get(i) {
+            Option::Some(Option::Some(b)) =&gt; {
+                sum +%= widen_u64(b);
+            },
+            _ =&gt; {},
+        }
+    }
+    sum
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Narrow @sentinel_packed Option stride inside ChunkSeq buffers across u8, u16, and u32 aliases">
+    <text x="18" y="34" class="d-mono-sm d-ink-teal">Option[PackedByte] (1 B)</text>
+    <rect x="206" y="14" width="110" height="30" rx="5" class="d-teal"/><text x="261" y="33" class="d-mono-sm d-ink-teal" text-anchor="middle">0x0E Some(14)</text>
+    <rect x="320" y="14" width="110" height="30" rx="5" class="d-accent"/><text x="375" y="33" class="d-mono-sm d-ink-accent" text-anchor="middle">0xFF None</text>
+    <rect x="434" y="14" width="110" height="30" rx="5" class="d-teal"/><text x="489" y="33" class="d-mono-sm d-ink-teal" text-anchor="middle">0x1C Some(28)</text>
+    <rect x="548" y="14" width="112" height="30" rx="5" class="d-accent"/><text x="604" y="33" class="d-mono-sm d-ink-accent" text-anchor="middle">0xFF None</text>
+    <text x="18" y="76" class="d-mono-sm d-ink-blue">u16 / u32 packed stride</text>
+    <rect x="206" y="56" width="224" height="30" rx="5" class="d-blue"/><text x="318" y="75" class="d-mono-sm d-ink-blue" text-anchor="middle">u16 alias: 2 B / slot (0xFFFF = None)</text>
+    <rect x="434" y="56" width="226" height="30" rx="5" class="d-purple"/><text x="547" y="75" class="d-mono-sm d-ink-purple" text-anchor="middle">u32 alias: 4 B / slot (u32::MAX = None)</text>
+    <text x="206" y="112" class="d-muted">64-byte cache line holds 64 Option[u8] slots, 32 Option[u16] slots, or 16 Option[u32] slots with zero tag bytes.</text>
+  </svg>
+  <figcaption><code>ChunkSeq</code> preserves the 1-, 2-, and 4-byte width of narrow <code>@sentinel_packed</code> aliases instead of widening elements to word pairs.</figcaption>
+</figure>
 
 <h2 id="repr-enums">Closed representation enums and @sentinel single-word payloads</h2>
 <p>While open scalar value enums (<code>enum WireKind: _</code>) act as named integer constants that require a wildcard arm when matched as integers, a <strong>closed representation enum</strong> (<code>enum Name: repr T</code> over an integer kind <code>T</code>) defines a distinct, exhaustively matched algebraic type with checked boundary conversions:</p>

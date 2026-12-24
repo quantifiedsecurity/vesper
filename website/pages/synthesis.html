@@ -1081,3 +1081,78 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Demand-driven <code>lazy</code> forcing, mask-bounded total division, and pointer-only <code>Box</code> swaps compose with zero unhandled failure effects.</figcaption>
 </figure>
+
+<h2 id="packed-box-calibrator">14. In-place telemetry calibrator: Option ? lookup + let ... else owned moves + Box(inout) rewrite</h2>
+<p>Our fourteenth architecture composes three zero-overhead ownership features into a single telemetry stage: <strong>effect-free <code>?</code> lookup</strong> over a gain table (<a href="#packed-calibrator-example"><code>ChunkSeq[u64]</code></a>), <strong>owned <code>let ... else</code> packet extraction</strong> with disjoint field projection, and an <strong>in-place <a href="#packed-calibrator-example"><code>Box(inout held)</code></a> variant rewrite</strong> that flips <a href="#packed-calibrator-example"><code>ProbeState::Raw</code></a> to <a href="#packed-calibrator-example"><code>ProbeState::Calibrated</code></a> without reallocating its heap cell:</p>
+<pre data-file="in_place_telemetry_lut.ves" id="packed-calibrator-example" data-output="42"><code>enum ProbeState {
+    Raw(u64),
+    Calibrated(u64),
+}
+
+struct SensorPacket {
+    gains: ChunkSeq[u64],
+    cell: Box[ProbeState],
+}
+
+fn active_gain(in lut: ChunkSeq[u64]) -&gt; Option[u64] {
+    let idx = lut.try_get(0)?;
+    lut.try_get(idx)
+}
+
+fn calibrate_in_place(inout slot: Box[ProbeState], gain: u64) {
+    match slot {
+        Box(inout held) =&gt; {
+            let scaled = match held {
+                ProbeState::Raw(sample) =&gt; (sample *% 5) / 2 +% gain,
+                ProbeState::Calibrated(done) =&gt; done,
+            };
+            held = ProbeState::Calibrated(scaled);
+        },
+    }
+}
+
+fn next_packet(ready: bool) -&gt; Option[SensorPacket] {
+    if !ready {
+        return Option::None;
+    }
+    let mut lut = ChunkSeq::new[u64]();
+    lut.push(1);
+    lut.push(12);
+    Option::Some(SensorPacket { gains: lut, cell: Box::new(ProbeState::Raw(12)) })
+}
+
+fn main() -&gt; u64 {
+    let Option::Some(pkt) = next_packet(true) else {
+        return 0;
+    };
+    let gain = active_gain(in pkt.gains) ?? 0;
+    let mut target = pkt.cell;
+    calibrate_in_place(inout target, gain);
+    let Box(final_state) = target;
+    match final_state {
+        ProbeState::Raw(_) =&gt; 0,
+        ProbeState::Calibrated(v) =&gt; v,
+    }
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Gain LUT with Option ? lookup feeding fixed-point scaling and in-place Box(inout held) ProbeState rewrite">
+    <rect x="14" y="18" width="202" height="96" rx="7" class="d-teal" />
+    <text x="115" y="42" text-anchor="middle" class="d-title">1. Option ? LUT</text>
+    <text x="115" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">[1, 12] -&gt; Some(12)</text>
+    <text x="115" y="88" text-anchor="middle" class="d-muted">let ... else owned unpack</text>
+    <line x1="216" y1="66" x2="246" y2="66" class="d-line-amber" />
+    <polygon points="246,66 238,62 238,70" class="d-head-amber" />
+    <rect x="248" y="18" width="202" height="96" rx="7" class="d-amber" />
+    <text x="349" y="42" text-anchor="middle" class="d-title">2. Fixed-point scale</text>
+    <text x="349" y="66" text-anchor="middle" class="d-mono-sm d-ink-amber">(12 * 5) / 2 + 12 = 42</text>
+    <text x="349" y="88" text-anchor="middle" class="d-muted">disjoint field projection</text>
+    <line x1="450" y1="66" x2="480" y2="66" class="d-line-accent" />
+    <polygon points="480,66 472,62 472,70" class="d-head-accent" />
+    <rect x="482" y="18" width="184" height="96" rx="7" class="d-accent" />
+    <text x="574" y="42" text-anchor="middle" class="d-title">3. Box(inout) rewrite</text>
+    <text x="574" y="66" text-anchor="middle" class="d-mono-sm d-ink-accent">Raw(12) -&gt; Calibrated(42)</text>
+    <text x="574" y="88" text-anchor="middle" class="d-muted">same Box#1 · 0 reallocs</text>
+  </svg>
+  <figcaption>Effect-free <code>?</code> lookup, owned <code>let ... else</code> extraction, and an in-place <a href="#packed-calibrator-example"><code>Box(inout held)</code></a> variant rewrite settle without heap reallocation.</figcaption>
+</figure>

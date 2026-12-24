@@ -325,3 +325,59 @@ fn main() -&gt; i64 {
     eval_chain(in path)
 }
 </code></pre>
+<p>Beyond updating scalar leaves, <a href="#box-inout-rewrite-example"><code>Box(inout held)</code></a> (and <code>Box</code> patterns under <code>match inout</code>) name the heap cell’s own payload storage directly—allowing a function to overwrite an entire enum variant or forward <a href="#box-inout-rewrite-example"><code>inout held</code></a> to a helper while keeping the underlying <code>Box</code> allocation stationary:</p>
+<pre data-file="box_inout_rewrite.ves" id="box-inout-rewrite-example" data-output="42"><code>enum Shape {
+    Circle(u64),
+    Rect(u64, u64),
+}
+
+fn upgrade_to_rect(inout slot: Box[Shape], height: u64) {
+    match slot {
+        Box(inout held) =&gt; {
+            let width = match held {
+                Shape::Circle(r) =&gt; r *% 2,
+                Shape::Rect(w, _) =&gt; w,
+            };
+            held = Shape::Rect(width, height);
+        },
+    }
+}
+
+fn area(in slot: Box[Shape]) -&gt; u64 {
+    match slot {
+        Box(Shape::Circle(r)) =&gt; r *% r,
+        Box(Shape::Rect(w, h)) =&gt; w *% h,
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut cell = Box::new(Shape::Circle(3));
+    upgrade_to_rect(inout cell, 7);
+    area(in cell)
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 118" role="img" aria-label="In-place Box(inout held) variant rewrite keeping heap allocation stationary">
+    <rect x="16" y="18" width="248" height="82" rx="8" class="d-blue"/>
+    <text x="140" y="42" text-anchor="middle" class="d-title">Before: Box#1 @ 0x1010</text>
+    <text x="140" y="66" text-anchor="middle" class="d-mono-sm d-ink-blue">Shape::Circle(3)</text>
+    <text x="140" y="86" text-anchor="middle" class="d-muted">stack cell → 0x1010</text>
+    <line x1="264" y1="59" x2="408" y2="59" class="d-line-amber"/>
+    <polygon points="408,59 400,55 400,63" class="d-head-amber"/>
+    <text x="336" y="47" text-anchor="middle" class="d-mono-sm d-ink-amber">Box(inout held)</text>
+    <text x="336" y="76" text-anchor="middle" class="d-muted">0 heap allocations</text>
+    <rect x="412" y="18" width="252" height="82" rx="8" class="d-teal"/>
+    <text x="538" y="42" text-anchor="middle" class="d-title">After: Box#1 @ 0x1010</text>
+    <text x="538" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">Shape::Rect(6, 7)</text>
+    <text x="538" y="86" text-anchor="middle" class="d-muted">same Box address · area = 42</text>
+  </svg>
+  <figcaption><a href="#box-inout-rewrite-example"><code>Box(inout held)</code></a> mutates or replaces the heap payload inside its existing allocation without freeing or reallocating the outer <code>Box</code>.</figcaption>
+</figure>
+
+<h2 id="checker-precision">Disjoint views beside receiver writes and short-circuit consumption</h2>
+<p>The Place IR ownership checker tracks borrows at fine-grained field, slice, and control-flow boundaries across function values and method calls:</p>
+<ul>
+  <li><strong>Disjoint views beside receiver mutations:</strong> A call may hold a shared view (<a href="#checker-precision"><code>as_slice()</code></a>), a mutable slice (<a href="#checker-precision"><code>as_slice_mut()</code></a>), or a struct literal reading sibling fields of a record at the same time a method mutates a disjoint field of that receiver, and may lend <code>inout</code> structs, sequences, and whole sequence elements directly through higher-order function parameters.</li>
+  <li><strong>Constant field projections and match-guard calls:</strong> Module-level <code>const</code> struct values support direct field projections, and <code>match</code> guards may invoke source functions while inspecting the scrutinee in shared <code>in</code> mode.</li>
+  <li><strong>Short-circuit consumption refusal (<a href="#checker-precision"><code>E0309</code></a>):</strong> Consuming a <code>linear</code> or <code>affine</code> binding inside the right-hand operand of <code>&amp;&amp;</code> or <code>||</code> is rejected at compile time with <a href="#checker-precision"><code>E0309</code></a> because short-circuit evaluation leaves the obligation conditionally unconsumed on one branch.</li>
+</ul>

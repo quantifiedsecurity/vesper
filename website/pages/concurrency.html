@@ -86,16 +86,29 @@ fn main() -&gt; u64 {
 <p>Beyond atomics, Vesper’s scoped task primitives (<a href="library.html#core"><code>Pulse::scope</code></a>, <code>par</code>, and <code>within</code> in <a href="library.html#core"><code>@vesper-std/core::pulse</code></a>) combine concurrency with disjoint ownership:</p>
 <ul>
   <li><strong>Disjoint parallel writes:</strong> Two sibling tasks in <a href="docs/chapter-04.html#ch-4-6"><code>par { fill_header(out pkt[0..64]) } and { fill_body(out pkt[64..4096]) }</code></a> write directly into adjacent halves of one uninitialized packet buffer with zero locks and zero intermediate copies (<a href="docs/chapter-04.html#rule-T-OutSplitSlice"><code>[T-OutSplitSlice]</code></a>).</li>
-  <li><strong>Cooperative deadlines:</strong> <a href="docs/chapter-06.html#ch-fission-1"><code>within duration { work() } on_timeout { recover() }</code></a> installs a monotonic deadline checkpoint; nested <code>within</code> scopes honor outer expirations first while keeping non-timeout <code>Fail</code> handlers wired to the caller.</li>
+  <li><strong>Cooperative deadlines and caller-local writes:</strong> <a href="docs/chapter-06.html#ch-fission-1"><code>within duration { work() } on_timeout { recover() }</code></a> and <a href="#scoped-splits"><code>race</code></a> scopes execute within the caller’s lexical frame and may mutate enclosing <code>mut</code> locals directly, whereas sibling <code>par</code> arms remain isolated from writing shared captured locals (<a href="#scoped-splits"><code>E0307</code></a>—even when a <code>within</code> or <a href="#scoped-splits"><code>race</code></a> block nests inside a <code>par</code> arm) and lent callbacks attempting to mutate an immutable <code>let</code> binding report <a href="#scoped-splits"><code>E0313</code></a>.</li>
   <li><strong>Synchronization library:</strong> For blocking coordination across OS threads, <a href="library.html#systems"><code>@vesper-std/sync</code></a> provides <code>Mutex[T]</code> (with <code>holding_lock</code> linear unlock guards), <code>RwLock[T]</code>, <code>Condvar</code>, <code>Semaphore</code>, <code>Barrier</code>, <code>OnceLock[T]</code>, and <code>BoundedQueue[T]</code>.</li>
 </ul>
+<figure class="diagram">
+  <svg viewBox="0 0 680 126" role="img" aria-label="Structured concurrency local-mutation rules comparing sequential within and race blocks against parallel par arms">
+    <rect x="16" y="16" width="316" height="94" rx="8" class="d-teal"/>
+    <text x="174" y="40" text-anchor="middle" class="d-title">within / race (sequential commit)</text>
+    <text x="174" y="64" text-anchor="middle" class="d-mono-sm d-ink-teal">caller mut local writes allowed</text>
+    <text x="174" y="86" text-anchor="middle" class="d-muted">winning or timeout branch commits once</text>
+    <rect x="348" y="16" width="316" height="94" rx="8" class="d-err"/>
+    <text x="506" y="40" text-anchor="middle" class="d-title">par { A } and { B } (concurrent)</text>
+    <text x="506" y="64" text-anchor="middle" class="d-mono-sm d-ink-err">shared local write → E0307</text>
+    <text x="506" y="86" text-anchor="middle" class="d-muted">use disjoint out slices or Atomic[T]</text>
+  </svg>
+  <figcaption><code>within</code> and <a href="#scoped-splits"><code>race</code></a> bodies can update caller <code>mut</code> bindings directly, whereas <code>par</code> arms enforce data-race freedom by rejecting shared local writes (<a href="#scoped-splits"><code>E0307</code></a>).</figcaption>
+</figure>
 
 <h2 id="contracts">Contracts, refinements, and Lean 4 proof extraction</h2>
 <p>When unit tests and types aren’t enough—such as proving that a storage write-ahead log never drops committed slots across every fault combination or that a bit-level loop preserves its invariant—Vesper supports specifications right on functions and types:</p>
 <ul>
   <li><strong>Liquid refinements and strong updates (<a href="docs/chapter-04.html#ch-4-5">Chapter 4.5</a>):</strong> Refinement types such as <code>{ d: u64 | d != 0 }</code> attach logical predicates checked by the Sundance verifier, while <code>~&gt;</code> tracks how an <code>inout</code> mutation updates facts from pre-state to post-state.</li>
   <li><strong>Function contracts and ghost proofs:</strong> <code>requires</code> and <code>ensures</code> state preconditions and postconditions; <a href="library.html#sugar-catalog"><code>@vesper-std/verify</code></a> provides <code>ghost calc</code> equational chains and verified loops (<code>while cond invariant inv decreases measure</code>) whose annotations erase cleanly after verification.</li>
-  <li><strong>Lean 4 extraction and kernel replay (<a href="docs/chapter-09.html">Chapter 9</a>):</strong> Run <a href="cli.html#verify"><code>vesper verify --extract</code></a> (or <a href="cli.html#verify"><code>vesper emit FILE --emit lean</code></a>) to extract checked Vesper code into a mathematical Lean 4 model, prove correspondence theorems, and replay the resulting proof certificates with <a href="cli.html#verify"><code>vesper proof-audit</code></a> to audit every axiom in the dependency cone.</li>
+  <li><strong>Lean 4 extraction and kernel replay (<a href="docs/chapter-09.html">Chapter 9</a>):</strong> Run <a href="cli.html#verify"><code>vesper verify --extract</code></a> (or <a href="cli.html#verify"><code>vesper emit FILE --emit lean</code></a>) to extract checked Vesper code—preserving in-place <code>match inout</code> arm writes, reporting active loan constants across lookup extractions, and replaying arena obligations—into a mathematical Lean 4 model, then verify every theorem’s dependency cone and explicit axiom-audit lines with <a href="cli.html#verify"><code>vesper proof-audit</code></a>.</li>
 </ul>
 <pre data-file="contract_model.ves" id="contract-model-example" data-output="1"><code>// Executable invariant check mirroring a postcondition:
 // after clamping `x` into `[lo, hi]` (with `lo &lt;= hi`), the result lies in bounds
