@@ -127,6 +127,7 @@ use self::cfg::{
     checked_zero_divisor,
     conversion_opcode,
     fun,
+    generator_row,
     instruction_failure,
     is_replace,
     liveness,
@@ -142,7 +143,7 @@ use self::cfg::{
 use self::fn_input::{Fns, Sig, SigParam};
 use self::head::{HANDLE_LENGTH, HANDLE_WORD};
 use self::input::Measures;
-use self::loops::{LoopPlan, empty_plan, loop_plan};
+use self::loops::{LoopPlan, empty_plan, has_loop, loop_plan};
 use self::tm::{
     CLASS_SCAN_ARITY,
     binary,
@@ -693,6 +694,12 @@ fn loop_result(inout builder: B, in env: X, in emitter: S, args: u64) {
 
 fn loop_result_type(inout builder: B, in types: Types, in env: X, in emitter: S) {
     let bits = result_bits(in env, in emitter, emitter.looping);
+    if emitter.monadic {
+        let mark = builder.app(1);
+        builder.named(in MONAD_PARAM);
+        builder.args(mark);
+        builder.arg();
+    }
     if bits.is_empty() {
         builder.global(in "Unit");
         return;
@@ -706,11 +713,16 @@ fn loop_result_type(inout builder: B, in types: Types, in env: X, in emitter: S)
     }
 }
 
-// `let (..) := $block_f_h ..`, which runs the loop headed by `header`.
+// `let (..) := $block_f_h ..`, or `let (..) ← $block_f_h ..` over a monad,
+// which runs the loop headed by `header`.
 fn bind_loop_call(inout builder: B, in env: X, in emitter: S, header: u64) {
     let bits = result_bits(in env, in emitter, header);
-    builder.w(S_LET);
-    builder.w(0);
+    if emitter.monadic {
+        builder.w(S_BIND);
+    } else {
+        builder.w(S_LET);
+        builder.w(0);
+    }
     if bits.is_empty() {
         builder.w(P_WILD);
     } else {
@@ -724,7 +736,9 @@ fn bind_loop_call(inout builder: B, in env: X, in emitter: S, header: u64) {
             builder.ident(local_name);
         }
     }
-    builder.w(0);
+    if !emitter.monadic {
+        builder.w(0);
+    }
     call_block(inout builder, in env, in emitter, header, NONE64);
 }
 
@@ -1575,7 +1589,12 @@ fn float_intrinsic(in builder: B, name: u32) -> bool {
 }
 
 // Publish the current frame so the handler observes its writes on abort.
-fn sync_frame(inout builder: B, in emitter: S) {
+// Publishes a generator's frame before a statement that may abort, and returns
+// the number of statements written.
+fn sync_frame(inout builder: B, in emitter: S) -> u64 {
+    if !emitter.sync {
+        return 0;
+    }
     builder.w(S_BIND);
     builder.w(P_WILD);
     let sync = builder.app(1);
@@ -1584,6 +1603,7 @@ fn sync_frame(inout builder: B, in emitter: S) {
     builder.arg();
     let local = builder.local_symbol(emitter.monadic, emitter.func.param(0).name);
     builder.sref(local);
+    1
 }
 
 fn arithmetic_overflow_guard(
@@ -1936,7 +1956,7 @@ fn instruction(
     let operand_at = inst.a;
     let op = inst.op;
     if op == Op::Try {
-        sync_frame(inout builder, in emitter);
+        let published = sync_frame(inout builder, in emitter);
         builder.w(S_BIND);
         builder.w(P_BIND);
         let dest = value_sym(inout builder, w(inst.dest));
@@ -1944,7 +1964,7 @@ fn instruction(
         builder.try_prefix();
         value(inout builder, env.program.op(operand_at));
         builder.try_arms();
-        return SYNC_AND_CALL_STATEMENTS;
+        return inc(published);
     }
     if op == Op::Bind {
         builder.w(S_LET);
@@ -2097,7 +2117,7 @@ fn instruction(
         inst,
         failure,
     ) {
-        sync_frame(inout builder, in emitter);
+        let published = sync_frame(inout builder, in emitter);
         integer_conversion_instruction(
             inout builder,
             in types,
@@ -2106,7 +2126,7 @@ fn instruction(
             inst,
             CastMode::Checked,
         );
-        return inc(SYNC_AND_CALL_STATEMENTS);
+        return add(published, SYNC_AND_CALL_STATEMENTS);
     }
     match total_integer_conversion(in builder, in types, in env, in emitter.func, inst) {
         Option::Some(mode) => {
@@ -2138,9 +2158,11 @@ fn instruction(
         inst,
         failure,
     );
-    if divisor != NONE64 || overflow {
-        sync_frame(inout builder, in emitter);
-    }
+    let published = if divisor != NONE64 || overflow {
+        sync_frame(inout builder, in emitter)
+    } else {
+        0
+    };
     if divisor != NONE64 {
         builder.zero_divisor_prefix();
         value(inout builder, divisor);
@@ -2319,7 +2341,7 @@ fn instruction(
     if divisor == NONE64 && !overflow {
         1
     } else {
-        inc(SYNC_AND_CALL_STATEMENTS)
+        add(published, SYNC_AND_CALL_STATEMENTS)
     }
 }
 
@@ -2524,7 +2546,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         }
         let publish = emitter.sync && !env.world.effect_row(env.world.effect_index(effect)).linear;
         if publish {
-            sync_frame(inout builder, in emitter);
+            let _ = sync_frame(inout builder, in emitter);
         }
         builder.w(S_BIND);
         state_pattern(inout builder, w(inst.dest), 0);
@@ -2564,7 +2586,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
     }
     if delegate {
         if publish {
-            sync_frame(inout builder, in emitter);
+            let _ = sync_frame(inout builder, in emitter);
         }
         builder.w(S_BIND);
         state_pattern(inout builder, w(inst.dest), states);
@@ -3391,6 +3413,7 @@ pub fn extract(
             return false;
         }
     }
+    let reachable = reachable_blocks(in env.program, in func);
     if !takes(
         in env.program,
         in builder.names,
@@ -3399,10 +3422,10 @@ pub fn extract(
         in env.fns,
         in env.fn_by_name,
         in func,
+        has_loop(in env.program, in func, in reachable.as_slice()),
     ) {
         return false;
     }
-    let reachable = reachable_blocks(in env.program, in func);
     for block_index in 0..func.row.bc {
         if !reachable.try_get(block_index).unwrap_or(false) {
             continue;
@@ -3440,20 +3463,22 @@ pub fn extract(
     // The incoming frame inhabits Lean's recursive result and is available to
     // the keep-writes callback before a potentially aborting action.
     let row = types.row(types.node(func.effects).r2);
-    let sync = row_aborts(in types, in env.world, in func);
-    let monadic = fuel || row.n != 0 || row.tail != 0;
+    let effects = row.n != 0 || row.tail != 0;
+    let generator = generator_row(in builder.names, in types, in env.world, in func);
+    let sync = generator && row_aborts(in types, in env.world, in func);
+    let monadic = fuel || effects;
     let mut explicit_caps = false;
     for i in 0..w(row.n) {
         if types.effect_at(add(w(row.a), i)).label != 0 {
             explicit_caps = true;
         }
     }
-    let frame_slot = if !monadic {
+    let frame_slot = if !monadic || (effects && !generator) {
         NONE64
     } else {
         func.slot_bit(func.param(0).name)
     };
-    let plan = if monadic || sync {
+    let plan = if fuel || generator {
         empty_plan()
     } else {
         loop_plan(
@@ -3467,6 +3492,7 @@ pub fn extract(
             in arms,
             in reachable,
             in env.measures,
+            monadic,
         )
     };
     let mut emitter = S {

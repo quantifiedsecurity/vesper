@@ -1,0 +1,150 @@
+// `Isa::supported` of an x86-64 profile the object is not built for: the running
+// CPU is asked once, by the machine code of `@vesper/simd-code::x86`, and a data
+// word of the object keeps the answer.
+use @vesper/cranelift-native::api::{
+    Builder,
+    DataId,
+    FuncId,
+    Module,
+    Value,
+    append_block_param,
+    arch_x86_64,
+    block_param,
+    call_conv_default,
+    cc_ne,
+    create_block,
+    data_align,
+    data_new,
+    data_zeroinit,
+    declare_data,
+    declare_function,
+    define_data,
+    define_function_bytes,
+    import_data,
+    import_function,
+    ins_band_imm,
+    ins_brif,
+    ins_call1,
+    ins_global_value,
+    ins_icmp_imm,
+    ins_jump,
+    ins_load,
+    ins_store,
+    ins_uextend,
+    ins_ushr,
+    isa_profile_enabled,
+    isa_triple_arch,
+    linkage_local,
+    module_get_data,
+    module_get_function,
+    sig_new,
+    sig_return,
+    switch_to_block,
+    ty_i64,
+    vals1,
+};
+use @vesper/simd-code::x86::x86_profiles_code;
+use super::rt::rt_k;
+use super::shapes::{P_AVX2, P_AVX512};
+
+const PROBE_NAME: Str = "vesper$x86$profiles";
+// The word holding the probe's answer, zero until the first query.
+const ANSWER_NAME: Str = "vesper$x86$profile_bits";
+const WORD_BYTES: u64 = 8;
+const CODE_ALIGN: u64 = 16;
+const PLAIN: u32 = 0;
+
+fn probe_function(inout module: Module) -> FuncId {
+    let name = PROBE_NAME.as_bytes();
+    match module_get_function(in module, in name) {
+        Option::Some(found) => found,
+        Option::None => {
+            let sig = sig_new(inout module, call_conv_default());
+            sig_return(inout module, sig, ty_i64());
+            let function = declare_function(inout module, in name, linkage_local(), sig);
+            let code = x86_profiles_code();
+            let relocs = ChunkSeq::new[u64]();
+            // A refused definition is the module's error, which writing the
+            // object reports.
+            let _ = define_function_bytes(
+                inout module,
+                function,
+                CODE_ALIGN,
+                in code.as_slice(),
+                in relocs.as_slice(),
+            );
+            function
+        },
+    }
+}
+
+fn answer_word(inout module: Module) -> Option[DataId] {
+    let name = ANSWER_NAME.as_bytes();
+    match module_get_data(in module, in name) {
+        Option::Some(found) => Option::Some(found),
+        Option::None => {
+            let id = declare_data(inout module, in name, linkage_local(), true);
+            let mut data = match data_new() {
+                Option::Some(data) => data,
+                Option::None => return Option::None,
+            };
+            data_align(inout data, WORD_BYTES);
+            data_zeroinit(inout data, WORD_BYTES);
+            if define_data(inout module, id, sink data) {
+                Option::Some(id)
+            } else {
+                Option::None
+            }
+        },
+    }
+}
+
+// Bit `profile` of the probe's answer, which `data` keeps after the first
+// query. Threads that query at once each ask and store the same answer.
+fn profile_bit(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    data: DataId,
+    profile: u32,
+) -> Value {
+    let global = import_data(inout builder, in module, data);
+    let address = ins_global_value(inout builder, ty_i64(), global);
+    let kept = ins_load(inout builder, ty_i64(), PLAIN, address, 0);
+    let ask = create_block(inout builder);
+    let answered = create_block(inout builder);
+    let bits = append_block_param(inout builder, answered, ty_i64());
+    let known = ins_icmp_imm(inout builder, cc_ne(), kept, 0);
+    let kept_args = vals1(kept);
+    let none = ChunkSeq::new[u32]();
+    ins_brif(inout builder, known, answered, in kept_args.as_slice(), ask, in none.as_slice());
+    switch_to_block(inout builder, ask);
+    let probe = probe_function(inout module);
+    let reference = import_function(inout builder, in module, probe);
+    let found = ins_call1(inout builder, reference, in none.as_slice());
+    ins_store(inout builder, PLAIN, found, address, 0);
+    let found_args = vals1(found);
+    ins_jump(inout builder, answered, in found_args.as_slice());
+    switch_to_block(inout builder, answered);
+    let shift = rt_k(inout builder, widen_i64(profile));
+    let shifted = ins_ushr(inout builder, bits, shift);
+    ins_band_imm(inout builder, shifted, 1)
+}
+
+// 1 when the running CPU has `profile`, else 0. None for a profile that is
+// not an x86-64 one the object lacks: the caller answers from the object's ISA.
+pub fn x86_supported(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    profile: u32,
+) -> Option[Value] {
+    if (profile != P_AVX2 && profile != P_AVX512)
+        || isa_triple_arch(in module) != arch_x86_64()
+        || isa_profile_enabled(in module, profile)
+    {
+        return Option::None;
+    }
+    match answer_word(inout module) {
+        Option::Some(data) => Option::Some(profile_bit(inout builder, inout module, data, profile)),
+        Option::None => Option::None,
+    }
+}

@@ -84,18 +84,20 @@ or `open_hole` body may capture a `Box` or a value that holds one; a native
 build refuses one that captures any other value that owns memory (#9486).
 
 **Closures in native builds.** A native build expands a closure in the function
-that receives it, or, where it cannot, compiles a copy of that function with the
-closure built in. It copies only a function without type parameters that calls
-its function parameter or passes it on to such a function, and that holds no
-closure or handler of its own. It does this for a closure literal written at the
-call, or bound by a `let` that the call alone reads, where no `handle` or closure
-separates the two and nothing writes a `copy` variable the closure captures. It
-refuses any other call with a closure it cannot expand, such as a call through
-a function value, or a generic function given a closure that captures a struct,
-and it refuses a value that is a named function on one path and a closure on
-another. A function that can call itself and takes a second function is not
-copied: it takes only a lent closure that captures scalars it reads, with scalar
-arguments and result and no effect (#9681).
+that receives it, or, where it cannot, compiles a copy of that function with
+the closure built in. It copies only a function without type parameters that
+calls its function parameter or passes it on to such a function, and that holds
+no closure or handler of its own. It does this for a closure literal written at
+the call, or bound by a `let` that the call alone reads, where no `handle` or
+closure separates the two and nothing writes a `copy` variable the closure
+captures. A call through a local that a `let` binds to a function, and that
+nothing else reads, counts as a call of that function. It refuses any other
+call with a closure it cannot expand, such as a call through a function value,
+or a generic function given a closure that captures a struct, and it refuses a
+value that is a named function on one path and a closure on another. A function
+that can call itself and takes a second function is not copied: it takes only a
+lent closure that captures scalars it reads, with scalar arguments and result
+and no effect (#9681).
 
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
@@ -163,11 +165,6 @@ dependent-heap calls and integration with linear handler state are open. The
 handler-evidence slot model is proved; the actual allocation, aliasing and
 unwind sequences on each target are not checked. The native prototype needs a
 parking clock at each required depth.
-
-**Handlers in native builds.** A native build gives an operation to the
-innermost handler of its effect in the compiled code. It refuses a call that
-passes a closure written under a handler to a function that handles the same
-effect around a call of that closure, which `vesper run` executes (#10188).
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
@@ -379,9 +376,15 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
 - A registry is written only by `@vesper/loom-publish`, a library that holds it
-  in memory and signs with seeds its caller supplies, for tests. It takes a
-  release's interface from its caller instead of exporting it from the
-  uploaded archive, and it neither yanks nor tombstones a release.
+  in memory and signs with seeds its caller supplies, for tests.
+  `@vesper/loom-replay` publishes into it from the upload alone: the compiler
+  exports the interface `--as-published`, unconfined, against the newest
+  published release that meets each dependency, without backtracking. A release
+  whose interface the compiler cannot export is refused, among them one that
+  depends on `@vesper-std/sugar`. Nothing yanks or tombstones a release.
+- `@vesper/loom-local` keeps such a registry in a directory and serves it over
+  plain HTTP on the loopback address, with fixed public test seeds. It runs on
+  Linux and macOS, takes one publisher at a time and authenticates nobody.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean

@@ -1,0 +1,179 @@
+// The canonical `Eq`, `Ord` and `Hash` conformances of the integer kinds
+// that @vesper-std/core's fixed prelude leaves out: `u16`, `usize`, `u128`
+// and the signed kinds below and above `i64`. They are appended after the
+// prelude, and only for the kinds a program names, so that a program which
+// names none of them has no 128-bit code (which Lean extraction does not
+// model) and no conformances it cannot use.
+
+use self::codes::{DIGIT_NINE, DIGIT_ZERO, NEWLINE, QUOTE, UNDERSCORE};
+
+const SLASH: u8 = 47;
+const STAR: u8 = 42;
+const BACKSLASH: u8 = 92;
+
+// The kinds, one bit of a mask each; those from `FIRST_WIDE` are 128 bits.
+const KIND_COUNT: u64 = 8;
+const FIRST_WIDE: u64 = 6;
+
+// FNV-1a's offset basis, as the fixed prelude's `Hash` conformances start.
+const HASH_OFFSET: Str = "14695981039346656037";
+
+fn kind_name(k: u64) -> Str {
+    if k == 0 {
+        "u16"
+    } else if k == 1 {
+        "usize"
+    } else if k == 2 {
+        "i8"
+    } else if k == 3 {
+        "i16"
+    } else if k == 4 {
+        "i32"
+    } else if k == 5 {
+        "isize"
+    } else if k == 6 {
+        "u128"
+    } else {
+        "i128"
+    }
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= DIGIT_ZERO && b <= DIGIT_NINE
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || is_digit(b) || b == UNDERSCORE
+}
+
+// The kinds the word `source[start..end]` names: the kind itself, a suffixed
+// literal (`7u16`) or a builtin of the kind (`wrapping_u16`).
+fn word_kinds(in source: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut mask: u64 = 0;
+    for k in 0..KIND_COUNT {
+        let name = kind_name(k).as_bytes();
+        if (end -% start) < name.len() {
+            continue;
+        }
+        let at = end -% name.len();
+        let ends_with = source[at..end].eq(in name);
+        if ends_with
+            && (at == start
+                || byte_at(in source, at -% 1) == UNDERSCORE
+                || is_digit(byte_at(in source, start)))
+        {
+            mask = mask | (1 << k);
+        }
+    }
+    mask
+}
+
+// The position after the block comment opened at `from`, which may nest.
+fn after_block_comment(in source: Slice[u8], from: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut pos = from;
+    while pos < source.len() {
+        let b = byte_at(in source, pos);
+        let next = byte_at(in source, pos +% 1);
+        if b == SLASH && next == STAR {
+            depth = depth +% 1;
+            pos = pos +% 2;
+        } else if b == STAR && next == SLASH {
+            depth = depth -% 1;
+            pos = pos +% 2;
+            if depth == 0 {
+                break;
+            }
+        } else {
+            pos = pos +% 1;
+        }
+    }
+    pos
+}
+
+// The kinds `source` names outside its comments and string literals, as a
+// mask for `scalar_trait_items`.
+pub fn named_scalar_kinds(in source: Slice[u8]) -> u64 {
+    let mut mask: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < source.len() {
+        let b = byte_at(in source, pos);
+        if b == SLASH && byte_at(in source, pos +% 1) == SLASH {
+            while pos < source.len() && byte_at(in source, pos) != NEWLINE {
+                pos = pos +% 1;
+            }
+        } else if b == SLASH && byte_at(in source, pos +% 1) == STAR {
+            pos = after_block_comment(in source, pos);
+        } else if b == QUOTE {
+            pos = pos +% 1;
+            while pos < source.len() && byte_at(in source, pos) != QUOTE {
+                pos = pos +% if byte_at(in source, pos) == BACKSLASH {
+                    2
+                } else {
+                    1
+                };
+            }
+            pos = pos +% 1;
+        } else if is_word_byte(b) {
+            let start = pos;
+            while pos < source.len() && is_word_byte(byte_at(in source, pos)) {
+                pos = pos +% 1;
+            }
+            mask = mask | word_kinds(in source, start, pos);
+        } else {
+            pos = pos +% 1;
+        }
+    }
+    mask
+}
+
+fn put(inout r#out: String, in text: Str) {
+    r#out.push_str(in text);
+}
+
+// The three conformances of kind `name`. A 128-bit value hashes its low
+// word, then its high word.
+fn put_conformances(inout r#out: String, in name: Str, wide: bool) {
+    put(inout r#out, "impl Eq for ");
+    put(inout r#out, name);
+    put(inout r#out, " { fn eq(in self, in other: ");
+    put(inout r#out, name);
+    put(inout r#out, ") -> bool { self == other } }\n");
+    put(inout r#out, "impl Ord for ");
+    put(inout r#out, name);
+    put(inout r#out, " { fn cmp(in self, in other: ");
+    put(inout r#out, name);
+    put(
+        inout r#out,
+        ") -> Ordering { if self < other { Less } else if self == other { Equal } else { Greater } } }\n",
+    );
+    put(inout r#out, "impl Hash for ");
+    put(inout r#out, name);
+    put(inout r#out, " { fn hash(in self) -> u64 { ");
+    if wide {
+        put(inout r#out, "vesper_builtin_hash_mix(");
+    }
+    put(inout r#out, "vesper_builtin_hash_mix(");
+    put(inout r#out, HASH_OFFSET);
+    put(inout r#out, ", wrapping_u64(self))");
+    if wide {
+        put(inout r#out, ", wrapping_u64(self >>% 64))");
+    }
+    put(inout r#out, " } }\n");
+}
+
+// The conformances of the kinds in `mask`, as source to append after the
+// fixed prelude, which declares the traits and `vesper_builtin_hash_mix`.
+pub fn scalar_trait_items(mask: u64) -> String {
+    let mut r#out = String::new();
+    for k in 0..KIND_COUNT {
+        if (mask & (1 << k)) != 0 {
+            put_conformances(inout r#out, kind_name(k), k >= FIRST_WIDE);
+        }
+    }
+    r#out
+}

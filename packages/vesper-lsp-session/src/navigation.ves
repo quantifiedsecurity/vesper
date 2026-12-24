@@ -8,12 +8,20 @@ use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp-features::{definition_error, workspace_symbol_query_ok};
 use @vesper/lsp::commands::{bounded_u64, get, kind_is, method_is, token};
 use @vesper/serde::{Doc, Kind};
-use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::answer::{
+    Answer,
+    FIRST_DOC,
+    Found,
+    document_uri,
+    find_document,
+    invalid_params,
+    open_count,
+    open_doc,
+};
 use self::snapshot::check_snapshot;
 
 // `unsigned`'s bound: a position's line and character are `u32`.
 const U32_MAX: u64 = 4294967295;
-const WORD_BYTES: u64 = 8;
 
 const MAX_ITEM_NAME_BYTES: u64 = 256;
 const QUERY_FIELDS: u64 = 4;
@@ -109,7 +117,7 @@ pub fn signature_answer(
     }
     let at = get(in doc, in body, params, in "uri");
     if at == NO_TOKEN {
-        if docs.try_read_u64_le(0).unwrap_or(0) == 0 {
+        if open_count(in docs) == 0 {
             result.extend(in EMPTY_SEARCH.as_bytes());
             return Answer::AnsResult;
         }
@@ -233,6 +241,32 @@ pub fn document_error(
     Answer::AnsDeclined
 }
 
+// The query of a `workspace/symbol`, decoded into `query`, or false with its
+// parameter error in `result`.
+pub fn workspace_query(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    inout query: ChunkSeq[u8],
+    inout result: ChunkSeq[u8],
+) -> bool {
+    let q = get(in doc, in body, params, in "query");
+    if q == NO_TOKEN {
+        invalid_params(inout result, in "missing query".as_bytes());
+        return false;
+    }
+    if !kind_is(in doc, q, Kind::String) {
+        invalid_params(inout result, in "query must be a string".as_bytes());
+        return false;
+    }
+    decoded(in doc, in body, q, inout query);
+    if !workspace_symbol_query_ok(in query.as_slice()) {
+        invalid_params(inout result, in "workspace symbol query is too long".as_bytes());
+        return false;
+    }
+    true
+}
+
 // `workspace/symbol`: the query's errors, then the error of the first open
 // document the checker rejects.
 pub fn workspace_error(
@@ -242,42 +276,28 @@ pub fn workspace_error(
     in docs: Slice[u8],
     inout result: ChunkSeq[u8],
 ) -> u64 {
-    let q = get(in doc, in body, params, in "query");
-    if q == NO_TOKEN {
-        return invalid_params(inout result, in "missing query".as_bytes());
-    }
-    if !kind_is(in doc, q, Kind::String) {
-        return invalid_params(inout result, in "query must be a string".as_bytes());
-    }
     let mut query = ChunkSeq::new[u8]();
-    decoded(in doc, in body, q, inout query);
-    if !workspace_symbol_query_ok(in query.as_slice()) {
-        return invalid_params(inout result, in "workspace symbol query is too long".as_bytes());
+    if !workspace_query(in doc, in body, params, inout query, inout result) {
+        return Answer::AnsError;
     }
     open_error(in docs, inout result)
 }
 
 fn open_error(in docs: Slice[u8], inout result: ChunkSeq[u8]) -> u64 {
-    let count = docs.try_read_u64_le(0).unwrap_or(0);
-    let mut at = WORD_BYTES;
-    for _ in 0..count {
-        let uri_len = docs.try_read_u64_le(at).unwrap_or(0);
-        let uri_at = at +% WORD_BYTES;
-        let version_at = uri_at +% uri_len;
-        let text_len_at = version_at +% WORD_BYTES;
-        let text_len = docs.try_read_u64_le(text_len_at).unwrap_or(0);
-        let text_at = text_len_at +% WORD_BYTES;
-        let version = wrapping_i64(docs.try_read_u64_le(version_at).unwrap_or(0));
+    let mut at = FIRST_DOC;
+    for _ in 0..open_count(in docs) {
+        let open = open_doc(in docs, at);
+        let text_end = open.found.text_at +% open.found.text_len;
         let answer = check_snapshot(
             inout result,
-            in docs[uri_at..version_at],
-            version,
-            in docs[text_at..(text_at +% text_len)],
+            in docs[open.uri_at..open.uri_end],
+            open.found.version,
+            in docs[open.found.text_at..text_end],
         );
         if answer != Answer::AnsResult {
             return answer;
         }
-        at = text_at +% text_len;
+        at = open.next;
     }
     Answer::AnsDeclined
 }

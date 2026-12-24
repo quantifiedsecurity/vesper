@@ -70,6 +70,115 @@ copy struct Span {
     end: u64,
 }
 
+// The names of the `Atomic[T]` prelude's cell, and the proof its Lean
+// structure adds: that the cell holds a value.
+const ATOMIC_NAME: Str = "Atomic";
+const ATOMIC_CELL: Str = "cell";
+const ATOMIC_FULL: Str = "$full";
+const ATOMIC_FULL_TYPE: Str = "0 < «cell».size";
+const ATOMIC_FULL_PROOF: Str = "by simp (config := { zetaDelta := true })";
+// The instances of the Lean `Atomic`: the last makes `T` nonempty wherever an
+// `Atomic T` is a parameter, which Lean requires of the `partial def`s that
+// the recursive operations of the prelude extract to.
+const ATOMIC_DEFAULT: Str = "⟨{ «cell» := #[_root_.«Inhabited».«default»] }⟩";
+const ATOMIC_EQUAL: Str = "⟨fun a b => a.«cell» == b.«cell»⟩";
+const ATOMIC_WITNESS: Str = "⟨(_root_.«Inhabited».«default» : «Atomic» «T»).«cell»[0]'(_root_.«Inhabited».«default» : «Atomic» «T»).«$full»⟩";
+
+// Whether `adt` is the `Atomic[T]` prelude's cell.
+fn is_atomic_cell(in builder: B, in world: World, adt: Adt) -> bool {
+    if adt.is_enum
+        || adt.is_carrier()
+        || adt.gn != 1
+        || !spells(in builder, adt.name, in ATOMIC_NAME)
+    {
+        return false;
+    }
+    let variant = world.variant(w(adt.va));
+    variant.fc == 1 && spells(in builder, world.field(w(variant.fa)).name, in ATOMIC_CELL)
+}
+
+// `Atomic T` as its cell and the proof that the cell holds a value. Without
+// the proof no operation that answers a `T` has a value Lean can show exists.
+fn atomic_structure(inout builder: B, in types: Types, in world: World, adt: Adt) {
+    builder.w(TD_STRUCTURE);
+    builder.name(adt.name);
+    builder.w(generic_count(in world, adt));
+    generic_binders(inout builder, in world, adt, B_EXPLICIT);
+    builder.w(2);
+    let field = world.field(w(world.variant(w(adt.va)).fa));
+    builder.ident(field.name);
+    emit_ty(inout builder, in types, field.ty, world.box_active);
+    builder.w(0);
+    let full = builder.intern(in ATOMIC_FULL);
+    builder.ident(full);
+    written(inout builder, in ATOMIC_FULL_TYPE.as_bytes());
+    builder.w(1);
+    written(inout builder, in ATOMIC_FULL_PROOF.as_bytes());
+    // deriving nothing: the instances follow the declaration.
+    builder.w(0);
+}
+
+// `Atomic T`, for the instances of `atomic_instances`.
+fn atomic_of(inout builder: B, adt: Adt, element: u32) {
+    let mark = builder.app(1);
+    builder.sref(adt.name);
+    builder.args(mark);
+    builder.arg();
+    builder.sref(element);
+}
+
+// `class element`.
+fn class_of(inout builder: B, in class: Str, element: u32) {
+    let mark = builder.app(1);
+    builder.global(in class);
+    builder.args(mark);
+    builder.arg();
+    builder.sref(element);
+}
+
+// `instance {T : Type}`, before its instance binder.
+fn atomic_instance_head(inout builder: B, element: u32) {
+    builder.w(D_INSTANCE);
+    builder.w(ANONYMOUS_INSTANCE);
+    builder.w(2);
+    builder.w(B_IMPLICIT);
+    builder.w(1);
+    builder.ident(element);
+    builder.type0();
+    builder.instance_binder();
+}
+
+// The `Inhabited` and `BEq` that `Atomic T` cannot derive, and the `Nonempty`
+// that a parameter of it gives `T`. Returns the number of declarations.
+fn atomic_instances(inout builder: B, in world: World, adt: Adt) -> u64 {
+    let element = world.generic(w(adt.ga)).name;
+    atomic_instance_head(inout builder, element);
+    class_of(inout builder, in "Inhabited", element);
+    let mark = builder.app(1);
+    builder.global(in "Inhabited");
+    builder.args(mark);
+    builder.arg();
+    atomic_of(inout builder, adt, element);
+    written(inout builder, in ATOMIC_DEFAULT.as_bytes());
+    atomic_instance_head(inout builder, element);
+    class_of(inout builder, in "BEq", element);
+    let equal = builder.app(1);
+    builder.global(in "BEq");
+    builder.args(equal);
+    builder.arg();
+    atomic_of(inout builder, adt, element);
+    written(inout builder, in ATOMIC_EQUAL.as_bytes());
+    atomic_instance_head(inout builder, element);
+    let held = builder.app(1);
+    builder.global(in "Inhabited");
+    builder.args(held);
+    builder.arg();
+    atomic_of(inout builder, adt, element);
+    class_of(inout builder, in "Nonempty", element);
+    written(inout builder, in ATOMIC_WITNESS.as_bytes());
+    3
+}
+
 // The words of `line` between its spaces.
 fn split_words(in line: Slice[u8]) -> ChunkSeq[Span] {
     let mut parts = ChunkSeq::new[Span]();
@@ -837,6 +946,10 @@ fn type_declaration(
         handle_structure(inout builder, in world, adt, in domain);
         return;
     }
+    if is_atomic_cell(in builder, in world, adt) {
+        atomic_structure(inout builder, in types, in world, adt);
+        return;
+    }
     let params = generic_count(in world, adt);
     if adt.is_enum {
         builder.w(TD_INDUCTIVE);
@@ -970,6 +1083,9 @@ pub fn adt_groups(
         for k in comp_start..comp_end {
             let node = u32_at(in tarjan.r#out, k);
             let adt = world.adt(u32_at(in adt_graph.adts, w(node)));
+            if is_atomic_cell(in builder, in world, adt) {
+                count = count +% atomic_instances(inout builder, in world, adt);
+            }
             if adt.is_carrier() {
                 if let Option::Some(domain) = handle_domain(in builder, in domains, adt.name) {
                     count = count +% handle_instances(inout builder, adt, in domain);

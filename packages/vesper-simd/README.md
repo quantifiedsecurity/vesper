@@ -43,6 +43,15 @@ macOS.
 and stores, comparisons, lane-wise operations and reductions. A strip may run
 past the end of a slice; an active lane past it is `OutOfBounds`.
 
+## Fixed-width source kernels
+
+The compiler compiles `VVec[Baseline128, T]`, `VVec[Avx2, T]` and
+`VVec[Avx512, T]` source to 128-bit vector instructions, 16 bytes at a time. On
+x86-64, `Isa::supported[Avx2]()` and `Isa::supported[Avx512]()` answer true when
+the build's target features include the profile, and otherwise ask the running
+CPU. On RISC-V, fixed-width vectors lower lane by lane to scalar instructions,
+so a `Baseline128` kernel runs without the vector extension.
+
 ## Scalable hardware
 
 [`@vesper/simd-host`](../vesper-simd-host) runs the vector operations on the

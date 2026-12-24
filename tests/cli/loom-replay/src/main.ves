@@ -1,0 +1,410 @@
+// The registry's replay of an upload, run with the compiler under test
+// (`VESPER`): the interface comes from the uploaded archive, built as a
+// consumer of the release would build it.
+use @vesper-std/env::var;
+use @vesper-std/fs::{
+    IoError,
+    create_dir,
+    create_dir_all_path,
+    remove_dir_all,
+    write_path,
+    write_stderr,
+};
+use @vesper/loom-publish::{PublishError, Seeds, Settings, TestRegistry, create, releases};
+use @vesper/loom-replay::{ReplayError, export_interface, publish_upload};
+use @vesper/loom-vpkg::{VpkgError, pack_dir};
+
+const COMPILER: Str = "VESPER";
+const TEMPORARY: Str = "TMPDIR";
+const TEMPORARY_DEFAULT: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "/vesper-loom-replay-";
+// How many names to try before giving up on a scratch directory.
+const SCRATCH_ATTEMPTS: u64 = 1024;
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+const FAILED: u64 = 1;
+const SEED_BYTES: u64 = 32;
+const TOP_SEED: u8 = 1;
+const ROLE_SEED: u8 = 2;
+const COUNTERSIG_SEED: u8 = 3;
+const LOG_SEED: u8 = 4;
+const WITNESS_SEED: u8 = 5;
+// When the test's checkpoints are cosigned, in seconds since 1970.
+const COSIGNED_AT: u64 = 1700000000;
+
+const STR_SOURCE: Str = "// Doubles a count.\npub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
+const STR_SOURCE_MORE: Str = "// Doubles a count.\npub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\n// Triples a count.\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
+const FMT_SOURCE: Str = "use @acme/str::twice;\n\n// Four times a count.\npub fn fourfold(n: u64) -> u64 {\n    twice(twice(n))\n}\n";
+const GUARD_SOURCE: Str = "pub fn positive(n: u64) -> u64 {\n    n\n}\n";
+const ILL_TYPED_SOURCE: Str = "pub fn wrong() -> u64 {\n    true\n}\n";
+const NO_DEPENDENCIES: Str = "";
+// A path that names nothing: a consumer of the release never follows it.
+const STR_DEPENDENCY: Str = "\"@acme/str\" = { version = \"^1\", path = \"../nowhere\" }\n";
+const MISSING_DEPENDENCY: Str = "\"@acme/absent\" = { version = \"^1\" }\n";
+// A standard package, which comes from the compiler's own catalog.
+const STANDARD_DEPENDENCY: Str = "\"@vesper-std/bytes\" = { version = \"^0.1\", path = \"../bytes\" }\n";
+const FOURFOLD_EXPORT: Str = "@acme/fmt::fn::fourfold";
+const TWICE_EXPORT: Str = "@acme/str::fn::twice";
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    copy_of(in s.as_bytes())
+}
+
+fn under(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut r#out = copy_of(in directory);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+fn holds(in haystack: Slice[u8], in needle: Str) -> bool {
+    let wanted = needle.as_bytes();
+    if wanted.len() > haystack.len() {
+        return false;
+    }
+    for start in 0..haystack.len() -% wanted.len() +% 1 {
+        if haystack[start..start +% wanted.len()].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+fn seed(fill: u8) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.resize(SEED_BYTES, fill);
+    r#out
+}
+
+fn test_registry() -> TestRegistry eff [Ffi[Crypto], Fail[PublishError]] {
+    create(
+        Seeds {
+            top: seed(TOP_SEED),
+            role: seed(ROLE_SEED),
+            countersig: seed(COUNTERSIG_SEED),
+            log: seed(LOG_SEED),
+            witness: seed(WITNESS_SEED),
+        },
+        Settings {
+            log_origin: text(in "registry.test/log"),
+            witness_name: text(in "witness.test/a"),
+            operator_group: text(in "op-a"),
+            expires: text(in "2999-01-01T00:00:00Z"),
+            issuer: text(in "https://ci.test"),
+        },
+        COSIGNED_AT,
+    )
+}
+
+// The `.vpkg` of the package `name` at `version`, written under `directory`
+// and packed; empty when it cannot be.
+fn archive(
+    in directory: Slice[u8],
+    in name: Str,
+    in version: Str,
+    in dependencies: Str,
+    in source: Str,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut manifest = text(in "[package]\nname = \"");
+    manifest.extend(in name.as_bytes());
+    manifest.extend(in "\"\nversion = \"".as_bytes());
+    manifest.extend(in version.as_bytes());
+    manifest.extend(in "\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n[dependencies]\n".as_bytes());
+    manifest.extend(in dependencies.as_bytes());
+    let sources = under(in directory, in "/src");
+    create_dir_all_path(in sources.as_slice());
+    let file = under(in directory, in "/Loom.toml");
+    write_path(in file.as_slice(), in manifest.as_slice());
+    let library = under(in directory, in "/src/lib.ves");
+    write_path(in library.as_slice(), in source.as_bytes());
+    let mut r#out = ChunkSeq::new[u8]();
+    handle Fail[VpkgError] in {
+        r#out = pack_dir(in directory);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    r#out
+}
+
+enum Outcome {
+    Published,
+    Refused(ReplayError),
+}
+
+fn upload(
+    inout registry: TestRegistry,
+    in compiler: Slice[u8],
+    in work: Slice[u8],
+    in bytes: Slice[u8],
+    inout report: ChunkSeq[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let scratch = under(in work, in "/replay");
+    handle Fail[ReplayError] in {
+        publish_upload(
+            inout registry,
+            in bytes,
+            in compiler,
+            in scratch.as_slice(),
+            COSIGNED_AT,
+            inout report,
+        );
+        Outcome::Published
+    } with {
+        return v => v,
+        raise(e, _) => Outcome::Refused(e),
+    }
+}
+
+// Says which case failed, with what the compiler said.
+fn expect(passed: bool, in name: Str, in report: Slice[u8], inout all: bool)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if !passed {
+        write_stderr(in "loom replay: ".as_bytes());
+        write_stderr(in name.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        write_stderr(in report);
+        all = false;
+    }
+}
+
+fn published(outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Published => true,
+        Outcome::Refused(_) => false,
+    }
+}
+
+fn refused(outcome: Outcome, expected: ReplayError) -> bool {
+    match outcome {
+        Outcome::Published => false,
+        Outcome::Refused(e) => e == expected,
+    }
+}
+
+fn cases(inout registry: TestRegistry, in compiler: Slice[u8], in work: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Fail[IoError]] {
+    let mut all = true;
+    let mut report = ChunkSeq::new[u8]();
+
+    let dir = under(in work, in "/str-1.0.0");
+    let first = archive(
+        in dir.as_slice(),
+        in "@acme/str",
+        in "1.0.0",
+        in NO_DEPENDENCIES,
+        in STR_SOURCE,
+    );
+    let outcome = upload(inout registry, in compiler, in work, in first.as_slice(), inout report);
+    expect(
+        published(outcome),
+        in "a release with no dependencies",
+        in report.as_slice(),
+        inout all,
+    );
+
+    // An addition needs a new minor version, which only the exported
+    // interface shows.
+    let dir = under(in work, in "/str-1.0.1");
+    let patch = archive(
+        in dir.as_slice(),
+        in "@acme/str",
+        in "1.0.1",
+        in NO_DEPENDENCIES,
+        in STR_SOURCE_MORE,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in patch.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::UploadRefused(PublishError::VersionTooLow)),
+        in "an addition in a patch release",
+        in report.as_slice(),
+        inout all,
+    );
+
+    let dir = under(in work, in "/fmt");
+    let fmt = archive(
+        in dir.as_slice(),
+        in "@acme/fmt",
+        in "1.0.0",
+        in STR_DEPENDENCY,
+        in FMT_SOURCE,
+    );
+    report.clear();
+    let mut interface = ChunkSeq::new[u8]();
+    let exported = under(in work, in "/export");
+    let ran = handle Fail[ReplayError] in {
+        interface = export_interface(
+            in registry,
+            in fmt.as_slice(),
+            in compiler,
+            in exported.as_slice(),
+            inout report,
+        );
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    let own = holds(in interface.as_slice(), in FOURFOLD_EXPORT)
+        && !holds(in interface.as_slice(), in TWICE_EXPORT);
+    expect(
+        ran && own,
+        in "the interface holds the upload's own items",
+        in report.as_slice(),
+        inout all,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in fmt.as_slice(), inout report);
+    expect(
+        published(outcome),
+        in "a release with a registry dependency",
+        in report.as_slice(),
+        inout all,
+    );
+
+    let dir = under(in work, in "/guard");
+    let guard = archive(
+        in dir.as_slice(),
+        in "@acme/guard",
+        in "1.0.0",
+        in STANDARD_DEPENDENCY,
+        in GUARD_SOURCE,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in guard.as_slice(), inout report);
+    expect(
+        published(outcome),
+        in "a release with a standard dependency",
+        in report.as_slice(),
+        inout all,
+    );
+
+    let dir = under(in work, in "/lost");
+    let lost = archive(
+        in dir.as_slice(),
+        in "@acme/lost",
+        in "1.0.0",
+        in MISSING_DEPENDENCY,
+        in STR_SOURCE,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in lost.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::DependencyUnresolved),
+        in "a dependency nothing published meets",
+        in report.as_slice(),
+        inout all,
+    );
+
+    let dir = under(in work, in "/wrong");
+    let wrong = archive(
+        in dir.as_slice(),
+        in "@acme/wrong",
+        in "1.0.0",
+        in NO_DEPENDENCIES,
+        in ILL_TYPED_SOURCE,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in wrong.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::BuildRefused),
+        in "a release that does not check",
+        in report.as_slice(),
+        inout all,
+    );
+
+    let held = releases(in registry);
+    report.clear();
+    expect(held.len() == 3, in "only what passed is published", in report.as_slice(), inout all);
+    all
+}
+
+// A new directory for the cases; empty when none can be made.
+fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut parent = text(in TEMPORARY_DEFAULT);
+    if let Option::Some(value) = var(in TEMPORARY) {
+        if !value.is_empty() {
+            parent = text(in value.as_str());
+        }
+    }
+    for attempt in 0..SCRATCH_ATTEMPTS {
+        let mut name = under(in parent.as_slice(), in SCRATCH_PREFIX);
+        let mut rest = attempt;
+        loop {
+            name.push(wrapping_u8(wrapping_u64(DIGIT_ZERO) +% rest % DECIMAL));
+            rest = rest / DECIMAL;
+            if rest == 0 {
+                break;
+            }
+        }
+        if makes(in name.as_slice()) {
+            return name;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// Whether the directory `name` is new and now exists.
+fn makes(in name: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(directory) = String::from_utf8(in name) else {
+        return false;
+    };
+    handle Fail[IoError] in {
+        create_dir(in directory.as_str());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn discard(in name: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(directory) = String::from_utf8(in name) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in directory.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => text(in value.as_str()),
+        Option::None => return FAILED,
+    };
+    let work = scratch_directory();
+    if work.is_empty() {
+        return FAILED;
+    }
+    let mut registry = ChunkSeq::new[TestRegistry]();
+    handle Fail[PublishError] in {
+        registry.push(test_registry());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    let mut passed = false;
+    if let Option::Some(made) = registry.pop() {
+        let mut held = made;
+        passed = handle Fail[IoError] in {
+            cases(inout held, in compiler.as_slice(), in work.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+    }
+    discard(in work.as_slice());
+    if !passed {
+        return FAILED;
+    }
+    0
+}

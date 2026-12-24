@@ -1,0 +1,909 @@
+// `textDocument/definition` from a `.ves` document to a `sys module`
+// declaration it imports. It reads the text alone, so it answers while the
+// document's package does not check: the `use` path that names the word under
+// the cursor gives the module and the declaration, the package's manifest
+// gives the module's file, and the file's outline gives the location. The
+// caller reads the files.
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
+use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
+use @vesper/lsp::{NO_TOKEN, decoded, new_doc};
+use @vesper/lsp-features::definition_start;
+use @vesper/lsp::commands::{get, method_is};
+use @vesper/serde::{Doc, Error as JsonError, doc_new, doc_parse};
+use @vesper/serde::json::json_limits;
+use @vesper/span::Position;
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_ir::SysSpan;
+use @vesper/vsys::module_outline::{SysDecl, SysDeclKind, holds_one};
+use @vesper/vsys::module_parse::reads_as_sys_module;
+use @vesper/vsys::module_target::{SysTarget, target_of};
+use self::answer::{document_uri, find_document, same_bytes};
+use self::request::parse_request;
+use self::sys_requests::{
+    declared_at,
+    lines_of,
+    offset_of,
+    outline_of,
+    put_location,
+    range_of,
+    request_position,
+};
+
+// The segment that names the `sys module` files of a package.
+const SYS_SEGMENT: Str = "sys";
+// The words that start a path from the document's own package.
+const SELF_WORD: Str = "self";
+const SUPER_WORD: Str = "super";
+const CRATE_WORD: Str = "crate";
+// The manifest's tables of modules and dependencies, and their path key.
+const MODULE_TABLE: Str = "vsys";
+const DEPENDENCY_TABLE: Str = "dependencies";
+const PATH_KEY: Str = "path";
+const USE_WORD: Str = "use";
+const ALIAS_WORD: Str = "as";
+const PATH_SEPARATOR: Str = "::";
+const FIELD_ACCESS: Str = ".";
+const DEPENDENCY_SIGIL: Str = "@";
+const STATEMENT_END: Str = ";";
+const GROUP_OPEN: Str = "{";
+const GROUP_CLOSE: Str = "}";
+const GROUP_SEPARATOR: Str = ",";
+// What names the view type of a mapping.
+const VIEW_SUFFIX: Str = "View";
+
+// A token index or a list position that does not exist.
+const ABSENT: u64 = 18446744073709551615;
+
+const PARENT_SEGMENT: Str = "..";
+const SAME_SEGMENT: Str = ".";
+const URI_SEPARATOR: u8 = 47;
+// `file://`, which no parent goes above.
+const URI_ROOT: Str = "file://";
+const PERCENT: u8 = 37;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
+const HEX_RADIX: u8 = 16;
+
+// The declaration an import refers to: `owner::name` of the module `module`,
+// in the dependency `dependency` or, when that is empty, in the document's own
+// package. An empty `name` is the module itself.
+pub struct SysImport {
+    dependency: ChunkSeq[u8],
+    module: ChunkSeq[u8],
+    owner: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+}
+
+// A definition request over a name imported from a `sys module`.
+pub struct SysSite {
+    uri: ChunkSeq[u8],
+    import: SysImport,
+}
+
+// ------------------------------------------------------------ tokens
+
+// The tokens of `source` but for comments and blanks.
+fn tokens_of(in source: Slice[u8]) -> ChunkSeq[SysSpan] {
+    let mut diags = diags_new();
+    let table = lex_raw(in source, inout diags);
+    let mut spans = ChunkSeq::new[SysSpan]();
+    let mut i: u64 = 0;
+    loop {
+        let start = token_start(in table, i);
+        let end = token_end(in table, i);
+        if end <= start || end > source.len() {
+            return spans;
+        }
+        if !trivia_kind(token_kind(in table, i)) && !blank_token(in source, start) {
+            spans.push(SysSpan { start, end });
+        }
+        i = i +% 1;
+    }
+}
+
+fn blank_token(in source: Slice[u8], at: u64) -> bool {
+    let byte = source.try_get(at).unwrap_or(0);
+    byte == b' ' || byte == b'\t' || byte == b'\r' || byte == b'\n'
+}
+
+fn token_is(in source: Slice[u8], in tokens: Slice[SysSpan], i: u64, in text: Str) -> bool {
+    match tokens.try_get(i) {
+        Option::Some(span) => same_bytes(in source[span.start..span.end], in text.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Whether token `i` is an identifier or a keyword.
+fn token_is_word(in source: Slice[u8], in tokens: Slice[SysSpan], i: u64) -> bool {
+    let Option::Some(span) = tokens.try_get(i) else {
+        return false;
+    };
+    let first = source.try_get(span.start).unwrap_or(0);
+    let quoted = span.end -% span.start > 1 && {
+        let second = source.try_get(span.start +% 1).unwrap_or(0);
+        second == b'"' || second == b'\''
+    };
+    !quoted
+        && (first == b'_' || (first >= b'a' && first <= b'z') || (first >= b'A' && first <= b'Z'))
+}
+
+fn token_bytes(in source: Slice[u8], in tokens: Slice[SysSpan], i: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if let Option::Some(span) = tokens.try_get(i) {
+        text.extend(in source[span.start..span.end]);
+    }
+    text
+}
+
+// ------------------------------------------------------------ use paths
+
+// A path a `use` declaration brings in: its dependency (empty for none) and
+// the tokens of its segments.
+struct UsePath {
+    dependency: SysSpan,
+    segments: ChunkSeq[u64],
+}
+
+fn copy_indices(in from: Slice[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in from);
+    copy
+}
+
+// The `{` of the group that holds token `i`, looking no further back than token
+// `from`, or `ABSENT`.
+fn group_open(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, i: u64) -> u64 {
+    let mut nested: u64 = 0;
+    let mut j = i;
+    while j > from {
+        j = j -% 1;
+        if token_is(in source, in tokens, j, in GROUP_CLOSE) {
+            nested = nested +% 1;
+        } else if token_is(in source, in tokens, j, in GROUP_OPEN) {
+            if nested == 0 {
+                return j;
+            }
+            nested = nested -% 1;
+        }
+    }
+    ABSENT
+}
+
+// How many segments of the path that starts at token `from` precede the group
+// that opens at token `open`.
+fn segments_before(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, open: u64) -> u64 {
+    let mut count: u64 = 0;
+    let mut j = open;
+    while j > from {
+        j = j -% 1;
+        if token_is_word(in source, in tokens, j) {
+            count = count +% 1;
+        } else if token_is(in source, in tokens, j, in GROUP_SEPARATOR) {
+            // Skip the paths beside this one, back to the enclosing group.
+            let enclosing = group_open(in source, in tokens, from, j);
+            if enclosing == ABSENT {
+                return count;
+            }
+            j = enclosing;
+        }
+    }
+    count
+}
+
+// The path of the `use` declaration at token `at` that ends at token `cursor`,
+// or that binds the local name `name`. `ABSENT` or an empty `name` asks for
+// the other one only.
+fn use_path_of(
+    in source: Slice[u8],
+    in tokens: Slice[SysSpan],
+    at: u64,
+    cursor: u64,
+    in name: Slice[u8],
+) -> Option[UsePath] {
+    let mut i = at +% 1;
+    let mut dependency = SysSpan { start: 0, end: 0 };
+    if token_is(in source, in tokens, i, in DEPENDENCY_SIGIL) {
+        let Option::Some(sigil) = tokens.try_get(i) else {
+            return Option::None;
+        };
+        let mut end = sigil.end;
+        while i < tokens.len()
+            && !token_is(in source, in tokens, i, in PATH_SEPARATOR)
+            && !token_is(in source, in tokens, i, in STATEMENT_END)
+        {
+            if let Option::Some(span) = tokens.try_get(i) {
+                end = span.end;
+            }
+            i = i +% 1;
+        }
+        dependency = SysSpan { start: sigil.start, end };
+    }
+    let from = i;
+    let mut segments = ChunkSeq::new[u64]();
+    // The token that binds the local name of the path being read.
+    let mut local = ABSENT;
+    while i < tokens.len() {
+        let end = token_is(in source, in tokens, i, in STATEMENT_END);
+        let close = token_is(in source, in tokens, i, in GROUP_CLOSE);
+        let comma = token_is(in source, in tokens, i, in GROUP_SEPARATOR);
+        if end || close || comma {
+            if local != ABSENT && !name.is_empty() {
+                let bound = token_bytes(in source, in tokens, local);
+                if same_bytes(in bound.as_slice(), in name) {
+                    return Option::Some(UsePath { dependency, segments });
+                }
+            }
+            local = ABSENT;
+            if end {
+                return Option::None;
+            }
+            // The next path starts where the paths of this group do.
+            let open = group_open(in source, in tokens, from, i);
+            let kept = if open == ABSENT {
+                0
+            } else {
+                segments_before(in source, in tokens, from, open)
+            };
+            segments.truncate(kept);
+        } else if token_is(in source, in tokens, i, in ALIAS_WORD) {
+            i = i +% 1;
+            local = i;
+            if i == cursor {
+                return Option::Some(UsePath { dependency, segments });
+            }
+        } else if token_is_word(in source, in tokens, i) {
+            segments.push(i);
+            local = i;
+            if i == cursor {
+                return Option::Some(UsePath { dependency, segments });
+            }
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+// The token that ends the `use` declaration at token `at`.
+fn use_end(in source: Slice[u8], in tokens: Slice[SysSpan], at: u64) -> u64 {
+    let mut i = at;
+    while i < tokens.len() && !token_is(in source, in tokens, i, in STATEMENT_END) {
+        i = i +% 1;
+    }
+    i
+}
+
+// The `use` declaration whose text holds byte `at`, or `ABSENT`.
+fn use_holding(in source: Slice[u8], in tokens: Slice[SysSpan], at: u64) -> u64 {
+    for i in 0..tokens.len() {
+        if !token_is(in source, in tokens, i, in USE_WORD) {
+            continue;
+        }
+        let last = use_end(in source, in tokens, i);
+        match (tokens.try_get(i), tokens.try_get(last)) {
+            (Option::Some(first), Option::Some(end)) => {
+                if at >= first.start && at < end.end {
+                    return i;
+                }
+            },
+            _ => {},
+        }
+    }
+    ABSENT
+}
+
+// The path any `use` declaration of the document binds `name` to.
+fn bound_path(
+    in source: Slice[u8],
+    in tokens: Slice[SysSpan],
+    in name: Slice[u8],
+) -> Option[UsePath] {
+    for i in 0..tokens.len() {
+        if !token_is(in source, in tokens, i, in USE_WORD) {
+            continue;
+        }
+        if let Option::Some(path) = use_path_of(in source, in tokens, i, ABSENT, in name) {
+            return Option::Some(path);
+        }
+    }
+    Option::None
+}
+
+// Whether token `i` starts a path from the package: `self`, `super` or `crate`.
+fn package_word(in source: Slice[u8], in tokens: Slice[SysSpan], i: u64) -> bool {
+    token_is(in source, in tokens, i, in SELF_WORD)
+        || token_is(in source, in tokens, i, in SUPER_WORD)
+        || token_is(in source, in tokens, i, in CRATE_WORD)
+}
+
+// What `path` imports from a `sys module`, if it names one:
+// `[self::|super::]sys::<module>[::[<owner>::]<name>]`, or
+// `@<package>::sys::…` for a dependency.
+fn imported(
+    in source: Slice[u8],
+    in tokens: Slice[SysSpan],
+    in path: UsePath,
+) -> Option[SysImport] {
+    let n = path.segments.len();
+    let mut s: u64 = 0;
+    while s < n && package_word(in source, in tokens, path.segments.try_get(s).unwrap_or(ABSENT)) {
+        s = s +% 1;
+    }
+    let from_dependency = path.dependency.end > path.dependency.start;
+    if from_dependency && s != 0 {
+        return Option::None;
+    }
+    if s >= n
+        || !token_is(
+            in source,
+            in tokens,
+            path.segments.try_get(s).unwrap_or(ABSENT),
+            in SYS_SEGMENT,
+        )
+    {
+        return Option::None;
+    }
+    let module_at = path.segments.try_get(s +% 1)?;
+    // The segments after the module: none, a name, or an owner and a name.
+    let rest = n -% (s +% 2);
+    let mut owner = ChunkSeq::new[u8]();
+    let mut name = ChunkSeq::new[u8]();
+    if rest == 1 {
+        name = token_bytes(in source, in tokens, path.segments.try_get(s +% 2)?);
+    } else if rest == 2 {
+        owner = token_bytes(in source, in tokens, path.segments.try_get(s +% 2)?);
+        name = token_bytes(in source, in tokens, path.segments.try_get(s +% 3)?);
+    } else if rest != 0 {
+        return Option::None;
+    }
+    let mut dependency = ChunkSeq::new[u8]();
+    dependency.extend(in source[path.dependency.start..path.dependency.end]);
+    let module = token_bytes(in source, in tokens, module_at);
+    Option::Some(SysImport { dependency, module, owner, name })
+}
+
+// What the word at token `cursor` imports from a `sys module`.
+fn import_at(in source: Slice[u8], in tokens: Slice[SysSpan], cursor: u64) -> Option[SysImport] {
+    let Option::Some(word) = tokens.try_get(cursor) else {
+        return Option::None;
+    };
+    if !token_is_word(in source, in tokens, cursor) {
+        return Option::None;
+    }
+    let none = ChunkSeq::new[u8]();
+    let declaration = use_holding(in source, in tokens, word.start);
+    if declaration != ABSENT {
+        let path = use_path_of(in source, in tokens, declaration, cursor, in none.as_slice())?;
+        return imported(in source, in tokens, in path);
+    }
+    if cursor > 0 && token_is(in source, in tokens, cursor -% 1, in FIELD_ACCESS) {
+        return Option::None;
+    }
+    // The first segment of the path that ends at the cursor.
+    let mut first = cursor;
+    while first > 1
+        && token_is(in source, in tokens, first -% 1, in PATH_SEPARATOR)
+        && token_is_word(in source, in tokens, first -% 2)
+    {
+        first = first -% 2;
+    }
+    let whole = package_word(in source, in tokens, first)
+        || token_is(in source, in tokens, first, in SYS_SEGMENT);
+    let mut path = UsePath {
+        dependency: SysSpan { start: 0, end: 0 },
+        segments: ChunkSeq::new[u64](),
+    };
+    let mut next = first;
+    if !whole {
+        let local = token_bytes(in source, in tokens, first);
+        path = bound_path(in source, in tokens, in local.as_slice())?;
+        next = first +% 2;
+    }
+    let mut segments = copy_indices(in path.segments.as_slice());
+    while next <= cursor {
+        segments.push(next);
+        next = next +% 2;
+    }
+    let full = UsePath { dependency: path.dependency, segments };
+    imported(in source, in tokens, in full)
+}
+
+// The definition request `body` over the open documents `docs`, when its
+// cursor is on a name a `.ves` document imports from a `sys module`.
+pub fn sys_import_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[SysSite] {
+    let mut doc = new_doc();
+    let env = parse_request(inout doc, in body)?;
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    if !method_is(in method.as_slice(), in "textDocument/definition") {
+        return Option::None;
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    let mut unused = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, env.params, inout uri, inout unused) {
+        return Option::None;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return Option::None;
+    }
+    let source = docs[found.text_at..(found.text_at +% found.text_len)];
+    if reads_as_sys_module(in uri.as_slice(), in source) {
+        return Option::None;
+    }
+    let position = request_position(in doc, in body, env.params, inout unused)?;
+    let import = import_of(in source, position)?;
+    Option::Some(SysSite { uri, import })
+}
+
+// What the word at `position` of the `.ves` document `source` imports.
+fn import_of(in source: Slice[u8], position: Position) -> Option[SysImport] {
+    let text = String::from_utf8(in source)?;
+    let lines = lines_of(in text.as_str())?;
+    let at = offset_of(in text.as_str(), in lines, position)?;
+    let tokens = tokens_of(in source);
+    let mut cursor = ABSENT;
+    for i in 0..tokens.len() {
+        if let Option::Some(span) = tokens.try_get(i) {
+            if at >= span.start && at < span.end {
+                cursor = i;
+            }
+        }
+    }
+    if cursor == ABSENT {
+        return Option::None;
+    }
+    // A declaration of the document itself, such as a local variable, wins
+    // over an import of the same name.
+    if let Option::Some(start) = definition_start(in source, position.line, position.character) {
+        if use_holding(in source, in tokens.as_slice(), start) == ABSENT {
+            return Option::None;
+        }
+    }
+    import_at(in source, in tokens.as_slice(), cursor)
+}
+
+// The text of the open document `uri`, when it is open.
+pub fn open_text(in docs: Slice[u8], in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let found = find_document(in docs, in uri);
+    if !found.ok {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in docs[found.text_at..(found.text_at +% found.text_len)]);
+    Option::Some(text)
+}
+
+// ------------------------------------------------------------ manifest
+
+// The string at `[<table>.<name>] <key>` of the manifest text.
+fn manifest_string(
+    in manifest: Slice[u8],
+    in table: Str,
+    in name: Slice[u8],
+    in key: Str,
+) -> Option[ChunkSeq[u8]] {
+    let (ok, json) = manifest_from_toml(in manifest);
+    if !ok {
+        return Option::None;
+    }
+    let body = json.as_slice();
+    let mut doc = doc_new();
+    let parsed = handle Fail[JsonError] in {
+        doc_parse(inout doc, in body, json_limits());
+        true
+    } with {
+        return v => v,
+        raise(_refused, _) => false,
+    };
+    if !parsed {
+        return Option::None;
+    }
+    let name = String::from_utf8(in name)?;
+    let entries = get(in doc, in body, 0, in table);
+    if entries == NO_TOKEN {
+        return Option::None;
+    }
+    let entry = get(in doc, in body, entries, in name.as_str());
+    if entry == NO_TOKEN {
+        return Option::None;
+    }
+    let at = get(in doc, in body, entry, in key);
+    if at == NO_TOKEN {
+        return Option::None;
+    }
+    let mut value = ChunkSeq::new[u8]();
+    decoded(in doc, in body, at, inout value);
+    if value.is_empty() {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+// The file of `[vsys.<module>]`, relative to the manifest's directory.
+pub fn manifest_sys_path(in manifest: Slice[u8], in module: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    manifest_string(in manifest, in MODULE_TABLE, in module, in PATH_KEY)
+}
+
+// The directory of the dependency `package`, relative to the manifest's. A
+// dependency without a `path` has none here.
+pub fn manifest_dependency_path(
+    in manifest: Slice[u8],
+    in package: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    manifest_string(in manifest, in DEPENDENCY_TABLE, in package, in PATH_KEY)
+}
+
+// ------------------------------------------------------------ URIs
+
+// The length of the URI of the directory that holds `uri`, or None at the
+// root.
+pub fn parent_uri_len(in uri: Slice[u8]) -> Option[u64] {
+    let mut i = uri.len();
+    while i > 0 {
+        i = i -% 1;
+        if uri.try_get(i) == Option::Some(URI_SEPARATOR) {
+            if i < URI_ROOT.as_bytes().len() {
+                return Option::None;
+            }
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// Whether a byte stands for itself in a URI's path.
+fn unreserved(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'-'
+        || byte == b'.'
+        || byte == b'_'
+        || byte == b'~'
+        || byte == b'@'
+        || byte == b'+'
+}
+
+fn put_segment(inout uri: ChunkSeq[u8], in segment: Slice[u8]) {
+    uri.push(URI_SEPARATOR);
+    for byte in segment {
+        if unreserved(byte) {
+            uri.push(byte);
+        } else {
+            let digits = HEX_DIGITS.as_bytes();
+            uri.push(PERCENT);
+            uri.push(digits.try_get(widen_u64(byte / HEX_RADIX)).unwrap_or(0));
+            uri.push(digits.try_get(widen_u64(byte % HEX_RADIX)).unwrap_or(0));
+        }
+    }
+}
+
+// The URI of the relative file path `path` under the directory URI `base`, or
+// None when the path climbs above the root.
+pub fn joined_uri(in base: Slice[u8], in path: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut uri = ChunkSeq::new[u8]();
+    uri.extend(in base);
+    let mut start: u64 = 0;
+    for i in 0..(path.len() +% 1) {
+        if i < path.len() && path.try_get(i) != Option::Some(URI_SEPARATOR) {
+            continue;
+        }
+        let segment = path[start..i];
+        start = i +% 1;
+        if segment.is_empty() || same_bytes(in segment, in SAME_SEGMENT.as_bytes()) {
+            continue;
+        }
+        if same_bytes(in segment, in PARENT_SEGMENT.as_bytes()) {
+            let above = parent_uri_len(in uri.as_slice())?;
+            uri.truncate(above);
+        } else {
+            put_segment(inout uri, in segment);
+        }
+    }
+    Option::Some(uri)
+}
+
+// ------------------------------------------------------------ declaration
+
+// Whether `decl` is the one `import` names, in the module text `source`.
+fn names(
+    in source: Slice[u8],
+    in decls: Slice[SysDecl],
+    in decl: SysDecl,
+    in import: SysImport,
+) -> bool {
+    if !same_bytes(in source[decl.name.start..decl.name.end], in import.name.as_slice()) {
+        return false;
+    }
+    match decls.try_get(decl.owner) {
+        Option::Some(owner) =>
+            !import.owner.is_empty()
+                && same_bytes(
+                    in source[owner.name.start..owner.name.end],
+                    in import.owner.as_slice(),
+                ),
+        Option::None => import.owner.is_empty(),
+    }
+}
+
+// The declarations that `target` keeps, or none when the reader refuses.
+fn active_on(in source: Slice[u8], target: SysTarget) -> ChunkSeq[u64] {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in source, target);
+        declared_at(in ir)
+    } with {
+        return v => v,
+        raise(_refused, _) => ChunkSeq::new[u64](),
+    }
+}
+
+// The declaration `import` names among `decls`, preferring one that `active`
+// keeps.
+fn declared_name(
+    in source: Slice[u8],
+    in decls: Slice[SysDecl],
+    in active: Slice[u64],
+    in import: SysImport,
+) -> Option[SysSpan] {
+    let mut first: Option[SysSpan] = Option::None;
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        if !names(in source, in decls, in decl, in import) {
+            continue;
+        }
+        if holds_one(in active, decl.span) {
+            return Option::Some(decl.name);
+        }
+        if first == Option::None {
+            first = Option::Some(decl.name);
+        }
+    }
+    first
+}
+
+// The mapping whose view type `import` names: the type `MView` of a mapping `M`
+// has no declaration of its own.
+fn viewed_mapping(
+    in source: Slice[u8],
+    in decls: Slice[SysDecl],
+    in active: Slice[u64],
+    in import: SysImport,
+) -> Option[SysSpan] {
+    let name = import.name.as_slice();
+    let suffix = VIEW_SUFFIX.as_bytes();
+    if !import.owner.is_empty() || name.len() <= suffix.len() {
+        return Option::None;
+    }
+    let mapping = name[0..(name.len() -% suffix.len())];
+    if !same_bytes(in name[mapping.len()..name.len()], in suffix) {
+        return Option::None;
+    }
+    let mut found: Option[SysSpan] = Option::None;
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        let is_mapping = match decl.kind {
+            SysDeclKind::YdMapping => true,
+            _ => false,
+        };
+        if is_mapping
+            && same_bytes(in source[decl.name.start..decl.name.end], in mapping)
+            && (found == Option::None || holds_one(in active, decl.span))
+        {
+            found = Option::Some(decl.name);
+        }
+    }
+    found
+}
+
+// Where `import` is declared in the module text `source`: its name, or the
+// start of the file for the module itself.
+fn declaration_at(
+    in source: Slice[u8],
+    in import: SysImport,
+    target: SysTarget,
+) -> Option[SysSpan] {
+    if import.name.is_empty() {
+        return Option::Some(SysSpan { start: 0, end: 0 });
+    }
+    let decls = outline_of(in source);
+    let active = active_on(in source, target);
+    match declared_name(in source, in decls.as_slice(), in active.as_slice(), in import) {
+        Option::Some(span) => Option::Some(span),
+        Option::None =>
+            viewed_mapping(in source, in decls.as_slice(), in active.as_slice(), in import),
+    }
+}
+
+// Writes the location of `import` in the module file `uri` with text `source`,
+// read for the target `triple`. False when the file does not declare it.
+pub fn sys_declaration_answer(
+    in uri: Slice[u8],
+    in source: Slice[u8],
+    in import: SysImport,
+    in triple: Str,
+    inout result: ChunkSeq[u8],
+) -> bool {
+    if !reads_as_sys_module(in uri, in source) {
+        return false;
+    }
+    let Option::Some(target) = target_of(in triple) else {
+        return false;
+    };
+    let Option::Some(text) = String::from_utf8(in source) else {
+        return false;
+    };
+    let Option::Some(lines) = lines_of(in text.as_str()) else {
+        return false;
+    };
+    let Option::Some(span) = declaration_at(in source, in import, target) else {
+        return false;
+    };
+    let Option::Some(range) = range_of(in text.as_str(), in lines, span) else {
+        return false;
+    };
+    result.truncate(0);
+    put_location(inout result, in uri, range);
+    true
+}
+
+test {
+    use @vesper/lsp-features::json::put_u64;
+
+    fn source_text() -> Str {
+        "use self::sys::clock::{read_time, Clock};\nuse @vesper/other::sys::os::{close as shut};\nuse self::sys::native;\nfn run() {\n    read_time(Clock::REALTIME, out t);\n    shut(1);\n    native::ping(1);\n    let read_time = 2;\n    read_time +% 1;\n    x.read_time();\n}\nuse self::{helpers::{a, b}, sys::disk::{read, write as put}};\n"
+    }
+
+    fn put_text(inout dst: ChunkSeq[u8], in text: Str) {
+        dst.extend(in text.as_bytes());
+    }
+
+    fn put_len(inout dst: ChunkSeq[u8], value: u64) {
+        let mut word = value;
+        for _ in 0..8 {
+            dst.push(wrapping_u8(word & 255));
+            word = word >> 8;
+        }
+    }
+
+    // The import a definition request at `line`, `character` of the source
+    // finds, written `dependency|module|owner|name`, or nothing.
+    fn found_at(line: u64, character: u64) -> ChunkSeq[u8] {
+        let uri = "file:///a.ves";
+        let mut body = ChunkSeq::new[u8]();
+        put_text(
+            inout body,
+            in "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/definition\",",
+        );
+        put_text(inout body, in "\"params\":{\"textDocument\":{\"uri\":\"file:///a.ves\"},");
+        put_text(inout body, in "\"position\":{\"line\":");
+        put_u64(inout body, line);
+        put_text(inout body, in ",\"character\":");
+        put_u64(inout body, character);
+        put_text(inout body, in "}}}");
+        let text = source_text();
+        let mut docs = ChunkSeq::new[u8]();
+        put_len(inout docs, 1);
+        put_len(inout docs, uri.len());
+        put_text(inout docs, in uri);
+        put_len(inout docs, 1);
+        put_len(inout docs, text.len());
+        put_text(inout docs, in text);
+        let mut found = ChunkSeq::new[u8]();
+        if let Option::Some(site) = sys_import_site(in body.as_slice(), in docs.as_slice()) {
+            found.extend(in site.import.dependency.as_slice());
+            found.push(b'|');
+            found.extend(in site.import.module.as_slice());
+            found.push(b'|');
+            found.extend(in site.import.owner.as_slice());
+            found.push(b'|');
+            found.extend(in site.import.name.as_slice());
+        }
+        found
+    }
+
+    fn imports(line: u64, character: u64, in want: Str) -> bool {
+        found_at(line, character).as_slice().eq(in want.as_bytes())
+    }
+
+    fn test_called_name_is_imported() -> bool {
+        imports(4, 4, in "|clock||read_time") && imports(4, 14, in "|clock||Clock")
+    }
+
+    fn test_variant_of_an_imported_enum() -> bool {
+        imports(4, 21, in "|clock|Clock|REALTIME")
+    }
+
+    fn test_alias_of_a_dependency_import() -> bool {
+        imports(5, 4, in "@vesper/other|os||close")
+    }
+
+    fn test_path_through_an_imported_module() -> bool {
+        imports(6, 12, in "|native||ping") && imports(6, 4, in "|native||")
+    }
+
+    fn test_words_of_a_use_declaration() -> bool {
+        imports(0, 15, in "|clock||")
+            && imports(0, 23, in "|clock||read_time")
+            && imports(1, 29, in "@vesper/other|os||close")
+            && imports(1, 38, in "@vesper/other|os||close")
+    }
+
+    fn test_path_inside_nested_groups() -> bool {
+        imports(11, 40, in "|disk||read")
+            && imports(11, 55, in "|disk||write")
+            && imports(11, 21, in "")
+    }
+
+    fn test_local_and_member_names_are_not_imports() -> bool {
+        imports(8, 4, in "") && imports(9, 6, in "")
+    }
+
+    // Where the module declares what the source's `use` of `name` imports.
+    fn declares(in name: Str, in part: Str) -> bool {
+        let mut import = SysImport {
+            dependency: ChunkSeq::new[u8](),
+            module: ChunkSeq::new[u8](),
+            owner: ChunkSeq::new[u8](),
+            name: ChunkSeq::new[u8](),
+        };
+        put_text(inout import.name, in name);
+        let mut result = ChunkSeq::new[u8]();
+        let found = sys_declaration_answer(
+            in "file:///m.vsys".as_bytes(),
+            in "sys module m;\nlink system \"c\";\nlinear extern mapping FileMap (invalid = 0);\n"
+                .as_bytes(),
+            in import,
+            in "x86_64-unknown-linux-gnu",
+            inout result,
+        );
+        let want = part.as_bytes();
+        if !found {
+            return want.len() == 0;
+        }
+        result.len() >= want.len() && result.as_slice()[0..want.len()].eq(in want)
+    }
+
+    fn test_view_type_answers_its_mapping() -> bool {
+        let mapping = "{\"range\":{\"end\":{\"character\":29,\"line\":2},\"start\":{\"character\":22,\"line\":2}},";
+        declares(in "FileMap", in mapping)
+            && declares(in "FileMapView", in mapping)
+            && declares(in "OtherView", in "")
+    }
+
+    fn manifest_text() -> Str {
+        "[package]\nname = \"@a/b\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\n\"@vesper/other\" = { version = \"^0.1\", path = \"../other\" }\n[vsys.clock]\npath = \"sys/clock.vsys\"\n"
+    }
+
+    fn reads(in found: Option[ChunkSeq[u8]], in want: Str) -> bool {
+        match found {
+            Option::Some(text) => text.as_slice().eq(in want.as_bytes()),
+            Option::None => want.len() == 0,
+        }
+    }
+
+    fn test_manifest_names_the_module_and_dependency() -> bool {
+        let manifest = manifest_text().as_bytes();
+        reads(manifest_sys_path(in manifest, in "clock".as_bytes()), in "sys/clock.vsys")
+            && reads(manifest_sys_path(in manifest, in "other".as_bytes()), in "")
+            && reads(
+                manifest_dependency_path(in manifest, in "@vesper/other".as_bytes()),
+                in "../other",
+            )
+    }
+
+    fn test_uri_of_a_relative_path() -> bool {
+        let base = "file:///r/pkg".as_bytes();
+        reads(
+            joined_uri(in base, in "../other/sys/a b.vsys".as_bytes()),
+            in "file:///r/other/sys/a%20b.vsys",
+        )
+            && parent_uri_len(in base) == Option::Some("file:///r".len())
+            && parent_uri_len(in "file:///r".as_bytes()) == Option::Some("file://".len())
+            && parent_uri_len(in "file://".as_bytes()) == Option::None
+    }
+}

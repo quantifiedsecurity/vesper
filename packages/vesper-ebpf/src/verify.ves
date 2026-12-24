@@ -31,7 +31,6 @@ const OUTCOME_ACCEPTED: u64 = 0;
 const OUTCOME_REJECTED: u64 = 1;
 // Header words of an accepted outcome before the subprogram stacks.
 const ACCEPT_HEAD: u64 = 8;
-const NONE: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
 // The verifier's frames are rounded to 32 bytes (`div_ceil(32) * 32`).
 const FRAME_ROUND: u64 = 32;
@@ -43,13 +42,13 @@ const DECODE_BAD_REGISTER: u64 = 1;
 const DECODE_INVALID_OPCODE: u64 = 2;
 const DECODE_RESERVED_FIELD: u64 = 3;
 
-// A rejection: the instruction (NONE for none), the rule and message.
+// A rejection: the instruction, when one is at fault, the rule and message.
 // Otherwise the report: insns processed, states stored, paths, pruned and
 // widened states, worst stack, each subprogram's (entry slot, stack bytes
 // touched), and the call graph's functions (names in `names`) and calls.
 pub struct Verdict {
     pub accepted: bool,
-    pub insn: u64,
+    pub insn: Option[u64],
     pub rule: ChunkSeq[u8],
     pub message: ChunkSeq[u8],
     pub processed: u64,
@@ -69,7 +68,7 @@ pub struct Verdict {
 fn verdict_new() -> Verdict {
     Verdict {
         accepted: false,
-        insn: NONE,
+        insn: Option::None,
         rule: ChunkSeq::new[u8](),
         message: ChunkSeq::new[u8](),
         processed: 0,
@@ -85,7 +84,7 @@ fn verdict_new() -> Verdict {
     }
 }
 
-fn reject(insn: u64, rule: Str, in message: Slice[u8]) -> Verdict {
+fn reject(insn: Option[u64], rule: Str, in message: Slice[u8]) -> Verdict {
     let mut v = verdict_new();
     v.insn = insn;
     put(inout v.rule, rule);
@@ -171,7 +170,7 @@ pub fn verify(in prog: Prog, pt_regs: i64) -> Verdict {
 pub fn verify_with(in prog: Prog, pt_regs: i64, policy: VerifierPolicy) -> Verdict {
     if is_kprobe(prog.ptype) && pt_regs == 0 {
         return reject(
-            NONE,
+            Option::None,
             "prog.unsupported_type",
             in "kprobe programs: the pt_regs layout of this architecture is unknown".as_bytes(),
         );
@@ -186,7 +185,8 @@ pub fn verify_with(in prog: Prog, pt_regs: i64, policy: VerifierPolicy) -> Verdi
             prog.map_word(m, MAP_WORD_KERNEL_TYPE)
         )) {
             Option::Some(k) => k,
-            Option::None => return reject(NONE, "map.invalid", in "unknown map type".as_bytes()),
+            Option::None =>
+                return reject(Option::None, "map.invalid", in "unknown map type".as_bytes()),
         };
         let name_text = match String::from_utf8(in name) {
             Option::Some(s) => s,
@@ -205,7 +205,6 @@ pub fn verify_with(in prog: Prog, pt_regs: i64, policy: VerifierPolicy) -> Verdi
             put_bytes(inout failure.message, in name);
             put(inout failure.message, ": ");
             map_message(rule, in name, inout failure.message);
-            failure.insn = NONE;
             put(inout failure.rule, "map.invalid");
             return failure;
         }
@@ -258,7 +257,11 @@ fn outcome_verdict(in prog: Prog, in r#out: Outcome) -> Verdict {
     let tag = word(in w, 0);
     if tag == OUTCOME_REJECTED {
         let mut v = verdict_new();
-        v.insn = word(in w, 1);
+        // the verifier writes u64::MAX when no instruction is at fault
+        let at = word(in w, 1);
+        if at != u64::MAX {
+            v.insn = Option::Some(at);
+        }
         v.rule.extend(in r#out.rule.as_slice());
         v.message.extend(in r#out.msg.as_slice());
         return v;
@@ -269,9 +272,9 @@ fn outcome_verdict(in prog: Prog, in r#out: Outcome) -> Verdict {
         let a = word(in w, 2);
         let b = word(in w, 3);
         let mut failure = verdict_new();
-        let mut insn = a;
+        let mut insn = Option::Some(a);
         if variant == DECODE_TRUNCATED {
-            insn = NONE;
+            insn = Option::None;
             put(inout failure.message, "program length ");
             put_u64(inout failure.message, a);
             put(inout failure.message, " is not a multiple of 8");

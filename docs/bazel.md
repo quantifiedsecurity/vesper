@@ -45,7 +45,7 @@ stage reaches a Cranelift package.
 
 `//:vesper_shipped_compiler` takes more than an hour to build, and its native
 build refuses some definitions that `vesper check` accepts. This check finds
-them in about 10 minutes, using about 10 GiB of memory on 4 cores:
+them in about 15 minutes, using about 12 GiB of memory on 4 cores:
 
 ```sh
 aspect ci check-native-build
@@ -56,6 +56,13 @@ It builds `//:exe_builder` and runs its `refusals` phase over
 front end or the library IR pipeline declines (such as a type with no native
 layout), and every definition with no body plan. `--target` checks another
 triple and `--package` another executable package.
+
+The run also fails when the builder needs more than 13 GiB of memory
+(`_MEMORY_LIMIT_GIB` in `.aspect/native-refusals.axl`), with Wasmtime's
+`forcing trap when growing memory` in the output. This catches a change that
+makes compiling the package need much more memory before it lands. Raise the
+limit when the growth is intended. The limit covers the front end, the library
+IR pipeline and planning, not the code generation steps of the shipped build.
 
 The phase plans without optimization and makes no code, which has two limits:
 

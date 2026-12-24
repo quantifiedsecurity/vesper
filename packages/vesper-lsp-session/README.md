@@ -44,9 +44,8 @@ Vesper checker, unless it opens as a `sys library`. `publish_sys_module`
 on the host's target, or `checked` when the compiler accepts it. A refusal the
 manuscript does not number has the code `E0115`.
 
-`sys_module_request` (`sys_requests.ves`) answers two requests on these
-documents, over the declarations `@vesper/vsys` reads from the file
-(`module_outline.ves`):
+`sys_module_request` (`sys_requests.ves`) answers these requests over the
+declarations `@vesper/vsys` reads from a file (`module_outline.ves`):
 
 - `textDocument/documentSymbol` lists the top-level declarations and the
   methods of `dynload` tables and interfaces, of every `@cfg`.
@@ -54,10 +53,28 @@ documents, over the declarations `@vesper/vsys` reads from the file
   `///` comment, and what the reader computes for the host's target: the value
   of a constant or variant, the size and alignment of a `c struct`, or the
   offset of a field.
+- `textDocument/definition` answers the name of the declaration in the same
+  file that the word under the cursor refers to, or `null`.
+- `workspace/symbol`, while a `sys module` document is open, lists the matching
+  declarations of every open document: those `documentSymbol` lists for a
+  `sys module` document, and the checker's for a `.ves` document.
 
-A file the compiler refuses answers both with the `ANALYSIS_UNAVAILABLE` error
+A file the compiler refuses answers each with the `ANALYSIS_UNAVAILABLE` error
 and its diagnostic. The other request methods below do not read `sys module`
 documents.
+
+### Definitions from `.ves` into `sys module` files
+
+In the live `vesper lsp` loop, `textDocument/definition` on a name that a `.ves`
+document imports from a `sys module` answers the declaration in the `.vsys`
+file (`sys_imports.ves`). It reads the `use` declarations and the word under
+the cursor, not the checker's result, so it answers while the package does not
+check. The path is `sys::<module>` (after any `self`, `super` or `crate`), or
+`@<package>::sys::<module>` for a dependency that the manifest names with a
+`path`. The server finds the nearest `Loom.toml` above the document and reads
+the file that `[vsys.<module>]` names, or the editor's text when that file is
+open. A mapping's view type `MView` answers the mapping `M`. A name that a
+`pub use` re-exports is not followed.
 
 ## Requests
 

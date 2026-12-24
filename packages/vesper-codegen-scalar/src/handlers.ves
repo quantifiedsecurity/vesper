@@ -52,6 +52,7 @@ use super::body::{
     STRING_SLOT_TREE_WORDS,
     WRITE_VALUE,
     closure_captured_in,
+    function_effects,
     grow_set,
     inline_callee_in,
     inline_site_in,
@@ -115,6 +116,14 @@ pub const EFFECT_ENTRY: u64 = 9223372036854775808;
 const EFFECT_ROW_SHIFT: u32 = 32;
 const EFFECT_NAME_MASK: u64 = 4294967295;
 const EFFECT_ROW_MASK: u64 = 2147483647;
+
+// What stands on the handler stack for a handler a closure does not see: no
+// effect, and no type has this name.
+const MASKED_ENTRY: u64 = 4294967295;
+
+// The words `closure_scopes` keeps for a literal: its instruction, the handler
+// stack's depth where it is made, and `scope_fn` and `scope_base` there.
+const CLOSURE_SCOPE_WORDS: u64 = 4;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
@@ -1046,6 +1055,112 @@ impl Gen {
             }
         }
         NONE64
+    }
+
+    // The handler stack's depth up to its innermost handler not masked.
+    pub fn visible_handlers(in self) -> u64 {
+        let mut k = self.hstack.len();
+        while k != 0 && u64_at(in self.hstack, k -% 1) == MASKED_ENTRY {
+            k = k -% 1;
+        }
+        k
+    }
+
+    pub fn note_closure_scope(
+        inout self.{closure_scopes},
+        x: u64,
+        depth: u64,
+        scope: u64,
+        base: u64,
+    ) {
+        self.closure_scopes.push(x);
+        self.closure_scopes.push(depth);
+        self.closure_scopes.push(scope);
+        self.closure_scopes.push(base);
+    }
+
+    // Whether the handler stack entries `a` and `b` handle the same effect, or
+    // the same `Fail` type.
+    fn same_capability(in self, a: u64, b: u64) -> bool {
+        if (a & EFFECT_ENTRY) != (b & EFFECT_ENTRY) || a == MASKED_ENTRY || b == MASKED_ENTRY {
+            return false;
+        }
+        if (a & EFFECT_ENTRY) == 0 {
+            return (a & FAIL_NAME_MASK) == (b & FAIL_NAME_MASK);
+        }
+        let x = self.handler((a >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+        let y = self.handler((b >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+        x.effect == y.effect && x.arg == y.arg
+    }
+
+    // Whether the row of the function `fi` names what `entry` handles.
+    fn row_takes(inout self, fi: u64, entry: u64) -> bool {
+        let f = self.program.function(fi);
+        if (entry & EFFECT_ENTRY) != 0 {
+            let effect = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK).effect;
+            let row = self.ctx.types.row(function_effects(in self.program, in self.ctx, f));
+            for k in 0..widen_u64(row.n) {
+                if self.ctx.types.effect_at(add(widen_u64(row.a), k)).name == effect {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let h = self.body_header(f);
+        for k in 0..h.fails.len() {
+            let t = default_type(inout self.ctx.types, n32(u64_at(in h.fails, k)));
+            let n = self.ctx.types.node(t);
+            if n.kind == TyKind::Named && widen_u64(n.name) == (entry & FAIL_NAME_MASK) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Handlers are lexical (§5.1): a closure's operations and raises go to
+    // the handlers in scope where its literal stands, not to one its callee
+    // installs around the call. Masks those of the callees for the literal at
+    // `x`, returning the stack to put back, and takes the literal's scope. A
+    // literal with no capability of an effect takes the callee's handler.
+    pub fn mask_shadowing(inout self, x: u64) -> ChunkSeq[u64] {
+        let mut saved = ChunkSeq::new[u64]();
+        let mut at = self.closure_scopes.len();
+        while at != 0 {
+            at = at -% CLOSURE_SCOPE_WORDS;
+            if u64_at(in self.closure_scopes, at) == x {
+                let depth = u64_at(in self.closure_scopes, inc(at));
+                let scope = u64_at(in self.closure_scopes, add(at, 2));
+                let base = u64_at(in self.closure_scopes, add(at, 3));
+                saved.extend(in self.hstack.as_slice());
+                for k in depth..saved.len() {
+                    let entry = u64_at(in saved, k);
+                    if entry == MASKED_ENTRY {
+                        continue;
+                    }
+                    let mut captured = self.row_takes(scope, entry);
+                    for j in base..depth {
+                        if self.same_capability(u64_at(in saved, j), entry) {
+                            captured = true;
+                        }
+                    }
+                    if captured {
+                        let _ = self.hstack.try_set(k, MASKED_ENTRY);
+                    }
+                }
+                self.scope_fn = scope;
+                // All the handlers a closure sees are capabilities it holds.
+                self.scope_base = 0;
+                return saved;
+            }
+        }
+        saved
+    }
+
+    // Puts back the entries `mask_shadowing` masked.
+    pub fn unmask(inout self.{hstack}, in saved: ChunkSeq[u64]) {
+        for k in 0..saved.len() {
+            let _ = self.hstack.try_set(k, u64_at(in saved, k));
+        }
     }
 
     // The type a handler's `Fail` argument names, as a type id.

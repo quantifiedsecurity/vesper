@@ -24,7 +24,6 @@ const SLOT_BYTES: u64 = 8;
 const HEX_DIGITS_PER_SLOT: u64 = 16;
 const BITS_PER_HEX_DIGIT: u32 = 4;
 const BITS_PER_BYTE: u64 = 8;
-const NONE: u64 = 18446744073709551615;
 const ELF_MAGIC_LEN: u64 = 4;
 
 // What `check` returns: the text to print to stdout, the error (empty on
@@ -37,15 +36,15 @@ pub struct Checked {
 
 // -------------------------------------------------------------- the path
 
-// `Path::file_name`: the last normal component, as (start, end), or
-// (NONE, NONE). `windows` also splits at backslashes.
-fn file_name(in path: Slice[u8], windows: bool) -> (u64, u64) {
+// `Path::file_name`: the last normal component, as (start, end).
+// `windows` also splits at backslashes.
+fn file_name(in path: Slice[u8], windows: bool) -> Option[(u64, u64)] {
     let n = path.len();
     let mut end = n;
     loop {
         // drop trailing separators and `.` components
         if end == 0 {
-            return (NONE, NONE);
+            return Option::None;
         }
         let c = byte_at(in path, end -% 1);
         if is_sep(c, windows) {
@@ -64,7 +63,7 @@ fn file_name(in path: Slice[u8], windows: bool) -> (u64, u64) {
             // `.`: a current-dir component only at the start of a
             // relative path; elsewhere it is skipped
             if start == 0 {
-                return (NONE, NONE);
+                return Option::None;
             }
             end = start;
             continue;
@@ -73,9 +72,9 @@ fn file_name(in path: Slice[u8], windows: bool) -> (u64, u64) {
             && byte_at(in path, start) == ASCII_DOT
             && byte_at(in path, start +% 1) == ASCII_DOT
         {
-            return (NONE, NONE);
+            return Option::None;
         }
-        return (start, end);
+        return Option::Some((start, end));
     }
 }
 
@@ -83,50 +82,47 @@ fn is_sep(c: u8, windows: bool) -> bool {
     c == ASCII_SLASH || (windows && c == ASCII_BACKSLASH)
 }
 
-// The last dot of a file name, NONE when there is none or it starts the
-// name (`rsplit_file_at_dot`).
-fn last_dot(in path: Slice[u8], start: u64, end: u64) -> u64 {
+// The last dot of a file name, unless it starts the name
+// (`rsplit_file_at_dot`).
+fn last_dot(in path: Slice[u8], start: u64, end: u64) -> Option[u64] {
     let mut i = end;
     loop {
         if i <= start {
-            return NONE;
+            return Option::None;
         }
         i = i -% 1;
         if byte_at(in path, i) == ASCII_DOT {
             if i == start {
-                return NONE;
+                return Option::None;
             }
-            return i;
+            return Option::Some(i);
         }
     }
 }
 
 // `path.extension()` is `hex` or `txt`.
 fn text_extension(in path: Slice[u8], windows: bool) -> bool {
-    let (start, end) = file_name(in path, windows);
-    if start == NONE {
+    let Option::Some(name) = file_name(in path, windows) else {
         return false;
-    }
-    let dot = last_dot(in path, start, end);
-    if dot == NONE {
+    };
+    let (start, end) = name;
+    let Option::Some(dot) = last_dot(in path, start, end) else {
         return false;
-    }
+    };
     let ext = path[(dot +% 1)..end];
     same_str(in ext, "hex") || same_str(in ext, "txt")
 }
 
 // `path.file_stem()`, or `prog`.
 fn stem(in path: Slice[u8], windows: bool, inout r#out: ChunkSeq[u8]) {
-    let (start, end) = file_name(in path, windows);
-    if start == NONE {
+    let Option::Some(name) = file_name(in path, windows) else {
         put(inout r#out, "prog");
         return;
-    }
-    let dot = last_dot(in path, start, end);
-    if dot == NONE {
-        r#out.extend(in path[start..end]);
-    } else {
-        r#out.extend(in path[start..dot]);
+    };
+    let (start, end) = name;
+    match last_dot(in path, start, end) {
+        Option::Some(dot) => r#out.extend(in path[start..dot]),
+        Option::None => r#out.extend(in path[start..end]),
     }
 }
 
@@ -179,16 +175,16 @@ fn space_len(in s: Slice[u8], i: u64) -> u64 {
     0
 }
 
-fn hex_value(c: u8) -> u64 {
+fn hex_value(c: u8) -> Option[u64] {
     let v = widen_u64(c);
     if v >= 48 && v <= 57 {
-        (v -% 48)
+        Option::Some(v -% 48)
     } else if v >= 97 && v <= 102 {
-        (v -% 87)
+        Option::Some(v -% 87)
     } else if v >= 65 && v <= 70 {
-        (v -% 55)
+        Option::Some(v -% 55)
     } else {
-        NONE
+        Option::None
     }
 }
 
@@ -231,8 +227,10 @@ fn hex_slots(in text: Slice[u8], inout raw: ChunkSeq[u8]) -> u64 {
                 i = i +% sp;
                 continue;
             }
-            let digit = hex_value(byte_at(in text, i));
-            if digit == NONE || digits == HEX_DIGITS_PER_SLOT {
+            let Option::Some(digit) = hex_value(byte_at(in text, i)) else {
+                return line;
+            };
+            if digits == HEX_DIGITS_PER_SLOT {
                 return line;
             }
             packed = wrapping_shl_u64(packed, BITS_PER_HEX_DIGIT) | digit;
@@ -364,9 +362,9 @@ pub fn check(
         put_bytes(inout res.r#out, in v.rule.as_slice());
         put(inout res.r#out, "]: ");
         put_bytes(inout res.r#out, in prog.name.as_slice());
-        if v.insn != NONE {
+        if let Option::Some(insn) = v.insn {
             put(inout res.r#out, " at insn ");
-            put_u64(inout res.r#out, v.insn);
+            put_u64(inout res.r#out, insn);
         }
         put(inout res.r#out, ": ");
         put_bytes(inout res.r#out, in v.message.as_slice());

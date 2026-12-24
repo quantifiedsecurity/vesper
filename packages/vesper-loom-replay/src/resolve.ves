@@ -1,0 +1,197 @@
+// The published releases an upload is replayed against: for each registry
+// package it reaches, the newest release that every requirement met so far
+// allows. There is no backtracking: a set only an older choice elsewhere
+// would satisfy is refused.
+use self::ReplayError;
+use @vesper/loom-calculus::loader::version_matches;
+use @vesper/loom-calculus::semver_text::{SVer, version_result};
+use @vesper/loom-publish::{
+    PublishError,
+    PublishedRelease,
+    TestRegistry,
+    Upload,
+    UploadRequirement,
+    archive_path,
+    file,
+    read_upload,
+    releases,
+};
+
+// Standard packages come from the compiler's catalog, not the registry.
+const STANDARD_PREFIX: Str = "@vesper-std/";
+
+// A release the replay places beside the upload.
+pub struct Pick {
+    pub name: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub source_id: ChunkSeq[u8],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn standard(in name: Slice[u8]) -> bool {
+    let prefix = STANDARD_PREFIX.as_bytes();
+    name.len() > prefix.len() && name[0..prefix.len()].eq(in prefix)
+}
+
+fn upload_of(in archive: Slice[u8]) -> Upload eff [Fail[ReplayError]] {
+    let mut found = ChunkSeq::new[Upload]();
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        found.push(read_upload(in archive));
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        Fail::raise(ReplayError::UploadRefused(e));
+    }
+    match found.pop() {
+        Option::Some(upload) => upload,
+        Option::None => Fail::raise(ReplayError::UploadRefused(PublishError::UploadNotPackage)),
+    }
+}
+
+fn ask(inout wanted: ChunkSeq[UploadRequirement], in upload: Upload) {
+    for i in 0..upload.requirements.len() {
+        if let Option::Some(requirement) = upload.requirements.try_get(i) {
+            if !standard(in requirement.name.as_slice()) {
+                wanted.push(
+                    UploadRequirement {
+                        name: copy_of(in requirement.name.as_slice()),
+                        requirement: copy_of(in requirement.requirement.as_slice()),
+                        optional: requirement.optional,
+                    },
+                );
+            }
+        }
+    }
+}
+
+// Whether every requirement on `name` allows `version`.
+fn allowed(in wanted: Slice[UploadRequirement], in name: Slice[u8], in version: Slice[u8]) -> bool {
+    for i in 0..wanted.len() {
+        if let Option::Some(requirement) = wanted.try_get(i) {
+            if requirement.name.as_slice().eq(in name)
+                && !version_matches(in requirement.requirement.as_slice(), in version)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether `a` is at least as new as `b` by their three numbers.
+fn newer(a: SVer, b: SVer) -> bool {
+    if a.major != b.major {
+        return a.major > b.major;
+    }
+    if a.minor != b.minor {
+        return a.minor > b.minor;
+    }
+    a.patch >= b.patch
+}
+
+// The newest release of `name` that every requirement allows.
+fn newest(
+    in published: Slice[PublishedRelease],
+    in wanted: Slice[UploadRequirement],
+    in name: Slice[u8],
+) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    let mut best = SVer {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre_a: 0,
+        pre_b: 0,
+        build_a: 0,
+        build_b: 0,
+    };
+    for i in 0..published.len() {
+        if let Option::Some(release) = published.try_get(i) {
+            let version = release.version.as_slice();
+            if release.name.as_slice().eq(in name) && allowed(in wanted, in name, in version) {
+                let (ok, parsed, _) = version_result(in version, 0, version.len());
+                if ok && (found == Option::None || newer(parsed, best)) {
+                    found = Option::Some(i);
+                    best = parsed;
+                }
+            }
+        }
+    }
+    found
+}
+
+// Where `name` is in `picks`.
+fn picked(in picks: Slice[Pick], in name: Slice[u8]) -> Option[u64] {
+    for i in 0..picks.len() {
+        if let Option::Some(pick) = picks.try_get(i) {
+            if pick.name.as_slice().eq(in name) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// The releases the upload in `archive` is replayed against.
+pub fn resolve(in registry: TestRegistry, in archive: Slice[u8]) -> ChunkSeq[Pick]
+    eff [Fail[ReplayError]] {
+    let published = releases(in registry);
+    let mut wanted = ChunkSeq::new[UploadRequirement]();
+    let upload = upload_of(in archive);
+    ask(inout wanted, in upload);
+    let mut picks = ChunkSeq::new[Pick]();
+    let mut next: u64 = 0;
+    // A choice only gets older as requirements are added, so this ends.
+    while next < wanted.len() {
+        let mut name = ChunkSeq::new[u8]();
+        let mut optional = false;
+        if let Option::Some(requirement) = wanted.try_get(next) {
+            name.extend(in requirement.name.as_slice());
+            optional = requirement.optional;
+        }
+        next = next +% 1;
+        let selected = newest(in published.as_slice(), in wanted.as_slice(), in name.as_slice());
+        if !optional && selected == Option::None {
+            Fail::raise(ReplayError::DependencyUnresolved);
+        }
+        let at = selected.unwrap_or(published.len());
+        // An optional dependency no release meets is past the end.
+        if let Option::Some(release) = published.try_get(at) {
+            let held = picked(in picks.as_slice(), in name.as_slice());
+            if let Option::Some(i) = held {
+                if let Option::Some(pick) = picks.try_get(i) {
+                    if pick.version.as_slice().eq(in release.version.as_slice()) {
+                        continue;
+                    }
+                }
+            }
+            let pick = Pick {
+                name: copy_of(in release.name.as_slice()),
+                version: copy_of(in release.version.as_slice()),
+                source_id: copy_of(in release.source_id.as_slice()),
+            };
+            let served = archive_path(in release.source_id.as_slice());
+            let bytes = file(in registry, in served.as_slice());
+            let dependency = upload_of(in bytes.as_slice());
+            ask(inout wanted, in dependency);
+            match held {
+                Option::Some(i) => {
+                    if let Option::Some(slot) = picks.try_get_mut(i) {
+                        slot = pick;
+                    }
+                },
+                Option::None => picks.push(sink pick),
+            }
+        }
+    }
+    picks
+}

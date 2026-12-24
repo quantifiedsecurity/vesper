@@ -3132,7 +3132,13 @@ impl Gen {
         swap(inout inner, inout self.fn_env);
         swap(inout records, inout self.record_names);
         swap(inout taken, inout self.taken_names);
+        let outer_scope = self.scope_fn;
+        let outer_base = self.scope_base;
+        self.scope_fn = fi;
+        self.scope_base = self.hstack.len();
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.scope_fn = outer_scope;
+        self.scope_base = outer_base;
         swap(inout taken, inout self.taken_names);
         swap(inout records, inout self.record_names);
         swap(inout inner, inout self.fn_env);
@@ -3159,6 +3165,10 @@ impl Gen {
         let captured = ch.params.len() -% widen_u64(node.n);
         extra.push(x);
         extra.push(captured);
+        let depth = self.hstack.len();
+        let scope = self.scope_fn;
+        let base = self.scope_base;
+        self.note_closure_scope(x, depth, scope, base);
         let aliases = inc(i.a);
         let made = widen_u64(i.dest);
         let owns = self.body_sunk_value(self.program.function(self.fi), made);
@@ -3335,7 +3345,13 @@ impl Gen {
             self.site_inst,
         );
         swap(inout inner, inout self.fn_env);
+        let outer_scope = self.scope_fn;
+        let outer_base = self.scope_base;
+        let shadowing = self.mask_shadowing(x);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.unmask(in shadowing);
+        self.scope_fn = outer_scope;
+        self.scope_base = outer_base;
         swap(inout inner, inout self.fn_env);
         planned
     }
@@ -3926,6 +3942,8 @@ impl Gen {
         swap(inout outer_taken, inout self.taken_names);
         let mut handlers = ChunkSeq::new[u64]();
         swap(inout handlers, inout self.hstack);
+        let outer_base = self.scope_base;
+        self.scope_base = 0;
         let planned = self.body_nested(
             fi,
             self.handle_base,
@@ -3933,6 +3951,7 @@ impl Gen {
             inout builtin_calls,
             inout records,
         );
+        self.scope_base = outer_base;
         swap(inout handlers, inout self.hstack);
         swap(inout outer_taken, inout self.taken_names);
         swap(inout outer, inout self.record_names);
@@ -5583,8 +5602,8 @@ impl Gen {
             if handled != NONE64 {
                 index = handled;
             }
-        } else if !self.hstack.is_empty() {
-            let top = self.hstack.len() -% 1;
+        } else if self.visible_handlers() != 0 {
+            let top = self.visible_handlers() -% 1;
             if self.handled_raise(t, 0) != add(HANDLER_BASE, top) {
                 return false;
             }
@@ -14402,6 +14421,9 @@ impl Gen {
         self.record_names = ChunkSeq::new[u64]();
         self.taken_names = ChunkSeq::new[u64]();
         self.fn_lane = false;
+        self.scope_fn = fi;
+        self.scope_base = 0;
+        self.closure_scopes = ChunkSeq::new[u64]();
         let h = self.body_header(f);
         self.denorm = h.denorm;
         self.exit_owner = f.name;
@@ -14818,7 +14840,7 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
 }
 
 // Read the effect row from the graph header without interning a type.
-fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
+pub fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     let mut i = f.ha;
     let np = program.op(i);
     i = inc(i);

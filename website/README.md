@@ -4,7 +4,7 @@
 
 ## Build and check
 
-Install Git LFS, [Aspect](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.47.12), Wasmtime 51.0.1, Typst 0.15.1, and Node.js 22 or newer. The site has no npm dependencies.
+Install Git LFS, [Aspect](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.52.3), Wasmtime 51.0.1, Typst 0.15.1, and Node.js 22 or newer. The site has no npm dependencies.
 
 From the repository root, run the following commands.
 

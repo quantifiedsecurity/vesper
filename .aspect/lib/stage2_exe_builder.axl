@@ -62,6 +62,7 @@ _MAX_BATCH_RUNS = 1000000
 # The raw executable builder has a private 35-bit heap; reserve its address
 # space so growing it never moves it (two copies would be resident).
 _RESERVATION_BYTES = 1 << 35
+_BYTES_PER_GIB = 1 << 30
 _PROFILE_ENV = "VESPER_STAGE2_MEMORY_PROFILE"
 _PROFILE_ON = "1"
 # One build runs the builder ten to twenty times, and Wasmtime compiles the
@@ -112,7 +113,7 @@ def _run(ctx: TaskContext, job: dict, phase):
         # Keep the parked request and plan only between phases.
         _remove(ctx, job["object"] + _LINK_SUFFIX)
         _remove(ctx, job["object"])
-    argv = ["run"] + job["options"]
+    argv = ["run"] + job["options"] + job.get("limits", [])
     if ctx.std.env.var(_PROFILE_ENV) == _PROFILE_ON:
         argv += ["--env", _PROFILE_ENV + "=" + _PROFILE_ON]
     argv += [
@@ -137,9 +138,9 @@ def _run(ctx: TaskContext, job: dict, phase):
     # A run that trapped in native-lib (Stage 2's memory ran out) leaves a
     # status naming that; anything else is a failure to run at all.
     if outcome != None and outcome["reason"] == _OBJECT_TRAPPED:
-        outcome["error"] = "%s failed (exit %d)" % (job["runtime"], exit_code(ran))
+        outcome["error"] = "%s failed (exit %d)%s" % (job["runtime"], exit_code(ran), job.get("note", ""))
         return outcome
-    fail("%s failed (exit %d) in phase %s" % (job["runtime"], exit_code(ran), phase or "whole"))
+    fail("%s failed (exit %d) in phase %s%s" % (job["runtime"], exit_code(ran), phase or "whole", job.get("note", "")))
 
 def _generics(ctx: TaskContext, job: dict):
     """The `generics` phase until the last batch is merged, then the object."""
@@ -240,15 +241,18 @@ def _job(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, 
         "object": scratch + "/" + name,
     }
 
-def find_refusals(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, work: str) -> str:
+def find_refusals(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, work: str, memory_gib: int) -> str:
     """Why the exe builder would refuse `package` for `target`; "" if it would not.
 
     One run of the builder's `refusals` phase: the front end, the library IR
     pipeline and an unoptimized plan of every definition, without making any
     code. `root` is as in `build_object`, and `work` a directory of the
-    caller's for the scratch files.
+    caller's for the scratch files. The run fails if the builder's memory
+    grows past `memory_gib`.
     """
     job = _job(ctx, runtime, builder, root, package, target, work + "/check.o")
+    job["limits"] = ["-W", "max-memory-size=" + str(memory_gib * _BYTES_PER_GIB), "-W", "trap-on-grow-failure=y"]
+    job["note"] = "; the run may use %d GiB of memory, and Wasmtime reports `forcing trap when growing memory` when it needs more" % memory_gib
     outcome = _run(ctx, job, _REFUSALS)
     if outcome["reason"] == _OBJECT_BUILT:
         return ""

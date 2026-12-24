@@ -66,12 +66,19 @@ use @vesper/lint-engine::sources::lint_path;
 use @vesper/lsp-session::{
     Answer,
     checked_package_params,
+    joined_uri,
+    manifest_dependency_path,
+    manifest_sys_path,
+    open_text,
     package_action_request,
     package_notification,
+    parent_uri_len,
     publish_diagnostics,
     publish_sys_module,
     recovery_mirror,
     session_request,
+    sys_declaration_answer,
+    sys_import_site,
     sys_module_request,
 };
 use @vesper/stage2::{lint_override_dir, lint_override_fragment};
@@ -2280,6 +2287,106 @@ fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ff
 
 // Keep filesystem access out of the pure session replay. A package lookup
 // that fails verification must never fall back to an isolated lexical fix.
+// A package as the editor names it: the URI of its directory and its
+// manifest's text.
+struct EditorPackage {
+    directory: ChunkSeq[u8],
+    manifest: ChunkSeq[u8],
+}
+
+// The package whose manifest is in the directory `directory`.
+fn editor_package(in directory: Slice[u8]) -> Option[EditorPackage] eff [Ffi[StdFs]] {
+    let file = joined_uri(in directory, in MANIFEST_NAME.as_bytes())?;
+    let path = local_uri_path(in file.as_slice())?;
+    let Result::Ok(opened) = read_lint_file(in path.as_slice(), true) else {
+        return Option::None;
+    };
+    let mut held = ChunkSeq::new[u8]();
+    held.extend(in directory);
+    let mut manifest = ChunkSeq::new[u8]();
+    manifest.extend(in opened.bytes.as_slice());
+    Option::Some(EditorPackage { directory: held, manifest })
+}
+
+// The nearest package above the document `uri`.
+fn package_holding(in uri: Slice[u8]) -> Option[EditorPackage] eff [Ffi[StdFs]] {
+    let mut length = parent_uri_len(in uri)?;
+    for _ in 0..MAX_ANCESTORS {
+        let directory = uri[0..length];
+        if let Option::Some(package) = editor_package(in directory) {
+            return Option::Some(package);
+        }
+        length = parent_uri_len(in directory)?;
+    }
+    Option::None
+}
+
+// `textDocument/definition` from a `.ves` document to a `sys module`
+// declaration it imports, found through the package manifests. An open module
+// file is read as the editor holds it. False leaves the request to the session.
+fn sys_import_definition(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    in triple: Str,
+    inout result: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(site) = sys_import_site(in body, in docs) else {
+        return false;
+    };
+    let Option::Some(holding) = package_holding(in site.uri.as_slice()) else {
+        return false;
+    };
+    let mut package = holding;
+    if !site.import.dependency.is_empty() {
+        let Option::Some(path) = manifest_dependency_path(
+            in package.manifest.as_slice(),
+            in site.import.dependency.as_slice(),
+        ) else {
+            return false;
+        };
+        let Option::Some(directory) = joined_uri(
+            in package.directory.as_slice(),
+            in path.as_slice(),
+        ) else {
+            return false;
+        };
+        let Option::Some(dependency) = editor_package(in directory.as_slice()) else {
+            return false;
+        };
+        package = dependency;
+    }
+    let Option::Some(path) = manifest_sys_path(
+        in package.manifest.as_slice(),
+        in site.import.module.as_slice(),
+    ) else {
+        return false;
+    };
+    let Option::Some(file) = joined_uri(in package.directory.as_slice(), in path.as_slice()) else {
+        return false;
+    };
+    let source = match open_text(in docs, in file.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => {
+            let Option::Some(disk) = local_uri_path(in file.as_slice()) else {
+                return false;
+            };
+            let Result::Ok(opened) = read_lint_file(in disk.as_slice(), false) else {
+                return false;
+            };
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in opened.bytes.as_slice());
+            text
+        },
+    };
+    sys_declaration_answer(
+        in file.as_slice(),
+        in source.as_slice(),
+        in site.import,
+        in triple,
+        inout result,
+    )
+}
+
 pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (u64, ChunkSeq[u8])
     eff [Ffi[StdFs]] {
     let mut result = ChunkSeq::new[u8]();
@@ -2336,8 +2443,17 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
             return (Answer::AnsResult, result);
         }
     }
-    // The live seam handles only document notifications and code actions.
-    // Proof requests use lsp_session_request with the session's ledger.
+    // The live seam handles document notifications, code actions and
+    // definitions, which may read files. Proof requests use
+    // lsp_session_request with the session's ledger.
+    let triple = editor_sys_triple();
+    if sys_import_definition(in body, in docs, in triple, inout result) {
+        return (Answer::AnsResult, result);
+    }
+    let sys = sys_module_request(in body, in docs, flags, in triple, inout result);
+    if sys != Answer::AnsDeclined {
+        return (sys, result);
+    }
     let mut record = ChunkSeq::new[u8]();
     let answer = session_request(
         in body,

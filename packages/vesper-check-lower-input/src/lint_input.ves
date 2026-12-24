@@ -1464,8 +1464,10 @@ fn put_checked_effect(inout f: Facts, in l: L, index: u64) -> bool {
 // A union stores its additional row variables as labelled row effects.
 // Match the checker's sig_has_row_var and record use of the exact union
 // member. The final tail has no separate effect slot in the lint facts.
-fn put_forwarded_tail(inout f: Facts, in l: L, effects: u32, tail: u32) -> bool {
-    let caller = l.ctx.types.node(effects);
+// The variables are those of the function's signature: a lifted handler
+// body's row holds none.
+fn put_forwarded_tail(inout f: Facts, in l: L, tail: u32) -> bool {
+    let caller = l.ctx.types.node(f.declared);
     if caller.kind == TyKind::Row {
         let declared = l.ctx.types.row(caller.r2);
         if declared.tail == tail {
@@ -1486,13 +1488,13 @@ fn put_forwarded_tail(inout f: Facts, in l: L, effects: u32, tail: u32) -> bool 
 // Calls through values require the callable's checked row. A tail forwarded
 // unchanged is already covered by the caller's preserved tail. Any other
 // unresolved tail could consume an explicit capability, so decline that body.
-fn put_call_effects(inout f: Facts, in l: L, row_id: u32, caller_effects_type: u32) -> bool {
+fn put_call_effects(inout f: Facts, in l: L, row_id: u32) -> bool {
     if w(row_id) >= l.ctx.types.rows.len() {
         put_opaque(inout f, OPAQUE_CALL_ROW);
         return true;
     }
     let row = l.ctx.types.row(row_id);
-    if row.tail != 0 && !put_forwarded_tail(inout f, in l, caller_effects_type, row.tail) {
+    if row.tail != 0 && !put_forwarded_tail(inout f, in l, row.tail) {
         return false;
     }
     for i in 0..w(row.n) {
@@ -1507,11 +1509,13 @@ fn put_call_effects(inout f: Facts, in l: L, row_id: u32, caller_effects_type: u
 // the declared witnesses, including stronger grades that cover a smaller
 // vector width. The lowered op does not record which witness discharged
 // the obligation, so keep every declared Isa when there is more than one.
-fn put_vector_isa(inout f: Facts, in l: L, effects_type: u32) -> bool {
-    if effects_type == NONE32 {
+// The witnesses are those of the function's signature: a lifted handler
+// body's row holds no capability effect.
+fn put_vector_isa(inout f: Facts, in l: L) -> bool {
+    if f.declared == NONE32 {
         return true;
     }
-    let row = l.ctx.types.row(l.ctx.types.node(effects_type).r2);
+    let row = l.ctx.types.row(l.ctx.types.node(f.declared).r2);
     for i in 0..widen_u64(row.n) {
         let index = w(row.a) +% i;
         let effect = l.ctx.types.effect_at(index);
@@ -1778,12 +1782,7 @@ fn put_actions(
                             );
                             if bound == NONE32 || l.ctx.types.kind(bound) != TyKind::Row {
                                 put_opaque(inout f, OPAQUE_SUBSTITUTION);
-                            } else if !put_call_effects(
-                                inout f,
-                                in l,
-                                l.ctx.types.node(bound).r2,
-                                header.effects,
-                            ) {
+                            } else if !put_call_effects(inout f, in l, l.ctx.types.node(bound).r2) {
                                 return false;
                             }
                         }
@@ -1828,7 +1827,7 @@ fn put_actions(
                             NONE32
                         };
                         if worker != NONE32 {
-                            if !put_call_effects(inout f, in l, worker, header.effects) {
+                            if !put_call_effects(inout f, in l, worker) {
                                 return false;
                             }
                         } else if substituted {
@@ -1837,15 +1836,10 @@ fn put_actions(
                                     return false;
                                 }
                             }
-                            if !put_call_effects(
-                                inout f,
-                                in l,
-                                l.ctx.types.node(bound).r2,
-                                header.effects,
-                            ) {
+                            if !put_call_effects(inout f, in l, l.ctx.types.node(bound).r2) {
                                 return false;
                             }
-                        } else if !put_call_effects(inout f, in l, row_id, header.effects) {
+                        } else if !put_call_effects(inout f, in l, row_id) {
                             return false;
                         }
                         end_call_guards(inout f, guards);
@@ -1865,12 +1859,12 @@ fn put_actions(
                             && (is_vector_operation(in text)
                                 || profile_operation(
                                     in l,
-                                    header.effects,
+                                    f.declared,
                                     left_sym,
                                     in right.as_slice(),
                                 ))
                         {
-                            if !vector_isa && !put_vector_isa(inout f, in l, header.effects) {
+                            if !vector_isa && !put_vector_isa(inout f, in l) {
                                 return false;
                             }
                             vector_isa = true;
@@ -2113,7 +2107,7 @@ fn put_actions(
                 if callable.kind != TyKind::Fn {
                     let method = checked_method(in l, f.modules, inst.s0, inst.s1);
                     if method == MethodEffect::Vector {
-                        if !vector_isa && !put_vector_isa(inout f, in l, header.effects) {
+                        if !vector_isa && !put_vector_isa(inout f, in l) {
                             return false;
                         }
                         vector_isa = true;
@@ -2124,7 +2118,7 @@ fn put_actions(
                     // Resumption re-enters this same body. Its inferred row
                     // must not reintroduce the previous call graph solution.
                     continue;
-                } else if !put_call_effects(inout f, in l, callable.r2, header.effects) {
+                } else if !put_call_effects(inout f, in l, callable.r2) {
                     return false;
                 }
             } else if inst.op == Op::Closure {
@@ -2254,11 +2248,6 @@ fn put_handler_effects(
         if ty.kind != TyKind::Row || w(ty.r2) >= l.ctx.types.rows.len() {
             break;
         }
-        let row = l.ctx.types.row(ty.r2);
-        let declared = f.declared;
-        if row.tail != 0 {
-            return put_call_effects(inout f, in l, ty.r2, declared);
-        }
         // The body is walked even when the row is empty: the compiler's row
         // leaves out the effects of a method call (`x.f()`), and the walk
         // finds them on the lowered call.
@@ -2362,7 +2351,7 @@ fn put_handler_effects(
         f.path_count.truncate(first);
         f.paths.truncate(paths);
         f.actions = first;
-        return put_call_effects(inout f, in l, ty.r2, declared);
+        return put_call_effects(inout f, in l, ty.r2);
     }
     put_opaque(inout f, OPAQUE_HANDLER);
     true

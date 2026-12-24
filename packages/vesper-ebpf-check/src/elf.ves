@@ -60,7 +60,6 @@ const LOW32: u64 = 4294967295;
 const LOW8: u64 = 255;
 const SYM_SHIFT64: u64 = 32;
 const SYM_SHIFT32: u64 = 8;
-const NONE: u64 = 18446744073709551615;
 
 // The 32- and 64-bit layouts: record sizes and field offsets.
 copy struct Layout {
@@ -151,7 +150,7 @@ fn in_file(in b: Slice[u8], offset: u64, size: u64) -> bool {
 
 // `read_slice_at(offset, count)` of `size`-byte records.
 fn slice_in_file(in b: Slice[u8], offset: u64, count: u64, size: u64) -> bool {
-    if count != 0 && size != 0 && count > udiv(NONE, size) {
+    if count != 0 && size != 0 && count > udiv(u64::MAX, size) {
         return false;
     }
     in_file(in b, offset, count *% size)
@@ -438,15 +437,13 @@ fn parse(in b: Slice[u8]) -> Parsed {
         }
     }
     // the symbol tables (the dynamic one only for its errors)
-    let symtab = find_type(in elf, SHT_SYMTAB);
-    if symtab != NONE {
+    if let Option::Some(symtab) = find_type(in elf, SHT_SYMTAB) {
         let err = symbol_table(in b, inout elf, symtab, true);
         if !err.is_empty() {
             return Parsed { error: err, elf };
         }
     }
-    let dynsym = find_type(in elf, SHT_DYNSYM);
-    if dynsym != NONE {
+    if let Option::Some(dynsym) = find_type(in elf, SHT_DYNSYM) {
         let err = symbol_table(in b, inout elf, dynsym, false);
         if !err.is_empty() {
             return Parsed { error: err, elf };
@@ -459,13 +456,13 @@ fn parse(in b: Slice[u8]) -> Parsed {
     Parsed { error: ChunkSeq::new[u8](), elf }
 }
 
-fn find_type(in elf: Elf, kind: u64) -> u64 {
+fn find_type(in elf: Elf, kind: u64) -> Option[u64] {
     for i in 0..elf.sections.len() {
         if section(in elf, i).kind == kind {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 fn text_of(s: Str) -> ChunkSeq[u8] {
@@ -599,25 +596,33 @@ fn sym_at(in b: Slice[u8], in elf: Elf, i: u64) -> Sym {
     }
 }
 
-// `ObjectSymbol::section_index` (NONE for none).
-fn sym_section(in b: Slice[u8], in elf: Elf, i: u64, s: Sym) -> u64 {
+// `ObjectSymbol::section_index`.
+fn sym_section(in b: Slice[u8], in elf: Elf, i: u64, s: Sym) -> Option[u64] {
     if s.shndx == SHN_UNDEF {
-        return NONE;
+        return Option::None;
     }
     if s.shndx == SHN_XINDEX {
         if i >= elf.shndx_count {
-            return NONE;
+            return Option::None;
         }
         let x = rd(in b, elf.shndx_at +% i *% 4, 4, elf.be);
         if x == 0 {
-            return NONE;
+            return Option::None;
         }
-        return x;
+        return Option::Some(x);
     }
     if s.shndx < SHN_LORESERVE {
-        return s.shndx;
+        return Option::Some(s.shndx);
     }
-    NONE
+    Option::None
+}
+
+// Whether the symbol is defined in section `target`.
+fn sym_in_section(in b: Slice[u8], in elf: Elf, i: u64, s: Sym, target: u64) -> bool {
+    match sym_section(in b, in elf, i, s) {
+        Option::Some(at) => at == target,
+        Option::None => false,
+    }
 }
 
 // A symbol's name, or the error of `ObjectSymbol::name`.
@@ -722,15 +727,15 @@ fn section_name_error(n: Name) -> Str {
 }
 
 // `section_by_name`: the first section whose name reads as `name`.
-fn section_by_name(in b: Slice[u8], in elf: Elf, name: Str) -> u64 {
+fn section_by_name(in b: Slice[u8], in elf: Elf, name: Str) -> Option[u64] {
     for i in 0..elf.sections.len() {
         let s = section(in elf, i);
         let span = string_at(in b, elf.shstr, s.name);
         if span.ok && same(in b[span.start..span.end], in name.as_bytes()) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 // `ObjectSection::data`: whether the section's bytes are in the file
@@ -763,7 +768,7 @@ pub fn read_object(in b: Slice[u8]) -> ElfRead {
     }
     let mut prog = prog_new();
     // the program section
-    let mut found = NONE;
+    let mut found: Option[u64] = Option::None;
     let mut found_type = SectionType { ok: false, ptype: ProgramType::Xdp, attach_start: 0 };
     let mut found_name = Name { err: NAME_OK, start: 0, end: 0 };
     for i in 1..elf.sections.len() {
@@ -777,18 +782,18 @@ pub fn read_object(in b: Slice[u8]) -> ElfRead {
         }
         let t = parse_section(in b, n.start, n.end);
         if t.ok {
-            if found != NONE {
+            if found.is_some() {
                 return fail_str(ELF_MALFORMED, "more than one program section");
             }
-            found = i;
+            found = Option::Some(i);
             found_type = t;
             found_name = n;
         }
     }
-    if found == NONE {
+    guard let Option::Some(program) = found else {
         return fail_str(ELF_MALFORMED, "no program section");
-    }
-    let text = section(in elf, found);
+    };
+    let text = section(in elf, program);
     prog.ptype = found_type.ptype;
     if !data_ok(in b, text) {
         return fail_str(ELF_READ, "Invalid ELF section size or offset");
@@ -807,10 +812,9 @@ pub fn read_object(in b: Slice[u8]) -> ElfRead {
     }
     prog.insns = slots;
     // the license
-    let lic = section_by_name(in b, in elf, "license");
-    if lic == NONE {
+    guard let Option::Some(lic) = section_by_name(in b, in elf, "license") else {
         return fail_str(ELF_MALFORMED, "no license section");
-    }
+    };
     let ls = section(in elf, lic);
     if !data_ok(in b, ls) {
         return fail_str(ELF_READ, "Invalid ELF section size or offset");
@@ -841,77 +845,74 @@ pub fn read_object(in b: Slice[u8]) -> ElfRead {
         strs: ChunkSeq::new[u8](),
         count: 0,
     };
-    if btf_i != NONE && ext_i != NONE {
+    if let Option::Some(btf_i) = btf_i {
         let bs = section(in elf, btf_i);
         if !data_ok(in b, bs) {
             return fail_str(ELF_READ, "Invalid ELF section size or offset");
         }
         let (bt_start, bt_end) = data_span(bs);
-        let words = parse_btf(in b[bt_start..bt_end], false, 1, in "".as_bytes());
-        if words.try_get(0).unwrap_or(1) == 1 {
-            let btf_text = btf_error(in words);
-            return read_fail(ELF_MALFORMED, in btf_text.as_slice());
-        }
-        table = btf_table(in b[bt_start..bt_end], in words);
-        let mw = maps_from_btf(
-            in table.tab.as_slice(),
-            in table.idx.as_slice(),
-            in table.strs.as_slice(),
-        );
-        if mw.try_get(0).unwrap_or(1) == 1 {
-            let maps_text = maps_error(in table, in mw);
-            return read_fail(ELF_MALFORMED, in maps_text.as_slice());
-        }
-        let count = mw.try_get(1).unwrap_or(0);
-        for m in 0..count {
-            let base = 2 +% m *% 7;
-            map_at.push(word(in mw, base));
-            let (ns, nl) = name_span(in table.strs.as_slice(), word(in mw, base +% 1));
-            prog.add_map(
-                in table.strs[ns..ns +% nl],
-                word(in mw, base +% 2),
-                word(in mw, base +% 3),
-                word(in mw, base +% 4),
-                word(in mw, base +% 5),
-                word(in mw, base +% 6),
+        if let Option::Some(ext_i) = ext_i {
+            let words = parse_btf(in b[bt_start..bt_end], false, 1, in "".as_bytes());
+            if words.try_get(0).unwrap_or(1) == 1 {
+                let btf_text = btf_error(in words);
+                return read_fail(ELF_MALFORMED, in btf_text.as_slice());
+            }
+            table = btf_table(in b[bt_start..bt_end], in words);
+            let mw = maps_from_btf(
+                in table.tab.as_slice(),
+                in table.idx.as_slice(),
+                in table.strs.as_slice(),
             );
+            if mw.try_get(0).unwrap_or(1) == 1 {
+                let maps_text = maps_error(in table, in mw);
+                return read_fail(ELF_MALFORMED, in maps_text.as_slice());
+            }
+            let count = mw.try_get(1).unwrap_or(0);
+            for m in 0..count {
+                let base = 2 +% m *% 7;
+                map_at.push(word(in mw, base));
+                let (ns, nl) = name_span(in table.strs.as_slice(), word(in mw, base +% 1));
+                prog.add_map(
+                    in table.strs[ns..ns +% nl],
+                    word(in mw, base +% 2),
+                    word(in mw, base +% 3),
+                    word(in mw, base +% 4),
+                    word(in mw, base +% 5),
+                    word(in mw, base +% 6),
+                );
+            }
+            let xs = section(in elf, ext_i);
+            if !data_ok(in b, xs) {
+                return fail_str(ELF_READ, "Invalid ELF section size or offset");
+            }
+            let (x_start, x_end) = data_span(xs);
+            let ew = parse_ext(
+                in table.tab.as_slice(),
+                in table.idx.as_slice(),
+                in table.strs.as_slice(),
+                in b[x_start..x_end],
+                in b[found_name.start..found_name.end],
+            );
+            if ew.try_get(0).unwrap_or(1) == 1 {
+                let ext_text = ext_error(in table, in ew);
+                return read_fail(ELF_MALFORMED, in ext_text.as_slice());
+            }
+            core = ew;
+            has_ext = true;
+            let relos = core_relocations(in core);
+            prog.core_count = relos.len();
+        } else {
+            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            parse_maps_btf(in b[bt_start..bt_end], inout prog, inout map_at, inout err);
+            if !err.is_empty() {
+                return read_fail(ELF_MALFORMED, in err.as_slice());
+            }
         }
-        let xs = section(in elf, ext_i);
-        if !data_ok(in b, xs) {
-            return fail_str(ELF_READ, "Invalid ELF section size or offset");
-        }
-        let (x_start, x_end) = data_span(xs);
-        let ew = parse_ext(
-            in table.tab.as_slice(),
-            in table.idx.as_slice(),
-            in table.strs.as_slice(),
-            in b[x_start..x_end],
-            in b[found_name.start..found_name.end],
-        );
-        if ew.try_get(0).unwrap_or(1) == 1 {
-            let ext_text = ext_error(in table, in ew);
-            return read_fail(ELF_MALFORMED, in ext_text.as_slice());
-        }
-        core = ew;
-        has_ext = true;
-        let relos = core_relocations(in core);
-        prog.core_count = relos.len();
-    } else if btf_i != NONE {
-        let bs = section(in elf, btf_i);
-        if !data_ok(in b, bs) {
-            return fail_str(ELF_READ, "Invalid ELF section size or offset");
-        }
-        let (bt_start, bt_end) = data_span(bs);
-        let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        parse_maps_btf(in b[bt_start..bt_end], inout prog, inout map_at, inout err);
-        if !err.is_empty() {
-            return read_fail(ELF_MALFORMED, in err.as_slice());
-        }
-    } else if ext_i != NONE {
+    } else if ext_i.is_some() {
         return fail_str(ELF_MALFORMED, ".BTF.ext without .BTF");
     }
     // relocations of the program section
-    let rel_err = relocate(in b, in elf, found, maps_index, in map_at, inout prog);
+    let rel_err = relocate(in b, in elf, program, maps_index, in map_at, inout prog);
     if rel_err.kind != 0 {
         return rel_err;
     }
@@ -919,7 +920,7 @@ pub fn read_object(in b: Slice[u8]) -> ElfRead {
     for i in 1..elf.sym_count {
         let s = sym_at(in b, in elf, i);
         let t = s.info & ST_TYPE_MASK;
-        if sym_section(in b, in elf, i, s) == found && (t == STT_FUNC || t == STT_GNU_IFUNC) {
+        if sym_in_section(in b, in elf, i, s, program) && (t == STT_FUNC || t == STT_GNU_IFUNC) {
             let n = sym_name(in b, in elf, s);
             if n.err != NAME_OK {
                 return fail_str(ELF_READ, sym_name_error(n));
@@ -952,7 +953,7 @@ fn relocate(
     in b: Slice[u8],
     in elf: Elf,
     target: u64,
-    maps_index: u64,
+    maps_index: Option[u64],
     in map_at: ChunkSeq[u64],
     inout prog.{insns, kfuncs, map_relocs, pool}: Prog,
 ) -> ElfRead {
@@ -1010,7 +1011,7 @@ fn one_relocation(
     off: u64,
     sym: u64,
     rtype: u64,
-    maps_index: u64,
+    maps_index: Option[u64],
     in map_at: Slice[u64],
     inout prog.{insns, kfuncs, map_relocs, pool}: Prog,
 ) -> ElfRead {
@@ -1062,19 +1063,25 @@ fn one_relocation(
         return fail_str(ELF_READ, "Invalid ELF symbol index");
     }
     let s = sym_at(in b, in elf, sym);
-    if maps_index == NONE || sym_section(in b, in elf, sym, s) != maps_index {
+    let in_maps = match maps_index {
+        Option::Some(maps) => sym_in_section(in b, in elf, sym, s, maps),
+        Option::None => false,
+    };
+    if !in_maps {
         return fail_str(ELF_MALFORMED, "relocation to a non-map symbol");
     }
-    let mut m = NONE;
+    let mut found: Option[u64] = Option::None;
     for i in 0..map_at.len() {
-        if map_at.try_get(i).unwrap_or(NONE) == s.value {
-            m = i;
-            break;
+        if let Option::Some(at) = map_at.try_get(i) {
+            if at == s.value {
+                found = Option::Some(i);
+                break;
+            }
         }
     }
-    if m == NONE {
+    guard let Option::Some(m) = found else {
         return fail_str(ELF_MALFORMED, "relocation to unknown map");
-    }
+    };
     if urem(off, SLOT_BYTES) != 0 {
         return fail_str(ELF_MALFORMED, "misaligned relocation");
     }

@@ -1,0 +1,465 @@
+// The counts `strong_count` reads as handles are made and die, one digit a
+// reading. `main` answers the number of the first check whose digits differ,
+// or 0. `lists` holds a chain too long to release on a call stack.
+const TEN: u64 = 10;
+const ID: u64 = 7;
+const ROUNDS: u64 = 5;
+const LENGTH: u64 = 200000;
+const LONG_DIGITS: u64 = 100;
+
+// The counts `strong_count` reads as handles are made and die: one digit a
+// reading, so a wrong release shows where it is.
+struct Block {
+    id: u64,
+}
+
+struct Holder {
+    id: u64,
+    block: Shared[Block],
+}
+
+struct Pair {
+    left: Shared[Block],
+    right: Shared[Block],
+}
+
+struct Node {
+    next: Shared[Block],
+}
+
+enum Held {
+    Nothing,
+    Held(Shared[Block]),
+}
+
+struct Two {
+    first: Shared[Block],
+    second: Shared[Block],
+}
+
+struct Bag {
+    id: u64,
+    all: ChunkSeq[Shared[Block]],
+}
+
+enum List {
+    Nil,
+    Cons(Shared[List], Shared[Block]),
+}
+
+enum Either {
+    Left(Shared[Block], u64),
+    Right(Shared[Block], Shared[Block]),
+}
+
+fn block() -> Shared[Block] {
+    Shared::new(sink Block { id: ID })
+}
+
+fn digit(n: u64, count: u64) -> u64 {
+    n *% TEN +% count
+}
+
+fn consume(sink s: Shared[Block]) -> u64 {
+    s.strong_count()
+}
+
+fn borrow(in s: Shared[Block]) -> u64 {
+    s.strong_count()
+}
+
+fn give_back(sink s: Shared[Block]) -> Shared[Block] {
+    s
+}
+
+fn replace(inout s: Shared[Block], sink with: Shared[Block]) {
+    s = with;
+}
+
+fn passed() -> u64 {
+    let a = block();
+    let b = a.clone();
+    let mut n = digit(0, borrow(in a));
+    n = digit(n, consume(sink b));
+    n = digit(n, a.strong_count());
+    let c = give_back(sink a.clone());
+    n = digit(n, c.strong_count());
+    let _ = a.clone();
+    digit(n, a.strong_count())
+}
+
+fn scoped(flag: bool) -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let b = a.clone();
+        n = digit(n, b.strong_count());
+    };
+    n = digit(n, a.strong_count());
+    if flag {
+        let c = a.clone();
+        n = digit(n, consume(sink c));
+    }
+    n = digit(n, a.strong_count());
+    for _ in 0..ROUNDS {
+        let d = a.clone();
+        if d.strong_count() != 2 {
+            return n *% 100 +% d.strong_count();
+        }
+    }
+    digit(n, a.strong_count())
+}
+
+fn early(flag: bool, in a: Shared[Block]) -> u64 {
+    let b = a.clone();
+    if flag {
+        return b.strong_count();
+    }
+    let c = a.clone();
+    c.strong_count()
+}
+
+fn returns() -> u64 {
+    let a = block();
+    let mut n = digit(0, early(true, in a));
+    n = digit(n, a.strong_count());
+    n = digit(n, early(false, in a));
+    digit(n, a.strong_count())
+}
+
+fn fields() -> u64 {
+    let a = block();
+    let other = block();
+    let mut n = 0;
+    {
+        let mut h = Holder { id: ID, block: a.clone() };
+        n = digit(n, a.strong_count());
+        h.block = other.clone();
+        n = digit(n, a.strong_count());
+        n = digit(n, other.strong_count());
+        n = digit(n, h.block.strong_count());
+    };
+    digit(n, other.strong_count())
+}
+
+fn overwritten() -> u64 {
+    let a = block();
+    let b = block();
+    let mut x = a.clone();
+    let mut n = digit(0, a.strong_count());
+    x = b.clone();
+    n = digit(n, a.strong_count());
+    n = digit(n, b.strong_count());
+    replace(inout x, a.clone());
+    n = digit(n, a.strong_count());
+    n = digit(n, b.strong_count());
+    digit(n, x.strong_count())
+}
+
+fn variants(flag: bool) -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let held = if flag {
+            Held::Held(a.clone())
+        } else {
+            Held::Nothing
+        };
+        n = digit(n, a.strong_count());
+        match held {
+            Held::Held(h) => {
+                n = digit(n, h.strong_count());
+            },
+            Held::Nothing => {},
+        }
+    };
+    n = digit(n, a.strong_count());
+    let maybe = Option::Some(a.clone());
+    match maybe {
+        Option::Some(h) => {
+            n = digit(n, consume(sink h));
+        },
+        Option::None => {},
+    }
+    digit(n, a.strong_count())
+}
+
+fn tuples() -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let pair = Pair { left: a.clone(), right: a.clone() };
+        n = digit(n, pair.left.strong_count());
+    };
+    n = digit(n, a.strong_count());
+    {
+        let both = (a.clone(), ID);
+        n = digit(n, a.strong_count());
+    };
+    digit(n, a.strong_count())
+}
+
+fn nested() -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let outer = Shared::new(sink Node { next: a.clone() });
+        let second = outer.clone();
+        n = digit(n, a.strong_count());
+        n = digit(n, outer.strong_count());
+        n = digit(n, consume_node(sink second));
+        n = digit(n, a.strong_count());
+    };
+    digit(n, a.strong_count())
+}
+
+fn consume_node(sink s: Shared[Node]) -> u64 {
+    s.strong_count()
+}
+
+fn listed() -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let mut all = ChunkSeq::new[Shared[Block]]();
+        all.push(a.clone());
+        all.push(a.clone());
+        all.push(a.clone());
+        n = digit(n, a.strong_count());
+        all.truncate(2);
+        n = digit(n, a.strong_count());
+        match all.pop() {
+            Option::Some(h) => {
+                n = digit(n, h.strong_count());
+            },
+            Option::None => {},
+        }
+        n = digit(n, a.strong_count());
+        all.clear();
+        n = digit(n, a.strong_count());
+        all.push(a.clone());
+    };
+    digit(n, a.strong_count())
+}
+
+fn take_first(sink t: Two) -> Shared[Block] {
+    t.first
+}
+
+fn moved_field() -> u64 {
+    let a = block();
+    let b = block();
+    let first = take_first(sink Two { first: a.clone(), second: b.clone() });
+    let mut n = digit(0, a.strong_count());
+    n = digit(n, b.strong_count());
+    digit(n, first.strong_count())
+}
+
+fn set_block(inout h: Holder, sink with: Shared[Block]) {
+    h.block = with;
+}
+
+fn inout_field() -> u64 {
+    let a = block();
+    let b = block();
+    let mut h = Holder { id: ID, block: a.clone() };
+    set_block(inout h, b.clone());
+    let n = digit(0, a.strong_count());
+    digit(n, b.strong_count())
+}
+
+fn put(in a: Shared[Block], sink bag: Bag) -> Bag {
+    let mut next = bag;
+    next.all.push(a.clone());
+    next
+}
+
+fn drop_bag(sink bag: Bag) -> u64 {
+    bag.all.len()
+}
+
+fn bags() -> u64 {
+    let a = block();
+    let mut bag = Bag { id: ID, all: ChunkSeq::new[Shared[Block]]() };
+    bag = put(in a, sink bag);
+    bag = put(in a, sink bag);
+    let mut n = digit(0, a.strong_count());
+    n = digit(n, drop_bag(sink bag));
+    digit(n, a.strong_count())
+}
+
+fn nested_sequences() -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let mut outer = ChunkSeq::new[ChunkSeq[Shared[Block]]]();
+        let mut inner = ChunkSeq::new[Shared[Block]]();
+        inner.push(a.clone());
+        inner.push(a.clone());
+        outer.push(sink inner);
+        n = digit(n, a.strong_count());
+        outer.clear();
+        n = digit(n, a.strong_count());
+    };
+    digit(n, a.strong_count())
+}
+
+fn chain(in a: Shared[Block]) -> u64 {
+    let mut list = Shared::new(sink List::Nil);
+    for _ in 0..LENGTH {
+        list = Shared::new(sink List::Cons(list, a.clone()));
+    }
+    let held = a.strong_count();
+    list = Shared::new(sink List::Nil);
+    held *% TEN *% TEN +% a.strong_count() *% TEN +% list.strong_count()
+}
+
+fn lists() -> u64 {
+    let a = block();
+    chain(in a)
+}
+
+fn either(flag: bool, in a: Shared[Block]) -> u64 {
+    let e = if flag {
+        Either::Left(a.clone(), ID)
+    } else {
+        Either::Right(a.clone(), a.clone())
+    };
+    match e {
+        Either::Left(h, _) => h.strong_count(),
+        Either::Right(h, _) => h.strong_count(),
+    }
+}
+
+fn arms(flag: bool) -> u64 {
+    let a = block();
+    let n = digit(0, either(flag, in a));
+    digit(n, a.strong_count())
+}
+
+fn loops() -> u64 {
+    let a = block();
+    let b = block();
+    let mut x = a.clone();
+    let mut n = 0;
+    for i in 0..ROUNDS {
+        let y = a.clone();
+        if i == 1 {
+            continue;
+        }
+        if i == 2 {
+            x = b.clone();
+        }
+        if i == 4 {
+            break;
+        }
+        n = n +% y.strong_count() +% x.strong_count();
+    }
+    n *% TEN *% TEN +% a.strong_count() *% TEN +% b.strong_count()
+}
+
+fn discards() -> u64 {
+    let a = block();
+    let held = Option::Some(a.clone());
+    let present: u64 = match held {
+        Option::Some(_) => 1,
+        Option::None => 0,
+    };
+    let _ = Holder { id: ID, block: a.clone() };
+    digit(present, a.strong_count())
+}
+
+fn boxed() -> u64 {
+    let a = block();
+    let mut n = 0;
+    {
+        let b = Box::new(a.clone());
+        n = digit(n, a.strong_count());
+    };
+    digit(n, a.strong_count())
+}
+
+fn choose(flag: bool, sink l: Shared[Block], sink r: Shared[Block]) -> Shared[Block] {
+    if flag { l } else { r }
+}
+
+fn joins() -> u64 {
+    let a = block();
+    let b = block();
+    let c = choose(true, a.clone(), b.clone());
+    let d = choose(false, a.clone(), b.clone());
+    let mut n = digit(0, a.strong_count());
+    n = digit(n, b.strong_count());
+    n = digit(n, c.strong_count());
+    digit(n, d.strong_count())
+}
+
+pub fn main() -> u64 {
+    if passed() != 22122 {
+        return 1;
+    }
+    if scoped(true) != 223203 {
+        return 2;
+    }
+    if scoped(false) != 22203 {
+        return 3;
+    }
+    if returns() != 2131 {
+        return 4;
+    }
+    if fields() != 21222 {
+        return 5;
+    }
+    if overwritten() != 212212 {
+        return 6;
+    }
+    if variants(true) != 22121 {
+        return 7;
+    }
+    if variants(false) != 1121 {
+        return 8;
+    }
+    if tuples() != 3344 {
+        return 9;
+    }
+    if nested() != 22222 {
+        return 10;
+    }
+    if listed() != 433212 {
+        return 11;
+    }
+    if moved_field() != 212 {
+        return 12;
+    }
+    if inout_field() != 12 {
+        return 13;
+    }
+    if bags() != 321 {
+        return 14;
+    }
+    if nested_sequences() != 311 {
+        return 15;
+    }
+    if lists() != (LENGTH +% 1) *% LONG_DIGITS +% 11 {
+        return 16;
+    }
+    if arms(true) != 21 {
+        return 17;
+    }
+    if arms(false) != 32 {
+        return 18;
+    }
+    if loops() != 1412 {
+        return 19;
+    }
+    if discards() != 12 {
+        return 20;
+    }
+    if boxed() != 22 {
+        return 21;
+    }
+    if joins() != 2222 {
+        return 22;
+    }
+    0
+}

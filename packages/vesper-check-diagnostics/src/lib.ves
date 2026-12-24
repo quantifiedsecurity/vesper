@@ -380,6 +380,7 @@ use @vesper/front::diag::diags_new as lex_diags_new;
 use @vesper/front::kinds::{
     k_arrow,
     k_eff,
+    k_eof,
     k_eq,
     k_fn,
     k_l_brace,
@@ -6597,11 +6598,11 @@ fn lexed_empty_row(in header: Slice[u8]) -> bool {
         let tokens = lex_raw(in header[0..limit], inout errors);
         if tokens.limited {
             // The lexer stops here in the whole header too.
-            return empty_row(in tokens, tokens.kind.len()).unwrap_or(false);
+            return empty_row(in tokens, 0, tokens.kind.len()).unwrap_or(false);
         }
         // The cut may change the last tokens, and one left open is an error.
         if errors.code.is_empty() && tokens.kind.len() > CUT_TOKENS {
-            if let Option::Some(empty) = empty_row(in tokens, tokens.kind.len() -% CUT_TOKENS) {
+            if let Option::Some(empty) = empty_row(in tokens, 0, tokens.kind.len() -% CUT_TOKENS) {
                 return empty;
             }
         }
@@ -6609,18 +6610,51 @@ fn lexed_empty_row(in header: Slice[u8]) -> bool {
     }
     let mut errors = lex_diags_new();
     let tokens = lex_raw(in header, inout errors);
-    empty_row(in tokens, tokens.kind.len()).unwrap_or(false)
+    empty_row(in tokens, 0, tokens.kind.len()).unwrap_or(false)
 }
 
-// `empty_effect_row` over the first `count` tokens, or None where they do not
+// `lexed_empty_row` of `src[start..end]` from `tokens`, the tokens of `src`. A
+// token is read from its own bytes, so those between two boundaries are the
+// header's. A generated function can span a source of more tokens than the
+// lexer reads: a header from the first token on stops where `tokens` does.
+fn spanned_empty_row(in tokens: Tokens, in src: Slice[u8], start: u64, end: u64) -> bool {
+    let first = token_from(in tokens, start);
+    let last = token_from(in tokens, end);
+    let whole = if tokens.limited && token_kind(in tokens, last) == k_eof() {
+        first == 0
+    } else {
+        token_start(in tokens, last) == end
+    };
+    if whole && token_start(in tokens, first) == start {
+        return empty_row(in tokens, first, last).unwrap_or(false);
+    }
+    lexed_empty_row(in src[start..end])
+}
+
+// The first token that starts at or after `at`, or the token count.
+fn token_from(in tokens: Tokens, at: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = tokens.kind.len();
+    while low < high {
+        let middle = low +% ((high -% low) / 2);
+        if token_start(in tokens, middle) < at {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+// `empty_effect_row` over the tokens `first..end`, or None where they do not
 // settle it.
-fn empty_row(in tokens: Tokens, count: u64) -> Option[bool] {
+fn empty_row(in tokens: Tokens, first: u64, end: u64) -> Option[bool] {
     let mut depth = 0u64;
     let mut result = false;
     let mut callbacks = 0u64;
     let mut outer_row = false;
     let mut opened = false;
-    for i in 0..count {
+    for i in first..end {
         let kind = token_kind(in tokens, i);
         if trivia_kind(kind) {
             continue;
@@ -6697,6 +6731,11 @@ fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
     let src = source.as_bytes();
     let texts = empty_row_texts(in src);
+    if texts.is_empty() {
+        return starts;
+    }
+    let mut errors = lex_diags_new();
+    let tokens = lex_raw(in src, inout errors);
     for f in a.fns.items.as_slice() {
         // `@fip` functions reuse consumed `Box` cells under `vesper-check-fip`
         // rather than performing fresh heap allocations.
@@ -6708,7 +6747,7 @@ fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
         if start < end
             && end <= src.len()
             && holds_empty_row_text(in texts.as_slice(), start, end)
-            && lexed_empty_row(in src[start..end])
+            && spanned_empty_row(in tokens, in src, start, end)
         {
             starts.push(start);
         }

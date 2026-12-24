@@ -31,7 +31,10 @@ use self::types::{
     TY_I8,
     bytes,
     is_float_lane,
+    is_vector,
+    lane,
     lane_bits,
+    lanes_log2,
 };
 
 pub enum BareTarget: _ {
@@ -92,6 +95,13 @@ const RV_LOW: u32 = 31;
 const RV_UPPER: u32 = 0xfe0;
 const RV_STORE_SHIFT: u32 = 20;
 const RV_MAX_JUMP: u64 = 1048576;
+// The reach of a conditional branch and the fields of its displacement.
+const RV_BRANCH_LIMIT: u32 = 4096;
+const B_LOW: u32 = 0x1e;
+const B_ELEVEN: u32 = 0x800;
+const B_ELEVEN_SHIFT: u32 = 11;
+const B_HIGH: u32 = 0x7e0;
+const B_HIGH_SHIFT: u32 = 20;
 const RV_CHUNK: u32 = 10;
 const RV_CHUNK_MASK: u32 = 1023;
 const RV_XLEN: u64 = 64;
@@ -112,6 +122,7 @@ enum Rv: _ {
     Srli = 0x5013,
     Srai = 0x40005013,
     Xori = 0x4013,
+    Sltiu = 0x3013,
     Sd = 0x3023,
     Sw = 0x2023,
     Sh = 0x1023,
@@ -252,7 +263,7 @@ impl Registers {
         } else {
             let index = self.gp;
             self.gp = index +% 1;
-            if ty == TY_I128 {
+            if paired(ty) {
                 self.gp = self.gp +% 1;
             }
             Location { float_reg: false, index }
@@ -392,6 +403,11 @@ fn home(v: u32) -> u64 {
     w(v) *% WORD
 }
 
+// A 128-bit integer or vector: two words, the second in the upper bank.
+fn paired(ty: u32) -> bool {
+    ty == TY_I128 || is_vector(ty)
+}
+
 // LP64D integer arguments beyond a7 occupy successive XLEN words at sp.
 // Reserve the largest outgoing list once below the SSA and scratch homes.
 // A call_indirect's first operand is the callee, not a parameter.
@@ -453,7 +469,7 @@ impl Emitter {
         if f.value_type(value) != abi.ty {
             return false;
         }
-        if self.linux && abi.ty == TY_I128 {
+        if self.linux && paired(abi.ty) {
             // A pair can straddle a7 and the first outgoing stack word.
             let at = self.value_home(f.resolve(value));
             self.pass_word(loc.index, at, stack_pass);
@@ -1030,6 +1046,20 @@ impl Emitter {
         );
     }
 
+    // Make the placeholder at `at` branch forward to `destination` when the
+    // register is zero.
+    fn branch_if_zero(inout self.{body.bytes}, at: u64, reg: u32, destination: u64) -> bool {
+        let disp = n32(destination -% at);
+        if disp >= RV_BRANCH_LIMIT {
+            return false;
+        }
+        // BEQ rs1, x0: imm[12|10:5] in bits 31..25, imm[4:1|11] in bits 11..7.
+        let low = (disp & B_LOW) | wrapping_shr_u32(disp & B_ELEVEN, B_ELEVEN_SHIFT);
+        let high = wrapping_shl_u32(disp & B_HIGH, B_HIGH_SHIFT);
+        let op = Rv::Beq | ((RV_A0 +% reg) << RV_RS1) | (low << RV_RD) | high;
+        self.body.bytes.try_write_u32_le(at, op)
+    }
+
     fn patch(inout self.{body.bytes, rv}, at: u64, destination: u64) -> bool {
         if destination == NO_ADDRESS {
             return false;
@@ -1078,7 +1108,7 @@ impl Emitter {
                 return false;
             }
             self.store(FIRST, self.scratch +% home(n32(k)));
-            if self.linux && f.value_type(value) == TY_I128 {
+            if self.linux && paired(f.value_type(value)) {
                 self.load(FIRST, self.value_home(f.resolve(value)) +% self.upper);
                 self.store(FIRST, self.scratch +% self.upper +% home(n32(k)));
             }
@@ -1087,7 +1117,7 @@ impl Emitter {
             self.load(FIRST, self.scratch +% home(n32(k)));
             self.store(FIRST, self.value_home(f.param(d.block, n32(k))));
             let param = f.param(d.block, n32(k));
-            if self.linux && f.value_type(param) == TY_I128 {
+            if self.linux && paired(f.value_type(param)) {
                 self.load(FIRST, self.scratch +% self.upper +% home(n32(k)));
                 self.store(FIRST, self.value_home(param) +% self.upper);
             }
@@ -1284,7 +1314,7 @@ impl Emitter {
         if store {
             let value = f.arg(i, FIRST);
             let ty = f.value_type(value);
-            if self.linux && row.op == Store::Store && ty == TY_I128 {
+            if self.linux && row.op == Store::Store && paired(ty) {
                 if !self.read_pair(in f, SECOND, value) {
                     return false;
                 }
@@ -1316,7 +1346,7 @@ impl Emitter {
             } else {
                 return false;
             }
-        } else if self.linux && row.op == Load::Load && row.ty == TY_I128 {
+        } else if self.linux && row.op == Load::Load && paired(row.ty) {
             self.push(rv_i(Rv::Ld, RV_A1, RV_A0, n32(WORD)));
             self.push(rv_i(Rv::Ld, RV_A0, RV_A0, 0));
         } else if self.linux && row.op == Load::Load && is_float_lane(row.ty) {
@@ -1365,7 +1395,7 @@ impl Emitter {
     // Wide integers use a second bank of homes. The same displacement
     // also maps the parallel edge scratch words to their upper halves.
     fn read_pair(inout self, in f: Func, reg: u32, v: u32) -> bool {
-        if f.value_type(v) != TY_I128 || !self.read(in f, reg, v) {
+        if !paired(f.value_type(v)) || !self.read(in f, reg, v) {
             return false;
         }
         self.load(reg +% 1, self.value_home(f.resolve(v)) +% self.upper);
@@ -1622,6 +1652,9 @@ impl Emitter {
 
     fn instruction(inout self, in f: Func, i: u32) -> bool {
         let r = f.inst(i);
+        if self.linux && vector_row(in f, i, r) {
+            return self.vector(in f, i, r);
+        }
         if self.linux && (r.cat == Cat::Iconcat || (r.ty == TY_I128 && r.cat != Cat::Load)) {
             return self.wide(in f, i, r);
         }
@@ -1835,7 +1868,7 @@ impl Emitter {
             if !self.memory(r, in f, i) {
                 return false;
             }
-            if r.cat == Cat::Load && r.ty == TY_I128 {
+            if r.cat == Cat::Load && paired(r.ty) {
                 let at = self.value_home(f.result(i, FIRST));
                 self.store(FIRST, at);
                 self.store(SECOND, at +% self.upper);
@@ -1947,7 +1980,7 @@ impl Emitter {
             }
             if self.linux && loc.float_reg {
                 self.store_fp(loc.index, self.value_home(result), ty);
-            } else if self.linux && ty == TY_I128 {
+            } else if self.linux && paired(ty) {
                 self.store(loc.index, self.value_home(result));
                 self.store(loc.index +% 1, self.value_home(result) +% self.upper);
             } else if self.integer(ty) || ty == TY_I8 {
@@ -1960,6 +1993,502 @@ impl Emitter {
         true
     }
 }
+
+// Whether `bare_code` lowers row `i` lane by lane: it takes or makes a vector
+// and is not one of the rows that move a whole value as its two words.
+fn vector_row(in f: Func, i: u32, r: InstData) -> bool {
+    if r.cat == Cat::Load
+        || r.cat == Cat::Store
+        || r.cat == Cat::Call
+        || r.cat == Cat::CallIndirect
+        || r.cat == Cat::Return
+        || r.cat == Cat::Jump
+        || r.cat == Cat::Brif
+        || r.cat == Cat::BrTable
+    {
+        return false;
+    }
+    is_vector(r.ty) || (r.an > 0 && is_vector(f.value_type(f.arg(i, FIRST))))
+}
+
+// The lanes of a vector of `VECTOR_BYTES`.
+copy struct LaneShape {
+    ty: u32,
+    size: u64,
+    count: u64,
+}
+
+fn lanes_of(ty: u32) -> LaneShape {
+    let size = lane_bits(lane(ty)) / LANE_BYTE_BITS;
+    LaneShape { ty: lane(ty), size, count: wrapping_shl_u64(1, lanes_log2(ty)) }
+}
+
+// The multiplier that repeats a lane of `size` bytes over a word.
+fn splat_factor(size: u64) -> u64 {
+    if size == 1 {
+        SPLAT_BYTES
+    } else if size == 2 {
+        SPLAT_HALVES
+    } else if size == 4 {
+        SPLAT_WORDS
+    } else {
+        1
+    }
+}
+
+const VECTOR_BYTES: u64 = 16;
+const VECTOR_WORDS: u64 = 2;
+const LANE_BYTE_BITS: u64 = 8;
+const SPLAT_BYTES: u64 = 0x0101010101010101;
+const SPLAT_HALVES: u64 = 0x0001000100010001;
+const SPLAT_WORDS: u64 = 0x0000000100000001;
+const NEXT_WORD: u64 = 8;
+// log2 of `WORD`.
+const WORD_SHIFT: u32 = 3;
+// A shuffle index at or past this takes a byte of the second operand.
+const SHUFFLE_SECOND: u64 = 16;
+
+impl Emitter {
+    // The stack offset of byte `at` of the vector `v`: its first word sits in
+    // the value homes and its second in the upper bank.
+    fn byte_home(in self, in f: Func, v: u32, at: u64) -> u64 {
+        self.value_home(f.resolve(v)) +% ((at / WORD) *% self.upper) +% (at % WORD)
+    }
+
+    fn load_sized(inout self.{body.bytes, linux}, reg: u32, offset: u64, size: u64, signed: bool) {
+        let op = if size == 1 {
+            if signed { Rv::Lb } else { Rv::Lbu }
+        } else if size == 2 {
+            if signed { Rv::Lh } else { Rv::Lhu }
+        } else if size == 4 {
+            if signed { Rv::Lw } else { Rv::Lwu }
+        } else {
+            Rv::Ld
+        };
+        let base = self.stack_base(RV_SP, offset);
+        self.push(rv_i(op, RV_A0 +% reg, base, n32(offset)));
+    }
+
+    fn store_sized(inout self.{body.bytes, linux}, reg: u32, offset: u64, size: u64) {
+        let op = if size == 1 {
+            Rv::Sb
+        } else if size == 2 {
+            Rv::Sh
+        } else if size == 4 {
+            Rv::Sw
+        } else {
+            Rv::Sd
+        };
+        let base = self.stack_base(RV_SP, offset);
+        self.push(rv_store(op, RV_A0 +% reg, base, n32(offset)));
+    }
+
+    fn load_lane(inout self, in f: Func, reg: u32, v: u32, k: u64, l: LaneShape, signed: bool) {
+        let at = self.byte_home(in f, v, k *% l.size);
+        self.load_sized(reg, at, l.size, signed);
+    }
+
+    fn store_lane(inout self, in f: Func, reg: u32, v: u32, k: u64, l: LaneShape) {
+        let at = self.byte_home(in f, v, k *% l.size);
+        self.store_sized(reg, at, l.size);
+    }
+
+    fn load_float_lane(inout self, in f: Func, reg: u32, v: u32, k: u64, l: LaneShape) {
+        let at = self.byte_home(in f, v, k *% l.size);
+        self.load_fp(reg, at, l.ty);
+    }
+
+    fn store_float_lane(inout self, in f: Func, reg: u32, v: u32, k: u64, l: LaneShape) {
+        let at = self.byte_home(in f, v, k *% l.size);
+        self.store_fp(reg, at, l.ty);
+    }
+
+    // Copy both words of `from` into `to`.
+    fn copy_pair(inout self, in f: Func, to: u32, from: u32) {
+        for word in 0..VECTOR_WORDS {
+            self.load(FIRST, self.byte_home(in f, from, word *% NEXT_WORD));
+            self.store(FIRST, self.byte_home(in f, to, word *% NEXT_WORD));
+        }
+    }
+
+    fn vector(inout self, in f: Func, i: u32, r: InstData) -> bool {
+        let result = if r.rn == 1 { f.result(i, FIRST) } else { NONE };
+        if r.cat == Cat::StackStore {
+            let value = f.arg(i, FIRST);
+            return self.vector_slot(in f, r, value, false);
+        }
+        if result == NONE {
+            return false;
+        }
+        if r.cat == Cat::StackLoad {
+            return self.vector_slot(in f, r, result, true);
+        }
+        if r.cat == Cat::Vconst {
+            guard let Option::Some(at) = f.constants.try_get(w(r.ent)) else {
+                return false;
+            };
+            for k in 0..w(at.bn) {
+                self.imm(FIRST, widen_u64(f.bytes.try_get(w(at.b0) +% k).unwrap_or(0)));
+                let to = self.byte_home(in f, result, k);
+                self.store_sized(FIRST, to, 1);
+            }
+            return w(at.bn) == VECTOR_BYTES;
+        }
+        let a = f.arg(i, FIRST);
+        let from = f.value_type(a);
+        if r.cat == Cat::Convert {
+            return self.vector_convert(in f, r, a, result);
+        }
+        if !is_vector(from) {
+            // `select` of two vectors by a scalar.
+            if r.cat != Cat::Ternary || r.op != Ternary::Select || !self.read(in f, FIFTH, a) {
+                return false;
+            }
+            self.copy_pair(in f, result, f.arg(i, THIRD));
+            // Keep it when the condition is zero, else copy the first choice.
+            let at = self.body.bytes.len();
+            self.push(0);
+            self.copy_pair(in f, result, f.arg(i, SECOND));
+            let end = self.body.bytes.len();
+            return self.branch_if_zero(at, FIFTH, end);
+        }
+        if bytes(from) != VECTOR_BYTES {
+            return false;
+        }
+        let l = lanes_of(from);
+        if r.cat == Cat::Extractlane {
+            if r.imm >= l.count {
+                return false;
+            }
+            self.load_lane(in f, FIRST, a, r.imm, l, false);
+            self.store(FIRST, self.value_home(result));
+        } else if r.cat == Cat::Insertlane {
+            if r.imm >= l.count || !self.read(in f, SECOND, f.arg(i, SECOND)) {
+                return false;
+            }
+            self.copy_pair(in f, result, a);
+            self.store_lane(in f, SECOND, result, r.imm, l);
+        } else if r.cat == Cat::Shuffle {
+            guard let Option::Some(at) = f.immediates.try_get(w(r.ent)) else {
+                return false;
+            };
+            let b = f.arg(i, SECOND);
+            for k in 0..w(at.bn) {
+                let pick = widen_u64(f.bytes.try_get(w(at.b0) +% k).unwrap_or(0));
+                if pick < SHUFFLE_SECOND {
+                    self.load_sized(FIRST, self.byte_home(in f, a, pick), 1, false);
+                } else if pick < SHUFFLE_SECOND +% VECTOR_BYTES {
+                    let in_b = pick -% SHUFFLE_SECOND;
+                    self.load_sized(FIRST, self.byte_home(in f, b, in_b), 1, false);
+                } else {
+                    self.imm(FIRST, 0);
+                }
+                self.store_sized(FIRST, self.byte_home(in f, result, k), 1);
+            }
+        } else if r.cat == Cat::Binary {
+            return self.vector_binary(in f, r.op, a, f.arg(i, SECOND), result, l);
+        } else if r.cat == Cat::Unary {
+            return self.vector_unary(in f, r.op, a, result, l);
+        } else if r.cat == Cat::Icmp {
+            let signed = r.flags >= IntCc::Slt && r.flags <= IntCc::Sle;
+            let b = f.arg(i, SECOND);
+            for k in 0..l.count {
+                self.load_lane(in f, FIRST, a, k, l, signed);
+                self.load_lane(in f, SECOND, b, k, l, signed);
+                if !self.compare(r.flags) {
+                    return false;
+                }
+                self.push(rv_r(Rv::Sub, RV_A0, 0, RV_A0));
+                self.store_lane(in f, FIRST, result, k, l);
+            }
+        } else if r.cat == Cat::Fcmp {
+            let b = f.arg(i, SECOND);
+            for k in 0..l.count {
+                self.load_float_lane(in f, FIRST, a, k, l);
+                self.load_float_lane(in f, SECOND, b, k, l);
+                if !self.fp_compare(r.flags, fp_format(l.ty)) {
+                    return false;
+                }
+                self.push(rv_r(Rv::Sub, RV_A0, 0, RV_A0));
+                self.store_lane(in f, FIRST, result, k, l);
+            }
+        } else if r.cat == Cat::Ternary && r.op == Ternary::Bitselect {
+            // `b ^ (mask & (a ^ b))`, a word at a time; `a` is the mask.
+            let yes = f.arg(i, SECOND);
+            let no = f.arg(i, THIRD);
+            for word in 0..VECTOR_WORDS {
+                let at = word *% NEXT_WORD;
+                self.load(FIRST, self.byte_home(in f, yes, at));
+                self.load(SECOND, self.byte_home(in f, no, at));
+                self.load(THIRD, self.byte_home(in f, a, at));
+                self.push(rv_alu(Rv::Xor, RV_A0, RV_A1));
+                self.push(rv_alu(Rv::And, RV_A0, RV_A2));
+                self.push(rv_alu(Rv::Xor, RV_A0, RV_A1));
+                self.store(FIRST, self.byte_home(in f, result, at));
+            }
+        } else if r.cat == Cat::Ternary && r.op == Ternary::Fma && is_float_lane(l.ty) {
+            let b = f.arg(i, SECOND);
+            let c = f.arg(i, THIRD);
+            for k in 0..l.count {
+                self.load_float_lane(in f, FIRST, a, k, l);
+                self.load_float_lane(in f, SECOND, b, k, l);
+                self.load_float_lane(in f, THIRD, c, k, l);
+                let fused = Fp::Madd | fp_format(l.ty) | (RV_FA2 << RV_RS3);
+                self.push(rv_r(fused, RV_FA0, RV_FA0, RV_FA1));
+                self.store_float_lane(in f, FIRST, result, k, l);
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    // `stack_load` and `stack_store` of a vector.
+    fn vector_slot(inout self, in f: Func, r: InstData, value: u32, load: bool) -> bool {
+        let at = self.slots.try_get(w(r.ent)).unwrap_or(NO_ADDRESS);
+        let size = match f.slots.try_get(w(r.ent)) {
+            Option::Some(slot) => w(slot.size),
+            Option::None => return false,
+        };
+        if at == NO_ADDRESS || r.offset > size || (size -% r.offset) < VECTOR_BYTES {
+            return false;
+        }
+        for word in 0..VECTOR_WORDS {
+            let slot = at +% r.offset +% (word *% NEXT_WORD);
+            let home = self.byte_home(in f, value, word *% NEXT_WORD);
+            if load {
+                self.load(FIRST, slot);
+                self.store(FIRST, home);
+            } else {
+                self.load(FIRST, home);
+                self.store(FIRST, slot);
+            }
+        }
+        true
+    }
+
+    fn vector_convert(inout self, in f: Func, r: InstData, a: u32, result: u32) -> bool {
+        let from = f.value_type(a);
+        if r.op == Cv::Bitcast || r.op == Cv::BitcastLe {
+            if !paired(from) || !paired(r.ty) {
+                return false;
+            }
+            self.copy_pair(in f, result, a);
+        } else if r.op == Cv::Splat {
+            if bytes(r.ty) != VECTOR_BYTES || !self.read(in f, FIRST, a) {
+                return false;
+            }
+            let l = lanes_of(r.ty);
+            if l.size < WORD {
+                let drop = n32(RV_XLEN -% (l.size *% w(BYTE_BITS)));
+                self.push(rv_i(Rv::Slli, RV_A0, RV_A0, drop));
+                self.push(rv_i(Rv::Srli, RV_A0, RV_A0, drop));
+                self.imm(SECOND, splat_factor(l.size));
+                self.push(rv_alu(Rv::Mul, RV_A0, RV_A1));
+            }
+            for word in 0..VECTOR_WORDS {
+                self.store(FIRST, self.byte_home(in f, result, word *% NEXT_WORD));
+            }
+        } else if r.op == Cv::VhighBits {
+            if !is_vector(from) || bytes(from) != VECTOR_BYTES {
+                return false;
+            }
+            let l = lanes_of(from);
+            self.imm(SECOND, 0);
+            for k in 0..l.count {
+                // The top byte of the lane holds its sign bit.
+                let top = self.byte_home(in f, a, (k *% l.size) +% (l.size -% 1));
+                self.load_sized(FIRST, top, 1, false);
+                self.push(rv_i(Rv::Srli, RV_A0, RV_A0, BYTE_BITS -% 1));
+                self.push(rv_i(Rv::Slli, RV_A0, RV_A0, wrapping_u32(k)));
+                self.push(rv_r(Rv::Or, RV_A1, RV_A1, RV_A0));
+            }
+            self.store(SECOND, self.value_home(result));
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn vector_binary(
+        inout self,
+        in f: Func,
+        op: u32,
+        a: u32,
+        b: u32,
+        result: u32,
+        l: LaneShape,
+    ) -> bool {
+        if op == Bin::Band
+            || op == Bin::Bor
+            || op == Bin::Bxor
+            || op == Bin::BandNot
+            || op == Bin::BorNot
+            || op == Bin::BxorNot
+        {
+            for word in 0..VECTOR_WORDS {
+                let at = word *% NEXT_WORD;
+                self.load(FIRST, self.byte_home(in f, a, at));
+                self.load(SECOND, self.byte_home(in f, b, at));
+                if !self.binary(op) {
+                    return false;
+                }
+                self.store(FIRST, self.byte_home(in f, result, at));
+            }
+        } else if op == Bin::Swizzle {
+            for k in 0..VECTOR_BYTES {
+                // Byte `b[k]` of `a`, or zero when `b[k]` is not a lane.
+                self.load_sized(SECOND, self.byte_home(in f, b, k), 1, false);
+                self.push(rv_i(Rv::Sltiu, RV_A3, RV_A1, n32(VECTOR_BYTES)));
+                self.push(rv_r(Rv::Sub, RV_A3, 0, RV_A3));
+                self.push(rv_i(Rv::Andi, RV_A1, RV_A1, n32(VECTOR_BYTES -% 1)));
+                // The second word of `a` is `upper - 8` bytes past where
+                // contiguous bytes would be.
+                self.push(rv_i(Rv::Srli, RV_A2, RV_A1, WORD_SHIFT));
+                self.imm(FIFTH, self.upper -% WORD);
+                self.push(rv_r(Rv::Mul, RV_A2, RV_A2, RV_A4));
+                self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_A2));
+                self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_SP));
+                let base = self.value_home(f.resolve(a));
+                self.imm(FIFTH, base);
+                self.push(rv_r(Rv::Add, RV_A1, RV_A1, RV_A4));
+                self.push(rv_i(Rv::Lbu, RV_A0, RV_A1, 0));
+                self.push(rv_r(Rv::And, RV_A0, RV_A0, RV_A3));
+                self.store_sized(FIRST, self.byte_home(in f, result, k), 1);
+            }
+        } else if is_float_lane(l.ty) {
+            for k in 0..l.count {
+                self.load_float_lane(in f, FIRST, a, k, l);
+                self.load_float_lane(in f, SECOND, b, k, l);
+                if !self.fp_binary(op, fp_format(l.ty)) {
+                    return false;
+                }
+                self.store_float_lane(in f, FIRST, result, k, l);
+            }
+        } else if op == Bin::Ishl || op == Bin::Ushr || op == Bin::Sshr {
+            // The shift count is a scalar, taken modulo the lane's width.
+            if !self.read(in f, THIRD, b) {
+                return false;
+            }
+            let width = n32(l.size *% w(BYTE_BITS));
+            self.push(rv_i(Rv::Andi, RV_A2, RV_A2, width -% 1));
+            for k in 0..l.count {
+                self.load_lane(in f, FIRST, a, k, l, op == Bin::Sshr);
+                self.push(rv_i(Rv::Addi, RV_A1, RV_A2, 0));
+                if !self.binary(op) {
+                    return false;
+                }
+                self.store_lane(in f, FIRST, result, k, l);
+            }
+        } else {
+            let signed = op == Bin::Smin || op == Bin::Smax;
+            for k in 0..l.count {
+                self.load_lane(in f, FIRST, a, k, l, signed);
+                self.load_lane(in f, SECOND, b, k, l, signed);
+                if op == Bin::UaddSat {
+                    // All ones when the sum passes the lane's maximum: the
+                    // store keeps the low bits.
+                    self.push(rv_r(Rv::Add, RV_A2, RV_A0, RV_A1));
+                    if l.size == WORD {
+                        self.push(rv_r(Rv::Sltu, RV_A3, RV_A2, RV_A0));
+                    } else {
+                        self.imm(FOURTH, lane_maximum(l.size));
+                        self.push(rv_r(Rv::Sltu, RV_A3, RV_A3, RV_A2));
+                    }
+                    self.push(rv_r(Rv::Sub, RV_A3, 0, RV_A3));
+                    self.push(rv_r(Rv::Or, RV_A0, RV_A2, RV_A3));
+                } else if op == Bin::UsubSat {
+                    // Zero when `a < b`.
+                    self.push(rv_r(Rv::Sltu, RV_A2, RV_A0, RV_A1));
+                    self.push(rv_i(Rv::Addi, RV_A2, RV_A2, RV_IMM_MASK));
+                    self.push(rv_alu(Rv::Sub, RV_A0, RV_A1));
+                    self.push(rv_alu(Rv::And, RV_A0, RV_A2));
+                } else if op == Bin::Iadd
+                    || op == Bin::Isub
+                    || op == Bin::Imul
+                    || op == Bin::Umin
+                    || op == Bin::Umax
+                    || op == Bin::Smin
+                    || op == Bin::Smax
+                {
+                    if !self.binary(op) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                self.store_lane(in f, FIRST, result, k, l);
+            }
+        }
+        true
+    }
+
+    fn vector_unary(inout self, in f: Func, op: u32, a: u32, result: u32, l: LaneShape) -> bool {
+        if op == Un::Bnot {
+            for word in 0..VECTOR_WORDS {
+                let at = word *% NEXT_WORD;
+                self.load(FIRST, self.byte_home(in f, a, at));
+                self.push(rv_i(Rv::Xori, RV_A0, RV_A0, RV_IMM_MASK));
+                self.store(FIRST, self.byte_home(in f, result, at));
+            }
+        } else if op == Un::VanyTrue {
+            self.load(FIRST, self.byte_home(in f, a, 0));
+            self.load(SECOND, self.byte_home(in f, a, NEXT_WORD));
+            self.push(rv_alu(Rv::Or, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Sltu, 0, RV_A0));
+            self.store(FIRST, self.value_home(result));
+        } else if op == Un::VallTrue {
+            self.imm(SECOND, 1);
+            for k in 0..l.count {
+                self.load_lane(in f, FIRST, a, k, l, false);
+                self.push(rv_alu(Rv::Sltu, 0, RV_A0));
+                self.push(rv_r(Rv::And, RV_A1, RV_A1, RV_A0));
+            }
+            self.store(SECOND, self.value_home(result));
+        } else if op == Un::Ineg {
+            for k in 0..l.count {
+                self.load_lane(in f, FIRST, a, k, l, false);
+                self.push(rv_r(Rv::Sub, RV_A0, 0, RV_A0));
+                self.store_lane(in f, FIRST, result, k, l);
+            }
+        } else if op == Un::FvpromoteLow && l.ty == TY_F32 {
+            let wide = LaneShape { ty: TY_F64, size: WORD, count: VECTOR_WORDS };
+            for k in 0..wide.count {
+                self.load_float_lane(in f, FIRST, a, k, l);
+                self.push(rv_r(Fp::Promote, RV_FA0, RV_FA0, 0));
+                self.store_float_lane(in f, FIRST, result, k, wide);
+            }
+        } else if op == Un::Fvdemote && l.ty == TY_F64 {
+            let narrow = LaneShape { ty: TY_F32, size: WORD / 2, count: VECTOR_WORDS * 2 };
+            for k in 0..l.count {
+                self.load_float_lane(in f, FIRST, a, k, l);
+                self.push(rv_r(Fp::Demote, RV_FA0, RV_FA0, 0));
+                self.store_float_lane(in f, FIRST, result, k, narrow);
+            }
+            // The upper half is zero.
+            self.imm(FIRST, 0);
+            self.store(FIRST, self.byte_home(in f, result, NEXT_WORD));
+        } else if is_float_lane(l.ty) {
+            for k in 0..l.count {
+                self.load_float_lane(in f, FIRST, a, k, l);
+                if !self.fp_unary(op, l.ty) {
+                    return false;
+                }
+                self.store_float_lane(in f, FIRST, result, k, l);
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+fn lane_maximum(size: u64) -> u64 {
+    wrapping_shr_u64(ALL_ONES, wrapping_u32((WORD -% size) *% w(BYTE_BITS)))
+}
+
+const ALL_ONES: u64 = 0xffffffffffffffff;
+const FOURTH: u32 = 3;
 
 const SELECT_ARGS: u32 = 3;
 const SKIP_TWO: u64 = 3;
@@ -2052,7 +2581,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
     let mut next = e.scratch +% home(params);
     if e.linux {
         for v in 0..f.nvalues() {
-            if f.value_type(n32(v)) == TY_I128 {
+            if paired(f.value_type(n32(v))) {
                 e.upper = next -% outgoing;
                 next = next +% e.upper;
                 break;
@@ -2082,7 +2611,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
             e.store_fp(loc.index, e.value_home(f.param(entry, n32(k))), ty);
             continue;
         }
-        if !e.integer(ty) && !(e.linux && (is_float_lane(ty) || ty == TY_I128)) {
+        if !e.integer(ty) && !(e.linux && (is_float_lane(ty) || paired(ty))) {
             failure.detail.extend(in "scalar encoder: unsupported argument type".as_bytes());
             return Option::None;
         }
@@ -2149,6 +2678,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
 test {
     use self::builder::{Builder, new_builder};
     use self::func::{SigData};
+    use self::types::{vector};
 
     fn unary_builder(ty: u32) -> Builder {
         let mut abi = ChunkSeq::new[AbiParam]();
@@ -2396,4 +2926,47 @@ test {
             && signed_offsets(BareTarget::Rv64)
             && signed_offsets(BareTarget::Arm64)
     }
+
+    // Each kind of vector row lowers for the hosted RISC-V target.
+    fn test_rv64_linux_lowers_vector_rows() -> bool {
+        let mut b = unary_builder(TY_I64);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let value = b.block_param(entry, FIRST);
+        let bytes_ty = vector(TY_I8, BYTE_LOG2);
+        let words_ty = vector(TY_F32, FLOAT_LOG2);
+        let mut lanes = ChunkSeq::new[u8]();
+        for k in 0..VECTOR_BYTES {
+            lanes.push(wrapping_u8(k));
+        }
+        let table = b.vconst(bytes_ty, in lanes.as_slice());
+        let low = b.convert(Cv::Ireduce, TY_I8, value);
+        let splat = b.convert(Cv::Splat, bytes_ty, low);
+        let sum = b.binary(Bin::UaddSat, table, splat);
+        let difference = b.binary(Bin::UsubSat, sum, table);
+        let picked = b.binary(Bin::Swizzle, difference, table);
+        let shuffled = b.shuffle(picked, table, in lanes.as_slice());
+        let mask = b.icmp(IntCc::Ugt, shuffled, table);
+        let chosen = b.ternary(Ternary::Bitselect, mask, shuffled, table);
+        let flipped = b.unary(Un::Bnot, chosen);
+        let lane_value = b.extractlane(flipped, 3);
+        let inserted = b.insertlane(flipped, lane_value, 5);
+        let floats = b.convert(Cv::Bitcast, words_ty, inserted);
+        let least = b.binary(Bin::Fmin, floats, floats);
+        let fused = b.ternary(Ternary::Fma, least, floats, least);
+        let equal = b.fcmp(FloatCc::Eq, fused, floats);
+        let slot = b.stack_slot(n32(VECTOR_BYTES), FLOAT_LOG2 * 2);
+        b.stack_store(equal, slot, 0);
+        let reloaded = b.stack_load(vector(TY_I32, FLOAT_LOG2), slot, 0);
+        let any = b.unary(Un::VanyTrue, reloaded);
+        let bits = b.convert(Cv::VhighBits, TY_I64, reloaded);
+        let wide_any = b.convert(Cv::Uextend, TY_I64, any);
+        let result = b.binary(Bin::Iadd, bits, wide_any);
+        emitted(sink b, result, BareTarget::Rv64Linux).len() > 0
+    }
+
+    // log2 of the lanes of `I8X16` and `F32X4`.
+    const BYTE_LOG2: u32 = 4;
+    const FLOAT_LOG2: u32 = 2;
 }

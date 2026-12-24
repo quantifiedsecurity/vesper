@@ -1,0 +1,207 @@
+// The files of a registry, served to this machine only: one request per
+// connection, answered from `public/` as it stands, so that a publication
+// shows without a restart.
+use self::disk::joined;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::sys::os_close;
+use @vesper/loom-fetch::{recv_some, resolve, send_all};
+use @vesper/tool-kit::push_decimal;
+
+const LOOPBACK: Str = "127.0.0.1";
+const PUBLIC: Str = "/public/";
+const LISTEN_BACKLOG: i32 = 16;
+const REQUEST_BUFFER: u64 = 4096;
+// The most of a request that is read before it is refused.
+const MAX_REQUEST: u64 = 8192;
+const IO_MS: u64 = 5000;
+const ENABLE: [u8; 4] = [1, 0, 0, 0];
+const METHOD: Str = "GET /";
+const REQUEST_END: Str = "\r\n\r\n";
+const NOT_FOUND: Str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const FOUND: Str = "HTTP/1.1 200 OK\r\nContent-Length: ";
+const FOUND_END: Str = "\r\nConnection: close\r\n\r\n";
+const SPACE: u8 = 32;
+const PERCENT: u8 = 37;
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const NUL: u8 = 0;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const UPPER_A: u8 = 65;
+const LOWER_A: u8 = 97;
+const HEX_LETTER_BASE: u8 = 10;
+const HEX_BITS: u8 = 4;
+// `%` and the two hexadecimal digits of the byte it stands for.
+const ESCAPE_BYTES: u64 = 3;
+
+// A socket listening on the loopback address at `port`; negative when there
+// is none.
+pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
+    let address = match resolve(in LOOPBACK.as_bytes(), port) {
+        Result::Ok(resolved) => resolved,
+        Result::Err(_) => return -1,
+    };
+    let (fd, _) = ServeSys::socket(ServeSys::AF_INET, ServeSys::SOCK_STREAM, 0);
+    if fd < 0 {
+        return -1;
+    }
+    let mut enable = ChunkSeq::new[u8]();
+    for i in 0..ENABLE.len() {
+        enable.push(ENABLE[i]);
+    }
+    let _ = ServeSys::setsockopt(
+        fd,
+        ServeSys::SOL_SOCKET,
+        ServeSys::SO_REUSEADDR,
+        in enable.as_slice(),
+        wrapping_u32(enable.len()),
+    );
+    let (bound, _) = ServeSys::bind(
+        fd,
+        in address.address.as_slice(),
+        wrapping_u32(address.address.len()),
+    );
+    let (listening, _) = ServeSys::listen(fd, LISTEN_BACKLOG);
+    if bound != 0 || listening != 0 {
+        os_close(fd);
+        return -1;
+    }
+    fd
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= DIGIT_0 && c <= DIGIT_9 {
+        c -% DIGIT_0
+    } else if c >= LOWER_A {
+        c -% LOWER_A +% HEX_LETTER_BASE
+    } else {
+        c -% UPPER_A +% HEX_LETTER_BASE
+    }
+}
+
+// The file a request line names, below `public/`: its path without the
+// leading `/`, with each `%XX` escape read once. Empty for anything but a GET
+// of a plain relative path.
+fn requested(in request: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    let method = METHOD.as_bytes();
+    if request.len() <= method.len() || !request[0..method.len()].eq(in method) {
+        return name;
+    }
+    let mut i = method.len();
+    while i < request.len() {
+        let b = request.try_get(i).unwrap_or(SPACE);
+        if b == SPACE {
+            break;
+        }
+        if b == PERCENT && i +% ESCAPE_BYTES <= request.len() {
+            let high = nibble(request.try_get(i +% 1).unwrap_or(DIGIT_0));
+            let low = nibble(request.try_get(i +% 2).unwrap_or(DIGIT_0));
+            name.push((high << HEX_BITS) | low);
+            i = i +% ESCAPE_BYTES;
+        } else {
+            name.push(b);
+            i = i +% 1;
+        }
+    }
+    if !inside(in name.as_slice()) {
+        name.clear();
+    }
+    name
+}
+
+// Whether no part of `name` leaves the directory it is read from.
+fn inside(in name: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..name.len() +% 1 {
+        let b = name.try_get(i).unwrap_or(SLASH);
+        if b == BACKSLASH || b == NUL {
+            return false;
+        }
+        if b == SLASH {
+            let length = i -% start;
+            let dot = name.try_get(start) == Option::Some(DOT);
+            let dots = dot
+                && (length == 1 || (length == 2 && name.try_get(start +% 1) == Option::Some(DOT)));
+            if length == 0 || dots {
+                return false;
+            }
+            start = i +% 1;
+        }
+    }
+    true
+}
+
+fn ends_request(in data: Slice[u8]) -> bool {
+    let end = REQUEST_END.as_bytes();
+    data.len() >= end.len() && data[data.len() -% end.len()..data.len()].eq(in end)
+}
+
+// The answer to `request` from the registry in `directory`.
+fn reply(in directory: Slice[u8], in request: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let name = requested(in request);
+    let mut body = ChunkSeq::new[u8]();
+    if !name.is_empty() {
+        let mut path = joined(in directory, in PUBLIC);
+        path.extend(in name.as_slice());
+        handle Fail[IoError] in {
+            body = read_path(in path.as_slice());
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    if body.is_empty() {
+        r#out.extend(in NOT_FOUND.as_bytes());
+        return r#out;
+    }
+    r#out.extend(in FOUND.as_bytes());
+    push_decimal(inout r#out, body.len());
+    r#out.extend(in FOUND_END.as_bytes());
+    r#out.extend(in body.as_slice());
+    r#out
+}
+
+// Reads one request from `fd`, answers it and closes the connection.
+fn answer(fd: i32, in directory: Slice[u8]) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
+    let mut request = ChunkSeq::new[u8]();
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(REQUEST_BUFFER, 0);
+    while !ends_request(in request.as_slice()) && request.len() < MAX_REQUEST {
+        let got = match recv_some(fd, inout buf, IO_MS, in LOOPBACK.as_bytes()) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if got == 0 {
+            break;
+        }
+        request.extend(in buf[0..got]);
+    }
+    let response = reply(in directory, in request.as_slice());
+    let _ = send_all(fd, in response.as_slice(), IO_MS, in LOOPBACK.as_bytes());
+    let _ = ServeSys::shutdown(fd, ServeSys::SHUT_WR);
+    // Read the peer's end first: closing under unread bytes resets the stream.
+    loop {
+        let rest = match recv_some(fd, inout buf, IO_MS, in LOOPBACK.as_bytes()) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if rest == 0 {
+            break;
+        }
+    }
+    os_close(fd);
+}
+
+// Answers connections to `listener` until the process is stopped.
+pub fn serve(listener: i32, in directory: Slice[u8])
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
+    loop {
+        let (fd, _) = ServeSys::accept(listener, 0, 0);
+        if fd >= 0 {
+            answer(fd, in directory);
+        }
+    }
+}

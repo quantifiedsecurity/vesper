@@ -1,9 +1,16 @@
-// `textDocument/hover` and `textDocument/documentSymbol` of a `sys module`
-// document, over its declarations (`@vesper/vsys::module_outline`). Both
-// answer as they do for a `.ves` document: a refused module gets the
-// unavailable error with the reader's diagnostic.
+// The requests the session answers over `sys module` declarations
+// (`@vesper/vsys::module_outline`): `textDocument/hover`,
+// `textDocument/definition` and `textDocument/documentSymbol` of a `sys module`
+// document, and `workspace/symbol` while one is open. Each answers as it does
+// for `.ves` documents: a refused module gets the unavailable error with the
+// reader's diagnostic.
 use @vesper/lsp::{NO_TOKEN, decoded, new_doc};
-use @vesper/lsp-features::{MAX_OUTPUT_BYTES, MAX_SYMBOLS};
+use @vesper/lsp-features::{
+    MAX_OUTPUT_BYTES,
+    MAX_SYMBOLS,
+    workspace_symbol_docs_ok,
+    workspace_symbols_doc,
+};
 use @vesper/lsp-features::json::{put, put_range, put_string, put_u64};
 use @vesper/lsp::commands::{SESSION_HIERARCHICAL, get, method_is};
 use @vesper/serde::Doc;
@@ -31,9 +38,20 @@ use @vesper/vsys::module_outline::{
 };
 use @vesper/vsys::module_parse::reads_as_sys_module;
 use @vesper/vsys::module_target::{SysTarget, target_of};
-use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::answer::{
+    Answer,
+    FIRST_DOC,
+    Found,
+    document_uri,
+    find_document,
+    invalid_params,
+    open_count,
+    open_doc,
+};
 use self::lens::{put_word, read_position};
+use self::navigation::workspace_query;
 use self::request::parse_request;
+use self::snapshot::check_snapshot;
 use self::sys_module::{SysReading, read_module};
 use self::unavailable::{diagnostic_unavailable, guard_unavailable};
 
@@ -67,6 +85,9 @@ const CLOSE_BRACE: u8 = 125;
 const MINUS: u8 = 45;
 
 const TOO_MANY_SYMBOLS: Str = "document symbols exceed the symbol or output limit";
+const TOO_MANY_FOUND: Str = "workspace symbols exceed the symbol or output limit";
+// The brackets of an empty result array.
+const EMPTY_ARRAY_BYTES: u64 = 2;
 
 fn symbol_kind(kind: SysDeclKind) -> u64 {
     match kind {
@@ -119,7 +140,7 @@ fn source_limits() -> Limits {
     }
 }
 
-fn lines_of(in text: Str) -> Option[ChunkSeq[u64]] {
+pub fn lines_of(in text: Str) -> Option[ChunkSeq[u64]] {
     handle Fail[SpanError] in {
         Option::Some(line_table(in text, in source_limits(), narrow_usize(LINE_BYTES)))
     } with {
@@ -128,7 +149,7 @@ fn lines_of(in text: Str) -> Option[ChunkSeq[u64]] {
     }
 }
 
-fn offset_of(in text: Str, in lines: ChunkSeq[u64], position: Position) -> Option[u64] {
+pub fn offset_of(in text: Str, in lines: ChunkSeq[u64], position: Position) -> Option[u64] {
     handle Fail[SpanError] in {
         Option::Some(
             widen_u64(offset(in text, in lines.as_slice(), narrow_usize(LINE_WORK), position)),
@@ -139,7 +160,7 @@ fn offset_of(in text: Str, in lines: ChunkSeq[u64], position: Position) -> Optio
     }
 }
 
-fn range_of(in text: Str, in lines: ChunkSeq[u64], span: SysSpan) -> Option[Range] {
+pub fn range_of(in text: Str, in lines: ChunkSeq[u64], span: SysSpan) -> Option[Range] {
     handle Fail[SpanError] in {
         let bytes = ByteSpan { start: narrow_usize(span.start), end: narrow_usize(span.end) };
         Option::Some(range(in text, in lines.as_slice(), narrow_usize(LINE_WORK), bytes))
@@ -152,7 +173,7 @@ fn range_of(in text: Str, in lines: ChunkSeq[u64], span: SysSpan) -> Option[Rang
 // ------------------------------------------------------------ the reader
 
 // The declarations of an accepted module, and their facts on `target`.
-fn outline_of(in source: Slice[u8]) -> ChunkSeq[SysDecl] {
+pub fn outline_of(in source: Slice[u8]) -> ChunkSeq[SysDecl] {
     handle Fail[ModuleError] in {
         outline_sys_module(in source)
     } with {
@@ -162,7 +183,7 @@ fn outline_of(in source: Slice[u8]) -> ChunkSeq[SysDecl] {
 }
 
 // Where the declarations of the target start.
-fn declared_at(in ir: SysModuleIr) -> ChunkSeq[u64] {
+pub fn declared_at(in ir: SysModuleIr) -> ChunkSeq[u64] {
     let mut at = ChunkSeq::new[u64]();
     for item in ir.consts.as_slice() {
         at.push(item.span.start);
@@ -406,7 +427,74 @@ fn put_hover(
     }
 }
 
+// ------------------------------------------------------------ definition
+
+// `{"range":…,"uri":…}`
+pub fn put_location(inout result: ChunkSeq[u8], in uri: Slice[u8], range: Range) {
+    put(inout result, in "{\"range\":");
+    put_range(inout result, range);
+    put(inout result, in ",\"uri\":");
+    put_string(inout result, in uri);
+    result.push(CLOSE_BRACE);
+}
+
+// The name of the declaration that the word at `position` of the accepted
+// module `text` refers to, or false when it refers to none.
+fn put_definition(
+    inout result: ChunkSeq[u8],
+    in text: Str,
+    in uri: Slice[u8],
+    target: SysTarget,
+    position: Position,
+) -> bool {
+    let source = text.as_bytes();
+    let Option::Some(lines) = lines_of(in text) else {
+        return false;
+    };
+    let Option::Some(at) = offset_of(in text, in lines, position) else {
+        return false;
+    };
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in source, target);
+        let decls = outline_of(in source);
+        let active = declared_at(in ir);
+        match named(in source, in decls, in active, at) {
+            Option::Some(found) => match decls.try_get(found.decl) {
+                Option::Some(decl) => match range_of(in text, in lines, decl.name) {
+                    Option::Some(range) => {
+                        put_location(inout result, in uri, range);
+                        true
+                    },
+                    Option::None => false,
+                },
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    } with {
+        return v => v,
+        raise(_refused, _) => false,
+    }
+}
+
 // ------------------------------------------------------------ symbols
+
+// `{"kind":…,"location":{…},"name":…}`
+fn put_flat_symbol(
+    inout result: ChunkSeq[u8],
+    in uri: Slice[u8],
+    in name: Slice[u8],
+    kind: SysDeclKind,
+    range: Range,
+) {
+    put(inout result, in "{\"kind\":");
+    put_u64(inout result, symbol_kind(kind));
+    put(inout result, in ",\"location\":");
+    put_location(inout result, in uri, range);
+    put(inout result, in ",\"name\":");
+    put_string(inout result, in name);
+    result.push(CLOSE_BRACE);
+}
 
 fn put_symbol(
     inout result: ChunkSeq[u8],
@@ -423,18 +511,12 @@ fn put_symbol(
         return false;
     };
     let name = text.as_bytes()[decl.name.start..decl.name.end];
-    put(inout result, in "{\"kind\":");
-    put_u64(inout result, symbol_kind(decl.kind));
     if !hierarchical {
-        put(inout result, in ",\"location\":{\"range\":");
-        put_range(inout result, whole);
-        put(inout result, in ",\"uri\":");
-        put_string(inout result, in uri);
-        put(inout result, in "},\"name\":");
-        put_string(inout result, in name);
-        result.push(CLOSE_BRACE);
+        put_flat_symbol(inout result, in uri, in name, decl.kind, whole);
         return true;
     }
+    put(inout result, in "{\"kind\":");
+    put_u64(inout result, symbol_kind(decl.kind));
     put(inout result, in ",\"name\":");
     put_string(inout result, in name);
     put(inout result, in ",\"range\":");
@@ -483,10 +565,177 @@ fn put_symbols(
     true
 }
 
+// ------------------------------------------------------------ workspace
+
+// What the symbols written so far leave of the limits, counted as
+// `workspace_symbols_doc` counts them for a `.ves` document.
+struct Listing {
+    remaining: u64,
+    total: u64,
+    count: u64,
+}
+
+fn name_has(in name: Slice[u8], in query: Slice[u8]) -> bool {
+    if query.len() > name.len() {
+        return false;
+    }
+    for start in 0..((name.len() -% query.len()) +% 1) {
+        if name[start..(start +% query.len())].eq(in query) {
+            return true;
+        }
+    }
+    false
+}
+
+// The declarations of the accepted module `text` whose name contains `query`,
+// or false past the limits.
+fn put_found(
+    inout result: ChunkSeq[u8],
+    inout listing: Listing,
+    in text: Str,
+    in uri: Slice[u8],
+    in query: Slice[u8],
+) -> bool {
+    let Option::Some(lines) = lines_of(in text) else {
+        return false;
+    };
+    let decls = outline_of(in text.as_bytes());
+    for i in 0..decls.len() {
+        let Option::Some(decl) = decls.try_get(i) else {
+            continue;
+        };
+        let name = text.as_bytes()[decl.name.start..decl.name.end];
+        if !listed(in decl) || !name_has(in name, in query) {
+            continue;
+        }
+        let Option::Some(range) = range_of(in text, in lines, decl.name) else {
+            return false;
+        };
+        if listing.count >= MAX_SYMBOLS {
+            return false;
+        }
+        if listing.count > 0 {
+            result.push(COMMA);
+        }
+        let start = result.len();
+        put_flat_symbol(inout result, in uri, in name, decl.kind, range);
+        let written = result.len() -% start;
+        if written >= listing.remaining {
+            return false;
+        }
+        listing.remaining = listing.remaining -% (written +% 1);
+        listing.total = listing.total +% written;
+        if listing.count > 0 {
+            listing.total = listing.total +% 1;
+        }
+        listing.count = listing.count +% 1;
+    }
+    listing.total <= MAX_OUTPUT_BYTES
+}
+
+fn sys_module_open(in docs: Slice[u8]) -> bool {
+    let mut at = FIRST_DOC;
+    for _ in 0..open_count(in docs) {
+        let open = open_doc(in docs, at);
+        let text_end = open.found.text_at +% open.found.text_len;
+        if reads_as_sys_module(
+            in docs[open.uri_at..open.uri_end],
+            in docs[open.found.text_at..text_end],
+        ) {
+            return true;
+        }
+        at = open.next;
+    }
+    false
+}
+
+// `workspace/symbol` while a `sys module` document is open: the matching
+// declarations of every open document, or the error of the first one its
+// reader or the checker rejects.
+fn workspace_symbols(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    target: SysTarget,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    let mut query = ChunkSeq::new[u8]();
+    if !workspace_query(in doc, in body, params, inout query, inout result) {
+        return Answer::AnsError;
+    }
+    if !workspace_symbol_docs_ok(open_count(in docs)) {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    result.push(OPEN_BRACKET);
+    let mut listing = Listing { remaining: MAX_OUTPUT_BYTES, total: EMPTY_ARRAY_BYTES, count: 0 };
+    let mut at = FIRST_DOC;
+    for _ in 0..open_count(in docs) {
+        let open = open_doc(in docs, at);
+        at = open.next;
+        let uri = docs[open.uri_at..open.uri_end];
+        let source = docs[open.found.text_at..(open.found.text_at +% open.found.text_len)];
+        let fits = if reads_as_sys_module(in uri, in source) {
+            let Option::Some(text) = String::from_utf8(in source) else {
+                return Answer::AnsDeclined;
+            };
+            match read_module(in source, target) {
+                SysReading::SysUnmountable(fields) =>
+                    return diagnostic_unavailable(
+                        inout result,
+                        in uri,
+                        open.found.version,
+                        in source,
+                        true,
+                        1,
+                        in fields.as_slice(),
+                    ),
+                SysReading::SysAccepted => put_found(
+                    inout result,
+                    inout listing,
+                    in text.as_str(),
+                    in uri,
+                    in query.as_slice(),
+                ),
+            }
+        } else {
+            let mut refused = ChunkSeq::new[u8]();
+            let checked = check_snapshot(inout refused, in uri, open.found.version, in source);
+            if checked != Answer::AnsResult {
+                result.truncate(0);
+                result.extend(in refused.as_slice());
+                return checked;
+            }
+            workspace_symbols_doc(
+                in uri,
+                in source,
+                in query.as_slice(),
+                inout listing.remaining,
+                inout listing.total,
+                inout listing.count,
+                inout result,
+            )
+        };
+        if !fits {
+            return guard_unavailable(
+                inout result,
+                in uri,
+                open.found.version,
+                in source,
+                false,
+                in TOO_MANY_FOUND,
+            );
+        }
+    }
+    result.push(CLOSE_BRACKET);
+    Answer::AnsResult
+}
+
 // ------------------------------------------------------------ the request
 
-// The requested position of a hover, or the parameter error in `result`.
-fn hover_position(
+// The requested position, or the parameter error in `result`.
+pub fn request_position(
     in doc: Doc,
     in body: Slice[u8],
     params: u64,
@@ -505,9 +754,10 @@ fn hover_position(
     Option::Some(Position { line: wrapping_u32(line), character: wrapping_u32(character) })
 }
 
-// The answer to a hover or documentSymbol `body` on a `sys module` document of
-// `docs`, read for the target `triple`. Declines every other request, which
-// `session_request` answers.
+// The answer to a hover, definition or documentSymbol `body` on a `sys module`
+// document of `docs`, or to a `workspace/symbol` while one is open, read for
+// the target `triple`. Declines every other request, which `session_request`
+// answers.
 pub fn sys_module_request(
     in body: Slice[u8],
     in docs: Slice[u8],
@@ -522,8 +772,18 @@ pub fn sys_module_request(
     };
     let mut method = ChunkSeq::new[u8]();
     decoded(in doc, in body, env.method, inout method);
+    if method_is(in method.as_slice(), in "workspace/symbol") {
+        let Option::Some(target) = target_of(in triple) else {
+            return Answer::AnsDeclined;
+        };
+        if !sys_module_open(in docs) {
+            return Answer::AnsDeclined;
+        }
+        return workspace_symbols(in doc, in body, env.params, in docs, target, inout result);
+    }
     let hover = method_is(in method.as_slice(), in "textDocument/hover");
-    if !hover && !method_is(in method.as_slice(), in "textDocument/documentSymbol") {
+    let definition = method_is(in method.as_slice(), in "textDocument/definition");
+    if !hover && !definition && !method_is(in method.as_slice(), in "textDocument/documentSymbol") {
         return Answer::AnsDeclined;
     }
     // A request naming no open document is left to the session's own errors.
@@ -549,8 +809,8 @@ pub fn sys_module_request(
     };
     result.truncate(0);
     let mut position = Position { line: 0, character: 0 };
-    if hover {
-        match hover_position(in doc, in body, env.params, inout result) {
+    if hover || definition {
+        match request_position(in doc, in body, env.params, inout result) {
             Option::Some(p) => position = p,
             Option::None => return Answer::AnsError,
         }
@@ -565,8 +825,13 @@ pub fn sys_module_request(
             1,
             in fields.as_slice(),
         ),
-        SysReading::SysAccepted => if hover {
-            if !put_hover(inout result, in text.as_str(), target, position) {
+        SysReading::SysAccepted => if hover || definition {
+            let shown = if hover {
+                put_hover(inout result, in text.as_str(), target, position)
+            } else {
+                put_definition(inout result, in text.as_str(), in uri.as_slice(), target, position)
+            };
+            if !shown {
                 result.truncate(0);
                 put(inout result, in "null");
             }
@@ -757,6 +1022,110 @@ test {
             0,
             3,
             0,
+        );
+        outcome == Answer::AnsDeclined
+    }
+
+    fn test_definition_goes_to_the_declared_name() -> bool {
+        let (outcome, result) = answer_of(
+            in "file:///a.vsys",
+            in module_text(),
+            in "textDocument/definition",
+            10,
+            41,
+            0,
+        );
+        outcome == Answer::AnsResult
+            && holds(
+                in result.as_slice(),
+                in "{\"range\":{\"end\":{\"character\":17,\"line\":3},\"start\":{\"character\":9,\"line\":3}},\"uri\":\"file:///a.vsys\"}",
+            )
+    }
+
+    fn test_definition_of_no_declaration_is_null() -> bool {
+        let (outcome, result) = answer_of(
+            in "file:///a.vsys",
+            in module_text(),
+            in "textDocument/definition",
+            2,
+            16,
+            0,
+        );
+        outcome == Answer::AnsResult && result.len() == "null".len()
+    }
+
+    // The outcome and text of a symbol search for `query` with `first` and
+    // `second` open.
+    fn searches(
+        in first_uri: Str,
+        in first: Str,
+        in second_uri: Str,
+        in second: Str,
+        in query: Str,
+    ) -> (u64, ChunkSeq[u8]) {
+        let mut body = ChunkSeq::new[u8]();
+        put(inout body, in "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/symbol\",");
+        put(inout body, in "\"params\":{\"query\":\"");
+        put(inout body, in query);
+        put(inout body, in "\"}}");
+        let mut docs = ChunkSeq::new[u8]();
+        put_word(inout docs, 2);
+        put_word(inout docs, first_uri.len());
+        docs.extend(in first_uri.as_bytes());
+        put_word(inout docs, 1);
+        put_word(inout docs, first.len());
+        docs.extend(in first.as_bytes());
+        put_word(inout docs, second_uri.len());
+        docs.extend(in second_uri.as_bytes());
+        put_word(inout docs, 1);
+        put_word(inout docs, second.len());
+        docs.extend(in second.as_bytes());
+        let mut result = ChunkSeq::new[u8]();
+        let outcome = sys_module_request(
+            in body.as_slice(),
+            in docs.as_slice(),
+            0,
+            in "x86_64-unknown-linux-gnu",
+            inout result,
+        );
+        (outcome, result)
+    }
+
+    fn test_symbol_search_lists_both_kinds_of_document() -> bool {
+        let (outcome, result) = searches(
+            in "file:///a.vsys",
+            in module_text(),
+            in "file:///b.ves",
+            in "fn read_clock() {}\n",
+            in "read",
+        );
+        outcome == Answer::AnsResult
+            && holds(in result.as_slice(), in "\"uri\":\"file:///a.vsys\"},\"name\":\"read_time\"}")
+            && holds(in result.as_slice(), in "\"uri\":\"file:///b.ves\"},\"name\":\"read_clock\"}")
+    }
+
+    fn test_symbol_search_shows_the_name_range() -> bool {
+        let (outcome, result) = searches(
+            in "file:///a.vsys",
+            in module_text(),
+            in "file:///b.ves",
+            in "fn main() {}\n",
+            in "Timespec",
+        );
+        outcome == Answer::AnsResult
+            && holds(
+                in result.as_slice(),
+                in "[{\"kind\":23,\"location\":{\"range\":{\"end\":{\"character\":17,\"line\":3},\"start\":{\"character\":9,\"line\":3}},\"uri\":\"file:///a.vsys\"},\"name\":\"Timespec\"}]",
+            )
+    }
+
+    fn test_symbol_search_without_a_module_is_left_to_the_session() -> bool {
+        let (outcome, _) = searches(
+            in "file:///a.ves",
+            in "fn main() {}\n",
+            in "file:///b.ves",
+            in "fn other() {}\n",
+            in "main",
         );
         outcome == Answer::AnsDeclined
     }

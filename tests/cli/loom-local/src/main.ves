@@ -1,0 +1,317 @@
+// The folder registry's command line: built with the compiler under test
+// (`VESPER`), then run over sample packages. Each publication reads the
+// journal the ones before it wrote.
+use @vesper-std/env::var;
+use @vesper-std/fs::{
+    IoError,
+    create_dir,
+    create_dir_all_path,
+    read_path,
+    remove_dir_all,
+    write_path,
+    write_stderr,
+};
+use @vesper-std/process::{ProcCommand, arg_bytes, command_path, env_bytes, output, success};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+// Where the libraries the tool links are, when the system does not have them.
+const CRYPTO: Str = "VESPER_CRYPTO_SYS_DIR";
+const WARP_KEYS: Str = "VESPER_WARP_KEYS_DIR";
+// The variable the tool reads the compiler from.
+const TOOL_COMPILER: Str = "VESPER_COMPILER";
+const TEMPORARY: Str = "TMPDIR";
+const TEMPORARY_DEFAULT: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "/vesper-loom-local-";
+// How many names to try before giving up on a scratch directory.
+const SCRATCH_ATTEMPTS: u64 = 1024;
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+const LINE_FEED: u8 = 10;
+const FAILED: u64 = 1;
+const PACKAGE: Str = "/packages/vesper-loom-local";
+const BUILD: Str = "build";
+const OUTPUT_FLAG: Str = "-o";
+const LINK_SEARCH_FLAG: Str = "--link-search";
+const INIT: Str = "init";
+const PUBLISH: Str = "publish";
+const DUPLICATE: Str = "already published";
+const INDEX: Str = "/registry/public/index/@acme/str/records.ndjson";
+const FIRST_VERSION: Str = "\"vers\":\"1.0.0\"";
+const SECOND_VERSION: Str = "\"vers\":\"1.1.0\"";
+const FIRST_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
+const SECOND_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in value.as_bytes());
+    r#out
+}
+
+fn under(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+fn holds(in haystack: Slice[u8], in needle: Str) -> bool {
+    let wanted = needle.as_bytes();
+    if wanted.len() > haystack.len() {
+        return false;
+    }
+    for start in 0..haystack.len() -% wanted.len() +% 1 {
+        if haystack[start..start +% wanted.len()].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the directory `name` is new and now exists.
+fn makes(in name: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(directory) = String::from_utf8(in name) else {
+        return false;
+    };
+    handle Fail[IoError] in {
+        create_dir(in directory.as_str());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// The value of the variable `name`; empty when it is not set.
+fn setting(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => text(in value.as_str()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// A new directory for the run; empty when none can be made.
+fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut parent = text(in TEMPORARY_DEFAULT);
+    if let Option::Some(value) = var(in TEMPORARY) {
+        if !value.is_empty() {
+            parent = text(in value.as_str());
+        }
+    }
+    for attempt in 0..SCRATCH_ATTEMPTS {
+        let mut name = under(in parent.as_slice(), in SCRATCH_PREFIX);
+        let mut rest = attempt;
+        loop {
+            name.push(wrapping_u8(wrapping_u64(DIGIT_ZERO) +% rest % DECIMAL));
+            rest = rest / DECIMAL;
+            if rest == 0 {
+                break;
+            }
+        }
+        if makes(in name.as_slice()) {
+            return name;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn discard(in name: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(directory) = String::from_utf8(in name) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in directory.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Writes the package `@acme/str` at `version` under `directory`.
+fn write_package(in directory: Slice[u8], in version: Str, in source: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let sources = under(in directory, in "/src");
+    create_dir_all_path(in sources.as_slice());
+    let mut manifest = text(in "[package]\nname = \"@acme/str\"\nversion = \"");
+    manifest.extend(in version.as_bytes());
+    manifest.extend(in "\"\nedition = \"2026\"\nlicense = \"MIT\"\n".as_bytes());
+    let file = under(in directory, in "/Loom.toml");
+    write_path(in file.as_slice(), in manifest.as_slice());
+    let library = under(in directory, in "/src/lib.ves");
+    write_path(in library.as_slice(), in source.as_bytes());
+}
+
+// Runs `program` with up to three arguments and `compiler` as the tool's
+// compiler; `said` takes what it prints.
+fn run(
+    in program: Slice[u8],
+    in compiler: Slice[u8],
+    in first: Slice[u8],
+    in second: Slice[u8],
+    in third: Slice[u8],
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = command_path(in program);
+    arg_bytes(inout c, in first);
+    arg_bytes(inout c, in second);
+    if !third.is_empty() {
+        arg_bytes(inout c, in third);
+    }
+    env_bytes(inout c, in TOOL_COMPILER, in compiler);
+    let finished = output(sink c);
+    said.clear();
+    said.extend(in finished.stdout.as_slice());
+    said.extend(in finished.stderr.as_slice());
+    success(finished.status)
+}
+
+struct Libraries {
+    crypto: ChunkSeq[u8],
+    warp_keys: ChunkSeq[u8],
+}
+
+// Says which step failed, with what the program printed.
+fn expect(passed: bool, in name: Str, in said: Slice[u8], inout all: bool)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if !passed {
+        write_stderr(in "loom local: ".as_bytes());
+        write_stderr(in name.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        write_stderr(in said);
+        all = false;
+    }
+}
+
+// Adds a `--link-search` for `directory`, when one is named.
+fn link_search(inout c.{args, nul}: ProcCommand, in directory: Slice[u8]) {
+    if !directory.is_empty() {
+        arg_bytes(inout c, in LINK_SEARCH_FLAG.as_bytes());
+        arg_bytes(inout c, in directory);
+    }
+}
+
+fn builds(
+    in compiler: Slice[u8],
+    in repository: Slice[u8],
+    in libraries: Libraries,
+    in tool: Slice[u8],
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let package = under(in repository, in PACKAGE);
+    let mut c = command_path(in compiler);
+    arg_bytes(inout c, in BUILD.as_bytes());
+    arg_bytes(inout c, in package.as_slice());
+    arg_bytes(inout c, in OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout c, in tool);
+    link_search(inout c, in libraries.crypto.as_slice());
+    link_search(inout c, in libraries.warp_keys.as_slice());
+    let finished = output(sink c);
+    said.clear();
+    said.extend(in finished.stderr.as_slice());
+    success(finished.status)
+}
+
+fn cases(
+    in compiler: Slice[u8],
+    in repository: Slice[u8],
+    in libraries: Libraries,
+    in work: Slice[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut all = true;
+    let mut said = ChunkSeq::new[u8]();
+    let tool = under(in work, in "/loom-local");
+    let built = builds(in compiler, in repository, in libraries, in tool.as_slice(), inout said);
+    expect(built, in "the tool builds", in said.as_slice(), inout all);
+    if !built {
+        return false;
+    }
+    let first = under(in work, in "/first");
+    write_package(in first.as_slice(), in "1.0.0", in FIRST_SOURCE);
+    let second = under(in work, in "/second");
+    write_package(in second.as_slice(), in "1.1.0", in SECOND_SOURCE);
+    let registry = under(in work, in "/registry");
+
+    let made = run(
+        in tool.as_slice(),
+        in compiler,
+        in INIT.as_bytes(),
+        in registry.as_slice(),
+        in "".as_bytes(),
+        inout said,
+    );
+    expect(made, in "init", in said.as_slice(), inout all);
+    let published = run(
+        in tool.as_slice(),
+        in compiler,
+        in PUBLISH.as_bytes(),
+        in registry.as_slice(),
+        in first.as_slice(),
+        inout said,
+    );
+    expect(published, in "a first release", in said.as_slice(), inout all);
+    let again = run(
+        in tool.as_slice(),
+        in compiler,
+        in PUBLISH.as_bytes(),
+        in registry.as_slice(),
+        in first.as_slice(),
+        inout said,
+    );
+    expect(
+        !again && holds(in said.as_slice(), in DUPLICATE),
+        in "the same version twice",
+        in said.as_slice(),
+        inout all,
+    );
+    let next = run(
+        in tool.as_slice(),
+        in compiler,
+        in PUBLISH.as_bytes(),
+        in registry.as_slice(),
+        in second.as_slice(),
+        inout said,
+    );
+    expect(next, in "a second release", in said.as_slice(), inout all);
+
+    let index = under(in work, in INDEX);
+    let records = read_path(in index.as_slice());
+    let mut lines: u64 = 0;
+    for i in 0..records.len() {
+        if records.try_get(i) == Option::Some(LINE_FEED) {
+            lines = lines +% 1;
+        }
+    }
+    expect(
+        lines == 2
+            && holds(in records.as_slice(), in FIRST_VERSION)
+            && holds(in records.as_slice(), in SECOND_VERSION),
+        in "the index lists both releases",
+        in records.as_slice(),
+        inout all,
+    );
+    all
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = setting(in COMPILER);
+    let repository = setting(in REPOSITORY);
+    if compiler.is_empty() || repository.is_empty() {
+        return FAILED;
+    }
+    let libraries = Libraries { crypto: setting(in CRYPTO), warp_keys: setting(in WARP_KEYS) };
+    let work = scratch_directory();
+    if work.is_empty() {
+        return FAILED;
+    }
+    let passed = handle Fail[IoError] in {
+        cases(in compiler.as_slice(), in repository.as_slice(), in libraries, in work.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    discard(in work.as_slice());
+    if !passed {
+        return FAILED;
+    }
+    0
+}

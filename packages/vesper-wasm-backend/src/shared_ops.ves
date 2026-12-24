@@ -1,6 +1,7 @@
 // The `Shared` operations and the raw `AppendBuffer` operations. Each of their
 // prelude bodies only calls itself, so a call is lowered here. A handle is the
-// address of its enum block, which nothing frees or copies. A buffer's
+// address of its enum block, which nothing frees or copies. A module that
+// reads a count keeps one in each block (shared_counts.ves). A buffer's
 // sequence is sized for its capacity when it is made, so an append never moves
 // it.
 //
@@ -12,16 +13,17 @@
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{add, inc, u32_at};
 use @vesper/place-ir::codes::Op;
-use self::err::{E_SHARED_HANDLE_COUNT, K_UNSUPPORTED, U_OPERATION, WErr, werr_syms};
+use self::err::WErr;
 use self::lower::{L, checkout, recycle};
 use self::plan::{SH_ENUM, SH_STRUCT, SH_TUPLE};
+use self::shared_counts::{SHARED_COUNTED_BLOCK_BYTES, SHARED_COUNT_OFFSET};
 
 const SHARED_NEW: u64 = 1;
 const SHARED_CLONE: u64 = 2;
 const SHARED_PTR_EQ: u64 = 3;
 const APPEND_ITEMS: u64 = 4;
 const APPEND_FORGET: u64 = 5;
-// `strong_count` reads a reference count, which a Wasm block does not have.
+// `strong_count` reads the count a block keeps only in a module that calls it.
 const SHARED_COUNTED: u64 = 6;
 // A handle's word is the block's address, so these give it back unchanged.
 const SHARED_INTO_RAW: u64 = 7;
@@ -53,7 +55,7 @@ impl L {
     // Which operation `callee` is, or 0. A `Shared` or `AppendBuffer` that a
     // program declares has methods that do something else first or never
     // return.
-    fn shared_code(in self, callee: u32) -> u64 {
+    pub fn shared_code(in self, callee: u32) -> u64 {
         let code = if self.ctx.names.spells(callee, in "Shared::new".as_bytes()) {
             SHARED_NEW
         } else if self.ctx.names.spells(callee, in "Shared::clone".as_bytes()) {
@@ -178,9 +180,14 @@ impl L {
     // `module_pins` otherwise. A threaded module's allocator is not the plain
     // bump pointer the copy uses.
     pub fn plan_shared(inout self) eff [Fail[WErr]] {
+        let mut reader: u32 = 0;
         for i in 0..self.plan.insts.len() {
             let inst = self.plan.inst(i);
             let code = self.shared_code(inst.base);
+            if code == SHARED_COUNTED {
+                self.module_counts = true;
+                reader = inst.base;
+            }
             if code == SHARED_INTO_RAW {
                 self.module_pins = true;
             }
@@ -199,6 +206,9 @@ impl L {
                     self.module_arenas = true;
                 }
             }
+        }
+        if self.module_counts {
+            self.check_counted(reader);
         }
     }
 
@@ -290,7 +300,16 @@ impl L {
         }
         if code == SHARED_NEW {
             let value = self.seq_val(operands, 0);
-            let block = self.alloc_block(SHARED_BLOCK_BYTES);
+            let bytes = if self.module_counts {
+                SHARED_COUNTED_BLOCK_BYTES
+            } else {
+                SHARED_BLOCK_BYTES
+            };
+            let block = self.alloc_block(bytes);
+            if self.module_counts {
+                let one = self.const_local(1);
+                self.store(block, SHARED_COUNT_OFFSET, one);
+            }
             let tag = self.const_local(0);
             self.store(block, 0, tag);
             self.store(block, SHARED_VALUE_OFFSET, value);
@@ -300,6 +319,16 @@ impl L {
             let dest = self.dest(dest_val);
             self.cur_fn.code.get(handle);
             self.cur_fn.code.set(dest);
+            if code == SHARED_CLONE && self.module_counts {
+                self.cur_fn.code.get(handle);
+                self.cur_fn.code.addr();
+                self.cur_fn.code.get(handle);
+                self.cur_fn.code.addr();
+                self.cur_fn.code.load(SHARED_COUNT_OFFSET);
+                self.cur_fn.code.i64_const(1);
+                self.cur_fn.code.op(OP_I64_ADD);
+                self.cur_fn.code.store(SHARED_COUNT_OFFSET);
+            }
         } else if code == SHARED_PTR_EQ {
             let left = self.seq_val(operands, 0);
             let right = self.seq_val(operands, 1);
@@ -319,13 +348,11 @@ impl L {
             let zero = self.const_local(0);
             self.set_value(dest_val, zero);
         } else {
-            Fail::raise(werr_syms(
-                K_UNSUPPORTED,
-                U_OPERATION,
-                E_SHARED_HANDLE_COUNT,
-                self.cur_fn.inst.base,
-                callee,
-            ));
+            // `strong_count`: the module that calls it keeps the counts.
+            let handle = self.seq_val(operands, 0);
+            let dest = self.dest(dest_val);
+            self.load(handle, SHARED_COUNT_OFFSET);
+            self.cur_fn.code.set(dest);
         }
         true
     }

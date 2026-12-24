@@ -26,6 +26,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{World, bounds_new, is_copy_type};
+use @vesper/place-ir::codes::Pat;
 use self::ast::{
     Ast,
     Ex,
@@ -54,7 +55,6 @@ use self::ast::{
     call_arg_mode_word,
     lent_function_type,
 };
-use self::captured_handlers::{NamedClosure, first_named, named_closures};
 use self::lower::{
     L,
     closure_free_names,
@@ -72,6 +72,9 @@ const FORWARD_LIMIT: u64 = 16;
 const COPY_DEPTH_LIMIT: u64 = 512;
 // The room a copied function's parameters start with.
 const PARAM_ROOM: u64 = 16;
+// A block expression's items take three words: a kind, then its operands.
+const BLOCK_ITEM_WORDS: u64 = 3;
+const LET_ITEM: u64 = 1;
 const LIFTED_PREFIX: Str = "$lifted_";
 const COPY_INFIX: Str = "$spec";
 const CAPTURE_SUFFIX: Str = "$capture";
@@ -496,7 +499,7 @@ fn binding_type(inout l: L, f: FnR, name: u32) -> u32 {
         }
         for i in 0..node.n {
             let item = add(node.a, i *% 3);
-            if l.ast.x(item) != 1 {
+            if l.ast.x(item) != LET_ITEM {
                 continue;
             }
             let mut state = collecting_names_new();
@@ -906,10 +909,55 @@ copy struct Bound {
     literal: u64,
 }
 
-// The statement of `f` that binds the local `name` to a closure literal, when
-// it is the local's only binding and the body reads the local once. A block
-// of 0 statements stands for none.
-fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound {
+// A closure literal and the one name a `let` binds it to.
+copy struct NamedClosure {
+    name: u32,
+    literal: u64,
+}
+
+// The closures the `let`s among `nodes` bind, in order.
+fn named_closures(in l: L, in nodes: ChunkSeq[u64]) -> ChunkSeq[NamedClosure] {
+    let mut found = ChunkSeq::new[NamedClosure]();
+    for n in 0..nodes.len() {
+        let block = l.ast.ex(u64_at(in nodes, n));
+        if block.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..block.n {
+            let item = add(block.a, i *% BLOCK_ITEM_WORDS);
+            if l.ast.x(item) != LET_ITEM {
+                continue;
+            }
+            let literal = l.ast.x(add(item, 2));
+            if l.ast.ex(literal).kind != X_CLOSURE {
+                continue;
+            }
+            // A closure can only be bound whole, by one name.
+            let pattern = l.ast.pt(l.ast.x(inc(item)));
+            if pattern.kind == Pat::Bind {
+                found.push(NamedClosure { name: n32(pattern.a), literal });
+            }
+        }
+    }
+    found
+}
+
+// The first closure literal `closures` binds to `name`, or NONE.
+fn first_named(in closures: Slice[NamedClosure], name: u32) -> u64 {
+    for i in 0..closures.len() {
+        if let Option::Some(closure) = closures.try_get(i) {
+            if closure.name == name {
+                return closure.literal;
+            }
+        }
+    }
+    NONE64
+}
+
+// The statement of `f` that binds the local `name` to an expression of kind
+// `kind`, when it is the local's only binding and the body reads the local
+// once. A block of `NONE64` stands for none.
+fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
     let none = Bound { block: NONE64, item: 0, literal: NONE64 };
     let mut bindings: u64 = 0;
     for i in 0..locals.len() {
@@ -935,7 +983,7 @@ fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound 
         for i in 0..node.n {
             let item = add(node.a, i *% 3);
             let value = l.ast.x(add(item, 2));
-            if l.ast.x(item) != 1 || l.ast.ex(value).kind != X_CLOSURE {
+            if l.ast.x(item) != LET_ITEM || l.ast.ex(value).kind != kind {
                 continue;
             }
             let mut state = collecting_names_new();
@@ -946,6 +994,49 @@ fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound 
         }
     }
     if uses == 1 { found } else { none }
+}
+
+// Whether the expression `id` comes after statement `item` of the block
+// expression `block`, so it sees what that statement binds.
+fn follows(in l: L, block: u64, item: u64, id: u64) -> bool {
+    let node = l.ast.ex(block);
+    for i in inc(item)..node.n {
+        let value = l.ast.x(add(add(node.a, i *% 3), 2));
+        let nodes = nodes_of(in l, value);
+        if has_node(in nodes, id) {
+            return true;
+        }
+    }
+    if node.b == NONE64 {
+        return false;
+    }
+    let tail = nodes_of(in l, node.b);
+    has_node(in tail, id)
+}
+
+// Rewrites the call at `id` to name its function, where it calls a local that
+// a `let` binds to a function and nothing else reads, and drops the `let`.
+fn resolve_alias(inout l: L, from: FnR, id: u64, in locals: ChunkSeq[u32]) {
+    let node = l.ast.ex(id);
+    let mut callee = l.ast.ex(node.a);
+    if callee.kind != X_NAME || !has_name(in locals, n32(callee.a)) {
+        return;
+    }
+    let statement = bound_value(in l, from, n32(callee.a), in locals, X_NAME);
+    if statement.block == NONE64 || !follows(in l, statement.block, statement.item, id) {
+        return;
+    }
+    let value = l.ast.ex(statement.literal);
+    let function = l.ast.fn_index(n32(value.a));
+    if has_name(in locals, n32(value.a)) || function == NONE64 {
+        return;
+    }
+    if l.ast.function(function).generic_count != 0 {
+        return;
+    }
+    callee.a = value.a;
+    let _ = l.ast.exs.try_set(node.a, callee);
+    remove_statement(inout l.ast, statement.block, statement.item);
 }
 
 fn remove_statement(inout a: Ast, block: u64, item: u64) {
@@ -1000,6 +1091,7 @@ fn specialize_argument(
     in locals: ChunkSeq[u32],
     in closures: Slice[NamedClosure],
 ) {
+    resolve_alias(inout l, from, id, in locals);
     let node = l.ast.ex(id);
     let mut value = call_arg_value(in l, node, k);
     let mut statement = Bound { block: NONE64, item: 0, literal: NONE64 };
@@ -1008,7 +1100,7 @@ fn specialize_argument(
         if first_named(in closures, n32(passed.a)) == NONE64 {
             return;
         }
-        statement = bound_closure(in l, from, n32(passed.a), in locals);
+        statement = bound_value(in l, from, n32(passed.a), in locals, X_CLOSURE);
         value = statement.literal;
     }
     if value == NONE64 {

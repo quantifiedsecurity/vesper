@@ -20,12 +20,19 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    be in any parameter position and must agree on both edges of a
    two-function cycle. A `while` loop with a `decreases` clause becomes one
    `termination_by` definition at its header, with the loop's body written
-   inside it, when the function declares no effects, neither the loop nor a
-   loop it holds has a `match` or closure,
+   inside it, when neither the loop nor a loop it holds has a `match` or
+   closure,
    and each name in the measure is an unsigned integer of at most 64 bits
    that is live where the loop starts and that no loop it holds writes.
    Lean must then prove the loop terminates from its branch conditions and
    the comparisons in its `invariant`.
+
+   A function with effects takes this path when it has a loop, names every
+   effect in a closed row and takes no `inout` parameter. Its block
+   definitions are polymorphic in the monad `m`, with one capability per
+   effect, and `decreases` means what it does without effects. A `handle`, a
+   closure or a call through a function value in such a function is refused.
+   A generator's loops are `partial`.
 
    In a function that calls itself the block definitions are `partial`, so
    a measured loop there becomes a definition of its own, as a held loop

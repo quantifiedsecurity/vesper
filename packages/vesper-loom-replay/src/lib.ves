@@ -1,0 +1,276 @@
+// @vesper/loom-replay: the replay a registry runs over an upload (manuscript
+// section 11.5, [L-RegPublish]). The uploaded archive is unpacked into a
+// scratch directory, beside the published releases it depends on, and the
+// compiler checks it and exports its interface, reading it `--as-published`:
+// as whoever depends on the release reads it. The compiler runs with the
+// caller's own rights; nothing here confines it.
+use self::resolve::{Pick, resolve};
+use @vesper-std/fs::{IoError, create_dir_all_path, remove_dir_all, write_path};
+use @vesper-std/process::{arg_bytes, command_path, output, success};
+use @vesper-std/sugar::ensure;
+use @vesper/loom-publish::{PublishError, TestRegistry, archive_path, file, publish};
+use @vesper/loom-sources::{SOURCES_DIRECTORY, digest_of, source_archive, source_tree};
+use @vesper/loom-vpkg::{Files, VpkgError, decode, file_count, path_end, path_start, unpack_into};
+
+const LOCK_FILE: Str = "/Loom.lock";
+// Where a workspace keeps the releases it fetched.
+const WORKSPACE_DIRECTORY: Str = ".vesper/";
+const CHECK_COMMAND: Str = "check";
+const EMIT_COMMAND: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const EMIT_INTERFACE: Str = "interface";
+const AS_PUBLISHED_FLAG: Str = "--as-published";
+
+pub copy enum ReplayError {
+    // The registry refuses the upload.
+    UploadRefused(PublishError),
+    // The scratch directory exists already, or cannot be made or written.
+    ScratchUnwritable,
+    // The upload holds files under `.vesper/`, where the workspace keeps the
+    // releases it depends on.
+    ReservedEntry,
+    // No published release meets a dependency.
+    DependencyUnresolved,
+    CompilerNotRun,
+    // The compiler did not accept the package; the report says why.
+    BuildRefused,
+}
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// Refuses an upload that brings its own copy of what the replay writes.
+fn refuse_reserved(in archive: Slice[u8]) eff [Fail[ReplayError]] {
+    let mut files = ChunkSeq::new[Files]();
+    handle Fail[VpkgError] in {
+        files.push(decode(in archive));
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    let found = match files.pop() {
+        Option::Some(found) => found,
+        Option::None => Fail::raise(ReplayError::UploadRefused(PublishError::UploadNotArchive)),
+    };
+    let reserved = WORKSPACE_DIRECTORY.as_bytes();
+    for i in 0..file_count(in found) {
+        let path = found.paths[path_start(in found, i)..path_end(in found, i)];
+        let inside = path.len() >= reserved.len() && path[0..reserved.len()].eq(in reserved);
+        if inside {
+            Fail::raise(ReplayError::ReservedEntry);
+        }
+    }
+}
+
+// The lockfile that selects `picks`. A published name, version and source id
+// need no escaping.
+fn lockfile(in picks: Slice[Pick]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"schema_version\":1,\"roots\":[],\"packages\":[],\"releases\":[");
+    for i in 0..picks.len() {
+        if let Option::Some(pick) = picks.try_get(i) {
+            if i != 0 {
+                put(inout r#out, ",");
+            }
+            put(inout r#out, "{\"name\":\"");
+            r#out.extend(in pick.name.as_slice());
+            put(inout r#out, "\",\"version\":\"");
+            r#out.extend(in pick.version.as_slice());
+            put(inout r#out, "\",\"source_id\":\"");
+            r#out.extend(in pick.source_id.as_slice());
+            put(inout r#out, "\",\"interface_id\":\"\",\"interface_mif\":\"\",\"registry\":\"\"");
+            put(inout r#out, ",\"countersig\":\"\",\"tlog_seq\":0,\"tuf_snapshot\":0}");
+        }
+    }
+    put(inout r#out, "]}\n");
+    r#out
+}
+
+// Unpacks `archive` into `destination`, which must not exist.
+fn unpacks(in archive: Slice[u8], in destination: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in destination) else {
+        return false;
+    };
+    let mut unpacked = false;
+    handle Fail[VpkgError] in {
+        unpack_into(in archive, in name.as_str());
+        unpacked = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    unpacked
+}
+
+// Writes the release `pick` where the loader looks for it under `root`.
+fn place(in registry: TestRegistry, in root: Slice[u8], in pick: Pick)
+    eff [Ffi[StdFs], Fail[ReplayError]] {
+    let digest = match digest_of(in pick.source_id.as_slice()) {
+        Option::Some(digest) => digest,
+        Option::None => Fail::raise(ReplayError::DependencyUnresolved),
+    };
+    let served = archive_path(in pick.source_id.as_slice());
+    let archive = file(in registry, in served.as_slice());
+    let tree = source_tree(in root, in digest.as_slice());
+    // The directory `tree` is made in, whose name is the digest's first digits.
+    let shard = tree.as_slice()[0..tree.len() -% digest.len() -% 1];
+    let placed = source_archive(in root, in digest.as_slice());
+    let mut written = false;
+    handle Fail[IoError] in {
+        create_dir_all_path(in shard);
+        write_path(in placed.as_slice(), in archive.as_slice());
+        written = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    ensure written else ReplayError::ScratchUnwritable;
+    let unpacked = unpacks(in archive.as_slice(), in tree.as_slice());
+    ensure unpacked else ReplayError::ScratchUnwritable;
+}
+
+// Runs the compiler over the package at `root`: `check`, or with `interface`
+// the export of its interface, which is the answer. `report` takes what the
+// compiler says.
+fn compiler_answer(
+    in compiler: Slice[u8],
+    in root: Slice[u8],
+    interface: bool,
+    inout report: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[ReplayError]] {
+    let mut c = command_path(in compiler);
+    if interface {
+        arg_bytes(inout c, in EMIT_COMMAND.as_bytes());
+        arg_bytes(inout c, in EMIT_FLAG.as_bytes());
+        arg_bytes(inout c, in EMIT_INTERFACE.as_bytes());
+    } else {
+        arg_bytes(inout c, in CHECK_COMMAND.as_bytes());
+    }
+    arg_bytes(inout c, in AS_PUBLISHED_FLAG.as_bytes());
+    arg_bytes(inout c, in root);
+    let mut answer = ChunkSeq::new[u8]();
+    let mut ran = false;
+    let mut passed = false;
+    handle Fail[IoError] in {
+        let finished = output(sink c);
+        ran = true;
+        passed = success(finished.status);
+        if passed {
+            answer.extend(in finished.stdout.as_slice());
+        } else {
+            report.extend(in finished.stdout.as_slice());
+        }
+        report.extend(in finished.stderr.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    ensure ran else ReplayError::CompilerNotRun;
+    ensure passed else ReplayError::BuildRefused;
+    answer
+}
+
+// Fills the workspace at `root`, which holds the unpacked upload.
+fn fill(in registry: TestRegistry, in root: Slice[u8], in picks: Slice[Pick])
+    eff [Ffi[StdFs], Fail[ReplayError]] {
+    let mut path = copy_of(in root);
+    put(inout path, in LOCK_FILE);
+    let lock = lockfile(in picks);
+    let mut written = false;
+    handle Fail[IoError] in {
+        write_path(in path.as_slice(), in lock.as_slice());
+        written = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    ensure written else ReplayError::ScratchUnwritable;
+    for i in 0..picks.len() {
+        if let Option::Some(pick) = picks.try_get(i) {
+            place(in registry, in root, in pick);
+        }
+    }
+}
+
+fn discard(in scratch: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in scratch) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in name.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// The interface of the release in `archive`, as the compiler at `compiler`
+// exports it. `scratch` names a directory that does not exist, under a
+// standard catalog or with one above the current directory; it is removed
+// again. `report` takes what the compiler says.
+pub fn export_interface(
+    in registry: TestRegistry,
+    in archive: Slice[u8],
+    in compiler: Slice[u8],
+    in scratch: Slice[u8],
+    inout report: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess], Fail[ReplayError]] {
+    refuse_reserved(in archive);
+    let picks = resolve(in registry, in archive);
+    let unpacked = unpacks(in archive, in scratch);
+    ensure unpacked else ReplayError::ScratchUnwritable;
+    let mut answer = ChunkSeq::new[u8]();
+    let failed: Option[ReplayError] = handle Fail[ReplayError] in {
+        fill(in registry, in scratch, in picks.as_slice());
+        let _ = compiler_answer(in compiler, in scratch, false, inout report);
+        answer = compiler_answer(in compiler, in scratch, true, inout report);
+        let none: Option[ReplayError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    discard(in scratch);
+    if let Option::Some(e) = failed {
+        Fail::raise(e);
+    }
+    answer
+}
+
+// Publishes the release in `archive` under the interface the compiler exports
+// from it, with a checkpoint cosigned at `time`, in seconds since 1970. A
+// refusal leaves the registry as it was.
+pub fn publish_upload(
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in compiler: Slice[u8],
+    in scratch: Slice[u8],
+    time: u64,
+    inout report: ChunkSeq[u8],
+) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Fail[ReplayError]] {
+    let interface = export_interface(
+        in registry,
+        in archive,
+        in compiler,
+        in scratch,
+        inout report,
+    );
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        publish(inout registry, in archive, in interface.as_slice(), time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        Fail::raise(ReplayError::UploadRefused(e));
+    }
+}

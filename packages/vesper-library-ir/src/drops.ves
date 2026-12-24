@@ -47,7 +47,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{World, constructor, field_step};
-use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind};
+use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind, empty_calls};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
 use @vesper/place-ir::codes::{OPTIONAL_DROP, Op, Pat, Tag, Term, drop_kind};
 use self::facts::{
@@ -131,6 +131,15 @@ const CALL_SLOT_WORDS: u64 = 5;
 const JOIN_IN_WORDS: u64 = 3;
 // Words of a join slot before its incoming entries: value, slot, count.
 const JOIN_HEAD: u64 = 3;
+// Words of a drop table's block entry: block, count.
+const BLOCK_ENTRY_WORDS: u64 = 2;
+// Words of a drop record after its instruction, by kind (`put_drop`): the
+// kind, the value or root, the path or nothing, the type, the field kept.
+const VALUE_DROP_WORDS: u64 = 3;
+const PLACE_DROP_WORDS: u64 = 4;
+const OTHER_DROP_WORDS: u64 = 4;
+const DROP_PATH_AT: u64 = 2;
+const DROP_KEEP_AT: u64 = 3;
 
 // ----- small sequences -----------------------------------------------------------
 
@@ -3210,6 +3219,20 @@ pub fn elaborate_drops(
     in calls: Calls,
     fx: FactNames,
 ) -> u64 {
+    elaborate(inout p, inout names, inout t, in wd, in calls, fx, true)
+}
+
+// `elaborate_drops`, which `refuses_unknown_lending` lets plan a closure
+// whose lending is unknown as one that owns its captures.
+fn elaborate(
+    inout p: Program,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    in calls: Calls,
+    fx: FactNames,
+    refuses_unknown_lending: bool,
+) -> u64 {
     if !wd.boxes_active() {
         return DropStatus::Ok;
     }
@@ -3231,7 +3254,7 @@ pub fn elaborate_drops(
         let mut u = ClosureUse { lending: Lending::Owned, s0: 0, s1: 0 };
         if lent_risk(inout t, in names, in wd, inout dx, in cx) {
             u = closure_lending(in t, in names, in calls, f.name);
-            if u.lending == Lending::Unknown {
+            if u.lending == Lending::Unknown && refuses_unknown_lending {
                 return DropStatus::LentClosure;
             }
         }
@@ -3277,4 +3300,79 @@ pub fn elaborate_drops(
         return_vector[u64](inout t.work.words, sink joins);
     }
     DropStatus::Ok
+}
+
+// `elaborate_drops` for a backend that reads only the handle releases, and
+// refuses a closure that captures a handle and a generic instance over one.
+// It takes no call facts: no generic parameter is planned as a holder, and a
+// closure is planned as owning its captures.
+pub fn elaborate_drops_without_calls(
+    inout p: Program,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+) -> u64 {
+    let fx = fact_names(inout names);
+    let calls = empty_calls();
+    elaborate(inout p, inout names, inout t, in wd, in calls, fx, false)
+}
+
+// A release listed in a function's drop tables.
+pub copy struct ListedDrop {
+    // A `DropKind`.
+    kind: u64,
+    // The value, or for `DropKind::Place` the root's name.
+    id: u64,
+    // The path below the root of a `DropKind::Place`.
+    path: u64,
+    // The field a `DropKind::OtherFields` leaves.
+    keep: u64,
+}
+
+// The releases `f`'s trailer lists in table `table` (`Table::BeforeInst`,
+// `AfterInst` or `BeforeTerm`) of block `block`: those at instruction
+// `instruction`, or all of the block's before its terminator.
+pub fn listed_drops(
+    in p: Program,
+    f: FnRow,
+    table: u8,
+    block: u64,
+    instruction: u64,
+    inout r#out: ChunkSeq[ListedDrop],
+) {
+    if f.tn == 0 {
+        return;
+    }
+    let mut joins = ChunkSeq::new[u64]();
+    let mut q = trailer_drops_at(in p, f, inout joins);
+    for phase in Table::BeforeInst..=table {
+        let blocks = p.op(q);
+        q = inc(q);
+        for b in 0..blocks {
+            let owner = p.op(q);
+            let count = p.op(inc(q));
+            q = add(q, BLOCK_ENTRY_WORDS);
+            for k in 0..count {
+                let mut at = instruction;
+                if phase != Table::BeforeTerm {
+                    at = p.op(q);
+                    q = inc(q);
+                }
+                let kind = drop_kind(p.op(q));
+                let mut row = ListedDrop { kind, id: p.op(inc(q)), path: 0, keep: 0 };
+                if kind == DropKind::Place {
+                    row.path = p.op(add(q, DROP_PATH_AT));
+                    q = add(q, PLACE_DROP_WORDS);
+                } else if kind == DropKind::OtherFields {
+                    row.keep = p.op(add(q, DROP_KEEP_AT));
+                    q = add(q, OTHER_DROP_WORDS);
+                } else {
+                    q = add(q, VALUE_DROP_WORDS);
+                }
+                if phase == table && owner == block && at == instruction {
+                    r#out.push(row);
+                }
+            }
+        }
+    }
 }

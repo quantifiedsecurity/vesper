@@ -8,6 +8,7 @@
 use @vesper/check-data::names::{GENERATOR_FRAME_PREFIX, OUT_STORAGE, function_region_lookup};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use self::cfg::{Cfg, cfg_of, dominators, natural_loop, reaches_header, topological};
@@ -940,10 +941,14 @@ pub struct L {
     // resetting none, or copying appends into their buffer's arena.
     module_pins: bool,
     module_arenas: bool,
+    // The module reads a `Shared` count (shared_counts.ves).
+    module_counts: bool,
+    // type display -> `$release` function + 1
+    release_fns: ChunkSeq[u32],
     cur_fn: Em,
 }
 
-fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
+pub fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
     let i = w(key);
     loop {
         if table.len() > i {
@@ -1392,6 +1397,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         module_holes: false,
         module_pins: false,
         module_arenas: false,
+        module_counts: false,
+        release_fns: ChunkSeq::new[u32](),
         cur_fn,
     }
 }
@@ -1453,6 +1460,8 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         module_holes: src.module_holes,
         module_pins: src.module_pins,
         module_arenas: src.module_arenas,
+        module_counts: src.module_counts,
+        release_fns: copy_seq[u32](in src.release_fns),
         cur_fn: em_new(plan_inst0(), info0(), false),
     }
 }
@@ -3311,7 +3320,8 @@ impl L {
         let row = self.ctx.ir.program.function(fn_index);
         let blk = self.ctx.ir.program.block(add(row.b0, block_index));
         let mut tail_call = false;
-        if blk.ic > 0 {
+        // A tail call would leave the releases that follow it.
+        if blk.ic > 0 && !self.module_counts {
             let last = self.ctx.ir.program.inst(add(blk.i0, blk.ic -% 1));
             tail_call = self.tail_callable(add(blk.i0, blk.ic -% 1))
                 && self.flows_to_return(fn_index, block_index, widen_u64(last.dest), 0);
@@ -3326,7 +3336,9 @@ impl L {
                 // The loop-header marker: the `loop` frame is the loop.
                 continue;
             }
+            self.releases(fn_index, Table::BeforeInst, block_index, ii);
             self.instruction(at, block_index);
+            self.releases(fn_index, Table::AfterInst, block_index, ii);
         }
         if tail_call {
             return;
@@ -3334,6 +3346,7 @@ impl L {
         if row.tn != 0 {
             self.join_boxes(row.ta, block_index);
         }
+        self.releases(fn_index, Table::BeforeTerm, block_index, 0);
         self.terminator(fn_index, block_index, pos, in position);
     }
 
@@ -5568,6 +5581,8 @@ impl L {
                     values.push(self.const_local(0));
                     continue;
                 }
+                let captured = self.local_type(alias);
+                self.refuse_counted_capture(captured);
                 values.push(self.read_name(alias));
             }
             let block = self.callable(slot, function, true, true, in values);
@@ -9054,6 +9069,7 @@ impl L {
             let index = self.seq_val(args_at, 1);
             let val = self.seq_val(args_at, 2);
             self.check_index(index, n);
+            self.refuse_counted_elements(recv_ty);
             self.drop_overwritten(recv_ty, base, index);
             self.elem_store(base, index, stride, val);
             self.unit_into(dest_val);
@@ -9099,6 +9115,7 @@ impl L {
             let val = self.seq_val(args_at, 2);
             let dest = self.dest(dest_val);
             self.index_guard(index, n, true);
+            self.refuse_counted_elements(recv_ty);
             self.drop_overwritten(recv_ty, base, index);
             self.elem_store(base, index, stride, val);
             self.cur_fn.code.op(OP_END);
@@ -9111,6 +9128,7 @@ impl L {
             // A static string is copied first, so the literal stays.
             let grown = self.room(args_at, recv, n, stride);
             let zero = self.const_local(0);
+            self.release_elements(recv_ty, base, n, zero);
             self.drop_buffer_suffix(recv_ty, base, n, zero);
             self.set_len(grown, zero);
             self.unit_into(dest_val);
@@ -9121,6 +9139,7 @@ impl L {
             self.cur_fn.code.op(OP_I64_LT_U);
             self.cur_fn.code.open(OP_IF);
             let buffer = self.sequence_buffer(recv, recv_ty);
+            self.release_elements(recv_ty, base, n, amount);
             self.drop_buffer_suffix(recv_ty, base, n, amount);
             self.set_len(buffer, amount);
             self.cur_fn.code.op(OP_END);
@@ -9237,6 +9256,7 @@ impl L {
             // `resize(k, v)`: grow to k filling with v, or truncate.
             let amount = self.seq_val(args_at, 1);
             let val = self.seq_val(args_at, 2);
+            self.refuse_counted_elements(recv_ty);
             let grown = self.room(args_at, recv, amount, stride);
             let grown_addr = self.local();
             self.cur_fn.code.get(grown);

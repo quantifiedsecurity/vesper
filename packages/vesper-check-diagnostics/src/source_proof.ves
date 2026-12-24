@@ -15,6 +15,7 @@ use @vesper/ast::{
     ParamNode,
     StmtNode,
     ArgNode,
+    EffectNode,
     EffectsNode,
     AdtNode,
     VariantNode,
@@ -32,6 +33,7 @@ use @vesper/ast::{
     EX_FIELD,
     LIT_BOOL,
     LIT_INT,
+    LIT_STRING,
     TYPE_PART_I_EXPR,
     TYPE_TUPLE,
     TYPE_NAMED,
@@ -64,11 +66,12 @@ use @vesper/ast::generators::{
     EX_TRY,
     INFERRED_TYPE,
     PAT_BIND,
+    PAT_LITERAL,
     PAT_TUPLE,
     PAT_WILD,
     STMT_LET,
 };
-use @vesper/ast::lower::fold_integer_suffix_kind;
+use @vesper/ast::lower::{LIT_FLOAT, fold_integer_suffix_kind};
 use @vesper/ast::refined_values::{
     AND,
     AT_LEAST,
@@ -128,9 +131,11 @@ use @vesper/sundance::word_proof::opposite;
 use self::ghost::{erased, marked};
 use self::ghost_purity::{TRY_SET_METHOD, runtime_ghost_call};
 use self::linear::{SEQ_LEN, SEQ_NEW, SEQ_PUSH, SEQ_TRY_GET, SEQ_WITH_CAPACITY};
+use self::atomics::ALLOC_EFFECT_NAME;
+use self::fission::FAIL_EFFECT;
 use self::modal_builtins::RESIZE;
 use self::modes_4axis::SEQUENCE_NAME;
-use self::out_dest::NEVER_TYPE;
+use self::out_dest::{NEVER_TYPE, RAISE};
 use self::pact_ast::NO_BUILTINS;
 use self::source_contracts::{Decision, after, base, before, named, storage};
 use self::update_transfer::{update_competes, update_same_version, update_shared_prefix};
@@ -175,6 +180,9 @@ const WRAP_PLUS_ASSIGN: Str = "+%=";
 const WRAP_MINUS_ASSIGN: Str = "-%=";
 const WRAP_TIMES_ASSIGN: Str = "*%=";
 const BOOL_NAME: Str = "bool";
+const STR_NAME: Str = "Str";
+const F32_NAME: Str = "f32";
+const F64_NAME: Str = "f64";
 const U8_NAME: Str = "u8";
 // Pointer-sized integers are modelled at 64 bits, the width of every target
 // that Stage 2 builds natively today.
@@ -222,6 +230,9 @@ const V_UNKNOWN: u64 = 5;
 const V_NEVER: u64 = 6;
 // A struct, tuple or array: `width` children from `at` in the prover's `kids`.
 const V_PRODUCT: u64 = 7;
+// A value of a type the proof knows nothing about, which carries no predicate and no
+// state it could read: `Str`, `f32` or `f64`.
+const V_OPAQUE: u64 = 8;
 const PRODUCT_DEPTH: u64 = 6;
 const MAX_KIDS: u64 = 256;
 const FIELD_WORDS: u64 = 2;
@@ -506,6 +517,15 @@ fn typed(s: Shape) -> bool {
     s.kind == KIND_BOOL || s.kind == KIND_UNSIGNED || s.kind == KIND_SIGNED
 }
 
+// A shape with no parts: a machine word, or an opaque value.
+fn leaf(s: Shape) -> bool {
+    typed(s) || s.kind == V_OPAQUE
+}
+
+fn opaque() -> Val {
+    Val { kind: V_OPAQUE, width: 0, at: 0 }
+}
+
 fn same_shape(a: Shape, b: Shape) -> bool {
     a.kind == b.kind && a.width == b.width
 }
@@ -549,6 +569,12 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
     if named(in a, sym, in I128_NAME) {
         return integer(KIND_SIGNED, QUAD_BITS);
     }
+    if named(in a, sym, in STR_NAME)
+        || named(in a, sym, in F32_NAME)
+        || named(in a, sym, in F64_NAME)
+    {
+        return shape(V_OPAQUE, 0);
+    }
     unknown_shape()
 }
 
@@ -568,8 +594,10 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         // not modelled.
         let held = base(in a, resolve(in a, payload));
         if depth < PRODUCT_DEPTH
-            && (typed(type_shape_at(in a, payload, depth +% 1))
+            && (leaf(type_shape_at(in a, payload, depth +% 1))
                 || enum_of_type_at(in a, held, depth +% 1).is_some()
+                || (type_at(in a, held).kind == TYPE_TUPLE
+                    && supported(type_shape_at(in a, payload, depth +% 1)))
                 || (option_payload(in a, held) != none()
                     && supported(type_shape_at(in a, payload, depth +% 1)))
                 || (!cell_type(in a, held)
@@ -596,8 +624,8 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         let ok = result_arg(in a, plain, RESULT_OK_ARG);
         let err = result_arg(in a, plain, RESULT_ERR_ARG);
         if depth < PRODUCT_DEPTH
-            && typed(type_shape_at(in a, ok, depth +% 1))
-            && typed(type_shape_at(in a, err, depth +% 1))
+            && leaf(type_shape_at(in a, ok, depth +% 1))
+            && leaf(type_shape_at(in a, err, depth +% 1))
         {
             return shape(V_PRODUCT, 0);
         }
@@ -616,7 +644,7 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
 }
 
 fn supported(s: Shape) -> bool {
-    typed(s) || s.kind == V_PRODUCT
+    leaf(s) || s.kind == V_PRODUCT
 }
 
 // The element type of a `ChunkSeq[T]`, none for another type.
@@ -644,7 +672,7 @@ fn sequence_modelled(in a: Ast, element: u32, depth: u64) -> bool {
     }
     let plain = base(in a, resolve(in a, element));
     let node = type_at(in a, plain);
-    typed(spelled_shape(in a, type_name(in a, plain)))
+    leaf(spelled_shape(in a, type_name(in a, plain)))
         || enum_of_type_at(in a, plain, depth).is_some()
         || (node.kind == TYPE_NAMED
             && find_struct(in a, node.a).is_some()
@@ -886,7 +914,7 @@ fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
 
 // An option, a result, an enum or a box is a product of its own in the element.
 fn is_sum_element(in a: Ast, plain: u32, depth: u64) -> bool {
-    typed(spelled_shape(in a, type_name(in a, plain)))
+    leaf(spelled_shape(in a, type_name(in a, plain)))
         || type_shape_at(in a, plain, depth +% 1).kind == V_PRODUCT
 }
 
@@ -1138,10 +1166,10 @@ fn enum_field_ok(in a: Ast, adt: AdtNode, info: EnumInfo, ty: u32, depth: u64) -
         // A predicate on a scalar field is proved where the variant is built and assumed
         // where a value comes from outside; one reached through a type argument is not read.
         return held == ty
-            && typed(spelled_shape(in a, type_name(in a, plain)))
+            && leaf(spelled_shape(in a, type_name(in a, plain)))
             && pred_of(in a, held).state == PRED_OK;
     }
-    if typed(spelled_shape(in a, type_name(in a, plain))) {
+    if leaf(spelled_shape(in a, type_name(in a, plain))) {
         return true;
     }
     // A value of an enum was built with its invariants, wherever it came from.
@@ -1420,7 +1448,7 @@ fn enum_bind(
             }
             item = fresh_typed(in a, inout p, held, 0);
         }
-        if (!typed(shape_of(item)) && item.kind != V_PRODUCT) || has_exclusive_cell(in p, item, 0) {
+        if !supported(shape_of(item)) || has_exclusive_cell(in p, item, 0) {
             return false;
         }
         disown(inout p, child.a);
@@ -1571,7 +1599,7 @@ fn enum_match(
     let mut s = unknown_shape();
     for i in 0..values.len() {
         let v = values.try_get(i).unwrap_or(unknown());
-        if v.kind != V_NEVER && !typed(s) && typed(shape_of(v)) {
+        if v.kind != V_NEVER && !leaf(s) && leaf(shape_of(v)) {
             s = shape_of(v);
         }
     }
@@ -1583,7 +1611,7 @@ fn enum_match(
         if v.kind == V_NEVER {
             continue;
         }
-        let fitted = if typed(s) { fit(inout p, v, s) } else { v };
+        let fitted = if leaf(s) { fit(inout p, v, s) } else { v };
         let is = wires.try_get(i).unwrap_or(covered);
         if first {
             result = fitted;
@@ -1731,7 +1759,11 @@ fn pred_of(in a: Ast, written: u32) -> Pred {
     let args = type_at(in a, ty).b;
     let node = type_at(in a, list_at(in a, args, PREDICATE_ARG));
     let s = type_shape(in a, ty);
-    if list_len(in a, args) != SUBSET_ARGS || node.kind != TYPE_PART_I_EXPR || !supported(s) {
+    if list_len(in a, args) != SUBSET_ARGS
+        || node.kind != TYPE_PART_I_EXPR
+        || !supported(s)
+        || s.kind == V_OPAQUE
+    {
         return Pred { state: PRED_BAD, binder: none(), expr: none(), shape: s, ty: none() };
     }
     Pred {
@@ -1854,6 +1886,9 @@ fn fit(inout p.{wires, ctx}: Prover, v: Val, want: Shape) -> Val {
 }
 
 fn fresh_val(inout p.{ctx, wires}: Prover, s: Shape) -> Val {
+    if s.kind == V_OPAQUE {
+        return opaque();
+    }
     if !typed(s) {
         return unknown();
     }
@@ -2091,10 +2126,13 @@ fn constant_value(in a: Ast, inout p.{ctx, wires}: Prover, name: u32) -> Val {
             if constant.name != name {
                 continue;
             }
+            let declared = type_shape(in a, constant.ty);
+            if declared.kind == V_OPAQUE {
+                return opaque();
+            }
             if constant.literal == none() || lit_at(in a, constant.literal).kind != LIT_INT {
                 return unknown();
             }
-            let declared = type_shape(in a, constant.ty);
             if !typed(declared) {
                 return unknown();
             }
@@ -2230,7 +2268,7 @@ fn enum_item(
 ) -> Val {
     let held = enum_field_ty(in a, c.info, ty);
     if held == none() {
-        if typed(shape_of(raw)) || raw.kind == V_LITERAL || raw.kind == V_PRODUCT {
+        if supported(shape_of(raw)) || raw.kind == V_LITERAL {
             return raw;
         }
         return unknown();
@@ -2411,7 +2449,7 @@ fn present_value(
         return unknown();
     }
     let item = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape(V_LITERAL, 0), depth);
-    if p.declined || (!typed(shape_of(item)) && item.kind != V_LITERAL && item.kind != V_PRODUCT) {
+    if p.declined || (!supported(shape_of(item)) && item.kind != V_LITERAL) {
         return unknown();
     }
     let tag = match term_of_bool(inout p, true) {
@@ -2640,7 +2678,7 @@ fn result_value(
         return unknown();
     }
     let item = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape(V_LITERAL, 0), depth);
-    if p.declined || (!typed(shape_of(item)) && item.kind != V_LITERAL) {
+    if p.declined || (!leaf(shape_of(item)) && item.kind != V_LITERAL) {
         return unknown();
     }
     let tag = match term_of_bool(inout p, ok) {
@@ -2739,6 +2777,21 @@ fn rest_arm(in a: Ast, first: Arm, pat_id: u32, body: u32) -> Option[Arm] {
     Option::Some(arm)
 }
 
+// Whether two snapshots of the locals hold the same values.
+fn same_locals(in left: ChunkSeq[Local], in right: ChunkSeq[Local]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        let x = left.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        let y = right.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        if x.name != y.name || !same_val(x.val, y.val) {
+            return false;
+        }
+    }
+    true
+}
+
 // What an arm's pattern binds: the payload slot, or the whole value.
 fn arm_item(in a: Ast, in p: Prover, scrutinee: Val, arm: Arm) -> Val {
     if arm.bound == none() {
@@ -2766,6 +2819,13 @@ fn match_value(
     if e.c == MATCH_INOUT {
         return unknown();
     }
+    if list_len(in a, e.b) != 0 && pat_at(in a, list_at(in a, e.b, 0)).kind == PAT_LITERAL {
+        let value = evaluate(in a, inout p, inout fr, in entry, e.a, unknown_shape(), depth);
+        if p.declined || !typed(shape_of(value)) {
+            return unknown();
+        }
+        return literal_match(in a, inout p, inout fr, in entry, e, value, 0, want, depth);
+    }
     if list_len(in a, e.b) == MATCH_ARM_WORDS {
         return box_match(in a, inout p, inout fr, in entry, e, want, depth);
     }
@@ -2788,13 +2848,21 @@ fn match_value(
     let mut no_arm = nothing;
     let mut have_yes = false;
     let mut have_no = false;
+    // The condition of `Some(x) if c => ..`, which only `_` or a name may follow.
+    let mut guard = none();
     for i in 0..MATCH_ARMS {
         let at = i *% MATCH_ARM_WORDS;
         let pat = list_at(in a, e.b, at);
-        let body = list_at(in a, e.b, at +% 1);
-        // A guard that fails falls to a later arm, which the arm's body does not say.
+        let mut body = list_at(in a, e.b, at +% 1);
+        // A guard that fails falls to the arm after it: `_` or a name, for whatever the
+        // guarded arm does not take.
         if guarded_arm(in a, body) {
-            return unknown();
+            let catch_all = pat_at(in a, list_at(in a, e.b, MATCH_ARM_WORDS)).kind;
+            if i != 0 || (catch_all != PAT_WILD && catch_all != PAT_BIND) {
+                return unknown();
+            }
+            guard = expr_at(in a, body).a;
+            body = expr_at(in a, body).b;
         }
         let arm = match read_arm(in a, pat, body) {
             Option::Some(v) => v,
@@ -2839,8 +2907,8 @@ fn match_value(
     if (yes_arm.whole || no_arm.whole) && has_exclusive_cell(in p, scrutinee, 0) {
         return unknown();
     }
-    if (yes_arm.bound != none() && !typed(shape_of(item)) && item.kind != V_PRODUCT)
-        || (no_arm.bound != none() && !typed(shape_of(failure)) && failure.kind != V_PRODUCT)
+    if (yes_arm.bound != none() && !supported(shape_of(item)))
+        || (no_arm.bound != none() && !supported(shape_of(failure)))
     {
         return unknown();
     }
@@ -2856,12 +2924,35 @@ fn match_value(
         disown(inout p, yes_arm.bound);
         fr.locals.push(Local { name: yes_arm.bound, val: item });
     }
+    let mut full = wire;
+    if guard != none() {
+        let held = copy_locals(in fr.locals);
+        let test = evaluate(in a, inout p, inout fr, in entry, guard, shape(KIND_BOOL, 1), depth);
+        // A guard that writes a local is not modelled.
+        if p.declined || !same_locals(in held, in fr.locals) {
+            return unknown();
+        }
+        full = match term_of(in p, test) {
+            Option::Some(t) => match t.bits.try_get(0) {
+                Option::Some(w) => match lit_and(inout p.ctx, wire, w) {
+                    Option::Some(v) => v,
+                    Option::None => return unknown(),
+                },
+                Option::None => return unknown(),
+            },
+            Option::None => return unknown(),
+        };
+        fr.reach = match lit_and(inout p.ctx, outer, full) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+    }
     let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
     fr.locals.truncate(before_locals.len());
     let reach_yes = fr.reach;
     let locals_yes = copy_locals(in fr.locals);
     restore(inout fr.locals, in before_locals);
-    fr.reach = match lit_and(inout p.ctx, outer, opposite(wire)) {
+    fr.reach = match lit_and(inout p.ctx, outer, opposite(full)) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
@@ -2871,48 +2962,88 @@ fn match_value(
     }
     let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
     fr.locals.truncate(before_locals.len());
-    let reach_no = fr.reach;
-    if p.declined {
+    join_paths(inout p, inout fr, in locals_yes, reach_yes, full, yes, no)
+}
+
+// `match` over an integer: literal arms tried in order, then `_` or a name. `value` is the
+// scrutinee and `at` the word of the arm that is tried next.
+fn literal_match(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    value: Val,
+    at: u64,
+    want: Shape,
+    depth: u64,
+) -> Val {
+    if depth >= DEPTH_LIMIT || at >= list_len(in a, e.b) || !spend(inout p) {
         return unknown();
     }
-    fr.reach = match lit_or(inout p.ctx, reach_yes, reach_no) {
+    let pat = pat_at(in a, list_at(in a, e.b, at));
+    let body = list_at(in a, e.b, at +% 1);
+    if guarded_arm(in a, body) {
+        return unknown();
+    }
+    if pat.kind == PAT_WILD || pat.kind == PAT_BIND {
+        let held = fr.locals.len();
+        if pat.kind == PAT_BIND {
+            disown(inout p, pat.a);
+            fr.locals.push(Local { name: pat.a, val: value });
+        }
+        let result = evaluate(in a, inout p, inout fr, in entry, body, want, depth);
+        fr.locals.truncate(held);
+        return result;
+    }
+    if pat.kind != PAT_LITERAL {
+        return unknown();
+    }
+    let literal = lit_at(in a, pat.a);
+    if literal.kind != LIT_INT || literal.hi != 0 {
+        return unknown();
+    }
+    let sign = if literal.neg { NEGATIVE } else { 0 };
+    let wanted = fit(
+        inout p,
+        Val { kind: V_LITERAL, width: sign, at: literal.bits },
+        shape_of(value),
+    );
+    let hit = apply(inout p, Op::TermEq, value, wanted, fr.reach, none());
+    let wire = match term_of(in p, hit) {
+        Option::Some(t) => match t.bits.try_get(0) {
+            Option::Some(w) => w,
+            Option::None => return unknown(),
+        },
+        Option::None => return unknown(),
+    };
+    let outer = fr.reach;
+    let before_locals = copy_locals(in fr.locals.as_slice());
+    fr.reach = match lit_and(inout p.ctx, outer, wire) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    if fr.locals.len() != locals_yes.len() {
-        return unknown();
-    }
-    for i in 0..locals_yes.len() {
-        let left = locals_yes.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
-        let right = fr.locals.try_get(i).unwrap_or(left);
-        if left.val.at != right.val.at
-            || left.val.kind != right.val.kind
-            || left.val.width != right.val.width
-        {
-            let merged = merge_val(inout p, wire, left.val, right.val);
-            if merged.kind == V_UNKNOWN {
-                return unknown();
-            }
-            let _ = fr.locals.try_set(i, Local { name: left.name, val: merged });
-        }
-    }
-    if yes.kind == V_NEVER {
-        return no;
-    }
-    if no.kind == V_NEVER {
-        return yes;
-    }
-    if yes.kind == V_UNIT && no.kind == V_UNIT {
-        return unit();
-    }
-    let s = if typed(shape_of(yes)) {
-        shape_of(yes)
-    } else {
-        shape_of(no)
+    let yes = evaluate(in a, inout p, inout fr, in entry, body, want, depth);
+    fr.locals.truncate(before_locals.len());
+    let reach_yes = fr.reach;
+    let locals_yes = copy_locals(in fr.locals.as_slice());
+    restore(inout fr.locals, in before_locals.as_slice());
+    fr.reach = match lit_and(inout p.ctx, outer, opposite(wire)) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
     };
-    let a_val = fit(inout p, yes, s);
-    let b_val = fit(inout p, no, s);
-    merge_val(inout p, wire, a_val, b_val)
+    let no = literal_match(
+        in a,
+        inout p,
+        inout fr,
+        in entry,
+        e,
+        value,
+        at +% MATCH_ARM_WORDS,
+        want,
+        depth +% 1,
+    );
+    join_paths(inout p, inout fr, in locals_yes, reach_yes, wire, yes, no)
 }
 
 fn step(
@@ -2947,6 +3078,9 @@ fn step(
                 Option::Some(v) => v,
                 Option::None => unknown(),
             };
+        }
+        if lit.kind == LIT_STRING || lit.kind == LIT_FLOAT {
+            return opaque();
         }
         let v = literal_value(in a, e);
         if want.kind == V_LITERAL {
@@ -3226,7 +3360,7 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
         }
         return result_pack(inout p, tag, ok, err);
     }
-    if typed(s) {
+    if leaf(s) {
         let fitted = fit(inout p, v, s);
         if same_shape(shape_of(fitted), s) {
             return fitted;
@@ -3305,7 +3439,7 @@ fn concrete_at(in p: Prover, v: Val, inout budget: u64) -> bool {
         }
         return true;
     }
-    typed(shape_of(v))
+    leaf(shape_of(v))
 }
 
 fn term_of_bool(inout p.{wires, ctx}: Prover, value: bool) -> Option[Val] {
@@ -3338,6 +3472,10 @@ fn unary_value(
             },
             at: operand.at,
         };
+    }
+    // `-x` or `nearest_f64(x)` of a float is another float, and cannot abort.
+    if operand.kind == V_OPAQUE {
+        return operand;
     }
     let x = match term_of(in p, operand) {
         Option::Some(t) => t,
@@ -3401,6 +3539,13 @@ fn binary_value(
     let mut right = evaluate(in a, inout p, inout fr, in entry, e.c, hint, depth);
     if p.declined {
         return unknown();
+    }
+    // Float arithmetic never aborts, and a comparison of floats or strings is any `bool`.
+    if left.kind == V_OPAQUE || right.kind == V_OPAQUE {
+        if comparison(op) {
+            return opaque_value(inout p, shape(KIND_BOOL, 1), false);
+        }
+        return opaque();
     }
     // Two bare literals take the context's width, never a default.
     let width = if typed(shape_of(left)) {
@@ -3579,6 +3724,9 @@ fn assign_value(
         if value.kind == V_UNKNOWN {
             return unknown();
         }
+    } else if s.kind == V_OPAQUE {
+        // `x += y` of a float.
+        value = opaque();
     } else {
         if !typed(s) {
             return unknown();
@@ -3976,6 +4124,20 @@ fn if_value(
         Option::None => return unknown(),
     };
     let no = evaluate(in a, inout p, inout fr, in entry, e.c, want, depth);
+    join_paths(inout p, inout fr, in locals_yes, reach_yes, wire, yes, no)
+}
+
+// The state and value after `wire` chose between two paths. `fr` holds the path where it
+// did not hold, `locals_yes` and `reach_yes` the other; `yes` and `no` are their values.
+fn join_paths(
+    inout p: Prover,
+    inout fr: Frame,
+    in locals_yes: ChunkSeq[Local],
+    reach_yes: u64,
+    wire: u64,
+    yes: Val,
+    no: Val,
+) -> Val {
     let reach_no = fr.reach;
     if p.declined {
         return unknown();
@@ -4012,7 +4174,7 @@ fn if_value(
     if yes.kind == V_UNIT && no.kind == V_UNIT {
         return unit();
     }
-    let s = if typed(shape_of(yes)) {
+    let s = if leaf(shape_of(yes)) {
         shape_of(yes)
     } else {
         shape_of(no)
@@ -4307,7 +4469,7 @@ fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
         }
         return result_pack(inout p, tag, ok, err);
     }
-    if typed(s) {
+    if leaf(s) {
         return fresh_val(inout p, s);
     }
     if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
@@ -6238,6 +6400,32 @@ fn effect_free(in a: Ast, f: FnNode) -> bool {
     list_len(in a, row.instances) == 0 && row.tail == none()
 }
 
+// Whether the prover can follow a body under this row. `Alloc` is what an omitted row
+// already allows, and the only thing a `Fail` operation does is leave the function. An
+// operation of any other effect resumes in a state the prover doesn't see.
+fn followed_row(in a: Ast, f: FnNode, may_fail: bool) -> bool {
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](f.effects), EffectsNode { instances: 0, tail: none() });
+    if row.tail != none() {
+        return false;
+    }
+    for i in 0..list_len(in a, row.instances) {
+        let Option::Some(e) = a.effect_nodes
+            .get(idx_from_raw[EffectNode](list_at(in a, row.instances, i))) else {
+            return false;
+        };
+        if e.label != none() {
+            return false;
+        }
+        if !named(in a, e.name, in ALLOC_EFFECT_NAME)
+            && !(may_fail && named(in a, e.name, in FAIL_EFFECT))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Ground applications of deterministic scalar functions. An empty effect
 // row alone is insufficient for foreign calls, hidden state or callbacks.
 // Admit only expressions built from parameters, literals and primitive ops.
@@ -6751,6 +6939,36 @@ fn associated_function(in a: Ast, path: u32) -> Option[Method] {
     if matches == 1 { found } else { Option::None }
 }
 
+// `Fail::raise(error)` leaves the function, so nothing after it runs. A written parameter
+// that still owes its postcondition must not leave that way, and neither must a box whose
+// payload is out.
+fn raise_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64,
+) -> Val {
+    for i in 0..list_len(in a, e.c) {
+        let arg = match arg_at(in a, e, i) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let pending = shape(V_LITERAL, 0);
+        let _ = evaluate(in a, inout p, inout fr, in entry, arg.expr, pending, depth);
+        if p.declined {
+            return unknown();
+        }
+    }
+    if p.dirty || p.unpacking.len() != 0 {
+        p.declined = true;
+        return unknown();
+    }
+    fr.reach = p.ctx.falsity;
+    Val { kind: V_NEVER, width: 0, at: 0 }
+}
+
 fn call_modelled(
     in a: Ast,
     inout p: Prover,
@@ -6800,6 +7018,9 @@ fn call_modelled(
     // A binding of the same name is what the call reaches, not the function.
     if lookup(in fr.locals, callee.a) != fr.locals.len() {
         return unknown();
+    }
+    if named(in a, callee.a, in RAISE) {
+        return raise_value(in a, inout p, inout fr, in entry, e, depth);
     }
     if named(in a, callee.a, in SEQ_NEW) || named(in a, callee.a, in SEQ_WITH_CAPACITY) {
         return sequence_new(in a, inout p, inout fr, in entry, e, depth);
@@ -7196,7 +7417,8 @@ fn apply_function(
         };
     }
     let count = passed.len();
-    if list_len(in a, f.generics) != 0 || !effect_free(in a, f) || params.len() != count {
+    // A callee that can fail could leave with the caller's values half written.
+    if list_len(in a, f.generics) != 0 || !followed_row(in a, f, false) || params.len() != count {
         return unknown();
     }
     let mut old = ChunkSeq::new[Local]();
@@ -7761,12 +7983,23 @@ fn plain_closure(in a: Ast, id: u32) -> bool {
         let inner = expr_at(in a, wrapping_u32(i));
         if inner.start >= c.start
             && inner.end <= c.end
-            && (inner.kind == EX_RETURN || inner.kind == EX_TRY || inner.kind == EX_ASSIGN)
+            && (inner.kind == EX_RETURN
+                || inner.kind == EX_TRY
+                || inner.kind == EX_ASSIGN
+                || raises(in a, inner))
         {
             return false;
         }
     }
     true
+}
+
+fn raises(in a: Ast, e: ExprNode) -> bool {
+    if e.kind != EX_CALL {
+        return false;
+    }
+    let callee = expr_at(in a, e.a);
+    callee.kind == EX_NAME && named(in a, callee.a, in RAISE)
 }
 
 // `Pulse::scope(|| first, || second)`: the other sharing boundary. Both
@@ -8578,7 +8811,7 @@ fn verify_function(
     inout proofs: ChunkSeq[ArithmeticProof],
 ) -> Decision {
     let unsupported = Decision::ContractUnsupported;
-    if f.body == none() || list_len(in a, f.generics) != 0 || !effect_free(in a, f) {
+    if f.body == none() || list_len(in a, f.generics) != 0 || !followed_row(in a, f, true) {
         return unsupported;
     }
     let ctx = match context(PROOF_INPUT_BITS) {

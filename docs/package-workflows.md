@@ -47,6 +47,8 @@ vesper publish path/to/package --baseline old-package.vhir --old-version 1.0.0
 
 The interface holds the public items of the package's own modules and what its root module re-exports, not its dependencies' items. It names each item `<package>::<kind>::<name>`, with the module path in `<name>` as in `@scope/name::fn::module::item`, and a dependency's type under the dependency's package. The receipt adds `interface_id`, `interface_mif` and `semver_gate`, and `--store` also keeps the interface blob. The next release takes this release's `vesper emit --emit interface` output as its `--baseline`. A public trait, a conformance, a generator function, a declaration with a trait bound and any declaration the structured form cannot describe are listed with their written signature (`"declaration": "signature"`). Changing one needs a major release; adding one needs a minor release, except that a new conformance for every type to an existing trait needs a major release. The interface also marks each function that does not grow the heap, whether it writes `eff []` or the package's `capability_ceiling` omits `Alloc`, and letting one grow the heap needs a major release. A declaration whose signature holds a constant expression is listed as `unsupported`: the package can publish with `--initial`, and a later release with `--baseline` is rejected, because an unsupported entry cannot be compared. Private ones leave the interface as it is. The audit, proof and attestation gates apply to a source file only, and a directory refuses their options.
 
+`--as-published` makes `vesper check` and `vesper emit --emit interface` read a package directory as a registry release, as whoever depends on it reads it: its `path` dependencies are not followed, `@vesper-std/` dependencies come from the compiler's catalog, and every other dependency is the release that `Loom.lock` selects under `.vesper/sources/`. A test registry uses it to export a release's interface from the uploaded archive.
+
 The archive is a `ustar` tar stream compressed with zstd. Its entries are regular files in byte order of their paths, with mode `0644` and zero modification time, owner and group, so the same files give the same bytes. `source_id` is `b3v1:source:blob:` followed by the BLAKE3 object hash of those bytes. An archive is at most 4 MiB, and 64 MiB unpacked.
 
 Every regular file under the directory goes in, except:
@@ -61,6 +63,25 @@ The ignore files decide this on their own: git's index and global excludes file 
 Packing fails on a symbolic link or special file that is not left out, on a path that is not portable (a reserved character or device name, or one too long for a `ustar` header), and on two paths that differ only in ASCII case.
 
 `@vesper/loom-vpkg` also reads archives. `decode` accepts only the canonical form, and `unpack_into` writes it into a directory that does not exist yet, leaving nothing behind on failure. Neither one checks the `source_id`: the caller compares it with the one it expects.
+
+## A test registry in a directory
+
+`@vesper/loom-local` keeps a registry in a directory and serves it to the same machine, so that `vesper fetch` can be tried against published releases. Its signing seeds are fixed and public: anyone can sign what it signs, so it is for testing only.
+
+```sh
+vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --link-search <warp-keys>
+loom-local init /tmp/registry
+loom-local publish /tmp/registry path/to/package
+loom-local serve /tmp/registry --port 8787
+```
+
+The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
+
+- `init` makes an empty registry.
+- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`.
+- `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
+
+The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.
 
 ## Offline resolution
 

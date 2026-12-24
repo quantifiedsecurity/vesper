@@ -80,11 +80,16 @@ _CONTRACT_PROOF = "//:source_contracts_proof"
 _TOOL_REPLAY_PREFIX = "tests/cli/tools-"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 _CRYPTO_VARIABLE = "VESPER_CRYPTO_SYS_DIR"
+_WARP_KEYS_VARIABLE = "VESPER_WARP_KEYS_DIR"
+# Command-line replays that build a tool which links the crypto and warp keys libraries, so they
+# read where both are.
+_NATIVE_LINKING_REPLAYS = ["tests/cli/loom-local"]
 # Replay executables whose own build links the crypto library (`vesper build --link-search`): the
-# aegis verifier and the Loom fetch, registry, sync and TUF replays call `@vesper/crypto`, and the
-# Beacon TLS, transport and collector replays, the Warp transport replay and the Kafka SASL replay
-# depend on packages that do.
+# aegis verifier and the Loom fetch, registry, sync, TUF and upload replays call `@vesper/crypto`,
+# and the Beacon TLS, transport and collector replays, the Warp transport replay and the Kafka SASL
+# replay depend on packages that do.
 _CRYPTO_LINKED_PREFIXES = (
+    "tests/cli/loom-replay",
     "tests/executable/aegis-",
     "tests/executable/beacon-cbor",
     "tests/executable/beacon-collector",
@@ -106,6 +111,7 @@ _CRYPTO_LINKED_PREFIXES = (
 # Replay executables that depend on `@vesper/warp`, whose `sys module` links the static warp
 # keys library. They link the C stand-in for it.
 _WARP_KEYS_LINKED_PREFIXES = (
+    "tests/cli/loom-replay",
     "tests/executable/beacon-collector",
     "tests/executable/beacon-framed",
     "tests/executable/beacon-tls",
@@ -357,12 +363,14 @@ def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict | None:
     environment.update(built.environment)
     return environment
 
-def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict, proof: str) -> dict:
+def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, warp_keys_dir: str, sandbox: dict, proof: str) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
     if package in _SANDBOX_REPLAYS:
         environment.update(sandbox)
-    if package.startswith(_TOOL_REPLAY_PREFIX) and crypto_dir:
+    if (package.startswith(_TOOL_REPLAY_PREFIX) or package in _NATIVE_LINKING_REPLAYS) and crypto_dir:
         environment[_CRYPTO_VARIABLE] = crypto_dir
+    if package in _NATIVE_LINKING_REPLAYS and warp_keys_dir:
+        environment[_WARP_KEYS_VARIABLE] = warp_keys_dir
     if package == _CONTRACT_REPLAY and proof:
         environment[_CONTRACT_PROOF_VARIABLE] = proof
     return environment
@@ -373,7 +381,7 @@ def _run_limited(ctx: TaskContext, items: list, workers: int, command_fn) -> lis
 def _timeout_error(package: str, mutant: dict, step: str) -> str:
     return "%s: mutant %s: the %s did not finish in %d seconds" % (package, mutant["name"], step, _RUN_TIME_LIMIT_SECONDS)
 
-def _run_executables(ctx: TaskContext, root: str, jobs: list, workers: int, vesper: str, crypto_dir: str, sandbox: dict, proof: str) -> dict:
+def _run_executables(ctx: TaskContext, root: str, jobs: list, workers: int, vesper: str, crypto_dir: str, warp_keys_dir: str, sandbox: dict, proof: str) -> dict:
     # Preserve each build's index across failed builds and scheduling groups.
     ordinary = []
     exclusive = []
@@ -388,7 +396,7 @@ def _run_executables(ctx: TaskContext, root: str, jobs: list, workers: int, vesp
             ctx,
             group,
             slots,
-            lambda _idx, item: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, sandbox, proof)),
+            lambda _idx, item: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, warp_keys_dir, sandbox, proof)),
         )
         for job, output in zip(group, outputs):
             results[job[0]] = output
@@ -481,7 +489,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
     for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
         if built_outputs[idx].status.success:
             run_exes.append((idx, package, exe_path))
-    exe_run_by_idx = _run_executables(ctx, root, run_exes, workers, vesper, crypto_dir, sandbox, proof)
+    exe_run_by_idx = _run_executables(ctx, root, run_exes, workers, vesper, crypto_dir, warp_keys_dir, sandbox, proof)
     unit_outputs = _run_limited(
         ctx,
         unit_jobs,
@@ -573,7 +581,7 @@ def _test_goldens(ctx: TaskContext) -> int:
 
     exe_packages = [p for p in packages if _is_executable(p)]
     unit_packages = [p for p in packages if not _is_executable(p)]
-    crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or _links_crypto(p) for p in exe_packages]) else ""
+    crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or p in _NATIVE_LINKING_REPLAYS or _links_crypto(p) for p in exe_packages]) else ""
     # Build the solver once, outside the worker pool and before any mutation.
     # The optimizer's intermediate representation needs the phased builder.
     proof = ""
@@ -584,7 +592,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     for package in [p for p in exe_packages if p in _PULSE_RT_LINKED]:
         _pin_pulse_rt(ctx, root, vesper, package, pulse_rt)
     warp_keys_dir = ""
-    if any([p.startswith(_WARP_KEYS_LINKED_PREFIXES) for p in exe_packages]):
+    if any([p.startswith(_WARP_KEYS_LINKED_PREFIXES) or p in _NATIVE_LINKING_REPLAYS for p in exe_packages]):
         warp_keys_dir = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
         ctx.defer(lambda: ctx.std.fs.remove_dir_all(warp_keys_dir))
         build_warp_keys(ctx, root, warp_keys_dir)
@@ -614,7 +622,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):
         if built_exe[idx].status.success:
             runnable_exe.append((idx, package, exe_path))
-    exe_result_by_idx = _run_executables(ctx, root, runnable_exe, workers, vesper, crypto_dir, sandbox, proof)
+    exe_result_by_idx = _run_executables(ctx, root, runnable_exe, workers, vesper, crypto_dir, warp_keys_dir, sandbox, proof)
     for idx, package in enumerate(exe_packages):
         stage, _ = exe_stages[idx]
         if not built_exe[idx].status.success:

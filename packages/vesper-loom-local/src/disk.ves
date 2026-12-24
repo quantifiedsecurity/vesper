@@ -1,0 +1,244 @@
+// A registry on disk. `journal/` holds what was published, in order, and the
+// registry is rebuilt from it by publishing the same archives, interfaces and
+// times again, which signs the same bytes. `public/` holds the files it
+// serves.
+use self::keys::{local_seeds, local_settings};
+use @vesper-std/fs::{IoError, create_dir, create_dir_all_path, exists, read_path, write_path};
+use @vesper/loom-publish::{PublishError, TestRegistry, create, file, publish, served_paths};
+use @vesper/tool-kit::{atomic_write, push_decimal, same};
+
+const JOURNAL: Str = "/journal";
+const PUBLIC: Str = "/public/";
+const CREATED: Str = "/created";
+const ARCHIVE_SUFFIX: Str = ".vpkg";
+const INTERFACE_SUFFIX: Str = ".interface.json";
+const TIME_SUFFIX: Str = ".time";
+// What a client reads first: it is written last.
+const TIMESTAMP_FILE: Str = "tuf/timestamp.json";
+const SLASH: u8 = 47;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DECIMAL: u64 = 10;
+
+pub fn joined(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+fn say(inout message: ChunkSeq[u8], in text: Str) {
+    message.clear();
+    message.extend(in text.as_bytes());
+}
+
+fn number_of(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b < DIGIT_0 || b > DIGIT_9 {
+            break;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% DIGIT_0);
+    }
+    value
+}
+
+// The path of part `suffix` of journal entry `number`.
+fn entry(in directory: Slice[u8], number: u64, in suffix: Str) -> ChunkSeq[u8] {
+    let mut path = joined(in directory, in JOURNAL);
+    path.push(SLASH);
+    push_decimal(inout path, number);
+    path.extend(in suffix.as_bytes());
+    path
+}
+
+fn reads(in path: Slice[u8], inout data: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut read = false;
+    handle Fail[IoError] in {
+        data = read_path(in path);
+        read = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    read
+}
+
+fn writes(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut written = false;
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        written = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    written
+}
+
+// Whether the directory `path` is there now, with those above it.
+fn made(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut there = false;
+    handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        there = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    there
+}
+
+// Writes what `registry` serves, the timestamp after all it names.
+pub fn write_public(
+    in directory: Slice[u8],
+    in registry: TestRegistry,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let paths = served_paths(in registry);
+    for last in 0..2u64 {
+        for i in 0..paths.len() {
+            if let Option::Some(path) = paths.try_get(i) {
+                if same(in path.as_slice(), in TIMESTAMP_FILE.as_bytes()) != (last == 1) {
+                    continue;
+                }
+                let mut full = joined(in directory, in PUBLIC);
+                full.extend(in path.as_slice());
+                let mut slash: u64 = 0;
+                for at in 0..full.len() {
+                    if full.try_get(at) == Option::Some(SLASH) {
+                        slash = at;
+                    }
+                }
+                if !made(in full.as_slice()[0..slash]) {
+                    say(inout message, in "cannot write under public/");
+                    return false;
+                }
+                let bytes = file(in registry, in path.as_slice());
+                if !atomic_write(in full.as_slice(), in bytes.as_slice(), inout message) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Rebuilds the registry in `directory` into `held`, and answers how many
+// releases its journal has.
+pub fn load(
+    in directory: Slice[u8],
+    inout held: ChunkSeq[TestRegistry],
+    inout count: u64,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+    let created = joined(in directory, in "/journal/created");
+    let mut time = ChunkSeq::new[u8]();
+    if !reads(in created.as_slice(), inout time) {
+        say(inout message, in "no registry here; run `init` first");
+        return false;
+    }
+    handle Fail[PublishError] in {
+        held.push(create(local_seeds(), local_settings(), number_of(in time.as_slice())));
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    let mut registry = match held.pop() {
+        Option::Some(registry) => registry,
+        Option::None => {
+            say(inout message, in "cannot make the registry's keys");
+            return false;
+        },
+    };
+    count = 0;
+    loop {
+        let archive_path = entry(in directory, count, in ARCHIVE_SUFFIX);
+        let mut archive = ChunkSeq::new[u8]();
+        if !reads(in archive_path.as_slice(), inout archive) {
+            break;
+        }
+        let interface_path = entry(in directory, count, in INTERFACE_SUFFIX);
+        let time_path = entry(in directory, count, in TIME_SUFFIX);
+        let mut interface = ChunkSeq::new[u8]();
+        let mut at = ChunkSeq::new[u8]();
+        if !reads(in interface_path.as_slice(), inout interface)
+            || !reads(in time_path.as_slice(), inout at)
+        {
+            say(inout message, in "the journal is missing part of an entry");
+            return false;
+        }
+        let mut published = false;
+        handle Fail[PublishError] in {
+            publish(
+                inout registry,
+                in archive.as_slice(),
+                in interface.as_slice(),
+                number_of(in at.as_slice()),
+            );
+            published = true;
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+        if !published {
+            say(inout message, in "the registry refuses an entry of its own journal");
+            return false;
+        }
+        count = count +% 1;
+    }
+    held.push(sink registry);
+    true
+}
+
+// Makes an empty registry in `directory`, created at `time`.
+pub fn initialize(in directory: Slice[u8], time: u64, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+    let journal = joined(in directory, in JOURNAL);
+    let created = joined(in journal.as_slice(), in CREATED);
+    let mut text = ChunkSeq::new[u8]();
+    push_decimal(inout text, time);
+    let mut old = ChunkSeq::new[u8]();
+    if reads(in created.as_slice(), inout old) {
+        say(inout message, in "there is a registry here already");
+        return false;
+    }
+    if !made(in journal.as_slice()) || !writes(in created.as_slice(), in text.as_slice()) {
+        say(inout message, in "cannot write the directory");
+        return false;
+    }
+    let mut held = ChunkSeq::new[TestRegistry]();
+    let mut count: u64 = 0;
+    if !load(in directory, inout held, inout count, inout message) {
+        return false;
+    }
+    match held.pop() {
+        Option::Some(registry) => write_public(in directory, in registry, inout message),
+        Option::None => false,
+    }
+}
+
+// Adds a published release to the journal as entry `number`. The archive is
+// written last: its presence is what makes the entry count.
+pub fn record(
+    in directory: Slice[u8],
+    number: u64,
+    in archive: Slice[u8],
+    in interface: Slice[u8],
+    time: u64,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let interface_path = entry(in directory, number, in INTERFACE_SUFFIX);
+    let time_path = entry(in directory, number, in TIME_SUFFIX);
+    let archive_path = entry(in directory, number, in ARCHIVE_SUFFIX);
+    let mut text = ChunkSeq::new[u8]();
+    push_decimal(inout text, time);
+    if !writes(in interface_path.as_slice(), in interface)
+        || !writes(in time_path.as_slice(), in text.as_slice())
+    {
+        say(inout message, in "cannot write the journal");
+        return false;
+    }
+    atomic_write(in archive_path.as_slice(), in archive, inout message)
+}

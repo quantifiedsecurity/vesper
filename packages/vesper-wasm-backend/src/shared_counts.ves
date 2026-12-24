@@ -1,0 +1,458 @@
+// The reference counts of `Shared` blocks, kept only by a module that reads
+// them with `strong_count`. Such a module's blocks carry a count after the
+// value, and the handles die where the drop tables of @vesper/library-ir say:
+// each release calls a function, one per type, that walks to the handles the
+// value holds. The last handle of a block releases what the block holds.
+// Nothing is freed.
+//
+// A count is exact or the module is refused. No handle may die where the
+// tables do not say: past an abort, in a handler's state, in a closure, in a
+// generic instance's parameter, on a thread, or in an element overwritten in
+// place.
+
+use @vesper/check-data::types::TyKind;
+use @vesper/check-data::util::{add, inc, n32, u32_at};
+use @vesper/library-ir::drops::{DropKind, ListedDrop, Table, listed_drops};
+use self::enc::{Code, code_for};
+use self::err::{
+    E_SHARED_COUNT_CAPTURE,
+    E_SHARED_COUNT_ELEMENT,
+    E_SHARED_COUNT_GENERIC,
+    E_SHARED_COUNT_HANDLER,
+    E_SHARED_COUNT_HOLDER,
+    E_SHARED_COUNT_THREADS,
+    K_UNSUPPORTED,
+    U_OPERATION,
+    WErr,
+    werr_syms,
+};
+use self::lower::{L, body_n, checkout, get32, i64s, recycle, set32};
+use self::plan::{SH_ENUM, SH_STRUCT, SH_TUPLE};
+
+// The words of a `Shared` block after its variant tag: the value, the count.
+pub const SHARED_COUNT_OFFSET: u64 = 16;
+pub const SHARED_COUNTED_BLOCK_BYTES: u64 = 24;
+const SHARED_VALUE_OFFSET: u64 = 8;
+const WORD_BYTES: u64 = 8;
+// A sequence's header word: its length below its capacity.
+const HEADER_BYTES: u64 = 8;
+// `reaches` looks for a handle of any type.
+const ANY_HANDLE: u32 = 4294967295;
+// The words of an enum value before its fields.
+const TAG_WORDS: u64 = 1;
+const LENGTH_MASK: u64 = 4294967295;
+const OP_UNREACHABLE: u8 = 0;
+const OP_BLOCK: u8 = 2;
+const OP_LOOP: u8 = 3;
+const OP_IF: u8 = 4;
+const OP_END: u8 = 11;
+const OP_I64_EQZ: u8 = 80;
+const OP_I64_EQ: u8 = 81;
+const OP_I64_GE_U: u8 = 90;
+const OP_I64_ADD: u8 = 124;
+const OP_I64_SUB: u8 = 125;
+const OP_I64_MUL: u8 = 126;
+const OP_I64_AND: u8 = 131;
+// A release function's parameter, and its one more local.
+const RELEASE_VALUE: u32 = 0;
+const RELEASE_SCRATCH: u32 = 1;
+const RELEASE_LOCALS: u64 = 1;
+
+impl L {
+    fn count_refusal(in self, site: u64, function: u32) -> WErr {
+        werr_syms(K_UNSUPPORTED, U_OPERATION, site, function, 0)
+    }
+
+    // Refuses, for a module that reads a count, what would lose one. `reader`
+    // is the `strong_count` that asks.
+    fn check_counted(inout self, reader: u32) eff [Fail[WErr]] {
+        if !self.plan.handlers.is_empty() {
+            Fail::raise(self.count_refusal(E_SHARED_COUNT_HANDLER, reader));
+        }
+        if self.ctx.facts.threads != 0 {
+            Fail::raise(self.count_refusal(E_SHARED_COUNT_THREADS, reader));
+        }
+        for i in 0..self.plan.insts.len() {
+            let inst = self.plan.inst(i);
+            if self.shared_code(inst.base) != 0 {
+                continue;
+            }
+            let vars = self.plan.vars(inst);
+            for k in 0..vars.vals.len() {
+                if self.holds_handle(u32_at(in vars.vals, k)) {
+                    Fail::raise(self.count_refusal(E_SHARED_COUNT_GENERIC, inst.base));
+                }
+            }
+        }
+    }
+
+    // Whether a value of `raw_ty` holds a handle.
+    pub fn holds_handle(inout self, raw_ty: u32) -> bool eff [Fail[WErr]] {
+        self.reaches(raw_ty, ANY_HANDLE)
+    }
+
+    // Whether a value of type `from` holds, at any depth, one of type `to`,
+    // or a handle of any type when `to` is `ANY_HANDLE`.
+    fn reaches(inout self, from: u32, to: u32) -> bool eff [Fail[WErr]] {
+        let mut types = checkout(inout self.cur_fn.work.ids);
+        types.push(self.ctx.default_ty(from));
+        let mut next: u64 = 0;
+        let mut found = false;
+        while !found && next < types.len() {
+            let ty = u32_at(in types, next);
+            next = inc(next);
+            found = ty == to || to == ANY_HANDLE && self.is_shared_type(ty);
+            if !found {
+                self.add_parts(ty, inout types);
+            }
+        }
+        recycle(inout self.cur_fn.work.ids, sink types);
+        found
+    }
+
+    fn is_shared_type(in self, ty: u32) -> bool {
+        self.ctx.types.kind(ty) == TyKind::Named
+            && self.ctx.names.spells(self.ctx.types.name(ty), in "Shared".as_bytes())
+            && self.ctx.types.arity(ty) == 1
+    }
+
+    fn is_box_type(in self, ty: u32) -> bool {
+        self.ctx.types.kind(ty) == TyKind::Named
+            && self.ctx.types.name(ty) == self.ctx.known.box_
+            && self.ctx.types.arity(ty) == 1
+    }
+
+    fn is_sequence_type(in self, ty: u32) -> bool {
+        self.ctx.types.kind(ty) == TyKind::Named
+            && self.ctx.types.name(ty) == self.ctx.syms.chunkseq
+    }
+
+    // Adds `part` to `types` unless it is there.
+    fn add_part(inout self.{ctx.types}, part: u32, inout types: ChunkSeq[u32]) {
+        let ty = self.ctx.default_ty(part);
+        for i in 0..types.len() {
+            if u32_at(in types, i) == ty {
+                return;
+            }
+        }
+        types.push(ty);
+    }
+
+    // The types of the values a value of `ty` holds directly.
+    fn add_parts(inout self, ty: u32, inout types: ChunkSeq[u32]) eff [Fail[WErr]] {
+        if self.is_inline_scalar(ty) {
+            return;
+        }
+        if self.is_shared_type(ty) || self.is_box_type(ty) || self.is_sequence_type(ty) {
+            self.add_part(self.ctx.types.arg(ty, 0), inout types);
+            return;
+        }
+        let shape = self.ctx.shape(ty);
+        if shape.kind == SH_TUPLE {
+            for i in 0..self.ctx.arity(shape.ty) {
+                self.add_part(self.ctx.tuple_elem(shape.ty, i), inout types);
+            }
+        } else if shape.kind == SH_STRUCT || shape.kind == SH_ENUM {
+            let variants = if shape.kind == SH_ENUM {
+                self.ctx.variant_count(shape)
+            } else {
+                1
+            };
+            for variant in 0..variants {
+                for i in 0..self.ctx.field_count(shape, variant) {
+                    let (_name, field_ty) = self.ctx.variant_field(shape, variant, i);
+                    self.add_part(field_ty, inout types);
+                }
+            }
+        } else if self.ctx.types.kind(ty) == TyKind::Named {
+            for i in 0..self.ctx.types.arity(ty) {
+                self.add_part(self.ctx.types.arg(ty, i), inout types);
+            }
+        }
+    }
+
+    // `$release<ty>(v)`: drops the handles the value `v` of `raw_ty` holds.
+    fn release_fn(inout self, raw_ty: u32) -> u32 eff [Fail[WErr]] {
+        let ty = self.ctx.default_ty(raw_ty);
+        let key = self.type_key(ty);
+        let cached = get32(in self.release_fns, key);
+        if cached != 0 {
+            return cached -% 1;
+        }
+        if self.needs_binding() {
+            return 0;
+        }
+        let func = self.builder.declare(in i64s(1), in i64s(0));
+        set32(inout self.release_fns, key, func +% 1);
+        let mut code = code_for(self.heap_wide());
+        if self.is_shared_type(ty) {
+            self.release_shared(inout code, ty);
+        } else if self.is_box_type(ty) {
+            self.release_field(inout code, self.ctx.types.arg(ty, 0), 0, true);
+        } else if self.is_sequence_type(ty) {
+            self.release_sequence(inout code, ty);
+        } else {
+            self.release_fields(inout code, ty);
+        }
+        code.op(OP_END);
+        self.builder.define(func, in body_n(RELEASE_LOCALS, in code));
+        func
+    }
+
+    // One handle less: a count that is already 0 traps.
+    fn release_shared(inout self, inout code: Code, ty: u32) eff [Fail[WErr]] {
+        code.get(RELEASE_VALUE);
+        code.addr();
+        code.load(SHARED_COUNT_OFFSET);
+        code.op(OP_I64_EQZ);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        code.get(RELEASE_VALUE);
+        code.addr();
+        code.get(RELEASE_VALUE);
+        code.addr();
+        code.load(SHARED_COUNT_OFFSET);
+        code.i64_const(1);
+        code.op(OP_I64_SUB);
+        code.tee(RELEASE_SCRATCH);
+        code.store(SHARED_COUNT_OFFSET);
+        let inner = self.ctx.types.arg(ty, 0);
+        if !self.holds_handle(inner) {
+            return;
+        }
+        code.get(RELEASE_SCRATCH);
+        code.op(OP_I64_EQZ);
+        code.open(OP_IF);
+        self.release_field(inout code, inner, SHARED_VALUE_OFFSET, true);
+        code.op(OP_END);
+    }
+
+    fn release_sequence(inout self, inout code: Code, ty: u32) eff [Fail[WErr]] {
+        let release = self.release_fn(self.ctx.types.arg(ty, 0));
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.get(RELEASE_SCRATCH);
+        code.get(RELEASE_VALUE);
+        code.addr();
+        code.load(0);
+        code.u64_const(LENGTH_MASK);
+        code.op(OP_I64_AND);
+        code.op(OP_I64_GE_U);
+        code.br_if(1);
+        code.get(RELEASE_VALUE);
+        code.get(RELEASE_SCRATCH);
+        code.u64_const(WORD_BYTES);
+        code.op(OP_I64_MUL);
+        code.op(OP_I64_ADD);
+        code.addr();
+        code.load(HEADER_BYTES);
+        code.call(release);
+        code.get(RELEASE_SCRATCH);
+        code.i64_const(1);
+        code.op(OP_I64_ADD);
+        code.set(RELEASE_SCRATCH);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+    }
+
+    // A tuple's, struct's or enum's fields that hold a handle.
+    fn release_fields(inout self, inout code: Code, ty: u32) eff [Fail[WErr]] {
+        let shape = self.ctx.shape(ty);
+        if shape.kind == SH_TUPLE {
+            let mut fields = checkout(inout self.cur_fn.work.ids);
+            for i in 0..self.ctx.arity(shape.ty) {
+                fields.push(self.ctx.tuple_elem(shape.ty, i));
+            }
+            self.release_each(inout code, ty, in fields, 0);
+            recycle(inout self.cur_fn.work.ids, sink fields);
+        } else if shape.kind == SH_STRUCT {
+            let mut fields = checkout(inout self.cur_fn.work.ids);
+            for i in 0..self.ctx.field_count(shape, 0) {
+                let (_name, field_ty) = self.ctx.variant_field(shape, 0, i);
+                fields.push(field_ty);
+            }
+            self.release_each(inout code, ty, in fields, 0);
+            recycle(inout self.cur_fn.work.ids, sink fields);
+        } else if shape.kind == SH_ENUM {
+            for variant in 0..self.ctx.variant_count(shape) {
+                code.get(RELEASE_VALUE);
+                code.addr();
+                code.load(0);
+                code.u64_const(variant);
+                code.op(OP_I64_EQ);
+                code.open(OP_IF);
+                let mut fields = checkout(inout self.cur_fn.work.ids);
+                for i in 0..self.ctx.field_count(shape, variant) {
+                    let (_name, field_ty) = self.ctx.variant_field(shape, variant, i);
+                    fields.push(field_ty);
+                }
+                self.release_each(inout code, ty, in fields, TAG_WORDS);
+                recycle(inout self.cur_fn.work.ids, sink fields);
+                code.op(OP_END);
+            }
+        } else {
+            Fail::raise(self.count_refusal(E_SHARED_COUNT_HOLDER, self.cur_fn.inst.base));
+        }
+    }
+
+    // Releases `fields`, the words from `first` of a value of type `ty`. The
+    // order does not change a count, so a field that holds more values of
+    // `ty` goes last, as a tail call: a long list needs no stack.
+    fn release_each(inout self, inout code: Code, ty: u32, in fields: ChunkSeq[u32], first: u64)
+        eff [Fail[WErr]] {
+        let mut tail = fields.len();
+        for i in 0..fields.len() {
+            let field_ty = u32_at(in fields, i);
+            if !self.holds_handle(field_ty) {
+                continue;
+            }
+            if tail == fields.len() && self.reaches(field_ty, ty) {
+                tail = i;
+                continue;
+            }
+            self.release_field(inout code, field_ty, WORD_BYTES *% add(first, i), false);
+        }
+        if tail != fields.len() {
+            let field_ty = u32_at(in fields, tail);
+            self.release_field(inout code, field_ty, WORD_BYTES *% add(first, tail), true);
+        }
+    }
+
+    // Releases the value of type `field_ty` at `offset`.
+    fn release_field(inout self, inout code: Code, field_ty: u32, offset: u64, tail: bool)
+        eff [Fail[WErr]] {
+        let release = self.release_fn(field_ty);
+        code.get(RELEASE_VALUE);
+        code.addr();
+        code.load(offset);
+        if tail {
+            code.return_call(release);
+        } else {
+            code.call(release);
+        }
+    }
+
+    // Releases the value in local `value`, of type `ty`, if it holds a
+    // handle.
+    fn release_value(inout self, value: u32, ty: u32) eff [Fail[WErr]] {
+        let release = self.release_fn(ty);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.call(release);
+    }
+
+    // The releases the drop tables list at `table` of block `block`: those at
+    // instruction `at`, or those before the terminator.
+    pub fn releases(inout self, fn_index: u64, table: u8, block: u64, at: u64) eff [Fail[WErr]] {
+        if !self.module_counts {
+            return;
+        }
+        let row = self.ctx.ir.program.function(fn_index);
+        let mut drops = ChunkSeq::new[ListedDrop]();
+        listed_drops(in self.ctx.ir.program, row, table, block, at, inout drops);
+        for i in 0..drops.len() {
+            match drops.try_get(i) {
+                Option::Some(listed) => self.release_listed(listed),
+                Option::None => {},
+            }
+        }
+    }
+
+    fn release_listed(inout self, listed: ListedDrop) eff [Fail[WErr]] {
+        if listed.kind == DropKind::Place {
+            let root = n32(listed.id);
+            let path = self.ctx.ir.program.path(listed.path);
+            let mut segments = checkout(inout self.cur_fn.work.ids);
+            let mut ty = self.local_type(root);
+            for k in 0..path.n {
+                let name = self.ctx.ir.program.path_name(listed.path, k);
+                let (_offset, field_ty) = self.ctx.field(ty, name);
+                ty = field_ty;
+                segments.push(name);
+            }
+            if self.holds_handle(ty) {
+                let (value, _) = self.read_place(root, in segments);
+                self.release_value(value, ty);
+            }
+            recycle(inout self.cur_fn.work.ids, sink segments);
+            return;
+        }
+        let ty = self.vty(listed.id);
+        if !self.holds_handle(ty) {
+            return;
+        }
+        let value = self.value(listed.id);
+        if listed.kind == DropKind::Value {
+            self.release_value(value, ty);
+            return;
+        }
+        // The fields of a value but the one a move took.
+        let shape = self.ctx.shape(ty);
+        if shape.kind != SH_STRUCT {
+            Fail::raise(self.count_refusal(E_SHARED_COUNT_HOLDER, self.cur_fn.inst.base));
+        }
+        for i in 0..self.ctx.field_count(shape, 0) {
+            let (name, field_ty) = self.ctx.variant_field(shape, 0, i);
+            if name == n32(listed.keep) || !self.holds_handle(field_ty) {
+                continue;
+            }
+            let field = self.local();
+            self.load(value, WORD_BYTES *% i);
+            self.cur_fn.code.set(field);
+            self.release_value(field, field_ty);
+        }
+    }
+
+    // Before an element of the sequence `seq` is overwritten.
+    fn refuse_counted_elements(inout self, seq: u32) eff [Fail[WErr]] {
+        if !self.module_counts {
+            return;
+        }
+        let ty = self.ctx.default_ty(seq);
+        if self.holds_handle(self.ctx.types.arg(ty, 0)) {
+            Fail::raise(self.count_refusal(E_SHARED_COUNT_ELEMENT, self.cur_fn.inst.base));
+        }
+    }
+
+    // Releases elements `keep..len` of the sequence `seq`, whose elements
+    // start at `base`, before they are cut off.
+    fn release_elements(inout self, seq: u32, base: u32, len: u32, keep: u32) eff [Fail[WErr]] {
+        if !self.module_counts {
+            return;
+        }
+        let ty = self.ctx.default_ty(seq);
+        let element = self.ctx.types.arg(ty, 0);
+        if !self.holds_handle(element) {
+            return;
+        }
+        let release = self.release_fn(element);
+        let index = self.local();
+        self.cur_fn.code.get(keep);
+        self.cur_fn.code.set(index);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(index);
+        self.cur_fn.code.get(len);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.br_if(1);
+        let value = self.elem_load(base, index, WORD_BYTES);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.call(release);
+        self.cur_fn.code.get(index);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(index);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    // A closure keeps what it captures for as long as it lives, which no
+    // table follows.
+    fn refuse_counted_capture(inout self, ty: u32) eff [Fail[WErr]] {
+        if self.module_counts && self.holds_handle(ty) {
+            Fail::raise(self.count_refusal(E_SHARED_COUNT_CAPTURE, self.cur_fn.inst.base));
+        }
+    }
+}

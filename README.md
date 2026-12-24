@@ -73,7 +73,7 @@ hardware-dependent checks.
 ### Run repository tasks
 
 Repository automation runs as native Aspect tasks under [`.aspect/`](.aspect).
-Install the [Aspect CLI launcher](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.47.12)
+Install the [Aspect CLI launcher](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.52.3)
 as `aspect` on Linux or macOS. It selects the CLI version in
 [`.aspect/version.axl`](.aspect/version.axl). Use `aspect --help` to list task
 groups, and add `--help` after a group or task to see its commands and source
