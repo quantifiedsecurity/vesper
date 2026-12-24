@@ -7,9 +7,10 @@
 // native build refuses the call instead.
 
 use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
+use @vesper/place-ir::codes::Pat;
 use self::ast::{Ast, Ex, FnR, X_BLOCK, X_CALL, X_CLOSURE, X_FIELD, X_HANDLE, X_NAME};
-use self::lower::{L, expression_nodes, free_names_new, free_pattern};
+use self::lower::{L, expression_nodes};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -156,15 +157,15 @@ fn handled_around(in l: L, slot: Slot, row: u32, inout seen: ChunkSeq[Slot]) -> 
     NONE32
 }
 
-// The closure literal `value` is, or names through a `let` of `f`; or NONE.
-fn closure_value(in l: L, in nodes: ChunkSeq[u64], value: u64) -> u64 {
-    let ex = l.ast.ex(value);
-    if ex.kind == X_CLOSURE {
-        return value;
-    }
-    if ex.kind != X_NAME {
-        return NONE64;
-    }
+// The closures a function's `let`s bind, each by its name.
+struct Closures {
+    names: ChunkSeq[u32],
+    values: ChunkSeq[u64],
+}
+
+fn bound_closures(in l: L, in nodes: ChunkSeq[u64]) -> Closures {
+    let mut names = ChunkSeq::new[u32]();
+    let mut values = ChunkSeq::new[u64]();
     for n in 0..nodes.len() {
         let block = l.ast.ex(u64_at(in nodes, n));
         if block.kind != X_BLOCK {
@@ -175,15 +176,33 @@ fn closure_value(in l: L, in nodes: ChunkSeq[u64], value: u64) -> u64 {
             if l.ast.x(item) != LET_ITEM {
                 continue;
             }
-            let mut state = free_names_new();
-            free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
             let bound = l.ast.x(add(item, 2));
-            if state.bound_trail.len() == 1
-                && u32_at(in state.bound_trail, 0) == n32(ex.a)
-                && l.ast.ex(bound).kind == X_CLOSURE
-            {
-                return bound;
+            if l.ast.ex(bound).kind != X_CLOSURE {
+                continue;
             }
+            // A closure can only be bound whole, by one name.
+            let pattern = l.ast.pt(l.ast.x(inc(item)));
+            if pattern.kind == Pat::Bind {
+                names.push(n32(pattern.a));
+                values.push(bound);
+            }
+        }
+    }
+    Closures { names, values }
+}
+
+// The closure literal `value` is, or names through one of `bound`; or NONE.
+fn closure_value(in l: L, in bound: Closures, value: u64) -> u64 {
+    let ex = l.ast.ex(value);
+    if ex.kind == X_CLOSURE {
+        return value;
+    }
+    if ex.kind != X_NAME {
+        return NONE64;
+    }
+    for i in 0..bound.names.len() {
+        if bound.names.try_get(i) == Option::Some(n32(ex.a)) {
+            return u64_at(in bound.values, i);
         }
     }
     NONE64
@@ -194,13 +213,14 @@ fn closure_value(in l: L, in nodes: ChunkSeq[u64], value: u64) -> u64 {
 // itself declares: the closure's operation belongs to an outer handler.
 fn captured_in(in l: L, f: FnR) -> Option[CapturedCall] {
     let nodes = nodes_of(in l.ast, f.body);
+    let bound = bound_closures(in l, in nodes);
     for n in 0..nodes.len() {
         let call = l.ast.ex(u64_at(in nodes, n));
         if call.kind != X_CALL {
             continue;
         }
         for i in 0..call.n {
-            let literal = closure_value(in l, in nodes, argument(in l.ast, call, i));
+            let literal = closure_value(in l, in bound, argument(in l.ast, call, i));
             if literal == NONE64 {
                 continue;
             }
