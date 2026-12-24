@@ -1,12 +1,15 @@
-// The processor's feature words, as `cpuid` reports them.
-use @vesper-std/cpu::{x86_cpuid};
+// The processor's feature words: what `cpuid` reports on x86-64, and what the
+// kernel does on AArch64.
+use self::sys::host_processor::{ARCH, AT_HWCAP, AT_HWCAP2, CpuidRegs, cpuid, getauxval};
 
+const ARCH_X86_64: u32 = 1;
 const BASIC_LEAF: u32 = 1;
 const EXTENDED_LEAF: u32 = 7;
 const HEX_DIGITS: Str = "0123456789abcdef";
 const HEX_PER_WORD: u32 = 8;
 const HEX_BITS: u32 = 4;
 const HEX_MASK: u32 = 15;
+const WORD_BITS: u32 = 32;
 
 fn push_hex(inout text: ChunkSeq[u8], value: u32) {
     let digits = HEX_DIGITS.as_bytes();
@@ -17,15 +20,33 @@ fn push_hex(inout text: ChunkSeq[u8], value: u32) {
     }
 }
 
-pub fn processor_features() -> ChunkSeq[u8] eff [Ffi[StdCpu], Ffi[host_processor]] {
-    let (_, _, basic_c, basic_d) = x86_cpuid(BASIC_LEAF, 0);
-    let (_, extended_b, extended_c, extended_d) = x86_cpuid(EXTENDED_LEAF, 0);
+// A word as its high half, then its low half.
+fn push_wide_hex(inout text: ChunkSeq[u8], value: u64) {
+    push_hex(inout text, wrapping_u32(value >> WORD_BITS));
+    push_hex(inout text, wrapping_u32(value));
+}
+
+fn leaf_registers(leaf: u32) -> CpuidRegs eff [Ffi[host_processor]] {
+    let mut registers = CpuidRegs { eax: 0, ebx: 0, ecx: 0, edx: 0 };
+    cpuid(leaf, 0, inout registers);
+    registers
+}
+
+pub fn processor_features() -> ChunkSeq[u8] eff [Ffi[host_processor]] {
     let mut text = ChunkSeq::new[u8]();
-    text.extend(in "x86_64:cpuid=".as_bytes());
-    push_hex(inout text, basic_c);
-    push_hex(inout text, basic_d);
-    push_hex(inout text, extended_b);
-    push_hex(inout text, extended_c);
-    push_hex(inout text, extended_d);
+    if ARCH == ARCH_X86_64 {
+        let basic = leaf_registers(BASIC_LEAF);
+        let extended = leaf_registers(EXTENDED_LEAF);
+        text.extend(in "x86_64:cpuid=".as_bytes());
+        push_hex(inout text, basic.ecx);
+        push_hex(inout text, basic.edx);
+        push_hex(inout text, extended.ebx);
+        push_hex(inout text, extended.ecx);
+        push_hex(inout text, extended.edx);
+    } else {
+        text.extend(in "aarch64:hwcap=".as_bytes());
+        push_wide_hex(inout text, getauxval(AT_HWCAP));
+        push_wide_hex(inout text, getauxval(AT_HWCAP2));
+    }
     text
 }

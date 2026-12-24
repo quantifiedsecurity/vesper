@@ -1,7 +1,37 @@
-// Linux x86-64 system calls. A call answers its result, or `0 -% errno`, which
+// Linux system calls. A call answers its result, or `0 -% errno`, which
 // `failed` tells apart. A path or a name is the address of a NUL-terminated
 // string.
-use self::sys::host_files::{errno_location, strlen, syscall, syscall_five};
+use self::sys::host_files::{
+    LINUX_O_DIRECTORY,
+    LINUX_O_NOFOLLOW,
+    STAT_BYTES,
+    STAT_LINKS,
+    STAT_LINKS_SHIFT,
+    STAT_MODE,
+    SYS_CLOSE,
+    SYS_DUP,
+    SYS_FADVISE64,
+    SYS_FDATASYNC,
+    SYS_FSTAT,
+    SYS_FSYNC,
+    SYS_FTRUNCATE,
+    SYS_GETDENTS64,
+    SYS_LINKAT,
+    SYS_LSEEK,
+    SYS_MKDIRAT,
+    SYS_PREAD,
+    SYS_PWRITE,
+    SYS_READLINKAT,
+    SYS_RENAMEAT,
+    SYS_SYMLINKAT,
+    SYS_UNLINKAT,
+    SYS_UTIMENSAT,
+    SYS_WRITE,
+    errno_location,
+    strlen,
+    syscall,
+    syscall_five,
+};
 use @vesper/host-types::{
     CREATE_MODE,
     DIRECTORY_MODE,
@@ -29,26 +59,7 @@ use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_byte, write_by
 // The first byte of a path from the root.
 const SLASH: u8 = 47;
 
-// System call numbers.
-const SYS_WRITE: u64 = 1;
-const SYS_CLOSE: u64 = 3;
-const SYS_FSTAT: u64 = 5;
-const SYS_LSEEK: u64 = 8;
-const SYS_PREAD: u64 = 17;
-const SYS_PWRITE: u64 = 18;
-const SYS_DUP: u64 = 32;
-const SYS_FSYNC: u64 = 74;
-const SYS_FDATASYNC: u64 = 75;
-const SYS_FTRUNCATE: u64 = 77;
-const SYS_GETDENTS64: u64 = 217;
-const SYS_FADVISE64: u64 = 221;
-const SYS_MKDIRAT: u64 = 258;
-const SYS_UNLINKAT: u64 = 263;
-const SYS_RENAMEAT: u64 = 264;
-const SYS_LINKAT: u64 = 265;
-const SYS_SYMLINKAT: u64 = 266;
-const SYS_READLINKAT: u64 = 267;
-const SYS_UTIMENSAT: u64 = 280;
+// The one system call number both architectures share.
 const SYS_OPENAT2: u64 = 437;
 
 // `utimensat`'s flag to set the times of a link itself, and `unlinkat`'s to
@@ -83,12 +94,9 @@ const WORD: u64 = 8;
 const C_FAILURE: u64 = 18446744073709551615;
 const ERRNO_MASK: u64 = 4294967295;
 
-// `struct stat` of x86-64.
-const STAT_BYTES: u64 = 144;
+// The fields of `struct stat` that both architectures hold at the same place.
 const STAT_DEVICE: u64 = 0;
 const STAT_INODE: u64 = 8;
-const STAT_LINKS: u64 = 16;
-const STAT_MODE: u64 = 24;
 const STAT_SIZE: u64 = 48;
 // Each time is its seconds, then its nanoseconds.
 const STAT_ACCESSED: u64 = 72;
@@ -124,6 +132,19 @@ fn outcome(result: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     0 -% (word_at(errno_location()) & ERRNO_MASK)
 }
 
+// The `open` flags of this architecture for the flags of @vesper/host-types,
+// which are x86-64's.
+fn linux_flags(flags: u64) -> u64 {
+    let mut found = flags ^ (flags & (O_DIRECTORY | O_NOFOLLOW));
+    if (flags & O_DIRECTORY) != 0 {
+        found = found | LINUX_O_DIRECTORY;
+    }
+    if (flags & O_NOFOLLOW) != 0 {
+        found = found | LINUX_O_NOFOLLOW;
+    }
+    found
+}
+
 // Opens `path` beneath the directory `directory`. The kernel refuses a path that
 // leaves it, by `..`, an absolute path or a symbolic link, with `EXDEV`.
 pub fn open_beneath(directory: u64, path: u64, flags: u64) -> u64
@@ -134,7 +155,7 @@ pub fn open_beneath(directory: u64, path: u64, flags: u64) -> u64
     }
     // `openat2` accepts no `O_NONBLOCK` with `O_PATH`, which never waits.
     let waits = if (flags & O_PATH) != 0 { 0 } else { O_NONBLOCK };
-    write_word(how, flags | O_CLOEXEC | waits);
+    write_word(how, linux_flags(flags) | O_CLOEXEC | waits);
     write_word(
         how +% WORD,
         if (flags & O_CREAT) != 0 {
@@ -167,7 +188,7 @@ pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi
         release(copy);
         return 0 -% NO_MEMORY;
     }
-    write_word(how, flags | O_CLOEXEC);
+    write_word(how, linux_flags(flags) | O_CLOEXEC);
     let result = system(SYS_OPENAT2, AT_WORKING_DIRECTORY, copy, how, OPEN_HOW_WORDS *% WORD);
     release(how);
     release(copy);
@@ -303,7 +324,7 @@ pub fn stat_of(file: u64) -> Metadata eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] 
     let found = Stat {
         device: word_at(buffer +% STAT_DEVICE),
         inode: word_at(buffer +% STAT_INODE),
-        links: word_at(buffer +% STAT_LINKS),
+        links: word_at(buffer +% STAT_LINKS) >> STAT_LINKS_SHIFT,
         kind: word_at(buffer +% STAT_MODE) & MODE_TYPE_MASK,
         size: word_at(buffer +% STAT_SIZE),
         accessed_ns: time_at(buffer +% STAT_ACCESSED),
