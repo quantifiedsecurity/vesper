@@ -5,6 +5,7 @@ load("./lib/stage2_exe_builder.axl", "plan_from_guest")
 
 # The job of each workflow that calls ci-approval.yml.
 _APPROVAL_JOB = "approval"
+_APPROVAL_WORKFLOW = "./.github/workflows/ci-approval.yml"
 
 def _require(condition, detail = "Workflow invariant"):
     if not condition:
@@ -379,7 +380,7 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
         _equal(flow["permissions"].get("actions"), "write", path)
         _equal(flow["permissions"].get("pull-requests"), "read", path)
         for name, job in flow["jobs"].items():
-            if name == _APPROVAL_JOB:
+            if name == _APPROVAL_JOB or job.get("uses") == _APPROVAL_WORKFLOW:
                 continue
             if "github.event_name != 'pull_request'" in job.get("if", ""):
                 continue
@@ -417,11 +418,11 @@ def _every_run_waits_for_manual_approval(h):
         flow = h.workflow(name)
         jobs = flow["jobs"]
         _contains(_APPROVAL_JOB, jobs, name)
-        _equal(jobs[_APPROVAL_JOB]["uses"], "./.github/workflows/ci-approval.yml", name)
+        _equal(jobs[_APPROVAL_JOB]["uses"], _APPROVAL_WORKFLOW, name)
         for permission in ["actions", "contents"]:
             _contains(permission, flow["permissions"], name)
         for key, gated in jobs.items():
-            if key == _APPROVAL_JOB:
+            if key == _APPROVAL_JOB or gated.get("uses") == _APPROVAL_WORKFLOW:
                 continue
             needs = gated.get("needs", [])
             needs = [needs] if type(needs) == "string" else needs
@@ -434,6 +435,19 @@ def _every_run_waits_for_manual_approval(h):
                     ("needs.%s.result != 'skipped'" % need) in gated["if"]
                     for need in needs
                 ]), "%s: %s runs when approval is rejected" % (name, key))
+    _website_push_publishes_without_approval(h)
+
+def _website_push_publishes_without_approval(h):
+    # The one exception: a push to main builds and deploys the site without an
+    # approval. Every other event, and the manuscript proofs, wait for one.
+    jobs = h.workflow("website.yml")["jobs"]
+    _equal(jobs["site-approval"]["uses"], _APPROVAL_WORKFLOW)
+    _equal(jobs["site-approval"]["if"], "github.event_name != 'push'")
+    _equal(jobs["build"]["needs"], "site-approval")
+    _equal(jobs["build"]["if"], "${{ !cancelled() && (needs.site-approval.result == 'success' || (github.event_name == 'push' && needs.site-approval.result == 'skipped')) }}")
+    _equal(jobs["deploy"]["needs"], "build")
+    _equal(jobs["deploy"]["if"], "${{ !cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request' }}")
+    _equal(jobs["manuscript"]["needs"], _APPROVAL_JOB)
 
 def _linux_check_budgets_fit_a_github_runner(h):
     # On one runner the corpus differentials would push "Test all

@@ -15,7 +15,8 @@ GTK under Xvfb, scalable vectors under QEMU, the website and others) run
 alongside them.
 
 Every workflow run that tests or builds anything [waits for a manual
-approval](#manual-approval) before it takes a runner.
+approval](#manual-approval) before it takes a runner. The website build and
+deployment of a push to `main` are the exception.
 
 ## Manual approval
 
@@ -26,6 +27,12 @@ without a runner, until a reviewer approves it: open the run and choose
 **Review deployments**. One approval releases every job of the run. Each
 workflow is a run of its own, so a pull request push needs one approval per
 workflow it starts, and Platforms, which Linux checks start, needs another.
+
+A push to `main` builds and deploys the website without an approval. The
+`Website` workflow's site jobs wait for a second call of `ci-approval.yml`,
+`site-approval`, which a push skips. Its `Manuscript proofs` job waits for
+approval on every event, so the run of a push shows as waiting until someone
+approves the proofs, while the site is already published.
 
 Matt approves runs. Claude may approve the runs of a pull request that is ready
 to land, and no other run.
