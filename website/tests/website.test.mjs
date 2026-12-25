@@ -286,7 +286,7 @@ test('all links, assets and section targets resolve', async () => {
 test('the HTML and PDF specifications are available', async () => {
   const manuscript = await readFile(resolve(root, '../docs/manuscript/content.typ'), 'utf8');
   const reference = pages.get(referenceFile);
-  const listings = manuscript.match(/^```[^\r\n]*\r?$/gm).length / 2;
+  const listings = manuscript.match(/^[ \t]*```[^\r\n]*\r?$/gm).length / 2;
   assert.equal(manuscriptOnly(reference.source).match(/<pre\b/g).length, listings);
   assert.equal(reference.source.match(/class="infer-rule"/g).length, manuscript.match(/^#_infer\(/gm).length);
   assert(reference.source.includes('<table>') && reference.source.includes('<math>'));
