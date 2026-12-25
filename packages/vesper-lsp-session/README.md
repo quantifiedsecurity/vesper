@@ -4,8 +4,8 @@ The `vesper lsp` session: the diagnostics and request answers for open
 documents, over the Vesper checker. [`@vesper/lsp-server`](../vesper-lsp-server/README.md)
 reaches it through the session seam of `@vesper/driver-engines`
 (`lsp_publish_diagnostics`, `lsp_session_request`), which the CLI's override
-answers. Each answer is a result, an error object, or a decline; a decline
-ends the session.
+answers. Each answer is a result, an error object, or a decline, which the
+server answers without ending the session.
 
 ## Diagnostics
 
@@ -14,7 +14,9 @@ ends the session.
 that parses cleanly, passes the editor guards (`@vesper/editor-guard`), fits
 the analysis bound and whose diagnostics pass the budgets: `checked` when it
 has none, and otherwise the rendered diagnostics
-([`@vesper/lsp-publish`](../vesper-lsp-publish/README.md)).
+([`@vesper/lsp-publish`](../vesper-lsp-publish/README.md)). For any other
+document, `publish_unanalyzed` builds one `VESPER_ANALYSIS_UNAVAILABLE`
+warning, so the document never reads as clean.
 
 - `lsp_diagnostics_budget` (`budget.ves`): the count, byte, related-label and
   span budgets of a diagnostic list, with the resource reason. It declines on

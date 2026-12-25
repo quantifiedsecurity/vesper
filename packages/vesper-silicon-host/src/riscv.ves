@@ -30,8 +30,10 @@
 // the controllers' register protocol; it is not a cycle model and runs no
 // code on a RISC-V core.
 use @vesper/silicon::{
+    AplicSource,
     Fabric,
     IntcFault,
+    Located,
     Msi,
     MsiCfg,
     fabric_advance_mtime,
@@ -84,7 +86,6 @@ use self::intc::{
     MEIP,
     MSIP,
     MTIP,
-    NO_INDEX,
     PLIC_MAX_PRIORITY,
     PciMsi,
     Privilege,
@@ -267,18 +268,18 @@ fn id_isel(first: u64, id: u64) -> u64 {
     first +% (IMSIC_ISELS_PER_WORD *% (id / IMSIC_IDS_PER_WORD))
 }
 
-fn imsic_index(in platform: Platform, path: Str) -> u64 {
+fn imsic_index(in platform: Platform, path: Str) -> Option[u64] {
     for i in 0..platform.imsics.len() {
         match platform.imsics.try_get(i) {
             Option::Some(m) => {
                 if m.path.as_bytes().eq(in path.as_bytes()) {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 fn layout_error(in imsic: ImsicInfo, detail: Str) -> IntcError {
@@ -395,43 +396,51 @@ fn domain_write(inout f: Fabric, d: u64, addr: u64, v: u64) -> () eff [Fail[Intc
     }
 }
 
-// The IMSIC that root domain `d` delivers MSIs through, or none.
-fn root_imsic(in platform: Platform, d: u64) -> u64 {
+// The IMSIC that root domain `d` delivers MSIs through, if any.
+fn root_imsic(in platform: Platform, d: u64) -> Option[u64] {
     match platform.aplics.try_get(d) {
         Option::Some(a) => match a.parent {
-            Option::Some(_) => NO_INDEX,
+            Option::Some(_) => Option::None,
             Option::None => match a.msi_parent {
                 Option::Some(path) => imsic_index(in platform, path.as_str()),
-                Option::None => NO_INDEX,
+                Option::None => Option::None,
             },
         },
-        Option::None => NO_INDEX,
+        Option::None => Option::None,
     }
 }
 
-// The S-level files of the first child of `d` that names an IMSIC, or none.
-fn supervisor_imsic(in platform: Platform, d: u64) -> u64 {
+// The S-level files of the first child of `d` that names an IMSIC.
+fn supervisor_imsic(in platform: Platform, d: u64) -> Option[u64] {
     let count = match platform.aplics.try_get(d) {
         Option::Some(a) => a.children.len(),
         Option::None => 0,
     };
     for c in 0..count {
-        let found = child_imsic(in platform, d, c);
-        if found != NO_INDEX {
-            return found;
+        match child_imsic(in platform, d, c) {
+            Option::Some(found) => return Option::Some(found),
+            Option::None => {},
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 // The M-level configuration of the root domain `d`, or none when it does not
 // deliver through MSIs.
 fn root_cfg(in platform: Platform, d: u64) -> Option[MsiCfg] eff [Fail[IntcError]] {
-    let m = root_imsic(in platform, d);
+    let m = match root_imsic(in platform, d) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
     let s = supervisor_imsic(in platform, d);
     match platform.imsics.try_get(m) {
-        Option::Some(machine) => match platform.imsics.try_get(s) {
-            Option::Some(supervisor) => Option::Some(msi_addr_cfg_with(in machine, in supervisor)),
+        Option::Some(machine) => match s {
+            Option::Some(index) => match platform.imsics.try_get(index) {
+                Option::Some(supervisor) => {
+                    Option::Some(msi_addr_cfg_with(in machine, in supervisor))
+                },
+                Option::None => Option::Some(msi_addr_cfg(in machine)),
+            },
             Option::None => Option::Some(msi_addr_cfg(in machine)),
         },
         Option::None => Option::None,
@@ -439,21 +448,31 @@ fn root_cfg(in platform: Platform, d: u64) -> Option[MsiCfg] eff [Fail[IntcError
 }
 
 // The IMSIC of child `c` of domain `d`.
-fn child_imsic(in platform: Platform, d: u64, c: u64) -> u64 {
+fn child_imsic(in platform: Platform, d: u64, c: u64) -> Option[u64] {
     let child = match platform.aplics.try_get(d) {
         Option::Some(a) => match a.children.try_get(c) {
             Option::Some(path) => aplic_index(in platform, in path),
-            Option::None => NO_INDEX,
+            Option::None => Option::None,
         },
-        Option::None => NO_INDEX,
+        Option::None => Option::None,
     };
-    match platform.aplics.try_get(child) {
+    let index = match child {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    match platform.aplics.try_get(index) {
         Option::Some(a) => match a.msi_parent {
             Option::Some(path) => imsic_index(in platform, path.as_str()),
-            Option::None => NO_INDEX,
+            Option::None => Option::None,
         },
-        Option::None => NO_INDEX,
+        Option::None => Option::None,
     }
+}
+
+// The refusal of a restore for a hart that names no CPU.
+fn wrong_cpu(sink guard: IrqGuard) -> Unmasked {
+    let error = IrqError::IrqWrongCpu { guard_cpu: guard.cpu_id(), cpu: 0 };
+    Unmasked::UnmaskRefused { guard, error }
 }
 
 // How many domains lie between `d` and its root.
@@ -465,12 +484,15 @@ fn depth_of(in intc: IntcHandle, d: u64) -> u64 {
         let parent = match intc.platform.aplics.try_get(at) {
             Option::Some(a) => match a.parent {
                 Option::Some(path) => aplic_index(in intc.platform, in path),
-                Option::None => NO_INDEX,
+                Option::None => Option::None,
             },
-            Option::None => NO_INDEX,
+            Option::None => Option::None,
         };
-        if parent != NO_INDEX {
-            at = parent;
+        match parent {
+            Option::Some(found) => {
+                at = found;
+            },
+            Option::None => {},
         }
         n = n +% 1;
         if n > count {
@@ -490,33 +512,36 @@ fn delegations_of(in intc: IntcHandle, d: u64) -> ChunkSeq[RegisterWrite] {
             for i in 0..info.delegations.len() {
                 match info.delegations.try_get(i) {
                     Option::Some(del) => {
-                        let mut child = NO_INDEX;
+                        let mut child: Option[u64] = Option::None;
                         for c in 0..info.children.len() {
                             match info.children.try_get(c) {
                                 Option::Some(path) => {
-                                    if child == NO_INDEX
+                                    if child.is_none()
                                         && path.as_bytes().eq(in del.child.as_bytes())
                                     {
-                                        child = c;
+                                        child = Option::Some(c);
                                     }
                                 },
                                 Option::None => {},
                             }
                         }
-                        if child != NO_INDEX {
-                            let last = if del.last < sources {
-                                del.last
-                            } else {
-                                sources
-                            };
-                            let mut s = del.first;
-                            while s <= last {
-                                writes.push(RegisterWrite {
-                                    addr: info.base +% (APLIC_REG_BYTES *% s),
-                                    value: APLIC_SOURCECFG_D | child,
-                                });
-                                s = s +% 1;
-                            }
+                        match child {
+                            Option::Some(index) => {
+                                let last = if del.last < sources {
+                                    del.last
+                                } else {
+                                    sources
+                                };
+                                let mut s = del.first;
+                                while s <= last {
+                                    writes.push(RegisterWrite {
+                                        addr: info.base +% (APLIC_REG_BYTES *% s),
+                                        value: APLIC_SOURCECFG_D | index,
+                                    });
+                                    s = s +% 1;
+                                }
+                            },
+                            Option::None => {},
                         }
                     },
                     Option::None => {},
@@ -582,29 +607,29 @@ fn clint_slots(in info: ClintInfo) -> u64 {
     }
 }
 
-fn target_at(in info: ClintInfo, i: u64) -> u64 {
+fn target_at(in info: ClintInfo, i: u64) -> Option[u64] {
     match info.targets.try_get(i) {
-        Option::Some(t) => target_word(t),
-        Option::None => NO_INDEX,
+        Option::Some(t) => Option::Some(target_word(t)),
+        Option::None => Option::None,
     }
 }
 
 // Software-interrupt target of index `k`.
-fn sw_target(in info: ClintInfo, k: u64) -> u64 {
+fn sw_target(in info: ClintInfo, k: u64) -> Option[u64] {
     match info.kind {
         ClintKind::ClintSifive => target_at(in info, CLINT_TARGETS_PER_HART *% k),
         ClintKind::ClintMswi => target_at(in info, k),
         ClintKind::ClintSswi => target_at(in info, k),
-        ClintKind::ClintMtimer => NO_INDEX,
+        ClintKind::ClintMtimer => Option::None,
     }
 }
 
-fn timer_target(in info: ClintInfo, k: u64) -> u64 {
+fn timer_target(in info: ClintInfo, k: u64) -> Option[u64] {
     match info.kind {
         ClintKind::ClintSifive =>
             target_at(in info, (CLINT_TARGETS_PER_HART *% k) +% CLINT_TIMER_TARGET),
         ClintKind::ClintMtimer => target_at(in info, k),
-        _ => NO_INDEX,
+        _ => Option::None,
     }
 }
 
@@ -615,34 +640,38 @@ fn region_base(in info: ClintInfo, i: u64) -> u64 {
     }
 }
 
-// The address of the register of `cause` for target `want` in one block, or
-// none.
-fn register_in(in info: ClintInfo, want: u64, cause: u64) -> u64 {
+// The address of the register of `cause` for target `want` in one block, if
+// it has one.
+fn register_in(in info: ClintInfo, want: u64, cause: u64) -> Option[u64] {
     let software = cause == MSIP || cause == SSIP;
     for k in 0..clint_slots(in info) {
         match info.kind {
             ClintKind::ClintSifive => {
-                if cause == MSIP && sw_target(in info, k) == want {
-                    return region_base(in info, 0) +% (CLINT_SIP_BYTES *% k);
+                if cause == MSIP && sw_target(in info, k) == Option::Some(want) {
+                    return Option::Some(region_base(in info, 0) +% (CLINT_SIP_BYTES *% k));
                 }
-                if cause == MTIP && timer_target(in info, k) == want {
-                    return region_base(in info, 0) +% CLINT_MTIMECMP +% (CLINT_MTIMECMP_BYTES *% k);
+                if cause == MTIP && timer_target(in info, k) == Option::Some(want) {
+                    return Option::Some(
+                        region_base(in info, 0) +% CLINT_MTIMECMP +% (CLINT_MTIMECMP_BYTES *% k),
+                    );
                 }
             },
             ClintKind::ClintMswi | ClintKind::ClintSswi => {
-                if software && sw_target(in info, k) == want {
-                    return region_base(in info, 0) +% (CLINT_SIP_BYTES *% k);
+                if software && sw_target(in info, k) == Option::Some(want) {
+                    return Option::Some(region_base(in info, 0) +% (CLINT_SIP_BYTES *% k));
                 }
             },
             ClintKind::ClintMtimer => {
-                if cause == MTIP && timer_target(in info, k) == want {
-                    return region_base(in info, ACLINT_MTIMER_MTIMECMP_REG)
-                        +% (CLINT_MTIMECMP_BYTES *% k);
+                if cause == MTIP && timer_target(in info, k) == Option::Some(want) {
+                    return Option::Some(
+                        region_base(in info, ACLINT_MTIMER_MTIMECMP_REG)
+                            +% (CLINT_MTIMECMP_BYTES *% k),
+                    );
                 }
             },
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 fn push_cause(inout causes: ChunkSeq[u64], t_hart: u64, cause: Option[u64], hart: u64) {
@@ -745,11 +774,10 @@ fn wired_controller(in platform: Platform, in path: String) -> Option[Ctl] {
             Option::None => {},
         }
     }
-    let d = aplic_index(in platform, in path);
-    if d != NO_INDEX {
-        return Option::Some(Ctl::LineAplic(d));
+    match aplic_index(in platform, in path) {
+        Option::Some(d) => Option::Some(Ctl::LineAplic(d)),
+        Option::None => Option::None,
     }
-    Option::None
 }
 
 fn device_line(in platform: Platform, in device: Str) -> DeviceLine eff [Fail[IntcError]] {
@@ -911,14 +939,21 @@ impl RiscvIntc {
     }
 
     fn cpu_index(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        match self.hart_position(hart) {
+            Option::Some(i) => i,
+            Option::None => Fail::raise(IntcError::IeNoSuchHart(hart)),
+        }
+    }
+
+    fn hart_position(in self, hart: u64) -> Option[u64] {
         let mut i: u64 = 0;
         for h in self.hart_ids.as_slice() {
             if h == hart {
-                return i;
+                return Option::Some(i);
             }
             i = i +% 1;
         }
-        Fail::raise(IntcError::IeNoSuchHart(hart))
+        Option::None
     }
 
     // ------------------------------------------------------------ the harts
@@ -944,25 +979,23 @@ impl RiscvIntc {
         inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink guard: IrqGuard,
     ) -> Restored {
-        let mut index = NO_INDEX;
-        let mut i: u64 = 0;
-        for h in self.hart_ids.as_slice() {
-            if h == hart && index == NO_INDEX {
-                index = i;
-            }
-            i = i +% 1;
-        }
-        let unmasked = match self.cpus.try_get_mut(index) {
-            Option::Some(cpu) => cpu.unmask(inout ledger, sink guard),
-            Option::None => {
-                let error = IrqError::IrqWrongCpu { guard_cpu: guard.cpu_id(), cpu: 0 };
-                Unmasked::UnmaskRefused { guard, error }
+        let index = self.hart_position(hart);
+        let unmasked = match index {
+            Option::Some(at) => match self.cpus.try_get_mut(at) {
+                Option::Some(cpu) => cpu.unmask(inout ledger, sink guard),
+                Option::None => wrong_cpu(sink guard),
             },
+            Option::None => wrong_cpu(sink guard),
         };
         match unmasked {
             Unmasked::UnmaskedCore { deliver } => {
-                if deliver {
-                    self.deliver(index, inout handlers);
+                match index {
+                    Option::Some(at) => {
+                        if deliver {
+                            self.deliver(at, inout handlers);
+                        }
+                    },
+                    Option::None => {},
                 }
                 Restored::IrqRestored
             },
@@ -1055,9 +1088,9 @@ impl RiscvIntc {
         }
         let cause = self.privilege.external();
         for p in 0..count {
-            let c = fabric_plic_context(in self.intc.fabric, p, want_word(hart, cause));
-            if c != NO_INDEX {
-                return PlicContext { plic: p, context: c };
+            match fabric_plic_context(in self.intc.fabric, p, want_word(hart, cause)) {
+                Option::Some(c) => return PlicContext { plic: p, context: c },
+                Option::None => {},
             }
         }
         Fail::raise(IntcError::IeNoContext { hart, cause })
@@ -1309,11 +1342,10 @@ impl RiscvIntc {
     // The IMSIC and file of `(hart, this privilege's external cause)`.
     fn own_file(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
         let cause = self.privilege.external();
-        let word = fabric_imsic_file(in self.intc.fabric, want_word(hart, cause));
-        if word == NO_INDEX {
-            Fail::raise(IntcError::IeNoImsic { hart, cause });
+        match fabric_imsic_file(in self.intc.fabric, want_word(hart, cause)) {
+            Option::Some(word) => word,
+            Option::None => Fail::raise(IntcError::IeNoImsic { hart, cause }),
         }
-        word
     }
 
     fn is_used(in self, b: u64, k: u64, g: u64, id: u64) -> bool {
@@ -1522,10 +1554,10 @@ impl RiscvIntc {
         token: u64,
     ) -> () eff [Fail[IntcError]] {
         let cause = self.privilege.external();
-        let context = fabric_plic_context(in self.intc.fabric, p, want_word(hart, cause));
-        if context == NO_INDEX {
-            Fail::raise(IntcError::IeNoContext { hart, cause });
-        }
+        let context = match fabric_plic_context(in self.intc.fabric, p, want_word(hart, cause)) {
+            Option::Some(found) => found,
+            Option::None => Fail::raise(IntcError::IeNoContext { hart, cause }),
+        };
         let base = fabric_plic_base(in self.intc.fabric, p);
         self.intc.select_wired_delivery(hart, cause);
         handle Fail[IntcFault] in {
@@ -1576,11 +1608,14 @@ impl RiscvIntc {
         let sourcecfg = APLIC_REG_BYTES *% src;
         if msi {
             // MSI delivery through the hart's IMSIC file.
-            let b = self.parent_imsic(d);
-            let k = self.target_index(b, want);
-            if k == NO_INDEX {
-                Fail::raise(IntcError::IeNoImsic { hart, cause });
-            }
+            let b = match self.parent_imsic(d) {
+                Option::Some(found) => found,
+                Option::None => Fail::raise(IntcError::IeNoImsic { hart, cause }),
+            };
+            let k = match self.target_index(b, want) {
+                Option::Some(found) => found,
+                Option::None => Fail::raise(IntcError::IeNoImsic { hart, cause }),
+            };
             let address = self.file_address(b, k);
             let index = match hart_of(
                 header.msicfg,
@@ -1603,10 +1638,10 @@ impl RiscvIntc {
             self.ensure_external(hart);
             self.set_route(Ctl::LineImsic { imsic: b, file: k }, id, token);
         } else {
-            let idc = self.idc_index(d, want);
-            if idc == NO_INDEX {
-                Fail::raise(IntcError::IeNoContext { hart, cause });
-            }
+            let idc = match self.idc_index(d, want) {
+                Option::Some(found) => found,
+                Option::None => Fail::raise(IntcError::IeNoContext { hart, cause }),
+            };
             self.intc.select_wired_delivery(hart, cause);
             self.intc.write32(header.base, APLIC_DOMAINCFG_IE);
             self.intc.write32(header.base +% sourcecfg, mode);
@@ -1629,45 +1664,45 @@ impl RiscvIntc {
         }
     }
 
-    fn parent_imsic(in self, d: u64) -> u64 {
+    fn parent_imsic(in self, d: u64) -> Option[u64] {
         match self.intc.platform.aplics.try_get(d) {
             Option::Some(a) => match a.msi_parent {
                 Option::Some(path) => imsic_index(in self.intc.platform, path.as_str()),
-                Option::None => NO_INDEX,
+                Option::None => Option::None,
             },
-            Option::None => NO_INDEX,
+            Option::None => Option::None,
         }
     }
 
-    fn target_index(in self, b: u64, want: u64) -> u64 {
+    fn target_index(in self, b: u64, want: u64) -> Option[u64] {
         match self.intc.platform.imsics.try_get(b) {
             Option::Some(m) => {
                 let mut i: u64 = 0;
                 for t in m.targets.as_slice() {
                     if target_word(t) == want {
-                        return i;
+                        return Option::Some(i);
                     }
                     i = i +% 1;
                 }
-                NO_INDEX
+                Option::None
             },
-            Option::None => NO_INDEX,
+            Option::None => Option::None,
         }
     }
 
-    fn idc_index(in self, d: u64, want: u64) -> u64 {
+    fn idc_index(in self, d: u64, want: u64) -> Option[u64] {
         match self.intc.platform.aplics.try_get(d) {
             Option::Some(a) => {
                 let mut i: u64 = 0;
                 for t in a.idcs.as_slice() {
                     if target_word(t) == want {
-                        return i;
+                        return Option::Some(i);
                     }
                     i = i +% 1;
                 }
-                NO_INDEX
+                Option::None
             },
-            Option::None => NO_INDEX,
+            Option::None => Option::None,
         }
     }
 
@@ -1773,9 +1808,9 @@ impl RiscvIntc {
         for i in 0..self.intc.platform.clints.len() {
             match self.intc.platform.clints.try_get(i) {
                 Option::Some(c) => {
-                    let found = register_in(in c, want, cause);
-                    if found != NO_INDEX {
-                        return found;
+                    match register_in(in c, want, cause) {
+                        Option::Some(found) => return found,
+                        Option::None => {},
                     }
                 },
                 Option::None => {},
@@ -1861,13 +1896,18 @@ impl RiscvIntc {
         self.sync(inout handlers);
     }
 
+    // `hart`'s guest files.
+    fn guest_files(in self, hart: u64) -> Located eff [Fail[IntcError]] {
+        match fabric_guest_files(in self.intc.fabric, hart) {
+            Option::Some(located) => located,
+            Option::None => Fail::raise(IntcError::IeNoImsic { hart, cause: EXT_SUPERVISOR }),
+        }
+    }
+
     // The address of guest file `guest` of `hart` (what a device assigned to
     // that guest's virtual hart is programmed with).
     pub fn guest_msi_target(in self, hart: u64, guest: u64) -> u64 eff [Fail[IntcError]] {
-        let located = fabric_guest_files(in self.intc.fabric, hart);
-        if located.k == NO_INDEX {
-            Fail::raise(IntcError::IeNoImsic { hart, cause: EXT_SUPERVISOR });
-        }
+        let located = self.guest_files(hart);
         if guest == 0 || guest > located.g {
             Fail::raise(IntcError::IeNoSuchGuest { hart, guest });
         }
@@ -1894,7 +1934,7 @@ impl RiscvIntc {
         }
         let cpu = self.cpu_index(hart);
         let addr = self.guest_msi_target(hart, guest);
-        let located = fabric_guest_files(in self.intc.fabric, hart);
+        let located = self.guest_files(hart);
         let b = located.k >> HALF_SHIFT;
         let k = located.k & LOW_HALF;
         let ids = self.identities(b);
@@ -1966,7 +2006,7 @@ impl RiscvIntc {
             return v => v,
             raise(e, _) => Fail::raise(IntcError::IeDtb(e)),
         };
-        if imsic_index(in self.intc.platform, route.controller.as_str()) == NO_INDEX {
+        if imsic_index(in self.intc.platform, route.controller.as_str()).is_none() {
             Fail::raise(IntcError::IeMsiController(text_copy(in route.controller)));
         }
         let located = fabric_locate_file(in self.intc.fabric, cpu_addr);
@@ -1974,16 +2014,17 @@ impl RiscvIntc {
         let mut hart: Option[u64] = Option::None;
         let mut guest: Option[u64] = Option::None;
         let mut in_parent = false;
-        if located.k != NO_INDEX {
-            match self.intc.platform.imsics.try_get(located.k >> HALF_SHIFT) {
+        match located {
+            Option::Some(file) => match self.intc.platform.imsics.try_get(file.k >> HALF_SHIFT) {
                 Option::Some(m) => {
                     in_parent = m.path.as_bytes().eq(in route.controller.as_bytes());
                     imsic = Option::Some(text_copy(in m.path));
-                    hart = Option::Some(target_hart(in m, located.k & LOW_HALF));
-                    guest = Option::Some(located.g);
+                    hart = Option::Some(target_hart(in m, file.k & LOW_HALF));
+                    guest = Option::Some(file.g);
                 },
                 Option::None => {},
-            }
+            },
+            Option::None => {},
         }
         let failure = handle Fail[IntcError] in {
             self.intc.deliver_msi(cpu_addr, data);
@@ -2038,23 +2079,20 @@ impl RiscvIntc {
             }
         }
         for r in rising.as_slice() {
-            let mut index = NO_INDEX;
-            let mut i: u64 = 0;
-            for h in self.hart_ids.as_slice() {
-                if h == r.hart && index == NO_INDEX {
-                    index = i;
-                }
-                i = i +% 1;
-            }
-            let open = match self.cpus.try_get_mut(index) {
-                Option::Some(cpu) => {
-                    cpu.post_irq(r.cause);
-                    cpu.interrupts_enabled()
+            match self.hart_position(r.hart) {
+                Option::Some(index) => {
+                    let open = match self.cpus.try_get_mut(index) {
+                        Option::Some(cpu) => {
+                            cpu.post_irq(r.cause);
+                            cpu.interrupts_enabled()
+                        },
+                        Option::None => false,
+                    };
+                    if open {
+                        self.deliver(index, inout handlers);
+                    }
                 },
-                Option::None => false,
-            };
-            if open {
-                self.deliver(index, inout handlers);
+                Option::None => {},
             }
         }
     }
@@ -2093,20 +2131,20 @@ impl RiscvIntc {
     // Runs what is enabled for the interrupt's cause on `hart`.
     fn run[H: IntcHandlers](inout self, hart: u64, sink ctx: IsrCtx, inout handlers: H) -> IsrCtx {
         let cause = ctx.irq();
-        let mut kind = NO_INDEX;
+        let mut kind: Option[u64] = Option::None;
         let mut token: u64 = 0;
         for e in self.intc.enabled.as_slice() {
             if e.hart == hart && e.cause == cause {
-                kind = e.run;
+                kind = Option::Some(e.run);
                 token = e.token;
             }
         }
         let mut event = IrqEvent { hart, cause, source: cause, token };
-        let done = if kind == RUN_EXTERNAL {
+        let done = if kind == Option::Some(RUN_EXTERNAL) {
             self.run_external(sink ctx, inout event, inout handlers, 0)
-        } else if kind == RUN_LOCAL {
+        } else if kind == Option::Some(RUN_LOCAL) {
             self.run_local(sink ctx, in event, inout handlers, 0)
-        } else if kind == RUN_GUEST {
+        } else if kind == Option::Some(RUN_GUEST) {
             self.run_guests(sink ctx, inout event, inout handlers, 0)
         } else {
             ctx
@@ -2134,8 +2172,7 @@ impl RiscvIntc {
     fn complete_claim(inout self, hart: u64, cause: u64, ctl: Ctl, number: u64) {
         let mut kind = FABRIC_PLIC;
         let mut index: u64 = 0;
-        let mut domain = NO_INDEX;
-        let mut source: u64 = 0;
+        let mut resend: Option[AplicSource] = Option::None;
         match ctl {
             Ctl::LinePlic(p) => {
                 index = p;
@@ -2149,23 +2186,13 @@ impl RiscvIntc {
                 index = imsic;
                 match self.forward_of(imsic, file, number) {
                     Option::Some(f) => {
-                        domain = f.domain;
-                        source = f.source;
+                        resend = Option::Some(AplicSource { domain: f.domain, source: f.source });
                     },
                     Option::None => {},
                 }
             },
         }
-        fabric_complete_external(
-            inout self.intc.fabric,
-            hart,
-            cause,
-            kind,
-            index,
-            number,
-            domain,
-            source,
-        );
+        fabric_complete_external(inout self.intc.fabric, hart, cause, kind, index, number, resend);
     }
 
     fn controller_path(in self, ctl: Ctl) -> String {

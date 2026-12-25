@@ -23,9 +23,6 @@ pub fn pack(in code: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 const BYTE_MASK: u64 = 255;
-// A byte read past the end, and no recognised instruction.
-const NO_BYTE: u64 = 256;
-const NO_LEN: u64 = 0;
 
 // x86_64 encodings (the @vesper/silicon prologue.ves names).
 const X64_RETURN_ADDRESS_BYTES: u64 = 8;
@@ -124,13 +121,15 @@ fn sat32(a: u64, b: u64) -> u64 {
     if sum > U32_MAX { U32_MAX } else { sum }
 }
 
-// Byte `i` of function `f`'s code (NO_BYTE past the end).
-fn byte(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
+// Byte `i` of function `f`'s code, unless it is past the end.
+fn byte(in code: Slice[u64], at: u64, len: u64, i: u64) -> Option[u64] {
     if i >= len {
-        return NO_BYTE;
+        return Option::None;
     }
     let word = code.try_get(at +% (i / WORD_BYTES)).unwrap_or(0);
-    wrapping_shr_u64(word, wrapping_u32((i % WORD_BYTES) *% BYTE_BITS)) & BYTE_MASK
+    Option::Some(
+        wrapping_shr_u64(word, wrapping_u32((i % WORD_BYTES) *% BYTE_BITS)) & BYTE_MASK,
+    )
 }
 
 // `MeasuredPrologue` as (call push, frame record, clobber push, sp sub).
@@ -142,82 +141,79 @@ pub struct Measured {
 }
 
 // `modrm_rsp_disp(code[i..])`: the length of a ModRM + SIB addressing
-// `[rsp + disp]`, or NO_LEN.
-fn modrm_rsp_disp(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
-    let modrm = byte(in code, at, len, i);
-    if modrm == NO_BYTE {
-        return NO_LEN;
-    }
+// `[rsp + disp]`.
+fn modrm_rsp_disp(in code: Slice[u64], at: u64, len: u64, i: u64) -> Option[u64] {
+    let Option::Some(modrm) = byte(in code, at, len, i) else {
+        return Option::None;
+    };
     let sib = byte(in code, at, len, i +% 1);
-    if (modrm & MODRM_RM_MASK) != MODRM_RM_SIB || sib != SIB_RSP {
-        return NO_LEN;
+    if (modrm & MODRM_RM_MASK) != MODRM_RM_SIB || sib != Option::Some(SIB_RSP) {
+        return Option::None;
     }
     let rest = len -% i;
     let mod_bits = modrm >> MODRM_MOD_SHIFT;
     if mod_bits == MOD_NO_DISP {
-        return MODRM_SIB_LEN;
+        return Option::Some(MODRM_SIB_LEN);
     }
     if mod_bits == MOD_DISP8 {
         if rest >= MODRM_DISP8_LEN {
-            return MODRM_DISP8_LEN;
+            return Option::Some(MODRM_DISP8_LEN);
         }
-        return NO_LEN;
+        return Option::None;
     }
     if mod_bits == MOD_DISP32 {
         if rest >= MODRM_DISP32_LEN {
-            return MODRM_DISP32_LEN;
+            return Option::Some(MODRM_DISP32_LEN);
         }
-        return NO_LEN;
+        return Option::None;
     }
-    NO_LEN
+    Option::None
 }
 
-// `x64_clobber_store_len(code[i..])`, or NO_LEN.
-fn clobber_store_len(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
+// `x64_clobber_store_len(code[i..])`.
+fn clobber_store_len(in code: Slice[u64], at: u64, len: u64, i: u64) -> Option[u64] {
     let b0 = byte(in code, at, len, i);
-    if b0 == REX_W || b0 == REX_WR {
-        if byte(in code, at, len, i +% 1) != OP_MOV_STORE {
-            return NO_LEN;
+    if b0 == Option::Some(REX_W) || b0 == Option::Some(REX_WR) {
+        if byte(in code, at, len, i +% 1) != Option::Some(OP_MOV_STORE) {
+            return Option::None;
         }
-        let disp_len = modrm_rsp_disp(in code, at, len, i +% 2);
-        if disp_len == NO_LEN {
-            return NO_LEN;
-        }
-        return 2 +% disp_len;
+        let Option::Some(disp_len) = modrm_rsp_disp(in code, at, len, i +% 2) else {
+            return Option::None;
+        };
+        return Option::Some(2 +% disp_len);
     }
-    if b0 == PREFIX_F3 {
+    if b0 == Option::Some(PREFIX_F3) {
         let mut prefix_len: u64 = 1;
-        if byte(in code, at, len, i +% 1) == REX_R {
+        if byte(in code, at, len, i +% 1) == Option::Some(REX_R) {
             prefix_len = 2;
         }
-        if byte(in code, at, len, i +% prefix_len) != OP_TWO_BYTE
-            || byte(in code, at, len, i +% (prefix_len +% 1)) != OP_MOVDQU_STORE
+        if byte(in code, at, len, i +% prefix_len) != Option::Some(OP_TWO_BYTE)
+            || byte(in code, at, len, i +% (prefix_len +% 1)) != Option::Some(OP_MOVDQU_STORE)
         {
-            return NO_LEN;
+            return Option::None;
         }
-        let disp_len = modrm_rsp_disp(in code, at, len, i +% (prefix_len +% 2));
-        if disp_len == NO_LEN {
-            return NO_LEN;
-        }
-        return (prefix_len +% 2) +% disp_len;
+        let Option::Some(disp_len) = modrm_rsp_disp(in code, at, len, i +% (prefix_len +% 2)) else {
+            return Option::None;
+        };
+        return Option::Some((prefix_len +% 2) +% disp_len);
     }
-    NO_LEN
+    Option::None
 }
 
-// The length of the looped stack probe at byte `i`, or NO_LEN.
-fn probe_loop_len(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
+// The length of the looped stack probe at byte `i`, when there is one.
+fn probe_loop_len(in code: Slice[u64], at: u64, len: u64, i: u64) -> Option[u64] {
     let body_at = i +% (X64_PROBE_HEAD_LEN +% X64_PROBE_COUNT_BYTES);
     for k in 0..X64_PROBE_HEAD_LEN {
-        if byte(in code, at, len, i +% k) != X64_PROBE_HEAD[k] {
-            return NO_LEN;
+        if byte(in code, at, len, i +% k) != Option::Some(X64_PROBE_HEAD[k]) {
+            return Option::None;
         }
     }
     for k in 0..X64_PROBE_BODY_LEN {
-        if byte(in code, at, len, body_at +% k) != X64_PROBE_BODY[k] {
-            return NO_LEN;
+        if byte(in code, at, len, body_at +% k) != Option::Some(X64_PROBE_BODY[k]) {
+            return Option::None;
         }
     }
-    ((body_at -% i) +% X64_PROBE_BODY_LEN)
+    Option::Some((body_at -% i) +% X64_PROBE_BODY_LEN)
 }
 
 pub fn measure_x86_64(in code: Slice[u64], at: u64, len: u64) -> Measured {
@@ -234,59 +230,69 @@ pub fn measure_x86_64(in code: Slice[u64], at: u64, len: u64) -> Measured {
         let b2 = byte(in code, at, len, i +% 2);
         let b3 = byte(in code, at, len, i +% 3);
         let rest = if i < len { len -% i } else { 0 };
-        if b0 == PREFIX_F3 && b1 == OP_TWO_BYTE && b2 == ENDBR64_OP_2 && b3 == ENDBR64_OP_3 {
+        if b0 == Option::Some(PREFIX_F3)
+            && b1 == Option::Some(OP_TWO_BYTE)
+            && b2 == Option::Some(ENDBR64_OP_2)
+            && b3 == Option::Some(ENDBR64_OP_3)
+        {
             i = i +% ENDBR64_LEN;
-        } else if b0 == OP_PUSH_RBP {
+        } else if b0 == Option::Some(OP_PUSH_RBP) {
             measured.frame_record = sat32(measured.frame_record, X64_PUSH_BYTES);
             i = i +% 1;
-        } else if b0 == REX_W && b1 == OP_MOV_STORE && b2 == MOV_RBP_RSP_MODRM {
+        } else if b0 == Option::Some(REX_W)
+            && b1 == Option::Some(OP_MOV_STORE)
+            && b2 == Option::Some(MOV_RBP_RSP_MODRM)
+        {
             i = i +% MOV_RBP_RSP_LEN;
         } else if rest >= SUB_RSP_IMM8_LEN
-            && b0 == SUB_RSP_PREFIX_0
-            && b1 == SUB_RSP_IMM8_OP
-            && b2 == SUB_RSP_MODRM
+            && b0 == Option::Some(SUB_RSP_PREFIX_0)
+            && b1 == Option::Some(SUB_RSP_IMM8_OP)
+            && b2 == Option::Some(SUB_RSP_MODRM)
         {
-            if b3 >= SIGN_BIT_8 {
+            let Option::Some(imm) = b3 else {
+                break;
+            };
+            if imm >= SIGN_BIT_8 {
                 break;
             }
-            measured.sp_sub = sat32(measured.sp_sub, b3);
+            measured.sp_sub = sat32(measured.sp_sub, imm);
             i = i +% SUB_RSP_IMM8_LEN;
         } else if rest >= SUB_RSP_IMM32_LEN
-            && b0 == SUB_RSP_PREFIX_0
-            && b1 == SUB_RSP_IMM32_OP
-            && b2 == SUB_RSP_MODRM
+            && b0 == Option::Some(SUB_RSP_PREFIX_0)
+            && b1 == Option::Some(SUB_RSP_IMM32_OP)
+            && b2 == Option::Some(SUB_RSP_MODRM)
         {
-            let imm = b3
-                | (byte(in code, at, len, i +% 4) << 8)
-                | (byte(in code, at, len, i +% 5) << 16)
-                | (byte(in code, at, len, i +% 6) << 24);
+            let imm = word32(in code, at, len, i +% 3);
             if imm >= SIGN_BIT_32 {
                 break;
             }
             measured.sp_sub = sat32(measured.sp_sub, imm);
             i = i +% SUB_RSP_IMM32_LEN;
         } else {
-            let probe_len = probe_loop_len(in code, at, len, i);
-            if probe_len != NO_LEN {
+            if let Option::Some(probe_len) = probe_loop_len(in code, at, len, i) {
                 i = i +% probe_len;
                 continue;
             }
-            let store_len = clobber_store_len(in code, at, len, i);
-            if store_len == NO_LEN {
+            let Option::Some(store_len) = clobber_store_len(in code, at, len, i) else {
                 break;
-            }
+            };
             i = i +% store_len;
         }
     }
     measured
 }
 
-// The word at byte `i` (little endian).
+// Byte `i`, where the caller has checked that it is inside the code.
+fn byte_in(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
+    byte(in code, at, len, i).unwrap_or(0)
+}
+
+// The word at byte `i` (little endian), inside the code.
 fn word32(in code: Slice[u64], at: u64, len: u64, i: u64) -> u64 {
-    byte(in code, at, len, i)
-        | (byte(in code, at, len, i +% 1) << 8)
-        | (byte(in code, at, len, i +% 2) << 16)
-        | (byte(in code, at, len, i +% 3) << 24)
+    byte_in(in code, at, len, i)
+        | (byte_in(in code, at, len, i +% 1) << 8)
+        | (byte_in(in code, at, len, i +% 2) << 16)
+        | (byte_in(in code, at, len, i +% 3) << 24)
 }
 
 pub fn measure_aarch64(in code: Slice[u64], at: u64, len: u64) -> Measured {
@@ -575,16 +581,16 @@ fn decode_at(in code: Slice[u64], at: u64, len: u64, i: u64) -> RvInst {
     if (i +% RVC_LEN) > len {
         return rv_inst(RV_END, 0);
     }
-    let half = byte(in code, at, len, i)
-        | wrapping_shl_u64(byte(in code, at, len, i +% 1), RV_HALF_SHIFT);
+    let half = byte_in(in code, at, len, i)
+        | wrapping_shl_u64(byte_in(in code, at, len, i +% 1), RV_HALF_SHIFT);
     if (half & RV_QUADRANT_MASK) != RV_BASE_QUADRANT {
         return decode_rvc(half);
     }
     if (half & RV_LONG_MASK) == RV_LONG_MASK || (i +% RV32_LEN) > len {
         return rv_inst(RV_END, 0);
     }
-    let upper = wrapping_shl_u64(byte(in code, at, len, i +% 2), RV_WORD_SHIFT_2)
-        | wrapping_shl_u64(byte(in code, at, len, i +% 3), RV_WORD_SHIFT_3);
+    let upper = wrapping_shl_u64(byte_in(in code, at, len, i +% 2), RV_WORD_SHIFT_2)
+        | wrapping_shl_u64(byte_in(in code, at, len, i +% 3), RV_WORD_SHIFT_3);
     decode_rv32(half | upper)
 }
 

@@ -1,6 +1,5 @@
 // Parse the command line of `vesper shot`.
 use @vesper/shot-core::directives::theme_named;
-use @vesper/shot-core::text::NO_OFFSET;
 use @vesper/tool-kit::{Arguments, argument, argument_count, same};
 
 pub const HELP: Str = "Usage:\n  vesper shot <file> -o <out.svg|out.png> [--theme dusk|dawn] [--dpi 1-4]\n              [--title <text>] [--verify] [--embed-font]\n              [--store <dir> | --no-cache] [--json]\n\nRenders a code card. The file may start with an @shot(title = '..', theme = '..',\ndpi = N) directive and may carry Twoslash-style callouts: a `//  ^?` line under\na token shows its inferred type and mode or an unambiguous checker diagnostic,\nand `//^!` attaches a note. Both are read by the renderer from the text; they\nare not compiled.\n\n--verify checks and runs the example in the doctest sandbox first and refuses\nto render one that fails. Outputs are cached in the content-addressed store\n(default ~/.vesper/store) under BLAKE3(source partition, theme, config).\nCommand-line flags override the @shot directive.";
@@ -58,29 +57,29 @@ fn is(in a: Slice[u8], in text: Str) -> bool {
     same(in a, in text.as_bytes())
 }
 
-// What `str::parse::<u32>` reads, or `NO_OFFSET`.
-fn parse_u32(in text: Slice[u8]) -> u64 {
+// What `str::parse::<u32>` reads, if it reads anything.
+fn parse_u32(in text: Slice[u8]) -> Option[u64] {
     let n = text.len();
     let mut at: u64 = 0;
     if n > 0 && byte(in text, 0) == PLUS {
         at = 1;
     }
     if at >= n {
-        return NO_OFFSET;
+        return Option::None;
     }
     let mut value: u64 = 0;
     while at < n {
         let c = byte(in text, at);
         if c < DIGIT_ZERO || c > DIGIT_NINE {
-            return NO_OFFSET;
+            return Option::None;
         }
         value = (value *% DECIMAL_BASE) +% widen_u64(c -% DIGIT_ZERO);
         if value > U32_MAX {
-            return NO_OFFSET;
+            return Option::None;
         }
         at = at +% 1;
     }
-    value
+    Option::Some(value)
 }
 
 pub fn byte(in b: Slice[u8], at: u64) -> u8 {
@@ -126,23 +125,27 @@ pub fn parse_args(in argv: Arguments, inout args: Args, inout failure: ChunkSeq[
             }
             let value = argument(in argv, i);
             i = i +% 1;
-            let theme = theme_named(in value.as_slice());
-            if theme == NO_OFFSET {
-                failure.extend(in "unknown theme `".as_bytes());
-                failure.extend(in value.as_slice());
-                failure.extend(in "` (dusk or dawn)".as_bytes());
-                return false;
+            match theme_named(in value.as_slice()) {
+                Option::Some(theme) => {
+                    args.has_theme = true;
+                    args.theme = theme;
+                },
+                Option::None => {
+                    failure.extend(in "unknown theme `".as_bytes());
+                    failure.extend(in value.as_slice());
+                    failure.extend(in "` (dusk or dawn)".as_bytes());
+                    return false;
+                },
             }
-            args.has_theme = true;
-            args.theme = theme;
         } else if is(in text, in "--dpi") {
             if i >= count {
                 return requires(inout failure, in "--dpi");
             }
             let value = argument(in argv, i);
             i = i +% 1;
-            let dpi = parse_u32(in value.as_slice());
-            if dpi == NO_OFFSET || dpi < DPI_MIN || dpi > DPI_MAX {
+            // Text that is not a number reads as 0, which is out of range.
+            let dpi = parse_u32(in value.as_slice()).unwrap_or(0);
+            if dpi < DPI_MIN || dpi > DPI_MAX {
                 failure.extend(in "--dpi must be 1, 2, 3 or 4".as_bytes());
                 return false;
             }

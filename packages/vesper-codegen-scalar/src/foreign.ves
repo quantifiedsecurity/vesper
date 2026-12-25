@@ -166,6 +166,17 @@ const PARAM_USERDATA: u64 = 20;
 const PARAM_HANDLE_SECOND: u64 = 21;
 // The bytes of a two-word handle, a mapping's address and length.
 const PAIR_BYTES: u64 = 16;
+// `PARAM_ENV_FUNCTION` for a callback C keeps and calls once
+// (`BODY_PARAM_OWNED_ENV_FUNCTION`): the record must outlive the call.
+pub const PARAM_OWNED_ENV_FUNCTION: u64 = 22;
+// `PARAM_ENV_FUNCTION` for a callback C keeps until it frees the context
+// (`BODY_PARAM_KEPT_ENV_FUNCTION`).
+pub const PARAM_KEPT_ENV_FUNCTION: u64 = 23;
+// The function C calls to free that record (`BODY_PARAM_DESTROY`).
+const PARAM_DESTROY: u64 = 24;
+// Or-ed into the argument position of an `INST_FN_ARGS` entry whose record C
+// keeps, for `PARAM_OWNED_ENV_FUNCTION` and `PARAM_KEPT_ENV_FUNCTION`.
+const OWNED_ENV_ARGUMENT: u64 = 4611686018427387904;
 // A slice parameter's table words: flags, then the element kind.
 const SLICE_NULLABLE: u64 = 1;
 const SLICE_WRITES: u64 = 2;
@@ -381,15 +392,23 @@ impl Gen {
     // and of the code, then the refusal words of a call taking a C string
     // (`REFUSAL`) or `NO_REFUSAL`. False for a call the plan does not
     // cover.
-    // Whether argument `k` of a call of the foreign operation `callee` is a
-    // function C is given a context for.
-    fn body_context_function(in self, callee: u32, k: u64) -> bool {
-        match self.foreign.row(callee) {
-            Option::Some(row) =>
-                k < self.foreign.word(row, 1)
-                    && (self.foreign.word(row, add(2, k *% FORM_WORDS)) & PARAM_FORM_MASK)
-                        == PARAM_ENV_FUNCTION,
-            Option::None => false,
+    // The position that names argument `k` of a call of the foreign operation
+    // `callee` in `INST_FN_ARGS` when it is a function C is given a context
+    // for, or NONE64.
+    fn body_context_argument(in self, callee: u32, k: u64) -> u64 {
+        let Option::Some(row) = self.foreign.row(callee) else {
+            return NONE64;
+        };
+        if k >= self.foreign.word(row, 1) {
+            return NONE64;
+        }
+        let form = self.foreign.word(row, add(2, k *% FORM_WORDS)) & PARAM_FORM_MASK;
+        if form == PARAM_ENV_FUNCTION {
+            k
+        } else if form == PARAM_OWNED_ENV_FUNCTION || form == PARAM_KEPT_ENV_FUNCTION {
+            k | OWNED_ENV_ARGUMENT
+        } else {
+            NONE64
         }
     }
 
@@ -493,7 +512,12 @@ impl Gen {
                 }
                 extra.push(SOURCE_TEMP);
                 extra.push(0);
-            } else if form == PARAM_ENV_FUNCTION || form == PARAM_USERDATA {
+            } else if form == PARAM_ENV_FUNCTION
+                || form == PARAM_OWNED_ENV_FUNCTION
+                || form == PARAM_KEPT_ENV_FUNCTION
+                || form == PARAM_USERDATA
+                || form == PARAM_DESTROY
+            {
                 // The record stands for the function value while the call is
                 // emitted; the context's own value is not read.
                 if (pass != PASS_IN && pass != PASS_INOUT && pass != PASS_SINK)
@@ -793,14 +817,21 @@ impl Gen {
                     enum_at = inc(enum_at);
                 }
             }
-            if form == PARAM_ENV_FUNCTION {
+            if form == PARAM_ENV_FUNCTION
+                || form == PARAM_OWNED_ENV_FUNCTION
+                || form == PARAM_KEPT_ENV_FUNCTION
+            {
                 if enum_at >= enum_end {
                     return false;
                 }
                 extra.push(self.foreign.word(row, enum_at));
                 enum_at = inc(enum_at);
             }
-            if form == PARAM_FUNCTION || form == PARAM_ENV_FUNCTION {
+            if form == PARAM_FUNCTION
+                || form == PARAM_ENV_FUNCTION
+                || form == PARAM_OWNED_ENV_FUNCTION
+                || form == PARAM_KEPT_ENV_FUNCTION
+            {
                 // The callback's signature: its parameters' words, then
                 // whether it returns and the result's word.
                 if enum_at >= enum_end {

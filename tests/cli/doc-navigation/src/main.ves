@@ -1,5 +1,7 @@
 // Exceed the documentation link limit in an unsaved editor buffer and ask
 // for an ordinary lexical definition in the same version of the document.
+// The server says it cannot analyze the buffer, refuses the requests and
+// stays up.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, read_string, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -56,9 +58,7 @@ const CALL: u64 = 11;
 const SHUTDOWN: u64 = 9999;
 const REFUSAL: i64 = -32003;
 const PAIR: u64 = 2;
-// `vesper lsp` refuses this request (#9264). Once it answers, the check fails
-// and the refusal here is removed.
-const UNAVAILABLE: Str = "vesper: `vesper lsp` is not available yet: this request needs the Vesper session (#6625)\n";
+const UNANALYZED: Str = "analysis_unavailable";
 const ID: Str = "id";
 const RESULT: Str = "result";
 const ERROR: Str = "error";
@@ -142,8 +142,9 @@ fn location(in d: Doc, node: u64, in uri: Str) -> bool {
 fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
     let mut cursor = Cursor { pos: 0 };
     let mut initialized = false;
+    let mut warned = false;
     let mut refused = false;
-    let mut located = false;
+    let mut declined = false;
     let mut closed = false;
     while cursor.pos < data.len() {
         let Option::Some(frame) = read_frame(in data, inout cursor, default_limits()) else {
@@ -156,6 +157,11 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
         }
         let key = field(in d, at, in ID);
         if key == NONE {
+            let params = field(in d, at, in "params");
+            let status = field(in d, field(in d, params, in "vesper"), in "status");
+            if str_is(in d, status, in UNANALYZED.as_bytes()) {
+                warned = true;
+            }
             continue;
         }
         let id = u64_value(in d, key).unwrap_or(0);
@@ -174,9 +180,14 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             if !refused {
                 return false;
             }
-        } else if id == CALL && !located && error == NONE {
-            located = location(in d, result, in uri);
-            if !located {
+        } else if id == CALL && !declined {
+            // `vesper lsp` refuses the lexical definition (#9264). Once it
+            // answers, the check fails: require `location` here instead.
+            if location(in d, result, in uri) {
+                return false;
+            }
+            declined = i64_value(in d, field(in d, error, in "code")) == Option::Some(REFUSAL);
+            if !declined {
                 return false;
             }
         } else if id == SHUTDOWN
@@ -190,7 +201,7 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             return false;
         }
     }
-    initialized && refused && located && closed
+    initialized && warned && refused && declined && closed
 }
 
 fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
@@ -221,9 +232,6 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
         Result::Ok(v) => v,
         Result::Err(_) => return false,
     };
-    if sent && output.stderr_bytes.as_slice().eq(in UNAVAILABLE.as_bytes()) {
-        return read_string(in file.as_str()).as_str() == DISK;
-    }
     let normal = match output.completion {
         Completion::Exited(status) => status.exited && status.code == 0,
         _ => false,
@@ -238,10 +246,10 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
         return ok => ok,
         raise(_, _) => false,
     };
-    if valid {
-        write_stderr(in "the request is answered now: remove the expected refusal\n".as_bytes());
+    if !valid {
+        write_stderr(in output.stdout_bytes.as_slice());
     }
-    false
+    valid && read_string(in file.as_str()).as_str() == DISK
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {

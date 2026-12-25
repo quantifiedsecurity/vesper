@@ -1,8 +1,7 @@
 // A reader for the JSON the shipped compiler writes (`vesper tool-facts`):
 // values are found in place by skipping, so the order of an object's keys
 // does not matter. The compiler's own text is well formed; a malformed one
-// reads as "not found".
-pub const NOT_FOUND: u64 = 18446744073709551615;
+// reads as "not found" (`Option::None`).
 
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
@@ -74,16 +73,17 @@ pub fn skip_space(in b: Slice[u8], at: u64) -> u64 {
     }
 }
 
-// The position after the string that starts at `at`.
-fn skip_string(in b: Slice[u8], at: u64) -> u64 {
+// The position after the string that starts at `at`, or None when it does not
+// end.
+fn skip_string(in b: Slice[u8], at: u64) -> Option[u64] {
     let mut i = at +% 1;
     loop {
         if i >= b.len() {
-            return NOT_FOUND;
+            return Option::None;
         }
         let c = peek(in b, i);
         if c == QUOTE {
-            return i +% 1;
+            return Option::Some(i +% 1);
         }
         if c == BACKSLASH {
             i = i +% ESCAPE_PREFIX_BYTES;
@@ -93,8 +93,8 @@ fn skip_string(in b: Slice[u8], at: u64) -> u64 {
     }
 }
 
-// The position after the value that starts at `at`, or `NOT_FOUND`.
-pub fn skip_value(in b: Slice[u8], at: u64) -> u64 {
+// The position after the value that starts at `at`, or None.
+pub fn skip_value(in b: Slice[u8], at: u64) -> Option[u64] {
     let c = peek(in b, at);
     if c == QUOTE {
         return skip_string(in b, at);
@@ -104,14 +104,14 @@ pub fn skip_value(in b: Slice[u8], at: u64) -> u64 {
         let mut i = at;
         loop {
             if i >= b.len() {
-                return NOT_FOUND;
+                return Option::None;
             }
             let d = peek(in b, i);
             if d == QUOTE {
-                i = skip_string(in b, i);
-                if i == NOT_FOUND {
-                    return NOT_FOUND;
-                }
+                let Option::Some(after) = skip_string(in b, i) else {
+                    return Option::None;
+                };
+                i = after;
             } else {
                 if d == OPEN_BRACE || d == OPEN_BRACKET {
                     depth = depth +% 1;
@@ -120,7 +120,7 @@ pub fn skip_value(in b: Slice[u8], at: u64) -> u64 {
                 }
                 i = i +% 1;
                 if depth == 0 {
-                    return i;
+                    return Option::Some(i);
                 }
             }
         }
@@ -143,9 +143,9 @@ pub fn skip_value(in b: Slice[u8], at: u64) -> u64 {
         i = i +% 1;
     }
     if i == at {
-        return NOT_FOUND;
+        return Option::None;
     }
-    i
+    Option::Some(i)
 }
 
 // Whether the string at `at` spells `key` (no escapes in a key).
@@ -163,64 +163,60 @@ fn key_is(in b: Slice[u8], at: u64, in key: Str) -> bool {
 }
 
 // The start of the value of member `key` of the object that starts at
-// `object`, or `NOT_FOUND`.
-pub fn field(in b: Slice[u8], object: u64, in key: Str) -> u64 {
+// `object`, or None.
+pub fn field(in b: Slice[u8], object: u64, in key: Str) -> Option[u64] {
     if peek(in b, object) != OPEN_BRACE {
-        return NOT_FOUND;
+        return Option::None;
     }
     let mut i = skip_space(in b, object +% 1);
     loop {
         if peek(in b, i) != QUOTE {
-            return NOT_FOUND;
+            return Option::None;
         }
-        let after_key = skip_string(in b, i);
-        if after_key == NOT_FOUND {
-            return NOT_FOUND;
-        }
+        let Option::Some(after_key) = skip_string(in b, i) else {
+            return Option::None;
+        };
         let colon = skip_space(in b, after_key);
         if peek(in b, colon) != COLON {
-            return NOT_FOUND;
+            return Option::None;
         }
         let value = skip_space(in b, colon +% 1);
         if key_is(in b, i, in key) {
-            return value;
+            return Option::Some(value);
         }
-        let after = skip_value(in b, value);
-        if after == NOT_FOUND {
-            return NOT_FOUND;
-        }
+        let Option::Some(after) = skip_value(in b, value) else {
+            return Option::None;
+        };
         let comma = skip_space(in b, after);
         if peek(in b, comma) != COMMA {
-            return NOT_FOUND;
+            return Option::None;
         }
         i = skip_space(in b, comma +% 1);
     }
 }
 
-// The first element of the array at `array`, or `NOT_FOUND` for an empty
-// one.
-pub fn first(in b: Slice[u8], array: u64) -> u64 {
+// The first element of the array at `array`, or None for an empty one.
+pub fn first(in b: Slice[u8], array: u64) -> Option[u64] {
     if peek(in b, array) != OPEN_BRACKET {
-        return NOT_FOUND;
+        return Option::None;
     }
     let i = skip_space(in b, array +% 1);
     if peek(in b, i) == CLOSE_BRACKET {
-        return NOT_FOUND;
+        return Option::None;
     }
-    i
+    Option::Some(i)
 }
 
-// The element after the one at `element`, or `NOT_FOUND` at the end.
-pub fn next(in b: Slice[u8], element: u64) -> u64 {
-    let after = skip_value(in b, element);
-    if after == NOT_FOUND {
-        return NOT_FOUND;
-    }
+// The element after the one at `element`, or None at the end.
+pub fn next(in b: Slice[u8], element: u64) -> Option[u64] {
+    let Option::Some(after) = skip_value(in b, element) else {
+        return Option::None;
+    };
     let comma = skip_space(in b, after);
     if peek(in b, comma) != COMMA {
-        return NOT_FOUND;
+        return Option::None;
     }
-    skip_space(in b, comma +% 1)
+    Option::Some(skip_space(in b, comma +% 1))
 }
 
 pub fn is_null(in b: Slice[u8], at: u64) -> bool {
@@ -235,8 +231,8 @@ pub fn is_string(in b: Slice[u8], at: u64) -> bool {
     peek(in b, at) == QUOTE
 }
 
-// The unsigned number at `at`, or `NOT_FOUND`.
-pub fn number(in b: Slice[u8], at: u64) -> u64 {
+// The unsigned number at `at`, or None.
+pub fn number(in b: Slice[u8], at: u64) -> Option[u64] {
     let mut n: u64 = 0;
     let mut i = at;
     loop {
@@ -248,9 +244,9 @@ pub fn number(in b: Slice[u8], at: u64) -> u64 {
         i = i +% 1;
     }
     if i == at {
-        return NOT_FOUND;
+        return Option::None;
     }
-    n
+    Option::Some(n)
 }
 
 fn hex_value(c: u8) -> u64 {

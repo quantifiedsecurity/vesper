@@ -42,6 +42,7 @@ use @vesper/check-data::util::{
     stage2_heap_swap,
     u32_at,
     u64_at,
+    u8_at,
     w,
 };
 use @vesper/check-data::world::{Adt, Known, Variant, World, set_by_symbol, world_new};
@@ -816,6 +817,15 @@ pub copy struct CallTarget {
     callee: u32,
 }
 
+// A nested function (a closure, a handled block or a handler clause), the
+// function it is written in and, for a handled block, the effect its `handle`
+// covers (NONE32 for the others).
+pub copy struct LexLink {
+    base: u32,
+    parent: u32,
+    handled: u32,
+}
+
 pub struct Plan {
     slots: SlotSources,
     insts: ChunkSeq[Inst],
@@ -837,6 +847,7 @@ pub struct Plan {
     slot_effects: ChunkSeq[u32],
     // the handlers' and clauses' side words (types, names, keys)
     handler_words: ChunkSeq[u32],
+    lex_links: ChunkSeq[LexLink],
 }
 
 fn abort_calls_are_planned(in ir: Ir, instance: Inst) -> bool {
@@ -1269,6 +1280,13 @@ fn formal_row_keys(inout ctx: Cx, in slots: SlotSources, inout keys: ChunkSeq[u3
     }
 }
 
+const EFFECT_KEY_PREFIX: Str = "$effect:";
+// `[`, which opens the type arguments of an effect instance's key.
+const KEY_ARGS_OPEN: u8 = 91;
+// The nested functions reserved for before planning scratch is rewound.
+const LEX_LINKS_RESERVED: u64 = 16384;
+const LEX_LINKS_REWOUND: u64 = 16000;
+
 const TERMINAL_EFFECT: Str = "Ffi$StdTerminal";
 const PROGRESS_EFFECT: Str = "Ffi$CodegenProgress";
 const RUN_HOST_EFFECT: Str = "Ffi$RunHost";
@@ -1687,6 +1705,7 @@ pub fn empty_plan() -> Plan {
         clauses: ChunkSeq::new[HClause](),
         slot_effects: ChunkSeq::new[u32](),
         handler_words: ChunkSeq::new[u32](),
+        lex_links: ChunkSeq::new[LexLink](),
     }
 }
 
@@ -1707,6 +1726,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     let mut p_handlers = ChunkSeq::new[Handler]();
     let mut p_clauses = ChunkSeq::new[HClause]();
     let mut p_hw = ChunkSeq::new[u32]();
+    let mut p_links = ChunkSeq::new[LexLink]();
     capabilities(inout ctx, inout p_host, entry);
     let slots = slot_sources(in ctx);
     formal_row_keys(inout ctx, in slots, inout p_keys);
@@ -1800,6 +1820,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         p_handlers.reserve(2048);
         p_clauses.reserve(4096);
         p_hw.reserve(8192);
+        p_links.reserve(LEX_LINKS_RESERVED);
         queue.reserve(262144);
         qkeys.reserve(131072);
         qvals.reserve(131072);
@@ -1973,6 +1994,10 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                         qlabels.push(u32_at(in qlabels, add(queued.l0, k)));
                     }
                     let scratch_at_queue = stage2_heap_swap(perm);
+                    link_nested(
+                        inout p_links,
+                        LexLink { base: fact.fn_, parent: queued.base, handled: NONE32 },
+                    );
                     queue.push(Queued {
                         key,
                         base: fact.fn_,
@@ -2059,6 +2084,12 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                         if part == 0 && handler_row.identity != NONE32 {
                             qlabels.push(handler_row.identity);
                         }
+                        let handled = if part == 0 {
+                            handler_row.effect_name
+                        } else {
+                            NONE32
+                        };
+                        link_nested(inout p_links, LexLink { base, parent: queued.base, handled });
                         queue.push(Queued {
                             key,
                             base,
@@ -2122,6 +2153,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 && p_handlers.len() <= 2000
                 && p_clauses.len() <= 4000
                 && p_hw.len() <= 8000
+                && p_links.len() <= LEX_LINKS_REWOUND
                 && queue.len() <= 260000
                 && qkeys.len() <= 130000
                 && qvals.len() <= 130000
@@ -2189,6 +2221,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         clauses: p_clauses,
         slot_effects,
         handler_words: p_hw,
+        lex_links: p_links,
     }
 }
 
@@ -2342,6 +2375,18 @@ fn handler0() -> Handler {
 }
 
 impl Plan {
+    // Where the nested function `base` is written, if it is nested.
+    pub fn lex_link(in self, base: u32) -> Option[LexLink] {
+        for i in 0..self.lex_links.len() {
+            if let Option::Some(link) = self.lex_links.try_get(i) {
+                if link.base == base {
+                    return Option::Some(link);
+                }
+            }
+        }
+        Option::None
+    }
+
     pub fn handler(in self, i: u64) -> Handler {
         match self.handlers.try_get(i) {
             Option::Some(h) => h,
@@ -2450,9 +2495,9 @@ pub fn instance_key(inout ctx: Cx, name: u32, in args: ChunkSeq[u32]) -> u32 {
         }
     }
     let mut text = ChunkSeq::new[u8]();
-    append_ascii(inout text, "$effect:");
+    append_ascii(inout text, EFFECT_KEY_PREFIX);
     ctx.write_name(name, inout text);
-    text.push(91);
+    text.push(KEY_ARGS_OPEN);
     for i in 0..args.len() {
         if i > 0 {
             text.push(44);
@@ -2465,13 +2510,65 @@ pub fn instance_key(inout ctx: Cx, name: u32, in args: ChunkSeq[u32]) -> u32 {
     ctx.intern(in text)
 }
 
+// Records a nested function's lexical parent once: every instance of the
+// parent writes the same one.
+fn link_nested(inout links: ChunkSeq[LexLink], link: LexLink) {
+    for i in 0..links.len() {
+        if let Option::Some(seen) = links.try_get(i) {
+            if seen.base == link.base {
+                return;
+            }
+        }
+    }
+    links.push(link);
+}
+
+// Whether `key` is the evidence key of an effect, not of a label.
+pub fn is_effect_key(in names: Names, key: u32) -> bool {
+    let prefix = EFFECT_KEY_PREFIX.as_bytes();
+    let start = names.start(key);
+    if names.end(key) -% start < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        match prefix.try_get(i) {
+            Option::Some(byte) => {
+                if u8_at(in names.text, add(start, i)) != byte {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+// Whether `key` is `$effect:E` or `$effect:E[..]` for the effect `E`.
+pub fn is_key_of(in names: Names, key: u32, effect: u32) -> bool {
+    if !is_effect_key(in names, key) {
+        return false;
+    }
+    let at = add(names.start(key), EFFECT_KEY_PREFIX.as_bytes().len());
+    let from = names.start(effect);
+    let length = names.end(effect) -% from;
+    if names.end(key) -% at < length {
+        return false;
+    }
+    for i in 0..length {
+        if u8_at(in names.text, add(at, i)) != u8_at(in names.text, add(from, i)) {
+            return false;
+        }
+    }
+    names.end(key) -% at == length || u8_at(in names.text, add(at, length)) == KEY_ARGS_OPEN
+}
+
 // `$effect:E` or `$label:l`.
 pub fn prefixed_key(inout ctx: Cx, label: bool, name: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     if label {
         append_ascii(inout text, "$label:");
     } else {
-        append_ascii(inout text, "$effect:");
+        append_ascii(inout text, EFFECT_KEY_PREFIX);
     }
     ctx.write_name(name, inout text);
     ctx.intern(in text)

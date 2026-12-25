@@ -3,8 +3,22 @@
 // relative path that outlives a change of working directory.
 use @vesper/loom-tuf::{Store, store_close, store_commit, store_create, store_load, store_open};
 use @vesper-std/fs::sys::os_list;
+use @vesper/ffi::c_str;
 use self::check::{Report, check, check_text};
 use self::files::{bytes_of, make_dir, path_of, remove_tree, scratch, write_file};
+use self::sys::host::{
+    Limit,
+    RLIMIT_FSIZE,
+    SIGXFSZ,
+    SIG_IGN,
+    chdir,
+    exit_now,
+    fork,
+    getrlimit,
+    setrlimit,
+    signal,
+    waitpid,
+};
 
 // Scratch directory number of this suite, apart from the replayed cases'.
 const SCRATCH_NUMBER: u64 = 900000;
@@ -211,13 +225,13 @@ fn write_failure_tests(inout report: Report, in root: Slice[u8])
     eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
     let directory = path_of(in root, in "poison");
     check(inout report, committed(in directory.as_slice()), in "poison store committed");
-    let _ = HostTest::signal(HostTest::SIGXFSZ, HostTest::SIG_IGN);
+    let _ = signal(SIGXFSZ, SIG_IGN);
     // Only the soft limit moves. Raising the hard limit needs privilege, and
     // the value that means "no limit" differs between systems.
     let mut before = Limit { current: 0, maximum: 0 };
-    let (read, _) = HostTest::getrlimit(HostTest::RLIMIT_FSIZE, inout before);
+    let read = getrlimit(RLIMIT_FSIZE, inout before);
     let low = Limit { current: WRITE_LIMIT, maximum: before.maximum };
-    let (lowered, _) = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in low);
+    let lowered = setrlimit(RLIMIT_FSIZE, in low);
     match opened(in directory.as_slice()) {
         Option::Some(store) => {
             let mut held = store;
@@ -228,7 +242,7 @@ fn write_failure_tests(inout report: Report, in root: Slice[u8])
             };
             let again = commit_message(inout held, in wire.as_slice(), CHECKPOINT_LIMIT);
             store_close(inout held);
-            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in before);
+            let _ = setrlimit(RLIMIT_FSIZE, in before);
             check(inout report, failed, in "a failed write is an error");
             check_text(
                 inout report,
@@ -238,7 +252,7 @@ fn write_failure_tests(inout report: Report, in root: Slice[u8])
             );
         },
         Option::None => {
-            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in before);
+            let _ = setrlimit(RLIMIT_FSIZE, in before);
             check(inout report, false, in "poison store opened");
         },
     }
@@ -257,27 +271,38 @@ fn exit_tests(inout report: Report, in root: Slice[u8])
     eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
     let directory = path_of(in root, in "exit");
     check(inout report, committed(in directory.as_slice()), in "exit store committed");
-    let (pid, forked_errno) = HostTest::fork();
+    let pid = fork();
     if pid == 0 {
         let status = if can_open(in directory.as_slice()) {
             CHILD_EXIT
         } else {
             CHILD_FAILED
         };
-        HostTest::_exit(status);
+        exit_now(status);
     }
     check(inout report, pid > 0, in "forked");
     let mut status: i32 = -1;
-    let _ = HostTest::waitpid(pid, inout status, WAIT_ANY);
+    let _ = waitpid(pid, inout status, WAIT_ANY);
     check(inout report, (status >> STATUS_SHIFT) == CHILD_EXIT, in "the child opened the store");
     let after = open_message(in directory.as_slice());
     check_text(inout report, in "open after the holder exited", in after.as_slice(), in "<opened>");
 }
 
+// Make `directory` the working directory; a relative path that follows
+// shows whether it did.
+fn enter(in directory: Slice[u8]) eff [Ffi[HostTest]] {
+    match c_str(in directory) {
+        Option::Some(path) => {
+            let _ = chdir(in path);
+        },
+        Option::None => {},
+    }
+}
+
 // A relative store path stays bound to the locked directory.
 fn relative_tests(inout report: Report, in root: Slice[u8])
     eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
-    let _ = HostTest::chdir(in root);
+    enter(in root);
     let relative = bytes_of(in "rel");
     let created = store_create(in relative.as_slice());
     let mut store = match created {
@@ -288,7 +313,7 @@ fn relative_tests(inout report: Report, in root: Slice[u8])
         },
     };
     let elsewhere = bytes_of(in "/");
-    let _ = HostTest::chdir(in elsewhere.as_slice());
+    enter(in elsewhere.as_slice());
     let wire = wire_of(WRITE_LIMIT);
     let ok = match store_commit(inout store, in wire.as_slice(), CHECKPOINT_LIMIT) {
         Result::Ok(_) => true,

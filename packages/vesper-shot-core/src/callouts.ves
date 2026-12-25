@@ -3,10 +3,9 @@ use self::directives::{CALLOUT_QUERY, ShotDocument};
 use @vesper/chroma-kit::model::{CLASS_WHITESPACE, Highlight};
 use @vesper/highlight::verify_lossless_spans;
 use self::limits::LIMIT_CALLOUT_TEXT;
-use self::text::{NO_OFFSET, byte_at, count_chars, trim_start};
+use self::text::{byte_at, count_chars, trim_start};
 
 // A pin's token class when its callout has no caret.
-pub const NO_CLASS: u64 = 18446744073709551615;
 // Ceiling on a resolved `//^?` text (the checker's printed type and mode).
 const MAX_RESOLVED_CHARS: u64 = 640;
 const LINE_FEED: u8 = 10;
@@ -96,7 +95,7 @@ pub struct Pins {
     pub anchor_ends: ChunkSeq[u64],
     pub queries: ChunkSeq[bool],
     pub below: ChunkSeq[bool],
-    pub classes: ChunkSeq[u64],
+    pub classes: ChunkSeq[Option[u64]],
     pub text_at: ChunkSeq[u64],
     pub text_end: ChunkSeq[u64],
     pub text: ChunkSeq[u8],
@@ -109,10 +108,18 @@ pub fn pins_empty() -> Pins {
         anchor_ends: ChunkSeq::new[u64](),
         queries: ChunkSeq::new[bool](),
         below: ChunkSeq::new[bool](),
-        classes: ChunkSeq::new[u64](),
+        classes: ChunkSeq::new[Option[u64]](),
         text_at: ChunkSeq::new[u64](),
         text_end: ChunkSeq::new[u64](),
         text: ChunkSeq::new[u8](),
+    }
+}
+
+// The optional value at `i`, `None` past the end.
+pub fn option_at(in s: ChunkSeq[Option[u64]], i: u64) -> Option[u64] {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => Option::None,
     }
 }
 
@@ -161,7 +168,7 @@ fn pin_add(
     end: u64,
     query: bool,
     below: bool,
-    class: u64,
+    class: Option[u64],
     in text: Slice[u8],
 ) {
     pins.lines.push(line);
@@ -241,31 +248,34 @@ pub fn resolve_callouts(
         } else {
             display.len()
         };
-        let column = at_u64(in doc.callout_columns, c);
+        let column = option_at(in doc.callout_columns, c);
         let mut anchor_start = line_end;
         let mut anchor_end = line_end;
-        let mut class: u64 = NO_CLASS;
-        if column != NO_OFFSET {
-            let at = line_start +% column;
-            let si = span_index(in spans, at);
-            let sp_class = at_u64(in spans.classes, si);
-            if sp_class == CLASS_WHITESPACE {
-                error.extend(in "callout at line ".as_bytes());
-                decimal(inout error, source_line);
-                error.extend(in ": caret points at whitespace".as_bytes());
-                return false;
-            }
-            anchor_start = at_u64(in spans.starts, si);
-            if line_start > anchor_start {
-                anchor_start = line_start;
-            }
-            anchor_end = at_u64(in spans.ends, si);
-            if line_end < anchor_end {
-                anchor_end = line_end;
-            }
-            class = sp_class;
+        let mut class: Option[u64] = Option::None;
+        match column {
+            Option::Some(offset) => {
+                let at = line_start +% offset;
+                let si = span_index(in spans, at);
+                let sp_class = at_u64(in spans.classes, si);
+                if sp_class == CLASS_WHITESPACE {
+                    error.extend(in "callout at line ".as_bytes());
+                    decimal(inout error, source_line);
+                    error.extend(in ": caret points at whitespace".as_bytes());
+                    return false;
+                }
+                anchor_start = at_u64(in spans.starts, si);
+                if line_start > anchor_start {
+                    anchor_start = line_start;
+                }
+                anchor_end = at_u64(in spans.ends, si);
+                if line_end < anchor_end {
+                    anchor_end = line_end;
+                }
+                class = Option::Some(sp_class);
+            },
+            Option::None => {},
         }
-        let below = column != NO_OFFSET;
+        let below = column.is_some();
         if at_u64(in doc.callout_kinds, c) == CALLOUT_QUERY {
             let mut has = false;
             let mut from: u64 = 0;

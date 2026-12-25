@@ -419,8 +419,8 @@ fn matches(value: f32, kernel: Kernel, in dense: Slice[f32], in x: Slice[f32], r
     to_bits_f32(value) == to_bits_f32(dot(kernel, in dense[r * cols..(r + 1) * cols], in x))
 }
 
-// Every FP32 product of `m`, whose values are `dense`, over `BATCH` vectors.
-fn fp32_products(
+// Every product of `m`, whose values are `dense`, over `BATCH` vectors.
+fn all_products(
     in m: Matrix,
     in file: Slice[u8],
     in dense: Slice[f32],
@@ -500,8 +500,8 @@ fn fp32_shapes() -> u64
             let x = xs.as_slice();
             failed = failed
                 + check(
-                    fp32_products(in owned, in none.as_slice(), in d, in x, Kernel::ScalarKernel)
-                        && fp32_products(
+                    all_products(in owned, in none.as_slice(), in d, in x, Kernel::ScalarKernel)
+                        && all_products(
                             in owned,
                             in none.as_slice(),
                             in d,
@@ -511,8 +511,8 @@ fn fp32_shapes() -> u64
                     "matrix: FP32 shapes",
                 )
                 + check(
-                    fp32_products(in mapped, in file.as_slice(), in d, in x, Kernel::ScalarKernel)
-                        && fp32_products(
+                    all_products(in mapped, in file.as_slice(), in d, in x, Kernel::ScalarKernel)
+                        && all_products(
                             in mapped,
                             in file.as_slice(),
                             in d,
@@ -521,6 +521,74 @@ fn fp32_shapes() -> u64
                         ),
                     "matrix: mapped FP32 shapes",
                 );
+        }
+    }
+    failed
+}
+
+// Every other format is decoded and summed several rows at a time. Row counts on
+// both sides of those groups, and rows of one chunk, of whole chunks and of
+// whole chunks and a part, give the bits of `dot` over the decoded row.
+const DECODED_FORMATS_END: u64 = 9;
+const DECODED_ROWS: u64 = 3;
+const DECODED_COLS: u64 = 2;
+
+fn decoded_rows(index: u64) -> u64 {
+    if index == 0 {
+        return 3;
+    }
+    if index == 1 {
+        return 4;
+    }
+    11
+}
+
+// Row lengths of whole blocks: Q4_K blocks hold 256 elements, the other block
+// formats 32, and the element formats one.
+fn decoded_cols(format: u64, index: u64) -> u64 {
+    if format == 5 {
+        return if index == 0 { 256 } else { 512 };
+    }
+    if format == 3 || format == 4 || format == 6 {
+        return if index == 0 { 32 } else { 544 };
+    }
+    if index == 0 { 7 } else { 515 }
+}
+
+fn decoded_shapes() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut rng = Rng { state: 31 };
+    let none = ChunkSeq::new[u8]();
+    for format in 1..DECODED_FORMATS_END {
+        for i in u64_zero()..DECODED_ROWS {
+            for j in u64_zero()..DECODED_COLS {
+                let rows = decoded_rows(i);
+                let cols = decoded_cols(format, j);
+                let data = rng.vector(rows * cols, 1.0);
+                let xs = rng.vector(BATCH * cols, 2.0);
+                let plain = matrix_f32(rows, cols, in data.as_slice());
+                let m = plain.quantize(in none.as_slice(), format_of(format));
+                let dense = m.to_f32(in none.as_slice());
+                for scalar in 0..2 {
+                    let kernel = if scalar == 0 {
+                        Kernel::ScalarKernel
+                    } else {
+                        Kernel::LaneKernel
+                    };
+                    failed = failed
+                        + check(
+                            all_products(
+                                in m,
+                                in none.as_slice(),
+                                in dense.as_slice(),
+                                in xs.as_slice(),
+                                kernel,
+                            ),
+                            "decoded rows",
+                        );
+                }
+            }
         }
     }
     failed
@@ -783,6 +851,7 @@ fn run_kernels(in text: Slice[u8]) -> u64
     }
     failed = failed + formats(in text, inout at);
     failed = failed + fp32_shapes();
+    failed = failed + decoded_shapes();
     failed = failed + attention(in text, inout at);
     failed
 }

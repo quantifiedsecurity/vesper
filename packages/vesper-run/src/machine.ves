@@ -431,6 +431,11 @@ pub copy struct Fi {
     pending_next: u64,
     // The effects row type (`Row`), or 0 when it has none.
     effects: u32,
+    // For a closure body, handled block or handler clause: the function it
+    // is written in (+ 1, or 0), and for a handled block the effect its
+    // `handle` covers (+ 1, or 0).
+    lex_parent: u64,
+    lex_handled: u64,
 }
 
 pub copy struct Pm {
@@ -466,6 +471,8 @@ pub copy struct Ev {
 }
 
 const EV_ALL_KEYS: u32 = 4294967295;
+// The `effect` of an entry that answers to its `label_alias` only.
+const EV_LABEL_ONLY: u32 = 4294967294;
 
 // The `site` of an evidence entry for a label a program writes: it names no
 // handler yet, and each call of the value binds the one with `label_alias`.
@@ -1337,7 +1344,17 @@ fn clause_end(in machine: M, at: u64) -> u64 {
 
 // `scan` of handle site `at`: its bodies are reached, or the machine
 // declines what it does not run yet.
-fn scan_handle(inout machine: M, at: u64, inout work: u64) {
+// Records where the nested function `child` is written.
+fn link_nested(inout machine.{fns}: M, child: u64, parent: u64, handled: u64) {
+    if let Option::Some(found) = machine.fns.try_get(child) {
+        let mut updated = found;
+        updated.lex_parent = inc(parent);
+        updated.lex_handled = handled;
+        let ok = machine.fns.try_set(child, updated);
+    }
+}
+
+fn scan_handle(inout machine: M, at: u64, owner: u64, inout work: u64) {
     if (site_word(in machine, add(at, HS_FLAGS)) & FLAG_INIT_COERCE) != 0 {
         decline(inout machine, "a typed state initializer", NONE32);
         return;
@@ -1353,6 +1370,8 @@ fn scan_handle(inout machine: M, at: u64, inout work: u64) {
         decline(inout machine, "a handler clause pattern", NONE32);
         return;
     }
+    link_nested(inout machine, body, owner, inc(site_word(in machine, add(at, HS_EFFECT))));
+    link_nested(inout machine, ret, owner, 0);
     reach(inout machine, body, inout work);
     reach(inout machine, ret, inout work);
     let mut clause_at = add(tail, HT_OPS);
@@ -1362,6 +1381,7 @@ fn scan_handle(inout machine: M, at: u64, inout work: u64) {
             decline(inout machine, "a handler body run as an expression", NONE32);
             return;
         }
+        link_nested(inout machine, clause, owner, 0);
         reach(inout machine, clause, inout work);
         // The last pattern binds the continuation.
         let pat_count = site_word(in machine, add(clause_at, CL_PAT_COUNT));
@@ -3131,6 +3151,8 @@ pub fn load(
             reached: false,
             pending_next: NONE64,
             effects: result_effects,
+            lex_parent: 0,
+            lex_handled: 0,
         });
         if w(fn_row.name) >= machine.fn_of.len() {
             machine.fn_of.resize(inc(w(fn_row.name)), 0);
@@ -3534,6 +3556,7 @@ pub fn scan(inout machine: M) {
                     if body == NONE64 {
                         decline(inout machine, "a closure in ", fn_info.name);
                     } else {
+                        link_nested(inout machine, body, func_index, 0);
                         reach(inout machine, body, inout work);
                     }
                 } else if op == Op::Handle {
@@ -3541,7 +3564,7 @@ pub fn scan(inout machine: M) {
                     if handle_site == NONE64 {
                         decline(inout machine, "a handler in ", fn_info.name);
                     } else {
-                        scan_handle(inout machine, handle_site, inout work);
+                        scan_handle(inout machine, handle_site, func_index, inout work);
                     }
                 } else if op == Op::Seq {
                     let label = machine.program.pool_row(machine.program.op(operand_at)).label;
@@ -5523,6 +5546,8 @@ pub fn func(in machine: M, func_index: u64) -> Fi {
             reached: false,
             pending_next: NONE64,
             effects: 0,
+            lex_parent: 0,
+            lex_handled: 0,
         },
     }
 }
@@ -8558,6 +8583,77 @@ fn push_evidence(inout machine: M) {
     }
 }
 
+// Whether effect `effect` is in the lexical scope of function `func_index`:
+// its own row, or a row or `handle` around the place it is written. A row
+// variable holds capabilities it doesn't name, and `Alloc` is ambient.
+fn in_lexical_scope(in machine: M, func_index: u64, effect: u32) -> bool {
+    if effect == machine.ctx.names.lookup(in "Alloc".as_bytes()) {
+        return true;
+    }
+    let mut at = func_index;
+    loop {
+        let info = func(in machine, at);
+        if info.effects != 0 {
+            let node = machine.ctx.types.node(info.effects);
+            if node.kind == TyKind::Row {
+                let row = machine.ctx.types.row(node.r2);
+                if row.tail != 0 {
+                    return true;
+                }
+                for i in 0..w(row.n) {
+                    if machine.ctx.types.effect_at(add(w(row.a), i)).name == effect {
+                        return true;
+                    }
+                }
+            }
+        }
+        if info.lex_handled == inc(w(effect)) {
+            return true;
+        }
+        if info.lex_parent == 0 {
+            return false;
+        }
+        at = info.lex_parent -% 1;
+    }
+}
+
+// Whether a value written or passed on by the current activation holds the
+// handlers of `effect`.
+fn held_here(in machine: M, effect: u32) -> bool {
+    machine.frame.kind != FR_IR || in_lexical_scope(in machine, machine.frame.func_index, effect)
+}
+
+// `push_evidence`, less the handlers that are only on the call stack: a
+// function value takes those from its call. A labelled one keeps its label.
+fn push_scoped_evidence(inout machine: M) {
+    let start = machine.evs.len();
+    push_evidence(inout machine);
+    let mut kept = start;
+    for j in start..machine.evs.len() {
+        let mut ev = ev_at(in machine, j);
+        let effect = if ev.effect == EV_ALL_KEYS {
+            n32(site_word(in machine, add(ev.site, HS_EFFECT)))
+        } else {
+            ev.effect
+        };
+        if ev.site != EV_AT_CALL && !held_here(in machine, effect) {
+            let label = if ev.effect == EV_ALL_KEYS {
+                site_word(in machine, add(ev.site, HS_LABEL))
+            } else {
+                ev.label_alias
+            };
+            if label == 0 {
+                continue;
+            }
+            ev.effect = EV_LABEL_ONLY;
+            ev.label_alias = label;
+        }
+        let ok = machine.evs.try_set(kept, ev);
+        kept = inc(kept);
+    }
+    machine.evs.truncate(kept);
+}
+
 // Copies entries `evs[start..start + count]` to the end of `evs`.
 fn copy_evidence(inout machine: M, start: u64, count: u64) {
     for j in start..add(start, count) {
@@ -8651,7 +8747,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
             if key != NONE32 {
                 found = find_static(inout machine, key);
             }
-        } else if ambient {
+        } else if ambient && held_here(in machine, effect_node.name) {
             found = find_handler(inout machine, 0, effect_node.name);
         }
         if found != NONE64 {
@@ -8666,7 +8762,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
         }
     }
     if ambient && row.tail != 0 {
-        push_evidence(inout machine);
+        push_scoped_evidence(inout machine);
     }
 }
 
@@ -9017,11 +9113,11 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
             }
         }
     }
-    // The evidence it was made under (`$effect:` keys of its environment),
+    // The evidence in its lexical scope (`$effect:` keys of its environment),
     // after the handler each `$cap` instance of its type names.
     let ev_start = machine.evs.len();
     push_bound(inout machine, inst.ty, false);
-    push_evidence(inout machine);
+    push_scoped_evidence(inout machine);
     let id = machine.closures.len();
     machine.closures.push(Cl {
         site: at,

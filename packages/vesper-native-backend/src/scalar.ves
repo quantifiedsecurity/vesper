@@ -2522,6 +2522,57 @@ fn callee_save_end(start: u64, gp_bytes: u64, xmm_bytes: u64) -> u64 {
     }
 }
 
+// A frame offset for a value that lives from `from` to `end`: the first slot
+// whose last value dies before `from`, or a new one. None when a new slot
+// would take the frame past `limit`.
+fn spill_slot(
+    inout spill_ends: ChunkSeq[u64],
+    from: u64,
+    end: u64,
+    spill_base: u64,
+    slot_bytes: u64,
+    limit: u64,
+) -> Option[u32] {
+    let mut slot = spill_ends.len();
+    for candidate in 0..spill_ends.len() {
+        if spill_ends.try_get(candidate).unwrap_or(NEVER_READ) < from {
+            slot = candidate;
+            break;
+        }
+    }
+    let offset = spill_base +% (slot *% slot_bytes);
+    if slot == spill_ends.len() {
+        if aligned_frame_size(offset +% slot_bytes) > limit {
+            return Option::None;
+        }
+        spill_ends.push(end);
+    } else {
+        let _ = spill_ends.try_set(slot, end);
+    }
+    Option::Some(wrapping_u32(offset))
+}
+
+// The register among `held` whose value is read last, when that is after
+// `end`; UNASSIGNED when no value there outlives it. `holders` gives the value
+// last put in each register.
+fn latest_read_register(in reads: Slice[u64], in holders: Slice[u64], held: u32, end: u64) -> u8 {
+    let mut latest = end;
+    let mut found = UNASSIGNED;
+    for code in 0..holders.len() {
+        let reg = wrapping_u8(code);
+        let holder = holders.try_get(code).unwrap_or(NO_VALUE);
+        if (held & register_bit(reg)) == 0 || holder == NO_VALUE {
+            continue;
+        }
+        let last = last_read(in reads, holder);
+        if last > latest {
+            latest = last;
+            found = reg;
+        }
+    }
+    found
+}
+
 // Scan in instruction order. Expire a register at its last use. If the
 // register-only pass fills up, retry with three reload registers reserved
 // and let spilled values with disjoint lifetimes share stack slots.
@@ -2609,6 +2660,10 @@ fn allocate(
         SPILL_SLOT_BYTES
     };
     spill_ends.clear();
+    // The value last put in each register, for the values that may move to a
+    // spill slot after their definition.
+    let mut holders = ChunkSeq::new[u64]();
+    holders.resize(register_codes, NO_VALUE);
     let mut saved_masks = ChunkSeq::new[u32]();
     let mut save_slots: u64 = 0;
     let mut has_calls = false;
@@ -2775,6 +2830,42 @@ fn allocate(
         } else {
             register
         };
+        // With every XMM register taken, the value read last is the one to
+        // spill: a short-lived result then stays out of memory.
+        let register = if register == UNASSIGNED
+            && spills
+            && !windows_abi
+            && floating
+            && result_live
+            && !has_no_result(record.op)
+            && !call
+            && !fixed
+            && !atomic
+        {
+            let victim = latest_read_register(
+                in reads.as_slice(),
+                in holders.as_slice(),
+                survivors & ~reserved,
+                end,
+            );
+            if victim != UNASSIGNED {
+                let holder = holders.try_get(widen_u64(victim)).unwrap_or(NO_VALUE);
+                let Option::Some(offset) = spill_slot(
+                    inout spill_ends,
+                    holder,
+                    last_read(in reads.as_slice(), holder),
+                    spill_base,
+                    slot_bytes,
+                    frame.limit,
+                ) else {
+                    return Option::None;
+                };
+                let _ = locations.try_set(holder, Location::Spill(offset));
+            }
+            victim
+        } else {
+            register
+        };
         used = survivors;
         let location = if has_no_result(record.op) || ((call || fixed || atomic) && !result_live) {
             Location::NoHome
@@ -2782,6 +2873,12 @@ fn allocate(
             let bit = register_bit(register);
             if result_live {
                 used = used | bit;
+                // A float argument's register is fixed by the convention.
+                let movable = floating && record.op != FLOAT_ARGUMENT;
+                let _ = holders.try_set(
+                    widen_u64(register),
+                    if movable { value } else { NO_VALUE },
+                );
             }
             // Retained loads can write a nonvolatile register even if their result is dead.
             callee_save_mask = callee_save_mask | (callee_saved & bit);
@@ -2798,23 +2895,17 @@ fn allocate(
                 }
             )
         } else {
-            let mut slot = spill_ends.len();
-            for candidate in 0..spill_ends.len() {
-                if spill_ends.try_get(candidate).unwrap_or(NEVER_READ) < value {
-                    slot = candidate;
-                    break;
-                }
-            }
-            let offset = spill_base +% (slot *% slot_bytes);
-            if slot == spill_ends.len() {
-                if aligned_frame_size(offset +% slot_bytes) > frame.limit {
-                    return Option::None;
-                }
-                spill_ends.push(end);
-            } else {
-                let _ = spill_ends.try_set(slot, end);
-            }
-            Location::Spill(wrapping_u32(offset))
+            let Option::Some(offset) = spill_slot(
+                inout spill_ends,
+                value,
+                end,
+                spill_base,
+                slot_bytes,
+                frame.limit,
+            ) else {
+                return Option::None;
+            };
+            Location::Spill(offset)
         };
         locations.push(location);
     }

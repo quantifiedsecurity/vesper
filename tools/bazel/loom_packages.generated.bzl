@@ -464,6 +464,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-cas",
     "packages/vesper-tool-chrono",
     "packages/vesper-tool-compiler",
+    "packages/vesper-tool-confine",
     "packages/vesper-tool-facts",
     "packages/vesper-tool-fetch",
     "packages/vesper-tool-fuzz",

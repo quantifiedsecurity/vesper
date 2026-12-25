@@ -6,6 +6,7 @@
 // Not replayed: imsic_eq: no recorded calls.
 // Not replayed: svd_classify: no recorded calls.
 use @vesper/silicon::{
+    AplicSource,
     AiaFault,
     Aplic,
     AplicHdr,
@@ -643,6 +644,21 @@ fn push_claim(inout got: ChunkSeq[u8], inout word_count: u64, v: Claim) {
     append_word(inout got, inout word_count, v.number);
 }
 
+// The recorded word of a missing index or address.
+const ABSENT: u64 = 18446744073709551615;
+
+fn maybe(w: u64) -> Option[u64] {
+    if w == ABSENT {
+        Option::None
+    } else {
+        Option::Some(w)
+    }
+}
+
+fn word_of(v: Option[u64]) -> u64 {
+    v.unwrap_or(ABSENT)
+}
+
 fn next_clint_hdr(in w: Slice[u64], inout at: u64) -> ClintHdr {
     let f0 = next_word(in w, inout at);
     let f1 = next_word(in w, inout at);
@@ -660,7 +676,7 @@ fn next_clint_hdr(in w: Slice[u64], inout at: u64) -> ClintHdr {
         ntgt: f4,
         slot_off: f5,
         nslot: f6,
-        mtime: f7,
+        mtime: maybe(f7),
     }
 }
 
@@ -672,7 +688,7 @@ fn push_clint_hdr(inout got: ChunkSeq[u8], inout word_count: u64, v: ClintHdr) {
     append_word(inout got, inout word_count, v.ntgt);
     append_word(inout got, inout word_count, v.slot_off);
     append_word(inout got, inout word_count, v.nslot);
-    append_word(inout got, inout word_count, v.mtime);
+    append_word(inout got, inout word_count, word_of(v.mtime));
 }
 
 fn next_dom_topo(in w: Slice[u64], inout at: u64) -> DomTopo {
@@ -681,11 +697,11 @@ fn next_dom_topo(in w: Slice[u64], inout at: u64) -> DomTopo {
     let f2 = next_word(in w, inout at);
     let f3 = next_word(in w, inout at);
     let f4 = next_word(in w, inout at);
-    DomTopo { parent: f0, child_off: f1, nchild: f2, idc_off: f3, nidc: f4 }
+    DomTopo { parent: maybe(f0), child_off: f1, nchild: f2, idc_off: f3, nidc: f4 }
 }
 
 fn push_dom_topo(inout got: ChunkSeq[u8], inout word_count: u64, v: DomTopo) {
-    append_word(inout got, inout word_count, v.parent);
+    append_word(inout got, inout word_count, word_of(v.parent));
     append_word(inout got, inout word_count, v.child_off);
     append_word(inout got, inout word_count, v.nchild);
     append_word(inout got, inout word_count, v.idc_off);
@@ -1206,6 +1222,11 @@ fn put_irq_restore_result(inout got: ChunkSeq[u8], v: IrqRestoreResult) {
 fn put_located(inout got: ChunkSeq[u8], v: Located) {
     let mut word_count = start_words(inout got);
     push_located(inout got, inout word_count, v);
+}
+
+// A search that found nothing is recorded with a missing file.
+fn put_found(inout got: ChunkSeq[u8], v: Option[Located]) {
+    put_located(inout got, v.unwrap_or(Located { k: ABSENT, g: 0, off: 0 }));
 }
 
 fn put_mmio_read_result(inout got: ChunkSeq[u8], v: MmioReadResult) {
@@ -2513,7 +2534,11 @@ fn step_fabric_complete_external(
     let a7 = arg_word(in text, in ix, c, at);
     let did_return = match t.fabric_table.try_get_mut(position_of(in t.fabric_at.as_slice(), l0)) {
         Option::Some(h0) => {
-            fabric_complete_external(inout h0, a1, a2, a3, a4, a5, a6, a7);
+            let fwd = match maybe(a6) {
+                Option::Some(domain) => Option::Some(AplicSource { domain, source: a7 }),
+                Option::None => Option::None,
+            };
+            fabric_complete_external(inout h0, a1, a2, a3, a4, a5, fwd);
             push_separator(inout got);
             put_fabric(in got, in h0);
             true
@@ -2816,7 +2841,7 @@ fn step_fabric_guest_files(
     let did_return = match t.fabric_table.try_get(position_of(in t.fabric_at.as_slice(), l0)) {
         Option::Some(h0) => {
             let v = fabric_guest_files(in h0, a1);
-            put_located(inout got, v);
+            put_found(inout got, v);
             true
         },
         Option::None => false,
@@ -2924,7 +2949,7 @@ fn step_fabric_imsic_file(
     let did_return = match t.fabric_table.try_get(position_of(in t.fabric_at.as_slice(), l0)) {
         Option::Some(h0) => {
             let v = fabric_imsic_file(in h0, a1);
-            push_word(inout got, v);
+            push_word(inout got, word_of(v));
             true
         },
         Option::None => false,
@@ -2973,7 +2998,7 @@ fn step_fabric_link_aplic(
     let a3 = arg_words(in text, in ix, c, at);
     let did_return = match t.fabric_table.try_get_mut(position_of(in t.fabric_at.as_slice(), l0)) {
         Option::Some(h0) => {
-            fabric_link_aplic(inout h0, a1, a2, in a3.as_slice());
+            fabric_link_aplic(inout h0, a1, maybe(a2), in a3.as_slice());
             push_separator(inout got);
             put_fabric(in got, in h0);
             true
@@ -2997,7 +3022,7 @@ fn step_fabric_locate_file(
     let did_return = match t.fabric_table.try_get(position_of(in t.fabric_at.as_slice(), l0)) {
         Option::Some(h0) => {
             let v = fabric_locate_file(in h0, a1);
-            put_located(inout got, v);
+            put_found(inout got, v);
             true
         },
         Option::None => false,
@@ -3084,7 +3109,7 @@ fn step_fabric_plic_context(
     let did_return = match t.fabric_table.try_get(position_of(in t.fabric_at.as_slice(), l0)) {
         Option::Some(h0) => {
             let v = fabric_plic_context(in h0, a1, a2);
-            push_word(inout got, v);
+            push_word(inout got, word_of(v));
             true
         },
         Option::None => false,

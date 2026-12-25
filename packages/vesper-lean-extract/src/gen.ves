@@ -117,6 +117,7 @@ use self::ast::{
     X_TUPLE,
     X_UNARY,
 };
+use self::ast_lower::INDEX_INTERVAL;
 use self::build::{
     B,
     B_EXPLICIT,
@@ -211,6 +212,7 @@ use self::tm::{
     let_instance,
     let_local,
     let_pattern,
+    list_literal,
     lref,
     match_stmt2,
     match_term,
@@ -273,7 +275,7 @@ const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
 const SATURATING_PREFIX: Str = "saturating$";
 
-const INOUT_SLICE: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
+const INOUT_SLICE: Str = "Lean extraction writes an inout Slice argument back only into a ChunkSeq or a fixed array, a range of one, or a Slice parameter";
 const MUTABLE_VIEW_REFUSAL: Str = "Lean extraction only supports replacing a ChunkSeq element through a mutable view";
 const OPTION_SOME_CTOR: Str = "Option::Some";
 const OPTION_NONE_CTOR: Str = "Option::None";
@@ -321,6 +323,14 @@ pub copy struct Local {
     ty: u32,
     // the number of enclosing handler layers at the declaration
     depth: u64,
+}
+
+// A `place[lo..hi]` argument lent `inout`: the Lean locals holding the bounds
+// it was lent with, NONE32 until the argument is lowered.
+pub copy struct InoutRange {
+    arg: u64,
+    lo: u32,
+    hi: u32,
 }
 
 pub copy struct Cur {
@@ -472,6 +482,10 @@ pub struct G {
     paths: ChunkSeq[u32],
     // fuel companions (part 3c): symbol -> 1 for the recursive family
     family: ChunkSeq[u32],
+    inout_ranges: ChunkSeq[InoutRange],
+    // the binding ids of the function's parameters
+    params_start: u64,
+    params_end: u64,
     // generating the total `f$fuel` companions (`Generator::fuel`)
     fuel: bool,
 }
@@ -509,6 +523,9 @@ pub fn gen_new() -> G {
         alias_binds: ChunkSeq::new[ABind](),
         paths: ChunkSeq::new[u32](),
         family: ChunkSeq::new[u32](),
+        inout_ranges: ChunkSeq::new[InoutRange](),
+        params_start: 0,
+        params_end: 0,
         fuel: false,
     }
 }
@@ -543,6 +560,7 @@ impl G {
             current,
             index_pool,
             infos,
+            inout_ranges,
             inst_args,
             layers,
             monad_id,
@@ -551,6 +569,8 @@ impl G {
             own_sync,
             own_sync_count,
             own_sync_start,
+            params_end,
+            params_start,
             paths,
             scope,
             skip,
@@ -582,6 +602,9 @@ impl G {
         self.clause_aliases.clear();
         self.ca_start = 0;
         self.alias_written = false;
+        self.inout_ranges.clear();
+        self.params_start = 0;
+        self.params_end = 0;
         self.own_sync = false;
         self.own_sync_start = 0;
         self.own_sync_count = 0;
@@ -3295,20 +3318,48 @@ fn index_expr(
         let mut exprs: ChunkSeq[u64] = two(base, index);
         return seq_op(inout builder, inout types, in ctx, inout gen, Q_GET, in exprs, inout r#out);
     }
-    if route == 3 {
-        let mut exprs: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
-        exprs.push(base);
-        exprs.push(ctx.ast.x(index, 1));
-        exprs.push(ctx.ast.x(index, 2));
-        let extracted_value = seq_op(
+    let lent = inout_range(in gen, expr_id);
+    if route == INDEX_INTERVAL && lent != NONE64 {
+        return lent_range(
             inout builder,
             inout types,
             in ctx,
             inout gen,
-            Q_SUB_SLICE,
-            in exprs,
+            expr_id,
+            lent,
             inout r#out,
         );
+    }
+    if route == INDEX_INTERVAL {
+        let mut exprs: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
+        exprs.push(base);
+        exprs.push(ctx.ast.x(index, 1));
+        exprs.push(ctx.ast.x(index, 2));
+        let base_ty = place_ty(in ctx, in gen, base);
+        let extracted_value = if is_tuple(in types, base_ty) {
+            let values = operands(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                in exprs.as_slice(),
+                inout r#out,
+            );
+            let elements = array_elements(inout builder, in types, get(in values, 0), base_ty);
+            let start = to_nat(inout builder, get(in values, 1));
+            let stop = to_nat(inout builder, get(in values, 2));
+            gapp3(inout builder, in "Array", in "extract", elements, start, stop)
+        } else {
+            seq_op(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                Q_SUB_SLICE,
+                in exprs,
+                inout r#out,
+            )
+        };
         return_vector[u64](inout builder.work.words, sink exprs);
         return extracted_value;
     }
@@ -3367,6 +3418,215 @@ fn index_expr(
     let sequenced = sequence(inout builder, in stmts, body);
     bind_local(inout builder, inout r#out, tmp, sequenced, false, none);
     lref(inout builder, tmp)
+}
+
+// The latest `inout_ranges` entry for argument `arg`, or NONE64.
+fn inout_range(in gen: G, arg: u64) -> u64 {
+    let mut i = gen.inout_ranges.len();
+    while i > 0 {
+        i = i -% 1;
+        match gen.inout_ranges.try_get(i) {
+            Option::Some(entry) => if entry.arg == arg {
+                return i;
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+// A fixed array is a tuple here. Its elements as a sequence, to take slices of.
+fn array_elements(inout builder: B, in types: Types, value: T, ty: u32) -> T {
+    let arity = types.arity(ty);
+    let mut parts = empty();
+    for i in 0..arity {
+        let part = tuple_get(inout builder, value, i, arity);
+        parts.push(part);
+    }
+    let list = list_literal(inout builder, in parts);
+    gapp1(inout builder, in "List", in "toArray", list)
+}
+
+// The fixed array of type `ty` holding `elements`, with `old` where they end
+// short.
+fn array_holding(inout builder: B, in types: Types, elements: T, old: T, ty: u32) -> T {
+    let arity = types.arity(ty);
+    let mut parts = empty();
+    for i in 0..arity {
+        let position = nat_u64(inout builder, i);
+        let kept = tuple_get(inout builder, old, i, arity);
+        let part = gapp3(inout builder, in "Array", in "getD", elements, position, kept);
+        parts.push(part);
+    }
+    tuple(inout builder, in parts)
+}
+
+// The type of the place `place`: a local's declared type, else the checked one.
+fn place_ty(in ctx: Y, in gen: G, place: u64) -> u32 {
+    if ctx.ast.kind(place) == X_NAME && gen.has(ctx.ast.xs(place, 0)) {
+        gen.local(gen.find(ctx.ast.xs(place, 0))).ty
+    } else {
+        type_of(in ctx, place)
+    }
+}
+
+// The place the `inout` argument `arg` writes: the base of a range.
+fn lent_place(in ctx: Y, in gen: G, arg: u64) -> u64 {
+    if inout_range(in gen, arg) != NONE64 {
+        ctx.ast.x(arg, 0)
+    } else {
+        arg
+    }
+}
+
+// Records the arguments of call `expr_id` that lend a range `inout`, so that
+// lowering them keeps the bounds for the write-back.
+fn mark_inout_ranges(in ctx: Y, inout gen.{inout_ranges}: G, expr_id: u64) {
+    if ctx.ast.kind(expr_id) != X_CALL {
+        return;
+    }
+    let arg_count = ctx.ast.x(expr_id, CALL_ARITY);
+    for i in 0..arg_count {
+        let entry = add(CALL_ARGS_AT, i *% CALL_ARG_STRIDE);
+        let pass = ctx.ast.x(expr_id, entry);
+        let arg = ctx.ast.x(expr_id, inc(entry));
+        if pass == widen_u64(TyPass::Inout)
+            && ctx.ast.kind(arg) == X_INDEX
+            && ctx.ast.x(arg, 2) == INDEX_INTERVAL
+        {
+            gen.inout_ranges.push(InoutRange { arg, lo: NONE32, hi: NONE32 });
+        }
+    }
+}
+
+// `base[lo..hi]` lent `inout`: the bounds are bound before the call, which may
+// change the places they read.
+fn lent_range(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    expr_id: u64,
+    entry: u64,
+    inout r#out: ChunkSeq[T],
+) -> T {
+    let index = ctx.ast.x(expr_id, 1);
+    let mut exprs: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
+    exprs.push(ctx.ast.x(expr_id, 0));
+    exprs.push(ctx.ast.x(index, 1));
+    exprs.push(ctx.ast.x(index, 2));
+    let values = operands(
+        inout builder,
+        inout types,
+        in ctx,
+        inout gen,
+        in exprs.as_slice(),
+        inout r#out,
+    );
+    return_vector[u64](inout builder.work.words, sink exprs);
+    let lo = temp(inout builder, inout gen);
+    let lo_value = unit(inout builder);
+    let_local(inout builder, inout r#out, lo, get(in values, 1), false, lo_value, false);
+    let hi = temp(inout builder, inout gen);
+    let hi_value = unit(inout builder);
+    let_local(inout builder, inout r#out, hi, get(in values, 2), false, hi_value, false);
+    let stored = gen.inout_ranges.try_set(entry, InoutRange { arg: expr_id, lo, hi });
+    let lo_ref = lref(inout builder, lo);
+    let start = to_nat(inout builder, lo_ref);
+    let hi_ref = lref(inout builder, hi);
+    let stop = to_nat(inout builder, hi_ref);
+    let base_ty = place_ty(in ctx, in gen, ctx.ast.x(expr_id, 0));
+    let elements = if is_tuple(in types, base_ty) {
+        array_elements(inout builder, in types, get(in values, 0), base_ty)
+    } else {
+        get(in values, 0)
+    };
+    gapp3(inout builder, in "Array", in "extract", elements, start, stop)
+}
+
+// Whether the value of an `inout` Slice argument can be written back into
+// `place`: the place is a sequence, a Slice parameter of the function, or a
+// fixed array lent as a range. A Slice bound any other way views a sequence
+// this model would leave unchanged.
+fn writable_slice_place(
+    in builder: B,
+    in types: Types,
+    in ctx: Y,
+    in gen: G,
+    place: u64,
+    ranged: bool,
+) -> bool {
+    let kind = ctx.ast.kind(place);
+    let ty = place_ty(in ctx, in gen, place);
+    if is_tuple(in types, ty) {
+        return ranged;
+    }
+    if ty == NONE32 {
+        return false;
+    }
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.n != 1 {
+        return false;
+    }
+    if spells(in builder, node.name, in "ChunkSeq") {
+        return true;
+    }
+    if !spells(in builder, node.name, in "Slice") || kind != X_NAME {
+        return false;
+    }
+    let local_index = gen.find(ctx.ast.xs(place, 0));
+    if local_index == NONE64 {
+        return false;
+    }
+    let id = gen.local(local_index).id;
+    id >= gen.params_start && id < gen.params_end
+}
+
+// The sequence at `root.path` with the range lent as `entry` replaced by
+// `value`.
+fn spliced(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    in gen: G,
+    root: u32,
+    in path: ChunkSeq[u32],
+    entry: InoutRange,
+    value: T,
+) -> T {
+    let local_index = gen.find(root);
+    if local_index == NONE64 {
+        builder.fail(in "assignment to an unknown Lean local");
+        return value;
+    }
+    let local = gen.local(local_index);
+    let current = lref(inout builder, gen.cur(local.id));
+    let stored = get_path(inout builder, inout types, in ctx, current, local.ty, in path, 0);
+    let mut stored_ty = local.ty;
+    for i in 0..path.len() {
+        stored_ty = field_type(inout types, in builder, in ctx, stored_ty, sym_at(in path, i));
+    }
+    let fixed = is_tuple(in types, stored_ty);
+    let held = if fixed {
+        array_elements(inout builder, in types, stored, stored_ty)
+    } else {
+        stored
+    };
+    let zero = nat_u64(inout builder, 0);
+    let lo_ref = lref(inout builder, entry.lo);
+    let start = to_nat(inout builder, lo_ref);
+    let prefix = gapp3(inout builder, in "Array", in "extract", held, zero, start);
+    let hi_ref = lref(inout builder, entry.hi);
+    let stop = to_nat(inout builder, hi_ref);
+    let end = size(inout builder, held);
+    let suffix = gapp3(inout builder, in "Array", in "extract", held, stop, end);
+    let lent = gapp2(inout builder, in "Array", in "append", prefix, value);
+    let whole = gapp2(inout builder, in "Array", in "append", lent, suffix);
+    if fixed {
+        array_holding(inout builder, in types, whole, stored, stored_ty)
+    } else {
+        whole
+    }
 }
 
 // ----- sequences -----------------------------------------------------------------
@@ -3737,26 +3997,13 @@ fn fail_with_name(
     }
 }
 
-// Whether world function `name` has an `inout` Slice parameter.
-fn inout_slice(in builder: B, in types: Types, in ctx: Y, name: u32) -> bool {
-    let sig_index = ctx.env.fns.find(name);
-    if sig_index == NONE32 {
+// Whether `ty` is a Slice.
+fn is_slice(in builder: B, in types: Types, ty: u32) -> bool {
+    if ty == NONE32 {
         return false;
     }
-    let sig = ctx.env.fns.sig(w(sig_index));
-    for i in 0..sig.param_count {
-        let param = ctx.env.fns.param(sig, i);
-        if widen_u64(param.pass) == TyPass::Inout {
-            let param_node = types.node(param.ty);
-            if param_node.kind == TyKind::Named
-                && param_node.n == 1
-                && spells(in builder, param_node.name, in "Slice")
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let node = types.node(ty);
+    node.kind == TyKind::Named && node.n == 1 && spells(in builder, node.name, in "Slice")
 }
 
 // Whether `sym` names a callback invoke effect.
@@ -3774,7 +4021,7 @@ fn variant_prefix_text(in builder: B, code: u32) -> Str {
     }
 }
 
-fn starts_with(in builder: B, sym: u32, in prefix: Str) -> bool {
+pub fn starts_with(in builder: B, sym: u32, in prefix: Str) -> bool {
     let prefix_bytes = prefix.as_bytes();
     if builder.names.size(sym) < prefix_bytes.len() {
         return false;
@@ -3956,10 +4203,7 @@ fn call(
     } else {
         NONE32
     };
-    if callee_kind == X_NAME && inout_slice(in builder, in types, in ctx, callee_name) {
-        builder.fail(in INOUT_SLICE);
-        return unit(inout builder);
-    }
+    mark_inout_ranges(in ctx, inout gen, expr_id);
     // seq_expr: the call's route (Name callees only when not a local).
     let seq_kind = ctx.ast.x(expr_id, route);
     let seq_code = ctx.ast.x(expr_id, inc(route));
@@ -4133,6 +4377,16 @@ fn call(
                     inout r#out,
                 );
             }
+        }
+    }
+    if callee_kind == X_FIELD
+        && args.is_empty()
+        && spells(in builder, ctx.ast.xs(callee, 1), in "len")
+    {
+        let receiver_ty = place_ty(in ctx, in gen, ctx.ast.x(callee, 0));
+        if is_tuple(in types, receiver_ty) {
+            let length = nat_u64(inout builder, types.arity(receiver_ty));
+            return gapp1(inout builder, in "Nat", in "toUInt64", length);
         }
     }
     if callee_kind != X_NAME {
@@ -4565,7 +4819,7 @@ fn fuel_ref(inout builder: B, n: u32) -> T {
 }
 
 // `eff::op` split at the first `::`.
-fn split_op(inout builder.{names}: B, name: u32, inout eff: u32, inout op: u32) {
+pub fn split_op(inout builder.{names}: B, name: u32, inout eff: u32, inout op: u32) {
     let size = builder.names.size(name);
     let mut i: u64 = 0;
     loop {
@@ -5099,13 +5353,38 @@ fn assign_states(
     for index in 0..states.len() {
         let borrowed = st_at(in states.as_slice(), index);
         let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-        let root = place_of(in ctx, borrowed.arg, inout path);
+        let lent = inout_range(in gen, borrowed.arg);
+        let place = lent_place(in ctx, in gen, borrowed.arg);
+        let root = place_of(in ctx, place, inout path);
         if root == NONE32 {
             builder.fail(in "a mutable Lean argument requires a place");
             return;
         }
         let param_ty = substitute(inout types, borrowed.ty, in vars);
-        let value = tuple_get(inout builder, source, add(index, offset), n);
+        if is_slice(in builder, in types, param_ty)
+            && !writable_slice_place(in builder, in types, in ctx, in gen, place, lent != NONE64)
+        {
+            builder.fail(in INOUT_SLICE);
+            return;
+        }
+        let mut value = tuple_get(inout builder, source, add(index, offset), n);
+        if lent != NONE64 {
+            match gen.inout_ranges.try_get(lent) {
+                Option::Some(entry) => {
+                    value = spliced(
+                        inout builder,
+                        inout types,
+                        in ctx,
+                        in gen,
+                        root,
+                        in path,
+                        entry,
+                        value,
+                    );
+                },
+                Option::None => {},
+            }
+        }
         if borrowed.proj_count == 0 {
             assign(
                 inout builder,
@@ -5277,7 +5556,7 @@ fn callee_sync(
     for i in 0..states.len() {
         let borrowed = st_at(in states.as_slice(), i);
         let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-        let root = place_of(in ctx, borrowed.arg, inout path);
+        let root = place_of(in ctx, lent_place(in ctx, in gen, borrowed.arg), inout path);
         if root == NONE32 {
             builder.fail(in "a mutable Lean argument requires a place");
             return no_t();
@@ -7037,6 +7316,8 @@ fn closure(
 // predecessor in the same structured definition as Rust's decreasing_counter.
 const CALL_ARG_STRIDE: u64 = 2;
 const CALL_ARITY: u64 = 1;
+// Where a call's arguments start, each a pass mode then a value.
+const CALL_ARGS_AT: u64 = 2;
 const BINARY_ARITY: u64 = 2;
 const INTEGER_LOW: u64 = 1;
 const INTEGER_HIGH: u64 = 2;
@@ -7846,6 +8127,7 @@ pub fn function(
     }
     let measure = termination(in builder, in types, in ctx, func);
     let mut r#out = empty();
+    gen.params_start = gen.next_binding;
     for i in 0..func.param_count {
         let param_name = ctx.ast.param_name(func, i);
         let lean_name = builder.local_symbol(polymorphic, param_name);
@@ -7856,6 +8138,7 @@ pub fn function(
         }
         let id = declare_as(inout gen, param_name, ctx.ast.param_ty(func, i), lean_name);
     }
+    gen.params_end = gen.next_binding;
     if sync {
         gen.own_sync = true;
         gen.own_sync_start = gen.index_pool.len();

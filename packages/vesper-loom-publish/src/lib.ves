@@ -3,7 +3,8 @@
 // and the seeds it signs with. `publish` takes a `.vpkg` archive and the
 // interface the compiler exported from it, claims the version once, and
 // updates the blobs, the sparse index, the transparency log and the TUF
-// metadata, which @vesper/loom-sync then verifies. It does no input or
+// metadata, which @vesper/loom-sync then verifies. `yank` withdraws a release
+// by logging a new revision of its record. It does no input or
 // output: the caller serves the files `file` returns.
 use self::gate::check_release;
 use @vesper-std/sugar::ensure;
@@ -98,6 +99,9 @@ pub copy enum PublishError {
     RecordRefused,
     SigningKeyUnusable,
     LogAppendRefused,
+    // There is no such release to yank.
+    NotPublished,
+    AlreadyYanked,
 }
 
 // The 32-byte Ed25519 seeds of the registry's keys.
@@ -139,6 +143,7 @@ pub struct PublishedRelease {
     pub name: ChunkSeq[u8],
     pub version: ChunkSeq[u8],
     pub source_id: ChunkSeq[u8],
+    pub yanked: bool,
 }
 
 struct Held {
@@ -147,6 +152,10 @@ struct Held {
     source_id: ChunkSeq[u8],
     interface_id: ChunkSeq[u8],
     interface: ChunkSeq[u8],
+    // What its record says besides, kept to write a later revision of it.
+    manifest: Manifest,
+    interface_mif: ChunkSeq[u8],
+    countersig: ChunkSeq[u8],
 }
 
 // A file the registry serves, at a path relative to its URL.
@@ -160,6 +169,8 @@ pub struct TestRegistry {
     settings: Settings,
     log: MemoryLog,
     releases: ChunkSeq[Held],
+    // The positions in `releases` of the yanked ones.
+    yanked: ChunkSeq[u64],
     // Every file written, later ones replacing earlier ones at the same path.
     files: ChunkSeq[Served],
 }
@@ -196,6 +207,15 @@ pub fn served_paths(in registry: TestRegistry) -> ChunkSeq[ChunkSeq[u8]] {
     r#out
 }
 
+fn is_yanked(in registry: TestRegistry, at: u64) -> bool {
+    for i in 0..registry.yanked.len() {
+        if registry.yanked.try_get(i) == Option::Some(at) {
+            return true;
+        }
+    }
+    false
+}
+
 // The releases the registry holds, in the order they were published.
 pub fn releases(in registry: TestRegistry) -> ChunkSeq[PublishedRelease] {
     let mut r#out = ChunkSeq::new[PublishedRelease]();
@@ -206,6 +226,7 @@ pub fn releases(in registry: TestRegistry) -> ChunkSeq[PublishedRelease] {
                     name: copy_of(in release.name.as_slice()),
                     version: copy_of(in release.version.as_slice()),
                     source_id: copy_of(in release.source_id.as_slice()),
+                    yanked: is_yanked(in registry, i),
                 },
             );
         }
@@ -536,12 +557,13 @@ pub fn create(sink seeds: Seeds, sink settings: Settings, time: u64) -> TestRegi
     eff [Ffi[Crypto], Fail[PublishError]] {
     let log = new_log();
     let releases = ChunkSeq::new[Held]();
+    let yanked = ChunkSeq::new[u64]();
     let mut files = ChunkSeq::new[Served]();
     let root = root_file(in seeds.top.as_slice(), in settings.expires.as_slice());
     write_at(inout files, in ROOT_FILE, in root.as_slice());
     write_log(inout files, in log, in seeds, in settings, time);
     write_metadata(inout files, in seeds, in settings, in releases.as_slice());
-    TestRegistry { seeds, settings, log, releases, files }
+    TestRegistry { seeds, settings, log, releases, yanked, files }
 }
 
 fn parsed_version(in text: Slice[u8]) -> SVer eff [Fail[PublishError]] {
@@ -595,6 +617,7 @@ fn record_line(
     in issuer: Slice[u8],
     in signature: Slice[u8],
     position: u64,
+    yanked: bool,
 ) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     put(inout r#out, "{");
@@ -643,7 +666,13 @@ fn record_line(
     put(inout r#out, ",");
     key(inout r#out, "vers");
     quoted(inout r#out, in manifest.version.as_slice());
-    put(inout r#out, ",\"yanked\":false}");
+    put(inout r#out, ",");
+    key(inout r#out, "yanked");
+    if yanked {
+        put(inout r#out, "true}");
+    } else {
+        put(inout r#out, "false}");
+    }
     r#out
 }
 
@@ -681,6 +710,81 @@ fn unpacked(in archive: Slice[u8]) -> Files eff [Fail[PublishError]] {
         },
         Option::None => Fail::raise(PublishError::UploadNotArchive),
     }
+}
+
+// Appends the leaf of the index line `line` to the log.
+fn log_record(inout log: MemoryLog, in line: Slice[u8]) eff [Ffi[Crypto], Fail[PublishError]] {
+    let record = read_back(in line);
+    let logged = handle Fail[TlogError] in {
+        let _ = append(inout log, in record.leaf.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    ensure logged else PublishError::LogAppendRefused;
+}
+
+// Where the sparse index of the package `name` is served.
+fn index_path(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = copy_of(in INDEX_DIRECTORY.as_bytes());
+    path.extend(in name);
+    put(inout path, in INDEX_FILE);
+    path
+}
+
+// The index at `path` with `line` after it.
+fn index_with(in registry: TestRegistry, in path: Slice[u8], in line: Slice[u8]) -> ChunkSeq[u8] {
+    let mut lines = file(in registry, in path);
+    lines.extend(in line);
+    put(inout lines, "\n");
+    lines
+}
+
+fn release_at(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8]) -> Option[u64] {
+    for i in 0..releases.len() {
+        if let Option::Some(release) = releases.try_get(i) {
+            if same_bytes(in release.name.as_slice(), in name)
+                && same_bytes(in release.version.as_slice(), in version)
+            {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// Withdraws the release `name` at `version` from new resolutions, with a
+// checkpoint cosigned at `time`: its record is logged and indexed again as
+// yanked. The archive stays, for the lockfiles that hold it, and the version
+// stays taken. A refusal leaves the registry as it was.
+pub fn yank(inout registry: TestRegistry, in name: Slice[u8], in version: Slice[u8], time: u64)
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let found = release_at(in registry.releases.as_slice(), in name, in version);
+    let at = found.unwrap_or(registry.releases.len());
+    let there = at < registry.releases.len();
+    ensure there else PublishError::NotPublished;
+    let standing = !is_yanked(in registry, at);
+    ensure standing else PublishError::AlreadyYanked;
+    let mut line = ChunkSeq::new[u8]();
+    if let Option::Some(release) = registry.releases.try_get(at) {
+        line = record_line(
+            in release.manifest,
+            in release.source_id.as_slice(),
+            in release.interface_id.as_slice(),
+            in release.interface_mif.as_slice(),
+            in registry.settings.issuer.as_slice(),
+            in release.countersig.as_slice(),
+            log_size(in registry.log),
+            true,
+        );
+    }
+    log_record(inout registry.log, in line.as_slice());
+    registry.yanked.push(at);
+    write_log(inout registry.files, in registry.log, in registry.seeds, in registry.settings, time);
+    let index = index_path(in name);
+    let lines = index_with(in registry, in index.as_slice(), in line.as_slice());
+    write(inout registry.files, in index.as_slice(), in lines.as_slice());
 }
 
 // Publishes the release in `archive`, a `.vpkg` whose exported interface is
@@ -735,6 +839,7 @@ pub fn publish(
         in registry.settings.issuer.as_slice(),
         in placeholder.as_slice(),
         position,
+        false,
     );
     let draft = read_back(in unsigned.as_slice());
     let message = countersig_message(in draft);
@@ -749,37 +854,30 @@ pub fn publish(
         in registry.settings.issuer.as_slice(),
         in signature.as_slice(),
         position,
+        false,
     );
-    let record = read_back(in line.as_slice());
-
-    let logged = handle Fail[TlogError] in {
-        let _ = append(inout registry.log, in record.leaf.as_slice());
-        true
-    } with {
-        return v => v,
-        raise(_, _) => false,
-    };
-    ensure logged else PublishError::LogAppendRefused;
+    log_record(inout registry.log, in line.as_slice());
 
     let source_path = archive_path(in source.as_slice());
     write(inout registry.files, in source_path.as_slice(), in archive);
     let interface_path = blob_path(in INTERFACE_TREE, in interface_digest.as_slice());
     write(inout registry.files, in interface_path.as_slice(), in interface);
 
-    let mut index = copy_of(in INDEX_DIRECTORY.as_bytes());
-    index.extend(in manifest.name.as_slice());
-    put(inout index, in INDEX_FILE);
-    let mut lines = file(in registry, in index.as_slice());
-    lines.extend(in line.as_slice());
-    put(inout lines, "\n");
+    let index = index_path(in manifest.name.as_slice());
+    let lines = index_with(in registry, in index.as_slice(), in line.as_slice());
 
+    let name = copy_of(in manifest.name.as_slice());
+    let version = copy_of(in manifest.version.as_slice());
     registry.releases.push(
         Held {
-            name: copy_of(in manifest.name.as_slice()),
-            version: copy_of(in manifest.version.as_slice()),
+            name,
+            version,
             source_id: copy_of(in source.as_slice()),
             interface_id: copy_of(in interface_id.as_slice()),
             interface: copy_of(in interface),
+            manifest,
+            interface_mif,
+            countersig: signature,
         },
     );
     write_log(inout registry.files, in registry.log, in registry.seeds, in registry.settings, time);

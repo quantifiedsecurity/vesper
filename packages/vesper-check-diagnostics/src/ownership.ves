@@ -3419,6 +3419,76 @@ fn disjoint_field_arg(
     checked_result
 }
 
+// Whether every mention of the receiver's binding inside the argument `arg_id`
+// of a method call on the field place `receiver_id` is a field place disjoint
+// from the reserved receiver, however deeply calls nest it
+// (`z.error.extend(in text(in z.names, i).as_bytes())`). Any other shape of
+// mention, and a value handed to a `sink` parameter, answers false.
+fn disjoint_uses_arg(inout ck: Ck, in uses: NameUses, receiver_id: u32, arg_id: u32) -> bool {
+    let ex = ck.ex(arg_id);
+    let mut receiver_path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let receiver_root = field_chain(in ck, receiver_id, inout receiver_path);
+    if receiver_root == NONE32 || receiver_path.is_empty() {
+        return_vector[u32](inout ck.work.ids, sink receiver_path);
+        return false;
+    }
+    return_vector[u32](inout ck.work.ids, sink receiver_path);
+    let root = ck.ex(receiver_root).x;
+    if !indexed_name_inside(in ck, in uses, root, ex.start, ex.end) {
+        return true;
+    }
+    if ex.kind == E_FIELD {
+        let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+        let place = field_chain(in ck, arg_id, inout path);
+        return_vector[u32](inout ck.work.ids, sink path);
+        if place != NONE32 && ck.ex(place).x == root {
+            return disjoint_field_arg(inout ck, in uses, receiver_id, ex, arg_id);
+        }
+        return disjoint_uses_arg(inout ck, in uses, receiver_id, ex.x);
+    }
+    if ex.kind == E_UNARY {
+        return disjoint_uses_arg(inout ck, in uses, receiver_id, ex.x);
+    }
+    if ex.kind == E_BINARY {
+        return disjoint_uses_arg(inout ck, in uses, receiver_id, ex.x)
+            && disjoint_uses_arg(inout ck, in uses, receiver_id, ex.z);
+    }
+    // The base, and the index or the interval bounds.
+    if ex.kind == E_INDEX {
+        return disjoint_uses_arg(inout ck, in uses, receiver_id, ex.x)
+            && (widen_u64(ex.z) >= ck.exs.len()
+                || disjoint_uses_arg(inout ck, in uses, receiver_id, ex.z))
+            && (widen_u64(ex.b) >= ck.exs.len()
+                || disjoint_uses_arg(inout ck, in uses, receiver_id, ex.b));
+    }
+    if ex.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD {
+        if receiver_pass(inout ck, arg_id, ex, callee) == P_SINK
+            || !disjoint_uses_arg(inout ck, in uses, receiver_id, callee.x)
+        {
+            return false;
+        }
+    } else if indexed_name_inside(in ck, in uses, root, callee.start, callee.end) {
+        return false;
+    }
+    for i in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, widen_u64(ex.a) +% i);
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            return false;
+        }
+        if arg_pass(inout ck, ex, i, arg) == P_SINK && !copy_value(in ck, arg.expr) {
+            return false;
+        }
+        if !disjoint_uses_arg(inout ck, in uses, receiver_id, arg.expr) {
+            return false;
+        }
+    }
+    true
+}
+
 // The base of the exclusive view `s.as_slice_mut()`, or NONE32.
 fn exclusive_view_base(in ck: Ck, e: u32) -> u32 {
     let ex = ck.ex(e);
@@ -3851,6 +3921,7 @@ fn call_conflicts(
                                 arg.expr,
                             )
                             && !disjoint_literal_arg(inout ck, in uses, in proj, callee, root, a)
+                            && !disjoint_uses_arg(inout ck, in uses, callee.x, arg.expr)
                             && !disjoint_projected_receiver(
                                 inout ck,
                                 in uses,
@@ -3945,6 +4016,27 @@ fn call_conflicts(
             || !pair && names_outside_views(inout ck, in uses, in proj, root, a.end, hi, ex, e, i)
         {
             return true;
+        }
+    }
+    false
+}
+
+// An argument lent `inout` that is a place of a shared parameter (E0307).
+// Answers whether it is reported.
+fn shared_argument_write(
+    in ck: Ck,
+    in user: ChunkSeq[u8],
+    write: Write,
+    inout found: ChunkSeq[FailUnwind],
+) -> bool {
+    if write.receiver_call != NONE32 || write.moved {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        let place = ck.ex(id);
+        if place.start == write.start && place.end == write.end {
+            return shared_write(in ck, in user, id, false, inout found);
         }
     }
     false
@@ -4085,6 +4177,60 @@ fn shared_receiver_write(
 // `inout`, with `x` a parameter of the function passed `sink` or `inout`: a
 // finding (both E0301 rows) at the second argument. Answers whether the call
 // is exactly that.
+// Whether parameter `k` of the function `f` borrows only some of its fields.
+fn projected_param(in ck: Ck, f: u32, k: u64) -> bool {
+    ck.param(widen_u64(ck.fsig(f).param_start) +% k).projections != 0
+}
+
+// The binding that the places `first` and `second` both lie in, when one of
+// their field paths holds the other: the root of `first`, or NONE32.
+fn overlapping_root(in ck: Ck, first: u32, second: u32) -> u32 {
+    let mut one = first;
+    let mut two = second;
+    let mut deeper = field_depth(in ck, one);
+    let mut other = field_depth(in ck, two);
+    while deeper > other {
+        one = ck.ex(one).x;
+        deeper = deeper -% 1;
+    }
+    while other > deeper {
+        two = ck.ex(two).x;
+        other = other -% 1;
+    }
+    while ck.ex_kind(one) == E_FIELD {
+        if ck.ex(one).y != ck.ex(two).y {
+            return NONE32;
+        }
+        one = ck.ex(one).x;
+        two = ck.ex(two).x;
+    }
+    let a = ck.ex(one);
+    let b = ck.ex(two);
+    if a.kind != E_NAME || b.kind != E_NAME || a.y != 0 || b.y != 0 || a.x != b.x {
+        return NONE32;
+    }
+    let site = ex_site(in ck, one);
+    if site == NONE64 || site != ex_site(in ck, two) {
+        return NONE32;
+    }
+    let mut root = first;
+    while ck.ex_kind(root) == E_FIELD {
+        root = ck.ex(root).x;
+    }
+    root
+}
+
+// The number of fields the place `e` selects.
+fn field_depth(in ck: Ck, e: u32) -> u64 {
+    let mut at = e;
+    let mut depth: u64 = 0;
+    while ck.ex_kind(at) == E_FIELD {
+        at = ck.ex(at).x;
+        depth = depth +% 1;
+    }
+    depth
+}
+
 fn inout_pair(in ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     let callee = ck.ex(ex.x);
     if callee.kind != E_NAME || ex.n != 2 {
@@ -4096,36 +4242,39 @@ fn inout_pair(in ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     }
     let first = arg_at(in ck, widen_u64(ex.a));
     let second = arg_at(in ck, widen_u64(ex.a) +% 1);
-    if !first.explicit || !second.explicit || first.pass != P_INOUT || second.pass != P_INOUT {
+    if !first.explicit || first.pass != P_INOUT || !second.explicit || second.pass != P_INOUT {
+        return false;
+    }
+    // Projected parameters may lend disjoint parts of one place.
+    if projected_param(in ck, f, 0) || projected_param(in ck, f, 1) {
+        return false;
+    }
+    let root = overlapping_root(in ck, first.expr, second.expr);
+    if root == NONE32 {
+        return false;
+    }
+    let name = ck.ex(root).x;
+    let site = ex_site(in ck, root);
+    // A parameter must be one the function may lend `inout`; a frozen `let`
+    // adds E0313.
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site && p.name == name && p.pass != P_SINK && p.pass != P_INOUT {
+            return false;
+        }
+    }
+    let (binding_start, binding_end) = binder_span(in ck, name, site);
+    if binding_start == NONE64 {
         return false;
     }
     let one = ck.ex(first.expr);
     let two = ck.ex(second.expr);
-    if one.kind != E_NAME || two.kind != E_NAME || one.y != 0 || two.y != 0 || one.x != two.x {
-        return false;
-    }
-    let site = ex_site(in ck, first.expr);
-    if site == NONE64 || site != ex_site(in ck, second.expr) {
-        return false;
-    }
-    // The binding must be a mutable parameter (a frozen `let` adds E0313).
-    let mut owned = false;
-    for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if p.start == site && p.name == one.x && (p.pass == P_SINK || p.pass == P_INOUT) {
-            owned = true;
-        }
-    }
-    let (binding_start, binding_end) = binder_span(in ck, one.x, site);
-    if !owned || binding_start == NONE64 {
-        return false;
-    }
     found.push(FailUnwind {
         kind: FINDING_LOAN,
         effect: NONE32,
         start: two.start,
         end: two.end,
-        name: one.x,
+        name,
         binding_start,
         binding_end,
         use_start: one.start,
@@ -4149,40 +4298,43 @@ fn inout_shared(in ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     }
     let first = arg_at(in ck, widen_u64(ex.a));
     let second = arg_at(in ck, widen_u64(ex.a) +% 1);
-    if !first.explicit || !second.explicit || first.pass != P_INOUT || second.pass != P_IN {
+    if !first.explicit || first.pass != P_INOUT || second.explicit && second.pass != P_IN {
         return false;
     }
-    let one = ck.ex(first.expr);
-    let two = ck.ex(second.expr);
-    if one.kind != E_NAME || two.kind != E_NAME || one.y != 0 || two.y != 0 || one.x != two.x {
+    // Projected parameters may lend disjoint parts of one place.
+    if projected_param(in ck, f, 0) || projected_param(in ck, f, 1) {
         return false;
     }
     let ty = ex_type(in ck, second.expr);
     if ty == NONE32 || known_scalar(in ck, ty) {
         return false;
     }
-    let site = ex_site(in ck, first.expr);
-    if site == NONE64 || site != ex_site(in ck, second.expr) {
+    let root = overlapping_root(in ck, first.expr, second.expr);
+    if root == NONE32 {
         return false;
     }
-    // The binding must be a mutable parameter (a frozen `let` adds E0313).
-    let mut owned = false;
+    let name = ck.ex(root).x;
+    let site = ex_site(in ck, root);
+    // A parameter must be one the function may lend `inout`; a frozen `let`
+    // adds E0313.
     for i in 0..ck.params.len() {
         let p = ck.param(i);
-        if p.start == site && p.name == one.x && (p.pass == P_SINK || p.pass == P_INOUT) {
-            owned = true;
+        if p.start == site && p.name == name && p.pass != P_SINK && p.pass != P_INOUT {
+            return false;
         }
     }
-    let (binding_start, binding_end) = binder_span(in ck, one.x, site);
-    if !owned || binding_start == NONE64 {
+    let (binding_start, binding_end) = binder_span(in ck, name, site);
+    if binding_start == NONE64 {
         return false;
     }
+    let one = ck.ex(first.expr);
+    let two = ck.ex(second.expr);
     found.push(FailUnwind {
         kind: FINDING_OVERLAP,
         effect: NONE32,
         start: two.start,
         end: two.end,
-        name: one.x,
+        name,
         binding_start,
         binding_end,
         use_start: one.start,
@@ -7814,7 +7966,8 @@ pub fn maybe_ownership_error(
                 false,
             )
             && (written_in_loop_over(in ck, wr.root, wr.start, wr.end)
-                || !shared_receiver_write(in ck, in user, wr, inout found))
+                || !shared_receiver_write(in ck, in user, wr, inout found)
+                    && !shared_argument_write(in ck, in user, wr, inout found))
         {
             return OWNERSHIP_SHARED;
         }

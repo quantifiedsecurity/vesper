@@ -1,6 +1,6 @@
 // @vesper-std/fs: files and directories,
-// over the `.vsys` library `StdFs` (fs-wasip2-wasm32.vsys, lowered to WASI
-// by the wasm backend). Every operation performs `Ffi[StdFs]` and
+// over the host functions of sys/os.vsys, which the wasm backend lowers to
+// WASI. Every operation performs `Ffi[StdFs]` and
 // raises `Fail[IoError]` when the OS refuses it. Files are linear handles
 // inside this package: each public function opens and closes its own, so
 // none escapes and every path closes it exactly once.
@@ -9,6 +9,9 @@
 // variants take an `in Slice[u8]`): on Unix any bytes but NUL, on Windows
 // UTF-8. Modules:
 // - `walk`: sorted directory listings and recursive walks (`Entries`).
+
+use self::sys::os as os;
+use self::sys::os::{FsDir, FsFile, FsMeta};
 
 // Why an operation failed. `kind` is one of the codes below
 // (`not_found()` and friends); `os` is the raw OS error (`errno`, or
@@ -112,11 +115,11 @@ pub fn read_path(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoErr
 pub fn read_path_limit(in path: Slice[u8], limit: u64) -> ChunkSeq[u8]
     eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    let f = match StdFs::vstd_fs_open(in path, mode_read(), inout err) {
+    let f = match os::vstd_fs_open(in path, mode_read(), inout err) {
         Option::Some(f) => f,
         Option::None => return raise_io(err),
     };
-    let len = StdFs::vstd_fs_file_len(in f);
+    let len = os::vstd_fs_file_len(in f);
     read_opened_limit(sink f, len, limit)
 }
 
@@ -128,7 +131,7 @@ fn read_opened_limit(sink f: FsFile, len: u64, limit: u64) -> ChunkSeq[u8]
     let n = if len < limit { len } else { limit };
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     buf.resize(n, 0);
-    let got = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
+    let got = os::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
     if err == 0 && got == n {
         let mut more: ChunkSeq[u8] = ChunkSeq::new[u8]();
         more.resize(4096, 0);
@@ -139,7 +142,7 @@ fn read_opened_limit(sink f: FsFile, len: u64, limit: u64) -> ChunkSeq[u8]
             }
             let room = limit -% at;
             let step: u64 = if room < 4096 { room } else { 4096 };
-            let m = StdFs::vstd_fs_read(inout f, inout more[0..step], inout err);
+            let m = os::vstd_fs_read(inout f, inout more[0..step], inout err);
             if m == 0 || err != 0 {
                 break;
             }
@@ -149,7 +152,7 @@ fn read_opened_limit(sink f: FsFile, len: u64, limit: u64) -> ChunkSeq[u8]
         // The file shrank while it was read.
         buf.truncate(got);
     }
-    StdFs::vstd_fs_close(sink f);
+    os::vstd_fs_close(sink f);
     if err != 0 {
         return raise_io(err);
     }
@@ -198,15 +201,15 @@ pub fn read_string(in path: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
 fn write_mode(in path: Slice[u8], in data: Slice[u8], mode: u32, sync: bool)
     eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    let mut f = match StdFs::vstd_fs_open(in path, mode, inout err) {
+    let mut f = match os::vstd_fs_open(in path, mode, inout err) {
         Option::Some(f) => f,
         Option::None => return raise_io(err),
     };
-    let failed = StdFs::vstd_fs_write(inout f, in data, inout err);
+    let failed = os::vstd_fs_write(inout f, in data, inout err);
     if failed == 0 && sync {
-        let s = StdFs::vstd_fs_sync(inout f, inout err);
+        let s = os::vstd_fs_sync(inout f, inout err);
     }
-    StdFs::vstd_fs_close(sink f);
+    os::vstd_fs_close(sink f);
     if err != 0 {
         raise_io(err)
     }
@@ -218,7 +221,7 @@ fn write_mode(in path: Slice[u8], in data: Slice[u8], mode: u32, sync: bool)
 // Write `data` to standard output via `wasi:cli/stdout@0.2.0`.
 pub fn write_stdout(in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    if StdFs::vstd_fs_write_stdout(in data, inout err) == 0 {
+    if os::vstd_fs_write_stdout(in data, inout err) == 0 {
         return raise_io(err);
     }
 }
@@ -228,7 +231,7 @@ pub fn stderr_accepts_ansi() -> bool { false }
 
 pub fn write_stderr(in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    if StdFs::vstd_fs_write_stderr(in data, inout err) == 0 {
+    if os::vstd_fs_write_stderr(in data, inout err) == 0 {
         return raise_io(err);
     }
 }
@@ -311,7 +314,7 @@ fn replace_path_inner(
     // The temporary file goes beside `path`, under a short name of its own
     // (so a target name near the file system's limit still works):
     // "<dir>.vst-<16 hex digits>.tmp", using the instance's counter.
-    let cut = StdFs::vstd_fs_parent_len(in path);
+    let cut = os::vstd_fs_parent_len(in path);
     let mut temp: ChunkSeq[u8] = ChunkSeq::new[u8]();
     temp.extend(in path[0..cut]);
     temp.extend(in ".vst-".as_bytes());
@@ -320,11 +323,11 @@ fn replace_path_inner(
     let mut attempts: u64 = 0;
     let mut f = loop {
         temp.truncate(prefix);
-        push_hex(inout temp, StdFs::vstd_fs_unique());
+        push_hex(inout temp, os::vstd_fs_unique());
         temp.extend(in ".tmp".as_bytes());
         attempts = attempts +% 1;
         err = 0;
-        match StdFs::vstd_fs_open(in temp.as_slice(), mode_create_new(), inout err) {
+        match os::vstd_fs_open(in temp.as_slice(), mode_create_new(), inout err) {
             Option::Some(file) => break file,
             Option::None => {
                 if error_of(err).kind != already_exists() || attempts >= STAGING_ATTEMPTS {
@@ -334,17 +337,17 @@ fn replace_path_inner(
         }
     };
     staged = true;
-    let failed = StdFs::vstd_fs_write(inout f, in data, inout err);
+    let failed = os::vstd_fs_write(inout f, in data, inout err);
     if failed == 0 {
-        let s = StdFs::vstd_fs_sync(inout f, inout err);
+        let s = os::vstd_fs_sync(inout f, inout err);
     }
-    StdFs::vstd_fs_close(sink f);
+    os::vstd_fs_close(sink f);
     if err == 0 {
-        let r = StdFs::vstd_fs_rename(in temp.as_slice(), in path, inout err);
+        let r = os::vstd_fs_rename(in temp.as_slice(), in path, inout err);
     }
     if err != 0 {
         let mut ignored: u64 = 0;
-        let r = StdFs::vstd_fs_remove_file(in temp.as_slice(), inout ignored);
+        let r = os::vstd_fs_remove_file(in temp.as_slice(), inout ignored);
         return raise_io(err);
     }
     if !sync_parent {
@@ -356,7 +359,7 @@ fn replace_path_inner(
     } else {
         dir.extend(in path[0..cut]);
     }
-    let s = StdFs::vstd_fs_sync_dir(in dir.as_slice(), inout err);
+    let s = os::vstd_fs_sync_dir(in dir.as_slice(), inout err);
     if err != 0 {
         raise_io(err)
     }
@@ -399,14 +402,14 @@ pub fn file_readonly(_id: FileId) -> Option[bool] {
 pub fn read_nofollow_limit(in path: Slice[u8], limit: u64) -> Opened
     eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    let f = match StdFs::vstd_fs_open(in path, MODE_READ_NOFOLLOW, inout err) {
+    let f = match os::vstd_fs_open(in path, MODE_READ_NOFOLLOW, inout err) {
         Option::Some(f) => f,
         Option::None => return raise_io(err),
     };
     let mut m = empty_meta();
-    let status = StdFs::vstd_fs_file_metadata(in f, inout m, inout err);
+    let status = os::vstd_fs_file_metadata(in f, inout m, inout err);
     if status != 0 {
-        StdFs::vstd_fs_close(sink f);
+        os::vstd_fs_close(sink f);
         return raise_io(err);
     }
     let id = FileId {
@@ -421,7 +424,7 @@ pub fn read_nofollow_limit(in path: Slice[u8], limit: u64) -> Opened
     let bytes = if id.regular && id.size < limit {
         read_opened_limit(sink f, id.size, limit)
     } else {
-        StdFs::vstd_fs_close(sink f);
+        os::vstd_fs_close(sink f);
         ChunkSeq::new[u8]()
     };
     Opened { bytes, id }
@@ -439,15 +442,15 @@ pub fn create_staged(in path: Slice[u8], in data: Slice[u8], perm: u32)
     eff [Ffi[StdFs], Fail[IoError]] {
     let _ = perm;
     let mut err: u64 = 0;
-    let mut f = match StdFs::vstd_fs_open(in path, mode_create_new(), inout err) {
+    let mut f = match os::vstd_fs_open(in path, mode_create_new(), inout err) {
         Option::Some(f) => f,
         Option::None => return raise_io(err),
     };
-    let mut failed = StdFs::vstd_fs_write(inout f, in data, inout err);
+    let mut failed = os::vstd_fs_write(inout f, in data, inout err);
     if failed == 0 {
-        failed = StdFs::vstd_fs_sync(inout f, inout err);
+        failed = os::vstd_fs_sync(inout f, inout err);
     }
-    StdFs::vstd_fs_close(sink f);
+    os::vstd_fs_close(sink f);
     if failed != 0 {
         remove_staged(in path);
         return raise_io(err);
@@ -456,30 +459,30 @@ pub fn create_staged(in path: Slice[u8], in data: Slice[u8], perm: u32)
 
 pub fn remove_staged(in path: Slice[u8]) eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
-    let _ = StdFs::vstd_fs_remove_file(in path, inout err);
+    let _ = os::vstd_fs_remove_file(in path, inout err);
 }
 
 pub fn process_id() -> u32 { 0 }
 
 pub fn rename_path(in from: Slice[u8], in to: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    check(StdFs::vstd_fs_rename(in from, in to, inout err), err);
+    check(os::vstd_fs_rename(in from, in to, inout err), err);
 }
 
 pub fn rename(in from: Str, in to: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    check(StdFs::vstd_fs_rename(in from.as_bytes(), in to.as_bytes(), inout err), err);
+    check(os::vstd_fs_rename(in from.as_bytes(), in to.as_bytes(), inout err), err);
 }
 
 pub fn remove_file(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    check(StdFs::vstd_fs_remove_file(in path.as_bytes(), inout err), err);
+    check(os::vstd_fs_remove_file(in path.as_bytes(), inout err), err);
 }
 
 // Remove an empty directory.
 pub fn remove_dir(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    check(StdFs::vstd_fs_remove_dir(in path.as_bytes(), false, inout err), err);
+    check(os::vstd_fs_remove_dir(in path.as_bytes(), false, inout err), err);
 }
 
 const DIR_NAME_INITIAL_CAP: u64 = 256;
@@ -500,7 +503,7 @@ struct DirectoryContents {
 
 pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    let mut d = match StdFs::vstd_fs_read_dir(in path, inout err) {
+    let mut d = match os::vstd_fs_read_dir(in path, inout err) {
         Option::Some(d) => d,
         Option::None => return raise_io(err),
     };
@@ -513,7 +516,7 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     buf.resize(DIR_NAME_INITIAL_CAP, 0);
     loop {
         let mut kind: u32 = 0;
-        let n = StdFs::vstd_fs_dir_next(inout d, inout buf.as_slice_mut(), inout kind);
+        let n = os::vstd_fs_dir_next(inout d, inout buf.as_slice_mut(), inout kind);
         if n < 0 {
             break;
         }
@@ -526,7 +529,7 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
             entries.kinds.push(kind);
         }
     }
-    StdFs::vstd_fs_dir_close(sink d);
+    os::vstd_fs_dir_close(sink d);
 
     let needs_slash = if path.is_empty() {
         false
@@ -556,18 +559,18 @@ pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
             remove_dir_all_path(in child.as_slice());
         } else {
             let mut ferr: u64 = 0;
-            check(StdFs::vstd_fs_remove_file(in child.as_slice(), inout ferr), ferr);
+            check(os::vstd_fs_remove_file(in child.as_slice(), inout ferr), ferr);
         }
         start = end;
     }
     let mut rerr: u64 = 0;
-    check(StdFs::vstd_fs_remove_dir(in path, false, inout rerr), rerr);
+    check(os::vstd_fs_remove_dir(in path, false, inout rerr), rerr);
 }
 
 // Create one directory; its parent must exist.
 pub fn create_dir(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    check(StdFs::vstd_fs_create_dir(in path.as_bytes(), false, inout err), err);
+    check(os::vstd_fs_create_dir(in path.as_bytes(), false, inout err), err);
 }
 
 // WASI has no directory mode: a plain directory.
@@ -592,14 +595,14 @@ pub fn copy(in from: Str, in to: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
         return raise_kind(invalid_input());
     }
     let mut err: u64 = 0;
-    let mut src = match StdFs::vstd_fs_open(in from.as_bytes(), mode_read(), inout err) {
+    let mut src = match os::vstd_fs_open(in from.as_bytes(), mode_read(), inout err) {
         Option::Some(f) => f,
         Option::None => return raise_io(err),
     };
-    let mut dst = match StdFs::vstd_fs_open(in to.as_bytes(), mode_truncate(), inout err) {
+    let mut dst = match os::vstd_fs_open(in to.as_bytes(), mode_truncate(), inout err) {
         Option::Some(f) => f,
         Option::None => {
-            StdFs::vstd_fs_close(sink src);
+            os::vstd_fs_close(sink src);
             return raise_io(err);
         },
     };
@@ -607,17 +610,17 @@ pub fn copy(in from: Str, in to: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     buf.resize(65536, 0);
     loop {
-        let n = StdFs::vstd_fs_read(inout src, inout buf.as_slice_mut(), inout err);
+        let n = os::vstd_fs_read(inout src, inout buf.as_slice_mut(), inout err);
         if err != 0 || n == 0 {
             break;
         }
-        if StdFs::vstd_fs_write(inout dst, in buf[0..n], inout err) != 0 {
+        if os::vstd_fs_write(inout dst, in buf[0..n], inout err) != 0 {
             break;
         }
         total = total +% n;
     }
-    StdFs::vstd_fs_close(sink dst);
-    StdFs::vstd_fs_close(sink src);
+    os::vstd_fs_close(sink dst);
+    os::vstd_fs_close(sink src);
     if err != 0 {
         return raise_io(err);
     }
@@ -632,7 +635,7 @@ pub fn create_dir_all(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
 
 pub fn create_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    check(StdFs::vstd_fs_create_dir(in path, true, inout err), err);
+    check(os::vstd_fs_create_dir(in path, true, inout err), err);
 }
 
 fn empty_meta() -> FsMeta {
@@ -642,7 +645,7 @@ fn empty_meta() -> FsMeta {
 fn meta_path(in path: Slice[u8], follow: bool) -> Metadata eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
     let mut m = empty_meta();
-    check(StdFs::vstd_fs_metadata(in path, follow, inout m, inout err), err);
+    check(os::vstd_fs_metadata(in path, follow, inout m, inout err), err);
     Metadata { size: m.size, mtime_s: m.mtime_s, mtime_ns: m.mtime_ns, kind: m.kind, mode: 0 }
 }
 
@@ -743,14 +746,14 @@ pub fn is_executable(in path: Str) -> bool eff [Ffi[StdFs]] {
 pub fn is_executable_path(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
     let mut m = FsMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
-    StdFs::vstd_fs_metadata(in path, true, inout m, inout err) == 0 && m.kind == kind_file()
+    os::vstd_fs_metadata(in path, true, inout m, inout err) == 0 && m.kind == kind_file()
 }
 
 // Whether `path` names anything (following symbolic links). Never fails.
 pub fn exists(in path: Str) -> bool eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
     let mut m = FsMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
-    StdFs::vstd_fs_metadata(in path.as_bytes(), true, inout m, inout err) == 0
+    os::vstd_fs_metadata(in path.as_bytes(), true, inout m, inout err) == 0
 }
 
 // `Path::is_dir`: whether `path` names a directory, following symbolic
@@ -769,7 +772,7 @@ pub fn is_file_path(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 fn path_kind(in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
     let mut m = FsMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
-    if StdFs::vstd_fs_metadata(in path, true, inout m, inout err) != 0 {
+    if os::vstd_fs_metadata(in path, true, inout m, inout err) != 0 {
         return kind_other();
     }
     m.kind

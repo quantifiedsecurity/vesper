@@ -11,8 +11,11 @@ session seam of `@vesper/driver-engines`:
   result, an error object or a decline.
 
 The CLI's override of `@vesper/driver-engines` answers both with
-[`@vesper/lsp-session`](../vesper-lsp-session/README.md). A decline ends the
-session with the refusal text `lsp_declined()`.
+[`@vesper/lsp-session`](../vesper-lsp-session/README.md). The server stays up
+when the session declines: a document it cannot analyze publishes a
+`VESPER_ANALYSIS_UNAVAILABLE` warning, and a request is answered with error
+`-32003`, "Checked source analysis is unavailable". Notifications for a
+`Loom.toml` manifest are ignored.
 
 `serve_live` reads its `Client` as bytes arrive and writes its frames itself,
 with `read_wait` (`poll` on Unix, `PeekNamedPipe` on Windows) and `write_all`
@@ -31,5 +34,5 @@ controls whether the virtual document accepts typing.
 `src/mirrors.ves` keeps, for each open document, the recovery record the
 session computes, packed with the documents the session reads.
 
-The proof ledger keeps at most 4,096 `vesper.proofAudit` records; a session
-that runs more commands ends with its decline.
+The proof ledger keeps at most 4,096 `vesper.proofAudit` records; a command
+past them is declined.

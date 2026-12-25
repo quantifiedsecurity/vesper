@@ -1,0 +1,124 @@
+// The compiler reads the upload, which a stranger wrote, so a registry runs it
+// under `vesper-confine` (`@vesper/tool-confine`): no network, no environment,
+// the compiler, the standard catalog, the system's libraries and the upload's
+// workspace to read, and only the workspace to write.
+use @vesper-std/fs::{IoError, canonicalize_path, is_dir_path};
+use @vesper-std/process::{ProcCommand, arg_bytes, command_path};
+use @vesper/tool-kit::{CONFINE_CPU, CONFINE_END, CONFINE_READ, CONFINE_WRITE};
+
+// Processor time one run of the compiler may take.
+const CPU_SECONDS: Str = "1800";
+const CHECKOUT_CATALOG: Str = "/packages/vesper-std";
+// Standard packages depend on their neighbours, so the compiler reads the
+// directory above the standard ones too.
+const CHECKOUT_PACKAGES: Str = "/packages";
+const INSTALLED_CATALOG: Str = "/share/vesper/std";
+const INSTALLED_PACKAGES: Str = "/share/vesper";
+const HERE: Str = ".";
+const NULL_DEVICE: Str = "/dev/null";
+const PATH_SEPARATOR: u8 = 47;
+
+fn allow(inout c.{args, nul}: ProcCommand, in flag: Str, in path: Slice[u8]) {
+    arg_bytes(inout c, in flag.as_bytes());
+    arg_bytes(inout c, in path);
+}
+
+fn reads(inout c.{args, nul}: ProcCommand, in path: Str) {
+    allow(inout c, in CONFINE_READ, in path.as_bytes());
+}
+
+// What a program reads to start on Linux and to size itself.
+fn allow_system(inout c.{args, nul}: ProcCommand) {
+    reads(inout c, in "/usr");
+    reads(inout c, in "/lib");
+    reads(inout c, in "/lib64");
+    reads(inout c, in "/etc/ld.so.cache");
+    reads(inout c, in "/proc/self");
+    reads(inout c, in "/proc/meminfo");
+    reads(inout c, in "/proc/cpuinfo");
+    reads(inout c, in "/sys/devices/system/cpu");
+    reads(inout c, in "/sys/fs/cgroup");
+    reads(inout c, in "/dev/urandom");
+}
+
+fn joined(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+// Adds `directory/packages` when `directory/catalog` is a directory.
+fn holds_catalog(
+    inout c.{args, nul}: ProcCommand,
+    in directory: Slice[u8],
+    in catalog: Str,
+    in packages: Str,
+) -> bool eff [Ffi[StdFs]] {
+    let found = joined(in directory, in catalog);
+    if !is_dir_path(in found.as_slice()) {
+        return false;
+    }
+    let above = joined(in directory, in packages);
+    allow(inout c, in CONFINE_READ, in above.as_slice());
+    true
+}
+
+// Adds the standard catalog the compiler finds in `start` or above it.
+fn allow_catalog(inout c.{args, nul}: ProcCommand, in start: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut current = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        current = canonicalize_path(in start);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    loop {
+        let checkout = holds_catalog(
+            inout c,
+            in current.as_slice(),
+            in CHECKOUT_CATALOG,
+            in CHECKOUT_PACKAGES,
+        );
+        if checkout
+            || holds_catalog(
+                inout c,
+                in current.as_slice(),
+                in INSTALLED_CATALOG,
+                in INSTALLED_PACKAGES,
+            )
+            || current.is_empty()
+        {
+            return;
+        }
+        let mut at = current.len() -% 1;
+        while at != 0 && current.try_get(at) != Option::Some(PATH_SEPARATOR) {
+            at = at -% 1;
+        }
+        current.truncate(at);
+    }
+}
+
+// The command that starts `compiler` on the workspace at `root`, under the
+// program at `confine` when one is named.
+pub fn compiler_command(
+    in confine: Slice[u8],
+    in compiler: Slice[u8],
+    in root: Slice[u8],
+) -> ProcCommand eff [Ffi[StdFs]] {
+    if confine.is_empty() {
+        return command_path(in compiler);
+    }
+    let mut c = command_path(in confine);
+    allow_system(inout c);
+    allow(inout c, in CONFINE_READ, in compiler);
+    allow_catalog(inout c, in root);
+    allow_catalog(inout c, in HERE.as_bytes());
+    allow(inout c, in CONFINE_WRITE, in root);
+    allow(inout c, in CONFINE_WRITE, in NULL_DEVICE.as_bytes());
+    arg_bytes(inout c, in CONFINE_CPU.as_bytes());
+    arg_bytes(inout c, in CPU_SECONDS.as_bytes());
+    arg_bytes(inout c, in CONFINE_END.as_bytes());
+    arg_bytes(inout c, in compiler);
+    c
+}

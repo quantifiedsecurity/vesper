@@ -381,19 +381,11 @@ fn has_effects(in types: Types, row_ty: u32) -> bool {
     row.n > 0 || row.tail != 0
 }
 
-// Whether `func` names every effect it has and takes no `inout` parameter, so
-// its blocks can be written over a monad with a capability per effect.
+// Whether `func` names every effect it has, so its blocks can be written over
+// a monad with a capability per effect.
 fn has_closed_row(in types: Types, in func: Fun) -> bool {
     let row = types.row(types.node(func.effects).r2);
-    if row.n == 0 || row.tail != 0 {
-        return false;
-    }
-    for k in 0..func.params.len() {
-        if func.param(k).pass == TyPass::Inout {
-            return false;
-        }
-    }
-    true
+    row.n > 0 && row.tail == 0
 }
 
 // `effectful_arrow`.
@@ -920,6 +912,26 @@ fn compatible_effects(
     true
 }
 
+// Whether the call at `inst` lends `inout` an argument that names no place, such
+// as a range of a sequence. The structured extractor writes such a loan back.
+fn lends_without_place(in program: Program, in fns: Fns, inst: InstRow) -> bool {
+    let args_at = inc(inst.a);
+    let callee = fns.find(n32(program.op(inst.a)));
+    if callee == NONE32 {
+        return false;
+    }
+    let sig = fns.sig(w(callee));
+    for k in 0..program.op(args_at) {
+        if k < sig.param_count
+            && widen_u64(fns.param(sig, k).pass) == TyPass::Inout
+            && program.op(add(arg_at(args_at, k), ARG_ROOT)) == 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn takes(
     in program: Program,
     in names: Names,
@@ -928,7 +940,7 @@ pub fn takes(
     in fns: Fns,
     in fn_by_name: ChunkSeq[u32],
     in func: Fun,
-    looping: bool,
+    needs_blocks: bool,
 ) -> bool {
     for k in 0..func.value_tys.len() {
         if effectful_arrow(in types, u32_at(in func.value_tys, k)) {
@@ -936,9 +948,9 @@ pub fn takes(
         }
     }
     let generator = generator_row(in names, in types, in world, in func);
-    // An effectful function that loops has no structured form, so its blocks
-    // are written too.
-    let monadic = generator || (looping && has_closed_row(in types, in func));
+    // An effectful function that loops, or returns where the source form
+    // cannot, has its blocks written too.
+    let monadic = generator || (needs_blocks && has_closed_row(in types, in func));
     if !monadic && has_effects(in types, func.effects) {
         return false;
     }
@@ -946,6 +958,9 @@ pub fn takes(
         let block = func.block(in program, block_index);
         for inst_index in 0..block.ic {
             let inst = program.inst(add(block.i0, inst_index));
+            if inst.op == Op::Call && lends_without_place(in program, in fns, inst) {
+                return false;
+            }
             let failure = instruction_failure(
                 in program,
                 in names,
@@ -1067,12 +1082,17 @@ pub fn takes(
                     if !mutable_param {
                         continue;
                     }
-                    if sig.param_count != 1
-                        || fns.param(sig, 0).proj_count != 0
-                        || program.op(args) != 1
-                        || !owned_child_argument(in program, in func, arg_at(args, 0))
-                        || !generator_row(in names, in types, in world, in child)
-                    {
+                    // A looping function writes the values back after the
+                    // call. A generator only polls a child it owns.
+                    if generator_row(in names, in types, in world, in child) {
+                        if sig.param_count != 1
+                            || fns.param(sig, 0).proj_count != 0
+                            || program.op(args) != 1
+                            || !owned_child_argument(in program, in func, arg_at(args, 0))
+                        {
+                            return false;
+                        }
+                    } else if generator || !monadic {
                         return false;
                     }
                 }

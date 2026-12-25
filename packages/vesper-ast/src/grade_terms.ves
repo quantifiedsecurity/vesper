@@ -1,5 +1,7 @@
-// Nonnegative affine costs over immutable unsigned parameters. Each term's
-// slopes are an immutable range in the inference arena. Ordering by parameter
+// Nonnegative affine costs over immutable unsigned parameters and the lengths
+// of snapshot and slice parameters. A length has no largest value, so a bound
+// admits it only with a coefficient at least as large as the inferred one. Each
+// term's slopes are an immutable range in the inference arena. Ordering by parameter
 // position is independent of the symbols used by callers and callees.
 use self::{
     Ast,
@@ -11,11 +13,14 @@ use self::{
     type_name,
     none,
     EX_NAME,
+    EX_CALL,
+    EX_FIELD,
     EX_BINARY,
     EX_LITERAL,
     LIT_INT,
 };
 use @vesper-std/intern::symbol_from_id;
+use @vesper/check-data::names::{HALF_OPEN_RANGE, SEQ_LEN, SEQ_SNAP, SLICE_TYPE_NAME};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{inc, w};
 use self::contracts::spells;
@@ -234,6 +239,63 @@ pub fn peak(in a: Ast, in p: Proof, params: u32, x: Cost) -> Option[u64] {
     excess(in a, in p, params, x, constant(0))
 }
 
+// Whether the scalar part of `x` fits a word at every value of its parameters.
+pub fn fits(in a: Ast, inout p: Proof, params: u32, x: Cost) -> bool {
+    let mut scalar = x;
+    for i in 0..x.len {
+        if let Option::Some(param) = a.params.at(w(list_at(in a, params, i))) {
+            if has_length(in a, param) {
+                scalar = at_zero(inout p, scalar, i);
+            }
+        }
+    }
+    peak(in a, in p, params, scalar).is_some()
+}
+
+// A snapshot the function cannot replace, so its length is one number.
+pub fn snapshot(in a: Ast, param: ParamNode) -> bool {
+    param.pass != TyPass::Inout && spells(in a, type_name(in a, param.ty), in SEQ_SNAP)
+}
+
+// Whether `name` is the builtin slice type, which no declaration of the
+// program replaces.
+fn builtin_slice(in a: Ast, name: u32) -> bool {
+    if !spells(in a, name, in SLICE_TYPE_NAME) {
+        return false;
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name == name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// A parameter whose length a bound may name: a snapshot, or a slice the
+// function cannot replace.
+pub fn has_length(in a: Ast, param: ParamNode) -> bool {
+    snapshot(in a, param)
+        || (param.pass != TyPass::Inout && builtin_slice(in a, type_name(in a, param.ty)))
+}
+
+// The position among `params` of the sized parameter that the expression `id`
+// names.
+pub fn length_param(in a: Ast, params: u32, id: u32) -> Option[u64] {
+    let e = expr_at(in a, id);
+    if e.kind != EX_NAME {
+        return Option::None;
+    }
+    for i in 0..list_len(in a, params) {
+        let param = a.params.at(w(list_at(in a, params, i)))?;
+        if param.name == e.a && has_length(in a, param) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
 pub fn term_in_scope(
     in a: Ast,
     inout p: Proof,
@@ -281,8 +343,16 @@ pub fn term_in_scope(
         } else {
             return Option::None;
         };
-        let _ = peak(in a, in p, params, v)?;
+        if !fits(in a, inout p, params, v) {
+            return Option::None;
+        }
         return Option::Some(v);
+    } else if e.kind == EX_CALL && list_len(in a, e.c) == 0 {
+        let callee = expr_at(in a, e.a);
+        if callee.kind == EX_FIELD && spells(in a, callee.b, in SEQ_LEN) {
+            let index = length_param(in a, params, callee.a)?;
+            return Option::Some(variable(inout p, index));
+        }
     }
     Option::None
 }

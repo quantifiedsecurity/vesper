@@ -1,0 +1,146 @@
+// The Landlock ruleset of the confined program: everything the file system can
+// do is denied but what a rule gives, no TCP port can be bound or reached, and
+// no process outside can be signalled. Older kernels lack the last two.
+// The rules hold for the program and for every process it starts.
+use @vesper/ffi::{OsError, c_str};
+use @vesper-std/fs::is_dir_path;
+use super::sys::confine_sys::{O_PATH_CLOEXEC, close, malloc, open, store_word, syscall};
+
+// The system call numbers, the same on x86-64 and AArch64.
+const CREATE_RULESET: i64 = 444;
+const ADD_RULE: i64 = 445;
+const RESTRICT_SELF: i64 = 446;
+// `LANDLOCK_CREATE_RULESET_VERSION`: answer the kernel's ABI, make nothing.
+const ASK_VERSION: u64 = 1;
+const RULE_PATH_BENEATH: u64 = 1;
+
+// The file system rights: `EXECUTE` through `MAKE_SYM` are ABI 1, then `REFER`,
+// `TRUNCATE` and `IOCTL_DEV`.
+const EXECUTE: u64 = 1;
+const WRITE_FILE: u64 = 2;
+const READ_FILE: u64 = 4;
+const READ_DIR: u64 = 8;
+const FIRST_ABI_RIGHTS: u64 = 8191;
+const REFER: u64 = 8192;
+const TRUNCATE: u64 = 16384;
+const IOCTL_DEV: u64 = 32768;
+const REFER_ABI: i64 = 2;
+const TRUNCATE_ABI: i64 = 3;
+// The ABI that adds the TCP rights, bind and connect.
+const NETWORK_ABI: i64 = 4;
+const NETWORK_RIGHTS: u64 = 3;
+const IOCTL_ABI: i64 = 5;
+// The ABI that adds scopes: abstract Unix sockets and signals stay inside.
+const SCOPE_ABI: i64 = 6;
+const SCOPES: u64 = 3;
+// The rights a rule on a file that is not a directory may carry.
+const FILE_RIGHTS: u64 = 49159;
+
+// `struct landlock_ruleset_attr`: the file system rights, the network ones,
+// then the scopes; older kernels take only the first one or two.
+const RULESET_BYTES: u64 = 24;
+const WITHOUT_SCOPES_BYTES: u64 = 16;
+const FILE_SYSTEM_ONLY_BYTES: u64 = 8;
+const SCOPES_AT: u64 = 16;
+// `struct landlock_path_beneath_attr`, packed: the rights, then the descriptor.
+const RULE_BYTES: u64 = 12;
+const RULE_DESCRIPTOR_AT: u64 = 8;
+const RULE_DESCRIPTOR_BYTES: u64 = 4;
+const WORD_BYTES: u64 = 8;
+
+pub struct Ruleset {
+    pub descriptor: u64,
+    // Every file system right the kernel knows.
+    pub handled: u64,
+}
+
+fn call(number: i64, first: u64, second: u64, third: u64) -> i64 eff [Ffi[confine_sys]] {
+    match syscall(number, first, second, third, 0) {
+        Result::Ok(value) => value,
+        Result::Err(failure) => 0 -% widen_i64(failure.code),
+    }
+}
+
+fn put_word(address: u64, value: u64, length: u64) eff [Ffi[confine_sys]] {
+    let _ = store_word(address, in value, length);
+}
+
+fn handled_rights(abi: i64) -> u64 {
+    let mut rights = FIRST_ABI_RIGHTS;
+    if abi >= REFER_ABI {
+        rights = rights | REFER;
+    }
+    if abi >= TRUNCATE_ABI {
+        rights = rights | TRUNCATE;
+    }
+    if abi >= IOCTL_ABI {
+        rights = rights | IOCTL_DEV;
+    }
+    rights
+}
+
+// An empty ruleset; `Option::None` when the kernel has no Landlock.
+pub fn new_ruleset() -> Option[Ruleset] eff [Ffi[confine_sys]] {
+    let abi = call(CREATE_RULESET, 0, 0, ASK_VERSION);
+    if abi < 1 {
+        return Option::None;
+    }
+    let handled = handled_rights(abi);
+    let attributes = malloc(RULESET_BYTES);
+    if attributes == 0 {
+        return Option::None;
+    }
+    put_word(attributes, handled, WORD_BYTES);
+    put_word(attributes +% WORD_BYTES, NETWORK_RIGHTS, WORD_BYTES);
+    put_word(attributes +% SCOPES_AT, SCOPES, WORD_BYTES);
+    let size = if abi >= SCOPE_ABI {
+        RULESET_BYTES
+    } else if abi >= NETWORK_ABI {
+        WITHOUT_SCOPES_BYTES
+    } else {
+        FILE_SYSTEM_ONLY_BYTES
+    };
+    let descriptor = call(CREATE_RULESET, attributes, size, 0);
+    if descriptor < 0 {
+        return Option::None;
+    }
+    Option::Some(Ruleset { descriptor: wrapping_u64(descriptor), handled })
+}
+
+// Allows reading and running what is at and below `path`, and with `writing`
+// everything else too.
+pub fn allow(in ruleset: Ruleset, in path: Slice[u8], writing: bool) -> bool
+    eff [Ffi[StdFs], Ffi[confine_sys]] {
+    let Option::Some(name) = c_str(in path) else {
+        return false;
+    };
+    let mut rights = if writing {
+        ruleset.handled
+    } else {
+        EXECUTE | READ_FILE | READ_DIR
+    };
+    if !is_dir_path(in path) {
+        rights = rights & FILE_RIGHTS;
+    }
+    let file = match open(in name, O_PATH_CLOEXEC, 0) {
+        Result::Ok(descriptor) => descriptor,
+        Result::Err(_) => return false,
+    };
+    let rule = malloc(RULE_BYTES);
+    if rule == 0 {
+        return false;
+    }
+    put_word(rule, rights & ruleset.handled, WORD_BYTES);
+    put_word(rule +% RULE_DESCRIPTOR_AT, wrapping_u64(widen_i64(file)), RULE_DESCRIPTOR_BYTES);
+    let added = syscall(ADD_RULE, ruleset.descriptor, RULE_PATH_BENEATH, rule, 0);
+    let _ = close(file);
+    match added {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Confines this process to the ruleset. `PR_SET_NO_NEW_PRIVS` must be set.
+pub fn restrict(in ruleset: Ruleset) -> bool eff [Ffi[confine_sys]] {
+    call(RESTRICT_SELF, ruleset.descriptor, 0, 0) == 0
+}

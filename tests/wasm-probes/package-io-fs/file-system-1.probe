@@ -7,6 +7,8 @@
 // left: /work/d2/x/
 // missing: /work/d2/x/y
 
+use @vesper-std/fs::{IoError, metadata_path, symlink_metadata_path};
+
 fn path(in name: Str) -> ChunkSeq[u8] {
     let mut p = ChunkSeq::new[u8]();
     p.extend(in "/work/".as_bytes());
@@ -67,17 +69,31 @@ fn dir(in name: Str, all: bool) -> u64 eff [Ffi[StdFs]] {
     let s = StdFs::vstd_fs_create_dir(in p.as_slice(), all, inout err);
     mix(widen_u64(s), err)
 }
+// `vstd_fs_metadata` through @vesper-std/fs, which holds its struct: the status
+// and error it reported, then the size, kind and age of what it found.
 fn meta(in name: Str, follow: bool) -> u64 eff [Ffi[StdFs]] {
-    let mut err: u64 = 0;
     let p = path(name);
-    let mut m = FsMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
-    let s = StdFs::vstd_fs_metadata(in p.as_slice(), follow, inout m, inout err);
-    let recent: u64 = if m.mtime_s > 1700000000 { 1 } else { 0 };
-    // A directory's size depends on the file system, so it is left out.
-    let size: u64 = if m.kind == meta_kind_dir() { 0 } else { m.size };
-    mix(mix(mix(mix(widen_u64(s), err), size), widen_u64(m.kind)), recent)
+    handle Fail[IoError] in {
+        let m = if follow {
+            metadata_path(in p.as_slice())
+        } else {
+            symlink_metadata_path(in p.as_slice())
+        };
+        let recent: u64 = if m.mtime_s > 1700000000 { 1 } else { 0 };
+        // A directory's size depends on the file system, so it is left out.
+        let size: u64 = if m.kind == meta_kind_dir() { 0 } else { m.size };
+        mix(mix(mix(mix(0, 0), size), widen_u64(m.kind)), recent)
+    } with {
+        return v => v,
+        raise(e, _) => {
+            // The host's error word: the OS error above the kind.
+            let word = widen_u64(e.os) * error_kind_span() + widen_u64(e.kind);
+            mix(mix(mix(mix(1, word), 0), 0), 0)
+        },
+    }
 }
 fn meta_kind_dir() -> u32 { 2 }
+fn error_kind_span() -> u64 { 4294967296 }
 fn list(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
     let p = path(name);

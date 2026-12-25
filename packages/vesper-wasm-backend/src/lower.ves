@@ -86,6 +86,8 @@ use self::plan::{
     inert_native_effect,
     instance_key,
     instance_name,
+    is_effect_key,
+    is_key_of,
     prefixed_key,
     tvars_new,
 };
@@ -5091,7 +5093,8 @@ impl L {
                         0
                     };
                     let none = ChunkSeq::new[u32]();
-                    let block = self.callable(slot, root, false, false, in none);
+                    let nothing = ChunkSeq::new[bool]();
+                    let block = self.callable(slot, root, in nothing, false, in none);
                     self.set_value(dest_val, block);
                     return;
                 }
@@ -5585,7 +5588,8 @@ impl L {
                 self.refuse_counted_capture(captured);
                 values.push(self.read_name(alias));
             }
-            let block = self.callable(slot, function, true, true, in values);
+            let visible = self.lexical_evidence();
+            let block = self.callable(slot, function, in visible, true, in values);
             recycle(inout self.cur_fn.work.ids, sink values);
             self.set_value(dest_val, block);
         } else if op == Op::Vector {
@@ -5816,6 +5820,50 @@ impl L {
     }
 
     // `callable`: a callable block for table `slot`.
+    // For each evidence key, whether a function value written or passed on
+    // here holds it. It holds the capabilities in the lexical scope and takes
+    // the others from its call, so a handler that is only on the call stack is
+    // left out.
+    fn lexical_evidence(in self) -> ChunkSeq[bool] {
+        let mut visible = ChunkSeq::new[bool]();
+        for n in 0..self.env_keys.len() {
+            visible.push(self.in_lexical_scope(u32_at(in self.env_keys, n)));
+        }
+        visible
+    }
+
+    fn in_lexical_scope(in self, key: u32) -> bool {
+        // A label's evidence is bound by name, and `Alloc` is ambient.
+        if !is_effect_key(in self.ctx.names, key) {
+            return true;
+        }
+        let mut base = self.cur_fn.inst.base;
+        loop {
+            let sig_ref = self.ctx.fn_sig(base);
+            if sig_ref != 0 {
+                let sig = self.ctx.facts.sig(sig_ref -% 1);
+                // A row variable holds capabilities the row doesn't name.
+                if sig.tail != NONE32 {
+                    return true;
+                }
+                for j in 0..sig.eff_count {
+                    let effect = self.ctx.facts.eff(add(sig.eff_start, j));
+                    if is_key_of(in self.ctx.names, key, effect.name) {
+                        return true;
+                    }
+                }
+            }
+            let link = match self.plan.lex_link(base) {
+                Option::Some(found) => found,
+                Option::None => return false,
+            };
+            if link.handled != NONE32 && is_key_of(in self.ctx.names, key, link.handled) {
+                return true;
+            }
+            base = link.parent;
+        }
+    }
+
     fn callable(
         inout self.{
             alloc,
@@ -5829,7 +5877,7 @@ impl L {
         },
         slot: u32,
         function: u32,
-        snapshot: bool,
+        in visible: ChunkSeq[bool],
         has_caps: bool,
         in values: ChunkSeq[u32],
     ) -> u32 {
@@ -5847,10 +5895,15 @@ impl L {
         self.cur_fn.code.set(scratch);
         self.store(block, 0, scratch);
         let nkeys = self.env_globals.len();
-        let evidence = if snapshot && nkeys != 0 {
+        let evidence = if !visible.is_empty() {
             let evidence = self.alloc_block(8 *% nkeys);
             for n in 0..nkeys {
-                self.cur_fn.code.global_get(u32_at(in self.env_globals, n));
+                // A zero entry leaves the call's own handler in place.
+                if let Option::Some(true) = visible.try_get(n) {
+                    self.cur_fn.code.global_get(u32_at(in self.env_globals, n));
+                } else {
+                    self.cur_fn.code.i64_const(0);
+                }
                 self.cur_fn.code.set(scratch);
                 self.store(evidence, 8 *% n, scratch);
             }
@@ -5897,8 +5950,14 @@ impl L {
             has.push(false);
         }
         let row = self.ctx.types.row(node.r2);
+        // The value takes only the handlers in scope where it is passed on:
+        // one that is only on the call stack is left to the call.
+        let visible = self.lexical_evidence();
         if row.tail != 0 {
             for n in 0..nkeys {
+                if let Option::Some(false) = visible.try_get(n) {
+                    continue;
+                }
                 let ok1 = first.try_set(n, u32_at(in self.env_globals, n));
                 let ok2 = has.try_set(n, true);
             }
@@ -5947,6 +6006,9 @@ impl L {
                 NONE32
             };
             for n in 0..nkeys {
+                if let Option::Some(false) = visible.try_get(n) {
+                    continue;
+                }
                 let key = u32_at(in self.env_keys, n);
                 if key == eff_key
                     || (exact != NONE32 && key == exact)
@@ -8955,6 +9017,21 @@ impl L {
         {
             self.sub_str(args_at, recv, recv_ty, dest_val);
             return;
+        }
+        if seq_op == SQ_SUB_SLICE {
+            // A sub-slice of a packed view writes its packed copy.
+            let outer = self.find_packed_slice(self.ctx.ir.word(inc(self.seq_arg(args_at, 0))));
+            if outer != 0 {
+                if let Option::Some(view) = self.cur_fn.packed_slices.try_get(outer -% 1) {
+                    self.cur_fn.packed_slices.push(PackedSlice {
+                        vid: dest_val,
+                        recv: view.recv,
+                        buf: view.buf,
+                        lo: view.lo,
+                        len: view.len,
+                    });
+                }
+            }
         }
         if seq_op == SQ_SUB_SLICE
             && self.ctx.types.node(recv_dty).kind == TyKind::Tuple

@@ -48,14 +48,14 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{World, constructor, field_step};
 use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind, empty_calls};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, blank_scope_ends, pattern_end};
 use @vesper/place-ir::codes::{OPTIONAL_DROP, Op, Pat, Tag, Term, drop_kind};
 use self::facts::{
     FactNames,
+    borrowed_values,
     fact_names,
     is_drop_leaf,
     mentions_param,
-    scrutinees,
     type_contains_leaf,
 };
 
@@ -2807,7 +2807,7 @@ pub fn fail_exit_drops(
     if lending == Lending::Lent {
         lend_nested_captures(in names, cx.f.name, in cx.ps0, in cx.ps1, inout cx.pp);
     }
-    cx.borrowed = scrutinees(inout t.work, in p, fx, f, true);
+    cx.borrowed = borrowed_values(inout t.work, in p, fx, f);
     let mut plan = plan_new();
     if !elaborate_owned(inout t, inout names, in wd, inout dx, inout cx, in p, inout plan) {
         return false;
@@ -2920,7 +2920,7 @@ pub fn handle_drop_plan(
     let mut cx = cx_new(fi, f);
     header_words(in p, f, inout cx);
     lend_nested_captures(in names, cx.f.name, in cx.ps0, in cx.ps1, inout cx.pp);
-    cx.borrowed = scrutinees(inout t.work, in p, fx, f, true);
+    cx.borrowed = borrowed_values(inout t.work, in p, fx, f);
     let mut plan = plan_new();
     if !elaborate_owned(inout t, inout names, in wd, inout dx, inout cx, in p, inout plan) {
         return false;
@@ -3285,7 +3285,7 @@ fn elaborate(
         // Solving a function takes memory with its blocks times its values,
         // and nothing gives it back: only a function that holds a box is solved.
         let solved = if function_holds_box(inout t, in wd, inout dx, in p, f, in cx) {
-            cx.borrowed = scrutinees(inout t.work, in p, fx, f, true);
+            cx.borrowed = borrowed_values(inout t.work, in p, fx, f);
             elaborate_owned(inout t, inout names, in wd, inout dx, inout cx, in p, inout plan)
         } else {
             false
@@ -3299,22 +3299,55 @@ fn elaborate(
         write_plan(inout t.work, inout p, fi, inout plan, in cx.ar);
         return_vector[u64](inout t.work.words, sink joins);
     }
+    // The tables hold the releases lowering's scope-end marks placed; a
+    // backend reads a mark as a unit.
+    blank_scope_ends(inout p);
     DropStatus::Ok
 }
 
-// `elaborate_drops` for a backend that reads only the handle releases, and
-// refuses a closure that captures a handle and a generic instance over one.
-// It takes no call facts: no generic parameter is planned as a holder, and a
-// closure is planned as owning its captures.
-pub fn elaborate_drops_without_calls(
+// The method that reads a `Shared` count.
+const STRONG_COUNT: Str = "Shared::strong_count";
+
+// Whether a function but the method's own prelude body calls `strong_count`.
+fn reads_counts(in p: Program, in names: Names) -> bool {
+    for fi in 0..p.fn_count() {
+        let f = p.function(fi);
+        if names.spells(f.name, in STRONG_COUNT.as_bytes()) {
+            continue;
+        }
+        for bi in 0..f.bc {
+            let bk = p.block(add(f.b0, bi));
+            for k in 0..bk.ic {
+                let inst = p.inst(add(bk.i0, k));
+                if inst.op == Op::Call
+                    && names.spells(n32(p.op(inst.a)), in STRONG_COUNT.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The Wasm backend keeps counts for a program that reads one, and releases a
+// handle where the drop tables say. Plans those tables for such a program, as
+// `elaborate_drops` for a backend that reads only the handle releases: it takes
+// no call facts, so no generic parameter is planned as a holder, a closure is
+// planned as owning its captures, and a closure that captures a handle and a
+// generic instance over one are refused. False when they cannot be planned.
+pub fn plan_counted_releases(
     inout p: Program,
     inout names: Names,
     inout t: Types,
     in wd: World,
-) -> u64 {
+) -> bool {
+    if !reads_counts(in p, in names) {
+        return true;
+    }
     let fx = fact_names(inout names);
     let calls = empty_calls();
-    elaborate(inout p, inout names, inout t, in wd, in calls, fx, false)
+    elaborate(inout p, inout names, inout t, in wd, in calls, fx, false) == DropStatus::Ok
 }
 
 // A release listed in a function's drop tables.

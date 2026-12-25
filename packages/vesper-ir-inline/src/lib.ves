@@ -88,6 +88,8 @@ const O_INDIRECT: u8 = 18;
 const O_EXIT: u8 = 19;
 const O_HANDLE: u8 = 20;
 const O_CLOSURE: u8 = 21;
+// The end of the scope of the bindings it names (a count, then the names).
+const O_SCOPE_END: u8 = 22;
 
 // Terminators.
 const T_RETURN: u8 = 0;
@@ -149,7 +151,8 @@ const R_SITE_SEQUENCE: u32 = 32;
 const R_SITE_FIELD: u32 = 33;
 const R_SITE_REBIND: u32 = 34;
 const R_SITE_COLD: u32 = 35;
-const REASONS: u64 = 36;
+const R_SITE_ARRAY_VIEW: u32 = 36;
+const REASONS: u64 = 37;
 
 // Site rules: smallest cold side worth a call, and what the call adds.
 const MIN_COLD: u64 = 16;
@@ -849,6 +852,12 @@ fn read_op(
         for i in 0..graph_count {
             prog.ops.push(w(sym(in symbols, reader.word(in bytes))));
         }
+    } else if op == O_SCOPE_END {
+        let n = reader.word(in bytes);
+        prog.ops.push(n);
+        for i in 0..n {
+            prog.ops.push(w(sym(in symbols, reader.word(in bytes))));
+        }
     }
 }
 
@@ -1512,7 +1521,7 @@ fn folded_successors(
 // Free in `cost` (`cost_parts`).
 fn free(in prog: Prog, target: Tgt, func: Fun, inst: Inst) -> bool {
     let ops_at = w(inst.ops_at);
-    if inst.op == O_CONST || inst.op == O_UNIT || inst.op == O_LOOP {
+    if inst.op == O_CONST || inst.op == O_UNIT || inst.op == O_LOOP || inst.op == O_SCOPE_END {
         return true;
     }
     if inst.op == O_READ {
@@ -2169,6 +2178,43 @@ fn raises_untyped(in prog: Prog, fun_index: u32) -> bool {
     false
 }
 
+// The instruction of `func` that defines `value`.
+fn defining_inst(in prog: Prog, func: Fun, value: u32) -> Option[Inst] {
+    for block in 0..w(func.block_count) {
+        let block_row = prog.block(func, block);
+        for k in 0..w(block_row.inst_count) {
+            let inst = prog.inst_of(block_row, k);
+            if inst.dest == value {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+// Whether `value` of `func` is an interval of a fixed array, or an interval
+// of such an interval.
+fn views_fixed_array(in prog: Prog, func: Fun, value: u32) -> bool {
+    let mut at = value;
+    loop {
+        let inst = match defining_inst(in prog, func, at) {
+            Option::Some(found) => found,
+            Option::None => return false,
+        };
+        if inst.op != O_SEQ {
+            return false;
+        }
+        // The sliced value is the first argument, after their count.
+        let sliced = n32(prog.op(inc(w(inst.ops_at))));
+        let ty = prog.value_ty(func, w(sliced));
+        if !prog.has(ty, F_SLICE) {
+            return prog.has(ty, F_AGGREGATE) && !prog.has(ty, F_SEQUENCE);
+        }
+        at = sliced;
+    }
+    false
+}
+
 // `site_bindings`: the bindings for a call, or why it stays a call.
 fn site_bindings(
     inout scratch.{bound, generics, replaced}: InlineScratch,
@@ -2226,6 +2272,12 @@ fn site_bindings(
         let aggregate = prog.has(ty, F_AGGREGATE);
         let sequence = prog.has(ty, F_SEQUENCE);
         if prog.has(ty, F_SLICE) {
+            // Native code writes a view of a fixed array's narrow elements to
+            // a copy, which goes back after the call that takes the view. Such
+            // a call has to stay one (#10353).
+            if param.pass != TyPass::In && views_fixed_array(in prog, caller, value) {
+                return R_SITE_ARRAY_VIEW;
+            }
             let same = local
                 && prog.op(inc(place_at)) == 0
                 && prog.local_ty(caller, n32(prog.op(place_at))) == ty;
@@ -3499,6 +3551,20 @@ fn copy_op(inout prog: Prog, in renaming: Rename, inst: Inst) -> u32 {
         prog.ops.push(graph_count);
         for k in 0..graph_count {
             prog.ops.push(prog.op(add(inc(at), k)));
+        }
+    } else if op == O_SCOPE_END {
+        let n = prog.op(ops_at);
+        prog.ops.push(n);
+        for k in 0..n {
+            let name = prog.op(add(inc(ops_at), k));
+            let new_name = renaming.names.get(name);
+            prog.ops.push(
+                if new_name != NONE32 {
+                    w(new_name)
+                } else {
+                    name
+                }
+            );
         }
     }
     r#out
@@ -5031,6 +5097,11 @@ fn put_inst(in prog: Prog, inout r#out: ChunkSeq[u8], inst: Inst) {
             put_path(in prog, inout r#out, at);
             at = add(add(at, 2), prog.op(inc(at)));
         }
+    } else if op == O_SCOPE_END {
+        for k in 0..prog.op(ops_at) {
+            r#out.push(32);
+            put_name(in prog, inout r#out, prog.op(add(inc(ops_at), k)));
+        }
     }
     r#out.push(10);
 }
@@ -5240,7 +5311,7 @@ fn put_inst_words(in prog: Prog, inout r#out: ChunkSeq[u64], inst: Inst) {
         put_op_run(in prog, inout r#out, ops_at, 2);
     } else if op == O_PROJECT || op == O_TRY {
         r#out.push(prog.op(ops_at));
-    } else if op == O_TUPLE || op == O_VECTOR {
+    } else if op == O_TUPLE || op == O_VECTOR || op == O_SCOPE_END {
         put_op_run(in prog, inout r#out, ops_at, inc(prog.op(ops_at)));
     } else if op == O_DATA {
         put_op_run(in prog, inout r#out, ops_at, add(prog.op(inc(ops_at)), 2));
@@ -5475,7 +5546,7 @@ const GENERAL_INST_BIT_COST: u64 = 64;
 
 // The closed representation bit-cost of one instruction.
 fn op_bit_cost(op: u8) -> u64 {
-    if op == O_UNIT {
+    if op == O_UNIT || op == O_SCOPE_END {
         UNIT_OP_BIT_COST
     } else if op == O_CONST {
         CONST_SCALAR_BIT_COST

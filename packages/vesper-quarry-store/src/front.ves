@@ -13,7 +13,7 @@ use @vesper/quarry-catalog::{
     meta_table_root,
 };
 use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, store_error};
-use @vesper/quarry-tree::{Fault, Key, TreeError, why_text};
+use @vesper/quarry-tree::{Fault, Key, TreeError, Why, why_text};
 use @vesper/quarry-tree::entries::{Entries, entries_len, entries_new, is_tomb, key_at, push_entry};
 use @vesper/quarry-tree::index::{compare, prefix};
 use @vesper/quarry-tree::leaf::{
@@ -57,12 +57,10 @@ use self::store::{
     txn_outcome_error,
 };
 
-const NOT_FOUND: u64 = 18446744073709551615;
 const MAX_KEY_WORD: u64 = 18446744073709551615;
 // `walk_range` visits every version in range; a read that stops at the first
 // version a snapshot sees passes the snapshot instead.
 const VISIT_ALL: u64 = 18446744073709551615;
-const NO_LEVEL: u64 = 18446744073709551615;
 const BAD_LEVEL: Str = "B+Tree: child level";
 const BAD_KIND: Str = "B+Tree: unexpected page kind";
 const NO_END: Str = "B+Tree: walk does not terminate";
@@ -136,17 +134,20 @@ fn walk_range(
 ) -> Result[Entries, StoreError] eff [Ffi[QuarryOs]] {
     let mut found = entries_new(ncols);
     let mut bytes = read_page(inout s, root)?;
-    let mut expect = NO_LEVEL;
+    // The level the next page must have; none for the root.
+    let mut expect: Option[u64] = Option::None;
     let mut steps: u64 = 0;
     while steps <= s.core.page_count +% 1 {
         steps = steps +% 1;
-        if expect != NO_LEVEL && expect != level(in bytes.as_slice()) {
-            return Result::Err(poisoned_corrupt(inout s, BAD_LEVEL));
+        if let Option::Some(want) = expect {
+            if want != level(in bytes.as_slice()) {
+                return Result::Err(poisoned_corrupt(inout s, BAD_LEVEL));
+            }
         }
         let what = kind(in bytes.as_slice());
         let mut next: u64 = 0;
         if what == KIND_INTERNAL {
-            expect = level(in bytes.as_slice()) -% 1;
+            expect = Option::Some(level(in bytes.as_slice()) -% 1);
             let at = route(in bytes.as_slice(), lo);
             next = internal_child(in bytes.as_slice(), at);
         } else if what == KIND_LEAF {
@@ -178,7 +179,7 @@ fn walk_range(
             if next == 0 {
                 return Result::Ok(found);
             }
-            expect = 0;
+            expect = Option::Some(0);
         } else {
             return Result::Err(poisoned_corrupt(inout s, BAD_KIND));
         }
@@ -399,15 +400,15 @@ fn serializable(isolation: Isolation) -> bool {
 }
 
 // The position of the transaction's buffered write of `(tid, rowid)`.
-fn write_of(in s: Store, txn: u64, tid: u64, rowid: u64) -> u64 {
+fn write_of(in s: Store, txn: u64, tid: u64, rowid: u64) -> Option[u64] {
     for i in 0..s.txns.writes.len() {
         if let Option::Some(w) = s.txns.writes.try_get(i) {
             if w.a == txn && w.b == tid && w.c == rowid {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // The row as the transaction sees it.
@@ -420,8 +421,7 @@ pub fn store_get(inout s: Store, in txn: Txn, in table: Str, rowid: u64) -> Resu
     if !s.txns.is_active(txn.id) {
         return Result::Err(store_error(StoreErrorKind::State, in NOT_ACTIVE));
     }
-    let at = write_of(in s, txn.id, tid, rowid);
-    if at != NOT_FOUND {
+    if let Option::Some(at) = write_of(in s, txn.id, tid, rowid) {
         let mut row = no_row();
         if let Option::Some(w) = s.txns.writes.try_get(at) {
             if (w.p & FLAG_PUT) != 0 {
@@ -520,7 +520,7 @@ pub fn scan_index(inout s: Store, in txn: Txn, t: u64) -> Result[Rows, StoreErro
     if !s.txns.is_active(txn.id) {
         return Result::Err(store_error(StoreErrorKind::State, in NOT_ACTIVE));
     }
-    Result::Ok(with_writes(in s, txn.id, tid, in seen, NOT_FOUND, no_bounds(), no_bounds()))
+    Result::Ok(with_writes(in s, txn.id, tid, in seen, Option::None, no_bounds(), no_bounds()))
 }
 
 // An index range a lookup rechecks rows against: a cell and its bytes.
@@ -581,7 +581,7 @@ fn with_writes(
     txn: u64,
     tid: u64,
     in seen: Rows,
-    column: u64,
+    column: Option[u64],
     in lo: Bound,
     in hi: Bound,
 ) -> Rows {
@@ -615,7 +615,11 @@ fn with_writes(
             inout written.cells,
             inout written.bytes,
         );
-        if column == NOT_FOUND || within(in written, 0, column, in lo, in hi) {
+        let wanted = match column {
+            Option::Some(column) => within(in written, 0, column, in lo, in hi),
+            Option::None => true,
+        };
+        if wanted {
             push_row(inout rows, w.c, in written, 0);
         }
     }
@@ -649,13 +653,12 @@ fn bound_of(in cell: Cell, in bytes: Slice[u8]) -> Bound {
 
 pub fn index_position(in meta: Meta, in name: Str) -> Result[u64, StoreError] {
     let lower = identifier(in name)?;
-    let at = meta_find_index(in meta, in lower.as_slice());
-    if at == NOT_FOUND {
+    let Option::Some(at) = meta_find_index(in meta, in lower.as_slice()) else {
         let mut message = ChunkSeq::new[u8]();
         message.extend(in "index ".as_bytes());
         message.extend(in lower.as_slice());
         return Result::Err(StoreError { kind: StoreErrorKind::NotFound, sql: 0, message });
-    }
+    };
     Result::Ok(at)
 }
 
@@ -675,7 +678,9 @@ pub fn store_lookup_range(
     check_store(in s, in txn)?;
     let i = index_position(in s.meta, in index)?;
     let table = meta_index_table(in s.meta, i);
-    let t = meta_find_table(in s.meta, in table.as_slice());
+    let Option::Some(t) = meta_find_table(in s.meta, in table.as_slice()) else {
+        return Result::Err(corrupt(in why_text(Why::TableVanished)));
+    };
     let tid = meta_table_id(in s.meta, t);
     let column = meta_index_column(in s.meta, i);
     let ty = table_tag(in s.meta, t, column);
@@ -762,7 +767,7 @@ pub fn store_lookup_range(
     if !s.txns.is_active(txn.id) {
         return Result::Err(store_error(StoreErrorKind::State, in NOT_ACTIVE));
     }
-    Result::Ok(with_writes(in s, txn.id, tid, in seen, column, in low, in high))
+    Result::Ok(with_writes(in s, txn.id, tid, in seen, Option::Some(column), in low, in high))
 }
 
 // Rows the transaction sees whose indexed column equals `value`.

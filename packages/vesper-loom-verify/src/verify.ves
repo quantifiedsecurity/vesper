@@ -9,7 +9,16 @@ use @vesper/loom-sources::{
     source_archive,
     source_tree,
 };
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, kind_dir, kind_file, read_path_limit};
+use @vesper-std/fs::{
+    IoError,
+    is_dir_path,
+    is_file_path,
+    kind_dir,
+    kind_file,
+    not_found,
+    read_path_limit,
+    symlink_metadata_path,
+};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, walk_path};
 use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
 use @vesper/loom-cas-codec::id::{context, hex_into};
@@ -89,6 +98,17 @@ fn hashes_to(in archive: Slice[u8], in digest: Slice[u8]) -> bool {
     hex.as_slice().eq(in digest)
 }
 
+// The bytes of the archive at `path`, when they are the source blob with the
+// hex digest `digest`.
+fn signed_archive(in path: Slice[u8], in digest: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let (read, bytes) = read_file(in path, MAX_ARCHIVE_BYTES +% 1);
+    if !read || !hashes_to(in bytes.as_slice(), in digest) {
+        return Option::None;
+    }
+    Option::Some(bytes)
+}
+
 // Whether a file from `first` on is inside `directory`.
 fn holds_below(in files: Files, first: u64, in directory: Slice[u8]) -> bool {
     for k in first..file_count(in files) {
@@ -146,15 +166,87 @@ pub fn verify_tree(in root: Slice[u8], in digest: Slice[u8]) -> SourceState eff 
     if !is_file_path(in archive.as_slice()) || !is_dir_path(in tree.as_slice()) {
         return SourceState::SourceAbsent;
     }
-    let (read, bytes) = read_file(in archive.as_slice(), MAX_ARCHIVE_BYTES +% 1);
-    if !read || !hashes_to(in bytes.as_slice(), in digest) {
+    let Option::Some(bytes) = signed_archive(in archive.as_slice(), in digest) else {
         return SourceState::SourceChanged;
-    }
+    };
     let (decoded, files) = files_of(in bytes.as_slice());
     if !decoded || !tree_holds(in tree.as_slice(), in files) {
         return SourceState::SourceChanged;
     }
     SourceState::SourceSound
+}
+
+fn kind_of(in path: Slice[u8]) -> (bool, u32) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        (true, symlink_metadata_path(in path).kind)
+    } with {
+        return r => r,
+        raise(e, _) => (e.kind != not_found(), 0),
+    }
+}
+
+// The index of the file of `files` named `name`.
+fn file_named(in files: Files, in name: Slice[u8]) -> Option[u64] {
+    for k in 0..file_count(in files) {
+        if name.eq(in files.paths[path_start(in files, k)..path_end(in files, k)]) {
+            return Option::Some(k);
+        }
+    }
+    Option::None
+}
+
+fn no_entries() -> Entries {
+    Entries { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64](), kinds: ChunkSeq::new[u32]() }
+}
+
+// The entries of the tree `root` holds for the release with `digest`, when
+// removing them and the archive beside them would lose nothing `vesper fetch`
+// did not write: the archive hashes to the digest, and every entry of the tree
+// is a file of the archive with its bytes or a directory of one. A file the
+// archive has and the tree lacks does not matter, and a missing tree has no
+// entries. `None` for anything else, a symbolic link among them.
+pub fn fetched_entries(in root: Slice[u8], in digest: Slice[u8]) -> Option[Entries]
+    eff [Ffi[StdFs]] {
+    let archive = source_archive(in root, in digest);
+    let (archive_known, archive_kind) = kind_of(in archive.as_slice());
+    if !archive_known || archive_kind != kind_file() {
+        return Option::None;
+    }
+    let Option::Some(bytes) = signed_archive(in archive.as_slice(), in digest) else {
+        return Option::None;
+    };
+    let tree = source_tree(in root, in digest);
+    let (tree_known, tree_kind) = kind_of(in tree.as_slice());
+    if !tree_known {
+        return Option::Some(no_entries());
+    }
+    let (decoded, files) = files_of(in bytes.as_slice());
+    let (walked, entries) = entries_of(in tree.as_slice());
+    if tree_kind != kind_dir() || !decoded || !walked {
+        return Option::None;
+    }
+    for i in 0..entry_count(in entries) {
+        let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        if entry_kind(in entries, i) == kind_dir() {
+            if !holds_below(in files, 0, in name) {
+                return Option::None;
+            }
+            continue;
+        }
+        let Option::Some(at) = file_named(in files, in name) else {
+            return Option::None;
+        };
+        let expected = files.data[data_start(in files, at)..data_end(in files, at)];
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        path.extend(in tree.as_slice());
+        path.push(SEPARATOR);
+        path.extend(in name);
+        let (read, found) = read_file(in path.as_slice(), expected.len() +% 1);
+        if entry_kind(in entries, i) != kind_file() || !read || !found.as_slice().eq(in expected) {
+            return Option::None;
+        }
+    }
+    Option::Some(entries)
 }
 
 fn refusal(in name: Slice[u8], in version: Slice[u8], in why: Str) -> ChunkSeq[u8] {

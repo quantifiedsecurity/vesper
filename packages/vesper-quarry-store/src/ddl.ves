@@ -27,7 +27,7 @@ use @vesper/quarry-catalog::{
 };
 use @vesper/quarry-error::{StoreError, StoreErrorKind, store_error};
 use @vesper/quarry-store-log::log_flush;
-use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError};
+use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError, Why};
 use @vesper/quarry-tree::entries::entries_len;
 use @vesper/quarry-tree::secondary::index_entries;
 use @vesper/quarry-tree::tree::{insert, new_leaf, tree_pages};
@@ -47,7 +47,6 @@ use self::ops::find_table_idx;
 use self::staging::Staging;
 use self::store::{Store, check_usable, poison_on, refresh_visible};
 
-const NOT_FOUND: u64 = 18446744073709551615;
 const MAX_ID: u64 = 18446744073709551615;
 // The code of `ErrorKind::Duplicate` in `StoreError::sql`.
 const SQL_DUPLICATE: u64 = 2;
@@ -213,8 +212,7 @@ fn drop_table_of(
     inout st: Pages[Staging],
     in name: ChunkSeq[u8],
 ) -> Result[Result[bool, StoreError], TreeError] {
-    let t = meta_find_table(in st.map.meta, in name.as_slice());
-    if t == NOT_FOUND {
+    let Option::Some(t) = meta_find_table(in st.map.meta, in name.as_slice()) else {
         let mut message = ChunkSeq::new[u8]();
         message.extend(in "catalog and meta page disagree on ".as_bytes());
         message.extend(in name.as_slice());
@@ -223,7 +221,7 @@ fn drop_table_of(
             sql: 0,
             message,
         }));
-    }
+    };
     let root = meta_table_root(in st.map.meta, t);
     meta_remove_table(inout st.map.meta, t);
     let mut ids = ChunkSeq::new[u64]();
@@ -240,7 +238,15 @@ fn drop_table_of(
     for k in 0..gone.len() {
         match gone.try_get(k) {
             Option::Some(index_name) => {
-                let index = meta_find_index(in st.map.meta, in index_name.as_slice());
+                let Option::Some(index) = meta_find_index(
+                    in st.map.meta,
+                    in index_name.as_slice(),
+                ) else {
+                    return Result::Err(TreeError {
+                        fault: Fault::TreeCorrupt,
+                        why: Why::IndexVanished,
+                    });
+                };
                 let index_root = meta_index_root(in st.map.meta, index);
                 meta_remove_index(inout st.map.meta.{index_names, index_nums, index_tables}, index);
                 let _ = tree_pages(in st, index_root, inout ids)?;
@@ -299,7 +305,9 @@ impl GroupBody for IndexBody {
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
-        let t = meta_find_table(in st.map.meta, in self.table.as_slice());
+        let Option::Some(t) = meta_find_table(in st.map.meta, in self.table.as_slice()) else {
+            return Result::Err(TreeError { fault: Fault::TreeCorrupt, why: Why::TableVanished });
+        };
         let mut tags = ChunkSeq::new[u8]();
         for c in 0..meta_column_count(in st.map.meta, t) {
             tags.push(wrapping_u8(meta_column_type(in st.map.meta, t, c) +% TAG_U64));
@@ -341,7 +349,9 @@ impl GroupBody for DropIndexBody {
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
-        let index = meta_find_index(in st.map.meta, in self.name.as_slice());
+        let Option::Some(index) = meta_find_index(in st.map.meta, in self.name.as_slice()) else {
+            return Result::Err(TreeError { fault: Fault::TreeCorrupt, why: Why::IndexVanished });
+        };
         let root = meta_index_root(in st.map.meta, index);
         meta_remove_index(inout st.map.meta.{index_names, index_nums, index_tables}, index);
         let mut ids = ChunkSeq::new[u64]();
@@ -378,7 +388,7 @@ pub fn store_execute_ddl(inout s: Store, in sql: Slice[u8]) -> Result[bool, Stor
     for c in 0..changes {
         if plan_word(in plan.words, at) == CHANGE_CREATE {
             let name = plan_name(in plan.words, in plan.pool, at +% CHANGE_NAME_OFFSET);
-            if meta_find_index(in s.meta, in name.as_slice()) != NOT_FOUND {
+            if meta_find_index(in s.meta, in name.as_slice()).is_some() {
                 return Result::Err(duplicate(in name, in " already names an index"));
             }
         }
@@ -416,26 +426,26 @@ pub fn store_create_index(
     check_usable(in s)?;
     require_idle(in s)?;
     let index = identifier(in name)?;
-    if meta_find_table(in s.meta, in index.as_slice()) != NOT_FOUND
-        || meta_find_index(in s.meta, in index.as_slice()) != NOT_FOUND
+    if meta_find_table(in s.meta, in index.as_slice()).is_some()
+        || meta_find_index(in s.meta, in index.as_slice()).is_some()
     {
         return Result::Err(duplicate(in index, in " already names a table or index"));
     }
     let t = find_table_idx(in s.meta, in table)?;
     let column_name = identifier(in column)?;
-    let mut at = NOT_FOUND;
+    let mut found: Option[u64] = Option::None;
     for c in 0..meta_column_count(in s.meta, t) {
         let have = meta_column_name(in s.meta, t, c);
-        if at == NOT_FOUND && names_equal(in have, in column_name) {
-            at = c;
+        if found.is_none() && names_equal(in have, in column_name) {
+            found = Option::Some(c);
         }
     }
-    if at == NOT_FOUND {
+    let Option::Some(at) = found else {
         let mut message = ChunkSeq::new[u8]();
         message.extend(in "column ".as_bytes());
         message.extend(in column_name.as_slice());
         return Result::Err(StoreError { kind: StoreErrorKind::NotFound, sql: 0, message });
-    }
+    };
     let owner = meta_table_name(in s.meta, t);
     let mut body = IndexBody { name: index, table: copy_name(in owner), column: at };
     system_group(inout s, inout body)

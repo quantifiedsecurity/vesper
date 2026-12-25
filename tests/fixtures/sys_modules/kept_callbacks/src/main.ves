@@ -1,0 +1,103 @@
+// Callbacks with a context: ones C keeps and calls once, on another thread, and
+// two in one call.
+use self::sys::os::{pthread_create, pthread_join};
+use self::sys::pair::apply_both;
+
+const CREATED: i32 = 0;
+const DEFAULT_ATTRIBUTES: usize = 0;
+// Enough threads that records freed by one are used again by later ones.
+const ROUNDS: u64 = 200;
+const BASE: usize = 40;
+const ANSWER: usize = 42;
+const STEP: usize = 2;
+const NAMED_ANSWER: usize = 7;
+// `apply_both` answers the first callback's result in the hundreds.
+const BOTH: i32 = 1112;
+const NO_THREAD: u64 = 0;
+const PASSED: u64 = 0;
+const LOST_THREAD: u64 = 1;
+const LOST_CAPTURE: u64 = 2;
+const SHARED_CAPTURE: u64 = 3;
+const LOST_FUNCTION: u64 = 4;
+const LOST_PAIR: u64 = 5;
+const LOST_WRITE: u64 = 6;
+
+fn answer() -> usize eff [Ffi[os]] {
+    NAMED_ANSWER
+}
+
+// What the thread `thread` answered, or 0 when it cannot be joined.
+fn joined(thread: u64) -> usize eff [Ffi[os]] {
+    let mut result: usize;
+    let status = pthread_join(thread, out result);
+    if status == CREATED { result } else { 0 }
+}
+
+// Passes its caller's closure on to C.
+fn spawn(sink job: fn() -> usize eff [Ffi]) -> u64 eff [Ffi[os]] {
+    let mut thread: u64 = uninit;
+    let status = pthread_create(out thread, DEFAULT_ATTRIBUTES, sink job);
+    if status == CREATED { thread } else { NO_THREAD }
+}
+
+// Each thread adds to its own copy of the captured value.
+fn started() -> u64 eff [Ffi[os]] {
+    let mut seen = BASE;
+    for round in 0..ROUNDS {
+        let mut thread: u64 = uninit;
+        let status = pthread_create(
+            out thread,
+            DEFAULT_ATTRIBUTES,
+            || {
+                seen = seen +% STEP;
+                seen
+            },
+        );
+        if status != CREATED {
+            return LOST_THREAD;
+        }
+        if joined(thread) != ANSWER {
+            return LOST_CAPTURE;
+        }
+    }
+    if seen != BASE {
+        return SHARED_CAPTURE;
+    }
+    let mut thread: u64 = uninit;
+    let status = pthread_create(out thread, DEFAULT_ATTRIBUTES, answer);
+    if status != CREATED {
+        return LOST_THREAD;
+    }
+    if joined(thread) != NAMED_ANSWER {
+        return LOST_FUNCTION;
+    }
+    let base: usize = BASE;
+    if joined(spawn(|| base +% STEP)) != ANSWER {
+        return LOST_CAPTURE;
+    }
+    PASSED
+}
+
+fn both() -> u64 eff [Ffi[pair]] {
+    let ten: i32 = 10;
+    let mut calls: i32 = 0;
+    let got = apply_both(
+        |value| value +% ten,
+        |value| {
+            calls = calls +% 1;
+            value +% ten
+        },
+    );
+    if got != BOTH {
+        return LOST_PAIR;
+    }
+    if calls != 1 {
+        return LOST_WRITE;
+    }
+    PASSED
+}
+
+pub fn main() -> u64 eff [Ffi[os], Ffi[pair]] {
+    let first = started();
+    if first != PASSED { first } else { both() }
+}

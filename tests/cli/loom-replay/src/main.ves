@@ -10,11 +10,13 @@ use @vesper-std/fs::{
     write_path,
     write_stderr,
 };
-use @vesper/loom-publish::{PublishError, Seeds, Settings, TestRegistry, create, releases};
+use @vesper/loom-publish::{PublishError, Seeds, Settings, TestRegistry, create, releases, yank};
 use @vesper/loom-replay::{ReplayError, export_interface, publish_upload};
 use @vesper/loom-vpkg::{VpkgError, pack_dir};
 
 const COMPILER: Str = "VESPER";
+// The replay is run without a program that confines the compiler.
+const UNCONFINED: Str = "";
 const TEMPORARY: Str = "TMPDIR";
 const TEMPORARY_DEFAULT: Str = "/tmp";
 const SCRATCH_PREFIX: Str = "/vesper-loom-replay-";
@@ -45,6 +47,9 @@ const MISSING_DEPENDENCY: Str = "\"@acme/absent\" = { version = \"^1\" }\n";
 const STANDARD_DEPENDENCY: Str = "\"@vesper-std/bytes\" = { version = \"^0.1\", path = \"../bytes\" }\n";
 const FOURFOLD_EXPORT: Str = "@acme/fmt::fn::fourfold";
 const TWICE_EXPORT: Str = "@acme/str::fn::twice";
+const STR_NAME: Str = "@acme/str";
+const STR_VERSION: Str = "1.0.0";
+const UNPUBLISHED_VERSION: Str = "9.0.0";
 
 fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
@@ -150,6 +155,7 @@ fn upload(
             inout registry,
             in bytes,
             in compiler,
+            in UNCONFINED.as_bytes(),
             in scratch.as_slice(),
             COSIGNED_AT,
             inout report,
@@ -158,6 +164,19 @@ fn upload(
     } with {
         return v => v,
         raise(e, _) => Outcome::Refused(e),
+    }
+}
+
+// Yanks `name` at `version`; the refusal when there is one.
+fn withdraw(inout registry: TestRegistry, in name: Str, in version: Str) -> Option[PublishError]
+    eff [Ffi[Crypto]] {
+    handle Fail[PublishError] in {
+        yank(inout registry, in name.as_bytes(), in version.as_bytes(), COSIGNED_AT);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
     }
 }
 
@@ -243,6 +262,7 @@ fn cases(inout registry: TestRegistry, in compiler: Slice[u8], in work: Slice[u8
             in registry,
             in fmt.as_slice(),
             in compiler,
+            in UNCONFINED.as_bytes(),
             in exported.as_slice(),
             inout report,
         );
@@ -322,6 +342,51 @@ fn cases(inout registry: TestRegistry, in compiler: Slice[u8], in work: Slice[u8
     let held = releases(in registry);
     report.clear();
     expect(held.len() == 3, in "only what passed is published", in report.as_slice(), inout all);
+
+    expect(
+        withdraw(inout registry, in STR_NAME, in UNPUBLISHED_VERSION)
+            == Option::Some(PublishError::NotPublished),
+        in "a yank of nothing",
+        in report.as_slice(),
+        inout all,
+    );
+    expect(
+        withdraw(inout registry, in STR_NAME, in STR_VERSION) == Option::None,
+        in "a yank",
+        in report.as_slice(),
+        inout all,
+    );
+    expect(
+        withdraw(inout registry, in STR_NAME, in STR_VERSION)
+            == Option::Some(PublishError::AlreadyYanked),
+        in "a second yank",
+        in report.as_slice(),
+        inout all,
+    );
+    let dir = under(in work, in "/late");
+    let late = archive(
+        in dir.as_slice(),
+        in "@acme/late",
+        in "1.0.0",
+        in STR_DEPENDENCY,
+        in FMT_SOURCE,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in late.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::DependencyUnresolved),
+        in "a dependency only a yanked release meets",
+        in report.as_slice(),
+        inout all,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in first.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::UploadRefused(PublishError::AlreadyPublished)),
+        in "a yanked version published again",
+        in report.as_slice(),
+        inout all,
+    );
     all
 }
 

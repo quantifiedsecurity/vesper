@@ -36,6 +36,9 @@ def loom_package(deps = [], vsys = [], objects = [], legacy_name = None):
         native.alias(name = legacy_name, actual = ":package", visibility = _PUBLIC)
     native.filegroup(name = "assets", srcs = _assets("", LOOM_SOURCE_GLOBS), visibility = _PUBLIC)
     native.filegroup(name = "manifest", srcs = ["Loom.toml"], visibility = _PUBLIC)
+
+    # A package's C sources, for a `cc_library` of the library its `.vsys` names.
+    native.exports_files(native.glob(["native/*.c"], allow_empty = True), visibility = _PUBLIC)
     for name, patterns in [
         ("files", ["**"]),
         ("vesper_sources", ["**/*.ves"]),

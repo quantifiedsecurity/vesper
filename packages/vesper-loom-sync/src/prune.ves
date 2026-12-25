@@ -1,0 +1,253 @@
+// Removes from a workspace the sources `Loom.lock` no longer selects. A
+// release is removed only when what the sources directory holds for it is
+// what `vesper fetch` wrote there (`fetched_entries`), file by file, so
+// nothing anyone else put there is deleted. The content store is not touched:
+// every workspace shares it, and nothing records which ones use a blob.
+use self::text::{about, about_bytes, copy_of, join_text, text_of};
+use @vesper-std/fs::{
+    IoError,
+    error_text,
+    kind_dir,
+    kind_file,
+    remove_dir,
+    remove_file,
+    symlink_metadata_path,
+};
+use @vesper-std/fs::walk::{
+    Entries,
+    entry_count,
+    entry_end,
+    entry_join,
+    entry_kind,
+    entry_start,
+    list_dir_path,
+};
+use @vesper/loom-registry::same_bytes;
+use @vesper/loom-sources::{
+    Pinned,
+    SOURCES_DIRECTORY,
+    SOURCE_SHARD_DIGITS,
+    digest_of,
+    locked_releases,
+    root_releases,
+    source_archive,
+    source_tree,
+};
+use @vesper/loom-verify::fetched_entries;
+
+// What `digest_of` reads before the digest of a source id.
+const SOURCE_ID_PREFIX: Str = "b3v1:source:blob:";
+const ARCHIVE_SUFFIX: Str = ".vpkg";
+// The directory beside the manifest that holds `SOURCES_DIRECTORY`.
+const STATE_DIRECTORY: Str = ".vesper";
+
+// What `prune_sources` did, one path or message each.
+pub struct Pruned {
+    pub removed: ChunkSeq[ChunkSeq[u8]],
+    // Sources no lockfile selects that stay, because they are not as fetched
+    // or could not be removed.
+    pub kept: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn is_real(in path: Slice[u8], kind: u32) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        symlink_metadata_path(in path).kind == kind
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn listing(in path: Slice[u8]) -> Entries eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        list_dir_path(in path)
+    } with {
+        return value => value,
+        raise(_, _) => Entries {
+            bytes: ChunkSeq::new[u8](),
+            ends: ChunkSeq::new[u64](),
+            kinds: ChunkSeq::new[u32](),
+        },
+    }
+}
+
+fn try_remove_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return Option::Some(about(in path, in "the path is not UTF-8"));
+    };
+    handle Fail[IoError] in {
+        remove_file(in name.as_str());
+        let none: Option[ChunkSeq[u8]] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => {
+            let reason = error_text(e);
+            Option::Some(about_bytes(in path, in reason.as_slice()))
+        },
+    }
+}
+
+// Removes the directory at `path` when it is empty.
+fn try_remove_dir(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return Option::Some(about(in path, in "the path is not UTF-8"));
+    };
+    handle Fail[IoError] in {
+        remove_dir(in name.as_str());
+        let none: Option[ChunkSeq[u8]] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => {
+            let reason = error_text(e);
+            Option::Some(about_bytes(in path, in reason.as_slice()))
+        },
+    }
+}
+
+fn add_digests(in releases: Slice[Pinned], inout digests: ChunkSeq[ChunkSeq[u8]]) {
+    for i in 0..releases.len() {
+        if let Option::Some(release) = releases.try_get(i) {
+            if let Option::Some(digest) = digest_of(in release.source_id.as_slice()) {
+                digests.push(sink digest);
+            }
+        }
+    }
+}
+
+fn holds(in digests: Slice[ChunkSeq[u8]], in digest: Slice[u8]) -> bool {
+    for i in 0..digests.len() {
+        if let Option::Some(held) = digests.try_get(i) {
+            if same_bytes(in held.as_slice(), in digest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The digest of the archive named `name` in the directory named `shard`.
+fn archived_digest(in shard: Slice[u8], in name: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let suffix = ARCHIVE_SUFFIX.as_bytes();
+    if name.len() <= suffix.len()
+        || !same_bytes(in name[(name.len() -% suffix.len())..name.len()], in suffix)
+    {
+        return Option::None;
+    }
+    let stem = name[0..(name.len() -% suffix.len())];
+    let mut id = text_of(in SOURCE_ID_PREFIX);
+    id.extend(in stem);
+    let digest = digest_of(in id.as_slice())?;
+    if !same_bytes(in digest.as_slice(), in stem)
+        || !same_bytes(in digest[0..SOURCE_SHARD_DIGITS], in shard)
+    {
+        return Option::None;
+    }
+    Option::Some(digest)
+}
+
+fn name_of(in entries: Entries, i: u64) -> ChunkSeq[u8] {
+    copy_of(in entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)])
+}
+
+// Removes the tree and the archive of `digest`, the entries of the tree being
+// those `fetched_entries` checked. The tree's entries go deepest first, and a
+// directory goes only once it is empty, so a file written after the check
+// stays. The archive goes last: until then a rerun can finish the removal.
+fn remove_release(
+    in workspace: Slice[u8],
+    in digest: Slice[u8],
+    in entries: Entries,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let tree = source_tree(in workspace, in digest);
+    let mut i = entry_count(in entries);
+    while i > 0 {
+        i = i -% 1;
+        let path = entry_join(in tree.as_slice(), in entries, i);
+        let failed = if entry_kind(in entries, i) == kind_dir() {
+            try_remove_dir(in path.as_slice())
+        } else {
+            try_remove_file(in path.as_slice())
+        };
+        if let Option::Some(why) = failed {
+            return Option::Some(why);
+        }
+    }
+    if is_real(in tree.as_slice(), kind_dir()) {
+        if let Option::Some(why) = try_remove_dir(in tree.as_slice()) {
+            return Option::Some(why);
+        }
+    }
+    try_remove_file(in source_archive(in workspace, in digest).as_slice())
+}
+
+// Removes from `workspace`'s sources directory every release that neither the
+// `Loom.lock` beside it nor `lock`, the lockfile this run fetched for, holds.
+// Without a readable `Loom.lock` there is nothing to judge by and nothing is
+// removed. A sources directory reached through a symbolic link may be another
+// workspace's too, so it is left alone.
+pub fn prune_sources(in workspace: Slice[u8], in lock: Slice[u8]) -> Pruned eff [Ffi[StdFs]] {
+    let mut done = Pruned {
+        removed: ChunkSeq::new[ChunkSeq[u8]](),
+        kept: ChunkSeq::new[ChunkSeq[u8]](),
+    };
+    let state = join_text(in workspace, in STATE_DIRECTORY);
+    let sources = join_text(in workspace, in SOURCES_DIRECTORY);
+    if !is_real(in state.as_slice(), kind_dir()) || !is_real(in sources.as_slice(), kind_dir()) {
+        return done;
+    }
+    let mut selected: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    match root_releases(in workspace) {
+        Result::Ok(releases) => add_digests(in releases.as_slice(), inout selected),
+        Result::Err(_) => return done,
+    }
+    if !lock.is_empty() {
+        match locked_releases(in lock) {
+            Result::Ok(releases) => add_digests(in releases.as_slice(), inout selected),
+            Result::Err(_) => return done,
+        }
+    }
+    let shards = listing(in sources.as_slice());
+    for s in 0..entry_count(in shards) {
+        let shard = name_of(in shards, s);
+        let folder = entry_join(in sources.as_slice(), in shards, s);
+        if entry_kind(in shards, s) != kind_dir() {
+            continue;
+        }
+        let files = listing(in folder.as_slice());
+        for f in 0..entry_count(in files) {
+            let name = name_of(in files, f);
+            if entry_kind(in files, f) != kind_file() {
+                continue;
+            }
+            let Option::Some(digest) = archived_digest(
+                in shard.as_slice(),
+                in name.as_slice(),
+            ) else {
+                continue;
+            };
+            if holds(in selected.as_slice(), in digest.as_slice()) {
+                continue;
+            }
+            let tree = source_tree(in workspace, in digest.as_slice());
+            match fetched_entries(in workspace, in digest.as_slice()) {
+                Option::Some(entries) => {
+                    match remove_release(in workspace, in digest.as_slice(), in entries) {
+                        Option::Some(why) => done.kept.push(sink why),
+                        Option::None => done.removed.push(sink tree),
+                    }
+                },
+                Option::None => done.kept.push(
+                    about(
+                        in tree.as_slice(),
+                        in "kept: it is not in Loom.lock, but it is not as it was fetched",
+                    ),
+                ),
+            }
+        }
+        // Fails while the shard holds anything.
+        let _ = try_remove_dir(in folder.as_slice());
+    }
+    done
+}

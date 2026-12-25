@@ -1808,10 +1808,13 @@ fn handle_pass(access: u8) -> u8 {
     }
 }
 
-// The name of the context parameter of a callback type, and of the function
-// parameter that passes C the context: the callback's Vesper function does not
-// take it, and may be a closure.
+// The name of the context parameter of a callback type: the callback's Vesper
+// function does not take it, and may be a closure. A function parameter that
+// passes C a context is this followed by the name of its callback parameter.
 const USERDATA_NAME: Str = "userdata__";
+// The start of the name of the function parameter that passes C the function
+// freeing a kept callback's context, before the callback parameter's name.
+const DESTROY_NAME: Str = "destroy__";
 
 // The position, after the pointer itself, of the context parameter of callback
 // type `name` of library row `lib`, or NONE64.
@@ -1832,12 +1835,9 @@ fn userdata_position(in state: S, lib: u64, name: u32) -> u64 {
 }
 
 // Whether the function parameter `param` of library `library` takes a closure:
-// C keeps it only for the call, and its callback type takes a context.
+// its callback type takes a context.
 pub fn callback_takes_context(in state: S, library: u32, param: u64) -> bool {
     let p = state.par(param);
-    if p.retained {
-        return false;
-    }
     for i in 0.. state.libs.len() {
         if state.lib(i).name == library {
             return userdata_position(in state, i, p.type_name) != NONE64;
@@ -1998,9 +1998,14 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             if shape_param.ty == NONE {
                 return shape_err(inout state, mark);
             }
-            // A closure is lent for the call, and may write what it captures.
+            // A closure is lent for the call, and may write what it captures,
+            // or given to C to keep.
             if state.tn(shape_param.ty).kind == TK_CLOSURE {
-                shape_param.pass = PASS_INOUT;
+                shape_param.pass = if param.retained {
+                    PASS_SINK
+                } else {
+                    PASS_INOUT
+                };
             }
         } else if param.tag == P_PINNED {
             shape_param.pass = if param.access == A_IN {
@@ -3211,10 +3216,19 @@ pub const BODY_PARAM_SLICE_DATA: u64 = 18;
 // `BODY_PARAM_FUNCTION`.
 pub const BODY_PARAM_ENV_FUNCTION: u64 = 19;
 // The context pointer C hands the callback: the word is the position of the
-// `BODY_PARAM_ENV_FUNCTION` parameter whose record it is.
+// function parameter whose record it is.
 pub const BODY_PARAM_USERDATA: u64 = 20;
 // The second word of a two-word handle, a mapping's length.
 pub const BODY_PARAM_HANDLE_SECOND: u64 = 21;
+// `BODY_PARAM_ENV_FUNCTION` for a callback C keeps and calls once: the record
+// is a heap copy, which the trampoline frees when the function returns.
+pub const BODY_PARAM_OWNED_ENV_FUNCTION: u64 = 22;
+// `BODY_PARAM_ENV_FUNCTION` for a callback C keeps until it frees the context:
+// the record is a heap copy, which only `BODY_PARAM_DESTROY` frees.
+pub const BODY_PARAM_KEPT_ENV_FUNCTION: u64 = 23;
+// The function C calls to free the record of such a callback: the word is the
+// position of the callback's parameter.
+pub const BODY_PARAM_DESTROY: u64 = 24;
 // Or-ed into a callback signature word of a float: the width is below it.
 pub const BODY_CARRIER_FLOAT: u64 = 65536;
 // A callback signature's result flag: nothing returned, or a value (then
@@ -3672,12 +3686,46 @@ fn callback_words(
     true
 }
 
-// The position of the parameter of the function of `count` parameters from
-// `start` whose callback type takes a context, or NONE64.
-fn env_function_param(in state: S, lib: u64, start: u64, count: u64) -> u64 {
+// Whether a parameter among the `count` from `start` of a function passes C the
+// function that frees the context of the callback parameter `name`.
+fn has_destroy(in state: S, start: u64, count: u64, name: u32) -> bool {
+    let prefix = DESTROY_NAME.as_bytes();
+    for k in 0..count {
+        let other = state.par(add(start, k)).name;
+        let at = state.start(other);
+        let end = state.end(other);
+        if end -% at > prefix.len()
+            && state.text[at..add(at, prefix.len())].eq(in prefix)
+            && state.spells(name, in state.text[add(at, prefix.len())..end])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The position of the callback parameter whose name the parameter `name`
+// gives after `prefix`, among the `count` parameters from `start` of a
+// function, or NONE64. After `USERDATA_NAME`, `name` passes its context.
+fn env_function_param(
+    in state: S,
+    lib: u64,
+    start: u64,
+    count: u64,
+    name: u32,
+    in prefix: Slice[u8],
+) -> u64 {
+    let at = state.start(name);
+    let end = state.end(name);
+    if end -% at <= prefix.len() || !state.text[at..add(at, prefix.len())].eq(in prefix) {
+        return NONE64;
+    }
     for k in 0..count {
         let p = state.par(add(start, k));
-        if p.tag == P_FUNCTION && userdata_position(in state, lib, p.type_name) != NONE64 {
+        if p.tag == P_FUNCTION
+            && userdata_position(in state, lib, p.type_name) != NONE64
+            && state.spells(p.name, in state.text[add(at, prefix.len())..end])
+        {
             return k;
         }
     }
@@ -3767,14 +3815,28 @@ pub fn body_call(
     for k in 0..func.param_count {
         let form_at = words.len();
         let p = state.par(add(func.param_start, k));
-        let context = if state.spells(p.name, in USERDATA_NAME.as_bytes()) {
-            env_function_param(in state, lib, func.param_start, func.param_count)
-        } else {
-            NONE64
-        };
+        let context = env_function_param(
+            in state,
+            lib,
+            func.param_start,
+            func.param_count,
+            p.name,
+            in USERDATA_NAME.as_bytes(),
+        );
+        let destroyed = env_function_param(
+            in state,
+            lib,
+            func.param_start,
+            func.param_count,
+            p.name,
+            in DESTROY_NAME.as_bytes(),
+        );
         if context != NONE64 {
             words.push(BODY_PARAM_USERDATA);
             words.push(context);
+        } else if destroyed != NONE64 {
+            words.push(BODY_PARAM_DESTROY);
+            words.push(destroyed);
         } else if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
             words.push(BODY_PARAM_SCALAR);
             words.push(body_scalar(p.value_ty.scalar));
@@ -3918,6 +3980,10 @@ pub fn body_call(
                 words.push(
                     if env_at == NONE64 {
                         BODY_PARAM_FUNCTION
+                    } else if has_destroy(in state, func.param_start, func.param_count, p.name) {
+                        BODY_PARAM_KEPT_ENV_FUNCTION
+                    } else if p.retained {
+                        BODY_PARAM_OWNED_ENV_FUNCTION
                     } else {
                         BODY_PARAM_ENV_FUNCTION
                     }

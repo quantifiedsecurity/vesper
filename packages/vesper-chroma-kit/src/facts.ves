@@ -1,17 +1,6 @@
 // The Tier 1 facts of `vesper tool-facts chroma` and how they decorate Tier 0's
 // spans.
-use self::mini::{
-    NOT_FOUND,
-    field,
-    first,
-    is_null,
-    is_string,
-    is_true,
-    next,
-    number,
-    read_string,
-    skip_space,
-};
+use self::mini::{field, first, is_null, is_string, is_true, next, number, read_string, skip_space};
 use self::model::{
     CLASS_COMMENT_TRIVIA,
     CLASS_EFFECT_ABORTABLE,
@@ -23,18 +12,21 @@ use self::model::{
     CLASS_WHITESPACE,
     FLAG_MUTATED_LEAF,
     Highlight,
-    NO_HOVER,
     TIER_SEMANTIC,
 };
 
-// A fact with no value (an absent hover or discharge).
-const NO_VALUE: u64 = 18446744073709551615;
 // The most hover rows the wire's 32-bit index can address (`u32::MAX` is
 // "no hover").
 const MAX_HOVER_ROWS: u64 = 4294967294;
 // A UTF-8 continuation byte is `10xxxxxx`.
 const CONTINUATION_MASK: u8 = 192;
 const CONTINUATION_TAG: u8 = 128;
+
+// A byte range of the source.
+pub copy struct Range {
+    pub start: u64,
+    pub end: u64,
+}
 
 // The facts: the effects (names in `names`, as ranges), field leaves, hover
 // rows and linear bindings.
@@ -51,13 +43,13 @@ pub struct Facts {
     pub title_start: ChunkSeq[u64],
     pub title_end: ChunkSeq[u64],
     pub texts: ChunkSeq[u8],
-    // Per binding: its mint range, hover row (`NO_VALUE`), discharge range
-    // (`NO_VALUE`), and the first and count of its occurrences in `occ_*`.
+    // Per binding: its mint range, hover row and discharge range (each absent
+    // when the answer has `null`), and the first and count of its occurrences
+    // in `occ_*`.
     pub mint_start: ChunkSeq[u64],
     pub mint_end: ChunkSeq[u64],
-    pub bind_hover: ChunkSeq[u64],
-    pub discharge_start: ChunkSeq[u64],
-    pub discharge_end: ChunkSeq[u64],
+    pub bind_hover: ChunkSeq[Option[u64]],
+    pub discharge: ChunkSeq[Option[Range]],
     pub occ_first: ChunkSeq[u64],
     pub occ_count: ChunkSeq[u64],
     pub occ_start: ChunkSeq[u64],
@@ -80,9 +72,8 @@ fn facts_new() -> Facts {
         texts: ChunkSeq::new[u8](),
         mint_start: ChunkSeq::new[u64](),
         mint_end: ChunkSeq::new[u64](),
-        bind_hover: ChunkSeq::new[u64](),
-        discharge_start: ChunkSeq::new[u64](),
-        discharge_end: ChunkSeq::new[u64](),
+        bind_hover: ChunkSeq::new[Option[u64]](),
+        discharge: ChunkSeq::new[Option[Range]](),
         occ_first: ChunkSeq::new[u64](),
         occ_count: ChunkSeq::new[u64](),
         occ_start: ChunkSeq::new[u64](),
@@ -90,39 +81,48 @@ fn facts_new() -> Facts {
     }
 }
 
-// The `{"end":E,"start":S}` at `at`: the start, or `NOT_FOUND`.
-fn range_start(in b: Slice[u8], at: u64) -> u64 {
-    let v = field(in b, at, in "start");
-    if v == NOT_FOUND {
-        return NOT_FOUND;
-    }
-    number(in b, v)
-}
-
-fn range_end(in b: Slice[u8], at: u64) -> u64 {
-    let v = field(in b, at, in "end");
-    if v == NOT_FOUND {
-        return NOT_FOUND;
-    }
-    number(in b, v)
+// The `{"end":E,"start":S}` at `at`, or None when either number is missing.
+fn range_at(in b: Slice[u8], at: u64) -> Option[Range] {
+    let Option::Some(start_at) = field(in b, at, in "start") else {
+        return Option::None;
+    };
+    let Option::Some(start) = number(in b, start_at) else {
+        return Option::None;
+    };
+    let Option::Some(end_at) = field(in b, at, in "end") else {
+        return Option::None;
+    };
+    let Option::Some(end) = number(in b, end_at) else {
+        return Option::None;
+    };
+    Option::Some(Range { start, end })
 }
 
 // `facts` (the `"facts"` member of an answer) read into a `Facts`, or None
 // when it is not the shape `WireFacts` has.
 pub fn read_facts(in b: Slice[u8], at: u64) -> Option[Facts] {
     let mut f = facts_new();
-    let effects = field(in b, at, in "effects");
-    let leaves = field(in b, at, in "field_leaves");
-    let hovers = field(in b, at, in "hovers");
-    let bindings = field(in b, at, in "linear_bindings");
-    if effects == NOT_FOUND || leaves == NOT_FOUND || hovers == NOT_FOUND || bindings == NOT_FOUND {
+    let Option::Some(effects) = field(in b, at, in "effects") else {
         return Option::None;
-    }
+    };
+    let Option::Some(leaves) = field(in b, at, in "field_leaves") else {
+        return Option::None;
+    };
+    let Option::Some(hovers) = field(in b, at, in "hovers") else {
+        return Option::None;
+    };
+    let Option::Some(bindings) = field(in b, at, in "linear_bindings") else {
+        return Option::None;
+    };
     let mut e = first(in b, effects);
-    while e != NOT_FOUND {
-        let name = field(in b, e, in "name");
-        let linear = field(in b, e, in "linear");
-        if name == NOT_FOUND || linear == NOT_FOUND || !is_string(in b, name) {
+    while let Option::Some(effect) = e {
+        let Option::Some(name) = field(in b, effect, in "name") else {
+            return Option::None;
+        };
+        let Option::Some(linear) = field(in b, effect, in "linear") else {
+            return Option::None;
+        };
+        if !is_string(in b, name) {
             return Option::None;
         }
         let from = f.names.len();
@@ -130,95 +130,98 @@ pub fn read_facts(in b: Slice[u8], at: u64) -> Option[Facts] {
         f.effect_start.push(from);
         f.effect_end.push(f.names.len());
         f.effect_linear.push(is_true(in b, linear));
-        e = next(in b, e);
+        e = next(in b, effect);
     }
     let mut l = first(in b, leaves);
-    while l != NOT_FOUND {
-        let span = field(in b, l, in "span");
-        let mutated = field(in b, l, in "mutated");
-        if span == NOT_FOUND || mutated == NOT_FOUND {
+    while let Option::Some(leaf) = l {
+        let Option::Some(span) = field(in b, leaf, in "span") else {
             return Option::None;
-        }
-        let start = range_start(in b, span);
-        let end = range_end(in b, span);
-        if start == NOT_FOUND || end == NOT_FOUND {
+        };
+        let Option::Some(mutated) = field(in b, leaf, in "mutated") else {
             return Option::None;
-        }
-        f.leaf_start.push(start);
-        f.leaf_end.push(end);
+        };
+        let Option::Some(range) = range_at(in b, span) else {
+            return Option::None;
+        };
+        f.leaf_start.push(range.start);
+        f.leaf_end.push(range.end);
         f.leaf_mutated.push(is_true(in b, mutated));
-        l = next(in b, l);
+        l = next(in b, leaf);
     }
     let mut h = first(in b, hovers);
-    while h != NOT_FOUND {
-        let span = field(in b, h, in "span");
-        let text = field(in b, h, in "text");
-        if span == NOT_FOUND || text == NOT_FOUND || !is_string(in b, text) {
+    while let Option::Some(hover) = h {
+        let Option::Some(span) = field(in b, hover, in "span") else {
+            return Option::None;
+        };
+        let Option::Some(text) = field(in b, hover, in "text") else {
+            return Option::None;
+        };
+        if !is_string(in b, text) {
             return Option::None;
         }
-        let start = range_start(in b, span);
-        let end = range_end(in b, span);
-        if start == NOT_FOUND || end == NOT_FOUND {
+        let Option::Some(range) = range_at(in b, span) else {
             return Option::None;
-        }
+        };
         let from = f.texts.len();
         read_string(in b, text, inout f.texts);
-        f.hover_start.push(start);
-        f.hover_end.push(end);
+        f.hover_start.push(range.start);
+        f.hover_end.push(range.end);
         f.title_start.push(from);
         f.title_end.push(f.texts.len());
-        h = next(in b, h);
+        h = next(in b, hover);
     }
     let mut k = first(in b, bindings);
-    while k != NOT_FOUND {
-        let mint = field(in b, k, in "mint");
-        let discharge = field(in b, k, in "discharge");
-        let hover = field(in b, k, in "hover");
-        let occurrences = field(in b, k, in "occurrences");
-        if mint == NOT_FOUND || occurrences == NOT_FOUND {
+    while let Option::Some(binding) = k {
+        let Option::Some(mint_at) = field(in b, binding, in "mint") else {
             return Option::None;
-        }
-        let mint_from = range_start(in b, mint);
-        let mint_to = range_end(in b, mint);
-        if mint_from == NOT_FOUND || mint_to == NOT_FOUND {
+        };
+        let Option::Some(occurrences) = field(in b, binding, in "occurrences") else {
             return Option::None;
+        };
+        let Option::Some(mint) = range_at(in b, mint_at) else {
+            return Option::None;
+        };
+        let mut discharge: Option[Range] = Option::None;
+        match field(in b, binding, in "discharge") {
+            Option::Some(at_discharge) => {
+                if !is_null(in b, at_discharge) {
+                    discharge = range_at(in b, at_discharge);
+                    if discharge.is_none() {
+                        return Option::None;
+                    }
+                }
+            },
+            Option::None => (),
         }
-        let mut discharge_from = NO_VALUE;
-        let mut discharge_to = NO_VALUE;
-        if discharge != NOT_FOUND && !is_null(in b, discharge) {
-            discharge_from = range_start(in b, discharge);
-            discharge_to = range_end(in b, discharge);
-            if discharge_from == NOT_FOUND || discharge_to == NOT_FOUND {
-                return Option::None;
-            }
-        }
-        let mut hover_row = NO_VALUE;
-        if hover != NOT_FOUND && !is_null(in b, hover) {
-            hover_row = number(in b, hover);
-            if hover_row == NOT_FOUND {
-                return Option::None;
-            }
+        let mut hover_row: Option[u64] = Option::None;
+        match field(in b, binding, in "hover") {
+            Option::Some(at_hover) => {
+                if !is_null(in b, at_hover) {
+                    hover_row = number(in b, at_hover);
+                    if hover_row.is_none() {
+                        return Option::None;
+                    }
+                }
+            },
+            Option::None => (),
         }
         let first_occurrence = f.occ_start.len();
         let mut o = first(in b, occurrences);
-        while o != NOT_FOUND {
-            let from = range_start(in b, o);
-            let to = range_end(in b, o);
-            if from == NOT_FOUND || to == NOT_FOUND {
+        while let Option::Some(occurrence) = o {
+            let Option::Some(range) = range_at(in b, occurrence) else {
                 return Option::None;
-            }
-            f.occ_start.push(from);
-            f.occ_end.push(to);
-            o = next(in b, o);
+            };
+            f.occ_start.push(range.start);
+            f.occ_end.push(range.end);
+            o = next(in b, occurrence);
         }
-        f.mint_start.push(mint_from);
-        f.mint_end.push(mint_to);
+        f.mint_start.push(mint.start);
+        f.mint_end.push(mint.end);
         f.bind_hover.push(hover_row);
-        f.discharge_start.push(discharge_from);
-        f.discharge_end.push(discharge_to);
+        f.discharge.push(discharge);
         f.occ_first.push(first_occurrence);
         f.occ_count.push(f.occ_start.len() -% first_occurrence);
-        k = next(in b, k);
+        k = next(in b, binding);
     }
     Option::Some(f)
 }
@@ -267,12 +270,15 @@ pub fn first_bad_range(
                 return true;
             }
         }
-        let discharge_from = f.discharge_start.try_get(k).unwrap_or(NO_VALUE);
-        let discharge_to = f.discharge_end.try_get(k).unwrap_or(NO_VALUE);
-        if discharge_from != NO_VALUE && !range_ok(in text, discharge_from, discharge_to) {
-            bad_start = discharge_from;
-            bad_end = discharge_to;
-            return true;
+        match f.discharge.try_get(k).unwrap_or(Option::None) {
+            Option::Some(range) => {
+                if !range_ok(in text, range.start, range.end) {
+                    bad_start = range.start;
+                    bad_end = range.end;
+                    return true;
+                }
+            },
+            Option::None => (),
         }
     }
     for k in 0..f.leaf_start.len() {
@@ -309,21 +315,21 @@ fn spells(in text: Slice[u8], a: u64, z: u64, in names: Slice[u8], from: u64, to
     true
 }
 
-// The index of the span that is exactly `start..end`, or `NO_VALUE`.
-fn exact(in starts: Slice[u64], in ends: Slice[u64], start: u64, end: u64) -> u64 {
+// The index of the span that is exactly `start..end`, if there is one.
+fn exact(in starts: Slice[u64], in ends: Slice[u64], start: u64, end: u64) -> Option[u64] {
     for i in 0..starts.len() {
         let from = starts.try_get(i).unwrap_or(0);
         if from == start {
             if ends.try_get(i).unwrap_or(0) == end {
-                return i;
+                return Option::Some(i);
             }
-            return NO_VALUE;
+            return Option::None;
         }
         if from > start {
-            return NO_VALUE;
+            return Option::None;
         }
     }
-    NO_VALUE
+    Option::None
 }
 
 fn hover_applicable(class: u64) -> bool {
@@ -367,7 +373,7 @@ pub fn decorate(
                 && h.ends.try_get(i).unwrap_or(0) <= to
                 && hover_applicable(h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE))
             {
-                let _ok = h.hovers.try_set(i, row);
+                let _ok = h.hovers.try_set(i, Option::Some(row));
             }
         }
     }
@@ -405,13 +411,13 @@ pub fn decorate(
         }
     }
     for k in 0..f.leaf_start.len() {
-        let i = exact(
+        let found = exact(
             in h.starts.as_slice(),
             in h.ends.as_slice(),
             f.leaf_start.try_get(k).unwrap_or(0),
             f.leaf_end.try_get(k).unwrap_or(0),
         );
-        if i != NO_VALUE {
+        if let Option::Some(i) = found {
             if f.leaf_mutated.try_get(k).unwrap_or(false) {
                 let _ok = h.classes.try_set(i, CLASS_FIELD_LEAF_MUT);
                 let old = h.flags.try_get(i).unwrap_or(0);
@@ -426,20 +432,24 @@ pub fn decorate(
         let count = f.occ_count.try_get(k).unwrap_or(0);
         // Live from minting to the consuming use (or to the last use seen).
         let mut live_end = f.mint_end.try_get(k).unwrap_or(0);
-        let discharge = f.discharge_end.try_get(k).unwrap_or(NO_VALUE);
-        if discharge != NO_VALUE {
-            live_end = discharge;
-        } else if count != 0 {
-            let mut latest: u64 = 0;
-            for o in 0..count {
-                let end = f.occ_end.try_get(first_occurrence +% o).unwrap_or(0);
-                if end > latest {
-                    latest = end;
+        match f.discharge.try_get(k).unwrap_or(Option::None) {
+            Option::Some(range) => {
+                live_end = range.end;
+            },
+            Option::None => {
+                if count != 0 {
+                    let mut latest: u64 = 0;
+                    for o in 0..count {
+                        let end = f.occ_end.try_get(first_occurrence +% o).unwrap_or(0);
+                        if end > latest {
+                            latest = end;
+                        }
+                    }
+                    live_end = latest;
                 }
-            }
-            live_end = latest;
+            },
         }
-        let hover = f.bind_hover.try_get(k).unwrap_or(NO_VALUE);
+        let hover = f.bind_hover.try_get(k).unwrap_or(Option::None);
         // The mint, then each occurrence.
         for o in 0..(count +% 1) {
             let (from, to) = if o == 0 {
@@ -448,12 +458,17 @@ pub fn decorate(
                 let at = first_occurrence +% (o -% 1);
                 (f.occ_start.try_get(at).unwrap_or(0), f.occ_end.try_get(at).unwrap_or(0))
             };
-            let i = exact(in h.starts.as_slice(), in h.ends.as_slice(), from, to);
-            if i != NO_VALUE {
+            let found = exact(in h.starts.as_slice(), in h.ends.as_slice(), from, to);
+            if let Option::Some(i) = found {
                 let _ok = h.classes.try_set(i, CLASS_LINEAR_BINDING);
                 let _live = h.live.try_set(i, to <= live_end);
-                if hover != NO_VALUE && hover < rows {
-                    let _set = h.hovers.try_set(i, hover);
+                match hover {
+                    Option::Some(row) => {
+                        if row < rows {
+                            let _set = h.hovers.try_set(i, hover);
+                        }
+                    },
+                    Option::None => (),
                 }
             }
         }

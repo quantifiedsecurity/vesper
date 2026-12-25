@@ -22,13 +22,11 @@ use self::highlight::{
     CLASS_TYPE_NOMINAL,
     CLASS_WHITESPACE,
     END_MASK,
-    NO_HOVER,
     render_block,
 };
 
 // `Tier::Semantic1`.
 const TIER_SEMANTIC: u8 = 1;
-const NO_VALUE: u64 = 18446744073709551615;
 
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
@@ -183,12 +181,13 @@ struct Facts {
     title_start: ChunkSeq[u64],
     title_end: ChunkSeq[u64],
     texts: ChunkSeq[u8],
-    // Per binding: its mint range, hover row (`NO_VALUE`), discharge end
-    // (`NO_VALUE`), and the first and count of its occurrences in `occ_*`.
+    // Per binding: its mint range, hover row and discharge end (each absent
+    // when the facts have `null`), and the first and count of its occurrences
+    // in `occ_*`.
     mint_start: ChunkSeq[u64],
     mint_end: ChunkSeq[u64],
-    bind_hover: ChunkSeq[u64],
-    discharge_end: ChunkSeq[u64],
+    bind_hover: ChunkSeq[Option[u64]],
+    discharge_end: ChunkSeq[Option[u64]],
     occ_first: ChunkSeq[u64],
     occ_count: ChunkSeq[u64],
     occ_start: ChunkSeq[u64],
@@ -211,8 +210,8 @@ fn facts_new() -> Facts {
         texts: ChunkSeq::new[u8](),
         mint_start: ChunkSeq::new[u64](),
         mint_end: ChunkSeq::new[u64](),
-        bind_hover: ChunkSeq::new[u64](),
-        discharge_end: ChunkSeq::new[u64](),
+        bind_hover: ChunkSeq::new[Option[u64]](),
+        discharge_end: ChunkSeq::new[Option[u64]](),
         occ_first: ChunkSeq::new[u64](),
         occ_count: ChunkSeq::new[u64](),
         occ_start: ChunkSeq::new[u64](),
@@ -285,19 +284,19 @@ fn read_facts(in b: Slice[u8]) -> Option[Facts] {
             break;
         }
         expect(in b, inout s, in "{\"discharge\":");
-        let mut discharge = NO_VALUE;
+        let mut discharge: Option[u64] = Option::None;
         if peek(in b, in s) == LOWER_N {
             expect(in b, inout s, in "null");
         } else {
             let (_from, to) = range(in b, inout s);
-            discharge = to;
+            discharge = Option::Some(to);
         }
         expect(in b, inout s, in ",\"hover\":");
-        let mut hover = NO_VALUE;
+        let mut hover: Option[u64] = Option::None;
         if peek(in b, in s) == LOWER_N {
             expect(in b, inout s, in "null");
         } else {
-            hover = number(in b, inout s);
+            hover = Option::Some(number(in b, inout s));
         }
         expect(in b, inout s, in ",\"mint\":");
         let (mint_from, mint_to) = range(in b, inout s);
@@ -350,21 +349,21 @@ fn spells(in text: Slice[u8], a: u64, z: u64, in names: Slice[u8], from: u64, to
     true
 }
 
-// The index of the span that is exactly `start..end`, or `NO_VALUE`.
-fn exact(in starts: Slice[u64], in ends: Slice[u64], start: u64, end: u64) -> u64 {
+// The index of the span that is exactly `start..end`, if there is one.
+fn exact(in starts: Slice[u64], in ends: Slice[u64], start: u64, end: u64) -> Option[u64] {
     for i in 0..starts.len() {
         let from = starts.try_get(i).unwrap_or(0);
         if from == start {
             if ends.try_get(i).unwrap_or(0) == end {
-                return i;
+                return Option::Some(i);
             }
-            return NO_VALUE;
+            return Option::None;
         }
         if from > start {
-            return NO_VALUE;
+            return Option::None;
         }
     }
-    NO_VALUE
+    Option::None
 }
 
 fn hover_applicable(class: u64) -> bool {
@@ -379,12 +378,12 @@ fn tier1_block(in source: Str, in words: Slice[u64], in f: Facts) -> Option[Chun
     let mut ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     let mut classes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     let mut live: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](n);
-    let mut hovers: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut hovers: ChunkSeq[Option[u64]] = ChunkSeq::with_capacity[Option[u64]](n);
     starts.resize(n, 0);
     ends.resize(n, 0);
     classes.resize(n, CLASS_WHITESPACE);
     live.resize(n, false);
-    hovers.resize(n, NO_HOVER);
+    hovers.resize(n, Option::None);
     let mut at: u64 = 0;
     for i in 0..n {
         let w = words.try_get(i).unwrap_or(0);
@@ -412,7 +411,7 @@ fn tier1_block(in source: Str, in words: Slice[u64], in f: Facts) -> Option[Chun
                 && ends.try_get(i).unwrap_or(0) <= to
                 && hover_applicable(classes.try_get(i).unwrap_or(CLASS_WHITESPACE))
             {
-                let _ok = hovers.try_set(i, h);
+                let _ok = hovers.try_set(i, Option::Some(h));
             }
         }
     }
@@ -450,13 +449,13 @@ fn tier1_block(in source: Str, in words: Slice[u64], in f: Facts) -> Option[Chun
         }
     }
     for k in 0..f.leaf_start.len() {
-        let i = exact(
+        let found = exact(
             in starts.as_slice(),
             in ends.as_slice(),
             f.leaf_start.try_get(k).unwrap_or(0),
             f.leaf_end.try_get(k).unwrap_or(0),
         );
-        if i != NO_VALUE {
+        if let Option::Some(i) = found {
             let next = if f.leaf_mutated.try_get(k).unwrap_or(false) {
                 CLASS_FIELD_LEAF_MUT
             } else {
@@ -470,20 +469,24 @@ fn tier1_block(in source: Str, in words: Slice[u64], in f: Facts) -> Option[Chun
         let count = f.occ_count.try_get(k).unwrap_or(0);
         // Live from minting to the consuming use (or to the last use seen).
         let mut live_end = f.mint_end.try_get(k).unwrap_or(0);
-        let discharge = f.discharge_end.try_get(k).unwrap_or(NO_VALUE);
-        if discharge != NO_VALUE {
-            live_end = discharge;
-        } else if count != 0 {
-            let mut latest: u64 = 0;
-            for o in 0..count {
-                let end = f.occ_end.try_get(first +% o).unwrap_or(0);
-                if end > latest {
-                    latest = end;
+        match f.discharge_end.try_get(k).unwrap_or(Option::None) {
+            Option::Some(discharge) => {
+                live_end = discharge;
+            },
+            Option::None => {
+                if count != 0 {
+                    let mut latest: u64 = 0;
+                    for o in 0..count {
+                        let end = f.occ_end.try_get(first +% o).unwrap_or(0);
+                        if end > latest {
+                            latest = end;
+                        }
+                    }
+                    live_end = latest;
                 }
-            }
-            live_end = latest;
+            },
         }
-        let hover = f.bind_hover.try_get(k).unwrap_or(NO_VALUE);
+        let hover = f.bind_hover.try_get(k).unwrap_or(Option::None);
         // The mint, then each occurrence.
         for o in 0..(count +% 1) {
             let (from, to) = if o == 0 {
@@ -492,12 +495,17 @@ fn tier1_block(in source: Str, in words: Slice[u64], in f: Facts) -> Option[Chun
                 let at = first +% (o -% 1);
                 (f.occ_start.try_get(at).unwrap_or(0), f.occ_end.try_get(at).unwrap_or(0))
             };
-            let i = exact(in starts.as_slice(), in ends.as_slice(), from, to);
-            if i != NO_VALUE {
+            let found = exact(in starts.as_slice(), in ends.as_slice(), from, to);
+            if let Option::Some(i) = found {
                 let _ok = classes.try_set(i, CLASS_LINEAR_BINDING);
                 let _live = live.try_set(i, to <= live_end);
-                if hover != NO_VALUE && hover < rows {
-                    let _set = hovers.try_set(i, hover);
+                match hover {
+                    Option::Some(row) => {
+                        if row < rows {
+                            let _set = hovers.try_set(i, hover);
+                        }
+                    },
+                    Option::None => (),
                 }
             }
         }

@@ -131,6 +131,7 @@ const FN_TYPE_COPY: u32 = 0;
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 const FORWARD_ARGUMENT: Str = "` hands this argument to C, so it must name a top-level function that is not generic, or a parameter its caller receives the same way (E0831)";
 const FORWARD_VALUE: Str = "` hands a parameter to C, so it can only be called, not used as a value (E0831)";
+const KEPT_ARGUMENT: Str = "` hands this argument to C to keep, so it must be a closure written there, a top-level function that is not generic, or a parameter its caller receives the same way (E0831)";
 
 // Expression kinds (`@vesper/ast` `ExprNode`).
 const E_NAME: u8 = 2;
@@ -185,20 +186,24 @@ copy struct CallbackUse {
 }
 
 // A function that hands its parameter at `index` to C, directly or through
-// another one. `retained` is set when C may keep the function.
+// another one. `retained` is set when C may keep the function, and `context`
+// when C keeps it with a context, so it may be a closure.
 copy struct Forward {
     function: u32,
     index: u64,
     retained: bool,
+    context: bool,
 }
 
 // One argument of a call of a function with a function-typed parameter:
-// the function it names (`plain`), or the caller's parameter it passes on
-// (`caller` and `own`), or neither.
+// the function it names (`plain`), the body of the closure written there
+// (`closure`), the caller's parameter it passes on (`caller` and `own`), or
+// none of these.
 copy struct Handed {
     callee: u32,
     index: u64,
     plain: u32,
+    closure: u32,
     caller: u32,
     own: u64,
     start: u32,
@@ -231,6 +236,8 @@ pub struct R {
     // AST symbols of the callback roots and rewritten direct call sites.
     prove_callbacks: bool,
     callback_roots: ChunkSeq[u32],
+    // The bodies of the closures C keeps.
+    callback_closures: ChunkSeq[u32],
     direct_calls: ChunkSeq[u32],
     // By AST symbol, 1 for a top-level function with a function-typed
     // parameter; the calls and value uses of those in the function being
@@ -316,6 +323,7 @@ fn r_owned(
         callbacks: ChunkSeq::new[CallbackUse](),
         prove_callbacks: false,
         callback_roots: ChunkSeq::new[u32](),
+        callback_closures: ChunkSeq::new[u32](),
         direct_calls: ChunkSeq::new[u32](),
         higher_order: ChunkSeq::new[u8](),
         uses: ChunkSeq::new[u32](),
@@ -620,11 +628,20 @@ fn function(inout r: R, fi: u32, top: bool) {
             Option::Some(c) => c,
             Option::None => continue,
         };
-        // A callback with a context takes a closure, or any function value.
-        if callback_takes_context(in r.state, use_site.library, use_site.param) {
+        // A callback with a context that C only calls during the call takes a
+        // closure, or any function value. One C keeps may run on another
+        // thread, so its code has to be known here.
+        let context = callback_takes_context(in r.state, use_site.library, use_site.param);
+        if context && !r.state.par(use_site.param).retained {
             continue;
         }
         let arg = expr_at(in r.ast, use_site.arg);
+        if context && arg.kind == E_CLOSURE {
+            if r.prove_callbacks {
+                r.callback_closures.push(arg.e);
+            }
+            continue;
+        }
         if arg.kind == E_NAME && plain_function(in r, arg.a) {
             if r.prove_callbacks && r.state.par(use_site.param).retained {
                 r.callback_roots.push(arg.a);
@@ -638,6 +655,7 @@ fn function(inout r: R, fi: u32, top: bool) {
                     function: func.name,
                     index: own,
                     retained: r.state.par(use_site.param).retained,
+                    context,
                 });
                 continue;
             }
@@ -651,7 +669,13 @@ fn function(inout r: R, fi: u32, top: bool) {
         r.state.put_name(p.name);
         r.state.put(in "` argument (a ");
         r.state.put_name(p.type_name);
-        r.state.put(in ") must name a top-level function that is not generic (E0831)");
+        r.state.put(
+            in if context {
+                ") must be a closure written there, or name a top-level function that is not generic (E0831)"
+            } else {
+                ") must name a top-level function that is not generic (E0831)"
+            }
+        );
         let msg = message(inout r, mark);
         raise(inout r, K_CALLBACK_ARGUMENT, msg, arg.start, arg.end);
     }
@@ -719,7 +743,10 @@ fn forwardable_param(in r: R, func: FnNode, name: u32) -> u64 {
             .get(idx_from_raw[ParamNode](list_at(in r.ast, func.params, j)))
         {
             if param.name == name {
+                // A generated binding writes its `sink` parameters as the
+                // bare pass, without `EXPLICIT_PASS_BASE`.
                 let by_value = param.pass == PASS_UNMARKED
+                    || param.pass == PASS_SINK
                     || param.pass == EXPLICIT_PASS_BASE +% PASS_IN
                     || param.pass == EXPLICIT_PASS_BASE +% PASS_SINK;
                 if by_value {
@@ -786,8 +813,11 @@ fn record_uses(inout r: R, func: FnNode, forwarder: bool) {
             };
             let value = expr_at(in r.ast, arg.expr);
             let mut plain = NONE;
+            let mut closure = NONE;
             let mut own = NONE64;
-            if value.kind == E_NAME {
+            if value.kind == E_CLOSURE {
+                closure = value.e;
+            } else if value.kind == E_NAME {
                 if plain_function(in r, value.a) {
                     plain = value.a;
                 } else if forwarder {
@@ -798,6 +828,7 @@ fn record_uses(inout r: R, func: FnNode, forwarder: bool) {
                 callee,
                 index: j,
                 plain,
+                closure,
                 caller: func.name,
                 own,
                 start: value.start,
@@ -868,6 +899,7 @@ fn add_forward(inout forwards: ChunkSeq[Forward], next: Forward) {
             if known.function == next.function
                 && known.index == next.index
                 && known.retained == next.retained
+                && known.context == next.context
             {
                 return;
             }
@@ -883,6 +915,7 @@ fn settle_forwards(
     inout r.{
         ast,
         bytes,
+        callback_closures,
         callback_roots,
         err,
         escaped,
@@ -900,7 +933,10 @@ fn settle_forwards(
             Option::None => return,
         };
         i = i +% 1;
-        copy_parameter(inout r, forward.function, forward.index);
+        // A closure is not a copied function, so its parameter keeps its type.
+        if !forward.context {
+            copy_parameter(inout r, forward.function, forward.index);
+        }
         for j in 0..r.handed.len() {
             let site = match r.handed.try_get(j) {
                 Option::Some(x) => x,
@@ -913,13 +949,32 @@ fn settle_forwards(
                 if r.prove_callbacks && forward.retained {
                     r.callback_roots.push(site.plain);
                 }
+            } else if forward.context && site.closure != NONE {
+                if r.prove_callbacks {
+                    r.callback_closures.push(site.closure);
+                }
             } else if site.own != NONE64 {
                 add_forward(
                     inout r.forwards,
-                    Forward { function: site.caller, index: site.own, retained: forward.retained },
+                    Forward {
+                        function: site.caller,
+                        index: site.own,
+                        retained: forward.retained,
+                        context: forward.context,
+                    },
                 );
             } else {
-                forward_error(inout r, forward.function, FORWARD_ARGUMENT, site.start, site.end);
+                forward_error(
+                    inout r,
+                    forward.function,
+                    if forward.context {
+                        KEPT_ARGUMENT
+                    } else {
+                        FORWARD_ARGUMENT
+                    },
+                    site.start,
+                    site.end,
+                );
             }
         }
         for j in 0..r.escaped.len() {
@@ -2816,7 +2871,13 @@ pub fn bridge_lower(
     if r.has_err {
         return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
     }
-    if !callbacks_supported(in r.ast, in r.state, in r.callback_roots, in r.direct_calls) {
+    if !callbacks_supported(
+        in r.ast,
+        in r.state,
+        in r.callback_roots,
+        in r.callback_closures,
+        in r.direct_calls,
+    ) {
         return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK);
     }
     let insts = used_instances(in r);

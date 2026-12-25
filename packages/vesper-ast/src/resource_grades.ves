@@ -38,6 +38,7 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/check-data::names::{
     ESCROW_MEM,
+    HALF_OPEN_RANGE,
     PULSE_ARMS,
     PULSE_SCOPE,
     REAPER_GRADES,
@@ -45,6 +46,11 @@ use @vesper/check-data::names::{
     REGION_COMMIT,
     REGION_OPERATIONS,
     REGION_REWIND,
+    SEQ_LEN,
+    SEQ_REDUCE,
+    SEQ_REDUCE_ARGS,
+    SEQ_REDUCE_COMBINE,
+    SLICE_FILL,
     reaper_grade,
     region_operation,
 };
@@ -73,7 +79,10 @@ use self::grade_terms::{
     constant,
     effect_binding,
     excess,
+    fits,
+    has_length,
     join,
+    length_param,
     local_binding,
     maximum,
     minus,
@@ -82,6 +91,7 @@ use self::grade_terms::{
     proof,
     same_cost,
     slope,
+    snapshot,
     term,
     term_binding,
     term_in_scope,
@@ -132,6 +142,14 @@ const WRAPPING_PREFIX: Str = "wrapping_";
 const WIDEN_PREFIX: Str = "widen_";
 const BIT_PREFIX: Str = "bit_";
 const PAIR_WORDS: u64 = 2;
+
+// `SeqSnap::par_reduce` (@vesper-std/collections `sek`) halves its snapshot
+// into at most eight parts, combines each part's elements one by one and then
+// joins the results. Over `n` elements it calls the combining function at most
+// `n` plus the joins between eight parts, and its longest path has at most one
+// part of `n` elements and one join at each of the three halvings.
+const REDUCE_JOINS: u64 = 7;
+const REDUCE_JOIN_DEPTH: u64 = 3;
 
 copy struct Grade {
     effect: u32,
@@ -613,7 +631,9 @@ fn cost_function(in a: Ast, inout p: Proof, f: FnNode, g: Grade, depth: u64) -> 
     if g.peak {
         total = add(inout p, total, constant(1))?;
     }
-    let _ = peak(in a, in p, f.params, total)?;
+    if !fits(in a, inout p, f.params, total) {
+        return Option::None;
+    }
     p.bindings.truncate(scope.first_binding);
     Option::Some(total)
 }
@@ -721,6 +741,61 @@ fn is_variant_constructor(in a: Ast, name: u32) -> bool {
     false
 }
 
+// The length of the argument `id` of a sized parameter: a sized parameter of
+// the caller, or an interval of one. An interval is no longer than what it is
+// cut from, and one with two literal bounds is exactly as long as they say.
+fn argument_length(
+    in a: Ast,
+    inout p.{coefficients}: Proof,
+    scope: Scope,
+    id: u32,
+) -> Option[Cost] {
+    if let Option::Some(index) = length_param(in a, scope.params, id) {
+        return Option::Some(variable(inout p, index));
+    }
+    let e = expr_at(in a, id);
+    if e.kind != EX_INDEX {
+        return Option::None;
+    }
+    let range = expr_at(in a, e.b);
+    if range.kind != EX_BINARY || !spells(in a, range.a, in HALF_OPEN_RANGE) {
+        return Option::None;
+    }
+    let low = expr_at(in a, range.b);
+    let high = expr_at(in a, range.c);
+    if low.kind == EX_LITERAL && high.kind == EX_LITERAL {
+        let from = lit_at(in a, low.a);
+        let to = lit_at(in a, high.a);
+        if from.kind == LIT_INT && to.kind == LIT_INT && from.bits <= to.bits {
+            return Option::Some(constant(to.bits -% from.bits));
+        }
+        return Option::None;
+    }
+    let index = length_param(in a, scope.params, e.a)?;
+    Option::Some(variable(inout p, index))
+}
+
+// `p.fill(value)` on a sized slice parameter under the `Pulse` meter: the
+// value, then one unit for each element where the meter counts primitives.
+fn fill_cost(
+    in a: Ast,
+    inout p: Proof,
+    scope: Scope,
+    length: u64,
+    args: u32,
+    depth: u64,
+) -> Option[Cost] {
+    let g = scope.meter;
+    if g.peak || g.exact || !pulse_meter(in a, g.effect) {
+        return Option::None;
+    }
+    let value = a.args.at(w(list_at(in a, args, 0)))?;
+    let first = cost(in a, inout p, scope, value.expr, depth)?;
+    let elements = variable(inout p, length);
+    let writes = multiply(inout p, elements, constant(g.primitive))?;
+    add(inout p, first, writes)
+}
+
 fn instantiate_summary(
     in a: Ast,
     inout p: Proof,
@@ -784,22 +859,19 @@ fn instantiate_summary(
         } else {
             a.args.at(w(list_at(in a, args, j)))?.expr
         };
-        let value = match term_in_scope(
-            in a,
-            inout p,
-            scope.params,
-            scope.first_binding,
-            actual_expr,
-            0,
-        ) {
-            Option::Some(v) => v,
-            Option::None => {
-                if g.exact {
-                    return Option::None;
-                }
-                let param = a.params.at(w(list_at(in a, f.params, j)))?;
-                constant(maximum(in a, param)?)
-            },
+        let param = a.params.at(w(list_at(in a, f.params, j)))?;
+        let value = if has_length(in a, param) {
+            argument_length(in a, inout p, scope, actual_expr)?
+        } else {
+            match term_in_scope(in a, inout p, scope.params, scope.first_binding, actual_expr, 0) {
+                Option::Some(v) => v,
+                Option::None => {
+                    if g.exact {
+                        return Option::None;
+                    }
+                    constant(maximum(in a, param)?)
+                },
+            }
         };
         let part = multiply(inout p, value, constant(n))?;
         result = add(inout p, result, part)?;
@@ -888,6 +960,62 @@ fn fork_cost(in a: Ast, inout p: Proof, scope: Scope, args: u32, depth: u64) -> 
         };
     }
     Option::Some(total)
+}
+
+// `s.par_reduce(identity, |a, b| ..)` on a snapshot parameter `s`, under the
+// `Pulse` meter: the calls of the combining closure, over all of them for work
+// and along the longest path for span, then the identity.
+fn reduce_cost(
+    in a: Ast,
+    inout p: Proof,
+    scope: Scope,
+    length: u64,
+    args: u32,
+    depth: u64,
+) -> Option[Cost] {
+    let g = scope.meter;
+    if g.peak
+        || g.exact
+        || !pulse_meter(in a, g.effect)
+        || list_len(in a, args) != SEQ_REDUCE_ARGS
+    {
+        return Option::None;
+    }
+    let identity = a.args.at(w(list_at(in a, args, 0)))?;
+    let combine = a.args.at(w(list_at(in a, args, SEQ_REDUCE_COMBINE)))?;
+    let closure = expr_at(in a, combine.expr);
+    if closure.kind != EX_CLOSURE {
+        return Option::None;
+    }
+    let initial = cost(in a, inout p, scope, identity.expr, depth)?;
+    let mark = p.bindings.len();
+    for i in 0..list_len(in a, closure.a) {
+        let param = a.params.at(w(list_at(in a, closure.a, i)))?;
+        if param.name == scope.resume || parameter(in a, scope.params, param.name).is_some() {
+            p.bindings.truncate(mark);
+            return Option::None;
+        }
+        p.bindings.push(local_binding(param.name));
+    }
+    let mut inner = scope;
+    inner.decreasing = none();
+    let each = match cost(in a, inout p, inner, closure.e, depth) {
+        Option::Some(v) => v,
+        Option::None => {
+            p.bindings.truncate(mark);
+            return Option::None;
+        },
+    };
+    p.bindings.truncate(mark);
+    let joins = if g.span {
+        REDUCE_JOIN_DEPTH
+    } else {
+        REDUCE_JOINS
+    };
+    let elements = variable(inout p, length);
+    let calls = add(inout p, elements, constant(joins))?;
+    let total = multiply(inout p, calls, each)?;
+    add(inout p, initial, total)
 }
 
 fn labeled_call(in a: Ast, in p: Proof, scope: Scope, field: ExprNode, args: u32) -> Option[Cost] {
@@ -1084,6 +1212,23 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
             && spells(in a, callee.a, in PULSE_SCOPE)
         {
             return fork_cost(in a, inout p, scope, e.c, next);
+        }
+        if callee.kind == EX_FIELD {
+            if let Option::Some(length) = length_param(in a, scope.params, callee.a) {
+                let param = a.params.at(w(list_at(in a, scope.params, length)))?;
+                if spells(in a, callee.b, in SEQ_LEN) && list_len(in a, e.c) == 0 {
+                    return Option::Some(constant(0));
+                }
+                if spells(in a, callee.b, in SEQ_REDUCE) && snapshot(in a, param) {
+                    return reduce_cost(in a, inout p, scope, length, e.c, next);
+                }
+                if spells(in a, callee.b, in SLICE_FILL)
+                    && !snapshot(in a, param)
+                    && list_len(in a, e.c) == 1
+                {
+                    return fill_cost(in a, inout p, scope, length, e.c, next);
+                }
+            }
         }
         let mut total = if callee.kind == EX_NAME {
             cost_call(in a, inout p, scope, callee.a, e.b, e.c, next)?

@@ -26,7 +26,6 @@ use super::tables::{
     INDEX_RAISES,
     INDEX_TRAPS,
     INDEX_UNCHECKED,
-    RESOLVE_BUDGET,
 };
 
 const NONE32: u32 = 4294967295;
@@ -182,9 +181,8 @@ impl Gen {
     // field of one: the pair as its operand, then the index and the value,
     // the local and its path's field offsets, the array's length, the
     // element's lane, and how the bounds check fails. False for a pair
-    // not built only for the write (`written_pair`), an element the plan
-    // does not cover (a narrow one, a product), or an index the walk's
-    // `index_below` may prove in bounds.
+    // not built only for the write (`written_pair`) or an element the plan
+    // does not cover (a narrow one, a product).
     fn body_array_write(
         inout self,
         in h: Header,
@@ -247,9 +245,6 @@ impl Gen {
         }
         let here = self.table_def(f, widen_u64(i.dest));
         let check = self.array_index_check(f, here, self.program.op(add(t.a, PAIR_INDEX)), len);
-        if check == NONE64 {
-            return false;
-        }
         extra.push(index);
         extra.push(element);
         extra.push(k);
@@ -323,29 +318,22 @@ impl Gen {
 }
 
 impl Gen {
-    // How the walk's `index_check` treats index value `id` of the `Index`
-    // or element write at program index `at` of graph `f` into a
-    // `len`-element array: `INDEX_UNCHECKED` for an integer literal below
-    // `len` (`index_below` reads its `iconst`, which a call or a branch
-    // between the literal and the write leaves the same value), NONE64
-    // for an index it may prove in bounds some other way, else
-    // `INDEX_CHECKED`.
-    fn array_index_check(inout self, f: FnRow, at: u64, id: u64, len: u64) -> u64 {
+    // How the bounds check treats index value `id` of the `Index` or element
+    // write at program index `at` of graph `f` into a `len`-element array:
+    // `INDEX_UNCHECKED` for an integer literal below `len`, or a literal
+    // mask or remainder that stays below it, else `INDEX_CHECKED`.
+    fn array_index_check(in self, f: FnRow, at: u64, id: u64, len: u64) -> u64 {
         let d = self.table_def(f, id);
         if d != NONE64 && self.program.inst(d).op == Op::Const {
             let x = self.program.inst(d);
-            if self.program.op(x.a) != Lit::Int {
-                return NONE64;
-            }
-            return if self.program.op(inc(x.a)) < len {
+            return if self.program.op(x.a) == Lit::Int && self.program.op(inc(x.a)) < len {
                 INDEX_UNCHECKED
             } else {
                 INDEX_CHECKED
             };
         }
         // A mask by a literal below the length, or a remainder by a literal
-        // from 1 to the length, of the same block: `index_below` reads its
-        // `band` or `urem` of an `iconst`.
+        // from 1 to the length, of the same block.
         if d != NONE64 && self.program.inst(d).op == Op::Binary && self.array_same_block(f, d, at) {
             let x = self.program.inst(d);
             let op = n32(self.program.op(x.a));
@@ -357,10 +345,6 @@ impl Gen {
             if op == self.ops.percent && b != NONE64 && b != 0 && b <= len {
                 return INDEX_UNCHECKED;
             }
-        }
-        let mut budget = RESOLVE_BUDGET;
-        if self.table_index_bounded(f, id, len, inout budget) {
-            return NONE64;
         }
         INDEX_CHECKED
     }

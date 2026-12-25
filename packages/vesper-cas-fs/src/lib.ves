@@ -1,6 +1,6 @@
 // @vesper/cas-fs (Linux and macOS): the store's file system calls, one system
-// operation each, in Vesper over @vesper-std/fs's `sys` layer and the C
-// library (`StdFs`, `CasSys`). @vesper/cas-store runs on them.
+// operation each, in Vesper over @vesper-std/fs's `sys` layer, its C library
+// module `sys::os` and `self::sys::cas`. @vesper/cas-store runs on them.
 //
 // Errors: a failing call writes an error word to `err`, as @vesper-std/fs
 // does: the kind in the low 8 bits (`KIND_NOT_FOUND`, `KIND_EXISTS`, the
@@ -8,8 +8,10 @@
 // store's callers carry the word to the reply, whose reader gives it to
 // `@vesper-std/fs::error_text`. `KIND_NOT_REGULAR` is this package's own:
 // `std`'s "not a regular file" error, which has no OS number.
+use @vesper/ffi::{OsError, c_str};
 use @vesper-std/fs::{IoError, error_of};
 use @vesper-std/fs::sys::{
+    os as os,
     os_canonicalize,
     os_close,
     os_create_dir,
@@ -26,6 +28,25 @@ use @vesper-std/fs::sys::{
     os_sync,
     os_sync_dir,
     os_write,
+};
+use self::sys::cas::{
+    AT_FDCWD,
+    CLOCK_REALTIME,
+    CLONES_BY_PATH,
+    EINVAL,
+    ENOSYS,
+    EOPNOTSUPP,
+    EPERM,
+    FICLONE,
+    LOCK_EX,
+    RENAME_NOREPLACE,
+    Timespec,
+    clock_gettime,
+    clonefile,
+    flock,
+    ioctl,
+    link,
+    renameat2,
 };
 
 pub const KIND_NOT_FOUND: u64 = 1;
@@ -115,64 +136,22 @@ pub fn cfs_sep() -> u8 { 47 }
 // (always 0: names are made exclusively and retried) and the nanoseconds
 // since the Unix epoch.
 pub fn cfs_unique_parts() -> (u64, u64, u64) eff [Ffi[StdFs], Ffi[CasSys]] {
-    let pid = widen_u64(wrapping_u32(StdFs::getpid()));
-    let mut ts = Timespec { sec: 0, nsec: 0 };
-    let (r, _e) = CasSys::clock_gettime(CasSys::CLOCK_REALTIME, inout ts);
-    let mut nanos: u64 = 0;
-    if r == 0 {
-        nanos = (wrapping_u64(ts.sec) *% NANOS_PER_SECOND) +% wrapping_u64(ts.nsec);
-    }
+    let pid = widen_u64(wrapping_u32(os::getpid()));
+    let mut ts = Timespec::zeroed();
+    let nanos = match clock_gettime(CLOCK_REALTIME, inout ts) {
+        Result::Ok(_) => (wrapping_u64(ts.tv_sec) *% NANOS_PER_SECOND) +% wrapping_u64(ts.tv_nsec),
+        Result::Err(_) => 0,
+    };
     (pid, 0, nanos)
 }
 
-fn new_stat() -> Stat {
-    Stat {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-        w16: 0,
-        w17: 0,
-    }
+fn mode_of(in st: os::Stat) -> u64 {
+    wrapping_u64(st.st_mode)
 }
 
-fn stat_word(in st: Stat, i: u64) -> u64 {
-    match i {
-        0 => st.w0,
-        1 => st.w1,
-        2 => st.w2,
-        3 => st.w3,
-        4 => st.w4,
-        5 => st.w5,
-        6 => st.w6,
-        7 => st.w7,
-        8 => st.w8,
-        9 => st.w9,
-        10 => st.w10,
-        11 => st.w11,
-        12 => st.w12,
-        13 => st.w13,
-        14 => st.w14,
-        15 => st.w15,
-        16 => st.w16,
-        _ => st.w17,
-    }
-}
-
-fn mode_of(in st: Stat) -> u64 {
-    wrapping_shr_u64(stat_word(in st, StdFs::STAT_MODE_WORD), wrapping_u32(StdFs::STAT_MODE_SHIFT))
+// The `errno` value of a failed call.
+fn os_code(e: OsError) -> u32 {
+    wrapping_u32(e.code)
 }
 
 // The `StoreMeta.kind` of a `st_mode`, in the order `std`'s `FileType`
@@ -202,22 +181,25 @@ fn kind_of(mode: u64) -> u32 {
 
 // `fs::symlink_metadata`: 0 with `m` set, or 1 with `err` set.
 pub fn cfs_meta(in path: Slice[u8], inout m: StoreMeta, inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    let mut st = new_stat();
-    match StdFs::lstat(in path, inout st) {
-        Result::Ok((r, e)) => {
-            if r < 0 {
-                err = os_error_word(e);
-                return 1;
-            }
-            let secs = wrapping_i64(stat_word(in st, StdFs::STAT_MTIME_WORD));
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return 1;
+        },
+    };
+    let mut st = os::Stat::zeroed();
+    match os::lstat(in file, inout st) {
+        Result::Ok(_) => {
+            let secs = st.st_mtim.tv_sec;
             let mut s: i64 = 0;
             let mut ns: u32 = MTIME_UNKNOWN;
             if secs >= 0 {
                 s = secs;
-                ns = wrapping_u32(stat_word(in st, StdFs::STAT_MTIME_WORD +% 1));
+                ns = wrapping_u32(st.st_mtim.tv_nsec);
             }
             m = StoreMeta {
-                size: stat_word(in st, StdFs::STAT_SIZE_WORD),
+                size: wrapping_u64(st.st_size),
                 mtime_s: s,
                 mtime_ns: ns,
                 kind: kind_of(mode_of(in st)),
@@ -225,8 +207,8 @@ pub fn cfs_meta(in path: Slice[u8], inout m: StoreMeta, inout err: u64) -> u32 e
             err = 0;
             0
         },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
             1
         },
     }
@@ -234,22 +216,26 @@ pub fn cfs_meta(in path: Slice[u8], inout m: StoreMeta, inout err: u64) -> u32 e
 
 // `open` retried on `EINTR`, as `OpenOptions::open`: the descriptor, or -1
 // with `err` set.
-fn open_with(in path: Slice[u8], flags: i32, perm: u32, inout err: u64) -> i32 eff [Ffi[StdFs]] {
+fn open_with(in path: Slice[u8], flags: os::OpenFlags, perm: u32, inout err: u64) -> i32
+    eff [Ffi[StdFs]] {
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return -1;
+        },
+    };
     loop {
-        match StdFs::open(in path, flags, widen_i64(perm)) {
-            Result::Ok((fd, e)) => {
-                if fd >= 0 {
-                    err = 0;
-                    return fd;
-                }
-                if e != EINTR {
-                    err = os_error_word(e);
+        match os::open(in file, flags, perm) {
+            Result::Ok(fd) => {
+                err = 0;
+                return fd;
+            },
+            Result::Err(e) => {
+                if os_code(e) != EINTR {
+                    err = os_error_word(os_code(e));
                     return -1;
                 }
-            },
-            Result::Err(_) => {
-                err = WORD_BAD_PATH;
-                return -1;
             },
         }
     }
@@ -263,12 +249,14 @@ pub fn cfs_open_regular(in path: Slice[u8], inout err: u64) -> Option[StoreFile]
     if fd < 0 {
         return none;
     }
-    let mut st = new_stat();
-    let (r, e) = StdFs::fstat(fd, inout st);
-    if r < 0 {
-        err = os_error_word(e);
-        os_close(fd);
-        return none;
+    let mut st = os::Stat::zeroed();
+    match os::fstat(fd, inout st) {
+        Result::Ok(_) => (),
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            os_close(fd);
+            return none;
+        },
     }
     if kind_of(mode_of(in st)) != META_FILE {
         err = KIND_NOT_REGULAR;
@@ -298,7 +286,7 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
     stage = 0;
     let fd = open_with(
         in path,
-        StdFs::O_WRONLY | StdFs::O_CREAT | StdFs::O_CLOEXEC,
+        os::OpenFlags::wronly().or(os::OpenFlags::creat()).or(os::OpenFlags::cloexec()),
         MODE_NEW_FILE,
         inout err,
     );
@@ -306,11 +294,13 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
         return none;
     }
     stage = 1;
-    let (r, e) = CasSys::flock(fd, CasSys::LOCK_EX);
-    if r < 0 {
-        err = os_error_word(e);
-        os_close(fd);
-        return none;
+    match flock(fd, LOCK_EX) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            os_close(fd);
+            return none;
+        },
     }
     err = 0;
     Option::Some(StoreFile { fd })
@@ -318,29 +308,35 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
 
 // The open file's length: 0 with `err` set when it cannot be read.
 pub fn cfs_file_len(in f: StoreFile, inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = new_stat();
-    let (r, e) = StdFs::fstat(f.fd, inout st);
-    if r < 0 {
-        err = os_error_word(e);
-        return 0;
+    let mut st = os::Stat::zeroed();
+    match os::fstat(f.fd, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            wrapping_u64(st.st_size)
+        },
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            0
+        },
     }
-    err = 0;
-    stat_word(in st, StdFs::STAT_SIZE_WORD)
 }
 
 // Whether the open file has an execute bit (`fsutil::is_executable`).
 pub fn cfs_file_exec(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    let mut st = new_stat();
-    let (r, e) = StdFs::fstat(f.fd, inout st);
-    if r < 0 {
-        err = os_error_word(e);
-        return 0;
-    }
-    err = 0;
-    if (mode_of(in st) & MODE_EXEC_BITS) != 0 {
-        1
-    } else {
-        0
+    let mut st = os::Stat::zeroed();
+    match os::fstat(f.fd, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            if (mode_of(in st) & MODE_EXEC_BITS) != 0 {
+                1
+            } else {
+                0
+            }
+        },
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            0
+        },
     }
 }
 
@@ -348,14 +344,17 @@ pub fn cfs_file_exec(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
 // the file.
 pub fn cfs_read(in f: StoreFile, inout buf: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
     loop {
-        let (n, e) = StdFs::read(f.fd, inout buf);
-        if n >= 0 {
-            err = 0;
-            return wrapping_u64(n);
-        }
-        if e != EINTR {
-            err = os_error_word(e);
-            return 0;
+        match os::read(f.fd, inout buf) {
+            Result::Ok(n) => {
+                err = 0;
+                return wrapping_u64(n);
+            },
+            Result::Err(e) => {
+                if os_code(e) != EINTR {
+                    err = os_error_word(os_code(e));
+                    return 0;
+                }
+            },
         }
     }
 }
@@ -381,7 +380,7 @@ pub fn cfs_close(f: StoreFile) eff [Ffi[StdFs]] {
 
 // Whether `e` says the file system lacks the primitive (`is_unsupported`).
 fn is_unsupported(e: u32) -> bool {
-    e == CasSys::EINVAL || e == CasSys::ENOSYS || e == CasSys::EOPNOTSUPP
+    e == EINVAL || e == ENOSYS || e == EOPNOTSUPP
 }
 
 // `fsutil::publish_noreplace` (`dir` false) or `publish_dir_noreplace`:
@@ -392,28 +391,31 @@ fn is_unsupported(e: u32) -> bool {
 pub fn cfs_publish(in staged: Slice[u8], in dest: Slice[u8], dir: bool, inout err: u64) -> u32
     eff [Ffi[StdFs], Ffi[CasSys]] {
     err = 0;
-    match CasSys::renameat2(
-        CasSys::AT_FDCWD,
-        in staged,
-        CasSys::AT_FDCWD,
-        in dest,
-        CasSys::RENAME_NOREPLACE,
-    ) {
-        Result::Ok((r, e)) => {
-            if r == 0 {
-                return PUBLISHED;
-            }
-            if e == EEXIST {
-                return EXISTS;
-            }
-            if !is_unsupported(e) {
-                err = os_error_word(e);
-                return FAILED;
-            }
-        },
-        Result::Err(_) => {
+    let from = match c_str(in staged) {
+        Option::Some(path) => path,
+        Option::None => {
             err = WORD_BAD_PATH;
             return FAILED;
+        },
+    };
+    let to = match c_str(in dest) {
+        Option::Some(path) => path,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return FAILED;
+        },
+    };
+    match renameat2(AT_FDCWD, in from, AT_FDCWD, in to, RENAME_NOREPLACE) {
+        Result::Ok(_) => return PUBLISHED,
+        Result::Err(e) => {
+            let code = os_code(e);
+            if code == EEXIST {
+                return EXISTS;
+            }
+            if !is_unsupported(code) {
+                err = os_error_word(code);
+                return FAILED;
+            }
         },
     }
     if dir {
@@ -429,27 +431,24 @@ pub fn cfs_publish(in staged: Slice[u8], in dest: Slice[u8], dir: bool, inout er
         }
         return PUBLISHED;
     }
-    match CasSys::link(in staged, in dest) {
-        Result::Ok((r, e)) => {
-            if r == 0 {
-                if os_remove_file(in staged, inout err) != 0 {
-                    return FAILED;
-                }
-                return PUBLISHED;
+    match link(in from, in to) {
+        Result::Ok(_) => {
+            if os_remove_file(in staged, inout err) != 0 {
+                return FAILED;
             }
-            if e == EEXIST {
+            PUBLISHED
+        },
+        Result::Err(e) => {
+            let code = os_code(e);
+            if code == EEXIST {
                 return EXISTS;
             }
-            if is_unsupported(e) || e == CasSys::EPERM {
+            if is_unsupported(code) || code == EPERM {
                 // `std` says why: no RENAME_NOREPLACE and no hard links.
                 err = KIND_UNSUPPORTED;
                 return FAILED;
             }
-            err = os_error_word(e);
-            FAILED
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
+            err = os_error_word(code);
             FAILED
         },
     }
@@ -488,18 +487,53 @@ pub fn cfs_set_workspace_mode(in path: Slice[u8], exec: bool, inout err: u64) ->
     os_set_permissions(in path, mode, inout err)
 }
 
-// `reflink_copy::reflink`: create `dst` exclusively, clone `src` into it
-// (`FICLONE`) and give it `src`'s permission bits; a failure removes what
-// it created.
+// `clonefile` creates `dst` itself, with `src`'s permission bits, and fails
+// when it exists.
+fn clone_by_path(in src: Slice[u8], in dst: Slice[u8], inout err: u64) -> u32 eff [Ffi[CasSys]] {
+    let from = match c_str(in src) {
+        Option::Some(path) => path,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return 1;
+        },
+    };
+    let to = match c_str(in dst) {
+        Option::Some(path) => path,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return 1;
+        },
+    };
+    match clonefile(in from, in to, 0) {
+        Result::Ok(_) => {
+            err = 0;
+            0
+        },
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            1
+        },
+    }
+}
+
+// `reflink_copy::reflink`: create `dst` exclusively as a copy-on-write clone
+// of `src` with `src`'s permission bits (`clonefile` on macOS, `FICLONE`
+// elsewhere); a failure removes what it created.
 pub fn cfs_reflink(in src: Slice[u8], in dst: Slice[u8], inout err: u64) -> u32
     eff [Ffi[StdFs], Ffi[CasSys]] {
+    if CLONES_BY_PATH != 0 {
+        return clone_by_path(in src, in dst, inout err);
+    }
     let from = os_open(in src, 0, inout err);
     if from < 0 {
         return 1;
     }
     let to = open_with(
         in dst,
-        StdFs::O_WRONLY | StdFs::O_CREAT | StdFs::O_EXCL | StdFs::O_CLOEXEC,
+        os::OpenFlags::wronly()
+            .or(os::OpenFlags::creat())
+            .or(os::OpenFlags::excl())
+            .or(os::OpenFlags::cloexec()),
         MODE_NEW_FILE,
         inout err,
     );
@@ -508,25 +542,26 @@ pub fn cfs_reflink(in src: Slice[u8], in dst: Slice[u8], inout err: u64) -> u32
         return 1;
     }
     let mut failed = false;
-    let (r, e) = CasSys::ioctl(to, CasSys::FICLONE, widen_i64(from));
-    if r < 0 {
-        err = os_error_word(e);
-        failed = true;
+    match ioctl(to, FICLONE, from) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            failed = true;
+        },
     }
     if !failed {
-        let mut st = new_stat();
-        let (s, se) = StdFs::fstat(from, inout st);
-        if s < 0 {
-            err = os_error_word(se);
-            failed = true;
-        } else if os_set_file_perm(
-            to,
-            wrapping_u32(mode_of(in st) & MODE_PERMISSION_BITS),
-            inout err,
-        )
-            != 0
-        {
-            failed = true;
+        let mut st = os::Stat::zeroed();
+        match os::fstat(from, inout st) {
+            Result::Ok(_) => {
+                let perm = wrapping_u32(mode_of(in st) & MODE_PERMISSION_BITS);
+                if os_set_file_perm(to, perm, inout err) != 0 {
+                    failed = true;
+                }
+            },
+            Result::Err(e) => {
+                err = os_error_word(os_code(e));
+                failed = true;
+            },
         }
     }
     os_close(to);

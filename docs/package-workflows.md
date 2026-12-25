@@ -45,7 +45,7 @@ vesper publish path/to/package --initial
 vesper publish path/to/package --baseline old-package.vhir --old-version 1.0.0
 ```
 
-The interface holds the public items of the package's own modules and what its root module re-exports, not its dependencies' items. It names each item `<package>::<kind>::<name>`, with the module path in `<name>` as in `@scope/name::fn::module::item`, and a dependency's type under the dependency's package. The receipt adds `interface_id`, `interface_mif` and `semver_gate`, and `--store` also keeps the interface blob. The next release takes this release's `vesper emit --emit interface` output as its `--baseline`. A public trait, a conformance, a generator function, a declaration with a trait bound and any declaration the structured form cannot describe are listed with their written signature (`"declaration": "signature"`). Changing one needs a major release; adding one needs a minor release, except that a new conformance for every type to an existing trait needs a major release. The interface also marks each function that does not grow the heap, whether it writes `eff []` or the package's `capability_ceiling` omits `Alloc`, and letting one grow the heap needs a major release. A declaration whose signature holds a constant expression is listed as `unsupported`: the package can publish with `--initial`, and a later release with `--baseline` is rejected, because an unsupported entry cannot be compared. Private ones leave the interface as it is. The audit, proof and attestation gates apply to a source file only, and a directory refuses their options.
+The interface holds the public items of the package's own modules and what its root module re-exports, not its dependencies' items. It names each item `<package>::<kind>::<name>`, with the module path in `<name>` as in `@scope/name::fn::module::item`, and a dependency's type under the dependency's package. The receipt adds `interface_id`, `interface_mif` and `semver_gate`, and `--store` also keeps the interface blob. The next release takes this release's `vesper emit --emit interface` output as its `--baseline`. A public trait, a conformance, a generator function, a declaration with a trait bound and any declaration the structured form cannot describe are listed with their written signature (`"declaration": "signature"`). Changing one needs a major release; adding one needs a minor release, except that a new conformance for every type to an existing trait needs a major release. The interface also marks each function that does not grow the heap, whether it writes `eff []` or the package's `capability_ceiling` omits `Alloc`, and letting one grow the heap needs a major release. A declaration whose signature holds a constant expression is listed as `unsupported`: the package can publish with `--initial`, and a later release with `--baseline` is rejected, because an unsupported entry cannot be compared. Private ones leave the interface as it is. With `--solution <Loom.lock>`, a directory's snapshot is checked against its `Loom.toml` and the receipt holds its CycloneDX SBOM in `gates.sbom`. `--advisories` with `--audit-policy` audits that snapshot, refuses a release with findings and puts the report in `gates.audit`. `--olean-root` with `--olean-module` and `--theorem` replays those theorems in the Lean kernel and puts the report in `gates.proof_audit`. `--expected` with `--policy` and `--bundle` checks the builder quorum and puts the report in `gates.attestation`. The expected identity's `source_tree` is the id that `vesper cas put-tree --domain source` gives the unpacked archive. A directory reads its own `Loom.toml` and refuses `--manifest`.
 
 `--as-published` makes `vesper check` and `vesper emit --emit interface` read a package directory as a registry release, as whoever depends on it reads it: its `path` dependencies are not followed, `@vesper-std/` dependencies come from the compiler's catalog, and every other dependency is the release that `Loom.lock` selects under `.vesper/sources/`. A test registry uses it to export a release's interface from the uploaded archive.
 
@@ -70,18 +70,31 @@ Packing fails on a symbolic link or special file that is not left out, on a path
 
 ```sh
 vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --link-search <warp-keys>
+vesper build packages/vesper-tool-confine -o vesper-confine   # Linux; keep it beside the compiler
 loom-local init /tmp/registry
 loom-local publish /tmp/registry path/to/package
+loom-local yank /tmp/registry @scope/name 1.0.0
 loom-local serve /tmp/registry --port 8787
 ```
 
 The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
 
 - `init` makes an empty registry.
-- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`.
+- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
+- `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
-The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.
+The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export.
+
+## Running a program confined
+
+```sh
+vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...
+```
+
+`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
+
+It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
 
 ## Offline resolution
 

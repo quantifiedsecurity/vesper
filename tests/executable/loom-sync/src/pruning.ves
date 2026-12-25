@@ -1,0 +1,186 @@
+// What `vesper fetch` removes from a workspace once its lockfile stops
+// selecting a release, and what it must leave.
+use @vesper/ffi::c_str;
+use @vesper-std/fs::{IoError, exists, read_path, rename, write_path};
+use @vesper/loom-sources::{source_archive, source_tree};
+use @vesper/loom-sync::{Pruned, prune_sources};
+
+use self::check::{Report, check};
+use self::files::{bytes_of, make_dir, numbered, path_of, write_file};
+use self::sys::host::symlink;
+
+const BYTE_SLASH: u8 = 47;
+const USER_TEXT: Str = "kept by hand\n";
+
+fn text_at(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn there(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match String::from_utf8(in path) {
+        Option::Some(name) => exists(in name.as_str()),
+        Option::None => false,
+    }
+}
+
+fn save(in path: Slice[u8], in data: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    }
+}
+
+fn move_to(in from: Slice[u8], in to: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(source) = String::from_utf8(in from) else {
+        return;
+    };
+    let Option::Some(target) = String::from_utf8(in to) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        rename(in source.as_str(), in target.as_str());
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    }
+}
+
+fn link_to(in target: Slice[u8], in path: Slice[u8]) -> bool eff [Ffi[HostTest]] {
+    match (c_str(in target), c_str(in path)) {
+        (Option::Some(to), Option::Some(from)) => symlink(in to, in from) == 0,
+        _ => false,
+    }
+}
+
+fn under(in base: Slice[u8], in tail: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in base);
+    path.push(BYTE_SLASH);
+    path.extend(in tail.as_bytes());
+    path
+}
+
+// Whether the workspace holds the archive and the manifest of `digest`.
+fn holds(in work: Slice[u8], in digest: Str) -> bool eff [Ffi[StdFs]] {
+    let archive = source_archive(in work, in digest.as_bytes());
+    let tree = source_tree(in work, in digest.as_bytes());
+    let manifest = under(in tree.as_slice(), in "Loom.toml");
+    there(in archive.as_slice()) && there(in manifest.as_slice())
+}
+
+fn gone(in work: Slice[u8], in digest: Str) -> bool eff [Ffi[StdFs]] {
+    let archive = source_archive(in work, in digest.as_bytes());
+    let tree = source_tree(in work, in digest.as_bytes());
+    !there(in archive.as_slice()) && !there(in tree.as_slice())
+}
+
+// The first thing a prune said, for a failed check.
+fn said(in pruned: Pruned) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..pruned.kept.len() {
+        if let Option::Some(line) = pruned.kept.try_get(i) {
+            text.extend(in line.as_slice());
+        }
+    }
+    for i in 0..pruned.removed.len() {
+        if let Option::Some(line) = pruned.removed.try_get(i) {
+            text.extend(in line.as_slice());
+        }
+    }
+    text
+}
+
+fn expect(inout report: Report, in what: Str, in pruned: Pruned, removed: u64, kept: u64)
+    eff [Ffi[StdFs]] {
+    let found = said(in pruned);
+    let right = pruned.removed.len() == removed && pruned.kept.len() == kept;
+    check(inout report, right, in what, in found.as_slice());
+}
+
+// The releases a prune case starts from: a workspace that holds the sources of
+// `held`, beside a `Loom.lock` that selects `selected`.
+pub struct Pruning {
+    // The lockfile that holds @acme/fmt 1.1.0 and @acme/str.
+    pub held: ChunkSeq[u8],
+    // The same with @acme/fmt at 1.2.0.
+    pub moved: ChunkSeq[u8],
+    pub old: Str,
+    pub new: Str,
+    pub shared: Str,
+}
+
+// `work` holds the sources of `case.held` and of `case.new`.
+pub fn pruning_cases(inout report: Report, in work: Slice[u8], in case: Pruning)
+    eff [Ffi[StdFs], Ffi[HostTest]] {
+    let lock = path_of(in work, in "Loom.lock");
+    let none = ChunkSeq::new[u8]();
+    let unjudged = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "nothing goes without a Loom.lock", in unjudged, 0, 0);
+    save(in lock.as_slice(), in "not a lockfile".as_bytes());
+    let broken = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "nothing goes for a broken Loom.lock", in broken, 0, 0);
+    save(in lock.as_slice(), in case.moved.as_slice());
+    // The lockfile a run fetched for keeps its releases too.
+    let both = prune_sources(in work, in case.held.as_slice());
+    expect(inout report, in "both lockfiles' releases stay", in both, 0, 0);
+
+    // A file added to the old release, and one of its files changed.
+    let tree = source_tree(in work, in case.old.as_bytes());
+    let added = under(in tree.as_slice(), in "mine.ves");
+    save(in added.as_slice(), in USER_TEXT.as_bytes());
+    let with_added = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "a release with an added file stays", in with_added, 0, 1);
+    let kept = text_at(in added.as_slice());
+    let intact = kept.as_slice().eq(in USER_TEXT.as_bytes()) && holds(in work, in case.old);
+    check(inout report, intact, in "the added file and the release", in kept.as_slice());
+    let aside = path_of(in work, in "mine.ves");
+    move_to(in added.as_slice(), in aside.as_slice());
+
+    let manifest = under(in tree.as_slice(), in "Loom.toml");
+    let original = text_at(in manifest.as_slice());
+    save(in manifest.as_slice(), in USER_TEXT.as_bytes());
+    let changed = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "a release with a changed file stays", in changed, 0, 1);
+    save(in manifest.as_slice(), in original.as_slice());
+
+    let empty = under(in tree.as_slice(), in "mine");
+    let _ = make_dir(in empty.as_slice());
+    let with_directory = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "a release with an added directory stays", in with_directory, 0, 1);
+    move_to(in empty.as_slice(), in path_of(in work, in "mine").as_slice());
+
+    // What is not an archive `vesper fetch` wrote is not looked at.
+    let sources = path_of(in work, in ".vesper/sources");
+    let note = under(in sources.as_slice(), in "note.txt");
+    save(in note.as_slice(), in USER_TEXT.as_bytes());
+
+    // A sources directory reached through a link may serve another workspace.
+    let real = path_of(in work, in "elsewhere");
+    move_to(in sources.as_slice(), in real.as_slice());
+    let linked = link_to(in real.as_slice(), in sources.as_slice());
+    check(inout report, linked, in "the sources directory as a link", in sources.as_slice());
+    let through = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "nothing goes through a link", in through, 0, 0);
+    let unlinked = path_of(in work, in "old-link");
+    move_to(in sources.as_slice(), in unlinked.as_slice());
+    move_to(in real.as_slice(), in sources.as_slice());
+
+    let last = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "the release the lockfile dropped goes", in last, 1, 0);
+    let removed = gone(in work, in case.old);
+    check(inout report, removed, in "its tree and its archive", in work);
+    let stayed = holds(in work, in case.new) && holds(in work, in case.shared);
+    check(inout report, stayed, in "the locked releases stay", in work);
+    let other = text_at(in note.as_slice());
+    let untouched = other.as_slice().eq(in USER_TEXT.as_bytes());
+    check(inout report, untouched, in "a file of the user's stays", in other.as_slice());
+    let again = prune_sources(in work, in none.as_slice());
+    expect(inout report, in "a second prune finds nothing", in again, 0, 0);
+}

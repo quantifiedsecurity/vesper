@@ -1,10 +1,10 @@
-// A registry on disk. `journal/` holds what was published, in order, and the
-// registry is rebuilt from it by publishing the same archives, interfaces and
-// times again, which signs the same bytes. `public/` holds the files it
-// serves.
+// A registry on disk. `journal/` holds what was published and yanked, in
+// order, and the registry is rebuilt from it by publishing and yanking the
+// same things at the same times again, which signs the same bytes. `public/`
+// holds the files it serves.
 use self::keys::{local_seeds, local_settings};
 use @vesper-std/fs::{IoError, create_dir, create_dir_all_path, exists, read_path, write_path};
-use @vesper/loom-publish::{PublishError, TestRegistry, create, file, publish, served_paths};
+use @vesper/loom-publish::{PublishError, TestRegistry, create, file, publish, served_paths, yank};
 use @vesper/tool-kit::{atomic_write, push_decimal, same};
 
 const JOURNAL: Str = "/journal";
@@ -13,6 +13,9 @@ const CREATED: Str = "/created";
 const ARCHIVE_SUFFIX: Str = ".vpkg";
 const INTERFACE_SUFFIX: Str = ".interface.json";
 const TIME_SUFFIX: Str = ".time";
+// A yank's entry: the package's name, a line feed, the version.
+const YANK_SUFFIX: Str = ".yank";
+const LINE_FEED: u8 = 10;
 // What a client reads first: it is written last.
 const TIMESTAMP_FILE: Str = "tuf/timestamp.json";
 const SLASH: u8 = 47;
@@ -125,8 +128,94 @@ pub fn write_public(
     true
 }
 
+// Yanks the release `name` at `version`; the refusal when there is one.
+pub fn withdraw(
+    inout registry: TestRegistry,
+    in name: Slice[u8],
+    in version: Slice[u8],
+    time: u64,
+) -> Option[PublishError] eff [Ffi[Crypto]] {
+    handle Fail[PublishError] in {
+        yank(inout registry, in name, in version, time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Does again what the journal's entry `number`, a publication of `archive`,
+// did.
+fn republishes(
+    in directory: Slice[u8],
+    number: u64,
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+    let interface_path = entry(in directory, number, in INTERFACE_SUFFIX);
+    let time_path = entry(in directory, number, in TIME_SUFFIX);
+    let mut interface = ChunkSeq::new[u8]();
+    let mut at = ChunkSeq::new[u8]();
+    if !reads(in interface_path.as_slice(), inout interface)
+        || !reads(in time_path.as_slice(), inout at)
+    {
+        say(inout message, in "the journal is missing part of an entry");
+        return false;
+    }
+    let mut published = false;
+    handle Fail[PublishError] in {
+        publish(inout registry, in archive, in interface.as_slice(), number_of(in at.as_slice()));
+        published = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    if !published {
+        say(inout message, in "the registry refuses an entry of its own journal");
+    }
+    published
+}
+
+// Does again what the journal's entry `number`, a yank of `named`, did.
+fn yanks_again(
+    in directory: Slice[u8],
+    number: u64,
+    inout registry: TestRegistry,
+    in named: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto]] {
+    let time_path = entry(in directory, number, in TIME_SUFFIX);
+    let mut at = ChunkSeq::new[u8]();
+    if !reads(in time_path.as_slice(), inout at) {
+        say(inout message, in "the journal is missing part of an entry");
+        return false;
+    }
+    let mut end: u64 = 0;
+    while end < named.len() && named.try_get(end) != Option::Some(LINE_FEED) {
+        end = end +% 1;
+    }
+    if end == named.len() {
+        say(inout message, in "the journal holds a yank of nothing");
+        return false;
+    }
+    let version = named[end +% 1..named.len()];
+    let refused = withdraw(
+        inout registry,
+        in named[0..end],
+        in version,
+        number_of(in at.as_slice()),
+    );
+    if refused != Option::None {
+        say(inout message, in "the registry refuses an entry of its own journal");
+        return false;
+    }
+    true
+}
+
 // Rebuilds the registry in `directory` into `held`, and answers how many
-// releases its journal has.
+// entries its journal has.
 pub fn load(
     in directory: Slice[u8],
     inout held: ChunkSeq[TestRegistry],
@@ -155,36 +244,30 @@ pub fn load(
     count = 0;
     loop {
         let archive_path = entry(in directory, count, in ARCHIVE_SUFFIX);
-        let mut archive = ChunkSeq::new[u8]();
-        if !reads(in archive_path.as_slice(), inout archive) {
-            break;
-        }
-        let interface_path = entry(in directory, count, in INTERFACE_SUFFIX);
-        let time_path = entry(in directory, count, in TIME_SUFFIX);
-        let mut interface = ChunkSeq::new[u8]();
-        let mut at = ChunkSeq::new[u8]();
-        if !reads(in interface_path.as_slice(), inout interface)
-            || !reads(in time_path.as_slice(), inout at)
-        {
-            say(inout message, in "the journal is missing part of an entry");
-            return false;
-        }
-        let mut published = false;
-        handle Fail[PublishError] in {
-            publish(
+        let yank_path = entry(in directory, count, in YANK_SUFFIX);
+        let mut data = ChunkSeq::new[u8]();
+        if reads(in archive_path.as_slice(), inout data) {
+            if !republishes(
+                in directory,
+                count,
                 inout registry,
-                in archive.as_slice(),
-                in interface.as_slice(),
-                number_of(in at.as_slice()),
-            );
-            published = true;
-        } with {
-            return v => v,
-            raise(_, _) => (),
-        }
-        if !published {
-            say(inout message, in "the registry refuses an entry of its own journal");
-            return false;
+                in data.as_slice(),
+                inout message,
+            ) {
+                return false;
+            }
+        } else if reads(in yank_path.as_slice(), inout data) {
+            if !yanks_again(
+                in directory,
+                count,
+                inout registry,
+                in data.as_slice(),
+                inout message,
+            ) {
+                return false;
+            }
+        } else {
+            break;
         }
         count = count +% 1;
     }
@@ -241,4 +324,29 @@ pub fn record(
         return false;
     }
     atomic_write(in archive_path.as_slice(), in archive, inout message)
+}
+
+// Adds a yank to the journal as entry `number`. What it yanks is written
+// last: its presence is what makes the entry count.
+pub fn record_yank(
+    in directory: Slice[u8],
+    number: u64,
+    in name: Slice[u8],
+    in version: Slice[u8],
+    time: u64,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let time_path = entry(in directory, number, in TIME_SUFFIX);
+    let yank_path = entry(in directory, number, in YANK_SUFFIX);
+    let mut text = ChunkSeq::new[u8]();
+    push_decimal(inout text, time);
+    if !writes(in time_path.as_slice(), in text.as_slice()) {
+        say(inout message, in "cannot write the journal");
+        return false;
+    }
+    let mut named = ChunkSeq::new[u8]();
+    named.extend(in name);
+    named.push(LINE_FEED);
+    named.extend(in version);
+    atomic_write(in yank_path.as_slice(), in named.as_slice(), inout message)
 }

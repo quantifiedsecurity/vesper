@@ -92,6 +92,7 @@ use self::build::{
     T_FUN,
     T_IF,
     T_IF_PROOF,
+    T_INFER,
     T_MATCH,
     T_NAT,
     T_PRODUCT,
@@ -178,7 +179,7 @@ const U64_BYTES: u64 = 8;
 const MONAD_BINDERS: u64 = 2;
 const EFFECT_CLASS_PREFIX: Str = "Effect_";
 // What the effect of a `sys` library begins with.
-const LIBRARY_EFFECT_PREFIX: Str = "Ffi$";
+pub const LIBRARY_EFFECT_PREFIX: Str = "Ffi$";
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
 const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
@@ -217,6 +218,8 @@ pub struct S {
     monadic: bool,
     explicit_caps: bool,
     sync: bool,
+    // whether `sync` reports the `inout` parameters and not a generator's frame
+    sync_inout: bool,
     frame_slot: u64,
     // the loops written with a termination proof
     plan: LoopPlan,
@@ -443,7 +446,21 @@ fn sync_param(inout builder: B, in types: Types, in env: X, in emitter: S, optio
         builder.arg();
     }
     builder.w(T_ARROW);
-    typ(inout builder, in types, in env, emitter.func.param(0).ty);
+    if emitter.sync_inout {
+        let count = inout_count(in emitter.func);
+        if count > 1 {
+            builder.w(T_PRODUCT);
+            builder.w(count);
+        }
+        for k in 0..emitter.func.params.len() {
+            let param_row = emitter.func.param(k);
+            if param_row.pass == TyPass::Inout {
+                typ(inout builder, in types, in env, param_row.ty);
+            }
+        }
+    } else {
+        typ(inout builder, in types, in env, emitter.func.param(0).ty);
+    }
     let mark = builder.app(1);
     builder.named(in MONAD_PARAM);
     builder.args(mark);
@@ -515,6 +532,21 @@ fn live_count(in emitter: S, block_index: u64) -> u64 {
     count
 }
 
+// Whether every block keeps local `bit`, live or not, for the sync callback to
+// report.
+fn synced(in emitter: S, bit: u64) -> bool {
+    if !emitter.sync_inout {
+        return bit == emitter.frame_slot;
+    }
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
+        if param_row.pass == TyPass::Inout && emitter.func.slot_bit(param_row.name) == bit {
+            return true;
+        }
+    }
+    false
+}
+
 // The next live local of block `block_index` at or after bit `from`, or NONE64.
 fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
     let mut bit = from;
@@ -522,7 +554,7 @@ fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
         if bit >= emitter.func.set_bits {
             return NONE64;
         }
-        if bit == emitter.frame_slot
+        if synced(in emitter, bit)
             || block_has(in emitter.live, block_index, emitter.func.set_words, bit)
         {
             return bit;
@@ -1588,9 +1620,9 @@ fn float_intrinsic(in builder: B, name: u32) -> bool {
         || float_kind_after(in builder, name, in "from_bits_")
 }
 
-// Publish the current frame so the handler observes its writes on abort.
-// Publishes a generator's frame before a statement that may abort, and returns
-// the number of statements written.
+// Publishes a generator's frame, or the `inout` parameters, before a statement
+// that may abort, so that a handler observes the writes made so far. Returns the
+// number of statements written.
 fn sync_frame(inout builder: B, in emitter: S) -> u64 {
     if !emitter.sync {
         return 0;
@@ -1601,8 +1633,23 @@ fn sync_frame(inout builder: B, in emitter: S) -> u64 {
     builder.named(in SYNC);
     builder.args(sync);
     builder.arg();
-    let local = builder.local_symbol(emitter.monadic, emitter.func.param(0).name);
-    builder.sref(local);
+    if !emitter.sync_inout {
+        let local = builder.local_symbol(emitter.monadic, emitter.func.param(0).name);
+        builder.sref(local);
+        return 1;
+    }
+    let count = inout_count(in emitter.func);
+    if count > 1 {
+        builder.w(T_TUPLE);
+        builder.w(count);
+    }
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
+        if param_row.pass == TyPass::Inout {
+            let local = builder.local_symbol(emitter.monadic, param_row.name);
+            builder.sref(local);
+        }
+    }
     1
 }
 
@@ -2614,7 +2661,19 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             ));
         }
     }
+    let reports = emitter.sync_inout
+        && publish
+        && lends_own_inout(in env, in emitter, sig, args)
+        && !generator_row(
+            in builder.names,
+            in types,
+            in env.world,
+            in fun(in env.program, in env.fns, w(u32_at(in env.fn_by_name, w(callee)) -% 1)),
+        );
     let mut named_count: u64 = if delegate { inc(dictionaries.len()) } else { 0 };
+    if reports {
+        named_count = inc(named_count);
+    }
     for i in 0..sig.gn {
         let generic = env.fns.generic(sig, i);
         if !generic.row && env.fns.call_var(call_row, generic.name) != NONE32 {
@@ -2658,6 +2717,10 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         builder.arg();
         value(inout builder, env.program.op(inc(arg_at(args, k))));
     }
+    if reports {
+        builder.named_arg(in SYNC);
+        child_sync(inout builder, inout types, in env, in emitter, sig, args, w(inst.dest), states);
+    }
     builder.check(callee, in "name");
     if states == 0 {
         if delegate {
@@ -2679,44 +2742,183 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             }
             let root_sym = n32(root -% 1);
             let state_name = state_sym(inout builder, w(inst.dest), state_index);
-            let path_count = if param.proj_count == 0 {
-                1
-            } else {
-                param.proj_count
-            };
-            for path_index in 0..path_count {
-                let mut sub: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-                if param.proj_count > 0 {
-                    let proj_path = env.fns.path(add(param.proj_start, path_index));
-                    for j in 0..proj_path.n {
-                        sub.push(env.fns.path_sym(proj_path, j));
-                    }
-                }
-                let state_mark = builder.slice_len();
-                project_ref(inout builder, in types, state_name, in sub, param.ty);
-                let new = builder.cut(state_mark);
-                let mut full = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
-                for j in 0..sub.len() {
-                    full.push(u32_at(in sub, j));
-                }
-                let_update(
-                    inout builder,
-                    inout types,
-                    in env,
-                    in emitter,
-                    root_sym,
-                    in full,
-                    in new,
-                );
-                count = inc(count);
-                return_vector[u32](inout builder.work.ids, sink sub);
-            }
+            let written = write_back(
+                inout builder,
+                inout types,
+                in env,
+                in emitter,
+                param,
+                at,
+                state_name,
+                root_sym,
+            );
+            count = add(count, written);
             state_index = inc(state_index);
         }
     }
     let checked_result = count;
     return_vector[u32](inout builder.work.ids, sink dictionaries);
     checked_result
+}
+
+// The statements that store `state_name`, the value a call handed back for
+// `param`, in the place its argument at `at` names. Returns how many.
+fn write_back(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    param: SigParam,
+    at: u64,
+    state_name: u32,
+    root_sym: u32,
+) -> u64 {
+    let path_count = if param.proj_count == 0 {
+        1
+    } else {
+        param.proj_count
+    };
+    for path_index in 0..path_count {
+        let mut sub: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
+        if param.proj_count > 0 {
+            let proj_path = env.fns.path(add(param.proj_start, path_index));
+            for j in 0..proj_path.n {
+                sub.push(env.fns.path_sym(proj_path, j));
+            }
+        }
+        let state_mark = builder.slice_len();
+        project_ref(inout builder, in types, state_name, in sub, param.ty);
+        let new = builder.cut(state_mark);
+        let mut full = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
+        for j in 0..sub.len() {
+            full.push(u32_at(in sub, j));
+        }
+        let_update(inout builder, inout types, in env, in emitter, root_sym, in full, in new);
+        return_vector[u32](inout builder.work.ids, sink sub);
+    }
+    path_count
+}
+
+// Whether the argument at `at` lends a place in one of the function's own
+// `inout` parameters.
+fn lends_param(in env: X, in emitter: S, at: u64) -> bool {
+    let root = env.program.op(add(at, ARG_ROOT));
+    if root == 0 {
+        return false;
+    }
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
+        if param_row.pass == TyPass::Inout && param_row.name == n32(root -% 1) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a call lends part of an `inout` parameter on to the callee.
+fn lends_own_inout(in env: X, in emitter: S, sig: Sig, args: u64) -> bool {
+    for k in 0..env.program.op(args) {
+        if k < sig.param_count
+            && widen_u64(env.fns.param(sig, k).pass) == TyPass::Inout
+            && lends_param(in env, in emitter, arg_at(args, k))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The callee's `$sync`: it stores what the callee reports in the places lent
+// from this function's `inout` parameters and reports those on.
+fn child_sync(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    sig: Sig,
+    args: u64,
+    dest: u64,
+    states: u64,
+) {
+    // one binding per parameter lent on, plus one to take the report apart
+    let mut statements: u64 = if states > 1 { 1 } else { 0 };
+    let mut state_index: u64 = 0;
+    for k in 0..env.program.op(args) {
+        if k < sig.param_count && widen_u64(env.fns.param(sig, k).pass) == TyPass::Inout {
+            if lends_param(in env, in emitter, arg_at(args, k)) {
+                let param = env.fns.param(sig, k);
+                let paths = if param.proj_count == 0 {
+                    1
+                } else {
+                    param.proj_count
+                };
+                statements = add(statements, paths);
+            }
+            state_index = inc(state_index);
+        }
+    }
+    let reported = if states > 1 {
+        builder.names.intern(in "$reported".as_bytes())
+    } else {
+        state_sym(inout builder, dest, 0)
+    };
+    builder.lambda(1);
+    builder.w(B_EXPLICIT);
+    builder.w(1);
+    builder.ident(reported);
+    builder.w(T_INFER);
+    builder.w(T_DO);
+    builder.w(statements);
+    if states > 1 {
+        builder.w(S_LET);
+        builder.w(0);
+        builder.w(P_TUPLE);
+        builder.w(states);
+        for k in 0..states {
+            builder.w(P_BIND);
+            let state_name = state_sym(inout builder, dest, k);
+            builder.ident(state_name);
+        }
+        builder.w(0);
+        builder.sref(reported);
+    }
+    state_index = 0;
+    for k in 0..env.program.op(args) {
+        if k < sig.param_count && widen_u64(env.fns.param(sig, k).pass) == TyPass::Inout {
+            let at = arg_at(args, k);
+            if lends_param(in env, in emitter, at) {
+                let state_name = state_sym(inout builder, dest, state_index);
+                let root_sym = n32(env.program.op(add(at, ARG_ROOT)) -% 1);
+                let _ = write_back(
+                    inout builder,
+                    inout types,
+                    in env,
+                    in emitter,
+                    env.fns.param(sig, k),
+                    at,
+                    state_name,
+                    root_sym,
+                );
+            }
+            state_index = inc(state_index);
+        }
+    }
+    let report = builder.app(1);
+    builder.named(in SYNC);
+    builder.args(report);
+    builder.arg();
+    let count = inout_count(in emitter.func);
+    if count > 1 {
+        builder.w(T_TUPLE);
+        builder.w(count);
+    }
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
+        if param_row.pass == TyPass::Inout {
+            let local = builder.local_symbol(emitter.monadic, param_row.name);
+            builder.sref(local);
+        }
+    }
 }
 
 // The tiled operation of pool entry `i`, from its `Debug` text: its kind
@@ -3403,6 +3605,8 @@ pub fn extract(
     inout types: Types,
     in env: X,
     func_index: u64,
+    // the source form refused this function for its control flow
+    source_refused: bool,
     inout count: u64,
 ) -> bool {
     let func = fun(in env.program, in env.fns, func_index);
@@ -3422,7 +3626,7 @@ pub fn extract(
         in env.fns,
         in env.fn_by_name,
         in func,
-        has_loop(in env.program, in func, in reachable.as_slice()),
+        source_refused || has_loop(in env.program, in func, in reachable.as_slice()),
     ) {
         return false;
     }
@@ -3448,7 +3652,14 @@ pub fn extract(
                     builder.fail(in "invalid closure IR");
                     return true;
                 }
-                if !extract(inout builder, inout types, in env, w(lifted_entry -% 1), inout count) {
+                if !extract(
+                    inout builder,
+                    inout types,
+                    in env,
+                    w(lifted_entry -% 1),
+                    false,
+                    inout count,
+                ) {
                     return false;
                 }
                 if builder.failed {
@@ -3465,7 +3676,8 @@ pub fn extract(
     let row = types.row(types.node(func.effects).r2);
     let effects = row.n != 0 || row.tail != 0;
     let generator = generator_row(in builder.names, in types, in env.world, in func);
-    let sync = generator && row_aborts(in types, in env.world, in func);
+    let sync_inout = !fuel && !generator && effects && inout_count(in func) > 0;
+    let sync = (generator || sync_inout) && row_aborts(in types, in env.world, in func);
     let monadic = fuel || effects;
     let mut explicit_caps = false;
     for i in 0..w(row.n) {
@@ -3505,6 +3717,7 @@ pub fn extract(
         monadic,
         explicit_caps,
         sync,
+        sync_inout: sync && sync_inout,
         frame_slot,
         plan,
         unchecked: NONE64,

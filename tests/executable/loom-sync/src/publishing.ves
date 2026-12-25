@@ -1,6 +1,7 @@
 // The registry's write side against its client: releases published with test
 // keys are served over loopback, and the client accepts the signed metadata,
-// the countersigned records, the log and the source archives.
+// the countersigned records, the log and the source archives, and passes over
+// a release yanked afterwards.
 use @vesper-std/fs::read_path;
 use @vesper/loom-publish::{
     PublishError,
@@ -10,6 +11,7 @@ use @vesper/loom-publish::{
     create,
     publish,
     root_digest,
+    yank,
 };
 use @vesper/loom-sync::{Archive, SyncRequest, fetch_sources, sync};
 use @vesper/loom-vpkg::{VpkgError, encode, new_files, push_file, source_id};
@@ -175,6 +177,17 @@ fn consumer(port: u64, in pin: Slice[u8]) -> ChunkSeq[u8] {
     text.extend(in "\"\n\n[dependencies]\n".as_bytes());
     text.extend(in WANTED.as_bytes());
     text
+}
+
+// Yanks @acme/str at `version`; whether the registry did it.
+fn withdrawn(inout registry: TestRegistry, in version: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[PublishError] in {
+        yank(inout registry, in STR_PACKAGE.as_bytes(), in version, COSIGNED_AT);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
 }
 
 // A client's answer about `registry`: the catalog, or the refusal. With
@@ -385,4 +398,18 @@ pub fn publishing_cases(inout report: Report, listener: Listener, in root: Slice
     let listed = occurs(in after.as_slice(), in "\"version\":\"1.1.256\"".as_bytes())
         && occurs(in after.as_slice(), in id.as_slice());
     check(inout report, listed, in "the catalog names the releases", in after.as_slice());
+
+    let newest = patch_version(PATCHES);
+    check(
+        inout report,
+        withdrawn(inout registry, in newest.as_slice()),
+        in "a yank",
+        in "refused".as_bytes(),
+    );
+    let mut last = ChunkSeq::new[u8]();
+    let yanked = consume(in registry, listener, in root, in none.as_slice(), false, inout last);
+    check(inout report, yanked, in "a yanked release is accepted", in last.as_slice());
+    let left_out = !occurs(in last.as_slice(), in "\"version\":\"1.1.256\"".as_bytes())
+        && occurs(in last.as_slice(), in "\"version\":\"1.1.255\"".as_bytes());
+    check(inout report, left_out, in "the catalog leaves out the yanked one", in last.as_slice());
 }

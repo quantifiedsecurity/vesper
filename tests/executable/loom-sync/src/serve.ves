@@ -3,6 +3,22 @@
 use @vesper-std/fs::sys::os_close;
 use @vesper/loom-fetch::{recv_some, resolve, send_all};
 use @vesper/loom-publish::{TestRegistry, file as registry_file};
+use self::sys::host::{
+    AF_INET,
+    SIGKILL,
+    SOCK_STREAM,
+    SockAddr,
+    accept,
+    alarm,
+    bind,
+    fork,
+    getsockname,
+    kill,
+    listen,
+    shutdown,
+    socket,
+    waitpid,
+};
 
 const LISTEN_BACKLOG: i32 = 16;
 const SOCKADDR_BYTES: u64 = 16;
@@ -256,7 +272,7 @@ fn file_path(in path: Slice[u8]) -> ChunkSeq[u8] {
 // Reads one request on a new connection and answers its socket.
 fn read_request(listener: i32, inout request: ChunkSeq[u8]) -> i32
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
-    let (fd, _) = HostTest::accept(listener, 0, 0);
+    let fd = accept(listener, 0, 0);
     if fd < 0 {
         return fd;
     }
@@ -286,7 +302,7 @@ fn reply_with(fd: i32, in body: Slice[u8]) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[H
     buf.resize(REQUEST_BUFFER, 0);
     let reply = answer(in body);
     let _ = send_all(fd, in reply.as_slice(), IO_MS, in endpoint.as_slice());
-    let _ = HostTest::shutdown(fd, 1);
+    let _ = shutdown(fd, 1);
     // Read the peer's end first: closing under unread bytes resets the stream.
     loop {
         let rest = match recv_some(fd, inout buf, IO_MS, in endpoint.as_slice()) {
@@ -332,20 +348,19 @@ pub fn listen_loopback() -> Option[Listener] eff [Ffi[StdFs], Ffi[FetchSys], Ffi
         Result::Ok(r) => r,
         Result::Err(_) => return Option::None,
     };
-    let (fd, _) = HostTest::socket(HostTest::AF_INET, HostTest::SOCK_STREAM, 0);
+    let fd = socket(AF_INET, SOCK_STREAM, 0);
     if fd < 0 {
         return Option::None;
     }
-    let (bound, _) = HostTest::bind(
-        fd,
-        in resolved.address.as_slice(),
-        wrapping_u32(resolved.address.len()),
-    );
-    let (listening, _) = HostTest::listen(fd, LISTEN_BACKLOG);
+    let bound = match bind(fd, in resolved.address.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let listening = listen(fd, LISTEN_BACKLOG);
     let mut named = SockAddr { w0: 0, w1: 0 };
     let mut size: u32 = wrapping_u32(SOCKADDR_BYTES);
-    let (named_ok, _) = HostTest::getsockname(fd, inout named, inout size);
-    if bound != 0 || listening != 0 || named_ok != 0 {
+    let named_ok = getsockname(fd, inout named, inout size);
+    if !bound || listening != 0 || named_ok != 0 {
         os_close(fd);
         return Option::None;
     }
@@ -358,9 +373,9 @@ pub fn listen_loopback() -> Option[Listener] eff [Ffi[StdFs], Ffi[FetchSys], Ffi
 // a negative number.
 pub fn start_server(listener: Listener, mode: u64) -> i32
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
-    let (pid, _) = HostTest::fork();
+    let pid = fork();
     if pid == 0 {
-        let _ = HostTest::alarm(SERVER_SECONDS);
+        let _ = alarm(SERVER_SECONDS);
         loop {
             serve_one(listener.fd, mode);
         }
@@ -372,17 +387,17 @@ pub fn stop_server(pid: i32) eff [Ffi[HostTest]] {
     if pid <= 0 {
         return;
     }
-    let _ = HostTest::kill(pid, HostTest::SIGKILL);
+    let _ = kill(pid, SIGKILL);
     let mut status: i32 = 0;
-    let _ = HostTest::waitpid(pid, inout status, 0);
+    let _ = waitpid(pid, inout status, 0);
 }
 
 // `start_server` for the files of `registry` as they stand.
 pub fn start_registry_server(listener: Listener, in registry: TestRegistry) -> i32
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
-    let (pid, _) = HostTest::fork();
+    let pid = fork();
     if pid == 0 {
-        let _ = HostTest::alarm(SERVER_SECONDS);
+        let _ = alarm(SERVER_SECONDS);
         loop {
             serve_registry(listener.fd, in registry);
         }

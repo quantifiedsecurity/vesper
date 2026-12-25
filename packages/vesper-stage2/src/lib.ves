@@ -97,8 +97,9 @@ use @vesper/check-names-packages::{
     assembly_parse_errors,
     assembly_root_source,
 };
+use @vesper/library-ir::drops::plan_counted_releases;
 use @vesper/optimize::optimize_checked;
-use @vesper/place-ir::Program;
+use @vesper/place-ir::{Program, remove_scope_ends};
 use @vesper/place-ir-lower::ast::{
     Ast as IrAst,
     CALL_ARG_WORDS,
@@ -110,7 +111,7 @@ use @vesper/place-ir-lower::ast::{
     call_arg_receiver_word,
 };
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
-use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+use @vesper/place-ir-lower::lower::{L, l_new, lower_all, reads_counts};
 use @vesper/place-ir-lower::specialize::specialize_closures;
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper/wasm-backend::{EXE_BUILDER_PAGES, compile_with_facts, compile_with_facts_diag};
@@ -306,6 +307,7 @@ pub fn sugar_policy_exports_valid(
 }
 
 const FRONTEND_FAILED: u64 = 2;
+const SHARED_COUNT_UNPLANNED: Str = "wasm32-wasip2: Shared::strong_count: the handle releases cannot be planned";
 const OUTPUT_WRITE_FAILED: u64 = 4;
 // The output's heap limit in 64 KiB pages unless `VESPER_STAGE2_HEAP_PAGES`
 // names another. More than 65,536 pages (4 GiB) asks the backend for a
@@ -2404,7 +2406,7 @@ fn lower_checked_library(
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
     low.scope_marks = !rust_shape;
-    low.scope_ends = releases_handles(in foreign);
+    low.scope_ends = releases_handles(in foreign) || low.ctx.world.counts_shared();
     low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
     if !err.is_empty() {
@@ -2415,6 +2417,11 @@ fn lower_checked_library(
     normalize_effect_rows(inout low, top_fns);
     if !insert_foreign_drops(inout low.ctx, inout low.program, in low.ast, in foreign, inout err) {
         return (Option::None, err);
+    }
+    // The drop planner releases at the marks, which only a program that can
+    // read a count needs.
+    if low.scope_ends && !reads_counts(in low) {
+        remove_scope_ends(inout low.program);
     }
     let lowered = Lowered { verifier_graph, low, call_rows, call_pairs, foreign, dyn_out };
     (Option::Some(lowered), ChunkSeq::new[u8]())
@@ -3660,6 +3667,7 @@ fn stage2_lower_entry_impl(
     low.native_scalar_handlers = native;
     low.native_scalar_regions = native;
     low.scope_marks = native;
+    low.scope_ends = low.ctx.world.counts_shared();
     low.native_effect_row_limit = top_fns;
     let mut detail = ChunkSeq::new[u8]();
     check_region_rewinds(inout low, inout detail);
@@ -3670,6 +3678,11 @@ fn stage2_lower_entry_impl(
     }
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
+    // `plan_counted_releases` releases at the marks, which only a program that
+    // can read a count needs.
+    if low.scope_ends && !reads_counts(in low) {
+        remove_scope_ends(inout low.program);
+    }
     if !verify_reuse(inout low) {
         let message = "@fip allocation has no compatible consumed Box on every incoming path";
         write_err_header(in out_wasm, in "fip", in message.as_bytes());
@@ -4103,6 +4116,15 @@ fn compile_package(
             },
             Option::None => {},
         }
+    }
+    if !plan_counted_releases(
+        inout low.program,
+        inout low.ctx.names,
+        inout low.ctx.types,
+        in low.ctx.world,
+    ) {
+        stage_log.extend(in SHARED_COUNT_UNPLANNED.as_bytes());
+        return (FRONTEND_FAILED, stage_log.len());
     }
     let mut c2 = low.ctx;
     let prog = low.program;

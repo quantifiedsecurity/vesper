@@ -653,8 +653,6 @@ fn length_parameter(in ir: SysModuleIr, range: SysRange, name: SysName, span: Sy
     index
 }
 
-// Resolves `@len_*`, `@userdata` and `@map_len_bytes` to the parameters they
-// name, and keeps each parameter's rules.
 // Whether a parameter of `range` passes the one at `index` to its callback.
 fn is_userdata(in ir: SysModuleIr, range: SysRange, index: u64) -> bool {
     for i in range.start..(range.start +% range.count) {
@@ -666,6 +664,43 @@ fn is_userdata(in ir: SysModuleIr, range: SysRange, index: u64) -> bool {
     false
 }
 
+// Whether a callback before the one at `index` already has C free its context
+// with the parameter at `notify`.
+fn is_destroy(in ir: SysModuleIr, range: SysRange, notify: u64) -> bool {
+    for i in range.start..(range.start +% range.count) {
+        let param = param_at(in ir, i);
+        if param.destroy_param != SYS_NONE && range.start +% param.destroy_param == notify {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` is a callback that receives only a context pointer and returns
+// nothing, as GLib's `GDestroyNotify` does.
+fn frees_a_context(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    if node.kind != SysTypeKind::YtSignature {
+        return false;
+    }
+    let signature = signature_at(in ir, node.item);
+    if !signature.callback
+        || signature.params.count != 1
+        || type_at(in ir, signature.result).kind != SysTypeKind::YtUnit
+    {
+        return false;
+    }
+    let taken = type_at(in ir, param_at(in ir, signature.params.start).ty);
+    if taken.kind != SysTypeKind::YtPointerConst && taken.kind != SysTypeKind::YtPointerMut {
+        return false;
+    }
+    let pointee = type_at(in ir, taken.inner);
+    pointee.kind == SysTypeKind::YtCVoid
+        || (pointee.kind == SysTypeKind::YtInteger && pointee.scalar == SysScalar::YcU8)
+}
+
+// Resolves `@len_*`, `@userdata`, `@destroy` and `@map_len_bytes` to the
+// parameters they name, and keeps each parameter's rules.
 fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
     eff [Fail[ModuleError]] {
     let end = range.start +% range.count;
@@ -688,6 +723,33 @@ fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
                 return refuse(SysRefusal::YrUserdataCoupling, param.span);
             }
             param.userdata_param = context -% range.start;
+            let _ = ir.params.try_set(i, param);
+        }
+    }
+    for i in range.start..end {
+        let mut param = param_at(in ir, i);
+        if param.destroy_name.end != 0 {
+            let notify = match find_parameter(in ir, range, param.destroy_name) {
+                Option::Some(index) => index,
+                Option::None =>
+                    return refuse_name(
+                        SysRefusal::YrUserdataCoupling,
+                        param.span,
+                        param.destroy_name,
+                    ),
+            };
+            // C keeps the callback until it frees the context, so the callback
+            // has a context, is `retain` and is not `@once`.
+            if param.userdata_param == SYS_NONE
+                || param.mode != SysMode::YmRetain
+                || param.once
+                || is_userdata(in ir, range, notify)
+                || is_destroy(in ir, range, notify)
+                || !frees_a_context(in ir, param_at(in ir, notify).ty)
+            {
+                return refuse(SysRefusal::YrUserdataCoupling, param.span);
+            }
+            param.destroy_param = notify -% range.start;
             let _ = ir.params.try_set(i, param);
         }
     }

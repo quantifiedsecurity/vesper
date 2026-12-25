@@ -1,0 +1,319 @@
+// `vesper-confine [--read PATH]... [--write PATH]... [--env NAME]...
+// [--cpu SECONDS] -- PROGRAM [ARG]...`: runs PROGRAM with no network, the
+// files under the `--read` paths to read and run, the files under the
+// `--write` paths to change as well, and of the environment only the `--env`
+// names that are set. A `--read` path that does not exist is passed over.
+// PROGRAM is a path; it is not looked up on PATH.
+//
+// The status is PROGRAM's, or `EXIT_UNCONFINED` when it could not be confined or run:
+// nothing runs unconfined.
+use self::landlock::{Ruleset, allow, new_ruleset, restrict};
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{is_dir_path, is_file_path};
+use @vesper/aether-seccomp::{
+    SeccompArch,
+    SeccompCall,
+    install_at,
+    program_bytes,
+    put_program,
+    seccomp_audit_arch,
+    seccomp_call_number,
+    seccomp_host_arch,
+};
+use @vesper/tool-kit::{
+    Arguments,
+    CONFINE_CPU,
+    CONFINE_END,
+    CONFINE_READ,
+    CONFINE_WRITE,
+    EXIT_UNCONFINED,
+    argument,
+    argument_count,
+    arguments,
+    report_error,
+    same,
+};
+use self::sys::confine_sys::{execve, malloc, setrlimit, store_bytes, store_word};
+
+const OPTION_ENVIRONMENT: Str = "--env";
+const USAGE: Str = "usage: vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...";
+const NO_ARCHITECTURE: Str = "vesper-confine: unknown processor";
+const NO_LANDLOCK: Str = "vesper-confine: this kernel cannot confine files (Landlock)";
+const BAD_PATH: Str = "vesper-confine: cannot give access to ";
+const NO_LIMIT: Str = "vesper-confine: cannot set a limit";
+const NO_FILTER: Str = "vesper-confine: cannot install the system call filter";
+const NO_RESTRICTION: Str = "vesper-confine: cannot confine this process";
+const NO_PROGRAM: Str = "vesper-confine: cannot run ";
+const NAME_END: u8 = 0;
+const ASSIGN: u8 = 61;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+const WORD_BYTES: u64 = 8;
+// The `setrlimit` resources: processor seconds and core file bytes.
+const LIMIT_CPU: i32 = 0;
+const LIMIT_CORE: i32 = 4;
+const RLIMIT_BYTES: u64 = 16;
+
+// Classic BPF: load a word of `seccomp_data`, jump if equal or at least, and
+// return.
+const LOAD_WORD: u64 = 32;
+const JUMP_EQUAL: u64 = 21;
+const JUMP_AT_LEAST: u64 = 53;
+const RETURN: u64 = 6;
+const NUMBER_AT: u64 = 0;
+const ARCHITECTURE_AT: u64 = 4;
+const JUMP_TRUE_SHIFT: u32 = 16;
+const CONSTANT_SHIFT: u32 = 32;
+const KILL_PROCESS: u64 = 0x80000000;
+const ALLOW: u64 = 0x7fff0000;
+// Fail the call with `EPERM`.
+const REFUSE_CALL: u64 = 0x00050001;
+// x86-64 numbers its x32 calls from here; no other number is as large.
+const X32_CALLS: u64 = 0x40000000;
+// `io_uring_setup`, the same on x86-64 and AArch64: a ring opens sockets
+// without the calls filtered here.
+const IO_URING_SETUP: u64 = 425;
+
+fn instruction(code: u64, jump: u64, constant: u64) -> u64 {
+    code | (jump << JUMP_TRUE_SHIFT) | (constant << CONSTANT_SHIFT)
+}
+
+// `process_vm_readv` and `process_vm_writev`.
+fn memory_calls(arch: SeccompArch) -> (u64, u64) {
+    match arch {
+        SeccompArch::SeccompX86_64 => (310, 311),
+        SeccompArch::SeccompAarch64 => (270, 271),
+    }
+}
+
+// Refuses every socket, so the program reaches no network, and the calls that
+// reach into another process.
+fn filter(arch: SeccompArch) -> ChunkSeq[u64] {
+    let socket = widen_u64(seccomp_call_number(SeccompCall::SysSocket, arch));
+    let audit = widen_u64(seccomp_audit_arch(arch));
+    let trace = widen_u64(seccomp_call_number(SeccompCall::SysPtrace, arch));
+    let (read_memory, write_memory) = memory_calls(arch);
+    let mut program = ChunkSeq::new[u64]();
+    program.push(instruction(LOAD_WORD, 0, ARCHITECTURE_AT));
+    program.push(instruction(JUMP_EQUAL, 1, audit));
+    program.push(instruction(RETURN, 0, KILL_PROCESS));
+    program.push(instruction(LOAD_WORD, 0, NUMBER_AT));
+    // Each jump counts the instructions to the last one.
+    program.push(instruction(JUMP_AT_LEAST, 6, X32_CALLS));
+    program.push(instruction(JUMP_EQUAL, 5, socket));
+    program.push(instruction(JUMP_EQUAL, 4, IO_URING_SETUP));
+    program.push(instruction(JUMP_EQUAL, 3, trace));
+    program.push(instruction(JUMP_EQUAL, 2, read_memory));
+    program.push(instruction(JUMP_EQUAL, 1, write_memory));
+    program.push(instruction(RETURN, 0, ALLOW));
+    program.push(instruction(RETURN, 0, REFUSE_CALL));
+    program
+}
+
+// The paths, names and limit a command line gives, and where its program is.
+struct Request {
+    read: ChunkSeq[u64],
+    write: ChunkSeq[u64],
+    environment: ChunkSeq[u64],
+    cpu_seconds: u64,
+    // The position of PROGRAM among the arguments.
+    program: u64,
+}
+
+fn number_of(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b < DIGIT_ZERO || b > DIGIT_NINE {
+            return 0;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% DIGIT_ZERO);
+    }
+    value
+}
+
+fn parse(in args: Arguments, inout request: Request) -> bool {
+    let mut at: u64 = 0;
+    let count = argument_count(in args);
+    while at +% 1 < count {
+        let option = argument(in args, at);
+        if same(in option.as_slice(), in CONFINE_END.as_bytes()) {
+            request.program = at +% 1;
+            return true;
+        }
+        let value = at +% 1;
+        if same(in option.as_slice(), in CONFINE_READ.as_bytes()) {
+            request.read.push(value);
+        } else if same(in option.as_slice(), in CONFINE_WRITE.as_bytes()) {
+            request.write.push(value);
+        } else if same(in option.as_slice(), in OPTION_ENVIRONMENT.as_bytes()) {
+            request.environment.push(value);
+        } else if same(in option.as_slice(), in CONFINE_CPU.as_bytes()) {
+            let text = argument(in args, value);
+            request.cpu_seconds = number_of(in text.as_slice());
+            if request.cpu_seconds == 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        at = at +% 2;
+    }
+    false
+}
+
+fn refuse(in why: Str, in subject: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in why.as_bytes());
+    message.extend(in subject);
+    report_error(in message.as_slice());
+    EXIT_UNCONFINED
+}
+
+fn limited(resource: i32, value: u64) -> bool eff [Ffi[confine_sys]] {
+    // `struct rlimit`: the soft limit, then the hard one.
+    let limit = malloc(RLIMIT_BYTES);
+    if limit == 0 {
+        return false;
+    }
+    let _ = store_word(limit, in value, WORD_BYTES);
+    let _ = store_word(limit +% WORD_BYTES, in value, WORD_BYTES);
+    match setrlimit(resource, limit) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// The strings in `text`, which `starts` divides, each ended by a zero byte:
+// where the first is, and the C array of them all. Zeros when there is no
+// memory.
+fn string_array(in text: Slice[u8], in starts: Slice[u64]) -> (u64, u64) eff [Ffi[confine_sys]] {
+    let strings = malloc(text.len() +% 1);
+    let table = malloc((starts.len() +% 1) *% WORD_BYTES);
+    if strings == 0 || table == 0 {
+        return (0, 0);
+    }
+    if !text.is_empty() {
+        let _ = store_bytes(strings, in text);
+    }
+    for i in 0..starts.len() {
+        let address = strings +% starts.try_get(i).unwrap_or(0);
+        let _ = store_word(table +% i *% WORD_BYTES, in address, WORD_BYTES);
+    }
+    let end: u64 = 0;
+    let _ = store_word(table +% starts.len() *% WORD_BYTES, in end, WORD_BYTES);
+    (strings, table)
+}
+
+fn no_positions() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+// Replaces this process with the program; returns only when it cannot.
+fn run(in args: Arguments, in request: Request) eff [Ffi[StdEnv], Ffi[confine_sys]] {
+    let mut words = ChunkSeq::new[u8]();
+    let mut word_starts = no_positions();
+    for i in request.program..argument_count(in args) {
+        word_starts.push(words.len());
+        let word = argument(in args, i);
+        words.extend(in word.as_slice());
+        words.push(NAME_END);
+    }
+    let mut settings = ChunkSeq::new[u8]();
+    let mut setting_starts = no_positions();
+    for i in 0..request.environment.len() {
+        let name = argument(in args, request.environment.try_get(i).unwrap_or(0));
+        let Option::Some(key) = String::from_utf8(in name.as_slice()) else {
+            continue;
+        };
+        if let Option::Some(value) = var_bytes(in key.as_str()) {
+            setting_starts.push(settings.len());
+            settings.extend(in name.as_slice());
+            settings.push(ASSIGN);
+            settings.extend(in value.as_slice());
+            settings.push(NAME_END);
+        }
+    }
+    // The program's path is the first argument.
+    let (path, argument_array) = string_array(in words.as_slice(), in word_starts.as_slice());
+    let (_, environment_array) = string_array(
+        in settings.as_slice(),
+        in setting_starts.as_slice(),
+    );
+    if argument_array != 0 && environment_array != 0 {
+        let _ = execve(path, argument_array, environment_array);
+    }
+}
+
+// Whether every path was added to the ruleset; `failed` takes the one that
+// was not. A path to read that is not there is passed over.
+fn allow_all(
+    in ruleset: Ruleset,
+    in args: Arguments,
+    in positions: Slice[u64],
+    writing: bool,
+    inout failed: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[confine_sys]] {
+    for i in 0..positions.len() {
+        let path = argument(in args, positions.try_get(i).unwrap_or(0));
+        let there = is_dir_path(in path.as_slice()) || is_file_path(in path.as_slice());
+        if !there && !writing {
+            continue;
+        }
+        if !allow(in ruleset, in path.as_slice(), writing) {
+            failed = path;
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[confine_sys], Ffi[vmm_sys]] {
+    let args = arguments();
+    let mut request = Request {
+        read: ChunkSeq::new[u64](),
+        write: ChunkSeq::new[u64](),
+        environment: ChunkSeq::new[u64](),
+        cpu_seconds: 0,
+        program: 0,
+    };
+    let none = "".as_bytes();
+    if !parse(in args, inout request) {
+        return refuse(in USAGE, in none);
+    }
+    let Option::Some(arch) = seccomp_host_arch() else {
+        return refuse(in NO_ARCHITECTURE, in none);
+    };
+    let Option::Some(ruleset) = new_ruleset() else {
+        return refuse(in NO_LANDLOCK, in none);
+    };
+    let mut failed = ChunkSeq::new[u8]();
+    if !allow_all(in ruleset, in args, in request.read.as_slice(), false, inout failed)
+        || !allow_all(in ruleset, in args, in request.write.as_slice(), true, inout failed)
+    {
+        return refuse(in BAD_PATH, in failed.as_slice());
+    }
+    if !limited(LIMIT_CORE, 0)
+        || (request.cpu_seconds != 0 && !limited(LIMIT_CPU, request.cpu_seconds))
+    {
+        return refuse(in NO_LIMIT, in none);
+    }
+    // The filter install also sets `PR_SET_NO_NEW_PRIVS`, which the file
+    // rules need.
+    let program = filter(arch);
+    let loaded = malloc(program_bytes(program.len()));
+    if loaded == 0 {
+        return refuse(in NO_FILTER, in none);
+    }
+    put_program(loaded, in program.as_slice());
+    if let Result::Err(_) = install_at(loaded) {
+        return refuse(in NO_FILTER, in none);
+    }
+    if !restrict(in ruleset) {
+        return refuse(in NO_RESTRICTION, in none);
+    }
+    run(in args, in request);
+    let path = argument(in args, request.program);
+    refuse(in NO_PROGRAM, in path.as_slice())
+}

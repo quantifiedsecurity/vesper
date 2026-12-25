@@ -28,7 +28,6 @@ use @vesper/quarry-store-log::{StoreLog, log_flush_to};
 use @vesper/quarry-tree::pages::leaf_decode;
 
 pub const PAGE_SIZE: u64 = 16384;
-const NOT_FOUND: u64 = 18446744073709551615;
 // The LSN of a plan entry for a page its group frees (no record has LSN 0).
 pub const FREED_LSN: u64 = 0;
 
@@ -131,18 +130,22 @@ fn lower_bound(in slots: Slice[Slot], page: u64) -> u64 {
     low
 }
 
-fn slot_pos(in core: Core, page: u64) -> u64 {
+fn slot_pos(in core: Core, page: u64) -> Option[u64] {
     let at = lower_bound(in core.slots.as_slice(), page);
     match core.slots.try_get(at) {
         Option::Some(s) => {
-            if s.page == page { at } else { NOT_FOUND }
+            if s.page == page {
+                Option::Some(at)
+            } else {
+                Option::None
+            }
         },
-        Option::None => NOT_FOUND,
+        Option::None => Option::None,
     }
 }
 
 pub fn resident(in core: Core, page: u64) -> bool {
-    slot_pos(in core, page) != NOT_FOUND
+    slot_pos(in core, page).is_some()
 }
 
 pub fn resident_count(in core: Core) -> u64 {
@@ -310,22 +313,22 @@ fn write_page(
 fn make_room_keeping(inout core: Core, in keep: ChunkSeq[u64]) -> Result[bool, StoreError]
     eff [Ffi[QuarryOs]] {
     while core.slots.len() >= core.capacity {
-        let mut victim = NOT_FOUND;
+        let mut victim: Option[u64] = Option::None;
         let mut oldest: u64 = 0;
         for i in 0..core.slots.len() {
             match core.slots.try_get(i) {
                 Option::Some(s) => {
-                    if (victim == NOT_FOUND || s.used < oldest) && !holds(in keep, s.page) {
-                        victim = i;
+                    if (victim.is_none() || s.used < oldest) && !holds(in keep, s.page) {
+                        victim = Option::Some(i);
                         oldest = s.used;
                     }
                 },
                 Option::None => {},
             }
         }
-        if victim == NOT_FOUND {
+        let Option::Some(victim) = victim else {
             return Result::Ok(true);
-        }
+        };
         let s = match core.slots.try_get(victim) {
             Option::Some(s) => s,
             Option::None => return Result::Ok(true),
@@ -359,8 +362,7 @@ fn make_room(inout core: Core) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
 // A copy of a resident or loadable page.
 pub fn core_copy(inout core: Core, page: u64) -> Result[ChunkSeq[u8], StoreError]
     eff [Ffi[QuarryOs]] {
-    let at = slot_pos(in core, page);
-    if at != NOT_FOUND {
+    if let Option::Some(at) = slot_pos(in core, page) {
         touch(inout core, at);
         return Result::Ok(frame_bytes(in core, at));
     }
@@ -412,18 +414,20 @@ pub fn core_install(
     in bytes: Slice[u8],
     lsn: u64,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
-    let at = slot_pos(in core, page);
     let mut fresh = false;
-    if at != NOT_FOUND {
-        touch(inout core, at);
-    } else {
-        make_room(inout core)?;
-        let mut zero = ChunkSeq::new[u8]();
-        zero.resize(PAGE_SIZE, 0);
-        insert_frame(inout core, page, sink zero, false);
-        fresh = true;
+    match slot_pos(in core, page) {
+        Option::Some(at) => touch(inout core, at),
+        Option::None => {
+            make_room(inout core)?;
+            let mut zero = ChunkSeq::new[u8]();
+            zero.resize(PAGE_SIZE, 0);
+            insert_frame(inout core, page, sink zero, false);
+            fresh = true;
+        },
     }
-    let pos = slot_pos(in core, page);
+    let Option::Some(pos) = slot_pos(in core, page) else {
+        return Result::Err(pin_error(in "pinned page vanished"));
+    };
     let mut s = match core.slots.try_get(pos) {
         Option::Some(s) => s,
         Option::None => return Result::Err(pin_error(in "pinned page vanished")),
@@ -457,16 +461,20 @@ pub fn core_install_group(
     let mut held = ChunkSeq::new[u64]();
     for i in 0..pages.len() {
         let page = pages.try_get(i).unwrap_or(0);
-        let at = slot_pos(in core, page);
-        if at != NOT_FOUND {
-            touch(inout core, at);
-            held.push(page);
-        } else if lsns.try_get(i).unwrap_or(FREED_LSN) != FREED_LSN {
-            make_room_keeping(inout core, in held)?;
-            let mut zero = ChunkSeq::new[u8]();
-            zero.resize(PAGE_SIZE, 0);
-            insert_frame(inout core, page, sink zero, false);
-            held.push(page);
+        match slot_pos(in core, page) {
+            Option::Some(at) => {
+                touch(inout core, at);
+                held.push(page);
+            },
+            Option::None => {
+                if lsns.try_get(i).unwrap_or(FREED_LSN) != FREED_LSN {
+                    make_room_keeping(inout core, in held)?;
+                    let mut zero = ChunkSeq::new[u8]();
+                    zero.resize(PAGE_SIZE, 0);
+                    insert_frame(inout core, page, sink zero, false);
+                    held.push(page);
+                }
+            },
         }
     }
     for i in 0..pages.len() {
@@ -474,7 +482,9 @@ pub fn core_install_group(
         if lsn == FREED_LSN {
             continue;
         }
-        let pos = slot_pos(in core, pages.try_get(i).unwrap_or(0));
+        let Option::Some(pos) = slot_pos(in core, pages.try_get(i).unwrap_or(0)) else {
+            return Result::Err(pin_error(in "pinned page vanished"));
+        };
         let s = match core.slots.try_get(pos) {
             Option::Some(s) => s,
             Option::None => return Result::Err(pin_error(in "pinned page vanished")),
@@ -496,7 +506,9 @@ pub fn core_install_group(
         if lsns.try_get(i).unwrap_or(FREED_LSN) == FREED_LSN {
             continue;
         }
-        let pos = slot_pos(in core, pages.try_get(i).unwrap_or(0));
+        let Option::Some(pos) = slot_pos(in core, pages.try_get(i).unwrap_or(0)) else {
+            continue;
+        };
         match core.slots.try_get(pos) {
             Option::Some(s) => {
                 let mut marked = s;
@@ -512,10 +524,9 @@ pub fn core_install_group(
 // Writes a resident dirty page (the WAL rule first) and marks it clean.
 pub fn core_write_back(inout core: Core, page: u64) -> Result[bool, StoreError]
     eff [Ffi[QuarryOs]] {
-    let at = slot_pos(in core, page);
-    if at == NOT_FOUND {
+    let Option::Some(at) = slot_pos(in core, page) else {
         return Result::Ok(true);
-    }
+    };
     let mut s = match core.slots.try_get(at) {
         Option::Some(s) => s,
         Option::None => return Result::Ok(true),

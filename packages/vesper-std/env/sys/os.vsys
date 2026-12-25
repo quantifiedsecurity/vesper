@@ -1,0 +1,108 @@
+// @vesper-std/env's foreign functions. Linux and macOS call the C library,
+// Windows `kernel32`.
+sys module os capability StdEnv;
+
+// The arguments and the environment have no libc function, so they come from
+// the process's own tables: `dlsym` finds glibc's `__libc_stack_end` (argc,
+// then argv, at the stack's top) and `environ`, or Apple's `_NSGetArgc`,
+// `_NSGetArgv` and `_NSGetEnviron`. `read_word` reads a word through such an
+// address and `cstr_at` copies the C string at one (`strstr(s, "")` is `s`).
+@cfg(family = "unix") {
+    @cfg(os = "linux") link system "c";
+    @cfg(os = "macos") link system "System";
+
+    // The operating system: 1 Linux, 2 macOS, 3 Windows.
+    @cfg(os = "linux") const OS: u32 = 1;
+    @cfg(os = "macos") const OS: u32 = 2;
+
+    // `dlsym`'s handle for the process's own symbols.
+    @cfg(os = "linux") const RTLD_DEFAULT: u64 = 0;
+    @cfg(os = "macos") const RTLD_DEFAULT: u64 = 18446744073709551614;
+
+    const ERANGE: c_int = 34;
+
+    // A C function of no arguments that returns an address (`_NSGetArgv`).
+    fnptr AddressFn() -> u64;
+    // Apple's `_NSGetExecutablePath(buf, &size)`, found through `dlsym`.
+    fnptr ExePathFn(buf: u64, size: u64) -> c_int;
+
+    @link_name("getenv") fn environment_variable(in name: CStr) -> Option[CStr]
+        @errno(zero_first, when = ret.is_none() && errno != 0);
+    fn getcwd(@len_bytes(size) inout buf: *mut [u8], size: usize) -> u64 @errno(when = ret == 0);
+    fn dlsym(handle: u64, in name: CStr) -> u64 @errno(when = ret == 0);
+    @link_name("dlsym") fn dlsym_function(handle: u64, in name: CStr) -> Option[AddressFn]
+        @errno(when = ret.is_none());
+    @link_name("dlsym") fn dlsym_exe_path(handle: u64, in name: CStr) -> Option[ExePathFn]
+        @errno(when = ret.is_none());
+    @link_name("memcpy") fn read_word(inout word: *mut u64, address: u64, size: u64) -> u64;
+    @link_name("memcpy") fn write_word(address: u64, in word: *const u64, size: u64) -> u64;
+    @link_name("strchr") fn find_byte(address: u64, byte: c_int) -> u64;
+    @link_name("strstr") fn cstr_at(address: u64, in empty: CStr) -> Option[CStr]
+        @errno(zero_first, when = ret.is_none() && errno != 0);
+    fn malloc(size: u64) -> u64;
+    fn free(address: u64);
+    fn readlink(in path: CStr, @len_bytes(size) inout buf: *mut [u8], size: usize) -> i64
+        @errno(when = ret < 0);
+}
+
+@cfg(os = "windows") {
+    link system "kernel32";
+
+    const OS: u32 = 3;
+    const CP_UTF8: u32 = 65001;
+    const ERROR_ENVVAR_NOT_FOUND: c_int = 203;
+
+    @link_name("GetCommandLineW") fn get_command_line_w() -> Option[CWStr];
+    @link_name("GetCurrentDirectoryW")
+    fn get_current_directory_w(size: u32, @len_elems(size) out lpBuffer: *out [u16]) -> u32
+        @win32_error(when = ret == 0);
+    @link_name("GetEnvironmentVariableW")
+    fn get_environment_variable_w(
+        in lpName: CWStr,
+        @len_elems(size) out lpBuffer: *out [u16],
+        size: u32,
+    ) -> u32 @win32_error(when = ret == 0);
+    @link_name("GetModuleFileNameW")
+    fn get_module_file_name_w(
+        hModule: u64,
+        @len_elems(size) out lpFilename: *out [u16],
+        size: u32,
+    ) -> u32 @win32_error(when = ret == 0);
+    @link_name("GetEnvironmentStringsW") fn get_environment_strings_w() -> u64;
+    @link_name("FreeEnvironmentStringsW") fn free_environment_strings_w(block: u64) -> c_int;
+    @link_name("lstrlenW") fn lstrlen_w(lpString: u64) -> c_int;
+    @link_name("WideCharToMultiByte")
+    fn wide_char_to_multi_byte(
+        code_page: u32,
+        dwFlags: u32,
+        lpWideCharStr: u64,
+        cchWideChar: i32,
+        @len_bytes(size) inout lpMultiByteStr: *mut [u8],
+        size: i32,
+        lpDefaultChar: u64,
+        lpUsedDefaultChar: u64,
+    ) -> i32 @win32_error(when = ret == 0);
+}
+
+// wasm32-wasip2: the Wasm backend lowers these functions to WASI 0.2 (its
+// host.ves). `vstd_env_current_dir` reports through `err`: the `IoError` kind in
+// the low 8 bits and the raw OS error in the high 32.
+@cfg(os = "wasip2") {
+    link wasm_import "vesper:std/host@0.1.0";
+
+    fn vstd_env_arg_count() -> u64;
+    fn vstd_env_arg(index: u64, @len_bytes(length) inout buf: *mut [u8], length: usize) -> i64;
+    fn vstd_env_var(
+        @len_bytes(key_length) in key: *const [u8],
+        key_length: usize,
+        @len_bytes(length) inout buf: *mut [u8],
+        length: usize,
+    ) -> i64;
+    fn vstd_env_var_count() -> u64;
+    fn vstd_env_var_at(index: u64, @len_bytes(length) inout buf: *mut [u8], length: usize) -> i64;
+    fn vstd_env_current_dir(
+        @len_bytes(length) inout buf: *mut [u8],
+        length: usize,
+        inout err: *mut u64,
+    ) -> i64;
+}

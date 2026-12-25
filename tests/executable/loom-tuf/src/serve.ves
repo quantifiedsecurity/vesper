@@ -15,6 +15,21 @@ use @vesper/tls-server::{
     tls_server_send,
 };
 use self::files::bytes_of;
+use self::sys::host::{
+    AF_INET,
+    SOCK_STREAM,
+    SockAddr,
+    accept,
+    alarm,
+    bind,
+    exit_now,
+    fork,
+    getsockname,
+    listen,
+    shutdown,
+    socket,
+    waitpid,
+};
 
 const LISTEN_BACKLOG: i32 = 16;
 const SOCKADDR_BYTES: u64 = 16;
@@ -241,7 +256,7 @@ fn serve_tls(fd: i32, in identity: ServerIdentity, in script: Script)
 
 fn serve_one(listener: i32, in script: Script, secure: bool)
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
-    let (fd, e) = HostTest::accept(listener, 0, 0);
+    let fd = accept(listener, 0, 0);
     if fd < 0 {
         return;
     }
@@ -256,7 +271,7 @@ fn serve_one(listener: i32, in script: Script, secure: bool)
             Option::None => {},
         }
     }
-    let _ = HostTest::shutdown(fd, 1);
+    let _ = shutdown(fd, 1);
     // Read the peer's end first: closing under unread bytes resets the stream.
     let mut rest = ChunkSeq::new[u8]();
     rest.resize(REQUEST_BUFFER, 0);
@@ -277,23 +292,22 @@ pub fn start_server(in script: Script, secure: bool) -> Option[Server]
         Result::Ok(r) => r,
         Result::Err(_) => return Option::None,
     };
-    let (listener, e) = HostTest::socket(HostTest::AF_INET, HostTest::SOCK_STREAM, 0);
+    let listener = socket(AF_INET, SOCK_STREAM, 0);
     if listener < 0 {
         return Option::None;
     }
-    let (bound, be) = HostTest::bind(
-        listener,
-        in resolved.address.as_slice(),
-        wrapping_u32(resolved.address.len()),
-    );
-    let (listening, le) = HostTest::listen(listener, LISTEN_BACKLOG);
-    if bound != 0 || listening != 0 {
+    let bound = match bind(listener, in resolved.address.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let listening = listen(listener, LISTEN_BACKLOG);
+    if !bound || listening != 0 {
         os_close(listener);
         return Option::None;
     }
     let mut named = SockAddr { w0: 0, w1: 0 };
     let mut size: u32 = wrapping_u32(SOCKADDR_BYTES);
-    let (named_ok, ne) = HostTest::getsockname(listener, inout named, inout size);
+    let named_ok = getsockname(listener, inout named, inout size);
     if named_ok != 0 {
         os_close(listener);
         return Option::None;
@@ -301,13 +315,13 @@ pub fn start_server(in script: Script, secure: bool) -> Option[Server]
     let high = (named.w0 >> PORT_HIGH_SHIFT) & BYTE_MASK;
     let low = (named.w0 >> PORT_LOW_SHIFT) & BYTE_MASK;
     let port = (high << BYTE_BITS) | low;
-    let (pid, fe) = HostTest::fork();
+    let pid = fork();
     if pid == 0 {
-        let _ = HostTest::alarm(SERVER_SECONDS);
+        let _ = alarm(SERVER_SECONDS);
         for at in 0..script.kinds.len() {
             serve_one(listener, in script, secure);
         }
-        HostTest::_exit(CHILD_DONE);
+        exit_now(CHILD_DONE);
     }
     os_close(listener);
     if pid < 0 {
@@ -319,6 +333,6 @@ pub fn start_server(in script: Script, secure: bool) -> Option[Server]
 // Wait for the child; whether it served every connection and exited cleanly.
 pub fn finish_server(in server: Server) -> bool eff [Ffi[HostTest]] {
     let mut status: i32 = -1;
-    let _ = HostTest::waitpid(server.pid, inout status, 0);
+    let _ = waitpid(server.pid, inout status, 0);
     status == CHILD_DONE
 }

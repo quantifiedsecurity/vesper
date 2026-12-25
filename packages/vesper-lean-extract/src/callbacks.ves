@@ -1,0 +1,251 @@
+// C callbacks in the model. C receives a function pointer, which the model
+// names by the function it points to: a library operation takes a `str` where
+// the program passes a function, and so does every parameter that hands one on.
+
+use @vesper/check-data::types::{TyKind, Types};
+use self::ast::{Ast, EffOp, NONE, NONE32, X_CALL, X_NAME};
+use self::build::B;
+use self::emit::LIBRARY_EFFECT_PREFIX;
+use self::gen::{split_op, starts_with};
+use self::input::Effects;
+
+const CALL_CALLEE: u64 = 0;
+const CALL_ARITY: u64 = 1;
+const CALL_ARGS_AT: u64 = 2;
+const CALL_ARG_STRIDE: u64 = 2;
+
+pub const CALLBACK_ARGUMENT_REFUSAL: Str = "Lean extraction passes only a named function to C as a callback";
+pub const CALLBACK_USE_REFUSAL: Str = "Lean extraction cannot call or keep a function that it also passes to C";
+
+// Parameter `index` of function `func` hands a callback to C.
+copy struct Slot {
+    func: u64,
+    index: u64,
+}
+
+fn library_effect(in builder: B, name: u32) -> bool {
+    starts_with(in builder, name, in LIBRARY_EFFECT_PREFIX)
+}
+
+fn is_function(in types: Types, ty: u32) -> bool {
+    types.node(ty).kind == TyKind::Fn
+}
+
+fn forwards(in slots: ChunkSeq[Slot], func: u64, index: u64) -> bool {
+    for i in 0..slots.len() {
+        if let Option::Some(slot) = slots.try_get(i) {
+            if slot.func == func && slot.index == index {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The function whose body holds expression `expr_id`, or NONE.
+fn enclosing(in ast: Ast, expr_id: u64) -> u64 {
+    let start = ast.start(expr_id);
+    let end = ast.end(expr_id);
+    for i in 0..ast.fns.len() {
+        let func = ast.function(i);
+        if func.body != NONE && ast.start(func.body) <= start && end <= ast.end(func.body) {
+            return i;
+        }
+    }
+    NONE
+}
+
+// The parameter of function `func` named `name`, or NONE.
+fn parameter(in ast: Ast, func: u64, name: u32) -> u64 {
+    if func == NONE {
+        return NONE;
+    }
+    let row = ast.function(func);
+    for i in 0..row.param_count {
+        if ast.param_name(row, i) == name {
+            return i;
+        }
+    }
+    NONE
+}
+
+// The library operation `name` spells as `effect::op`, or an operation with
+// name 0.
+fn library_op(inout builder: B, in ast: Ast, name: u32) -> EffOp {
+    let mut effect = NONE32;
+    let mut op = NONE32;
+    split_op(inout builder, name, inout effect, inout op);
+    let none = EffOp { name: 0, param_start: 0, param_count: 0, result: 0 };
+    if effect == NONE32 || !library_effect(in builder, effect) {
+        return none;
+    }
+    let index = ast.eff_index(effect);
+    if index == NONE {
+        return none;
+    }
+    ast.find_op(ast.eff(index), op)
+}
+
+// Writes the name of each callback a call passes, and records the parameters
+// that pass one on. Answers whether it found a new such parameter.
+fn name_arguments(
+    inout builder: B,
+    in types: Types,
+    inout ast: Ast,
+    inout slots: ChunkSeq[Slot],
+    str_ty: u32,
+) -> bool {
+    let mut found = false;
+    for call in 0..ast.expr_at.len() {
+        if ast.kind(call) != X_CALL {
+            continue;
+        }
+        let callee = ast.x(call, CALL_CALLEE);
+        if ast.kind(callee) != X_NAME {
+            continue;
+        }
+        let name = ast.xs(callee, 0);
+        let target = ast.fn_index(name);
+        let op = if target == NONE {
+            library_op(inout builder, in ast, name)
+        } else {
+            EffOp { name: 0, param_start: 0, param_count: 0, result: 0 }
+        };
+        let caller = enclosing(in ast, call);
+        for i in 0..ast.x(call, CALL_ARITY) {
+            let takes_callback = if target != NONE {
+                forwards(in slots, target, i)
+            } else {
+                i < op.param_count && is_function(in types, ast.op_param(op, i).ty)
+            };
+            if !takes_callback {
+                continue;
+            }
+            let arg = ast.x(call, CALL_ARGS_AT +% i *% CALL_ARG_STRIDE +% 1);
+            if ast.kind(arg) != X_NAME {
+                // Already a name written by an earlier pass.
+                if ast.ty(arg) != str_ty {
+                    builder.fail(in CALLBACK_ARGUMENT_REFUSAL);
+                }
+                continue;
+            }
+            let passed = ast.xs(arg, 0);
+            let index = parameter(in ast, caller, passed);
+            if index != NONE {
+                if !forwards(in slots, caller, index) {
+                    slots.push(Slot { func: caller, index });
+                    found = true;
+                }
+            } else if ast.fn_index(passed) != NONE {
+                ast.name_function(arg, str_ty);
+            } else {
+                builder.fail(in CALLBACK_ARGUMENT_REFUSAL);
+            }
+        }
+    }
+    found
+}
+
+// Refuses a parameter that passes a callback on and is also used otherwise.
+fn check_uses(inout builder: B, in types: Types, in ast: Ast, in slots: ChunkSeq[Slot]) {
+    for s in 0..slots.len() {
+        let slot = match slots.try_get(s) {
+            Option::Some(slot) => slot,
+            Option::None => continue,
+        };
+        let func = ast.function(slot.func);
+        let name = ast.param_name(func, slot.index);
+        let mut uses: u64 = 0;
+        let mut passed: u64 = 0;
+        for e in 0..ast.expr_at.len() {
+            if enclosing(in ast, e) != slot.func {
+                continue;
+            }
+            if ast.kind(e) == X_NAME && ast.xs(e, 0) == name {
+                uses = uses +% 1;
+                continue;
+            }
+            if ast.kind(e) != X_CALL {
+                continue;
+            }
+            let callee = ast.x(e, CALL_CALLEE);
+            if ast.kind(callee) != X_NAME {
+                continue;
+            }
+            let target = ast.fn_index(ast.xs(callee, 0));
+            let op = if target == NONE {
+                library_op(inout builder, in ast, ast.xs(callee, 0))
+            } else {
+                EffOp { name: 0, param_start: 0, param_count: 0, result: 0 }
+            };
+            for i in 0..ast.x(e, CALL_ARITY) {
+                let arg = ast.x(e, CALL_ARGS_AT +% i *% CALL_ARG_STRIDE +% 1);
+                if ast.kind(arg) == X_NAME && ast.xs(arg, 0) == name {
+                    let takes_callback = if target != NONE {
+                        forwards(in slots, target, i)
+                    } else {
+                        i < op.param_count && is_function(in types, ast.op_param(op, i).ty)
+                    };
+                    if takes_callback {
+                        passed = passed +% 1;
+                    }
+                }
+            }
+        }
+        if uses > passed {
+            builder.fail(in CALLBACK_USE_REFUSAL);
+        }
+    }
+}
+
+pub fn name_callbacks(
+    inout builder: B,
+    inout types: Types,
+    inout ast: Ast,
+    inout effects: Effects,
+    str_name: u32,
+) {
+    let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let str_ty = types.named(str_name, in no_args);
+    let mut slots = ChunkSeq::new[Slot]();
+    loop {
+        if !name_arguments(inout builder, in types, inout ast, inout slots, str_ty) {
+            break;
+        }
+    }
+    check_uses(inout builder, in types, in ast, in slots);
+    for s in 0..slots.len() {
+        if let Option::Some(slot) = slots.try_get(s) {
+            let func = ast.function(slot.func);
+            ast.set_param_ty(func, slot.index, str_ty);
+        }
+    }
+    for e in 0..ast.eff_decls.len() {
+        let decl = ast.eff(e);
+        if !library_effect(in builder, decl.name) {
+            continue;
+        }
+        for o in 0..decl.op_count {
+            let op = ast.eff_op(decl, o);
+            for i in 0..op.param_count {
+                if is_function(in types, ast.op_param(op, i).ty) {
+                    ast.set_op_param_ty(op, i, str_ty);
+                }
+            }
+        }
+    }
+    for e in 0..effects.effects.len() {
+        let decl = effects.effect_at(e);
+        if !library_effect(in builder, decl.name) {
+            continue;
+        }
+        for o in 0..widen_u64(decl.op_count) {
+            let op = effects.op(decl, o);
+            for i in 0..widen_u64(op.param_count) {
+                if is_function(in types, effects.param(op, i).ty) {
+                    effects.set_param_ty(op, i, str_ty);
+                }
+            }
+        }
+    }
+}

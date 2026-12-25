@@ -2,15 +2,18 @@
 // section 11.5, [L-RegPublish]). The uploaded archive is unpacked into a
 // scratch directory, beside the published releases it depends on, and the
 // compiler checks it and exports its interface, reading it `--as-published`:
-// as whoever depends on the release reads it. The compiler runs with the
-// caller's own rights; nothing here confines it.
-use self::resolve::{Pick, resolve};
+// as whoever depends on the release reads it. The caller names the program
+// that confines the compiler; without one, the compiler runs with the
+// caller's own rights.
+use self::confine::compiler_command;
 use @vesper-std/fs::{IoError, create_dir_all_path, remove_dir_all, write_path};
-use @vesper-std/process::{arg_bytes, command_path, output, success};
+use @vesper-std/process::{arg_bytes, output, success};
 use @vesper-std/sugar::ensure;
 use @vesper/loom-publish::{PublishError, TestRegistry, archive_path, file, publish};
 use @vesper/loom-sources::{SOURCES_DIRECTORY, digest_of, source_archive, source_tree};
 use @vesper/loom-vpkg::{Files, VpkgError, decode, file_count, path_end, path_start, unpack_into};
+use @vesper/tool-kit::EXIT_UNCONFINED;
+use self::resolve::{Pick, resolve};
 
 const LOCK_FILE: Str = "/Loom.lock";
 // Where a workspace keeps the releases it fetched.
@@ -32,6 +35,9 @@ pub copy enum ReplayError {
     // No published release meets a dependency.
     DependencyUnresolved,
     CompilerNotRun,
+    // The program that confines the compiler could not do it, so the compiler
+    // did not run; the report says why.
+    NotConfined,
     // The compiler did not accept the package; the report says why.
     BuildRefused,
 }
@@ -141,11 +147,12 @@ fn place(in registry: TestRegistry, in root: Slice[u8], in pick: Pick)
 // compiler says.
 fn compiler_answer(
     in compiler: Slice[u8],
+    in confine: Slice[u8],
     in root: Slice[u8],
     interface: bool,
     inout report: ChunkSeq[u8],
-) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[ReplayError]] {
-    let mut c = command_path(in compiler);
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess], Fail[ReplayError]] {
+    let mut c = compiler_command(in confine, in compiler, in root);
     if interface {
         arg_bytes(inout c, in EMIT_COMMAND.as_bytes());
         arg_bytes(inout c, in EMIT_FLAG.as_bytes());
@@ -158,9 +165,14 @@ fn compiler_answer(
     let mut answer = ChunkSeq::new[u8]();
     let mut ran = false;
     let mut passed = false;
+    // False when the confining program left without starting the compiler.
+    let mut started = true;
     handle Fail[IoError] in {
         let finished = output(sink c);
         ran = true;
+        started = confine.is_empty()
+            || !finished.status.exited
+            || wrapping_u64(finished.status.code) != EXIT_UNCONFINED;
         passed = success(finished.status);
         if passed {
             answer.extend(in finished.stdout.as_slice());
@@ -173,6 +185,7 @@ fn compiler_answer(
         raise(_, _) => (),
     }
     ensure ran else ReplayError::CompilerNotRun;
+    ensure started else ReplayError::NotConfined;
     ensure passed else ReplayError::BuildRefused;
     answer
 }
@@ -212,13 +225,15 @@ fn discard(in scratch: Slice[u8]) eff [Ffi[StdFs]] {
 }
 
 // The interface of the release in `archive`, as the compiler at `compiler`
-// exports it. `scratch` names a directory that does not exist, under a
+// exports it, confined by the program at `confine` unless that is empty.
+// `scratch` names a directory that does not exist, under a
 // standard catalog or with one above the current directory; it is removed
 // again. `report` takes what the compiler says.
 pub fn export_interface(
     in registry: TestRegistry,
     in archive: Slice[u8],
     in compiler: Slice[u8],
+    in confine: Slice[u8],
     in scratch: Slice[u8],
     inout report: ChunkSeq[u8],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess], Fail[ReplayError]] {
@@ -229,8 +244,8 @@ pub fn export_interface(
     let mut answer = ChunkSeq::new[u8]();
     let failed: Option[ReplayError] = handle Fail[ReplayError] in {
         fill(in registry, in scratch, in picks.as_slice());
-        let _ = compiler_answer(in compiler, in scratch, false, inout report);
-        answer = compiler_answer(in compiler, in scratch, true, inout report);
+        let _ = compiler_answer(in compiler, in confine, in scratch, false, inout report);
+        answer = compiler_answer(in compiler, in confine, in scratch, true, inout report);
         let none: Option[ReplayError] = Option::None;
         none
     } with {
@@ -251,6 +266,7 @@ pub fn publish_upload(
     inout registry: TestRegistry,
     in archive: Slice[u8],
     in compiler: Slice[u8],
+    in confine: Slice[u8],
     in scratch: Slice[u8],
     time: u64,
     inout report: ChunkSeq[u8],
@@ -259,6 +275,7 @@ pub fn publish_upload(
         in registry,
         in archive,
         in compiler,
+        in confine,
         in scratch,
         inout report,
     );

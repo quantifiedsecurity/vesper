@@ -1,7 +1,7 @@
 // @vesper/cas-fs (Windows, #6883, part of #6808): the store's file
 // system calls, one system operation each, over @vesper-std/fs's Windows
-// layer (`StdFs`, Win32 `kernel32`) and `CasSys` (cas-windows-x86_64.vsys:
-// `LockFileEx` and the clock). src/lib.ves is the same interface over the C
+// layer (`sys::os`, Win32 `kernel32`) and `self::sys::cas` (`LockFileEx` and
+// the clock). src/lib.ves is the same interface over the C
 // library; the two must keep the same public names, constants and types
 // because @vesper/cas-store's src/store.ves uses them unchanged.
 //
@@ -22,6 +22,7 @@
 //   it), and no file counts as executable, as `std` has no execute bit on
 //   Windows to read;
 // - a directory cannot be synced, so `sync_dir` does nothing.
+use @vesper/ffi::{CWStr, OsError, c_wstr};
 use @vesper-std/fs::{
     IoError,
     canonicalize_path,
@@ -33,7 +34,9 @@ use @vesper-std/fs::{
     symlink_metadata_path,
     wide_path,
 };
+use @vesper-std/fs::sys::os as os;
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_start, list_dir_path};
+use self::sys::cas::{FileTime, LOCKFILE_EXCLUSIVE_LOCK, Overlapped, lock_file_ex, system_time};
 
 pub const KIND_NOT_FOUND: u64 = 1;
 pub const KIND_EXISTS: u64 = 3;
@@ -73,7 +76,6 @@ const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_BAD_ARGUMENTS: u32 = 160;
 // `GetFileAttributesW`'s failure value.
-const INVALID_FILE_ATTRIBUTES: u32 = 4294967295;
 // `FILE_BASIC_INFO`'s class for `SetFileInformationByHandle`, its size and
 // where its `FileAttributes` sits (after four 8-byte times).
 const FILE_BASIC_INFO_CLASS: u32 = 0;
@@ -139,13 +141,48 @@ fn word_of(e: IoError) -> u64 {
     wrapping_shl_u64(widen_u64(e.os), wrapping_u32(KIND_WORD_BITS)) +% widen_u64(e.kind)
 }
 
+// The Win32 error code of a failed call.
+fn os_code(e: OsError) -> u32 {
+    wrapping_u32(e.code)
+}
+
+// 0, or 1 with `err` set, of a call that answers only whether it failed.
+fn win32_status(r: Result[Unit, OsError], inout err: u64) -> u32 {
+    match r {
+        Result::Ok(_) => {
+            err = 0;
+            0
+        },
+        Result::Err(e) => {
+            err = word_of_os(os_code(e));
+            1
+        },
+    }
+}
+
+// The NUL-terminated wide form of `path`, or `None` with `err` set.
+fn wide_text_of(in path: Slice[u8], inout err: u64) -> Option[CWStr] eff [Ffi[StdFs]] {
+    let mut units: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let none: Option[CWStr] = Option::None;
+    if !wide_of(in path, inout units, inout err) {
+        return none;
+    }
+    match c_wstr(in units.as_slice()) {
+        Option::Some(text) => Option::Some(text),
+        Option::None => {
+            err = WORD_BAD_PATH;
+            none
+        },
+    }
+}
+
 // The words of `fsutil::unique_name`: the process id, a sequence number
 // (always 0: names are made exclusively and retried) and the nanoseconds
 // since the Unix epoch.
 pub fn cfs_unique_parts() -> (u64, u64, u64) eff [Ffi[StdFs], Ffi[CasSys]] {
-    let pid = widen_u64(StdFs::GetCurrentProcessId());
-    let mut ft = FileTime { low: 0, high: 0 };
-    let _ = CasSys::GetSystemTimePreciseAsFileTime(inout ft);
+    let pid = widen_u64(os::get_current_process_id());
+    let mut ft = FileTime::zeroed();
+    system_time(inout ft);
     let ticks = wrapping_shl_u64(widen_u64(ft.high), 32) +% widen_u64(ft.low);
     let mut nanos: u64 = 0;
     if ticks >= FILETIME_UNIX_EPOCH_TICKS {
@@ -228,30 +265,18 @@ fn open_handle(
     attributes: u32,
     inout err: u64,
 ) -> u64 eff [Ffi[StdFs]] {
-    let mut wide: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    if !wide_of(in path, inout wide, inout err) {
-        return StdFs::INVALID_HANDLE_VALUE;
-    }
-    match StdFs::CreateFileW(
-        in wide.as_slice(),
-        access,
-        StdFs::FILE_SHARE_ALL,
-        0,
-        disposition,
-        attributes,
-        0,
-    ) {
-        Result::Ok((h, e)) => {
-            if h == StdFs::INVALID_HANDLE_VALUE {
-                err = word_of_os(e);
-                return h;
-            }
+    let file = match wide_text_of(in path, inout err) {
+        Option::Some(file) => file,
+        Option::None => return os::INVALID_HANDLE_VALUE,
+    };
+    match os::create_file_w(in file, access, os::FILE_SHARE_ALL, 0, disposition, attributes, 0) {
+        Result::Ok(h) => {
             err = 0;
             h
         },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
-            StdFs::INVALID_HANDLE_VALUE
+        Result::Err(e) => {
+            err = word_of_os(os_code(e));
+            os::INVALID_HANDLE_VALUE
         },
     }
 }
@@ -263,39 +288,23 @@ pub fn cfs_open_regular(in path: Slice[u8], inout err: u64) -> Option[StoreFile]
     let none: Option[StoreFile] = Option::None;
     let h = open_handle(
         in path,
-        StdFs::GENERIC_READ,
-        StdFs::OPEN_EXISTING,
-        StdFs::FILE_FLAG_OPEN_REPARSE_POINT,
+        os::GENERIC_READ,
+        os::OPEN_EXISTING,
+        os::FILE_FLAG_OPEN_REPARSE_POINT,
         inout err,
     );
-    if h == StdFs::INVALID_HANDLE_VALUE {
+    if h == os::INVALID_HANDLE_VALUE {
         return none;
     }
-    let mut info = Win32HandleInfo {
-        dwFileAttributes: 0,
-        ftCreationTimeLow: 0,
-        ftCreationTimeHigh: 0,
-        ftLastAccessTimeLow: 0,
-        ftLastAccessTimeHigh: 0,
-        ftLastWriteTimeLow: 0,
-        ftLastWriteTimeHigh: 0,
-        dwVolumeSerialNumber: 0,
-        nFileSizeHigh: 0,
-        nFileSizeLow: 0,
-        nNumberOfLinks: 0,
-        nFileIndexHigh: 0,
-        nFileIndexLow: 0,
-    };
-    let (ok, e) = StdFs::GetFileInformationByHandle(h, inout info);
-    if ok == 0 {
-        err = word_of_os(e);
-        let _ = StdFs::CloseHandle(h);
+    let mut info = os::Win32HandleInfo::zeroed();
+    if win32_status(os::get_file_information_by_handle(h, inout info), inout err) != 0 {
+        let _ = os::close_handle(h);
         return none;
     }
-    let irregular = StdFs::FILE_ATTRIBUTE_REPARSE_POINT | StdFs::FILE_ATTRIBUTE_DIRECTORY;
+    let irregular = os::FILE_ATTRIBUTE_REPARSE_POINT | os::FILE_ATTRIBUTE_DIRECTORY;
     if (info.dwFileAttributes & irregular) != 0 {
         err = KIND_NOT_REGULAR;
-        let _ = StdFs::CloseHandle(h);
+        let _ = os::close_handle(h);
         return none;
     }
     err = 0;
@@ -306,12 +315,12 @@ pub fn cfs_open_regular(in path: Slice[u8], inout err: u64) -> Option[StoreFile]
 pub fn cfs_create_new(in path: Slice[u8], inout err: u64) -> Option[StoreFile] eff [Ffi[StdFs]] {
     let h = open_handle(
         in path,
-        StdFs::GENERIC_WRITE,
-        StdFs::CREATE_NEW,
-        StdFs::FILE_ATTRIBUTE_NORMAL,
+        os::GENERIC_WRITE,
+        os::CREATE_NEW,
+        os::FILE_ATTRIBUTE_NORMAL,
         inout err,
     );
-    if h == StdFs::INVALID_HANDLE_VALUE {
+    if h == os::INVALID_HANDLE_VALUE {
         let none: Option[StoreFile] = Option::None;
         return none;
     }
@@ -327,34 +336,30 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
     stage = 0;
     let h = open_handle(
         in path,
-        StdFs::GENERIC_WRITE,
-        StdFs::OPEN_ALWAYS,
-        StdFs::FILE_ATTRIBUTE_NORMAL,
+        os::GENERIC_WRITE,
+        os::OPEN_ALWAYS,
+        os::FILE_ATTRIBUTE_NORMAL,
         inout err,
     );
-    if h == StdFs::INVALID_HANDLE_VALUE {
+    if h == os::INVALID_HANDLE_VALUE {
         return none;
     }
     stage = 1;
-    let mut overlapped = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: 0,
-        offset_high: 0,
-        event: 0,
-    };
-    let (ok, e) = CasSys::LockFileEx(
+    let mut overlapped = Overlapped::zeroed();
+    match lock_file_ex(
         h,
-        CasSys::LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_EXCLUSIVE_LOCK,
         0,
         LOCK_ALL_BYTES,
         LOCK_ALL_BYTES,
         inout overlapped,
-    );
-    if ok == 0 {
-        err = word_of_os(e);
-        let _ = StdFs::CloseHandle(h);
-        return none;
+    ) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            err = word_of_os(os_code(e));
+            let _ = os::close_handle(h);
+            return none;
+        },
     }
     err = 0;
     Option::Some(StoreFile { raw: h })
@@ -363,12 +368,9 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
 // The open file's length: 0 with `err` set when it cannot be read.
 pub fn cfs_file_len(in f: StoreFile, inout err: u64) -> u64 eff [Ffi[StdFs]] {
     let mut size: i64 = 0;
-    let (ok, e) = StdFs::GetFileSizeEx(f.raw, inout size);
-    if ok == 0 {
-        err = word_of_os(e);
+    if win32_status(os::get_file_size_ex(f.raw, inout size), inout err) != 0 {
         return 0;
     }
-    err = 0;
     wrapping_u64(size)
 }
 
@@ -384,14 +386,17 @@ pub fn cfs_file_exec(in f: StoreFile, inout err: u64) -> u32 {
 // One read into `buf`: the bytes read, 0 at the end of the file.
 pub fn cfs_read(in f: StoreFile, inout buf: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
     let mut got: u32 = 0;
-    let (ok, e) = StdFs::ReadFile(f.raw, inout buf, inout got, 0);
-    if ok == 0 {
-        if e == StdFs::ERROR_HANDLE_EOF || e == StdFs::ERROR_BROKEN_PIPE {
-            err = 0;
+    match os::read_file(f.raw, inout buf, inout got, 0) {
+        Result::Ok(_) => (),
+        Result::Err(e) => {
+            let code = os_code(e);
+            if code == os::ERROR_HANDLE_EOF || code == os::ERROR_BROKEN_PIPE {
+                err = 0;
+                return 0;
+            }
+            err = word_of_os(code);
             return 0;
-        }
-        err = word_of_os(e);
-        return 0;
+        },
     }
     err = 0;
     widen_u64(got)
@@ -411,9 +416,7 @@ pub fn cfs_write(in f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 eff 
         } else {
             total
         };
-        let (ok, e) = StdFs::WriteFile(f.raw, in buf[off..end], inout wrote, 0);
-        if ok == 0 {
-            err = word_of_os(e);
+        if win32_status(os::write_file(f.raw, in buf[off..end], inout wrote, 0), inout err) != 0 {
             return 1;
         }
         if wrote == 0 {
@@ -428,13 +431,7 @@ pub fn cfs_write(in f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 eff 
 
 // `File::sync_all`.
 pub fn cfs_sync(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    let (ok, e) = StdFs::FlushFileBuffers(f.raw);
-    if ok == 0 {
-        err = word_of_os(e);
-        return 1;
-    }
-    err = 0;
-    0
+    win32_status(os::flush_file_buffers(f.raw), inout err)
 }
 
 // `fsutil::make_readonly`: the read-only attribute, through
@@ -442,22 +439,18 @@ pub fn cfs_sync(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
 pub fn cfs_make_readonly(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     let mut record: ChunkSeq[u8] = ChunkSeq::new[u8]();
     record.resize(FILE_BASIC_INFO_SIZE, 0);
-    let _ = record.try_set(FILE_BASIC_INFO_ATTRIBUTES, wrapping_u8(StdFs::FILE_ATTRIBUTE_READONLY));
-    let (ok, e) = StdFs::SetFileInformationByHandle(
+    let readonly = wrapping_u8(os::FILE_ATTRIBUTE_READONLY);
+    let _ = record.try_set(FILE_BASIC_INFO_ATTRIBUTES, readonly);
+    let result = os::set_file_information_by_handle(
         f.raw,
         FILE_BASIC_INFO_CLASS,
         in record.as_slice(),
     );
-    if ok == 0 {
-        err = word_of_os(e);
-        return 1;
-    }
-    err = 0;
-    0
+    win32_status(result, inout err)
 }
 
 pub fn cfs_close(f: StoreFile) eff [Ffi[StdFs]] {
-    let _ = StdFs::CloseHandle(f.raw);
+    let _ = os::close_handle(f.raw);
 }
 
 // `fsutil::publish_noreplace` (`dir` false) or `publish_dir_noreplace`:
@@ -467,27 +460,22 @@ pub fn cfs_close(f: StoreFile) eff [Ffi[StdFs]] {
 pub fn cfs_publish(in staged: Slice[u8], in dest: Slice[u8], dir: bool, inout err: u64) -> u32
     eff [Ffi[StdFs]] {
     err = 0;
-    let mut from: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    let mut to: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    if !wide_of(in staged, inout from, inout err) {
-        return FAILED;
-    }
-    if !wide_of(in dest, inout to, inout err) {
-        return FAILED;
-    }
-    match StdFs::MoveFileExW(in from.as_slice(), in to.as_slice(), 0) {
-        Result::Ok((ok, e)) => {
-            if ok != 0 {
-                return PUBLISHED;
-            }
-            if e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS {
+    let from = match wide_text_of(in staged, inout err) {
+        Option::Some(from) => from,
+        Option::None => return FAILED,
+    };
+    let to = match wide_text_of(in dest, inout err) {
+        Option::Some(to) => to,
+        Option::None => return FAILED,
+    };
+    match os::move_file_ex_w(in from, in to, 0) {
+        Result::Ok(_) => PUBLISHED,
+        Result::Err(e) => {
+            let code = os_code(e);
+            if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
                 return EXISTS;
             }
-            err = word_of_os(e);
-            FAILED
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
+            err = word_of_os(code);
             FAILED
         },
     }
@@ -503,23 +491,9 @@ pub fn cfs_remove_staged(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[Std
 
 // `fs::remove_file`: 0, or 1 with `err` set.
 pub fn cfs_remove_file(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    let mut wide: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    if !wide_of(in path, inout wide, inout err) {
-        return 1;
-    }
-    match StdFs::DeleteFileW(in wide.as_slice()) {
-        Result::Ok((ok, e)) => {
-            if ok == 0 {
-                err = word_of_os(e);
-                return 1;
-            }
-            err = 0;
-            0
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
-            1
-        },
+    match wide_text_of(in path, inout err) {
+        Option::Some(file) => win32_status(os::delete_file_w(in file), inout err),
+        Option::None => 1,
     }
 }
 
@@ -578,43 +552,24 @@ pub fn cfs_set_workspace_mode(in path: Slice[u8], exec: bool, inout err: u64) ->
     } else {
         MODE_WORKSPACE_FILE
     };
-    let mut wide: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    if !wide_of(in path, inout wide, inout err) {
-        return 1;
-    }
-    let attrs = match StdFs::GetFileAttributesW(in wide.as_slice()) {
-        Result::Ok((a, e)) => {
-            if a == INVALID_FILE_ATTRIBUTES {
-                err = word_of_os(e);
-                return 1;
-            }
-            a
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
+    let file = match wide_text_of(in path, inout err) {
+        Option::Some(file) => file,
+        Option::None => return 1,
+    };
+    let attrs = match os::get_file_attributes_w(in file) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            err = word_of_os(os_code(e));
             return 1;
         },
     };
-    let readonly = StdFs::FILE_ATTRIBUTE_READONLY;
+    let readonly = os::FILE_ATTRIBUTE_READONLY;
     let want = if (mode & MODE_WRITE_BITS) == 0 {
         attrs | readonly
     } else {
-        attrs & (4294967295 ^ readonly)
+        attrs & (os::INVALID_FILE_ATTRIBUTES ^ readonly)
     };
-    match StdFs::SetFileAttributesW(in wide.as_slice(), want) {
-        Result::Ok((ok, e)) => {
-            if ok == 0 {
-                err = word_of_os(e);
-                return 1;
-            }
-            err = 0;
-            0
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
-            1
-        },
-    }
+    win32_status(os::set_file_attributes_w(in file, want), inout err)
 }
 
 // `reflink_copy::reflink`: not available here, so the store copies.
@@ -638,23 +593,9 @@ pub fn cfs_create_dir_all(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[St
 
 // `fs::create_dir`.
 pub fn cfs_create_dir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    let mut wide: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    if !wide_of(in path, inout wide, inout err) {
-        return 1;
-    }
-    match StdFs::CreateDirectoryW(in wide.as_slice(), 0) {
-        Result::Ok((ok, e)) => {
-            if ok == 0 {
-                err = word_of_os(e);
-                return 1;
-            }
-            err = 0;
-            0
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
-            1
-        },
+    match wide_text_of(in path, inout err) {
+        Option::Some(folder) => win32_status(os::create_directory_w(in folder, 0), inout err),
+        Option::None => 1,
     }
 }
 

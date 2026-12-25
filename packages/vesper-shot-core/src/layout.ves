@@ -34,7 +34,6 @@ use self::font::{
     LOOKUP_TYPE_LIGATURE,
     LOOKUP_TYPE_SINGLE,
     MATCH_LIMIT,
-    NONE,
     SINGLE_FORMAT_DELTA,
     Shaped,
     U16_BYTES,
@@ -189,7 +188,7 @@ fn element_matches(
     let b = font.bytes.as_slice();
     if mode == CHAIN_FORMAT_COVERAGE {
         let cov = base +% u16_at(in b, want_at);
-        return coverage_index(in b, cov, glyph) != NONE;
+        return coverage_index(in b, cov, glyph).is_some();
     }
     if mode == CHAIN_FORMAT_GLYPHS {
         return glyph == u16_at(in b, want_at);
@@ -197,8 +196,11 @@ fn element_matches(
     class_of(in b, def, glyph) == u16_at(in b, want_at)
 }
 
+// A mask that every glyph passes.
+const ALL_MASKS: u64 = 18446744073709551615;
+
 // The index of the next glyph after `from` that matches the sequence element
-// at `want_at`, skipping the glyphs the iterator may skip; `NONE` if a
+// at `want_at`, skipping the glyphs the iterator may skip; `None` if a
 // glyph that cannot be skipped does not match or the run ends.
 fn next_match(
     in font: Font,
@@ -210,7 +212,7 @@ fn next_match(
     base: u64,
     def: u64,
     want_at: u64,
-) -> u64 {
+) -> Option[u64] {
     let total = s.glyphs.len();
     let mut j = from +% 1;
     while j < total {
@@ -218,14 +220,14 @@ fn next_match(
         let wanted = (at_seq(in s.masks, j) & imask) != 0
             && element_matches(in font, mode, base, def, want_at, at_seq(in s.glyphs, j));
         if wanted {
-            return j;
+            return Option::Some(j);
         }
         if !may_skip(props, false, context_match) {
-            return NONE;
+            return Option::None;
         }
         j = j +% 1;
     }
-    NONE
+    Option::None
 }
 
 // The same going backwards from `from`.
@@ -238,7 +240,7 @@ fn prev_match(
     base: u64,
     def: u64,
     want_at: u64,
-) -> u64 {
+) -> Option[u64] {
     let mut j = from;
     while j > 0 {
         j = j -% 1;
@@ -246,13 +248,13 @@ fn prev_match(
         let wanted = (at_seq(in s.masks, j) & imask) != 0
             && element_matches(in font, mode, base, def, want_at, at_seq(in s.glyphs, j));
         if wanted {
-            return j;
+            return Option::Some(j);
         }
         if !may_skip(props, false, true) {
-            return NONE;
+            return Option::None;
         }
     }
-    NONE
+    Option::None
 }
 
 // ------------------------------------------------------------ GSUB
@@ -261,10 +263,9 @@ fn prev_match(
 fn single_apply(in b: Slice[u8], sub: u64, inout s.{glyphs, props}: Shaped, pos: u64) -> bool {
     let glyph = at_seq(in s.glyphs, pos);
     let cov = sub +% u16_at(in b, sub +% FIELD_1);
-    let index = coverage_index(in b, cov, glyph);
-    if index == NONE {
+    let Option::Some(index) = coverage_index(in b, cov, glyph) else {
         return false;
-    }
+    };
     let format = u16_at(in b, sub);
     if format == SINGLE_FORMAT_DELTA {
         let delta = i16_at(in b, sub +% FIELD_2);
@@ -305,7 +306,7 @@ fn apply_nested(in font: Font, index: u64, inout s: Shaped, pos: u64, depth: u64
                 in font,
                 sub,
                 sub_type == LOOKUP_TYPE_CONTEXT,
-                NONE,
+                ALL_MASKS,
                 inout s,
                 pos,
                 depth +% 1,
@@ -385,13 +386,16 @@ fn chain_match(
         if mode == CHAIN_FORMAT_COVERAGE {
             want_at = input_at +% (i *% U16_BYTES);
         }
-        let found = next_match(in font, in s, last, mask, false, mode, base, input_def, want_at);
-        if found == NONE {
-            return_indices(inout s.work, sink positions);
-            return 0;
+        match next_match(in font, in s, last, mask, false, mode, base, input_def, want_at) {
+            Option::Some(found) => {
+                positions.push(found);
+                last = found;
+            },
+            Option::None => {
+                return_indices(inout s.work, sink positions);
+                return 0;
+            },
         }
-        positions.push(found);
-        last = found;
         i = i +% 1;
     }
     let end = last +% 1;
@@ -400,22 +404,25 @@ fn chain_match(
     let mut j: u64 = 0;
     while j < ahead_count {
         let want_at = ahead_at +% (j *% U16_BYTES);
-        let found = next_match(
+        match next_match(
             in font,
             in s,
             ahead_from,
-            NONE,
+            ALL_MASKS,
             true,
             mode,
             base,
             ahead_def,
             want_at,
-        );
-        if found == NONE {
-            return_indices(inout s.work, sink positions);
-            return 0;
+        ) {
+            Option::Some(found) => {
+                ahead_from = found;
+            },
+            Option::None => {
+                return_indices(inout s.work, sink positions);
+                return 0;
+            },
         }
-        ahead_from = found;
         j = j +% 1;
     }
     // Backtrack: nearest glyph first.
@@ -423,12 +430,15 @@ fn chain_match(
     let mut k: u64 = 0;
     while k < back_count {
         let want_at = back_at +% (k *% U16_BYTES);
-        let found = prev_match(in font, in s, back_from, NONE, mode, base, back_def, want_at);
-        if found == NONE {
-            return_indices(inout s.work, sink positions);
-            return 0;
+        match prev_match(in font, in s, back_from, ALL_MASKS, mode, base, back_def, want_at) {
+            Option::Some(found) => {
+                back_from = found;
+            },
+            Option::None => {
+                return_indices(inout s.work, sink positions);
+                return 0;
+            },
         }
-        back_from = found;
         k = k +% 1;
     }
     let record_count = if contextual {
@@ -489,10 +499,10 @@ fn chain_apply(
     }
     let glyph = at_seq(in s.glyphs, pos);
     let cov = sub +% u16_at(in b, sub +% FIELD_1);
-    let index = coverage_index(in b, cov, glyph);
-    if index == NONE {
-        return 0;
-    }
+    let index = match coverage_index(in b, cov, glyph) {
+        Option::Some(found) => found,
+        Option::None => return 0,
+    };
     if format == CHAIN_FORMAT_GLYPHS {
         let sets = u16_at(in b, sub +% FIELD_2);
         if index >= sets {
@@ -609,10 +619,10 @@ fn ligature_apply(
     let b = font.bytes.as_slice();
     let glyph = at_seq(in s.glyphs, pos);
     let cov = sub +% u16_at(in b, sub +% FIELD_1);
-    let index = coverage_index(in b, cov, glyph);
-    if index == NONE {
-        return 0;
-    }
+    let index = match coverage_index(in b, cov, glyph) {
+        Option::Some(found) => found,
+        Option::None => return 0,
+    };
     let sets = u16_at(in b, sub +% FIELD_2);
     if index >= sets {
         return 0;
@@ -644,7 +654,7 @@ fn ligature_apply(
                     cursor = cursor +% 1;
                 }
             }
-            let found = next_match(
+            match next_match(
                 in font,
                 in s,
                 cursor,
@@ -654,12 +664,14 @@ fn ligature_apply(
                 0,
                 0,
                 want_at,
-            );
-            if found == NONE {
-                ok = false;
-            } else {
-                positions.push(found);
-                last = found;
+            ) {
+                Option::Some(found) => {
+                    positions.push(found);
+                    last = found;
+                },
+                Option::None => {
+                    ok = false;
+                },
             }
             i = i +% 1;
         }
@@ -696,6 +708,7 @@ fn ligated_flag(components: u64) -> u64 {
 
 // A negative coverage test for contextual substitutions. Collisions
 // merely take the normal coverage path. All bits set disables the test.
+const ALL_GLYPHS: u64 = 18446744073709551615;
 const FILTER_MASK: u64 = 63;
 fn glyph_bit(glyph: u64) -> u64 {
     wrapping_shl_u64(1, wrapping_u32(glyph & FILTER_MASK))
@@ -703,16 +716,16 @@ fn glyph_bit(glyph: u64) -> u64 {
 
 fn first_glyphs(in b: Slice[u8], lookup: u64, count: u64, kind: u64) -> u64 {
     if count != 1 || kind != LOOKUP_TYPE_CHAIN {
-        return NONE;
+        return ALL_GLYPHS;
     }
     let sub = lookup +% u16_at(in b, lookup +% LOOKUP_SUBTABLES_AT);
     if u16_at(in b, sub) == CHAIN_FORMAT_COVERAGE {
-        return NONE;
+        return ALL_GLYPHS;
     }
     let cov = sub +% u16_at(in b, sub +% FIELD_1);
     let n = u16_at(in b, cov +% FIELD_1);
     if u16_at(in b, cov) != COVERAGE_FORMAT_LIST || n > FILTER_MASK {
-        return NONE;
+        return ALL_GLYPHS;
     }
     let mut bits: u64 = 0;
     let mut at = cov +% FIELD_2;
@@ -793,7 +806,7 @@ fn in_mark_set(in font: Font, set: u64, glyph: u64) -> bool {
     }
     let cov = font.mark_sets
         +% u32_at(in b, (font.mark_sets +% MARK_SETS_OFFSETS_AT) +% (set *% U32_BYTES));
-    coverage_index(in b, cov, glyph) != NONE
+    coverage_index(in b, cov, glyph).is_some()
 }
 
 // `check_glyph_property`: whether a glyph passes the lookup's flags and
@@ -889,38 +902,39 @@ fn mark_base_apply(
 ) -> bool {
     let b = font.bytes.as_slice();
     let mark_glyph = at_seq(in s.glyphs, pos);
-    let mark_index = coverage_index(
+    let mark_index = match coverage_index(
         in b,
         sub +% u16_at(in b, sub +% ATTACH_COVERAGE_1_AT),
         mark_glyph,
-    );
-    if mark_index == NONE {
-        return false;
-    }
+    ) {
+        Option::Some(index) => index,
+        Option::None => return false,
+    };
     // The nearest glyph before that is not a mark (marks and skippable
     // ignorables are passed over; so are glyphs the lookup does not run on).
-    let mut found = NONE;
+    let mut nearest: Option[u64] = Option::None;
     let mut j = pos;
-    while j > 0 && found == NONE {
+    while j > 0 && nearest.is_none() {
         j = j -% 1;
         let glyph = at_seq(in s.glyphs, j);
         let props = at_seq(in s.props, j);
         let is_mark = class_of(in b, font.class_def, glyph) == GLYPH_CLASS_MARK;
         if !is_mark && !may_skip(props, true, false) && (at_seq(in s.masks, j) & mask) != 0 {
-            found = j;
+            nearest = Option::Some(j);
         }
     }
-    if found == NONE {
-        return false;
-    }
-    let base_index = coverage_index(
+    let found = match nearest {
+        Option::Some(at) => at,
+        Option::None => return false,
+    };
+    let base_index = match coverage_index(
         in b,
         sub +% u16_at(in b, sub +% ATTACH_COVERAGE_2_AT),
         at_seq(in s.glyphs, found),
-    );
-    if base_index == NONE {
-        return false;
-    }
+    ) {
+        Option::Some(index) => index,
+        Option::None => return false,
+    };
     let classes = u16_at(in b, sub +% ATTACH_CLASS_COUNT_AT);
     let marks = sub +% u16_at(in b, sub +% ATTACH_MARKS_AT);
     let bases = sub +% u16_at(in b, sub +% ATTACH_BASES_AT);
@@ -952,46 +966,47 @@ fn mark_mark_apply(
 ) -> bool {
     let b = font.bytes.as_slice();
     let mark_glyph = at_seq(in s.glyphs, pos);
-    let mark1_index = coverage_index(
+    let mark1_index = match coverage_index(
         in b,
         sub +% u16_at(in b, sub +% ATTACH_COVERAGE_1_AT),
         mark_glyph,
-    );
-    if mark1_index == NONE {
-        return false;
-    }
+    ) {
+        Option::Some(index) => index,
+        Option::None => return false,
+    };
     // The nearest glyph before that passes the lookup's filter (ignoring the
     // base/ligature/mark flags), skipping ignorables; it must be a mark.
     let keep = (flags | FLAG_IGNORE_ALL) ^ FLAG_IGNORE_ALL;
-    let mut found = NONE;
+    let mut nearest: Option[u64] = Option::None;
     let mut stop = false;
     let mut j = pos;
-    while j > 0 && found == NONE && !stop {
+    while j > 0 && nearest.is_none() && !stop {
         j = j -% 1;
         let glyph = at_seq(in s.glyphs, j);
         if passes(in font, glyph, keep, filter) {
             let skippable = may_skip(at_seq(in s.props, j), true, false);
             if (at_seq(in s.masks, j) & mask) != 0 && !skippable {
-                found = j;
+                nearest = Option::Some(j);
             } else if !skippable {
                 stop = true;
             }
         }
     }
-    if found == NONE {
-        return false;
-    }
+    let found = match nearest {
+        Option::Some(at) => at,
+        Option::None => return false,
+    };
     if class_of(in b, font.class_def, at_seq(in s.glyphs, found)) != GLYPH_CLASS_MARK {
         return false;
     }
-    let mark2_index = coverage_index(
+    let mark2_index = match coverage_index(
         in b,
         sub +% u16_at(in b, sub +% ATTACH_COVERAGE_2_AT),
         at_seq(in s.glyphs, found),
-    );
-    if mark2_index == NONE {
-        return false;
-    }
+    ) {
+        Option::Some(index) => index,
+        Option::None => return false,
+    };
     let classes = u16_at(in b, sub +% ATTACH_CLASS_COUNT_AT);
     let marks = sub +% u16_at(in b, sub +% ATTACH_MARKS_AT);
     let bases = sub +% u16_at(in b, sub +% ATTACH_BASES_AT);

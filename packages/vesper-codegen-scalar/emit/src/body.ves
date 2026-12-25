@@ -523,6 +523,10 @@ const FNV_PRIME: u64 = 1099511628211;
 // writes (§4.2): its record keeps the caller's own variable rather than a copy
 // (@vesper/codegen-scalar `CAPTURE_LENT`).
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// (@vesper/codegen-scalar `OWNED_ENV_ARGUMENT`).
+const OWNED_ENV_ARGUMENT: u64 = 4611686018427387904;
+// The bytes of one word of a record.
+const RECORD_WORD_BYTES: u64 = 8;
 // Where a lent parameter name of a closure call keeps the caller's local, and
 // the bits below it that hold the name (@vesper/codegen-scalar
 // `LENT_LOCAL_SHIFT`).
@@ -1470,6 +1474,9 @@ const WIRE_HEAD_WORDS: u64 = 2;
 const FOREIGN_PARAM_FUNCTION: u64 = 16;
 const FOREIGN_PARAM_ENV_FUNCTION: u64 = 19;
 const FOREIGN_PARAM_USERDATA: u64 = 20;
+const FOREIGN_PARAM_OWNED_ENV_FUNCTION: u64 = 22;
+const FOREIGN_PARAM_KEPT_ENV_FUNCTION: u64 = 23;
+const FOREIGN_PARAM_DESTROY: u64 = 24;
 // The words of one entry of `record_codes`.
 const RECORD_CODE_WORDS: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
@@ -1631,6 +1638,9 @@ const PAIR_AGGREGATE: u64 = 4294967296;
 // Added to a narrow scalar's kind in the `Ok` size word of a refusable call
 // with no `errno`: the value is coerced to its type before it is stored.
 const FOREIGN_OK_NARROW: u64 = 8589934592;
+// `malloc` of a record C keeps failed, the trap a failed `malloc` of a
+// mapping's header raises.
+const RECORD_ALLOC_TRAP: u32 = MAPPING_ALLOC_TRAP;
 // `ffi::CSTR_ALLOC_TRAP`: `malloc` of a C string's copy failed.
 const CSTR_ALLOC_TRAP: u32 = 7;
 // The C library functions a C string argument calls (`foreign_libc`).
@@ -2575,12 +2585,62 @@ fn emit_write_op(inout b.{raw}: Builder, wop: u64, old: Value, rhs: Value) -> Va
     }
 }
 
+// Copies elements `lo..hi` between a fixed array's `words`, one an element,
+// and the `packed` bytes of a view of it: into `packed` when `pack`, else back.
+fn copy_narrow_range(
+    inout b.{raw}: Builder,
+    words: Value,
+    packed: Value,
+    lo: Value,
+    hi: Value,
+    elem_stride: u64,
+    pack: bool,
+) {
+    let narrow_ty = if elem_stride == STRIDE_BYTE {
+        ty_i8()
+    } else if elem_stride == STRIDE_HALF {
+        ty_i16()
+    } else {
+        ty_i32()
+    };
+    let head = create_block(inout b);
+    let body = create_block(inout b);
+    let done = create_block(inout b);
+    let k = append_block_param(inout b, head, ty_i64());
+    let first = vals1(lo);
+    ins_jump(inout b, head, in first.as_slice());
+    switch_to_block(inout b, head);
+    let more = ins_icmp(inout b, cc_ult(), k, hi);
+    ins_brif0(inout b, more, body, done);
+    switch_to_block(inout b, body);
+    let word_off = ins_imul_imm(inout b, k, wrapping_i64(STRIDE_WORD));
+    let word_at = ins_iadd(inout b, words, word_off);
+    let packed_off = ins_imul_imm(inout b, k, wrapping_i64(elem_stride));
+    let packed_at = ins_iadd(inout b, packed, packed_off);
+    if pack {
+        let word = ins_load(inout b, ty_i64(), PLAIN, word_at, 0);
+        let narrowed = ins_ireduce(inout b, narrow_ty, word);
+        ins_store(inout b, PLAIN, narrowed, packed_at, 0);
+    } else {
+        let narrowed = ins_load(inout b, narrow_ty, PLAIN, packed_at, 0);
+        let widened = ins_uextend(inout b, ty_i64(), narrowed);
+        ins_store(inout b, PLAIN, widened, word_at, 0);
+    }
+    let next = ins_iadd_imm(inout b, k, 1);
+    let back = vals1(next);
+    ins_jump(inout b, head, in back.as_slice());
+    switch_to_block(inout b, done);
+}
+
 // The function's emission state.
+// A mutable view of a fixed array's narrow elements: the view reads and
+// writes `buf_ptr`, a packed copy, and `lo..hi` of it goes back to the array.
 copy struct PackedArraySlice {
     dest: u64,
     arr_ptr: u32,
     buf_ptr: u32,
-    arr_len: u64,
+    lo: u32,
+    hi: u32,
     elem_stride: u64,
 }
 
@@ -2678,9 +2738,13 @@ pub struct Body {
     // repeated read, for the call that follows (its arguments after the
     // receiver).
     early_temps: ChunkSeq[u32],
-    // Narrow-scalar fixed-size array sub-slices (`SEQ_ARRAY_SUB_SLICE`) packed
-    // into a temporary stack buffer that need post-call unpack when passed `inout`.
+    // The mutable views of this graph's narrow fixed arrays
+    // (`SEQ_ARRAY_SUB_SLICE` and the sub-slices of one).
     packed_slices: ChunkSeq[PackedArraySlice],
+    // Those the instructions being emitted take as operands, outermost first:
+    // each is written back to its array after the instruction, and on any
+    // failure exit it takes. A nested graph keeps its caller's.
+    pending_views: ChunkSeq[PackedArraySlice],
     // The closure ids made so far in the body (function tags, closures and
     // bound continuations): the next one's id less one.
     tags: u64,
@@ -3929,7 +3993,8 @@ impl Body {
     }
 
     // The address of the trampoline of the record that stands for argument
-    // `position` of the call, whose C parameter `context` is that record.
+    // `position` of the call, whose C parameter `context` is that record. One
+    // of a record C keeps (`owned`) frees it when the function returns.
     fn context_trampoline(
         in self,
         inout b.{raw}: Builder,
@@ -3938,6 +4003,7 @@ impl Body {
         position: u64,
         key: u64,
         context: u64,
+        owned: bool,
     ) -> Value {
         let c_sig = self.callback_signature(inout m, inout w);
         let mut code = invalid();
@@ -3953,13 +4019,41 @@ impl Body {
             return Value { id: invalid() };
         }
         let target = FuncId { id: code };
-        match define_context_trampoline(inout m, target, key, c_sig, context) {
+        let release = if owned {
+            let sig = sig_new(inout m, call_conv_default());
+            sig_param_ext(inout m, sig, ty_i64(), ext_none());
+            Option::Some(
+                declare_function(inout m, in FREE_SYMBOL.as_bytes(), linkage_import(), sig),
+            )
+        } else {
+            Option::None
+        };
+        match define_context_trampoline(inout m, target, key, c_sig, context, release) {
             Option::Some(trampoline) => {
                 let f = m.import_function(inout b, trampoline);
                 ins_func_addr(inout b, module_pointer_type(in m), f)
             }
             Option::None => Value { id: invalid() },
         }
+    }
+
+    // `size` bytes for a record C keeps, zeroed up to its last whole word.
+    // Invalid for a freestanding image, which has no allocator.
+    fn heap_record(in self, inout b.{raw}: Builder, inout m: Module, size: u64) -> Value {
+        if module_kind(in m) == module_freestanding() {
+            return Value { id: invalid() };
+        }
+        let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
+        let bytes = ins_iconst(inout b, ty_i64(), wrapping_i64(size));
+        let args = vals1(bytes);
+        let _ = ins_call(inout b, malloc, in args.as_slice());
+        let record = inst_result(inout b, 0);
+        ins_trapz(inout b, record, trap_user(RECORD_ALLOC_TRAP));
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        for k in 0..size / RECORD_WORD_BYTES {
+            ins_store(inout b, PLAIN, zero, record, wrapping_i32(k *% RECORD_WORD_BYTES));
+        }
+        record
     }
 
     // The C signature of a callback type, read from its words.
@@ -4301,7 +4395,10 @@ impl Body {
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(trampoline.id);
-            } else if form == FOREIGN_PARAM_ENV_FUNCTION {
+            } else if form == FOREIGN_PARAM_ENV_FUNCTION
+                || form == FOREIGN_PARAM_OWNED_ENV_FUNCTION
+                || form == FOREIGN_PARAM_KEPT_ENV_FUNCTION
+            {
                 let context = w.next();
                 let trampoline = self.context_trampoline(
                     inout b,
@@ -4310,12 +4407,20 @@ impl Body {
                     k,
                     scalar,
                     context,
+                    form == FOREIGN_PARAM_OWNED_ENV_FUNCTION,
                 );
                 if is_invalid(trampoline) {
                     return trampoline;
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(trampoline.id);
+            } else if form == FOREIGN_PARAM_DESTROY {
+                // A kept callback's record is one heap block, so the C
+                // library's `free` releases it.
+                let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+                let address = ins_func_addr(inout b, module_pointer_type(in m), free);
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                work.args.push(address.id);
             } else if form == FOREIGN_PARAM_USERDATA {
                 // The record of the function argument at `scalar`.
                 if scalar >= work.temps.len() {
@@ -5407,6 +5512,7 @@ impl Body {
         error: Value,
         size: u64,
     ) -> Value {
+        self.write_back_views(inout b, 0);
         if self.session.active {
             let ptr = module_pointer_type(in m);
             let dest = session_data_addr_v2(
@@ -5454,6 +5560,7 @@ impl Body {
         error: Value,
         kind: u64,
     ) -> Value {
+        self.write_back_views(inout b, 0);
         if self.session.active {
             let ptr = module_pointer_type(in m);
             let dest = session_data_addr_v2(
@@ -6118,12 +6225,11 @@ impl Body {
     ) -> Value {
         let narrow = mode == INDEX_NARROW_TRAPS || mode == INDEX_NARROW_RAISES;
         if narrow && !self.optimize {
-            // The unoptimized walk masks a narrow index, which `index_below`
-            // reads by its mask: not followed.
+            // An unoptimized build does not coerce a narrow index here.
             return Value { id: invalid() };
         }
         if mode == INDEX_UNCHECKED {
-            // No check: `index_below` reads the index as in bounds.
+            // No check: the index is in bounds by its definition.
         } else if mode == INDEX_RAISES || mode == INDEX_NARROW_RAISES {
             let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let raise = w.next();
@@ -6673,20 +6779,38 @@ impl Body {
             } else {
                 self.seq_view(inout b, x)
             };
+            // A sub-slice of a packed view writes its packed copy.
+            let outer = if self.packed_slices.is_empty() {
+                0
+            } else {
+                self.find_packed_slice(at64(in ops.as_slice(), 0))
+            };
+            if outer != 0 {
+                if let Option::Some(view) = self.packed_slices.try_get(outer -% 1) {
+                    self.packed_slices.push(PackedArraySlice {
+                        dest,
+                        arr_ptr: view.arr_ptr,
+                        buf_ptr: view.buf_ptr,
+                        lo: view.lo,
+                        hi: view.hi,
+                        elem_stride: view.elem_stride,
+                    });
+                }
+            }
             return sub_slice(inout b, inout m, handle, start, len, y, z);
         }
         if form == SEQ_ARRAY_SUB_SLICE {
             let arr_len = w.next();
             let elem_stride = w.next();
+            let written = w.next() != 0;
             self.ensure_runtime(inout m);
             let ptr_ty = module_pointer_type(in m);
             let hdr_slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
             let hdr = ins_stack_addr(inout b, ptr_ty, hdr_slot, 0);
             let arr_len_val = ins_iconst(inout b, ty_i64(), wrapping_i64(arr_len));
             let zero = ins_iconst(inout b, ty_i64(), 0);
-            let data_ptr = if elem_stride >= STRIDE_WORD {
-                x
-            } else {
+            let narrow = elem_stride < STRIDE_WORD;
+            let data_ptr = if narrow {
                 let raw_bytes = arr_len *% elem_stride;
                 let buf_bytes = wrapping_u32(
                     if raw_bytes < STRIDE_WORD {
@@ -6696,34 +6820,35 @@ impl Body {
                     }
                 );
                 let buf_slot = create_stack_slot(inout b, buf_bytes, SLOT_ALIGN_SHIFT);
-                let buf = ins_stack_addr(inout b, ptr_ty, buf_slot, 0);
-                let narrow_ty = if elem_stride == STRIDE_BYTE {
-                    ty_i8()
-                } else if elem_stride == STRIDE_HALF {
-                    ty_i16()
-                } else {
-                    ty_i32()
-                };
-                for k in 0..arr_len {
-                    let word_off = wrapping_i32(k *% STRIDE_WORD);
-                    let packed_off = wrapping_i32(k *% elem_stride);
-                    let word = ins_load(inout b, ty_i64(), PLAIN, x, word_off);
-                    let narrowed = ins_ireduce(inout b, narrow_ty, word);
-                    ins_store(inout b, PLAIN, narrowed, buf, packed_off);
-                }
-                self.packed_slices.push(PackedArraySlice {
-                    dest,
-                    arr_ptr: x.id,
-                    buf_ptr: buf.id,
-                    arr_len,
-                    elem_stride,
-                });
-                buf
+                ins_stack_addr(inout b, ptr_ty, buf_slot, 0)
+            } else {
+                x
             };
             ins_store(inout b, PLAIN, arr_len_val, hdr, HEADER_LEN);
             ins_store(inout b, PLAIN, arr_len_val, hdr, STR_CAP);
             ins_store(inout b, PLAIN, data_ptr, hdr, HEADER_DATA);
-            return sub_slice(inout b, inout m, hdr, zero, arr_len_val, y, z);
+            let view = sub_slice(inout b, inout m, hdr, zero, arr_len_val, y, z);
+            if narrow {
+                // Only the view's own elements are copied, both ways: another
+                // view may hold the rest. An interval that faults holds none.
+                let ordered = ins_icmp(inout b, cc_ule(), y, z);
+                let inside = ins_icmp(inout b, cc_ule(), z, arr_len_val);
+                let valid = ins_band(inout b, ordered, inside);
+                let lo = ins_select(inout b, valid, y, zero);
+                let hi = ins_select(inout b, valid, z, zero);
+                copy_narrow_range(inout b, x, data_ptr, lo, hi, elem_stride, true);
+                if written {
+                    self.packed_slices.push(PackedArraySlice {
+                        dest,
+                        arr_ptr: x.id,
+                        buf_ptr: data_ptr.id,
+                        lo: lo.id,
+                        hi: hi.id,
+                        elem_stride,
+                    });
+                }
+            }
+            return view;
         }
         if form == SEQ_COMPARE_BYTES {
             let chunk = w.next() != 0;
@@ -8416,7 +8541,12 @@ impl Body {
     // definition of its register. False on a word the plan never writes.
     fn inst(inout self, inout b: Builder, inout m: Module, inout w: Words) -> bool {
         let mut ops = checkout(inout self.free_words);
+        let mark = self.pending_views.len();
         let ok = self.emit_inst(inout b, inout m, inout w, inout ops);
+        if ok {
+            self.write_back_views(inout b, mark);
+        }
+        self.pending_views.truncate(mark);
         recycle(inout self.free_words, sink ops);
         ok
     }
@@ -8455,6 +8585,16 @@ impl Body {
         let post = head.post;
         let location = head.location;
         let n = operand_words(inout w, inout ops);
+        if !self.packed_slices.is_empty() {
+            for k in 0..ops.len() {
+                let ps = self.find_packed_slice(at64(in ops.as_slice(), k));
+                if ps != 0 {
+                    if let Option::Some(view) = self.packed_slices.try_get(ps -% 1) {
+                        self.pending_views.push(view);
+                    }
+                }
+            }
+        }
         if kind == INST_FORK_MARK {
             let mark = at64(in ops.as_slice(), 0);
             if mark == FORK_MARK_NONE || module_kind(in m) == module_freestanding() {
@@ -9165,7 +9305,6 @@ impl Body {
             let nargs = w.next();
             let mut args = checkout(inout self.free_ids);
             let mut loans = checkout(inout self.free_words);
-            let mut packed_back = checkout(inout self.free_words);
             let mut ti: u64 = 0;
             for k in 0..nargs {
                 let tag = w.next();
@@ -9188,12 +9327,6 @@ impl Body {
                     continue;
                 }
                 loans.push(NONE64);
-                if tag == ARG_COPY && ti < n {
-                    let ps = self.find_packed_slice(at64(in ops.as_slice(), ti));
-                    if ps != 0 {
-                        packed_back.push(ps -% 1);
-                    }
-                }
                 if !self.lend_arg(inout b, in m, inout w, tag, in temps, n, inout ti, inout args) {
                     return false;
                 }
@@ -9233,8 +9366,6 @@ impl Body {
             if is_invalid(result) {
                 return false;
             }
-            self.unpack_packed_slices(inout b, in packed_back);
-            recycle(inout self.free_words, sink packed_back);
             // Unlike an ordinary sret call the nested graph does not
             // receive the destination pointer. Publish its joined value
             // before the caller treats its home as initialized.
@@ -9428,7 +9559,6 @@ impl Body {
             let mut lent = checkout(inout self.free_words);
             let mut lent_ptrs = checkout(inout self.free_ids);
             let mut lent_lanes = checkout(inout self.free_words);
-            let mut packed_back = checkout(inout self.free_words);
             let mut ti: u64 = 0;
             if through_record {
                 args.push(record.id);
@@ -9464,12 +9594,6 @@ impl Body {
                     lent_lanes.push(lane);
                     args.push(ptr.id);
                 } else {
-                    if tag == ARG_COPY && ti < n {
-                        let ps = self.find_packed_slice(at64(in ops.as_slice(), ti));
-                        if ps != 0 {
-                            packed_back.push(ps -% 1);
-                        }
-                    }
                     if !self.lend_arg(
                         inout b,
                         in m,
@@ -9646,8 +9770,6 @@ impl Body {
                     ins_store(inout b, PLAIN, value, destination, 0);
                 }
             }
-            self.unpack_packed_slices(inout b, in packed_back);
-            recycle(inout self.free_words, sink packed_back);
             if !kept_results.is_empty() {
                 for k in 0..kept_results.len() {
                     let raw = Value { id: at32(in kept_results.as_slice(), k) };
@@ -11601,28 +11723,20 @@ impl Body {
         0
     }
 
-    fn unpack_packed_slices(in self, inout b.{raw}: Builder, in packed_back: ChunkSeq[u64]) {
-        for i in 0..packed_back.len() {
-            match self.packed_slices.try_get(at64(in packed_back, i)) {
-                Option::Some(ps) => {
-                    let narrow_ty = if ps.elem_stride == STRIDE_BYTE {
-                        ty_i8()
-                    } else if ps.elem_stride == STRIDE_HALF {
-                        ty_i16()
-                    } else {
-                        ty_i32()
-                    };
-                    let buf = Value { id: ps.buf_ptr };
-                    let arr = Value { id: ps.arr_ptr };
-                    for k in 0..ps.arr_len {
-                        let packed_off = wrapping_i32(k *% ps.elem_stride);
-                        let word_off = wrapping_i32(k *% STRIDE_WORD);
-                        let narrowed = ins_load(inout b, narrow_ty, PLAIN, buf, packed_off);
-                        let widened = ins_uextend(inout b, ty_i64(), narrowed);
-                        ins_store(inout b, PLAIN, widened, arr, word_off);
-                    }
-                },
-                Option::None => {},
+    // Copies the pending views from `from` on back to their arrays. Copying
+    // one again is harmless: nothing else writes its elements while it lives.
+    fn write_back_views(in self, inout b.{raw}: Builder, from: u64) {
+        for i in from..self.pending_views.len() {
+            if let Option::Some(view) = self.pending_views.try_get(i) {
+                copy_narrow_range(
+                    inout b,
+                    Value { id: view.arr_ptr },
+                    Value { id: view.buf_ptr },
+                    Value { id: view.lo },
+                    Value { id: view.hi },
+                    view.elem_stride,
+                    false,
+                );
             }
         }
     }
@@ -11775,7 +11889,10 @@ impl Body {
         let mut indexes = checkout(inout self.free_words);
         let mut copies = checkout(inout self.free_ids);
         for _ in 0..count {
-            let position = w.next();
+            let marked = w.next();
+            let position = marked & ~OWNED_ENV_ARGUMENT;
+            // C keeps the record, so it and its lent captures are on the heap.
+            let owned = (marked & OWNED_ENV_ARGUMENT) != 0;
             let value = w.next();
             let kind = w.next();
             let site = w.next();
@@ -11839,6 +11956,7 @@ impl Body {
                     graph_at,
                     codes_at,
                     stride,
+                    owned,
                 )
             };
             if code.id == invalid() {
@@ -11848,8 +11966,18 @@ impl Body {
                 self.record_codes.push(position);
                 self.record_codes.push(widen_u64(code.id));
             }
-            let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
-            let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            let record = if owned {
+                // Each capture has a cell after the record's words, so a call
+                // writes where the next one reads.
+                let made = self.heap_record(inout b, inout m, size +% (captured *% RECORD_STRIDE));
+                if is_invalid(made) {
+                    return false;
+                }
+                made
+            } else {
+                let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
+                ins_stack_addr(inout b, module_pointer_type(in m), slot, 0)
+            };
             let code_ref = m.import_function(inout b, code);
             let address = ins_func_addr(inout b, module_pointer_type(in m), code_ref);
             ins_store(inout b, PLAIN, address, record, 0);
@@ -11862,27 +11990,41 @@ impl Body {
             }
             for k in 0..captured {
                 let at = wrapping_i32((k +% 1) *% stride);
-                if (w.arg(names_at +% k) & CAPTURE_LENT) != 0 {
+                let lent = (w.arg(names_at +% k) & CAPTURE_LENT) != 0;
+                let word = if lent {
                     let var = Var {
                         id: wrapping_u32(at64(
                             in self.closures.as_slice(),
                             (creation +% CLOSURE_RECORD_HEAD) +% k,
                         )),
                     };
-                    let current = use_var(inout b, var);
+                    use_var(inout b, var)
+                } else {
+                    self.closure_capture(inout b, site, creation, k, true)
+                };
+                // C runs after the call returns, so what it writes stays in
+                // the record.
+                if owned {
+                    let own = ins_iadd_imm(
+                        inout b,
+                        record,
+                        wrapping_i64(size +% (k *% RECORD_STRIDE)),
+                    );
+                    ins_store(inout b, PLAIN, word, own, 0);
+                    ins_store(inout b, PLAIN, own, record, at);
+                } else if lent {
                     let copy_slot = create_stack_slot(
                         inout b,
                         wrapping_u32(RECORD_STRIDE),
                         RECORD_ALIGN_SHIFT,
                     );
                     let copy = ins_stack_addr(inout b, module_pointer_type(in m), copy_slot, 0);
-                    ins_store(inout b, PLAIN, current, copy, 0);
+                    ins_store(inout b, PLAIN, word, copy, 0);
                     ins_store(inout b, PLAIN, copy, record, at);
                     records.push(creation);
                     indexes.push(k);
                     copies.push(copy.id);
                 } else {
-                    let word = self.closure_capture(inout b, site, creation, k, true);
                     ins_store(inout b, PLAIN, word, record, at);
                 }
             }
@@ -12049,6 +12191,7 @@ impl Body {
         graph_at: u64,
         codes_at: u64,
         stride: u64,
+        owned: bool,
     ) -> FuncId {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
@@ -12120,9 +12263,9 @@ impl Body {
             let name = w.arg(names_at +% k);
             let ty = lane_type(w.arg(lanes_at +% k));
             let at = wrapping_i32((k +% 1) *% stride);
-            if (name & CAPTURE_LENT) != 0 {
-                // The variable is the caller's copy, written as a local whose
-                // address is taken is.
+            if owned || (name & CAPTURE_LENT) != 0 {
+                // The variable is the caller's copy, or the record's own,
+                // written as a local whose address is taken is.
                 let copy = ins_load(inout h, ty_i64(), PLAIN, data, at);
                 let pointer = declare_var(inout h, ty_i64());
                 def_var(inout h, pointer, copy);
@@ -12687,6 +12830,7 @@ impl Body {
         depth: u64,
         error: Value,
     ) -> Value {
+        self.write_back_views(inout b, 0);
         // `raise` never resumes: what the handled body owns is released here
         // and left out of the clause, which is emitted without it.
         let base_at = depth *% HBASE_WORDS;
@@ -13839,6 +13983,7 @@ fn new_body(
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
         packed_slices: ChunkSeq::new[PackedArraySlice](),
+        pending_views: ChunkSeq::new[PackedArraySlice](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
         record_codes: ChunkSeq::new[u64](),

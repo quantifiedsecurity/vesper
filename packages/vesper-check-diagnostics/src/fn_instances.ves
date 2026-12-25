@@ -54,7 +54,6 @@ const FN_PARAM_WORDS: u64 = 2;
 // The most copies one module takes; a generic recursion at growing types
 // stops here.
 const MAX_INSTANCES: u64 = 64;
-const NO_INDEX: u64 = 18446744073709551615;
 const NEWLINE: u8 = 10;
 // A copy's row of `Instanced::copies`: where its function starts, its length
 // and where the copy starts.
@@ -189,7 +188,10 @@ pub fn instantiated_module(
     for id in 0..authored_exprs {
         let call = expr_at(in copy, wrapping_u32(id));
         let member = called_member(in copy, in plan, call);
-        if member == NO_INDEX || in_member(in copy, in plan, call.start) {
+        let Option::Some(member) = member else {
+            continue;
+        };
+        if in_member(in copy, in plan, call.start) {
             continue;
         }
         let caller = enclosing_fn(in copy, call.start);
@@ -207,9 +209,9 @@ pub fn instantiated_module(
         for id in low..high {
             let call = expr_at(in copy, wrapping_u32(id));
             let member = called_member(in copy, in plan, call);
-            if member == NO_INDEX {
+            let Option::Some(member) = member else {
                 continue;
-            }
+            };
             if !retarget(
                 inout copy,
                 inout plan,
@@ -369,7 +371,7 @@ fn calls_member(in a: Ast, in plan: Plan, f: FnNode) -> bool {
         let call = expr_at(in a, wrapping_u32(id));
         if f.start <= call.start
             && call.start < f.end
-            && called_member(in a, in plan, call) != NO_INDEX
+            && called_member(in a, in plan, call).is_some()
         {
             return true;
         }
@@ -377,21 +379,21 @@ fn calls_member(in a: Ast, in plan: Plan, f: FnNode) -> bool {
     false
 }
 
-// The member `call` calls by name, or NO_INDEX.
-fn called_member(in a: Ast, in plan: Plan, call: ExprNode) -> u64 {
+// The member `call` calls by name.
+fn called_member(in a: Ast, in plan: Plan, call: ExprNode) -> Option[u64] {
     if call.kind != EX_CALL {
-        return NO_INDEX;
+        return Option::None;
     }
     let callee = expr_at(in a, call.a);
     if callee.kind != EX_NAME {
-        return NO_INDEX;
+        return Option::None;
     }
     for m in 0..plan.members.len() {
         if fn_at(in a, half(in plan.members, m)).name == callee.a {
-            return m;
+            return Option::Some(m);
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 fn in_member(in a: Ast, in plan: Plan, position: u32) -> bool {
@@ -468,13 +470,15 @@ fn retarget(
             return false;
         }
     }
-    let mut instance = existing_instance(in a, in plan, member, in args);
-    if instance == NO_INDEX {
-        if plan.instance_fn.len() >= MAX_INSTANCES {
-            return false;
+    let instance = match existing_instance(in a, in plan, member, in args) {
+        Option::Some(at) => at,
+        Option::None => {
+            if plan.instance_fn.len() >= MAX_INSTANCES {
+                return false;
+            }
+            add_instance(inout a, inout plan, member, in args)
         }
-        instance = add_instance(inout a, inout plan, member, in args);
-    }
+    };
     let name = fn_at(in a, half(in plan.instance_fn, instance)).name;
     let callee = expr_at(in a, call.a);
     let mut renamed = callee;
@@ -628,13 +632,13 @@ fn bound_type(in a: Ast, id: u32, stmt_low: u64, stmt_high: u64) -> u32 {
     none()
 }
 
-fn parameter_index(in a: Ast, generics: u32, name: u32) -> u64 {
+fn parameter_index(in a: Ast, generics: u32, name: u32) -> Option[u64] {
     for i in 0..list_len(in a, generics) {
         if generic_at(in a, list_at(in a, generics, i)).name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 // Reads the parameters of `generics` that `formal` names off `actual`.
@@ -645,8 +649,7 @@ fn unify(in a: Ast, generics: u32, formal: u32, actual: u32, inout args: ChunkSe
     let want = type_at(in a, formal);
     let got = type_at(in a, actual);
     if want.kind == TYPE_NAMED && list_len(in a, want.b) == 0 {
-        let at = parameter_index(in a, generics, want.a);
-        if at != NO_INDEX {
+        if let Option::Some(at) = parameter_index(in a, generics, want.a) {
             if half(in args, at) == none() {
                 let set = args.try_set(at, actual);
             }
@@ -771,15 +774,15 @@ fn same_type_lists(in a: Ast, left: u32, right: u32, stride: u64, first: u64) ->
     true
 }
 
-fn existing_instance(in a: Ast, in plan: Plan, member: u64, in args: ChunkSeq[u32]) -> u64 {
+fn existing_instance(in a: Ast, in plan: Plan, member: u64, in args: ChunkSeq[u32]) -> Option[u64] {
     for k in 0..plan.instance_fn.len() {
         if word(in plan.instance_member, k) == member
             && same_types(in a, word(in plan.instance_args, k), 0, in plan.arguments, in args)
         {
-            return k;
+            return Option::Some(k);
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 // The copy of `member` with `args` for its type parameters.

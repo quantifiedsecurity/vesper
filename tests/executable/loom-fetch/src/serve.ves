@@ -15,6 +15,21 @@ use @vesper/tls-server::{
     tls_server_feed,
     tls_server_send,
 };
+use self::sys::host::{
+    AF_INET,
+    SOCK_STREAM,
+    SockAddr,
+    accept,
+    alarm,
+    bind,
+    exit_now,
+    fork,
+    getsockname,
+    listen,
+    shutdown,
+    socket,
+    waitpid,
+};
 
 const LISTEN_BACKLOG: i32 = 16;
 const SOCKADDR_BYTES: u64 = 16;
@@ -124,7 +139,7 @@ fn write_all(fd: i32, in data: Slice[u8]) eff [Ffi[StdFs], Ffi[FetchSys]] {
 // Read until the peer ends its side, so closing does not reset the stream
 // under data the peer still has to read.
 fn drain(fd: i32) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
-    let _ = HostTest::shutdown(fd, SHUTDOWN_WRITE);
+    let _ = shutdown(fd, SHUTDOWN_WRITE);
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(BUFFER, 0);
     while read_some(fd, inout buf) > 0 {}
@@ -232,7 +247,7 @@ fn identity_of(kind: ServerKind) -> Option[ServerIdentity] eff [Ffi[Crypto]] {
 
 fn serve_one(listener: i32, kind: ServerKind, at: u64)
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
-    let (fd, e) = HostTest::accept(listener, 0, 0);
+    let fd = accept(listener, 0, 0);
     if fd < 0 {
         return;
     }
@@ -251,33 +266,32 @@ pub fn start_server(kind: ServerKind, connections: u64) -> Option[Server]
         Result::Ok(r) => r,
         Result::Err(_) => return Option::None,
     };
-    let (listener, e) = HostTest::socket(HostTest::AF_INET, HostTest::SOCK_STREAM, 0);
+    let listener = socket(AF_INET, SOCK_STREAM, 0);
     if listener < 0 {
         return Option::None;
     }
-    let (bound, be) = HostTest::bind(
-        listener,
-        in resolved.address.as_slice(),
-        wrapping_u32(resolved.address.len()),
-    );
-    let (listening, le) = HostTest::listen(listener, LISTEN_BACKLOG);
+    let bound = match bind(listener, in resolved.address.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let listening = listen(listener, LISTEN_BACKLOG);
     let mut named = SockAddr { w0: 0, w1: 0 };
     let mut size: u32 = wrapping_u32(SOCKADDR_BYTES);
-    let (named_ok, ne) = HostTest::getsockname(listener, inout named, inout size);
-    if bound != 0 || listening != 0 || named_ok != 0 {
+    let named_ok = getsockname(listener, inout named, inout size);
+    if !bound || listening != 0 || named_ok != 0 {
         os_close(listener);
         return Option::None;
     }
     let high = (named.w0 >> PORT_HIGH_SHIFT) & BYTE_MASK;
     let low = (named.w0 >> PORT_LOW_SHIFT) & BYTE_MASK;
     let port = (high << BYTE_BITS) | low;
-    let (pid, fe) = HostTest::fork();
+    let pid = fork();
     if pid == 0 {
-        let _ = HostTest::alarm(SERVER_SECONDS);
+        let _ = alarm(SERVER_SECONDS);
         for at in 0..connections {
             serve_one(listener, kind, at);
         }
-        HostTest::_exit(CHILD_DONE);
+        exit_now(CHILD_DONE);
     }
     os_close(listener);
     if pid < 0 {
@@ -289,6 +303,6 @@ pub fn start_server(kind: ServerKind, connections: u64) -> Option[Server]
 // Wait for the child; whether it served every connection and exited cleanly.
 pub fn finish_server(in server: Server) -> bool eff [Ffi[HostTest]] {
     let mut status: i32 = -1;
-    let _ = HostTest::waitpid(server.pid, inout status, 0);
+    let _ = waitpid(server.pid, inout status, 0);
     status == CHILD_DONE
 }

@@ -42,17 +42,24 @@ use @vesper/loom-calculus::lock_publish::{
 };
 use @vesper/loom-calculus::seed_json::{SEED_NONE, SeedDoc, seed_parse};
 use @vesper/loom-cas-codec::IdErr;
-use @vesper/loom-cas-codec::id::parse_id;
+use @vesper/loom-cas-codec::id::{object_hash, parse_id};
 use @vesper/loom-cas-codec::name::name_code;
 use @vesper/loom-trust::verify;
 use @vesper/loom-vpkg::{
+    Files,
     VpkgError,
     collect,
+    data_end,
+    data_start,
+    decode,
     describe,
     encode,
     file_count,
+    new_files,
+    order,
     path_end,
     path_start,
+    push_file,
     source_id,
 };
 use @vesper/manifest-core::parse_manifest;
@@ -119,7 +126,7 @@ use @vesper/tool-kit::{
 };
 use @vesper/tool-kit::json_out::json_out;
 
-const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n  vesper publish <PACKAGE_DIR> [--initial | --baseline <old.vhir> --old-version <semver>] [--vpkg <out.vpkg>] [--store <cas_dir>] [-o <receipt.json>] [--json]\n\nA PACKAGE_DIR is checked and packed into its canonical .vpkg source archive, without the files\nits .gitignore files leave out; nothing is uploaded. With a release mode, its interface is exported\nand passes the SemVer gate. The other gates below apply to a SOURCE.ves.\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  --vpkg <out.vpkg>            Write the package archive of a PACKAGE_DIR atomically\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
+const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n  vesper publish <PACKAGE_DIR> [--initial | --baseline <old.vhir> --old-version <semver>] [--solution <Loom.lock>] [--advisories <osv.json> --audit-policy <policy.json>] [--olean-root <dir> --olean-module <Module> --theorem <name>] [--expected <identity.json> --policy <builders.json> --bundle <attestations.json> [--artifact <file>] [--at <unix_seconds>]] [--vpkg <out.vpkg>] [--store <cas_dir>] [-o <receipt.json>] [--json]\n\nA PACKAGE_DIR is checked and packed into its canonical .vpkg source archive, without the files\nits .gitignore files leave out; nothing is uploaded. With a release mode, its interface is exported\nand passes the SemVer gate. --solution adds the SBOM of its snapshot, --advisories with\n--audit-policy audits it, the Lean options replay proofs and --expected checks the builder quorum\nagainst the id `vesper cas put-tree` gives the unpacked archive.\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  --vpkg <out.vpkg>            Write the package archive of a PACKAGE_DIR atomically\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
 
 // The words of one `@vesper/semver` issue record that locate its caller
 // witness in the pool (offset, then length; zero length means no witness).
@@ -803,6 +810,32 @@ fn release_mode_valid(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     true
 }
 
+// The audit's options come in a pair, with the solution it audits.
+fn audit_options_valid(in o: Options, inout message: ChunkSeq[u8]) -> bool {
+    if o.advisories.set != o.audit_policy.set {
+        requires(inout message, in "--advisories and --audit-policy must be supplied together");
+        return false;
+    }
+    if o.advisories.set && !o.solution.set {
+        requires(inout message, in "--advisories/--audit-policy require --solution <Loom.lock>");
+        return false;
+    }
+    true
+}
+
+// The proof gate's options come together.
+fn proof_options_valid(in o: Options, inout message: ChunkSeq[u8]) -> bool {
+    let has_proof_flags = o.olean_root.set || o.olean_module.set || !o.theorems.is_empty();
+    if has_proof_flags && (!o.olean_root.set || !o.olean_module.set || o.theorems.is_empty()) {
+        requires(
+            inout message,
+            in "Lean proof gate requires --olean-root, --olean-module, and at least one --theorem",
+        );
+        return false;
+    }
+    true
+}
+
 // The checks of `run` between the options and the first file read.
 fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if !o.source.set {
@@ -816,22 +849,15 @@ fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     if !release_mode_valid(in o, inout message) {
         return false;
     }
-    if o.advisories.set != o.audit_policy.set {
-        requires(inout message, in "--advisories and --audit-policy must be supplied together");
+    if !audit_options_valid(in o, inout message) {
         return false;
     }
-    if o.advisories.set && !o.solution.set {
-        requires(inout message, in "--advisories/--audit-policy require --solution <Loom.lock>");
-        return false;
-    }
-    let has_proof_flags = o.olean_root.set || o.olean_module.set || !o.theorems.is_empty();
-    if has_proof_flags && (!o.olean_root.set || !o.olean_module.set || o.theorems.is_empty()) {
-        requires(
-            inout message,
-            in "Lean proof gate requires --olean-root, --olean-module, and at least one --theorem",
-        );
-        return false;
-    }
+    proof_options_valid(in o, inout message) && attestation_options_valid(in o, inout message)
+}
+
+// The attestation gate's three files come together, and the artifact and the
+// time only with them.
+fn attestation_options_valid(in o: Options, inout message: ChunkSeq[u8]) -> bool {
     let mut attest: u64 = 0;
     if o.expected.set {
         attest = attest +% 1;
@@ -1697,6 +1723,113 @@ fn source_tree_id(
     true
 }
 
+// The CAS domain and kinds of a source object (`@vesper/loom-cas-codec`).
+const CAS_DOMAIN_SOURCE: u8 = 1;
+const CAS_KIND_BLOB: u8 = 1;
+const CAS_KIND_TREE: u8 = 2;
+const TREE_KIND_DIRECTORY: u8 = 3;
+const TREE_SIZE_BYTES: u64 = 8;
+const PATH_SEPARATOR: u8 = 47;
+
+// Whether the path from `start` begins with `name` and a separator.
+fn under(in path: Slice[u8], start: u64, in name: Slice[u8]) -> bool {
+    path.len() > start +% name.len()
+        && same(in path[start..(start +% name.len())], in name)
+        && byte_of(in path, start +% name.len()) == PATH_SEPARATOR
+}
+
+// One record of a tree: the kind, the child's digest and its size.
+fn push_record(inout records: ChunkSeq[u8], kind: u8, in digest: Slice[u8], size: u64) {
+    records.push(kind);
+    records.extend(in digest);
+    let at = records.len();
+    records.resize(at +% TREE_SIZE_BYTES, 0);
+    records.try_write_u64_le(at, size);
+}
+
+// The ends of a tree's entry names, one for each of at most `count` entries.
+fn no_ends(count: u64) -> ChunkSeq[u64] {
+    ChunkSeq::with_capacity[u64](count)
+}
+
+// The digest of the tree holding the files `paths` names, in path order, below
+// the first `skip` bytes of their paths.
+fn tree_digest(in files: Files, in paths: Slice[u64], skip: u64) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut names = new_files();
+    let mut joined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ends: ChunkSeq[u64] = no_ends(paths.len());
+    let mut records: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut k: u64 = 0;
+    loop {
+        if k >= paths.len() {
+            break;
+        }
+        let file = paths.try_get(k).unwrap_or(0);
+        let path = files.paths[path_start(in files, file)..path_end(in files, file)];
+        let mut end = skip;
+        while end < path.len() && byte_of(in path, end) != PATH_SEPARATOR {
+            end = end +% 1;
+        }
+        let name = path[skip..end];
+        let mut next = k +% 1;
+        if end == path.len() {
+            let contents = files.data[data_start(in files, file)..data_end(in files, file)];
+            let digest = object_hash(CAS_DOMAIN_SOURCE, CAS_KIND_BLOB, in contents);
+            push_record(inout records, TREE_KIND_FILE, in digest.as_slice(), contents.len());
+        } else {
+            while next < paths.len() {
+                let other = paths.try_get(next).unwrap_or(0);
+                let found = files.paths[path_start(in files, other)..path_end(in files, other)];
+                if !under(in found, skip, in name) {
+                    break;
+                }
+                next = next +% 1;
+            }
+            let digest = tree_digest(in files, in paths[k..next], end +% 1);
+            push_record(inout records, TREE_KIND_DIRECTORY, in digest.as_slice(), 0);
+        }
+        push_file(inout names, in name, in "".as_bytes());
+        joined.extend(in name);
+        ends.push(joined.len());
+        k = next;
+    }
+    // A tree lists its entries in the byte order of their names, which is not
+    // the order of the paths: `a.txt` sorts before `a/b`, but `a` before both.
+    let sorted = order(in names, false);
+    let encoded = tree_encode_into(
+        in joined.as_slice(),
+        in ends.as_slice(),
+        in records.as_slice(),
+        in sorted.as_slice(),
+    );
+    object_hash(CAS_DOMAIN_SOURCE, CAS_KIND_TREE, in encoded.as_slice())
+}
+
+// The id of a release's source tree: the one `vesper cas put-tree` gives the
+// unpacked archive. False with the error in `message`.
+fn archive_tree_id(
+    in archive: Slice[u8],
+    inout id: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Blake3]] {
+    let refusal: ChunkSeq[u8] = handle Fail[VpkgError] in {
+        let files = decode(in archive);
+        let paths = order(in files, false);
+        let digest = tree_digest(in files, in paths.as_slice(), 0);
+        put(inout id, in SOURCE_TREE_PREFIX);
+        push_digest_hex(inout id, in digest.as_slice());
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => describe(in e),
+    };
+    if refusal.is_empty() {
+        return true;
+    }
+    message.extend(in refusal.as_slice());
+    false
+}
+
 // The artifact's blob digest, streamed. The error (an open or a read one
 // names the path) is the result.
 fn hash_artifact(in path: Slice[u8], inout digest: ChunkSeq[u8]) -> Option[IoError]
@@ -1754,9 +1887,7 @@ fn read_trust_json(
 fn attestation_gate(
     in o: Options,
     in manifest: Release,
-    in source_path: Slice[u8],
-    in source_digest: Slice[u8],
-    source_size: u64,
+    in tree_id: Slice[u8],
     inout report: ChunkSeq[u8],
     inout code: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto]] {
@@ -1840,22 +1971,11 @@ fn attestation_gate(
         );
         return false;
     }
-    let mut tree_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !source_tree_id(
-        in source_path,
-        in source_digest,
-        source_size,
-        inout tree_id,
-        inout message,
-    ) {
-        code = error_exit(in message.as_slice());
-        return false;
-    }
-    if !same(in expected.source_tree.as_bytes(), in tree_id.as_slice()) {
+    if !same(in expected.source_tree.as_bytes(), in tree_id) {
         put(inout message, in "expected source tree ");
         message.extend(in expected.source_tree.as_bytes());
         put(inout message, in " does not match published source tree ");
-        message.extend(in tree_id.as_slice());
+        message.extend(in tree_id);
         code = reject(
             o.json,
             in "attestation_source_mismatch",
@@ -2141,12 +2261,20 @@ fn execute(in o: Options) -> u64
     let mut attestation_report: ChunkSeq[u8] = message_of(in JSON_NULL);
     if o.expected.set {
         attestation_report.clear();
-        if !attestation_gate(
-            in o,
-            in manifest,
+        let mut tree_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !source_tree_id(
             in source_path,
             in source_raw.as_slice(),
             source.len(),
+            inout tree_id,
+            inout message,
+        ) {
+            return error_exit(in message.as_slice());
+        }
+        if !attestation_gate(
+            in o,
+            in manifest,
+            in tree_id.as_slice(),
             inout attestation_report,
             inout gate_code,
         ) {
@@ -2308,7 +2436,7 @@ const EMIT_COMMAND: Str = "emit";
 const EMIT_FLAG: Str = "--emit";
 const EMIT_INTERFACE: Str = "interface";
 const PACKAGE_MANIFEST: Str = "Loom.toml";
-const SOURCE_FILE_OPTIONS: Str = "a package directory takes only --initial, --baseline, --old-version, --vpkg, --store, -o and --json";
+const SOURCE_FILE_OPTIONS: Str = "a package directory reads its own Loom.toml and takes no --manifest";
 
 fn is_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
@@ -2319,23 +2447,9 @@ fn is_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     }
 }
 
-// Whether any option of the single-source gates alone was given.
+// Whether an option of a source file alone was given.
 fn has_source_options(in o: Options) -> bool {
     o.manifest.set
-        || o.solution.set
-        || o.advisories.set
-        || o.audit_policy.set
-        || o.olean_root.set
-        || o.olean_module.set
-        || !o.theorems.is_empty()
-        || !o.allowed_axioms.is_empty()
-        || o.lean.set
-        || o.timeout.set
-        || o.expected.set
-        || o.policy.set
-        || o.bundle.set
-        || o.artifact.set
-        || o.at.set
 }
 
 // `vesper check` of the package, or with `interface` the export of its
@@ -2473,7 +2587,7 @@ fn store_archive(
 // `vesper publish <PACKAGE_DIR>`: check the package, build its archive and
 // report it, writing it where `--vpkg` and `--store` say.
 fn publish_package(in o: Options) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     if has_source_options(in o) {
         return error_exit(in SOURCE_FILE_OPTIONS.as_bytes());
     }
@@ -2482,6 +2596,12 @@ fn publish_package(in o: Options) -> u64
     // A release mode asks for the interface and its SemVer gate.
     let released = o.initial || o.baseline.set || o.old_version.set;
     if released && !release_mode_valid(in o, inout message) {
+        return error_exit(in message.as_slice());
+    }
+    if !audit_options_valid(in o, inout message)
+        || !proof_options_valid(in o, inout message)
+        || !attestation_options_valid(in o, inout message)
+    {
         return error_exit(in message.as_slice());
     }
     let mut manifest_path = copy_of(in directory);
@@ -2559,6 +2679,42 @@ fn publish_package(in o: Options) -> u64
         interface_mif.extend(in hex.as_slice());
     }
 
+    let mut gates = SolutionGates { sbom: ChunkSeq::new[u8](), audit: ChunkSeq::new[u8]() };
+    let mut gate_code: u64 = 0;
+    if !solution_gates(
+        in o,
+        in manifest,
+        in manifest_json.as_slice(),
+        inout gates,
+        inout gate_code,
+    ) {
+        return gate_code;
+    }
+    let mut proof_report: ChunkSeq[u8] = message_of(in JSON_NULL);
+    if o.olean_root.set {
+        proof_report.clear();
+        if !proof_gate(in o, inout proof_report, inout gate_code) {
+            return gate_code;
+        }
+    }
+    let mut attestation_report: ChunkSeq[u8] = message_of(in JSON_NULL);
+    if o.expected.set {
+        attestation_report.clear();
+        let mut tree_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !archive_tree_id(in archive.as_slice(), inout tree_id, inout message) {
+            return error_exit(in message.as_slice());
+        }
+        if !attestation_gate(
+            in o,
+            in manifest,
+            in tree_id.as_slice(),
+            inout attestation_report,
+            inout gate_code,
+        ) {
+            return gate_code;
+        }
+    }
+
     let mut cas_report: ChunkSeq[u8] = message_of(in JSON_NULL);
     if o.store.set {
         cas_report.clear();
@@ -2610,6 +2766,15 @@ fn publish_package(in o: Options) -> u64
     push_decimal(inout receipt, archive.len());
     put(inout receipt, in ",\"files\":");
     names_json(inout receipt, in names.as_slice());
+    put(inout receipt, in ",\"gates\":{\"sbom\":");
+    receipt.extend(in gates.sbom.as_slice());
+    put(inout receipt, in ",\"audit\":");
+    receipt.extend(in gates.audit.as_slice());
+    put(inout receipt, in ",\"proof_audit\":");
+    receipt.extend(in proof_report.as_slice());
+    put(inout receipt, in ",\"attestation\":");
+    receipt.extend(in attestation_report.as_slice());
+    receipt.push(OBJECT_END);
     put(inout receipt, in ",\"cas\":");
     receipt.extend(in cas_report.as_slice());
     receipt.push(OBJECT_END);

@@ -1,6 +1,5 @@
 // @vesper-std/fs::walk (Windows): directory listings and recursive walks directly over Win32 `kernel32`.
 use self::{
-    FIND_DATA_BYTES,
     IoError,
     raise_io,
     raise_kind,
@@ -8,7 +7,9 @@ use self::{
     kind_file,
     kind_dir,
     kind_symlink,
+    wide_text,
 };
+use self::sys::os as os;
 
 pub struct Entries {
     pub bytes: ChunkSeq[u8],
@@ -212,30 +213,24 @@ fn utf8_to_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
     r#out
 }
 
-fn find_data_u32(in buf: Slice[u8], off: u64) -> u32 {
-    let b0 = widen_u32(u8_at(in buf, off));
-    let b1 = widen_u32(u8_at(in buf, off +% 1));
-    let b2 = widen_u32(u8_at(in buf, off +% 2));
-    let b3 = widen_u32(u8_at(in buf, off +% 3));
-    b0 | wrapping_shl_u32(b1, 8) | wrapping_shl_u32(b2, 16) | wrapping_shl_u32(b3, 24)
-}
+// The words of `Win32FindData.cFileName`.
+const FIND_NAME_WORDS: u64 = 130;
 
-fn find_data_name(in buf: Slice[u8], inout r#out: ChunkSeq[u16]) {
+// The name `FindFirstFileW` wrote, up to its NUL.
+fn find_data_name(in data: os::Win32FindData, inout r#out: ChunkSeq[u16]) {
     r#out.clear();
-    let mut i: u64 = 0;
-    loop {
-        if i >= 260 {
+    for i in 0..FIND_NAME_WORDS {
+        let word = data.cFileName[i];
+        let low = wrapping_u16(word);
+        if low == 0 {
             break;
         }
-        let off = 44 +% (i *% 2);
-        let lo = widen_u16(u8_at(in buf, off));
-        let hi = widen_u16(u8_at(in buf, off +% 1));
-        let cu = lo | wrapping_shl_u16(hi, 8);
-        if cu == 0 {
+        r#out.push(low);
+        let high = wrapping_u16(wrapping_shr_u32(word, 16));
+        if high == 0 {
             break;
         }
-        r#out.push(cu);
-        i = i +% 1;
+        r#out.push(high);
     }
 }
 
@@ -253,7 +248,7 @@ fn is_dot_u16(in name: Slice[u16]) -> bool {
 }
 
 struct FindEntry {
-    data: ChunkSeq[u8],
+    data: os::Win32FindData,
     cname: ChunkSeq[u16],
 }
 
@@ -264,28 +259,26 @@ fn list_into(in dir: Slice[u8], in prefix: Slice[u8], inout r#out: Entries)
     pattern.extend(in wdir.as_slice());
     pattern.push(92);
     pattern.push(42);
-    let mut entry = FindEntry { data: ChunkSeq::new[u8](), cname: ChunkSeq::new[u16]() };
-    entry.data.resize(FIND_DATA_BYTES, 0);
-    let fh = match StdFs::FindFirstFileW(in pattern.as_slice(), inout entry.data.as_slice_mut()) {
-        Result::Ok((h, err)) => {
-            if h == StdFs::INVALID_HANDLE_VALUE {
-                if err == StdFs::ERROR_FILE_NOT_FOUND || err == StdFs::ERROR_NO_MORE_FILES {
-                    return ();
-                }
-                return raise_io(widen_u64(err));
+    let mut entry = FindEntry { data: os::Win32FindData::zeroed(), cname: ChunkSeq::new[u16]() };
+    let search = wide_text(in pattern.as_slice());
+    let fh = match os::find_first_file_w(in search, inout entry.data) {
+        Result::Ok(h) => h,
+        Result::Err(e) => {
+            let err = wrapping_u32(e.code);
+            if err == os::ERROR_FILE_NOT_FOUND || err == os::ERROR_NO_MORE_FILES {
+                return ();
             }
-            h
-        }
-        Result::Err(_) => return raise_kind(invalid_input()),
+            return raise_io(widen_u64(err));
+        },
     };
     let mut err_out: u32 = 0;
     loop {
-        find_data_name(in entry.data.as_slice(), inout entry.cname);
+        find_data_name(in entry.data, inout entry.cname);
         if !is_dot_u16(in entry.cname.as_slice()) {
-            let attrs = find_data_u32(in entry.data.as_slice(), 0);
-            let kind = if (attrs & StdFs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let attrs = entry.data.dwFileAttributes;
+            let kind = if (attrs & os::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 kind_symlink()
-            } else if (attrs & StdFs::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            } else if (attrs & os::FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 kind_dir()
             } else {
                 kind_file()
@@ -298,15 +291,18 @@ fn list_into(in dir: Slice[u8], in prefix: Slice[u8], inout r#out: Entries)
             r#out.ends.push(r#out.bytes.len());
             r#out.kinds.push(kind);
         }
-        let (nok, nerr) = StdFs::FindNextFileW(fh, inout entry.data.as_slice_mut());
-        if nok == 0 {
-            if nerr != StdFs::ERROR_NO_MORE_FILES {
-                err_out = nerr;
-            }
-            break;
+        match os::find_next_file_w(fh, inout entry.data) {
+            Result::Ok(_) => (),
+            Result::Err(e) => {
+                let err = wrapping_u32(e.code);
+                if err != os::ERROR_NO_MORE_FILES {
+                    err_out = err;
+                }
+                break;
+            },
         }
     }
-    let _ = StdFs::FindClose(fh);
+    let _ = os::find_close(fh);
     if err_out != 0 {
         raise_io(widen_u64(err_out))
     }

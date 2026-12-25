@@ -1,0 +1,135 @@
+// Open a buffer with an error in a file of a package's `tests/` directory.
+// `vesper lsp` checks such a file as a consumer of its package, publishes the
+// error and stays up.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    start_piped,
+    write_frame,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::selected_compiler;
+
+const BINARY: Str = "VESPER_LSP_SUITE_BINARY";
+const COMPILER: Str = "VESPER";
+const TEMP: Str = "/tmp";
+const DEADLINE_MS: u64 = 45000;
+const CAPTURE_BYTES: u64 = 2097152;
+const MANIFEST: Str = "[package]\nname = \"@test/suite\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const LIBRARY: Str = "pub fn number() -> i64 { 1 }\n";
+const SUITE: Str = "fn main() -> i64 { 0 }\n";
+const INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{}}}";
+const OPEN_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"file://";
+// The buffer names a function that does not exist.
+const OPEN_TAIL: Str = "\",\"text\":\"fn main() -> i64 { missing_name() }\\n\"}}}";
+const STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
+const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
+const UNKNOWN_NAME: Str = "\"code\":\"E0201\"";
+const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
+
+fn contains(in data: Slice[u8], in needle: Str) -> bool {
+    let wanted = needle.as_bytes();
+    let size = wanted.len();
+    let mut at: u64 = 0;
+    while at +% size <= data.len() {
+        if data[at..(at +% size)].eq(in wanted) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn under(in dir: Str, in relative: Str) -> String {
+    let mut joined = String::new();
+    joined.push_str(in dir);
+    joined.push_str(in "/");
+    joined.push_str(in relative);
+    joined
+}
+
+fn put(in dir: Str, in relative: Str, in text: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let file = under(in dir, in relative);
+    write(in file.as_str(), in text.as_bytes());
+}
+
+fn requests(inout proc.{child}: BlackBoxProc, in file: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in OPEN_TAIL);
+    write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in under(in dir, in "src").as_str());
+    create_dir_all(in under(in dir, in "tests").as_str());
+    put(in dir, in "Loom.toml", in MANIFEST);
+    put(in dir, in "src/lib.ves", in LIBRARY);
+    put(in dir, in "tests/consumer.ves", in SUITE);
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let sent = requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let normal = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    let answered = contains(in output.stdout_bytes.as_slice(), in UNKNOWN_NAME)
+        && contains(in output.stdout_bytes.as_slice(), in STOPPED);
+    if !sent || !normal || !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+        return false;
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let Option::Some(default_cli) = var(in COMPILER) else {
+        return 1;
+    };
+    let cli = selected_compiler(in default_cli.as_str(), in BINARY);
+    let scratch = match open(in TEMP) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return 1,
+    };
+    let dir = path(in scratch);
+    let pass = handle Fail[IoError] in {
+        session(in cli.as_str(), in dir.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && pass {
+        0
+    } else {
+        1
+    }
+}

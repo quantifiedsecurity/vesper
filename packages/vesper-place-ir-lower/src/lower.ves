@@ -464,7 +464,8 @@ pub struct L {
     native_scalar_regions: bool,
     // A native build marks the arms of `Pulse::scope` for its thread split.
     scope_marks: bool,
-    // The `.vsys` handle drops follow, so scope ends are marked.
+    // A drop planner follows that releases at scope ends (`.vsys` handles,
+    // counted `Shared` handles), so they are marked.
     scope_ends: bool,
     // The function being lowered is `Pulse::scope` itself.
     scope_body: bool,
@@ -3550,8 +3551,34 @@ fn block(inout l: L, ex: Ex) -> u32 {
     value
 }
 
+// The method whose answer shows when a `Shared` handle was released.
+const STRONG_COUNT: Str = "Shared::strong_count";
+
+// Whether a function but the method's own prelude body calls `strong_count`:
+// the programs whose `Shared` handles are released where their scope ends.
+pub fn reads_counts(in l: L) -> bool {
+    for fi in 0..l.program.fn_count() {
+        let f = l.program.function(fi);
+        if l.ctx.names.spells(f.name, in STRONG_COUNT.as_bytes()) {
+            continue;
+        }
+        for bi in 0..f.bc {
+            let block = l.program.block(add(f.b0, bi));
+            for k in 0..block.ic {
+                let inst = l.program.inst(add(block.i0, k));
+                if inst.op == Op::Call
+                    && l.ctx.names.spells(n32(l.program.op(inst.a)), in STRONG_COUNT.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // Where `scope_ends`, marks that the bindings made since `from` go out of
-// scope, so the `.vsys` handles they still own are released there.
+// scope, so the handles they still own are released there.
 fn mark_scope_end(inout l: L, from: u64) {
     if l.scope_bound.len() <= from {
         return;

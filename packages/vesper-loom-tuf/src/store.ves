@@ -9,10 +9,11 @@
 // over the checkpoint and sync the directory. A write failure poisons the
 // store: reopen it to see what was recovered. The persistent lock file must
 // never be deleted.
-use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
+use self::sys::tuf::{EAGAIN, EINTR, LOCK_EX, LOCK_NB, LOCK_UN, flock, geteuid};
 use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_symlink};
 use @vesper-std/fs::sys::{
     LIST_TOO_MANY,
+    os as os,
     os_close,
     os_create_dir_mode,
     os_create_private,
@@ -24,8 +25,10 @@ use @vesper-std/fs::sys::{
     os_sync,
     os_sync_dir,
 };
+use @vesper/ffi::c_str;
+use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
 use self::ck::ck_normalize;
-use self::errors::{TufError, error_of, error_with, fail};
+use self::errors::{TufError, error_of, error_with, fail, os_code};
 use self::fetch::push_u64_dec;
 use self::snapshot::{absolute_path, join, list_entries};
 
@@ -44,7 +47,6 @@ const ERROR_WRITE_ZERO: u64 = 10;
 const KIND_EXISTS: u64 = 3;
 const KIND_MASK: u64 = 255;
 const BYTE_DOT: u8 = 46;
-const UID_MASK: u64 = 4294967295;
 const BYTE_SLASH: u8 = 47;
 const BYTE_DASH: u8 = 45;
 // `err` word of a path that is not valid text.
@@ -72,86 +74,42 @@ fn io_failure(word: u64) -> TufError eff [Ffi[StdFs]] {
 }
 
 fn fd_owner(fd: i32, inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = Stat {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-        w16: 0,
-        w17: 0,
-    };
-    let (r, e) = StdFs::fstat(fd, inout st);
-    if r < 0 {
-        err = os_error_word(e);
-        return 0;
+    let mut st = os::Stat::zeroed();
+    match os::fstat(fd, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            wrapping_u64(st.st_uid)
+        },
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            0
+        },
     }
-    err = 0;
-    let word = match TufSys::STAT_UID_WORD {
-        2 => st.w2,
-        3 => st.w3,
-        4 => st.w4,
-        _ => st.w5,
-    };
-    wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
 }
 
 fn path_owner(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = Stat {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-        w16: 0,
-        w17: 0,
-    };
-    match StdFs::lstat(in path, inout st) {
-        Result::Ok((r, e)) => {
-            if r < 0 {
-                err = os_error_word(e);
-                return 0;
-            }
-            err = 0;
-            let word = match TufSys::STAT_UID_WORD {
-                2 => st.w2,
-                3 => st.w3,
-                4 => st.w4,
-                _ => st.w5,
-            };
-            wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
-        },
-        Result::Err(_) => {
+    let mut st = os::Stat::zeroed();
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => {
             err = ERROR_INVALID_PATH;
+            return 0;
+        },
+    };
+    match os::lstat(in file, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            wrapping_u64(st.st_uid)
+        },
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
             0
         },
     }
 }
 
 fn effective_uid() -> u64 eff [Ffi[TufSys]] {
-    widen_u64(TufSys::geteuid())
+    widen_u64(geteuid())
 }
 
 // A file must be the caller's and closed to everyone else.
@@ -226,15 +184,15 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
     let lock_path = join(in directory, in LOCK_NAME.as_bytes());
     let fd = open_private(in lock_path.as_slice(), create)?;
     loop {
-        let (r, e) = TufSys::flock(fd, TufSys::LOCK_EX | TufSys::LOCK_NB);
-        if r == 0 {
-            break;
-        }
-        if e == TufSys::EINTR {
+        let e = match flock(fd, LOCK_EX | LOCK_NB) {
+            Result::Ok(_) => break,
+            Result::Err(error) => os_code(error),
+        };
+        if e == EINTR {
             continue;
         }
         os_close(fd);
-        if e == TufSys::EAGAIN {
+        if e == EAGAIN {
             return Result::Err(store_text(
                 in "cannot acquire exclusive lock: try_lock failed because the operation would block",
             ));
@@ -303,7 +261,7 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
 // can briefly leak the open description to them, so the lock is ended
 // explicitly rather than by the last descriptor closing.
 fn release(fd: i32) eff [Ffi[StdFs], Ffi[TufSys]] {
-    let _ = TufSys::flock(fd, TufSys::LOCK_UN);
+    let _ = flock(fd, LOCK_UN);
     os_close(fd);
 }
 
@@ -435,7 +393,7 @@ pub fn store_commit(
         return Result::Err(store_text(in "checkpoint exceeds limit"));
     }
     store.usable = false;
-    let pid = widen_u64(wrapping_u32(StdFs::getpid()));
+    let pid = widen_u64(wrapping_u32(os::getpid()));
     let mut staging = ChunkSeq::new[u8]();
     let mut fd: i32 = -1;
     let mut attempt: u64 = 0;

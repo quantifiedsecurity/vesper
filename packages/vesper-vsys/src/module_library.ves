@@ -54,6 +54,13 @@
 // - A `nocapture` callback that `@userdata` couples to a pointer parameter.
 //   The wrapper takes it `inout`, so it may be a closure that writes what it
 //   captures, and takes neither context parameter.
+// - A `@once retain` callback that `@userdata` couples to a pointer parameter.
+//   C keeps it and calls it once, on any thread. The wrapper takes it `sink`,
+//   so it may be a closure, which owns what it captures.
+// - A `retain` callback that `@userdata` couples to a pointer parameter and
+//   `@destroy` to a function pointer parameter. C may call it any number of
+//   times, until it calls that function to free the context. The wrapper takes
+//   the callback `sink`, and neither of the two parameters.
 // - A `fnptr` value, a C function pointer C handed out. A result is an `Option`
 //   or `AssumeValid` of it, and the module exports its name with a `call`
 //   method. A `dynload` table is a `copy struct` of one such pointer per member,
@@ -290,6 +297,10 @@ const RECEIVER: Str = "self";
 // the same name: the Vesper function type omits the context, and the backend
 // passes the closure's environment through it.
 const USERDATA_NAME: Str = "userdata__";
+// The name the library gives the parameter that carries to C the function that
+// frees a callback's context, followed by the callback parameter's name.
+// `@vesper/ffi-lowering` reads the same name.
+const DESTROY_NAME: Str = "destroy__";
 // The C library a module with `link none` imports `ADDRESS_IDENTITY` from.
 const C_LIBRARY: Str = "c";
 const WINDOWS_C_LIBRARY: Str = "msvcrt";
@@ -917,23 +928,43 @@ fn context_parameter(in ir: SysModuleIr, signature: SysSignature) -> u64 {
     found
 }
 
-// Whether parameter `index` of `fun` is the context of one of its callbacks.
-fn is_context(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+// The callback of `fun` whose context C frees with the parameter at `index`,
+// or SYS_NONE.
+fn destroy_owner(in ir: SysModuleIr, fun: SysFun, index: u64) -> u64 {
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if param.destroy_param != SYS_NONE && fun.params.start +% param.destroy_param == index {
+            return i;
+        }
+    }
+    SYS_NONE
+}
+
+// The callback of `fun` whose context is the parameter at `index`, or
+// SYS_NONE.
+fn context_owner(in ir: SysModuleIr, fun: SysFun, index: u64) -> u64 {
     for i in fun.params.start..fun.params.start +% fun.params.count {
         let param = param_at(in ir, i);
         if param.userdata_param != SYS_NONE && fun.params.start +% param.userdata_param == index {
-            return true;
+            return i;
         }
     }
-    false
+    SYS_NONE
 }
 
-// Whether `param` of `fun` is a callback with a context that takes a closure: C
-// keeps it only for the call, and it is the function's only such callback.
-fn context_callback(in ir: SysModuleIr, fun: SysFun, param: SysParameter) -> bool {
+// Whether `param`, a callback with a context, is one C keeps after the call.
+fn owns_context(param: SysParameter) -> bool {
+    param.mode == SysMode::YmRetain
+}
+
+// Whether `param` is a callback with a context that takes a closure: C keeps it
+// only for the call, calls it `@once` after it, or keeps it until it frees the
+// context with its `@destroy` parameter.
+fn context_callback(in ir: SysModuleIr, param: SysParameter) -> bool {
     let declared = type_at(in ir, param.ty);
-    if param.mode != SysMode::YmNocapture
-        || param.once
+    let lent = param.mode == SysMode::YmNocapture && !param.once;
+    let kept = owns_context(param) && (param.once || param.destroy_param != SYS_NONE);
+    if !(lent || kept)
         || param.retains
         || param.map_base
         || param.map_length_param != SYS_NONE
@@ -942,15 +973,8 @@ fn context_callback(in ir: SysModuleIr, fun: SysFun, param: SysParameter) -> boo
     {
         return false;
     }
-    let mut callbacks: u64 = 0;
-    for i in fun.params.start..fun.params.start +% fun.params.count {
-        if param_at(in ir, i).userdata_param != SYS_NONE {
-            callbacks = callbacks +% 1;
-        }
-    }
     let signature = signature_at(in ir, declared.item);
-    callbacks == 1
-        && context_parameter(in ir, signature) != SYS_NONE
+    context_parameter(in ir, signature) != SYS_NONE
         && callback_mountable(in ir, signature, context_parameter(in ir, signature))
 }
 
@@ -1010,6 +1034,8 @@ copy enum Passing {
     PsCallback,
     // The context of a callback, which the wrapper leaves to the backend.
     PsContext,
+    // The function C calls to free a kept callback's context.
+    PsDestroy,
     // A C function pointer C handed out, passed back to it.
     PsFnptr,
     // A mapping, whose address C receives.
@@ -1162,11 +1188,14 @@ fn pinned_passing(in ir: SysModuleIr, param: SysParameter) -> Passing {
 
 fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
     let param = param_at(in ir, index);
-    if is_context(in ir, fun, index) {
+    if context_owner(in ir, fun, index) != SYS_NONE {
         return Passing::PsContext;
     }
+    if destroy_owner(in ir, fun, index) != SYS_NONE {
+        return Passing::PsDestroy;
+    }
     if param.userdata_param != SYS_NONE {
-        return if context_callback(in ir, fun, param) {
+        return if context_callback(in ir, param) {
             Passing::PsCallback
         } else {
             Passing::PsRefused
@@ -1533,7 +1562,8 @@ fn pointer_call_passes(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
         | Passing::PsCStrArray
         | Passing::PsLength
         | Passing::PsCallback
-        | Passing::PsContext => false,
+        | Passing::PsContext
+        | Passing::PsDestroy => false,
         _ => true,
     }
 }
@@ -1929,6 +1959,16 @@ fn put_callback_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64
     put(inout text_out, " eff [Ffi]");
 }
 
+// How a wrapper passes a callback with a context: a closure is lent for the
+// call, and may write what it captures, or given to C to keep.
+fn context_callback_mode(param: SysParameter) -> Str {
+    if owns_context(param) {
+        "sink "
+    } else {
+        "inout "
+    }
+}
+
 fn put_library_parameter(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -1976,13 +2016,18 @@ fn put_library_parameter(
         );
     }
     if let Passing::PsContext = kind {
+        // The callback's name says which context this is.
         put(inout text_out, USERDATA_NAME);
+        put_name(inout text_out, in ir, param_at(in ir, context_owner(in ir, fun, index)).name);
+    } else if let Passing::PsDestroy = kind {
+        put(inout text_out, DESTROY_NAME);
+        put_name(inout text_out, in ir, param_at(in ir, destroy_owner(in ir, fun, index)).name);
     } else {
         put_name(inout text_out, in ir, param.name);
     }
     put(inout text_out, ": ");
     match kind {
-        Passing::PsContext => put(inout text_out, "usize"),
+        Passing::PsContext | Passing::PsDestroy => put(inout text_out, "usize"),
         Passing::PsSlice
         | Passing::PsOptionSlice
         | Passing::PsResourceSlice
@@ -3750,14 +3795,15 @@ fn put_declared_call(
                 put(inout text_out, "in ");
                 put_name(inout text_out, in ir, param.name);
             },
-            // A closure is lent for the call, and may write what it captures.
             Passing::PsCallback => {
                 if param.userdata_param != SYS_NONE {
-                    put(inout text_out, "inout ");
+                    put(inout text_out, context_callback_mode(param));
                 }
                 put_name(inout text_out, in ir, param.name);
             },
             // The backend passes the closure's environment here.
+            // The backend passes the function that frees the environment.
+            Passing::PsDestroy => put(inout text_out, "0"),
             Passing::PsContext => put(inout text_out, "0"),
             Passing::PsMapping =>
                 put_mapping_local(inout text_out, in ir, param.name, in MAPPING_ADDRESS_SUFFIX),
@@ -4514,7 +4560,8 @@ fn put_wrapper(
         let param = param_at(in ir, j);
         let kind = passing(in ir, fun, j);
         match kind {
-            Passing::PsLength | Passing::PsMapLength | Passing::PsContext => continue,
+            Passing::PsLength | Passing::PsMapLength | Passing::PsContext | Passing::PsDestroy =>
+                continue,
             _ => (),
         }
         if written {
@@ -4539,7 +4586,7 @@ fn put_wrapper(
             Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
             Passing::PsMapping => put(inout text_out, mapping_mode(param)),
             Passing::PsCallback => if param.userdata_param != SYS_NONE {
-                put(inout text_out, "inout ");
+                put(inout text_out, context_callback_mode(param));
             },
             _ => (),
         }

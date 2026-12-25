@@ -7265,9 +7265,18 @@ fn recycle[T](inout pool: ChunkSeq[ChunkSeq[T]], sink buffer: ChunkSeq[T]) {
 }""" in body, "Changed operand buffer reuse")
     wrapper = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
     _require(wrapper.endswith("""let mut ops = checkout(inout self.free_words);
+        let mark = self.pending_views.len();
         let ok = self.emit_inst(inout b, inout m, inout w, inout ops);
+        if ok {
+            self.write_back_views(inout b, mark);
+        }
+        self.pending_views.truncate(mark);
         recycle(inout self.free_words, sink ops);
         ok"""), "Changed instruction operand storage or dispatch")
+    # The write-back reads the emitter and appends to the builder's graph, so
+    # it changes no operand.
+    _require(body.count("fn write_back_views(in self, inout b.{raw}: Builder, from: u64) {") == 1,
+             "Changed the view write-back's access")
     return _resume_part(body, "fn emit_inst(", "\n    }")
 
 def _operand_wiring(table, body):
@@ -7488,7 +7497,7 @@ def _record_text(body, util, ir, codes):
     return "\n".join([
         _resume_part(codes, "pub enum Op: _ {", "// Pattern kinds."),
         _resume_part(ir, "pub copy struct FnRow {", "pub copy enum PlaceElem {"),
-        _resume_part(ir, "pub copy struct PathRow {", "impl Program {"),
+        _resume_part(ir, "pub copy struct PathRow {", "// Takes lowering's scope-end marks"),
         "impl Program {",
         _resume_part(ir, "    pub fn block(in self,", "    pub fn inst(in self,"),
         "}",
@@ -10863,7 +10872,12 @@ def _frame_bounds(scalar, arm, x86):
     register = _frame_function(x86, "register_bit").replace("UNASSIGNED", "X_UNASSIGNED")
     masks = _resume_part(scalar, "    let xmm_saves = callee_save_mask", "    let mut local_frame =")
     saved = _resume_part(scalar, "            let mut slots: u64 = 0;", "            saved_masks.push(saved);")
-    spills = _resume_part(scalar, "            let mut slot = spill_ends.len();", "            Location::Spill(wrapping_u32(offset))")
+    # `spill_slot` over the value being placed, whose callers all hold it to the frame's limit.
+    _require(scalar.count("= spill_slot(\n") == 2 and scalar.count("slot_bytes,\n                    frame.limit,\n") +
+             scalar.count("slot_bytes,\n                frame.limit,\n") == 2, "Changed spill slot callers")
+    spills = _resume_part(scalar, "    let mut slot = spill_ends.len();", "    Option::Some(wrapping_u32(offset))")
+    _require("< from {" in spills and "> limit {" in spills, "Changed spill slot bounds")
+    spills = spills.replace("< from {", "< value {").replace("> limit {", "> frame.limit {")
     return "\n".join([
         _element_constant(x86, "pub const ARGUMENTS"),
         _element_constant(x86, "pub const WIN64_ARGUMENTS"),

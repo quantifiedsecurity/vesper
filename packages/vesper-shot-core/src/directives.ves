@@ -16,7 +16,6 @@ use self::limits::{
 };
 use self::callouts::at_u64;
 use self::text::{
-    NO_OFFSET,
     byte_at,
     byte_u8,
     count_chars,
@@ -90,12 +89,12 @@ pub struct ShotDocument {
     pub line_starts: ChunkSeq[u64],
     pub source_lines: ChunkSeq[u64],
     // One entry per callout: kind, source line, display line, caret column
-    // (a byte offset in the display line, `NO_OFFSET` for a trailing note),
+    // (a byte offset in the display line, `None` for a trailing note),
     // whether it has text, and the text in `callout_text[at..end]`.
     pub callout_kinds: ChunkSeq[u64],
     pub callout_source_lines: ChunkSeq[u64],
     pub callout_display_lines: ChunkSeq[u64],
-    pub callout_columns: ChunkSeq[u64],
+    pub callout_columns: ChunkSeq[Option[u64]],
     pub callout_has_text: ChunkSeq[u64],
     pub callout_text_at: ChunkSeq[u64],
     pub callout_text_end: ChunkSeq[u64],
@@ -116,7 +115,7 @@ pub fn document_empty() -> ShotDocument {
         callout_kinds: ChunkSeq::new[u64](),
         callout_source_lines: ChunkSeq::new[u64](),
         callout_display_lines: ChunkSeq::new[u64](),
-        callout_columns: ChunkSeq::new[u64](),
+        callout_columns: ChunkSeq::new[Option[u64]](),
         callout_has_text: ChunkSeq::new[u64](),
         callout_text_at: ChunkSeq::new[u64](),
         callout_text_end: ChunkSeq::new[u64](),
@@ -124,15 +123,15 @@ pub fn document_empty() -> ShotDocument {
     }
 }
 
-// The theme `name` names, `NO_OFFSET` for none.
-pub fn theme_named(in name: Slice[u8]) -> u64 {
+// The theme `name` names, if any.
+pub fn theme_named(in name: Slice[u8]) -> Option[u64] {
     if same_text(in name, in "dusk") || same_text(in name, in "vesper-dusk") {
-        return THEME_DUSK;
+        return Option::Some(THEME_DUSK);
     }
     if same_text(in name, in "dawn") || same_text(in name, in "vesper-dawn") {
-        return THEME_DAWN;
+        return Option::Some(THEME_DAWN);
     }
-    NO_OFFSET
+    Option::None
 }
 
 pub fn same_text(in a: Slice[u8], in b: Str) -> bool {
@@ -213,8 +212,8 @@ fn in_code(in lex: LexState) -> bool {
 }
 
 // Advances over the line `b[start..end]` and returns the byte (an absolute
-// offset) where a line comment starts in code, `NO_OFFSET` for none.
-fn scan_line(inout lex: LexState, in b: Slice[u8], start: u64, end: u64) -> u64 {
+// offset) where a line comment starts in code, if one does.
+fn scan_line(inout lex: LexState, in b: Slice[u8], start: u64, end: u64) -> Option[u64] {
     let mut i = start;
     while i < end {
         let c = byte_u8(in b, i);
@@ -240,7 +239,7 @@ fn scan_line(inout lex: LexState, in b: Slice[u8], start: u64, end: u64) -> u64 
                 i = i +% 1;
             }
         } else if has_pair && c == SLASH && d == SLASH {
-            return i;
+            return Option::Some(i);
         } else if has_pair && c == SLASH && d == STAR {
             lex.block_depth = 1;
             i = i +% PAIR_BYTES;
@@ -251,7 +250,7 @@ fn scan_line(inout lex: LexState, in b: Slice[u8], start: u64, end: u64) -> u64 
             i = i +% 1;
         }
     }
-    NO_OFFSET
+    Option::None
 }
 
 // A header value.
@@ -399,16 +398,19 @@ fn parse_header(
             if doc.has_theme {
                 return fail_directive(inout error, line, in "duplicate key `theme`");
             }
-            let theme = theme_named(in value.text.as_slice());
-            if theme == NO_OFFSET {
-                directive_error(inout error, line);
-                error.extend(in "unknown theme `".as_bytes());
-                error.extend(in value.text.as_slice());
-                error.push(BACKTICK);
-                return false;
+            match theme_named(in value.text.as_slice()) {
+                Option::Some(theme) => {
+                    doc.has_theme = true;
+                    doc.theme = theme;
+                },
+                Option::None => {
+                    directive_error(inout error, line);
+                    error.extend(in "unknown theme `".as_bytes());
+                    error.extend(in value.text.as_slice());
+                    error.push(BACKTICK);
+                    return false;
+                },
             }
-            doc.has_theme = true;
-            doc.theme = theme;
         } else if same_text(in key, in "dpi") && !value.is_text {
             if doc.has_dpi {
                 return fail_directive(inout error, line, in "duplicate key `dpi`");
@@ -488,7 +490,7 @@ fn callout_add(
     text_end: u64,
     source_line: u64,
     display_line: u64,
-    column: u64,
+    column: Option[u64],
     inout error: ChunkSeq[u8],
 ) -> bool {
     let from = trim_start(in b, text_start, text_end);
@@ -521,10 +523,10 @@ fn callout_add(
 }
 
 // A `//^?` or `//^!` marker at `at + 2 + spaces` of a line that is only that
-// comment: the caret byte, or `NO_OFFSET` when the line is not a callout.
-fn callout_line_caret(in b: Slice[u8], start: u64, end: u64, at: u64) -> u64 {
+// comment: the caret byte, if the line is a callout.
+fn callout_line_caret(in b: Slice[u8], start: u64, end: u64, at: u64) -> Option[u64] {
     if trim_start(in b, start, at) < at {
-        return NO_OFFSET;
+        return Option::None;
     }
     let mut caret = at +% COMMENT_MARKER_BYTES;
     while caret < end && byte_u8(in b, caret) == SPACE {
@@ -536,9 +538,9 @@ fn callout_line_caret(in b: Slice[u8], start: u64, end: u64, at: u64) -> u64 {
         && first == widen_u64(CARET)
         && (second == widen_u64(QUESTION) || second == widen_u64(BANG))
     {
-        return caret;
+        return Option::Some(caret);
     }
-    NO_OFFSET
+    Option::None
 }
 
 // Splits a shot source into its header configuration, its callouts and the
@@ -549,7 +551,7 @@ fn callout_line_caret(in b: Slice[u8], start: u64, end: u64, at: u64) -> u64 {
 fn read_body_line(
     in line: Slice[u8],
     line_len: u64,
-    comment: u64,
+    comment: Option[u64],
     number: u64,
     inout doc.{
         callout_columns,
@@ -565,81 +567,94 @@ fn read_body_line(
     inout skipped: bool,
     inout error: ChunkSeq[u8],
 ) -> bool {
-    let mut caret: u64 = NO_OFFSET;
-    if comment != NO_OFFSET {
-        caret = callout_line_caret(in line, 0, line_len, comment);
+    let mut caret: Option[u64] = Option::None;
+    let mut trailing: Option[u64] = Option::None;
+    match comment {
+        Option::Some(at) => {
+            caret = callout_line_caret(in line, 0, line_len, at);
+            let first = byte_at(in line, at +% COMMENT_CARET_AT);
+            let second = byte_at(in line, at +% COMMENT_KIND_AT);
+            if caret.is_none()
+                && (at +% TRAILING_MARKER_BYTES) <= line_len
+                && first == widen_u64(CARET)
+                && (second == widen_u64(QUESTION) || second == widen_u64(BANG))
+            {
+                trailing = Option::Some(at);
+            }
+        },
+        Option::None => {},
     }
-    let mut trailing: u64 = NO_OFFSET;
-    if caret == NO_OFFSET && comment != NO_OFFSET {
-        let first = byte_at(in line, comment +% COMMENT_CARET_AT);
-        let second = byte_at(in line, comment +% COMMENT_KIND_AT);
-        if (comment +% TRAILING_MARKER_BYTES) <= line_len
-            && first == widen_u64(CARET)
-            && (second == widen_u64(QUESTION) || second == widen_u64(BANG))
-        {
-            trailing = comment;
-        }
+    let mut handled = false;
+    match caret {
+        Option::Some(caret) => {
+            handled = true;
+            let count = lines.starts.len();
+            if count == 0 {
+                return fail_callout(inout error, number, in "caret line has no code line above it");
+            }
+            let target = count -% 1;
+            let above_start = at_u64(in lines.starts, target);
+            let above_end = at_u64(in lines.ends, target);
+            let above = lines.text.as_slice();
+            if trim_start(in above, above_start, above_end) >= above_end {
+                return fail_callout(inout error, number, in "caret line points at a blank line");
+            }
+            let column_chars = count_chars(in line, 0, caret);
+            let offset = nth_char_offset(in above, above_start, above_end, column_chars);
+            if offset.is_none() {
+                return fail_callout(
+                    inout error,
+                    number,
+                    in "caret is beyond the end of the line above",
+                );
+            }
+            let kind = byte_at(in line, caret +% 1);
+            if !callout_add(
+                inout doc,
+                in line,
+                wrapping_u8(kind),
+                caret +% CALLOUT_MARKER_BYTES,
+                line_len,
+                number,
+                target,
+                offset,
+                inout error,
+            ) {
+                return false;
+            }
+        },
+        Option::None => {},
     }
-    if caret != NO_OFFSET {
-        let count = lines.starts.len();
-        if count == 0 {
-            return fail_callout(inout error, number, in "caret line has no code line above it");
-        }
-        let target = count -% 1;
-        let above_start = at_u64(in lines.starts, target);
-        let above_end = at_u64(in lines.ends, target);
-        let above = lines.text.as_slice();
-        if trim_start(in above, above_start, above_end) >= above_end {
-            return fail_callout(inout error, number, in "caret line points at a blank line");
-        }
-        let column_chars = count_chars(in line, 0, caret);
-        let offset = nth_char_offset(in above, above_start, above_end, column_chars);
-        if offset == NO_OFFSET {
-            return fail_callout(
-                inout error,
+    match trailing {
+        Option::Some(trailing) => {
+            handled = true;
+            let kind = byte_at(in line, trailing +% COMMENT_KIND_AT);
+            if kind == widen_u64(QUESTION) {
+                return fail_callout(
+                    inout error,
+                    number,
+                    in "a //^? query goes on its own line under the token it points at",
+                );
+            }
+            let code_end = trim_end(in line, 0, trailing);
+            if !callout_add(
+                inout doc,
+                in line,
+                wrapping_u8(kind),
+                trailing +% TRAILING_MARKER_BYTES,
+                line_len,
                 number,
-                in "caret is beyond the end of the line above",
-            );
-        }
-        let kind = byte_at(in line, caret +% 1);
-        if !callout_add(
-            inout doc,
-            in line,
-            wrapping_u8(kind),
-            caret +% CALLOUT_MARKER_BYTES,
-            line_len,
-            number,
-            target,
-            offset,
-            inout error,
-        ) {
-            return false;
-        }
-    } else if trailing != NO_OFFSET {
-        let kind = byte_at(in line, trailing +% COMMENT_KIND_AT);
-        if kind == widen_u64(QUESTION) {
-            return fail_callout(
+                lines.starts.len(),
+                Option::None,
                 inout error,
-                number,
-                in "a //^? query goes on its own line under the token it points at",
-            );
-        }
-        let code_end = trim_end(in line, 0, trailing);
-        if !callout_add(
-            inout doc,
-            in line,
-            wrapping_u8(kind),
-            trailing +% TRAILING_MARKER_BYTES,
-            line_len,
-            number,
-            lines.starts.len(),
-            NO_OFFSET,
-            inout error,
-        ) {
-            return false;
-        }
-        lines_push(inout lines, in line, 0, code_end, number);
-    } else {
+            ) {
+                return false;
+            }
+            lines_push(inout lines, in line, 0, code_end, number);
+        },
+        Option::None => {},
+    }
+    if !handled {
         let kept = trim_end(in line, 0, line_len);
         if lines.starts.is_empty() && kept == 0 {
             skipped = true;

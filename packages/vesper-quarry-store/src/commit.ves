@@ -68,7 +68,6 @@ use self::store::{
     txn_outcome_error,
 };
 
-const NOT_FOUND: u64 = 18446744073709551615;
 const MAX_TS: u64 = 18446744073709551615;
 // Attempts to append a group: the second follows a log region switch.
 const GROUP_APPEND_ATTEMPTS: u64 = 2;
@@ -95,8 +94,8 @@ affine struct Finished {
     records: ChunkSeq[StoreRecord],
     // Page of each plan entry.
     plan_pages: ChunkSeq[u64],
-    // The record that carries the entry's LSN, or `NOT_FOUND` for a freed page.
-    plan_records: ChunkSeq[u64],
+    // The record that carries the entry's LSN; none for a freed page.
+    plan_records: ChunkSeq[Option[u64]],
     // `PLAN_KEY_WORDS` per entry.
     plan_keys: ChunkSeq[u64],
     // `PAGE_SIZE` bytes per entry.
@@ -109,7 +108,7 @@ fn finished_new() -> Finished {
     Finished {
         records: ChunkSeq::new[StoreRecord](),
         plan_pages: ChunkSeq::new[u64](),
-        plan_records: ChunkSeq::new[u64](),
+        plan_records: ChunkSeq::new[Option[u64]](),
         plan_keys: ChunkSeq::new[u64](),
         plan_bytes: ChunkSeq::new[u8](),
         images: ChunkSeq::new[u64](),
@@ -140,13 +139,13 @@ pub fn table_tags(in meta: Meta, t: u64) -> ChunkSeq[u8] {
     tags
 }
 
-fn table_of(in meta: Meta, tid: u64) -> u64 {
+fn table_of(in meta: Meta, tid: u64) -> Option[u64] {
     for t in 0..meta_table_count(in meta) {
         if meta_table_id(in meta, t) == tid {
-            return t;
+            return Option::Some(t);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 pub fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -226,10 +225,9 @@ fn apply_writes(
         };
         let tid = w.b;
         let rowid = w.c;
-        let t = table_of(in st.map.meta, tid);
-        if t == NOT_FOUND {
+        let Option::Some(t) = table_of(in st.map.meta, tid) else {
             return Result::Err(TreeError { fault: Fault::TreeCorrupt, why: Why::TableVanished });
-        }
+        };
         let tags = table_tags(in st.map.meta, t);
         let ncols = tags.len();
         let indexes = table_indexes(in st.map.meta, t);
@@ -337,16 +335,17 @@ fn group_page(
 ) -> bool {
     let from = index_of(in st.map.loaded_ids, id);
     let at = index_of(in st.map.written_ids, id);
-    if from != NOT_FOUND {
+    if let Option::Some(from) = from {
         before.extend(in st.frames[loaded_at(from)..loaded_at(from +% 1)]);
     }
-    if at != NOT_FOUND {
-        let start = written_at(in st.map, at);
-        now.extend(in st.frames[start..start +% PAGE_SIZE]);
-    } else {
-        now.extend(in before);
+    match at {
+        Option::Some(at) => {
+            let start = written_at(in st.map, at);
+            now.extend(in st.frames[start..start +% PAGE_SIZE]);
+        },
+        Option::None => now.extend(in before),
     }
-    from != NOT_FOUND
+    from.is_some()
 }
 
 fn image_record(id: u64, in now: ChunkSeq[u8]) -> StoreRecord {
@@ -377,7 +376,7 @@ fn push_latch_key(inout keys: ChunkSeq[u64], in bytes: ChunkSeq[u8], id: u64) {
 fn plan_entry(
     inout fin: Finished,
     id: u64,
-    record: u64,
+    record: Option[u64],
     in latch_bytes: ChunkSeq[u8],
     in now: ChunkSeq[u8],
 ) {
@@ -401,7 +400,7 @@ fn finish(in st: Pages[Staging], in imaged: ChunkSeq[u64], txn: u64, ts: u64) ->
         if known && !fresh_key {
             latch.extend(in before.as_slice());
         }
-        let mut record = NOT_FOUND;
+        let mut record: Option[u64] = Option::None;
         let mut imaged_record = false;
         if known && set_contains(in imaged, id) {
             let ranges = page_diff_ranges(in before.as_slice(), in now.as_slice());
@@ -414,23 +413,23 @@ fn finish(in st: Pages[Staging], in imaged: ChunkSeq[u64], txn: u64, ts: u64) ->
                     diff_range(inout r, lo, in now[lo..hi]);
                     i = i +% RANGE_WORDS;
                 }
-                record = fin.records.len();
+                record = Option::Some(fin.records.len());
                 fin.records.push(sink r);
             }
         } else if known && page_diff_ranges(in before.as_slice(), in now.as_slice()).len() == 0 {
-            record = NOT_FOUND;
+            record = Option::None;
         } else {
-            record = fin.records.len();
+            record = Option::Some(fin.records.len());
             fin.records.push(image_record(id, in now));
             imaged_record = true;
         }
-        if record != NOT_FOUND {
+        if record.is_some() {
             if imaged_record {
                 fin.images.push(id);
             }
             plan_entry(inout fin, id, record, in latch, in now);
         } else if set_contains(in st.map.free, id) && !set_contains(in st.map.free_before, id) {
-            plan_entry(inout fin, id, NOT_FOUND, in latch, in now);
+            plan_entry(inout fin, id, Option::None, in latch, in now);
         }
     }
     fin.records.push(commit_record(txn, ts));
@@ -480,10 +479,10 @@ fn install(
     let mut bytes = ChunkSeq::new[u8]();
     for i in 0..order.len() {
         let at = order.try_get(i).unwrap_or(0);
-        let record = fin.plan_records.try_get(at).unwrap_or(NOT_FOUND);
+        let record = fin.plan_records.try_get(at).unwrap_or(Option::None);
         pages.push(fin.plan_pages.try_get(at).unwrap_or(0));
         let mut lsn = FREED_LSN;
-        if record != NOT_FOUND {
+        if let Option::Some(record) = record {
             lsn = lsns.try_get(record).unwrap_or(FREED_LSN);
         }
         page_lsns.push(lsn);

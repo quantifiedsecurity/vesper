@@ -1,6 +1,5 @@
 // @vesper-std/process: child processes,
-// over the `.vsys` library `StdProcess`: the C library itself on Linux and
-// macOS (process-@OS@.vsys). Every operation performs
+// over the C library on Linux and macOS (sys/os.vsys). Every operation performs
 // `Ffi[StdProcess]`. Children start the way Rust's `std::process` starts
 // them: `posix_spawn` with the signal mask cleared and `SIGPIPE` back to
 // its default, standard streams set up by file actions, captured output
@@ -43,6 +42,84 @@
 // ```
 use @vesper-std/fs::{IoError, invalid_input, write_zero};
 use @vesper-std/fs::sys::os_error_word;
+use @vesper/ffi::{CStr, OsError, c_str};
+use self::sys::os::{
+    AF_UNIX,
+    CLOCK_MONOTONIC,
+    CLOCK_REALTIME,
+    EACCES,
+    EAGAIN,
+    EINTR,
+    EINVAL,
+    ENOENT,
+    ENOSYS,
+    ENOTDIR,
+    FD_CLOEXEC,
+    FILE_ACTIONS_SIZE,
+    F_DUPFD_CLOEXEC,
+    F_SETFD,
+    MSG_DONTWAIT_NOSIGNAL,
+    O_CLOEXEC,
+    O_RDONLY,
+    O_WRONLY,
+    PIPE_CLOEXEC,
+    POLLIN,
+    POSIX_SPAWN_SETPGROUP,
+    POSIX_SPAWN_SETSIGDEF,
+    POSIX_SPAWN_SETSIGMASK,
+    RTLD_DEFAULT,
+    SIGINT,
+    SIGKILL,
+    SIGPIPE,
+    SIGTERM,
+    SIG_BLOCK,
+    SIG_SETMASK,
+    SOCK_CLOEXEC,
+    SOCK_STREAM,
+    SigSet,
+    SpawnAttr,
+    TimeSpec,
+    WNOHANG,
+    clock_gettime,
+    copy_to,
+    cstr_at,
+    dlsym,
+    dlsym_chdir,
+    dlsym_function,
+    fill,
+    free,
+    libc_close,
+    libc_exit,
+    libc_fcntl,
+    libc_getpid,
+    libc_kill,
+    libc_poll,
+    libc_read,
+    libc_send,
+    libc_waitpid,
+    libc_write,
+    make_pipe,
+    malloc,
+    posix_spawn,
+    posix_spawn_file_actions_adddup2,
+    posix_spawn_file_actions_addopen,
+    posix_spawn_file_actions_destroy,
+    posix_spawn_file_actions_init,
+    posix_spawnattr_destroy,
+    posix_spawnattr_init,
+    posix_spawnattr_setflags,
+    posix_spawnattr_setpgroup,
+    posix_spawnattr_setsigdefault,
+    posix_spawnattr_setsigmask,
+    posix_spawnp,
+    pthread_sigmask,
+    read_word,
+    sigaddset,
+    sigemptyset,
+    sigismember,
+    sigpending,
+    socketpair,
+};
 
 const NO_PIPE_FD: i32 = -1;
 const FIRST_PRIVATE_FD: i32 = 3;
@@ -162,6 +239,49 @@ fn same(in a: Slice[u8], a0: u64, a1: u64, in b: Slice[u8], b0: u64, b1: u64) ->
         }
     }
     true
+}
+
+// What a call with an `errno` contract returned, and the `errno` of a failure.
+fn int_answer(sink answer: Result[i32, OsError]) -> (i32, u32) {
+    match answer {
+        Result::Ok(value) => (value, 0),
+        Result::Err(error) => (-1, wrapping_u32(error.code)),
+    }
+}
+
+fn long_answer(sink answer: Result[i64, OsError]) -> (i64, u32) {
+    match answer {
+        Result::Ok(value) => (value, 0),
+        Result::Err(error) => (-1, wrapping_u32(error.code)),
+    }
+}
+
+// The error number a call returned, 0 on success.
+fn error_number(sink answer: Result[(), OsError]) -> u32 {
+    match answer {
+        Result::Ok(_) => 0,
+        Result::Err(error) => wrapping_u32(error.code),
+    }
+}
+
+// `text` as a C string, `None` when it holds a NUL.
+fn c_text(in text: Str) -> Option[CStr] {
+    c_str(in text.as_bytes())
+}
+
+// Each NUL-terminated string of `list`, as `argv` and `envp` take them.
+fn c_strings(in list: Slice[u8]) -> ChunkSeq[CStr] {
+    let mut strings: ChunkSeq[CStr] = ChunkSeq::new[CStr]();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..list.len() {
+        let byte = byte_at(in list, i);
+        bytes.push(byte);
+        if byte == 0 {
+            strings.push(CStr { bytes });
+            bytes = ChunkSeq::new[u8]();
+        }
+    }
+    strings
 }
 
 fn io_kind(kind: u32) -> IoError {
@@ -391,19 +511,25 @@ fn word(address: u64, size: u64) -> u64 eff [Ffi[StdProcess]] {
         return 0;
     }
     let mut w: u64 = 0;
-    let _ = StdProcess::read_word(inout w, address, size);
+    let _ = read_word(inout w, address, size);
     w
 }
 
 // The NULL-terminated `environ` array now: Apple's `_NSGetEnviron`, else
 // glibc's `environ`.
 fn environment() -> u64 eff [Ffi[StdProcess]] {
-    match StdProcess::dlsym_function(StdProcess::RTLD_DEFAULT, in "_NSGetEnviron".as_bytes()) {
-        Result::Ok(Option::Some(f)) => word(StdProcess::EnvironFn(f), 8),
-        _ => match StdProcess::dlsym(StdProcess::RTLD_DEFAULT, in "environ".as_bytes()) {
-            Result::Ok(a) => word(a, 8),
-            Result::Err(_) => 0,
-        },
+    if let Option::Some(symbol) = c_text(in "_NSGetEnviron") {
+        if let Result::Ok(Option::Some(f)) = dlsym_function(RTLD_DEFAULT, in symbol) {
+            return word(f.call(), 8);
+        }
+    }
+    let symbol = match c_text(in "environ") {
+        Option::Some(symbol) => symbol,
+        Option::None => return 0,
+    };
+    match dlsym(RTLD_DEFAULT, in symbol) {
+        Result::Ok(a) => word(a, 8),
+        Result::Err(_) => 0,
     }
 }
 
@@ -423,7 +549,23 @@ fn last_edit(in c: ProcCommand, in s: Slice[u8], k0: u64, k1: u64) -> u64 {
     found
 }
 
-// The child's environment as a `CStrList`: the parent's variables (unless
+// A copy of the C string at `address`, without its NUL.
+fn c_string(address: u64) -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
+    let empty = match c_text(in "") {
+        Option::Some(empty) => empty,
+        Option::None => return ChunkSeq::new[u8](),
+    };
+    match cstr_at(address, in empty) {
+        Result::Ok(Option::Some(text)) => {
+            let mut bytes = text.bytes;
+            bytes.truncate(bytes.len() -% 1);
+            bytes
+        },
+        _ => ChunkSeq::new[u8](),
+    }
+}
+
+// The child's environment as NUL-terminated strings: the parent's variables (unless
 // cleared) that no edit names, then each key's last edit when it sets it.
 // A parent entry's key ends at its first `=` after byte 0, as Rust's
 // `std::env::vars_os` reads them; entries without one are dropped.
@@ -439,10 +581,7 @@ fn child_environment(in c: ProcCommand) -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
                 break;
             }
             k = k +% 1;
-            let entry = match StdProcess::cstr_at(p, in "".as_bytes()) {
-                Result::Ok(Option::Some(s)) => s,
-                _ => ChunkSeq::new[u8](),
-            };
+            let entry = c_string(p);
             let e = entry.as_slice();
             let mut eq: u64 = 0;
             for i in 1..e.len() {
@@ -535,7 +674,7 @@ fn candidates(in name: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
 // Whether a failed candidate lets the search go on: it is missing, a
 // component is not a directory, or it cannot be run (`execvp`'s rule).
 fn try_next(e: u32) -> bool {
-    e == StdProcess::ENOENT || e == StdProcess::ENOTDIR || e == StdProcess::EACCES
+    e == ENOENT || e == ENOTDIR || e == EACCES
 }
 
 // ---------------------------------------------------------------------------
@@ -544,18 +683,18 @@ fn try_next(e: u32) -> bool {
 // A `posix_spawn_file_actions_t` in `malloc`'d memory, initialized, or
 // 0 when there is no memory.
 fn new_actions() -> u64 eff [Ffi[StdProcess]] {
-    let fa = StdProcess::malloc(StdProcess::FILE_ACTIONS_SIZE);
+    let fa = malloc(FILE_ACTIONS_SIZE);
     if fa != 0 {
-        let _ = StdProcess::fill(fa, 0, StdProcess::FILE_ACTIONS_SIZE);
-        let _ = StdProcess::posix_spawn_file_actions_init(fa);
+        let _ = fill(fa, 0, FILE_ACTIONS_SIZE);
+        let _ = posix_spawn_file_actions_init(fa);
     }
     fa
 }
 
 fn free_actions(fa: u64) eff [Ffi[StdProcess]] {
     if fa != 0 {
-        let _ = StdProcess::posix_spawn_file_actions_destroy(fa);
-        let _ = StdProcess::free(fa);
+        let _ = posix_spawn_file_actions_destroy(fa);
+        let _ = free(fa);
     }
 }
 
@@ -563,102 +702,33 @@ fn free_actions(fa: u64) eff [Ffi[StdProcess]] {
 // has no `posix_spawn_file_actions_addchdir_np`). The path goes in a
 // `malloc`'d C string, which the C library copies.
 fn add_chdir(fa: u64, in dir: Slice[u8]) -> u32 eff [Ffi[StdProcess]] {
-    let f = match StdProcess::dlsym_chdir(
-        StdProcess::RTLD_DEFAULT,
-        in "posix_spawn_file_actions_addchdir_np".as_bytes(),
-    ) {
+    let symbol = match c_text(in "posix_spawn_file_actions_addchdir_np") {
+        Option::Some(symbol) => symbol,
+        Option::None => return ENOSYS,
+    };
+    let f = match dlsym_chdir(RTLD_DEFAULT, in symbol) {
         Result::Ok(Option::Some(f)) => f,
-        _ => return StdProcess::ENOSYS,
+        _ => return ENOSYS,
     };
     let n = dir.len();
-    let path = StdProcess::malloc(n +% 1);
+    let path = malloc(n +% 1);
     if path == 0 {
         return 12;
     }
-    let _ = StdProcess::copy_to(path, in dir);
-    let _ = StdProcess::fill(path +% n, 0, 1);
-    let r = StdProcess::AddChdirFn(f, fa, path);
-    let _ = StdProcess::free(path);
+    let _ = copy_to(path, in dir);
+    let _ = fill(path +% n, 0, 1);
+    let r = f.call(fa, path);
+    let _ = free(path);
     wrapping_u32(r)
 }
 
-fn new_sigset() -> SigSet {
-    SigSet {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-    }
-}
+fn new_sigset() -> SigSet { SigSet::zeroed() }
 
-fn new_attr() -> SpawnAttr {
-    SpawnAttr {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-        w16: 0,
-        w17: 0,
-        w18: 0,
-        w19: 0,
-        w20: 0,
-        w21: 0,
-        w22: 0,
-        w23: 0,
-        w24: 0,
-        w25: 0,
-        w26: 0,
-        w27: 0,
-        w28: 0,
-        w29: 0,
-        w30: 0,
-        w31: 0,
-        w32: 0,
-        w33: 0,
-        w34: 0,
-        w35: 0,
-        w36: 0,
-        w37: 0,
-        w38: 0,
-        w39: 0,
-        w40: 0,
-        w41: 0,
-        w42: 0,
-        w43: 0,
-        w44: 0,
-        w45: 0,
-        w46: 0,
-        w47: 0,
-    }
-}
+fn new_attr() -> SpawnAttr { SpawnAttr::zeroed() }
 
 fn close_fd(fd: i32) eff [Ffi[StdProcess]] {
     if fd >= 0 {
-        let _ = StdProcess::close(fd);
+        let _ = libc_close(fd);
     }
 }
 
@@ -666,19 +736,19 @@ fn close_fd(fd: i32) eff [Ffi[StdProcess]] {
 // stdout then cannot change the source of another file action.
 fn private_pipe_fd(fd: i32) -> Result[i32, u32] eff [Ffi[StdProcess]] {
     if fd < FIRST_PRIVATE_FD {
-        let (duplicate, error) = StdProcess::fcntl(
+        let (duplicate, error) = int_answer(libc_fcntl(
             fd,
-            StdProcess::F_DUPFD_CLOEXEC,
+            F_DUPFD_CLOEXEC,
             widen_i64(FIRST_PRIVATE_FD),
-        );
+        ));
         if duplicate < 0 {
             return Result::Err(error);
         }
         close_fd(fd);
         return Result::Ok(duplicate);
     }
-    if StdProcess::PIPE_CLOEXEC == 0 {
-        let (marked, error) = StdProcess::fcntl(fd, StdProcess::F_SETFD, StdProcess::FD_CLOEXEC);
+    if PIPE_CLOEXEC == 0 {
+        let (marked, error) = int_answer(libc_fcntl(fd, F_SETFD, FD_CLOEXEC));
         if marked < 0 {
             return Result::Err(error);
         }
@@ -689,7 +759,7 @@ fn private_pipe_fd(fd: i32) -> Result[i32, u32] eff [Ffi[StdProcess]] {
 // A close-on-exec pipe: `(read end, write end)`, or `Err(errno)`.
 fn pipe() -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
     let mut fds: u64 = 0;
-    let (r, e) = StdProcess::make_pipe(inout fds, StdProcess::O_CLOEXEC);
+    let (r, e) = int_answer(make_pipe(inout fds, O_CLOEXEC));
     if r < 0 {
         return Result::Err(e);
     }
@@ -715,7 +785,7 @@ fn pipe() -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
 }
 
 fn dup_stream(fa: u64, fd: i32, target: i32) -> u32 eff [Ffi[StdProcess]] {
-    wrapping_u32(StdProcess::posix_spawn_file_actions_adddup2(fa, fd, target))
+    wrapping_u32(posix_spawn_file_actions_adddup2(fa, fd, target))
 }
 
 // Set up stream `fd` of the child for `mode` in `fa`: a null device, or
@@ -750,20 +820,16 @@ fn stream(
         return Result::Ok((rd, wr));
     }
     if !destination.is_empty() || mode == null() || mode == capture() {
-        let flags = if fd == 0 {
-            StdProcess::O_RDONLY
-        } else {
-            StdProcess::O_WRONLY
-        };
+        let flags = if fd == 0 { O_RDONLY } else { O_WRONLY };
         let file = if destination.is_empty() {
             "/dev/null".as_bytes()
         } else {
             destination.as_bytes()
         };
-        let opened = StdProcess::posix_spawn_file_actions_addopen(fa, fd, in file, flags, 0);
-        let error = match opened {
-            Result::Ok(error) => wrapping_u32(error),
-            Result::Err(_) => StdProcess::EINVAL,
+        let error = match c_str(in file) {
+            Option::Some(file) =>
+                error_number(posix_spawn_file_actions_addopen(fa, fd, in file, flags, 0)),
+            Option::None => EINVAL,
         };
         if error != 0 {
             return Result::Err(error);
@@ -774,28 +840,15 @@ fn stream(
 
 fn input_stream(fa: u64) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
     let mut fds: u64 = 0;
-    let (status, error) = StdProcess::socketpair(
-        StdProcess::AF_UNIX,
-        StdProcess::SOCK_STREAM | StdProcess::SOCK_CLOEXEC,
-        0,
-        inout fds,
-    );
+    let (status, error) = int_answer(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, inout fds));
     if status != 0 {
         return Result::Err(error);
     }
     let read_end = wrapping_i32(fds & FD_MASK);
     let write_end = wrapping_i32(wrapping_shr_u64(fds, FD_BITS));
-    if StdProcess::SOCK_CLOEXEC == 0 {
-        let (read_status, read_error) = StdProcess::fcntl(
-            read_end,
-            StdProcess::F_SETFD,
-            StdProcess::FD_CLOEXEC,
-        );
-        let (write_status, write_error) = StdProcess::fcntl(
-            write_end,
-            StdProcess::F_SETFD,
-            StdProcess::FD_CLOEXEC,
-        );
+    if SOCK_CLOEXEC == 0 {
+        let (read_status, read_error) = int_answer(libc_fcntl(read_end, F_SETFD, FD_CLOEXEC));
+        let (write_status, write_error) = int_answer(libc_fcntl(write_end, F_SETFD, FD_CLOEXEC));
         if read_status < 0 || write_status < 0 {
             close_fd(read_end);
             close_fd(write_end);
@@ -808,7 +861,7 @@ fn input_stream(fa: u64) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
             );
         }
     }
-    let result = StdProcess::posix_spawn_file_actions_adddup2(fa, read_end, 0);
+    let result = posix_spawn_file_actions_adddup2(fa, read_end, 0);
     if result != 0 {
         close_fd(read_end);
         close_fd(write_end);
@@ -862,18 +915,18 @@ fn spawn_redirected(
     }
     let fa = new_actions();
     let mut attr = new_attr();
-    let _ = StdProcess::posix_spawnattr_init(inout attr);
+    let _ = posix_spawnattr_init(inout attr);
     let mut set = new_sigset();
-    let _ = StdProcess::sigemptyset(inout set);
-    let _ = StdProcess::posix_spawnattr_setsigmask(inout attr, in set);
-    let _ = StdProcess::sigaddset(inout set, StdProcess::SIGPIPE);
-    let _ = StdProcess::posix_spawnattr_setsigdefault(inout attr, in set);
-    let mut flags = StdProcess::POSIX_SPAWN_SETSIGDEF | StdProcess::POSIX_SPAWN_SETSIGMASK;
+    let _ = sigemptyset(inout set);
+    let _ = posix_spawnattr_setsigmask(inout attr, in set);
+    let _ = sigaddset(inout set, SIGPIPE);
+    let _ = posix_spawnattr_setsigdefault(inout attr, in set);
+    let mut flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
     if c.group {
-        let _ = StdProcess::posix_spawnattr_setpgroup(inout attr, 0);
-        flags = flags | StdProcess::POSIX_SPAWN_SETPGROUP;
+        let _ = posix_spawnattr_setpgroup(inout attr, 0);
+        flags = flags | POSIX_SPAWN_SETPGROUP;
     }
-    let _ = StdProcess::posix_spawnattr_setflags(inout attr, flags);
+    let _ = posix_spawnattr_setflags(inout attr, flags);
     let mut failed: u32 = if fa == 0 { 12 } else { 0 };
     let (input_read, input_write) = if failed != 0 {
         (-1, -1)
@@ -919,40 +972,43 @@ fn spawn_redirected(
     let mut pid: i32 = 0;
     if failed == 0 {
         let list = programs.as_slice();
+        let argv = c_strings(in c.args.as_slice());
+        let environment_strings = c_strings(in envp.as_slice());
         let mut denied = false;
         let mut done = false;
         let mut start: u64 = 0;
-        failed = StdProcess::ENOENT;
+        failed = ENOENT;
         for i in 0..list.len() {
             if !done && byte_at(in list, i) == 0 {
                 // Like Rust's `Command`, a program not searched here goes to
                 // `posix_spawnp` even when it names a path: on macOS that
                 // runs a file the kernel refuses (`ENOEXEC`) with `/bin/sh`,
                 // as `execvp` does.
-                let r = if !lookup {
-                    StdProcess::posix_spawnp(
-                        inout pid,
-                        in list[start..i],
-                        fa,
-                        in attr,
-                        in c.args.as_slice(),
-                        in envp.as_slice(),
-                    )
-                } else {
-                    StdProcess::posix_spawn(
-                        inout pid,
-                        in list[start..i],
-                        fa,
-                        in attr,
-                        in c.args.as_slice(),
-                        in envp.as_slice(),
-                    )
+                failed = match c_str(in list[start..i]) {
+                    Option::Some(program) => error_number(
+                        if !lookup {
+                            posix_spawnp(
+                                inout pid,
+                                in program,
+                                fa,
+                                in attr,
+                                in argv.as_slice(),
+                                in environment_strings.as_slice(),
+                            )
+                        } else {
+                            posix_spawn(
+                                inout pid,
+                                in program,
+                                fa,
+                                in attr,
+                                in argv.as_slice(),
+                                in environment_strings.as_slice(),
+                            )
+                        }
+                    ),
+                    Option::None => EINVAL,
                 };
-                failed = match r {
-                    Result::Ok(e) => wrapping_u32(e),
-                    Result::Err(_) => 22,
-                };
-                if failed == StdProcess::EACCES {
+                if failed == EACCES {
                     denied = true;
                 }
                 done = !lookup || !try_next(failed);
@@ -960,11 +1016,11 @@ fn spawn_redirected(
             }
         }
         if lookup && !done && denied {
-            failed = StdProcess::EACCES;
+            failed = EACCES;
         }
     }
     free_actions(fa);
-    let _ = StdProcess::posix_spawnattr_destroy(inout attr);
+    let _ = posix_spawnattr_destroy(inout attr);
     close_fd(input_read);
     close_fd(out_wr);
     close_fd(err_wr);
@@ -1004,7 +1060,7 @@ fn read_some(fd: i32, inout buf: ChunkSeq[u8], limit: u64, inout cut: bool, inou
     let end = at +% 8192;
     buf.resize(end, 0);
     loop {
-        let (n, e) = StdProcess::read(fd, inout buf[at..end]);
+        let (n, e) = long_answer(libc_read(fd, inout buf[at..end]));
         if n >= 0 {
             let have = at +% wrapping_u64(n);
             if limit != 0 && have > limit {
@@ -1015,7 +1071,7 @@ fn read_some(fd: i32, inout buf: ChunkSeq[u8], limit: u64, inout cut: bool, inou
             }
             return n;
         }
-        if e != StdProcess::EINTR {
+        if e != EINTR {
             buf.truncate(at);
             err = os_error_word(e);
             return -1;
@@ -1038,12 +1094,12 @@ fn drain(inout ch.{cut, err, err_fd, limit, out_fd, r#out}: ProcChild, inout err
         let mut read_err = b >= 0;
         if a >= 0 && b >= 0 {
             let mut fds: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let events = StdProcess::POLLIN *% 4294967296;
+            let events = POLLIN *% 4294967296;
             fds.push(widen_u64(wrapping_u32(a)) | events);
             fds.push(widen_u64(wrapping_u32(b)) | events);
-            let (r, e) = StdProcess::poll(inout fds[0..2], -1);
+            let (r, e) = int_answer(libc_poll(inout fds[0..2], -1));
             if r < 0 {
-                if e == StdProcess::EINTR {
+                if e == EINTR {
                     continue;
                 }
                 err = os_error_word(e);
@@ -1081,11 +1137,11 @@ fn drain(inout ch.{cut, err, err_fd, limit, out_fd, r#out}: ProcChild, inout err
 fn reap(pid: i32) -> Result[u32, u32] eff [Ffi[StdProcess]] {
     loop {
         let mut status: i32 = 0;
-        let (r, e) = StdProcess::waitpid(pid, inout status, 0);
+        let (r, e) = int_answer(libc_waitpid(pid, inout status, 0));
         if r >= 0 {
             return Result::Ok(wrapping_u32(status));
         }
-        if e != StdProcess::EINTR {
+        if e != EINTR {
             return Result::Err(e);
         }
     }
@@ -1096,14 +1152,14 @@ fn reap(pid: i32) -> Result[u32, u32] eff [Ffi[StdProcess]] {
 fn try_reap(pid: i32) -> Result[Option[u32], u32] eff [Ffi[StdProcess]] {
     loop {
         let mut status: i32 = 0;
-        let (r, e) = StdProcess::waitpid(pid, inout status, StdProcess::WNOHANG);
+        let (r, e) = int_answer(libc_waitpid(pid, inout status, WNOHANG));
         if r > 0 {
             return Result::Ok(Option::Some(wrapping_u32(status)));
         }
         if r == 0 {
             return Result::Ok(Option::None);
         }
-        if e != StdProcess::EINTR {
+        if e != EINTR {
             return Result::Err(e);
         }
     }
@@ -1167,9 +1223,9 @@ pub fn command_status(code: u64) -> u64 eff [Ffi[StdProcess]] {
 pub fn block_command_sigpipe() eff [Ffi[StdProcess], Fail[IoError]] {
     let mut signals = new_sigset();
     let mut previous = new_sigset();
-    let _ = StdProcess::sigemptyset(inout signals);
-    let _ = StdProcess::sigaddset(inout signals, StdProcess::SIGPIPE);
-    let status = StdProcess::pthread_sigmask(StdProcess::SIG_BLOCK, in signals, inout previous);
+    let _ = sigemptyset(inout signals);
+    let _ = sigaddset(inout signals, SIGPIPE);
+    let status = pthread_sigmask(SIG_BLOCK, in signals, inout previous);
     if status != 0 {
         Fail::raise(io_errno(wrapping_u32(status)));
     }
@@ -1191,7 +1247,7 @@ pub fn component_receipt_verdict(
 /// Elapsed nanoseconds from the platform monotonic clock, when available.
 pub fn monotonic_nanos() -> Option[u64] eff [Ffi[StdProcess]] {
     let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    if StdProcess::clock_gettime(StdProcess::CLOCK_MONOTONIC, inout ts) != 0 {
+    if clock_gettime(CLOCK_MONOTONIC, inout ts) != 0 {
         return Option::None;
     }
     Option::Some((ts.sec *% NANOSECONDS_PER_SECOND) +% ts.nsec)
@@ -1201,7 +1257,7 @@ pub fn monotonic_nanos() -> Option[u64] eff [Ffi[StdProcess]] {
 /// (`SystemTime::now().duration_since(UNIX_EPOCH)`), when available.
 pub fn unix_seconds() -> Option[u64] eff [Ffi[StdProcess]] {
     let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    if StdProcess::clock_gettime(StdProcess::CLOCK_REALTIME, inout ts) != 0 {
+    if clock_gettime(CLOCK_REALTIME, inout ts) != 0 {
         return Option::None;
     }
     Option::Some(ts.sec)
@@ -1230,7 +1286,7 @@ fn pump(
 ) -> u32 eff [Ffi[StdProcess]] {
     let a = ch.out_fd;
     let b = ch.err_fd;
-    let events = StdProcess::POLLIN *% 4294967296;
+    let events = POLLIN *% 4294967296;
     let mut fds: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if a >= 0 {
         fds.push(widen_u64(wrapping_u32(a)) | events);
@@ -1239,9 +1295,9 @@ fn pump(
         fds.push(widen_u64(wrapping_u32(b)) | events);
     }
     let n = fds.len();
-    let (r, e) = StdProcess::poll(inout fds[0..n], wrapping_i32(ms));
+    let (r, e) = int_answer(libc_poll(inout fds[0..n], wrapping_i32(ms)));
     if r < 0 {
-        if e == StdProcess::EINTR {
+        if e == EINTR {
             return 0;
         }
         err = os_error_word(e);
@@ -1299,23 +1355,23 @@ pub fn send_input(
             break;
         }
         first = false;
-        let (count, error) = StdProcess::send(
+        let (count, error) = long_answer(libc_send(
             child.input_fd,
             in bytes[sent..bytes.len()],
-            StdProcess::MSG_DONTWAIT_NOSIGNAL,
-        );
+            MSG_DONTWAIT_NOSIGNAL,
+        ));
         if count > 0 {
             sent = sent +% wrapping_u64(count);
         } else if count == 0 {
             return Result::Err(io_kind(write_zero()));
-        } else if error != StdProcess::EAGAIN && error != StdProcess::EINTR {
+        } else if error != EAGAIN && error != EINTR {
             return Result::Err(io_errno(error));
         }
         let elapsed = now_ms() -% origin;
         if sent == bytes.len() || elapsed >= millis {
             break;
         }
-        if count < 0 && error == StdProcess::EAGAIN {
+        if count < 0 && error == EAGAIN {
             let left = millis -% elapsed;
             let interval = if left < INPUT_PUMP_MS {
                 left
@@ -1400,10 +1456,10 @@ pub fn kill_tree(
         return Result::Err(io_kind(invalid_input()));
     }
     if ch.group {
-        let _ = StdProcess::kill(0 -% ch.pid, StdProcess::SIGKILL);
+        let _ = libc_kill(0 -% ch.pid, SIGKILL);
     }
     if !ch.reaped {
-        let _ = StdProcess::kill(ch.pid, StdProcess::SIGKILL);
+        let _ = libc_kill(ch.pid, SIGKILL);
     }
     ch.close_input();
     close_fd(ch.out_fd);
@@ -1516,10 +1572,10 @@ pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
     close_fd(err_fd);
     if pid > 0 {
         if group {
-            let _ = StdProcess::kill(0 -% pid, StdProcess::SIGKILL);
+            let _ = libc_kill(0 -% pid, SIGKILL);
         }
         if !reaped {
-            let _ = StdProcess::kill(pid, StdProcess::SIGKILL);
+            let _ = libc_kill(pid, SIGKILL);
             let _ = reap(pid);
         }
     }
@@ -1599,29 +1655,25 @@ fn release_stages(sink children: ChunkSeq[ProcChild]) eff [Ffi[StdProcess]] {
 
 fn block_pipeline_signals(inout previous: SigSet) -> i32 eff [Ffi[StdProcess]] {
     let mut signals = new_sigset();
-    let _ = StdProcess::sigemptyset(inout signals);
-    let _ = StdProcess::sigaddset(inout signals, StdProcess::SIGINT);
-    let _ = StdProcess::sigaddset(inout signals, StdProcess::SIGTERM);
-    StdProcess::pthread_sigmask(StdProcess::SIG_BLOCK, in signals, inout previous)
+    let _ = sigemptyset(inout signals);
+    let _ = sigaddset(inout signals, SIGINT);
+    let _ = sigaddset(inout signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, in signals, inout previous)
 }
 
 // Leave the signal pending so restoring the mask after cleanup delivers it
 // according to the caller's disposition. Respect signals blocked at entry.
 fn pending_pipeline_signal(in previous: SigSet) -> i32 eff [Ffi[StdProcess]] {
     let mut pending = new_sigset();
-    let (status, _) = StdProcess::sigpending(inout pending);
+    let (status, _) = int_answer(sigpending(inout pending));
     if status != 0 {
         return 0;
     }
-    if StdProcess::sigismember(in previous, StdProcess::SIGINT) == 0
-        && StdProcess::sigismember(in pending, StdProcess::SIGINT) == 1
-    {
-        return StdProcess::SIGINT;
+    if sigismember(in previous, SIGINT) == 0 && sigismember(in pending, SIGINT) == 1 {
+        return SIGINT;
     }
-    if StdProcess::sigismember(in previous, StdProcess::SIGTERM) == 0
-        && StdProcess::sigismember(in pending, StdProcess::SIGTERM) == 1
-    {
-        return StdProcess::SIGTERM;
+    if sigismember(in previous, SIGTERM) == 0 && sigismember(in pending, SIGTERM) == 1 {
+        return SIGTERM;
     }
     0
 }
@@ -1631,7 +1683,7 @@ fn forward_pipeline_signal(in children: Slice[ProcChild], signal: i32) eff [Ffi[
         match children.try_get(index) {
             Option::Some(child) => {
                 if child.pid > 0 && !child.reaped {
-                    let _ = StdProcess::kill(0 -% child.pid, signal);
+                    let _ = libc_kill(0 -% child.pid, signal);
                 }
             },
             Option::None => {},
@@ -1758,7 +1810,7 @@ fn wait_pipeline(
             },
             Option::None => PIPELINE_POLL_INTERVAL_MS,
         };
-        let _ = StdProcess::poll(inout no_fds[0..0], sleep);
+        let _ = libc_poll(inout no_fds[0..0], sleep);
     }
 }
 
@@ -1793,7 +1845,7 @@ pub fn run_checked_timeout(
     };
     release_stages(sink children);
     let mut saved = new_sigset();
-    let _ = StdProcess::pthread_sigmask(StdProcess::SIG_SETMASK, in previous, inout saved);
+    let _ = pthread_sigmask(SIG_SETMASK, in previous, inout saved);
     result
 }
 
@@ -1842,12 +1894,12 @@ pub fn output(sink c: ProcCommand) -> Output eff [Ffi[StdProcess], Fail[IoError]
 
 // End this process now with exit status `code` (truncated to 32 bits).
 pub fn exit(code: i64) eff [Ffi[StdProcess]] {
-    let _ = StdProcess::exit(wrapping_i32(code));
+    let _ = libc_exit(wrapping_i32(code));
 }
 
 // This process's id.
 pub fn id() -> u64 eff [Ffi[StdProcess]] {
-    widen_u64(wrapping_u32(StdProcess::getpid()))
+    widen_u64(wrapping_u32(libc_getpid()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1883,25 +1935,25 @@ pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64,
         );
         loop {
             let mut fds: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            fds.push(widen_u64(wrapping_u32(fd)) | (StdProcess::POLLIN *% POLL_EVENTS_SHIFT));
-            let (r, e) = StdProcess::poll(inout fds[0..1], timeout);
+            fds.push(widen_u64(wrapping_u32(fd)) | (POLLIN *% POLL_EVENTS_SHIFT));
+            let (r, e) = int_answer(libc_poll(inout fds[0..1], timeout));
             if r > 0 {
                 break;
             }
             if r == 0 {
                 return Result::Ok(READ_WAITED);
             }
-            if e != StdProcess::EINTR {
+            if e != EINTR {
                 return Result::Err(io_errno(e));
             }
         }
     }
     loop {
-        let (n, e) = StdProcess::read(fd, inout buf);
+        let (n, e) = long_answer(libc_read(fd, inout buf));
         if n >= 0 {
             return Result::Ok(n);
         }
-        if e != StdProcess::EINTR {
+        if e != EINTR {
             return Result::Err(io_errno(e));
         }
     }
@@ -1927,12 +1979,12 @@ pub fn write_all(stream: u64, in data: Slice[u8]) -> Result[u64, IoError] eff [F
         if done >= end {
             break;
         }
-        let (n, e) = StdProcess::write(fd, in data[done..end]);
+        let (n, e) = long_answer(libc_write(fd, in data[done..end]));
         if n > 0 {
             done = done +% wrapping_u64(n);
         } else if n == 0 {
             return Result::Err(IoError { kind: write_zero(), os: 0 });
-        } else if e != StdProcess::EINTR {
+        } else if e != EINTR {
             return Result::Err(io_errno(e));
         }
     }

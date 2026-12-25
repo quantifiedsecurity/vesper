@@ -8,6 +8,7 @@ use self::tuf_safe_component;
 use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_file, kind_symlink};
 use @vesper-std/fs::sys::{
     LIST_TOO_MANY,
+    os as os,
     os_canonicalize,
     os_close,
     os_error_word,
@@ -17,6 +18,7 @@ use @vesper-std/fs::sys::{
     os_open_nofollow,
     os_read,
 };
+use @vesper/ffi::c_str;
 use self::errors::{TufError, error_of, error_with, fail};
 
 // The superuser's uid, and the group and world write bits of a mode.
@@ -26,7 +28,6 @@ const BYTE_SLASH: u8 = 47;
 const BYTE_DOT: u8 = 46;
 const READ_STEP: u64 = 65536;
 const MAX_BYTES: u64 = 18446744073709551615;
-const UID_MASK: u64 = 4294967295;
 
 // The metadata files of a snapshot: names and contents, in listing order.
 pub struct Tree {
@@ -64,43 +65,21 @@ pub fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
 
 // The effective uid of the owner of `path`, without following a link.
 fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = Stat {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-        w16: 0,
-        w17: 0,
-    };
-    match StdFs::lstat(in path, inout st) {
-        Result::Ok((r, e)) => {
-            if r < 0 {
-                err = os_error_word(e);
-                return 0;
-            }
-            err = 0;
-            let word = match TufSys::STAT_UID_WORD {
-                2 => st.w2,
-                3 => st.w3,
-                4 => st.w4,
-                _ => st.w5,
-            };
-            wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
-        },
-        Result::Err(_) => {
+    let mut st = os::Stat::zeroed();
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => {
             err = 7;
+            return 0;
+        },
+    };
+    match os::lstat(in file, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            wrapping_u64(st.st_uid)
+        },
+        Result::Err(e) => {
+            err = os_error_word(wrapping_u32(e.code));
             0
         },
     }

@@ -8,11 +8,11 @@
 // time.
 //
 // A hart target is the word `hart << 32 | cause`; a missing cause is
-// 0xffffffff, which no request matches. Indices that are absent are
-// `none()`.
+// 0xffffffff, which no request matches.
 use self::{
     AiaFault,
     Aplic,
+    AplicSource,
     Claim,
     ClintHdr,
     DomTopo,
@@ -68,7 +68,10 @@ fn vseip() -> u64 { 10 }
 
 fn sgeip() -> u64 { 12 }
 
-pub fn none() -> u64 { 18446744073709551615 }
+// MTIMECMP at reset: the timer never fires.
+fn mtimecmp_reset() -> u64 {
+    18446744073709551615
+}
 
 fn w_at(in s: Slice[u64], i: u64) -> u64 {
     match s.try_get(i) {
@@ -337,14 +340,14 @@ fn plic_contains(h: PlicHdr, addr: u64) -> bool {
     addr >= h.base && addr < end
 }
 
-// The PLIC holding `addr`, or none().
-fn plic_at(in f: Fabric, addr: u64) -> u64 {
+// The PLIC holding `addr`.
+fn plic_at(in f: Fabric, addr: u64) -> Option[u64] {
     for p in 0..f.plic.len() {
         if plic_contains(plic_hdr(in f, p), addr) {
-            return p;
+            return Option::Some(p);
         }
     }
-    none()
+    Option::None
 }
 
 // The bits of 32-source word `w` of the per-source flags from `row`.
@@ -455,15 +458,15 @@ fn plic_write32(inout f: Fabric, p: u64, addr: u64, v: u64) eff [Fail[IntcFault]
     plic_complete(inout f, h, r.a, v);
 }
 
-// The context of `want` on PLIC `p`, or none().
-pub fn m_plic_context(in f: Fabric, p: u64, want: u64) -> u64 {
+// The context of `want` on PLIC `p`.
+pub fn m_plic_context(in f: Fabric, p: u64, want: u64) -> Option[u64] {
     let h = plic_hdr(in f, p);
     for c in 0..h.nctx {
         if w_at(in f.p_ctx.as_slice(), h.ctx_off +% c) == want {
-            return c;
+            return Option::Some(c);
         }
     }
-    none()
+    Option::None
 }
 
 // ---------------------------------------------------------------- APLIC domains
@@ -471,7 +474,8 @@ pub fn m_plic_context(in f: Fabric, p: u64, want: u64) -> u64 {
 fn topo(in f: Fabric, d: u64) -> DomTopo {
     match f.dom.try_get(d) {
         Option::Some(t) => t,
-        Option::None => DomTopo { parent: none(), child_off: 0, nchild: 0, idc_off: 0, nidc: 0 },
+        Option::None =>
+            DomTopo { parent: Option::None, child_off: 0, nchild: 0, idc_off: 0, nidc: 0 },
     }
 }
 
@@ -513,12 +517,18 @@ pub fn m_add_aplic(
             Option::None => (),
         }
     }
-    f.dom.push(DomTopo { parent: none(), child_off: 0, nchild: 0, idc_off, nidc: idcs.len() });
+    f.dom.push(DomTopo {
+        parent: Option::None,
+        child_off: 0,
+        nchild: 0,
+        idc_off,
+        nidc: idcs.len(),
+    });
 }
 
-// The domain's parent (none() for a root, or a parent not modelled) and its
+// The domain's parent (`None` for a root, or a parent not modelled) and its
 // children that are modelled, in child-index order.
-pub fn m_link_aplic(inout f: Fabric, d: u64, parent: u64, in children: Slice[u64]) {
+pub fn m_link_aplic(inout f: Fabric, d: u64, parent: Option[u64], in children: Slice[u64]) {
     let mut t = topo(in f, d);
     t.parent = parent;
     t.child_off = f.d_child.len();
@@ -535,11 +545,12 @@ pub fn m_link_aplic(inout f: Fabric, d: u64, parent: u64, in children: Slice[u64
 pub fn m_root_of(in f: Fabric, d: u64) -> u64 {
     let mut cur = d;
     for i in 0..f.dom.len() {
-        let p = topo(in f, cur).parent;
-        if p == none() {
-            break;
+        match topo(in f, cur).parent {
+            Option::Some(p) => {
+                cur = p;
+            },
+            Option::None => break,
         }
-        cur = p;
     }
     cur
 }
@@ -622,14 +633,14 @@ fn aplic_read(inout f: Fabric, d: u64, addr: u64) -> u64 eff [Fail[IntcFault]] {
     lifted(r)
 }
 
-// The APLIC domain whose window holds `addr`, or none().
-fn aplic_at(in f: Fabric, addr: u64) -> u64 {
+// The APLIC domain whose window holds `addr`.
+fn aplic_at(in f: Fabric, addr: u64) -> Option[u64] {
     for d in 0..f.dom.len() {
         if m_aplic_contains(in f.aplic, d, addr) {
-            return d;
+            return Option::Some(d);
         }
     }
-    none()
+    Option::None
 }
 
 // ---------------------------------------------------------------- IMSICs
@@ -712,17 +723,17 @@ pub fn m_add_imsic(
     f.mblk.push(x);
 }
 
-// The IMSIC and file of `want` as `b << 32 | k`, or none().
-pub fn m_imsic_file(in f: Fabric, want: u64) -> u64 {
+// The IMSIC and file of `want` as `b << 32 | k`.
+pub fn m_imsic_file(in f: Fabric, want: u64) -> Option[u64] {
     for b in 0..f.mblk.len() {
         let x = blk(in f, b);
         for k in 0..x.ntgt {
             if w_at(in f.m_tgt.as_slice(), x.tgt_off +% k) == want {
-                return (b << 32) | k;
+                return Option::Some((b << 32) | k);
             }
         }
     }
-    none()
+    Option::None
 }
 
 // The bank index of guest file `g` behind file `(b, k)`.
@@ -799,34 +810,39 @@ pub fn m_file_external(in f: Fabric, b: u64, k: u64) -> bool {
 }
 
 // ImsicBlock::locate: the file stride holding `addr`, and the offset in
-// its page, or `k` none().
-fn locate(in f: Fabric, b: u64, addr: u64) -> Located {
+// its page.
+fn locate(in f: Fabric, b: u64, addr: u64) -> Option[Located] {
     let x = blk(in f, b);
     let stride = wrapping_shl_u64(4096, wrapping_u32(x.gib));
     for k in 0..x.naddr {
         let base = w_at(in f.m_addr.as_slice(), x.addr_off +% k);
         if addr >= base && (addr -% base) < stride {
             let rel = addr -% base;
-            return Located { k, g: rel >> 12, off: rel & 4095 };
+            return Option::Some(Located { k, g: rel >> 12, off: rel & 4095 });
         }
     }
-    Located { k: none(), g: 0, off: 0 }
+    Option::None
 }
 
-// The implemented file `(b, k, g)` whose page holds `addr`, or `k` none().
-pub fn m_locate_file(in f: Fabric, addr: u64) -> Located {
+// The implemented file `(b, k, g)` whose page holds `addr`, with `b << 32 |
+// k` in `k`.
+pub fn m_locate_file(in f: Fabric, addr: u64) -> Option[Located] {
     for b in 0..f.mblk.len() {
-        let l = locate(in f, b, addr);
-        if l.k != none() && l.g < slot(in f, b, l.k).nguest {
-            return Located { k: (b << 32) | l.k, g: l.g, off: l.off };
+        match locate(in f, b, addr) {
+            Option::Some(l) => {
+                if l.g < slot(in f, b, l.k).nguest {
+                    return Option::Some(Located { k: (b << 32) | l.k, g: l.g, off: l.off });
+                }
+            },
+            Option::None => (),
         }
     }
-    Located { k: none(), g: 0, off: 0 }
+    Option::None
 }
 
 fn in_any_imsic(in f: Fabric, addr: u64) -> bool {
     for b in 0..f.mblk.len() {
-        if locate(in f, b, addr).k != none() {
+        if locate(in f, b, addr).is_some() {
             return true;
         }
     }
@@ -837,14 +853,16 @@ fn in_any_imsic(in f: Fabric, addr: u64) -> bool {
 // takes it.
 fn deliver(inout f: Fabric, addr: u64, data: u64) -> bool {
     for b in 0..f.mblk.len() {
-        let l = locate(in f, b, addr);
-        if l.k != none() {
-            if l.g < slot(in f, b, l.k).nguest {
-                let i = file_idx(in f, b, l.k, l.g);
-                m_imsic_mmio_write32(inout f.imsic, i, l.off, data);
-                return true;
-            }
-            return false;
+        match locate(in f, b, addr) {
+            Option::Some(l) => {
+                if l.g < slot(in f, b, l.k).nguest {
+                    let i = file_idx(in f, b, l.k, l.g);
+                    m_imsic_mmio_write32(inout f.imsic, i, l.off, data);
+                    return true;
+                }
+                return false;
+            },
+            Option::None => (),
         }
     }
     for d in 0..f.dom.len() {
@@ -866,14 +884,16 @@ fn deliver(inout f: Fabric, addr: u64, data: u64) -> bool {
 // State::deliver_msi: the same, with the fault the Rust build reports.
 pub fn m_deliver_msi(inout f: Fabric, addr: u64, data: u64) eff [Fail[IntcFault]] {
     for b in 0..f.mblk.len() {
-        let l = locate(in f, b, addr);
-        if l.k != none() {
-            if l.g < slot(in f, b, l.k).nguest {
-                let i = file_idx(in f, b, l.k, l.g);
-                m_imsic_mmio_write32(inout f.imsic, i, l.off, data);
-                return;
-            }
-            Fail::raise(IntcFault::Unmapped(addr));
+        match locate(in f, b, addr) {
+            Option::Some(l) => {
+                if l.g < slot(in f, b, l.k).nguest {
+                    let i = file_idx(in f, b, l.k, l.g);
+                    m_imsic_mmio_write32(inout f.imsic, i, l.off, data);
+                    return;
+                }
+                Fail::raise(IntcFault::Unmapped(addr));
+            },
+            Option::None => (),
         }
     }
     for d in 0..f.dom.len() {
@@ -899,7 +919,7 @@ fn chdr(in f: Fabric, b: u64) -> ClintHdr {
             ntgt: 0,
             slot_off: 0,
             nslot: 0,
-            mtime: none(),
+            mtime: Option::None,
         },
     }
 }
@@ -922,11 +942,11 @@ pub fn m_add_clint(
         Option::None => 0,
     };
     let mtime = if kind == 0 {
-        base0 +% 49144
+        Option::Some(base0 +% 49144)
     } else if kind == 3 {
-        base0
+        Option::Some(base0)
     } else {
-        none()
+        Option::None
     };
     let h = ClintHdr {
         kind,
@@ -943,62 +963,68 @@ pub fn m_add_clint(
     f.c_tgt.extend(in targets);
     for k in 0..n {
         f.c_sip.push(false);
-        f.c_cmp.push(18446744073709551615);
+        f.c_cmp.push(mtimecmp_reset());
     }
     f.clint.push(h);
 }
 
-fn ctgt(in f: Fabric, h: ClintHdr, i: u64) -> u64 {
+fn ctgt(in f: Fabric, h: ClintHdr, i: u64) -> Option[u64] {
     if i < h.ntgt {
-        w_at(in f.c_tgt.as_slice(), h.tgt_off +% i)
+        Option::Some(w_at(in f.c_tgt.as_slice(), h.tgt_off +% i))
     } else {
-        none()
+        Option::None
     }
 }
 
-fn sw_target(in f: Fabric, h: ClintHdr, k: u64) -> u64 {
+fn sw_target(in f: Fabric, h: ClintHdr, k: u64) -> Option[u64] {
     if h.kind == 0 {
         ctgt(in f, h, 2 *% k)
     } else if h.kind == 1 || h.kind == 2 {
         ctgt(in f, h, k)
     } else {
-        none()
+        Option::None
     }
 }
 
-fn timer_target(in f: Fabric, h: ClintHdr, k: u64) -> u64 {
+fn timer_target(in f: Fabric, h: ClintHdr, k: u64) -> Option[u64] {
     if h.kind == 0 {
         ctgt(in f, h, (2 *% k) +% 1)
     } else if h.kind == 3 {
         ctgt(in f, h, k)
     } else {
-        none()
+        Option::None
     }
 }
 
-fn mt_index(in f: Fabric, addr: u64) -> u64 {
+fn mt_index(in f: Fabric, addr: u64) -> Option[u64] {
     for i in 0..f.mt_addr.len() {
         if w_at(in f.mt_addr.as_slice(), i) == addr {
-            return i;
+            return Option::Some(i);
         }
     }
-    none()
+    Option::None
 }
 
 fn mtime_at(in f: Fabric, addr: u64) -> u64 {
-    let i = mt_index(in f, addr);
-    if i == none() {
-        0
-    } else {
-        w_at(in f.mt_val.as_slice(), i)
+    match mt_index(in f, addr) {
+        Option::Some(i) => w_at(in f.mt_val.as_slice(), i),
+        Option::None => 0,
+    }
+}
+
+// The block's MTIME, 0 for a block without one.
+fn block_mtime(in f: Fabric, h: ClintHdr) -> u64 {
+    match h.mtime {
+        Option::Some(addr) => mtime_at(in f, addr),
+        Option::None => 0,
     }
 }
 
 // The counter at `addr`, created at 0 if new.
 fn mt_entry(inout f: Fabric, addr: u64) -> u64 {
-    let i = mt_index(in f, addr);
-    if i != none() {
-        return i;
+    match mt_index(in f, addr) {
+        Option::Some(i) => return i,
+        Option::None => (),
     }
     f.mt_addr.push(addr);
     f.mt_val.push(0);
@@ -1010,11 +1036,8 @@ pub fn m_hart_mtime(in f: Fabric, hart: u64) -> u64 {
     for b in 0..f.clint.len() {
         let h = chdr(in f, b);
         for k in 0..h.nslot {
-            if timer_target(in f, h, k) == want {
-                if h.mtime == none() {
-                    return 0;
-                }
-                return mtime_at(in f, h.mtime);
+            if timer_target(in f, h, k) == Option::Some(want) {
+                return block_mtime(in f, h);
             }
         }
     }
@@ -1024,8 +1047,11 @@ pub fn m_hart_mtime(in f: Fabric, hart: u64) -> u64 {
 pub fn m_advance_mtime(inout f: Fabric, ticks: u64) {
     for b in 0..f.clint.len() {
         let h = chdr(in f, b);
-        if h.mtime != none() {
-            let _ = mt_entry(inout f, h.mtime);
+        match h.mtime {
+            Option::Some(addr) => {
+                let _ = mt_entry(inout f, addr);
+            },
+            Option::None => (),
         }
     }
     for i in 0..f.mt_val.len() {
@@ -1040,7 +1066,7 @@ pub fn m_clear_ssip(inout f: Fabric, hart: u64) {
         let h = chdr(in f, b);
         if h.kind == 2 {
             for k in 0..h.nslot {
-                if sw_target(in f, h, k) == want {
+                if sw_target(in f, h, k) == Option::Some(want) {
                     set_b(inout f.c_sip, h.slot_off +% k, false);
                 }
             }
@@ -1107,11 +1133,7 @@ fn clint_read32(in f: Fabric, addr: u64) -> u64 eff [Fail[IntcFault]] {
     let at = block_at(in f, addr);
     let h = chdr(in f, at.b);
     let off = at.off;
-    let mtime = if h.mtime == none() {
-        0
-    } else {
-        mtime_at(in f, h.mtime)
-    };
+    let mtime = block_mtime(in f, h);
     if h.kind == 0 {
         if off < 16384 {
             return sip_read(in f, h, off >> 2, addr);
@@ -1158,10 +1180,13 @@ fn cmp_write(inout f.{c_cmp}: Fabric, h: ClintHdr, rel: u64, addr: u64, v: u64)
     set_w(inout f.c_cmp, at, set_half(old, (rel & 7) == 4, v));
 }
 
-fn mtime_write(inout f.{mt_val}: Fabric, m: u64, hi: bool, v: u64) {
-    if m != none() {
-        let old = w_at(in f.mt_val.as_slice(), m);
-        set_w(inout f.mt_val, m, set_half(old, hi, v));
+fn mtime_write(inout f.{mt_val}: Fabric, m: Option[u64], hi: bool, v: u64) {
+    match m {
+        Option::Some(i) => {
+            let old = w_at(in f.mt_val.as_slice(), i);
+            set_w(inout f.mt_val, i, set_half(old, hi, v));
+        },
+        Option::None => (),
     }
 }
 
@@ -1170,10 +1195,9 @@ fn clint_write32(inout f: Fabric, addr: u64, v: u64) eff [Fail[IntcFault]] {
     let h = chdr(in f, at.b);
     let off = at.off;
     // As the Rust build: the block's counter exists once it is written.
-    let m = if h.mtime == none() {
-        none()
-    } else {
-        mt_entry(inout f, h.mtime)
+    let m = match h.mtime {
+        Option::Some(addr) => Option::Some(mt_entry(inout f, addr)),
+        Option::None => Option::None,
     };
     if h.kind == 1 || (h.kind == 0 && off < 16384) {
         let i = off >> 2;
@@ -1218,15 +1242,17 @@ fn clint_write32(inout f: Fabric, addr: u64, v: u64) eff [Fail[IntcFault]] {
 // ---------------------------------------------------------------- registers
 
 pub fn m_read32(inout f: Fabric, addr: u64) -> u64 eff [Fail[IntcFault]] {
-    let p = plic_at(in f, addr);
-    if p != none() {
-        return plic_read32(inout f, p, addr);
+    match plic_at(in f, addr) {
+        Option::Some(p) => return plic_read32(inout f, p, addr),
+        Option::None => (),
     }
-    let d = aplic_at(in f, addr);
-    if d != none() {
-        let v = aplic_read(inout f, d, addr);
-        m_settle(inout f);
-        return v;
+    match aplic_at(in f, addr) {
+        Option::Some(d) => {
+            let v = aplic_read(inout f, d, addr);
+            m_settle(inout f);
+            return v;
+        },
+        Option::None => (),
     }
     if in_any_imsic(in f, addr) {
         if (addr & 3) != 0 {
@@ -1238,16 +1264,20 @@ pub fn m_read32(inout f: Fabric, addr: u64) -> u64 eff [Fail[IntcFault]] {
 }
 
 pub fn m_write32(inout f: Fabric, addr: u64, v: u64) eff [Fail[IntcFault]] {
-    let p = plic_at(in f, addr);
-    if p != none() {
-        plic_write32(inout f, p, addr, v);
-        return;
+    match plic_at(in f, addr) {
+        Option::Some(p) => {
+            plic_write32(inout f, p, addr, v);
+            return;
+        },
+        Option::None => (),
     }
-    let d = aplic_at(in f, addr);
-    if d != none() {
-        m_aplic_raw_write32(inout f, d, addr, v);
-        m_settle(inout f);
-        return;
+    match aplic_at(in f, addr) {
+        Option::Some(d) => {
+            m_aplic_raw_write32(inout f, d, addr, v);
+            m_settle(inout f);
+            return;
+        },
+        Option::None => (),
     }
     if in_any_imsic(in f, addr) {
         if (addr & 3) != 0 {
@@ -1261,19 +1291,19 @@ pub fn m_write32(inout f: Fabric, addr: u64, v: u64) eff [Fail[IntcFault]] {
 
 // ---------------------------------------------------------------- hypervisor
 
-fn hy_index(in f: Fabric, hart: u64) -> u64 {
+fn hy_index(in f: Fabric, hart: u64) -> Option[u64] {
     for i in 0..f.hy_hart.len() {
         if w_at(in f.hy_hart.as_slice(), i) == hart {
-            return i;
+            return Option::Some(i);
         }
     }
-    none()
+    Option::None
 }
 
 fn hy_entry(inout f: Fabric, hart: u64) -> u64 {
-    let i = hy_index(in f, hart);
-    if i != none() {
-        return i;
+    match hy_index(in f, hart) {
+        Option::Some(i) => return i,
+        Option::None => (),
     }
     f.hy_hart.push(hart);
     f.hy_vgein.push(0);
@@ -1282,20 +1312,16 @@ fn hy_entry(inout f: Fabric, hart: u64) -> u64 {
 }
 
 pub fn m_vgein(in f: Fabric, hart: u64) -> u64 {
-    let i = hy_index(in f, hart);
-    if i == none() {
-        0
-    } else {
-        w_at(in f.hy_vgein.as_slice(), i)
+    match hy_index(in f, hart) {
+        Option::Some(i) => w_at(in f.hy_vgein.as_slice(), i),
+        Option::None => 0,
     }
 }
 
 pub fn m_hgeie(in f: Fabric, hart: u64) -> u64 {
-    let i = hy_index(in f, hart);
-    if i == none() {
-        0
-    } else {
-        w_at(in f.hy_hgeie.as_slice(), i)
+    match hy_index(in f, hart) {
+        Option::Some(i) => w_at(in f.hy_hgeie.as_slice(), i),
+        Option::None => 0,
     }
 }
 
@@ -1310,27 +1336,29 @@ pub fn m_set_hgeie(inout f: Fabric, hart: u64, v: u64) {
 }
 
 // `hart`'s S-level IMSIC file and GEILEN (guest files 1..=GEILEN): `b << 32
-// | k` in `k` and GEILEN in `g`, or `k` none().
-pub fn m_guest_files(in f: Fabric, hart: u64) -> Located {
-    let bk = m_imsic_file(in f, target(hart, seip()));
-    if bk == none() {
-        return Located { k: none(), g: 0, off: 0 };
-    }
+// | k` in `k` and GEILEN in `g`.
+pub fn m_guest_files(in f: Fabric, hart: u64) -> Option[Located] {
+    let bk = match m_imsic_file(in f, target(hart, seip())) {
+        Option::Some(word) => word,
+        Option::None => return Option::None,
+    };
     let n = slot(in f, bk >> 32, bk & 4294967295).nguest;
     let g = if n == 0 { 0 } else { n -% 1 };
-    Located { k: bk, g: if g > 63 { 63 } else { g }, off: 0 }
+    Option::Some(Located { k: bk, g: if g > 63 { 63 } else { g }, off: 0 })
 }
 
 pub fn m_geilen(in f: Fabric, hart: u64) -> u64 {
-    let gf = m_guest_files(in f, hart);
-    if gf.k == none() { 0 } else { gf.g }
+    match m_guest_files(in f, hart) {
+        Option::Some(gf) => gf.g,
+        Option::None => 0,
+    }
 }
 
 pub fn m_hgeip(in f: Fabric, hart: u64) -> u64 {
-    let gf = m_guest_files(in f, hart);
-    if gf.k == none() {
-        return 0;
-    }
+    let gf = match m_guest_files(in f, hart) {
+        Option::Some(files) => files,
+        Option::None => return 0,
+    };
     let first = slot(in f, gf.k >> 32, gf.k & 4294967295).first;
     let mut acc: u64 = 0;
     let mut g: u64 = 1;
@@ -1347,10 +1375,10 @@ pub fn m_hgeip(in f: Fabric, hart: u64) -> u64 {
 }
 
 pub fn m_clip_hgeie(inout f: Fabric, hart: u64) {
-    let i = hy_index(in f, hart);
-    if i == none() {
-        return;
-    }
+    let i = match hy_index(in f, hart) {
+        Option::Some(entry) => entry,
+        Option::None => return,
+    };
     let n = m_geilen(in f, hart);
     let mask = wrapping_shl_u64(wrapping_shl_u64(1, wrapping_u32(n)) -% 1, 1);
     let old = w_at(in f.hy_hgeie.as_slice(), i);
@@ -1361,8 +1389,11 @@ pub fn m_clip_hgeie(inout f: Fabric, hart: u64) {
 // exception.
 fn vs_file(in f: Fabric, hart: u64) -> u64 eff [Fail[IntcFault]] {
     let vgein = m_vgein(in f, hart);
-    let gf = m_guest_files(in f, hart);
-    if gf.k == none() || vgein == 0 || vgein > gf.g {
+    let gf = match m_guest_files(in f, hart) {
+        Option::Some(files) => files,
+        Option::None => Fail::raise(IntcFault::NoGuestFile { hart, vgein }),
+    };
+    if vgein == 0 || vgein > gf.g {
         Fail::raise(IntcFault::NoGuestFile { hart, vgein });
     }
     file_idx(in f, gf.k >> 32, gf.k & 4294967295, vgein)
@@ -1429,10 +1460,10 @@ fn wired_level(in f: Fabric, want: u64) -> bool {
 pub fn m_level(in f: Fabric, hart: u64, cause: u64) -> bool {
     let want = target(hart, cause);
     if cause == meip() || cause == seip() {
-        let bk = m_imsic_file(in f, want);
-        if bk == none() {
-            return wired_level(in f, want);
-        }
+        let bk = match m_imsic_file(in f, want) {
+            Option::Some(word) => word,
+            Option::None => return wired_level(in f, want),
+        };
         // With an interrupt file at this level, `eidelivery` picks the file
         // (1) or the PLIC/APLIC (0x40000000) (AIA §3.8.1).
         let i = file_idx(in f, bk >> 32, bk & 4294967295, 0);
@@ -1450,7 +1481,9 @@ pub fn m_level(in f: Fabric, hart: u64, cause: u64) -> bool {
         for b in 0..f.clint.len() {
             let h = chdr(in f, b);
             for k in 0..h.nslot {
-                if b_at(in f.c_sip.as_slice(), h.slot_off +% k) && sw_target(in f, h, k) == want {
+                if b_at(in f.c_sip.as_slice(), h.slot_off +% k)
+                    && sw_target(in f, h, k) == Option::Some(want)
+                {
                     return true;
                 }
             }
@@ -1461,14 +1494,10 @@ pub fn m_level(in f: Fabric, hart: u64, cause: u64) -> bool {
         for b in 0..f.clint.len() {
             let h = chdr(in f, b);
             if h.kind == 0 || h.kind == 3 {
-                let now = if h.mtime == none() {
-                    0
-                } else {
-                    mtime_at(in f, h.mtime)
-                };
+                let now = block_mtime(in f, h);
                 for k in 0..h.nslot {
                     if now >= w_at(in f.c_cmp.as_slice(), h.slot_off +% k)
-                        && timer_target(in f, h, k) == want
+                        && timer_target(in f, h, k) == Option::Some(want)
                     {
                         return true;
                     }
@@ -1515,19 +1544,21 @@ fn claimed(kind: u64, a: u64, b: u64, number: u64) -> Claim {
 // claim reports number 0.
 pub fn m_claim_external(inout f: Fabric, hart: u64, cause: u64) -> Claim {
     let want = target(hart, cause);
-    let bk = m_imsic_file(in f, want);
-    if bk != none() {
-        let b = bk >> 32;
-        let k = bk & 4294967295;
-        let i = file_idx(in f, b, k, 0);
-        if m_imsic_asserted(in f.imsic, i) {
-            let v = m_imsic_claim(inout f.imsic, i);
-            return claimed(2, b, k, v >> 16);
-        }
-        if m_imsic_hdr(in f.imsic, i).delivery != 1073741824 {
-            // The file, not the PLIC/APLIC, supplies this level.
-            return Claim { found: false, kind: 0, a: 0, b: 0, number: 0 };
-        }
+    match m_imsic_file(in f, want) {
+        Option::Some(bk) => {
+            let b = bk >> 32;
+            let k = bk & 4294967295;
+            let i = file_idx(in f, b, k, 0);
+            if m_imsic_asserted(in f.imsic, i) {
+                let v = m_imsic_claim(inout f.imsic, i);
+                return claimed(2, b, k, v >> 16);
+            }
+            if m_imsic_hdr(in f.imsic, i).delivery != 1073741824 {
+                // The file, not the PLIC/APLIC, supplies this level.
+                return Claim { found: false, kind: 0, a: 0, b: 0, number: 0 };
+            }
+        },
+        Option::None => (),
     }
     for d in 0..f.dom.len() {
         let t = topo(in f, d);
@@ -1554,9 +1585,8 @@ pub fn m_claim_external(inout f: Fabric, hart: u64, cause: u64) -> Claim {
     Claim { found: false, kind: 0, a: 0, b: 0, number: 0 }
 }
 
-// Completes `number` on the controller a claim named. `fwd_d`/`fwd_s` are
-// the APLIC domain and source that forward an IMSIC identity (none() when
-// none does).
+// Completes `number` on the controller a claim named. `fwd` is the APLIC
+// domain and source that forward an IMSIC identity, if one does.
 pub fn m_complete_external(
     inout f: Fabric,
     hart: u64,
@@ -1564,32 +1594,40 @@ pub fn m_complete_external(
     kind: u64,
     a: u64,
     number: u64,
-    fwd_d: u64,
-    fwd_s: u64,
+    fwd: Option[AplicSource],
 ) {
     if kind == 0 {
-        let c = m_plic_context(in f, a, target(hart, cause));
-        if c != none() {
-            let h = plic_hdr(in f, a);
-            plic_complete(inout f, h, c, number);
+        match m_plic_context(in f, a, target(hart, cause)) {
+            Option::Some(c) => {
+                let h = plic_hdr(in f, a);
+                plic_complete(inout f, h, c, number);
+            },
+            Option::None => (),
         }
         return;
     }
-    if kind == 2 && fwd_d != none() {
-        // Linux's APLIC-MSI EOI: a level source still asserted after its
-        // handler is re-triggered through setipnum (AIA §4.9.2).
-        let mode = m_aplic_mode(in f.aplic, fwd_d, fwd_s);
-        if mode == 6 || mode == 7 {
-            let base = m_aplic_hdr(in f.aplic, fwd_d).base;
-            let r: Lifted = handle Fail[AiaFault] in {
-                m_aplic_write32(inout f.aplic, fwd_d, base +% 7388, fwd_s);
-                ok(0)
-            } with {
-                return v => v,
-                raise(e, k) => failed(e),
-            };
-            m_settle(inout f);
+    if kind == 2 {
+        match fwd {
+            Option::Some(wire) => resend_level(inout f, wire),
+            Option::None => (),
         }
+    }
+}
+
+// Linux's APLIC-MSI EOI: a level source still asserted after its handler is
+// re-triggered through setipnum (AIA §4.9.2).
+fn resend_level(inout f: Fabric, wire: AplicSource) {
+    let mode = m_aplic_mode(in f.aplic, wire.domain, wire.source);
+    if mode == 6 || mode == 7 {
+        let base = m_aplic_hdr(in f.aplic, wire.domain).base;
+        let r: Lifted = handle Fail[AiaFault] in {
+            m_aplic_write32(inout f.aplic, wire.domain, base +% 7388, wire.source);
+            ok(0)
+        } with {
+            return v => v,
+            raise(e, k) => failed(e),
+        };
+        m_settle(inout f);
     }
 }
 

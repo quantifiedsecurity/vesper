@@ -398,6 +398,8 @@ pub fn ty_word(t: Ty) -> u64 {
 copy struct Trampoline {
     target: u32,
     key: u64,
+    // The function that frees the context after the call, or `NONE`.
+    release: u32,
     function: u32,
 }
 
@@ -422,8 +424,7 @@ fn snapshot(in m: Module) -> Module {
     let mut records = ChunkSeq::with_capacity[Trampoline](m.trampolines.len());
     for i in 0..m.trampolines.len() {
         match m.trampolines.try_get(i) {
-            Option::Some(t) =>
-                records.push(Trampoline { target: t.target, key: t.key, function: t.function }),
+            Option::Some(t) => records.push(t),
             Option::None => {},
         }
     }
@@ -2190,20 +2191,22 @@ const NO_CONTEXT: u64 = 18446744073709551615;
 // C callback signatures are module-local. Construct the wrapper once per
 // (callee, callback type), extending arguments according to C's ABI.
 pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) -> Option[FuncId] {
-    define_shim(inout m, target, key, sig, NO_CONTEXT)
+    define_shim(inout m, target, key, sig, NO_CONTEXT, Option::None)
 }
 
 // A trampoline for a callback type whose C parameter `context` is the record
 // of a function value: `target`, the record's code, takes it first, then the
-// other parameters in order.
+// other parameters in order. A `release` function is then called with the
+// context, for a record C calls once.
 pub fn define_context_trampoline(
     inout m: Module,
     target: FuncId,
     key: u64,
     sig: SigId,
     context: u64,
+    release: Option[FuncId],
 ) -> Option[FuncId] {
-    define_shim(inout m, target, key, sig, context)
+    define_shim(inout m, target, key, sig, context, release)
 }
 
 fn define_shim(
@@ -2212,10 +2215,15 @@ fn define_shim(
     key: u64,
     sig: SigId,
     context: u64,
+    release: Option[FuncId],
 ) -> Option[FuncId] {
+    let released = match release {
+        Option::Some(f) => f.id,
+        Option::None => NONE,
+    };
     for i in 0..m.trampolines.len() {
         match m.trampolines.try_get(i) {
-            Option::Some(t) => if t.target == target.id && t.key == key {
+            Option::Some(t) => if t.target == target.id && t.key == key && t.release == released {
                 return Option::Some(FuncId { id: t.function });
             },
             Option::None => (),
@@ -2256,12 +2264,24 @@ fn define_shim(
     }
     let _ = ins_call(inout b, callee, in args.as_slice());
     return_vector(inout b.raw.f.work.ids, sink args);
+    // The call is still the last instruction here.
+    let returned = if c.rn == 0 {
+        NONE
+    } else {
+        inst_result(inout b, 0).id
+    };
+    if let Option::Some(f) = release {
+        let free = m.import_function(inout b, f);
+        let mut held = ChunkSeq::new[u32]();
+        held.push(block_param(inout b, block, n32(context)).id);
+        let _ = ins_call(inout b, free, in held.as_slice());
+    }
     if c.rn == 0 {
         let empty = ChunkSeq::new[u32]();
         ins_return(inout b, in empty.as_slice());
     } else {
         let ret = outer.try_get(w(c.r0)).unwrap_or(missing);
-        let result = inst_result(inout b, 0);
+        let result = Value { id: returned };
         let value = convert_word(inout b, result, Ty { code: ret.ty }, ret.ext == Ext::Sext);
         ins_return1(inout b, value);
     }
@@ -2270,7 +2290,7 @@ fn define_shim(
     if !define_function(inout m, trampoline, sink b) {
         return Option::None;
     }
-    m.trampolines.push(Trampoline { target: target.id, key, function: id });
+    m.trampolines.push(Trampoline { target: target.id, key, release: released, function: id });
     Option::Some(trampoline)
 }
 

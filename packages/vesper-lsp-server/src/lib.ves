@@ -99,15 +99,15 @@ use @vesper/lsp::commands::{
 use @vesper/serde::{Doc, Kind};
 use @vesper/span::Position;
 use @vesper/vsys::module_parse::reads_as_sys_module;
-use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
+use self::mirrors::{mirror_forget, mirror_pack, mirror_ready, mirror_set};
 use self::schema::{SchemaViews, blocks_edits, has_views, is_preview, no_views, schema_definition};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
 const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
 
-// The most records the proof ledger keeps: a session that runs more
-// `vesper.proofAudit` commands ends with its decline.
+// The most records the proof ledger keeps: a `vesper.proofAudit` command
+// past them is declined.
 const MAX_PROOF_RECORDS: u64 = 4096;
 // The accepted opens and changes after which the session resets its
 // database and every open document reopens (`RESET_REVISIONS`).
@@ -138,6 +138,10 @@ const ENGINE_STARTED: u64 = 0;
 const READ_END: i64 = 0;
 const READ_WAITED: i64 = -1;
 const WAIT_FOREVER: i64 = -1;
+
+// The error that answers a request the session declines.
+const DECLINED_CODE: i64 = -32003;
+const DECLINED_MESSAGE: Str = "Checked source analysis is unavailable";
 
 // The text of a session the Vesper session cannot answer, as
 // `refused` words it for the other engines of `vesper`; the
@@ -357,6 +361,34 @@ fn refuse_request(
     r: Refusal,
     limits: Plimits,
 ) -> Next {
+    error_reply(inout s, in doc, in body, env, refusal_code(r), refusal_message(r), limits)
+}
+
+// The error response to a request the session declines: the server stays up.
+// A notification has no response.
+fn decline(
+    inout s.{error, r#out}: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    limits: Plimits,
+) -> Next {
+    if env.kind != Envelope::Request {
+        return Next::NextGo;
+    }
+    error_reply(inout s, in doc, in body, env, DECLINED_CODE, DECLINED_MESSAGE, limits)
+}
+
+// The error response `code` and `message` to the request `env`.
+fn error_reply(
+    inout s.{error, r#out}: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    code: i64,
+    message: Str,
+    limits: Plimits,
+) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     words.push(Envelope::Response);
@@ -368,8 +400,7 @@ fn refuse_request(
     words.push(0);
     words.push(pool.len());
     words.push(PAYLOAD_ERROR);
-    words.push(wrapping_u64(refusal_code(r)));
-    let message = refusal_message(r);
+    words.push(wrapping_u64(code));
     words.push(pool.len());
     words.push(message.len());
     pool.extend(in message.as_bytes());
@@ -770,7 +801,7 @@ fn session_answer(
         }
         if !record.is_empty() {
             if s.proof_records >= MAX_PROOF_RECORDS {
-                return fail(inout s, in DECLINED);
+                return decline(inout s, in doc, in body, env, limits);
             }
             s.proof_ledger.extend(in record.as_slice());
             s.proof_records = s.proof_records +% 1;
@@ -782,7 +813,7 @@ fn session_answer(
             return answer_json_error(inout s, env, limits, in result.as_slice());
         }
     }
-    fail(inout s, in DECLINED)
+    decline(inout s, in doc, in body, env, limits)
 }
 
 // The open documents as the request seam reads them: the count, then per
@@ -964,9 +995,9 @@ fn is_manifest(in uri: Slice[u8]) -> bool {
 
 // Reopens the recovery mirror of every open document, as the session
 // does when it resets its database (after `RESET_REVISIONS` accepted opens
-// and changes, and with every close); false when the session cannot tell
-// what the engine records.
-fn reset_mirrors(inout s.{mirrors, revisions, snapshots}: Server) -> bool {
+// and changes, and with every close). A document the session cannot record
+// has no record.
+fn reset_mirrors(inout s.{mirrors, revisions, snapshots}: Server) {
     s.mirrors.truncate(0);
     s.revisions = 0;
     let none = ChunkSeq::new[u8]();
@@ -976,41 +1007,40 @@ fn reset_mirrors(inout s.{mirrors, revisions, snapshots}: Server) -> bool {
         let mut text = ChunkSeq::new[u8]();
         doc_at(in s.snapshots, i, inout uri, inout text);
         let mut next = ChunkSeq::new[u8]();
-        if !lsp_recovery_mirror(false, in none.as_slice(), in text.as_slice(), inout next) {
-            return false;
+        if lsp_recovery_mirror(false, in none.as_slice(), in text.as_slice(), inout next) {
+            mirror_set(inout s.mirrors, in uri.as_slice(), in next.as_slice());
         }
-        mirror_set(inout s.mirrors, in uri.as_slice(), in next.as_slice());
     }
-    true
 }
 
 // `Session::accepted`: the mirror of the document `uri` follows its change
 // from `old` to `text` (an open has no old text), or every document
-// reopens once enough revisions were accepted.
+// reopens once enough revisions were accepted. A change the session cannot
+// follow drops the record, so the next change records the document afresh.
 fn accept_mirror(
     inout s.{mirrors, revisions, snapshots}: Server,
     in uri: Slice[u8],
     in old: Slice[u8],
     in text: Slice[u8],
-) -> bool {
+) {
     s.revisions = s.revisions +% 1;
     if s.revisions >= RESET_REVISIONS {
-        return reset_mirrors(inout s);
+        reset_mirrors(inout s);
+        return;
     }
     let ready = mirror_ready(in s.mirrors.as_slice(), in uri);
     let mut next = ChunkSeq::new[u8]();
-    if !lsp_recovery_mirror(ready, in old, in text, inout next) {
-        return false;
+    if lsp_recovery_mirror(ready, in old, in text, inout next) {
+        mirror_set(inout s.mirrors, in uri, in next.as_slice());
+    } else {
+        mirror_forget(inout s.mirrors, in uri);
     }
-    mirror_set(inout s.mirrors, in uri, in next.as_slice());
-    true
 }
 
 // The Vesper session's answer to a document notification that passed the
 // gates: the mirror takes the change as the store accepts
-// it, and the notification publishes the document's diagnostics. A
-// notification the store rejects, a manifest and a document the publish seam
-// declines end the session with its decline.
+// it, and the notification publishes the document's diagnostics. A manifest
+// is not analyzed, and its notifications are ignored.
 fn native_document(
     inout s.{
         payload,
@@ -1036,7 +1066,7 @@ fn native_document(
     let mut uri_bytes = ChunkSeq::new[u8]();
     decoded(in doc, in body, get(in doc, in body, td, in "uri"), inout uri_bytes);
     if is_manifest(in uri_bytes.as_slice()) {
-        return fail(inout s, in DECLINED);
+        return Next::NextGo;
     }
     // The formatting copy follows every open, change and close; a refusal
     // leaves it as it was, as the standard store's does.
@@ -1057,9 +1087,7 @@ fn native_document(
         forget(inout s.checked_docs, in doc, in body, env.params);
         // Closing resets the session's database, which reopens the
         // documents that remain.
-        if !reset_mirrors(inout s) {
-            return fail(inout s, in DECLINED);
-        }
+        reset_mirrors(inout s);
         s.payload.clear();
         s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
         put_json_string(inout s.payload, in uri_bytes.as_slice());
@@ -1107,28 +1135,26 @@ fn native_document(
     if !found || !moved || sent != Option::Some(version) {
         return fail(inout s, in DECLINED);
     }
-    if !accept_mirror(
+    accept_mirror(
         inout s,
         in uri_bytes.as_slice(),
         in old_text.as_slice(),
         in text_bytes.as_slice(),
-    ) {
-        forget(inout s.snapshots, in doc, in body, env.params);
-        return fail(inout s, in DECLINED);
-    }
+    );
     guard let Option::Some(uri) = String::from_utf8(in uri_bytes.as_slice()) else {
         return fail(inout s, in DECLINED);
     };
     guard let Option::Some(text) = String::from_utf8(in text_bytes.as_slice()) else {
         return fail(inout s, in DECLINED);
     };
-    let (answered, params) = lsp_publish_diagnostics(
+    let (analyzed, params) = lsp_publish_diagnostics(
         in uri.as_str(),
         version,
         in text.as_str(),
         s.publication,
     );
-    if !answered {
+    // Only a build without a session writes no params.
+    if !analyzed && params.is_empty() {
         forget(inout s.snapshots, in doc, in body, env.params);
         return fail(inout s, in DECLINED);
     }
@@ -1142,7 +1168,13 @@ fn native_document(
         // The package loader can overlay one snapshot here. A second
         // unsaved buffer could invalidate a result checked against disk.
         // Never put a package-only success into the standalone symbol cache.
-        if !sys_module && s.client.chunk != 0 && !s.mirrors_lost && doc_count(in s.snapshots) == 1 {
+        // It does not run for a document the session cannot analyze.
+        if analyzed
+            && !sys_module
+            && s.client.chunk != 0
+            && !s.mirrors_lost
+            && doc_count(in s.snapshots) == 1
+        {
             s.pending_publish = params;
             return Next::NextGo;
         }
@@ -1764,7 +1796,7 @@ fn serve_live_with_views(
             } else if outcome == SESSION_ERROR {
                 answer_json_error(inout s, env, limits, in result.as_slice())
             } else {
-                fail(inout s, in DECLINED)
+                decline(inout s, in doc, in pending[from..end], env, limits)
             };
         }
         if !flush(inout s) {

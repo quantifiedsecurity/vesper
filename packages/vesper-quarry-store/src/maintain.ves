@@ -24,7 +24,7 @@ use @vesper/quarry-catalog::{
 };
 use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt};
 use @vesper/quarry-store-log::log_flush;
-use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError, TreeShape, Why};
+use @vesper/quarry-tree::{Fault, Key, Pages, TreeCfg, TreeError, TreeShape, Why, why_text};
 use @vesper/quarry-tree::entries::{Entries, entries_len, entries_new, is_tomb, key_at, push_entry};
 use @vesper/quarry-tree::leaf::{compact, garbage};
 use @vesper/quarry-tree::page_format::{KIND_INTERNAL, KIND_LEAF};
@@ -40,7 +40,6 @@ use self::pager::{SnapshotPager, snapshot_find, snapshot_insert, snapshot_pager_
 use self::staging::Staging;
 use self::store::{Store, check_usable, poison_on, refresh_visible, set_contains, set_insert};
 
-const NO_LEVEL: u64 = 18446744073709551615;
 const NO_TXN: u64 = 0;
 const NO_TS: u64 = 0;
 // The first batch of victims of vacuum is `max_group_pages` over this many
@@ -83,7 +82,7 @@ fn children_of(in b: Slice[u8]) -> ChunkSeq[u64] {
 fn read_entries(
     inout s: Store,
     id: u64,
-    expect: u64,
+    expect: Option[u64],
     depth: u64,
     inout found: Entries,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
@@ -91,8 +90,10 @@ fn read_entries(
         return Result::Err(corrupt(in TOO_DEEP));
     }
     let bytes = core_copy(inout s.core, id)?;
-    if expect != NO_LEVEL && expect != level(in bytes.as_slice()) {
-        return Result::Err(corrupt(in CHILD_LEVEL));
+    if let Option::Some(want) = expect {
+        if want != level(in bytes.as_slice()) {
+            return Result::Err(corrupt(in CHILD_LEVEL));
+        }
     }
     let what = kind(in bytes.as_slice());
     if what == KIND_INTERNAL {
@@ -100,7 +101,7 @@ fn read_entries(
         let children = children_of(in bytes.as_slice());
         for i in 0..children.len() {
             let child = children.try_get(i).unwrap_or(0);
-            read_entries(inout s, child, child_level, depth +% 1, inout found)?;
+            read_entries(inout s, child, Option::Some(child_level), depth +% 1, inout found)?;
         }
         return Result::Ok(true);
     }
@@ -120,7 +121,7 @@ fn read_entries(
 fn tree_entries(inout s: Store, root: u64, ncols: u64) -> Result[Entries, StoreError]
     eff [Ffi[QuarryOs]] {
     let mut found = entries_new(ncols);
-    read_entries(inout s, root, NO_LEVEL, 0, inout found)?;
+    read_entries(inout s, root, Option::None, 0, inout found)?;
     Result::Ok(found)
 }
 
@@ -241,7 +242,9 @@ fn check_index(
     inout owned: ChunkSeq[u64],
 ) -> Result[TreeShape, StoreError] eff [Ffi[QuarryOs]] {
     let owner = meta_index_table(in s.meta, index);
-    let t = meta_find_table(in s.meta, in owner.as_slice());
+    let Option::Some(t) = meta_find_table(in s.meta, in owner.as_slice()) else {
+        return Result::Err(corrupt(in why_text(Why::TableVanished)));
+    };
     let tags = table_tags(in s.meta, t);
     let column = meta_index_column(in s.meta, index);
     let mut ty = ChunkSeq::new[u8]();
@@ -361,7 +364,9 @@ impl GroupBody for VacuumBody {
         in txns: Txns,
         cfg: TreeCfg,
     ) -> Result[Result[u64, StoreError], TreeError] {
-        let t = meta_find_table(in st.map.meta, in self.table.as_slice());
+        let Option::Some(t) = meta_find_table(in st.map.meta, in self.table.as_slice()) else {
+            return Result::Err(TreeError { fault: Fault::TreeCorrupt, why: Why::TableVanished });
+        };
         let tags = table_tags(in st.map.meta, t);
         let indexes = table_indexes(in st.map.meta, t);
         let mut root = meta_table_root(in st.map.meta, t);
@@ -508,7 +513,9 @@ fn vacuum_versions(
     in snapshots: ChunkSeq[u64],
     inout report: VacuumReport,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
-    let t = meta_find_table(in s.meta, in name.as_slice());
+    let Option::Some(t) = meta_find_table(in s.meta, in name.as_slice()) else {
+        return Result::Err(corrupt(in why_text(Why::TableVanished)));
+    };
     let root = meta_table_root(in s.meta, t);
     let ncols = meta_column_count(in s.meta, t);
     let entries = tree_entries(inout s, root, ncols)?;
@@ -553,7 +560,9 @@ fn compact_leaves(
     in name: ChunkSeq[u8],
     inout report: VacuumReport,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
-    let t = meta_find_table(in s.meta, in name.as_slice());
+    let Option::Some(t) = meta_find_table(in s.meta, in name.as_slice()) else {
+        return Result::Err(corrupt(in why_text(Why::TableVanished)));
+    };
     let mut ids = ChunkSeq::new[u64]();
     let table_root = meta_table_root(in s.meta, t);
     tree_page_ids(inout s, table_root, inout ids)?;

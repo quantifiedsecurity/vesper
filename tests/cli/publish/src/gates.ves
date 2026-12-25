@@ -1,0 +1,130 @@
+// The release gates a package directory takes beside the SemVer gate.
+use @vesper-std/fs::{IoError, create_dir_all};
+use @vesper/json-doc::json::{Doc, is_true, root, unique_field};
+use self::project::{
+    Project,
+    complains,
+    join,
+    manifest,
+    manifest_at,
+    matches,
+    put,
+    refused,
+    report,
+    trust,
+};
+
+// The root of `data/solution.json`.
+const VERSION: Str = "1.2.3+source";
+const OTHER_VERSION: Str = "1.2.4";
+const SOURCES: Str = "src";
+const LIBRARY: Str = "src/lib.ves";
+const ANSWER: Str = "pub fn answer() -> i64 { 42 }\n";
+const LOCK: Str = "Loom.lock";
+const INVENTORY: Str = "publish\0.\0--solution\0Loom.lock\0--json\0";
+const ROOT_MISMATCH: Str = "solution_root_mismatch";
+const AUDITED: Str = "publish\0.\0--solution\0Loom.lock\0--advisories\0advisories.json\0--audit-policy\0audit-policy.json\0--json\0";
+const ADVISORIES: Str = "advisories.json";
+const POLICY: Str = "audit-policy.json";
+// A policy under which the root's Apache-2.0 license is a finding.
+const STRICT_POLICY: Str = "{\"schema_version\":1,\"minimum_severity\":\"low\",\"allowed_licenses\":[\"MIT\"]}\n";
+const AUDIT_REJECTED: Str = "audit_rejected";
+const PARTIAL_PROOF: Str = "publish\0.\0--olean-root\0proofs\0";
+const PARTIAL_PROOF_REFUSAL: Str = "Lean proof gate requires";
+const PROOF_WITHOUT_LEAN: Str = "publish\0.\0--olean-root\0proofs\0--olean-module\0Proofs\0--theorem\0answer_is\0--lean\0no-such-lean\0";
+const NO_LEAN: Str = "cannot start Lean";
+
+// The package that `data/package-bundle.json` attests, with test keys.
+const PACKAGE_DIR: Str = "attested";
+const PACKAGE_SOURCES: Str = "attested/src";
+const PACKAGE_MANIFEST: Str = "attested/Loom.toml";
+const PACKAGE_LIBRARY: Str = "attested/src/lib.ves";
+// Its path sorts before `src/`, its name after `src`.
+const PACKAGE_NOTES: Str = "attested/src.txt";
+const NOTES: Str = "notes beside the sources\n";
+const ALTERED_NOTES: Str = "other notes\n";
+const QUORUM: Str = "publish\0attested\0--expected\0identity.json\0--policy\0policy.json\0--bundle\0bundle.json\0--artifact\0artifact.bin\0--at\0150\0--json\0";
+const SOURCE_MISMATCH: Str = "attestation_source_mismatch";
+
+// Whether the receipt is a packaged release holding a CycloneDX SBOM.
+fn inventory(in doc: Doc) -> bool {
+    let top = root(in doc);
+    let gate = unique_field(in doc, top, in "gates");
+    let sbom = unique_field(in doc, gate, in "sbom");
+    matches(in doc, top, in "status", in "packaged")
+        && matches(in doc, sbom, in "bomFormat", in "CycloneDX")
+}
+
+// The snapshot is audited: a clean report is in the receipt, and a finding
+// refuses the release.
+fn audited(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in ADVISORIES, in include_str("data/advisories.json"));
+    put(in p, in POLICY, in include_str("data/audit-policy.json"));
+    let clean = match report(in p, in AUDITED, true) {
+        Option::Some(doc) => {
+            let gate = unique_field(in doc, root(in doc), in "gates");
+            let audit = unique_field(in doc, gate, in "audit");
+            matches(in doc, audit, in "outcome", in "clean")
+        },
+        Option::None => false,
+    };
+    if !clean {
+        return false;
+    }
+    put(in p, in POLICY, in STRICT_POLICY);
+    refused(in p, in AUDITED, in AUDIT_REJECTED)
+}
+
+// The Lean proof gate runs on a package directory: its options come together,
+// and no release is made where the kernel cannot run.
+fn replayed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    complains(in p, in PARTIAL_PROOF, in PARTIAL_PROOF_REFUSAL)
+        && complains(in p, in PROOF_WITHOUT_LEAN, in NO_LEAN)
+}
+
+// The builder quorum gate takes the tree of the files the archive holds, and
+// refuses once one of them changes.
+pub fn attested(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    trust(in p);
+    put(in p, in "identity.json", in include_str("data/package-identity.json"));
+    put(in p, in "bundle.json", in include_str("data/package-bundle.json"));
+    let sources = join(in p.work.as_str(), in PACKAGE_SOURCES);
+    create_dir_all(in sources.as_str());
+    manifest_at(in p, in PACKAGE_MANIFEST, in VERSION, in "", in "");
+    put(in p, in PACKAGE_LIBRARY, in ANSWER);
+    put(in p, in PACKAGE_NOTES, in NOTES);
+    let accepted = match report(in p, in QUORUM, true) {
+        Option::Some(doc) => {
+            let gate = unique_field(in doc, root(in doc), in "gates");
+            let quorum = unique_field(in doc, gate, in "attestation");
+            is_true(in doc, unique_field(in doc, quorum, in "accepted"))
+        },
+        Option::None => false,
+    };
+    if !accepted {
+        return false;
+    }
+    put(in p, in PACKAGE_NOTES, in ALTERED_NOTES);
+    refused(in p, in QUORUM, in SOURCE_MISMATCH)
+}
+
+// A package directory's receipt holds the SBOM of its solution snapshot, and a
+// snapshot of another release is refused.
+pub fn inventoried(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in "", in "");
+    let sources = join(in p.work.as_str(), in SOURCES);
+    create_dir_all(in sources.as_str());
+    put(in p, in LIBRARY, in ANSWER);
+    put(in p, in LOCK, in include_str("data/solution.json"));
+    let inventoried = match report(in p, in INVENTORY, true) {
+        Option::Some(doc) => inventory(in doc),
+        Option::None => false,
+    };
+    if !inventoried || !replayed(in p) || !audited(in p) {
+        return false;
+    }
+    manifest(in p, in OTHER_VERSION, in "", in "");
+    refused(in p, in INVENTORY, in ROOT_MISMATCH)
+}

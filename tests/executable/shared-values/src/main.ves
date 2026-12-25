@@ -1,7 +1,9 @@
 // Values shared through `Shared`: cloned, matched through the handle, and
 // released by whichever handle goes last, from a local, a struct field or a
-// sequence. The exit status is the number of the first check that does not
-// hold, or 0.
+// sequence, or where the block or match arm that binds it ends. A guarded match
+// arm that binds a handle or a box releases it once. A handler function whose
+// clause has a scope of its own builds beside a read of a count. The exit status
+// is the number of the first check that does not hold, or 0.
 struct Block {
     rows: ChunkSeq[u64],
 }
@@ -22,6 +24,20 @@ const CHECK_LISTED: i32 = 4;
 const CHECK_SAME: i32 = 5;
 const CHECK_WORD: i32 = 6;
 const CHECK_REUSED: i32 = 7;
+const CHECK_GUARDED: i32 = 8;
+const CHECK_REFUSED: i32 = 9;
+const CHECK_BOXED: i32 = 10;
+const CHECK_SCOPED: i32 = 11;
+const CHECK_HANDLED: i32 = 12;
+
+effect Number {
+    fn next() -> u64;
+}
+
+copy struct Numbers {
+    made: u64,
+    last: u64,
+}
 
 fn block(n: u64) -> Shared[Block] {
     let mut rows = ChunkSeq::new[u64]();
@@ -103,6 +119,93 @@ fn reused() -> bool {
     n == ROWS +% 1 && b.strong_count() == 2
 }
 
+// A guard reads what its pattern binds without owning it, so the arm that runs
+// holds the one claim, over a temporary and over a local.
+fn guarded() -> bool {
+    let a = block(ROWS);
+    let seen = match Option::Some(a.clone()) {
+        Option::Some(c) if c.strong_count() == 0 => 0,
+        Option::Some(c) => c.strong_count(),
+        Option::None => 0,
+    };
+    let held = Option::Some(a.clone());
+    let kept = match held {
+        Option::Some(c) if c.strong_count() == 2 => c.strong_count(),
+        _ => 0,
+    };
+    seen == 2 && kept == 2 && a.strong_count() == 1
+}
+
+// A guard that refuses leaves the scrutinee to release the handle.
+fn refused() -> bool {
+    let a = block(ROWS);
+    let seen = match Option::Some(a.clone()) {
+        Option::Some(c) if c.strong_count() == 0 => 0,
+        _ => rows_of(in a),
+    };
+    seen == ROWS && a.strong_count() == 1
+}
+
+fn inside(in b: Box[u64]) -> u64 {
+    match b {
+        Box(value) => value,
+    }
+}
+
+// The same for a box: its guard does not free it.
+fn boxed() -> bool {
+    let value = match Option::Some(Box::new(WORD)) {
+        Option::Some(b) if inside(in b) == 0 => 0,
+        Option::Some(b) => {
+            let other = Box::new(ID);
+            inside(in b) +% inside(in other)
+        },
+        Option::None => 0,
+    };
+    value == WORD +% ID
+}
+
+// A handle that a block, a match arm or a loop body binds is released where
+// that scope ends.
+fn scoped() -> bool {
+    let a = block(ROWS);
+    {
+        let b = a.clone();
+        if b.strong_count() != 2 {
+            return false;
+        }
+    };
+    let after_block = a.strong_count();
+    let in_arm = match Option::Some(a.clone()) {
+        Option::Some(c) => c.strong_count(),
+        Option::None => return false,
+    };
+    let after_arm = a.strong_count();
+    {
+        let h = Holder { id: ID, block: a.clone() };
+    };
+    after_block == 1 && in_arm == 2 && after_arm == 1 && a.strong_count() == 1
+}
+
+fn numbered[T: mod copy, e: eff](in body: fn() -> T eff [Number, e]) -> (T, Numbers) eff [e] {
+    handle Number state numbers = Numbers { made: 0, last: 0 } in {
+        body()
+    } with {
+        return (value, numbers) => (value, numbers),
+        next(numbers, resume) => {
+            let number = numbers.last +% 1;
+            let after = Numbers { made: numbers.made +% 1, last: number };
+            resume(number, after)
+        },
+    }
+}
+
+// Holds no handle itself, so the inliner builds `numbered` into it.
+fn handled() -> bool {
+    let (number, numbers) = numbered(|| Number::next());
+    number == 1 && numbers.made == 1
+}
+
 fn main() -> i32 {
     for i in 0..ROUNDS {
         if !cloned() {
@@ -125,6 +228,21 @@ fn main() -> i32 {
         }
         if !reused() {
             return CHECK_REUSED;
+        }
+        if !guarded() {
+            return CHECK_GUARDED;
+        }
+        if !refused() {
+            return CHECK_REFUSED;
+        }
+        if !boxed() {
+            return CHECK_BOXED;
+        }
+        if !scoped() {
+            return CHECK_SCOPED;
+        }
+        if !handled() {
+            return CHECK_HANDLED;
         }
     }
     0

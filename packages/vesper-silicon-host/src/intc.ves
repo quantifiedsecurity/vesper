@@ -79,8 +79,6 @@ const WORD_BITS: u32 = 32;
 // Bits of an IMSIC route key that hold the file number.
 const IMSIC_FILE_BITS: u32 = 16;
 const LOW_WORD: u64 = 0xffffffff;
-// The fabric's "no index".
-pub const NO_INDEX: u64 = 0xffffffffffffffff;
 // A hart target is `hart << 32 | cause`, with this cause when the tree marks
 // the output unused.
 const NO_CAUSE: u64 = 0xffffffff;
@@ -602,18 +600,18 @@ fn domain_fault(f: IntcFault, in path: String) -> IntcError {
 }
 
 // The index of the APLIC domain at `path`.
-pub fn aplic_index(in platform: Platform, in path: String) -> u64 {
+pub fn aplic_index(in platform: Platform, in path: String) -> Option[u64] {
     for i in 0..platform.aplics.len() {
         match platform.aplics.try_get(i) {
             Option::Some(a) => {
                 if a.path.as_bytes().eq(in path.as_bytes()) {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 fn add_aplics(inout f: Fabric, in platform: Platform) eff [Fail[IntcError]] {
@@ -660,9 +658,9 @@ fn child_indexes(in platform: Platform, d: u64) -> ChunkSeq[u64] {
             for c in 0..a.children.len() {
                 match a.children.try_get(c) {
                     Option::Some(path) => {
-                        let index = aplic_index(in platform, in path);
-                        if index != NO_INDEX {
-                            children.push(index);
+                        match aplic_index(in platform, in path) {
+                            Option::Some(index) => children.push(index),
+                            Option::None => {},
                         }
                     },
                     Option::None => {},
@@ -680,7 +678,7 @@ fn link_aplics(inout f: Fabric, in platform: Platform) {
             Option::Some(a) => {
                 let parent = match a.parent {
                     Option::Some(p) => aplic_index(in platform, in p),
-                    Option::None => NO_INDEX,
+                    Option::None => Option::None,
                 };
                 let children = child_indexes(in platform, i);
                 fabric_link_aplic(inout f, i, parent, in children.as_slice());
@@ -908,11 +906,10 @@ impl IntcHandle {
 
     // The IMSIC and file of `(hart, cause)`, as `b << 32 | k`.
     fn file_word(in self, hart: u64, cause: u64) -> u64 eff [Fail[IntcError]] {
-        let word = fabric_imsic_file(in self.fabric, want_word(hart, cause));
-        if word == NO_INDEX {
-            Fail::raise(IntcError::IeNoImsic { hart, cause });
+        match fabric_imsic_file(in self.fabric, want_word(hart, cause)) {
+            Option::Some(word) => word,
+            Option::None => Fail::raise(IntcError::IeNoImsic { hart, cause }),
         }
-        word
     }
 
     pub fn csr_read(in self, b: u64, k: u64, g: u64, isel: u64) -> u64 eff [Fail[IntcError]] {
@@ -972,10 +969,10 @@ impl IntcHandle {
     // 0x40000000, unless the file is delivering its own MSIs.
     pub fn select_wired_delivery(inout self.{fabric}, hart: u64, cause: u64) -> ()
         eff [Fail[IntcError]] {
-        let word = fabric_imsic_file(in self.fabric, want_word(hart, cause));
-        if word == NO_INDEX {
-            return;
-        }
+        let word = match fabric_imsic_file(in self.fabric, want_word(hart, cause)) {
+            Option::Some(found) => found,
+            Option::None => return,
+        };
         let b = word >> WORD_BITS;
         let k = word & LOW_WORD;
         if fabric_file_eidelivery(in self.fabric, b, k) == EIDELIVERY_ON

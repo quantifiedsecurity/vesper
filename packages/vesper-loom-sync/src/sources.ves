@@ -7,13 +7,16 @@ use @vesper-std/fs::{
     IoError,
     error_text,
     exists,
+    process_id,
     read_path_limit,
     remove_dir_all,
     rename,
     replace_path,
 };
+use @vesper/cas-fs::{cfs_reflink, cfs_remove_file, cfs_rename, cfs_set_workspace_mode};
 use @vesper/cas-store::{is_ok, store_open, store_put_blob};
 use @vesper/cas-store::report::error_text_of;
+use @vesper/cas-store::store::object_path;
 use @vesper/loom-fetch::{Limits, Roots, fetch};
 use @vesper/loom-registry::same_bytes;
 use @vesper/loom-sources::{
@@ -24,7 +27,21 @@ use @vesper/loom-sources::{
     source_tree,
 };
 use @vesper/loom-verify::{SourceState, verify_tree};
-use @vesper/loom-vpkg::{MAX_ARCHIVE_BYTES, VpkgError, VpkgFault, describe, source_id, unpack_into};
+use @vesper/loom-vpkg::{
+    Files,
+    MAX_ARCHIVE_BYTES,
+    VpkgError,
+    VpkgFault,
+    data_end,
+    data_start,
+    decode,
+    describe,
+    file_count,
+    path_end,
+    path_start,
+    source_id,
+    unpack_into,
+};
 use self::text::{about, about_bytes, copy_of, join, join_text, put_decimal};
 
 // The content store's domain for source blobs (`@vesper/loom-cas-codec`).
@@ -41,6 +58,11 @@ const IGNORE_ALL: Str = "*\n";
 // renamed into place.
 const PARTIAL_NAMES: u64 = 16;
 const PARTIAL_SUFFIX: Str = ".partial-";
+// Names the file a clone is made at before it is renamed over its copy, with
+// the id of this process.
+const CLONE_SUFFIX: Str = ".clone-";
+// How `store_put_blob` answers: the blob's id comes first.
+const ID_BYTES: u64 = 34;
 const OK_STATUS: u64 = 200;
 const CONNECT_MS: u64 = 10000;
 const IO_MS: u64 = 30000;
@@ -127,12 +149,76 @@ fn discard(in directory: Str) eff [Ffi[StdFs]] {
     }
 }
 
+// Replaces the file at `path` by a copy-on-write clone of the store's `blob`,
+// which holds the same bytes, so that the two share storage. False, with
+// `path` as it was, when the file system cannot do that. The clone is made at
+// `spare`, beside the sources, and renamed into place.
+fn share(in blob: Slice[u8], in path: Slice[u8], in spare: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys]] {
+    let mut err: u64 = 0;
+    // Left by an earlier process with this id.
+    let _ = cfs_remove_file(in spare, inout err);
+    if cfs_reflink(in blob, in spare, inout err) != 0 {
+        return false;
+    }
+    // A blob is read-only, and a clone of a file may keep its mode.
+    if cfs_set_workspace_mode(in spare, false, inout err) == 0
+        && cfs_rename(in spare, in path, inout err) == 0
+    {
+        return true;
+    }
+    let _ = cfs_remove_file(in spare, inout err);
+    false
+}
+
+// The name a clone for the release with `digest` is made at.
+fn spare_of(in workspace: Slice[u8], in digest: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r#out = source_tree(in workspace, in digest);
+    r#out.extend(in CLONE_SUFFIX.as_bytes());
+    put_decimal(inout r#out, widen_u64(process_id()));
+    r#out
+}
+
+fn files_of(in archive: Slice[u8]) -> Option[Files] {
+    handle Fail[VpkgError] in {
+        Option::Some(decode(in archive))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Shares the files unpacked at `tree` from the archive `bytes` with other
+// workspaces: each is kept in the store as a blob and cloned over its copy.
+// A file that cannot be stays as it was unpacked.
+fn share_tree(in bytes: Slice[u8], in tree: Slice[u8], in store: Slice[u8], in spare: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let Option::Some(files) = files_of(in bytes) else {
+        return;
+    };
+    for i in 0..file_count(in files) {
+        let data = files.data[data_start(in files, i)..data_end(in files, i)];
+        let stored = store_put_blob(in store, DURABLE, SOURCE_DOMAIN, in data);
+        if !is_ok(in stored.as_slice()) || stored.len() < ID_BYTES {
+            return;
+        }
+        let blob = object_path(in store, in stored[0..ID_BYTES]);
+        let path = join(in tree, in files.paths[path_start(in files, i)..path_end(in files, i)]);
+        if !share(in blob.as_slice(), in path.as_slice(), in spare) {
+            return;
+        }
+    }
+}
+
 // Unpacks `bytes` at `destination`, which appears only when it is complete.
+// With a `store`, the files share its storage where the file system can.
 fn place(
     in bytes: Slice[u8],
     in destination: Slice[u8],
     in subject: Slice[u8],
-) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    in store: Option[Slice[u8]],
+    in spare: Slice[u8],
+) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     let Option::Some(target) = String::from_utf8(in destination) else {
         return Result::Err(about(in destination, in "the path is not UTF-8"));
     };
@@ -155,6 +241,9 @@ fn place(
             };
             let reason = describe(in failure);
             return Result::Err(about_bytes(in subject, in reason.as_slice()));
+        }
+        if let Option::Some(root) = store {
+            share_tree(in bytes, in name.as_slice(), in root, in spare);
         }
         if let Option::Some(error) = try_rename(in partial.as_str(), in target.as_str()) {
             discard(in partial.as_str());
@@ -235,19 +324,30 @@ fn put_file(in path: Slice[u8], in bytes: Slice[u8]) -> Result[bool, ChunkSeq[u8
 }
 
 // Writes the archive and its unpacked tree into `workspace`, replacing
-// whatever is there.
+// whatever is there. Both are clones of blobs of `store` where the file system
+// can make them, and copies where it cannot.
 fn materialize(
     in bytes: Slice[u8],
     in digest: Slice[u8],
     in subject: Slice[u8],
     in workspace: Slice[u8],
-) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    in store: Slice[u8],
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     let sources = join_text(in workspace, in SOURCES_DIRECTORY);
     let folder = join(in sources.as_slice(), in digest[0..SOURCE_SHARD_DIGITS]);
     let _ = make_directories(in folder.as_slice())?;
     let ignore = join_text(in sources.as_slice(), in IGNORE_FILE);
     let _ = put_file(in ignore.as_slice(), in IGNORE_ALL.as_bytes())?;
-    let _ = put_file(in source_archive(in workspace, in digest).as_slice(), in bytes)?;
+    let blobs = join_text(in store, in STORE_BLOBS);
+    let blob = shard(in blobs.as_slice(), in digest);
+    let archive = source_archive(in workspace, in digest);
+    let spare = spare_of(in workspace, in digest);
+    // The archive also tells whether the file system clones: the files are
+    // only kept in the store when they can then be shared.
+    let cloned = share(in blob.as_slice(), in archive.as_slice(), in spare.as_slice());
+    if !cloned {
+        let _ = put_file(in archive.as_slice(), in bytes)?;
+    }
     let destination = source_tree(in workspace, in digest);
     let Option::Some(held) = String::from_utf8(in destination.as_slice()) else {
         return Result::Err(about(in destination.as_slice(), in "the path is not UTF-8"));
@@ -255,7 +355,17 @@ fn materialize(
     if exists(in held.as_str()) {
         discard(in held.as_str());
     }
-    let _ = place(in bytes, in destination.as_slice(), in subject)?;
+    let _ = place(
+        in bytes,
+        in destination.as_slice(),
+        in subject,
+        if cloned {
+            Option::Some(store)
+        } else {
+            Option::None
+        },
+        in spare.as_slice(),
+    )?;
     Result::Ok(destination)
 }
 
@@ -300,6 +410,7 @@ pub fn fetch_sources(
                 in digest.as_slice(),
                 in archive.subject.as_slice(),
                 in workspace,
+                in root.as_slice(),
             )?;
             added.push(sink tree);
         }
