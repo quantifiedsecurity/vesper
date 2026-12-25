@@ -1,0 +1,109 @@
+// `region` blocks that run, in a program only the module backend builds: it has
+// the generator and the `AtomicBox` the region backend does not. Each check
+// returns its own exit status.
+fn summed_in_loop(rounds: u64) -> u64 eff [] {
+    region r(64) {
+        let total = r.box(0u64);
+        let mut i: u64 = 0;
+        while i < rounds {
+            r.set(total, r.get(total) +% i);
+            i = i +% 1;
+        }
+        r.get(total)
+    }
+}
+
+fn mixed_kinds() -> u64 {
+    region outer {
+        let x = outer.box(2.5);
+        let flag = outer.box(true);
+        let small: RegionBox[outer, u8] = outer.box(200);
+        let negative: RegionBox[outer, i8] = outer.box(-3);
+        region inner(512) {
+            let y = inner.box(10u64);
+            if outer.get(flag)
+                && outer.get(x) > 2.0
+                && outer.get(small) == 200
+                && outer.get(negative) < 0
+            {
+                inner.get(y)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn aliased() -> u64 {
+    region r {
+        let a = r.box(1u64);
+        let b = a;
+        r.set(b, 41);
+        r.get(a) +% 1
+    }
+}
+
+// Every activation has its own region, and so its own slot.
+fn recursive(n: u64) -> u64 {
+    region r(64) {
+        let mine = r.box(n);
+        if n == 0 {
+            0
+        } else {
+            let below = recursive(n -% 1);
+            r.get(mine) +% below
+        }
+    }
+}
+
+fn region_per_iteration(rounds: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    while i < rounds {
+        region r(8) {
+            let b = r.box(i);
+            total = total +% r.get(b);
+        }
+        i = i +% 1;
+    }
+    total
+}
+
+gen fn counting(upto: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < upto {
+        yield i;
+        i = i +% 1;
+    }
+}
+
+fn summed() -> u64 {
+    let mut total: u64 = 0;
+    for value in counting(5) {
+        total = total +% value;
+    }
+    total
+}
+
+pub fn main() -> u64 {
+    if summed_in_loop(5) != 10 {
+        return 1;
+    }
+    if mixed_kinds() != 10 {
+        return 2;
+    }
+    if aliased() != 42 {
+        return 3;
+    }
+    if recursive(10) != 55 {
+        return 4;
+    }
+    if region_per_iteration(100) != 4950 {
+        return 5;
+    }
+    let cell: AtomicBox[u64] = AtomicBox::new(Box::new(summed()));
+    match cell.take(MemoryOrder::SeqCst) {
+        Option::Some(Box(value)) => if value == 10 { 0 } else { 6 },
+        Option::None => 7,
+    }
+}

@@ -29,7 +29,9 @@
 // file as INPUT is wrapped in a package.
 // Under VESPER_STAGE2_BACKEND=sh7 there is no fallback: a decline fails.
 
-use @vesper-std/env::{current_dir_bytes, os, os_linux, os_macos, var_bytes};
+use @vesper-std/env::{current_dir_bytes, os, os_linux, os_macos, os_windows, var_bytes};
+use @vesper/driver::{WindowsLinkerFlavor, windows_link_args_nul};
+use @vesper/msvc::{apply_compile_environment, apply_library_environment, find_msvc_if};
 use @vesper/tool-kit::{
     Arguments,
     EXIT_FAILED,
@@ -283,6 +285,21 @@ const VESPER_RUST_BINDING: Str = "--rust-binding";
 
 const TARGET_SUFFIX_LINUX: Str = "unknown-linux-gnu";
 const TARGET_SUFFIX_MACOS: Str = "apple-darwin";
+const TARGET_SUFFIX_WINDOWS: Str = "pc-windows-msvc";
+
+// The Windows link (`scripts/windows/link-vesper-exe.ps1`): the static CRT,
+// which already holds the plan's `c` and `m`, and the deep stack `vesper` needs.
+const MSVC_NOLOGO: Str = "/nologo";
+const MSVC_COMPILE: Str = "/c";
+const MSVC_OPTIMIZE: Str = "/O2";
+const MSVC_STATIC_CRT: Str = "/MT";
+const MSVC_OBJECT_OUT: Str = "/Fo";
+const MSVC_STACK: Str = "/STACK:67108864";
+const MSVC_OBJECT_SUFFIX: Str = ".obj";
+const MSVC_LIBRARY_SUFFIX: Str = ".lib";
+const MSVC_EXE_SUFFIX: Str = ".exe";
+const CRT_C: Str = "c";
+const CRT_MATH: Str = "m";
 
 fn copy_of(in text: Str) -> ChunkSeq[u8] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -768,8 +785,12 @@ fn sh7_backend() -> bool eff [Ffi[StdEnv]] {
     }
 }
 
-// Run `c` in directory `dir`.
-fn enter(inout c.{dir, has_dir, nul}: ProcCommand, in dir: Slice[u8]) {
+// Run `c` in directory `dir`. The whole command: its fields differ by host.
+@allow(
+    overbroad_inout_projection,
+    reason = "the Windows ProcCommand names its directory fields differently"
+)
+fn enter(inout c: ProcCommand, in dir: Slice[u8]) {
     match String::from_utf8(in dir) {
         Option::Some(text) => cwd(inout c, in text.as_str()),
         Option::None => (),
@@ -1311,6 +1332,9 @@ fn link_executable(
     if !make_directory(in scratch) {
         return false;
     }
+    if os() == os_windows() {
+        return link_windows(in object, in plan, in scratch, in exe);
+    }
     let macos = os() == os_macos();
     let mut linker = command_path(in LINKER.as_bytes());
     arg_bytes(inout linker, in object);
@@ -1427,16 +1451,102 @@ fn link_executable(
     true
 }
 
+// Compile the plan's package sources with MSVC's `cl`, then link with `link`,
+// in the Visual Studio installation `vesper build` would find.
+fn link_windows(
+    in object: Slice[u8],
+    in plan: Plan,
+    in scratch: Slice[u8],
+    in exe: Slice[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    if !make_directory(in scratch) {
+        return false;
+    }
+    let tools = find_msvc_if(true);
+    if !tools.found {
+        return fail_text("Visual Studio with the C++ x64 tools was not found");
+    }
+    // The linker's inputs, NUL-separated.
+    let mut inputs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    inputs.extend(in object);
+    for i in 0..plan.object_ends.len() {
+        let from = segment_start(in plan.object_ends.as_slice(), i);
+        let to = plan.object_ends.try_get(i).unwrap_or(from);
+        let object_bytes = plan.objects.as_slice();
+        let source = object_bytes[from..to];
+        inputs.push(0);
+        if ends_with(in source, PREBUILT_OBJECT_SUFFIX)
+            || ends_with(in source, MSVC_OBJECT_SUFFIX)
+        {
+            inputs.extend(in source);
+            continue;
+        }
+        let mut filename = copy_of(in COMPILED_PREFIX);
+        push_decimal(inout filename, i);
+        filename.extend(in MSVC_OBJECT_SUFFIX.as_bytes());
+        let target = join(in scratch, in filename.as_slice());
+        let mut c = command_path(in tools.cl.as_slice());
+        arg(inout c, in MSVC_NOLOGO);
+        arg(inout c, in MSVC_COMPILE);
+        arg(inout c, in MSVC_OPTIMIZE);
+        arg(inout c, in MSVC_STATIC_CRT);
+        let mut out_flag = copy_of(in MSVC_OBJECT_OUT);
+        out_flag.extend(in target.as_slice());
+        arg_bytes(inout c, in out_flag.as_slice());
+        // Compiled from its own directory, as on Unix, so `__FILE__` holds no
+        // temporary path.
+        let mut relative = copy_of(in "./");
+        relative.extend(in source[name_start(in source)..source.len()]);
+        arg_bytes(inout c, in relative.as_slice());
+        enter(inout c, in source[0..parent_end(in source)]);
+        let ran = run_command(sink apply_compile_environment(sink c, in tools));
+        if !ran.ok {
+            return fail_with("cl failed on ", in source);
+        }
+        inputs.extend(in target.as_slice());
+    }
+    for i in 0..plan.name_ends.len() {
+        let from = segment_start(in plan.name_ends.as_slice(), i);
+        let to = plan.name_ends.try_get(i).unwrap_or(from);
+        let name_bytes = plan.names.as_slice();
+        let name = name_bytes[from..to];
+        if same(in name, in CRT_C.as_bytes()) || same(in name, in CRT_MATH.as_bytes()) {
+            continue;
+        }
+        inputs.push(0);
+        inputs.extend(in name);
+        inputs.extend(in MSVC_LIBRARY_SUFFIX.as_bytes());
+    }
+    let arguments = windows_link_args_nul(WindowsLinkerFlavor::Msvc, in exe, in inputs.as_slice());
+    let mut c = command_path(in tools.link.as_slice());
+    let all = arguments.as_slice();
+    let mut start: u64 = 0;
+    while start < all.len() {
+        let mut stop = start;
+        while stop < all.len() && byte_at(in all, stop) != 0 {
+            stop = stop +% 1;
+        }
+        arg_bytes(inout c, in all[start..stop]);
+        start = stop +% 1;
+    }
+    arg(inout c, in MSVC_STACK);
+    let ran = run_command(sink apply_library_environment(sink c, in tools));
+    if !ran.ok {
+        return fail_with("link failed for ", in exe);
+    }
+    true
+}
+
 // The Rust-style triple of this host, for the exe builder.
 fn host_target(inout target: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
     let suffix = if os() == os_linux() {
         TARGET_SUFFIX_LINUX
     } else if os() == os_macos() {
         TARGET_SUFFIX_MACOS
+    } else if os() == os_windows() {
+        TARGET_SUFFIX_WINDOWS
     } else {
-        return fail_text(
-            "no Unix target for this host: Windows links with scripts/windows/link-vesper-exe.ps1"
-        );
+        return fail_text("no shipping target for this host");
     };
     target.extend(in arch_name().as_bytes());
     target.push(HYPHEN);
@@ -1502,10 +1612,14 @@ fn run_exe(
     if !make_directory(in linked_directory.as_slice()) {
         return false;
     }
-    let linked = join(
+    let mut linked = join(
         in linked_directory.as_slice(),
         in output[name_start(in output)..output.len()],
     );
+    // `link` adds `.exe` to a name without an extension.
+    if os() == os_windows() {
+        linked.extend(in MSVC_EXE_SUFFIX.as_bytes());
+    }
     let link_scratch = joined(in stage, LINK_SCRATCH_DIRECTORY);
     if !link_executable(
         in object.as_slice(),

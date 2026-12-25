@@ -698,8 +698,6 @@ const ROW_NIC_TO: u64 = 1;
 const ROW_ROLE: u64 = 2;
 const ROW_TYPE_FROM: u64 = 3;
 const ROW_TYPE_TO: u64 = 4;
-// No row.
-const NO_ROW: u64 = 18446744073709551615;
 
 pub fn roles_new() -> Roles {
     Roles { text: ChunkSeq::new[u8](), rows: ChunkSeq::new[u64]() }
@@ -735,16 +733,16 @@ fn row_type(in roles: Roles, row: u64) -> ChunkSeq[u8] {
     text
 }
 
-// The row of `role` of the NIC `nic`, or NO_ROW.
-fn roles_find(in roles: Roles, in nic: Slice[u8], role: u64) -> u64 {
+// The row of `role` of the NIC `nic`.
+fn roles_find(in roles: Roles, in nic: Slice[u8], role: u64) -> Option[u64] {
     for row in 0..row_count(in roles) {
         if row_word(in roles, row, ROW_ROLE) == role
             && same(in row_nic(in roles, row).as_slice(), in nic)
         {
-            return row;
+            return Option::Some(row);
         }
     }
-    NO_ROW
+    Option::None
 }
 
 // `warp_roles.entry((nic, role)).or_insert(ty)`: whether the role holds
@@ -756,8 +754,7 @@ pub fn roles_bind(
     in shown: Slice[u8],
     inout fixed: ChunkSeq[u8],
 ) -> bool {
-    let row = roles_find(in roles, in nic, role);
-    if row != NO_ROW {
+    if let Option::Some(row) = roles_find(in roles, in nic, role) {
         fixed.extend(in row_type(in roles, row).as_slice());
         return same(in fixed.as_slice(), in shown);
     }
@@ -799,18 +796,19 @@ pub fn check_roles(
         let nic = text_at(in nics.as_slice(), n);
         let rx = roles_find(in roles, in nic.as_slice(), ROLE_RX_FRAME);
         let tx = roles_find(in roles, in nic.as_slice(), ROLE_TX_FRAME);
-        if rx != NO_ROW && tx != NO_ROW {
-            let shown = row_type(in roles, rx);
-            if same(in shown.as_slice(), in row_type(in roles, tx).as_slice()) {
-                put_text(inout message, in "NIC ");
-                message.extend(in nic.as_slice());
-                put_text(
-                    inout message,
-                    in ": RX and TX frames need distinct typestates, both are ",
-                );
-                message.extend(in shown.as_slice());
-                return false;
-            }
+        let Option::Some(rx_row) = rx else {
+            continue;
+        };
+        let Option::Some(tx_row) = tx else {
+            continue;
+        };
+        let shown = row_type(in roles, rx_row);
+        if same(in shown.as_slice(), in row_type(in roles, tx_row).as_slice()) {
+            put_text(inout message, in "NIC ");
+            message.extend(in nic.as_slice());
+            put_text(inout message, in ": RX and TX frames need distinct typestates, both are ");
+            message.extend(in shown.as_slice());
+            return false;
         }
     }
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -843,22 +841,22 @@ pub fn check_roles(
             continue;
         }
         let shown = row_type(in roles, row);
-        let mut at = NO_ROW;
+        let mut at: Option[u64] = Option::None;
         for o in 0..owned_count {
             let owned = row_type(in roles, taken.try_get(o).unwrap_or(0));
             if same(in owned.as_slice(), in shown.as_slice()) {
-                at = o;
+                at = Option::Some(o);
             }
         }
-        if at == NO_ROW {
+        let Option::Some(held) = at else {
             let _ = taken.try_set(owned_count, row);
             let _ = last.try_set(owned_count, row);
             owned_count = owned_count +% 1;
             continue;
-        }
-        let other = row_nic(in roles, last.try_get(at).unwrap_or(0));
+        };
+        let other = row_nic(in roles, last.try_get(held).unwrap_or(0));
         let nic = row_nic(in roles, row);
-        last.try_set(at, row);
+        last.try_set(held, row);
         if !same(in other.as_slice(), in nic.as_slice()) {
             put_text(inout message, in "NICs ");
             message.extend(in other.as_slice());

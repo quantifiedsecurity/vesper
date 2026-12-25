@@ -24,7 +24,7 @@
 // placement, constants).
 //
 // A module with deferred generator shells (generators.ves) is lowered
-// first: core typing types the shells in place, `lower_deferred_generators`
+// first: core typing types the shells in place, `lower_ready_generators`
 // lowers them, and the lowered module is what the chain checks. A shell the
 // lowering refuses is declined.
 //
@@ -180,6 +180,8 @@ use @vesper/check-core-typing::vectors::is_vector_intrinsic;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
+    GENERATOR_FRAME_PREFIX,
+    GENERATOR_OWNED_METHOD_FRAME_PREFIX,
     HELP_NODE_ID,
     HELP_REGION_STORAGE,
     HELP_WATERMARK,
@@ -412,6 +414,7 @@ use self::pact_ast::{
     InstancePlan,
     Instantiated,
     NO_BUILTINS,
+    adopt_generator_streams,
     declined_text,
     fn_at,
     has_projection_type,
@@ -419,6 +422,7 @@ use self::pact_ast::{
     mono_text_of,
     pact_mono_text,
     pact_pass1_ast,
+    pact_pass1_needed,
     pact_pass1_text,
     plan_from_comments,
     stage_text,
@@ -4616,11 +4620,13 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
     match lowered_standalone(in text) {
         ShellLowering::Lowered(lowered) => {
-            let (a, builtin_from) = lowered_injection(
+            let (built, builtin_from) = lowered_injection(
                 sink lowered,
                 in injection.spans,
                 injection.property,
             );
+            let mut a = built;
+            adopt_generator_streams(inout a, injection.user_len);
             let reason = checked_core(
                 in text,
                 in a,
@@ -4695,7 +4701,13 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
         ShellLowering::Lowered(lowered) => lowered,
         ShellLowering::Refused(_) => return Option::None,
     };
-    let (a, builtin_from) = lowered_injection(sink lowered, in injection.spans, injection.property);
+    let (built, builtin_from) = lowered_injection(
+        sink lowered,
+        in injection.spans,
+        injection.property,
+    );
+    let mut a = built;
+    adopt_generator_streams(inout a, injection.user_len);
     if builtin_from != NO_BUILTINS {
         return Option::None;
     }
@@ -6836,9 +6848,6 @@ const TRAIT_TRY_STREAM: Str = "TryStream";
 const STEP_PATH_EFF_STREAM: Str = "EffStream::next";
 const STEP_PATH_STREAM: Str = "Stream::next";
 const STEP_PATH_TRY_STREAM: Str = "TryStream::try_next";
-// The prefix of the name of a generator's state type (`GENERATOR_FRAME_PREFIX`;
-// a method's starts with the same text).
-const STATE_NAME_PREFIX: Str = "_generator_frame_";
 const STATE_STEP: Str = "::next";
 const STATE_TRY_STEP: Str = "::try_next";
 
@@ -6863,8 +6872,9 @@ fn starts_with_text(in text: Slice[u8], in prefix: Str) -> bool {
 
 // The function a path call `EffStream::next(inout state)` of a generator's
 // state applies: the state's own `next` (the conformance's forwarder calls
-// it), or NONE32. The call must write one explicit `inout` argument, and no
-// module trait may shadow the prelude's (the reference checker hides the prelude's then).
+// it), or NONE32. The call must pass one argument, `inout` or unmarked (typing
+// the call then reports the missing marker), and no module trait may shadow
+// the prelude's (the reference checker hides the prelude's then).
 fn generator_state_step(
     in ck: Ck,
     in original: Ast,
@@ -6883,7 +6893,9 @@ fn generator_state_step(
     }
     let mut state = ChunkSeq::new[u8]();
     ck.ctx.names.write(node.name, inout state);
-    if !starts_with_text(in state.as_slice(), in STATE_NAME_PREFIX) {
+    if !starts_with_text(in state.as_slice(), in GENERATOR_FRAME_PREFIX)
+        && !starts_with_text(in state.as_slice(), in GENERATOR_OWNED_METHOD_FRAME_PREFIX)
+    {
         return NONE32;
     }
     for i in 0..original.m_items.len() {
@@ -6911,7 +6923,7 @@ fn generator_state_step(
             return NONE32;
         }
     }
-    let mut written = false;
+    let mut passes = false;
     for i in 0..original.exprs.len() {
         let call = expr_at(in original, n32(i));
         if call.kind != AST_EX_CALL
@@ -6927,9 +6939,9 @@ fn generator_state_step(
             idx_from_raw[ArgNode](list_at(in original, call.c, 0)),
             ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
         );
-        written = arg.explicit && arg.pass == PASS_INOUT;
+        passes = !arg.explicit || arg.pass == PASS_INOUT;
     }
-    if !written {
+    if !passes {
         return NONE32;
     }
     state.extend(in (if try_step { STATE_TRY_STEP } else { STATE_STEP }).as_bytes());
@@ -9395,6 +9407,7 @@ fn merge_package_prelude(
     modules.push(sink extra);
     let mut merged = ast_merge(in modules);
     ast_merge_public(inout merged, in a.names, in a.m_public);
+    adopt_generator_streams(inout merged, injection.user_len);
     // A prelude with no `Ordering` item (the `Telemetrable` trait alone)
     // has no builtin items.
     let builtin_from = if extra_from == NO_BUILTINS {
@@ -9413,12 +9426,7 @@ pub fn bridge_conformance_probe(in source: Str, in a: Ast) -> Option[(Ast, Strin
         return bridge_conformance_probe(in source, in expanded);
     }
     match builtins_in_module(in source, in a) {
-        ModuleBuiltins::NotInjected => {
-            let first = pact_pass1_ast(in source, in a, NO_BUILTINS)?;
-            let mut text = String::new();
-            text.push_str(in source);
-            Option::Some((first, text))
-        },
+        ModuleBuiltins::NotInjected => probed_first_pass(in source, in a, NO_BUILTINS),
         ModuleBuiltins::Rejected(_) => Option::None,
         ModuleBuiltins::Injected(injection) => {
             let base = stage2_heap_mark();
@@ -9429,9 +9437,43 @@ pub fn bridge_conformance_probe(in source: Str, in a: Ast) -> Option[(Ast, Strin
                 return Option::None;
             };
             let (merged, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
-            let first = pact_pass1_ast(in injection.text.as_str(), in merged, builtin_from)?;
-            Option::Some((module_above_garbage(base, sink first), injection.text))
+            let (first, text) = probed_first_pass(
+                in injection.text.as_str(),
+                in merged,
+                builtin_from,
+            )?;
+            Option::Some((module_above_garbage(base, sink first), text))
         },
+    }
+}
+
+// The first pass of `a`, over `source`, and the text its spans index. An
+// `IsaProfile` kernel is read as its copies per profile, as `checked_core` reads
+// it. The copies' text follows `source`, so offsets into `source` still hold.
+fn probed_first_pass(in source: Str, in a: Ast, builtin_from: u64) -> Option[(Ast, String)] {
+    let mut text = String::new();
+    match specialize_profiles(in a, source.len(), builtin_from) {
+        ProfileStage::ProfileNone => {
+            text.push_str(in source);
+            Option::Some((pact_pass1_ast(in source, in a, builtin_from)?, text))
+        },
+        ProfileStage::ProfileLowered(lowered) => {
+            let instanced = instanced_source(in source, in lowered.copies)?;
+            let from = if builtin_from == NO_BUILTINS {
+                NO_BUILTINS
+            } else {
+                builtin_from +% lowered.added_before
+            };
+            let first = if pact_pass1_needed(in lowered.module) {
+                pact_pass1_ast(in instanced.as_str(), in lowered.module, from)?
+            } else {
+                lowered.module
+            };
+            text.push_str(in instanced.as_str());
+            Option::Some((first, text))
+        },
+        ProfileStage::ProfileUnsupported => Option::None,
+        ProfileStage::ProfileRejected(_) => Option::None,
     }
 }
 

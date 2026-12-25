@@ -1,2 +1,554 @@
-// @vesper-std/fs::sys: the parent of the module `os` of sys/os.vsys. The
-// Windows sources call it straight from the crate root and walk.ves.
+// @vesper-std/fs::sys (Windows): the descriptor operations of src/sys.ves over
+// Win32 `kernel32` (the module `os` of sys/os.vsys), for code that is one
+// source on every operating system. A descriptor is the file's handle, whose
+// value fits in 32 bits. Errors come back through `err` as the error word: the
+// `IoError` kind in the low 8 bits and the Win32 error number in the high 32.
+//
+// Where Windows differs from the C library: a directory cannot be synced, so
+// `os_sync_dir` does nothing, and there are no permission bits, so modes read
+// as 0 and are ignored when set.
+use @vesper/ffi::{CWStr, OsError, c_wstr};
+use self::{
+    FileId,
+    IoError,
+    Metadata,
+    canonicalize_path,
+    create_dir_all_path,
+    error_of,
+    kind_dir,
+    kind_file,
+    kind_symlink,
+    metadata_path,
+    os_error_message as system_message,
+    symlink_metadata_path,
+    utf16_to_utf8,
+    wide_path,
+};
+use self::sys::os as os;
+
+const KIND_MASK: u64 = 255;
+const KIND_WORD_BITS: u32 = 32;
+// The error word of a path that holds a NUL byte or is not UTF-8
+// (`invalid_input()`, no OS error).
+const WORD_BAD_PATH: u64 = 7;
+// `write_zero()`: the file took nothing.
+const WORD_WRITE_ZERO: u64 = 10;
+// `ReadFile` and `WriteFile` take at most this many bytes at a time.
+const IO_CHUNK_BYTES: u64 = 1073741824;
+const MOVEFILE_WRITE_THROUGH: u32 = 8;
+// The words of `Win32FindData.cFileName`, two UTF-16 units each.
+const FIND_NAME_WORDS: u64 = 130;
+const UNIT_BITS: u32 = 16;
+const UNIT_DOT: u16 = 46;
+const BYTE_SLASH: u8 = 47;
+const UNIQUE_PID_BITS: u32 = 32;
+const UNIQUE_LOW_MASK: u64 = 4294967295;
+
+// ---------------------------------------------------------------------------
+// Errors.
+
+fn word_of(e: IoError) -> u64 {
+    wrapping_shl_u64(widen_u64(e.os), KIND_WORD_BITS) | widen_u64(e.kind)
+}
+
+// The error word of the Win32 error `e`.
+pub fn os_error_word(e: u32) -> u64 {
+    word_of(error_of(widen_u64(e)))
+}
+
+// The kind of an error word.
+pub fn os_word_kind(word: u64) -> u32 {
+    wrapping_u32(word & KIND_MASK)
+}
+
+// The `IoError` an error word names, which `error_text` prints.
+pub fn os_word_error(word: u64) -> IoError {
+    IoError {
+        kind: wrapping_u32(word & KIND_MASK),
+        os: wrapping_u32(wrapping_shr_u64(word, KIND_WORD_BITS)),
+    }
+}
+
+// The system's message for the Win32 error `e`.
+pub fn os_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
+    system_message(inout r#out, e);
+}
+
+fn code_of(e: OsError) -> u32 {
+    wrapping_u32(e.code)
+}
+
+// 0, or 1 with `err` set, of a call that answers only whether it failed.
+fn status(r: Result[Unit, OsError], inout err: u64) -> u32 {
+    match r {
+        Result::Ok(_) => {
+            err = 0;
+            0
+        },
+        Result::Err(e) => {
+            err = os_error_word(code_of(e));
+            1
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths.
+
+// The wide form of `path` (long paths get their verbatim prefix), or `None`
+// with `err` set.
+fn wide_of(in path: Slice[u8], inout err: u64) -> Option[ChunkSeq[u16]] eff [Ffi[StdFs]] {
+    let mut units: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let failure = handle Fail[IoError] in {
+        let wide = wide_path(in path);
+        units.extend(in wide.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    };
+    match failure {
+        Option::Some(e) => {
+            err = word_of(e);
+            Option::None
+        },
+        Option::None => Option::Some(units),
+    }
+}
+
+fn wide_text_of(in units: Slice[u16], inout err: u64) -> Option[CWStr] {
+    match c_wstr(in units) {
+        Option::Some(text) => Option::Some(text),
+        Option::None => {
+            err = WORD_BAD_PATH;
+            Option::None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files.
+
+fn handle_of(fd: i32) -> u64 {
+    widen_u64(wrapping_u32(fd))
+}
+
+fn open_raw(
+    in path: Slice[u8],
+    access: u32,
+    disposition: u32,
+    attributes: u32,
+    inout err: u64,
+) -> i32 eff [Ffi[StdFs]] {
+    let units = match wide_of(in path, inout err) {
+        Option::Some(units) => units,
+        Option::None => return -1,
+    };
+    let file = match wide_text_of(in units.as_slice(), inout err) {
+        Option::Some(file) => file,
+        Option::None => return -1,
+    };
+    match os::create_file_w(in file, access, os::FILE_SHARE_ALL, 0, disposition, attributes, 0) {
+        Result::Ok(h) => {
+            err = 0;
+            wrapping_i32(h)
+        },
+        Result::Err(e) => {
+            err = os_error_word(code_of(e));
+            -1
+        },
+    }
+}
+
+// Open `path` in `mode` (0 read, 1 write and truncate, 2 create, 3 append):
+// its descriptor, or -1 with `err` set.
+pub fn os_open(in path: Slice[u8], mode: u32, inout err: u64) -> i32 eff [Ffi[StdFs]] {
+    let (access, disposition) = match mode {
+        0 => (os::GENERIC_READ, os::OPEN_EXISTING),
+        1 => (os::GENERIC_WRITE, os::CREATE_ALWAYS),
+        2 => (os::GENERIC_WRITE, os::CREATE_NEW),
+        _ => (os::FILE_APPEND_DATA, os::OPEN_ALWAYS),
+    };
+    open_raw(in path, access, disposition, os::FILE_ATTRIBUTE_NORMAL, inout err)
+}
+
+// Open `path` for reading without following a final symbolic link or other
+// reparse point, which opens as itself and is then no regular file.
+pub fn os_open_nofollow(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[StdFs]] {
+    let flags = os::FILE_FLAG_OPEN_REPARSE_POINT | os::FILE_FLAG_BACKUP_SEMANTICS;
+    open_raw(in path, os::GENERIC_READ, os::OPEN_EXISTING, flags, inout err)
+}
+
+// Create a new file at `path`, open for reading and writing.
+pub fn os_create_private(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[StdFs]] {
+    open_raw(
+        in path,
+        os::GENERIC_READ | os::GENERIC_WRITE,
+        os::CREATE_NEW,
+        os::FILE_ATTRIBUTE_NORMAL,
+        inout err,
+    )
+}
+
+// Close a descriptor `open` returned.
+pub fn os_close(fd: i32) eff [Ffi[StdFs]] {
+    let _ = os::close_handle(handle_of(fd));
+}
+
+// Fill `buf[at..]`, stopping early only at end of file: the bytes read.
+pub fn os_read(fd: i32, inout buf: ChunkSeq[u8], at: u64, inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    let end = buf.len();
+    let mut done = at;
+    err = 0;
+    loop {
+        if done >= end {
+            break;
+        }
+        let step_end = if end -% done > IO_CHUNK_BYTES {
+            done +% IO_CHUNK_BYTES
+        } else {
+            end
+        };
+        let mut got: u32 = 0;
+        match os::read_file(handle_of(fd), inout buf[done..step_end], inout got, 0) {
+            Result::Ok(_) => {
+                if got == 0 {
+                    break;
+                }
+                done = done +% widen_u64(got);
+            },
+            Result::Err(e) => {
+                let code = code_of(e);
+                if code != os::ERROR_HANDLE_EOF && code != os::ERROR_BROKEN_PIPE {
+                    err = os_error_word(code);
+                }
+                break;
+            },
+        }
+    }
+    (done -% at)
+}
+
+// Write all of `data`: 0, or 1 with `err` set.
+pub fn os_write(fd: i32, in data: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let end = data.len();
+    let mut done: u64 = 0;
+    loop {
+        if done >= end {
+            break;
+        }
+        let step_end = if end -% done > IO_CHUNK_BYTES {
+            done +% IO_CHUNK_BYTES
+        } else {
+            end
+        };
+        let mut wrote: u32 = 0;
+        match os::write_file(handle_of(fd), in data[done..step_end], inout wrote, 0) {
+            Result::Ok(_) => {
+                if wrote == 0 {
+                    err = WORD_WRITE_ZERO;
+                    return 1;
+                }
+                done = done +% widen_u64(wrote);
+            },
+            Result::Err(e) => {
+                err = os_error_word(code_of(e));
+                return 1;
+            },
+        }
+    }
+    err = 0;
+    0
+}
+
+// Flush the file's data and metadata to storage.
+pub fn os_sync(fd: i32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    status(os::flush_file_buffers(handle_of(fd)), inout err)
+}
+
+// What identifies the open file `fd`, with `err` set on failure.
+pub fn os_file_id(fd: i32, inout err: u64) -> FileId eff [Ffi[StdFs]] {
+    let mut info = os::Win32HandleInfo::zeroed();
+    let failed = status(os::get_file_information_by_handle(handle_of(fd), inout info), inout err);
+    let irregular = os::FILE_ATTRIBUTE_DIRECTORY | os::FILE_ATTRIBUTE_REPARSE_POINT;
+    FileId {
+        regular: failed == 0 && (info.dwFileAttributes & irregular) == 0,
+        size: wrapping_shl_u64(widen_u64(info.nFileSizeHigh), UNIT_BITS * 2)
+            | widen_u64(info.nFileSizeLow),
+        mtime_s: 0,
+        mtime_ns: 0,
+        dev: widen_u64(info.dwVolumeSerialNumber),
+        ino: wrapping_shl_u64(widen_u64(info.nFileIndexHigh), UNIT_BITS * 2)
+            | widen_u64(info.nFileIndexLow),
+        perm: 0,
+    }
+}
+
+// The length of the open file `fd` (0 when it cannot be read).
+pub fn os_file_len(fd: i32) -> u64 eff [Ffi[StdFs]] {
+    let mut size: i64 = 0;
+    match os::get_file_size_ex(handle_of(fd), inout size) {
+        Result::Ok(_) => wrapping_u64(size),
+        Result::Err(_) => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata and paths.
+
+fn empty_metadata() -> Metadata {
+    Metadata { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0, mode: 0 }
+}
+
+// The metadata of `path`, following a symbolic link when `follow`; all
+// zero with `err` set on failure. `mode` is 0: there are no permission bits.
+pub fn os_metadata(in path: Slice[u8], follow: bool, inout err: u64) -> Metadata eff [Ffi[StdFs]] {
+    let mut found = empty_metadata();
+    let failure = handle Fail[IoError] in {
+        let m = if follow {
+            metadata_path(in path)
+        } else {
+            symlink_metadata_path(in path)
+        };
+        found = Metadata {
+            size: m.size,
+            mtime_s: m.mtime_s,
+            mtime_ns: m.mtime_ns,
+            kind: m.kind,
+            mode: 0,
+        };
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    };
+    match failure {
+        Option::Some(e) => {
+            err = word_of(e);
+            empty_metadata()
+        },
+        Option::None => {
+            err = 0;
+            found
+        },
+    }
+}
+
+// The final path of `path`, in `\\?\` form; empty with `err` set on failure.
+pub fn os_canonicalize(in path: Slice[u8], inout err: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let failure = handle Fail[IoError] in {
+        let full = canonicalize_path(in path);
+        r#out.extend(in full.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    };
+    match failure {
+        Option::Some(e) => err = word_of(e),
+        Option::None => err = 0,
+    }
+    r#out
+}
+
+// Rename `from` to `to`, replacing `to` if it exists, and write it through.
+pub fn os_rename(in from: Slice[u8], in to: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let source_units = match wide_of(in from, inout err) {
+        Option::Some(units) => units,
+        Option::None => return 1,
+    };
+    let target_units = match wide_of(in to, inout err) {
+        Option::Some(units) => units,
+        Option::None => return 1,
+    };
+    let source = match wide_text_of(in source_units.as_slice(), inout err) {
+        Option::Some(text) => text,
+        Option::None => return 1,
+    };
+    let target = match wide_text_of(in target_units.as_slice(), inout err) {
+        Option::Some(text) => text,
+        Option::None => return 1,
+    };
+    let flags = os::MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    status(os::move_file_ex_w(in source, in target, flags), inout err)
+}
+
+pub fn os_remove_file(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let units = match wide_of(in path, inout err) {
+        Option::Some(units) => units,
+        Option::None => return 1,
+    };
+    match wide_text_of(in units.as_slice(), inout err) {
+        Option::Some(file) => status(os::delete_file_w(in file), inout err),
+        Option::None => 1,
+    }
+}
+
+// Create one directory; the parent's permissions are inherited.
+pub fn os_create_dir_mode(in path: Slice[u8], mode: u32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let units = match wide_of(in path, inout err) {
+        Option::Some(units) => units,
+        Option::None => return 1,
+    };
+    match wide_text_of(in units.as_slice(), inout err) {
+        Option::Some(folder) => status(os::create_directory_w(in folder, 0), inout err),
+        Option::None => 1,
+    }
+}
+
+// Create the directory `path`, with its parents when `recursive`.
+pub fn os_create_dir(in path: Slice[u8], recursive: bool, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    if !recursive {
+        return os_create_dir_mode(in path, 0, inout err);
+    }
+    let failure = handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    };
+    match failure {
+        Option::Some(e) => {
+            err = word_of(e);
+            1
+        },
+        Option::None => {
+            err = 0;
+            0
+        },
+    }
+}
+
+// A directory cannot be synced: the rename is written through instead.
+pub fn os_sync_dir(in path: Slice[u8], inout err: u64) -> u32 {
+    err = 0;
+    0
+}
+
+// A number for temporary names: the process id in the high 32 bits and
+// `n` in the low 32.
+pub fn os_unique(n: u64) -> u64 eff [Ffi[StdFs]] {
+    let pid = widen_u64(os::get_current_process_id());
+    wrapping_shl_u64(pid, UNIQUE_PID_BITS) | (n & UNIQUE_LOW_MASK)
+}
+
+// ---------------------------------------------------------------------------
+// Directory listings.
+
+// The name `FindFirstFileW` wrote, up to its NUL.
+fn found_name(in data: os::Win32FindData) -> ChunkSeq[u16] {
+    let mut name: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    for i in 0..FIND_NAME_WORDS {
+        let word = data.cFileName[i];
+        let low = wrapping_u16(word);
+        if low == 0 {
+            break;
+        }
+        name.push(low);
+        let high = wrapping_u16(wrapping_shr_u32(word, UNIT_BITS));
+        if high == 0 {
+            break;
+        }
+        name.push(high);
+    }
+    name
+}
+
+fn is_dot_name(in name: Slice[u16]) -> bool {
+    let n = name.len();
+    let first = name.try_get(0).unwrap_or(0);
+    let second = name.try_get(1).unwrap_or(0);
+    (n == 1 && first == UNIT_DOT) || (n == 2 && first == UNIT_DOT && second == UNIT_DOT)
+}
+
+fn found_kind(attributes: u32) -> u32 {
+    if (attributes & os::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        kind_symlink()
+    } else if (attributes & os::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        kind_dir()
+    } else {
+        kind_file()
+    }
+}
+
+// `os_list_limited` stopped: the directory holds more than `max_entries` names.
+pub const LIST_TOO_MANY: u32 = 2;
+
+// Append the names in directory `dir` (not `.` and `..`) to the arena
+// `bytes`/`ends`/`kinds`, each prefixed by `prefix` and a `/` when `prefix` is
+// not empty, in the OS's order, stopping with `LIST_TOO_MANY` as soon as the
+// arena would hold more than `max_entries` names: 0, or 1 with `err` set when
+// the directory does not open.
+pub fn os_list_limited(
+    in dir: Slice[u8],
+    in prefix: Slice[u8],
+    max_entries: u64,
+    inout bytes: ChunkSeq[u8],
+    inout ends: ChunkSeq[u64],
+    inout kinds: ChunkSeq[u32],
+    inout err: u64,
+) -> u32 eff [Ffi[StdFs]] {
+    let mut pattern: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    pattern.extend(in dir);
+    pattern.extend(in "/*".as_bytes());
+    let units = match wide_of(in pattern.as_slice(), inout err) {
+        Option::Some(units) => units,
+        Option::None => return 1,
+    };
+    let search = match wide_text_of(in units.as_slice(), inout err) {
+        Option::Some(text) => text,
+        Option::None => return 1,
+    };
+    let mut data = os::Win32FindData::zeroed();
+    let found = match os::find_first_file_w(in search, inout data) {
+        Result::Ok(h) => h,
+        Result::Err(e) => {
+            let code = code_of(e);
+            // The root of an empty drive has not even `.`.
+            if code == os::ERROR_FILE_NOT_FOUND || code == os::ERROR_NO_MORE_FILES {
+                err = 0;
+                return 0;
+            }
+            err = os_error_word(code);
+            return 1;
+        },
+    };
+    err = 0;
+    let mut result: u32 = 0;
+    loop {
+        let name = found_name(in data);
+        if !is_dot_name(in name.as_slice()) {
+            if ends.len() >= max_entries {
+                result = LIST_TOO_MANY;
+                break;
+            }
+            if prefix.len() > 0 {
+                bytes.extend(in prefix);
+                bytes.push(BYTE_SLASH);
+            }
+            let text = utf16_to_utf8(in name.as_slice());
+            bytes.extend(in text.as_slice());
+            ends.push(bytes.len());
+            kinds.push(found_kind(data.dwFileAttributes));
+        }
+        match os::find_next_file_w(found, inout data) {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                let code = code_of(e);
+                if code != os::ERROR_NO_MORE_FILES {
+                    err = os_error_word(code);
+                    result = 1;
+                }
+                break;
+            },
+        }
+    }
+    let _ = os::find_close(found);
+    result
+}

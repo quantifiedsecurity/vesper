@@ -81,6 +81,21 @@ you to accept the
 [Visual Studio license](https://visualstudio.microsoft.com/license-terms) with
 `common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1` in `user.bazelrc`.
 
+`tools/bazel/llvm-msvc-host.patch` changes the `llvm` module so that C and C++
+targets can be analyzed on a Windows host that targets MSVC: without it, the
+toolchain depends on a tool that it compiles itself. On such a host, `clang-cl`
+takes every assembly action, so a MASM (`.asm`) source in a C or C++ target
+does not assemble. The workspace has none.
+
+`tools/bazel/rules_rust-msvc-linker.patch` links MSVC Rust with `lld-link`
+where the C toolchain's linker is `clang-cl`, which does not read the
+`link.exe` arguments that `rustc` writes.
+
+On Windows the Stage 2 driver links the shipped compiler and tools with the
+installed Visual Studio (C++ x64 tools), not a toolchain that Bazel downloads.
+`//:vesper_shipped` leaves out `vesper-anvil`, `vesper-bench`, `vesper-fetch`
+and `vesper-shot` there.
+
 ### Continuation workers on real hardware
 
 On Linux x86-64 with io_uring enabled, run

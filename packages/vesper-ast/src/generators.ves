@@ -174,6 +174,8 @@ const GENERATOR_RAISE_PATH: Str = "Fail::raise";
 const GENERATOR_LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_METHOD_FRAME_PREFIX: Str = "_generator_frame_method_";
+// What every lowered frame's name starts with.
+const GENERATOR_LOWERED_PREFIX: Str = "_generator";
 const GENERATOR_OWNED_METHOD_FRAME_PREFIX: Str = "_generator_method_frame_";
 const GENERATOR_HEX_DIGITS: Str = "0123456789abcdef";
 const GENERATOR_CONTINUATION_PREFIX: Str = "_generator_continuation_";
@@ -783,11 +785,12 @@ fn lower_generator(
                 || generator_resumptive_effect(in l, constructor.effects))));
     // Only the shapes whose missing piece is a type the checker can supply
     // wait for the probe pass: affine functions whose type parameters are all
-    // copy-bounded, with no nested inline body and capturable parameters.
+    // copy-bounded, with no nested inline body and capturable parameters. A
+    // method waits only without type parameters, its own or its impl's.
     let defers_generics = generator_copy_generics(in l.ast, constructor.generics, false);
     let mut deferrable = defer
         && supported
-        && !linear && !method
+        && !linear && (!method || constructor.generics == 0)
         && defers_generics
         && body_range.children == l.generator_children.len();
     // A borrowed parameter that cannot be copied into a frame sends the
@@ -825,8 +828,7 @@ fn lower_generator(
             // Rust lowers a method's parameters as ordinary locals: any one
             // with a written, owned type that it cannot copy into the frame,
             // whatever its passing mode or whether its type is declared,
-            // waits in an optional slot. A method cannot defer to the probe
-            // pass, so do the same here.
+            // waits in an optional slot.
             let method_owner = method
                 && !linear && !affine_owner
                 && param.pass != TyPass::Inout
@@ -1197,14 +1199,15 @@ fn lower_generator(
         entry,
     );
     let result_mode = generator_local_mode(in l.ast, constructor.generics, constructor.result);
-    if !method
+    // A method's frame is found by its type, never by name.
+    if (!method || constructor.generics == 0)
         && (linear || result_mode == COPY_AST_MODE
             || result_mode == AFFINE_AST_MODE
             || generator_owned_capture(in l.ast, constructor.generics, constructor.result))
     {
         l.generator_sources.push(GeneratorSource {
             name: constructor.name,
-            constructor: id,
+            constructor: if method { none() } else { id },
             frame,
             item: constructor.result,
             linear,
@@ -3144,6 +3147,9 @@ fn generator_source(
         return Option::None;
     }
     let callee = ex(in l, call.a);
+    if callee.kind == EX_FIELD {
+        return generator_method_source(in l, callee, params);
+    }
     if callee.kind != EX_NAME {
         return Option::None;
     }
@@ -3191,6 +3197,113 @@ fn generator_source(
         return Option::Some(source);
     }
     Option::None
+}
+
+// The frame a method generator's call answers: that of the method, already
+// lowered, on the receiver's type, which the probe pass found or, for a
+// parameter such as `self`, the parameter declares.
+fn generator_method_source(in l: L, callee: ExprNode, params: u32) -> Option[GeneratorSource] {
+    let mut receiver = generator_expr_type(in l, callee.a);
+    let named = ex(in l, callee.a);
+    if receiver == none() && named.kind == EX_NAME {
+        for i in 0..list_len(in l.ast, params) {
+            if let Option::Some(param) = l.ast.params
+                .get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)))
+            {
+                if param.name == named.a {
+                    receiver = param.ty;
+                }
+            }
+        }
+    }
+    if receiver == none() {
+        return Option::None;
+    }
+    for i in 0..l.ast.impls.len() {
+        let Option::Some(implementation) = l.ast.impls.get(idx_from_raw[ImplNode](n32(i))) else {
+            continue;
+        };
+        if implementation.generics != 0
+            || !same_generator_type(in l.ast, implementation.ty, receiver)
+        {
+            continue;
+        }
+        for j in 0..list_len(in l.ast, implementation.methods) {
+            let method = fn_at(in l, list_at(in l.ast, implementation.methods, j));
+            if method.name == callee.b {
+                return generator_frame_source(in l, method.result);
+            }
+        }
+    }
+    Option::None
+}
+
+// The frame sources of the generators the parser already lowered, so that a
+// deferred generator looping over one polls its frame.
+fn load_lowered_sources(inout l: L) {
+    for i in 0..l.ast.fns.len() {
+        let id = n32(i);
+        let f = fn_at(in l, id);
+        if f.body == none() || generator_shell(in l.ast, id).is_some() {
+            continue;
+        }
+        let frame = type_at(in l.ast, f.result);
+        let body = ex(in l, f.body);
+        if frame.kind != TYPE_NAMED
+            || body.kind != EX_STRUCT
+            || body.a != frame.a
+            || !branch_name_has_prefix(in l, frame.a, in GENERATOR_LOWERED_PREFIX)
+        {
+            continue;
+        }
+        let item = lowered_item_type(in l, frame.a);
+        if item == none() {
+            continue;
+        }
+        let constructor = if is_impl_method(in l.ast, id) {
+            none()
+        } else {
+            id
+        };
+        let linear = lowered_frame_linear(in l, frame.a);
+        l.generator_sources
+            .push(GeneratorSource { name: f.name, constructor, frame: f.result, item, linear });
+    }
+}
+
+// What the `next` of the frame named `frame` yields, or none.
+fn lowered_item_type(in l: L, frame: u32) -> u32 {
+    for i in 0..l.ast.impls.len() {
+        let Option::Some(implementation) = l.ast.impls.get(idx_from_raw[ImplNode](n32(i))) else {
+            continue;
+        };
+        if type_at(in l.ast, implementation.ty).a != frame {
+            continue;
+        }
+        for j in 0..list_len(in l.ast, implementation.methods) {
+            let method = fn_at(in l, list_at(in l.ast, implementation.methods, j));
+            if l.ast.names.symbol_eq(symbol_from_id(method.name), in GENERATOR_NEXT) {
+                let answer = type_at(in l.ast, method.result);
+                return if list_len(in l.ast, answer.b) == 1 {
+                    list_at(in l.ast, answer.b, 0)
+                } else {
+                    none()
+                };
+            }
+        }
+    }
+    none()
+}
+
+fn lowered_frame_linear(in l: L, frame: u32) -> bool {
+    for i in 0..l.ast.adts.len() {
+        if let Option::Some(decl) = l.ast.adts.get(idx_from_raw[AdtNode](n32(i))) {
+            if decl.name == frame {
+                return decl.mode == LINEAR_AST_MODE;
+            }
+        }
+    }
+    false
 }
 
 fn generator_scoped_call_result(
@@ -4862,7 +4975,13 @@ fn generator_restore(inout l: L, frame: GeneratorFrame, local: GeneratorLocal) -
     } else {
         generator_field(inout l, frame, local.field)
     };
-    let temporary = l.ast.names.intern(in GENERATOR_LOCAL_SLOT_PREFIX).id();
+    // One temporary per slot: generated patterns share a start, where the
+    // checker takes two binders of one name for each other, and a copy slot's
+    // is lent from the frame while an owned slot's is moved.
+    l.buf.clear();
+    l.buf.push_str(in GENERATOR_SAVED_PREFIX);
+    push_name(inout l, local.field);
+    let temporary = intern_buf(inout l);
     let payload = generator_bind_pattern(inout l, frame.start, temporary);
     let (some, absent) = option_payload_patterns(inout l, payload, frame.start);
     let restored = generator_name(inout l, frame.start, temporary);
@@ -7169,11 +7288,88 @@ fn load_oracle(inout l: L, in oracle: GeneratorOracle) {
 // Lower every deferred shell of `ast` with the types the probe pass found.
 // The failure text is empty when every shell lowered.
 pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+    lower_shell_set(sink ast, in oracle, false)
+}
+
+// `lower_deferred_generators` of only the shells that call no other waiting
+// one. The probe pass types a call of a shell as the item it yields, so a
+// shell calling one is left for a later pass over the lowered module.
+pub fn lower_ready_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+    lower_shell_set(sink ast, in oracle, true)
+}
+
+// Which of `shells` call no other shell that is still waiting, by name. When
+// each waits on another, all of them.
+fn ready_shells(in ast: Ast, in shells: ChunkSeq[GeneratorShell]) -> ChunkSeq[bool] {
+    let mut ready = ChunkSeq::new[bool]();
+    let mut any = false;
+    for i in 0..shells.len() {
+        let free = match shells.try_get(i) {
+            Option::Some(shell) =>
+                shell.mode != PUSH_AST_MODE && !calls_shell(in ast, shell, in shells),
+            Option::None => false,
+        };
+        any = any || free;
+        ready.push(free);
+    }
+    if !any {
+        ready.truncate(0);
+        ready.resize(shells.len(), true);
+    }
+    ready
+}
+
+fn shell_name(in ast: Ast, id: u32) -> u32 {
+    match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => f.name,
+        Option::None => none(),
+    }
+}
+
+fn calls_shell(in ast: Ast, shell: GeneratorShell, in shells: ChunkSeq[GeneratorShell]) -> bool {
+    for id in shell.first..shell.end {
+        let x = expr_at(in ast, n32(id));
+        if x.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, x.a);
+        let name = if callee.kind == EX_NAME {
+            callee.a
+        } else if callee.kind == EX_FIELD {
+            callee.b
+        } else {
+            none()
+        };
+        for i in 0..shells.len() {
+            if let Option::Some(other) = shells.try_get(i) {
+                if other.id != shell.id
+                    && other.mode != PUSH_AST_MODE
+                    && shell_name(in ast, other.id) == name
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn lower_shell_set(
+    sink ast: Ast,
+    in oracle: GeneratorOracle,
+    only_ready: bool,
+) -> (Ast, ChunkSeq[u8]) {
     let shells = generator_shells(in ast);
+    let ready = if only_ready {
+        ready_shells(in ast, in shells)
+    } else {
+        ChunkSeq::new[bool]()
+    };
     let mut l = l_for_assembled(sink ast);
     let mut failure = ChunkSeq::new[u8]();
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
     load_oracle(inout l, in oracle);
+    load_lowered_sources(inout l);
     if !inline_push_shells(inout l, in shells) {
         failure.extend(in GENERATOR_PUSH_MESSAGE.as_bytes());
         let lowered = replace(inout l.ast, sink ast_new());
@@ -7184,7 +7380,7 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             Option::Some(shell) => shell,
             Option::None => continue,
         };
-        if shell.mode == PUSH_AST_MODE {
+        if shell.mode == PUSH_AST_MODE || !ready.try_get(i).unwrap_or(true) {
             continue;
         }
         let mut constructor = fn_at(in l, shell.id);
@@ -7202,6 +7398,7 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             extra_end: l.ast.exprs.len(),
             children: l.generator_children.len(),
         };
+        let method = is_impl_method(in l.ast, shell.id);
         let diagnostics = l.p.d.code.len();
         if !lower_generator(
             inout l,
@@ -7211,7 +7408,7 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             0,
             range,
             shell.mode,
-            false,
+            method,
             false,
         ) {
             let infer = l.p.d.code.len() > diagnostics
@@ -7241,6 +7438,27 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
     (lowered, failure)
 }
 
+// Whether function `id` is a method of an impl.
+fn is_impl_method(in ast: Ast, id: u32) -> bool {
+    for i in 0..ast.impls.len() {
+        if let Option::Some(implementation) = ast.impls.get(idx_from_raw[ImplNode](n32(i))) {
+            for j in 0..list_len(in ast, implementation.methods) {
+                if list_at(in ast, implementation.methods, j) == id {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether `value` calls a generator. The probe pass types such a call as the
+// item it yields, so the planner types the local by its frame instead.
+fn holds_generator(inout l: L, value: u32, params: u32) -> bool {
+    let locals = ChunkSeq::new[GeneratorLocal]();
+    generator_source(inout l, value, params, 0, in locals, false).is_some()
+}
+
 // Give the shell's unannotated `let`s and omitted item type the types the
 // probe pass found, so the ordinary planner sees what source would have said.
 fn annotate_shell(inout l: L, shell: GeneratorShell, yield_symbol: u32, inout constructor: FnNode) {
@@ -7253,6 +7471,7 @@ fn annotate_shell(inout l: L, shell: GeneratorShell, yield_symbol: u32, inout co
                 if statement.kind == STMT_LET
                     && statement.value != none()
                     && type_at(in l.ast, statement.ty).kind == INFERRED_TYPE
+                    && !holds_generator(inout l, statement.value, constructor.params)
                 {
                     let ty = generator_expr_type(in l, statement.value);
                     if ty != none() {

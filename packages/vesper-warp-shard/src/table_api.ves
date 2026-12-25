@@ -74,7 +74,7 @@ pub fn table_core_insert(
         },
         Option::None => (),
     }
-    if c.ix_find(hash, key) != NO_INDEX {
+    if let Option::Some(_) = c.ix_find(hash, key) {
         return Result::Err(CoreFault::DuplicateCid);
     }
     if c.free_len == 0 {
@@ -137,7 +137,7 @@ pub fn table_core_rekey(
     key: CidKey,
     old_hash: u64,
 ) -> Option[CoreFault] {
-    if c.ix_find(new_hash, key) != NO_INDEX {
+    if let Option::Some(_) = c.ix_find(new_hash, key) {
         return Option::Some(CoreFault::DuplicateCid);
     }
     c.ix_remove(old_hash, index);
@@ -167,12 +167,10 @@ pub fn table_core_remove(
 
 // Look a DCID's key up through the index: `(index, generation)`.
 pub fn table_core_lookup(in c: TableCore, hash: u64, key: CidKey) -> Option[(u64, u64)] {
-    let slot = c.ix_find(hash, key);
-    if slot == NO_INDEX {
-        Option::None
-    } else {
-        Option::Some((slot, c.gen_of(slot)))
-    }
+    let Option::Some(slot) = c.ix_find(hash, key) else {
+        return Option::None;
+    };
+    Option::Some((slot, c.gen_of(slot)))
 }
 
 // `lookup_cid_simd`: the index-free scan of every tile.
@@ -186,10 +184,10 @@ pub fn table_core_lookup_scan(in c: TableCore, key: CidKey, vector: bool) -> Opt
                 c.cid_words,
                 key,
             );
-            if slot == NO_INDEX {
+            let Option::Some(found) = slot else {
                 return Option::None;
-            }
-            return Option::Some((slot, c.gen_of(slot)));
+            };
+            return Option::Some((found, c.gen_of(found)));
         }
     }
     for t in 0..c.tiles {
@@ -204,7 +202,7 @@ pub fn table_core_lookup_scan(in c: TableCore, key: CidKey, vector: bool) -> Opt
 
 // The tile scan in one vector loop: each tile's key words are compared in
 // place, stopping at the first word no lane matches. The matching slot, or
-// NO_INDEX. `kw` and `occupied` are the table's sequences whole. The loop
+// none. `kw` and `occupied` are the table's sequences whole. The loop
 // spells its constants out (16 lanes, 5 words a tile, 80 words a tile) and
 // reads the sequences itself: the code generator does not inline calls
 // into a vector function.
@@ -214,7 +212,7 @@ fn lookup_scan_vec(
     tiles: u64,
     words: u64,
     key: CidKey,
-) -> u64 eff [Isa[Baseline128]] {
+) -> Option[u64] eff [Isa[Baseline128]] {
     let k0 = Vec::splat[u32, 4](wrapping_u32(key.w0));
     let k1 = Vec::splat[u32, 4](wrapping_u32(key.w1));
     let k2 = Vec::splat[u32, 4](wrapping_u32(key.w2));
@@ -250,10 +248,10 @@ fn lookup_scan_vec(
                     | wrapping_shl_u64(m3, 12));
         }
         if m != 0 {
-            return (t *% 16) +% low_bit(m);
+            return Option::Some((t *% 16) +% low_bit(m));
         }
     }
-    18446744073709551615
+    Option::None
 }
 
 pub fn table_core_tile_match_mask(in c: TableCore, tile: u64, key: CidKey, vector: bool) -> u64 {
@@ -266,25 +264,25 @@ pub fn table_core_tile_match_mask(in c: TableCore, tile: u64, key: CidKey, vecto
 // The idle scan in one call: writes `index << 32 | generation` of each live
 // slot at or after `from` whose idle deadline is `<= now` into `out`, in slot
 // order, and returns `(written, resume)`, where `resume` is the next such
-// slot once `out` is full, or NO_INDEX when the scan reached the end.
+// slot once `out` is full, or none when the scan reached the end.
 pub fn table_core_scan_idle(
     in c: TableCore,
     now: u64,
     from: u64,
     inout r#out: Slice[u64],
     vector: bool,
-) -> (u64, u64) {
+) -> (u64, Option[u64]) {
     let mut cur = ScanCursor { written: 0, from };
     let first = from / LANES;
     for t in first..c.tiles {
         let at = t *% LANES;
         let late = gt_mask_u64_splat(in c.idle[at..(at +% LANES)], now, vector);
         let resume = c.emit_idle(t, ~late, inout cur, inout r#out);
-        if resume != NO_INDEX {
+        if let Option::Some(_) = resume {
             return (cur.written, resume);
         }
     }
-    (cur.written, NO_INDEX)
+    (cur.written, Option::None)
 }
 
 // Where an idle scan is: handles written so far, and the first slot to
@@ -296,14 +294,14 @@ struct ScanCursor {
 
 impl TableCore {
     // Write the live lanes of `tile` set in `due` (at or after `cur.from`)
-    // into `out`; the next such slot once `out` is full, or NO_INDEX.
+    // into `out`; the next such slot once `out` is full.
     fn emit_idle(
         in self,
         tile: u64,
         due: u64,
         inout cur.{written, from}: ScanCursor,
         inout r#out: Slice[u64],
-    ) -> u64 {
+    ) -> Option[u64] {
         let at = tile *% LANES;
         let mut mask = due & 65535 & get64(in self.occupied.as_slice(), tile);
         if tile == cur.from / LANES {
@@ -315,13 +313,13 @@ impl TableCore {
             }
             let slot = at +% low_bit(mask);
             if cur.written == r#out.len() {
-                return slot;
+                return Option::Some(slot);
             }
             r#out.try_set(cur.written, wrapping_shl_u64(slot, 32) | self.gen_of(slot));
             cur.written = cur.written +% 1;
             mask = mask & (mask -% 1);
         }
-        NO_INDEX
+        Option::None
     }
 }
 

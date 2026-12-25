@@ -1,0 +1,449 @@
+// The operating system calls of the package client on Linux and macOS, over
+// the C library (sys/fetch.vsys, sys/tuf.vsys) and @vesper-std/fs's `sys::os`.
+// src-windows/lib.ves has the same public functions.
+use @vesper-std/fs::sys::{os as os, os_canonicalize, os_close, os_error_message, os_error_word};
+use @vesper-std/fs::sys::{os_file_len, os_open, os_read};
+use @vesper/ffi::{OsError, c_str};
+use self::sys::fetch::{
+    AF_INET,
+    AI_ADDR,
+    AI_ADDRLEN,
+    AI_FAMILY,
+    AI_NEXT,
+    CLOCK_MONOTONIC,
+    CLOCK_REALTIME,
+    EAGAIN,
+    EINPROGRESS,
+    EINTR,
+    FD_CLOEXEC,
+    F_SETFD,
+    F_SETFL,
+    FetchHints,
+    FetchPoll,
+    FetchTime,
+    MSG_NOSIGNAL,
+    POLLIN,
+    POLLOUT,
+    SOCKADDR_HAS_LENGTH,
+    SOCK_STREAM,
+    SOL_SOCKET,
+    SO_ERROR,
+    SO_NOSIGPIPE,
+    clock_gettime,
+    connect,
+    fcntl,
+    freeaddrinfo,
+    getaddrinfo,
+    getsockopt,
+    poll,
+    recv,
+    send,
+    setsockopt,
+    socket,
+};
+use self::sys::tuf::{
+    CLOCK_REALTIME as TUF_CLOCK_REALTIME,
+    ClockTime,
+    EAGAIN as LOCK_EAGAIN,
+    EINTR as LOCK_EINTR,
+    LOCK_EX,
+    LOCK_NB,
+    LOCK_UN,
+    clock_gettime as tuf_clock_gettime,
+    flock,
+    geteuid,
+};
+
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+const SOCKADDR_IN_BYTES: u64 = 16;
+const SOCKADDR_FAMILY_V4: u8 = 2;
+const IPV4_BYTES: u64 = 4;
+// The port follows the family in every socket address.
+const SOCKADDR_PORT_AT: u64 = 2;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+const INT_BYTES: u64 = 4;
+const POINTER_BYTES: u64 = 8;
+const LOW_HALF: u64 = 4294967295;
+const BYTE_SLASH: u8 = 47;
+// The error word of a path that holds a NUL byte.
+const WORD_BAD_PATH: u64 = 7;
+
+// What `socket_connect` answers.
+pub const CONNECT_DONE: u32 = 0;
+pub const CONNECT_PENDING: u32 = 1;
+pub const CONNECT_FAILED: u32 = 2;
+
+// What `lock_exclusive` answers.
+pub const LOCK_TAKEN: u32 = 0;
+pub const LOCK_HELD: u32 = 1;
+pub const LOCK_FAILED: u32 = 2;
+
+// Where systems keep their root bundle: Debian and Ubuntu, Fedora and RHEL,
+// SUSE, then Alpine and macOS.
+const DEBIAN_BUNDLE: Str = "/etc/ssl/certs/ca-certificates.crt";
+const FEDORA_BUNDLE: Str = "/etc/pki/tls/certs/ca-bundle.crt";
+const SUSE_BUNDLE: Str = "/etc/ssl/ca-bundle.pem";
+const DEFAULT_BUNDLE: Str = "/etc/ssl/cert.pem";
+const OPEN_READ: u32 = 0;
+
+fn code_of(e: OsError) -> u32 {
+    wrapping_u32(e.code)
+}
+
+// ---------------------------------------------------------------------------
+// Clocks.
+
+// Milliseconds on a clock that only moves forward, for deadlines.
+pub fn monotonic_millis() -> u64 eff [Ffi[FetchSys]] {
+    let mut ts = FetchTime { sec: 0, nsec: 0 };
+    let _ = clock_gettime(CLOCK_MONOTONIC, inout ts);
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// Seconds since the Unix epoch, for certificate validity.
+pub fn unix_seconds() -> u64 eff [Ffi[FetchSys]] {
+    let mut ts = FetchTime { sec: 0, nsec: 0 };
+    let _ = clock_gettime(CLOCK_REALTIME, inout ts);
+    ts.sec
+}
+
+// The wall clock as seconds since the Unix epoch and nanoseconds.
+pub fn wall_time() -> (u64, u64) eff [Ffi[TufSys]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let _ = tuf_clock_gettime(TUF_CLOCK_REALTIME, inout ts);
+    (ts.sec, ts.nsec)
+}
+
+// ---------------------------------------------------------------------------
+// Names and addresses.
+
+pub fn ipv4_family() -> i32 { AF_INET }
+
+// The socket address of the IPv4 address `octets` and `port`.
+pub fn ipv4_address(in octets: Slice[u8], port: u64) -> ChunkSeq[u8] {
+    let mut address = ChunkSeq::new[u8]();
+    if SOCKADDR_HAS_LENGTH != 0 {
+        address.push(wrapping_u8(SOCKADDR_IN_BYTES));
+        address.push(SOCKADDR_FAMILY_V4);
+    } else {
+        address.push(SOCKADDR_FAMILY_V4);
+        address.push(0);
+    }
+    address.push(wrapping_u8((port >> BYTE_BITS) & BYTE_MASK));
+    address.push(wrapping_u8(port & BYTE_MASK));
+    for k in 0..IPV4_BYTES {
+        address.push(octets.try_get(k).unwrap_or(0));
+    }
+    address.resize(SOCKADDR_IN_BYTES, 0);
+    address
+}
+
+// The system resolver's list of stream addresses for `host`, which
+// `lookup_free` releases, or 0 when it has none.
+pub fn lookup(in host: Slice[u8]) -> u64 eff [Ffi[FetchSys]] {
+    let hints = FetchHints {
+        w0: 0,
+        w1: widen_u64(wrapping_u32(SOCK_STREAM)),
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+    };
+    let mut head: u64 = 0;
+    let resolved = match c_str(in host) {
+        Option::Some(node) => match c_str(in "".as_bytes()) {
+            Option::Some(service) => match getaddrinfo(in node, in service, in hints, inout head) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    };
+    if resolved { head } else { 0 }
+}
+
+fn word_at(address: u64, size: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut word: u64 = 0;
+    let _ = os::read_word(inout word, wrapping_usize(address), wrapping_usize(size));
+    word
+}
+
+// Read one entry of `lookup`'s list: its socket address, with `port` set, and
+// its family. The next entry, or 0 after the last.
+pub fn lookup_entry(entry: u64, port: u64, inout address: ChunkSeq[u8], inout family: i32) -> u64
+    eff [Ffi[StdFs]] {
+    let family_word = word_at(entry +% AI_FAMILY, INT_BYTES);
+    let size = word_at(entry +% AI_ADDRLEN, INT_BYTES) & LOW_HALF;
+    let pointer = word_at(entry +% AI_ADDR, POINTER_BYTES);
+    address.clear();
+    address.resize(size, 0);
+    os::copy_from(wrapping_usize(pointer), inout address.as_slice_mut());
+    family = wrapping_i32(family_word & LOW_HALF);
+    if size > SOCKADDR_PORT_AT +% 1 {
+        let _ = address.try_set(SOCKADDR_PORT_AT, wrapping_u8((port >> BYTE_BITS) & BYTE_MASK));
+        let _ = address.try_set(SOCKADDR_PORT_AT +% 1, wrapping_u8(port & BYTE_MASK));
+    }
+    word_at(entry +% AI_NEXT, POINTER_BYTES)
+}
+
+pub fn lookup_free(head: u64) eff [Ffi[FetchSys]] {
+    freeaddrinfo(head);
+}
+
+// ---------------------------------------------------------------------------
+// Sockets. Every descriptor is non-blocking and closes on `exec`.
+
+// A TCP socket of `family`: its descriptor, or -1 with `err` set.
+pub fn socket_open(family: i32, inout err: u32) -> i32 eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let fd = match socket(family, SOCK_STREAM, 0) {
+        Result::Ok(fd) => fd,
+        Result::Err(error) => {
+            err = code_of(error);
+            return -1;
+        },
+    };
+    let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+    match fcntl(fd, F_SETFL, widen_i64(os::OpenFlags::nonblock().bits)) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            os_close(fd);
+            err = code_of(error);
+            return -1;
+        },
+    }
+    if SO_NOSIGPIPE != 0 {
+        let mut on = ChunkSeq::new[u8]();
+        on.push(1);
+        on.push(0);
+        on.push(0);
+        on.push(0);
+        let _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, in on.as_slice());
+    }
+    err = 0;
+    fd
+}
+
+// Start connecting to `address`: `CONNECT_DONE`, `CONNECT_PENDING` (wait to
+// write, then read `socket_error`) or `CONNECT_FAILED` with `err` set.
+pub fn socket_connect(fd: i32, in address: Slice[u8], inout err: u32) -> u32 eff [Ffi[FetchSys]] {
+    loop {
+        match connect(fd, in address) {
+            Result::Ok(_) => return CONNECT_DONE,
+            Result::Err(error) => {
+                let code = code_of(error);
+                if code == EINTR {
+                    continue;
+                }
+                if code == EINPROGRESS {
+                    return CONNECT_PENDING;
+                }
+                err = code;
+                return CONNECT_FAILED;
+            },
+        }
+    }
+    CONNECT_FAILED
+}
+
+// Wait to write (or read) on `fd` for `millis`: more than 0 when ready, 0 on
+// a timeout, -1 with `err` set.
+pub fn socket_wait(fd: i32, write: bool, millis: i32, inout err: u32) -> i32 eff [Ffi[FetchSys]] {
+    let events = if write { POLLOUT } else { POLLIN };
+    let mut entry = FetchPoll { fd, events, revents: 0 };
+    match poll(inout entry, 1, millis) {
+        Result::Ok(r) => r,
+        Result::Err(error) => {
+            err = code_of(error);
+            -1
+        },
+    }
+}
+
+// The pending error of a socket (`SO_ERROR`), 0 when there is none. `err` is
+// set when it cannot be read.
+pub fn socket_error(fd: i32, inout err: u32) -> u32 eff [Ffi[FetchSys]] {
+    let mut pending: i32 = 0;
+    let mut size: u32 = 4;
+    match getsockopt(fd, SOL_SOCKET, SO_ERROR, inout pending, inout size) {
+        Result::Ok(_) => wrapping_u32(pending),
+        Result::Err(error) => {
+            err = code_of(error);
+            0
+        },
+    }
+}
+
+// The bytes sent, or -1 with `err` set.
+pub fn socket_send(fd: i32, in data: Slice[u8], inout err: u32) -> i64 eff [Ffi[FetchSys]] {
+    match send(fd, in data, MSG_NOSIGNAL) {
+        Result::Ok(n) => widen_i64(n),
+        Result::Err(error) => {
+            err = code_of(error);
+            -1
+        },
+    }
+}
+
+// The bytes received into `buf` (0 at end of stream), or -1 with `err` set.
+pub fn socket_recv(fd: i32, inout buf: ChunkSeq[u8], inout err: u32) -> i64 eff [Ffi[FetchSys]] {
+    match recv(fd, inout buf.as_slice_mut(), 0) {
+        Result::Ok(n) => widen_i64(n),
+        Result::Err(error) => {
+            err = code_of(error);
+            -1
+        },
+    }
+}
+
+pub fn socket_close(fd: i32) eff [Ffi[StdFs]] {
+    os_close(fd);
+}
+
+pub fn socket_interrupted(e: u32) -> bool {
+    e == EINTR
+}
+
+pub fn socket_would_block(e: u32) -> bool {
+    e == EAGAIN
+}
+
+// The system's message for a socket error.
+pub fn socket_error_message(inout r#out: ChunkSeq[u8], e: u32) eff [Ffi[StdFs]] {
+    os_error_message(inout r#out, e);
+}
+
+// ---------------------------------------------------------------------------
+// Root certificates.
+
+fn read_bundle(in path: Str, limit: u64, inout pem: ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open(in path.as_bytes(), OPEN_READ, inout err);
+    if fd < 0 {
+        return;
+    }
+    let size = os_file_len(fd);
+    if size > 0 && size <= limit {
+        pem.resize(size, 0);
+        let count = os_read(fd, inout pem, 0, inout err);
+        if err != 0 || count != size {
+            pem.clear();
+        }
+    }
+    os_close(fd);
+}
+
+// The PEM bundle of the roots the operating system trusts, of at most `limit`
+// bytes, into `pem`, which stays empty when there is none.
+pub fn system_roots_pem(limit: u64, inout pem: ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[FetchSys]] {
+    pem.clear();
+    read_bundle(in DEBIAN_BUNDLE, limit, inout pem);
+    if pem.is_empty() {
+        read_bundle(in FEDORA_BUNDLE, limit, inout pem);
+    }
+    if pem.is_empty() {
+        read_bundle(in SUSE_BUNDLE, limit, inout pem);
+    }
+    if pem.is_empty() {
+        read_bundle(in DEFAULT_BUNDLE, limit, inout pem);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Locks and owners.
+
+// Take the exclusive lock of the open file `fd` without waiting: `LOCK_TAKEN`,
+// `LOCK_HELD` by another, or `LOCK_FAILED` with `err` set to the error word.
+pub fn lock_exclusive(fd: i32, inout err: u64) -> u32 eff [Ffi[TufSys]] {
+    loop {
+        match flock(fd, LOCK_EX | LOCK_NB) {
+            Result::Ok(_) => return LOCK_TAKEN,
+            Result::Err(error) => {
+                let code = code_of(error);
+                if code == LOCK_EINTR {
+                    continue;
+                }
+                if code == LOCK_EAGAIN {
+                    return LOCK_HELD;
+                }
+                err = os_error_word(code);
+                return LOCK_FAILED;
+            },
+        }
+    }
+    LOCK_FAILED
+}
+
+pub fn unlock(fd: i32) eff [Ffi[TufSys]] {
+    let _ = flock(fd, LOCK_UN);
+}
+
+// The user who owns the open file `fd`, with `err` set on failure.
+pub fn file_owner(fd: i32, inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut st = os::Stat::zeroed();
+    match os::fstat(fd, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            wrapping_u64(st.st_uid)
+        },
+        Result::Err(e) => {
+            err = os_error_word(code_of(e));
+            0
+        },
+    }
+}
+
+// The user who owns `path`, without following a final link, with `err` set on
+// failure.
+pub fn path_owner(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut st = os::Stat::zeroed();
+    let file = match c_str(in path) {
+        Option::Some(file) => file,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return 0;
+        },
+    };
+    match os::lstat(in file, inout st) {
+        Result::Ok(_) => {
+            err = 0;
+            wrapping_u64(st.st_uid)
+        },
+        Result::Err(e) => {
+            err = os_error_word(code_of(e));
+            0
+        },
+    }
+}
+
+// The effective user of this process.
+pub fn current_user() -> u64 eff [Ffi[TufSys]] {
+    widen_u64(geteuid())
+}
+
+pub fn process_number() -> u64 eff [Ffi[StdFs]] {
+    widen_u64(wrapping_u32(os::getpid()))
+}
+
+// ---------------------------------------------------------------------------
+// Paths.
+
+pub fn is_path_separator(b: u8) -> bool {
+    b == BYTE_SLASH
+}
+
+// The length of the root of `path` (its `/`), 0 for a relative path.
+pub fn path_root_len(in path: Slice[u8]) -> u64 {
+    if path.try_get(0).unwrap_or(0) == BYTE_SLASH {
+        1
+    } else {
+        0
+    }
+}
+
+// The absolute path of the current directory, with `err` set on failure.
+pub fn current_directory(inout err: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    os_canonicalize(in ".".as_bytes(), inout err)
+}

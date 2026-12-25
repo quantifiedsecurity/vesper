@@ -233,6 +233,22 @@ fn boxes_objects(in ast: Ast) -> bool {
     false
 }
 
+// The exit code of the component build of `source` as the root module of a
+// one-module package, or `None` for a threaded build, which has no package
+// path.
+fn build_as_package(in o: Options, in source: Slice[u8], threads: u64) -> Option[i64]
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if threads != 0 {
+        return Option::None;
+    }
+    let scratch = scratch_directory();
+    let root = package_new(in scratch.as_slice(), in source)?;
+    let ceiling = ChunkSeq::new[u8]();
+    let status = compile_root(in o, in root.as_slice(), false, in ceiling);
+    package_remove(in root.as_slice());
+    Option::Some(status)
+}
+
 // The exit code of `build --target wasm32-wasip2` of the source file
 // `source`, or `None` when the caller answers it.
 pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> Option[i64]
@@ -286,17 +302,16 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
         && boxes_objects(in lowered.ast)
         && lowered.ast.names.lookup(in entry.as_str()) != Option::None;
     if check_package || needs_objects {
-        if options.threads != 0 {
-            return Option::None;
-        }
-        let scratch = scratch_directory();
-        let root = package_new(in scratch.as_slice(), in source)?;
-        let ceiling = ChunkSeq::new[u8]();
-        let status = compile_root(in o, in root.as_slice(), false, in ceiling);
-        package_remove(in root.as_slice());
-        return Option::Some(status);
+        return build_as_package(in o, in source, options.threads);
     }
-    let optimized = module_of(in o, in text.as_str(), sink lowered.ast, holes)?;
+    guard let Option::Some(optimized) = module_of(
+        in o,
+        in text.as_str(),
+        sink lowered.ast,
+        holes,
+    ) else {
+        return build_as_package(in o, in source, options.threads);
+    };
     let ast = match tensor_module_of(in optimized) {
         TensorModule::NotTensor => optimized,
         TensorModule::TensorElaborated(module) => module,
@@ -330,8 +345,10 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
     );
     // Box worlds retain the checked IR when the optimizer cannot process
     // ownership operations. Let the backend diagnose unsupported operations.
+    // The package path lowers some modules this encoder does not, such as a
+    // generator behind a `Stream` bound.
     if status != WasmInputStatus::Written && status != WasmInputStatus::BoxUnoptimized {
-        return Option::None;
+        return build_as_package(in o, in source, options.threads);
     }
     let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();

@@ -33,7 +33,7 @@ use @vesper/beacon-arrow::ipc_read::{
     compressed_buf_len,
     parse_ipc_message_prefix,
 };
-use @vesper/beacon-arrow::proto::is_utf8;
+use @vesper/beacon-arrow::proto::{UTF8_CONT_MAX, UTF8_CONT_MIN, is_utf8};
 use @vesper/beacon-arrow::scalars::{
     MISSING_MAIN,
     MIXED_MAINS,
@@ -43,7 +43,16 @@ use @vesper/beacon-arrow::scalars::{
 };
 use @vesper/flux-compression::CompressionError;
 use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
-use self::columns::{Dictionaries, assemble, begin, dictionaries, finish};
+use self::columns::{
+    Cells,
+    Dictionaries,
+    assemble,
+    begin,
+    cell_starts,
+    data_columns,
+    dictionaries,
+    finish,
+};
 use self::plan::{Payload, TRACE_BYTES, otap_schema};
 use self::schema::{Column, Layout, Type, dictionary, empty, schema, skim_metadata};
 use self::table::{ColumnTable, Field, NULL_ENTRY, Slot, empty_slot, filled_slot};
@@ -288,10 +297,16 @@ fn column(
         for i in 0..rows {
             let next = read(in b, data.start +% (i +% 1) *% WORD, WORD);
             check(next >= prior && next <= blob.len);
-            if col.tag == Type::Utf8 {
-                check(is_utf8(in b, blob.start +% prior, blob.start +% next));
+            // The values are UTF-8 when their bytes are, taken together, and
+            // none begins inside a character.
+            if col.tag == Type::Utf8 && next > prior {
+                let lead = b.try_get(blob.start +% prior).unwrap_or(0);
+                check(lead < UTF8_CONT_MIN || lead > UTF8_CONT_MAX);
             }
             prior = next;
+        }
+        if col.tag == Type::Utf8 {
+            check(is_utf8(in b, blob.start, blob.start +% prior));
         }
         return prior;
     }
@@ -706,18 +721,6 @@ fn matching_cells(in cells: Slice[u8], a: Range, b: Range, real: bool) -> bool e
     cells[a.start..a.start +% a.len].eq(in cells[b.start..b.start +% b.len])
 }
 
-fn column_end(start: u64, in lengths: Slice[i64], limit: u64) -> u64 eff [Fail[Error]] {
-    let mut end = start;
-    for size in lengths {
-        check(size >= -1);
-        if size > 0 {
-            check(wrapping_u64(size) <= limit -% end);
-            end = end +% wrapping_u64(size);
-        }
-    }
-    end
-}
-
 fn parent_id(
     id: u64,
     prior: u64,
@@ -737,11 +740,15 @@ fn parent_id(
     base +% id
 }
 
+// Cells lie in columns end to end, or in rows end to end when `row_major`;
+// `starts` says where each begins in `cells`.
 fn attribute_ids(
     width: u64,
     plain: bool,
     encode: bool,
+    row_major: bool,
     in lengths: Slice[i64],
+    in starts: Slice[u32],
     in cells: Slice[u8],
     inout parents: ChunkSeq[u32],
 ) eff [Fail[Error]] {
@@ -749,37 +756,8 @@ fn attribute_ids(
     check(lengths.len() % ATTR_COLUMNS == 0 && cells.len() <= MAX_BODY);
     let n = lengths.len() / ATTR_COLUMNS;
     check(n <= MAX_ROWS);
-    // One u64 cursor per attribute column.
-    let mut cursors: [u64; ATTR_COLUMNS] = [0; 9];
-    attribute_rows(
-        width,
-        plain,
-        encode,
-        in lengths,
-        in cells,
-        inout parents,
-        n,
-        inout cursors[0..ATTR_COLUMNS],
-    )
-}
-
-fn attribute_rows(
-    width: u64,
-    plain: bool,
-    encode: bool,
-    in lengths: Slice[i64],
-    in cells: Slice[u8],
-    inout parents: ChunkSeq[u32],
-    n: u64,
-    inout cursors: Slice[u64],
-) eff [Fail[Error]] {
-    let mut end: u64 = 0;
-    for col in 0..ATTR_COLUMNS {
-        let _ = cursors.try_set(col, end);
-        let begin = col *% n;
-        end = column_end(end, in lengths[begin..begin +% n], cells.len());
-    }
-    check(end == cells.len());
+    let col_step: u64 = if row_major { 1 } else { n };
+    let row_step: u64 = if row_major { ATTR_COLUMNS } else { 1 };
     let mut prior_key = Range { start: 0, len: 0 };
     let mut prior_value = prior_key;
     let mut prior_type: u64 = 0;
@@ -792,10 +770,10 @@ fn attribute_rows(
         let mut tag: u64 = 0;
         let mut selected = ATTR_COLUMNS;
         for col in 0..ATTR_COLUMNS {
-            let at = cursors.try_get(col).unwrap_or(0);
-            let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
+            let index = col *% col_step +% i *% row_step;
+            let at = widen_u64(starts.try_get(index).unwrap_or(0));
+            let size = lengths.try_get(index).unwrap_or(-1);
             let len = if size < 0 { 0 } else { wrapping_u64(size) };
-            let _ = cursors.try_set(col, at +% len);
             if col == 0 {
                 check(len == width);
                 id = read(in cells, at, width);
@@ -846,7 +824,17 @@ pub fn attribute_parents(
 ) -> bool {
     parents.clear();
     let ok = handle Fail[Error] in {
-        attribute_ids(width, plain, false, in lengths, in cells, inout parents);
+        let starts = cell_starts(in lengths, cells.len());
+        attribute_ids(
+            width,
+            plain,
+            false,
+            false,
+            in lengths,
+            in starts.as_slice(),
+            in cells,
+            inout parents,
+        );
         true
     } with {
         return value => value,
@@ -873,7 +861,9 @@ fn child_ids(
     payload: u64,
     plain: bool,
     encode: bool,
+    row_major: bool,
     in lengths: Slice[i64],
+    in starts: Slice[u32],
     in cells: Slice[u8],
     inout parents: ChunkSeq[u32],
 ) eff [Fail[Error]] {
@@ -905,50 +895,32 @@ fn child_ids(
     } else {
         LINK_TRACE
     };
-    let mut parent: u64 = 0;
-    let mut at: u64 = 0;
-    let mut real_at: u64 = 0;
-    let mut end: u64 = 0;
-    for col in 0..columns {
-        if col == PARENT_COLUMN {
-            parent = end;
-        }
-        if col == key {
-            at = end;
-        }
-        if col == EXEMPLAR_DOUBLE {
-            real_at = end;
-        }
-        let begin = col *% n;
-        end = column_end(end, in lengths[begin..begin +% n], cells.len());
-    }
-    check(end == cells.len());
+    let col_step: u64 = if row_major { 1 } else { n };
+    let row_step: u64 = if row_major { columns } else { 1 };
     let mut prior = Range { start: 0, len: 0 };
     let mut prior_real = false;
     let mut prior_id: u64 = 0;
     for i in 0..n {
-        check(lengths.try_get(PARENT_COLUMN *% n +% i).unwrap_or(-1) == wrapping_i64(width));
-        let id = read(in cells, parent, width);
-        parent = parent +% width;
-        let size = lengths.try_get(key *% n +% i).unwrap_or(-1);
+        let row = i *% row_step;
+        let parent = PARENT_COLUMN *% col_step +% row;
+        check(lengths.try_get(parent).unwrap_or(-1) == wrapping_i64(width));
+        let id = read(in cells, widen_u64(starts.try_get(parent).unwrap_or(0)), width);
+        let keyed = key *% col_step +% row;
+        let size = lengths.try_get(keyed).unwrap_or(-1);
         let real = exemplar && size < 0;
-        let start = if real { real_at } else { at };
+        let double = EXEMPLAR_DOUBLE *% col_step +% row;
+        let chosen = if real { double } else { keyed };
+        let start = widen_u64(starts.try_get(chosen).unwrap_or(0));
         if exemplar {
-            let other = lengths.try_get(EXEMPLAR_DOUBLE *% n +% i).unwrap_or(-1);
+            let other = lengths.try_get(double).unwrap_or(-1);
             check(size == -1 || size == wrapping_i64(LONG));
             check(other == wrapping_i64(LONG) || (!real && other == -1));
-            if other >= 0 {
-                real_at = real_at +% LONG;
-            }
         } else if payload == Payload::Links {
             check(size == wrapping_i64(TRACE_BYTES));
         } else {
-            check(size >= 0 && is_utf8(in cells, at, at +% wrapping_u64(size)));
+            check(size >= 0 && is_utf8(in cells, start, start +% wrapping_u64(size)));
         }
         let len = if real { LONG } else { wrapping_u64(size) };
-        if !real {
-            at = at +% len;
-        }
         let current = Range { start, len };
         let repeat = !plain
             && i > 0
@@ -962,14 +934,6 @@ fn child_ids(
 
 const RESOURCE_ID: u64 = 1;
 const SCOPE_ID: u64 = 4;
-
-fn write_id(inout cells: ChunkSeq[u8], at: u64, width: u64, id: u64) {
-    if width == SHORT {
-        let _ = cells.try_write_u16_le(at, wrapping_u16(id));
-    } else {
-        let _ = cells.try_write_u32_le(at, wrapping_u32(id));
-    }
-}
 
 fn plan_rows(
     inout w.{
@@ -988,28 +952,9 @@ fn plan_rows(
     in raw: Slice[u8],
 ) eff [Fail[Error]] {
     let continuing = begin(inout w, rows, raw.len());
-    let mut columns: u64 = 0;
-    let mut item = false;
-    for field in w.stream.layout.cols.as_slice() {
-        if !item && field.tag != Type::Structure {
-            columns = columns +% 1;
-        }
-        item = field.tag == Type::List;
-    }
+    let columns = data_columns(in w.stream.layout.cols.as_slice());
     check(sizes.len() == rows *% columns);
-    // MAX_BODY bounds byte offsets to u32. Reuse their storage for the
-    // parent column once the transpose has consumed the offsets.
-    w.row_indices.clear();
-    let mut cursor: u64 = 0;
-    for size in sizes {
-        w.row_indices.push(wrapping_u32(cursor));
-        check(size >= -1);
-        if size > 0 {
-            check(wrapping_u64(size) <= raw.len() -% cursor);
-            cursor = cursor +% wrapping_u64(size);
-        }
-    }
-    check(cursor == raw.len());
+    let starts = cell_starts(in sizes, raw.len());
     let payload = w.payload;
     let main = payload == Payload::Logs || payload == Payload::Spans || payload == Payload::Metrics;
     let points = payload == Payload::Numbers
@@ -1020,40 +965,22 @@ fn plan_rows(
         || payload == Payload::NumberExemplars
         || payload == Payload::HistogramExemplars
         || payload == Payload::ExpHistogramExemplars;
-    let mut lengths = ChunkSeq::with_capacity[i64](sizes.len());
-    let mut cells = ChunkSeq::with_capacity[u8](raw.len());
-    let mut parent_at: u64 = 0;
-    for col in 0..columns {
-        if child && col == PARENT_COLUMN {
-            parent_at = cells.len();
+    let mut delta: u64 = 0;
+    if !w.plain {
+        if main || points || child {
+            delta = 1;
         }
-        let primary = col == 0 && (main || points || child);
-        let delta = primary
-            || (main && (col == RESOURCE_ID || col == SCOPE_ID))
-            || (points && col == PARENT_COLUMN);
-        let width = if primary && !main { WORD } else { SHORT };
-        let mut prior: u64 = 0;
-        for row in 0..rows {
-            let index = row *% columns +% col;
-            let size = sizes.try_get(index).unwrap_or(-1);
-            lengths.push(size);
-            if size >= 0 {
-                let at = wrapping_u64(w.row_indices.try_get(index).unwrap_or(0));
-                let begin = cells.len();
-                cells.extend(in raw[at..at +% wrapping_u64(size)]);
-                if delta && !w.plain {
-                    check(size == wrapping_i64(width));
-                    let id = read(in raw, at, width);
-                    check(id >= prior);
-                    write_id(inout cells, begin, width, id -% prior);
-                    prior = id;
-                }
-            }
+        if main {
+            delta = delta | (1 << RESOURCE_ID) | (1 << SCOPE_ID);
+        }
+        if points {
+            delta = delta | (1 << PARENT_COLUMN);
         }
     }
+    let mut parent: u64 = 0;
     w.row_indices.clear();
     if !main && !points {
-        let parent = if child { PARENT_COLUMN } else { 0 };
+        parent = if child { PARENT_COLUMN } else { 0 };
         let width = match w.stream.layout.cols.try_get(parent) {
             Option::Some(c) => c.width,
             Option::None => Fail::raise(Error::InvalidIpc),
@@ -1063,8 +990,10 @@ fn plan_rows(
                 payload,
                 w.plain,
                 true,
-                in lengths.as_slice(),
-                in cells.as_slice(),
+                true,
+                in sizes,
+                in starts.as_slice(),
+                in raw,
                 inout w.row_indices,
             );
         } else {
@@ -1072,19 +1001,26 @@ fn plan_rows(
                 width,
                 w.plain,
                 true,
-                in lengths.as_slice(),
-                in cells.as_slice(),
+                true,
+                in sizes,
+                in starts.as_slice(),
+                in raw,
                 inout w.row_indices,
             );
         }
         check(w.row_indices.len() == rows);
-        for i in 0..rows {
-            let id = w.row_indices.try_get(i).unwrap_or(0);
-            write_id(inout cells, parent_at +% i *% width, width, wrapping_u64(id));
-        }
-        w.row_indices.clear();
     }
-    finish(inout w, rows, in lengths.as_slice(), in cells.as_slice(), continuing);
+    finish(
+        inout w,
+        rows,
+        in sizes,
+        in starts.as_slice(),
+        in raw,
+        Cells { col_step: 1, row_step: columns, delta, parent },
+        in w.row_indices.as_slice(),
+        continuing,
+    );
+    w.row_indices.clear();
 }
 
 // Transform the canonical parent_id column between absolute and wire IDs.
@@ -1099,7 +1035,17 @@ pub fn child_parents(
 ) -> bool {
     parents.clear();
     let ok = handle Fail[Error] in {
-        child_ids(payload, plain, encode, in lengths, in cells, inout parents);
+        let starts = cell_starts(in lengths, cells.len());
+        child_ids(
+            payload,
+            plain,
+            encode,
+            false,
+            in lengths,
+            in starts.as_slice(),
+            in cells,
+            inout parents,
+        );
         true
     } with {
         return value => value,

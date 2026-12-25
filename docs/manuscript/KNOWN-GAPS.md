@@ -371,8 +371,13 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper-fetch` ships and builds on Linux and macOS only: `@vesper/loom-fetch`
-  and `@vesper/loom-tuf` have no Windows bindings.
+- On Windows the registry state directory of `vesper fetch` is protected only by
+  its access control list: `@vesper/loom-tuf` checks no owner and no permissions
+  there.
+- On Windows `vesper fetch` can refuse an `https` registry whose root
+  certificate the `ROOT` store does not hold yet, since Windows adds some roots
+  only when asked through its chain APIs
+  ([#10533](https://github.com/robot-head/vesper/issues/10533)).
 - Nothing removes what `vesper fetch` keeps in the content store, which every
   workspace shares and which does not record who uses a blob; `vesper cas`
   maintains a store.

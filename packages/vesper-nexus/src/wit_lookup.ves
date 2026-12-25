@@ -34,7 +34,6 @@ use self::component::{
     INSTANTIATE,
     LIFT,
     LOWER,
-    NO_TYPE,
     POST_RETURN_OPTION,
     RESOURCE_DROP,
     SUB_RESOURCE,
@@ -60,7 +59,7 @@ copy struct Entry {
 
 struct Catalog {
     functions: u64,
-    instances: ChunkSeq[Cursor],
+    instances: ChunkSeq[Option[Cursor]],
     definitions: ChunkSeq[Cursor],
     fields: ChunkSeq[Entry],
     exports: ChunkSeq[Entry],
@@ -103,12 +102,11 @@ fn external(in b: Slice[u8], inout c: Cursor, in catalog: Catalog) -> Entry eff 
     let id = index(in b, inout c);
     let mut members = empty();
     if kind == INSTANCE_KIND {
-        members = match catalog.instances.try_get(id) {
+        // Imported instances have no local export definition.
+        members = match (catalog.instances.try_get(id)).unwrap_or(Option::None) {
             Option::Some(range) => range,
             Option::None => return Fail::raise(INVALID),
         };
-        // Imported instances have no local export definition.
-        require(members.pos != NO_TYPE);
     } else if kind == FUNCTION_KIND {
         require(id < catalog.functions);
     } else {
@@ -133,7 +131,7 @@ fn instance(in b: Slice[u8], inout c: Cursor, inout catalog: Catalog) eff [Fail[
             let target = index(in b, inout c);
             require(kind != FUNCTION_KIND || target < catalog.functions);
         }
-        catalog.instances.push(members);
+        catalog.instances.push(Option::Some(members));
     } else {
         require(mode == FROM_EXPORTS);
         let base = catalog.fields.len();
@@ -143,7 +141,7 @@ fn instance(in b: Slice[u8], inout c: Cursor, inout catalog: Catalog) eff [Fail[
             require(field.kind != INSTANCE_KIND);
             add(in b, inout catalog.fields, base, field);
         }
-        catalog.instances.push(Cursor { pos: base, end: catalog.fields.len() });
+        catalog.instances.push(Option::Some(Cursor { pos: base, end: catalog.fields.len() }));
     }
 }
 
@@ -179,7 +177,7 @@ fn section(in b: Slice[u8], inout c: Cursor, tag: u8, inout catalog: Catalog) ef
             let _ = read_name(in b, inout c);
             let kind = reference(in b, inout c);
             if kind == INSTANCE_KIND {
-                catalog.instances.push(Cursor { pos: NO_TYPE, end: NO_TYPE });
+                catalog.instances.push(Option::None);
             } else if kind == FUNCTION_KIND {
                 catalog.functions = catalog.functions +% 1;
             }
@@ -212,7 +210,7 @@ fn section(in b: Slice[u8], inout c: Cursor, tag: u8, inout catalog: Catalog) ef
             }
             add(in b, inout catalog.exports, 0, entry);
             if entry.kind == INSTANCE_KIND {
-                catalog.instances.push(entry.members);
+                catalog.instances.push(Option::Some(entry.members));
             } else if entry.kind == FUNCTION_KIND {
                 catalog.functions = catalog.functions +% 1;
             }
@@ -225,7 +223,7 @@ fn section(in b: Slice[u8], inout c: Cursor, tag: u8, inout catalog: Catalog) ef
 fn scan(in b: Slice[u8], file: Cursor, nested: bool) -> Catalog eff [Fail[u64]] {
     let mut catalog = Catalog {
         functions: 0,
-        instances: ChunkSeq::new[Cursor](),
+        instances: ChunkSeq::new[Option[Cursor]](),
         definitions: ChunkSeq::new[Cursor](),
         fields: ChunkSeq::new[Entry](),
         exports: ChunkSeq::new[Entry](),

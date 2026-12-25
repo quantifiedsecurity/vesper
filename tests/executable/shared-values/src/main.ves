@@ -1,9 +1,10 @@
 // Values shared through `Shared`: cloned, matched through the handle, and
 // released by whichever handle goes last, from a local, a struct field or a
-// sequence, or where the block or match arm that binds it ends. A guarded match
-// arm that binds a handle or a box releases it once. A handler function whose
-// clause has a scope of its own builds beside a read of a count. The exit status
-// is the number of the first check that does not hold, or 0.
+// sequence, or where the block or match arm that binds it, or the sequence that
+// holds it, ends. A guarded match arm that binds a handle or a box releases it
+// once. A handler function whose clause has a scope of its own builds beside a
+// read of a count. The exit status is the number of the first check that does not
+// hold, or 0.
 struct Block {
     rows: ChunkSeq[u64],
 }
@@ -29,6 +30,11 @@ const CHECK_REFUSED: i32 = 9;
 const CHECK_BOXED: i32 = 10;
 const CHECK_SCOPED: i32 = 11;
 const CHECK_HANDLED: i32 = 12;
+const CHECK_GATHERED: i32 = 13;
+const CHECK_VIEWED: i32 = 14;
+// The handles `handles` clones into its sequence, and the count with them.
+const GATHERED: u64 = 2;
+const WITH_GATHERED: u64 = GATHERED +% 1;
 
 effect Number {
     fn next() -> u64;
@@ -206,6 +212,87 @@ fn handled() -> bool {
     number == 1 && numbers.made == 1
 }
 
+fn handles(in a: Shared[Block]) -> ChunkSeq[Shared[Block]] {
+    let mut all = ChunkSeq::new[Shared[Block]]();
+    for _ in 0..GATHERED {
+        all.push(a.clone());
+    }
+    all
+}
+
+// A sequence moved on one path only is released on the other where its block
+// ends. Answers the count read there.
+fn moved(in a: Shared[Block], give: bool) -> u64 {
+    let mut outer = ChunkSeq::new[ChunkSeq[Shared[Block]]]();
+    {
+        let all = handles(in a);
+        if give {
+            outer.push(sink all);
+        }
+    };
+    a.strong_count()
+}
+
+// A sequence of handles that a block, a match arm or a loop body binds lets
+// them go where that scope ends, and one moved to another owner keeps them.
+fn gathered(give: bool) -> bool {
+    let a = block(ROWS);
+    {
+        let all = handles(in a);
+        if a.strong_count() != WITH_GATHERED {
+            return false;
+        }
+    };
+    let after_block = a.strong_count();
+    let in_arm = match Option::Some(ID) {
+        Option::Some(_) => {
+            let all = handles(in a);
+            a.strong_count()
+        },
+        Option::None => return false,
+    };
+    let after_arm = a.strong_count();
+    for _ in 0..GATHERED {
+        let all = handles(in a);
+        if a.strong_count() != WITH_GATHERED {
+            return false;
+        }
+    }
+    let after_loop = a.strong_count();
+    let in_move = moved(in a, give);
+    let kept = if give { WITH_GATHERED } else { 1 };
+    let after_move = a.strong_count();
+    let mut outer = ChunkSeq::new[ChunkSeq[Shared[Block]]]();
+    {
+        let all = handles(in a);
+        outer.push(sink all);
+    };
+    after_block == 1
+        && in_arm == WITH_GATHERED
+        && after_arm == 1
+        && after_loop == 1
+        && in_move == kept
+        && after_move == 1
+        && a.strong_count() == WITH_GATHERED
+        && outer.len() == 1
+}
+
+// A view keeps its sequence readable after the block that binds it.
+fn viewed() -> bool {
+    let view = {
+        let mut all = ChunkSeq::new[Shared[u64]]();
+        all.push(Shared::new(sink WORD));
+        all.as_slice()
+    };
+    let other = Shared::new(sink ROWS);
+    match view.try_get(0) {
+        Option::Some(h) => match h {
+            Shared(x) => x == WORD,
+        },
+        Option::None => false,
+    }
+}
+
 fn main() -> i32 {
     for i in 0..ROUNDS {
         if !cloned() {
@@ -243,6 +330,12 @@ fn main() -> i32 {
         }
         if !handled() {
             return CHECK_HANDLED;
+        }
+        if !gathered(i % 2 == 0) {
+            return CHECK_GATHERED;
+        }
+        if !viewed() {
+            return CHECK_VIEWED;
         }
     }
     0

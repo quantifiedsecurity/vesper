@@ -2649,6 +2649,69 @@ fn configure_plain_stub_projections(
 // The module `check_lowered_package` types first (`pass1_module`), for a
 // module in the supported subset. The traits stay in the module so the typing
 // input still names their methods. `None` outside the subset.
+// Whether `a` holds anything the first pass rewrites.
+pub fn pact_pass1_needed(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let kind = module_item(in a, i).kind;
+        if kind == ITEM_TRAIT || kind == ITEM_CONFORMANCE {
+            return true;
+        }
+    }
+    !a.m_bounds.is_empty()
+}
+
+// Whether a bound of `a` names the trait `name` of this module.
+fn bound_names_trait(in a: Ast, name: u32) -> bool {
+    for i in 0..a.m_bounds.len() {
+        let bn = a.bounds.get_or(
+            idx_from_raw[BoundNode](u32_at(in a.m_bounds, i)),
+            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
+        );
+        let r = trait_ref_node_at(in a, bn.trait_ref);
+        if r.package == none() && r.name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// A generator's state implements a stream trait of the `$generator_stream`
+// package, which has no declaration. Where a bound names that trait and the
+// injected prelude, from byte `prelude_from` of the source on, declares it, the
+// conformance is one of the prelude's trait, so the bound finds it.
+pub fn adopt_generator_streams(inout a: Ast, prelude_from: u64) {
+    let mut bounded = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let item = module_item(in a, i);
+        if item.kind == ITEM_TRAIT {
+            let t = trait_at(in a, item.node);
+            if widen_u64(t.start) >= prelude_from && bound_names_trait(in a, t.name) {
+                bounded.push(t.name);
+            }
+        }
+    }
+    for i in 0..a.m_items.len() {
+        let item = module_item(in a, i);
+        if item.kind != ITEM_CONFORMANCE || !generator_stream_conformance(in a, item.node) {
+            continue;
+        }
+        let id = conf_at(in a, item.node).trait_ref;
+        let r = trait_ref_node_at(in a, id);
+        for k in 0..bounded.len() {
+            if u32_at(in bounded, k) == r.name {
+                let adopted = TraitRefNode {
+                    package: none(),
+                    name: r.name,
+                    args: r.args,
+                    start: r.start,
+                    end: r.end,
+                };
+                let _ = a.trait_refs.set(idx_from_raw[TraitRefNode](id), adopted);
+            }
+        }
+    }
+}
+
 pub fn pact_pass1_ast(in source: Str, in raw_a: Ast, builtin_from: u64) -> Option[Ast] {
     let builtins = builtin_from != NO_BUILTINS;
     if (builtins && needs_other_frontend_with_builtins(in source, in raw_a))

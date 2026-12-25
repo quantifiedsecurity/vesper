@@ -14,9 +14,16 @@ server answers without ending the session.
 that parses cleanly, passes the editor guards (`@vesper/editor-guard`), fits
 the analysis bound and whose diagnostics pass the budgets: `checked` when it
 has none, and otherwise the rendered diagnostics
-([`@vesper/lsp-publish`](../vesper-lsp-publish/README.md)). For any other
-document, `publish_unanalyzed` builds one `VESPER_ANALYSIS_UNAVAILABLE`
-warning, so the document never reads as clean.
+([`@vesper/lsp-publish`](../vesper-lsp-publish/README.md)).
+
+A document past the editor's budgets still publishes `checked` when the checker
+finds nothing in it and checking it cannot grow a type exponentially
+(`cannot_double` of `@vesper/editor-guard`). Such a document is bounded by the
+lexer's and parser's limits. The checker reads one file alone, so it publishes
+no diagnostics for such a document: they could name what its package supplies.
+
+For any other document, `publish_unanalyzed` builds one
+`VESPER_ANALYSIS_UNAVAILABLE` warning, so the document never reads as clean.
 
 A document past the editor's budgets still publishes `checked` when the checker
 finds nothing in it and checking it cannot grow a type exponentially

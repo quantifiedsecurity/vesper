@@ -344,33 +344,35 @@ fn path(
 }
 
 pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
-    let id = find_type(in b, in doc, owner, name);
-    check(id != NONE);
-    id
+    match find_type(in b, in doc, owner, name) {
+        Option::Some(id) => id,
+        Option::None => Fail::raise(PARSE),
+    }
 }
 
-fn local_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
+fn local_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> Option[u64]
+    eff [Fail[u64]] {
     let members = scope(in doc, owner).members;
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if (m.kind <= USE || m.kind == ALIAS) && same(in b, name, m.name) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
-fn find_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
+fn find_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> Option[u64]
+    eff [Fail[u64]] {
     let mut current = owner;
     let mut wanted = name;
     for depth in 0..doc.scopes.len() {
-        let id = local_type(in b, in doc, current, wanted);
-        if id == NONE {
-            return NONE;
-        }
+        let Option::Some(id) = local_type(in b, in doc, current, wanted) else {
+            return Option::None;
+        };
         let m = item(in doc, id);
         if m.kind != USE {
-            return id;
+            return Option::Some(id);
         }
         current = m.target;
         wanted = m.body;
@@ -393,8 +395,7 @@ pub fn resolve_reference(
     source: Reference,
     inout message: ChunkSeq[u8],
 ) -> u64 eff [Fail[u64]] {
-    let id = find_type(in b, in doc, owner, name);
-    if id != NONE {
+    if let Option::Some(id) = find_type(in b, in doc, owner, name) {
         return id;
     }
     for hidden in doc.hidden_types.as_slice() {
@@ -470,22 +471,24 @@ pub fn resource_type(in b: Slice[u8], in doc: Document, id: u64) -> Member eff [
 // Source validation above must still reach the actual resource.
 const PUBLIC_RESOURCE_ALIAS_DEPTH: u64 = 64;
 
-fn resource_binding(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64
+fn resource_binding(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> Option[u64]
     eff [Fail[u64]] {
     let mut current = owner;
     let mut wanted = name;
-    let mut binding = NONE;
+    let mut binding: Option[u64] = Option::None;
     for depth in 0..member_count(in doc) {
-        let id = local_type(in b, in doc, current, wanted);
-        if id == NONE {
-            return NONE;
-        }
+        let Option::Some(id) = local_type(in b, in doc, current, wanted) else {
+            return Option::None;
+        };
         let m = item(in doc, id);
         if depth == PUBLIC_RESOURCE_ALIAS_DEPTH {
-            binding = id;
+            binding = Option::Some(id);
         }
         if m.kind == RESOURCE {
-            return if binding == NONE { id } else { binding };
+            return match binding {
+                Option::Some(held) => Option::Some(held),
+                Option::None => Option::Some(id),
+            };
         }
         if m.kind == USE {
             current = m.target;
@@ -493,15 +496,15 @@ fn resource_binding(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor)
         } else if m.kind == ALIAS && m.extension != FLAGS && m.body.end == m.body.pos +% 1 {
             let next = token(in doc, m.body);
             if next.kind != IDENT {
-                return NONE;
+                return Option::None;
             }
             current = m.owner;
             wanted = next.text;
         } else {
-            return NONE;
+            return Option::None;
         }
     }
-    NONE
+    Option::None
 }
 
 pub fn resource_member(in doc: Document, id: u64) -> Member eff [Fail[u64]] {
@@ -603,9 +606,10 @@ fn alias_handles(in b: Slice[u8], in doc: Document, m: Member) -> ChunkSeq[u64] 
         let t = token(in doc, c);
         c.pos = c.pos +% 1;
         if type_reference(in doc, m.kind, t, c, inout depth) {
-            let target = resource_binding(in b, in doc, m.owner, t.text);
-            if target != NONE && item(in doc, target).kind != RESOURCE {
-                handles.push(target);
+            if let Option::Some(target) = resource_binding(in b, in doc, m.owner, t.text) {
+                if item(in doc, target).kind != RESOURCE {
+                    handles.push(target);
+                }
             }
         }
     }
@@ -633,13 +637,15 @@ pub fn exports_resource(in b: Slice[u8], in doc: Document, m: Member) -> bool ef
     if m.kind != USE && m.kind != ALIAS {
         return m.kind == RESOURCE;
     }
-    let id = resource_binding(in b, in doc, m.owner, m.name);
-    id != NONE && item(in doc, id).kind == RESOURCE
+    let Option::Some(id) = resource_binding(in b, in doc, m.owner, m.name) else {
+        return false;
+    };
+    item(in doc, id).kind == RESOURCE
 }
 
 copy struct Dependent {
     member: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 // Every named reference contributes one edge. Escaped keywords are
@@ -649,7 +655,7 @@ fn dependencies(
     in b: Slice[u8],
     in doc: Document,
     id: u64,
-    inout heads: ChunkSeq[u64],
+    inout heads: ChunkSeq[Option[u64]],
     inout edges: ChunkSeq[Dependent],
     inout message: ChunkSeq[u8],
 ) -> u64 eff [Fail[u64]] {
@@ -674,8 +680,8 @@ fn dependencies(
             );
             // Handles are emitted before any aggregate definitions.
             if item(in doc, target).kind != RESOURCE {
-                let next = heads.try_get(target).unwrap_or(NONE);
-                heads.try_set(target, edges.len());
+                let next = (heads.try_get(target)).unwrap_or(Option::None);
+                heads.try_set(target, Option::Some(edges.len()));
                 edges.push(Dependent { member: id, next });
             }
         }
@@ -714,27 +720,27 @@ fn expose(
             return Fail::raise(UNSUPPORTED);
         }
         let mut c = current.body;
-        let mut child = NONE;
+        let mut child: Option[u64] = Option::None;
         while c.pos < c.end {
             let t = token(in doc, c);
             c.pos = c.pos +% 1;
             if type_reference(in doc, m.kind, t, c, inout current.nesting) {
                 let target = lookup(in b, in doc, m.owner, t.text);
                 if !seen.try_get(target).unwrap_or(true) {
-                    child = target;
+                    child = Option::Some(target);
                     break;
                 }
             }
         }
-        if child != NONE {
+        if let Option::Some(found) = child {
             current.body = c;
             if depth >= stack.len() {
                 return Fail::raise(TOO_LARGE);
             }
             stack.try_set(depth, current);
             depth = depth +% 1;
-            seen.try_set(child, true);
-            current = Exposure { id: child, body: item(in doc, child).body, nesting: 0 };
+            seen.try_set(found, true);
+            current = Exposure { id: found, body: item(in doc, found).body, nesting: 0 };
             continue;
         }
         if m.kind != FUNCTION {
@@ -782,7 +788,7 @@ pub fn visible(
     // references do not add frames to an interface signature.
     let capacity = doc.items.len();
     let mut stack = ChunkSeq::with_capacity[Exposure](capacity);
-    stack.resize(capacity, Exposure { id: NONE, body: empty(), nesting: 0 });
+    stack.resize(capacity, Exposure { id: 0, body: empty(), nesting: 0 });
     for owner in exports {
         let range = scope(in doc, owner).members;
         for i in range.pos..range.end {
@@ -804,37 +810,41 @@ pub fn declaration_order(
     in members: Slice[u64],
     inout message: ChunkSeq[u8],
 ) -> ChunkSeq[u64] eff [Fail[u64]] {
-    let mut heads = ChunkSeq::with_capacity[u64](member_count(in doc));
-    heads.resize(member_count(in doc), NONE);
+    let mut heads = ChunkSeq::with_capacity[Option[u64]](member_count(in doc));
+    heads.resize(member_count(in doc), Option::None);
     let mut edges = ChunkSeq::new[Dependent]();
-    let mut counts = ChunkSeq::with_capacity[u64](members.len());
-    counts.resize(members.len(), NONE);
-    let mut positions = ChunkSeq::with_capacity[u64](member_count(in doc));
-    positions.resize(member_count(in doc), NONE);
+    // The unplaced dependencies of each type member.
+    let mut counts = ChunkSeq::with_capacity[Option[u64]](members.len());
+    counts.resize(members.len(), Option::None);
+    // Where each member of this scope is in `members`.
+    let mut positions = ChunkSeq::with_capacity[Option[u64]](member_count(in doc));
+    positions.resize(member_count(in doc), Option::None);
     let mut order = ChunkSeq::new[u64]();
     let mut pending: u64 = 0;
     for pos in 0..members.len() {
-        let i = members.try_get(pos).unwrap_or(NONE);
-        positions.try_set(i, pos);
+        let i = members.try_get(pos).unwrap_or(0);
+        positions.try_set(i, Option::Some(pos));
         let m = item(in doc, i);
         if (m.kind >= RECORD && m.kind <= VARIANT) || m.kind == ALIAS {
             let n = dependencies(in b, in doc, i, inout heads, inout edges, inout message);
-            counts.try_set(pos, n);
+            counts.try_set(pos, Option::Some(n));
             pending = pending +% 1;
         }
     }
     let mut cursor: u64 = 0;
     while order.len() < pending {
-        while cursor < counts.len() && counts.try_get(cursor).unwrap_or(NONE) != 0 {
+        while cursor < counts.len()
+            && (counts.try_get(cursor)).unwrap_or(Option::None) != Option::Some(0)
+        {
             cursor = cursor +% 1;
         }
         if cursor == counts.len() {
             // Report the first unresolved dependency in declaration order.
             for pos in 0..members.len() {
-                if counts.try_get(pos).unwrap_or(NONE) == NONE {
+                if (counts.try_get(pos)).unwrap_or(Option::None) == Option::None {
                     continue;
                 }
-                let m = item(in doc, members.try_get(pos).unwrap_or(NONE));
+                let m = item(in doc, members.try_get(pos).unwrap_or(0));
                 let mut c = m.body;
                 let mut depth: u64 = 0;
                 while c.pos < c.end {
@@ -842,8 +852,11 @@ pub fn declaration_order(
                     c.pos = c.pos +% 1;
                     if type_reference(in doc, m.kind, t, c, inout depth) {
                         let target = lookup(in b, in doc, m.owner, t.text);
-                        let index = positions.try_get(target).unwrap_or(NONE);
-                        if index != NONE && counts.try_get(index).unwrap_or(NONE) != NONE {
+                        let Option::Some(index) = (positions.try_get(target))
+                            .unwrap_or(Option::None) else {
+                            continue;
+                        };
+                        if (counts.try_get(index)).unwrap_or(Option::None) != Option::None {
                             text(inout message, in "type `");
                             raw(in b, t.text, inout message);
                             reject(inout message, in "` depends on itself");
@@ -853,23 +866,32 @@ pub fn declaration_order(
             }
             return Fail::raise(PARSE);
         }
-        let id = members.try_get(cursor).unwrap_or(NONE);
+        let id = members.try_get(cursor).unwrap_or(0);
         order.push(id);
-        counts.try_set(cursor, NONE);
-        let mut index = heads.try_get(id).unwrap_or(NONE);
+        counts.try_set(cursor, Option::None);
+        let mut link = (heads.try_get(id)).unwrap_or(Option::None);
         cursor = cursor +% 1;
-        while index != NONE {
+        loop {
+            let Option::Some(index) = link else {
+                break;
+            };
             let edge = match edges.try_get(index) {
                 Option::Some(value) => value,
                 Option::None => return Fail::raise(PARSE),
             };
-            let pos = positions.try_get(edge.member).unwrap_or(NONE);
-            let left = counts.try_get(pos).unwrap_or(NONE) -% 1;
-            counts.try_set(pos, left);
+            // A dependent is a type member of this scope that still waits.
+            let Option::Some(pos) = (positions.try_get(edge.member)).unwrap_or(Option::None) else {
+                return Fail::raise(PARSE);
+            };
+            let Option::Some(waiting) = (counts.try_get(pos)).unwrap_or(Option::None) else {
+                return Fail::raise(PARSE);
+            };
+            let left = waiting -% 1;
+            counts.try_set(pos, Option::Some(left));
             if left == 0 && pos < cursor {
                 cursor = pos;
             }
-            index = edge.next;
+            link = edge.next;
         }
     }
     order
@@ -923,7 +945,9 @@ fn primitive(
     let borrow = named(in b, name, in "borrow");
     if borrow || named(in b, name, in "own") {
         expect(in doc, inout c, OPEN);
-        let id = resource_binding(in b, in doc, owner, ident(in doc, inout c));
+        let Option::Some(id) = resource_binding(in b, in doc, owner, ident(in doc, inout c)) else {
+            return Fail::raise(PARSE);
+        };
         let res = resource_member(in doc, id);
         expect(in doc, inout c, CLOSE);
         path(in b, in doc, at, res, target, inout dst);
@@ -934,15 +958,15 @@ fn primitive(
 
 // A one-token named alias has the ownership mode of its direct target.
 // Follow these links without nesting the generated type.
-pub fn direct_alias(in b: Slice[u8], in doc: Document, m: Member) -> u64 eff [Fail[u64]] {
+pub fn direct_alias(in b: Slice[u8], in doc: Document, m: Member) -> Option[u64] eff [Fail[u64]] {
     if m.kind != ALIAS || m.extension == FLAGS || m.body.end != m.body.pos +% 1 {
-        return NONE;
+        return Option::None;
     }
     let t = token(in doc, m.body);
     if t.kind == IDENT {
-        lookup(in b, in doc, m.owner, t.text)
+        Option::Some(lookup(in b, in doc, m.owner, t.text))
     } else {
-        NONE
+        Option::None
     }
 }
 
@@ -1007,10 +1031,9 @@ fn type_arg(
             check(mode != UNDEFINED);
             let mut m = item(in doc, id);
             for i in 0..member_count(in doc) {
-                let next = direct_alias(in b, in doc, m);
-                if next == NONE {
+                let Option::Some(next) = direct_alias(in b, in doc, m) else {
                     break;
-                }
+                };
                 check(modes.try_get(next).unwrap_or(UNDEFINED) == mode);
                 m = item(in doc, next);
             }
@@ -1023,7 +1046,10 @@ fn type_arg(
                 continue;
             }
             if m.kind == RESOURCE && member_count(in doc) > PUBLIC_RESOURCE_ALIAS_DEPTH {
-                m = resource_member(in doc, resource_binding(in b, in doc, owner, name));
+                let Option::Some(bound) = resource_binding(in b, in doc, owner, name) else {
+                    return Fail::raise(PARSE);
+                };
+                m = resource_member(in doc, bound);
             }
             path(in b, in doc, at, m, target, inout dst);
             actual = mode;

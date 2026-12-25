@@ -15,7 +15,6 @@ use self::wit::{
     UNSUPPORTED,
     PARSE,
     append_output,
-    NONE,
     COLLISION,
     USE,
     IMPORT,
@@ -100,7 +99,7 @@ copy struct Dependency {
     exported: bool,
     required: bool,
     visiting: bool,
-    parent: u64,
+    parent: Option[u64],
     next: u64,
     expose: bool,
 }
@@ -121,40 +120,46 @@ fn visit(
     inout graph: ChunkSeq[Dependency],
     inout p.{imports, exports}: Plan,
 ) -> bool eff [Fail[u64]] {
-    let mut id = root;
-    let mut parent = NONE;
-    while id != NONE {
+    let mut next = Option::Some(root);
+    let mut parent: Option[u64] = Option::None;
+    loop {
+        let Option::Some(id) = next else {
+            break;
+        };
         let mut d = dependency(in graph.as_slice(), id);
         let members = scope(in doc, id).members;
         if !d.visiting {
-            let exporting = parent == NONE || dependency(in graph.as_slice(), parent).expose;
+            let exporting = match parent {
+                Option::Some(above) => dependency(in graph.as_slice(), above).expose,
+                Option::None => true,
+            };
             d.expose = from_export && exporting && d.export_requested;
             let require = from_export && !d.expose;
             if (d.expose && d.required) || (require && d.exported) {
                 return false;
             }
             if (d.expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
-                id = parent;
+                next = parent;
                 continue;
             }
             d.visiting = true;
             d.parent = parent;
             d.next = members.pos;
         }
-        let mut child = NONE;
+        let mut child: Option[u64] = Option::None;
         while d.next < members.end {
             let m = item(in doc, d.next);
             d.next = d.next +% 1;
             if m.kind == USE {
-                child = m.target;
+                child = Option::Some(m.target);
                 break;
             }
         }
-        if child != NONE {
+        if let Option::Some(used) = child {
             graph.try_set(id, d);
-            check(!dependency(in graph.as_slice(), child).visiting);
-            parent = id;
-            id = child;
+            check(!dependency(in graph.as_slice(), used).visiting);
+            parent = Option::Some(id);
+            next = Option::Some(used);
             continue;
         }
         d.visiting = false;
@@ -167,7 +172,7 @@ fn visit(
             p.imports.push(id);
         }
         graph.try_set(id, d);
-        id = d.parent;
+        next = d.parent;
     }
     true
 }
@@ -213,7 +218,7 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
             exported: false,
             required: false,
             visiting: false,
-            parent: NONE,
+            parent: Option::None,
             next: 0,
             expose: false,
         });
@@ -653,8 +658,7 @@ fn lower_declaration(
 ) eff [Fail[u64]] {
     let m = item(in doc, i);
     if m.kind == ALIAS {
-        let target = direct_alias(in b, in doc, m);
-        if target != NONE {
+        if let Option::Some(target) = direct_alias(in b, in doc, m) {
             let mode = modes.try_get(target).unwrap_or(UNDEFINED);
             check(mode != UNDEFINED);
             modes.try_set(i, mode);

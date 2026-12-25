@@ -74,7 +74,6 @@ const TOOL_PACKAGE: Str = "/packages/vesper-tool-";
 const TOOL_PREFIX: Str = "/vesper-";
 const HOME_VARIABLE: Str = "HOME";
 const HOME_ASSIGNMENT: Str = "HOME=";
-const MISSING: u64 = 18446744073709551615;
 const SLASH: u8 = 47;
 
 fn byte(in d: Slice[u8], i: u64) -> u8 {
@@ -142,16 +141,16 @@ pub fn count_in(in data: Slice[u8], in needle: Slice[u8]) -> u64 {
 // `data`, without the line end; empty when there is none.
 pub fn after_marker(in data: Slice[u8], in marker: Str, last: bool) -> String {
     let needle = marker.as_bytes();
-    let mut found = MISSING;
+    let mut found: Option[u64] = Option::None;
     for i in 0..data.len() {
-        if starts_with_at(in data, i, in needle) && (last || found == MISSING) {
-            found = i;
+        if starts_with_at(in data, i, in needle) && (last || found == Option::None) {
+            found = Option::Some(i);
         }
     }
-    if found == MISSING {
+    let Option::Some(first) = found else {
         return String::new();
-    }
-    let start = found +% needle.len();
+    };
+    let start = first +% needle.len();
     let mut end = start;
     while end < data.len()
         && byte(in data, end) != LINE_FEED
@@ -434,9 +433,10 @@ pub fn is_one_of(in doc: Doc, in path: Str, in choices: Str) -> bool {
         while stop < bytes.len() && byte(in bytes, stop) != SPACE {
             stop = stop +% 1;
         }
-        let node = at(in doc, in path);
-        if node != MISSING && str_is(in doc, node, in bytes[from..stop]) {
-            return true;
+        if let Option::Some(node) = at(in doc, in path) {
+            if str_is(in doc, node, in bytes[from..stop]) {
+                return true;
+            }
         }
         from = stop +% 1;
     }
@@ -526,17 +526,16 @@ pub fn printed(in output: Captured) -> Doc {
     parse(in output.stdout_bytes.as_slice())
 }
 
-// The value of `doc` at `path`: keys and array positions separated by `.`. `MISSING` when
-// there is none.
-pub fn at(in doc: Doc, in path: Str) -> u64 {
+// The value of `doc` at `path`: keys and array positions separated by `.`.
+pub fn at(in doc: Doc, in path: Str) -> Option[u64] {
     // A document that did not parse as exactly one value answers nothing.
     if @vesper/json-doc::json::failed(in doc) {
-        return MISSING;
+        return Option::None;
     }
     let bytes = path.as_bytes();
     let mut node = root(in doc);
     let mut from: u64 = 0;
-    while from <= bytes.len() && node != NONE && node != MISSING {
+    while from <= bytes.len() && node != NONE {
         let mut stop = from;
         while stop < bytes.len() && byte(in bytes, stop) != DOT {
             stop = stop +% 1;
@@ -550,98 +549,109 @@ pub fn at(in doc: Doc, in path: Str) -> u64 {
             position = position *% DECIMAL_BASE +% (widen_u64(b) -% widen_u64(DIGIT_ZERO));
         }
         if kind(in doc, node) == ARRAY && numeric {
-            node = if position < items(in doc, node) {
-                item(in doc, node, position)
-            } else {
-                MISSING
-            };
+            if position >= items(in doc, node) {
+                return Option::None;
+            }
+            node = item(in doc, node, position);
         } else {
-            match String::from_utf8(in step) {
-                Option::Some(key) => {
-                    let found = field(in doc, node, in key.as_str());
-                    node = if found == NONE { MISSING } else { found };
-                },
-                Option::None => node = MISSING,
+            let Option::Some(key) = String::from_utf8(in step) else {
+                return Option::None;
+            };
+            node = field(in doc, node, in key.as_str());
+            if node == NONE {
+                return Option::None;
             }
         }
         from = stop +% 1;
     }
-    node
+    if node == NONE {
+        Option::None
+    } else {
+        Option::Some(node)
+    }
 }
 
 // Whether there is a value at `path`.
 pub fn has(in doc: Doc, in path: Str) -> bool {
-    at(in doc, in path) != MISSING
+    at(in doc, in path) != Option::None
 }
 
 // Whether the value at `path` is the string `expected`.
 pub fn is_str(in doc: Doc, in path: Str, in expected: Str) -> bool {
-    let node = at(in doc, in path);
-    node != MISSING && str_is(in doc, node, in expected.as_bytes())
+    let Option::Some(node) = at(in doc, in path) else {
+        return false;
+    };
+    str_is(in doc, node, in expected.as_bytes())
 }
 
 // Whether the value at `path` is the unsigned integer `expected`.
 pub fn is_u64(in doc: Doc, in path: Str, expected: u64) -> bool {
-    let node = at(in doc, in path);
-    node != MISSING && u64_value(in doc, node) == Option::Some(expected)
+    let Option::Some(node) = at(in doc, in path) else {
+        return false;
+    };
+    u64_value(in doc, node) == Option::Some(expected)
 }
 
 // Whether the value at `path` is the boolean `expected`.
 pub fn is_bool(in doc: Doc, in path: Str, expected: bool) -> bool {
-    let node = at(in doc, in path);
-    node != MISSING && kind(in doc, node) == BOOL && is_true(in doc, node) == expected
+    let Option::Some(node) = at(in doc, in path) else {
+        return false;
+    };
+    kind(in doc, node) == BOOL && is_true(in doc, node) == expected
 }
 
 // Whether the value at `path` is `null`.
 pub fn is_null(in doc: Doc, in path: Str) -> bool {
-    let node = at(in doc, in path);
-    node != MISSING && kind(in doc, node) == NULL
+    let Option::Some(node) = at(in doc, in path) else {
+        return false;
+    };
+    kind(in doc, node) == NULL
 }
 
 // Whether the value at `path` is a string.
 pub fn is_string(in doc: Doc, in path: Str) -> bool {
-    let node = at(in doc, in path);
-    node != MISSING && kind(in doc, node) == STRING
+    let Option::Some(node) = at(in doc, in path) else {
+        return false;
+    };
+    kind(in doc, node) == STRING
 }
 
 // Whether the value at `path` is a number.
 pub fn is_number(in doc: Doc, in path: Str) -> bool {
-    let node = at(in doc, in path);
-    node != MISSING && kind(in doc, node) == NUMBER
+    let Option::Some(node) = at(in doc, in path) else {
+        return false;
+    };
+    kind(in doc, node) == NUMBER
 }
 
 // The unsigned integer at `path`, or 0.
 pub fn u64_at(in doc: Doc, in path: Str) -> u64 {
-    let node = at(in doc, in path);
-    if node == MISSING {
-        0
-    } else {
-        u64_value(in doc, node).unwrap_or(0)
-    }
+    let Option::Some(node) = at(in doc, in path) else {
+        return 0;
+    };
+    u64_value(in doc, node).unwrap_or(0)
 }
 
 // The number of items of the array at `path` (0 when it is not one).
 pub fn length(in doc: Doc, in path: Str) -> u64 {
-    let node = at(in doc, in path);
-    if node == MISSING {
-        0
-    } else {
-        items(in doc, node)
-    }
+    let Option::Some(node) = at(in doc, in path) else {
+        return 0;
+    };
+    items(in doc, node)
 }
 
 pub fn string_bytes(in doc: Doc, node: u64) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
-    if node != MISSING {
-        put_str_of(inout text, in doc, node);
-    }
+    put_str_of(inout text, in doc, node);
     text
 }
 
 // The unsigned integer a string at `path` holds in decimal, or 0.
 pub fn decimal_string(in doc: Doc, in path: Str) -> u64 {
-    let node = at(in doc, in path);
-    if node == MISSING || kind(in doc, node) != STRING {
+    let Option::Some(node) = at(in doc, in path) else {
+        return 0;
+    };
+    if kind(in doc, node) != STRING {
         return 0;
     }
     let text = string_bytes(in doc, node);
@@ -659,9 +669,13 @@ pub fn decimal_string(in doc: Doc, in path: Str) -> u64 {
 
 // Whether the values at two paths of two documents are equal.
 pub fn same_value(in left: Doc, in a: Str, in right: Doc, in b: Str) -> bool {
-    let x = at(in left, in a);
-    let y = at(in right, in b);
-    x != MISSING && y != MISSING && equal_nodes(in left, x, in right, y)
+    let Option::Some(x) = at(in left, in a) else {
+        return false;
+    };
+    let Option::Some(y) = at(in right, in b) else {
+        return false;
+    };
+    equal_nodes(in left, x, in right, y)
 }
 
 // Whether two values are equal as JSON.

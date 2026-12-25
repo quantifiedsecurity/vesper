@@ -63,9 +63,8 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    A function with effects that returns early writes the rest of the function
    in each branch that goes on. The source form does this for a function that
    has a guard (`if c { return v; }` among its body's statements), and for one
-   that returns from inside an `if` or a `match` and has a `handle` or an
-   `inout` parameter. A `return` anywhere else, such as in an argument, goes
-   to the CFG path.
+   that returns from inside an `if` or a `match` and has a `handle`. A
+   `return` anywhere else, such as in an argument, goes to the CFG path.
 4. **Module.** Definitions are ordered by their strongly connected
    components. Recursive functions get `$fuel` companions, structural folds
    or checked `termination_by` definitions, and a totality report.

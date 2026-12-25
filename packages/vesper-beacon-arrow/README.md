@@ -257,7 +257,10 @@ about the Vesper code.
   resumption and no HelloRetryRequest. Its client is `@vesper/flux-tls`, which
   answers a certificate request through `tls_feed_identified`. Keys are
   PKCS#8 PEM. `tests/executable/beacon-tls` runs the two ends against each
-  other and feeds the server hellos recorded from OpenSSL.
+  other, checks that each refuses a certificate its roots did not sign or one
+  outside its validity period, and that the client refuses a certificate for
+  another name, and feeds the server hellos recorded from OpenSSL. The server
+  takes a client certificate under any name.
 * `transport` runs `grpc` over TCP on Linux and macOS, in
   cleartext or over TLS 1.3. `server` has a receiver: `receiver_listen`, then
   `receiver_step` in a loop and `receiver_take` for what arrived, a decoded

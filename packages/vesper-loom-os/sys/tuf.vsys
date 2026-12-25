@@ -1,0 +1,71 @@
+// @vesper/loom-tuf's calls beyond what @vesper-std/fs's `sys::os` declares: the exclusive lock
+// of a checkpoint store, the effective user and the wall clock: from the C library on Linux and
+// macOS, from `kernel32` on Windows, which has no user number.
+sys module tuf capability TufSys;
+
+@cfg(family = "unix") {
+    @cfg(os = "linux") link system "c";
+    @cfg(os = "macos") link system "System";
+
+    const EINTR: u32 = 4;
+    @cfg(os = "linux") const EAGAIN: u32 = 11;
+    @cfg(os = "macos") const EAGAIN: u32 = 35;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    // The wall clock.
+    const CLOCK_REALTIME: i32 = 0;
+
+    c struct ClockTime {
+        sec: u64,
+        nsec: u64,
+    }
+
+    fn flock(fd: c_int, operation: c_int) -> Unit @errno(raw = c_int, when = ret < 0);
+    fn clock_gettime(clock: c_int, inout ts: *mut ClockTime) -> c_int;
+    fn geteuid() -> u32;
+}
+
+@cfg(os = "windows") {
+    link system "kernel32";
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+
+    // `OVERLAPPED`: `offset` 0 locks from the start of the file.
+    c struct Overlapped {
+        internal: u64,
+        internal_high: u64,
+        offset: u32,
+        offset_high: u32,
+        event: u64,
+    }
+
+    // `FILETIME`: 100 ns ticks since 1601, as two words.
+    c struct ClockTime {
+        low: u32,
+        high: u32,
+    }
+
+    @link_name("LockFileEx")
+    fn lock_file(
+        file: u64,
+        flags: u32,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        inout overlapped: *mut Overlapped,
+    ) -> Unit @win32_error(raw = c_int, when = ret == 0);
+    @link_name("UnlockFileEx")
+    fn unlock_file(
+        file: u64,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        inout overlapped: *mut Overlapped,
+    ) -> Unit @win32_error(raw = c_int, when = ret == 0);
+    @link_name("GetSystemTimePreciseAsFileTime")
+    fn system_time(inout time: *mut ClockTime);
+}

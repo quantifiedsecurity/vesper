@@ -30,8 +30,11 @@ use @vesper/tls-server::{
     tls_server_send,
 };
 
-// A time inside the validity of the certificates in `data`.
+// A time inside the validity of the certificates in `data`, which runs from
+// December 2026 to November 2048, and one on each side of it.
 const NOW: u64 = 1830000000;
+const BEFORE_VALIDITY: u64 = 1767225600;
+const AFTER_VALIDITY: u64 = 2524608000;
 const ROUNDS: u64 = 8;
 const LARGE: u64 = 100000;
 const BYTE: u64 = 255;
@@ -42,7 +45,7 @@ const SERVER_FAILED: u64 = 1;
 const CLIENT_FAILED: u64 = 2;
 const STALLED: u64 = 3;
 // A handshake raised where no check expects one.
-const FAULT: u64 = 20;
+const FAULT: u64 = 30;
 // The server refused the client's certificate.
 const REFUSED: u64 = 8;
 
@@ -55,13 +58,20 @@ struct Run {
     client_error: Option[TlsError],
 }
 
-fn open(in host: Slice[u8], in alpn: Slice[u8], in roots: Slice[u8]) -> Run
-    eff [Ffi[Crypto], Fail[TlsError]] {
+// The two ends of a connection. Each checks the other's certificates at its
+// own Unix time.
+fn open(
+    in host: Slice[u8],
+    in alpn: Slice[u8],
+    in roots: Slice[u8],
+    client_now: u64,
+    server_now: u64,
+) -> Run eff [Ffi[Crypto], Fail[TlsError]] {
     let mut trust = trust_store_new(false);
     let _ = trust_pem(inout trust, in roots);
     Run {
-        client: tls_client_trusted(in host, in alpn, inout trust, NOW),
-        server: tls_server(NOW),
+        client: tls_client_trusted(in host, in alpn, inout trust, client_now),
+        server: tls_server(server_now),
         server_got: ChunkSeq::new[u8](),
         client_got: ChunkSeq::new[u8](),
         server_error: Option::None,
@@ -152,7 +162,13 @@ fn exchange(in cert: Slice[u8], in key: Slice[u8], in host: Slice[u8], step: u64
         Option::Some(identity) => identity,
         Option::None => return 1,
     };
-    let mut run = open(in host, in "h2".as_bytes(), in include_str("data/ca.pem").as_bytes());
+    let mut run = open(
+        in host,
+        in "h2".as_bytes(),
+        in include_str("data/ca.pem").as_bytes(),
+        NOW,
+        NOW,
+    );
     if pump(inout run, in identity, step) != DONE
         || !tls_connected(in run.client)
         || !tls_server_connected(in run.server)
@@ -181,8 +197,9 @@ fn exchange(in cert: Slice[u8], in key: Slice[u8], in host: Slice[u8], step: u64
     0
 }
 
-// A client that refuses the server's certificate tells it so.
-fn refused(in host: Slice[u8], in roots: Slice[u8]) -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+// A client that refuses the server's certificate at time `now` tells it so.
+fn refused(in host: Slice[u8], in roots: Slice[u8], now: u64) -> u64
+    eff [Ffi[Crypto], Fail[TlsError]] {
     let identity = match server_identity(
         in include_str("data/server-p256.pem").as_bytes(),
         in include_str("data/server-p256.key").as_bytes(),
@@ -190,7 +207,7 @@ fn refused(in host: Slice[u8], in roots: Slice[u8]) -> u64 eff [Ffi[Crypto], Fai
         Option::Some(identity) => identity,
         Option::None => return 1,
     };
-    let mut run = open(in host, in "h2".as_bytes(), in roots);
+    let mut run = open(in host, in "h2".as_bytes(), in roots, now, NOW);
     if pump(inout run, in identity, LARGE) != CLIENT_FAILED {
         return 2;
     }
@@ -216,6 +233,8 @@ fn other_protocol() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
         in "localhost".as_bytes(),
         in "http/1.1".as_bytes(),
         in include_str("data/ca.pem").as_bytes(),
+        NOW,
+        NOW,
     );
     if pump(inout run, in identity, LARGE) != SERVER_FAILED
         || run.server_error != Option::Some(TlsError::BadHandshake)
@@ -239,6 +258,8 @@ fn tampered() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
         in "localhost".as_bytes(),
         in "h2".as_bytes(),
         in include_str("data/ca.pem").as_bytes(),
+        NOW,
+        NOW,
     );
     if pump(inout run, in identity, LARGE) != DONE {
         return 2;
@@ -268,9 +289,10 @@ fn tampered() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
     0
 }
 
-// A server that requires client certificates chaining to `roots`, and a
-// client that sends `cert` and `key`, or nothing if both are empty.
-fn mutual(in roots: Slice[u8], in cert: Slice[u8], in key: Slice[u8], step: u64) -> u64
+// A server that requires client certificates chaining to `roots` and checks
+// them at time `now`, and a client that sends `cert` and `key`, or nothing if
+// both are empty.
+fn mutual(in roots: Slice[u8], in cert: Slice[u8], in key: Slice[u8], step: u64, now: u64) -> u64
     eff [Ffi[Crypto], Fail[TlsError]] {
     let mut identity = match server_identity(
         in include_str("data/server-p256.pem").as_bytes(),
@@ -294,6 +316,8 @@ fn mutual(in roots: Slice[u8], in cert: Slice[u8], in key: Slice[u8], step: u64)
         in "localhost".as_bytes(),
         in "h2".as_bytes(),
         in include_str("data/ca.pem").as_bytes(),
+        NOW,
+        now,
     );
     if pump_as(inout run, in identity, in proof, step) != DONE {
         if run.server_error == Option::Some(TlsError::CertificateMismatch)
@@ -322,18 +346,20 @@ fn client_certificates() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
     let roots = include_str("data/ca.pem").as_bytes();
     let cert = include_str("data/client.pem").as_bytes();
     let key = include_str("data/client.key").as_bytes();
-    if mutual(in roots, in cert, in key, LARGE) != 0 {
+    if mutual(in roots, in cert, in key, LARGE, NOW) != 0 {
         return 1;
     }
-    if mutual(in roots, in cert, in key, 1) != 0 {
+    if mutual(in roots, in cert, in key, 1, NOW) != 0 {
         return 2;
     }
     // No certificate, roots that did not sign it, and a certificate issued
     // for servers only.
-    if mutual(in roots, in "".as_bytes(), in "".as_bytes(), LARGE) != REFUSED {
+    if mutual(in roots, in "".as_bytes(), in "".as_bytes(), LARGE, NOW) != REFUSED {
         return 3;
     }
-    if mutual(in include_str("data/other-ca.pem").as_bytes(), in cert, in key, LARGE) != REFUSED {
+    if mutual(in include_str("data/other-ca.pem").as_bytes(), in cert, in key, LARGE, NOW)
+        != REFUSED
+    {
         return 4;
     }
     if mutual(
@@ -341,10 +367,18 @@ fn client_certificates() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
         in include_str("data/server-p256.pem").as_bytes(),
         in include_str("data/server-p256.key").as_bytes(),
         LARGE,
+        NOW,
     )
         != REFUSED
     {
         return 5;
+    }
+    // A certificate that has expired, and one that is not valid yet.
+    if mutual(in roots, in cert, in key, LARGE, AFTER_VALIDITY) != REFUSED {
+        return 6;
+    }
+    if mutual(in roots, in cert, in key, LARGE, BEFORE_VALIDITY) != REFUSED {
+        return 7;
     }
     0
 }
@@ -484,24 +518,36 @@ fn checks() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
     {
         return 5;
     }
-    if refused(in host, in include_str("data/other-ca.pem").as_bytes()) != 0 {
+    // Roots that did not sign the certificate, another name or address, and a
+    // time outside the certificate's validity.
+    let roots = include_str("data/ca.pem").as_bytes();
+    if refused(in host, in include_str("data/other-ca.pem").as_bytes(), NOW) != 0 {
         return 6;
     }
-    if refused(in "elsewhere".as_bytes(), in include_str("data/ca.pem").as_bytes()) != 0 {
+    if refused(in "elsewhere".as_bytes(), in roots, NOW) != 0 {
         return 7;
     }
-    if other_protocol() != 0 {
+    if refused(in "127.0.0.2".as_bytes(), in roots, NOW) != 0 {
         return 8;
     }
-    if tampered() != 0 {
+    if refused(in host, in roots, AFTER_VALIDITY) != 0 {
         return 9;
     }
-    if hellos() != 0 {
+    if refused(in host, in roots, BEFORE_VALIDITY) != 0 {
         return 10;
+    }
+    if other_protocol() != 0 {
+        return 11;
+    }
+    if tampered() != 0 {
+        return 12;
+    }
+    if hellos() != 0 {
+        return 13;
     }
     let mutual_result = client_certificates();
     if mutual_result != 0 {
-        return 10 +% mutual_result;
+        return 13 +% mutual_result;
     }
     0
 }

@@ -2,7 +2,7 @@
 // owns framing, compression and the final validation of the column tree.
 use self::{Writer, stream_new, stream_schema, stream_encode, DICTIONARY, RECORD, MAX_BODY, bitmap};
 use @vesper/beacon-arrow::proto::is_utf8;
-use self::flat::{BYTE, Error, LONG, PAIR_BYTES, SHORT, WORD, check};
+use self::flat::{BYTE, Error, LONG, PAIR_BYTES, SHORT, WORD, check, read};
 use self::schema::{BITS, Column, MAX_FIELDS, Type};
 
 const BATCH_LIMIT: u64 = 65536;
@@ -19,6 +19,8 @@ const HASH_FOLD: u64 = 32;
 // List items are never null. A batch with more cell bytes than this leaves
 // their validity bits out, so that its body stays within MAX_BODY.
 const ITEM_BITS_LIMIT: u64 = MAX_BODY / 2;
+// The data columns a delta mask can name.
+const MASK_BITS: u64 = 64;
 // A payload's schema and message metadata, on top of the bodies it carries.
 const METADATA_ROOM: u64 = 65536;
 
@@ -88,7 +90,7 @@ fn grow(inout d.{slots, entries}: Dictionaries) {
 
 fn intern(inout d: Dictionaries, id: u64, in value: Slice[u8], limit: u64) -> u64
     eff [Fail[Error]] {
-    check(id < MAX_FIELDS && is_utf8(in value, 0, value.len()));
+    check(id < MAX_FIELDS);
     let hash = value_hash(FNV_OFFSET ^ id, in value);
     if d.entries.len() *% LOAD_FACTOR >= d.slots.len() {
         grow(inout d);
@@ -113,6 +115,8 @@ fn intern(inout d: Dictionaries, id: u64, in value: Slice[u8], limit: u64) -> u6
         }
         i = (i +% 1) & mask;
     }
+    // Every entry is UTF-8, so only a value that matched none needs checking.
+    check(is_utf8(in value, 0, value.len()));
     let key = d.sizes.try_get(id).unwrap_or(0);
     if key >= limit {
         return limit;
@@ -156,6 +160,16 @@ impl Batch {
         let _ = self.bytes.try_set(i, self.bytes.try_get(i).unwrap_or(0) | mask);
     }
 
+    // An id of a `SHORT` or `WORD` column.
+    fn id(inout self.{bytes}, at: u64, width: u64, value: u64) eff [Fail[Error]] {
+        if width == SHORT {
+            let _ = self.bytes.try_write_u16_le(at, wrapping_u16(value));
+        } else {
+            check(width == WORD);
+            let _ = self.bytes.try_write_u32_le(at, wrapping_u32(value));
+        }
+    }
+
     fn mask(inout self, rows: u64, nulls: u64) -> u64 eff [Fail[Error]] {
         self.nodes.push(rows);
         self.nodes.push(nulls);
@@ -183,29 +197,83 @@ impl Batch {
     }
 }
 
+// Where a batch's cells lie and how the writer sends them. The cell of data
+// column `col` and row `row` is number `col * col_step + row * row_step`, so
+// one layout serves columns laid end to end and rows laid end to end. Bit
+// `col` of `delta` sends that column's ids as differences, and data column
+// `parent` takes its values from the writer's parent ids when it has any.
+pub copy struct Cells {
+    col_step: u64,
+    row_step: u64,
+    delta: u64,
+    parent: u64,
+}
+
+// The layout columns that hold cells: not a structure, nor a list's items.
+pub fn data_columns(in cols: Slice[Column]) -> u64 {
+    let mut columns: u64 = 0;
+    let mut item = false;
+    for field in cols {
+        if !item && field.tag != Type::Structure {
+            columns = columns +% 1;
+        }
+        item = field.tag == Type::List;
+    }
+    columns
+}
+
+// Where each cell starts in `bytes` bytes of cells laid end to end, in the
+// order of `lengths`. `MAX_BODY` bounds the offsets to u32.
+pub fn cell_starts(in lengths: Slice[i64], bytes: u64) -> ChunkSeq[u32] eff [Fail[Error]] {
+    let mut starts = ChunkSeq::with_capacity[u32](lengths.len());
+    let mut cursor: u64 = 0;
+    for size in lengths {
+        starts.push(wrapping_u32(cursor));
+        check(size >= NULL);
+        if size > 0 {
+            check(wrapping_u64(size) <= bytes -% cursor);
+            cursor = cursor +% wrapping_u64(size);
+        }
+    }
+    check(cursor == bytes);
+    starts
+}
+
+// One column of `rows` cells, the first of them number `base` and each next
+// one `step` further. `delta` sends ids as differences; `parents`, when not
+// empty, holds the value of every row in place of the cells.
 fn column(
     inout b: Batch,
     inout d: Dictionaries,
     col: Column,
     cap: u64,
     in lengths: Slice[i64],
+    in starts: Slice[u32],
     in raw: Slice[u8],
-    inout cursor: u64,
+    base: u64,
+    step: u64,
+    rows: u64,
+    delta: bool,
+    in parents: Slice[u32],
 ) -> bool eff [Fail[Error]] {
-    let rows = lengths.len();
     let mut nulls: u64 = 0;
-    for n in lengths {
+    let mut total: u64 = 0;
+    for row in 0..rows {
+        let n = lengths.try_get(base +% row *% step).unwrap_or(NULL);
         if n == NULL {
             check(col.nullable);
             nulls = nulls +% 1;
         } else {
             check(n >= 0);
+            total = total +% wrapping_u64(n);
         }
     }
     let mask = b.mask(rows, nulls);
     let list = col.tag == Type::List;
     let variable = list || col.tag == Type::Binary || (col.tag == Type::Utf8 && !col.dictionary);
     let boolean = col.tag == Type::Boolean;
+    let replaced = !parents.is_empty();
+    check(!(delta || replaced) || !(variable || boolean || col.dictionary));
     let width = if col.dictionary {
         col.key_width
     } else {
@@ -218,58 +286,120 @@ fn column(
     } else {
         b.reserve(rows *% width, 0)
     };
+    let mut blob: u64 = 0;
+    if variable {
+        if list {
+            b.items(total / LONG, raw.len() <= ITEM_BITS_LIMIT);
+        }
+        blob = b.reserve(total, 0);
+    }
     let mut limit = if width == BYTE { BYTE_KEYS } else { SHORT_KEYS };
     if cap < limit {
         limit = cap;
     }
-    let initial = cursor;
-    let mut row: u64 = 0;
-    for n in lengths {
+    if col.dictionary {
+        return keyed_cells(
+            inout b,
+            inout d,
+            col.id,
+            width,
+            limit,
+            in lengths,
+            in starts,
+            in raw,
+            base,
+            step,
+            rows,
+            mask,
+            start,
+            nulls > 0,
+        );
+    }
+    let mut used: u64 = 0;
+    let mut prior: u64 = 0;
+    for row in 0..rows {
+        let index = base +% row *% step;
+        let n = lengths.try_get(index).unwrap_or(NULL);
         if n != NULL {
             let len = wrapping_u64(n);
-            check(len <= raw.len() -% cursor);
-            let end = cursor +% len;
+            let at = widen_u64(starts.try_get(index).unwrap_or(0));
+            check(at <= raw.len() && len <= raw.len() -% at);
             if nulls > 0 {
                 b.bit(mask, row);
             }
-            if col.dictionary {
-                let key = intern(inout d, col.id, in raw[cursor..end], limit);
-                if key == limit {
-                    return false;
-                }
-                if width == BYTE {
-                    let _ = b.bytes.try_set(start +% row, wrapping_u8(key));
-                } else {
-                    check(width == SHORT);
-                    let _ = b.bytes.try_write_u16_le(start +% row *% width, wrapping_u16(key));
-                }
+            if variable {
+                check(!list || len % LONG == 0);
+                let _ = b.bytes.try_copy_from(blob +% used, in raw[at..at +% len]);
+                used = used +% len;
             } else if boolean {
                 check(len == BYTE);
-                let value = raw.try_get(cursor).unwrap_or(0);
+                let value = raw.try_get(at).unwrap_or(0);
                 check(value <= 1);
                 if value == 1 {
                     b.bit(start, row);
                 }
-            } else if list {
-                check(len % LONG == 0);
-            } else if !variable {
+            } else {
                 check(len == width);
-                let _ = b.bytes.try_copy_from(start +% row *% width, in raw[cursor..end]);
+                let slot = start +% row *% width;
+                if delta {
+                    let id = read(in raw, at, width);
+                    check(id >= prior);
+                    b.id(slot, width, id -% prior);
+                    prior = id;
+                } else if replaced {
+                    b.id(slot, width, widen_u64(parents.try_get(row).unwrap_or(0)));
+                } else {
+                    let _ = b.bytes.try_copy_from(slot, in raw[at..at +% len]);
+                }
             }
-            cursor = end;
         }
-        row = row +% 1;
         if variable {
-            let used = cursor -% initial;
             let offset = if list { used / LONG } else { used };
-            let _ = b.bytes.try_write_u32_le(start +% row *% WORD, wrapping_u32(offset));
+            let _ = b.bytes.try_write_u32_le(start +% (row +% 1) *% WORD, wrapping_u32(offset));
         }
     }
-    if variable {
-        if list {
-            b.items((cursor -% initial) / LONG, raw.len() <= ITEM_BITS_LIMIT);
+    true
+}
+
+// The keys of a dictionary column's cells, written from `start`. False when a
+// value takes more than `limit` keys.
+fn keyed_cells(
+    inout b.{bytes}: Batch,
+    inout d: Dictionaries,
+    id: u64,
+    width: u64,
+    limit: u64,
+    in lengths: Slice[i64],
+    in starts: Slice[u32],
+    in raw: Slice[u8],
+    base: u64,
+    step: u64,
+    rows: u64,
+    mask: u64,
+    start: u64,
+    nullable: bool,
+) -> bool eff [Fail[Error]] {
+    for row in 0..rows {
+        let index = base +% row *% step;
+        let n = lengths.try_get(index).unwrap_or(NULL);
+        if n != NULL {
+            let len = wrapping_u64(n);
+            let at = widen_u64(starts.try_get(index).unwrap_or(0));
+            check(at <= raw.len() && len <= raw.len() -% at);
+            if nullable {
+                b.bit(mask, row);
+            }
+            let key = intern(inout d, id, in raw[at..at +% len], limit);
+            if key == limit {
+                return false;
+            }
+            if width == BYTE {
+                let _ = b.bytes.try_set(start +% row, wrapping_u8(key));
+            } else {
+                check(width == SHORT);
+                let _ = b.bytes.try_write_u16_le(start +% row *% width, wrapping_u16(key));
+            }
         }
-        b.copy(in raw[initial..cursor]);
     }
     true
 }
@@ -279,10 +409,13 @@ fn assemble_columns(
     inout b: Batch,
     rows: u64,
     in lengths: Slice[i64],
+    in starts: Slice[u32],
     in data: Slice[u8],
+    cells: Cells,
+    in parents: Slice[u32],
 ) -> bool eff [Fail[Error]] {
-    let mut first: u64 = 0;
-    let mut cursor: u64 = 0;
+    check(lengths.len() == rows *% data_columns(in w.stream.layout.cols.as_slice()));
+    let mut at: u64 = 0;
     let mut item = false;
     for col in w.stream.layout.cols.as_slice() {
         if item {
@@ -291,24 +424,30 @@ fn assemble_columns(
         } else if col.tag == Type::Structure {
             let _ = b.mask(rows, 0);
         } else {
-            let end = first +% rows;
-            check(end <= lengths.len());
+            let delta = at < MASK_BITS
+                && (wrapping_shr_u64(cells.delta, wrapping_u32(at)) & 1) == 1;
+            let replaced = if at == cells.parent { parents.len() } else { 0 };
             if !column(
                 inout b,
                 inout w.dictionaries,
                 col,
                 w.cap,
-                in lengths[first..end],
+                in lengths,
+                in starts,
                 in data,
-                inout cursor,
+                at *% cells.col_step,
+                cells.row_step,
+                rows,
+                delta,
+                in parents[0..replaced],
             ) {
                 return false;
             }
-            first = end;
+            at = at +% 1;
             item = col.tag == Type::List;
         }
     }
-    check(!item && first == lengths.len() && cursor == data.len());
+    check(!item);
     true
 }
 
@@ -387,6 +526,7 @@ pub fn begin(inout w.{payload, plain, stream, wire}: Writer, rows: u64, bytes: u
     continuing
 }
 
+// A batch of columns laid end to end, as they are sent.
 pub fn assemble(
     inout w.{cap, compressed, dictionaries, generation, payload, plain, stream, wire}: Writer,
     rows: u64,
@@ -394,18 +534,41 @@ pub fn assemble(
     in data: Slice[u8],
 ) eff [Fail[Error]] {
     let continuing = begin(inout w, rows, data.len());
-    finish(inout w, rows, in lengths, in data, continuing);
+    let starts = cell_starts(in lengths, data.len());
+    let parents = ChunkSeq::new[u32]();
+    finish(
+        inout w,
+        rows,
+        in lengths,
+        in starts.as_slice(),
+        in data,
+        Cells { col_step: rows, row_step: 1, delta: 0, parent: 0 },
+        in parents.as_slice(),
+        continuing,
+    );
 }
 
 pub fn finish(
     inout w.{cap, compressed, dictionaries, generation, payload, plain, stream, wire}: Writer,
     rows: u64,
     in lengths: Slice[i64],
+    in starts: Slice[u32],
     in data: Slice[u8],
+    cells: Cells,
+    in parents: Slice[u32],
     continuing: bool,
 ) eff [Fail[Error]] {
     let mut b = batch();
-    if !assemble_columns(inout w, inout b, rows, in lengths, in data) {
+    if !assemble_columns(
+        inout w,
+        inout b,
+        rows,
+        in lengths,
+        in starts,
+        in data,
+        cells,
+        in parents,
+    ) {
         // All dictionaries of this payload must change generation together.
         check(continuing);
         w.stream = stream_new();
@@ -413,7 +576,18 @@ pub fn finish(
         w.generation = w.generation +% 1;
         open(inout w);
         b = batch();
-        check(assemble_columns(inout w, inout b, rows, in lengths, in data));
+        check(
+            assemble_columns(
+                inout w,
+                inout b,
+                rows,
+                in lengths,
+                in starts,
+                in data,
+                cells,
+                in parents,
+            ),
+        );
     }
     for i in 0..w.stream.layout.cols.len() {
         let col = match w.stream.layout.cols.try_get(i) {

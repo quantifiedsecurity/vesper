@@ -2757,8 +2757,10 @@ pub fn block_params_at(in program: Program, ha: u64) -> u64 {
 
 // Adds to `r#out`, once each, the closure literals the function value `v` of
 // graph `fi` may be: the one it names statically, those the arms of an `if` or
-// `match` pass to the join's parameter, or those an inlined call returns. False
-// when a source is anything else, or a loop passes the value.
+// `match` pass to the join's parameter, or those an inlined call returns. A
+// named function among them is listed by the read of its name, as a closure
+// that captures nothing. False when a source is anything else, or a loop
+// passes the value.
 fn closure_choices(
     in program: Program,
     in inline: ChunkSeq[u64],
@@ -2773,13 +2775,12 @@ fn closure_choices(
         return false;
     }
     let one = static_function_in(in program, in inline, in fns, fi, in env, v);
-    if one != 0 {
-        if one < CLOSURE_TARGET {
-            return false;
-        }
+    if one >= CLOSURE_TARGET {
         add_target(inout r#out, one);
         return true;
     }
+    // A named function is followed to the read of its name, which the choice
+    // lists as a closure literal that captures nothing.
     let f = program.function(fi);
     for bi in 0..f.bc {
         let row = program.block(add(f.b0, bi));
@@ -2833,7 +2834,11 @@ fn closure_choices(
             }
             let once = bound_once(in program, f, root);
             if once == NONE64 {
-                return false;
+                if one == 0 {
+                    return false;
+                }
+                add_target(inout r#out, add(CLOSURE_TARGET, inc(add(row.i0, ii))));
+                return true;
             }
             return closure_choices(
                 in program,
@@ -3084,12 +3089,22 @@ fn decimal_at(in text: Slice[u8], inout at: u64) -> u64 {
 }
 
 // The program index of the graph of the closure literal at instruction `x`,
-// or NO_GRAPH: a graph named `$closure_<body start>_<end>`. The body lies
+// or NO_GRAPH: a graph named `$closure_<body start>_<end>`, or, where `x`
+// reads a function's name, that function (`closure_choices`). The body lies
 // within the literal's span, and ends before it when it is parenthesized, so
 // the graph is the one inside the span that starts nearest after the literal
 // (a closure inside the body starts later).
 pub fn closure_graph_of(in program: Program, in names: Names, x: u64) -> u64 {
     let inst = program.inst(x);
+    if inst.op == Op::Read {
+        let name = program.op(inst.a);
+        for fi in 0..program.fn_count() {
+            if widen_u64(program.function(fi).name) == name {
+                return fi;
+            }
+        }
+        return NO_GRAPH;
+    }
     let open = inst.s0;
     let close = inst.s1;
     let mut found = NO_GRAPH;

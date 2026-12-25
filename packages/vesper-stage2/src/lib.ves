@@ -99,7 +99,7 @@ use @vesper/check-names-packages::{
 };
 use @vesper/library-ir::drops::plan_counted_releases;
 use @vesper/optimize::optimize_checked;
-use @vesper/place-ir::{Program, remove_scope_ends};
+use @vesper/place-ir::{Program, reads_counts, remove_scope_ends};
 use @vesper/place-ir-lower::ast::{
     Ast as IrAst,
     CALL_ARG_WORDS,
@@ -111,7 +111,7 @@ use @vesper/place-ir-lower::ast::{
     call_arg_receiver_word,
 };
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
-use @vesper/place-ir-lower::lower::{L, l_new, lower_all, reads_counts};
+use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/place-ir-lower::specialize::specialize_closures;
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper/wasm-backend::{EXE_BUILDER_PAGES, compile_with_facts, compile_with_facts_diag};
@@ -1033,6 +1033,7 @@ pub fn stage2_lower_dir_with_discovery(
         profile,
         scalar_handlers,
         rust_shape,
+        false,
         inout err,
     )
 }
@@ -1052,6 +1053,7 @@ pub fn stage2_lower_dir_tensor(
     profile: bool,
     scalar_handlers: bool,
     rust_shape: bool,
+    word_regions: bool,
     inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -1067,6 +1069,7 @@ pub fn stage2_lower_dir_tensor(
         profile,
         scalar_handlers,
         rust_shape,
+        word_regions,
         ConstantAccess::Table,
         inout err,
     )
@@ -1095,6 +1098,7 @@ pub fn stage2_lower_dir_for_evaluation(
         false,
         true,
         false,
+        false,
         ConstantAccess::Initializer,
         inout err,
     )
@@ -1121,6 +1125,7 @@ pub fn stage2_lower_dir_with_codegen(
         false,
         false,
         true,
+        false,
         false,
         ConstantAccess::Table,
         inout err,
@@ -1213,6 +1218,7 @@ fn lower_dir_with_modules(
     profile: bool,
     scalar_handlers: bool,
     rust_shape: bool,
+    word_regions: bool,
     constant_access: u8,
     inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
@@ -1298,7 +1304,12 @@ fn lower_dir_with_modules(
         );
         return match optimized {
             Option::Some(f) => {
-                let (lowered, why) = lower_library_front(sink f, true, constant_access);
+                let (lowered, why) = lower_library_front(
+                    sink f,
+                    true,
+                    word_regions,
+                    constant_access,
+                );
                 err.extend(in why.as_slice());
                 lowered
             },
@@ -1315,6 +1326,7 @@ fn lower_dir_with_modules(
         profile,
         false,
         scalar_handlers,
+        word_regions,
         constant_access,
     );
     err.extend(in why.as_slice());
@@ -1576,7 +1588,7 @@ pub fn stage2_lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    lower_library_front(sink front, scalar_handlers, ConstantAccess::Table)
+    lower_library_front(sink front, scalar_handlers, false, ConstantAccess::Table)
 }
 
 // Use the same checked Pact instances as Wasm. Capture and loan checks
@@ -1659,6 +1671,7 @@ fn tagged_stream_graph(
 fn lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
+    word_regions: bool,
     constant_access: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -1670,6 +1683,7 @@ fn lower_library_front(
         false,
         false,
         scalar_handlers,
+        word_regions,
         constant_access,
     )
 }
@@ -1682,7 +1696,16 @@ fn check_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u
     eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
 
-    lower_assembled_dir(sink front, in generated, NONE64, false, true, true, ConstantAccess::Table)
+    lower_assembled_dir(
+        sink front,
+        in generated,
+        NONE64,
+        false,
+        true,
+        true,
+        false,
+        ConstantAccess::Table,
+    )
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -1941,6 +1964,7 @@ pub fn stage2_lower_lint_front(
         false,
         false,
         false,
+        false,
         ConstantAccess::Table,
         true,
         inout kept,
@@ -2093,6 +2117,7 @@ pub fn lint_generic_bodies(
         false,
         false,
         false,
+        false,
         ConstantAccess::Table,
     );
     result
@@ -2105,6 +2130,7 @@ fn lower_assembled_dir(
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
+    word_regions: bool,
     constant_access: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let mut unused = empty_lint_modules();
@@ -2115,6 +2141,7 @@ fn lower_assembled_dir(
         profile,
         check_only,
         scalar_handlers,
+        word_regions,
         constant_access,
         false,
         inout unused,
@@ -2128,6 +2155,7 @@ fn lower_assembled_with_modules(
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
+    word_regions: bool,
     constant_access: u8,
     keep: bool,
     inout kept: LintModules,
@@ -2315,6 +2343,7 @@ fn lower_assembled_with_modules(
         check_only,
         scalar_handlers,
         rust_shape,
+        word_regions,
         constant_access,
     )
 }
@@ -2333,6 +2362,7 @@ fn lower_checked_library(
     check_only: bool,
     scalar_handlers: bool,
     rust_shape: bool,
+    word_regions: bool,
     constant_access: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let mut err = ChunkSeq::new[u8]();
@@ -2405,6 +2435,7 @@ fn lower_checked_library(
     // handler.
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
+    low.native_word_regions = word_regions && !rust_shape;
     low.scope_marks = !rust_shape;
     low.scope_ends = releases_handles(in foreign) || low.ctx.world.counts_shared();
     low.native_effect_row_limit = top_fns;
@@ -2420,7 +2451,7 @@ fn lower_checked_library(
     }
     // The drop planner releases at the marks, which only a program that can
     // read a count needs.
-    if low.scope_ends && !reads_counts(in low) {
+    if low.scope_ends && !reads_counts(in low.program, in low.ctx.names) {
         remove_scope_ends(inout low.program);
     }
     let lowered = Lowered { verifier_graph, low, call_rows, call_pairs, foreign, dyn_out };
@@ -3680,7 +3711,7 @@ fn stage2_lower_entry_impl(
     normalize_effect_rows(inout low, top_fns);
     // `plan_counted_releases` releases at the marks, which only a program that
     // can read a count needs.
-    if low.scope_ends && !reads_counts(in low) {
+    if low.scope_ends && !reads_counts(in low.program, in low.ctx.names) {
         remove_scope_ends(inout low.program);
     }
     if !verify_reuse(inout low) {

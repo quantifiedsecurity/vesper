@@ -389,6 +389,8 @@ const VERIFICATION_STATE_PREFIX: Str = "$proof_handler_state";
 const REGION_RETURN: Str = "$region";
 const REGION_CAPACITY_PREFIX: Str = "$region:";
 const SCALAR_REGION_WORD_BYTES: u64 = 8;
+const REGION_EFFECT: Str = "Region";
+const REGION_BOX_METHOD: Str = "box";
 const ASCII_PLUS: u8 = 43;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
@@ -450,6 +452,15 @@ pub copy struct Tail {
     header: u64,
 }
 
+// A `region` block a native build lowers in its own function, so each box is
+// a stack slot: the block's label, the loops open around it, and the boxes
+// lowered into it.
+pub copy struct WordRegion {
+    label: u32,
+    loops: u64,
+    boxes: u64,
+}
+
 pub struct L {
     // Keep the self calls of a force function as calls, for a consumer that
     // models recursion and not loops.
@@ -462,6 +473,9 @@ pub struct L {
     verification_regions: bool,
     native_scalar_handlers: bool,
     native_scalar_regions: bool,
+    // The default native backend compiles `region` blocks (`lower_word_region`).
+    native_word_regions: bool,
+    word_regions: ChunkSeq[WordRegion],
     // A native build marks the arms of `Pulse::scope` for its thread split.
     scope_marks: bool,
     // A drop planner follows that releases at scope ends (`.vsys` handles,
@@ -595,6 +609,8 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_regions: false,
         native_scalar_handlers: false,
         native_scalar_regions: false,
+        native_word_regions: false,
+        word_regions: ChunkSeq::new[WordRegion](),
         scope_marks: false,
         scope_ends: false,
         scope_body: false,
@@ -1533,6 +1549,11 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         if l.native_scalar_regions && !nested_scalar {
             if let Option::Some(value) = scalar_region_roundtrip(in l, ex) {
                 return expr(inout l, value);
+            }
+        }
+        if l.native_word_regions && !nested_scalar {
+            if let Option::Some(marker) = region_begin(in l, ex) {
+                return lower_word_region(inout l, ex, marker);
             }
         }
         if l.native_scalar_handlers {
@@ -3551,32 +3572,6 @@ fn block(inout l: L, ex: Ex) -> u32 {
     value
 }
 
-// The method whose answer shows when a `Shared` handle was released.
-const STRONG_COUNT: Str = "Shared::strong_count";
-
-// Whether a function but the method's own prelude body calls `strong_count`:
-// the programs whose `Shared` handles are released where their scope ends.
-pub fn reads_counts(in l: L) -> bool {
-    for fi in 0..l.program.fn_count() {
-        let f = l.program.function(fi);
-        if l.ctx.names.spells(f.name, in STRONG_COUNT.as_bytes()) {
-            continue;
-        }
-        for bi in 0..f.bc {
-            let block = l.program.block(add(f.b0, bi));
-            for k in 0..block.ic {
-                let inst = l.program.inst(add(block.i0, k));
-                if inst.op == Op::Call
-                    && l.ctx.names.spells(n32(l.program.op(inst.a)), in STRONG_COUNT.as_bytes())
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 // Where `scope_ends`, marks that the bindings made since `from` go out of
 // scope, so the handles they still own are released there.
 fn mark_scope_end(inout l: L, from: u64) {
@@ -3918,6 +3913,9 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         } else if base.kind == X_NAME && cap_of(in l, n32(base.a)) != NONE32 {
             capability = n32(base.a) +% 1;
             let eff = cap_of(in l, n32(base.a));
+            if l.native_word_regions && is_region_box(in l, eff, method) {
+                note_word_box(inout l, capability);
+            }
             let mut eff_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
             path_text(in l, eff, method, inout eff_text);
             name = intern_bytes(inout l, in eff_text);
@@ -5924,6 +5922,11 @@ fn put_moves(inout l: L, moves_start: u64, move_count: u64, in initialized: Chun
 }
 
 fn closure(inout l: L, ex: Ex) -> u32 {
+    // A closure is a function of its own, where a box slot would not outlive
+    // the call.
+    if !l.word_regions.is_empty() {
+        l.skip = true;
+    }
     prepare_closure(inout l, ex);
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let ops_start = l.operands.len();
@@ -8568,6 +8571,66 @@ fn lower_verification_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     value
 }
 
+// A `region` block for the default native backend: its operations stay calls
+// naming the block's label, which the code generator turns into stack slots
+// (@vesper/codegen-scalar `INST_REGION_BOX`). Each `box` site runs at most once
+// while the block is live, so the slots are counted here. A function this
+// cannot lower is dropped, and the build goes to the region backend.
+fn lower_word_region(inout l: L, ex: Ex, marker: u32) -> u32 {
+    let h = l.ast.handler(ex.a);
+    let label = h.label -% 1;
+    let saved = u32_at(in l.cap_effects, w(label));
+    let saved_tail = l.tail;
+    set_by_symbol(inout l.cap_effects, label, h.eff_name +% 1);
+    // A tail call that jumps back would reuse the slots of a live box.
+    l.tail = Tail { name: NONE32, header: 0 };
+    let depth = l.word_regions.len();
+    l.word_regions.push(WordRegion { label: h.label, loops: l.loops.len(), boxes: 0 });
+    let value = expr(inout l, h.body);
+    let boxes = match l.word_regions.try_get(depth) {
+        Option::Some(row) => row.boxes,
+        Option::None => 0,
+    };
+    l.word_regions.truncate(depth);
+    l.tail = saved_tail;
+    set_by_symbol(inout l.cap_effects, label, saved);
+    // A block that could run out of capacity is left to the region backend,
+    // which reports the fault.
+    match verification_region_capacity(in l.ctx.names, marker) {
+        Option::Some(capacity) => if boxes *% SCALAR_REGION_WORD_BYTES > capacity {
+            l.skip = true;
+        },
+        Option::None => l.skip = true,
+    }
+    value
+}
+
+fn is_region_box(in l: L, eff: u32, method: u32) -> bool {
+    l.ctx.names.spells(eff, in REGION_EFFECT.as_bytes())
+        && l.ctx.names.spells(method, in REGION_BOX_METHOD.as_bytes())
+}
+
+// Counts a `box` in the word region of `label`. A box in any other region, or
+// in a loop inside its block, would share a stack slot with a live one.
+fn note_word_box(inout l.{loops, skip, word_regions}: L, label: u32) {
+    let mut at = l.word_regions.len();
+    while at != 0 {
+        at = at -% 1;
+        match l.word_regions.try_get(at) {
+            Option::Some(row) => if row.label == label {
+                if row.loops != l.loops.len() {
+                    l.skip = true;
+                }
+                let counted = WordRegion { label, loops: row.loops, boxes: inc(row.boxes) };
+                let stored = l.word_regions.try_set(at, counted);
+                return;
+            },
+            Option::None => {},
+        }
+    }
+    l.skip = true;
+}
+
 // A single direct call that takes an outer sequence by value moves the whole
 // binding into the handler. Standalone source handlers can lack move facts.
 fn handler_tail_move(in l: L, body: u64) -> u32 {
@@ -8670,7 +8733,8 @@ fn reset(
         scope_bound,
         skip,
         unbound,
-        value_types
+        value_types,
+        word_regions
     }: L
 ) {
     l.next_id = 0;
@@ -8693,6 +8757,7 @@ fn reset(
     l.loops.clear();
     l.continue_blocks.clear();
     l.scope_bound.clear();
+    l.word_regions.clear();
     l.skip = false;
 }
 
@@ -8811,6 +8876,8 @@ fn dummy_low() -> L {
         verification_regions: false,
         native_scalar_handlers: false,
         native_scalar_regions: false,
+        native_word_regions: false,
+        word_regions: ChunkSeq::new[WordRegion](),
         scope_marks: false,
         scope_ends: false,
         scope_body: false,
@@ -8901,6 +8968,8 @@ fn rebuild_low(
         verification_regions,
         native_scalar_handlers,
         native_scalar_regions,
+        native_word_regions,
+        word_regions: _word_regions,
         scope_marks,
         scope_ends,
         scope_body,
@@ -8988,6 +9057,8 @@ fn rebuild_low(
         verification_regions,
         native_scalar_handlers,
         native_scalar_regions,
+        native_word_regions,
+        word_regions: ChunkSeq::new[WordRegion](),
         scope_marks,
         scope_ends,
         scope_body,

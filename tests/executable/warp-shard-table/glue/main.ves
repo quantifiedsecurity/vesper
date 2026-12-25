@@ -239,12 +239,12 @@ fn is_live(in m: Model, i: u64) -> bool {
     get64(in m.live.as_slice(), i) == 1
 }
 
-// The live slot holding `key`, or NO_INDEX.
-fn model_find(in m: Model, key: CidKey) -> u64 {
-    let mut at = NO_INDEX;
+// The live slot holding `key`.
+fn model_find(in m: Model, key: CidKey) -> Option[u64] {
+    let mut at: Option[u64] = Option::None;
     for i in 0..m.live.len() {
         if is_live(in m, i) && same_key(model_key(in m, i), key) {
-            at = i;
+            at = Option::Some(i);
         }
     }
     at
@@ -252,7 +252,7 @@ fn model_find(in m: Model, key: CidKey) -> u64 {
 
 fn nth_live(in m: Model, nth: u64) -> u64 {
     let mut seen: u64 = 0;
-    let mut at = NO_INDEX;
+    let mut at = U64_MAX;
     for i in 0..m.live.len() {
         if is_live(in m, i) {
             if seen == nth {
@@ -282,7 +282,10 @@ fn remove_both(inout c: TableCore, inout m: Model, index: u64) -> bool {
 
 // Insert `key` into both; the outcome must be the one the model predicts.
 fn insert_both(inout c: TableCore, inout m: Model, key: CidKey, s: CoreState) -> bool {
-    let held = model_find(in m, key) != NO_INDEX;
+    let held = match model_find(in m, key) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
     let full = m.count == m.live.len();
     match table_core_insert(inout c, hash_of(key), key, s) {
         Result::Ok((index, generation)) => {
@@ -341,14 +344,15 @@ fn lookups_agree(in c: TableCore, in m: Model, cid_len: u64, seed: u64) -> bool 
         let indexed = table_core_lookup(in c, hash_of(key), key);
         let vector = table_core_lookup_scan(in c, key, true);
         let scalar = table_core_lookup_scan(in c, key, false);
-        if want == NO_INDEX {
-            ok = ok && missing(indexed) && missing(vector) && missing(scalar);
-        } else {
-            let generation = get64(in m.generation.as_slice(), want);
-            ok = ok
-                && found(indexed, want, generation)
-                && found(vector, want, generation)
-                && found(scalar, want, generation);
+        match want {
+            Option::Some(slot) => {
+                let generation = get64(in m.generation.as_slice(), slot);
+                ok = ok
+                    && found(indexed, slot, generation)
+                    && found(vector, slot, generation)
+                    && found(scalar, slot, generation);
+            },
+            Option::None => ok = ok && missing(indexed) && missing(vector) && missing(scalar),
         }
     }
     ok
@@ -601,11 +605,11 @@ fn batch_examples() -> bool eff [Fail[CoreFault]] {
     let second = table_core_insert(inout c, hash_of(key1(2)), key1(2), s);
     let (h, h_generation) = match first {
         Result::Ok((i, g)) => (i, g),
-        Result::Err(_) => (NO_INDEX, 0),
+        Result::Err(_) => (U64_MAX, 0),
     };
     let (g, g_generation) = match second {
         Result::Ok((i, gen2)) => (i, gen2),
-        Result::Err(_) => (NO_INDEX, 0),
+        Result::Err(_) => (U64_MAX, 0),
     };
     // Only the net of a batch counts: an acknowledgement before its send is fine.
     let mut net: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -715,10 +719,12 @@ fn scan_matches(
             ok = ok && get64(in buffer.as_slice(), j) == get64(in due.as_slice(), seen);
             seen = seen +% 1;
         }
-        more = resume != NO_INDEX;
-        if more {
-            ok = ok && written == chunk;
-            from = resume;
+        match resume {
+            Option::Some(slot) => {
+                ok = ok && written == chunk;
+                from = slot;
+            },
+            Option::None => more = false,
         }
     }
     ok && seen == due.len()
@@ -751,7 +757,7 @@ fn idle_scans() -> bool eff [Fail[CoreFault]] {
     let mut none = zeros64(1);
     let (written, resume) = table_core_scan_idle(in c, U64_MAX, 0, inout none[0..0], true);
     let (past, _) = table_core_scan_idle(in c, U64_MAX, LOW_HALF, inout none[0..1], true);
-    ok && written == 0 && resume != NO_INDEX && past == 0
+    ok && written == 0 && resume != Option::None && past == 0
 }
 
 // Compact the table, keeping the model in step; the number of connections moved.
@@ -851,8 +857,8 @@ fn rekeys() -> bool eff [Fail[CoreFault]] {
     let s = fresh_state(12000, 77);
     let mut ok = insert_both(inout c, inout m, key1(1), s)
         && insert_both(inout c, inout m, key1(2), s);
-    let h = model_find(in m, key1(1));
-    let other = model_find(in m, key1(2));
+    let h = (model_find(in m, key1(1))).unwrap_or(U64_MAX);
+    let other = (model_find(in m, key1(2))).unwrap_or(U64_MAX);
     let generation = get64(in m.generation.as_slice(), h);
     let other_generation = get64(in m.generation.as_slice(), other);
     let moved = match rekey(inout c, h, key1(1), key1(100)) {
@@ -924,7 +930,7 @@ fn input_checks() -> bool eff [Fail[CoreFault]] {
     s.rx_p1 = 0;
     let (h, generation) = match table_core_insert(inout c, hash_of(key1(1)), key1(1), s) {
         Result::Ok((i, g)) => (i, g),
-        Result::Err(_) => (NO_INDEX, 0),
+        Result::Err(_) => (U64_MAX, 0),
     };
     s.next_tx_pn = PN_LIMIT +% 1;
     let beyond = match table_core_set(inout c, h, generation, s) {

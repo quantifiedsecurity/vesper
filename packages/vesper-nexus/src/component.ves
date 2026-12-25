@@ -64,7 +64,6 @@ pub const POST_RETURN_OPTION: u8 = 5;
 pub const INSTANTIATE: u8 = 0;
 pub const FROM_EXPORTS: u8 = 1;
 pub const CORE_INSTANCE: u8 = 0x12;
-pub const NO_TYPE: u64 = 0xffffffffffffffff;
 pub const NO_BINDING: u64 = 0;
 pub const RUN_BINDING: u64 = 9;
 pub const RUN_PARAMS: u64 = 2;
@@ -85,8 +84,8 @@ struct Graph {
     module: Cursor,
     adapters: Adapters,
     types: u64,
-    instance_type: u64,
-    resource_type: u64,
+    instance_type: Option[u64],
+    resource_type: Option[u64],
     signatures: ChunkSeq[LiftType],
     params: ChunkSeq[u8],
     imported: bool,
@@ -107,8 +106,8 @@ fn graph() -> Graph {
         module: none,
         adapters: adapters(),
         types: 0,
-        instance_type: NO_TYPE,
-        resource_type: NO_TYPE,
+        instance_type: Option::None,
+        resource_type: Option::None,
         signatures: ChunkSeq::new[LiftType](),
         params: ChunkSeq::new[u8](),
         imported: false,
@@ -192,7 +191,7 @@ fn contains(in sequence: Slice[u64], symbol: u64) -> bool {
 fn instance_type(in bytes: Slice[u8], inout c: Cursor, inout symbols: ChunkSeq[u64])
     eff [Fail[u64]] {
     let mut types = ChunkSeq::new[Type]();
-    let mut resource = NO_TYPE;
+    let mut resource: Option[u64] = Option::None;
     let count = index(in bytes, inout c);
     require(count <= MAX_IMPORTS);
     for i in 0..count {
@@ -202,9 +201,9 @@ fn instance_type(in bytes: Slice[u8], inout c: Cursor, inout symbols: ChunkSeq[u
             let name = span(in bytes, inout c);
             let kind = read(in bytes, inout c);
             if kind == TYPE_KIND {
-                require(resource == NO_TYPE && named(in bytes, name, in BLOB));
+                require(resource == Option::None && named(in bytes, name, in BLOB));
                 expect(in bytes, inout c, SUB_RESOURCE);
-                resource = types.len();
+                resource = Option::Some(types.len());
                 types.push(Type { kind, input: 0, output: 0 });
             } else {
                 require(kind == FUNCTION_KIND);
@@ -223,7 +222,7 @@ fn instance_type(in bytes: Slice[u8], inout c: Cursor, inout symbols: ChunkSeq[u
             require(decl == DECL_TYPE);
             let kind = read(in bytes, inout c);
             if kind == OWN || kind == BORROW {
-                require(index(in bytes, inout c) == resource);
+                require(Option::Some(index(in bytes, inout c)) == resource);
                 types.push(Type { kind, input: 0, output: 0 });
             } else {
                 require(kind == TYPE_FUNC);
@@ -236,7 +235,7 @@ fn instance_type(in bytes: Slice[u8], inout c: Cursor, inout symbols: ChunkSeq[u
             }
         }
     }
-    require(resource != NO_TYPE);
+    require(resource != Option::None);
 }
 
 pub const RESULTS_LIST: u8 = 1;
@@ -248,7 +247,7 @@ pub const INFERRED_TYPE: u8 = 0;
 pub const EXPLICIT_TYPE: u8 = 1;
 
 copy struct LiftType {
-    id: u64,
+    id: Option[u64],
     params: Cursor,
     result: u8,
 }
@@ -304,7 +303,7 @@ fn label(in bytes: Slice[u8], inout c: Cursor, inout seen: ChunkSeq[Cursor]) -> 
 
 fn signature(in available: Slice[LiftType], id: u64) -> LiftType eff [Fail[u64]] {
     for sig in available {
-        if sig.id == id {
+        if sig.id == Option::Some(id) {
             return sig;
         }
     }
@@ -319,9 +318,9 @@ fn declare(
     let kind = read(in bytes, inout c);
     require(g.types < MAX_IMPORTS);
     if kind == TYPE_INSTANCE {
-        require(g.instance_type == NO_TYPE);
+        require(g.instance_type == Option::None);
         instance_type(in bytes, inout c, inout g.symbols);
-        g.instance_type = g.types;
+        g.instance_type = Option::Some(g.types);
     } else {
         require(kind == TYPE_FUNC);
         let count = index(in bytes, inout c);
@@ -343,7 +342,7 @@ fn declare(
             require(mode == RESULTS_LIST && index(in bytes, inout c) == 0);
         }
         let params = Cursor { pos, end: g.params.len() };
-        g.signatures.push(LiftType { id: g.types, params, result });
+        g.signatures.push(LiftType { id: Option::Some(g.types), params, result });
     }
     g.types = g.types +% 1;
 }
@@ -377,8 +376,8 @@ fn alias(
         require(g.imported && index(in bytes, inout c) == 0);
         let field = span(in bytes, inout c);
         if kind == TYPE_KIND {
-            require(g.resource_type == NO_TYPE && named(in bytes, field, in BLOB));
-            g.resource_type = g.types;
+            require(g.resource_type == Option::None && named(in bytes, field, in BLOB));
+            g.resource_type = Option::Some(g.types);
             g.types = g.types +% 1;
         } else {
             require(kind == FUNCTION_KIND);
@@ -386,7 +385,7 @@ fn alias(
             require(contains(in g.symbols.as_slice(), symbol));
             require(g.aliases.len() < MAX_IMPORTS);
             let none = Cursor { pos: 0, end: 0 };
-            let signature = LiftType { id: NO_TYPE, params: none, result: EMPTY };
+            let signature = LiftType { id: Option::None, params: none, result: EMPTY };
             g.aliases.push(Callable { host: symbol, core: none, cleanup: none, signature });
         }
     }
@@ -420,7 +419,9 @@ fn canonical(
         require(f.host != NO_BINDING && index(in bytes, inout c) == 0);
         g.lowered.push(f.host);
     } else if kind == RESOURCE_DROP {
-        require(g.core_exports.len() < 1 && index(in bytes, inout c) == g.resource_type);
+        require(
+            g.core_exports.len() < 1 && Option::Some(index(in bytes, inout c)) == g.resource_type
+        );
         g.lowered.push(DROP);
     } else {
         require(kind == LIFT);
@@ -453,7 +454,7 @@ fn export_function(
     let annotation = read(in bytes, inout c);
     if annotation == EXPLICIT_TYPE {
         expect(in bytes, inout c, FUNCTION_KIND);
-        require(index(in bytes, inout c) == f.signature.id);
+        require(Option::Some(index(in bytes, inout c)) == f.signature.id);
     } else {
         require(annotation == INFERRED_TYPE);
     }
@@ -672,7 +673,7 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
                     return Fail::raise(LINK_ERROR);
                 }
                 expect(in bytes, inout c, INSTANCE_KIND);
-                require(index(in bytes, inout c) == g.instance_type);
+                require(Option::Some(index(in bytes, inout c)) == g.instance_type);
                 g.imported = true;
             } else if id == ALIASES {
                 alias(in bytes, inout c, inout g);

@@ -26,6 +26,7 @@ use @vesper/ast::{
     AdtNode,
     Ast,
     BOUNDED_EFFECT_GRADE_NAME,
+    BoundNode,
     ConfNode,
     ConstantDecl,
     EQUALITY_EFFECT_GRADE_NAME,
@@ -3816,11 +3817,13 @@ fn declares_item(in a: Ast, in name: Str) -> bool {
 // The streaming prelude's declarations for each of its names that `a` names, a
 // bound included, and does not declare itself, in the prelude's order: the
 // text a checked module gets on demand, empty when there is none. A module with
-// a generator gets none: the generator lowering brings the stream traits.
+// a generator gets the declarations only when one of its bounds names a stream
+// trait: the generator lowering makes the conformances, and a bound needs the
+// trait declared.
 pub fn stream_prelude_items(in a: Ast) -> String {
     let text = streaming_source().as_bytes();
     let mut items = String::new();
-    if has_generator(in a) {
+    if has_generator(in a) && !bounds_name_stream_trait(in a) {
         return items;
     }
     let mut copying = false;
@@ -3844,6 +3847,31 @@ pub fn stream_prelude_items(in a: Ast) -> String {
         line = end +% 1;
     }
     items
+}
+
+// Whether a bound of `a` names a stream trait of the prelude.
+fn bounds_name_stream_trait(in a: Ast) -> bool {
+    for i in 0..a.m_bounds.len() {
+        let bound = a.bounds.get_or(
+            idx_from_raw[BoundNode](word32(in a.m_bounds, i)),
+            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
+        );
+        let name = a.trait_refs
+            .get_or(
+                idx_from_raw[TraitRefNode](bound.trait_ref),
+                TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
+            )
+            .name;
+        if name != none()
+            && (name_is(in a, name, STREAM_NAME)
+                || name_is(in a, name, EFF_STREAM_NAME)
+                || name_is(in a, name, TRY_STREAM_NAME)
+                || name_is(in a, name, INTO_STREAM_NAME))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the prelude line `content` starts the declaration of a name `a`
@@ -3889,21 +3917,11 @@ pub fn may_name_telemetrable(in source: Str) -> bool {
     has_text(in source.as_bytes(), "Telemetrable")
 }
 
-// Whether `source` is a module's text with the `Telemetrable` prelude appended
-// (`telemetrable_prelude`) and `a` declares the trait in that tail: the name
-// is then the module's own declaration, not a request for the prelude.
+// Whether `source` holds a module's text with the `Telemetrable` prelude
+// appended (`telemetrable_prelude`) and `a` declares the trait in that copy of
+// the prelude: the name is then the module's own declaration, not a request for
+// the prelude.
 pub fn telemetrable_injected(in source: Str, in a: Ast) -> bool {
-    let tail = telemetrable_source().as_bytes();
-    let text = source.as_bytes();
-    if text.len() < tail.len() {
-        return false;
-    }
-    let from = text.len() -% tail.len();
-    for i in 0..tail.len() {
-        if text.try_get(from +% i) != tail.try_get(i) {
-            return false;
-        }
-    }
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         if it.kind != I_TRAIT {
@@ -3911,11 +3929,31 @@ pub fn telemetrable_injected(in source: Str, in a: Ast) -> bool {
         }
         match a.traits.get(idx_from_raw[TraitNode](it.node)) {
             Option::Some(t) => {
-                if name_is(in a, t.name, "Telemetrable") && widen_u64(t.start) >= from {
+                if name_is(in a, t.name, "Telemetrable")
+                    && in_telemetrable_prelude(in source, widen_u64(t.start))
+                {
                     return true;
                 }
             },
             Option::None => {},
+        }
+    }
+    false
+}
+
+// Whether byte `at` of `source` lies in a copy of the `Telemetrable` prelude.
+// The prelude ends the text a module is injected into, and the copies of
+// `IsaProfile` kernels follow it.
+fn in_telemetrable_prelude(in source: Str, at: u64) -> bool {
+    let tail = telemetrable_source().as_bytes();
+    let text = source.as_bytes();
+    for into in 0..tail.len() {
+        if into > at {
+            break;
+        }
+        let from = at -% into;
+        if from +% tail.len() <= text.len() && text[from..(from +% tail.len())].eq(in tail) {
+            return true;
         }
     }
     false

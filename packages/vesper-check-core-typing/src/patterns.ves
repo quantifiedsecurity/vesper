@@ -12,6 +12,10 @@ use self::relations::item;
 
 const NONE32: u32 = 4294967295;
 
+// The most constructor splits along one branch of the coverage check; a match
+// that needs more counts as incomplete.
+const MAX_SPLIT_DEPTH: u64 = 64;
+
 // Pattern kinds.
 pub const P_WILD: u8 = 0;
 pub const P_BIND: u8 = 1;
@@ -317,7 +321,7 @@ pub fn matrix_covered(
         }
         return false;
     }
-    if depth > 64 {
+    if depth > MAX_SPLIT_DEPTH {
         return false;
     }
     for row_index in 0..matrix.row_count {
@@ -335,8 +339,19 @@ pub fn matrix_covered(
     let first_ty = u32_at(in matrix.types, 0);
     let first_node = types.node(first_ty);
     let mut ctors = ctors_new();
-    let mut known = true;
-    if first_node.kind == TyKind::Named && first_node.name == pats.bool_sym {
+    // Only a column that some row constrains splits by constructor. A column
+    // of wildcards is dropped, so it never unfolds a recursive type; each
+    // split then consumes a pattern, and the recursion follows the patterns.
+    let mut known = false;
+    for row_index in 0..matrix.row_count {
+        if !pats.wildcard(matrix.cell(row_index, 0)) {
+            known = true;
+            break;
+        }
+    }
+    if !known {
+        // Nothing to list.
+    } else if first_node.kind == TyKind::Named && first_node.name == pats.bool_sym {
         ctors.close(pats.true_sym);
         ctors.close(pats.false_sym);
     } else if first_node.kind == TyKind::Named {
@@ -370,7 +385,8 @@ pub fn matrix_covered(
         known = false;
     }
     if !known {
-        // No constructors: keep the rows whose first column is a wildcard.
+        // No constructors to split by: keep the rows whose first column is a
+        // wildcard and drop the column.
         let mut rest = empty_matrix();
         for i in 1..width {
             rest.types.push(u32_at(in matrix.types, i));
@@ -383,7 +399,14 @@ pub fn matrix_covered(
                 rest.row_count = inc(rest.row_count);
             }
         }
-        return matrix_covered(inout types, inout names, in world, inout pats, in rest, inc(depth));
+        // `rest` is narrower, so this step does not count toward the depth
+        // limit.
+        if matrix_covered(inout types, inout names, in world, inout pats, in rest, depth) {
+            return true;
+        }
+        // A column without a value leaves nothing to cover.
+        pats.ancestors.clear();
+        return is_uninhabited(inout types, in world, first_ty, inout pats.ancestors);
     }
     for ctor_index in 0..ctors.tags.len() {
         let tag = u32_at(in ctors.tags, ctor_index);

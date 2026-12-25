@@ -995,6 +995,8 @@ const INST_ARM_TEMP: u64 = 161;
 // `codegen_scalar::box_drops::INST_ARM_DROP_BOXED`: `INST_DROP_BOXED`'s
 // operands, kept with the armed temporaries until the disarm.
 const INST_ARM_DROP_BOXED: u64 = 164;
+// `codegen_scalar::box_drops::INST_FREE_SLOT`.
+const INST_FREE_SLOT: u64 = 173;
 const INST_DISARM_TEMPS: u64 = 162;
 // The words of one armed temporary: its value id, then where its drop tree
 // starts in `abort_trees` and how long it is.
@@ -1067,6 +1069,10 @@ const INST_ATOMIC: u64 = 136;
 // `codegen_scalar::body::INST_SHARED`, its codes (`SHARED_*`,
 // `ATOMIC_BOX_*`, `APPEND_BUFFER_*`) and the value of a new handle's count.
 const INST_SHARED: u64 = 158;
+// `codegen_scalar::body::INST_REGION_*`: a region box's slot, load and store.
+const INST_REGION_BOX: u64 = 170;
+const INST_REGION_LOAD: u64 = 171;
+const INST_REGION_STORE: u64 = 172;
 const SHARED_NEW: u64 = 1;
 const SHARED_CLONE: u64 = 2;
 const SHARED_COUNT: u64 = 3;
@@ -8752,6 +8758,17 @@ impl Body {
             }
             return true;
         }
+        // A drop slot whose binding's scope ends: freed, then left empty, so a
+        // later rebind or the function's exit finds nothing in it.
+        if kind == INST_FREE_SLOT {
+            let dropped = self.drop_slot_of(dest);
+            if dropped != NO_LOCAL {
+                self.drop_free(inout b, inout m, dropped);
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                self.def_local(inout b, dest, zero);
+            }
+            return true;
+        }
         let arm = kind == INST_ARM_BOX_LOCAL || kind == INST_ARM_BOX_VALUE;
         if arm || kind == INST_FREE_BOX_LOCAL || kind == INST_FREE_BOX_VALUE {
             let ptr = if kind == INST_FREE_BOX_LOCAL || kind == INST_ARM_BOX_LOCAL {
@@ -9471,6 +9488,10 @@ impl Body {
             }
         } else if kind == INST_FN_TAG {
             self.tags = self.tags +% 1;
+            // A closure that captures nothing, to a run-time choice.
+            self.closures.push(w.next());
+            self.closures.push(0);
+            self.closures.push(self.tags);
             ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
         } else if kind == INST_CLOSURE {
             // `closure_tag`: each captured name's word is copied into a
@@ -10703,6 +10724,27 @@ impl Body {
                 let zero = zero_of(inout b, arg);
                 body_coerce(inout b, zero, post, self.optimize)
             }
+        } else if kind == INST_REGION_BOX {
+            let _lane = w.next();
+            let value_kind = w.next();
+            let value = self.value(at64(in ops.as_slice(), 0));
+            let slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+            let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            self.store_block(inout b, value, ptr, value_kind);
+            ptr
+        } else if kind == INST_REGION_LOAD {
+            let lane = w.next();
+            let value_kind = w.next();
+            let address = self.value(at64(in ops.as_slice(), 0));
+            let loaded = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+            body_coerce(inout b, loaded, value_kind, self.optimize)
+        } else if kind == INST_REGION_STORE {
+            let _lane = w.next();
+            let value_kind = w.next();
+            let address = self.value(at64(in ops.as_slice(), 0));
+            let value = self.value(at64(in ops.as_slice(), 1));
+            self.store_block(inout b, value, address, value_kind);
+            ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_SHARED {
             let code = w.next();
             let count_at = wrapping_i64(w.next());

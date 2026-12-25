@@ -2,7 +2,7 @@
 // lowers the generators whose types it can read from the source; the rest
 // (`gen fn ... eff [Fail[..]]`, inferred item types, pattern bindings,
 // sequence elements) stay ordinary functions with `$generator_yield*`
-// suspensions until `lower_deferred_generators` has the types of their
+// suspensions until `lower_ready_generators` has the types of their
 // expressions.
 //
 // Core typing types the shells in place (`probe_typing_input_words_of` of
@@ -53,7 +53,7 @@ use @vesper/ast::generators::{
     annotate_push_items,
     drop_push_shells,
     generator_shells,
-    lower_deferred_generators,
+    lower_ready_generators,
     push_shells_viewable,
     set_shell_field,
     view_push_shells,
@@ -406,28 +406,52 @@ pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
             }
         }
     }
-    let shells = generator_shells(in ast);
-    let Option::Some(oracle) = shell_oracle(in source, in ast, in shells) else {
-        return ShellLowering::Refused(ShellRefusal::Frontend);
-    };
-    for i in 0..pushed.len() {
-        if let Option::Some(shell) = pushed.try_get(i) {
-            if shell.mode == PUSH_AST_MODE {
-                fold_marker_spans(inout ast, shell.id);
-            }
+    // One pass, and one more for each generator that loops over one the
+    // previous pass lowered.
+    let mut lowered = ast;
+    let mut first = true;
+    loop {
+        let shells = generator_shells(in lowered);
+        if !first && !has_frame_shell(in shells) {
+            break;
         }
+        let Option::Some(oracle) = shell_oracle(in source, in lowered, in shells) else {
+            return ShellLowering::Refused(ShellRefusal::Frontend);
+        };
+        if first {
+            for i in 0..pushed.len() {
+                if let Option::Some(shell) = pushed.try_get(i) {
+                    if shell.mode == PUSH_AST_MODE {
+                        fold_marker_spans(inout lowered, shell.id);
+                    }
+                }
+            }
+            first = false;
+        }
+        let (rewritten, failure) = lower_ready_generators(sink lowered, in oracle);
+        if !failure.is_empty() {
+            return ShellLowering::Refused(ShellRefusal::Lowering);
+        }
+        lowered = rewritten;
     }
-    let (rewritten, failure) = lower_deferred_generators(sink ast, in oracle);
-    if !failure.is_empty() {
-        return ShellLowering::Refused(ShellRefusal::Lowering);
-    }
-    let mut lowered = rewritten;
     drop_push_shells(inout lowered);
     let remaining = generator_shells(in lowered);
     if !remaining.is_empty() {
         return ShellLowering::Refused(ShellRefusal::Lowering);
     }
     ShellLowering::Lowered(lowered)
+}
+
+// Whether a shell that lowers into a frame is still waiting.
+fn has_frame_shell(in shells: ChunkSeq[GeneratorShell]) -> bool {
+    for i in 0..shells.len() {
+        if let Option::Some(shell) = shells.try_get(i) {
+            if shell.mode != PUSH_AST_MODE {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // The types the probe pass finds for `shells`, or nothing when core typing

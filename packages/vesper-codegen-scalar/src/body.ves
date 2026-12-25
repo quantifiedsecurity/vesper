@@ -964,6 +964,16 @@ pub const INST_ATOMIC: u64 = 136;
 // A `Shared[A]` operation: its code (`SHARED_*`), the offset of the block's
 // count word, then how `Shared::new` stores the value (as `INST_BOX_NEW`).
 pub const INST_SHARED: u64 = 158;
+// The operations of a `region` block lowered in its own function (place-ir-lower
+// `lower_word_region`): `box` stores its value in a slot of this frame and
+// gives its address, `get` loads it and `set` stores it. The words are the
+// value's lane and kind.
+pub const INST_REGION_BOX: u64 = 170;
+pub const INST_REGION_LOAD: u64 = 171;
+pub const INST_REGION_STORE: u64 = 172;
+const REGION_BOX_CALL: Str = "Region::box";
+const REGION_GET_CALL: Str = "Region::get";
+const REGION_SET_CALL: Str = "Region::set";
 const SHARED_VARIANT: Str = "Shared::Shared";
 // An arm's `Bind` of a fused `try_get` that is an element view (§13,
 // `seq_bind_view` of an eight-byte element): `Some(x)` loads the element
@@ -978,7 +988,8 @@ pub const INST_BIND_VIEW: u64 = 137;
 // with a join block) in a scope of the parameters alone.
 pub const INST_INLINE_CALL: u64 = 139;
 // A read of a top-level function's name, its tag (`function_tag`, #5717):
-// `iconst.i64` of the next closure id. No words.
+// `iconst.i64` of the next closure id. The word is the instruction, under
+// which a run-time choice finds the tag (`INST_DISPATCH`).
 pub const INST_FN_TAG: u64 = 140;
 // An indirect call of a statically known function (`invoke_tag` with one
 // target, #5717). The words are the result's lane, then the call's own
@@ -1927,6 +1938,10 @@ impl Gen {
         if self.is_box(d) {
             return LANE_I64;
         }
+        // A `RegionBox` is the address of its slot (`INST_REGION_BOX`).
+        if n.kind == TyKind::Named && n.name == k.region_box {
+            return LANE_I64;
+        }
         // A slice is its view `{handle, start, len}` (#2653).
         if n.kind == TyKind::Named && n.n == 1 && n.name == k.slice {
             return self.body_product_lane(d);
@@ -2318,6 +2333,84 @@ impl Gen {
         value_kind
     }
 
+    // The `INST_REGION_*` of a call through a `Region` capability, else 0.
+    fn region_call(in self, i: InstRow) -> u64 {
+        let callee = n32(self.program.op(i.a));
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        let ntypes = self.program.op(after);
+        if self.program.op(add(inc(after), ntypes)) == 0 || self.body_function(callee) != NONE64 {
+            return 0;
+        }
+        if self.ctx.names.spells(callee, in REGION_BOX_CALL.as_bytes()) {
+            INST_REGION_BOX
+        } else if self.ctx.names.spells(callee, in REGION_GET_CALL.as_bytes()) {
+            INST_REGION_LOAD
+        } else if self.ctx.names.spells(callee, in REGION_SET_CALL.as_bytes()) {
+            INST_REGION_STORE
+        } else {
+            0
+        }
+    }
+
+    // A region operation `kind` on a box of one word-sized scalar. `ops` holds
+    // the arguments (`box` the value, `get` the box, `set` both).
+    fn body_region(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        kind: u64,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let nargs = self.program.op(inc(i.a));
+        let wanted: u64 = if kind == INST_REGION_STORE { 2 } else { 1 };
+        // A tail-modulo-cons loop would reuse the slot of a live box.
+        if nargs != wanted || !self.tmc.is_empty() {
+            return false;
+        }
+        for m in 0..nargs {
+            let at = add(add(i.a, CALL_ARGS), m *% CALL_ARG_WORDS);
+            if !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+        }
+        let holder = if kind == INST_REGION_BOX {
+            i.ty
+        } else {
+            n32(u64_at(in h.vty, u64_at(in ops, 0)))
+        };
+        let boxed = default_type(inout self.ctx.types, holder);
+        let k = self.ctx.world.k;
+        let node = self.ctx.types.node(boxed);
+        if node.kind != TyKind::Named
+            || node.name != k.region_box
+            || self.ctx.types.arity(boxed) != 2
+        {
+            return false;
+        }
+        let inner = default_type(inout self.ctx.types, self.ctx.types.arg(boxed, 1));
+        let payload = self.ctx.types.node(inner);
+        if payload.kind != TyKind::Named
+            || payload.n != 0
+            || !k.is_scalar(payload.name)
+            || k.is_wide(payload.name)
+            || payload.name == k.never
+            || payload.name == k.unit
+        {
+            return false;
+        }
+        if kind != INST_REGION_LOAD {
+            let value = u64_at(in ops, wanted -% 1);
+            if default_type(inout self.ctx.types, n32(u64_at(in h.vty, value))) != inner {
+                return false;
+            }
+        }
+        extra.push(self.body_lane(inner));
+        extra.push(self.body_kind(inner));
+        true
+    }
+
     // A `Shared[A]` method call, `code` one of `SHARED_*`: its arguments are
     // read (`ops`), and `extra` holds the code, the count word's offset and
     // how `new` stores the value.
@@ -2614,6 +2707,9 @@ impl Gen {
         }
         if n.kind == TyKind::Fn {
             return self.fn_lane;
+        }
+        if n.kind == TyKind::Named && n.name == self.ctx.world.k.region_box {
+            return true;
         }
         if n.kind != TyKind::Named || n.n != 0 {
             return false;
@@ -7783,6 +7879,7 @@ impl Gen {
         } else if function_tag {
             // A top-level function's name is its tag (`function_tag`).
             kind = INST_FN_TAG;
+            extra.push(self.site_inst);
         } else if i.op == Op::Closure {
             kind = INST_CLOSURE;
             // A closure's graph is planned on its own row, so it would not
@@ -8286,6 +8383,13 @@ impl Gen {
             if !self.body_index(in h, i, inout ops, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Call && self.region_call(i) != 0 {
+            kind = self.region_call(i);
+            if !self.body_region(in h, i, kind, inout ops, inout extra) {
+                return false;
+            }
+            // Emitted with no callee word, as a builtin is.
+            builtin_calls.push(call);
         } else if i.op == Op::Call && self.table_function(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_TABLE;
             if !self.body_table(i, inout extra) {

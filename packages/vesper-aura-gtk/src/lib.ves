@@ -406,8 +406,6 @@ const START_XALIGN: f32 = 0.0;
 const DECIMAL_BASE: u64 = 10;
 const MAX_POWER_OF_TEN: u64 = 1000000000000000000;
 const DIGIT_ZERO: u8 = 48;
-// No spec / not found.
-const NOT_FOUND: u64 = 18446744073709551615;
 // `settle`: the most rounds it waits for frames, and the pause between them.
 const SETTLE_ROUNDS: u64 = 400;
 const SETTLE_PAUSE_MICROS: u64 = 5000;
@@ -1370,8 +1368,7 @@ fn replay(
             return false;
         }
         // A list in this container goes with it.
-        let hosted = spec_in(in ui, o.a);
-        if hosted != NOT_FOUND {
+        if let Option::Some(hosted) = spec_in(in ui, o.a) {
             detach_list(inout ui, hosted);
         }
         put(inout ui.widget, o.a, NULL);
@@ -1819,40 +1816,40 @@ fn list_unbind(factory: u64, item: u64, block: u64) eff [Ffi[AuraGlib]] {
     g_async_queue_push(queue, item +% UNBIND_TAG);
 }
 
-// The spec of `key`, or NOT_FOUND.
-fn spec_of(in ui: Gtk, key: u64) -> u64 {
+// The spec of `key`.
+fn spec_of(in ui: Gtk, key: u64) -> Option[u64] {
     let keys = ui.sp_key.as_slice();
     for s in 0..keys.len() {
         if word(in keys, s) == key {
-            return s;
+            return Option::Some(s);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
-// The spec whose list lives in container `serial`, or NOT_FOUND.
-fn spec_in(in ui: Gtk, serial: u64) -> u64 {
+// The spec whose list lives in container `serial`.
+fn spec_in(in ui: Gtk, serial: u64) -> Option[u64] {
     let serials = ui.sp_serial.as_slice();
     for s in 0..serials.len() {
         if word(in serials, s) == serial && serial != 0 {
-            return s;
+            return Option::Some(s);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
-// The bound entry of `row` in spec `s`, or NOT_FOUND.
-fn bound_at(in ui: Gtk, s: u64, row: u64) -> u64 {
+// The bound entry of `row` in spec `s`.
+fn bound_at(in ui: Gtk, s: u64, row: u64) -> Option[u64] {
     let items = ui.bnd_item.as_slice();
     for b in 0..items.len() {
         if word(in items, b) != NULL
             && word(in ui.bnd_spec.as_slice(), b) == s
             && word(in ui.bnd_row.as_slice(), b) == row
         {
-            return b;
+            return Option::Some(b);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // Add or remove blank rows so the model holds `want`; it holds `have`.
@@ -2001,22 +1998,24 @@ fn service_list(
         }
         // A bind: the item, then its row plus one.
         let row = (g_async_queue_try_pop(queue)) -% 1;
-        let mut at = NOT_FOUND;
+        let mut free: Option[u64] = Option::None;
         for b in 0..ui.bnd_item.len() {
             if word(in ui.bnd_item.as_slice(), b) == NULL {
-                at = b;
+                free = Option::Some(b);
                 break;
             }
         }
-        if at == NOT_FOUND {
-            at = ui.bnd_item.len();
-            ui.bnd_spec.push(s);
-            ui.bnd_item.push(v);
-            ui.bnd_row.push(row);
-        } else {
-            put(inout ui.bnd_spec, at, s);
-            put(inout ui.bnd_item, at, v);
-            put(inout ui.bnd_row, at, row);
+        match free {
+            Option::Some(at) => {
+                put(inout ui.bnd_spec, at, s);
+                put(inout ui.bnd_item, at, v);
+                put(inout ui.bnd_row, at, row);
+            },
+            Option::None => {
+                ui.bnd_spec.push(s);
+                ui.bnd_item.push(v);
+                ui.bnd_row.push(row);
+            },
         }
         put(inout ui.sp_binds, s, (word(in ui.sp_binds.as_slice(), s)) +% 1);
         if (row +% 1) > word(in ui.sp_max.as_slice(), s) {
@@ -2194,32 +2193,40 @@ pub fn set_virtual_list(inout ui: Gtk, key: u64, rows: u64) -> Result[Unit, UiFa
     if rows > MAX_VIRTUAL_ROWS {
         return Result::Err(UiFault::Unsupported);
     }
-    let mut s = spec_of(in ui, key);
+    let found = spec_of(in ui, key);
     if let Option::Some(serial) = reconciler_widget(in ui.core, key) {
         if word(in ui.kind.as_slice(), serial) != KIND_CONTAINER {
             return Result::Err(UiFault::StyleMismatch);
         }
-        let hosted = s != NOT_FOUND && word(in ui.sp_serial.as_slice(), s) == serial;
+        let hosted = match found {
+            Option::Some(spec) => word(in ui.sp_serial.as_slice(), spec) == serial,
+            Option::None => false,
+        };
         if !hosted && gtk_widget_get_first_child(word(in ui.widget.as_slice(), serial)) != NULL {
             return Result::Err(UiFault::StyleMismatch);
         }
     }
-    if s == NOT_FOUND {
-        s = ui.sp_key.len();
-        ui.sp_key.push(key);
-        ui.sp_rows.push(rows);
-        ui.sp_serial.push(0);
-        ui.sp_scrolled.push(NULL);
-        ui.sp_list.push(NULL);
-        ui.sp_model.push(NULL);
-        ui.sp_block.push(NULL);
-        ui.sp_queue.push(NULL);
-        ui.sp_have.push(0);
-        ui.sp_binds.push(0);
-        ui.sp_max.push(0);
-    } else {
-        put(inout ui.sp_rows, s, rows);
-    }
+    let s = match found {
+        Option::Some(spec) => {
+            put(inout ui.sp_rows, spec, rows);
+            spec
+        },
+        Option::None => {
+            let spec = ui.sp_key.len();
+            ui.sp_key.push(key);
+            ui.sp_rows.push(rows);
+            ui.sp_serial.push(0);
+            ui.sp_scrolled.push(NULL);
+            ui.sp_list.push(NULL);
+            ui.sp_model.push(NULL);
+            ui.sp_block.push(NULL);
+            ui.sp_queue.push(NULL);
+            ui.sp_have.push(0);
+            ui.sp_binds.push(0);
+            ui.sp_max.push(0);
+            spec
+        },
+    };
     sync_lists(inout ui);
     service_list(inout ui, s);
     refresh_list(inout ui, s);
@@ -2242,7 +2249,7 @@ pub fn next_row_request(inout ui: Gtk) -> Option[RowRequest] eff [Ffi[AuraGlib],
         let s = word(in ui.req_spec.as_slice(), at);
         let row = word(in ui.req_row.as_slice(), at);
         // A row that scrolled away before the host was asked needs no text.
-        if bound_at(in ui, s, row) != NOT_FOUND {
+        if let Option::Some(_) = bound_at(in ui, s, row) {
             return Option::Some(RowRequest { key: word(in ui.sp_key.as_slice(), s), row });
         }
     }
@@ -2256,10 +2263,9 @@ pub fn supply_row(inout ui: Gtk, key: u64, row: u64, in text: Slice[u8]) -> bool
     // GTK may have recycled the row's widget since it was asked for: take what
     // it queued before looking for the widget that shows the row.
     service_lists(inout ui);
-    let s = spec_of(in ui, key);
-    if s == NOT_FOUND {
+    let Option::Some(s) = spec_of(in ui, key) else {
         return false;
-    }
+    };
     let mut shown = false;
     for b in 0..ui.bnd_item.len() {
         let item = word(in ui.bnd_item.as_slice(), b);
@@ -2278,8 +2284,10 @@ pub fn supply_row(inout ui: Gtk, key: u64, row: u64, in text: Slice[u8]) -> bool
 pub fn list_stats(inout ui: Gtk, key: u64) -> Option[ListStats]
     eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     service_lists(inout ui);
-    let s = spec_of(in ui, key);
-    if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
+    let Option::Some(s) = spec_of(in ui, key) else {
+        return Option::None;
+    };
+    if word(in ui.sp_serial.as_slice(), s) == 0 {
         return Option::None;
     }
     let mut bound: u64 = 0;
@@ -2301,8 +2309,10 @@ pub fn list_stats(inout ui: Gtk, key: u64) -> Option[ListStats]
 // Scroll the list at `key` so `row` shows.
 pub fn scroll_virtual_list(in ui: Gtk, key: u64, row: u64) -> Result[Unit, UiFault]
     eff [Ffi[AuraGtk]] {
-    let s = spec_of(in ui, key);
-    if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
+    let Option::Some(s) = spec_of(in ui, key) else {
+        return Result::Err(UiFault::StyleMismatch);
+    };
+    if word(in ui.sp_serial.as_slice(), s) == 0 {
         return Result::Err(UiFault::StyleMismatch);
     }
     if row >= word(in ui.sp_have.as_slice(), s) {
@@ -2321,8 +2331,10 @@ pub fn scroll_virtual_list(in ui: Gtk, key: u64, row: u64) -> Result[Unit, UiFau
 // each followed by a NUL, appended to `texts`; returns how many.
 pub fn visible_rows(in ui: Gtk, key: u64, inout texts: ChunkSeq[u8]) -> u64
     eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
-    let s = spec_of(in ui, key);
-    if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
+    let Option::Some(s) = spec_of(in ui, key) else {
+        return 0;
+    };
+    if word(in ui.sp_serial.as_slice(), s) == 0 {
         return 0;
     }
     let top = word(in ui.sp_list.as_slice(), s);
@@ -3094,9 +3106,10 @@ pub fn audit(in ui: Gtk, in words: Slice[u64], in text: Slice[u8]) -> bool
         }
         if child != NULL && kind == KIND_CONTAINER {
             // Only a hosted list may add a child: its scrolled window.
-            let hosted = spec_in(in ui, serial);
-            if hosted == NOT_FOUND
-                || child != word(in ui.sp_scrolled.as_slice(), hosted)
+            let Option::Some(hosted) = spec_in(in ui, serial) else {
+                return false;
+            };
+            if child != word(in ui.sp_scrolled.as_slice(), hosted)
                 || gtk_widget_get_next_sibling(child) != NULL
                 || word(in ui.sp_have.as_slice(), hosted) != word(in ui.sp_rows.as_slice(), hosted)
             {

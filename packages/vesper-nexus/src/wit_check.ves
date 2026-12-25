@@ -27,7 +27,6 @@ use self::wit::{
     LPAREN,
     METHOD,
     Member,
-    NONE,
     NUMBER,
     OPEN,
     PARSE,
@@ -88,10 +87,10 @@ const RESOLVED: u8 = 2;
 // edge to inspect after its current dependency has been resolved.
 pub fn dependency_order(count: u64, in edges: Slice[Edge]) -> Result[ChunkSeq[u64], u64]
     eff [Fail[u64]] {
-    let mut next = ChunkSeq::with_capacity[u64](count);
-    next.resize(count, NONE);
-    let mut links = ChunkSeq::with_capacity[u64](edges.len());
-    links.resize(edges.len(), NONE);
+    let mut next = ChunkSeq::with_capacity[Option[u64]](count);
+    next.resize(count, Option::None);
+    let mut links = ChunkSeq::with_capacity[Option[u64]](edges.len());
+    links.resize(edges.len(), Option::None);
     // Link in reverse so each adjacency list follows declaration order.
     let mut index = edges.len();
     while index > 0 {
@@ -100,29 +99,31 @@ pub fn dependency_order(count: u64, in edges: Slice[Edge]) -> Result[ChunkSeq[u6
             Option::Some(value) => value,
             Option::None => return Fail::raise(PARSE),
         };
-        links.try_set(index, next.try_get(edge.source).unwrap_or(NONE));
-        next.try_set(edge.source, index);
+        links.try_set(index, (next.try_get(edge.source)).unwrap_or(Option::None));
+        next.try_set(edge.source, Option::Some(index));
     }
     let mut state = ChunkSeq::with_capacity[u8](count);
     state.resize(count, UNSEEN);
     let mut order = ChunkSeq::with_capacity[u64](count);
-    let mut parent = ChunkSeq::with_capacity[u64](count);
-    parent.resize(count, NONE);
+    let mut parent = ChunkSeq::with_capacity[Option[u64]](count);
+    parent.resize(count, Option::None);
     for root in 0..count {
         if state.try_get(root).unwrap_or(UNSEEN) == RESOLVED {
             continue;
         }
         let mut node = root;
         state.try_set(root, VISITING);
-        while node != NONE {
-            let current = next.try_get(node).unwrap_or(NONE);
-            if current == NONE {
+        loop {
+            let Option::Some(current) = (next.try_get(node)).unwrap_or(Option::None) else {
                 state.try_set(node, RESOLVED);
                 order.push(node);
-                node = parent.try_get(node).unwrap_or(NONE);
+                let Option::Some(up) = (parent.try_get(node)).unwrap_or(Option::None) else {
+                    break;
+                };
+                node = up;
                 continue;
-            }
-            next.try_set(node, links.try_get(current).unwrap_or(NONE));
+            };
+            next.try_set(node, (links.try_get(current)).unwrap_or(Option::None));
             let edge = match edges.try_get(current) {
                 Option::Some(value) => value,
                 Option::None => return Fail::raise(PARSE),
@@ -134,7 +135,7 @@ pub fn dependency_order(count: u64, in edges: Slice[Edge]) -> Result[ChunkSeq[u6
             }
             if status == UNSEEN {
                 state.try_set(target, VISITING);
-                parent.try_set(target, node);
+                parent.try_set(target, Option::Some(node));
                 node = target;
             }
         }
@@ -397,7 +398,7 @@ pub fn type_body(
 ) -> Cursor eff [Fail[u64]] {
     let pos = c.pos;
     let empty = ChunkSeq::new[bool]();
-    let _ = read_type(in b, in doc, inout c, NONE, in empty.as_slice(), 0, inout message);
+    let _ = read_type(in b, in doc, inout c, Option::None, in empty.as_slice(), 0, inout message);
     Cursor { pos, end: c.pos }
 }
 
@@ -407,7 +408,7 @@ fn read_type(
     in b: Slice[u8],
     in doc: Document,
     inout c: Cursor,
-    owner: u64,
+    owner: Option[u64],
     in borrowed: Slice[bool],
     depth: u64,
     inout message: ChunkSeq[u8],
@@ -420,13 +421,13 @@ fn read_type(
     }
     let t = token(in doc, c);
     if eat(in doc, inout c, IDENT) {
-        if owner == NONE {
+        let Option::Some(within) = owner else {
             return false;
-        }
+        };
         let target = resolve_reference(
             in b,
             in doc,
-            owner,
+            within,
             t.text,
             Reference::Signature,
             inout message,
@@ -447,11 +448,11 @@ fn read_type(
             syntax_error(in b, in doc, c, in NAME, inout message);
         }
         let name = ident(in doc, inout c);
-        if owner == NONE {
+        let Option::Some(within) = owner else {
             expect(in doc, inout c, CLOSE);
             return false;
-        }
-        let id = resolve_reference(in b, in doc, owner, name, Reference::Signature, inout message);
+        };
+        let id = resolve_reference(in b, in doc, within, name, Reference::Signature, inout message);
         let valid = handle Fail[u64] in {
             let _ = resource_type(in b, in doc, id);
             true
@@ -576,11 +577,27 @@ fn fields(
         names.push(name);
         if params || m.kind == RECORD {
             expect(in doc, inout body, COLON);
-            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0, inout message) {
+            if read_type(
+                in b,
+                in doc,
+                inout body,
+                Option::Some(m.owner),
+                in borrowed,
+                0,
+                inout message,
+            ) {
                 found = true;
             }
         } else if m.kind == VARIANT && eat(in doc, inout body, LPAREN) {
-            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0, inout message) {
+            if read_type(
+                in b,
+                in doc,
+                inout body,
+                Option::Some(m.owner),
+                in borrowed,
+                0,
+                inout message,
+            ) {
                 found = true;
             }
             expect(in doc, inout body, RPAREN);
@@ -682,7 +699,7 @@ fn signature(
             }
         }
     }
-    if read_type(in b, in doc, inout c, m.owner, in borrowed, 0, inout message) {
+    if read_type(in b, in doc, inout c, Option::Some(m.owner), in borrowed, 0, inout message) {
         text(inout message, in "function `");
         function_name(in b, m, inout message);
         reject(
@@ -731,7 +748,7 @@ pub fn validate(in b: Slice[u8], in doc: Document, inout message: ChunkSeq[u8]) 
                 in b,
                 in doc,
                 inout body,
-                m.owner,
+                Option::Some(m.owner),
                 in borrowed.as_slice(),
                 0,
                 inout message,

@@ -2,7 +2,7 @@
 
 A bounded TUF target verifier written entirely in Vesper. It verifies one target of a TUF repository, read from a local directory pair or fetched over HTTP or HTTPS, and can keep the authenticated checkpoint in a private on-disk store between runs.
 
-Linux x86-64, Linux AArch64 and macOS AArch64 are supported. Network fetches go through [`@vesper/loom-fetch`](../vesper-loom-fetch/README.md), whose link requirements a program using this package shares. The package itself links the C library through `Loom.toml`'s `vsys` (`flock`, the clock, the user id) and `@vesper/crypto` for SHA-256 and Ed25519.
+Linux x86-64, Linux AArch64, macOS AArch64 and Windows x86-64 are supported. Network fetches go through [`@vesper/loom-fetch`](../vesper-loom-fetch/README.md), whose link requirements a program using this package shares. The package takes its lock, clock and file owners from [`@vesper/loom-os`](../vesper-loom-os/README.md) and uses `@vesper/crypto` for SHA-256 and Ed25519. A state directory must belong to the current user with no group or other access. Windows has no owner number or permission bits to check, so there the directory's access control list is what protects it.
 
 ## API
 

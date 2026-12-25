@@ -5,20 +5,19 @@
 // the way in, a special file, an unsafe name or an unlisted kind refuses the
 // whole snapshot.
 use self::tuf_safe_component;
-use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_file, kind_symlink};
+use @vesper-std/fs::{error_text, kind_dir, kind_file, kind_symlink};
 use @vesper-std/fs::sys::{
     LIST_TOO_MANY,
     os as os,
-    os_canonicalize,
     os_close,
-    os_error_word,
     os_file_id,
     os_list_limited,
     os_metadata,
     os_open_nofollow,
     os_read,
+    os_word_error as io_error_of,
 };
-use @vesper/ffi::c_str;
+use @vesper/loom-os::{current_directory, is_path_separator, path_owner, path_root_len};
 use self::errors::{TufError, error_of, error_with, fail};
 
 // The superuser's uid, and the group and world write bits of a mode.
@@ -63,39 +62,19 @@ pub fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     path
 }
 
-// The effective uid of the owner of `path`, without following a link.
-fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = os::Stat::zeroed();
-    let file = match c_str(in path) {
-        Option::Some(file) => file,
-        Option::None => {
-            err = 7;
-            return 0;
-        },
-    };
-    match os::lstat(in file, inout st) {
-        Result::Ok(_) => {
-            err = 0;
-            wrapping_u64(st.st_uid)
-        },
-        Result::Err(e) => {
-            err = os_error_word(wrapping_u32(e.code));
-            0
-        },
-    }
-}
-
-// The directory part of `path` (everything before the last `/`).
+// The directory part of `path` (everything before the last separator), which
+// keeps the root's.
 fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let root = path_root_len(in path);
     let mut end = path.len();
-    while end > 0 && path.try_get(end -% 1).unwrap_or(0) != BYTE_SLASH {
+    while end > root && !is_path_separator(path.try_get(end -% 1).unwrap_or(0)) {
         end = end -% 1;
     }
     let mut parent = ChunkSeq::new[u8]();
-    if end > 1 {
+    if end > root {
         parent.extend(in path[0..(end -% 1)]);
-    } else if end == 1 {
-        parent.push(BYTE_SLASH);
+    } else if end == root {
+        parent.extend(in path[0..root]);
     }
     parent
 }
@@ -111,7 +90,7 @@ fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[St
         return Result::Ok(false);
     }
     let mut err: u64 = 0;
-    let owner = owner_of(in link, inout err);
+    let owner = path_owner(in link, inout err);
     if err != 0 {
         return Result::Err(io_error(err));
     }
@@ -119,7 +98,7 @@ fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[St
     if err != 0 {
         return Result::Err(io_error(err));
     }
-    let parent_owner = owner_of(in parent.as_slice(), inout err);
+    let parent_owner = path_owner(in parent.as_slice(), inout err);
     if err != 0 {
         return Result::Err(io_error(err));
     }
@@ -135,11 +114,11 @@ fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[St
 // be used: parent traversal is refused outright.
 pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs]] {
     let mut full = ChunkSeq::new[u8]();
-    if path.try_get(0).unwrap_or(0) == BYTE_SLASH {
+    if path_root_len(in path) > 0 {
         full.extend(in path);
     } else {
         let mut err: u64 = 0;
-        let here = os_canonicalize(in ".".as_bytes(), inout err);
+        let here = current_directory(inout err);
         if err != 0 {
             return Result::Err(io_error(err));
         }
@@ -148,12 +127,19 @@ pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [
         full.extend(in path);
     }
     // Drop empty and `.` segments as `Path::components` does.
+    // The root comes first, its separators written `/` as all of them are.
+    let root = path_root_len(in full.as_slice());
     let mut normal = ChunkSeq::new[u8]();
-    let mut start: u64 = 0;
+    for i in 0..root {
+        let b = full.try_get(i).unwrap_or(0);
+        normal.push(if is_path_separator(b) { BYTE_SLASH } else { b });
+    }
+    let rooted = normal.len();
+    let mut start = root;
     let n = full.len();
     while start <= n {
         let mut end = start;
-        while end < n && full.try_get(end).unwrap_or(0) != BYTE_SLASH {
+        while end < n && !is_path_separator(full.try_get(end).unwrap_or(0)) {
             end = end +% 1;
         }
         let seg = full[start..end];
@@ -164,7 +150,9 @@ pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [
             return fail(in "repository directory contains parent traversal");
         }
         if !seg.is_empty() && !(seg.len() == 1 && seg.try_get(0).unwrap_or(0) == BYTE_DOT) {
-            normal.push(BYTE_SLASH);
+            if normal.len() > rooted {
+                normal.push(BYTE_SLASH);
+            }
             normal.extend(in seg);
         }
         start = end +% 1;
@@ -198,7 +186,7 @@ fn check_ancestors(in source: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdF
                 return fail(in "symlink directory ancestor");
             }
         }
-        if current.len() <= 1 {
+        if current.len() <= path_root_len(in current.as_slice()) {
             break;
         }
         current = parent_of(in current.as_slice());

@@ -9,26 +9,36 @@
 // over the checkpoint and sync the directory. A write failure poisons the
 // store: reopen it to see what was recovered. The persistent lock file must
 // never be deleted.
-use self::sys::tuf::{EAGAIN, EINTR, LOCK_EX, LOCK_NB, LOCK_UN, flock, geteuid};
-use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_symlink};
+use @vesper/loom-os::{
+    LOCK_HELD,
+    LOCK_TAKEN,
+    current_user,
+    file_owner,
+    is_path_separator,
+    lock_exclusive,
+    path_owner,
+    path_root_len,
+    process_number,
+    unlock,
+};
+use @vesper-std/fs::{error_text, kind_dir, kind_symlink};
 use @vesper-std/fs::sys::{
     LIST_TOO_MANY,
     os as os,
     os_close,
     os_create_dir_mode,
     os_create_private,
-    os_error_word,
     os_file_id,
     os_metadata,
     os_open_nofollow,
     os_remove_file,
     os_sync,
     os_sync_dir,
+    os_word_error as io_error_of,
 };
-use @vesper/ffi::c_str;
 use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
 use self::ck::ck_normalize;
-use self::errors::{TufError, error_of, error_with, fail, os_code};
+use self::errors::{TufError, error_of, error_with, fail};
 use self::fetch::push_u64_dec;
 use self::snapshot::{absolute_path, join, list_entries};
 
@@ -47,7 +57,6 @@ const ERROR_WRITE_ZERO: u64 = 10;
 const KIND_EXISTS: u64 = 3;
 const KIND_MASK: u64 = 255;
 const BYTE_DOT: u8 = 46;
-const BYTE_SLASH: u8 = 47;
 const BYTE_DASH: u8 = 45;
 // `err` word of a path that is not valid text.
 const ERROR_INVALID_PATH: u64 = 7;
@@ -71,45 +80,6 @@ fn store_text(in detail: Str) -> TufError {
 fn io_failure(word: u64) -> TufError eff [Ffi[StdFs]] {
     let text = error_text(io_error_of(word));
     store_error(in text.as_slice())
-}
-
-fn fd_owner(fd: i32, inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = os::Stat::zeroed();
-    match os::fstat(fd, inout st) {
-        Result::Ok(_) => {
-            err = 0;
-            wrapping_u64(st.st_uid)
-        },
-        Result::Err(e) => {
-            err = os_error_word(os_code(e));
-            0
-        },
-    }
-}
-
-fn path_owner(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = os::Stat::zeroed();
-    let file = match c_str(in path) {
-        Option::Some(file) => file,
-        Option::None => {
-            err = ERROR_INVALID_PATH;
-            return 0;
-        },
-    };
-    match os::lstat(in file, inout st) {
-        Result::Ok(_) => {
-            err = 0;
-            wrapping_u64(st.st_uid)
-        },
-        Result::Err(e) => {
-            err = os_error_word(os_code(e));
-            0
-        },
-    }
-}
-
-fn effective_uid() -> u64 eff [Ffi[TufSys]] {
-    widen_u64(geteuid())
 }
 
 // A file must be the caller's and closed to everyone else.
@@ -139,12 +109,12 @@ fn open_private(in path: Slice[u8], create: bool) -> Result[i32, TufError]
         os_close(fd);
         return Result::Err(store_text(in "state entry is not a regular file"));
     }
-    let owner = fd_owner(fd, inout err);
+    let owner = file_owner(fd, inout err);
     if err != 0 {
         os_close(fd);
         return Result::Err(io_failure(err));
     }
-    if owner != effective_uid() || (id.perm & GROUP_OTHER_BITS) != 0 {
+    if owner != current_user() || (id.perm & GROUP_OTHER_BITS) != 0 {
         os_close(fd);
         return Result::Err(private_state_error());
     }
@@ -178,26 +148,21 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
     if err != 0 {
         return Result::Err(io_failure(err));
     }
-    if owner != effective_uid() || (info.mode & GROUP_OTHER_BITS) != 0 {
+    if owner != current_user() || (info.mode & GROUP_OTHER_BITS) != 0 {
         return Result::Err(private_state_error());
     }
     let lock_path = join(in directory, in LOCK_NAME.as_bytes());
     let fd = open_private(in lock_path.as_slice(), create)?;
-    loop {
-        let e = match flock(fd, LOCK_EX | LOCK_NB) {
-            Result::Ok(_) => break,
-            Result::Err(error) => os_code(error),
-        };
-        if e == EINTR {
-            continue;
-        }
+    let mut lock_word: u64 = 0;
+    let locked = lock_exclusive(fd, inout lock_word);
+    if locked != LOCK_TAKEN {
         os_close(fd);
-        if e == EAGAIN {
+        if locked == LOCK_HELD {
             return Result::Err(store_text(
                 in "cannot acquire exclusive lock: try_lock failed because the operation would block",
             ));
         }
-        let text = error_text(io_error_of(os_error_word(e)));
+        let text = error_text(io_error_of(lock_word));
         let mut detail = ChunkSeq::new[u8]();
         detail.extend(in "cannot acquire exclusive lock: ".as_bytes());
         detail.extend(in text.as_slice());
@@ -261,7 +226,7 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
 // can briefly leak the open description to them, so the lock is ended
 // explicitly rather than by the last descriptor closing.
 fn release(fd: i32) eff [Ffi[StdFs], Ffi[TufSys]] {
-    let _ = flock(fd, LOCK_UN);
+    unlock(fd);
     os_close(fd);
 }
 
@@ -275,15 +240,16 @@ pub fn store_close(inout store.{lock_fd, usable}: Store) eff [Ffi[StdFs], Ffi[Tu
 }
 
 fn parent_directory(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let root = path_root_len(in path);
     let mut end = path.len();
-    while end > 0 && path.try_get(end -% 1).unwrap_or(0) != BYTE_SLASH {
+    while end > root && !is_path_separator(path.try_get(end -% 1).unwrap_or(0)) {
         end = end -% 1;
     }
     let mut parent = ChunkSeq::new[u8]();
-    if end > 1 {
+    if end > root {
         parent.extend(in path[0..(end -% 1)]);
     } else {
-        parent.push(BYTE_SLASH);
+        parent.extend(in path[0..root]);
     }
     parent
 }
@@ -393,7 +359,7 @@ pub fn store_commit(
         return Result::Err(store_text(in "checkpoint exceeds limit"));
     }
     store.usable = false;
-    let pid = widen_u64(wrapping_u32(os::getpid()));
+    let pid = process_number();
     let mut staging = ChunkSeq::new[u8]();
     let mut fd: i32 = -1;
     let mut attempt: u64 = 0;

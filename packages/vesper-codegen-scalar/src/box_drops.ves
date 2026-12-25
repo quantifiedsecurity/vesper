@@ -4,8 +4,8 @@
 // whose payload owns memory are released through their drop tree.
 // Recursively owning types, dynamic objects and FIP recycling need different
 // glue.
-use @vesper/check-data::util::{add, inc, n32, u64_at};
-use @vesper/check-data::types::default_type;
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
+use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/library-ir::drops::{AbortDrop, BoxPath, Lending, box_paths, fail_exit_drops};
 use @vesper/place-ir::{FnRow, Program};
@@ -35,6 +35,12 @@ const INST_DROP_BOXED: u64 = 157;
 // `INST_DROP_BOXED`'s operands, run if the next instruction leaves: a
 // `Shared` handle's abort release.
 const INST_ARM_DROP_BOXED: u64 = 164;
+// A sequence drop slot freed and left empty, where the scope of its binding
+// ends.
+const INST_FREE_SLOT: u64 = 173;
+// The deepest type argument searched for a `Slice`; a deeper type counts as
+// one that may hold a view.
+const SLICE_SEARCH_DEPTH: u64 = 16;
 // The operand words ahead of an `INST_DROP_BOXED` drop tree.
 const DROP_BOXED_HEADER: u64 = 2;
 
@@ -263,7 +269,10 @@ impl Gen {
     // not released here, and a local struct or tuple is released by the fields
     // that hold one, as in a graph written for the type: the sequence drop
     // slots free its other fields.
-    fn instance_releases(inout self.{ctx}, inout schedule.{names, releases}: Schedule) {
+    fn instance_releases(
+        inout self.{ctx, tables.counts_read},
+        inout schedule.{names, releases}: Schedule,
+    ) {
         let mut kept = ChunkSeq::new[Release]();
         let mut paths = ChunkSeq::new[BoxPath]();
         for i in 0..schedule.releases.len() {
@@ -275,7 +284,11 @@ impl Gen {
             if !contains_box(inout self.ctx, ty) {
                 continue;
             }
-            if release.kind != Source::Place {
+            // A whole sequence local has no field path to split into;
+            // `schedule_release` frees its slot or leaves it.
+            if release.kind != Source::Place
+                || (release.path_n == 0 && self.tables.counts_read && self.body_seq_type(ty))
+            {
                 kept.push(release);
                 continue;
             }
@@ -407,6 +420,50 @@ impl Gen {
         true
     }
 
+    // Whether `release`, where the planner finds a whole sequence local dead
+    // (at the end of its scope, or on a path that did not move it), frees the
+    // local's slot there. Only a program that reads a count can tell, and a
+    // body that makes a view, which could outlive the scope, keeps the
+    // sequence until it returns.
+    fn frees_early(
+        inout self.{ctx.types, ctx.world.k.slice, fi, program, tables.counts_read},
+        release: Release,
+    ) -> bool {
+        if release.point == Point::Abort || !self.tables.counts_read {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let ty = self.program.inst(add(row.i0, ii)).ty;
+                if self.mentions_slice(ty, 0) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether type `ty`, or an argument of it, is a `Slice`.
+    fn mentions_slice(inout self.{ctx.types, ctx.world.k.slice}, ty: u32, depth: u64) -> bool {
+        if depth > SLICE_SEARCH_DEPTH {
+            return true;
+        }
+        let d = default_type(inout self.ctx.types, ty);
+        let n = self.ctx.types.node(d);
+        if n.kind == TyKind::Named && n.name == self.ctx.world.k.slice {
+            return true;
+        }
+        for k in 0..w(n.n) {
+            let arg = self.ctx.types.arg(d, k);
+            if self.mentions_slice(arg, inc(depth)) {
+                return true;
+            }
+        }
+        false
+    }
+
     // How release `found` of the body `h` is emitted: a kept one is written
     // to `schedule.releases` at `slot` with its drop tree in `schedule.trees`.
     fn schedule_release(
@@ -453,13 +510,22 @@ impl Gen {
         if actual != declared {
             return Fate::Refused;
         }
-        // A sequence local or field of a local with an owned slot already
-        // releases its elements through that slot's validated drop tree. A
-        // field of an `inout` parameter is only released where a write
-        // replaces it, and the write frees it through the same tree.
+        // A sequence local or field of a local with an owned slot releases its
+        // elements through that slot's validated drop tree, which runs early
+        // where the local's scope ends. A field of an `inout` parameter is only
+        // released where a write replaces it, and the write frees it through
+        // the same tree. A whole sequence local without a slot owns nothing
+        // to release here.
         if place && self.body_seq_type(actual) && contains_box(inout self.ctx, actual) {
             let root = u64_at(in h.lname, id);
-            if self.body_drop_bit(root) != 0 || (projected && self.body_inout_root(in h, root)) {
+            if !projected && self.body_drop_bit(root) != 0 && self.frees_early(found) {
+                release.id = id;
+                release.kind = INST_FREE_SLOT;
+                release.source = Source::Place;
+                schedule.releases[? slot] = release;
+                return Fate::Kept;
+            }
+            if !projected || self.body_drop_bit(root) != 0 || self.body_inout_root(in h, root) {
                 return Fate::Skipped;
             }
         }

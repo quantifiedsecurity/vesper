@@ -86,7 +86,7 @@ const INSECURE_AUTH: u64 = 18;
 const LARGE_REQUEST: u64 = 200000;
 const BYTE: u64 = 255;
 const RECORDED_FAILED: i32 = 17;
-const SECURE_FAILED: i32 = 20;
+const SECURE_FAILED: i32 = 40;
 const ACK_CLOSE_FAILED: i32 = 21;
 const STREAMS_FAILED: i32 = 30;
 const WHOLE_FAILED: i32 = 31;
@@ -676,12 +676,14 @@ fn secured_config() -> Option[ReceiverConfig] {
     Option::Some(config)
 }
 
-// One batch from a sender that trusts `roots`, presents its certificate if
-// `proves`, and sends `token`. The result is the sender's.
+// One batch from a sender that expects a receiver named `name`, trusts
+// `roots`, presents its certificate if `proves`, and sends `token`. The result
+// is the sender's.
 fn attempt(
     inout r: Receiver,
     port: u16,
     in batch: Slice[u8],
+    in name: Slice[u8],
     in roots: Slice[u8],
     proves: bool,
     in token: Slice[u8],
@@ -697,7 +699,7 @@ fn attempt(
         Option::Some(value) => value,
         Option::None => return 1,
     };
-    if !sender_secure(inout s, in AUTHORITY.as_bytes(), in roots) {
+    if !sender_secure(inout s, in name, in roots) {
         return 1;
     }
     if proves
@@ -760,7 +762,8 @@ fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto
     };
     let roots = include_str("data/ca.pem").as_bytes();
     let token = TOKEN.as_bytes();
-    if attempt(inout r, port, in bytes.as_slice(), in roots, true, in token) != OK
+    let name = AUTHORITY.as_bytes();
+    if attempt(inout r, port, in bytes.as_slice(), in name, in roots, true, in token) != OK
         || !took_logs(inout r, 1, LOG_TIME)
     {
         return 2;
@@ -771,7 +774,7 @@ fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto
     }
     // The receiver ends a handshake without a client certificate; the sender
     // sees the alert or the closed connection.
-    let bare = attempt(inout r, port, in bytes.as_slice(), in roots, false, in token);
+    let bare = attempt(inout r, port, in bytes.as_slice(), in name, in roots, false, in token);
     if bare != SEND_UNTRUSTED && bare != SEND_LOST {
         return 5;
     }
@@ -779,6 +782,7 @@ fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto
         inout r,
         port,
         in bytes.as_slice(),
+        in name,
         in include_str("data/other-ca.pem").as_bytes(),
         true,
         in token,
@@ -787,10 +791,32 @@ fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto
     {
         return 6;
     }
-    if attempt(inout r, port, in bytes.as_slice(), in roots, true, in "another".as_bytes())
+    if attempt(
+        inout r,
+        port,
+        in bytes.as_slice(),
+        in name,
+        in roots,
+        true,
+        in "another".as_bytes(),
+    )
         != UNAUTHENTICATED
     {
         return 7;
+    }
+    // A receiver whose certificate is for another name.
+    if attempt(
+        inout r,
+        port,
+        in bytes.as_slice(),
+        in "elsewhere".as_bytes(),
+        in roots,
+        true,
+        in token,
+    )
+        != SEND_UNTRUSTED
+    {
+        return 10;
     }
     // A token does not leave over cleartext.
     let mut s = match sender_new(
