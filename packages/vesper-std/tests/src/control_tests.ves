@@ -5,6 +5,7 @@ use @vesper-std/core::pipe::pipe_try;
 use @vesper-std/core::pipeline::pipe_at;
 use @vesper-std/core::transition::transition;
 use @vesper-std/core::txn::transact;
+use @vesper-std/sugar::errdefer;
 
 test {
     fn error_value() -> u64 eff [Fail[u64]] {
@@ -153,6 +154,50 @@ test {
             && file.attempts == 2
     }
 
+    // An error type of this module, which the sugar's module does not
+    // declare: the type holes of `transact` and `errdefer` name it.
+    copy struct Refused {
+        length: u64,
+    }
+
+    fn resize_window(inout window: SegmentWindow, length: u64) -> u64 eff [Fail[Refused]] {
+        transact inout window on[Refused] returning[u64] {
+            window.length = length;
+            ensure length <= 32 else Refused {
+                length
+            };
+            window.length
+        }
+    }
+
+    fn record_refusal(inout log: u64, length: u64) -> u64 eff [Fail[Refused]] {
+        errdefer(error, Refused) {
+            log = error.length;
+        }
+        ensure length <= 32 else Refused {
+            length
+        };
+        length
+    }
+
+    fn check_user_error_holes() -> bool {
+        let mut window = SegmentWindow { start: 0, length: 12 };
+        let resized = handle Fail[Refused] in {
+            resize_window(inout window, 77)
+        } with {
+            return value => value,
+            raise(error, _) => error.length,
+        };
+        let mut log: u64 = 0;
+        let recorded = handle Fail[Refused] in {
+            record_refusal(inout log, 99)
+        } with {
+            return value => value,
+            raise(error, _) => error.length,
+        };
+        resized == 77 && window.length == 12 && recorded == 99 && log == 99
+    }
+
     linear struct PendingExtent {
         start: u64,
         length: u64,
@@ -213,6 +258,9 @@ test {
         }
         if !check_segment_rollback() {
             return 8;
+        }
+        if !check_user_error_holes() {
+            return 11;
         }
         if observe_transition(20) != Result::Ok(42) || observe_transition(77) != Result::Err(77) {
             return 9;

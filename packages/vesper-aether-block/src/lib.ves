@@ -55,7 +55,7 @@ pub fn blk_span(disk_bytes: u64, sector: u64, len: u64) -> Option[(u64, u64)] {
     if len % BLK_SECTOR_BYTES != 0 {
         return Option::None;
     }
-    if sector > BLK_NONE / BLK_SECTOR_BYTES {
+    if sector > U64_MAX / BLK_SECTOR_BYTES {
         return Option::None;
     }
     let start = sector *% BLK_SECTOR_BYTES;
@@ -179,7 +179,7 @@ const BLK_T_WRITE_ZEROES: u32 = 13;
 pub const BLK_HEADER_BYTES: u64 = 16;
 pub const BLK_ID_BYTES: u64 = 20;
 const BLK_ZERO_BYTES: u64 = 65536;
-const BLK_NONE: u64 = 18446744073709551615;
+const U64_MAX: u64 = 18446744073709551615;
 
 pub copy struct BlkStats {
     pub reads: u64,
@@ -359,7 +359,7 @@ fn blk_discard_or_zero(
 
 // One request on queue `queue` (`BlockDevice::handle`): the response goes to
 // `out` (at least `writable` bytes) and its length is returned, which is
-// always `writable`; `BLK_NONE` when there is no room for the status byte.
+// always `writable`; `None` when there is no room for the status byte.
 pub fn blk_request(
     inout st: BlkState,
     inout disk: Slice[u8],
@@ -368,17 +368,17 @@ pub fn blk_request(
     in readable: Slice[u8],
     writable: u64,
     inout r#out: Slice[u8],
-) -> u64 {
+) -> Option[u64] {
     blk_count_queue(inout st, queue);
     if writable == 0 || r#out.len() < writable {
-        return BLK_NONE;
+        return Option::None;
     }
     let data_in = writable -% 1;
     let rlen = readable.len();
     let hdr = BLK_HEADER_BYTES;
     if rlen < BLK_HEADER_BYTES {
         st.stats.io_errors = st.stats.io_errors +% 1;
-        return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+        return Option::Some(blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR));
     }
     let kind = blk_read_u32_le(in readable, 0);
     let sector = blk_read_u64_le(in readable, 8);
@@ -386,7 +386,7 @@ pub fn blk_request(
     if kind == BLK_T_IN {
         if plen != 0 {
             st.stats.io_errors = st.stats.io_errors +% 1;
-            return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+            return Option::Some(blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR));
         }
         if data_in > 0 {
             match blk_span(disk.len(), sector, data_in) {
@@ -394,18 +394,18 @@ pub fn blk_request(
                     st.stats.reads = st.stats.reads +% 1;
                     let _c = r#out.try_copy_from(0, in disk[s..e]);
                     r#out.try_set(data_in, BLK_S_OK);
-                    return writable;
+                    return Option::Some(writable);
                 },
                 Option::None => {},
             }
         }
         st.stats.io_errors = st.stats.io_errors +% 1;
-        return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+        return Option::Some(blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR));
     }
     if kind == BLK_T_OUT {
         if data_in != 0 {
             st.stats.io_errors = st.stats.io_errors +% 1;
-            return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+            return Option::Some(blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR));
         }
         let mut status = BLK_S_IOERR;
         if !st.read_only && plen > 0 {
@@ -421,26 +421,26 @@ pub fn blk_request(
         if status != BLK_S_OK {
             st.stats.io_errors = st.stats.io_errors +% 1;
         }
-        return blk_status_only(in st, inout r#out, data_in, status);
+        return Option::Some(blk_status_only(in st, inout r#out, data_in, status));
     }
     if kind == BLK_T_FLUSH && (st.features & BLK_F_FLUSH) != 0 {
         let _c = flushed.try_copy_from(0, in disk);
         st.stats.flushes = st.stats.flushes +% 1;
-        return blk_status_only(in st, inout r#out, data_in, BLK_S_OK);
+        return Option::Some(blk_status_only(in st, inout r#out, data_in, BLK_S_OK));
     }
     if kind == BLK_T_GET_ID && data_in >= BLK_ID_BYTES {
         blk_status_only(in st, inout r#out, data_in, BLK_S_OK);
         let _c = r#out.try_copy_from(0, in st.id.as_slice());
-        return writable;
+        return Option::Some(writable);
     }
     if kind == BLK_T_DISCARD && (st.features & BLK_F_DISCARD) != 0 {
         let s = blk_discard_or_zero(inout st, inout disk, in readable[hdr..rlen], data_in, true);
-        return blk_status_only(in st, inout r#out, data_in, s);
+        return Option::Some(blk_status_only(in st, inout r#out, data_in, s));
     }
     if kind == BLK_T_WRITE_ZEROES && (st.features & BLK_F_WRITE_ZEROES) != 0 {
         let s = blk_discard_or_zero(inout st, inout disk, in readable[hdr..rlen], data_in, false);
-        return blk_status_only(in st, inout r#out, data_in, s);
+        return Option::Some(blk_status_only(in st, inout r#out, data_in, s));
     }
     st.stats.unsupported = st.stats.unsupported +% 1;
-    blk_status_only(in st, inout r#out, data_in, BLK_S_UNSUPP)
+    Option::Some(blk_status_only(in st, inout r#out, data_in, BLK_S_UNSUPP))
 }

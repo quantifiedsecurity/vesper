@@ -78,6 +78,10 @@ aspect manuscript verify -- --typst /path/to/typst --lean /path/to/lean --vesper
 page, bookmark, link and listing counts. Only full verification runs the
 Lean kernel audit.
 
+The published PDF lives in Git LFS. Run `git lfs install` once per clone before you
+commit it, and `git lfs pull` before `check-layout`. CI refuses a PDF that is
+committed as a plain file.
+
 Verification compares the rendered Lean blocks with their source fences. It
 checks the displayed declaration headers against the cited Lean sources and
 kernel-replays the listed theorems under the standard axiom policy. Two

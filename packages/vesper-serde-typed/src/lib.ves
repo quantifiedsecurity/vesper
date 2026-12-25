@@ -38,7 +38,6 @@ const I32_MAX_TENTH: i64 = 214748364;
 const I32_MAX_LAST_DIGIT: i64 = 7;
 const I64_SIGN: u64 = 9223372036854775808;
 // An absent struct field.
-const MISSING: u64 = 18446744073709551615;
 const DECIMAL_BASE: u64 = 10;
 
 // The bytes the reader looks for.
@@ -317,40 +316,40 @@ fn ident(
     true
 }
 
-fn hex_value(c: u64) -> u64 {
+fn hex_value(c: u64) -> Option[u64] {
     if is_digit(c) {
-        c -% Ch::Zero
+        Option::Some(c -% Ch::Zero)
     } else if c >= Ch::LowerA && c <= Ch::LowerF {
-        c -% Ch::LowerHexBase
+        Option::Some(c -% Ch::LowerHexBase)
     } else if c >= Ch::UpperA && c <= Ch::UpperF {
-        c -% Ch::UpperHexBase
+        Option::Some(c -% Ch::UpperHexBase)
     } else {
-        MISSING
+        Option::None
     }
 }
 
-// `decode_hex_escape` of `SliceRead`: MISSING on an error.
-fn hex4(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) -> u64 {
+// `decode_hex_escape` of `SliceRead`: none on an error.
+fn hex4(inout j.{col_sub, failed, has_pos, i, msg, pos}: J, in t: Slice[u8]) -> Option[u64] {
     if (j.i +% Utf16::HexDigits) > t.len() {
         j.i = t.len();
         err(inout j, E_EOF_STRING);
-        return MISSING;
+        return Option::None;
     }
     let mut n: u64 = 0;
     let mut bad = false;
     for k in 0..Utf16::HexDigits {
-        let h = hex_value(at(in t, j.i +% k));
-        if h == MISSING {
+        if let Option::Some(h) = hex_value(at(in t, j.i +% k)) {
+            n = (n *% 16) +% h;
+        } else {
             bad = true;
         }
-        n = (n *% 16) +% h;
     }
     j.i = j.i +% Utf16::HexDigits;
     if bad {
         err(inout j, E_INVALID_ESCAPE);
-        return MISSING;
+        return Option::None;
     }
-    n
+    Option::Some(n)
 }
 
 fn push_code(inout r#out: ChunkSeq[u8], n: u64) {
@@ -506,10 +505,9 @@ fn parse_str(
 
 // `parse_unicode_escape` after `\u`, validating.
 fn unicode_escape(inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J, in t: Slice[u8]) -> bool {
-    let n = hex4(inout j, in t);
-    if n == MISSING {
+    let Option::Some(n) = hex4(inout j, in t) else {
         return false;
-    }
+    };
     if n >= Utf16::LowFirst && n <= Utf16::LowLast {
         return err(inout j, E_LONE_SURROGATE);
     }
@@ -534,10 +532,9 @@ fn unicode_escape(inout j.{col_sub, failed, has_pos, i, msg, pos, st}: J, in t: 
     if u != Ch::LowerU {
         return err(inout j, E_END_OF_HEX);
     }
-    let n2 = hex4(inout j, in t);
-    if n2 == MISSING {
+    let Option::Some(n2) = hex4(inout j, in t) else {
         return false;
-    }
+    };
     if n2 < Utf16::LowFirst || n2 > Utf16::LowLast {
         return err(inout j, E_LONE_SURROGATE);
     }
@@ -1204,10 +1201,7 @@ const FIELD_WORDS: u64 = 4;
 const ENUM_WORDS: u64 = 2;
 const ENUM_FIRST_VARIANT: u64 = 0;
 const ENUM_VARIANT_COUNT: u64 = 1;
-const VARIANT_WORDS: u64 = 3;
-// A variant's third word: the struct its fields are, or `MISSING` for a
-// unit variant.
-const VARIANT_PAYLOAD: u64 = 2;
+const VARIANT_WORDS: u64 = 2;
 const ENTRY_NAME_START: u64 = 0;
 const ENTRY_NAME_END: u64 = 1;
 const STRUCT_FIRST_FIELD: u64 = 2;
@@ -1266,9 +1260,11 @@ pub struct Schema {
     fields: ChunkSeq[u64],
     text: ChunkSeq[u8],
     // Per enum: its first variant and its variant count; per variant the
-    // text range of its name.
+    // text range of its name, and the struct its fields are (none for a
+    // unit variant).
     enums: ChunkSeq[u64],
     variants: ChunkSeq[u64],
+    payloads: ChunkSeq[Option[u64]],
 }
 
 pub fn schema_new() -> Schema {
@@ -1278,6 +1274,7 @@ pub fn schema_new() -> Schema {
         text: ChunkSeq::new[u8](),
         enums: ChunkSeq::new[u64](),
         variants: ChunkSeq::new[u64](),
+        payloads: ChunkSeq::new[Option[u64]](),
     }
 }
 
@@ -1323,12 +1320,12 @@ pub fn schema_enum(inout s.{enums, variants}: Schema) -> u64 {
 }
 
 // The next variant of the enum last begun, by its serialized name.
-pub fn schema_variant(inout s.{enums, text, variants}: Schema, in name: Str) {
+pub fn schema_variant(inout s.{enums, payloads, text, variants}: Schema, in name: Str) {
     let k = (s.enums.len() / ENUM_WORDS) -% 1;
     let (a, b) = add_text(inout s, in name);
     s.variants.push(a);
     s.variants.push(b);
-    s.variants.push(MISSING);
+    s.payloads.push(Option::None);
     let at = (k *% ENUM_WORDS) +% ENUM_VARIANT_COUNT;
     let n = qw(in s.enums, at);
     s.enums.try_set(at, n +% 1);
@@ -1336,10 +1333,14 @@ pub fn schema_variant(inout s.{enums, text, variants}: Schema, in name: Str) {
 
 // The next variant of the enum last begun, a struct variant `{"name":{..}}`
 // whose fields are struct `payload` (named `variant <Enum>::<Variant>`).
-pub fn schema_variant_struct(inout s.{enums, text, variants}: Schema, in name: Str, payload: u64) {
+pub fn schema_variant_struct(
+    inout s.{enums, payloads, text, variants}: Schema,
+    in name: Str,
+    payload: u64,
+) {
     schema_variant(inout s, in name);
-    let last = s.variants.len() -% 1;
-    s.variants.try_set(last, payload);
+    let last = s.payloads.len() -% 1;
+    s.payloads.try_set(last, Option::Some(payload));
 }
 
 fn st_word(in s: Schema, k: u64, i: u64) -> u64 {
@@ -1829,9 +1830,9 @@ fn variant_index(in j: J, in s: Schema, a: u64, b: u64, e: u64) -> u64 {
     n
 }
 
-fn variant_payload(in s: Schema, e: u64, i: u64) -> u64 {
+fn variant_payload(in s: Schema, e: u64, i: u64) -> Option[u64] {
     let first = qw(in s.enums, (e *% ENUM_WORDS) +% ENUM_FIRST_VARIANT);
-    qw(in s.variants, ((first +% i) *% VARIANT_WORDS) +% VARIANT_PAYLOAD)
+    (s.payloads.try_get(first +% i)).unwrap_or(Option::None)
 }
 
 // An externally tagged enum (serde's default): a unit variant is its name
@@ -1857,7 +1858,7 @@ fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
             unknown_variant(inout j, in s, a, b, first, n);
             return false;
         }
-        if variant_payload(in s, e, i) != MISSING {
+        if variant_payload(in s, e, i) != Option::None {
             j.msg.clear();
             put(inout j.msg, "invalid type: unit variant, expected struct variant");
             return custom(inout j);
@@ -1897,8 +1898,11 @@ fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
         return false;
     }
     j.words.push(i);
-    let payload = variant_payload(in s, e, i);
-    if payload == MISSING {
+    if let Option::Some(payload) = variant_payload(in s, e, i) {
+        if !struct_value(inout j, in t, in s, payload) {
+            return false;
+        }
+    } else {
         // `deserialize_unit`.
         let u = ws(inout j, in t);
         if u == EOF {
@@ -1911,8 +1915,6 @@ fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
         if !ident(inout j, in t, "ull") {
             return false;
         }
-    } else if !struct_value(inout j, in t, in s, payload) {
-        return false;
     }
     let close = ws(inout j, in t);
     if close == Ch::RBrace {
@@ -2370,9 +2372,19 @@ fn field_index(in j: J, in s: Schema, a: u64, b: u64, k: u64, hint: u64) -> u64 
     n
 }
 
+// Where one field's words start and end on the tape.
+copy struct Span {
+    from: u64,
+    to: u64,
+}
+
 struct StructFields {
-    spans: ChunkSeq[u64],
+    spans: ChunkSeq[Option[Span]],
     ordered: ChunkSeq[u64],
+}
+
+fn span_of(in spans: ChunkSeq[Option[Span]], f: u64) -> Option[Span] {
+    (spans.try_get(f)).unwrap_or(Option::None)
 }
 
 // The derived `visit_map`, then `end_map`. The fields reach the tape in
@@ -2380,13 +2392,15 @@ struct StructFields {
 fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     let count = kcount(in s, k);
     let mark = j.words.len();
-    // Per field: where its words start and end on the tape, or MISSING.
-    let mut fields = StructFields { spans: ChunkSeq::new[u64](), ordered: ChunkSeq::new[u64]() };
+    // Per field: where its words are on the tape, none until it is read.
+    let mut fields = StructFields {
+        spans: ChunkSeq::new[Option[Span]](),
+        ordered: ChunkSeq::new[u64](),
+    };
     for i in 0..count {
-        fields.spans.push(MISSING);
-        fields.spans.push(0);
+        fields.spans.push(Option::None);
     }
-    let mut last = MISSING;
+    let mut last: Option[u64] = Option::None;
     let mut first = true;
     loop {
         let r = next_key(inout j, in t, inout first);
@@ -2401,17 +2415,19 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         if !ok {
             return map_failed(inout j, in t);
         }
-        let hint = if last == MISSING || (last +% 1) >= count {
-            0
-        } else {
-            last +% 1
-        };
+        // The field after the last one read comes first in the search.
+        let mut hint: u64 = 0;
+        if let Option::Some(l) = last {
+            if (l +% 1) < count {
+                hint = l +% 1;
+            }
+        }
         let f = field_index(in j, in s, a, b, k, hint);
         if f == count {
             unknown_field(inout j, in s, a, b, k);
             return map_failed(inout j, in t);
         }
-        if qw(in fields.spans, f *% 2) != MISSING {
+        if let Option::Some(_) = span_of(in fields.spans, f) {
             j.msg.clear();
             put(inout j.msg, "duplicate field ");
             put_field_name(inout j.msg, in s, k, f);
@@ -2421,32 +2437,31 @@ fn struct_from_map(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
         if !colon(inout j, in t) {
             return map_failed(inout j, in t);
         }
-        last = f;
+        last = Option::Some(f);
         let start = j.words.len();
         if !value(inout j, in t, in s, ktype(in s, k, f), kflags(in s, k, f)) {
             return map_failed(inout j, in t);
         }
-        fields.spans.try_set(f *% 2, start);
-        fields.spans.try_set((f *% 2) +% 1, j.words.len());
+        fields.spans.try_set(f, Option::Some(Span { from: start, to: j.words.len() }));
     }
     // Required fields, in declaration order.
     for i in 0..count {
-        if qw(in fields.spans, i *% 2) == MISSING && !absent_ok(kflags(in s, k, i)) {
-            j.msg.clear();
-            put(inout j.msg, "missing field ");
-            put_field_name(inout j.msg, in s, k, i);
-            custom(inout j);
-            return map_failed(inout j, in t);
+        if let Option::None = span_of(in fields.spans, i) {
+            if !absent_ok(kflags(in s, k, i)) {
+                j.msg.clear();
+                put(inout j.msg, "missing field ");
+                put_field_name(inout j.msg, in s, k, i);
+                custom(inout j);
+                return map_failed(inout j, in t);
+            }
         }
     }
     eat(inout j);
     for i in 0..count {
-        let from = qw(in fields.spans, i *% 2);
-        let to = qw(in fields.spans, (i *% 2) +% 1);
-        if from == MISSING {
-            push_absent(inout fields.ordered, ktype(in s, k, i), kflags(in s, k, i));
+        if let Option::Some(span) = span_of(in fields.spans, i) {
+            fields.ordered.extend(in j.words[span.from..span.to]);
         } else {
-            fields.ordered.extend(in j.words[from..to]);
+            push_absent(inout fields.ordered, ktype(in s, k, i), kflags(in s, k, i));
         }
     }
     j.words.truncate(mark);
@@ -2602,8 +2617,7 @@ pub fn tape_end(in words: ChunkSeq[u64], in s: Schema, ty: u64, flags: u64, at: 
         let e = ty -% TY_ENUM;
         let variant = qw(in words, p);
         p = p +% 1;
-        let payload = variant_payload(in s, e, variant);
-        if payload != MISSING {
+        if let Option::Some(payload) = variant_payload(in s, e, variant) {
             p = tape_end(in words, in s, ty_struct(payload), 0, p);
         }
         return p;

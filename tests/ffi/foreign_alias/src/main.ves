@@ -1,0 +1,135 @@
+// The checked aliasing rules of foreign memory. The first argument names the
+// case: `overlap` and `pinned` trap, the others exit with `COMPLETED`.
+
+use @vesper-std/env::arg;
+use @vesper/ffi::PinnedBuf;
+use self::sys::alias::{Region, RegionView, alias_base, map_fixed};
+
+// The exit status of a case that runs to its end.
+const COMPLETED: u64 = 42;
+// The exit status of a case that cannot set itself up.
+const FAILED: u64 = 1;
+// The bytes of a mapping, and the offset of the one that overlaps it.
+const MAPPED: usize = 16;
+const INSIDE: u64 = 8;
+// The bytes of the narrowest mapping.
+const WORD: usize = 4;
+// An offset that no `u32` sits at.
+const UNALIGNED: u64 = 2;
+// The elements of a pinned buffer of `u32`s, and its bytes.
+const PINNED_ELEMENTS: u64 = 16;
+const PINNED_BYTES: u64 = 64;
+
+// Views `len` bytes at `addr`, which registers them until `close`.
+fn view_at(addr: u64, len: usize) -> Option[RegionView] eff [Ffi[alias]] {
+    let region = match map_fixed(addr, len) {
+        Option::Some(region) => region,
+        Option::None => return Option::None,
+    };
+    handle Fail[RuntimeError] in {
+        Option::Some(region.view())
+    } with {
+        return view => view,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn close(sink view: Option[RegionView]) -> u64 eff [Ffi[alias]] {
+    match view {
+        Option::Some(view) => {
+            let (_, _) = view.unview().into_raw();
+            COMPLETED
+        },
+        Option::None => FAILED,
+    }
+}
+
+// Two live views that overlap trap at the second.
+fn overlapping() -> u64 eff [Ffi[alias]] {
+    let base = alias_base();
+    let first = view_at(base, MAPPED);
+    let second = view_at(base +% INSIDE, WORD);
+    let _ = close(sink second);
+    close(sink first)
+}
+
+fn filled() -> ChunkSeq[u32] {
+    let mut data = ChunkSeq::with_capacity[u32](PINNED_ELEMENTS);
+    data.resize(PINNED_ELEMENTS, 1);
+    data
+}
+
+// A view over a live pinned buffer traps.
+fn over_pinned() -> u64 eff [Ffi[alias]] {
+    let pinned = PinnedBuf::pin(filled());
+    let status = close(view_at(pinned.address(), WORD));
+    let _ = pinned.into_seq();
+    status
+}
+
+// A view that starts where a pinned buffer ends does not overlap it: the
+// buffer registers its bytes, not one word per element.
+fn adjacent() -> u64 eff [Ffi[alias]] {
+    let pinned = PinnedBuf::pin(filled());
+    let status = close(view_at(pinned.address() +% PINNED_BYTES, WORD));
+    let _ = pinned.into_seq();
+    status
+}
+
+// Addresses are free to reuse once released: the same range again, then a
+// range a pinned buffer held.
+fn released() -> u64 eff [Ffi[alias]] {
+    let base = alias_base();
+    if close(view_at(base, MAPPED)) != COMPLETED || close(view_at(base, MAPPED)) != COMPLETED {
+        return FAILED;
+    }
+    let pinned = PinnedBuf::pin(filled());
+    let addr = pinned.address();
+    let data = pinned.into_seq();
+    let status = close(view_at(addr, WORD));
+    let _ = data.len();
+    status
+}
+
+fn read_word(in region: Region, at: u64) -> u64 eff [Ffi[alias]] {
+    handle Fail[RuntimeError] in {
+        let _ = region.read_volatile_u32(at);
+        FAILED
+    } with {
+        return status => status,
+        raise(_, _) => COMPLETED,
+    }
+}
+
+// An access at a misaligned address raises.
+fn misaligned() -> u64 eff [Ffi[alias]] {
+    let base = alias_base();
+    let region = match map_fixed(base +% UNALIGNED, MAPPED) {
+        Option::Some(region) => region,
+        Option::None => return FAILED,
+    };
+    let status = read_word(in region, 0);
+    let (_, _) = region.into_raw();
+    status
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[alias]] {
+    let name = match arg(1) {
+        Option::Some(name) => name,
+        Option::None => return FAILED,
+    };
+    let name = name.as_str();
+    if name == "overlap" {
+        overlapping()
+    } else if name == "pinned" {
+        over_pinned()
+    } else if name == "adjacent" {
+        adjacent()
+    } else if name == "released" {
+        released()
+    } else if name == "misaligned" {
+        misaligned()
+    } else {
+        FAILED
+    }
+}

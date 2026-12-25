@@ -190,6 +190,21 @@ def _search(ctx, h):
     first = guarded[0]["diagnostics"][0]
     require(first["code"] == "VESPER_ANALYSIS_UNAVAILABLE" and first["severity"] == 2, "Expected unavailable warning")
 
+# Past the size bounds of the editor and its Lens profile a buffer the checker
+# passes publishes "checked". One with an error does not publish it, and one
+# whose types double without end is never checked.
+def _beyond_limits(ctx, h):
+    filler = "".join(["fn filler%d() -> u64 { 42 }\n" % i for i in range(800)])
+    doubling = "".join(["let a%d = (a%d, a%d); " % (i, i - 1, i - 1) for i in range(1, 40)])
+    cases = {
+        "opaque:large-clean": (filler, "checked"),
+        "opaque:large-error": (filler + "fn wrong() -> u64 { missing }\n", "analysis_unavailable"),
+        "opaque:doubling": ("fn main() -> u64 { let a0 = 1; " + doubling + "1 }", "analysis_unavailable"),
+    }
+    replies = _session(ctx, h, [_initialize()] + [opened(uri, 1, case[0]) for uri, case in cases.items()])
+    statuses = {reply["params"]["uri"]: reply["params"]["vesper"]["status"] for reply in replies if reply.get("method") == "textDocument/publishDiagnostics"}
+    equal(statuses, {uri: case[1] for uri, case in cases.items()}, "Analysis past the editor's bounds")
+
 def _framing_failures(ctx, h):
     duplicate = bytes('{"jsonrpc":"2.0","id":77,"method":"shutdown","\\u006dethod":"initialize"}')
     replies = _session(ctx, h, [_initialize(), duplicate, bytes("{bad JSON"), request(2, "workspace/symbol", {"query": ""})])
@@ -211,7 +226,7 @@ def _run(ctx, root, binary, parent = ""):
     else:
         work = scratch_dir(ctx, "vesper-editor-")
     h = struct(binary = binary, root = root, work = work, counts = {"sessions": 0})
-    for cases in [_navigation, _legacy, _formatting, _checked_actions, _search, _framing_failures]:
+    for cases in [_navigation, _legacy, _formatting, _checked_actions, _search, _beyond_limits, _framing_failures]:
         cases(ctx, h)
     ctx.std.io.stdout.write("Actual framed editor acceptance passed (%d child sessions; no filesystem/proof/performance claim).\n" % h.counts["sessions"])
 

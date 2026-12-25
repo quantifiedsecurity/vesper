@@ -1,0 +1,714 @@
+// The registry's write endpoints (manuscript section 11.5): exchanging an
+// identity token for a capability token, uploading a release in three steps,
+// and yanking one. The identity provider is a stand-in whose key is public, so
+// nothing here authenticates anybody.
+use self::disk::joined;
+use @vesper-std/fs::{IoError, create_dir_all_path, read_path, write_path};
+use @vesper/loom-auth::{
+    AuthError,
+    CAPABILITY_SECONDS,
+    Capability,
+    Proof,
+    Request,
+    Withdrawal,
+    member_text,
+    mint_capability,
+    number_claim,
+    parsed_object,
+    public_key,
+    text_claim,
+    verify_capability,
+    verify_identity,
+    verify_proof,
+    verify_withdrawal,
+};
+use @vesper/loom-publish::{PublishError, Upload, read_upload};
+use @vesper/loom-registry::package_name_ok;
+use @vesper/tool-kit::{atomic_write, push_decimal, same};
+use self::http::{
+    HttpRequest,
+    LOOPBACK,
+    Reply,
+    STATUS_BAD_REQUEST,
+    STATUS_CONFLICT,
+    STATUS_CREATED,
+    STATUS_FAILED,
+    STATUS_FORBIDDEN,
+    STATUS_NOT_FOUND,
+    STATUS_OK,
+    STATUS_UNAUTHORIZED,
+    STATUS_UNAVAILABLE,
+    STATUS_UNPROCESSABLE,
+};
+use self::keys::{AUDIENCE, IDENTITY_ISSUER, TOKEN_ISSUER, identity_seed, token_seed};
+use self::release::{Outcome, Tools, now, release, retract};
+
+const EXCHANGE_PATH: Str = "/v1/auth/oidc/exchange";
+const BEGIN_PATH: Str = "/v1/publish/begin";
+const UPLOAD_PATH: Str = "/v1/publish/upload/";
+const COMMIT_PATH: Str = "/v1/publish/commit";
+const PACKAGES_PATH: Str = "/v1/packages/";
+const YANK_PATH_END: Str = "/yank";
+const POST: Str = "POST";
+const PUT: Str = "PUT";
+const SCHEME: Str = "DPoP ";
+pub const PUBLISH_ACTION: Str = "publish:";
+pub const YANK_ACTION: Str = "yank:";
+// Who may publish and yank what: a line of account and package name each.
+const ACCOUNTS: Str = "/accounts";
+const STAGING: Str = "/staging";
+const STAGED_SUFFIX: Str = ".vpkg";
+const URL_PREFIX: Str = "http://";
+const SLASH: u8 = 47;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DECIMAL: u64 = 10;
+// The members of the request and response objects.
+const ID_TOKEN: Str = "id_token";
+const SCOPE: Str = "scope";
+const ID: Str = "id";
+const STATEMENT: Str = "statement";
+const DETAIL: Str = "detail";
+
+// An upload that has begun: the package the publisher may send, and the
+// publisher.
+struct Staged {
+    name: ChunkSeq[u8],
+    subject: ChunkSeq[u8],
+}
+
+pub struct Service {
+    pub port: u64,
+    pub tools: Tools,
+    // Why nothing can be published; empty when it can.
+    pub unavailable: ChunkSeq[u8],
+    // The identifiers of the proofs taken so far.
+    seen: ChunkSeq[ChunkSeq[u8]],
+    // An upload's number is its place here.
+    staged: ChunkSeq[Staged],
+}
+
+pub fn new_service(port: u64, sink tools: Tools, sink unavailable: ChunkSeq[u8]) -> Service {
+    Service {
+        port,
+        tools,
+        unavailable,
+        seen: ChunkSeq::new[ChunkSeq[u8]](),
+        staged: ChunkSeq::new[Staged](),
+    }
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn starts(in text: Slice[u8], in prefix: Str) -> bool {
+    let wanted = prefix.as_bytes();
+    text.len() >= wanted.len() && text[0..wanted.len()].eq(in wanted)
+}
+
+// `text` without the prefix `prefix`; empty when it does not start with it.
+pub fn after(in text: Slice[u8], in prefix: Str) -> ChunkSeq[u8] {
+    if !starts(in text, in prefix) {
+        return ChunkSeq::new[u8]();
+    }
+    let from = prefix.as_bytes().len();
+    copy_of(in text[from..text.len()])
+}
+
+// An object with the one string member `name`.
+pub fn object_of(in name: Str, in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "{".as_bytes());
+    member_text(inout r#out, in name, in value);
+    r#out.extend(in "}".as_bytes());
+    r#out
+}
+
+fn failure(status: u64, in why: Slice[u8]) -> Reply {
+    Reply { status, body: object_of(in DETAIL, in why) }
+}
+
+fn refused(status: u64, in why: Str) -> Reply {
+    failure(status, in why.as_bytes())
+}
+
+// The string member `name` of the request's body.
+fn body_text(in request: HttpRequest, in name: Str) -> ChunkSeq[u8] {
+    match parsed_object(in request.body.as_slice()) {
+        Option::Some(doc) => text_claim(in doc, 0, in name),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// The number member `id` of the request's body, or `limit` when there is none.
+fn body_id(in request: HttpRequest, limit: u64) -> u64 {
+    match parsed_object(in request.body.as_slice()) {
+        Option::Some(doc) => {
+            let id = number_claim(in doc, in ID);
+            if id == 0 { limit } else { id -% 1 }
+        },
+        Option::None => limit,
+    }
+}
+
+// The URL a proof for `path` on port `port` names.
+pub fn url_of(port: u64, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in URL_PREFIX.as_bytes());
+    r#out.extend(in LOOPBACK.as_bytes());
+    r#out.extend(in ":".as_bytes());
+    push_decimal(inout r#out, port);
+    r#out.extend(in path);
+    r#out
+}
+
+fn why_auth(e: AuthError) -> Str {
+    match e {
+        AuthError::TokenMalformed => "a token is not of the expected form",
+        AuthError::TokenSignature => "a token's signature does not verify",
+        AuthError::TokenExpired => "the token has expired",
+        AuthError::TokenIssuer => "the token is from another issuer",
+        AuthError::TokenAudience => "the token is for another audience",
+        AuthError::ProofRequest => "the proof is for another request",
+        AuthError::ProofStale => "the proof's time is too far off",
+        AuthError::ProofKey => "the token is bound to another key",
+    }
+}
+
+// Takes the proof identifier `id`; false when it was taken before.
+fn fresh(inout service.{seen}: Service, in id: Slice[u8]) -> bool {
+    for i in 0..service.seen.len() {
+        if let Option::Some(held) = service.seen.try_get(i) {
+            if same(in held.as_slice(), in id) {
+                return false;
+            }
+        }
+    }
+    service.seen.push(copy_of(in id));
+    true
+}
+
+// The proof of `request`, bound to `token` when that is not empty.
+fn proven(
+    in service: Service,
+    in request: HttpRequest,
+    in token: Slice[u8],
+    time: u64,
+    inout found: ChunkSeq[Proof],
+) -> Option[AuthError] eff [Ffi[Crypto]] {
+    let wanted = Request {
+        method: copy_of(in request.method.as_slice()),
+        url: url_of(service.port, in request.path.as_slice()),
+        token: copy_of(in token),
+    };
+    handle Fail[AuthError] in {
+        found.push(verify_proof(in request.proof.as_slice(), in wanted, time));
+        let none: Option[AuthError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Whether `account` is allowed `name`.
+pub fn granted(in directory: Slice[u8], in account: Slice[u8], in name: Slice[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    let path = joined(in directory, in ACCOUNTS);
+    let mut lines = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        lines = read_path(in path.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    let mut line = copy_of(in account);
+    line.push(SPACE);
+    line.extend(in name);
+    line.push(LINE_FEED);
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) == Option::Some(LINE_FEED) {
+            if same(in lines[start..i +% 1], in line.as_slice()) {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+fn spaced(in text: Slice[u8]) -> bool {
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) <= SPACE {
+            return true;
+        }
+    }
+    false
+}
+
+// Allows `account` to publish and yank `name`.
+pub fn grant(
+    in directory: Slice[u8],
+    in account: Slice[u8],
+    in name: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    if account.is_empty() || spaced(in account) || !package_name_ok(in name) {
+        message.extend(in "not an account and a package name".as_bytes());
+        return false;
+    }
+    if granted(in directory, in account, in name) {
+        return true;
+    }
+    let path = joined(in directory, in ACCOUNTS);
+    let mut lines = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        lines = read_path(in path.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    lines.extend(in account);
+    lines.push(SPACE);
+    lines.extend(in name);
+    lines.push(LINE_FEED);
+    atomic_write(in path.as_slice(), in lines.as_slice(), inout message)
+}
+
+// The package `scope` acts on, empty when it names no action.
+fn scoped_name(in scope: Slice[u8]) -> ChunkSeq[u8] {
+    if starts(in scope, in PUBLISH_ACTION) {
+        after(in scope, in PUBLISH_ACTION)
+    } else {
+        after(in scope, in YANK_ACTION)
+    }
+}
+
+// Gives the holder of an identity token a capability token for one action.
+fn exchanges(
+    in directory: Slice[u8],
+    inout service: Service,
+    in request: HttpRequest,
+    time: u64,
+) -> Reply eff [Ffi[StdFs], Ffi[Crypto]] {
+    let mut found = ChunkSeq::new[Proof]();
+    let none = "".as_bytes();
+    if let Option::Some(e) = proven(in service, in request, in none, time, inout found) {
+        return refused(STATUS_UNAUTHORIZED, in why_auth(e));
+    }
+    let Option::Some(proof) = found.pop() else {
+        return refused(STATUS_UNAUTHORIZED, in "no proof");
+    };
+    if !fresh(inout service, in proof.id.as_slice()) {
+        return refused(STATUS_UNAUTHORIZED, in "this proof was used already");
+    }
+    let identity = body_text(in request, in ID_TOKEN);
+    let provider = public_key(in identity_seed().as_slice());
+    let mut subject = ChunkSeq::new[u8]();
+    let rejected: Option[AuthError] = handle Fail[AuthError] in {
+        subject = verify_identity(
+            in identity.as_slice(),
+            in provider.as_slice(),
+            in IDENTITY_ISSUER.as_bytes(),
+            in AUDIENCE.as_bytes(),
+            time,
+        );
+        let none: Option[AuthError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = rejected {
+        return refused(STATUS_UNAUTHORIZED, in why_auth(e));
+    }
+    let scope = body_text(in request, in SCOPE);
+    let name = scoped_name(in scope.as_slice());
+    if !package_name_ok(in name.as_slice()) {
+        return refused(STATUS_BAD_REQUEST, in "the scope names no action on a package");
+    }
+    if !granted(in directory, in subject.as_slice(), in name.as_slice()) {
+        return refused(STATUS_FORBIDDEN, in "the account may not act on this package");
+    }
+    let capability = Capability {
+        subject,
+        scope,
+        thumbprint: copy_of(in proof.thumbprint.as_slice()),
+    };
+    let token = mint_capability(
+        in TOKEN_ISSUER.as_bytes(),
+        in capability,
+        time,
+        in token_seed().as_slice(),
+    );
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in "{".as_bytes());
+    member_text(inout body, in "access_token", in token.as_slice());
+    body.extend(in ",\"token_type\":\"DPoP\",\"expires_in\":".as_bytes());
+    push_decimal(inout body, CAPABILITY_SECONDS);
+    body.extend(in "}".as_bytes());
+    Reply { status: STATUS_OK, body }
+}
+
+// What the request's capability token allows. `Option::Some` is the refusal.
+fn authorized(
+    inout service: Service,
+    in request: HttpRequest,
+    time: u64,
+    inout allowed: ChunkSeq[Capability],
+    inout proofs: ChunkSeq[Proof],
+) -> Option[Reply] eff [Ffi[Crypto]] {
+    let token = after(in request.authorization.as_slice(), in SCHEME);
+    if token.is_empty() {
+        return Option::Some(refused(STATUS_UNAUTHORIZED, in "no capability token"));
+    }
+    let bound = token.as_slice();
+    if let Option::Some(e) = proven(in service, in request, in bound, time, inout proofs) {
+        return Option::Some(refused(STATUS_UNAUTHORIZED, in why_auth(e)));
+    }
+    let Option::Some(proof) = proofs.pop() else {
+        return Option::Some(refused(STATUS_UNAUTHORIZED, in "no proof"));
+    };
+    if !fresh(inout service, in proof.id.as_slice()) {
+        return Option::Some(refused(STATUS_UNAUTHORIZED, in "this proof was used already"));
+    }
+    let registry = public_key(in token_seed().as_slice());
+    let rejected: Option[AuthError] = handle Fail[AuthError] in {
+        allowed.push(
+            verify_capability(
+                in token.as_slice(),
+                in registry.as_slice(),
+                in TOKEN_ISSUER.as_bytes(),
+                in proof,
+                time,
+            ),
+        );
+        let none: Option[AuthError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    proofs.push(sink proof);
+    match rejected {
+        Option::Some(e) => Option::Some(refused(STATUS_UNAUTHORIZED, in why_auth(e))),
+        Option::None => Option::None,
+    }
+}
+
+// Puts in `name` the package of the upload at `number`, when `capability` is
+// the one that began it. `Option::Some` is the refusal.
+fn owned(
+    in service: Service,
+    number: u64,
+    in capability: Capability,
+    inout name: ChunkSeq[u8],
+) -> Option[Reply] {
+    if number >= service.staged.len() {
+        return Option::Some(refused(STATUS_NOT_FOUND, in "no such upload"));
+    }
+    let allowed = after(in capability.scope.as_slice(), in PUBLISH_ACTION);
+    let mut held = false;
+    if let Option::Some(staged) = service.staged.try_get(number) {
+        held = same(in allowed.as_slice(), in staged.name.as_slice())
+            && same(in capability.subject.as_slice(), in staged.subject.as_slice());
+    }
+    if !held {
+        return Option::Some(refused(STATUS_FORBIDDEN, in "the token is not for this upload"));
+    }
+    name = allowed;
+    Option::None
+}
+
+// Empties the file the upload at `number` waits in, which an earlier server may
+// have left.
+fn clears(in directory: Slice[u8], number: u64) -> bool eff [Ffi[StdFs]] {
+    let staging = joined(in directory, in STAGING);
+    let path = staged_path(in directory, number);
+    let none = "".as_bytes();
+    let mut cleared = false;
+    handle Fail[IoError] in {
+        create_dir_all_path(in staging.as_slice());
+        write_path(in path.as_slice(), in none);
+        cleared = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    cleared
+}
+
+fn begins(
+    in directory: Slice[u8],
+    inout service.{staged}: Service,
+    in capability: Capability,
+) -> Reply eff [Ffi[StdFs]] {
+    let name = after(in capability.scope.as_slice(), in PUBLISH_ACTION);
+    if name.is_empty() {
+        return refused(STATUS_FORBIDDEN, in "the token is not for publishing");
+    }
+    if !clears(in directory, service.staged.len()) {
+        return refused(STATUS_FAILED, in "cannot keep an upload");
+    }
+    service.staged.push(Staged { name, subject: copy_of(in capability.subject.as_slice()) });
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in "{\"id\":".as_bytes());
+    // Uploads count from 1.
+    push_decimal(inout body, service.staged.len());
+    body.extend(in "}".as_bytes());
+    Reply { status: STATUS_CREATED, body }
+}
+
+// Where the upload at `number` waits for its commit.
+fn staged_path(in directory: Slice[u8], number: u64) -> ChunkSeq[u8] {
+    let mut path = joined(in directory, in STAGING);
+    path.push(SLASH);
+    push_decimal(inout path, number);
+    path.extend(in STAGED_SUFFIX.as_bytes());
+    path
+}
+
+fn number_of(in text: Slice[u8], limit: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b < DIGIT_0 || b > DIGIT_9 || value > limit {
+            return limit;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% DIGIT_0);
+    }
+    if value == 0 || value > limit {
+        limit
+    } else {
+        value -% 1
+    }
+}
+
+// The package name the archive's manifest gives; empty when it has none.
+fn uploaded_name(in archive: Slice[u8]) -> ChunkSeq[u8] {
+    let mut found = ChunkSeq::new[Upload]();
+    handle Fail[PublishError] in {
+        found.push(read_upload(in archive));
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    match found.pop() {
+        Option::Some(upload) => copy_of(in upload.name.as_slice()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn takes(
+    in directory: Slice[u8],
+    in service: Service,
+    in request: HttpRequest,
+    in capability: Capability,
+) -> Reply eff [Ffi[StdFs]] {
+    let id = after(in request.path.as_slice(), in UPLOAD_PATH);
+    let number = number_of(in id.as_slice(), service.staged.len());
+    let mut wanted = ChunkSeq::new[u8]();
+    if let Option::Some(reply) = owned(in service, number, in capability, inout wanted) {
+        return reply;
+    }
+    let name = uploaded_name(in request.body.as_slice());
+    if name.is_empty() {
+        return refused(STATUS_UNPROCESSABLE, in "the upload is not a package archive");
+    }
+    if !same(in name.as_slice(), in wanted.as_slice()) {
+        return refused(STATUS_FORBIDDEN, in "the token is for another package");
+    }
+    let path = staged_path(in directory, number);
+    let mut written = false;
+    handle Fail[IoError] in {
+        write_path(in path.as_slice(), in request.body.as_slice());
+        written = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    if !written {
+        return refused(STATUS_FAILED, in "cannot keep the upload");
+    }
+    Reply { status: STATUS_OK, body: copy_of(in "{}".as_bytes()) }
+}
+
+fn status_of(outcome: Outcome, done: u64) -> u64 {
+    match outcome {
+        Outcome::ChangeDone => done,
+        Outcome::ChangeConflict => STATUS_CONFLICT,
+        Outcome::ChangeMissing => STATUS_NOT_FOUND,
+        Outcome::ChangeRefused => STATUS_UNPROCESSABLE,
+        Outcome::ChangeBroken => STATUS_FAILED,
+    }
+}
+
+fn commits(
+    in directory: Slice[u8],
+    in service: Service,
+    in request: HttpRequest,
+    in capability: Capability,
+) -> Reply eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let number = body_id(in request, service.staged.len());
+    let mut wanted = ChunkSeq::new[u8]();
+    if let Option::Some(reply) = owned(in service, number, in capability, inout wanted) {
+        return reply;
+    }
+    if !service.unavailable.is_empty() {
+        return failure(STATUS_UNAVAILABLE, in service.unavailable.as_slice());
+    }
+    let path = staged_path(in directory, number);
+    let mut archive = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        archive = read_path(in path.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    if archive.is_empty() {
+        return refused(STATUS_NOT_FOUND, in "nothing was uploaded");
+    }
+    // The file may have been replaced since it was taken.
+    let name = uploaded_name(in archive.as_slice());
+    if !same(in name.as_slice(), in wanted.as_slice()) {
+        return refused(STATUS_FORBIDDEN, in "the token is for another package");
+    }
+    let mut message = ChunkSeq::new[u8]();
+    let mut report = ChunkSeq::new[u8]();
+    let outcome = release(
+        in directory,
+        in archive.as_slice(),
+        in service.tools,
+        inout message,
+        inout report,
+    );
+    let status = status_of(outcome, STATUS_CREATED);
+    if status == STATUS_CREATED {
+        return Reply { status, body: object_of(in "name", in wanted.as_slice()) };
+    }
+    if !report.is_empty() {
+        message.extend(in ":\n".as_bytes());
+        message.extend(in report.as_slice());
+    }
+    failure(status, in message.as_slice())
+}
+
+// Yanks the release the path names, `@scope/name/version`, on a signed reason.
+fn yanks(
+    in directory: Slice[u8],
+    in request: HttpRequest,
+    in capability: Capability,
+    in proof: Proof,
+) -> Reply eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let rest = after(in request.path.as_slice(), in PACKAGES_PATH);
+    let tail = YANK_PATH_END.as_bytes().len();
+    let mut version_at: u64 = 0;
+    let end = if rest.len() > tail {
+        rest.len() -% tail
+    } else {
+        0
+    };
+    for i in 0..end {
+        if rest.try_get(i) == Option::Some(SLASH) {
+            version_at = i +% 1;
+        }
+    }
+    if version_at == 0 || !same(in rest[end..rest.len()], in YANK_PATH_END.as_bytes()) {
+        return refused(STATUS_NOT_FOUND, in "no such endpoint");
+    }
+    let name = rest[0..version_at -% 1];
+    let version = rest[version_at..end];
+    let allowed = after(in capability.scope.as_slice(), in YANK_ACTION);
+    if !same(in allowed.as_slice(), in name) {
+        return refused(STATUS_FORBIDDEN, in "the token is not for yanking this package");
+    }
+    let statement = body_text(in request, in STATEMENT);
+    let mut found = ChunkSeq::new[Withdrawal]();
+    let rejected: Option[AuthError] = handle Fail[AuthError] in {
+        found.push(verify_withdrawal(in statement.as_slice(), in proof));
+        let none: Option[AuthError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = rejected {
+        return refused(STATUS_UNAUTHORIZED, in why_auth(e));
+    }
+    let Option::Some(withdrawal) = found.pop() else {
+        return refused(STATUS_UNAUTHORIZED, in "no signed reason");
+    };
+    if !same(in withdrawal.name.as_slice(), in name)
+        || !same(in withdrawal.version.as_slice(), in version)
+    {
+        return refused(STATUS_BAD_REQUEST, in "the signed reason is for another release");
+    }
+    let mut message = ChunkSeq::new[u8]();
+    let outcome = retract(
+        in directory,
+        in name,
+        in version,
+        in statement.as_slice(),
+        inout message,
+    );
+    let status = status_of(outcome, STATUS_OK);
+    if status == STATUS_OK {
+        return Reply { status, body: copy_of(in "{\"yanked\":true}".as_bytes()) };
+    }
+    failure(status, in message.as_slice())
+}
+
+// The answer to a `POST` or `PUT` request.
+pub fn answer_api(in directory: Slice[u8], inout service: Service, in request: HttpRequest) -> Reply
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let mut message = ChunkSeq::new[u8]();
+    let time = now(inout message);
+    if time == 0 {
+        return failure(STATUS_FAILED, in message.as_slice());
+    }
+    let path = request.path.as_slice();
+    let posts = same(in request.method.as_slice(), in POST.as_bytes());
+    let puts = same(in request.method.as_slice(), in PUT.as_bytes());
+    if posts && same(in path, in EXCHANGE_PATH.as_bytes()) {
+        return exchanges(in directory, inout service, in request, time);
+    }
+    let begin = posts && same(in path, in BEGIN_PATH.as_bytes());
+    let upload = puts && starts(in path, in UPLOAD_PATH);
+    let commit = posts && same(in path, in COMMIT_PATH.as_bytes());
+    let yank = posts && starts(in path, in PACKAGES_PATH);
+    if !begin && !upload && !commit && !yank {
+        return refused(STATUS_NOT_FOUND, in "no such endpoint");
+    }
+    let mut allowed = ChunkSeq::new[Capability]();
+    let mut proofs = ChunkSeq::new[Proof]();
+    if let Option::Some(reply) = authorized(
+        inout service,
+        in request,
+        time,
+        inout allowed,
+        inout proofs,
+    ) {
+        return reply;
+    }
+    let Option::Some(capability) = allowed.pop() else {
+        return refused(STATUS_UNAUTHORIZED, in "no capability token");
+    };
+    let Option::Some(proof) = proofs.pop() else {
+        return refused(STATUS_UNAUTHORIZED, in "no proof");
+    };
+    if begin {
+        begins(in directory, inout service, in capability)
+    } else if upload {
+        takes(in directory, in service, in request, in capability)
+    } else if commit {
+        commits(in directory, in service, in request, in capability)
+    } else {
+        yanks(in directory, in request, in capability, in proof)
+    }
+}

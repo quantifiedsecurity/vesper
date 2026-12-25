@@ -11,6 +11,7 @@ use @vesper/codegen-aggregates::{contains_box, type_holds_sequence, type_needs_d
 use @vesper/place-ir::codes::Op;
 use super::Gen;
 use super::body::{Header, LANE_I128};
+use super::box_drops::Rest;
 
 // `codegen_swap::seq::DROP_NODE_*` of the drop tree's nodes.
 const NODE_SEQ: u64 = 1;
@@ -38,6 +39,8 @@ const NODE_OUTLINE: u64 = 12;
 const NODE_RECUR: u64 = 13;
 // Set in a release function's key when its tree also releases boxes.
 const OWNED_BOXES_KEY: u64 = 9223372036854775808;
+// Set in a release function's key when its tree releases only boxes.
+const BOXES_ONLY_KEY: u64 = 4611686018427387904;
 // `codegen_swap::ty_code(types::I64)`: a sequence handle's word.
 const TY_CODE_HANDLE: u64 = 4;
 
@@ -75,8 +78,7 @@ impl Gen {
     // its fields, including the active payload of an enum.
     fn body_fields_kept(inout self, t: u32) -> bool {
         let d = default_type(inout self.ctx.types, t);
-        let node = self.ctx.types.node(d);
-        if node.kind != TyKind::Named || self.ctx.world.lookup(node.name) == NONE32 {
+        if !self.body_aggregate_type(d) {
             return false;
         }
         let mark = self.layouts.mark();
@@ -271,6 +273,16 @@ impl Gen {
     }
 
     fn body_plain_box_tree(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        // Everything a box holds goes with it, whoever frees the rest.
+        let only = self.boxes_only;
+        self.boxes_only = false;
+        let ok = self.body_box_node(t, inout r#out);
+        self.boxes_only = only;
+        ok
+    }
+
+    // `body_plain_box_tree`'s node for the kind of box `t` is.
+    fn body_box_node(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> bool {
         if self.is_atomic_box(t) {
             // The held box's release, read as the release of a box of the
             // cell's type argument.
@@ -359,7 +371,8 @@ impl Gen {
     // tree becomes that function (`NODE_OUTLINE`).
     fn body_adt_tree(inout self, d: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let owned = if self.owned_boxes { OWNED_BOXES_KEY } else { 0 };
-        let key = self.body_display_hash(d) ^ owned;
+        let only = if self.boxes_only { BOXES_ONLY_KEY } else { 0 };
+        let key = self.body_display_hash(d) ^ owned ^ only;
         for k in 0..self.drop_open.len() {
             if u64_at(in self.drop_open, k) == key {
                 self.drop_recurred.push(key);
@@ -419,8 +432,12 @@ impl Gen {
     }
 
     // Whether a drop tree visits a value of type `t`: it needs a drop, or,
-    // below a boxed value being released, it holds a box.
-    fn body_tree_owns(inout self.{ctx, owned_boxes}, t: u32) -> bool {
+    // below a boxed value being released, it holds a box. Beside a drop slot
+    // it visits only the boxes, and leaves each sequence to the slot.
+    fn body_tree_owns(inout self.{ctx, owned_boxes, boxes_only}, t: u32) -> bool {
+        if self.boxes_only {
+            return contains_box(inout self.ctx, t) && !self.body_seq_type(t);
+        }
         type_needs_drop(inout self.ctx, t) || (self.owned_boxes && contains_box(inout self.ctx, t))
     }
 
@@ -483,19 +500,21 @@ impl Gen {
 
     // The drop tree that releases the boxes held by a struct or enum of type
     // `t` kept in memory, without freeing the value's own storage. `field`
-    // is its byte offset in an enclosing struct, if it is a field. False for
-    // a value that needs any other drop, which a drop slot may own.
+    // is its byte offset in an enclosing struct, if it is a field. `rest`
+    // says who frees what else the value owns (`Rest`). False for a value
+    // that owns more than boxes and has no one to free it.
     fn body_held_boxes_tree(
         inout self,
         t: u32,
         field: Option[u64],
+        rest: u8,
         inout r#out: ChunkSeq[u64],
     ) -> bool {
-        if !self.body_adt_type(t)
-            || self.body_register(t)
-            || !contains_box(inout self.ctx, t)
-            || type_needs_drop(inout self.ctx, t)
-        {
+        if !self.body_adt_type(t) || self.body_register(t) || !contains_box(inout self.ctx, t) {
+            return false;
+        }
+        let more = type_needs_drop(inout self.ctx, t);
+        if more && rest == Rest::Nobody {
             return false;
         }
         if let Option::Some(offset) = field {
@@ -506,8 +525,10 @@ impl Gen {
             r#out.push(0);
         }
         self.owned_boxes = true;
+        self.boxes_only = more && rest == Rest::Slot;
         let ok = self.body_drop_tree(t, inout r#out);
         self.owned_boxes = false;
+        self.boxes_only = false;
         ok
     }
 
@@ -686,7 +707,11 @@ impl Gen {
     }
 
     // How many of the `count` fields of a variant from `first` own memory.
-    fn body_variant_owning(inout self.{ctx, layouts, owned_boxes}, first: u32, count: u32) -> u64 {
+    fn body_variant_owning(
+        inout self.{ctx, layouts, owned_boxes, boxes_only},
+        first: u32,
+        count: u32,
+    ) -> u64 {
         let mut owning: u64 = 0;
         for j in 0..widen_u64(count) {
             let field = self.layouts.lfield(add(widen_u64(first), j));

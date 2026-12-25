@@ -271,12 +271,29 @@ fn fits(in input: Slice[u8], pos: u64, count: u64, width: u64) -> bool {
     count <= words && (count *% width) <= words
 }
 
+// Whether a str (a length word, then its bytes padded to words) fits in the
+// input at `pos`.
+fn fits_str(in input: Slice[u8], pos: u64) -> bool {
+    if !fits(in input, pos, 1, 1) {
+        return false;
+    }
+    let mut at = pos;
+    let len = rd(in input, inout at);
+    let words = if len % 8 == 0 {
+        inc(len / 8)
+    } else {
+        (len / 8) +% 2
+    };
+    fits(in input, pos, 1, words)
+}
+
 // The regions suffix (optional, after the policy trailer), which the
 // loader writes for the modules it expanded (`Loading::sugar_assembly_input`,
 // or the Vesper driver's `sugar_assembly_input`):
 // count; per module its index, its fresh prefix (str), its regions
 // (count; per region its expanded start and end, file-local, the module
-// defining its rule, then its holes: count, then start and end each), and
+// defining its rule, then its holes: count, then start and end each, then the
+// names written in them: count, then each str), and
 // its synthetic helper aliases (count; per alias its str).
 // Whether the suffix is well formed and ends the input.
 fn decode_sugar_regions(
@@ -288,6 +305,9 @@ fn decode_sugar_regions(
         sr_hole_count,
         sr_hole_first,
         sr_holes,
+        sr_name_count,
+        sr_name_first,
+        sr_names,
         sr_start,
         srm_count,
         srm_first,
@@ -359,23 +379,26 @@ fn decode_sugar_regions(
                 loader.sr_holes.push(n32(hole_start));
                 loader.sr_holes.push(n32(hole_end));
             }
+            if !fits(in input, pos, 1, 1) {
+                return false;
+            }
+            let name_count = rd(in input, inout pos);
+            loader.sr_name_first.push(n32(loader.sr_names.len()));
+            loader.sr_name_count.push(n32(name_count));
+            for _n in 0..name_count {
+                if !fits_str(in input, pos) {
+                    return false;
+                }
+                let name = rd_sym_bytes(inout loader, in input, inout pos);
+                loader.sr_names.push(name);
+            }
         }
         if !fits(in input, pos, 1, 1) {
             return false;
         }
         let alias_count = rd(in input, inout pos);
         for _a in 0..alias_count {
-            if !fits(in input, pos, 1, 1) {
-                return false;
-            }
-            let alias_len = rd(in input, inout pos);
-            pos = pos -% 8;
-            let alias_words = if alias_len % 8 == 0 {
-                inc(alias_len / 8)
-            } else {
-                (alias_len / 8) +% 2
-            };
-            if !fits(in input, pos, 1, alias_words) {
+            if !fits_str(in input, pos) {
                 return false;
             }
             let alias = rd_sym_bytes(inout loader, in input, inout pos);

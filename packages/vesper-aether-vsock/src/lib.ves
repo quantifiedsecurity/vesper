@@ -124,7 +124,6 @@ pub const VSOCK_HOST_BUF_ALLOC: u32 = 65536;
 pub const VSOCK_OUTBOX_LIMIT: u64 = 512;
 pub const VSOCK_MAX_CONNECTIONS: u64 = 1024;
 pub const VSOCK_MAX_QUEUED_MESSAGES: u64 = 256;
-pub const VSOCK_NONE: u64 = 18446744073709551615;
 
 // `VsockError` codes (0 is success).
 pub const VSOCK_E_OK: u8 = 0;
@@ -280,13 +279,13 @@ fn vsock_remove_at(inout s: ChunkSeq[u64], index: u64) {
     s.truncate(n -% 1);
 }
 
-// The slot of connection `key`, or `VSOCK_NONE`.
-fn vsock_find(in st: VsockState, key: u64) -> u64 {
+// The slot of connection `key`.
+fn vsock_find(in st: VsockState, key: u64) -> Option[u64] {
     let i = vsock_lower_bound(in st.keys.as_slice(), key);
     if i < st.keys.len() && st.keys.try_get(i).unwrap_or(0) == key {
-        st.slots.try_get(i).unwrap_or(0)
+        Option::Some(st.slots.try_get(i).unwrap_or(0))
     } else {
-        VSOCK_NONE
+        Option::None
     }
 }
 
@@ -403,10 +402,9 @@ pub const VSOCK_CONN_CONNECTING: u8 = 1;
 pub const VSOCK_CONN_CONNECTED: u8 = 2;
 
 pub fn vsock_connection_state(in st: VsockState, guest_port: u32, host_port: u32) -> u8 {
-    let slot = vsock_find(in st, vsock_key(guest_port, host_port));
-    if slot == VSOCK_NONE {
+    let Option::Some(slot) = vsock_find(in st, vsock_key(guest_port, host_port)) else {
         return VSOCK_CONN_NONE;
-    }
+    };
     if vsock_conn(in st, slot).connected {
         VSOCK_CONN_CONNECTED
     } else {
@@ -433,16 +431,16 @@ pub fn vsock_listen(inout st.{listeners}: VsockState, port: u32, kind: u16) -> u
     0
 }
 
-fn vsock_listener_kind(in st: VsockState, port: u32) -> u64 {
+fn vsock_listener_kind(in st: VsockState, port: u32) -> Option[u64] {
     let p = wrapping_shl_u64(widen_u64(port), 16);
     let i = vsock_lower_bound(in st.listeners.as_slice(), p);
     if i < st.listeners.len() {
         let e = st.listeners.try_get(i).unwrap_or(0);
         if wrapping_shr_u64(e, 16) == widen_u64(port) {
-            return e & 65535;
+            return Option::Some(e & 65535);
         }
     }
-    VSOCK_NONE
+    Option::None
 }
 
 const VSOCK_COMPACT_HEADERS: u64 = 256;
@@ -541,7 +539,7 @@ pub fn vsock_connect(
         return (VSOCK_E_WRONG_TYPE, 0);
     }
     let key = vsock_key(guest_port, host_port);
-    if vsock_find(in st, key) != VSOCK_NONE {
+    if vsock_find(in st, key) != Option::None {
         return (VSOCK_E_PORT_IN_USE, 0);
     }
     if st.keys.len() >= VSOCK_MAX_CONNECTIONS {
@@ -555,14 +553,12 @@ pub fn vsock_connect(
     (0, slot)
 }
 
-// Connection `key`'s slot in the low 32 bits and its type above them, or
-// `VSOCK_NONE`.
-pub fn vsock_lookup(in st: VsockState, guest_port: u32, host_port: u32) -> u64 {
-    let slot = vsock_find(in st, vsock_key(guest_port, host_port));
-    if slot == VSOCK_NONE {
-        return VSOCK_NONE;
-    }
-    slot | wrapping_shl_u64(widen_u64(vsock_conn(in st, slot).kind), 32)
+// Connection `key`'s slot in the low 32 bits and its type above them.
+pub fn vsock_lookup(in st: VsockState, guest_port: u32, host_port: u32) -> Option[u64] {
+    let Option::Some(slot) = vsock_find(in st, vsock_key(guest_port, host_port)) else {
+        return Option::None;
+    };
+    Option::Some(slot | wrapping_shl_u64(widen_u64(vsock_conn(in st, slot).kind), 32))
 }
 
 // The host took `n` bytes (one whole message when `message`) from
@@ -587,9 +583,6 @@ pub fn vsock_forwarded(
 }
 
 fn vsock_sendable(in st: VsockState, slot: u64, kind: u16) -> u8 {
-    if slot == VSOCK_NONE {
-        return VSOCK_E_NO_SUCH_CONNECTION;
-    }
     let c = vsock_conn(in st, slot);
     if c.kind != kind {
         return VSOCK_E_WRONG_TYPE;
@@ -613,7 +606,9 @@ pub fn vsock_send_message(
     eor: bool,
 ) -> u8 {
     let key = vsock_key(guest_port, host_port);
-    let slot = vsock_find(in st, key);
+    let Option::Some(slot) = vsock_find(in st, key) else {
+        return VSOCK_E_NO_SUCH_CONNECTION;
+    };
     let e = vsock_sendable(in st, slot, VSOCK_TYPE_SEQPACKET);
     if e != 0 {
         return e;
@@ -657,7 +652,9 @@ pub fn vsock_send(
     in data: Slice[u8],
 ) -> u64 {
     let key = vsock_key(guest_port, host_port);
-    let slot = vsock_find(in st, key);
+    let Option::Some(slot) = vsock_find(in st, key) else {
+        return VSOCK_ACT_FULL | widen_u64(VSOCK_E_NO_SUCH_CONNECTION);
+    };
     let e = vsock_sendable(in st, slot, VSOCK_TYPE_STREAM);
     if e != 0 {
         return VSOCK_ACT_FULL | widen_u64(e);
@@ -686,10 +683,9 @@ pub fn vsock_send(
 // `shutdown`: the error code.
 pub fn vsock_shutdown(inout st: VsockState, guest_port: u32, host_port: u32) -> u8 {
     let key = vsock_key(guest_port, host_port);
-    let slot = vsock_find(in st, key);
-    if slot == VSOCK_NONE {
+    let Option::Some(slot) = vsock_find(in st, key) else {
         return VSOCK_E_NO_SUCH_CONNECTION;
-    }
+    };
     vsock_push(inout st, key, slot, VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_BOTH, 0);
     0
 }
@@ -721,10 +717,9 @@ fn vsock_guest_packet_inner(inout st: VsockState, in bytes: Slice[u8]) -> u64 {
         return VSOCK_ACT_NONE;
     }
     let key = vsock_key(h.src_port, h.dst_port);
-    let slot = vsock_find(in st, key);
-    if slot == VSOCK_NONE {
+    let Option::Some(slot) = vsock_find(in st, key) else {
         if h.op == VSOCK_OP_REQUEST
-            && vsock_listener_kind(in st, h.dst_port) == widen_u64(h.kind)
+            && vsock_listener_kind(in st, h.dst_port) == Option::Some(widen_u64(h.kind))
             && st.keys.len() < VSOCK_MAX_CONNECTIONS
         {
             let mut c = vsock_new_conn(h.kind, true);
@@ -736,7 +731,7 @@ fn vsock_guest_packet_inner(inout st: VsockState, in bytes: Slice[u8]) -> u64 {
         }
         vsock_rst_reply(inout st, h);
         return VSOCK_ACT_NONE;
-    }
+    };
     let mut c = vsock_conn(in st, slot);
     if c.kind != h.kind {
         vsock_close(inout st, key);

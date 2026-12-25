@@ -27,7 +27,7 @@ theorem prefix_scan (n : Nat) (k : PResume) (words : Array UInt64)
       have inside := UInt64.lt_iff_toNat_lt.mp more
       have next := ih (i+1) succ.2 (by rw [succ.1]; omega)
       have atI : i.toNat < words.size := Nat.lt_of_lt_of_le (UInt64.lt_iff_toNat_lt.mp more) fits
-      rw [succ.1, Array.extract_succ_right (by omega) atI] at next
+      rw [succ.1] at next
       simp [pSteps, openP1, Id.run, pure, more, u64_at, Array.getElem?_eq_getElem atI]
       exact next
     · have equal := UInt64.le_antisymm before (UInt64.not_lt.mp more)

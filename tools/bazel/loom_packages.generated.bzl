@@ -261,6 +261,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-lint-engine",
     "packages/vesper-loom-admission",
     "packages/vesper-loom-audit",
+    "packages/vesper-loom-auth",
     "packages/vesper-loom-btree",
     "packages/vesper-loom-calculus",
     "packages/vesper-loom-cas-codec",

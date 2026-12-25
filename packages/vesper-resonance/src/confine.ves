@@ -21,10 +21,7 @@
 // Rules (`Rule`): forbidden effect (code), unknown callee, unresolved
 // indirect call (site), unbounded loop, loop bound (bound, maximum),
 // recursion, stack budget (depth, budget), stack depth overflow.
-use self::seqs::{at, filled, set};
-
-// No function or instruction.
-const NONE: u64 = 18446744073709551615;
+use self::seqs::{U64_MAX, at, filled, set};
 
 // The words of a `fns` record.
 enum FnWord: _ {
@@ -138,16 +135,16 @@ struct Adj {
     usites: ChunkSeq[u64],
 }
 
-// The entry index of (caller, site) in `entries`, or `NONE`.
-fn entry(in entries: Slice[u64], caller: u64, site: u64) -> u64 {
+// The entry index of (caller, site) in `entries`.
+fn entry(in entries: Slice[u64], caller: u64, site: u64) -> Option[u64] {
     let n = entries.len() / ENTRY_WORDS;
     for e in 0..n {
         let b = e *% ENTRY_WORDS;
         if at(in entries, b) == caller && at(in entries, b +% Entry::Site) == site {
-            return e;
+            return Option::Some(e);
         }
     }
-    NONE
+    Option::None
 }
 
 // Rows of `edges` (caller first, then `width - 1` words) bucketed by
@@ -210,22 +207,25 @@ pub fn c_verify(
             return fail(Status::UnknownFnId, callee, 0);
         }
         // The instruction of the caller's first call site to the callee.
-        let mut inst = NONE;
+        let mut inst: Option[u64] = Option::None;
         let first = fw(in fns, caller, FnWord::FirstCall);
         for k in 0..fw(in fns, caller, FnWord::CallCount) {
             let b = first +% (k *% PAIR_WORDS);
-            if inst == NONE && at(in pool, b) == callee {
-                inst = at(in pool, b +% 1);
+            if inst == Option::None && at(in pool, b) == callee {
+                inst = Option::Some(at(in pool, b +% 1));
             }
         }
         graph.edges.push(caller);
         graph.edges.push(callee);
-        if inst == NONE {
-            graph.edges.push(0);
-            graph.edges.push(0);
-        } else {
-            graph.edges.push(1);
-            graph.edges.push(inst);
+        match inst {
+            Option::None => {
+                graph.edges.push(0);
+                graph.edges.push(0);
+            },
+            Option::Some(at_call) => {
+                graph.edges.push(1);
+                graph.edges.push(at_call);
+            },
         }
     }
     let nind = indirect.len() / PAIR_WORDS;
@@ -235,16 +235,16 @@ pub fn c_verify(
         if caller >= n {
             return fail(Status::UnknownFnId, caller, 0);
         }
-        let k = entry(in entries, caller, site);
         let mut count: u64 = 0;
-        if k != NONE {
+        let mut first: u64 = 0;
+        if let Option::Some(k) = entry(in entries, caller, site) {
             count = at(in entries, (k *% ENTRY_WORDS) +% Entry::TargetCount);
+            first = at(in entries, (k *% ENTRY_WORDS) +% Entry::FirstTarget);
         }
         if count == 0 {
             graph.unresolved.push(caller);
             graph.unresolved.push(site);
         } else {
-            let first = at(in entries, (k *% ENTRY_WORDS) +% Entry::FirstTarget);
             for t in 0..count {
                 let target = at(in pool, first +% t);
                 if target >= n {
@@ -329,19 +329,17 @@ fn push(
     // call that starts it.
     let mut len: u64 = 1;
     let mut cur = v;
-    let mut inst = NONE;
+    let mut inst: Option[u64] = Option::None;
     loop {
-        let p = at(in parent.as_slice(), cur *% LINK_WORDS);
-        if p == NONE {
+        if cur == root {
             break;
         }
+        let p = at(in parent.as_slice(), cur *% LINK_WORDS);
         len = len +% 1;
         if p == root {
             let link = cur *% LINK_WORDS;
             if at(in parent.as_slice(), link +% Link::HasInstruction) == 1 {
-                inst = at(in parent.as_slice(), link +% Link::Instruction);
-            } else {
-                inst = NONE;
+                inst = Option::Some(at(in parent.as_slice(), link +% Link::Instruction));
             }
         }
         cur = p;
@@ -349,12 +347,15 @@ fn push(
     let count = at(in r#out.as_slice(), FINDING_COUNT_WORD) +% 1;
     set(inout r#out, FINDING_COUNT_WORD, count);
     r#out.push(root);
-    if inst == NONE {
-        r#out.push(0);
-        r#out.push(0);
-    } else {
-        r#out.push(1);
-        r#out.push(inst);
+    match inst {
+        Option::None => {
+            r#out.push(0);
+            r#out.push(0);
+        },
+        Option::Some(at_call) => {
+            r#out.push(1);
+            r#out.push(at_call);
+        },
     }
     r#out.push(rule);
     r#out.push(v);
@@ -400,7 +401,8 @@ fn verify_root(
     let n = fns.len() / FN_WORDS;
     // Breadth-first search for shortest call paths: per function, the
     // parent, whether the call has an instruction, and the instruction.
-    let mut parent = filled(n *% LINK_WORDS, NONE);
+    // `seen` marks the functions whose words are set; `root` has no parent.
+    let mut parent = filled(n *% LINK_WORDS, 0);
     let mut seen = filled(n, 0);
     let mut traversal = Traversal { order: ChunkSeq::new(), stack: ChunkSeq::new() };
     set(inout seen, root, 1);
@@ -509,7 +511,7 @@ fn verify_root(
                 }
             }
             let frame = fw(in fns, u, FnWord::FrameBytes);
-            if deepest > (NONE -% frame) {
+            if deepest > (U64_MAX -% frame) {
                 push(inout r#out, in parent, root, root, Rule::StackDepthOverflow, 0, 0);
                 return;
             }

@@ -1,13 +1,15 @@
 // Session::snapshot for structural search. Lexical errors precede preflight,
 // parser diagnostics precede the AST guard, and only a successful large
 // snapshot replaces the editor's original resource failure.
-use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::CheckedFields;
 use @vesper/check-lower-input::checked_all;
 use @vesper/editor-guard::{
     GUARD_UNKNOWN,
     GuardLimits,
     ast_trip,
+    cannot_double,
     editor_limits,
+    hard_limits,
     lexical_trip,
     trip_message,
     unsupported_trip,
@@ -18,13 +20,19 @@ use @vesper/front::lex::lex_with_limits;
 use @vesper/front::parse::parse_tokens;
 use @vesper/front::util::{u8_at, w32};
 use @vesper/lsp-features::json::put;
-use @vesper/lsp-publish::{checked_params_profiled, publish_params, publish_params_recovering};
+use @vesper/lsp-publish::{
+    checked_params,
+    checked_params_profiled,
+    publish_params,
+    publish_params_recovering,
+};
 use @vesper/lsp::commands::PUBLICATION_RELATED;
 use self::answer::Answer;
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
 use self::lens::{poison_of, put_word, semantic_lens, unavailable_lens};
 use self::publish::{
     DiagBudget,
+    MAX_DIAGNOSTICS,
     TAG_PARSE,
     TAG_RESOURCE,
     TAG_SEMANTIC,
@@ -489,6 +497,41 @@ fn publish_semantic_budget(
     lens_refusal(in uri, version, in text, flags, inout params, in verdict_reason(verdict))
 }
 
+// "checked" for a buffer the editor's budgets refuse, when the checker finds
+// nothing in it and checking it cannot blow up (`cannot_double`). The checker
+// reads one buffer alone, so its diagnostics here would include names a
+// package supplies: they are not published. False for every other outcome,
+// which keeps the refusal.
+fn publish_checker_clean(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    inout params: ChunkSeq[u8],
+) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return false;
+    }
+    let mut d = diags_new();
+    let t = lex_with_limits(in bytes, inout d, MAX_SOURCE_BYTES, MAX_TOKENS, MAX_DIAGNOSTICS);
+    if t.limited || t.rejected || !d.code.is_empty() {
+        return false;
+    }
+    let p = parse_tokens(in bytes, sink t, sink d, MAX_DIAGNOSTICS, hard_limits().depth);
+    if !p.d.code.is_empty() || !cannot_double(in text) {
+        return false;
+    }
+    let CheckedFields::Fields(found, _) = checked_all(in text) else {
+        return false;
+    };
+    if found != 0 {
+        return false;
+    }
+    let hex = source_digest_hex(in bytes);
+    checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
+    true
+}
+
 // The refusal of a buffer over the editor's resource budgets
 // (`Session::diagnostics`): it is checked again under Lens's profile, and a
 // pass publishes "checked", a semantic failure its diagnostics, both marked
@@ -547,7 +590,9 @@ fn resource_refusal(
                 in PROFILE_LENS.as_bytes(),
             )
         },
-        _ => lens_refusal(in uri, version, in text, flags, inout params, in reason),
+        _ =>
+            publish_checker_clean(in uri, version, in text, inout params)
+                || lens_refusal(in uri, version, in text, flags, inout params, in reason),
     }
 }
 
@@ -668,6 +713,9 @@ fn publish_front_failure(
                     in reason.as_str(),
                 );
             }
+            if publish_checker_clean(in uri, version, in text, inout params) {
+                return true;
+            }
             let reason = trip_message(code);
             let input = reason_input(
                 in uri.as_bytes(),
@@ -707,6 +755,35 @@ pub fn publish_diagnostics(
         return true;
     }
     publish_semantic_budget(in uri, version, in text, flags, inout params)
+        || publish_checker_clean(in uri, version, in text, inout params)
+}
+
+// The params for a document `publish_diagnostics` declines: one warning that
+// the document is not analyzed, so that it never reads as clean.
+pub fn publish_unanalyzed(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8],
+) -> bool {
+    let bytes = text.as_bytes();
+    let input = reason_input(
+        in uri.as_bytes(),
+        in bytes,
+        flags,
+        TAG_UNSUPPORTED,
+        in UNANALYZED.as_bytes(),
+    );
+    let hex = source_digest_hex(in bytes);
+    publish_params(
+        inout params,
+        in input.as_slice(),
+        in text,
+        in uri.as_bytes(),
+        version,
+        in hex.as_bytes(),
+    )
 }
 
 // The params for a document `publish_diagnostics` declines: one warning that

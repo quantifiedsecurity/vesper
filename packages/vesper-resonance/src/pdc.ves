@@ -16,10 +16,9 @@
 // - 1 DuplicateNode(id), 2 UnknownNode(id), 3 CycleWithoutDelay(count,
 //   ids), 4 ZeroDelayFeedback(from, to), 5 LatencyOverflow(id).
 use self::{PdcFault};
-use self::seqs::{at, filled, heap_pop, heap_push, set, sort};
+use self::seqs::{U64_MAX, at, filled, heap_pop, heap_push, set, sort};
 
 // No index, buffer or reader.
-const NONE: u64 = 18446744073709551615;
 
 // The record sizes, in words: graph nodes, then the schedule's header, ops,
 // inputs and lines (an enum, not consts: other modules import them, and an
@@ -125,20 +124,20 @@ fn fail2(code: u64, a: u64, b: u64) -> ChunkSeq[u64] {
     r#out
 }
 
-// The spec index of node `id`, or `NONE`: a binary search of `keys`, the
-// sorted (id << KEY_SHIFT | index) words.
-fn index_of(in keys: ChunkSeq[u64], id: u64) -> u64 {
+// The spec index of node `id`: a binary search of `keys`, the sorted
+// (id << KEY_SHIFT | index) words.
+fn index_of(in keys: ChunkSeq[u64], id: u64) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = keys.len();
     loop {
         if lo >= hi {
-            return NONE;
+            return Option::None;
         }
         let mid = lo +% ((hi -% lo) / 2);
         let k = at(in keys.as_slice(), mid);
         let kid = k >> KEY_SHIFT;
         if kid == id {
-            return k & INDEX_MASK;
+            return Option::Some(k & INDEX_MASK);
         }
         if kid < id {
             lo = mid +% 1;
@@ -197,24 +196,29 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
         schedule.keys.push((node_id(in g, i) << KEY_SHIFT) | i);
     }
     sort(inout schedule.keys);
-    let mut dup = NONE;
+    let mut dup: Option[u64] = Option::None;
     for k in 1..n {
         let a = at(in schedule.keys.as_slice(), k -% 1);
         let b = at(in schedule.keys.as_slice(), k);
         if a >> KEY_SHIFT == b >> KEY_SHIFT {
             let i = b & INDEX_MASK;
-            if i < dup {
-                dup = i;
+            let lower = match dup {
+                Option::Some(found) => i < found,
+                Option::None => true,
+            };
+            if lower {
+                dup = Option::Some(i);
             }
         }
     }
-    if dup != NONE {
-        return fail1(PdcCode::DuplicateNode, node_id(in g, dup));
+    if let Option::Some(i) = dup {
+        return fail1(PdcCode::DuplicateNode, node_id(in g, i));
     }
 
     // Forward in-degrees and dependents (in spec order, as the Rust build
     // pushes them); the first unknown source or zero-delay feedback.
-    // Each input's source as a spec index, found once (`srcs`, by input).
+    // Each input's source as a spec index, found once (`srcs`, by input;
+    // only the slots of some node's inputs are set or read).
     let mut ninputs: u64 = 0;
     for i in 0..n {
         let end = node_first(in g, i) +% node_count(in g, i);
@@ -222,17 +226,16 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
             ninputs = end;
         }
     }
-    let mut srcs = filled(ninputs, NONE);
+    let mut srcs = filled(ninputs, 0);
     let mut indegree = filled(n, 0);
     let mut dep_count = filled(n +% 1, 0);
     for i in 0..n {
         let first = node_first(in g, i);
         for j in first..(first +% node_count(in g, i)) {
             let src = input_word(in g, n, j, GraphInput::Source);
-            let s = index_of(in schedule.keys, src);
-            if s == NONE {
+            let Option::Some(s) = index_of(in schedule.keys, src) else {
                 return fail1(PdcCode::UnknownNode, src);
-            }
+            };
             set(inout srcs, j, s);
             if input_word(in g, n, j, GraphInput::Kind) == InputKind::Forward {
                 let v_w = at(in indegree.as_slice(), i) +% 1;
@@ -317,7 +320,7 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
         }
         set(inout arrival, i, a);
         let lat = node_latency(in g, i);
-        if a > (NONE -% lat) {
+        if a > (U64_MAX -% lat) {
             return fail1(PdcCode::LatencyOverflow, node_id(in g, i));
         }
         set(inout out_lat, i, a +% lat);
@@ -328,16 +331,19 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     for p in 0..n {
         set(inout pos, at(in schedule.order.as_slice(), p), p);
     }
-    let mut last_read = filled(n, NONE);
+    let mut last_read = unread(n);
     for i in 0..n {
         let first = node_first(in g, i);
         for j in first..(first +% node_count(in g, i)) {
             if input_word(in g, n, j, GraphInput::Kind) == InputKind::Forward {
                 let s = at(in srcs.as_slice(), j);
-                let lr = at(in last_read.as_slice(), s);
                 let pi = at(in pos.as_slice(), i);
-                if lr == NONE || pi > lr {
-                    set(inout last_read, s, pi);
+                let later = match reader(in last_read.as_slice(), s) {
+                    Option::Some(lr) => pi > lr,
+                    Option::None => true,
+                };
+                if later {
+                    last_read.try_set(s, Option::Some(pi));
                 }
             }
         }
@@ -345,8 +351,7 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     // Sources whose last reader is position p, ascending.
     let mut die_count = filled(n +% 1, 0);
     for s in 0..n {
-        let lr = at(in last_read.as_slice(), s);
-        if lr != NONE {
+        if let Option::Some(lr) = reader(in last_read.as_slice(), s) {
             let v_w = at(in die_count.as_slice(), lr) +% 1;
             set(inout die_count, lr, v_w);
         }
@@ -359,8 +364,7 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     let mut die_fill = filled(n, 0);
     let mut dying = filled(at(in die_start.as_slice(), n), 0);
     for s in 0..n {
-        let lr = at(in last_read.as_slice(), s);
-        if lr != NONE {
+        if let Option::Some(lr) = reader(in last_read.as_slice(), s) {
             set(inout dying, at(in die_start.as_slice(), lr) +% at(in die_fill.as_slice(), lr), s);
             let v_w = at(in die_fill.as_slice(), lr) +% 1;
             set(inout die_fill, lr, v_w);
@@ -379,7 +383,8 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
     };
     // (source spec index, line) per feedback line, in line order.
     let mut buffer_count: u64 = 0;
-    let mut out_buf = filled(n, NONE);
+    // A node's output buffer, set when the node is scheduled and read after.
+    let mut out_buf = filled(n, 0);
     for p in 0..n {
         let i = at(in schedule.order.as_slice(), p);
         let count = node_count(in g, i);
@@ -480,6 +485,19 @@ pub fn p_compile(in g: Slice[u64], n: u64) -> ChunkSeq[u64] {
         r#out.push(at(in plan.lines.as_slice(), k));
     }
     r#out
+}
+
+// Per node, the order position of its last forward reader, none yet.
+fn unread(n: u64) -> ChunkSeq[Option[u64]] {
+    let mut s: ChunkSeq[Option[u64]] = ChunkSeq::with_capacity[Option[u64]](n);
+    for i in 0..n {
+        s.push(Option::None);
+    }
+    s
+}
+
+fn reader(in last_read: Slice[Option[u64]], s: u64) -> Option[u64] {
+    last_read.try_get(s).unwrap_or(Option::None)
 }
 
 // A free buffer (the smallest), or a new one.

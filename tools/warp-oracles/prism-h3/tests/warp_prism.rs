@@ -1747,8 +1747,12 @@ mod zero_rtt {
         }
         let mut sender = tls::early_start(&mut left, &client, &local, config.slots).unwrap();
         assert!(tls::early_start(&mut left, &client, &local, config.slots).is_err());
+        // The ClientHello, with both key shares, spans two Initials.
         let mut hello = vec![0; MTU];
         let n = tls::channel_send(&mut left, &client, now, &mut hello).unwrap() as usize;
+        assert_eq!(n, MTU);
+        let mut hello_rest = vec![0; MTU];
+        let n = tls::channel_send(&mut left, &client, now, &mut hello_rest).unwrap() as usize;
         assert_eq!(n, MTU);
         let mut ids = vec![];
         let mut datagrams = vec![];
@@ -1770,10 +1774,15 @@ mod zero_rtt {
         if lose_first {
             datagrams.remove(0);
         }
-        // Reorder the stream packets and coalesce one with the Initial.
-        hello.extend(datagrams.pop().unwrap());
+        // Reorder the stream packets and coalesce one with the Initial that
+        // completes the ClientHello.
+        hello_rest.extend(datagrams.pop().unwrap());
         wire.transfer(&mut hello, true);
-        let at = tls::channel_receive(&mut right, &mut server, &mut hello, now).unwrap() as usize;
+        let n = tls::channel_receive(&mut right, &mut server, &mut hello, now).unwrap();
+        assert_eq!(n as usize, MTU);
+        wire.transfer(&mut hello_rest, true);
+        let at =
+            tls::channel_receive(&mut right, &mut server, &mut hello_rest, now).unwrap() as usize;
         assert_eq!(at, MTU);
         assert_eq!(tls::channel_identity(&right).unwrap(), ticket.identity());
         let mut prefs = tls::preferences_new();
@@ -1791,7 +1800,7 @@ mod zero_rtt {
         for pkt in &mut datagrams {
             wire.transfer(pkt, true);
         }
-        datagrams.push(hello.split_off(at));
+        datagrams.push(hello_rest.split_off(at));
         let receiver = if permit {
             let mut early = tls::early_start(&mut right, &server, &remote, config.slots).unwrap();
             assert!(tls::early_open(&mut early, false).is_err());

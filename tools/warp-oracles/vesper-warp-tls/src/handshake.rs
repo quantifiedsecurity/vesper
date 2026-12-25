@@ -688,7 +688,12 @@ impl QuicTls {
             }
             let conn = &mut self.conn;
             let scratch = &self.scratch;
-            let r = with_capture(&mut self.captured, || conn.read_hs(scratch));
+            let level = match space {
+                Space::Initial => quic::Space::Initial,
+                Space::Handshake => quic::Space::Handshake,
+                Space::Data => quic::Space::ApplicationData,
+            };
+            let r = with_capture(&mut self.captured, || conn.read_hs_in_space(scratch, level));
             if let Err(e) = r {
                 return Err(tls_error(e, self.conn.alert()));
             }

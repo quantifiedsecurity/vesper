@@ -1,0 +1,348 @@
+// Tokens as `@vesper/loom-auth` mints and verifies them, and each way one has
+// to be refused.
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper/loom-auth::{
+    AuthError,
+    CAPABILITY_SECONDS,
+    Capability,
+    IDENTITY_SECONDS,
+    PROOF_SECONDS,
+    Proof,
+    Request,
+    Withdrawal,
+    mint_capability,
+    mint_identity,
+    mint_proof,
+    mint_withdrawal,
+    public_key,
+    verify_capability,
+    verify_identity,
+    verify_proof,
+    verify_withdrawal,
+};
+
+const FAILED: u64 = 1;
+const SEED_BYTES: u64 = 32;
+const PROVIDER_SEED: u8 = 1;
+const REGISTRY_SEED: u8 = 2;
+const CLIENT_SEED: u8 = 3;
+const OTHER_SEED: u8 = 4;
+const NOW: u64 = 1800000000;
+const ISSUER: Str = "https://id.localhost.invalid";
+const AUDIENCE: Str = "vesper-local-registry";
+const REGISTRY_ISSUER: Str = "https://localhost.invalid";
+const SUBJECT: Str = "alice";
+const SCOPE: Str = "publish:@acme/str";
+const METHOD: Str = "POST";
+const URL: Str = "http://127.0.0.1:8080/v1/publish/begin";
+const OTHER_METHOD: Str = "PUT";
+const OTHER_URL: Str = "http://127.0.0.1:8080/v1/publish/commit";
+const PROOF_ID: Str = "one";
+const NAME: Str = "@acme/str";
+const VERSION: Str = "1.0.0";
+const REASON: Str = "a bad build";
+const GARBAGE: Str = "not.a.token";
+const STRANGER: Str = "mallory";
+const DOT: u8 = 46;
+// What a verification came to: accepted, or the error it raised.
+const ACCEPTED: u64 = 0;
+const MALFORMED: u64 = 1;
+const SIGNATURE: u64 = 2;
+const EXPIRED: u64 = 3;
+const WRONG_ISSUER: u64 = 4;
+const WRONG_AUDIENCE: u64 = 5;
+const WRONG_REQUEST: u64 = 6;
+const STALE: u64 = 7;
+const WRONG_KEY: u64 = 8;
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in value.as_bytes());
+    r#out
+}
+
+fn seed(byte: u8) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.resize(SEED_BYTES, byte);
+    r#out
+}
+
+fn outcome(error: AuthError) -> u64 {
+    match error {
+        AuthError::TokenMalformed => MALFORMED,
+        AuthError::TokenSignature => SIGNATURE,
+        AuthError::TokenExpired => EXPIRED,
+        AuthError::TokenIssuer => WRONG_ISSUER,
+        AuthError::TokenAudience => WRONG_AUDIENCE,
+        AuthError::ProofRequest => WRONG_REQUEST,
+        AuthError::ProofStale => STALE,
+        AuthError::ProofKey => WRONG_KEY,
+    }
+}
+
+fn expect(got: u64, wanted: u64, in label: Str, inout all: bool) eff [Ffi[StdFs], Fail[IoError]] {
+    if got != wanted {
+        write_stderr(in "loom-auth: ".as_bytes());
+        write_stderr(in label.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        all = false;
+    }
+}
+
+fn identity(
+    in token: Slice[u8],
+    in key: Slice[u8],
+    in issuer: Str,
+    in audience: Str,
+    now: u64,
+) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[AuthError] in {
+        let subject = verify_identity(
+            in token,
+            in key,
+            in issuer.as_bytes(),
+            in audience.as_bytes(),
+            now,
+        );
+        let known = subject.as_slice().eq(in SUBJECT.as_bytes());
+        if known { ACCEPTED } else { MALFORMED }
+    } with {
+        return v => v,
+        raise(e, _) => outcome(e),
+    }
+}
+
+fn request(in method: Str, in url: Str, in token: Slice[u8]) -> Request {
+    let mut held = ChunkSeq::new[u8]();
+    held.extend(in token);
+    Request { method: text(in method), url: text(in url), token: held }
+}
+
+fn proved(in token: Slice[u8], in wanted: Request, now: u64) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[AuthError] in {
+        let _proof = verify_proof(in token, in wanted, now);
+        ACCEPTED
+    } with {
+        return v => v,
+        raise(e, _) => outcome(e),
+    }
+}
+
+// The proof the client with `key_seed` makes for `asked`, as a server that
+// accepts it holds it.
+fn held_proof(in asked: Request, in key_seed: Slice[u8]) -> Proof
+    eff [Ffi[Crypto], Fail[AuthError]] {
+    let token = mint_proof(in asked, in PROOF_ID.as_bytes(), NOW, in key_seed);
+    verify_proof(in token.as_slice(), in asked, NOW)
+}
+
+fn granted(in token: Slice[u8], in key: Slice[u8], in proof: Proof, now: u64) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[AuthError] in {
+        let capability = verify_capability(
+            in token,
+            in key,
+            in REGISTRY_ISSUER.as_bytes(),
+            in proof,
+            now,
+        );
+        let scoped = capability.scope.as_slice().eq(in SCOPE.as_bytes());
+        if scoped { ACCEPTED } else { MALFORMED }
+    } with {
+        return v => v,
+        raise(e, _) => outcome(e),
+    }
+}
+
+fn withdrawn(in token: Slice[u8], in proof: Proof) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[AuthError] in {
+        let withdrawal = verify_withdrawal(in token, in proof);
+        let named = withdrawal.reason.as_slice().eq(in REASON.as_bytes());
+        if named { ACCEPTED } else { MALFORMED }
+    } with {
+        return v => v,
+        raise(e, _) => outcome(e),
+    }
+}
+
+// Where the signature of `token` starts: its last dot.
+fn signature_start(in token: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    for i in 0..token.len() {
+        if token.try_get(i).unwrap_or(0) == DOT {
+            at = i;
+        }
+    }
+    at
+}
+
+// The header and claims of `claimed` under the signature of `signed`.
+fn spliced(in claimed: Slice[u8], in signed: Slice[u8]) -> ChunkSeq[u8] {
+    let end = signature_start(in claimed);
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..end {
+        r#out.push(claimed.try_get(i).unwrap_or(DOT));
+    }
+    for i in signature_start(in signed)..signed.len() {
+        r#out.push(signed.try_get(i).unwrap_or(DOT));
+    }
+    r#out
+}
+
+fn identities(inout all: bool) eff [Ffi[Crypto], Ffi[StdFs], Fail[IoError]] {
+    let provider = seed(PROVIDER_SEED);
+    let key = public_key(in provider.as_slice());
+    let other_seed = seed(OTHER_SEED);
+    let other = public_key(in other_seed.as_slice());
+    let token = mint_identity(
+        in ISSUER.as_bytes(),
+        in SUBJECT.as_bytes(),
+        in AUDIENCE.as_bytes(),
+        NOW,
+        in provider.as_slice(),
+    );
+    let t = token.as_slice();
+    let k = key.as_slice();
+    expect(identity(in t, in k, in ISSUER, in AUDIENCE, NOW), ACCEPTED, in "identity", inout all);
+    expect(
+        identity(in t, in other.as_slice(), in ISSUER, in AUDIENCE, NOW),
+        SIGNATURE,
+        in "identity from another provider",
+        inout all,
+    );
+    expect(
+        identity(in t, in k, in REGISTRY_ISSUER, in AUDIENCE, NOW),
+        WRONG_ISSUER,
+        in "identity of another issuer",
+        inout all,
+    );
+    expect(
+        identity(in t, in k, in ISSUER, in NAME, NOW),
+        WRONG_AUDIENCE,
+        in "identity for another audience",
+        inout all,
+    );
+    expect(
+        identity(in t, in k, in ISSUER, in AUDIENCE, NOW +% IDENTITY_SECONDS),
+        EXPIRED,
+        in "expired identity",
+        inout all,
+    );
+    let claimed = mint_identity(
+        in ISSUER.as_bytes(),
+        in STRANGER.as_bytes(),
+        in AUDIENCE.as_bytes(),
+        NOW,
+        in provider.as_slice(),
+    );
+    let changed = spliced(in claimed.as_slice(), in t);
+    expect(
+        identity(in changed.as_slice(), in k, in ISSUER, in AUDIENCE, NOW),
+        SIGNATURE,
+        in "altered identity",
+        inout all,
+    );
+    expect(
+        identity(in GARBAGE.as_bytes(), in k, in ISSUER, in AUDIENCE, NOW),
+        MALFORMED,
+        in "not a token",
+        inout all,
+    );
+}
+
+fn proofs(inout all: bool) eff [Ffi[Crypto], Ffi[StdFs], Fail[IoError]] {
+    let client = seed(CLIENT_SEED);
+    let bound = text(in GARBAGE);
+    let asked = request(in METHOD, in URL, in bound.as_slice());
+    let token = mint_proof(in asked, in PROOF_ID.as_bytes(), NOW, in client.as_slice());
+    let t = token.as_slice();
+    expect(proved(in t, in asked, NOW), ACCEPTED, in "proof", inout all);
+    let method = request(in OTHER_METHOD, in URL, in bound.as_slice());
+    expect(proved(in t, in method, NOW), WRONG_REQUEST, in "proof of another method", inout all);
+    let url = request(in METHOD, in OTHER_URL, in bound.as_slice());
+    expect(proved(in t, in url, NOW), WRONG_REQUEST, in "proof of another URL", inout all);
+    let capability = request(in METHOD, in URL, in SCOPE.as_bytes());
+    expect(
+        proved(in t, in capability, NOW),
+        WRONG_REQUEST,
+        in "proof for another capability token",
+        inout all,
+    );
+    expect(proved(in t, in asked, NOW +% PROOF_SECONDS +% 1), STALE, in "old proof", inout all);
+}
+
+// The capability token and the yank statement, both held to the proof's key.
+fn bound_tokens(inout all: bool) eff [Ffi[Crypto], Ffi[StdFs], Fail[IoError], Fail[AuthError]] {
+    let registry = seed(REGISTRY_SEED);
+    let key = public_key(in registry.as_slice());
+    let client = seed(CLIENT_SEED);
+    let other = seed(OTHER_SEED);
+    let nothing = ChunkSeq::new[u8]();
+    let asked = request(in METHOD, in URL, in nothing.as_slice());
+    let proof = held_proof(in asked, in client.as_slice());
+    let stranger = held_proof(in asked, in other.as_slice());
+    let mut thumbprint = ChunkSeq::new[u8]();
+    thumbprint.extend(in proof.thumbprint.as_slice());
+    let capability = Capability { subject: text(in SUBJECT), scope: text(in SCOPE), thumbprint };
+    let token = mint_capability(
+        in REGISTRY_ISSUER.as_bytes(),
+        in capability,
+        NOW,
+        in registry.as_slice(),
+    );
+    let t = token.as_slice();
+    let k = key.as_slice();
+    expect(granted(in t, in k, in proof, NOW), ACCEPTED, in "capability", inout all);
+    expect(
+        granted(in t, in proof.key.as_slice(), in proof, NOW),
+        SIGNATURE,
+        in "capability signed by another key",
+        inout all,
+    );
+    expect(
+        granted(in t, in k, in proof, NOW +% CAPABILITY_SECONDS),
+        EXPIRED,
+        in "expired capability",
+        inout all,
+    );
+    expect(
+        granted(in t, in k, in stranger, NOW),
+        WRONG_KEY,
+        in "capability taken by another key",
+        inout all,
+    );
+    let withdrawal = Withdrawal {
+        name: text(in NAME),
+        version: text(in VERSION),
+        reason: text(in REASON),
+    };
+    let statement = mint_withdrawal(in withdrawal, NOW, in client.as_slice());
+    let s = statement.as_slice();
+    expect(withdrawn(in s, in proof), ACCEPTED, in "yank statement", inout all);
+    expect(withdrawn(in s, in stranger), SIGNATURE, in "yank statement of another key", inout all);
+    expect(
+        withdrawn(in t, in proof),
+        MALFORMED,
+        in "a capability token as a yank statement",
+        inout all,
+    );
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto], Ffi[StdFs]] {
+    let mut all = true;
+    let ran = handle Fail[IoError] in {
+        handle Fail[AuthError] in {
+            identities(inout all);
+            proofs(inout all);
+            bound_tokens(inout all);
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if ran && all { 0 } else { FAILED }
+}

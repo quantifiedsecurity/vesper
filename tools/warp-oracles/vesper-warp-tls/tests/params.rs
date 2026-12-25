@@ -218,7 +218,9 @@ fn client_error_for_server_params(raw: Vec<u8>) -> TlsError {
             client_hello.extend(data);
         }
     }
-    server.read_hs(&client_hello).unwrap();
+    server
+        .read_hs_in_space(&client_hello, rustls::quic::Space::Initial)
+        .unwrap();
     client.set_peer_initial_scid(SERVER_SCID).unwrap();
     let mut space = Space::Initial;
     let mut offsets = [0u64; 3];

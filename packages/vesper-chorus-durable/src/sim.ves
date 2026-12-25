@@ -10,10 +10,6 @@
 use @vesper/chorus::simnet::{sm_chance, sm_next, sm_range};
 use self::error::{StorageError, sim_no_entry, sim_power_failed};
 
-const MAX_U64: u64 = 18446744073709551615;
-// The file number of a name that is not in a directory, and the cut of a file
-// that was not truncated.
-const NONE: u64 = MAX_U64;
 // Seeds the crash draws (ASCII "diskcras").
 const SEED_SIM_DISK_XOR: u64 = 7235441181414547827;
 // Even odds, per mille: whether an unsynced truncation survives a crash, and
@@ -22,19 +18,13 @@ const COIN_FLIP_PER_MILLE: u64 = 500;
 // Most garbage bytes a torn write leaves after a crash.
 const MAX_TORN_GARBAGE: u64 = 15;
 
-enum DirOpKind: _ {
-    Create,
-    Rename,
-    Remove,
-}
-
-copy struct DirOp {
-    kind: u64,
-    // The name operated on, and the new name of a rename.
-    name: u64,
-    to: u64,
-    // The file a create names.
-    file: u64,
+// A directory operation not yet synced. Names and files are numbers.
+copy enum DirOp {
+    // The name, and the file it now names.
+    Create(u64, u64),
+    // The old name and the new one.
+    Rename(u64, u64),
+    Remove(u64),
 }
 
 copy struct Span {
@@ -47,8 +37,8 @@ copy struct SimFile {
     cur: Span,
     synced: Span,
     // Shortest length since the last sync, if the file was truncated below its
-    // synced length, else `NONE`.
-    cut: u64,
+    // synced length.
+    cut: Option[u64],
 }
 
 pub copy struct SimDiskStats {
@@ -67,16 +57,16 @@ pub affine struct SimDisk {
     files: ChunkSeq[SimFile],
     bytes: ChunkSeq[u8],
     // The names, and for each the file it names now and at the last directory
-    // sync, or `NONE`.
+    // sync, if any.
     name_text: ChunkSeq[u8],
     name_off: ChunkSeq[u64],
     name_len: ChunkSeq[u64],
-    dir_cur: ChunkSeq[u64],
-    dir_synced: ChunkSeq[u64],
+    dir_cur: ChunkSeq[Option[u64]],
+    dir_synced: ChunkSeq[Option[u64]],
     pending: ChunkSeq[DirOp],
     rng: u64,
-    // Mutating operations left before the power fails, or `NONE`.
-    budget: u64,
+    // Mutating operations left before the power fails, when it is set to.
+    budget: Option[u64],
     pub stats: SimDiskStats,
 }
 
@@ -87,11 +77,11 @@ pub fn new_sim_disk(seed: u64) -> SimDisk {
         name_text: ChunkSeq::new[u8](),
         name_off: ChunkSeq::new[u64](),
         name_len: ChunkSeq::new[u64](),
-        dir_cur: ChunkSeq::new[u64](),
-        dir_synced: ChunkSeq::new[u64](),
+        dir_cur: ChunkSeq::new[Option[u64]](),
+        dir_synced: ChunkSeq::new[Option[u64]](),
         pending: ChunkSeq::new[DirOp](),
         rng: seed ^ SEED_SIM_DISK_XOR,
-        budget: NONE,
+        budget: Option::None,
         stats: SimDiskStats {
             syncs: 0,
             dir_syncs: 0,
@@ -166,22 +156,21 @@ fn name_equals(in d.{name_len, name_off, name_text}: SimDisk, i: u64, in name: S
     true
 }
 
-fn find_name(in d.{name_len, name_off, name_text}: SimDisk, in name: Str) -> u64 {
+fn find_name(in d.{name_len, name_off, name_text}: SimDisk, in name: Str) -> Option[u64] {
     let wanted = name.as_bytes();
     for i in 0..d.name_len.len() {
         if name_equals(in d, i, in wanted) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 fn intern_name(
     inout d.{dir_cur, dir_synced, name_len, name_off, name_text}: SimDisk,
     in name: Str,
 ) -> u64 {
-    let found = find_name(in d, in name);
-    if found != NONE {
+    if let Option::Some(found) = find_name(in d, in name) {
         return found;
     }
     let id = d.name_len.len();
@@ -189,35 +178,33 @@ fn intern_name(
     d.name_off.push(d.name_text.len());
     d.name_len.push(wanted.len());
     d.name_text.extend(in wanted);
-    d.dir_cur.push(NONE);
-    d.dir_synced.push(NONE);
+    d.dir_cur.push(Option::None);
+    d.dir_synced.push(Option::None);
     id
 }
 
-// The file `name` names now, or `NONE`.
-fn file_of(in d: SimDisk, in name: Str) -> u64 {
-    let id = find_name(in d, in name);
-    if id == NONE {
-        return NONE;
-    }
-    d.dir_cur.try_get(id).unwrap_or(NONE)
+// The file `name` names now, if it names one.
+fn file_of(in d: SimDisk, in name: Str) -> Option[u64] {
+    let id = find_name(in d, in name)?;
+    d.dir_cur.try_get(id)?
 }
 
 fn file_at(in d: SimDisk, file: u64) -> SimFile {
-    d.files.try_get(file).unwrap_or(SimFile { cur: empty_span(), synced: empty_span(), cut: NONE })
+    d.files.try_get(file)
+        .unwrap_or(SimFile { cur: empty_span(), synced: empty_span(), cut: Option::None })
 }
 
 // ---------------------------------------------------------------- operations
 
 // Counts one mutating operation against the power budget.
 fn spend(inout d.{budget}: SimDisk) -> Result[bool, StorageError] {
-    if d.budget == NONE {
+    let Option::Some(left) = d.budget else {
         return Result::Ok(true);
-    }
-    if d.budget == 0 {
+    };
+    if left == 0 {
         return Result::Err(sim_power_failed());
     }
-    d.budget = d.budget -% 1;
+    d.budget = Option::Some(left -% 1);
     Result::Ok(true)
 }
 
@@ -225,15 +212,12 @@ fn spend(inout d.{budget}: SimDisk) -> Result[bool, StorageError] {
 // remove, directory sync), every mutating operation fails without effect, as
 // if the power had failed between two of them. `sim_crash` restores power.
 pub fn sim_power_fail_after(inout d.{budget}: SimDisk, ops: u64) {
-    d.budget = ops;
+    d.budget = Option::Some(ops);
 }
 
 // The whole file, or `None` if it does not exist.
 pub fn sim_read(in d: SimDisk, in name: Str) -> Option[ChunkSeq[u8]] {
-    let file = file_of(in d, in name);
-    if file == NONE {
-        return Option::None;
-    }
+    let file = file_of(in d, in name)?;
     let f = file_at(in d, file);
     let mut kept = ChunkSeq::new[u8]();
     for i in 0..f.cur.len {
@@ -248,14 +232,17 @@ pub fn sim_append(
     in more: Slice[u8],
 ) -> Result[bool, StorageError] {
     spend(inout d)?;
-    let mut file = file_of(in d, in name);
-    if file == NONE {
-        let id = intern_name(inout d, in name);
-        file = d.files.len();
-        d.files.push(SimFile { cur: empty_span(), synced: empty_span(), cut: NONE });
-        let _ = d.dir_cur.try_set(id, file);
-        d.pending.push(DirOp { kind: DirOpKind::Create, name: id, to: NONE, file });
-    }
+    let file = match file_of(in d, in name) {
+        Option::Some(found) => found,
+        Option::None => {
+            let id = intern_name(inout d, in name);
+            let made = d.files.len();
+            d.files.push(SimFile { cur: empty_span(), synced: empty_span(), cut: Option::None });
+            let _ = d.dir_cur.try_set(id, Option::Some(made));
+            d.pending.push(DirOp::Create(id, made));
+            made
+        },
+    };
     let f = file_at(in d, file);
     let cur = push_span(inout d.bytes, in f.cur, in more);
     let _ = d.files.try_set(file, SimFile { cur, synced: f.synced, cut: f.cut });
@@ -264,15 +251,18 @@ pub fn sim_append(
 
 pub fn sim_truncate(inout d: SimDisk, in name: Str, len: u64) -> Result[bool, StorageError] {
     spend(inout d)?;
-    let file = file_of(in d, in name);
-    if file == NONE {
+    let Option::Some(file) = file_of(in d, in name) else {
         return Result::Err(sim_no_entry());
-    }
+    };
     let f = file_at(in d, file);
     if len < f.cur.len {
         let mut cut = f.cut;
-        if len < f.synced.len && len < cut {
-            cut = len;
+        let shortest = match cut {
+            Option::Some(before) => len < before,
+            Option::None => true,
+        };
+        if len < f.synced.len && shortest {
+            cut = Option::Some(len);
         }
         let cur = Span { off: f.cur.off, len, cap: f.cur.cap };
         let _ = d.files.try_set(file, SimFile { cur, synced: f.synced, cut });
@@ -283,36 +273,37 @@ pub fn sim_truncate(inout d: SimDisk, in name: Str, len: u64) -> Result[bool, St
 pub fn sim_sync(inout d: SimDisk, in name: Str) -> Result[bool, StorageError] {
     spend(inout d)?;
     d.stats.syncs = d.stats.syncs +% 1;
-    let file = file_of(in d, in name);
-    if file == NONE {
+    let Option::Some(file) = file_of(in d, in name) else {
         return Result::Err(sim_no_entry());
-    }
+    };
     let f = file_at(in d, file);
     let synced = copy_span(inout d.bytes, in f.cur, in f.synced);
-    let _ = d.files.try_set(file, SimFile { cur: f.cur, synced, cut: NONE });
+    let _ = d.files.try_set(file, SimFile { cur: f.cur, synced, cut: Option::None });
     Result::Ok(true)
 }
 
 pub fn sim_rename(inout d: SimDisk, in from: Str, in to: Str) -> Result[bool, StorageError] {
     spend(inout d)?;
-    let file = file_of(in d, in from);
-    if file == NONE {
+    let Option::Some(source) = find_name(in d, in from) else {
         return Result::Err(sim_no_entry());
-    }
-    let source = find_name(in d, in from);
+    };
+    let Option::Some(file) = file_of(in d, in from) else {
+        return Result::Err(sim_no_entry());
+    };
     let target = intern_name(inout d, in to);
-    let _ = d.dir_cur.try_set(source, NONE);
-    let _ = d.dir_cur.try_set(target, file);
-    d.pending.push(DirOp { kind: DirOpKind::Rename, name: source, to: target, file: NONE });
+    let _ = d.dir_cur.try_set(source, Option::None);
+    let _ = d.dir_cur.try_set(target, Option::Some(file));
+    d.pending.push(DirOp::Rename(source, target));
     Result::Ok(true)
 }
 
 pub fn sim_remove(inout d: SimDisk, in name: Str) -> Result[bool, StorageError] {
     spend(inout d)?;
-    if file_of(in d, in name) != NONE {
-        let id = find_name(in d, in name);
-        let _ = d.dir_cur.try_set(id, NONE);
-        d.pending.push(DirOp { kind: DirOpKind::Remove, name: id, to: NONE, file: NONE });
+    if let Option::Some(id) = find_name(in d, in name) {
+        if file_of(in d, in name) != Option::None {
+            let _ = d.dir_cur.try_set(id, Option::None);
+            d.pending.push(DirOp::Remove(id));
+        }
     }
     Result::Ok(true)
 }
@@ -323,7 +314,7 @@ pub fn sim_sync_dir(
     spend(inout d)?;
     d.stats.dir_syncs = d.stats.dir_syncs +% 1;
     for i in 0..d.dir_cur.len() {
-        let file = d.dir_cur.try_get(i).unwrap_or(NONE);
+        let file = d.dir_cur.try_get(i).unwrap_or(Option::None);
         let _ = d.dir_synced.try_set(i, file);
     }
     d.pending.clear();
@@ -337,10 +328,9 @@ pub fn sim_corrupt(
     at: u64,
     mask: u8,
 ) -> Result[bool, StorageError] {
-    let file = file_of(in d, in name);
-    if file == NONE {
+    let Option::Some(file) = file_of(in d, in name) else {
         return Result::Err(sim_no_entry());
-    }
+    };
     let f = file_at(in d, file);
     if at < f.cur.len {
         let b = byte_at(in d.bytes.as_slice(), f.cur.off +% at);
@@ -378,8 +368,10 @@ fn survivor(
     inout kept: ChunkSeq[u8],
 ) {
     let mut base = f.synced.len;
-    if f.cut != NONE && sm_chance(inout d.rng, COIN_FLIP_PER_MILLE) {
-        base = f.cut;
+    if let Option::Some(cut) = f.cut {
+        if sm_chance(inout d.rng, COIN_FLIP_PER_MILLE) {
+            base = cut;
+        }
     }
     kept.clear();
     for i in 0..base {
@@ -408,28 +400,30 @@ fn survivor(
 // directory.
 fn apply_pending(inout d.{dir_synced, pending}: SimDisk, keep: u64) {
     for i in 0..keep {
-        let op = d.pending
-            .try_get(i)
-            .unwrap_or(
-                DirOp { kind: DirOpKind::Remove, name: 0, to: NONE, file: NONE },
-            );
-        if op.kind == DirOpKind::Create {
-            let _ = d.dir_synced.try_set(op.name, op.file);
-        } else if op.kind == DirOpKind::Rename {
-            let file = d.dir_synced.try_get(op.name).unwrap_or(NONE);
-            if file != NONE {
-                let _ = d.dir_synced.try_set(op.name, NONE);
-                let _ = d.dir_synced.try_set(op.to, file);
-            }
-        } else {
-            let _ = d.dir_synced.try_set(op.name, NONE);
+        let Option::Some(op) = d.pending.try_get(i) else {
+            continue;
+        };
+        match op {
+            DirOp::Create(name, file) => {
+                let _ = d.dir_synced.try_set(name, Option::Some(file));
+            },
+            DirOp::Rename(from, to) => {
+                let file = d.dir_synced.try_get(from).unwrap_or(Option::None);
+                if file != Option::None {
+                    let _ = d.dir_synced.try_set(from, Option::None);
+                    let _ = d.dir_synced.try_set(to, file);
+                }
+            },
+            DirOp::Remove(name) => {
+                let _ = d.dir_synced.try_set(name, Option::None);
+            },
         }
     }
 }
 
-fn named(in dir: Slice[u64], file: u64) -> bool {
+fn named(in dir: Slice[Option[u64]], file: u64) -> bool {
     for held in dir {
-        if held == file {
+        if held == Option::Some(file) {
             return true;
         }
     }
@@ -440,7 +434,7 @@ fn named(in dir: Slice[u64], file: u64) -> bool {
 // directory operations since the last directory sync survives.
 pub fn sim_crash(inout d: SimDisk) {
     d.stats.crashes = d.stats.crashes +% 1;
-    d.budget = NONE;
+    d.budget = Option::None;
     let ops = d.pending.len();
     let keep = sm_range(inout d.rng, 0, ops);
     d.stats.lost_dir_ops = d.stats.lost_dir_ops +% (ops -% keep);
@@ -448,30 +442,28 @@ pub fn sim_crash(inout d: SimDisk) {
     d.pending.clear();
     let mut files = ChunkSeq::new[SimFile]();
     let mut bytes = ChunkSeq::new[u8]();
-    let mut renumbered = ChunkSeq::new[u64]();
+    let mut renumbered = ChunkSeq::new[Option[u64]]();
     let mut kept = ChunkSeq::new[u8]();
     for i in 0..d.files.len() {
         let f = file_at(in d, i);
         survivor(inout d, in d.bytes.as_slice(), in f, inout kept);
         // Files no name refers to are gone.
         if !named(in d.dir_synced.as_slice(), i) {
-            renumbered.push(NONE);
+            renumbered.push(Option::None);
             continue;
         }
-        renumbered.push(files.len());
+        renumbered.push(Option::Some(files.len()));
         let nothing = empty_span();
         let cur = push_span(inout bytes, in nothing, in kept.as_slice());
         let synced = push_span(inout bytes, in nothing, in kept.as_slice());
-        files.push(SimFile { cur, synced, cut: NONE });
+        files.push(SimFile { cur, synced, cut: Option::None });
     }
     d.files = files;
     d.bytes = bytes;
     for i in 0..d.dir_synced.len() {
-        let old = d.dir_synced.try_get(i).unwrap_or(NONE);
-        let now = if old == NONE {
-            NONE
-        } else {
-            renumbered.try_get(old).unwrap_or(NONE)
+        let now = match d.dir_synced.try_get(i).unwrap_or(Option::None) {
+            Option::Some(old) => renumbered.try_get(old).unwrap_or(Option::None),
+            Option::None => Option::None,
         };
         let _ = d.dir_synced.try_set(i, now);
         let _ = d.dir_cur.try_set(i, now);

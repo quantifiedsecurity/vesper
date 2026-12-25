@@ -34,8 +34,8 @@ pub const RDMA_MAX_REGIONS: u32 = 32768;
 const RKEY_SLOT_SHIFT: u32 = 16;
 const RKEY_GENERATION_MASK: u32 = 65535;
 const MAX_IN_FLIGHT: u32 = 4294967295;
-// Marks the end of a queue of work requests or receive completions.
-const NO_ENTRY: u64 = 18446744073709551615;
+// A `rdma_progress` bound that runs every queued request.
+const ALL_REQUESTS: u64 = 18446744073709551615;
 
 pub copy struct RdmaAccess {
     pub remote_write: bool,
@@ -170,10 +170,10 @@ copy struct Nic {
     next_slot: u32,
     generation: u32,
     regions: u32,
-    send_head: u64,
-    send_tail: u64,
-    recv_head: u64,
-    recv_tail: u64,
+    send_head: Option[u64],
+    send_tail: Option[u64],
+    recv_head: Option[u64],
+    recv_tail: Option[u64],
 }
 
 // Where a posted work request is in its life.
@@ -194,12 +194,12 @@ copy struct WorkRequest {
     remote_offset: u64,
     imm: u32,
     // The next request on the same send queue.
-    next: u64,
+    next: Option[u64],
 }
 
 copy struct RecvEntry {
     completion: RdmaRecvCompletion,
-    next: u64,
+    next: Option[u64],
 }
 
 // The simulated fabric.
@@ -254,10 +254,10 @@ fn empty_nic() -> Nic {
         next_slot: 0,
         generation: 0,
         regions: 0,
-        send_head: NO_ENTRY,
-        send_tail: NO_ENTRY,
-        recv_head: NO_ENTRY,
-        recv_tail: NO_ENTRY,
+        send_head: Option::None,
+        send_tail: Option::None,
+        recv_head: Option::None,
+        recv_tail: Option::None,
     }
 }
 
@@ -283,7 +283,7 @@ fn empty_request() -> WorkRequest {
         remote: RemoteSlotGrant { fabric: 0, node: 0, rkey: 0, len: 0 },
         remote_offset: 0,
         imm: 0,
-        next: NO_ENTRY,
+        next: Option::None,
     }
 }
 
@@ -299,7 +299,7 @@ fn set_request(inout f.{requests}: RdmaFabric, i: u64, request: WorkRequest) {
 }
 
 fn empty_recv() -> RecvEntry {
-    RecvEntry { completion: RdmaRecvCompletion { from: 0, imm: 0, bytes: 0 }, next: NO_ENTRY }
+    RecvEntry { completion: RdmaRecvCompletion { from: 0, imm: 0, bytes: 0 }, next: Option::None }
 }
 
 fn recv_at(in f: RdmaFabric, i: u64) -> RecvEntry {
@@ -363,10 +363,16 @@ pub fn rdma_wr_id(in lease: InFlightRdmaWrite) -> u64 {
     lease.wr_id
 }
 
-// The row of the live region at `slot` of `node`, plus one, or 0.
-fn row_plus_one(in f: RdmaFabric, node: u32, slot: u32) -> u64 {
+// The row of the live region at `slot` of `node`. `slot_rows` holds each
+// row plus one, so that a fresh zeroed entry means no region.
+fn live_row(in f: RdmaFabric, node: u32, slot: u32) -> Option[u64] {
     let at = widen_u64(slot) *% widen_u64(f.node_count) +% widen_u64(node);
-    f.slot_rows.try_get(at).unwrap_or(0)
+    let stored = f.slot_rows.try_get(at).unwrap_or(0);
+    if stored == 0 {
+        Option::None
+    } else {
+        Option::Some(stored -% 1)
+    }
 }
 
 fn set_slot_row(inout f.{node_count, slot_rows}: RdmaFabric, node: u32, slot: u32, value: u64) {
@@ -385,28 +391,27 @@ fn key_row(in f: RdmaFabric, key: RdmaLocalKey) -> Result[u64, RdmaError] {
     if key.node >= f.node_count {
         return Result::Err(RdmaError::RdmaUnknownNode(key.node));
     }
-    let found = row_plus_one(in f, key.node, key.slot);
-    if found == 0 || row_at(in f, found -% 1).generation != key.generation {
+    let Option::Some(row) = live_row(in f, key.node, key.slot) else {
+        return Result::Err(RdmaError::RdmaUseAfterDeregister);
+    };
+    if row_at(in f, row).generation != key.generation {
         return Result::Err(RdmaError::RdmaUseAfterDeregister);
     }
-    Result::Ok(found -% 1)
+    Result::Ok(row)
 }
 
-// The row a remote grant names, plus one, or 0.
-fn grant_row_plus_one(in f: RdmaFabric, node: u32, rkey: u32) -> u64 {
+// The row a remote grant names.
+fn grant_row(in f: RdmaFabric, node: u32, rkey: u32) -> Option[u64] {
     if node >= f.node_count {
-        return 0;
+        return Option::None;
     }
-    let found = row_plus_one(in f, node, rkey >> RKEY_SLOT_SHIFT);
-    if found == 0 {
-        return 0;
+    let Option::Some(row) = live_row(in f, node, rkey >> RKEY_SLOT_SHIFT) else {
+        return Option::None;
+    };
+    if (row_at(in f, row).generation & RKEY_GENERATION_MASK) != (rkey & RKEY_GENERATION_MASK) {
+        return Option::None;
     }
-    if (row_at(in f, found -% 1).generation & RKEY_GENERATION_MASK)
-        != (rkey & RKEY_GENERATION_MASK)
-    {
-        return 0;
-    }
-    found
+    Option::Some(row)
 }
 
 fn copy_bytes(in f: RdmaFabric, off: u64, len: u64) -> ChunkSeq[u8] {
@@ -438,7 +443,7 @@ fn store_request(inout f.{free_requests, requests}: RdmaFabric, request: WorkReq
 
 // Keep a receive completion in a polled entry, or a new one.
 fn store_recv(inout f.{free_recvs, recvs}: RdmaFabric, completion: RdmaRecvCompletion) -> u64 {
-    let added = RecvEntry { completion, next: NO_ENTRY };
+    let added = RecvEntry { completion, next: Option::None };
     let free = f.free_recvs.len();
     if free == 0 {
         f.recvs.push(added);
@@ -500,7 +505,7 @@ pub fn rdma_register(
         return Result::Err(RdmaError::RdmaTooManyRegions);
     }
     let mut slot = nic.next_slot;
-    while row_plus_one(in f, node, slot) != 0 {
+    while live_row(in f, node, slot) != Option::None {
         slot = (slot +% 1) % RDMA_MAX_REGIONS;
     }
     nic.next_slot = (slot +% 1) % RDMA_MAX_REGIONS;
@@ -640,29 +645,31 @@ pub fn rdma_post_write_with_imm(
             remote,
             remote_offset,
             imm,
-            next: NO_ENTRY,
+            next: Option::None,
         },
     );
     let mut nic = nic_at(in f, src.node);
-    if nic.send_tail == NO_ENTRY {
-        nic.send_head = index;
-    } else {
-        let mut last = request_at(in f, nic.send_tail);
-        last.next = index;
-        set_request(inout f, nic.send_tail, last);
+    match nic.send_tail {
+        Option::None => {
+            nic.send_head = Option::Some(index);
+        },
+        Option::Some(tail) => {
+            let mut last = request_at(in f, tail);
+            last.next = Option::Some(index);
+            set_request(inout f, tail, last);
+        },
     }
-    nic.send_tail = index;
+    nic.send_tail = Option::Some(index);
     set_nic(inout f, src.node, nic);
     Result::Ok(InFlightRdmaWrite { fabric: f.id, node: src.node, wr_id, entry: index })
 }
 
 // Write `data` into the remote region of `request`.
 fn place(inout f: RdmaFabric, request: WorkRequest, in data: Slice[u8]) -> RdmaWcStatus {
-    let found = grant_row_plus_one(in f, request.remote.node, request.remote.rkey);
-    if found == 0 {
+    let Option::Some(row) = grant_row(in f, request.remote.node, request.remote.rkey) else {
         return RdmaWcStatus::WcRemoteInvalidKey;
-    }
-    let target = row_at(in f, found -% 1);
+    };
+    let target = row_at(in f, row);
     if !target.remote_write {
         return RdmaWcStatus::WcRemoteAccess;
     }
@@ -676,30 +683,35 @@ fn place(inout f: RdmaFabric, request: WorkRequest, in data: Slice[u8]) -> RdmaW
 fn push_recv(inout f: RdmaFabric, node: u32, completion: RdmaRecvCompletion) {
     let index = store_recv(inout f, completion);
     let mut nic = nic_at(in f, node);
-    if nic.recv_tail == NO_ENTRY {
-        nic.recv_head = index;
-    } else {
-        let mut last = recv_at(in f, nic.recv_tail);
-        last.next = index;
-        set_recv(inout f, nic.recv_tail, last);
+    match nic.recv_tail {
+        Option::None => {
+            nic.recv_head = Option::Some(index);
+        },
+        Option::Some(tail) => {
+            let mut last = recv_at(in f, tail);
+            last.next = Option::Some(index);
+            set_recv(inout f, tail, last);
+        },
     }
-    nic.recv_tail = index;
+    nic.recv_tail = Option::Some(index);
     set_nic(inout f, node, nic);
 }
 
 // Execute the request at the head of `node`'s send queue.
-fn run_head(inout f: RdmaFabric, node: u32) {
+fn run_head(inout f: RdmaFabric, node: u32, index: u64) {
     let mut nic = nic_at(in f, node);
-    let index = nic.send_head;
     let mut request = request_at(in f, index);
     nic.send_head = request.next;
-    if nic.send_head == NO_ENTRY {
-        nic.send_tail = NO_ENTRY;
+    if nic.send_head == Option::None {
+        nic.send_tail = Option::None;
     }
     set_nic(inout f, node, nic);
     // The DMA read of the source happens now, not at post time. The source
     // region is pinned by the lease, so its row is still live.
-    let source = row_at(in f, row_plus_one(in f, node, request.src.slot) -% 1);
+    let source = match live_row(in f, node, request.src.slot) {
+        Option::Some(row) => row_at(in f, row),
+        Option::None => empty_row(),
+    };
     let data = copy_bytes(in f, source.off +% request.offset, request.len);
     request.status = place(inout f, request, in data[0..data.len()]);
     request.state = WrState::WrCompleted;
@@ -718,8 +730,11 @@ fn run_head(inout f: RdmaFabric, node: u32) {
 pub fn rdma_progress(inout f: RdmaFabric, max: u64) -> u64 {
     let mut done: u64 = 0;
     for node in 0..f.node_count {
-        while done < max && nic_at(in f, node).send_head != NO_ENTRY {
-            run_head(inout f, node);
+        while done < max {
+            let Option::Some(index) = nic_at(in f, node).send_head else {
+                break;
+            };
+            run_head(inout f, node, index);
             done = done +% 1;
         }
     }
@@ -740,10 +755,11 @@ fn finish_lease(inout f: RdmaFabric, sink lease: InFlightRdmaWrite) -> RdmaOutco
     set_request(inout f, entry, request);
     f.free_requests.push(entry);
     // The lease kept the source registered, so its row is still live.
-    let row = row_plus_one(in f, request.src.node, request.src.slot) -% 1;
-    let mut source = row_at(in f, row);
-    source.in_flight = source.in_flight -% 1;
-    set_row(inout f, row, source);
+    if let Option::Some(row) = live_row(in f, request.src.node, request.src.slot) {
+        let mut source = row_at(in f, row);
+        source.in_flight = source.in_flight -% 1;
+        set_row(inout f, row, source);
+    }
     if request.status == RdmaWcStatus::WcSuccess {
         RdmaOutcome::RdmaDone(
             RdmaWorkCompletion { wr_id, status: request.status, bytes: request.len },
@@ -771,7 +787,7 @@ pub fn rdma_await_wc(inout f: RdmaFabric, sink lease: InFlightRdmaWrite) -> Rdma
         return RdmaOutcome::RdmaForeign(lease);
     }
     if !completed(in f, in lease) {
-        let _ran = rdma_progress(inout f, NO_ENTRY);
+        let _ran = rdma_progress(inout f, ALL_REQUESTS);
     }
     if completed(in f, in lease) {
         finish_lease(inout f, sink lease)
@@ -787,14 +803,14 @@ pub fn rdma_poll_recv(inout f: RdmaFabric, node: u32) -> Option[RdmaRecvCompleti
         return Option::None;
     }
     let mut nic = nic_at(in f, node);
-    if nic.recv_head == NO_ENTRY {
+    let Option::Some(head) = nic.recv_head else {
         return Option::None;
-    }
-    let entry = recv_at(in f, nic.recv_head);
-    f.free_recvs.push(nic.recv_head);
+    };
+    let entry = recv_at(in f, head);
+    f.free_recvs.push(head);
     nic.recv_head = entry.next;
-    if nic.recv_head == NO_ENTRY {
-        nic.recv_tail = NO_ENTRY;
+    if nic.recv_head == Option::None {
+        nic.recv_tail = Option::None;
     }
     set_nic(inout f, node, nic);
     Option::Some(entry.completion)
@@ -837,10 +853,9 @@ pub fn rdma_read_remote(in f: RdmaFabric, grant: RemoteSlotGrant) -> Option[Chun
     if grant.fabric != f.id {
         return Option::None;
     }
-    let found = grant_row_plus_one(in f, grant.node, grant.rkey);
-    if found == 0 {
+    let Option::Some(found) = grant_row(in f, grant.node, grant.rkey) else {
         return Option::None;
-    }
-    let row = row_at(in f, found -% 1);
+    };
+    let row = row_at(in f, found);
     Option::Some(copy_bytes(in f, row.off, row.len))
 }

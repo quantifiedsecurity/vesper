@@ -2754,7 +2754,6 @@ pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> 
 // where `pem` would parse them.
 
 const KEY_DECODE_INVALID: u64 = 0;
-const KD_NONE: u64 = 18446744073709551615;
 const KD_KEYID_BYTES: u64 = 32;
 const KD_ALG_RSA: u64 = 1;
 const KD_ALG_EC: u64 = 2;
@@ -2879,27 +2878,26 @@ fn kd_lit_eq(in c: ChunkSeq[u8], from: u64, to: u64, in lit: Str) -> bool {
     }
 }
 
-// The position of member `name`'s value in the canonical object at `obj`,
-// or `KD_NONE`.
-fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
+// The position of member `name`'s value in the canonical object at `obj`.
+fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> Option[u64] {
     if at_u8(in c.as_slice(), obj) != BYTE_LBRACE {
-        return KD_NONE;
+        return Option::None;
     }
     let n = c.len();
     let mut i = obj +% 1;
     loop {
         if i >= n || at_u8(in c.as_slice(), i) != BYTE_QUOTE {
-            return KD_NONE;
+            return Option::None;
         }
         let key_end = kd_skip_string(in c, i);
         let hit = kd_lit_eq(in c, (i +% 1), (key_end -% 1), in name);
         let value = key_end +% 1;
         if hit {
-            return value;
+            return Option::Some(value);
         }
         i = kd_skip_value(in c, value);
         if at_u8(in c.as_slice(), i) != BYTE_COMMA {
-            return KD_NONE;
+            return Option::None;
         }
         i = i +% 1;
     }
@@ -2907,7 +2905,7 @@ fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
 
 // Whether the canonical string at `pos` equals `lit` (escape-free).
 fn kd_string_is(in c: ChunkSeq[u8], pos: u64, in lit: Str) -> bool {
-    if pos == KD_NONE || at_u8(in c.as_slice(), pos) != BYTE_QUOTE {
+    if at_u8(in c.as_slice(), pos) != BYTE_QUOTE {
         return false;
     }
     let end = kd_skip_string(in c, pos);
@@ -2956,16 +2954,15 @@ fn kd_hex_bytes(in text: Slice[u8], inout public: ChunkSeq[u8]) -> bool {
 }
 
 // `pem`'s `read_until`, quirks included: a mismatch restarts the marker
-// without re-testing the current byte. The index after the marker, or
-// `KD_NONE`.
-fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> u64 {
+// without re-testing the current byte. The index after the marker.
+fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> Option[u64] {
     let n = s.len();
     let m = marker.len();
     let mut index = from;
     let mut found: u64 = 0;
     loop {
         if (n -% index) < (m -% found) {
-            return KD_NONE;
+            return Option::None;
         }
         if at_u8(in s.as_slice(), index) == str_byte(in marker, found) {
             found = found +% 1;
@@ -2974,8 +2971,16 @@ fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> u64 {
         }
         index = index +% 1;
         if found == m {
-            return index;
+            return Option::Some(index);
         }
+    }
+}
+
+// Whether `marker`, searched for from `from`, ends at or before `to`.
+fn kd_ends_within(in s: ChunkSeq[u8], from: u64, in marker: Str, to: u64) -> bool {
+    match kd_read_until(in s, from, in marker) {
+        Option::Some(end) => end <= to,
+        Option::None => false,
     }
 }
 
@@ -3082,25 +3087,21 @@ fn kd_base64_decode(in s: ChunkSeq[u8], from: u64, to: u64, inout der: ChunkSeq[
 // The first PEM block of `text` as `pem::parse` reads it: decoded contents
 // into `der`.
 fn kd_pem_der(in text: ChunkSeq[u8], inout der: ChunkSeq[u8]) -> bool {
-    let after_begin = kd_read_until(in text, 0, in "-----BEGIN ");
-    if after_begin == KD_NONE {
+    let Option::Some(after_begin) = kd_read_until(in text, 0, in "-----BEGIN ") else {
         return false;
-    }
-    let after_tag = kd_read_until(in text, after_begin, in "-----");
-    if after_tag == KD_NONE {
+    };
+    let Option::Some(after_tag) = kd_read_until(in text, after_begin, in "-----") else {
         return false;
-    }
+    };
     let tag_end = after_tag -% 5;
     let payload_from = kd_skip_ascii_ws(in text, after_tag);
-    let after_payload = kd_read_until(in text, payload_from, in "-----END ");
-    if after_payload == KD_NONE {
+    let Option::Some(after_payload) = kd_read_until(in text, payload_from, in "-----END ") else {
         return false;
-    }
+    };
     let payload_to = after_payload -% 9;
-    let after_end_tag = kd_read_until(in text, after_payload, in "-----");
-    if after_end_tag == KD_NONE {
+    let Option::Some(after_end_tag) = kd_read_until(in text, after_payload, in "-----") else {
         return false;
-    }
+    };
     let end_from = after_payload;
     let end_to = after_end_tag -% 5;
     if tag_end == after_begin || end_to == end_from {
@@ -3112,19 +3113,16 @@ fn kd_pem_der(in text: ChunkSeq[u8], inout der: ChunkSeq[u8]) -> bool {
         return false;
     }
     // A header block would make `pem` read headers; none is accepted here.
-    let blank_lf = kd_read_until(in text, payload_from, in "\n\n");
-    if blank_lf != KD_NONE && blank_lf <= payload_to {
-        return false;
-    }
-    let blank_crlf = kd_read_until(in text, payload_from, in "\r\n\r\n");
-    if blank_crlf != KD_NONE && blank_crlf <= payload_to {
+    if kd_ends_within(in text, payload_from, in "\n\n", payload_to)
+        || kd_ends_within(in text, payload_from, in "\r\n\r\n", payload_to)
+    {
         return false;
     }
     kd_base64_decode(in text, payload_from, payload_to, inout der)
 }
 
 // The end of the DER element with `tag` at `pos` (bounded by `limit`), its
-// value in `[vs, ve)`; `KD_NONE` when absent or not minimally encoded.
+// value in `[vs, ve)`; `None` when absent or not minimally encoded.
 fn kd_tlv(
     in der: ChunkSeq[u8],
     pos: u64,
@@ -3132,9 +3130,9 @@ fn kd_tlv(
     tag: u8,
     inout vs: u64,
     inout ve: u64,
-) -> u64 {
+) -> Option[u64] {
     if (pos +% 1) >= limit || at_u8(in der.as_slice(), pos) != tag {
-        return KD_NONE;
+        return Option::None;
     }
     let l0 = at_u8(in der.as_slice(), (pos +% 1));
     let mut header: u64 = 2;
@@ -3143,33 +3141,33 @@ fn kd_tlv(
         len = widen_u64(l0);
     } else if l0 == DER_LONG_LEN_1 {
         if (pos +% 2) >= limit {
-            return KD_NONE;
+            return Option::None;
         }
         len = widen_u64(at_u8(in der.as_slice(), (pos +% 2)));
         if len < DER_MIN_LONG_1 {
-            return KD_NONE;
+            return Option::None;
         }
         header = 3;
     } else if l0 == DER_LONG_LEN_2 {
         if (pos +% 3) >= limit {
-            return KD_NONE;
+            return Option::None;
         }
         len = (widen_u64(at_u8(in der.as_slice(), (pos +% 2))) << DER_BYTE_BITS)
             | widen_u64(at_u8(in der.as_slice(), (pos +% 3)));
         if len < DER_MIN_LONG_2 {
-            return KD_NONE;
+            return Option::None;
         }
         header = 4;
     } else {
-        return KD_NONE;
+        return Option::None;
     }
     let start = pos +% header;
     if start > limit || len > (limit -% start) {
-        return KD_NONE;
+        return Option::None;
     }
     vs = start;
     ve = start +% len;
-    ve
+    Option::Some(ve)
 }
 
 fn kd_oid_rsa() -> ChunkSeq[u8] {
@@ -3221,44 +3219,58 @@ fn kd_spki(in der: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
     let n = der.len();
     let mut body_s: u64 = 0;
     let mut body_e: u64 = 0;
-    if kd_tlv(in der, 0, n, DER_TAG_SEQUENCE, inout body_s, inout body_e) != n {
+    if kd_tlv(in der, 0, n, DER_TAG_SEQUENCE, inout body_s, inout body_e) != Option::Some(n) {
         return false;
     }
     let mut id_s: u64 = 0;
     let mut id_e: u64 = 0;
-    let after_id = kd_tlv(in der, body_s, body_e, DER_TAG_SEQUENCE, inout id_s, inout id_e);
-    if after_id == KD_NONE {
+    let Option::Some(after_id) = kd_tlv(
+        in der,
+        body_s,
+        body_e,
+        DER_TAG_SEQUENCE,
+        inout id_s,
+        inout id_e,
+    ) else {
         return false;
-    }
+    };
     let mut oid_s: u64 = 0;
     let mut oid_e: u64 = 0;
-    let after_oid = kd_tlv(in der, id_s, id_e, DER_TAG_OID, inout oid_s, inout oid_e);
-    if after_oid == KD_NONE {
+    let Option::Some(after_oid) = kd_tlv(
+        in der,
+        id_s,
+        id_e,
+        DER_TAG_OID,
+        inout oid_s,
+        inout oid_e,
+    ) else {
         return false;
-    }
+    };
     let mut param_s: u64 = 0;
     let mut param_e: u64 = 0;
-    let mut after_param: u64 = KD_NONE;
-    if alg == KD_ALG_EC {
+    let after_param = if alg == KD_ALG_EC {
         if !kd_span_eq(in der, oid_s, oid_e, in kd_oid_ec_public_key()) {
             return false;
         }
-        after_param = kd_tlv(in der, after_oid, id_e, DER_TAG_OID, inout param_s, inout param_e);
+        let end = kd_tlv(in der, after_oid, id_e, DER_TAG_OID, inout param_s, inout param_e);
         if !kd_span_eq(in der, param_s, param_e, in kd_oid_secp256r1()) {
             return false;
         }
+        end
     } else {
         if !kd_span_eq(in der, oid_s, oid_e, in kd_oid_rsa()) {
             return false;
         }
-        after_param = kd_tlv(in der, after_oid, id_e, DER_TAG_NULL, inout param_s, inout param_e);
-    }
-    if after_param != id_e {
+        kd_tlv(in der, after_oid, id_e, DER_TAG_NULL, inout param_s, inout param_e)
+    };
+    if after_param != Option::Some(id_e) {
         return false;
     }
     let mut bit_s: u64 = 0;
     let mut bit_e: u64 = 0;
-    if kd_tlv(in der, after_id, body_e, DER_TAG_BIT_STRING, inout bit_s, inout bit_e) != body_e {
+    if kd_tlv(in der, after_id, body_e, DER_TAG_BIT_STRING, inout bit_s, inout bit_e)
+        != Option::Some(body_e)
+    {
         return false;
     }
     if bit_e <= bit_s || at_u8(in der.as_slice(), bit_s) != 0 {
@@ -3304,14 +3316,19 @@ fn kd_pem_key(
 // The key kind of the canonical key object, its public key bytes in
 // `public`; `KEY_DECODE_INVALID` when `tough` would not parse it.
 fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8], inout decoder: KeyDecoder) -> u64 {
-    let keytype = kd_member(in c, 0, in "keytype");
-    let scheme = kd_member(in c, 0, in "scheme");
-    let keyval = kd_member(in c, 0, in "keyval");
-    if keytype == KD_NONE || scheme == KD_NONE || keyval == KD_NONE {
+    let Option::Some(keytype) = kd_member(in c, 0, in "keytype") else {
         return KEY_DECODE_INVALID;
-    }
-    let public_at = kd_member(in c, keyval, in "public");
-    if public_at == KD_NONE || at_u8(in c.as_slice(), public_at) != BYTE_QUOTE {
+    };
+    let Option::Some(scheme) = kd_member(in c, 0, in "scheme") else {
+        return KEY_DECODE_INVALID;
+    };
+    let Option::Some(keyval) = kd_member(in c, 0, in "keyval") else {
+        return KEY_DECODE_INVALID;
+    };
+    let Option::Some(public_at) = kd_member(in c, keyval, in "public") else {
+        return KEY_DECODE_INVALID;
+    };
+    if at_u8(in c.as_slice(), public_at) != BYTE_QUOTE {
         return KEY_DECODE_INVALID;
     }
     decoder.text.clear();
@@ -3355,7 +3372,7 @@ fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8], inout decoder: Ke
 // (whitespace allowed, keys decoded), with the number of members of that
 // name in `count`. `serde` refuses a repeated field of a typed struct, where
 // the canonical form keeps one.
-fn kd_raw_member(in src: ChunkSeq[u8], obj: u64, in name: Str, inout count: u64) -> u64 {
+fn kd_raw_member(in src: ChunkSeq[u8], obj: u64, in name: Str, inout count: u64) -> Option[u64] {
     raw_member_policy(in src, obj, in name, false, inout count)
 }
 
@@ -3365,15 +3382,15 @@ fn raw_member_policy(
     in name: Str,
     last: bool,
     inout count: u64,
-) -> u64 {
+) -> Option[u64] {
     count = 0;
     if at_u8(in src.as_slice(), obj) != BYTE_LBRACE {
-        return KD_NONE;
+        return Option::None;
     }
-    let mut first = KD_NONE;
+    let mut first: Option[u64] = Option::None;
     let mut i = canon_skip_ws(in src, (obj +% 1));
     if at_u8(in src.as_slice(), i) == BYTE_RBRACE {
-        return KD_NONE;
+        return Option::None;
     }
     loop {
         let plain = canon_plain_end(in src, i);
@@ -3387,8 +3404,8 @@ fn raw_member_policy(
         let value = canon_skip_ws(in src, (canon_skip_ws(in src, key_end) +% 1));
         if matches {
             count = count +% 1;
-            if last || first == KD_NONE {
-                first = value;
+            if last || first == Option::None {
+                first = Option::Some(value);
             }
         }
         i = canon_skip_ws(in src, kd_skip_value(in src, value));
@@ -3397,6 +3414,14 @@ fn raw_member_policy(
         }
         i = canon_skip_ws(in src, (i +% 1));
     }
+}
+
+// The value of the one member `name` of the raw object at `obj`; `None` when
+// the object lacks it or repeats it.
+fn kd_raw_only(in src: ChunkSeq[u8], obj: u64, in name: Str) -> Option[u64] {
+    let mut count: u64 = 0;
+    let value = kd_raw_member(in src, obj, in name, inout count);
+    if count == 1 { value } else { Option::None }
 }
 
 // Whether the key object repeats `keytype`, `scheme`, `keyval` or
@@ -3415,6 +3440,9 @@ fn kd_key_repeats_field(in src: ChunkSeq[u8], root: u64) -> bool {
     if count > 1 {
         return true;
     }
+    let Option::Some(keyval) = keyval else {
+        return false;
+    };
     let _p = kd_raw_member(in src, keyval, in "public", inout count);
     count > 1
 }
@@ -3505,7 +3533,7 @@ fn rt_hex_id(in c: ChunkSeq[u8], pos: u64, inout id: ChunkSeq[u8]) -> bool {
 }
 
 // One member of the canonical object whose key quote is at `i`: key span
-// `[ks, ke)`, value span `[vs, ve)`; the next key quote, or `KD_NONE` after
+// `[ks, ke)`, value span `[vs, ve)`; the next key quote, or `None` after
 // the last member.
 fn rt_entry(
     in c: ChunkSeq[u8],
@@ -3514,15 +3542,15 @@ fn rt_entry(
     inout ke: u64,
     inout vs: u64,
     inout ve: u64,
-) -> u64 {
+) -> Option[u64] {
     ks = i +% 1;
     ke = kd_skip_string(in c, i) -% 1;
     vs = ke +% 2;
     ve = kd_skip_value(in c, vs);
     if at_u8(in c.as_slice(), ve) == BYTE_COMMA {
-        return (ve +% 1);
+        return Option::Some(ve +% 1);
     }
-    KD_NONE
+    Option::None
 }
 
 // An integer `>= 1` that fits `u64`.
@@ -3584,28 +3612,33 @@ fn rt_role_code(in c: ChunkSeq[u8], ks: u64, ke: u64) -> u64 {
 }
 
 // The next member of the raw object at `obj`'s iteration: key text in `key`,
-// value position in `vpos`; the next key position or `KD_NONE`.
-fn rt_raw_entry(in src: ChunkSeq[u8], i: u64, inout key: ChunkSeq[u8], inout vpos: u64) -> u64 {
+// value position in `vpos`; the next key position, or `None` after the last.
+fn rt_raw_entry(
+    in src: ChunkSeq[u8],
+    i: u64,
+    inout key: ChunkSeq[u8],
+    inout vpos: u64,
+) -> Option[u64] {
     let mut err: u64 = CANON_OK;
     let key_end = canon_decode_string(in src, i, inout key, inout err);
     vpos = canon_skip_ws(in src, (canon_skip_ws(in src, key_end) +% 1));
     let after = canon_skip_ws(in src, kd_skip_value(in src, vpos));
     if at_u8(in src.as_slice(), after) == BYTE_COMMA {
-        return canon_skip_ws(in src, (after +% 1));
+        return Option::Some(canon_skip_ws(in src, (after +% 1)));
     }
-    KD_NONE
+    Option::None
 }
 
-// The first key position of the raw object at `obj`, `KD_NONE` if empty.
-fn rt_raw_first(in src: ChunkSeq[u8], obj: u64) -> u64 {
+// The first key position of the raw object at `obj`, `None` if empty.
+fn rt_raw_first(in src: ChunkSeq[u8], obj: u64) -> Option[u64] {
     if at_u8(in src.as_slice(), obj) != BYTE_LBRACE {
-        return KD_NONE;
+        return Option::None;
     }
     let i = canon_skip_ws(in src, (obj +% 1));
     if at_u8(in src.as_slice(), i) == BYTE_QUOTE {
-        return i;
+        return Option::Some(i);
     }
-    KD_NONE
+    Option::None
 }
 
 // Whether the raw document repeats a field `serde` refuses: of `Signed`,
@@ -3626,6 +3659,9 @@ fn rt_raw_repeats(
     if count > 1 {
         return true;
     }
+    let Option::Some(signed) = signed else {
+        return false;
+    };
     let _b = kd_raw_member(in src, signed, in "spec_version", inout count);
     if count > 1 {
         return true;
@@ -3650,14 +3686,14 @@ fn rt_raw_repeats(
     if count > 1 {
         return true;
     }
-    let mut i = rt_raw_first(in src, keys);
-    loop {
-        if i == KD_NONE {
-            break;
-        }
+    let mut next_key = match keys {
+        Option::Some(at) => rt_raw_first(in src, at),
+        Option::None => Option::None,
+    };
+    while let Option::Some(i) = next_key {
         key.clear();
         let mut vpos: u64 = 0;
-        i = rt_raw_entry(in src, i, inout key, inout vpos);
+        next_key = rt_raw_entry(in src, i, inout key, inout vpos);
         if kd_key_repeats_field(in src, vpos) {
             return true;
         }
@@ -3683,14 +3719,14 @@ fn rt_raw_repeats(
         }
         id_ends.push(ids.len());
     }
-    let mut r = rt_raw_first(in src, roles);
-    loop {
-        if r == KD_NONE {
-            return false;
-        }
+    let mut next_role = match roles {
+        Option::Some(at) => rt_raw_first(in src, at),
+        Option::None => Option::None,
+    };
+    while let Option::Some(r) = next_role {
         key.clear();
         let mut vpos: u64 = 0;
-        r = rt_raw_entry(in src, r, inout key, inout vpos);
+        next_role = rt_raw_entry(in src, r, inout key, inout vpos);
         let _k = kd_raw_member(in src, vpos, in "keyids", inout count);
         if count > 1 {
             return true;
@@ -3700,6 +3736,7 @@ fn rt_raw_repeats(
             return true;
         }
     }
+    false
 }
 
 // Parses the `signed` root of a `root.json`. On `ROOT_OK`: `nums` holds the
@@ -3770,30 +3807,35 @@ fn parse_root_fields(in doc: ChunkSeq[u8], fields: RootFields) -> Option[PackedM
     };
     let buffers = take_buffers(inout document.frames);
     let c = document.data;
-    let signed = kd_member(in c, 0, in "signed");
-    let sigs = kd_member(in c, 0, in "signatures");
-    if signed == KD_NONE
-        || sigs == KD_NONE
-        || at_u8(in c.as_slice(), signed) != BYTE_LBRACE
+    let Option::Some(signed) = kd_member(in c, 0, in "signed") else {
+        return Option::None;
+    };
+    let Option::Some(sigs) = kd_member(in c, 0, in "signatures") else {
+        return Option::None;
+    };
+    if at_u8(in c.as_slice(), signed) != BYTE_LBRACE
         || at_u8(in c.as_slice(), sigs) != BYTE_LBRACKET
     {
         return Option::None;
     }
-    let spec = kd_member(in c, signed, in "spec_version");
-    let cs = kd_member(in c, signed, in "consistent_snapshot");
-    let ver = kd_member(in c, signed, in "version");
-    let exp = kd_member(in c, signed, in "expires");
-    let keys = kd_member(in c, signed, in "keys");
-    let roles = kd_member(in c, signed, in "roles");
-    if spec == KD_NONE
-        || cs == KD_NONE
-        || ver == KD_NONE
-        || exp == KD_NONE
-        || keys == KD_NONE
-        || roles == KD_NONE
-    {
+    let Option::Some(spec) = kd_member(in c, signed, in "spec_version") else {
         return Option::None;
-    }
+    };
+    let Option::Some(cs) = kd_member(in c, signed, in "consistent_snapshot") else {
+        return Option::None;
+    };
+    let Option::Some(ver) = kd_member(in c, signed, in "version") else {
+        return Option::None;
+    };
+    let Option::Some(exp) = kd_member(in c, signed, in "expires") else {
+        return Option::None;
+    };
+    let Option::Some(keys) = kd_member(in c, signed, in "keys") else {
+        return Option::None;
+    };
+    let Option::Some(roles) = kd_member(in c, signed, in "roles") else {
+        return Option::None;
+    };
     if at_u8(in c.as_slice(), spec) != BYTE_QUOTE
         || at_u8(in c.as_slice(), exp) != BYTE_QUOTE
         || at_u8(in c.as_slice(), keys) != BYTE_LBRACE
@@ -3829,48 +3871,46 @@ fn parse_root_fields(in doc: ChunkSeq[u8], fields: RootFields) -> Option[PackedM
     }
     let mut key_public = buffers.storage;
     let mut key_count: u64 = 0;
-    let mut i = keys +% 1;
-    if at_u8(in c.as_slice(), i) == BYTE_QUOTE {
-        loop {
-            if i == KD_NONE {
-                break;
-            }
-            let mut ks: u64 = 0;
-            let mut ke: u64 = 0;
-            let mut vs: u64 = 0;
-            let mut ve: u64 = 0;
-            i = rt_entry(in c, i, inout ks, inout ke, inout vs, inout ve);
-            let before = bytes.len();
-            if !rt_hex_id(in c, ks -% 1, inout bytes) {
+    let mut next_key: Option[u64] = Option::None;
+    if at_u8(in c.as_slice(), keys +% 1) == BYTE_QUOTE {
+        next_key = Option::Some(keys +% 1);
+    }
+    while let Option::Some(i) = next_key {
+        let mut ks: u64 = 0;
+        let mut ke: u64 = 0;
+        let mut vs: u64 = 0;
+        let mut ve: u64 = 0;
+        next_key = rt_entry(in c, i, inout ks, inout ke, inout vs, inout ve);
+        let before = bytes.len();
+        if !rt_hex_id(in c, ks -% 1, inout bytes) {
+            return Option::None;
+        }
+        let computed = bytes.len();
+        let start = key_public.len();
+        let kind = kd_decode_canonical(
+            in rt_copy(in c, vs, ve),
+            inout decoder,
+            inout key_public,
+            inout bytes,
+        );
+        if kind == KEY_DECODE_INVALID
+            || computed -% before != KD_KEYID_BYTES
+            || !bytes_eq_at(in bytes, before, in bytes, computed, KD_KEYID_BYTES)
+        {
+            return Option::None;
+        }
+        if fields == RootFields::Full {
+            if key_count >= capacity {
                 return Option::None;
             }
-            let computed = bytes.len();
-            let start = key_public.len();
-            let kind = kd_decode_canonical(
-                in rt_copy(in c, vs, ve),
-                inout decoder,
-                inout key_public,
-                inout bytes,
-            );
-            if kind == KEY_DECODE_INVALID
-                || computed -% before != KD_KEYID_BYTES
-                || !bytes_eq_at(in bytes, before, in bytes, computed, KD_KEYID_BYTES)
-            {
-                return Option::None;
-            }
-            if fields == RootFields::Full {
-                if key_count >= capacity {
-                    return Option::None;
-                }
-                let slot = ROOT_NUM_HEAD_WORDS +% key_count;
-                put_u64(inout words, slot, kind);
-                put_u64(inout words, slot +% capacity, key_public.len() -% start);
-                bytes.truncate(computed);
-                key_count = key_count +% 1;
-            } else {
-                bytes.truncate(before);
-                key_public.clear();
-            }
+            let slot = ROOT_NUM_HEAD_WORDS +% key_count;
+            put_u64(inout words, slot, kind);
+            put_u64(inout words, slot +% capacity, key_public.len() -% start);
+            bytes.truncate(computed);
+            key_count = key_count +% 1;
+        } else {
+            bytes.truncate(before);
+            key_public.clear();
         }
     }
     if fields == RootFields::Full {
@@ -3886,57 +3926,57 @@ fn parse_root_fields(in doc: ChunkSeq[u8], fields: RootFields) -> Option[PackedM
         bytes.extend(in key_public.as_slice());
     }
     let role_start = words.len();
-    let mut r = roles +% 1;
-    if at_u8(in c.as_slice(), r) == BYTE_QUOTE {
+    let mut next_role: Option[u64] = Option::None;
+    if at_u8(in c.as_slice(), roles +% 1) == BYTE_QUOTE {
+        next_role = Option::Some(roles +% 1);
+    }
+    while let Option::Some(r) = next_role {
+        let mut ks: u64 = 0;
+        let mut ke: u64 = 0;
+        let mut vs: u64 = 0;
+        let mut ve: u64 = 0;
+        next_role = rt_entry(in c, r, inout ks, inout ke, inout vs, inout ve);
+        let code = rt_role_code(in c, ks, ke);
+        if code == 0 || at_u8(in c.as_slice(), vs) != BYTE_LBRACE {
+            return Option::None;
+        }
+        let Option::Some(ids) = kd_member(in c, vs, in "keyids") else {
+            return Option::None;
+        };
+        let Option::Some(th) = kd_member(in c, vs, in "threshold") else {
+            return Option::None;
+        };
+        let mut threshold: u64 = 0;
+        if at_u8(in c.as_slice(), ids) != BYTE_LBRACKET
+            || !rt_nonzero_u64(in c, th, kd_skip_value(in c, th), inout threshold)
+        {
+            return Option::None;
+        }
+        let ids_end = kd_skip_value(in c, ids);
+        let mut kept: u64 = 0;
+        let mut p = ids +% 1;
         loop {
-            if r == KD_NONE {
+            if p >= ids_end || at_u8(in c.as_slice(), p) == BYTE_RBRACKET {
                 break;
             }
-            let mut ks: u64 = 0;
-            let mut ke: u64 = 0;
-            let mut vs: u64 = 0;
-            let mut ve: u64 = 0;
-            r = rt_entry(in c, r, inout ks, inout ke, inout vs, inout ve);
-            let code = rt_role_code(in c, ks, ke);
-            if code == 0 || at_u8(in c.as_slice(), vs) != BYTE_LBRACE {
+            let start = bytes.len();
+            if !rt_hex_id(in c, p, inout bytes) {
                 return Option::None;
             }
-            let ids = kd_member(in c, vs, in "keyids");
-            let th = kd_member(in c, vs, in "threshold");
-            let mut threshold: u64 = 0;
-            if ids == KD_NONE
-                || th == KD_NONE
-                || at_u8(in c.as_slice(), ids) != BYTE_LBRACKET
-                || !rt_nonzero_u64(in c, th, kd_skip_value(in c, th), inout threshold)
-            {
-                return Option::None;
+            if fields == RootFields::Full && bytes.len() -% start == KD_KEYID_BYTES {
+                kept = kept +% 1;
+            } else {
+                bytes.truncate(start);
             }
-            let ids_end = kd_skip_value(in c, ids);
-            let mut kept: u64 = 0;
-            let mut p = ids +% 1;
-            loop {
-                if p >= ids_end || at_u8(in c.as_slice(), p) == BYTE_RBRACKET {
-                    break;
-                }
-                let start = bytes.len();
-                if !rt_hex_id(in c, p, inout bytes) {
-                    return Option::None;
-                }
-                if fields == RootFields::Full && bytes.len() -% start == KD_KEYID_BYTES {
-                    kept = kept +% 1;
-                } else {
-                    bytes.truncate(start);
-                }
-                p = kd_skip_string(in c, p);
-                if at_u8(in c.as_slice(), p) == BYTE_COMMA {
-                    p = p +% 1;
-                }
+            p = kd_skip_string(in c, p);
+            if at_u8(in c.as_slice(), p) == BYTE_COMMA {
+                p = p +% 1;
             }
-            if fields == RootFields::Full {
-                words.push(code);
-                words.push(threshold);
-                words.push(kept);
-            }
+        }
+        if fields == RootFields::Full {
+            words.push(code);
+            words.push(threshold);
+            words.push(kept);
         }
     }
     if fields == RootFields::Full {
@@ -4006,17 +4046,20 @@ pub fn tuf_parse_signatures(
 
 fn signature_table(in doc: ChunkSeq[u8]) -> Option[PackedMetadata] {
     let top = canon_skip_ws(in doc, 0);
-    let mut count: u64 = 0;
-    let raw = kd_raw_member(in doc, top, in "signatures", inout count);
-    if raw == KD_NONE || count != 1 || sg_raw_bad(in doc, raw) {
+    let Option::Some(raw) = kd_raw_only(in doc, top, in "signatures") else {
+        return Option::None;
+    };
+    if sg_raw_bad(in doc, raw) {
         return Option::None;
     }
     let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if tuf_canonical_json(in doc, inout c) != CANON_OK {
         return Option::None;
     }
-    let sigs = kd_member(in c, 0, in "signatures");
-    if sigs == KD_NONE || at_u8(in c.as_slice(), sigs) != BYTE_LBRACKET {
+    let Option::Some(sigs) = kd_member(in c, 0, in "signatures") else {
+        return Option::None;
+    };
+    if at_u8(in c.as_slice(), sigs) != BYTE_LBRACKET {
         return Option::None;
     }
     let mut words = ChunkSeq::new[u64]();
@@ -4025,11 +4068,12 @@ fn signature_table(in doc: ChunkSeq[u8]) -> Option[PackedMetadata] {
     let mut i = sigs +% 1;
     if at_u8(in c.as_slice(), i) != BYTE_RBRACKET {
         loop {
-            let keyid = kd_member(in c, i, in "keyid");
-            let sig = kd_member(in c, i, in "sig");
-            if keyid == KD_NONE || sig == KD_NONE {
+            let Option::Some(keyid) = kd_member(in c, i, in "keyid") else {
                 return Option::None;
-            }
+            };
+            let Option::Some(sig) = kd_member(in c, i, in "sig") else {
+                return Option::None;
+            };
             let before = bytes.len();
             if !rt_hex_id(in c, keyid, inout bytes) {
                 return Option::None;
@@ -4816,11 +4860,27 @@ pub fn tuf_local_edges(
         true,
         inout count,
     );
-    if signed == KD_NONE {
+    let Option::Some(signed) = signed else {
         return GRAPH_UNSIGNED;
-    }
-    let delegates = raw_member_policy(in doc, signed, in "delegations", true, inout count);
-    let roles = raw_member_policy(in doc, delegates, in "roles", true, inout count);
+    };
+    let Option::Some(delegates) = raw_member_policy(
+        in doc,
+        signed,
+        in "delegations",
+        true,
+        inout count,
+    ) else {
+        return GRAPH_OK;
+    };
+    let Option::Some(roles) = raw_member_policy(
+        in doc,
+        delegates,
+        in "roles",
+        true,
+        inout count,
+    ) else {
+        return GRAPH_OK;
+    };
     if at_u8(in doc.as_slice(), roles) != BYTE_LBRACKET {
         return GRAPH_OK;
     }
@@ -4830,7 +4890,9 @@ pub fn tuf_local_edges(
         if graph.child_ends.len() >= limit {
             return GRAPH_LIMIT;
         }
-        let key = raw_member_policy(in doc, pos, in "name", true, inout count);
+        let Option::Some(key) = raw_member_policy(in doc, pos, in "name", true, inout count) else {
+            return GRAPH_INVALID;
+        };
         graph.scratch.truncate(0);
         if !mt_string(in doc, key, inout graph.scratch) {
             return GRAPH_INVALID;
@@ -5079,14 +5141,21 @@ pub fn tuf_reservation_add(
         true,
         inout count,
     );
-    let kind = raw_member_policy(in doc, signed, in "_type", true, inout count);
+    let Option::Some(signed) = signed else {
+        return true;
+    };
+    let Option::Some(kind) = raw_member_policy(in doc, signed, in "_type", true, inout count) else {
+        return true;
+    };
     state.scratch.truncate(0);
     if !mt_string(in doc, kind, inout state.scratch)
         || !kd_lit_eq(in state.scratch, 0, state.scratch.len(), in SNAPSHOT_ROLE_NAME)
     {
         return true;
     }
-    let meta = raw_member_policy(in doc, signed, in "meta", true, inout count);
+    let Option::Some(meta) = raw_member_policy(in doc, signed, in "meta", true, inout count) else {
+        return true;
+    };
     if at_u8(in doc.as_slice(), meta) != BYTE_LBRACE {
         return true;
     }
@@ -6273,27 +6342,29 @@ pub fn tuf_parse_meta_role(
 ) -> u64 {
     let top = canon_skip_ws(in doc, 0);
     let mut count: u64 = 0;
-    let signed = kd_raw_member(in doc, top, in "signed", inout count);
-    if signed == KD_NONE || count != 1 {
+    let Option::Some(signed) = kd_raw_only(in doc, top, in "signed") else {
         return META_INVALID;
-    }
+    };
     let _sigs = kd_raw_member(in doc, top, in "signatures", inout count);
     if count != 1 {
         return META_INVALID;
     }
-    let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
-    if spec == KD_NONE || count != 1 || at_u8(in doc.as_slice(), spec) != BYTE_QUOTE {
+    let Option::Some(spec) = kd_raw_only(in doc, signed, in "spec_version") else {
+        return META_INVALID;
+    };
+    if at_u8(in doc.as_slice(), spec) != BYTE_QUOTE {
         return META_INVALID;
     }
-    let ver = kd_raw_member(in doc, signed, in "version", inout count);
+    let Option::Some(ver) = kd_raw_only(in doc, signed, in "version") else {
+        return META_INVALID;
+    };
     let mut version: u64 = 0;
-    if ver == KD_NONE
-        || count != 1
-        || !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version)
-    {
+    if !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version) {
         return META_INVALID;
     }
-    let exp = kd_raw_member(in doc, signed, in "expires", inout count);
+    let Option::Some(exp) = kd_raw_only(in doc, signed, in "expires") else {
+        return META_INVALID;
+    };
     let mut document = match canon_document(in doc) {
         Result::Ok(v) => v,
         Result::Err(_) => return META_INVALID,
@@ -6301,17 +6372,18 @@ pub fn tuf_parse_meta_role(
     let buffers = take_buffers(inout document.frames);
     let c = document.data;
     let mut text = buffers.raw;
-    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout text) {
+    if !mt_string(in doc, exp, inout text) {
         return META_INVALID;
     }
-    let meta = kd_raw_member(in doc, signed, in "meta", inout count);
-    if meta == KD_NONE || count != 1 || at_u8(in doc.as_slice(), meta) != BYTE_LBRACE {
+    let Option::Some(meta) = kd_raw_only(in doc, signed, in "meta") else {
+        return META_INVALID;
+    };
+    if at_u8(in doc.as_slice(), meta) != BYTE_LBRACE {
         return META_INVALID;
     }
-    let csigned = kd_member(in c, 0, in "signed");
-    if csigned == KD_NONE {
+    let Option::Some(csigned) = kd_member(in c, 0, in "signed") else {
         return META_INVALID;
-    }
+    };
     let payload_end = kd_skip_value(in c, csigned);
     let mut words = ChunkSeq::new[u64]();
     words.push(version);
@@ -6323,24 +6395,20 @@ pub fn tuf_parse_meta_role(
     bytes.extend(in c[csigned..payload_end]);
     bytes.extend(in text.as_slice());
     let entries_start = bytes.len();
-    let mut i = rt_raw_first(in doc, meta);
-    loop {
-        if i == KD_NONE {
-            break;
-        }
+    let mut next_file = rt_raw_first(in doc, meta);
+    while let Option::Some(i) = next_file {
         let name_start = bytes.len();
         let mut file = 0;
-        i = rt_raw_entry(in doc, i, inout bytes, inout file);
+        next_file = rt_raw_entry(in doc, i, inout bytes, inout file);
         let name_len = bytes.len() -% name_start;
         if at_u8(in doc.as_slice(), file) != BYTE_LBRACE {
             return META_INVALID;
         }
-        let fver = kd_raw_member(in doc, file, in "version", inout count);
+        let Option::Some(fver) = kd_raw_only(in doc, file, in "version") else {
+            return META_INVALID;
+        };
         let mut file_version: u64 = 0;
-        if fver == KD_NONE
-            || count != 1
-            || !rt_nonzero_u64(in doc, fver, mt_scalar_end(in doc, fver), inout file_version)
-        {
+        if !rt_nonzero_u64(in doc, fver, mt_scalar_end(in doc, fver), inout file_version) {
             return META_INVALID;
         }
         let mut flags: u64 = 0;
@@ -6349,11 +6417,8 @@ pub fn tuf_parse_meta_role(
         if count > 1 {
             return META_INVALID;
         }
-        if flen != KD_NONE && mt_is_null(in doc, flen) {
-            return META_INVALID;
-        }
-        if flen != KD_NONE {
-            if !mt_u64(in doc, flen, inout length) {
+        if let Option::Some(at) = flen {
+            if mt_is_null(in doc, at) || !mt_u64(in doc, at, inout length) {
                 return META_INVALID;
             }
             flags = META_HAS_LENGTH;
@@ -6363,20 +6428,15 @@ pub fn tuf_parse_meta_role(
             return META_INVALID;
         }
         let hash_start = bytes.len();
-        if fhash != KD_NONE && mt_is_null(in doc, fhash) {
-            return META_INVALID;
-        }
-        if fhash != KD_NONE {
-            if at_u8(in doc.as_slice(), fhash) != BYTE_LBRACE {
+        if let Option::Some(at) = fhash {
+            if mt_is_null(in doc, at) || at_u8(in doc.as_slice(), at) != BYTE_LBRACE {
                 return META_INVALID;
             }
-            let fsha = kd_raw_member(in doc, fhash, in "sha256", inout count);
+            let Option::Some(fsha) = kd_raw_only(in doc, at, in "sha256") else {
+                return META_INVALID;
+            };
             text.clear();
-            if fsha == KD_NONE
-                || count != 1
-                || !mt_string(in doc, fsha, inout text)
-                || !kd_hex_decode(in text, inout bytes)
-            {
+            if !mt_string(in doc, fsha, inout text) || !kd_hex_decode(in text, inout bytes) {
                 return META_INVALID;
             }
             flags = flags | META_HAS_HASHES;
@@ -6416,7 +6476,6 @@ pub const TGT_ENTRY_WORDS: u64 = 3;
 const TGT_KEY_WORDS: u64 = 2;
 const TGT_ROLE_WORDS: u64 = 6;
 
-const TGT_PATH_NONE: u64 = 0;
 const TGT_PATH_PATHS: u64 = 1;
 const TGT_PATH_PREFIXES: u64 = 2;
 
@@ -6456,44 +6515,43 @@ pub fn tuf_parse_targets(
 ) -> u64 eff [Ffi[Crypto]] {
     let top = canon_skip_ws(in doc, 0);
     let mut count: u64 = 0;
-    let signed = kd_raw_member(in doc, top, in "signed", inout count);
-    if signed == KD_NONE || count != 1 {
+    let Option::Some(signed) = kd_raw_only(in doc, top, in "signed") else {
         return TGT_INVALID;
-    }
+    };
     let _sigs = kd_raw_member(in doc, top, in "signatures", inout count);
     if count != 1 {
         return TGT_INVALID;
     }
-    let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
-    if spec == KD_NONE || count != 1 || at_u8(in doc.as_slice(), spec) != BYTE_QUOTE {
+    let Option::Some(spec) = kd_raw_only(in doc, signed, in "spec_version") else {
+        return TGT_INVALID;
+    };
+    if at_u8(in doc.as_slice(), spec) != BYTE_QUOTE {
         return TGT_INVALID;
     }
-    let ver = kd_raw_member(in doc, signed, in "version", inout count);
+    let Option::Some(ver) = kd_raw_only(in doc, signed, in "version") else {
+        return TGT_INVALID;
+    };
     let mut version: u64 = 0;
-    if ver == KD_NONE
-        || count != 1
-        || !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version)
-    {
+    if !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version) {
         return TGT_INVALID;
     }
-    let exp = kd_raw_member(in doc, signed, in "expires", inout count);
-    if exp == KD_NONE || count != 1 {
+    let Option::Some(exp) = kd_raw_only(in doc, signed, in "expires") else {
         return TGT_INVALID;
-    }
-    let targets = kd_raw_member(in doc, signed, in "targets", inout count);
-    if targets == KD_NONE || count != 1 || at_u8(in doc.as_slice(), targets) != BYTE_LBRACE {
+    };
+    let Option::Some(targets) = kd_raw_only(in doc, signed, in "targets") else {
+        return TGT_INVALID;
+    };
+    if at_u8(in doc.as_slice(), targets) != BYTE_LBRACE {
         return TGT_INVALID;
     }
     let deleg = kd_raw_member(in doc, signed, in "delegations", inout count);
     if count > 1 {
         return TGT_INVALID;
     }
-    let mut has_deleg: u64 = 0;
-    if deleg != KD_NONE {
-        if mt_is_null(in doc, deleg) || at_u8(in doc.as_slice(), deleg) != BYTE_LBRACE {
+    if let Option::Some(at) = deleg {
+        if mt_is_null(in doc, at) || at_u8(in doc.as_slice(), at) != BYTE_LBRACE {
             return TGT_INVALID;
         }
-        has_deleg = 1;
     }
 
     // Pack directly in wire order, committing both buffers only on success.
@@ -6510,28 +6568,27 @@ pub fn tuf_parse_targets(
     let mut text = raw;
 
     // Check repeated fields against the original, unnormalized document.
-    let mut raw_keys = KD_NONE;
-    let mut raw_roles = KD_NONE;
-    if has_deleg == 1 {
-        raw_keys = kd_raw_member(in doc, deleg, in "keys", inout count);
-        if raw_keys == KD_NONE || count != 1 || at_u8(in doc.as_slice(), raw_keys) != BYTE_LBRACE {
+    // Where the raw `roles` array of the delegations starts.
+    let mut raw_roles: Option[u64] = Option::None;
+    if let Option::Some(delegations) = deleg {
+        let Option::Some(raw_keys) = kd_raw_only(in doc, delegations, in "keys") else {
+            return TGT_INVALID;
+        };
+        if at_u8(in doc.as_slice(), raw_keys) != BYTE_LBRACE {
             return TGT_INVALID;
         }
-        raw_roles = kd_raw_member(in doc, deleg, in "roles", inout count);
-        if raw_roles == KD_NONE
-            || count != 1
-            || at_u8(in doc.as_slice(), raw_roles) != BYTE_LBRACKET
-        {
+        let Option::Some(roles_at) = kd_raw_only(in doc, delegations, in "roles") else {
+            return TGT_INVALID;
+        };
+        if at_u8(in doc.as_slice(), roles_at) != BYTE_LBRACKET {
             return TGT_INVALID;
         }
-        let mut ki = rt_raw_first(in doc, raw_keys);
-        loop {
-            if ki == KD_NONE {
-                break;
-            }
+        raw_roles = Option::Some(roles_at);
+        let mut next_raw_key = rt_raw_first(in doc, raw_keys);
+        while let Option::Some(ki) = next_raw_key {
             text.clear();
             let mut kvpos: u64 = 0;
-            ki = rt_raw_entry(in doc, ki, inout text, inout kvpos);
+            next_raw_key = rt_raw_entry(in doc, ki, inout text, inout kvpos);
             if kd_key_repeats_field(in doc, kvpos) {
                 return TGT_INVALID;
             }
@@ -6560,10 +6617,9 @@ pub fn tuf_parse_targets(
         words.clear();
     }
 
-    let csigned = kd_member(in c, 0, in "signed");
-    if csigned == KD_NONE {
+    let Option::Some(csigned) = kd_member(in c, 0, in "signed") else {
         return TGT_INVALID;
-    }
+    };
     let payload_end = kd_skip_value(in c, csigned);
     bytes.extend(in c[csigned..payload_end]);
     let expires = bytes.len();
@@ -6575,7 +6631,7 @@ pub fn tuf_parse_targets(
     words.push(payload_end -% csigned);
     let target_count_at = words.len();
     words.push(0);
-    words.push(has_deleg);
+    words.push(if raw_roles == Option::None { 0 } else { 1 });
     let key_count_at = words.len();
     words.push(0);
     let role_count_at = words.len();
@@ -6584,39 +6640,43 @@ pub fn tuf_parse_targets(
     // Preserve raw names. Each packed row already records both lengths
     // needed to locate the next name, including variable-sized digests.
     let entries_start = bytes.len();
-    let mut ti = rt_raw_first(in doc, targets);
-    loop {
-        if ti == KD_NONE {
-            break;
-        }
+    let mut next_target = rt_raw_first(in doc, targets);
+    while let Option::Some(ti) = next_target {
         let name_start = bytes.len();
         let mut tobj: u64 = 0;
-        ti = rt_raw_entry(in doc, ti, inout bytes, inout tobj);
+        next_target = rt_raw_entry(in doc, ti, inout bytes, inout tobj);
         let name_len = bytes.len() -% name_start;
         if at_u8(in doc.as_slice(), tobj) != BYTE_LBRACE {
             return TGT_INVALID;
         }
         let custom = kd_raw_member(in doc, tobj, in CUSTOM_MEMBER, inout count);
-        if count > 1 || (count == 1 && at_u8(in doc.as_slice(), custom) != BYTE_LBRACE) {
+        if count > 1 {
             return TGT_INVALID;
         }
-        let tlen = kd_raw_member(in doc, tobj, in "length", inout count);
+        if let Option::Some(at) = custom {
+            if at_u8(in doc.as_slice(), at) != BYTE_LBRACE {
+                return TGT_INVALID;
+            }
+        }
+        let Option::Some(tlen) = kd_raw_only(in doc, tobj, in "length") else {
+            return TGT_INVALID;
+        };
         let mut length: u64 = 0;
-        if tlen == KD_NONE || count != 1 || !mt_u64(in doc, tlen, inout length) {
+        if !mt_u64(in doc, tlen, inout length) {
             return TGT_INVALID;
         }
-        let thash = kd_raw_member(in doc, tobj, in "hashes", inout count);
-        if thash == KD_NONE || count != 1 || at_u8(in doc.as_slice(), thash) != BYTE_LBRACE {
+        let Option::Some(thash) = kd_raw_only(in doc, tobj, in "hashes") else {
+            return TGT_INVALID;
+        };
+        if at_u8(in doc.as_slice(), thash) != BYTE_LBRACE {
             return TGT_INVALID;
         }
-        let tsha = kd_raw_member(in doc, thash, in "sha256", inout count);
+        let Option::Some(tsha) = kd_raw_only(in doc, thash, in "sha256") else {
+            return TGT_INVALID;
+        };
         let hash_start = bytes.len();
         text.clear();
-        if tsha == KD_NONE
-            || count != 1
-            || !mt_string(in doc, tsha, inout text)
-            || !kd_hex_decode(in text, inout bytes)
-        {
+        if !mt_string(in doc, tsha, inout text) || !kd_hex_decode(in text, inout bytes) {
             return TGT_INVALID;
         }
         words.push(name_len);
@@ -6637,47 +6697,49 @@ pub fn tuf_parse_targets(
     }
     put_u64(inout words, target_count_at, target_count);
 
-    if has_deleg == 1 {
+    if let Option::Some(roles_at) = raw_roles {
         // All IDs precede the public key bytes in the result.
         let mut key_public = storage;
         let mut decoder = key_decoder();
-        let cdeleg = kd_member(in c, csigned, in "delegations");
-        let ckeys = kd_member(in c, cdeleg, in "keys");
-        if cdeleg == KD_NONE || ckeys == KD_NONE || at_u8(in c.as_slice(), ckeys) != BYTE_LBRACE {
+        let Option::Some(cdeleg) = kd_member(in c, csigned, in "delegations") else {
+            return TGT_INVALID;
+        };
+        let Option::Some(ckeys) = kd_member(in c, cdeleg, in "keys") else {
+            return TGT_INVALID;
+        };
+        if at_u8(in c.as_slice(), ckeys) != BYTE_LBRACE {
             return TGT_INVALID;
         }
-        let mut ki = ckeys +% 1;
-        if at_u8(in c.as_slice(), ki) == BYTE_QUOTE {
-            loop {
-                if ki == KD_NONE {
-                    break;
-                }
-                let mut ks: u64 = 0;
-                let mut ke: u64 = 0;
-                let mut vs: u64 = 0;
-                let mut ve: u64 = 0;
-                ki = rt_entry(in c, ki, inout ks, inout ke, inout vs, inout ve);
-                text.clear();
-                if !rt_hex_id(in c, ks -% 1, inout text) {
-                    return TGT_INVALID;
-                }
-                let id_start = bytes.len();
-                let public_start = key_public.len();
-                let kind = kd_decode_canonical(
-                    in rt_copy(in c, vs, ve),
-                    inout decoder,
-                    inout key_public,
-                    inout bytes,
-                );
-                if kind == KEY_DECODE_INVALID
-                    || text.len() != bytes.len() -% id_start
-                    || !bytes_eq_at(in text, 0, in bytes, id_start, text.len())
-                {
-                    return TGT_INVALID;
-                }
-                words.push(kind);
-                words.push(key_public.len() -% public_start);
+        let mut next_key: Option[u64] = Option::None;
+        if at_u8(in c.as_slice(), ckeys +% 1) == BYTE_QUOTE {
+            next_key = Option::Some(ckeys +% 1);
+        }
+        while let Option::Some(ki) = next_key {
+            let mut ks: u64 = 0;
+            let mut ke: u64 = 0;
+            let mut vs: u64 = 0;
+            let mut ve: u64 = 0;
+            next_key = rt_entry(in c, ki, inout ks, inout ke, inout vs, inout ve);
+            text.clear();
+            if !rt_hex_id(in c, ks -% 1, inout text) {
+                return TGT_INVALID;
             }
+            let id_start = bytes.len();
+            let public_start = key_public.len();
+            let kind = kd_decode_canonical(
+                in rt_copy(in c, vs, ve),
+                inout decoder,
+                inout key_public,
+                inout bytes,
+            );
+            if kind == KEY_DECODE_INVALID
+                || text.len() != bytes.len() -% id_start
+                || !bytes_eq_at(in text, 0, in bytes, id_start, text.len())
+            {
+                return TGT_INVALID;
+            }
+            words.push(kind);
+            words.push(key_public.len() -% public_start);
         }
 
         bytes.extend(in key_public.as_slice());
@@ -6685,38 +6747,35 @@ pub fn tuf_parse_targets(
         put_u64(inout words, key_count_at, (role_start -% key_start) / TGT_KEY_WORDS);
 
         let mut role_path_lens = order;
-        let mut ri = canon_skip_ws(in doc, raw_roles +% 1);
+        let mut ri = canon_skip_ws(in doc, roles_at +% 1);
         if at_u8(in doc.as_slice(), ri) != BYTE_RBRACKET {
             loop {
                 if at_u8(in doc.as_slice(), ri) != BYTE_LBRACE {
                     return TGT_INVALID;
                 }
-                let rname_pos = kd_raw_member(in doc, ri, in "name", inout count);
+                let Option::Some(rname_pos) = kd_raw_only(in doc, ri, in "name") else {
+                    return TGT_INVALID;
+                };
                 let name_start = bytes.len();
-                if rname_pos == KD_NONE
-                    || count != 1
-                    || !mt_string(in doc, rname_pos, inout bytes)
-                {
+                if !mt_string(in doc, rname_pos, inout bytes) {
                     return TGT_INVALID;
                 }
                 let name_len = bytes.len() -% name_start;
-                let rthresh_pos = kd_raw_member(in doc, ri, in "threshold", inout count);
+                let Option::Some(rthresh_pos) = kd_raw_only(in doc, ri, in "threshold") else {
+                    return TGT_INVALID;
+                };
                 let mut rthresh: u64 = 0;
-                if rthresh_pos == KD_NONE
-                    || count != 1
-                    || !rt_nonzero_u64(
-                        in doc,
-                        rthresh_pos,
-                        mt_scalar_end(in doc, rthresh_pos),
-                        inout rthresh,
-                    )
-                {
+                if !rt_nonzero_u64(
+                    in doc,
+                    rthresh_pos,
+                    mt_scalar_end(in doc, rthresh_pos),
+                    inout rthresh,
+                ) {
                     return TGT_INVALID;
                 }
-                let rterm_pos = kd_raw_member(in doc, ri, in "terminating", inout count);
-                if rterm_pos == KD_NONE || count != 1 {
+                let Option::Some(rterm_pos) = kd_raw_only(in doc, ri, in "terminating") else {
                     return TGT_INVALID;
-                }
+                };
                 let rterm_end = mt_scalar_end(in doc, rterm_pos);
                 let mut rterm: u64 = 0;
                 if kd_lit_eq(in doc, rterm_pos, rterm_end, in "true") {
@@ -6724,11 +6783,10 @@ pub fn tuf_parse_targets(
                 } else if !kd_lit_eq(in doc, rterm_pos, rterm_end, in "false") {
                     return TGT_INVALID;
                 }
-                let rkeyids_pos = kd_raw_member(in doc, ri, in "keyids", inout count);
-                if rkeyids_pos == KD_NONE
-                    || count != 1
-                    || at_u8(in doc.as_slice(), rkeyids_pos) != BYTE_LBRACKET
-                {
+                let Option::Some(rkeyids_pos) = kd_raw_only(in doc, ri, in "keyids") else {
+                    return TGT_INVALID;
+                };
+                if at_u8(in doc.as_slice(), rkeyids_pos) != BYTE_LBRACKET {
                     return TGT_INVALID;
                 }
                 let mut rkid_count: u64 = 0;
@@ -6765,40 +6823,33 @@ pub fn tuf_parse_targets(
                 if count > 1 {
                     return TGT_INVALID;
                 }
-                let has_paths = rpaths_pos != KD_NONE && !mt_is_null(in doc, rpaths_pos);
-                let has_prefs = rpref_pos != KD_NONE && !mt_is_null(in doc, rpref_pos);
-                if has_paths == has_prefs {
+                // A role names exactly one of the two, and it is not `null`.
+                let (path_kind, path_at) = match rpaths_pos {
+                    Option::Some(at) => {
+                        if rpref_pos != Option::None {
+                            return TGT_INVALID;
+                        }
+                        (TGT_PATH_PATHS, at)
+                    },
+                    Option::None => {
+                        let Option::Some(at) = rpref_pos else {
+                            return TGT_INVALID;
+                        };
+                        (TGT_PATH_PREFIXES, at)
+                    },
+                };
+                if mt_is_null(in doc, path_at) {
                     return TGT_INVALID;
                 }
-                if (rpaths_pos != KD_NONE && mt_is_null(in doc, rpaths_pos))
-                    || (rpref_pos != KD_NONE && mt_is_null(in doc, rpref_pos))
-                {
-                    return TGT_INVALID;
-                }
-                let mut path_kind = TGT_PATH_NONE;
                 let mut path_count: u64 = 0;
-                if has_paths {
-                    path_kind = TGT_PATH_PATHS;
-                    if !tgt_append_str_array(
-                        in doc,
-                        rpaths_pos,
-                        inout bytes,
-                        inout role_path_lens,
-                        inout path_count,
-                    ) {
-                        return TGT_INVALID;
-                    }
-                } else if has_prefs {
-                    path_kind = TGT_PATH_PREFIXES;
-                    if !tgt_append_str_array(
-                        in doc,
-                        rpref_pos,
-                        inout bytes,
-                        inout role_path_lens,
-                        inout path_count,
-                    ) {
-                        return TGT_INVALID;
-                    }
+                if !tgt_append_str_array(
+                    in doc,
+                    path_at,
+                    inout bytes,
+                    inout role_path_lens,
+                    inout path_count,
+                ) {
+                    return TGT_INVALID;
                 }
 
                 words.push(name_len);
@@ -7262,16 +7313,24 @@ fn delegation_edges(
     inout graph: ChunkSeq[u64],
 ) -> u64 {
     let mut count: u64 = 0;
-    let signed = kd_raw_member(in doc, canon_skip_ws(in doc, 0), in "signed", inout count);
-    if signed == KD_NONE || count != 1 {
+    let Option::Some(signed) = kd_raw_only(in doc, canon_skip_ws(in doc, 0), in "signed") else {
         return GRAPH_INVALID;
-    }
-    let delegates = kd_raw_member(in doc, signed, in "delegations", inout count);
-    if delegates == KD_NONE || mt_is_null(in doc, delegates) {
+    };
+    let Option::Some(delegates) = kd_raw_member(
+        in doc,
+        signed,
+        in "delegations",
+        inout count,
+    ) else {
+        return GRAPH_OK;
+    };
+    if mt_is_null(in doc, delegates) {
         return GRAPH_OK;
     }
-    let roles = kd_raw_member(in doc, delegates, in "roles", inout count);
-    if roles == KD_NONE || count != 1 || at_u8(in doc.as_slice(), roles) != BYTE_LBRACKET {
+    let Option::Some(roles) = kd_raw_only(in doc, delegates, in "roles") else {
+        return GRAPH_INVALID;
+    };
+    if at_u8(in doc.as_slice(), roles) != BYTE_LBRACKET {
         return GRAPH_INVALID;
     }
     let mut pos = canon_skip_ws(in doc, roles +% 1);
@@ -7283,9 +7342,11 @@ fn delegation_edges(
             return GRAPH_INVALID;
         }
         remaining = remaining -% 1;
-        let key = kd_raw_member(in doc, pos, in "name", inout count);
+        let Option::Some(key) = kd_raw_only(in doc, pos, in "name") else {
+            return GRAPH_INVALID;
+        };
         name.clear();
-        if key == KD_NONE || count != 1 || !mt_string(in doc, key, inout name) {
+        if !mt_string(in doc, key, inout name) {
             return GRAPH_INVALID;
         }
         let child = role_index(in names, in ends, in name.as_slice());
@@ -7772,21 +7833,33 @@ fn verified_payload(
         return ChunkSeq::new[u8]();
     }
     let mut count: u64 = 0;
-    let signed = kd_raw_member(in doc, canon_skip_ws(in doc, 0), in "signed", inout count);
-    let targets = kd_raw_member(in doc, signed, in "targets", inout count);
-    let value = kd_raw_member(in doc, targets, in target, inout count);
-    if count != 1 {
+    let Option::Some(signed) = kd_raw_member(
+        in doc,
+        canon_skip_ws(in doc, 0),
+        in "signed",
+        inout count,
+    ) else {
         return ChunkSeq::new[u8]();
-    }
+    };
+    let Option::Some(targets) = kd_raw_member(in doc, signed, in "targets", inout count) else {
+        return ChunkSeq::new[u8]();
+    };
+    let Option::Some(value) = kd_raw_only(in doc, targets, in target) else {
+        return ChunkSeq::new[u8]();
+    };
     if fields_only {
         sha256 = digest_text(in pin.bytes[pin.offset..pin.offset +% PIN_SHA256_BYTES]);
-        let custom = kd_raw_member(in doc, value, in CUSTOM_MEMBER, inout count);
-        if count == 0 {
+        let Option::Some(custom) = kd_raw_member(
+            in doc,
+            value,
+            in CUSTOM_MEMBER,
+            inout count,
+        ) else {
             let mut empty = ChunkSeq::new[u8]();
             empty.push(BYTE_LBRACE);
             empty.push(BYTE_RBRACE);
             return empty;
-        }
+        };
         if count != 1 || at_u8(in doc.as_slice(), custom) != BYTE_LBRACE {
             return ChunkSeq::new[u8]();
         }

@@ -671,7 +671,7 @@ ghost code.
 + *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
 + *Header mode.* The scrutinee of `match`, the condition of `if`, the range of `for`, and every `HeaderExpr` head of a sugar form parse in header mode: the expression ends before a `{` that follows a complete operand and before a `HeadWord`. A struct literal or clause sugar in those positions needs parentheses, as with Rust's restriction on struct literals in conditions. So `if ready { ... }`, `scratch tmp[256] { ... }`, and `decreases hi - lo { ... }` all end their header at the `{`, and `send (AppendReq { entry }) on sink ch;` parenthesizes its struct literal.
 + *Skeleton entry.* At an item or statement start, or where an expression starts, a `LowerIdent` (optionally after `ghost`) begins a skeleton when the next token is a spaced `{`, another identifier, a literal, `let`, `else`, or a pass-mode keyword; none of these can follow an identifier in core syntax. `ghost calc { ... }` is therefore a ghost `TailSugarStmt`, not a `GhostExpr`.
-+ *Calls versus parenthesized heads.* `name(args)` is parsed as an argument list in either case. If the token after `)` is a spaced `{` or a skeleton-entry token, the form is a sugar head (`errdefer(e) { ... }`); otherwise it stays a call. So `x;` and `f(x);` remain expression statements without backtracking.
++ *Calls versus parenthesized heads.* `name(args)` is parsed as an argument list in either case. If the token after `)` is a spaced `{` or a skeleton-entry token, the form is a sugar head (`errdefer(e, IoErr) { ... }`); otherwise it stays a call. So `x;` and `f(x);` remain expression statements without backtracking.
 + *Same-line continuation.* A continuation clause (`} else {`, `} on_error(e) {`, `} and {`) must start on the same line as the `}` it follows. A `HeadWord` on a new line after `}` starts a new statement. A statement-position sugar ending in `}` needs no `;`, like `loop` and `if`.
 + *Token-tree groups.* Stage 1 keeps every `SugarGroup` as a balanced token tree. Stage 2 re-parses it by the sort of the hole it binds (`$b:block` as a `Block`, `$( ... ),*` as a field or arm list), so `emplace out pkt { magic: 1, crc: c }` and `modify_reg inout r { .txe = 1 }` need no block-shaped contents. Stylus formats a group as a block when it parses as one, and as a token tree otherwise.
 + *No word operators.* A `LowerIdent` after a complete operand always ends a header; there are no infix word operators such as `x matches p`, because choosing them would require knowing which sugars are imported.
@@ -982,7 +982,7 @@ Four properties follow from these rules:
 )
 
   - *`in` lent callbacks (`in f: fn(A, ..) -> R eff [E]`):* Every captured caller path satisfies $nu_i = upright("in")$ (`copy` scalars held `in` copy by value; non-copy locals and borrowed parameters lend `in` for the enclosing call). The callee may invoke `f` any number of times (including across parallel `uncontended` fibers when `f` is `portable`) and re-lend `f` to nested `in` lent parameters, while binding, storing, returning, moving, or capturing `f` in an escaping closure is refused (`E0305`, `E0310`; writes or moves of captured `in` bindings report `E0307` and `E0305`). This supports zero-copy predicate callbacks such as `t.with_ref(k, |in v| v.n == key.n)`.
-  - *`inout` lent callbacks (`inout f: fn(A, ..) -> R eff [E]`):* May capture disjoint caller projections `inout p_i` alongside read-only `in p_j` paths (`|acc: u64, sink frame: Frame| inout broker.{index, metrics} { ... }`). The callee invokes `f` sequentially any number of times; each captured `inout p_i` obeys keep-writes abort safety under #link(<ch-4-3>)[Section 4.3] (stationary type and whole at every abortable checkpoint, `E0402`), and its loan is reserved across all sibling call arguments (`E0301`), including arguments written after the closure literal.
+  - *`inout` lent callbacks (`inout f: fn(A, ..) -> R eff [E]`):* May capture disjoint caller projections `inout p_i` alongside read-only `in p_j` paths (`|acc: u64, sink frame: Frame| inout broker.{index, metrics} { ... }`). The callee invokes `f` sequentially any number of times; each captured `inout p_i` obeys keep-writes abort safety under #link(<ch-4-3>)[Section 4.3] (stationary type and whole at every abortable checkpoint, `E0402`), and its loan is reserved across all sibling call arguments (`E0301`), including arguments written after the closure literal. Only a literal borrows its captures this way: a closure bound by `let` owns them (`[T-Abs]`), so its writes change the values it owns and never the caller's places, and lending such a binding, or a `let` alias of it, as `inout` while it writes a capture is refused (`E0307`).
   - *`sink` function parameters (`sink f: fn(A, ..) -> R eff [E]`):* Take an owned function value, not a lent callback. The argument follows `[T-Abs]`: its closure owns every capture and cannot write a caller place, and the callee may store or return it. A call consumes the value, so it is invoked at most once when $u(bold(m)_(upright("fn"))) = upright("affine")$ and *exact-once* when it captures a `linear` obligation ($u(bold(m)_(upright("fn"))) = upright("linear")$), modeling ownership transfer as a flow-sensitive `use` followed by `kill` transition (#link("https://arxiv.org/abs/2510.08939")[Deng et al.]) without heap-allocating a boxed trait object.
   - *Boxed capture sets in generic adapters and caller-provided environments:* Storing a lent or capability-capturing closure inside a generic adapter struct (`Map[S, F]`, `Filter[S, P]`) boxes its capture set ${Gamma_(upright("cap")), overline(l)}$ into the type argument $F$ (#link("https://arxiv.org/abs/2509.07609")[Xu et al.]), freezing captured caller roots in the PCG while the adapter remains live and rejecting any return, channel send, or assignment that lets the boxed capture outlive a borrowed root or lexical handler binder (`E0324`). Stage 4 applies sparse 0-CFA environment-sharing analysis (#link("https://doi.org/10.1145/3808262")[Reppy, Shivers, and Zhong]; #link("https://icfp25.sigplan.org/details/icfp-2025-papers/12/Environment-Sharing-Analysis-and-Caller-Provided-Environments-for-Higher-Order-Langua")[Carr et al.]) to allocate non-escaping closure environments in the caller's stack frame, ordering multi-stage captures by disjoint liveness intervals and spreading up to `CLOSURE_REG_SPREAD_MAX` (`3`) projection pointers directly in registers while pruning dead loop captures to preserve space safety.
   - *Function values in struct fields (`f: fn(A, ..) -> R eff [E]`):* The field's type names the effects `E` and no handler. A call through the field, `(s.f)(args)`, adds `E` to the caller's row, and the handlers around the call take it, as they do for a `dyn Fn` object. A closure that captures a capability of an enclosing `handle` block cannot be built or written into such a field (`E0403`). A generic field (`f: F`) keeps the capability in its type argument, so `[T-Handle]` stops the struct from leaving the handler.
@@ -2142,7 +2142,7 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
     columns: (22%, 26%, 20%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Skeleton Slot and Pass Floor*], [*Compiler Feature or Boilerplate Replaced*]),
-    [`@vesper-std/sugar::errdefer`], [`errdefer(e) { tx.rollback(); }`], [`TailSugarStmt` (`$..rest:stmts`)], [Replaces a nine-line `handle Fail` plus `match Result` block, so `Mode::Linear` handles can cross `?` with cleanup the PCG checks.],
+    [`@vesper-std/sugar::errdefer`], [`errdefer(e, IoErr) { tx.rollback(); }`], [`TailSugarStmt` (`$..rest:stmts`)], [Replaces a nine-line `handle Fail` plus `match Result` block, so `Mode::Linear` handles can cross `?` with cleanup the PCG checks.],
     [`@vesper-std/sugar::ensure`], [`ensure len <= 4096 else Err::TooBig;`], [`TailSugarStmt` (`emits eff [Fail]`)], [Replaces `if !(...) { Fail::raise(...) }` and mirrors to a one-line guard in `Notations.lean`.],
     [`@vesper-std/sugar::guard`], [`guard let Some(x) = e else { ... };`], [`TailSugarStmt` (`$diverge : Never`)], [Removes rightward `match` drift while keeping path-sensitive refinements in $Phi$.],
     [`@vesper-std/core::mem::emplace`], [`emplace out pkt { ver: 1, ... };`], [`TailSugarStmt` (`out $p:place`)], [Field-by-field `out` place initialization with struct-literal ergonomics and no stack temporary.],
@@ -2184,19 +2184,20 @@ In Zig, an `errdefer` block that forgets to release a resource leaks it silently
 #_compact-listing[
 ```vesper
 // Defined in `@vesper-std/sugar`:
-pub sugar errdefer : stmt emits eff [Fail] {
-    rule (errdefer($err:pat) $cleanup:block $..rest:stmts) => {
+pub sugar errdefer: stmt emits eff [Fail] {
+    rule (errdefer($err:ident, $err_ty:ty) $cleanup:block $..rest:stmts) => {
         {
-            let __res = handle Fail in { Ok({ $..rest }) } with {
-                return(v)   => v,
-                raise(e, _) => Err(e),
+            let res = handle Fail[$err_ty] in { Result::Ok({ $..rest }) } with {
+                return value => value,
+                raise(error, _) => Result::Err(error),
             };
-            match __res {
-                Ok(v)     => v,
-                Err($err) => { $cleanup; Fail::raise($err) }
+            match res {
+                Result::Ok(value) => value,
+                Result::Err($err) => { $cleanup; Fail::raise($err) },
             }
         }
     }
+    // A second rule, `errdefer(E) { ... }`, is for a cleanup that does not read the error.
 }
 
 @lean_notation
@@ -2210,7 +2211,7 @@ pub sugar ensure : stmt emits eff [Fail] {
 fn append_wal_verified(inout db: Db, in batch: Batch) -> Receipt eff [Storage, Fail[IoErr]] {
     ensure batch.len() <= 4096 else IoErr::BatchTooLarge;
     let mut tx: WriteTxn = Storage::begin_txn(inout db);
-    errdefer(e) { tx.rollback(inout db); } // the PCG checks that `tx` is consumed on Err
+    errdefer(IoErr) { tx.rollback(inout db); } // the PCG checks that `tx` is consumed on Err
 
     validate_crc(in batch)?;
     stage_pages(inout tx, in batch)?;
@@ -2345,7 +2346,7 @@ Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsy
     columns: (23%, 25%, 20%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Skeleton Slot and Pass Floor*], [*Problem Solved Without a Compiler Special Case*]),
-    [`@vesper-std/core::txn::transact`], [`transact inout bbr { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
+    [`@vesper-std/core::txn::transact`], [`transact inout bbr on[E] returning[T] { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
     [`@vesper-std/core::chorus::{send, recv, close}`], [`send req on sink ch; recv ack from sink ch;`], [`TailSugarStmt` (`sink $ch:place`)], [Threads linear session-type transitions (`Send` to `Recv` to `End`) without manual `let ch = ...` rebinding.],
     [`@vesper-std/core::secret::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr`], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `ct_select` with no `brif`.],
     [`@vesper-std/core::fip::morph`], [`morph sink node { Black(n) => Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
@@ -2422,22 +2423,25 @@ fn replicate_entry(
 
 ==== Opt-In Rollback and Allocation-Free Tree Rewrites: `transact` and `morph` (`@vesper-std/core::{txn,fip}`)
 
-Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Section 4.3]): callee writes stay in the caller's place. `transact` lets a caller ask for rollback instead, with one word, whenever the state is `copy`; the snapshot `let __snap = $p` is what checks `$p : copy`. `morph` makes `@fip` in-place constructor reuse (#link(<ch-12-4>)[Section 13.4]) direct for balanced trees and AST passes using the repetition hole from #link(<ch-2-2>)[Section 2.2].
+Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Section 4.3]): callee writes stay in the caller's place. `transact` lets a caller ask for rollback instead whenever the state is `copy`; taking the snapshot is what checks `copy`. The place is a binding or a named field path, and the call names the error and result types of the body, which the handler needs. `morph` makes `@fip` in-place constructor reuse (#link(<ch-12-4>)[Section 13.4]) direct for balanced trees and AST passes using the repetition hole from #link(<ch-2-2>)[Section 2.2].
 
 #_compact-listing[
 ```vesper
-// 1. Opt-in rollback over keep-writes (`let __snap = $p` requires `$p : copy`):
+// 1. Opt-in rollback over keep-writes (`@vesper-std/core::txn`; the place must be `copy`):
 pub sugar transact: expr emits eff [Fail] {
-    rule (transact inout $p:place $body:block) => {
+    rule (transact inout $target:ident $(.$field:ident)* on[$error:ty] returning[$ok:ty] $body:block) => {
         {
-            let __snap = $p;
-            let __res = handle Fail in { Result::Ok($body) } with {
-                return(v)   => v,
-                raise(e, _) => Result::Err(e),
+            let before = snapshot(in $target $(.$field)*);
+            let outcome: Result[$ok, $error] = handle Fail[$error] in { $body } with {
+                return value => Result::Ok(value),
+                raise(failure, _) => Result::Err(failure),
             };
-            match __res {
-                Result::Ok(v)  => v,
-                Result::Err(e) => { $p = __snap; Fail::raise(e) }
+            match outcome {
+                Result::Ok(value) => value,
+                Result::Err(failure) => {
+                    restore(inout $target $(.$field)*, before);
+                    Fail::raise(failure)
+                },
             }
         }
     }
@@ -2453,7 +2457,7 @@ pub sugar morph: expr {
 }
 
 // Usage:
-transact inout bbr_model {
+transact inout bbr_model on[IoErr] returning[Pacing] {
     bbr_model.advance_round(in sample)?;
     bbr_model.probe_bw(in rtt)? // if `probe_bw` raises Fail, `bbr_model` is restored
 }
@@ -2545,10 +2549,10 @@ The sugars in this section target the places where Vesper code is noisiest: reso
     [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex{ 0xde, 0xad }`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip{ 10, 0, 0, 1 }`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 octets, and bounded linear-time NFA matchers.],
     [`@vesper-std/sugar::{pipe, pipe_try}`], [`frame |> parse(in cfg) |?> validate()`], [`PipeExpr` (`@lean_notation`)], [Nested call chains across pure (`|>`) and fallible (`|?>`) stages.],
     [`@vesper-std/core::pulse::race`], [`race{ timeout 5.ms() => fb, primary => work() }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Inline `Clock` deadline racing with local `Cancel` handling and explicit timeout fallback.],
-    [`@vesper-std/core::retry::retry`], [`retry 3 backoff dur{ "10ms" } { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Counted `Result` retry loops with `Clock::sleep` backoff between failed attempts.],
-    [`@vesper-std/core::iter::{sum, max, any, all}`], [`sum{ { x * w } | (x, w) in src }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation.],
+    [`@vesper-std/core::retry::retry`], [`retry{ 3 retries; attempt { ... } backoff(e) { ... } }`], [`TaggedDelimExpr`], [Counted `Result` retry loops. The backoff block runs between attempts and does any waiting, so its effects stay visible; `when(e) { ... }` before `backoff` limits which errors are retried.],
+    [`@vesper-std/core::iter::{sum, max, any, all}`], [`sum{ { x * w } | (x, w) in src }`, `max{ { x }: u64 | x in src }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation. `max` returns an `Option`, so it names the element type.],
     [`@vesper-std/sugar::lanes`], [`lanes v in xs { ... }`], [`TailSugarStmt`], [`Vec4` strip-mining across 4-element slices without manual chunk index arithmetic.],
-    [`@vesper-std/core::config::update`], [`update cfg { port: 80, tls: true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
+    [`@vesper-std/core::config::update`], [`update cfg { port = 80, tls = true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
     [`@vesper-std/core::transition::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Checked typestate transition assertion and state update on an `inout` place.],
     [`@vesper-std/verify::assert_because`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Assertions paired with an explicit proof witness, mirrored to Lean `Notations.lean`.],
     [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip(x: Frame) { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `pub fn` harnesses.],
@@ -2571,20 +2575,21 @@ pub sugar holding: expr {
 }
 
 // 2. Bounded retry with backoff (`@vesper-std/core::retry`):
-pub sugar retry: expr emits eff [Clock] {
-    rule (retry $attempts:expr backoff $delay:expr $body:block) => {
+pub sugar retry: tag {
+    rule (retry{ $limit:expr retries; attempt $attempt:block backoff($error:ident) $pause:block }) => {
         {
-            let __max: u64 = $attempts;
-            let __wait: u64 = $delay;
-            let mut __k: u64 = 1;
+            let mut retries_left: u64 = $limit;
             loop {
-                match $body {
-                    Result::Ok(__v) => break Result::Ok(__v),
-                    Result::Err(__e) => {
-                        if __k >= __max { break Result::Err(__e); }
-                        perform @vesper-std/core::pulse::Clock.sleep(__wait);
-                        __k = wrapping_add(__k, 1);
-                    }
+                match $attempt {
+                    Result::Ok(value) => { break Result::Ok(value); },
+                    Result::Err(failure) => {
+                        if retries_left == 0 {
+                            break Result::Err(failure);
+                        }
+                        retries_left = wrapping_sub(retries_left, 1);
+                        let $error = failure;
+                        let paused: () = $pause;
+                    },
                 }
             }
         }
@@ -2607,7 +2612,11 @@ fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Tra
     holding f = File::open(in path)? {
         let hdr = f.read_header()? |?> validate(in cfg);
         assert hdr.len <= cfg.max_segment because lemma_segment_bounded(in hdr);
-        let pages = retry 3 backoff dur{ "10ms" } { f.read_pages(in hdr) }?;
+        let pages = retry{
+            3 retries;
+            attempt { f.read_pages(in hdr) }
+            backoff(e) { let _ = e; perform Clock.sleep(dur{ "10ms" }); }
+        }?;
         log{ pages.len() };
         sum{ { p.checksum } | p in pages }
     }
@@ -2620,7 +2629,7 @@ test replay_rejects_truncated_segments {
 ```
 ]
 
-The usage above shows how the rules keep these forms apart: `log{...}`, `hex{...}`, `dur{...}`, and `sum{...}` are tags because they touch their opening braces; `holding f = ... {` and `retry 3 backoff ... {` are clause forms whose headers end at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
+The usage above shows how the rules keep these forms apart: `log{...}`, `hex{...}`, `dur{...}`, `retry{...}`, and `sum{...}` are tags because they touch their opening braces; `holding f = ... {` is a clause form whose header ends at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
 
 
 === 7.9 Trait Solver, Enforester, and Hygiene Engine (`@vesper/pact`, `packages/vesper-forge-engine`, and `packages/vesper-sugar`)
@@ -3306,6 +3315,8 @@ A private import with `as` can alias a submodule when lookup finds no item with 
 *World components.* When `VESPER_WASM_WORLD` names a WIT file whose world exports one interface, `vesper build --target wasm32-wasip2` writes a component of that world. The package's root module supplies each function of the interface as a `pub fn` of the same name with `_` written `-`, and its parameter and result types have the shape of the WIT types. The component reaches its host only through `link wasm_import` modules, whose interfaces the WIT file that `VESPER_WASM_WORLD_IMPORTS` names declares, and it imports only the interfaces the program calls and those they take types from.
 
 *Namespaces.* Functions live in the value namespace, effects in the type namespace, and structs and enums in both (a struct name is both a type and a constructor, and `E::V` starts from the type). An import binds its name only in the namespaces of the target item, so `use self::reader::u64;` binds `u64(x)` to the imported function while `u64` in type position still names the scalar type.
+
+*Built-in names.* Every module sees these built-in names without a `use`: `Atomic`, `MemoryOrder`, `Shared`, `AtomicBox`, `AppendBuffer`, `parallel_for`, `Trace`, `ActiveSpan`, `SpanContext`, `TelemetryAttr`, `Telemetrable`, `Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, `Emit`, `Region`, `Hole`, `ReuseSlot`, `Abandoned`, `fill_leaf`, `abandon`, `abandon_more`, `abandon_filled`, `unbox`, `Arbitrary`, `FuzzSource`, `draw_bytes`, `arbitrary_value`, `Tensor`, `Dims`, `KvCachePool`, `KvPageLease`, `ActiveKvSeq` and `KvOomError`. A module's own item or import of one of these names takes the built-in's place in that module only. Every other module still sees the built-in. Two cases differ, both in the root module of the package being checked: a `pub` item, which is exported under its name, and a stream trait or `Emit`, which `for` and `gen` reach by name. The package's other modules import such an item to use it (`E0111` without the import), as they do any root item.
 
 *Qualified paths.* Anywhere an item name may appear (expression, struct literal, type, effect row, or pattern), a `Path` may begin with a `PathRoot`: `self::` for the package root, `super::` for the parent module, or `@scope::name::` for a dependency. Consecutive `super` segments walk up parent modules. The longest prefix matching a module selects that module, the next segment names the item, and remaining segments name an associated function or variant, as in `self::codec::shape::Point::new(3)` and `self::codec::shape::Tag::Small(n)`. Paths need no `use` and follow import visibility rules: the item must be `pub` outside its own module (`E0112`), and unknown modules, unknown items, or `super` above the package root raise `E0111`. A `.vsys` library is not an item: every module in the package calls it directly (`Lib::f(..)`, `eff [Ffi[Lib]]`) with no import.
 
@@ -6487,7 +6498,7 @@ At compile-graph construction, `vesper-lint` compiles each single-rule (or pairw
 
 These five side-conditions rule out macro-folding unsoundness:
 - _Root `ScopeSet` provenance:_ $upright("ScopeSet")(e_(upright("src"))) = {emptyset_(upright("root"))}$ limits inspection to user-written tokens, avoiding rewrites inside code produced by another `sugar` or `Forge` macro while still descending into user-written `$body:block` arguments of outer sugars.
-- _Non-escaping hygienic temporaries (`FreeTemp`):_ Template-internal bindings matched against user locals (for example, `let res = handle Fail in ...` matched against `__res`, or `let mut acc = 0` matched against `sum{...}`'s `__acc`) must have zero live uses outside $e_(upright("src"))$, including zero references inside a captured block-tail continuation $sigma(upright("rest"))$.
+- _Non-escaping hygienic temporaries (`FreeTemp`):_ Template-internal bindings matched against user locals (for example, `let res = handle Fail[E] in ...` matched against `__res`, or `let mut acc = 0` matched against `sum{...}`'s `__acc`) must have zero live uses outside $e_(upright("src"))$, including zero references inside a captured block-tail continuation $sigma(upright("rest"))$.
 - _Exact pass-mode and `FieldTree` agreement:_ Unlike `[WF-SugarPass]` at forward expansion (which checks $mu_(upright("pat")) gt.closed.eq_(upright("vis")) mu_(upright("use"))$), reverse folding requires exact pass-mode equality $upright("mode")_(upright("PCG"))(sigma(p)) = mu_p$ so folding never widens a shared `in` read into an `inout` loan or shifts `sink` drop timing.
 - _Evaluation-multiplicity and drop equivalence (`EvalEq`):_ Every expression hole $sigma(x)$ must execute along the exact same branch predicates and in the same relative effect and drop order in $S[sigma]$ as in $e_(upright("src"))$, matching either direct single-path substitution or Section 7.5's dominating single-evaluation header `let __h = $x;`. For constant-validated tag rules (`hex"..."`, `bytes"..."`, `dur"..."`, `ip"..."`), `anti_unify` matches both raw byte-slice literals and runtime parser calls on string constants (`Duration::from_millis(10)`, `IpAddr::parse_v4("10.0.0.1")`).
 - _Effect non-amplification and `@lean_notation` alignment:_ $epsilon_s subset.eq upright("eff")(e_(upright("src")))$ guarantees that folding never widens the enclosing function's residual effect row, while folding into `@lean_notation` sugars (`ensure`, `|?>`, `ghost calc`, `ct_if`, `while ... invariant`) lifts low-level `PlaceIr` branches into `Notations.lean` surface lemmas (#link(<ch-8-2>)[Section 9.2]) that unfold by `rfl` during `vesper verify`.

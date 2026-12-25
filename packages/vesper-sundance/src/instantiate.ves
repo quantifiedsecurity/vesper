@@ -8,7 +8,6 @@ use self::dpll::LITERAL_RADIX;
 use self::trigger_growth::{TriggerGrowth, analyze};
 
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
-const NO_TERM: u64 = 18446744073709551615;
 const MAX_INDEXED_TERMS: u64 = 262144;
 const SORT_MIX: u64 = 0x9e3779b97f4a7c15;
 const SYMBOL_MIX: u64 = 0xbf58476d1ce4e5b9;
@@ -23,8 +22,9 @@ struct GroundIndex {
     len: u64,
     indexed: bool,
     heads: FlatTable[u64, Bucket],
-    forward: ChunkSeq[u64],
-    backward: ChunkSeq[u64],
+    // The next and previous term with the same head, per term.
+    forward: ChunkSeq[Option[u64]],
+    backward: ChunkSeq[Option[u64]],
 }
 
 // Additional roots matched jointly with Schema.trigger.
@@ -39,7 +39,8 @@ copy struct SearchPosition {
 }
 
 struct GroundCandidates {
-    first: u64,
+    // `None` when some trigger pattern has no ground term.
+    first: Option[u64],
     additional: ChunkSeq[SearchPosition],
 }
 
@@ -60,8 +61,8 @@ fn empty_index(len: u64, indexed: bool) -> GroundIndex {
         len,
         indexed,
         heads: flat_table_new[u64, Bucket](),
-        forward: ChunkSeq::new[u64](),
-        backward: ChunkSeq::new[u64](),
+        forward: ChunkSeq::new[Option[u64]](),
+        backward: ChunkSeq::new[Option[u64]](),
     }
 }
 
@@ -76,15 +77,15 @@ fn ground_index(in t: Terms, in sorts: ChunkSeq[u64]) -> GroundIndex {
             at(in t.symbols.as_slice(), i),
             arity_at(in t.offsets, i),
         );
-        index.forward.push(NO_TERM);
+        index.forward.push(Option::None);
         let first = match index.heads.get(head) {
             Option::Some(b) => {
-                let ok = index.forward.try_set(b.last, i);
-                index.backward.push(b.last);
+                let ok = index.forward.try_set(b.last, Option::Some(i));
+                index.backward.push(Option::Some(b.last));
                 b.first
             },
             Option::None => {
-                index.backward.push(NO_TERM);
+                index.backward.push(Option::None);
                 i
             },
         };
@@ -93,25 +94,29 @@ fn ground_index(in t: Terms, in sorts: ChunkSeq[u64]) -> GroundIndex {
     index
 }
 
-fn first_term(in index: GroundIndex, head: u64, reverse: bool) -> u64 {
+fn first_term(in index: GroundIndex, head: u64, reverse: bool) -> Option[u64] {
     if !index.indexed {
-        return if reverse { index.len -% 1 } else { 0 };
+        return Option::Some(if reverse { index.len -% 1 } else { 0 });
     }
     match index.heads.get(head) {
-        Option::Some(b) => if reverse { b.last } else { b.first },
-        Option::None => NO_TERM,
+        Option::Some(b) => Option::Some(if reverse { b.last } else { b.first }),
+        Option::None => Option::None,
     }
 }
 
-fn next_term(in index: GroundIndex, at: u64, reverse: bool) -> u64 {
+fn next_term(in index: GroundIndex, at: u64, reverse: bool) -> Option[u64] {
     if !index.indexed {
         let next = if reverse { at -% 1 } else { at +% 1 };
-        return if next < index.len { next } else { NO_TERM };
+        return if next < index.len {
+            Option::Some(next)
+        } else {
+            Option::None
+        };
     }
     if reverse {
-        index.backward.try_get(at).unwrap_or(NO_TERM)
+        index.backward.try_get(at)?
     } else {
-        index.forward.try_get(at).unwrap_or(NO_TERM)
+        index.forward.try_get(at)?
     }
 }
 
@@ -128,11 +133,14 @@ fn ground_candidates(
     };
     if let Option::Some(set) = sets.try_get(axiom) {
         for pattern in set.additional {
-            let term = first_term(in index, pattern_key(in schema, pattern), reverse);
-            if term == NO_TERM {
-                cursor.first = NO_TERM;
+            let Option::Some(term) = first_term(
+                in index,
+                pattern_key(in schema, pattern),
+                reverse,
+            ) else {
+                cursor.first = Option::None;
                 break;
-            }
+            };
             cursor.additional.push(SearchPosition { pattern, initial: term, term });
         }
     }
@@ -145,21 +153,19 @@ fn advance_candidates(inout cursor: GroundCandidates, in index: GroundIndex, rev
         i = i -% 1;
         if let Option::Some(position) = cursor.additional.try_get(i) {
             let next = next_term(in index, position.term, reverse);
-            let term = if next == NO_TERM {
-                position.initial
-            } else {
-                next
-            };
+            let term = next.unwrap_or(position.initial);
             let replaced = cursor.additional.try_set(
                 i,
                 SearchPosition { pattern: position.pattern, initial: position.initial, term },
             );
-            if next != NO_TERM {
+            if next != Option::None {
                 return;
             }
         }
     }
-    cursor.first = next_term(in index, cursor.first, reverse);
+    if let Option::Some(first) = cursor.first {
+        cursor.first = next_term(in index, first, reverse);
+    }
 }
 
 pub struct Witness {
@@ -234,6 +240,7 @@ fn ground_image(
     in s: Schema,
     in index: GroundIndex,
     in cursor: GroundCandidates,
+    first: u64,
     inout remaining: u64,
 ) -> Option[ChunkSeq[u64]] {
     // Charge initialization before allocating a candidate image.
@@ -244,7 +251,7 @@ fn ground_image(
     let missing = sorts.len();
     let mut image = ChunkSeq::new[u64]();
     image.resize(s.sorts.len(), missing);
-    let ok = image.try_set(s.trigger, cursor.first);
+    let ok = image.try_set(s.trigger, first);
     // Parents precede their children on this descending pass, so repeated
     // pattern nodes must select the exact same ground term across all roots.
     let mut n = s.trigger +% 1;
@@ -300,8 +307,7 @@ fn ground_image(
             return Option::None;
         }
         let mut candidate = first_term(in index, pattern_key(in s, p), false);
-        while candidate != NO_TERM {
-            let g = candidate;
+        while let Option::Some(g) = candidate {
             candidate = next_term(in index, g, false);
             if !spend(inout remaining) {
                 return Option::None;
@@ -427,17 +433,17 @@ fn add_instances(
                     return instances.len() > start;
                 }
                 let mut cursor = ground_candidates(in index, in s, in sets.as_slice(), i, reverse);
-                while cursor.first != NO_TERM {
+                while let Option::Some(first) = cursor.first {
                     if !spend(inout remaining) {
                         return instances.len() > start;
                     }
-                    let first = cursor.first;
                     let candidate = ground_image(
                         in t,
                         in sorts,
                         in s,
                         in index,
                         in cursor,
+                        first,
                         inout remaining,
                     );
                     advance_candidates(inout cursor, in index, reverse);

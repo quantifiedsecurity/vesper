@@ -9,6 +9,7 @@
 // kernel UDP socket.
 use @vesper/ffi::{OsError};
 use @vesper/warp-udp::{
+    BoundSocket,
     DatagramError,
     UdpPeer,
     udp_bind,
@@ -42,9 +43,6 @@ use @vesper/warp-xdp-redirect::{redirect_step_text, xdp_redirect_close, xdp_redi
 const SKIP: i64 = 77;
 const FAILED: i64 = 1;
 const PASSED: Str = "AF_XDP live loopback passed\n";
-// The host refuses the XDP program: the live run does not apply, as in the
-// Rust backend's test, which reports the refusal and returns.
-const UNAVAILABLE: Str = "attach the redirect program";
 const STDOUT: i32 = 1;
 const STDERR: i32 = 2;
 const LOOPBACK: Str = "lo";
@@ -184,28 +182,41 @@ fn loopback_peer(port: u16) -> UdpPeer eff [Fail[DatagramError]] {
     udp_peer(in LOOPBACK_IP.as_bytes(), port, 0)
 }
 
-// The port of a fresh loopback UDP socket, after it is closed again, or 0.
-fn free_port() -> u16 eff [Ffi[WarpUdp]] {
+// A UDP socket on a fresh loopback port, where the host allows one.
+fn bind_loopback() -> Option[BoundSocket] eff [Ffi[WarpUdp]] {
     handle Fail[DatagramError] in {
-        let socket = udp_bind(loopback_peer(0), false);
-        let port = udp_local(udp_descriptor(in socket)).port;
-        udp_close(sink socket);
-        port
+        Option::Some(udp_bind(loopback_peer(0), false))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// The port of socket `fd`, or 0.
+fn bound_port(fd: i32) -> u16 eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        udp_local(fd).port
     } with {
         return value => value,
         raise(_, _) => 0,
     }
 }
 
+// The port of a fresh loopback UDP socket, after it is closed again, or 0.
+fn free_port() -> u16 eff [Ffi[WarpUdp]] {
+    match bind_loopback() {
+        Option::None => 0,
+        Option::Some(socket) => {
+            let port = bound_port(udp_descriptor(in socket));
+            udp_close(sink socket);
+            port
+        },
+    }
+}
+
 // One datagram from a fresh loopback socket to `port`; its source port, or 0.
 fn kernel_send(port: u16, in data: Slice[u8]) -> u16 eff [Ffi[WarpUdp], Ffi[XdpSys]] {
-    let socket = handle Fail[DatagramError] in {
-        Option::Some(udp_bind(loopback_peer(0), false))
-    } with {
-        return value => value,
-        raise(_, _) => Option::None,
-    };
-    match socket {
+    match bind_loopback() {
         Option::None => 0,
         Option::Some(bound) => {
             let fd = udp_descriptor(in bound);
@@ -303,15 +314,12 @@ fn transmit(inout socket: Socket, from: u16, to: u16, in body: Str) -> bool
 // (whose UDP source port sits where an option-free header keeps the
 // destination port) and a non-initial fragment.
 fn passed_to_the_stack(inout socket: Socket, port: u16) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let mut options: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for _ in 0..OPTION_BYTES {
-        options.push(NOP_OPTION);
-    }
+    let options: [u8; OPTION_BYTES] = [NOP_OPTION, NOP_OPTION, NOP_OPTION, NOP_OPTION];
     let with_options = udp_frame(
         port,
         OPTIONS_DESTINATION_PORT,
         in "options".as_bytes(),
-        in options.as_slice(),
+        in options[0..OPTION_BYTES],
         DONT_FRAGMENT,
     );
     let fragment = udp_frame(
@@ -339,58 +347,104 @@ fn passed_to_the_stack(inout socket: Socket, port: u16) -> bool eff [Ffi[XdpSys]
     true
 }
 
-// The step that went wrong, or "" when every step held.
-fn scenario(inout socket: Socket, fd: i32, ifindex: u32) -> Str
+// How a run ends: `Held` when every step did, else the step that went wrong.
+copy enum Step {
+    Held,
+    Bind,
+    FillRing,
+    ReservePort,
+    // The host refuses the XDP program: the live run does not apply, as in the
+    // Rust backend's test, which reports the refusal and returns.
+    Attach,
+    SendKernel,
+    ReceiveKernel,
+    SendTurnAround,
+    ReceiveTurnAround,
+    SendFresh,
+    ReceiveFresh,
+    PassToStack,
+    ConserveFrames,
+}
+
+fn step_text(step: Step) -> Str {
+    match step {
+        Step::Held => "",
+        Step::Bind => "bind the socket",
+        Step::FillRing => "fill the receive ring",
+        Step::ReservePort => "reserve a UDP port",
+        Step::Attach => "attach the redirect program",
+        Step::SendKernel => "send from a kernel UDP socket",
+        Step::ReceiveKernel => "receive the kernel datagram",
+        Step::SendTurnAround => "transmit the turn-around",
+        Step::ReceiveTurnAround => "receive the turn-around",
+        Step::SendFresh => "transmit a fresh frame",
+        Step::ReceiveFresh => "receive the fresh frame",
+        Step::PassToStack => "pass IP options and fragments to the stack",
+        Step::ConserveFrames => "conserve every frame",
+    }
+}
+
+// The datagrams through the redirect of `port`, up to the first step that fails.
+fn exchange(inout socket: Socket, port: u16) -> Step eff [Ffi[XdpSys], Ffi[Atomic], Ffi[WarpUdp]] {
+    let local = address(port);
+    // 1. Kernel UDP socket -> lo -> generic XDP -> XSKMAP -> rx ring.
+    let peer = kernel_send(port, in "ping".as_bytes());
+    if peer == 0 {
+        Step::SendKernel
+    } else if !expect(inout socket, in local.as_slice(), peer, in "ping") {
+        Step::ReceiveKernel
+    } else if !transmit(inout socket, peer, port, in "pong") {
+        // 2. A turn-around: the payload goes back to `port` from the sender's
+        //    address, so the program redirects our own transmission.
+        Step::SendTurnAround
+    } else if !expect(inout socket, in local.as_slice(), peer, in "pong") {
+        Step::ReceiveTurnAround
+    } else if !transmit(inout socket, FRESH_SOURCE_PORT, port, in "fresh") {
+        // 3. A fresh transmit frame from the free list, same loop.
+        Step::SendFresh
+    } else if !expect(inout socket, in local.as_slice(), FRESH_SOURCE_PORT, in "fresh") {
+        Step::ReceiveFresh
+    } else if !passed_to_the_stack(inout socket, port) {
+        // 4. Frames the filter leaves to the stack.
+        Step::PassToStack
+    } else {
+        Step::Held
+    }
+}
+
+fn frames_conserved(in socket: Socket) -> bool {
+    let counts = xdp_counts(in socket);
+    counts.free +% counts.rx +% counts.tx +% counts.held == widen_u64(socket.config.frame_count)
+}
+
+fn scenario(inout socket: Socket, fd: i32, ifindex: u32) -> Step
     eff [Ffi[XdpSys], Ffi[Atomic], Ffi[XdpBpf], Ffi[WarpUdp]] {
     for _ in 0..FILL_FRAMES {
         if !xdp_fill(inout socket) {
-            return "fill the receive ring";
+            return Step::FillRing;
         }
     }
     // An unused destination port: only the XDP program will see it.
     let port = free_port();
     if port == 0 {
-        return "reserve a UDP port";
+        return Step::ReservePort;
     }
-    let attached = xdp_redirect_udp(fd, ifindex, QUEUE, port);
-    match attached {
+    match xdp_redirect_udp(fd, ifindex, QUEUE, port) {
         Result::Err(error) => {
             let _ = report_to(STDERR, in redirect_step_text(error.step).as_bytes());
-            UNAVAILABLE
+            Step::Attach
         },
         Result::Ok(redirect) => {
-            let local = address(port);
-            // 1. Kernel UDP socket -> lo -> generic XDP -> XSKMAP -> rx ring.
-            let peer = kernel_send(port, in "ping".as_bytes());
-            let mut failure = "";
-            if peer == 0 {
-                failure = "send from a kernel UDP socket";
-            } else if !expect(inout socket, in local.as_slice(), peer, in "ping") {
-                failure = "receive the kernel datagram";
-            } else if !transmit(inout socket, peer, port, in "pong") {
-                // 2. A turn-around: the payload goes back to `port` from the
-                //    sender's address, so the program redirects our own transmission.
-                failure = "transmit the turn-around";
-            } else if !expect(inout socket, in local.as_slice(), peer, in "pong") {
-                failure = "receive the turn-around";
-            } else if !transmit(inout socket, FRESH_SOURCE_PORT, port, in "fresh") {
-                // 3. A fresh transmit frame from the free list, same loop.
-                failure = "transmit a fresh frame";
-            } else if !expect(inout socket, in local.as_slice(), FRESH_SOURCE_PORT, in "fresh") {
-                failure = "receive the fresh frame";
-            } else if !passed_to_the_stack(inout socket, port) {
-                // 4. Frames the filter leaves to the stack.
-                failure = "pass IP options and fragments to the stack";
-            }
+            let step = exchange(inout socket, port);
             xdp_redirect_close(sink redirect);
-            let counts = xdp_counts(in socket);
-            if failure == ""
-                && counts.free +% counts.rx +% counts.tx +% counts.held
-                    != widen_u64(socket.config.frame_count)
-            {
-                failure = "conserve every frame";
+            match step {
+                Step::Held => if frames_conserved(in socket) {
+                    Step::Held
+                } else {
+                    Step::ConserveFrames
+                },
+                _ => step,
             }
-            failure
         },
     }
 }
@@ -400,24 +454,26 @@ fn main() -> i64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[XdpBpf], Ffi[WarpUdp]] {
         Result::Err(_) => SKIP,
         Result::Ok(socket) => {
             let mut s = socket;
-            let failure = match s.binding {
+            let step = match s.binding {
                 Option::Some(b) => scenario(inout s, s.fd, b.ifindex),
-                Option::None => "bind the socket",
+                Option::None => Step::Bind,
             };
             xdp_close(sink s);
-            if failure == UNAVAILABLE {
-                let _ = report_to(STDERR, in "\n".as_bytes());
-                SKIP
-            } else if failure == "" {
-                if report_to(STDOUT, in PASSED.as_bytes()) {
+            match step {
+                Step::Held => if report_to(STDOUT, in PASSED.as_bytes()) {
                     0
                 } else {
                     FAILED
-                }
-            } else {
-                let _ = report_to(STDERR, in failure.as_bytes());
-                let _ = report_to(STDERR, in "\n".as_bytes());
-                FAILED
+                },
+                Step::Attach => {
+                    let _ = report_to(STDERR, in "\n".as_bytes());
+                    SKIP
+                },
+                _ => {
+                    let _ = report_to(STDERR, in step_text(step).as_bytes());
+                    let _ = report_to(STDERR, in "\n".as_bytes());
+                    FAILED
+                },
             }
         },
     }

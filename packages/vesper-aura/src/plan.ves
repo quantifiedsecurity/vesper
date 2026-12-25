@@ -1,5 +1,5 @@
 // plan.rs: the mounted state and reconciliation.
-use self::codes::{Budget, OpTag, ValueTag, MAX_U64, NONE_ID};
+use self::codes::{Budget, OpTag, ValueTag, MAX_U64};
 use self::{MNode, MProp, MSub, Mounted, Op, Prepared, Tree, ViewFault};
 use self::util::{
     add,
@@ -15,6 +15,7 @@ use self::util::{
     op,
     position,
     remove_at,
+    seq_opt,
     seq_u64,
     tnode,
     tprop,
@@ -36,31 +37,39 @@ pub fn mounted_new() -> Mounted {
     }
 }
 
-pub fn mounted_find(in m: Mounted, key: u64) -> u64 {
+pub fn mounted_find(in m: Mounted, key: u64) -> Option[u64] {
     if m.present {
         find_key(in m.keys, in m.sorted, key)
     } else {
-        NONE_ID
+        Option::None
     }
 }
 
 // The property `property` of mounted node `n`, as an index into `props`.
-pub fn mounted_prop(in m: Mounted, n: MNode, property: u64) -> u64 {
+pub fn mounted_prop(in m: Mounted, n: MNode, property: u64) -> Option[u64] {
     for j in 0..n.pcount {
         if mprop(in m.props, add(n.pstart, j)).property == property {
-            return add(n.pstart, j);
+            return Option::Some(add(n.pstart, j));
         }
     }
-    NONE_ID
+    Option::None
 }
 
-pub fn mounted_sub(in m: Mounted, n: MNode, event: u64) -> u64 {
+pub fn mounted_sub(in m: Mounted, n: MNode, event: u64) -> Option[u64] {
     for j in 0..n.scount {
         if msub(in m.subs, add(n.sstart, j)).event == event {
-            return add(n.sstart, j);
+            return Option::Some(add(n.sstart, j));
         }
     }
-    NONE_ID
+    Option::None
+}
+
+// Whether node `n` of `m` subscribes `want.event` under the id `want.id`.
+fn keeps_sub(in m: Mounted, n: MNode, want: MSub) -> bool {
+    let Option::Some(k) = mounted_sub(in m, n, want.event) else {
+        return false;
+    };
+    msub(in m.subs, k).id == want.id
 }
 
 pub fn copy_mounted(in src: Mounted, inout dst: Mounted) {
@@ -111,8 +120,8 @@ pub fn prepared_empty(session: u64, base: u64, serial: u64) -> Prepared {
         ops: ChunkSeq::new[Op](),
         tree: tree_new(),
         m: mounted_new(),
-        prev: ChunkSeq::new[u64](),
-        succ: ChunkSeq::new[u64](),
+        prev: ChunkSeq::new[Option[u64]](),
+        succ: ChunkSeq::new[Option[u64]](),
         cur: ChunkSeq::new[u64](),
         cur_start: ChunkSeq::new[u64](),
         cur_len: ChunkSeq::new[u64](),
@@ -151,8 +160,8 @@ pub fn prepared_for(
             keys: ChunkSeq::with_capacity[u64](n),
             sorted: ChunkSeq::with_capacity[u64](n),
         },
-        prev: ChunkSeq::with_capacity[u64](n),
-        succ: ChunkSeq::new[u64](),
+        prev: ChunkSeq::with_capacity[Option[u64]](n),
+        succ: ChunkSeq::new[Option[u64]](),
         cur: ChunkSeq::with_capacity[u64](nk),
         cur_start: ChunkSeq::with_capacity[u64](n),
         cur_len: ChunkSeq::with_capacity[u64](n),
@@ -193,7 +202,12 @@ pub fn exhausted(inout p.{fault}: Prepared) {
 // the old node with tree node `ti`'s key and `new_of[oi]` the tree node
 // with old node `oi`'s key (none when absent). Keys are unique on both
 // sides.
-pub fn match_keys(in old: Mounted, in t: Tree, inout old_of: Slice[u64], inout new_of: Slice[u64]) {
+pub fn match_keys(
+    in old: Mounted,
+    in t: Tree,
+    inout old_of: Slice[Option[u64]],
+    inout new_of: Slice[Option[u64]],
+) {
     if !old.present {
         return;
     }
@@ -214,8 +228,8 @@ pub fn match_keys(in old: Mounted, in t: Tree, inout old_of: Slice[u64], inout n
         } else if kb < ka {
             b = inc(b);
         } else {
-            old_of.try_set(ti, oi);
-            new_of.try_set(oi, ti);
+            old_of.try_set(ti, Option::Some(oi));
+            new_of.try_set(oi, Option::Some(ti));
             a = inc(a);
             b = inc(b);
         }
@@ -256,45 +270,45 @@ pub fn mount_next(
         tree.subs
     }: Prepared,
     in text: Slice[u8],
-    in old_of: ChunkSeq[u64],
+    in old_of: ChunkSeq[Option[u64]],
     in pos: ChunkSeq[u64],
 ) {
     for oi in 0..p.tree.order.len() {
         let ti = seq_u64(in p.tree.order, oi);
         let tn = tnode(in p.tree.nodes, ti);
-        let found = seq_u64(in old_of, ti);
-        let retained = found != NONE_ID && mnode(in old.nodes, found).kind == tn.kind;
-        let prev = if retained { found } else { NONE_ID };
-        let pn = mnode(in old.nodes, prev);
-        let id = if retained {
-            pn.id
-        } else {
-            match next_id(inout p) {
+        // The old node this one keeps: the one with its key, of its kind.
+        let mut prev: Option[u64] = Option::None;
+        if let Option::Some(found) = seq_opt(in old_of, ti) {
+            if mnode(in old.nodes, found).kind == tn.kind {
+                prev = Option::Some(found);
+            }
+        }
+        let id = match prev {
+            Option::Some(pi) => mnode(in old.nodes, pi).id,
+            Option::None => match next_id(inout p) {
                 Option::Some(v) => v,
                 Option::None => {
                     exhausted(inout p);
                     return;
                 },
-            }
+            },
         };
         let pstart = p.m.props.len();
         for j in 0..tn.pcount {
             let tp = tprop(in p.tree.props, add(tn.pstart, j));
-            let old_prop = if retained {
-                mounted_prop(in old, pn, tp.property)
-            } else {
-                NONE_ID
+            let old_prop: Option[u64] = match prev {
+                Option::Some(pi) => mounted_prop(in old, mnode(in old.nodes, pi), tp.property),
+                Option::None => Option::None,
             };
-            let slot = if old_prop != NONE_ID {
-                mprop(in old.props, old_prop).slot
-            } else {
-                match next_id(inout p) {
+            let slot = match old_prop {
+                Option::Some(o) => mprop(in old.props, o).slot,
+                Option::None => match next_id(inout p) {
                     Option::Some(v) => v,
                     Option::None => {
                         exhausted(inout p);
                         return;
                     },
-                }
+                },
             };
             let tstart = p.m.text.len();
             if tp.tag == ValueTag::Text && fits(tp.tstart, tp.tlen, text.len()) {
@@ -312,22 +326,25 @@ pub fn mount_next(
         let sstart = p.m.subs.len();
         for j in 0..tn.scount {
             let ts = tsub(in p.tree.subs, add(tn.sstart, j));
-            let old_sub = if retained {
-                mounted_sub(in old, pn, ts.event)
-            } else {
-                NONE_ID
-            };
-            let keep = old_sub != NONE_ID && msub(in old.subs, old_sub).handler == ts.handler;
-            let sid = if keep {
-                msub(in old.subs, old_sub).id
-            } else {
-                match next_id(inout p) {
+            // A subscription keeps its id while its handler is unchanged.
+            let mut kept: Option[u64] = Option::None;
+            if let Option::Some(pi) = prev {
+                if let Option::Some(o) = mounted_sub(in old, mnode(in old.nodes, pi), ts.event) {
+                    let was = msub(in old.subs, o);
+                    if was.handler == ts.handler {
+                        kept = Option::Some(was.id);
+                    }
+                }
+            }
+            let sid = match kept {
+                Option::Some(v) => v,
+                Option::None => match next_id(inout p) {
                     Option::Some(v) => v,
                     Option::None => {
                         exhausted(inout p);
                         return;
                     },
-                }
+                },
             };
             p.m.subs.push(MSub { event: ts.event, id: sid, handler: ts.handler });
         }
@@ -364,25 +381,27 @@ pub fn mount_next(
 // Whether `key` has a parent in the new tree and that parent is `parent_key`
 // (a key can be u64::MAX, so a missing parent is not a sentinel key).
 pub fn new_parent_is(in t: Tree, key: u64, parent_key: u64) -> bool {
-    let c = tree_find(in t, key);
-    if c == NONE_ID {
-        false
-    } else {
-        let parent = seq_u64(in t.parent, c);
-        parent != NONE_ID && tnode(in t.nodes, parent).key == parent_key
-    }
+    let Option::Some(c) = tree_find(in t, key) else {
+        return false;
+    };
+    let Option::Some(parent) = seq_opt(in t.parent, c) else {
+        return false;
+    };
+    tnode(in t.nodes, parent).key == parent_key
 }
 
 // Whether new node `nj` has a parent in the new tree and that parent's key
 // is `parent_key`.
 pub fn new_parent_key_is(in p: Prepared, nj: u64, parent_key: u64) -> bool {
-    let parent = seq_u64(in p.tree.parent, mnode(in p.m.nodes, nj).src);
-    parent != NONE_ID && tnode(in p.tree.nodes, parent).key == parent_key
+    let Option::Some(parent) = seq_opt(in p.tree.parent, mnode(in p.m.nodes, nj).src) else {
+        return false;
+    };
+    tnode(in p.tree.nodes, parent).key == parent_key
 }
 
 // Whether old node `oi` is retained, through `succ` (old index to new index).
 pub fn old_retained(in p: Prepared, oi: u64) -> bool {
-    seq_u64(in p.succ, oi) != NONE_ID
+    seq_opt(in p.succ, oi) != Option::None
 }
 
 // Detach every edge not retained under the same parent, child-last per
@@ -403,9 +422,10 @@ pub fn detach(in old: Mounted, inout p: Prepared, max: u64) -> bool {
             }
             i = dec(i);
             let ci = seq_u64(in old.kidx, add(node.cstart, i));
-            let keep = keep_node
-                && old_retained(in p, ci)
-                && new_parent_key_is(in p, seq_u64(in p.succ, ci), node.key);
+            let mut keep = false;
+            if let Option::Some(cj) = seq_opt(in p.succ, ci) {
+                keep = keep_node && new_parent_key_is(in p, cj, node.key);
+            }
             if !keep {
                 if !emit(
                     inout p,
@@ -417,8 +437,7 @@ pub fn detach(in old: Mounted, inout p: Prepared, max: u64) -> bool {
                 remove_at(inout work, i);
             }
         }
-        if keep_node {
-            let nj = seq_u64(in p.succ, oi);
+        if let Option::Some(nj) = seq_opt(in p.succ, oi) {
             p.cur_start.try_set(nj, p.cur.len());
             p.cur_len.try_set(nj, work.len());
             for j in 0..work.len() {
@@ -430,7 +449,12 @@ pub fn detach(in old: Mounted, inout p: Prepared, max: u64) -> bool {
 }
 
 // Disconnect, unbind and destroy, child-first.
-pub fn teardown(in old: Mounted, inout p: Prepared, in found: ChunkSeq[u64], max: u64) -> bool {
+pub fn teardown(
+    in old: Mounted,
+    inout p: Prepared,
+    in found: ChunkSeq[Option[u64]],
+    max: u64,
+) -> bool {
     let mut oi = old.nodes.len();
     loop {
         if oi == 0 {
@@ -438,15 +462,12 @@ pub fn teardown(in old: Mounted, inout p: Prepared, in found: ChunkSeq[u64], max
         }
         oi = dec(oi);
         let node = mnode(in old.nodes, oi);
-        let nj = seq_u64(in found, oi);
-        let next = mnode(in p.m.nodes, nj);
+        let nj = seq_opt(in found, oi);
         for j in 0..node.scount {
             let s = msub(in old.subs, add(node.sstart, j));
-            let keep = if nj == NONE_ID {
-                false
-            } else {
-                let k = mounted_sub(in p.m, next, s.event);
-                k != NONE_ID && msub(in p.m.subs, k).id == s.id
+            let keep = match nj {
+                Option::Some(n) => keeps_sub(in p.m, mnode(in p.m.nodes, n), s),
+                Option::None => false,
             };
             if !keep && !emit(inout p, max, op(OpTag::Disconnect, s.id, 0, 0, 0)) {
                 return false;
@@ -454,12 +475,13 @@ pub fn teardown(in old: Mounted, inout p: Prepared, in found: ChunkSeq[u64], max
         }
         for j in 0..node.pcount {
             let s = mprop(in old.props, add(node.pstart, j));
-            let keep = if nj == NONE_ID {
-                false
-            } else {
-                let k = mounted_prop(in p.m, next, s.property);
-                k != NONE_ID && mprop(in p.m.props, k).slot == s.slot
-            };
+            let mut keep = false;
+            if let Option::Some(n) = nj {
+                let next = mnode(in p.m.nodes, n);
+                if let Option::Some(k) = mounted_prop(in p.m, next, s.property) {
+                    keep = mprop(in p.m.props, k).slot == s.slot;
+                }
+            }
             if !keep && !emit(inout p, max, op(OpTag::UnbindSlot, node.id, s.property, s.slot, 0)) {
                 return false;
             }
@@ -475,35 +497,37 @@ pub fn teardown(in old: Mounted, inout p: Prepared, in found: ChunkSeq[u64], max
 pub fn create(in old: Mounted, inout p.{fault, ops, m, prev}: Prepared, max: u64) -> bool {
     for nj in 0..p.m.nodes.len() {
         let node = mnode(in p.m.nodes, nj);
-        let prev = seq_u64(in p.prev, nj);
-        let pn = mnode(in old.nodes, prev);
-        if prev == NONE_ID && !emit(inout p, max, op(OpTag::Create, node.id, node.kind, 0, 0)) {
+        let prev = seq_opt(in p.prev, nj);
+        if prev == Option::None
+            && !emit(inout p, max, op(OpTag::Create, node.id, node.kind, 0, 0))
+        {
             return false;
         }
         for j in 0..node.pcount {
             let s = mprop(in p.m.props, add(node.pstart, j));
-            let k = if prev == NONE_ID {
-                NONE_ID
-            } else {
-                mounted_prop(in old, pn, s.property)
+            let k: Option[u64] = match prev {
+                Option::Some(pi) => mounted_prop(in old, mnode(in old.nodes, pi), s.property),
+                Option::None => Option::None,
             };
-            if k == NONE_ID {
-                if !emit(inout p, max, op(OpTag::BindSlot, node.id, s.property, s.slot, node.src)) {
+            if let Option::Some(k) = k {
+                if !same_value(in old, mprop(in old.props, k), in p.m, s)
+                    && !emit(inout p, max, op(OpTag::SetSlot, s.slot, s.property, 0, node.src))
+                {
                     return false;
                 }
-            } else if !same_value(in old, mprop(in old.props, k), in p.m, s)
-                && !emit(inout p, max, op(OpTag::SetSlot, s.slot, s.property, 0, node.src))
-            {
+            } else if !emit(
+                inout p,
+                max,
+                op(OpTag::BindSlot, node.id, s.property, s.slot, node.src),
+            ) {
                 return false;
             }
         }
         for j in 0..node.scount {
             let s = msub(in p.m.subs, add(node.sstart, j));
-            let keep = if prev == NONE_ID {
-                false
-            } else {
-                let k = mounted_sub(in old, pn, s.event);
-                k != NONE_ID && msub(in old.subs, k).id == s.id
+            let keep = match prev {
+                Option::Some(pi) => keeps_sub(in old, mnode(in old.nodes, pi), s),
+                Option::None => false,
             };
             if !keep
                 && !emit(inout p, max, op(OpTag::Subscribe, node.id, s.event, s.handler, s.id))
@@ -534,8 +558,7 @@ pub fn attach(
             if !here {
                 let child_id = mnode(in p.m.nodes, seq_u64(in p.m.kidx, add(node.cstart, index)))
                     .id;
-                let from = position(in work, child);
-                if from != NONE_ID {
+                if let Option::Some(from) = position(in work, child) {
                     if !emit(inout p, max, op(OpTag::MoveChild, node.id, child_id, from, index)) {
                         return false;
                     }
@@ -557,13 +580,14 @@ pub fn attach(
 // `p.tree` (or to nothing), in the same safe application order.
 pub fn plan(in old: Mounted, inout p: Prepared, has_tree: bool, in text: Slice[u8], max: u64) {
     let count = if has_tree { p.tree.nodes.len() } else { 0 };
-    let mut new_of = ChunkSeq::with_capacity[u64](old.nodes.len());
-    new_of.resize(old.nodes.len(), NONE_ID);
+    let mut new_of = ChunkSeq::with_capacity[Option[u64]](old.nodes.len());
+    new_of.resize(old.nodes.len(), Option::None);
+    // `positions` fills every entry.
     let mut pos = ChunkSeq::with_capacity[u64](count);
-    pos.resize(count, NONE_ID);
+    pos.resize(count, 0);
     if has_tree {
-        let mut old_of = ChunkSeq::with_capacity[u64](count);
-        old_of.resize(count, NONE_ID);
+        let mut old_of = ChunkSeq::with_capacity[Option[u64]](count);
+        old_of.resize(count, Option::None);
         match_keys(in old, in p.tree, inout old_of.as_slice_mut(), inout new_of.as_slice_mut());
         positions(in p.tree, inout pos.as_slice_mut());
         mount_next(in old, inout p, in text, in old_of, in pos);
@@ -577,15 +601,17 @@ pub fn plan(in old: Mounted, inout p: Prepared, has_tree: bool, in text: Slice[u
     // Convert the key matches to mounted positions in place for teardown.
     for oi in 0..old.nodes.len() {
         let node = mnode(in old.nodes, oi);
-        let ti = seq_u64(in new_of, oi);
-        let nj = if ti == NONE_ID {
-            NONE_ID
-        } else {
-            seq_u64(in pos, ti)
-        };
+        let mut nj: Option[u64] = Option::None;
+        let mut succ: Option[u64] = Option::None;
+        if let Option::Some(ti) = seq_opt(in new_of, oi) {
+            let n = seq_u64(in pos, ti);
+            nj = Option::Some(n);
+            if mnode(in p.m.nodes, n).kind == node.kind {
+                succ = nj;
+            }
+        }
         new_of.try_set(oi, nj);
-        let same = nj != NONE_ID && mnode(in p.m.nodes, nj).kind == node.kind;
-        p.succ.push(if same { nj } else { NONE_ID });
+        p.succ.push(succ);
     }
     let old_root = mnode(in old.nodes, 0).id;
     let new_root = mnode(in p.m.nodes, 0).id;

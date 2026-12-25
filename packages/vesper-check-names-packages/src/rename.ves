@@ -251,6 +251,17 @@ fn find_definition(
     start: u32,
     end: u32,
 ) -> u32 {
+    let best = find_region(in loader, first, count, start, end);
+    if best == none() {
+        return none();
+    }
+    let author = at32(in loader.sr_author, w(best));
+    if author == module { none() } else { author }
+}
+
+// The innermost of a module's regions that holds `start..end` outside its
+// holes (the last of equally long ones), or `none()`.
+fn find_region(in loader: St, first: u64, count: u64, start: u32, end: u32) -> u32 {
     let mut best = none();
     let mut best_len: u32 = 0;
     let mut i = count;
@@ -270,11 +281,46 @@ fn find_definition(
             }
         }
     }
-    if best == none() {
+    best
+}
+
+// Whether `name` is a type the caller knows and writes in a hole of the
+// region that holds `start..end`. A type node has no span of its own (its
+// uses report the enclosing node's), so the hole is found by the name.
+fn type_from_hole(in loader: St, name: u32, start: u32, end: u32) -> bool {
+    let region = find_region(
+        in loader,
+        loader.cur_region_first,
+        loader.cur_region_count,
+        start,
+        end,
+    );
+    if region == none() {
+        return false;
+    }
+    let known = has(in loader.types, name) || match loader.names.get(name) {
+        Option::Some(binding) => kind_has(binding.kind, kind_type()),
+        Option::None => false,
+    };
+    if !known {
+        return false;
+    }
+    let first = w(at32(in loader.sr_name_first, w(region)));
+    for k in first..(first +% w(at32(in loader.sr_name_count, w(region)))) {
+        if at32(in loader.sr_names, k) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// `definition` for a name in namespace `ns`: none for a type the caller
+// wrote in a hole.
+fn scope_of(in loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
+    if ns == kind_type() && type_from_hole(in loader, name, start, end) {
         return none();
     }
-    let author = at32(in loader.sr_author, w(best));
-    if author == module { none() } else { author }
+    definition(in loader, start, end)
 }
 
 // The first byte of the names the compiler makes, such as the binder of a
@@ -354,7 +400,7 @@ fn resolve_at_definition(
 // module does not see, or a root module item reached without an import,
 // is reported.
 fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
-    let scope = definition(in loader, start, end);
+    let scope = scope_of(in loader, name, start, end, ns);
     if scope != none() {
         return resolve_at_definition(inout loader, scope, name, start, end, ns);
     }
@@ -431,7 +477,12 @@ pub fn scoped_name(inout loader: St, name: u32, start: u32, end: u32, ns: u8) ->
 fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     let len = sym_len(in loader, name);
     let cut = sym_path_split(in loader, name);
-    let scope = definition(in loader, start, end);
+    let head = if cut >= len {
+        name
+    } else {
+        sym_slice(inout loader, name, 0, cut)
+    };
+    let scope = scope_of(in loader, head, start, end, ns);
     // A value enum member `E::M` (own `const$E::M` or imported).
     if cut < len && scope == none() && (ns == kind_type() || ns == kind_associated()) {
         match loader.names.get(name) {
@@ -445,11 +496,6 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
         loader.cur_module
     } else {
         scope
-    };
-    let head = if cut >= len {
-        name
-    } else {
-        sym_slice(inout loader, name, 0, cut)
     };
     if is_qualified(in loader, name)
         || (cut < len && loader.module_aliases.contains_key(pair(module, head)))

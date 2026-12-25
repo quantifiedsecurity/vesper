@@ -198,11 +198,13 @@ use @vesper/cranelift-native::api::{
     mem_readonly,
     mem_trusted,
     module_freestanding,
+    module_function_signature,
     module_get_data,
     module_get_function,
     module_jit,
     module_kind,
     module_pointer_type,
+    module_signature_returns,
     seal_all_blocks,
     seal_block,
     set_cold_block,
@@ -323,6 +325,8 @@ const VIEW_STEPS_MASK: u64 = 65535;
 // alignment), the byte offsets of the self size and of the first slot, and
 // the block header a boxed object's vtable address occupies (`BOXED_HEADER`).
 const VTABLE_PREFIX: Str = "__vesper_vtable_";
+// The symbol prefix of the slot of a by-value scalar `self` (`value_slot`).
+const VALUE_SLOT_PREFIX: Str = "__vesper_dyn_value_";
 // The symbol prefix of a vtable's drop helper (`dyn_drop_helper`).
 const DROP_HELPER_PREFIX: Str = "__vesper_dyn_drop_";
 const HASH_BITS: u64 = 64;
@@ -338,6 +342,9 @@ const VTABLE_SLOT_OFFSET: u64 = 32;
 const BOXED_HEADER: u64 = 8;
 // `codegen_swap::body::DYN_CALL`: a call through a vtable stub.
 const DYN_CALL: u64 = 2199023255552;
+// `codegen_swap::body::DYN_SINK`: a vtable call that consumes its boxed
+// receiver, whose block is freed once the method returns.
+const DYN_SINK: u64 = 4398046511104;
 // `codegen_swap::body::VTABLE_SITE` and `SLOT_BY_VALUE`.
 const VTABLE_SITE: u64 = 1152921504606846976;
 const SLOT_BY_VALUE: u64 = 1099511627776;
@@ -835,6 +842,8 @@ const BOX_FREE: Str = "vesper_box_free";
 const BOX_MIN_SIZE: u64 = 8;
 // The bits of a literal byte, and the bytes of a literal word.
 const BYTE_BITS: u64 = 8;
+// The width of an `i16` or `u16`.
+const SHORT_BITS: u64 = 16;
 const BYTE_MASK: u64 = 255;
 const STR_CAP: i32 = 8;
 // Constant tables hold words. String literal payloads hold bytes.
@@ -3147,6 +3156,7 @@ impl Body {
         self_size: u64,
         drop_hash: u64,
         in tree: Slice[u64],
+        store: u64,
     ) -> Value {
         let slots = self.vtable_site(site);
         let mut sym = checkout(inout self.free_bytes);
@@ -3156,12 +3166,6 @@ impl Body {
             Some(id) => id,
             None => {
                 let words = VTABLE_HEADER_WORDS +% slots.len();
-                for k in 0..slots.len() {
-                    let word = at64(in slots.as_slice(), k);
-                    if word != NO_CALLEE && (word & SLOT_BY_VALUE) != 0 {
-                        return Value { id: invalid() };
-                    }
-                }
                 // `dyn_drop_helper` comes before the data and the slots.
                 let drop = if tree.is_empty() {
                     FuncId { id: invalid() }
@@ -3196,7 +3200,13 @@ impl Body {
                     if word == NO_CALLEE {
                         continue;
                     }
-                    let func = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+                    let mut func = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+                    if (word & SLOT_BY_VALUE) != 0 {
+                        func = self.value_slot(inout m, func, store);
+                        if func.id == invalid() {
+                            return Value { id: invalid() };
+                        }
+                    }
                     let offset = VTABLE_SLOT_OFFSET +% (WORD_BYTES_64 *% k);
                     data_func_addr(inout d, in m, wrapping_u32(offset), func);
                 }
@@ -3210,6 +3220,85 @@ impl Body {
         recycle(inout self.free_bytes, sink sym);
         let gv = import_data(inout b, in m, id);
         ins_symbol_value(inout b, module_pointer_type(in m), gv)
+    }
+
+    // The slot of method `target`, whose `self` is a scalar passed by value:
+    // it has the target's signature, takes the value's address where the
+    // target takes the value, loads it as `store` wrote it and calls the
+    // target. The invalid id when the module cannot build it.
+    fn value_slot(inout self, inout m: Module, target: FuncId, store: u64) -> FuncId {
+        let mut sym = checkout(inout self.free_bytes);
+        sym.extend(in VALUE_SLOT_PREFIX.as_bytes());
+        hex16(inout sym, widen_u64(target.id));
+        hex16(inout sym, store);
+        match m.get_function(in sym.as_slice()) {
+            Some(id) => {
+                recycle(inout self.free_bytes, sink sym);
+                return id;
+            },
+            None => {},
+        }
+        let sig = module_function_signature(in m, target);
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        recycle(inout self.free_bytes, sink sym);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        let count = append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        if count == 0 {
+            return FuncId { id: invalid() };
+        }
+        let data = block_param(inout h, entry, 0);
+        // A struct held as its one field is stored by its size.
+        let kind = if store >= STORE_AGGREGATE { 0 } else { store };
+        let bits = if store >= STORE_AGGREGATE {
+            (store -% STORE_AGGREGATE) *% BYTE_BITS
+        } else {
+            word_kind_bits(kind)
+        };
+        let value = if bits >= WORD_BITS {
+            ins_load(inout h, ty_i64(), PLAIN, data, 0)
+        } else {
+            let narrow = if bits == BYTE_BITS {
+                ty_i8()
+            } else if bits == SHORT_BITS {
+                ty_i16()
+            } else {
+                ty_i32()
+            };
+            let low = ins_load(inout h, narrow, PLAIN, data, 0);
+            if kind == KIND_I8 || kind == KIND_I16 || kind == KIND_I32 {
+                ins_sextend(inout h, ty_i64(), low)
+            } else {
+                ins_uextend(inout h, ty_i64(), low)
+            }
+        };
+        let mut args = checkout(inout self.free_ids);
+        args.push(value.id);
+        for k in 1..count {
+            args.push(block_param(inout h, entry, k).id);
+        }
+        let callee = m.import_function(inout h, target);
+        let _ = ins_call(inout h, callee, in args.as_slice());
+        args.clear();
+        for k in 0..module_signature_returns(in m, sig) {
+            args.push(inst_result(inout h, k).id);
+        }
+        ins_return(inout h, in args.as_slice());
+        recycle(inout self.free_ids, sink args);
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
     }
 
     // A call through a boxed receiver's vtable (#3987, `dyn_dispatch_boxed`
@@ -3271,7 +3360,12 @@ impl Body {
         let sig_ref = import_signature(inout b, in m, sig);
         let _ = ins_call_indirect(inout b, sig_ref, target, in args.as_slice());
         recycle(inout self.free_ids, sink args);
-        inst_result(inout b, 0)
+        let result = inst_result(inout b, 0);
+        // The method owned the value; the block it was in is freed here.
+        if (word & DYN_SINK) != 0 && !self.box_free(inout b, inout m, block) {
+            return Value { id: invalid() };
+        }
+        result
     }
 
     // `dyn_drop_helper` (#3987): `__vesper_dyn_drop_<hash>(data)`, which
@@ -5166,7 +5260,7 @@ impl Body {
         ins_brif(inout b, absent, join, in none_args.as_slice(), make, in no_args.as_slice());
         switch_to_block(inout b, make);
         seal_block(inout b, make);
-        if !range_register(inout b, inout m, inout self.call_args, address, len, stride) {
+        if !range_register(inout b, inout m, inout self.call_args, address, len, stride, false) {
             return Value { id: invalid() };
         }
         let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
@@ -10495,7 +10589,15 @@ impl Body {
                 let handle = ins_load(inout b, ty_i64(), mem_trusted(), ptr, 0);
                 let len = ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_LEN);
                 let addr = ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_DATA);
-                if !range_register(inout b, inout m, inout self.call_args, addr, len, stride) {
+                if !range_register(
+                    inout b,
+                    inout m,
+                    inout self.call_args,
+                    addr,
+                    len,
+                    stride,
+                    true,
+                ) {
                     return false;
                 }
             }
@@ -10721,6 +10823,7 @@ impl Body {
                 size,
                 drop_hash,
                 in tree.as_slice(),
+                store,
             );
             recycle(inout self.free_words, sink tree);
             if is_invalid(table) {
@@ -13904,7 +14007,6 @@ pub const DECLINE_EMPTY_HEADER_JIT: u64 = 2;
 pub const DECLINE_EMPTY_HEADER_FREESTANDING: u64 = 3;
 pub const DECLINE_EMPTY_HEADER_NO_RUNTIME: u64 = 4;
 pub const DECLINE_BOX_FREESTANDING: u64 = 5;
-pub const DECLINE_VTABLE_BY_VALUE: u64 = 6;
 pub const DECLINE_GROWS_FREESTANDING: u64 = 7;
 pub const DECLINE_GROWS_NO_RUNTIME: u64 = 8;
 pub const DECLINE_NO_CALLEE: u64 = 9;
@@ -14288,15 +14390,6 @@ pub fn emit_session_body_words_why(
     if (runtime & RUNTIME_BOX) != 0 && !jit && module_kind(in m) == module_freestanding() {
         why = DECLINE_BOX_FREESTANDING;
         return DECLINED;
-    }
-    // A vtable slot that needs an adapter (a by-value scalar `self`) is left
-    // to the walk before anything is emitted (#3987).
-    for k in 0..vtable_words.len() {
-        let word = at64(in vtable_words.as_slice(), k);
-        if word != NO_CALLEE && (word & VTABLE_SITE) == 0 && (word & SLOT_BY_VALUE) != 0 {
-            why = DECLINE_VTABLE_BY_VALUE;
-            return DECLINED;
-        }
     }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {

@@ -61,6 +61,7 @@ use @vesper/place-ir-lower::ast::{Cl, Hd, Pt, X_CLOSURE};
 use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, NK_CLOSURE, nested_name};
 use @vesper/place-ir::codes::{Op, Pat, PoolKind, Tag};
 use @vesper/wasm-backend::ir::{ExprFactKind, TRACE_DECLARED};
+use @vesper/wasm-backend::tables::initializer_reads;
 
 // What the build asks of the backend (`WasmOptions`).
 pub copy struct WasmOptions {
@@ -1192,16 +1193,52 @@ pub fn wasm_input(
 // name (`TABLE_PREFIX`).
 const TABLE_PREFIX: Str = "$table$";
 
+// What `table_initializers` knows of each program function.
+const NOT_CONSTANT: u8 = 0;
+const CONSTANT_UNDECIDED: u8 = 1;
+const CONSTANT_TABLE: u8 = 2;
+const CONSTANT_FUNCTION: u8 = 3;
+
 // Whether program function `fi` is a constant the lowering emitted a body for.
 fn is_constant_function(in l: L, fi: u64) -> bool {
     let index = l.ast.fn_index(l.program.function(fi).name);
     index != NO_ROW && l.ast.function(index).constant
 }
 
+// Whether uses of constant `fi` read static data: the backend evaluates every
+// instruction of its initializer, and of each constant that one calls.
+fn is_table(in l: L, inout constants: ChunkSeq[u8], fi: u64) -> bool {
+    let state = u8_at(in constants, fi);
+    if state != CONSTANT_UNDECIDED {
+        return state == CONSTANT_TABLE;
+    }
+    // Met again while it is decided, a constant stays a function.
+    let _ = constants.try_set(fi, CONSTANT_FUNCTION);
+    let f = l.program.function(fi);
+    if f.bc != 1 {
+        return false;
+    }
+    let block = l.program.block(f.b0);
+    for k in 0..block.ic {
+        let inst = l.program.inst(add(block.i0, k));
+        if !initializer_reads(in l.program, in l.ctx.names, in l.ctx.types, in inst) {
+            return false;
+        }
+        if inst.op == Op::Call {
+            let callee = constant_with_name(in l, in constants, l.program.op(inst.a));
+            if callee == NO_ROW || !is_table(in l, inout constants, callee) {
+                return false;
+            }
+        }
+    }
+    let _ = constants.try_set(fi, CONSTANT_TABLE);
+    true
+}
+
 // The index of the program's function named `sym`, if it is a constant.
 fn constant_with_name(in l: L, in constants: ChunkSeq[u8], sym: u64) -> u64 {
     for fi in 0..constants.len() {
-        if u8_at(in constants, fi) != 0 && w(l.program.function(fi).name) == sym {
+        if u8_at(in constants, fi) != NOT_CONSTANT && w(l.program.function(fi).name) == sym {
             return fi;
         }
     }
@@ -1214,16 +1251,18 @@ fn constant_with_name(in l: L, in constants: ChunkSeq[u8], sym: u64) -> u64 {
 // (`include_wasm_table_initializers`), so a constant nothing refers to has no
 // function. Here the lowering emitted every constant as a function and calls
 // it by name; the calls are renamed and the unreferenced constants dropped.
+// A constant whose initializer the backend does not evaluate into data (a
+// suffixed literal converts its value, say) stays a function that computes it.
 fn table_initializers(inout l: L) {
     let n = l.program.fn_count();
     let mut constants = take_vector[u8](inout l.ctx.types.work.bytes);
     let mut any = false;
     for fi in 0..n {
         if is_constant_function(in l, fi) {
-            constants.push(1);
+            constants.push(CONSTANT_UNDECIDED);
             any = true;
         } else {
-            constants.push(0);
+            constants.push(NOT_CONSTANT);
         }
     }
     if !any {
@@ -1236,7 +1275,7 @@ fn table_initializers(inout l: L) {
     // constant, then each constant a scanned function calls.
     let mut todo = take_vector[u64](inout l.ctx.types.work.words);
     for fi in 0..n {
-        if u8_at(in constants, fi) == 0 {
+        if u8_at(in constants, fi) == NOT_CONSTANT {
             todo.push(fi);
         }
     }
@@ -1257,12 +1296,16 @@ fn table_initializers(inout l: L) {
                 if callee == NO_ROW {
                     continue;
                 }
-                let name = l.program.function(callee).name;
-                let mut table = ChunkSeq::new[u8]();
-                table.extend(in TABLE_PREFIX.as_bytes());
-                table.extend(in l.ctx.names.text[l.ctx.names.start(name)..l.ctx.names.end(name)]);
-                let sym = l.ctx.names.intern(in table.as_slice());
-                let _ = l.program.ops.try_set(inst.a, w(sym));
+                if is_table(in l, inout constants, callee) {
+                    let name = l.program.function(callee).name;
+                    let mut table = ChunkSeq::new[u8]();
+                    table.extend(in TABLE_PREFIX.as_bytes());
+                    table.extend(
+                        in l.ctx.names.text[l.ctx.names.start(name)..l.ctx.names.end(name)]
+                    );
+                    let sym = l.ctx.names.intern(in table.as_slice());
+                    let _ = l.program.ops.try_set(inst.a, w(sym));
+                }
                 if u8_at(in needed, callee) == 0 {
                     let _ = needed.try_set(callee, 1);
                     todo.push(callee);
@@ -1273,7 +1316,7 @@ fn table_initializers(inout l: L) {
     return_vector[u64](inout l.ctx.types.work.words, sink todo);
     let mut rows = ChunkSeq::new[FnRow]();
     for fi in 0..n {
-        if u8_at(in constants, fi) == 0 || u8_at(in needed, fi) != 0 {
+        if u8_at(in constants, fi) == NOT_CONSTANT || u8_at(in needed, fi) != 0 {
             rows.push(l.program.function(fi));
         }
     }

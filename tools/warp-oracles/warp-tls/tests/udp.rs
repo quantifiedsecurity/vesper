@@ -137,8 +137,11 @@ impl Link {
         result
     }
 
-    // Lose the first datagram after it reached the network, before the
-    // peer processes it. Only the recovery timer may release a replacement.
+    // Lose a whole flight after it reached the network, before the peer
+    // processes it. Only the recovery timer may release a replacement, and
+    // its probes carry the whole flight again. A ClientHello with both key
+    // shares is a flight of two datagrams; the probes of one timeout cover
+    // no more than that.
     fn drop_and_retry(
         &self,
         path: &mut CryptoPath,
@@ -146,7 +149,7 @@ impl Link {
         dcid: &[u8],
         secret: &[u8],
         now: &mut u64,
-    ) -> Vec<u8> {
+    ) -> Vec<Vec<u8>> {
         let send = |path: &mut CryptoPath, time| {
             let mut wire = vec![0; MIN_INITIAL];
             let n = port::crypto_path_send(
@@ -163,11 +166,18 @@ impl Link {
             wire.truncate(n as usize);
             wire
         };
-        let first = self.to_quinn(&send(path, *now));
-        assert!(!first.is_empty());
-        assert!(send(path, *now).is_empty());
+        let mut first = vec![];
+        loop {
+            let datagram = send(path, *now);
+            if datagram.is_empty() {
+                break;
+            }
+            first.push(self.to_quinn(&datagram));
+        }
+        assert!(!first.is_empty() && first.len() <= usize::from(PROBE_COUNT));
+        let sent: usize = first.iter().map(Vec::len).sum();
         let state = path.as_ref().recovery().state();
-        assert_eq!(state.bytes_in_flight, first.len() as u64);
+        assert_eq!(state.bytes_in_flight, sent as u64);
         assert!(state.has_timer && state.timer_pto);
         *now = state.timer_deadline_ns;
         assert_eq!(
@@ -180,11 +190,15 @@ impl Link {
         let timeout = port::crypto_path_timeout(path, *now).unwrap();
         assert_eq!(timeout.packets.get(), PROBE_COUNT);
         assert_eq!(timeout.lost.get(), 0);
-        let replacement = self.to_quinn(&send(path, *now));
+        let replacement: Vec<_> = first
+            .iter()
+            .map(|_| self.to_quinn(&send(path, *now)))
+            .collect();
         assert_ne!(first, replacement);
+        let resent: usize = replacement.iter().map(Vec::len).sum();
         assert_eq!(
             path.as_ref().recovery().state().bytes_in_flight,
-            (first.len() + replacement.len()) as u64
+            (sent + resent) as u64
         );
         replacement
     }
@@ -371,7 +385,7 @@ fn quinn_accepts_sha384_and_chacha_across_retry_and_key_installation() {
 
 fn retry_with_quinn(
     link: &Link,
-    first: &[u8],
+    first: &[Vec<u8>],
     path: &mut CryptoPath,
     now_ns: u64,
 ) -> (Server, Vec<u8>) {
@@ -381,7 +395,7 @@ fn retry_with_quinn(
     let server = ServerConfig::with_crypto(Arc::new(config));
     let mut endpoint = Endpoint::new(Arc::default(), Some(Arc::new(server)), false, None);
     let mut buf = vec![];
-    let event = endpoint.handle(now, client, None, None, first.into(), &mut buf);
+    let event = endpoint.handle(now, client, None, None, first[0][..].into(), &mut buf);
     let Some(DatagramEvent::NewConnection(incoming)) = event else {
         panic!("Quinn did not receive the original Initial");
     };
@@ -404,35 +418,45 @@ fn retry_with_quinn(
     assert_eq!(path.as_ref().initial().next_pn(), pn);
     let scid = path.as_ref().retry_scid().to_vec();
     let token = path.as_ref().retry_token().to_vec();
-    let mut wire = vec![0; MIN_INITIAL];
-    let size = port::crypto_path_send(
-        path,
-        PacketType::Initial,
-        &keys.as_ref().client().to_vec(),
-        &scid,
-        CLIENT_SCID,
-        &token,
-        now_ns,
-        &mut wire,
-    )
-    .unwrap();
-    assert_eq!(size, MIN_INITIAL as u64);
-    assert_eq!(path.as_ref().initial().next_pn(), pn + 1);
-    let second = link.to_quinn(&wire);
+    let mut second = vec![];
+    loop {
+        let mut wire = vec![0; MIN_INITIAL];
+        let size = port::crypto_path_send(
+            path,
+            PacketType::Initial,
+            &keys.as_ref().client().to_vec(),
+            &scid,
+            CLIENT_SCID,
+            &token,
+            now_ns,
+            &mut wire,
+        )
+        .unwrap();
+        if size == 0 {
+            break;
+        }
+        assert_eq!(size, MIN_INITIAL as u64);
+        second.push(link.to_quinn(&wire));
+    }
+    assert_eq!(second.len(), first.len());
+    assert_eq!(path.as_ref().initial().next_pn(), pn + second.len() as u64);
     buf.clear();
-    let event = endpoint.handle(now, client, None, None, second[..].into(), &mut buf);
+    let event = endpoint.handle(now, client, None, None, second[0][..].into(), &mut buf);
     let Some(DatagramEvent::NewConnection(incoming)) = event else {
         panic!("Quinn rejected the retried Initial");
     };
     assert!(incoming.remote_address_validated());
     let (handle, conn) = endpoint.accept(incoming, now, &mut buf, None).unwrap();
-    let server = Server {
+    let mut server = Server {
         endpoint,
         handle,
         conn,
         client,
         now,
     };
+    for datagram in &second[1..] {
+        server.deliver(datagram);
+    }
     (server, keys.as_ref().server().to_vec())
 }
 
@@ -463,7 +487,7 @@ fn roundtrip(with_retry: bool, cipher: Cipher, migrate: bool) {
         port::crypto_path_offer(&mut path, PacketType::Initial, &hello).unwrap(),
         hello.len() as u64
     );
-    let retry = link.drop_and_retry(
+    let flight = link.drop_and_retry(
         &mut path,
         PacketType::Initial,
         ODCID,
@@ -473,20 +497,23 @@ fn roundtrip(with_retry: bool, cipher: Cipher, migrate: bool) {
     // A listener accepts a new Initial once. Replays observed before
     // confirmation route to that same connection via its original DCID.
     let mut listener = port::listener_new(1, 2, SERVER_SCID.len() as u64).unwrap();
-    let incoming = port::listener_dispatch(&listener, &retry).unwrap();
+    let incoming = port::listener_dispatch(&listener, &flight[0]).unwrap();
     assert_eq!(incoming.action.get(), port::DispatchAction::AcceptInitial);
     assert_eq!(incoming.dcid.len, ODCID.len() as u64);
     let owner = port::listener_register(&mut listener, SERVER_SCID, ODCID).unwrap();
-    let again = port::listener_dispatch(&listener, &retry).unwrap();
-    assert_eq!(again.action.get(), port::DispatchAction::DeliverPacket);
-    assert_eq!(again.owner, owner);
+    for datagram in &flight {
+        let again = port::listener_dispatch(&listener, datagram).unwrap();
+        assert_eq!(again.action.get(), port::DispatchAction::DeliverPacket);
+        assert_eq!(again.owner, owner);
+    }
     let (mut server, secret) = if with_retry {
-        retry_with_quinn(&link, &retry, &mut path, now)
+        retry_with_quinn(&link, &flight, &mut path, now)
     } else {
-        (
-            Server::accept_from(&retry, link.client.local_addr().unwrap()),
-            initial.as_ref().server().to_vec(),
-        )
+        let mut server = Server::accept_from(&flight[0], link.client.local_addr().unwrap());
+        for datagram in &flight[1..] {
+            server.deliver(datagram);
+        }
+        (server, initial.as_ref().server().to_vec())
     };
     let mut packets = vec![];
     server.drain_through(&mut packets, |bytes| link.to_vesper(bytes));
@@ -608,7 +635,9 @@ fn roundtrip(with_retry: bool, cipher: Cipher, migrate: bool) {
     assert!(server.conn.is_handshaking());
     let retransmit =
         link.drop_and_retry(&mut path, PacketType::Handshake, &scid, &secret, &mut now);
-    server.deliver(&retransmit);
+    for datagram in &retransmit {
+        server.deliver(datagram);
+    }
     assert!(!server.conn.is_handshaking());
     // Quinn may coalesce NEW_CONNECTION_ID with its handshake flight.
     packets.retain(|packet| packet.space == PacketType::OneRtt);

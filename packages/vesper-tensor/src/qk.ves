@@ -14,6 +14,20 @@ const Q4K_SCALE_BYTES: u64 = 12;
 const Q4K_QS: u64 = 16;
 // Elements per sub-block (8 per 256-element super-block).
 const SUB: u64 = 32;
+// The vector decoder takes the nibbles of four bytes at a time. Multiplying a
+// word by `2^(24 - 8 * k)` in lane `k` moves its byte `k` to the top of the
+// lane, and `BYTE_SHIFT` brings it to the bottom.
+const QUAD: u64 = 4;
+const BYTE_0_TO_TOP: u32 = 16777216;
+const BYTE_1_TO_TOP: u32 = 65536;
+const BYTE_2_TO_TOP: u32 = 256;
+const BYTE_3_TO_TOP: u32 = 1;
+const BYTE_SHIFT: u64 = 24;
+const NIBBLE_BITS: u64 = 4;
+// An integer below 2^23 in the low bits of 2^23 reads as 2^23 plus it, so
+// subtracting 2^23 leaves it in FP32 exactly.
+const TWO_POW_23: f32 = 8388608.0;
+const TWO_POW_23_BITS: u32 = 0x4B00_0000;
 // Q4_K quants are 4 bits (0..=15) and scales and minimums 6 bits (0..=63).
 const Q4_MAX: i32 = 15;
 const K_SCALE_MASK: u8 = 63;
@@ -55,18 +69,86 @@ pub fn scale_min(j: u64, in scales: Slice[u8]) -> (u8, u8)
     }
 }
 
+// The scales and offsets of sub-blocks `2 * j` and `2 * j + 1`, whose quants
+// share the bytes of one 32-byte run: low nibbles and high nibbles.
+copy struct SubBlockPair {
+    d1: f32,
+    dm1: f32,
+    d2: f32,
+    dm2: f32,
+}
+
+// `d` and `dmin` are the block's scale and offset.
+fn sub_block_pair(j: u64, in block: Slice[u8], d: f32, dmin: f32) -> SubBlockPair
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let (sc1, m1) = scale_min(2 * j, in block[(Q4K_SCALES)..Q4K_QS]);
+    let (sc2, m2) = scale_min(2 * j + 1, in block[(Q4K_SCALES)..Q4K_QS]);
+    let d1 = d * widen_f32(sc1);
+    let dm1 = dmin * widen_f32(m1);
+    let d2 = d * widen_f32(sc2);
+    let dm2 = dmin * widen_f32(m2);
+    SubBlockPair { d1, dm1, d2, dm2 }
+}
+
+// The multipliers of the vector decoder, byte `k` in lane `k`.
+fn byte_multipliers() -> Vec[u32, 4] eff [Isa[Baseline128]] {
+    let mut lanes = Vec::splat[u32, 4](BYTE_0_TO_TOP);
+    lanes = Vec::replace(lanes, 1, BYTE_1_TO_TOP);
+    lanes = Vec::replace(lanes, 2, BYTE_2_TO_TOP);
+    Vec::replace(lanes, 3, BYTE_3_TO_TOP)
+}
+
+// `dequantize_block` four bytes at a time: the same product and difference for
+// every element, so the same bits.
+fn dequantize_block_vector(in block: Slice[u8], inout r#out: Slice[u32], at: u64)
+    eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let d = half_at(in block, 0);
+    let dmin = half_at(in block, 2);
+    let multipliers = byte_multipliers();
+    let nibble = Vec::splat[u32, 4](widen_u32(NIBBLE));
+    let exponent = Vec::splat[u32, 4](TWO_POW_23_BITS);
+    let bias = Vec::splat[f32, 4](TWO_POW_23);
+    for j in u64_zero()..4 {
+        let SubBlockPair { d1, dm1, d2, dm2 } = sub_block_pair(j, in block, d, dmin);
+        let base = Q4K_QS + SUB * j;
+        let o = at + 64 * j;
+        let low_scale = Vec::splat[f32, 4](d1);
+        let low_min = Vec::splat[f32, 4](dm1);
+        let high_scale = Vec::splat[f32, 4](d2);
+        let high_min = Vec::splat[f32, 4](dm2);
+        for g in u64_zero()..SUB / QUAD {
+            let l = QUAD *% g;
+            let word = Vec::splat[u32, 4](block.read_u32_le(base +% l));
+            let bytes = Vec::shr(Vec::mul(word, multipliers), BYTE_SHIFT);
+            let low = Vec::or(Vec::and(bytes, nibble), exponent);
+            let high = Vec::or(Vec::shr(bytes, NIBBLE_BITS), exponent);
+            let low_value = Vec::sub(Vec::from_bits(low), bias);
+            let high_value = Vec::sub(Vec::from_bits(high), bias);
+            Vec::store(
+                inout r#out,
+                o +% l,
+                Vec::to_bits(Vec::sub(Vec::mul(low_scale, low_value), low_min)),
+            );
+            Vec::store(
+                inout r#out,
+                o +% SUB +% l,
+                Vec::to_bits(Vec::sub(Vec::mul(high_scale, high_value), high_min)),
+            );
+        }
+    }
+}
+
 // Dequantizes one 144-byte block into `out[at..at + 256]`.
 pub fn dequantize_block(in block: Slice[u8], inout r#out: Slice[u32], at: u64)
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if Isa::supported[Baseline128]() {
+        dequantize_block_vector(in block, inout r#out, at);
+        return;
+    }
     let d = half_at(in block, 0);
     let dmin = half_at(in block, 2);
     for j in u64_zero()..4 {
-        let (sc1, m1) = scale_min(2 * j, in block[(Q4K_SCALES)..Q4K_QS]);
-        let (sc2, m2) = scale_min(2 * j + 1, in block[(Q4K_SCALES)..Q4K_QS]);
-        let d1 = d * widen_f32(sc1);
-        let dm1 = dmin * widen_f32(m1);
-        let d2 = d * widen_f32(sc2);
-        let dm2 = dmin * widen_f32(m2);
+        let SubBlockPair { d1, dm1, d2, dm2 } = sub_block_pair(j, in block, d, dmin);
         let base = Q4K_QS + SUB * j;
         let o = at + 64 * j;
         for l in u64_zero()..32 {

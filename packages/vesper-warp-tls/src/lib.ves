@@ -237,8 +237,6 @@ use self::schedule::{
     discard_handshake,
     discard_traffic,
     finished as finished_mac,
-    handshake_for,
-    handshake_psk,
     public_share,
     resumption_master,
     sign_certificate,
@@ -259,7 +257,6 @@ use self::wire::{
     parse_chain,
     parse_client_hello_for,
     parse_finished,
-    parse_selection,
     parse_server_extensions_for,
     server_extensions,
     server_selection_for,
@@ -592,6 +589,8 @@ pub struct QuicTls {
     alpn: ChunkSeq[u8],
     transcript: ChunkSeq[u8],
     scalar: ChunkSeq[u8],
+    // The client's ML-KEM-768 decapsulation key, until ServerHello.
+    kem: ChunkSeq[u8],
     hs: HandshakeKeys,
     traffic: TrafficKeys,
     peer_params: ChunkSeq[u8],
@@ -616,6 +615,7 @@ fn start(in alpn: Slice[u8], server: bool, cipher: Cipher) -> QuicTls
         alpn: protocol,
         transcript: ChunkSeq::new[u8](),
         scalar: fresh(X25519_SCALAR),
+        kem: ChunkSeq::new[u8](),
         hs: HandshakeKeys {
             client: ChunkSeq::new[u8](),
             server: ChunkSeq::new[u8](),
@@ -632,6 +632,7 @@ pub fn quic_tls_close(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,
@@ -646,6 +647,7 @@ pub fn quic_tls_close(
     close_session(inout tls.session);
     wipe(inout tls.scalar.as_slice_mut());
     tls.scalar.clear();
+    self::resumption::erase(inout tls.kem);
     tls.transcript.clear();
     tls.alpn.clear();
     tls.peer_params.clear();
@@ -661,6 +663,7 @@ fn begin_flight(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,
@@ -704,7 +707,7 @@ pub fn quic_tls_client_with_cipher(
     let mut tls = start(in alpn, false, cipher);
     tls.session.supports_tickets = true;
     tls.session.name.extend(in name);
-    let share = public_share(in tls.scalar.as_slice());
+    let share = self::exchange::hybrid_offer(in tls.scalar.as_slice(), inout tls.kem);
     let nonce = fresh(RANDOM_LEN);
     tls.transcript = client_hello_for(
         cipher,
@@ -729,7 +732,7 @@ pub fn quic_tls_negotiate_client(
     let mut tls = start(in "".as_bytes(), false, cipher);
     tls.session.supports_tickets = true;
     tls.session.name.extend(in name);
-    let share = public_share(in tls.scalar.as_slice());
+    let share = self::exchange::hybrid_offer(in tls.scalar.as_slice(), inout tls.kem);
     let nonce = fresh(RANDOM_LEN);
     tls.transcript = self::wire::build_offer(
         in prefs,
@@ -764,7 +767,7 @@ pub fn quic_tls_resume_client(
     ] {
     let _ = params_decode(in params, false);
     let mut tls = start(in alpn, false, ticket.cipher);
-    let share = public_share(in tls.scalar.as_slice());
+    let share = self::exchange::hybrid_offer(in tls.scalar.as_slice(), inout tls.kem);
     let nonce = fresh(RANDOM_LEN);
     tls.transcript = self::resumption::offer(
         inout ticket,
@@ -784,21 +787,28 @@ pub fn quic_tls_resume_client(
 fn install_handshake(
     inout session.{psk, resumed}: Session,
     cipher: Cipher,
+    group: u64,
     inout scalar: ChunkSeq[u8],
+    inout kem: ChunkSeq[u8],
     in transcript: Slice[u8],
     in peer_share: Slice[u8],
 ) -> HandshakeKeys eff [Ffi[Crypto], Fail[CryptoError]] {
-    let keys = if session.resumed {
-        handshake_psk(
-            cipher,
-            in scalar.as_slice(),
-            in peer_share,
-            in transcript,
-            in session.psk.as_slice(),
-        )
-    } else {
-        handshake_for(cipher, in scalar.as_slice(), in peer_share, in transcript)
-    };
+    let mut shared = self::exchange::offered_secret(
+        group,
+        inout kem,
+        in scalar.as_slice(),
+        in peer_share,
+    );
+    // A PSK the server did not select stays out of the key schedule.
+    if !session.resumed {
+        erase(inout session.psk);
+    }
+    let keys = self::schedule::handshake_shared(
+        cipher,
+        inout shared,
+        in transcript,
+        in session.psk.as_slice(),
+    );
     erase(inout session.psk);
     wipe(inout scalar.as_slice_mut());
     scalar.clear();
@@ -812,6 +822,7 @@ pub fn quic_tls_server_hello(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,
@@ -833,7 +844,8 @@ pub fn quic_tls_server_hello(
     if tls.alpn.try_get(0) == Option::None {
         tls.cipher = self::wire::selected_cipher(in msg, in tls.transcript.as_slice());
     }
-    let share = parse_selection(tls.cipher, in msg, inout selected);
+    let mut group = self::wire::X25519;
+    let share = self::wire::parse_hybrid_selection(tls.cipher, in msg, inout group, inout selected);
     if selected && tls.session.psk.len() != cipher_secret_len(tls.cipher) {
         quic_tls_close(inout tls);
         Fail::raise(HandshakeError::UnexpectedPsk);
@@ -843,7 +855,9 @@ pub fn quic_tls_server_hello(
     tls.hs = install_handshake(
         inout tls.session,
         tls.cipher,
+        group,
         inout tls.scalar,
+        inout tls.kem,
         in tls.transcript.as_slice(),
         in share.as_slice(),
     );
@@ -869,6 +883,7 @@ pub fn quic_tls_server_flight(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.accepted,
         session.client_auth,
@@ -930,6 +945,7 @@ pub fn quic_tls_verified_server_flight(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.accepted,
         session.client_auth,
@@ -982,6 +998,7 @@ pub fn quic_tls_verified_with_store(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.accepted,
         session.client_auth,
@@ -1040,6 +1057,7 @@ pub fn quic_tls_mutual_server_flight(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.accepted,
         session.client_auth,
@@ -1235,6 +1253,7 @@ fn authenticate_server(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.accepted,
         session.client_auth,
@@ -1445,6 +1464,7 @@ pub fn quic_tls_confirm(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,
@@ -2193,6 +2213,7 @@ pub fn quic_tls_verified_client_flight(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,
@@ -2309,6 +2330,7 @@ pub fn quic_tls_client_finished(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,
@@ -2335,6 +2357,7 @@ fn finish_client(
         hs,
         peer_params,
         phase,
+        kem,
         scalar,
         session.early,
         session.master,

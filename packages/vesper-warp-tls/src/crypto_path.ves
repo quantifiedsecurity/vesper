@@ -523,11 +523,18 @@ fn send(
     check_capacity(dst.len(), token.len(), mtu);
     let budget = mtu -% RESERVED_HEADER -% token.len();
     // Probe the oldest unacknowledged bytes after exhausting new data.
-    // Requeue only the byte range. The original packet remains in flight.
-    if probe && tx.tx.state.next == tx.tx.state.end && tx.tx.state.base < tx.tx.state.next {
+    // Requeue one datagram of bytes for each probe still owed, so that the
+    // probes of one timeout carry successive parts of a flight (RFC 9002
+    // §6.2.4). The original packets remain in flight.
+    if probe
+        && tx.tx.state.next == tx.tx.state.end
+        && tx.tx.state.base < tx.tx.state.next
+        && !select_range(inout tx.tx, budget).has
+    {
         let base = tx.tx.state.base;
         let span = tx.tx.state.next -% base;
-        let count = if span > budget { budget } else { span };
+        let owed = budget *% widen_u64(tx.probes);
+        let count = if span > owed { owed } else { span };
         sender_lost(inout tx.tx, base, count, false);
     }
     let work = select_range(inout tx.tx, budget);
@@ -810,4 +817,117 @@ pub fn crypto_path_ack(
     };
     ack_sent(inout numbers);
     len
+}
+
+test {
+    const PROBE_HELLO_LEN: u64 = 1500;
+    const PROBE_RTT_NS: u64 = 10000000;
+    const PROBE_HISTORY: u64 = 8;
+    const PROBE_LATE_NS: u64 = 1000000000;
+    const PROBE_SENDS: u64 = 4;
+
+    fn probe_datagram(inout path: CryptoPath, in secret: Slice[u8], now_ns: u64) -> u64
+        eff [
+            Ffi[Crypto],
+            Fail[CryptoError],
+            Fail[WcErr],
+            Fail[FrameErr],
+            Fail[HdrErr],
+            Fail[RecoveryError]
+        ] {
+        let mut dst = zeros(MIN_UDP_PAYLOAD);
+        crypto_path_send(
+            inout path,
+            PktType::Initial,
+            in secret,
+            in "original".as_bytes(),
+            in "client".as_bytes(),
+            in "".as_bytes(),
+            now_ns,
+            inout dst.as_slice_mut(),
+        )
+    }
+
+    // Where the fragment of packet `pn` starts, or MAX_FLIGHT when unsent.
+    fn probe_offset(in path: CryptoPath, pn: u64) -> u64 {
+        for i in 0..path.initial.sent.len() {
+            match path.initial.sent.try_get(i) {
+                Option::Some(f) => if f.pending && f.pn == pn {
+                    return f.offset;
+                },
+                Option::None => {},
+            }
+        }
+        MAX_FLIGHT
+    }
+
+    // Both datagrams of a two-datagram flight are lost. The two probes of
+    // the timeout carry the two parts, not the first one twice.
+    fn lost_flight_is_probed_whole() -> bool
+        eff [
+            Ffi[Crypto],
+            Fail[BufferError],
+            Fail[CryptoError],
+            Fail[WcErr],
+            Fail[FrameErr],
+            Fail[HdrErr],
+            Fail[RecoveryError]
+        ] {
+        let keys = initial(in "original".as_bytes());
+        let mut path = crypto_path_new(MIN_UDP_PAYLOAD, PROBE_RTT_NS, PROBE_HISTORY, false);
+        let hello = zeros(PROBE_HELLO_LEN);
+        let queued = crypto_path_offer(inout path, PktType::Initial, in hello.as_slice());
+        let first = probe_datagram(inout path, in keys.client.as_slice(), 0);
+        let second = probe_datagram(inout path, in keys.client.as_slice(), 0);
+        let idle = probe_datagram(inout path, in keys.client.as_slice(), 0);
+        let _ = crypto_path_timeout(inout path, PROBE_LATE_NS);
+        let third = probe_datagram(inout path, in keys.client.as_slice(), PROBE_LATE_NS);
+        let fourth = probe_datagram(inout path, in keys.client.as_slice(), PROBE_LATE_NS);
+        let split = probe_offset(in path, 1);
+        queued == PROBE_HELLO_LEN
+            && first != 0
+            && second != 0
+            && idle == 0
+            && third != 0
+            && fourth != 0
+            && path.initial.next_pn == PROBE_SENDS
+            && split > 0
+            && split < PROBE_HELLO_LEN
+            && probe_offset(in path, 2) == 0
+            && probe_offset(in path, 3) == split
+    }
+
+    fn test_lost_flight_is_probed_whole() -> bool eff [Ffi[Crypto]] {
+        handle Fail[BufferError] in {
+            handle Fail[CryptoError] in {
+                handle Fail[WcErr] in {
+                    handle Fail[FrameErr] in {
+                        handle Fail[HdrErr] in {
+                            handle Fail[RecoveryError] in {
+                                lost_flight_is_probed_whole()
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
 }

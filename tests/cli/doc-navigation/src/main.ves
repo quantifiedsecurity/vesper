@@ -1,7 +1,7 @@
 // Exceed the documentation link limit in an unsaved editor buffer and ask
 // for an ordinary lexical definition in the same version of the document.
-// The server says it cannot analyze the buffer, refuses the requests and
-// stays up.
+// The server publishes the buffer as checked, refuses the link, answers the
+// lexical definition and stays up.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, read_string, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -58,7 +58,7 @@ const CALL: u64 = 11;
 const SHUTDOWN: u64 = 9999;
 const REFUSAL: i64 = -32003;
 const PAIR: u64 = 2;
-const UNANALYZED: Str = "analysis_unavailable";
+const CHECKED: Str = "checked";
 const ID: Str = "id";
 const RESULT: Str = "result";
 const ERROR: Str = "error";
@@ -142,9 +142,9 @@ fn location(in d: Doc, node: u64, in uri: Str) -> bool {
 fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
     let mut cursor = Cursor { pos: 0 };
     let mut initialized = false;
-    let mut warned = false;
+    let mut checked = false;
     let mut refused = false;
-    let mut declined = false;
+    let mut answered = false;
     let mut closed = false;
     while cursor.pos < data.len() {
         let Option::Some(frame) = read_frame(in data, inout cursor, default_limits()) else {
@@ -159,8 +159,8 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
         if key == NONE {
             let params = field(in d, at, in "params");
             let status = field(in d, field(in d, params, in "vesper"), in "status");
-            if str_is(in d, status, in UNANALYZED.as_bytes()) {
-                warned = true;
+            if str_is(in d, status, in CHECKED.as_bytes()) {
+                checked = true;
             }
             continue;
         }
@@ -180,14 +180,9 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             if !refused {
                 return false;
             }
-        } else if id == CALL && !declined {
-            // `vesper lsp` refuses the lexical definition (#9264). Once it
-            // answers, the check fails: require `location` here instead.
-            if location(in d, result, in uri) {
-                return false;
-            }
-            declined = i64_value(in d, field(in d, error, in "code")) == Option::Some(REFUSAL);
-            if !declined {
+        } else if id == CALL && !answered && error == NONE {
+            answered = location(in d, result, in uri);
+            if !answered {
                 return false;
             }
         } else if id == SHUTDOWN
@@ -201,7 +196,7 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             return false;
         }
     }
-    initialized && warned && refused && declined && closed
+    initialized && checked && refused && answered && closed
 }
 
 fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {

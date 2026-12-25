@@ -4,18 +4,19 @@
 //     publish DIR PACKAGE_DIR   one release, its interface exported from the
 //                               packed archive by the confined compiler
 //     yank DIR NAME VERSION     withdraw a release from new resolutions
-//     serve DIR [--port N]      on 127.0.0.1
+//     serve DIR [--port N]      on 127.0.0.1, with the write endpoints
+//     grant DIR ACCOUNT NAME    let an account publish and yank a package
+//     login ACCOUNT             an identity token for the account
+//     upload URL PACKAGE_DIR    publish through a server
+//     yank URL NAME VERSION REASON
+//                               withdraw a release through a server
 //
-// Its signing seeds are fixed and public. It is not a registry to share.
-use self::disk::{initialize, joined, load, record, record_yank, withdraw, write_public};
-use @vesper-std/env::var_bytes;
-use @vesper-std/fs::is_file_path;
-use @vesper-std/process::unix_seconds;
+// Its signing seeds, and the identity provider's, are fixed and public. It is
+// not a registry to share.
+use self::api::{grant, new_service};
 use @vesper-std/sugar::guard;
-use @vesper/loom-publish::{PublishError, TestRegistry, publish, root_digest};
-use @vesper/loom-replay::{ReplayError, export_interface};
+use @vesper/loom-publish::{TestRegistry, root_digest};
 use @vesper/loom-vpkg::{VpkgError, pack_dir};
-use @vesper/tool-compiler::locate;
 use @vesper/tool-kit::{
     EXIT_FAILED,
     EXIT_OK,
@@ -27,32 +28,28 @@ use @vesper/tool-kit::{
     report_error,
     same,
 };
+use self::client::{identity, uploads, yanks_at};
+use self::disk::{initialize, load, write_public};
+use self::release::{Outcome, Tools, find_tools, now, release, retract, say};
 use self::serve::{listen_local, serve};
 
-const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N]\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\n";
+const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs, and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\nupload and yank URL take an identity token from VESPER_ID_TOKEN.\n";
 const OPTION_HELP: Str = "--help";
 const COMMAND_INIT: Str = "init";
 const COMMAND_PUBLISH: Str = "publish";
 const COMMAND_YANK: Str = "yank";
 const COMMAND_SERVE: Str = "serve";
+const COMMAND_GRANT: Str = "grant";
+const COMMAND_LOGIN: Str = "login";
+const COMMAND_UPLOAD: Str = "upload";
 const OPTION_PORT: Str = "--port";
 const OPTION_UNCONFINED: Str = "--unconfined";
-const CONFINE_VARIABLE: Str = "VESPER_CONFINE";
-const CONFINE_PROGRAM: Str = "vesper-confine";
-const PATH_SEPARATOR: u8 = 47;
 const DEFAULT_PORT: u64 = 8787;
 const MAX_PORT: u64 = 65535;
 const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 const DECIMAL: u64 = 10;
-// Where the replay unpacks an upload, under the registry's directory.
-const REPLAY: Str = "/replay";
 const WARNING: Str = "warning: fixed test keys; anyone can sign what this registry signs\n";
-
-fn say(inout message: ChunkSeq[u8], in text: Str) {
-    message.clear();
-    message.extend(in text.as_bytes());
-}
 
 // The port a `--port` argument names; 0 when it names none.
 fn port_of(in text: Slice[u8]) -> u64 {
@@ -67,82 +64,12 @@ fn port_of(in text: Slice[u8]) -> u64 {
     if value > MAX_PORT { 0 } else { value }
 }
 
-fn now(inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdProcess]] {
-    match unix_seconds() {
-        Option::Some(time) => time,
-        Option::None => {
-            say(inout message, in "cannot read the clock");
-            0
-        },
-    }
-}
-
-fn why_refused(e: PublishError) -> Str {
-    match e {
-        PublishError::UploadNotArchive => "the upload is not a .vpkg archive",
-        PublishError::UploadNotPackage => "the upload has no valid Loom.toml",
-        PublishError::UnversionedDependency => "a dependency names no version",
-        PublishError::NameRefused => "the registry does not take this package name",
-        PublishError::VersionRefused => "the registry does not take this version",
-        PublishError::AlreadyPublished => "this version is already published",
-        PublishError::InterfaceUnreadable => "the interface cannot be read",
-        PublishError::VersionTooLow => "the interface changed more than the version number allows",
-        PublishError::RecordRefused => "the release does not make a valid index record",
-        PublishError::SigningKeyUnusable => "a signing key cannot be used",
-        PublishError::LogAppendRefused => "the transparency log refuses the record",
-        PublishError::NotPublished => "there is no such release",
-        PublishError::AlreadyYanked => "this version is already yanked",
-    }
-}
-
-fn why_replay(e: ReplayError) -> Str {
-    match e {
-        ReplayError::UploadRefused(refusal) => why_refused(refusal),
-        ReplayError::ScratchUnwritable => "cannot unpack the upload; is DIR/replay left over?",
-        ReplayError::ReservedEntry => "the upload holds files under .vesper/",
-        ReplayError::DependencyUnresolved => "no published release meets a dependency",
-        ReplayError::CompilerNotRun => "the compiler did not run",
-        ReplayError::NotConfined => "vesper-confine could not confine the compiler",
-        ReplayError::BuildRefused => "the compiler does not accept the package",
-    }
-}
-
-// The program that confines the compiler: `VESPER_CONFINE`, or
-// `vesper-confine` beside the compiler. Empty when there is neither.
-fn confinement(in compiler: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
-    if let Option::Some(path) = var_bytes(CONFINE_VARIABLE) {
-        if !path.is_empty() {
-            return path;
-        }
-    }
-    let mut end = compiler.len();
-    while end != 0 && compiler.try_get(end -% 1) != Option::Some(PATH_SEPARATOR) {
-        end = end -% 1;
-    }
-    let mut beside = ChunkSeq::new[u8]();
-    beside.extend(in compiler[0..end]);
-    beside.extend(in CONFINE_PROGRAM.as_bytes());
-    if !is_file_path(in beside.as_slice()) {
-        beside.clear();
-    }
-    beside
-}
-
 fn publishes(
     in directory: Slice[u8],
     in package: Slice[u8],
     confined: bool,
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
-        return false;
-    }
-    let mut registry = match held.pop() {
-        Option::Some(registry) => registry,
-        Option::None => return false,
-    };
     let mut archive = ChunkSeq::new[u8]();
     handle Fail[VpkgError] in {
         archive = pack_dir(in package);
@@ -154,97 +81,20 @@ fn publishes(
         say(inout message, in "cannot pack the package directory");
         return false;
     }
-    let mut compiler = ChunkSeq::new[u8]();
-    if !locate(inout compiler) {
-        say(inout message, in "cannot find the compiler; set VESPER_COMPILER");
+    let mut tools = Tools { compiler: ChunkSeq::new[u8](), confine: ChunkSeq::new[u8]() };
+    if !find_tools(confined, inout tools, inout message) {
         return false;
     }
-    let mut confine = ChunkSeq::new[u8]();
-    if confined {
-        confine = confinement(in compiler.as_slice());
-        if confine.is_empty() {
-            say(
-                inout message,
-                in "cannot find vesper-confine; set VESPER_CONFINE, or --unconfined",
-            );
-            return false;
-        }
-    }
-    let scratch = joined(in directory, in REPLAY);
-    let mut interface = ChunkSeq::new[u8]();
     let mut report = ChunkSeq::new[u8]();
-    let stopped: Option[ReplayError] = handle Fail[ReplayError] in {
-        interface = export_interface(
-            in registry,
-            in archive.as_slice(),
-            in compiler.as_slice(),
-            in confine.as_slice(),
-            in scratch.as_slice(),
-            inout report,
-        );
-        let none: Option[ReplayError] = Option::None;
-        none
-    } with {
-        return v => v,
-        raise(e, _) => Option::Some(e),
-    };
-    if let Option::Some(e) = stopped {
-        let _ = print(in report.as_slice());
-        say(inout message, in why_replay(e));
-        return false;
-    }
-    let time = now(inout message);
-    if time == 0 {
-        return false;
-    }
-    let refused: Option[PublishError] = handle Fail[PublishError] in {
-        publish(inout registry, in archive.as_slice(), in interface.as_slice(), time);
-        let none: Option[PublishError] = Option::None;
-        none
-    } with {
-        return v => v,
-        raise(e, _) => Option::Some(e),
-    };
-    if let Option::Some(e) = refused {
-        say(inout message, in why_refused(e));
-        return false;
-    }
-    record(
+    let outcome = release(
         in directory,
-        count,
         in archive.as_slice(),
-        in interface.as_slice(),
-        time,
+        in tools,
         inout message,
-    )
-        && write_public(in directory, in registry, inout message)
-}
-
-fn yanks(
-    in directory: Slice[u8],
-    in name: Slice[u8],
-    in version: Slice[u8],
-    inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
-        return false;
-    }
-    let mut registry = match held.pop() {
-        Option::Some(registry) => registry,
-        Option::None => return false,
-    };
-    let time = now(inout message);
-    if time == 0 {
-        return false;
-    }
-    if let Option::Some(e) = withdraw(inout registry, in name, in version, time) {
-        say(inout message, in why_refused(e));
-        return false;
-    }
-    record_yank(in directory, count, in name, in version, time, inout message)
-        && write_public(in directory, in registry, inout message)
+        inout report,
+    );
+    let _ = print(in report.as_slice());
+    outcome == Outcome::ChangeDone
 }
 
 fn url_line(inout r#out: ChunkSeq[u8], in key: Str, port: u64) {
@@ -268,8 +118,16 @@ fn configuration(in registry: TestRegistry, port: u64) -> ChunkSeq[u8] eff [Ffi[
     r#out
 }
 
-fn serves(in directory: Slice[u8], port: u64, inout message: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[FetchSys], Ffi[ServeSys]] {
+fn serves(in directory: Slice[u8], port: u64, confined: bool, inout message: ChunkSeq[u8]) -> bool
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[Crypto],
+        Ffi[Blake3],
+        Ffi[FetchSys],
+        Ffi[ServeSys]
+    ] {
     let mut held = ChunkSeq::new[TestRegistry]();
     let mut count: u64 = 0;
     if !load(in directory, inout held, inout count, inout message) {
@@ -288,8 +146,17 @@ fn serves(in directory: Slice[u8], port: u64, inout message: ChunkSeq[u8]) -> bo
     banner.extend(in "serving on 127.0.0.1; a consumer's Loom.toml takes:\n\n".as_bytes());
     let text = configuration(in registry, port);
     banner.extend(in text.as_slice());
+    // Without the compiler or its confinement the registry is still read.
+    let mut tools = Tools { compiler: ChunkSeq::new[u8](), confine: ChunkSeq::new[u8]() };
+    let mut unavailable = ChunkSeq::new[u8]();
+    if !find_tools(confined, inout tools, inout unavailable) {
+        banner.extend(in "\nuploads are refused: ".as_bytes());
+        banner.extend(in unavailable.as_slice());
+        banner.extend(in "\n".as_bytes());
+    }
     let _ = print(in banner.as_slice());
-    serve(listener, in directory);
+    let mut service = new_service(port, sink tools, sink unavailable);
+    serve(listener, in directory, inout service);
     true
 }
 
@@ -322,6 +189,8 @@ pub fn main() -> u64
         time != 0
             && initialize(in directory.as_slice(), time, inout message)
             && print(in WARNING.as_bytes())
+    } else if same(in command.as_slice(), in COMMAND_LOGIN.as_bytes()) && count == 2 {
+        identity(in directory.as_slice(), inout message)
     } else if same(in command.as_slice(), in COMMAND_PUBLISH.as_bytes())
         && (count == 3 || count == 4)
     {
@@ -333,27 +202,57 @@ pub fn main() -> u64
         } else {
             publishes(in directory.as_slice(), in package.as_slice(), !unconfined, inout message)
         }
+    } else if same(in command.as_slice(), in COMMAND_UPLOAD.as_bytes()) && count == 3 {
+        let package = argument(in args, 2);
+        uploads(in directory.as_slice(), in package.as_slice(), inout message)
+    } else if same(in command.as_slice(), in COMMAND_GRANT.as_bytes()) && count == 4 {
+        let account = argument(in args, 2);
+        let name = argument(in args, 3);
+        grant(in directory.as_slice(), in account.as_slice(), in name.as_slice(), inout message)
     } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 4 {
         let name = argument(in args, 2);
         let version = argument(in args, 3);
-        yanks(in directory.as_slice(), in name.as_slice(), in version.as_slice(), inout message)
-    } else if same(in command.as_slice(), in COMMAND_SERVE.as_bytes())
-        && (count == 2 || count == 4)
-    {
+        let none = "".as_bytes();
+        retract(
+            in directory.as_slice(),
+            in name.as_slice(),
+            in version.as_slice(),
+            in none,
+            inout message,
+        )
+            == Outcome::ChangeDone
+    } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 5 {
+        let name = argument(in args, 2);
+        let version = argument(in args, 3);
+        let reason = argument(in args, 4);
+        yanks_at(
+            in directory.as_slice(),
+            in name.as_slice(),
+            in version.as_slice(),
+            in reason.as_slice(),
+            inout message,
+        )
+    } else if same(in command.as_slice(), in COMMAND_SERVE.as_bytes()) {
         let mut port = DEFAULT_PORT;
-        if count == 4 {
-            let option = argument(in args, 2);
-            let value = argument(in args, 3);
-            port = if same(in option.as_slice(), in OPTION_PORT.as_bytes()) {
-                port_of(in value.as_slice())
+        let mut confined = true;
+        let mut at: u64 = 2;
+        while at < count && port != 0 {
+            let option = argument(in args, at);
+            if same(in option.as_slice(), in OPTION_UNCONFINED.as_bytes()) {
+                confined = false;
+                at = at +% 1;
+            } else if same(in option.as_slice(), in OPTION_PORT.as_bytes()) && at +% 1 < count {
+                let value = argument(in args, at +% 1);
+                port = port_of(in value.as_slice());
+                at = at +% 2;
             } else {
-                0
-            };
+                port = 0;
+            }
         }
         if port == 0 {
             refused_usage(inout message)
         } else {
-            serves(in directory.as_slice(), port, inout message)
+            serves(in directory.as_slice(), port, confined, inout message)
         }
     } else {
         refused_usage(inout message)

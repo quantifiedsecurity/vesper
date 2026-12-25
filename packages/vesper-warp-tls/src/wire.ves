@@ -430,6 +430,19 @@ pub fn build_hello(
     build_offer(in prefs, in random, in share, in name, in params, quic, in identity, age, early)
 }
 
+// `share` is an X25519 public key, or for QUIC the X25519MLKEM768 client
+// share, which ends in one. The hybrid form offers both groups with that
+// one X25519 key (draft-ietf-tls-hybrid-design §3.2), so a server of either
+// preference answers in one round trip. Entries follow supported_groups.
+fn client_shares(inout dst: ChunkSeq[u8], quic: bool, in share: Slice[u8]) eff [Fail[WireError]] {
+    if quic && share.len() == share_size(X25519_MLKEM768, false) {
+        append_group(inout dst, X25519, false, in share[share.len() -% SHARE_LEN..share.len()]);
+        append_group(inout dst, X25519_MLKEM768, false, in share);
+    } else {
+        append_group(inout dst, X25519, false, in share);
+    }
+}
+
 pub fn build_offer(
     in prefs: Preferences,
     in random: Slice[u8],
@@ -479,7 +492,7 @@ pub fn build_offer(
     word(inout dst, KEY_SHARE);
     let key = begin16(inout dst);
     let shares = begin16(inout dst);
-    append_group(inout dst, X25519, false, in share);
+    client_shares(inout dst, quic, in share);
     end16(inout dst, shares);
     end16(inout dst, key);
     if quic || prefs.protocols.len() > 0 {
@@ -1372,6 +1385,13 @@ pub fn parse_retry(in msg: Slice[u8], in first: Slice[u8]) -> RetryRequest eff [
         if kind == SUPPORTED_GROUPS {
             offered(in first, contents(in first, data, U16_BYTES), group);
             supported = true;
+        } else if kind == KEY_SHARE && group != X25519 {
+            // RFC 8446 §4.1.4: a retry cannot ask for a share it already has.
+            let mut shares = contents(in first, data, U16_BYTES);
+            while shares.at < shares.end {
+                legal(read(in first, inout shares, U16_BYTES) != group);
+                let _ = vector(in first, inout shares, U16_BYTES);
+            }
         }
     }
     require(supported);
@@ -1399,12 +1419,18 @@ pub fn second_offer(
         let id = read(in first, inout exts, U16_BYTES);
         let mut data = vector(in first, inout exts, U16_BYTES);
         if id == KEY_SHARE {
-            word(inout dst, KEY_SHARE);
-            let key = begin16(inout dst);
-            let list = begin16(inout dst);
-            append_group(inout dst, retry.group, false, in share);
-            end16(inout dst, list);
-            end16(inout dst, key);
+            // X25519 stands for no requested group: a cookie-only retry
+            // repeats the first offer's shares (RFC 8446 §4.1.2).
+            if retry.group == X25519 {
+                dst.extend(in first[start..exts.at]);
+            } else {
+                word(inout dst, KEY_SHARE);
+                let key = begin16(inout dst);
+                let list = begin16(inout dst);
+                append_group(inout dst, retry.group, false, in share);
+                end16(inout dst, list);
+                end16(inout dst, key);
+            }
             if retry.cookie.len() > 0 {
                 word(inout dst, COOKIE);
                 let at = begin16(inout dst);
@@ -1446,6 +1472,29 @@ pub fn parse_selection_for(
     in msg: Slice[u8],
     inout resumed: bool,
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let mut selected = group;
+    server_share(cipher, group, group, in msg, inout selected, inout resumed)
+}
+
+// The answer to a first offer that carries both the X25519 and the
+// X25519MLKEM768 share. `selected` is the group the server chose.
+pub fn parse_hybrid_selection(
+    cipher: Cipher,
+    in msg: Slice[u8],
+    inout selected: u64,
+    inout resumed: bool,
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    server_share(cipher, X25519, X25519_MLKEM768, in msg, inout selected, inout resumed)
+}
+
+fn server_share(
+    cipher: Cipher,
+    first: u64,
+    second: u64,
+    in msg: Slice[u8],
+    inout selected: u64,
+    inout resumed: bool,
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
     resumed = false;
     let mut c = hello_body(in msg, SERVER_HELLO);
     legal(read(in msg, inout c, U16_BYTES) == suite_id(cipher));
@@ -1463,9 +1512,10 @@ pub fn parse_selection_for(
             version = true;
         } else if id == KEY_SHARE {
             legal(share.try_get(0) == Option::None);
-            legal(read(in msg, inout data, U16_BYTES) == group);
+            selected = read(in msg, inout data, U16_BYTES);
+            legal(selected == first || selected == second);
             let key = contents(in msg, data, U16_BYTES);
-            legal(remaining(key) == share_size(group, true));
+            legal(remaining(key) == share_size(selected, true));
             share = bytes(in msg, key);
         } else if id == PRE_SHARED_KEY {
             legal(!resumed && read(in msg, inout data, U16_BYTES) == 0);
@@ -1872,6 +1922,128 @@ test {
         } with {
             return value => value,
             raise(err, _) => err == WireError::IllegalParameter,
+        }
+    }
+
+    // A first offer as the QUIC client sends it: the hybrid share ends in
+    // the X25519 key, here the marker bytes.
+    fn hybrid_hello(in share: Slice[u8]) -> ChunkSeq[u8] eff [Fail[WireError]] {
+        client_hello(
+            in "random 0123456789012345678901234".as_bytes(),
+            in share,
+            in "example.com".as_bytes(),
+            in "h3".as_bytes(),
+            in "\x0f\x00".as_bytes(),
+        )
+    }
+
+    fn hybrid_share() -> ChunkSeq[u8] {
+        let mut share = ChunkSeq::new[u8]();
+        share.resize(share_size(X25519_MLKEM768, false) -% SHARE_LEN, 7);
+        share.extend(in "share 01234567890123456789012345".as_bytes());
+        share
+    }
+
+    fn test_hybrid_offer_carries_both_shares() -> bool {
+        let alpn = "h3".as_bytes();
+        let cipher = Cipher::Aes128Gcm;
+        let share = hybrid_share();
+        let classical = "share 01234567890123456789012345".as_bytes();
+        handle Fail[WireError] in {
+            let first = hybrid_hello(in share.as_slice());
+            let plain = parse_client_hello(in first.as_slice(), in alpn, ED25519);
+            let hybrid = parse_offer(
+                cipher,
+                in first.as_slice(),
+                in alpn,
+                ED25519,
+                X25519_MLKEM768,
+                false,
+            );
+            plain.group == X25519
+                && plain.share.as_slice().eq(in classical)
+                && hybrid.group == X25519_MLKEM768
+                && hybrid.share.as_slice().eq(in share.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_hybrid_offer_accepts_either_selection() -> bool {
+        let random = "random 0123456789012345678901234".as_bytes();
+        let cipher = Cipher::Aes128Gcm;
+        handle Fail[WireError] in {
+            let mut answer = ChunkSeq::new[u8]();
+            answer.resize(share_size(X25519_MLKEM768, true), 9);
+            let server = server_selection_for(
+                cipher,
+                X25519_MLKEM768,
+                in random,
+                in answer.as_slice(),
+                in "".as_bytes(),
+                false,
+            );
+            let mut selected = X25519;
+            let mut resumed = false;
+            let share = parse_hybrid_selection(
+                cipher,
+                in server.as_slice(),
+                inout selected,
+                inout resumed,
+            );
+            let classical = server_hello(in random, in random, in "".as_bytes());
+            let mut other = X25519_MLKEM768;
+            let key = parse_hybrid_selection(
+                cipher,
+                in classical.as_slice(),
+                inout other,
+                inout resumed,
+            );
+            selected == X25519_MLKEM768
+                && share.as_slice().eq(in answer.as_slice())
+                && other == X25519
+                && key.as_slice().eq(in random)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_hybrid_offer_rejects_retry_for_its_share() -> bool {
+        let share = hybrid_share();
+        handle Fail[WireError] in {
+            let first = hybrid_hello(in share.as_slice());
+            let message = retry_message(Cipher::Aes128Gcm, X25519_MLKEM768);
+            let _ = parse_retry(in message.as_slice(), in first.as_slice());
+            false
+        } with {
+            return value => value,
+            raise(err, _) => err == WireError::IllegalParameter,
+        }
+    }
+
+    fn test_hybrid_offer_cookie_retry_keeps_both_shares() -> bool {
+        let message = hex(
+            in "020000360303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100000e002b00020304002c00040002beef"
+        );
+        let share = hybrid_share();
+        handle Fail[WireError] in {
+            let first = hybrid_hello(in share.as_slice());
+            let request = parse_retry(in message.as_slice(), in first.as_slice());
+            let second = second_offer(in first.as_slice(), in request, in "".as_bytes(), 0);
+            let hello = parse_offer(
+                Cipher::Aes128Gcm,
+                in second.as_slice(),
+                in "h3".as_bytes(),
+                ED25519,
+                X25519_MLKEM768,
+                false,
+            );
+            second.len() == first.len() +% 8 && hello.share.as_slice().eq(in share.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
         }
     }
 

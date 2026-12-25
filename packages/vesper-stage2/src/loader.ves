@@ -17,7 +17,7 @@ use @vesper/check-collect::floats::{
     float_source_masks,
     float_uses_mask,
 };
-use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
+use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -63,6 +63,7 @@ use @vesper/sugar::driver::{
     expand_bootstrap_module,
     expand_module,
     expand_module_bounded,
+    hole_names,
     inspect_module_sugars,
     may_declare_sugar,
     plan_bootstrap_definitions,
@@ -3336,6 +3337,8 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
     let mut used = Intrinsics { lo: 0, hi: 0 };
     let mut defined = Intrinsics { lo: 0, hi: 0 };
     let mut flags: u64 = 0;
+    // The Beacon names this module declares, which it means by its own item.
+    let mut beacon_declared: u64 = 0;
     let mut streams: u64 = 0;
     let mut stream_defs: u64 = 0;
     let mut generators = false;
@@ -3398,7 +3401,7 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
             let beacon = beacon_slot(in tok);
             if beacon < BEACON_NAME_COUNT {
                 if after_decl {
-                    flags = flags | BEACON_DEFINED;
+                    beacon_declared = beacon_declared | wrapping_shl_u64(1, wrapping_u32(beacon));
                 } else if colons < STREAM_PATH_SEPARATOR {
                     flags = flags | wrapping_shl_u64(1, wrapping_u32(beacon));
                 }
@@ -3411,7 +3414,14 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
         after_type = b == b't' && eq_bytes(in tok, in "type".as_bytes());
         colons = 0;
     }
-    (used.lo & ~defined.lo, used.hi & ~defined.hi, streams, stream_defs, generators, flags)
+    (
+        used.lo & ~defined.lo,
+        used.hi & ~defined.hi,
+        streams,
+        stream_defs,
+        generators,
+        flags & ~beacon_declared,
+    )
 }
 
 // Workers return only scalars. The coordinator combines these masks in
@@ -3424,7 +3434,6 @@ copy struct PreludeMasks {
     options: u64,
     option_defs: u64,
     streams: u64,
-    stream_defs: u64,
     generators: bool,
     flags: u64,
 }
@@ -3438,7 +3447,6 @@ fn empty_prelude_masks() -> PreludeMasks {
         options: 0,
         option_defs: 0,
         streams: 0,
-        stream_defs: 0,
         generators: false,
         flags: 0,
     }
@@ -3452,26 +3460,19 @@ fn merge_preludes(inout all: PreludeMasks, part: PreludeMasks) {
     all.options = all.options | part.options;
     all.option_defs = all.option_defs | part.option_defs;
     all.streams = all.streams | part.streams;
-    all.stream_defs = all.stream_defs | part.stream_defs;
     all.generators = all.generators || part.generators;
     all.flags = all.flags | part.flags;
 }
 
 // Low bits correspond to beacon_slot. The remaining bits describe
-// declarations and references that suppress or select a whole prelude.
+// references and declarations that select a whole prelude.
 const TELEMETRABLE_BIT: u64 = 16;
 const BEACON_USES: u64 = 31;
-const BEACON_DEFINED: u64 = 32;
 const ATOMICS_USED: u64 = 64;
-const ATOMICS_DEFINED: u64 = 128;
 const WORKERS_USED: u64 = 256;
-const WORKERS_DEFINED: u64 = 512;
 const SHARED_USED: u64 = 1024;
-const SHARED_DEFINED: u64 = 2048;
 const ATOMIC_BOX_USED: u64 = 4096;
-const ATOMIC_BOX_DEFINED: u64 = 8192;
 const APPEND_BUFFER_USED: u64 = 16384;
-const APPEND_BUFFER_DEFINED: u64 = 32768;
 
 // Parsing and walking a large module can exceed parallel_for's ordinary
 // scratch space. Give each parser its own arena and send larger inputs
@@ -3537,8 +3538,8 @@ fn scan_lexical_preludes(
         float_defs,
         options,
         option_defs,
-        streams,
-        stream_defs,
+        // A stream name this module declares means its own item.
+        streams: streams & ~stream_defs,
         generators,
         flags: schedule | flags | atomic,
     }
@@ -3699,6 +3700,8 @@ fn block_comment_end(in src: Slice[u8], pos: u64) -> u64 {
 fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u64) -> u64 {
     let mut after_decl = false;
     let mut atomic: u64 = 0;
+    // The prelude types this module declares, which it means by its own item.
+    let mut own_types: u64 = 0;
     let n = src.len();
     let mut pos: u64 = 0;
     let mut after_dot = false;
@@ -3735,47 +3738,33 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
             let start = pos;
             pos = identifier_end(in src, pos);
             let tok = src[start..pos];
-            // Only uses before the first atomic declaration contribute
-            // to the mask.
-            if (atomic & ATOMICS_DEFINED) == 0
-                && (b == b'A' || b == b'M')
+            // A module's own `Atomic` wins over the built-in by name
+            // resolution, so a declaration does not keep the prelude out.
+            if (b == b'A' || b == b'M')
                 && (eq_bytes(in tok, in ATOMIC_NAME.as_bytes())
                     || eq_bytes(in tok, in MEMORY_ORDER_NAME.as_bytes()))
             {
-                atomic = atomic
-                    | (
-                        if after_decl {
-                            ATOMICS_DEFINED
-                        } else {
-                            ATOMICS_USED
-                        }
-                    );
+                atomic = atomic | ATOMICS_USED;
             }
             if b == b'A' && eq_bytes(in tok, in ATOMIC_BOX_TYPE_NAME.as_bytes()) {
-                atomic = atomic
-                    | (
-                        if after_decl {
-                            ATOMIC_BOX_DEFINED
-                        } else {
-                            ATOMIC_BOX_USED
-                        }
-                    );
+                if after_decl {
+                    own_types = own_types | ATOMIC_BOX_USED;
+                } else {
+                    atomic = atomic | ATOMIC_BOX_USED;
+                }
             }
             if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_TYPE_NAME.as_bytes()) {
-                atomic = atomic
-                    | (
-                        if after_decl {
-                            APPEND_BUFFER_DEFINED
-                        } else {
-                            APPEND_BUFFER_USED
-                        }
-                    );
+                if after_decl {
+                    own_types = own_types | APPEND_BUFFER_USED;
+                } else {
+                    atomic = atomic | APPEND_BUFFER_USED;
+                }
             }
             if b == b'S' && eq_bytes(in tok, in SHARED_TYPE_NAME.as_bytes()) {
                 // A bare `Shared` is often a user's own variant: the built-in
                 // type is named in a type (`Shared[..]`) or a path.
                 if after_decl {
-                    atomic = atomic | SHARED_DEFINED;
+                    own_types = own_types | SHARED_USED;
                 } else if pos < n {
                     let next = byte_at(in src, pos);
                     if next == b'[' || next == b':' {
@@ -3842,7 +3831,7 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
             header = 0;
         }
     }
-    atomic
+    atomic & ~own_types
 }
 
 // Whether the code after `pos` starts with a single `:` (a type
@@ -3996,13 +3985,8 @@ fn scan_ast_preludes(in source: Slice[u8], workers: bool) -> (u64, u64, u64) {
     let ast = lower_source(in text.as_str()).ast;
     let uses = uses_of(in ast);
     let mut flags: u64 = 0;
-    if schedule {
-        if needs_workers(in uses, in ast) {
-            flags = flags | WORKERS_USED;
-        }
-        if declares_workers(in ast) {
-            flags = flags | WORKERS_DEFINED;
-        }
+    if schedule && needs_workers(in uses, in ast) {
+        flags = flags | WORKERS_USED;
     }
     if floats {
         (float_uses_mask(in uses), float_defined_mask(in ast), flags)
@@ -4039,15 +4023,14 @@ fn append_string_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
 }
 
 fn append_concurrency_preludes(flags: u64, inout r#out: ChunkSeq[u8]) {
-    let atomic_box = (flags & (ATOMIC_BOX_USED | ATOMIC_BOX_DEFINED)) == ATOMIC_BOX_USED;
-    let append_buffer = (flags & (APPEND_BUFFER_USED | APPEND_BUFFER_DEFINED))
-        == APPEND_BUFFER_USED;
+    let atomic_box = (flags & ATOMIC_BOX_USED) != 0;
+    let append_buffer = (flags & APPEND_BUFFER_USED) != 0;
     // The atomic box's operations take a `MemoryOrder`.
-    if (flags & ATOMICS_DEFINED) == 0 && ((flags & ATOMICS_USED) != 0 || atomic_box) {
+    if (flags & ATOMICS_USED) != 0 || atomic_box {
         r#out.extend(in atomics_source().as_bytes());
     }
     // The append buffer holds its elements in a `Shared`.
-    if (flags & SHARED_DEFINED) == 0 && ((flags & SHARED_USED) != 0 || append_buffer) {
+    if (flags & SHARED_USED) != 0 || append_buffer {
         r#out.extend(in shared_source().as_bytes());
     }
     if atomic_box {
@@ -4056,7 +4039,7 @@ fn append_concurrency_preludes(flags: u64, inout r#out: ChunkSeq[u8]) {
     if append_buffer {
         r#out.extend(in append_buffer_source().as_bytes());
     }
-    if (flags & (WORKERS_USED | WORKERS_DEFINED)) == WORKERS_USED {
+    if (flags & WORKERS_USED) != 0 {
         r#out.extend(in workers_source().as_bytes());
     }
 }
@@ -4100,10 +4083,10 @@ fn declares_item(in tok: Slice[u8]) -> bool {
 }
 
 // `trace_effects::with_prelude`: the Beacon prelude when a module names a
-// Beacon declaration that no module declares, and the `Telemetrable`
+// Beacon declaration that it does not declare itself, and the `Telemetrable`
 // prelude with it when one names `Telemetrable`.
 fn append_beacon_prelude(flags: u64, inout r#out: ChunkSeq[u8]) {
-    if (flags & BEACON_DEFINED) != 0 || (flags & BEACON_USES) == 0 {
+    if (flags & BEACON_USES) == 0 {
         return;
     }
     r#out.extend(in trace_source().as_bytes());
@@ -4186,15 +4169,25 @@ fn append_streaming_declarations(
     }
 }
 
-fn append_streaming_prelude(masks: PreludeMasks, inout dst: ChunkSeq[u8]) -> bool {
-    let mentions = masks.streams;
-    let declares = masks.stream_defs;
+// The stream names the root module declares. Its items keep their plain
+// names, so the prelude leaves those names to them.
+fn root_stream_declarations(in mods: Slice[ModEntry]) -> u64 {
+    for m in mods {
+        if m.pkg == 0 && m.segs.is_empty() {
+            let (_, declares, _) = scan_streaming_names(in m.text.as_slice());
+            return declares;
+        }
+    }
+    0
+}
+
+fn append_streaming_prelude(masks: PreludeMasks, declares: u64, inout dst: ChunkSeq[u8]) -> bool {
     let implicit = if masks.generators {
         StreamingName::PullStream | StreamingName::EffectfulStream | StreamingName::FallibleStream
     } else {
         StreamingName::NoStreamName
     };
-    let wanted = (mentions & ~declares) | implicit;
+    let wanted = (masks.streams & ~declares) | implicit;
     if wanted == 0 {
         return false;
     }
@@ -5441,7 +5434,8 @@ fn finish_graph(
     append_concurrency_preludes(masks.flags, inout sp_src);
     append_option_methods(masks, inout sp_src, inout scratch);
     append_beacon_prelude(masks.flags, inout sp_src);
-    let streaming = append_streaming_prelude(masks, inout sp_src);
+    let root_streams = root_stream_declarations(in mods.as_slice());
+    let streaming = append_streaming_prelude(masks, root_streams, inout sp_src);
     share = share && !streaming;
     if with_builtins {
         let mut scalars: u64 = 0;
@@ -5759,10 +5753,19 @@ fn write_sugar_scopes(
         put_u64(inout scopes, author);
         put_u64(inout scopes, holes);
         at = at +% 4;
+        let first_hole = at;
         for _hole in 0..holes {
             put_u64(inout scopes, expanded.scope_regions.try_get(at).unwrap_or(0));
             put_u64(inout scopes, expanded.scope_regions.try_get(at +% 1).unwrap_or(0));
             at = at +% 2;
+        }
+        let text = expanded.source.as_slice();
+        let names = hole_names(in text, in expanded.scope_regions.as_slice()[first_hole..at]);
+        put_u64(inout scopes, names.len() / 2);
+        for n in 0..(names.len() / 2) {
+            let from = names.try_get(n *% 2).unwrap_or(0);
+            let to = names.try_get(n *% 2 +% 1).unwrap_or(0);
+            put_str(inout scopes, in text[from..to]);
         }
     }
     let mut alias_count: u64 = 0;
@@ -7156,7 +7159,6 @@ test {
         let text = "/* Stream Trace Atomic .unwrap_or() */ type Sink {} gen // comment\nfn items() {}";
         let masks = scan_lexical_preludes(in text.as_bytes(), 0, 0, 0);
         masks.streams == StreamingName::PullStream
-            && masks.stream_defs == StreamingName::StreamSink
             && masks.generators
             && masks.flags == wrapping_shl_u64(1, wrapping_u32(TRACE_SLOT))
             && masks.options == 0
@@ -7167,7 +7169,7 @@ test {
         let text = "m::Trace m::Stream struct /* /* */ */ Atomic {} MemoryOrder impl Option { fn is_none() {} }";
         let masks = scan_lexical_preludes(in text.as_bytes(), 0, 0, 0);
         masks.streams == 0
-            && masks.flags == ATOMICS_DEFINED
+            && masks.flags == ATOMICS_USED
             && masks.options == 0
             && masks.option_defs
                 == wrapping_shl_u64(1, wrapping_u32(option_method_slot(in "is_none".as_bytes())))

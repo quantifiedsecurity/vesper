@@ -54,6 +54,13 @@ enum Source: _ {
 // it is left.
 const OTHER_FIELDS: u64 = 2;
 
+// Who frees what a released value owns beside its boxes.
+pub enum Rest: _ {
+    Nobody = 0,
+    Slot = 1,
+    Release = 2,
+}
+
 // What scheduling one release decides.
 enum Fate: _ {
     Kept = 0,
@@ -452,9 +459,7 @@ impl Gen {
         // replaces it, and the write frees it through the same tree.
         if place && self.body_seq_type(actual) && contains_box(inout self.ctx, actual) {
             let root = u64_at(in h.lname, id);
-            if self.body_drop_bit(root) != 0
-                || (projected && self.body_inout_root(in h, root))
-            {
+            if self.body_drop_bit(root) != 0 || (projected && self.body_inout_root(in h, root)) {
                 return Fate::Skipped;
             }
         }
@@ -482,19 +487,35 @@ impl Gen {
                 } else {
                     Option::None
                 };
+                // A local's sequences and strings are its drop slot's. A
+                // temporary's go with it (`releases_whole`), except where
+                // only a failure drops it.
+                let rest = if place {
+                    if self.body_drop_bit(u64_at(in h.lname, id)) != 0 {
+                        Rest::Slot
+                    } else {
+                        Rest::Nobody
+                    }
+                } else if !projected && release.point != Point::Abort {
+                    Rest::Release
+                } else {
+                    Rest::Nobody
+                };
                 if (projected && direct)
-                    || !self.body_held_boxes_tree(actual, field, inout schedule.trees)
+                    || !self.body_held_boxes_tree(actual, field, rest, inout schedule.trees)
                 {
                     return Fate::Refused;
                 }
                 based = true;
             }
             tree = true;
+        } else if self.body_box_dyn(actual) {
+            // A boxed object drops its value through its vtable, then frees
+            // the block.
+            release.tree_at = schedule.trees.len();
+            tree = self.body_drop_tree(actual, inout schedule.trees);
         } else {
             let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
-            if self.body_is_object(inner) {
-                return Fate::Refused;
-            }
             let nested = contains_box(inout self.ctx, inner);
             // A `Shared` release decrements the count and an `AtomicBox`
             // release reads the cell, so only its drop tree can release

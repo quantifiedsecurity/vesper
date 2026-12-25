@@ -1,0 +1,257 @@
+// Compact JSON Web Signatures with Ed25519 (RFC 7515, RFC 8037): three
+// base64url parts, the header and the claims as JSON objects.
+use @vesper/crypto::{CryptoError, ed25519_public, ed25519_sign, ed25519_verify};
+use @vesper/loom-calculus::manifest_toml::json_str;
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-tlog::base64::{base64_decode, base64_encode};
+
+const PUBLIC_KEY_BYTES: u64 = 32;
+const SIGNATURE_BYTES: u64 = 64;
+const MAX_TOKEN_BYTES: u64 = 8192;
+const MAX_JSON_DEPTH: u64 = 4;
+const MAX_JSON_NODES: u64 = 128;
+const MAX_JSON_STRING: u64 = 4096;
+const PARTS: u64 = 3;
+const DOT: u8 = 46;
+const PLUS: u8 = 43;
+const SLASH: u8 = 47;
+const MINUS: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const PAD: u8 = 61;
+const QUAD: u64 = 4;
+// The one signature algorithm these tokens use, as a header names it.
+pub const ALGORITHM: Str = "EdDSA";
+
+pub struct Token {
+    pub header: SeedDoc,
+    pub claims: SeedDoc,
+    // What the signature covers: the first two parts and the dot between them.
+    pub signed: ChunkSeq[u8],
+    pub signature: ChunkSeq[u8],
+}
+
+pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn no_bytes() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+pub fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// `text` as a JSON string.
+pub fn quoted(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    json_str(inout r#out, in text, 0, text.len());
+}
+
+// `"name":"value"`.
+pub fn member_text(inout r#out: ChunkSeq[u8], in name: Str, in value: Slice[u8]) {
+    quoted(inout r#out, in name.as_bytes());
+    put(inout r#out, ":");
+    quoted(inout r#out, in value);
+}
+
+// The base64url spelling of `data`, without padding.
+pub fn base64url(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut standard = no_bytes();
+    base64_encode(in data, inout standard);
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..standard.len() {
+        let c = standard.try_get(i).unwrap_or(PAD);
+        if c == PLUS {
+            r#out.push(MINUS);
+        } else if c == SLASH {
+            r#out.push(UNDERSCORE);
+        } else if c != PAD {
+            r#out.push(c);
+        }
+    }
+    r#out
+}
+
+// Appends the bytes `text` spells to `out`. False when it is not unpadded
+// base64url.
+pub fn unbase64url(in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+    let mut standard = no_bytes();
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(PAD);
+        if c == PLUS || c == SLASH || c == PAD {
+            return false;
+        }
+        if c == MINUS {
+            standard.push(PLUS);
+        } else if c == UNDERSCORE {
+            standard.push(SLASH);
+        } else {
+            standard.push(c);
+        }
+    }
+    while standard.len() % QUAD != 0 {
+        standard.push(PAD);
+    }
+    base64_decode(in standard.as_slice(), inout r#out)
+}
+
+// The public key of the 32-byte `seed`; empty when the seed cannot be used.
+pub fn public_key(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.resize(PUBLIC_KEY_BYTES, 0);
+    let made = handle Fail[CryptoError] in {
+        ed25519_public(in seed, inout r#out.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !made {
+        r#out.clear();
+    }
+    r#out
+}
+
+// The token of `header` and `claims` signed with `seed`; empty when the seed
+// cannot be used.
+pub fn sign_token(in header: Slice[u8], in claims: Slice[u8], in seed: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto]] {
+    let mut r#out = base64url(in header);
+    r#out.push(DOT);
+    let body = base64url(in claims);
+    r#out.extend(in body.as_slice());
+    let mut signature = ChunkSeq::new[u8]();
+    signature.resize(SIGNATURE_BYTES, 0);
+    let made = handle Fail[CryptoError] in {
+        ed25519_sign(in seed, in r#out.as_slice(), inout signature.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !made {
+        r#out.clear();
+        return r#out;
+    }
+    r#out.push(DOT);
+    let tail = base64url(in signature.as_slice());
+    r#out.extend(in tail.as_slice());
+    r#out
+}
+
+// The JSON object `bytes` spells.
+pub fn parsed_object(in bytes: Slice[u8]) -> Option[SeedDoc] {
+    let limits = SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_JSON_STRING,
+    };
+    let doc = seed_parse(in bytes, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Option::None;
+    }
+    Option::Some(doc)
+}
+
+fn object(in text: Slice[u8]) -> Option[SeedDoc] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if !unbase64url(in text, inout bytes) {
+        return Option::None;
+    }
+    parsed_object(in bytes.as_slice())
+}
+
+fn next_dot(in text: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < text.len() && text.try_get(at) != Option::Some(DOT) {
+        at = at +% 1;
+    }
+    at
+}
+
+// The parts of the compact token `text`. Its signature is not checked.
+pub fn read_token(in text: Slice[u8]) -> Option[Token] {
+    if text.len() > MAX_TOKEN_BYTES {
+        return Option::None;
+    }
+    let first = next_dot(in text, 0);
+    if first >= text.len() {
+        return Option::None;
+    }
+    let second = next_dot(in text, first +% 1);
+    if second >= text.len() || next_dot(in text, second +% 1) != text.len() {
+        return Option::None;
+    }
+    let mut signature = ChunkSeq::new[u8]();
+    if !unbase64url(in text[second +% 1..text.len()], inout signature) {
+        return Option::None;
+    }
+    let Option::Some(header) = object(in text[0..first]) else {
+        return Option::None;
+    };
+    let Option::Some(claims) = object(in text[first +% 1..second]) else {
+        return Option::None;
+    };
+    Option::Some(Token { header, claims, signed: copy_of(in text[0..second]), signature })
+}
+
+// Whether `token` carries the signature of the key `public`.
+pub fn signed_by(in token: Token, in public: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    public.len() == PUBLIC_KEY_BYTES
+        && token.signature.len() == SIGNATURE_BYTES
+        && ed25519_verify(in public, in token.signed.as_slice(), in token.signature.as_slice())
+}
+
+fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+// The value of member `name` of the object `object_at`, or `SEED_NONE`. The
+// document's root is object 0.
+pub fn member(in doc: SeedDoc, object_at: u64, in name: Str) -> u64 {
+    let mut key = node(in doc, object_at).first;
+    while key != SEED_NONE {
+        let held = node(in doc, key);
+        if doc.st[held.a..held.b].eq(in name.as_bytes()) {
+            return held.next;
+        }
+        key = node(in doc, held.next).next;
+    }
+    SEED_NONE
+}
+
+// The string member `name` of the object `object_at`; empty when it is not
+// there or not a string.
+pub fn text_claim(in doc: SeedDoc, object_at: u64, in name: Str) -> ChunkSeq[u8] {
+    let at = member(in doc, object_at, in name);
+    let value = node(in doc, at);
+    let mut r#out = ChunkSeq::new[u8]();
+    if at != SEED_NONE && value.kind == SKind::Text {
+        r#out.extend(in doc.st[value.a..value.b]);
+    }
+    r#out
+}
+
+// The whole number member `name` of the root; 0 when it is not there or not
+// one.
+pub fn number_claim(in doc: SeedDoc, in name: Str) -> u64 {
+    let at = member(in doc, 0, in name);
+    let value = node(in doc, at);
+    if at != SEED_NONE && value.kind == SKind::Unsigned {
+        value.a
+    } else {
+        0
+    }
+}
+
+// Whether the header names this algorithm and the token type `kind`.
+pub fn has_type(in token: Token, in kind: Str) -> bool {
+    let algorithm = text_claim(in token.header, 0, in "alg");
+    let held = text_claim(in token.header, 0, in "typ");
+    algorithm.as_slice().eq(in ALGORITHM.as_bytes()) && held.as_slice().eq(in kind.as_bytes())
+}

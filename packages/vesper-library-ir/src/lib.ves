@@ -51,6 +51,12 @@ use @vesper/place-ir::{
     read_program_sized,
     remove_scope_ends,
 };
+use @vesper/place-ir::balance::{
+    LINEAR_IR_BALANCE_CODE,
+    first_unbalanced,
+    linear_balance,
+    unbalanced_count,
+};
 use self::drops::{DropStatus, elaborate_drops, program_holds_box};
 use self::facts::fact_names;
 use self::inline::{
@@ -91,6 +97,9 @@ pub enum Status: _ {
     FipActive = 16,
     // The inliner's output does not list the program's functions in order.
     InlineMismatch = 17,
+    // A rewrite unbalanced a function's linear ownership (`E0414`); the
+    // answer's bytes are the message.
+    Unbalanced = 19,
 }
 
 // @vesper/ir-opt's status for a program it optimized.
@@ -100,6 +109,50 @@ const OPT_OK: u8 = 0;
 // passes a `Str`).
 pub fn library_ir_text(in input: Str) -> ChunkSeq[u64] {
     library_ir_words(in input.as_bytes())
+}
+
+const UNBALANCED_HEAD: Str = ": an optimizer rewrite unbalanced linear ownership";
+const UNBALANCED_IN: Str = " in `";
+const UNBALANCED_TAIL: Str = "`";
+
+// The balance of the program, to compare with after it is rewritten.
+fn balance(in c: Ctx, in p: Program) -> u64 {
+    linear_balance(in p, in c.names, in c.types, in c.world)
+}
+
+// Whether the rewrites since `before` left more functions unbalanced: the
+// `E0414` message, or nothing. The first one is named when `before` had none,
+// so it is one the rewrites broke.
+fn unbalanced_message(in c: Ctx, in p: Program, before: u64) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let after = balance(in c, in p);
+    if unbalanced_count(after) <= unbalanced_count(before) {
+        return message;
+    }
+    message.extend(in LINEAR_IR_BALANCE_CODE.as_bytes());
+    message.extend(in UNBALANCED_HEAD.as_bytes());
+    if unbalanced_count(before) == 0 {
+        message.extend(in UNBALANCED_IN.as_bytes());
+        c.names.write(first_unbalanced(after), inout message);
+        message.extend(in UNBALANCED_TAIL.as_bytes());
+    }
+    message
+}
+
+// A segment's answer: the calls input of the rewritten program, unless the
+// rewrites since `before` unbalanced it.
+fn checked_answer(
+    in c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    before: u64,
+    rest: u64,
+) -> (u64, ChunkSeq[u8], u64) {
+    let message = unbalanced_message(in c, in p, before);
+    if !message.is_empty() {
+        return (Status::Unbalanced, message, rest);
+    }
+    (Status::Ok, calls_input_bytes(in c, in p, in calls), rest)
 }
 
 fn refused(status: u64) -> ChunkSeq[u64] {
@@ -115,11 +168,15 @@ pub fn library_ir_words(in b: Slice[u8]) -> ChunkSeq[u64] {
     let mut c = read_ctx(inout r, in b);
     let mut p = read_program(inout r, in b, in c);
     let calls = read_calls(inout r, in b, in c);
+    let before = balance(in c, in p);
     let mut unused = take_vector[u8](inout c.types.work.bytes);
     let status = run(inout c, inout p, in calls, stage, optimize, false, inout unused);
     return_vector[u8](inout c.types.work.bytes, sink unused);
     if status != Status::Ok {
         return refused(status);
+    }
+    if !unbalanced_message(in c, in p, before).is_empty() {
+        return refused(Status::Unbalanced);
     }
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     r#out.push(Status::Ok);
@@ -231,7 +288,7 @@ fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
         inout unused,
     );
     if status != Status::Ok {
-        return (status, ChunkSeq::new[u8](), rest);
+        return (status, optimized, rest);
     }
     let (first, live) = keep_stage(sink optimized, a_from, work_a, work_a, true, false);
     let b_from = stage2_heap_mark();
@@ -246,7 +303,7 @@ fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
     let (answer, live) = keep_stage(sink words, b_from, work_b, work_b, live, true);
     let (status, inlined) = library_inline_apply(in first.as_slice(), true, in answer.as_slice());
     if status != Status::Ok {
-        return (status, ChunkSeq::new[u8](), rest);
+        return (status, inlined, rest);
     }
     // The second hole is free again once the inliner's words are applied.
     let (second, _live) = keep_stage(sink inlined, a_from, work_a, work_a, live, false);
@@ -407,6 +464,8 @@ fn library_walk_segment_holed(
         }
         p.fns.truncate(kept);
     }
+    // Taken before the first rewrite; the check after the last compares.
+    let before = balance(in c, in p);
     let state_words = input.len() / WORD_BYTES;
     // A program that holds a box runs the whole pipeline as it is: its drops
     // come between token threading and hoisting, and are not compacted.
@@ -420,7 +479,7 @@ fn library_walk_segment_holed(
         if status != Status::Ok {
             return (status, ChunkSeq::new[u8](), rest);
         }
-        return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
+        return checked_answer(in c, in p, in calls, before, rest);
     }
     if segment == Walk::All || segment == Walk::Optimize {
         let status = run_optimize(inout c, inout p, in calls, Stage::Hoist, optimize);
@@ -441,11 +500,11 @@ fn library_walk_segment_holed(
                 state_words,
             );
             if segment == Walk::Optimize {
-                return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
+                return checked_answer(in c, in p, in calls, before, rest);
             }
             let _ = compact(inout c, inout p, inout calls, hole_start, hole_end, state_words);
         } else if segment == Walk::Optimize {
-            return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
+            return checked_answer(in c, in p, in calls, before, rest);
         }
     }
     if segment == Walk::All || segment == Walk::Inline {
@@ -462,7 +521,7 @@ fn library_walk_segment_holed(
             return (status, ChunkSeq::new[u8](), rest);
         }
         if segment == Walk::Inline {
-            return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
+            return checked_answer(in c, in p, in calls, before, rest);
         }
         // The inliner's report must survive every subsequent compaction.
         // Protect its bytes at the bottom of the hole. If they do not fit,
@@ -529,7 +588,7 @@ fn library_walk_segment_holed(
             };
         }
     }
-    (Status::Ok, calls_input_bytes(in c, in p, in calls), rest)
+    checked_answer(in c, in p, in calls, before, rest)
 }
 
 fn keep_copies(inout copies: ChunkSeq[u8], start: u64, end: u64) -> u64 {
@@ -614,7 +673,9 @@ pub fn library_inline_apply(
 ) -> (u64, ChunkSeq[u8]) {
     let (status, words) = library_inline_apply_words(in input, optimize, in words_bytes);
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if status == Status::Ok {
+    if status == Status::Unbalanced {
+        bytes = message_of_words(in words);
+    } else if status == Status::Ok {
         if words.is_empty() {
             bytes.extend(in input);
         } else {
@@ -622,6 +683,15 @@ pub fn library_inline_apply(
         }
     }
     (status, bytes)
+}
+
+// `library_inline_apply_words` answers an `E0414` message one byte a word.
+pub fn message_of_words(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](words.len());
+    for i in 0..words.len() {
+        bytes.push(wrapping_u8(u64_at(in words, i)));
+    }
+    bytes
 }
 
 // An empty successful result reuses the original input. Every encoded
@@ -650,6 +720,7 @@ pub fn library_inline_apply_words(
     } else {
         0
     };
+    let before = balance(in c0, in p);
     let m = stage2_heap_mark();
     let (c1, t1) = encode_kept(sink c0, in p, in calls, m);
     let mut c = c1;
@@ -694,6 +765,14 @@ pub fn library_inline_apply_words(
     if at.state == ApplyState::Mismatch {
         return (Status::InlineMismatch, ChunkSeq::new[u64]());
     }
+    let message = unbalanced_message(in c, in p, before);
+    if !message.is_empty() {
+        let mut words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](message.len());
+        for i in 0..message.len() {
+            words.push(widen_u64(message.try_get(i).unwrap_or(0)));
+        }
+        return (Status::Unbalanced, words);
+    }
     let hint = calls_input_hint(in p) +% non_program_words;
     (Status::Ok, calls_input_words(in c, in p, in calls, hint))
 }
@@ -717,6 +796,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
     let mut c = c0;
     let mut p = p0;
     let mut calls = calls0;
+    let before = balance(in c, in p);
     let mut reserve = encode_reserve(in p);
     let mut limit = hoist_limit(base, reserve);
     // A caller that read `input` itself, from the heap mark `floor` on, lets
@@ -766,6 +846,10 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
         calls = kcalls;
         reserve = encoding +% (encoding / HOIST_RESERVE_SLACK_SHARE);
         limit = hoist_limit(reset_to, reserve);
+    }
+    let message = unbalanced_message(in c, in p, before);
+    if !message.is_empty() {
+        return (Status::Unbalanced, message, rest);
     }
     (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p)), rest)
 }
@@ -1182,6 +1266,7 @@ fn compact(
 }
 
 // The pipeline through `stage` over the first lowering `p`: the status.
+// The caller checks the balance.
 fn run(
     inout c.{names, types, world}: Ctx,
     inout p: Program,

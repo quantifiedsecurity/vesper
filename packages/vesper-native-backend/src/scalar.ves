@@ -1129,8 +1129,45 @@ fn track_home(
     }
 }
 
+// XMM0 to XMM12 hold values and homes; the registers above them are scratch.
+const XMM_VALUE_REGISTERS: u64 = 13;
+
+// The hottest vector homes keep registers even where block values want more.
+const MIN_VECTOR_HOMES: u64 = 4;
+
+// The most floating values that are live at once. They share registers with
+// the vector homes.
+fn peak_float_values(
+    in words: Slice[u64],
+    arguments: u64,
+    count: u64,
+    in reads: Slice[u64],
+) -> u64 {
+    // How the live count changes at each record.
+    let mut changes = ChunkSeq::new[u64]();
+    changes.resize(count, 0);
+    for index in 0..count {
+        let end = last_read(in reads, arguments +% index);
+        if end == NEVER_READ || !is_float_result(read_record(in words, index).op) {
+            continue;
+        }
+        let _ = changes.try_set(index, changes.try_get(index).unwrap_or(0) +% 1);
+        // A value that leaves the block ends past the last record.
+        let stop = end -% arguments;
+        let _ = changes.try_set(stop, changes.try_get(stop).unwrap_or(0) -% 1);
+    }
+    let mut live: u64 = 0;
+    let mut peak: u64 = 0;
+    for index in 0..count {
+        live = live +% changes.try_get(index).unwrap_or(0);
+        peak = if live > peak { live } else { peak };
+    }
+    peak
+}
+
 // Gives the first vector homes, which the producer orders hottest first, the
-// vector registers that nothing else in the function claims.
+// vector registers that nothing else in the function claims. Where the values
+// alive at once leave fewer registers free, the later homes stay in memory.
 fn assign_vector_homes(
     inout frame.{
         double_homes,
@@ -1141,6 +1178,7 @@ fn assign_vector_homes(
         vector_offsets,
         vector_registers
     }: FrameLayout,
+    peak_values: u64,
 ) {
     for k in 1..frame.vector_offsets.len() {
         let x = frame.vector_offsets.try_get(k).unwrap_or(0);
@@ -1168,10 +1206,17 @@ fn assign_vector_homes(
         overlap = overlap || offset % SPILL_SLOT_BYTES != 0 || offset < end;
         end = offset +% VECTOR_SLOT_BYTES;
     }
+    let wanted = peak_values
+        +% widen_u64(count_ones_u64(widen_u64(taken & ~frame.float_arguments)));
+    let limit = if wanted +% MIN_VECTOR_HOMES >= XMM_VALUE_REGISTERS {
+        MIN_VECTOR_HOMES
+    } else {
+        XMM_VALUE_REGISTERS -% wanted
+    };
     // The kept homes move to the front, in step with their registers.
     let mut candidate: u64 = 0;
     for k in 0..frame.vector_offsets.len() {
-        if frame.promoted == 0 || overlap {
+        if frame.promoted == 0 || overlap || frame.vector_registers.len() == limit {
             break;
         }
         let offset = frame.vector_offsets.try_get(k).unwrap_or(0);
@@ -2444,7 +2489,12 @@ fn find_last_reads(
             frame.double_homes & ~conflicts
         };
     }
-    assign_vector_homes(inout frame);
+    let peak_values = if frame.vector_offsets.is_empty() {
+        0
+    } else {
+        peak_float_values(in words, arguments, count, in reads.as_slice())
+    };
+    assign_vector_homes(inout frame, peak_values);
     if labeled {
         for argument in 0..arguments {
             if last_read(in reads.as_slice(), argument) >= entry_end {
@@ -2552,16 +2602,22 @@ fn spill_slot(
     Option::Some(wrapping_u32(offset))
 }
 
-// The register among `held` whose value is read last, when that is after
-// `end`; UNASSIGNED when no value there outlives it. `holders` gives the value
-// last put in each register.
-fn latest_read_register(in reads: Slice[u64], in holders: Slice[u64], held: u32, end: u64) -> u8 {
+// The register of the wanted class among `held` whose value is read last,
+// when that is after `end`; UNASSIGNED when no value there outlives it.
+// `holders` gives the value last put in each register.
+fn latest_read_register(
+    in reads: Slice[u64],
+    in holders: Slice[u64],
+    held: u32,
+    floating: bool,
+    end: u64,
+) -> u8 {
     let mut latest = end;
     let mut found = UNASSIGNED;
     for code in 0..holders.len() {
         let reg = wrapping_u8(code);
         let holder = holders.try_get(code).unwrap_or(NO_VALUE);
-        if (held & register_bit(reg)) == 0 || holder == NO_VALUE {
+        if (held & register_bit(reg)) == 0 || holder == NO_VALUE || is_xmm(reg) != floating {
             continue;
         }
         let last = last_read(in reads, holder);
@@ -2830,22 +2886,25 @@ fn allocate(
         } else {
             register
         };
-        // With every XMM register taken, the value read last is the one to
-        // spill: a short-lived result then stays out of memory.
+        // With every register of the result's class taken, the value read last
+        // is the one to spill: a short-lived result then stays out of memory.
+        // A pair call's second result takes none, because it lands before the
+        // saved registers are restored.
         let register = if register == UNASSIGNED
             && spills
             && !windows_abi
-            && floating
             && result_live
             && !has_no_result(record.op)
             && !call
             && !fixed
             && !atomic
+            && record.op != CALL_HIGH
         {
             let victim = latest_read_register(
                 in reads.as_slice(),
                 in holders.as_slice(),
                 survivors & ~reserved,
+                floating,
                 end,
             );
             if victim != UNASSIGNED {
@@ -2874,7 +2933,7 @@ fn allocate(
             if result_live {
                 used = used | bit;
                 // A float argument's register is fixed by the convention.
-                let movable = floating && record.op != FLOAT_ARGUMENT;
+                let movable = record.op != FLOAT_ARGUMENT;
                 let _ = holders.try_set(
                     widen_u64(register),
                     if movable { value } else { NO_VALUE },

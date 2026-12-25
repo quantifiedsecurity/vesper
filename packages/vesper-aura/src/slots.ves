@@ -11,7 +11,7 @@ use self::apply::{
     word,
 };
 use self::{BackendFault, Edge, Lim, RSlot, RState, RSub, RWidget};
-use self::codes::{Budget, Invalid, MAX_U64, NONE_ID, OpTag, ValueTag, WidgetKind};
+use self::codes::{Budget, Invalid, MAX_U64, OpTag, ValueTag, WidgetKind};
 use self::recording::{
     child_edge,
     child_scan,
@@ -69,11 +69,10 @@ pub fn patch_bind_slot(
         },
         Option::None => (),
     }
-    let i = widget_index(in s, widget);
-    if i == NONE_ID {
+    let Option::Some(i) = widget_index(in s, widget) else {
         return stale_widget();
-    }
-    if widget_slot(in s, widget, property) != NONE_ID {
+    };
+    if widget_slot(in s, widget, property) != Option::None {
         return invalid(Invalid::Bound);
     }
     if widget_slot_count(in s, widget) >= lim.properties {
@@ -119,15 +118,13 @@ pub fn patch_set_slot(
     let payload = word(in w, base, 4);
     let tstart = word(in w, base, 5);
     let tlen = word(in w, base, 6);
-    let k = slot_index(in s, slot);
-    if k == NONE_ID {
+    let Option::Some(k) = slot_index(in s, slot) else {
         return Option::Some(BackendFault::StaleSlot);
-    }
+    };
     let old = rslot(in s.slots, k);
-    let i = widget_index(in s, old.widget);
-    if i == NONE_ID {
+    let Option::Some(i) = widget_index(in s, old.widget) else {
         return stale_widget();
-    }
+    };
     if !property_valid(rwidget(in s.widgets, i).kind, old.property, vtag, payload) {
         return invalid(Invalid::Property);
     }
@@ -178,16 +175,14 @@ pub fn patch_unbind_slot(
         return foreign();
     }
     let slot = word(in w, base, 5);
-    let k = slot_index(in s, slot);
+    let Option::Some(k) = slot_index(in s, slot) else {
+        return Option::Some(BackendFault::StaleSlot);
+    };
     let owner = rslot(in s.slots, k);
-    if k == NONE_ID
-        || !session_ok(in s, widget_session)
-        || owner.widget != widget
-        || owner.property != property
-    {
+    if !session_ok(in s, widget_session) || owner.widget != widget || owner.property != property {
         return Option::Some(BackendFault::StaleSlot);
     }
-    if widget_index(in s, widget) == NONE_ID {
+    if widget_index(in s, widget) == Option::None {
         return stale_widget();
     }
     s.slive.try_set(k, false);
@@ -215,11 +210,10 @@ pub fn patch_subscribe(
         },
         Option::None => (),
     }
-    let i = widget_index(in s, widget);
-    if i == NONE_ID {
+    let Option::Some(i) = widget_index(in s, widget) else {
         return stale_widget();
-    }
-    if widget_sub(in s, widget, event) != NONE_ID {
+    };
+    if widget_sub(in s, widget, event) != Option::None {
         return invalid(Invalid::Subscribed);
     }
     if widget_sub_count(in s, widget) >= lim.subscriptions {
@@ -249,14 +243,13 @@ pub fn patch_disconnect(
         return foreign();
     }
     let sub = word(in w, base, 2);
-    let k = sub_index(in s, sub);
-    if k == NONE_ID {
+    let Option::Some(k) = sub_index(in s, sub) else {
         return Option::Some(BackendFault::StaleSubscription);
-    }
+    };
     let v = rsub(in s.subs, k);
     s.blive.try_set(k, false);
     s.nsubs = dec(s.nsubs);
-    if widget_index(in s, v.widget) == NONE_ID {
+    if widget_index(in s, v.widget) == Option::None {
         return stale_widget();
     }
     if s.disconnected == MAX_U64 {
@@ -284,18 +277,19 @@ pub fn patch_children(
     let child = word(in w, base, 4);
     let index = word(in w, base, 5);
     if tag == OpTag::RemoveChild {
-        if widget_index(in s, parent) == NONE_ID {
+        if widget_index(in s, parent) == Option::None {
             return stale_widget();
         }
-        let at = child_edge(in s, parent, index);
-        if at == NONE_ID || redge(in s.edges, at).child != child {
+        let Option::Some(at) = child_edge(in s, parent, index) else {
+            return invalid(Invalid::RemovePosition);
+        };
+        if redge(in s.edges, at).child != child {
             return invalid(Invalid::RemovePosition);
         }
         remove_edge(inout s, at);
-        let c = widget_index(in s, child);
-        if c == NONE_ID {
+        let Option::Some(c) = widget_index(in s, child) else {
             return stale_widget();
-        }
+        };
         let cw = rwidget(in s.widgets, c);
         if !cw.has_parent || cw.parent != parent {
             return invalid(Invalid::ParentMismatch);
@@ -313,18 +307,16 @@ pub fn patch_children(
         );
         record(inout s, lim, op(EV_CHILD_REMOVED, parent, child, index, 0))
     } else if tag == OpTag::InsertChild {
-        let c = widget_index(in s, child);
-        if c == NONE_ID {
+        let Option::Some(c) = widget_index(in s, child) else {
             return stale_widget();
-        }
+        };
         let cw = rwidget(in s.widgets, c);
         if parent == child || (s.has_root && s.root == child) || cw.has_parent {
             return invalid(Invalid::InsertDetached);
         }
-        let pi = widget_index(in s, parent);
-        if pi == NONE_ID {
+        let Option::Some(pi) = widget_index(in s, parent) else {
             return stale_widget();
-        }
+        };
         let (count, at) = child_scan(in s, parent, index);
         if rwidget(in s.widgets, pi).kind != WidgetKind::Container || index > count {
             return invalid(Invalid::InsertPosition);
@@ -333,10 +325,10 @@ pub fn patch_children(
             return budget(Budget::Children);
         }
         let e = Edge { parent, child };
-        if at == NONE_ID {
-            s.edges.push(e);
-        } else {
+        if let Option::Some(at) = at {
             insert_edge(inout s, at, e);
+        } else {
+            s.edges.push(e);
         }
         set_widget(
             inout s,
@@ -352,11 +344,14 @@ pub fn patch_children(
         record(inout s, lim, op(EV_CHILD_INSERTED, parent, child, index, 0))
     } else {
         let to = word(in w, base, 6);
-        if widget_index(in s, parent) == NONE_ID {
+        if widget_index(in s, parent) == Option::None {
             return stale_widget();
         }
-        let (count, at) = child_scan(in s, parent, index);
-        if at == NONE_ID || redge(in s.edges, at).child != child || to >= count {
+        let (count, found) = child_scan(in s, parent, index);
+        let Option::Some(at) = found else {
+            return invalid(Invalid::MovePosition);
+        };
+        if redge(in s.edges, at).child != child || to >= count {
             return invalid(Invalid::MovePosition);
         }
         let dest = move_target(in s, parent, at, to);

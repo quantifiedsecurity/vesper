@@ -131,8 +131,9 @@ fn run(tls: &mut client::QuicTls, peer: &mut Peer, first: Vec<u8>, repeat: bool)
 
 #[test]
 fn rustls_requests_each_alternative_group() {
-    use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519MLKEM768};
-    for group in [SECP256R1, SECP384R1, X25519MLKEM768] {
+    use aws_lc_rs::kx_group::{SECP256R1, SECP384R1};
+    // The first ClientHello has no share for these groups.
+    for group in [SECP256R1, SECP384R1] {
         for cipher in [
             Cipher::Aes128Gcm,
             Cipher::Aes256Gcm,

@@ -842,12 +842,7 @@ fn session_has_generator(in s: HostSession) -> bool {
 // type the AST cannot spell yet. The flag is whether the optimizer rewrote
 // an expression (`optimize::optimize`'s answer): when it did not, the
 // shipped compiler lowers the module it checked, as it would without the
-// optimizer.
-fn optimized_ast(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
-    optimized_ast_of(in text, sink ast, false)
-}
-
-// `optimized_ast` of a module whose generators were lowered when `lowered`.
+// optimizer. `lowered` says the module's generators were lowered.
 fn optimized_ast_of(in text: Str, sink ast: Ast, lowered: bool) -> Option[(Ast, bool)] {
     let typed = if lowered {
         optimizer_types_lowered(in text, sink ast)
@@ -878,7 +873,7 @@ fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: Slice[u64], from: u64) {
 // `hir_module_input` encodes the parse (@vesper/driver-front's `emit_hir`
 // reads it). The shipped compiler runs the AST optimizer before it emits
 // the module (`optimize::rules` rewrites checked arithmetic, folds
-// `wrapping_` calls, infers a `let`'s type, ...); `optimized_ast` is that
+// `wrapping_` calls, infers a `let`'s type, ...); `optimized_ast_of` is that
 // pass, which answers when the checker types the source in Vesper. After
 // the optimizer a `let` without a type is one whose inferred type the AST
 // cannot spell yet, so it is `NOT_YET`, as are a sugar expansion and the
@@ -895,13 +890,22 @@ fn hir_input(inout s: HostSession) -> i64 {
         Option::Some(a) => a,
         Option::None => return declined(inout s, WHY_HIR_PARSE_DECLINED),
     };
-    if has_generator(in parsed) {
-        // The check answers such a module; the lowering passes decline
-        // it.
+    // A single file's generators are written lowered, as frames and `next`
+    // bodies, which is the module the other stages read. A package's are not
+    // lowered here.
+    let lowered = has_generator(in parsed);
+    let parsed = if !lowered {
+        parsed
+    } else if s.packaged {
         return declined(inout s, WHY_HIR_GENERATORS);
-    }
+    } else {
+        match lower_shells(in text.as_str(), sink parsed) {
+            ShellLowering::Lowered(module) => module,
+            ShellLowering::Refused(_) => return declined(inout s, WHY_HIR_GENERATORS),
+        }
+    };
     let ast = if s.ast_optimize {
-        let (a, changed) = match optimized_ast(in text.as_str(), sink parsed) {
+        let (a, changed) = match optimized_ast_of(in text.as_str(), sink parsed, lowered) {
             Option::Some(result) => result,
             Option::None => return declined(inout s, WHY_HIR_OPTIMIZER_DECLINED),
         };

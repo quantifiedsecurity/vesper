@@ -7,7 +7,6 @@ use self::{
     FLOW_CONTROL_ERROR,
     FRAME_ENCODING_ERROR,
     FRAME_TYPE_CRYPTO,
-    NONE,
     SPACE_APPLICATION,
     STREAM_ID_INDEX_SHIFT,
     STREAM_LIMIT_ERROR,
@@ -38,9 +37,16 @@ use self::{
     stream_recv_state,
     stream_send_state,
 };
-use @vesper/warp::{FrameW, RecvErr, RecvState, SendState, Sp};
+use @vesper/warp::{
+    FrameW,
+    RecvErr,
+    RecvState,
+    SendState,
+    Sp,
+    recv_stream_check_data,
+    recv_stream_check_reset,
+};
 use @vesper/warp::frame::fr_type;
-use @vesper/warp::{recv_stream_check_data, recv_stream_check_reset};
 
 fn recv_code(e: RecvErr) -> u64 {
     match e {
@@ -71,21 +77,21 @@ fn check_reset(final_size: u64, s: Stream) -> u64 {
 }
 
 // The stream a peer frame names, opening peer streams implicitly (RFC 9000 sections 2.1 and 3.2): its index,
-// or NONE for a stream already closed (a late retransmission, ignored). The code is non-zero for a violation.
-fn stream_for_frame(inout set: StreamSet, id: u64, wants_send: bool) -> (u64, u64) {
+// or none for a stream already closed (a late retransmission, ignored). The code is non-zero for a violation.
+fn stream_for_frame(inout set: StreamSet, id: u64, wants_send: bool) -> (u64, Option[u64]) {
     let uni = stream_is_uni(id);
     let k = kind_of(uni);
     let index = id >> STREAM_ID_INDEX_SHIFT;
     if is_local(in set, id) {
         if index >= num(in set.local_opened, k) || (uni && !wants_send) {
-            return (STREAM_STATE_ERROR, NONE);
+            return (STREAM_STATE_ERROR, Option::None);
         }
     } else {
         if uni && wants_send {
-            return (STREAM_STATE_ERROR, NONE);
+            return (STREAM_STATE_ERROR, Option::None);
         }
         if index >= num(in set.local_max_streams, k) {
-            return (STREAM_LIMIT_ERROR, NONE);
+            return (STREAM_LIMIT_ERROR, Option::None);
         }
         while num(in set.remote_opened, k) <= index {
             let opened = num(in set.remote_opened, k);
@@ -105,21 +111,18 @@ fn fail(code: u64, frame_type: u64) -> () eff [Fail[TransportError]] {
 
 // Applies one received frame; the spans of `f` name bytes of `buf`. Frames this layer does not own are
 // ignored.
-pub fn set_on_frame(
-    inout set: StreamSet,
-    f: FrameW,
-    in buf: Slice[u8]
-) -> () eff [Fail[TransportError]] {
+pub fn set_on_frame(inout set: StreamSet, f: FrameW, in buf: Slice[u8]) -> ()
+    eff [Fail[TransportError]] {
     let ft = fr_type(f);
     match f {
         FrameW::Stream { stream_id, offset, data, fin, has_length } => {
-            let (code, i) = stream_for_frame(inout set, stream_id, false);
+            let (code, found) = stream_for_frame(inout set, stream_id, false);
             if code != 0 {
                 fail(code, ft);
             }
-            if i == NONE {
+            let Option::Some(i) = found else {
                 return;
-            }
+            };
             let bytes = buf[data.start..(data.start +% data.len)];
             let mut s = stream_at(in set, i);
             // `RecvStream::on_data`
@@ -162,13 +165,13 @@ pub fn set_on_frame(
             }
         },
         FrameW::ResetStream { stream_id, error_code, final_size } => {
-            let (code, i) = stream_for_frame(inout set, stream_id, false);
+            let (code, found) = stream_for_frame(inout set, stream_id, false);
             if code != 0 {
                 fail(code, ft);
             }
-            if i == NONE {
+            let Option::Some(i) = found else {
                 return;
-            }
+            };
             let mut s = stream_at(in set, i);
             let was_reset = s.has_rreset;
             // `RecvStream::on_reset`
@@ -205,13 +208,13 @@ pub fn set_on_frame(
             }
         },
         FrameW::StopSending { stream_id, error_code } => {
-            let (code, i) = stream_for_frame(inout set, stream_id, true);
+            let (code, found) = stream_for_frame(inout set, stream_id, true);
             if code != 0 {
                 fail(code, ft);
             }
-            if i == NONE {
+            let Option::Some(i) = found else {
                 return;
-            }
+            };
             let mut s = stream_at(in set, i);
             let received = match stream_send_state(s) {
                 SendState::DataRecvd => true,
@@ -224,13 +227,13 @@ pub fn set_on_frame(
             }
         },
         FrameW::MaxStreamData { stream_id, max } => {
-            let (code, i) = stream_for_frame(inout set, stream_id, true);
+            let (code, found) = stream_for_frame(inout set, stream_id, true);
             if code != 0 {
                 fail(code, ft);
             }
-            if i == NONE {
+            let Option::Some(i) = found else {
                 return;
-            }
+            };
             let mut s = stream_at(in set, i);
             if max > s.s_max {
                 s.s_max = max;
@@ -245,7 +248,7 @@ pub fn set_on_frame(
         },
         FrameW::StreamDataBlocked { stream_id, limit } => {
             // Informational (section 4.1); it still opens and checks the stream.
-            let (code, i) = stream_for_frame(inout set, stream_id, false);
+            let (code, _) = stream_for_frame(inout set, stream_id, false);
             if code != 0 {
                 fail(code, ft);
             }
@@ -269,12 +272,8 @@ pub fn set_on_frame(
 }
 
 // A CRYPTO frame received in `space` (for the handshake layer).
-pub fn set_on_crypto_frame(
-    inout set: StreamSet,
-    space: u64,
-    offset: u64,
-    in data: Slice[u8]
-) -> () eff [Fail[TransportError]] {
+pub fn set_on_crypto_frame(inout set: StreamSet, space: u64, offset: u64, in data: Slice[u8]) -> ()
+    eff [Fail[TransportError]] {
     if !crypto_on_frame(inout set, space, offset, in data) {
         fail(CRYPTO_BUFFER_EXCEEDED, FRAME_TYPE_CRYPTO);
     }

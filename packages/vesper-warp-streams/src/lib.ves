@@ -62,8 +62,6 @@ pub use self::loss::{
     set_requeue,
 };
 
-pub const NONE: u64 = 18446744073709551615;
-
 // The low two bits of a stream ID (RFC 9000 section 2.1) and the index above them.
 pub const STREAM_ID_INITIATOR_BIT: u64 = 1;
 pub const STREAM_ID_UNI_BIT: u64 = 2;
@@ -294,7 +292,7 @@ pub copy struct Stream {
     reset_final: u64,
     reset_pending: bool,
     reset_acked: bool,
-    blocked_at: u64,
+    blocked_at: Option[u64],
     blocked_pending: bool,
     want_writable: bool,
     has_recv: bool,
@@ -355,13 +353,13 @@ pub struct StreamSet {
     local_open_now: ChunkSeq[u64],
     peer_max_streams: ChunkSeq[u64],
     streams_blocked_pending: ChunkSeq[bool],
-    streams_blocked_at: ChunkSeq[u64],
+    streams_blocked_at: ChunkSeq[Option[u64]],
     remote_opened: ChunkSeq[u64],
     local_max_streams: ChunkSeq[u64],
     max_streams_pending: ChunkSeq[bool],
     tx_max_data: u64,
     tx_sent: u64,
-    data_blocked_at: u64,
+    data_blocked_at: Option[u64],
     data_blocked_pending: bool,
     rx_max_data: u64,
     rx_highest: u64,
@@ -523,13 +521,13 @@ pub fn set_new(server: bool, cfg: SetConfig, peer: PeerParams) -> StreamSet eff 
         local_open_now: pair(0, 0),
         peer_max_streams: pair(peer.initial_max_streams_bidi, peer.initial_max_streams_uni),
         streams_blocked_pending: bools(false, false),
-        streams_blocked_at: pair(NONE, NONE),
+        streams_blocked_at: unblocked(),
         remote_opened: pair(0, 0),
         local_max_streams: pair(cfg.max_streams_bidi, cfg.max_streams_uni),
         max_streams_pending: bools(false, false),
         tx_max_data: peer.initial_max_data,
         tx_sent: 0,
-        data_blocked_at: NONE,
+        data_blocked_at: Option::None,
         data_blocked_pending: false,
         rx_max_data: cfg.conn_window,
         rx_highest: 0,
@@ -638,7 +636,7 @@ pub fn blank_stream(id: u64) -> Stream {
         reset_final: 0,
         reset_pending: false,
         reset_acked: false,
-        blocked_at: NONE,
+        blocked_at: Option::None,
         blocked_pending: false,
         want_writable: false,
         has_recv: false,
@@ -673,22 +671,29 @@ pub fn stream_put(inout set.streams: StreamSet, i: u64, s: Stream) {
     set.streams.try_set(i, s);
 }
 
-// The index of the stream with this ID, or NONE.
-pub fn find(in set: StreamSet, id: u64) -> u64 {
+// No STREAMS_BLOCKED limit sent for either kind.
+fn unblocked() -> ChunkSeq[Option[u64]] {
+    let mut at = ChunkSeq::new[Option[u64]]();
+    at.resize(KINDS, Option::None);
+    at
+}
+
+// The index of the stream with this ID.
+pub fn find(in set: StreamSet, id: u64) -> Option[u64] {
     let n = set.streams.len();
     let mut i: u64 = 0;
     while i < n {
         match set.streams.try_get(i) {
             Option::Some(s) => {
                 if s.id == id {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
         i = i +% 1;
     }
-    NONE
+    Option::None
 }
 
 pub fn is_local(in set: StreamSet, id: u64) -> bool {
@@ -1027,8 +1032,8 @@ pub fn set_open(inout set: StreamSet, uni: bool) -> u64 eff [Fail[StreamError]] 
     };
     let peer_max = num(in set.peer_max_streams, k);
     if num(in set.local_opened, k) >= peer_max {
-        if num(in set.streams_blocked_at, k) != peer_max {
-            set.streams_blocked_at.try_set(k, peer_max);
+        if set.streams_blocked_at.try_get(k).unwrap_or(Option::None) != Option::Some(peer_max) {
+            set.streams_blocked_at.try_set(k, Option::Some(peer_max));
             set.streams_blocked_pending.try_set(k, true);
         }
         Fail::raise(StreamError::SeStreamLimit { uni });
@@ -1045,10 +1050,9 @@ pub fn set_open(inout set: StreamSet, uni: bool) -> u64 eff [Fail[StreamError]] 
 }
 
 pub fn lookup_api(in set: StreamSet, id: u64) -> u64 eff [Fail[StreamError]] {
-    let i = find(in set, id);
-    if i == NONE {
+    let Option::Some(i) = find(in set, id) else {
         Fail::raise(StreamError::SeUnknownStream { id });
-    }
+    };
     i
 }
 
@@ -1070,19 +1074,17 @@ pub fn set_set_priority(inout set: StreamSet, id: u64, urgency: u64, incremental
 
 // A stream's priority: urgency and incremental flag, if the stream exists.
 pub fn set_priority(in set: StreamSet, id: u64) -> Option[(u64, bool)] {
-    let i = find(in set, id);
-    if i == NONE {
+    let Option::Some(i) = find(in set, id) else {
         return Option::None;
-    }
+    };
     let s = stream_at(in set, i);
     Option::Some((s.urgency, s.incremental))
 }
 
 pub fn set_send_state(in set: StreamSet, id: u64) -> Option[SendState] {
-    let i = find(in set, id);
-    if i == NONE {
+    let Option::Some(i) = find(in set, id) else {
         return Option::None;
-    }
+    };
     let s = stream_at(in set, i);
     if !s.has_send {
         return Option::None;
@@ -1091,10 +1093,9 @@ pub fn set_send_state(in set: StreamSet, id: u64) -> Option[SendState] {
 }
 
 pub fn set_recv_state(in set: StreamSet, id: u64) -> Option[RecvState] {
-    let i = find(in set, id);
-    if i == NONE {
+    let Option::Some(i) = find(in set, id) else {
         return Option::None;
-    }
+    };
     let s = stream_at(in set, i);
     if !s.has_recv {
         return Option::None;
@@ -1265,15 +1266,15 @@ pub fn set_queue_new_connection_id(
     if cid.len() == 0 || cid.len() > MAX_CID_LEN || retire_prior_to > seq {
         return false;
     }
-    let mut slot = NONE;
+    let mut free: Option[u64] = Option::None;
     for k in 0..MAX_CID_FRAMES {
-        if slot == NONE && !(set.new_cids.try_get(k).unwrap_or(blank_new_cid()).used) {
-            slot = k;
+        if free == Option::None && !(set.new_cids.try_get(k).unwrap_or(blank_new_cid()).used) {
+            free = Option::Some(k);
         }
     }
-    if slot == NONE {
+    let Option::Some(slot) = free else {
         return false;
-    }
+    };
     for j in 0..MAX_CID_LEN {
         let b = if j < cid.len() {
             cid.try_get(j).unwrap_or(0)
@@ -1303,19 +1304,19 @@ pub fn blank_retire_cid() -> RetireCid {
 
 // Queues RETIRE_CONNECTION_ID (section 19.16); false when full.
 pub fn set_queue_retire_connection_id(inout set: StreamSet, seq: u64) -> bool {
-    let mut slot = NONE;
+    let mut free: Option[u64] = Option::None;
     for k in 0..MAX_CID_FRAMES {
         let f = set.retire_cids.try_get(k).unwrap_or(blank_retire_cid());
         if f.used && f.seq == seq {
             return true;
         }
-        if slot == NONE && !f.used {
-            slot = k;
+        if free == Option::None && !f.used {
+            free = Option::Some(k);
         }
     }
-    if slot == NONE {
+    let Option::Some(slot) = free else {
         return false;
-    }
+    };
     set.retire_cids.try_set(slot, RetireCid { used: true, seq, pending: true });
     true
 }
@@ -1447,13 +1448,13 @@ pub fn set_reset_streams(inout set: StreamSet, peer: PeerParams) -> () eff [Fail
     set.local_open_now = pair(0, 0);
     set.peer_max_streams = pair(peer.initial_max_streams_bidi, peer.initial_max_streams_uni);
     set.streams_blocked_pending = bools(false, false);
-    set.streams_blocked_at = pair(NONE, NONE);
+    set.streams_blocked_at = unblocked();
     set.remote_opened = pair(0, 0);
     set.local_max_streams = pair(set.cfg.max_streams_bidi, set.cfg.max_streams_uni);
     set.max_streams_pending = bools(false, false);
     set.tx_max_data = peer.initial_max_data;
     set.tx_sent = 0;
-    set.data_blocked_at = NONE;
+    set.data_blocked_at = Option::None;
     set.data_blocked_pending = false;
     set.rx_max_data = set.cfg.conn_window;
     set.rx_highest = 0;
@@ -1595,15 +1596,15 @@ pub fn crypto_write_frame(
     if !lost.has && len == 0 {
         return no_frame();
     }
-    let h = handle Fail[FrameErr] in {
+    let encoded = handle Fail[FrameErr] in {
         frame_encode_crypto_header(inout r#out, off, len)
     } with {
-        return n => n,
-        raise(e, k) => NONE,
+        return n => Option::Some(n),
+        raise(e, k) => Option::None,
     };
-    if h == NONE {
+    let Option::Some(h) = encoded else {
         return no_frame();
-    }
+    };
     let lo = space *% cap;
     send_buf_copy_out(in set.c_sdata[lo..(lo +% cap)], off, inout r#out[h..(h +% len)]);
     (true, h +% len, off, len)

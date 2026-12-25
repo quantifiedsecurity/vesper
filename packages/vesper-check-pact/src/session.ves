@@ -204,13 +204,13 @@ fn scope_push(
     scope.bounds.push(bound);
 }
 
-fn scope_find(in scope: Scope, name: u32) -> u64 {
+fn scope_find(in scope: Scope, name: u32) -> Option[u64] {
     for i in 0..scope.names.len() {
         if u32_at(in scope.names, i) == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn mark_var_used(inout scope.{infer_used}: Scope, var: u64) {
@@ -264,8 +264,8 @@ fn find_unique_assoc_trait(
     in tables: Tables,
     assoc: u32,
     inout scope.{err, status}: Scope,
-) -> u64 {
-    let mut found = NONE64;
+) -> Option[u64] {
+    let mut found: u64 = 0;
     let mut count: u64 = 0;
     for i in 0..tables.tr_decl_idx.len() {
         let trait_row = decls.trait_row(w(u32_at(in tables.tr_decl_idx, i)));
@@ -275,7 +275,7 @@ fn find_unique_assoc_trait(
         }
     }
     if count == 1 {
-        return found;
+        return Option::Some(found);
     }
     if count == 0 {
         scope.status = FAIL_INVALID;
@@ -289,7 +289,7 @@ fn find_unique_assoc_trait(
         put_str(inout scope.err, "' is declared by several traits; write <T as Trait>::");
         put_sym(inout scope.err, in ctx.names, assoc);
     }
-    NONE64
+    Option::None
 }
 
 fn kind_name(kind: u64) -> Str {
@@ -362,11 +362,11 @@ fn lower_ty(
     if is_projection(in ctx.types, syms, ty) {
         let trait_name = proj_trait(in ctx.types, syms, ty);
         let assoc = proj_assoc(in ctx.types, ty);
-        let trait_id = if trait_name == NONE32 {
+        let found_trait = if trait_name == NONE32 {
             find_unique_assoc_trait(in ctx, in decls, in tables, assoc, inout scope)
         } else {
             let found_id = resolve_trait_id(in tables, trait_name);
-            if found_id == NONE64 {
+            if found_id.is_none() {
                 scope.status = FAIL_INVALID;
                 put_str(inout scope.err, "unknown trait '");
                 put_sym(inout scope.err, in ctx.names, trait_name);
@@ -377,22 +377,28 @@ fn lower_ty(
         if scope.status != FAIL_OK {
             return UNKNOWN_MODE;
         }
-        let assoc_id = find_assoc_idx(in tables, trait_id, assoc);
-        if assoc_id == NONE64 {
-            scope.status = FAIL_INVALID;
-            put_def_path(
-                inout scope.err,
-                in tables,
-                in ctx.names,
-                2,
-                tables.local_pkg,
-                u32_at(in tables.tr_name, trait_id),
-            );
-            put_str(inout scope.err, " has no associated type `");
-            put_sym(inout scope.err, in ctx.names, assoc);
-            scope.err.push(96);
-            return UNKNOWN_MODE;
-        }
+        let trait_id = match found_trait {
+            Option::Some(id) => id,
+            Option::None => return UNKNOWN_MODE,
+        };
+        let assoc_id = match find_assoc_idx(in tables, trait_id, assoc) {
+            Option::Some(id) => id,
+            Option::None => {
+                scope.status = FAIL_INVALID;
+                put_def_path(
+                    inout scope.err,
+                    in tables,
+                    in ctx.names,
+                    2,
+                    tables.local_pkg,
+                    u32_at(in tables.tr_name, trait_id),
+                );
+                put_str(inout scope.err, " has no associated type `");
+                put_sym(inout scope.err, in ctx.names, assoc);
+                scope.err.push(96);
+                return UNKNOWN_MODE;
+            },
+        };
         r#out.push(t_proj());
         r#out.push(trait_id);
         let _ = lower_ty(
@@ -470,8 +476,7 @@ fn lower_ty(
     let node = ctx.types.node(ty);
     if node.kind == K_NAMED {
         if node.n == 0 {
-            let param_idx = scope_find(in scope, node.name);
-            if param_idx != NONE64 {
+            if let Option::Some(param_idx) = scope_find(in scope, node.name) {
                 let param_kind = widen_u64(u8_at(in scope.kinds, param_idx));
                 if param_kind != kd_type() {
                     scope.status = FAIL_INVALID;
@@ -489,15 +494,17 @@ fn lower_ty(
                 return var_bound_mode(in scope, var);
             }
         }
-        let ctor_id = resolve_type_id(in tables, in ctx.names, tables.local_pkg, node.name);
-        if ctor_id == NONE64 {
-            scope.status = FAIL_INVALID;
-            put_str(inout scope.err, "unknown type `");
-            put_sym(inout scope.err, in ctx.names, node.name);
-            put_str(inout scope.err, "` in ");
-            put_sym(inout scope.err, in ctx.names, tables.pkg_str(tables.local_pkg));
-            return UNKNOWN_MODE;
-        }
+        let ctor_id = match resolve_type_id(in tables, in ctx.names, tables.local_pkg, node.name) {
+            Option::Some(id) => id,
+            Option::None => {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "unknown type `");
+                put_sym(inout scope.err, in ctx.names, node.name);
+                put_str(inout scope.err, "` in ");
+                put_sym(inout scope.err, in ctx.names, tables.pkg_str(tables.local_pkg));
+                return UNKNOWN_MODE;
+            },
+        };
         let ctor_arity = w(u32_at(in tables.ty_param_count, ctor_id));
         if w(node.n) != ctor_arity {
             scope.status = FAIL_INVALID;
@@ -646,14 +653,15 @@ fn lower_row_arg_bare(
 ) {
     let node = ctx.types.node(arg);
     if node.kind == K_NAMED && node.n == 0 {
-        let param_idx = scope_find(in scope, node.name);
-        if param_idx != NONE64 && widen_u64(u8_at(in scope.kinds, param_idx)) == kd_row() {
-            let var = u64_at(in scope.vars, param_idx);
-            mark_var_used(inout scope, var);
-            r#out.push(g_row());
-            r#out.push(0);
-            r#out.push(var);
-            return;
+        if let Option::Some(param_idx) = scope_find(in scope, node.name) {
+            if widen_u64(u8_at(in scope.kinds, param_idx)) == kd_row() {
+                let var = u64_at(in scope.vars, param_idx);
+                mark_var_used(inout scope, var);
+                r#out.push(g_row());
+                r#out.push(0);
+                r#out.push(var);
+                return;
+            }
         }
     }
     if node.kind == K_ROW {
@@ -706,15 +714,17 @@ fn lower_row(
     label_idx.resize(label_count, 0);
     for i in 0..label_count {
         let row_effect = ctx.types.effect_at(add(w(row.a), i));
-        let eff_id = resolve_effect_id(in tables, tables.local_pkg, row_effect.name);
-        if eff_id == NONE64 {
-            scope.status = FAIL_INVALID;
-            put_str(inout scope.err, "unknown effect `");
-            put_sym(inout scope.err, in ctx.names, row_effect.name);
-            put_str(inout scope.err, "` in ");
-            put_sym(inout scope.err, in ctx.names, tables.pkg_str(tables.local_pkg));
-            return;
-        }
+        let eff_id = match resolve_effect_id(in tables, tables.local_pkg, row_effect.name) {
+            Option::Some(id) => id,
+            Option::None => {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "unknown effect `");
+                put_sym(inout scope.err, in ctx.names, row_effect.name);
+                put_str(inout scope.err, "` in ");
+                put_sym(inout scope.err, in ctx.names, tables.pkg_str(tables.local_pkg));
+                return;
+            },
+        };
         let mut evidence_id = eff_id;
         // A capability label `<label>|<source>` selects evidence on its source
         // label (`restore_slot_labels`); its identity only keys instances.
@@ -746,8 +756,7 @@ fn lower_row(
                 put_str(inout scope.err, " is not a stable source name");
                 return;
             }
-            let parameter = scope_find(in scope, label_sym);
-            if parameter != NONE64 {
+            if let Option::Some(parameter) = scope_find(in scope, label_sym) {
                 scope.status = FAIL_INVALID;
                 put_str(inout scope.err, "parameter `");
                 put_sym(inout scope.err, in ctx.names, label_sym);
@@ -756,14 +765,16 @@ fn lower_row(
                 put_str(inout scope.err, ", used as Capability");
                 return;
             }
-            evidence_id = resolve_effect_slot(in tables, label_sym, eff_id);
-            if evidence_id == NONE64 {
-                scope.status = FAIL_INVALID;
-                put_str(inout scope.err, "unknown Capability parameter `");
-                put_sym(inout scope.err, in ctx.names, label_sym);
-                scope.err.push(96);
-                return;
-            }
+            evidence_id = match resolve_effect_slot(in tables, label_sym, eff_id) {
+                Option::Some(id) => id,
+                Option::None => {
+                    scope.status = FAIL_INVALID;
+                    put_str(inout scope.err, "unknown Capability parameter `");
+                    put_sym(inout scope.err, in ctx.names, label_sym);
+                    scope.err.push(96);
+                    return;
+                },
+            };
         }
         let _ = label_eff.try_set(i, evidence_id);
         let _ = label_idx.try_set(i, i);
@@ -812,14 +823,16 @@ fn lower_row(
     let mut tail_word = none();
     if row.tail != 0 {
         let tail_sym = row.tail -% 1;
-        let param_idx = scope_find(in scope, tail_sym);
-        if param_idx == NONE64 {
-            scope.status = FAIL_INVALID;
-            put_str(inout scope.err, "unknown Row parameter `");
-            put_sym(inout scope.err, in ctx.names, tail_sym);
-            scope.err.push(96);
-            return;
-        }
+        let param_idx = match scope_find(in scope, tail_sym) {
+            Option::Some(found) => found,
+            Option::None => {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "unknown Row parameter `");
+                put_sym(inout scope.err, in ctx.names, tail_sym);
+                scope.err.push(96);
+                return;
+            },
+        };
         let param_kind = widen_u64(u8_at(in scope.kinds, param_idx));
         if param_kind != kd_row() {
             scope.status = FAIL_INVALID;
@@ -935,14 +948,16 @@ fn lower_tref_from_ast(
     tref: TRef,
     inout r#out: ChunkSeq[u64],
 ) {
-    let trait_id = resolve_trait_id(in tables, tref.name);
-    if trait_id == NONE64 {
-        scope.status = FAIL_INVALID;
-        put_str(inout scope.err, "unknown trait '");
-        put_sym(inout scope.err, in ctx.names, tref.name);
-        scope.err.push(39);
-        return;
-    }
+    let trait_id = match resolve_trait_id(in tables, tref.name) {
+        Option::Some(id) => id,
+        Option::None => {
+            scope.status = FAIL_INVALID;
+            put_str(inout scope.err, "unknown trait '");
+            put_sym(inout scope.err, in ctx.names, tref.name);
+            scope.err.push(39);
+            return;
+        },
+    };
     let trait_arity = w(u32_at(in tables.tr_param_count, trait_id));
     let pos_count = tref_pos_count(in ctx.types, syms, in decls, tref);
     if pos_count != trait_arity {
@@ -1052,7 +1067,10 @@ fn lower_conformance(
         r#out.push(b_canon());
     }
 
-    let trait_id = resolve_trait_id(in tables, conf_tref.name);
+    // Lowering the reference above already rejected an unknown trait.
+    let Option::Some(trait_id) = resolve_trait_id(in tables, conf_tref.name) else {
+        return;
+    };
     let trait_row = decls.trait_row(w(u32_at(in tables.tr_decl_idx, trait_id)));
     let assoc_count = w(trait_row.assoc_count);
     r#out.push(assoc_count);
@@ -1604,15 +1622,17 @@ fn lower_q_goal(
     in spec: QuerySpec,
     inout r#out: ChunkSeq[u64],
 ) {
-    let trait_id = resolve_trait_id(in sess.tables, goal.trait_name);
-    if trait_id == NONE64 {
-        scope.status = FAIL_INVALID;
-        put_str(inout scope.err, "unknown trait `");
-        put_sym(inout scope.err, in sess.ctx.names, goal.trait_name);
-        put_str(inout scope.err, "` in ");
-        put_sym(inout scope.err, in sess.ctx.names, sess.tables.pkg_str(sess.tables.local_pkg));
-        return;
-    }
+    let trait_id = match resolve_trait_id(in sess.tables, goal.trait_name) {
+        Option::Some(id) => id,
+        Option::None => {
+            scope.status = FAIL_INVALID;
+            put_str(inout scope.err, "unknown trait `");
+            put_sym(inout scope.err, in sess.ctx.names, goal.trait_name);
+            put_str(inout scope.err, "` in ");
+            put_sym(inout scope.err, in sess.ctx.names, sess.tables.pkg_str(sess.tables.local_pkg));
+            return;
+        },
+    };
     let trait_arity = w(u32_at(in sess.tables.tr_param_count, trait_id));
     if w(goal.arg_count) != trait_arity {
         scope.status = FAIL_INVALID;
@@ -1662,17 +1682,16 @@ fn lower_q_goal(
             // Check bare parameter name rule.
             let node = sess.ctx.types.node(query_arg.ty);
             if node.kind == K_NAMED && node.n == 0 {
-                let param_idx = scope_find(in scope, node.name);
-                if param_idx != NONE64
-                    && widen_u64(u8_at(in scope.kinds, param_idx)) == param_kind
-                {
-                    let var = u64_at(in scope.vars, param_idx);
-                    mark_var_used(inout scope, var);
-                    if param_kind == kd_row() {
-                        r#out.push(g_row());
-                        r#out.push(0);
-                        r#out.push(var);
-                        continue;
+                if let Option::Some(param_idx) = scope_find(in scope, node.name) {
+                    if widen_u64(u8_at(in scope.kinds, param_idx)) == param_kind {
+                        let var = u64_at(in scope.vars, param_idx);
+                        mark_var_used(inout scope, var);
+                        if param_kind == kd_row() {
+                            r#out.push(g_row());
+                            r#out.push(0);
+                            r#out.push(var);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1711,15 +1730,21 @@ fn lower_q_goal(
 
     if goal.brand_opt != 0 {
         let model_sym = goal.brand_opt -% 1;
-        let model_id = resolve_model_id(in sess.tables, model_sym);
-        if model_id == NONE64 {
-            scope.status = FAIL_INVALID;
-            put_str(inout scope.err, "unknown model `");
-            put_sym(inout scope.err, in sess.ctx.names, model_sym);
-            put_str(inout scope.err, "` in ");
-            put_sym(inout scope.err, in sess.ctx.names, sess.tables.pkg_str(sess.tables.local_pkg));
-            return;
-        }
+        let model_id = match resolve_model_id(in sess.tables, model_sym) {
+            Option::Some(id) => id,
+            Option::None => {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "unknown model `");
+                put_sym(inout scope.err, in sess.ctx.names, model_sym);
+                put_str(inout scope.err, "` in ");
+                put_sym(
+                    inout scope.err,
+                    in sess.ctx.names,
+                    sess.tables.pkg_str(sess.tables.local_pkg),
+                );
+                return;
+            },
+        };
         r#out.push(b_named());
         r#out.push(model_id);
     } else if scope.pos == POS_GOAL {
@@ -2083,15 +2108,21 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
         encoding.words.push(models_len);
         for j in 0..models_len {
             let model_sym = u32_at(in spec.scope_models, add(models_start, j));
-            let model_id = resolve_model_id(in sess.tables, model_sym);
-            if model_id == NONE64 {
-                let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                put_str(inout msg, "unknown model `");
-                put_sym(inout msg, in sess.ctx.names, model_sym);
-                put_str(inout msg, "` in ");
-                put_sym(inout msg, in sess.ctx.names, sess.tables.pkg_str(sess.tables.local_pkg));
-                return SolveOutcome { status: 1, val: 0, msg };
-            }
+            let model_id = match resolve_model_id(in sess.tables, model_sym) {
+                Option::Some(id) => id,
+                Option::None => {
+                    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    put_str(inout msg, "unknown model `");
+                    put_sym(inout msg, in sess.ctx.names, model_sym);
+                    put_str(inout msg, "` in ");
+                    put_sym(
+                        inout msg,
+                        in sess.ctx.names,
+                        sess.tables.pkg_str(sess.tables.local_pkg),
+                    );
+                    return SolveOutcome { status: 1, val: 0, msg };
+                },
+            };
             encoding.words.push(model_id);
         }
     }

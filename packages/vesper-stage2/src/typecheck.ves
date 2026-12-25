@@ -154,6 +154,7 @@ use self::ast_lower::{
     I128_SIGN_WORD,
 };
 use self::box_types::{
+    BOX_CONSTRUCTOR,
     check_box_call,
     exact_nullary_argument,
     record_box_coercion,
@@ -225,10 +226,12 @@ use self::traits::{
     TraitCallSite,
     TraitCalls,
     TraitInfo,
+    application_pairs,
     bind_conf_vars,
     bound_method,
     bound_method_mode,
     bound_stream_signature,
+    boxed_object,
     boxed_trait,
     captured_argument,
     conf_at,
@@ -241,6 +244,7 @@ use self::traits::{
     is_brand_mismatch,
     is_object,
     is_stub,
+    is_vtable_stub,
     lookup_last_colon,
     mentions_generic,
     needs_instance,
@@ -1791,6 +1795,8 @@ fn call_type_argument(
 pub const CLOSURE_EFFECTS: u64 = 1;
 pub const CLOSURE_MODE_FLAGS: u64 = 2;
 const CLOSURE_INFER_EFFECTS: u64 = 256;
+// Set in the mode flags word of a closure literal that a `let` binds.
+pub const CLOSURE_LET_BOUND: u64 = 512;
 pub const CLOSURE_MODE_MASK: u64 = 255;
 pub const CLOSURE_INFER_MODE: u8 = 3;
 
@@ -3425,6 +3431,19 @@ pub fn check_region_erasure(
     }
 }
 
+// The start of the hidden type parameter's name that stands for a `dyn Trait`
+// parameter's type.
+const OBJECT_PARAMETER: Str = "__dyn__";
+
+// Whether `ty` is the hidden type parameter of a `dyn Trait` parameter: its
+// body sees only the trait, so a call erases its argument's type as a
+// coercion does.
+fn is_object_parameter(in tc.{names, types}: Tc, ty: u32) -> bool {
+    tc.types.kind(ty) == TyKind::Named
+        && tc.types.arity(ty) == 0
+        && tc.names.has_prefix(tc.types.name(ty), in OBJECT_PARAMETER.as_bytes())
+}
+
 fn check_region_call_argument(inout tc: Tc, expected: u32, actual: u32, argument: Ex) {
     if !tc.region_active || !tc.region_fault.is_none() {
         return;
@@ -4424,7 +4443,19 @@ fn check_fn_call(
     ce: Ex,
     expected: u32,
 ) -> u32 {
-    check_fn_call_preset(inout tc, in a, f, receiver_ty, e, ce, expected, NONE32, NONE64, NONE32)
+    check_fn_call_preset(
+        inout tc,
+        in a,
+        f,
+        receiver_ty,
+        e,
+        ce,
+        expected,
+        NONE32,
+        NONE64,
+        NONE32,
+        NONE32,
+    )
 }
 
 fn check_fn_call_preset(
@@ -4438,6 +4469,7 @@ fn check_fn_call_preset(
     preset_self: u32,
     preset_conf: u64,
     preset_conf_recv: u32,
+    preset_application: u32,
 ) -> u32 {
     let mut arg_types = take_vector[u32](inout tc.types.work.ids);
     let mut gnames = take_vector[u32](inout tc.types.work.ids);
@@ -4453,6 +4485,7 @@ fn check_fn_call_preset(
         preset_self,
         preset_conf,
         preset_conf_recv,
+        preset_application,
         inout arg_types,
         inout gnames,
         inout params,
@@ -4494,6 +4527,7 @@ fn check_fn_call_with_buffers(
     preset_self: u32,
     preset_conf: u64,
     preset_conf_recv: u32,
+    preset_application: u32,
     inout arg_types: ChunkSeq[u32],
     inout gnames: ChunkSeq[u32],
     inout params: ChunkSeq[u32],
@@ -4572,6 +4606,8 @@ fn check_fn_call_with_buffers(
             conf_gen_off = w(cr.gn);
         }
     }
+    // A boxed object's trait arguments are the ones its type names.
+    bind_application(in tc, preset_application, inout vars);
     let self_gen_off: u64 = if preset_self != NONE32 { 1 } else { 0 };
     let targ_gen_off = if self_gen_off > 0 {
         self_gen_off
@@ -4622,6 +4658,7 @@ fn check_fn_call_with_buffers(
                     infer(inout tc.types, tc.world.k, pm0.ty, receiver_ty, in gnames, inout vars);
                 }
                 record_unpack(inout tc, pm0, receiver_ty, a.ex(receiver));
+                bind_stub_object(inout tc, f.name, receiver_ty, in gnames, inout vars);
             },
             Option::None => {},
         }
@@ -4720,6 +4757,9 @@ fn check_fn_call_with_buffers(
                         };
                         infer(inout tc.types, tc.world.k, pm.ty, inferred, in gnames, inout vars);
                     }
+                    if pi == 0 {
+                        bind_stub_object(inout tc, f.name, at, in gnames, inout vars);
+                    }
                     let mut target = substitute(inout tc.types, pm.ty, in vars);
                     if preset_self != NONE32 || f.generic_count > 0 {
                         target = normalize_associated(
@@ -4733,6 +4773,9 @@ fn check_fn_call_with_buffers(
                     check_later(inout tc, target, at, a.ex(av));
                     record_stream_argument(inout tc, target, at, a.ex(av));
                     check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
+                    if is_object_parameter(in tc, pm.ty) {
+                        check_region_erasure(inout tc, pm.ty, at, a.ex(av));
+                    }
                     check_region_call_argument(inout tc, target, at, a.ex(av));
                     check_exclusive_type(inout tc, pm, target, at, a.ex(av));
                     check_text_argument(inout tc, f.name, target, at, a.ex(av));
@@ -4871,6 +4914,47 @@ fn check_fn_call_with_buffers(
     record_span(inout tc, ce.s0, ce.s1, rty);
     record_span(inout tc, e.s0, e.s1, rty);
     rty
+}
+
+// Binds the trait parameters of a vtable stub, which are its last generics, to
+// the trait arguments its receiver's object type names.
+fn bind_stub_object(
+    inout tc.{names, types}: Tc,
+    name: u32,
+    receiver: u32,
+    in gnames: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    if !is_vtable_stub(in tc.names, name) {
+        return;
+    }
+    let object = boxed_object(inout tc.names, in tc.types, receiver);
+    if object == NONE32 {
+        return;
+    }
+    let application = tc.types.arg(object, 0);
+    let count = tc.types.arity(application);
+    if count > gnames.len() {
+        return;
+    }
+    let first = gnames.len() -% count;
+    for i in 0..count {
+        vars.set(u32_at(in gnames, first +% i), tc.types.arg(application, i));
+    }
+}
+
+// Binds in `vars` the trait parameters `application` names, if any.
+fn bind_application(in tc.{types, tr}: Tc, application: u32, inout vars: Vars) {
+    if application == NONE32 {
+        return;
+    }
+    let mut pairs = ChunkSeq::new[Pair]();
+    let count = application_pairs(in tc.tr, in tc.types, application, inout pairs);
+    for i in 0..count {
+        if let Option::Some(pair) = pairs.try_get(i) {
+            vars.set(pair.name, pair.ty);
+        }
+    }
 }
 
 // The start of the error for a call whose argument count is not its callee's
@@ -8188,6 +8272,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 tc.unit_ty
                             } else if is_op(in tc, cname, in REPLACE_OPERATION) {
                                 arg0_ty
+                            } else if is_op(in tc, cname, in BOX_CONSTRUCTOR)
+                                && e.m != 0
+                                && tc.types.kind(expected) == TyKind::Infer
+                                && is_object(inout tc.names, in tc.types, n32(a.x(e.c)))
+                            {
+                                // `Box::new[dyn T](x)` names the object it boxes.
+                                let object = n32(a.x(e.c));
+                                named1(inout tc, tc.world.k.box_, object)
                             } else if is_op(in tc, cname, in "String::new") {
                                 tc.types.named0(tc.names.intern(in "String".as_bytes()))
                             } else if is_op(in tc, cname, in "String::from_utf8") {
@@ -8221,7 +8313,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 }
                             };
                             return_vector[u32](inout tc.types.work.ids, sink gnames);
-                            if tc.tr.active && is_op(in tc, cname, in "Box::new") {
+                            if tc.tr.active && is_op(in tc, cname, in BOX_CONSTRUCTOR) {
                                 record_box_coercion(inout tc, rty, arg0_ty, e);
                             }
                             record_span(inout tc, ce.s0, ce.s1, rty);
@@ -10529,6 +10621,8 @@ fn trait_call_ext(
 ) -> Option[u32] {
     let mut stub = false;
     let mut boxed = false;
+    // The trait application a boxed receiver's type names.
+    let mut object_application = NONE32;
     let mut target = NONE32;
     let mut selected_conf = NONE64;
     let mut tname = trait_name;
@@ -10553,6 +10647,9 @@ fn trait_call_ext(
         tname = object_trait;
         if stream != NONE32 {
             application = tc.types.arg(stream, 0);
+        } else {
+            let object = boxed_object(inout tc.names, in tc.types, recv);
+            object_application = tc.types.arg(object, 0);
         }
     } else if is_own_generic(in tc, in a, recv) {
         if let Option::Some((bound_target, bound)) = bound_method_mode(
@@ -10657,6 +10754,7 @@ fn trait_call_ext(
         preset_self,
         selected_conf,
         preset_conf_recv,
+        object_application,
     ))
 }
 

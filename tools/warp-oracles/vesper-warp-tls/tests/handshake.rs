@@ -163,8 +163,14 @@ fn full_handshake_agrees_and_protects_packets() {
 }
 
 fn client_with_suite(suite: rustls::SupportedCipherSuite) -> ClientSetup {
+    let initial = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
     let mut provider = (*vesper_warp_tls::config::provider()).clone();
     provider.cipher_suites = vec![suite];
+    // rustls requires AES-128-GCM for QUIC Initial packets. The client's
+    // order keeps `suite` the one a server selects.
+    if suite.suite() != initial.suite() {
+        provider.cipher_suites.push(initial);
+    }
     let config = ClientConfig::builder_with_details(Arc::new(provider), time(NOW_SECS))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

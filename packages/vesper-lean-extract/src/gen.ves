@@ -8,6 +8,7 @@
 // with effectful arrows (which need the `Id` monad in `ty`). The
 // differential compares the other functions.
 
+use @vesper/check-data::names::OUT_STORAGE;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{
     ENVIRONMENT_RECORD_PREFIX,
@@ -264,6 +265,9 @@ const CALLBACK_EFFECT_PREFIX_SOURCE: Str = "Generator_Invoke_";
 const CALLBACK_CODE_PREFIX_SOURCE: Str = "Generator_Code_";
 const CALLBACK_VARIANT_PREFIX_SOURCE: Str = "Generator_Named_";
 const CALLBACK_PARAMETER: Str = "$code";
+// `Inhabited.default`, spelled so that no source name hides it.
+const DEFAULT_NAMESPACE: Str = "Inhabited";
+const DEFAULT_VALUE: Str = "default";
 const CALLBACK_OPERATION: Str = "call";
 const HANDLER_CAPABILITY_PREFIX: Str = "$cap";
 const FUNCTION_CAPABILITY_PREFIX: Str = "$fncap:";
@@ -2505,6 +2509,11 @@ fn expr_inner(
 
 fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u64) -> T {
     let name = ctx.ast.xs(expr_id, 0);
+    if op_is(in builder, name, in OUT_STORAGE) {
+        // An `out` destination before the callee writes it. Lean passes the
+        // place in, so it needs some value of the type.
+        return global2(inout builder, in DEFAULT_NAMESPACE, in DEFAULT_VALUE);
+    }
     let resumption = gen.cont(name);
     if resumption.key != NONE32 {
         if resumption.fallback == NONE32 {
@@ -2950,29 +2959,15 @@ fn statement(
         expr(inout builder, inout types, in ctx, inout gen, stmt_expr, inout r#out);
     } else {
         let pat_id = ctx.ast.x(expr_id, inc(at));
-        let declared = ctx.ast.xt(expr_id, add(at, 2));
-        let fallback = ctx.ast.xt(expr_id, add(at, 3));
-        let init_id = ctx.ast.x(expr_id, add(at, 4));
-        at = add(at, 5);
+        let init_id = ctx.ast.x(expr_id, add(at, LET_INITIALIZER));
+        at = add(at, LET_STATEMENT_WORDS);
         if never(in builder, in types, type_of(in ctx, init_id)) {
             result = expr(inout builder, inout types, in ctx, inout gen, init_id, inout r#out);
             diverged = true;
             return;
         }
         let init_value = expr(inout builder, inout types, in ctx, inout gen, init_id, inout r#out);
-        let mut inferred = declared;
-        if declared == NONE32 {
-            inferred = type_of(in ctx, init_id);
-            if inferred == NONE32 {
-                if fallback != NONE32 {
-                    inferred = fallback;
-                } else if ctx.ast.kind(init_id) == X_NAME && gen.has(ctx.ast.xs(init_id, 0)) {
-                    inferred = gen.local(gen.find(ctx.ast.xs(init_id, 0))).ty;
-                } else {
-                    inferred = ctx.infer;
-                }
-            }
-        }
+        let inferred = let_type(in ctx, in gen, expr_id, at -% LET_STATEMENT_WORDS, init_id);
         bind_pattern(
             inout builder,
             inout types,
@@ -2983,6 +2978,26 @@ fn statement(
             init_value,
             inout r#out,
         );
+    }
+}
+
+// The type that the `let` at word `at` of block `block_id` binds.
+fn let_type(in ctx: Y, in gen: G, block_id: u64, at: u64, init_id: u64) -> u32 {
+    let declared = ctx.ast.xt(block_id, add(at, LET_DECLARED));
+    if declared != NONE32 {
+        return declared;
+    }
+    let initializer = type_of(in ctx, init_id);
+    if initializer != NONE32 {
+        return initializer;
+    }
+    let fallback = ctx.ast.xt(block_id, add(at, LET_FALLBACK));
+    if fallback != NONE32 {
+        fallback
+    } else if ctx.ast.kind(init_id) == X_NAME && gen.has(ctx.ast.xs(init_id, 0)) {
+        gen.local(gen.find(ctx.ast.xs(init_id, 0))).ty
+    } else {
+        ctx.infer
     }
 }
 
@@ -3031,6 +3046,11 @@ fn block_expr(
 // The words a block statement takes: an expression, or a `let`.
 const EXPRESSION_STATEMENT_WORDS: u64 = 2;
 const LET_STATEMENT_WORDS: u64 = 5;
+// The words of a `let` statement: its declared and fallback types and its
+// initializer.
+const LET_DECLARED: u64 = 2;
+const LET_FALLBACK: u64 = 3;
+const LET_INITIALIZER: u64 = 4;
 
 // Where the words of statement `index` of block `block_id` start.
 fn statement_at(in ctx: Y, block_id: u64, index: u64) -> u64 {
@@ -3114,106 +3134,245 @@ fn returned(
     sequence(inout builder, in r#out, pure_values)
 }
 
-// The action of the body block of `func` from statement `first`. A guard
-// splits it: `if c` then return, else the rest of the body.
-fn guarded_body(
+// What follows a value in a function that returns early: statement `stmt - 1`
+// of block `block` has the value, the rest of that block follows it, and then
+// frame `parent`, or the function's end for NONE. Names in scope past `scope`
+// end with the value.
+copy struct Frame {
+    block: u64,
+    stmt: u64,
+    scope: u64,
+    parent: u64,
+}
+
+// Whether an expression of kind `kind` lies within `expr_id`.
+fn contains(in ctx: Y, expr_id: u64, kind: u64) -> bool {
+    let start = ctx.ast.start(expr_id);
+    let end = ctx.ast.end(expr_id);
+    for i in 0..ctx.ast.expr_count() {
+        if ctx.ast.kind(i) == kind && start <= ctx.ast.start(i) && ctx.ast.end(i) <= end {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the body of the effectful `func` is written as the continuation of
+// each branch that may return: it has a guard, or it returns from a place that
+// the control-flow path does not take, under a `handle` or with an `inout`
+// parameter.
+fn returns_early(in ctx: Y, func: SrcFn) -> bool {
+    if has_guard(in ctx, func.body) {
+        return true;
+    }
+    if func.body == NONE || !contains(in ctx, func.body, X_RETURN) {
+        return false;
+    }
+    for i in 0..func.param_count {
+        if ctx.ast.param_pass(func, i) == TyPass::Inout {
+            return true;
+        }
+    }
+    contains(in ctx, func.body, X_HANDLE)
+}
+
+// The action of `func` from expression `expr_id`, or the unit value for NONE,
+// followed by frame `frame`. A `return` leaves every frame.
+fn flow_expr(
     inout builder: B,
     inout types: Types,
     in ctx: Y,
     inout gen: G,
     func: SrcFn,
-    first: u64,
+    expr_id: u64,
+    frame: u64,
+    inout frames: ChunkSeq[Frame],
     inout r#out: ChunkSeq[T],
 ) -> T {
-    let count = ctx.ast.x(func.body, 0);
-    let mut at = statement_at(in ctx, func.body, first);
-    let mut diverged = false;
-    let mut result = T { a: 0, n: 0 };
-    for i in first..count {
-        if ctx.ast.x(func.body, at) == 0 && is_guard(in ctx, ctx.ast.x(func.body, inc(at))) {
-            let guard = ctx.ast.x(func.body, inc(at));
-            let cond = expr(
-                inout builder,
-                inout types,
-                in ctx,
-                inout gen,
-                ctx.ast.x(guard, 0),
-                inout r#out,
-            );
-            let scope_len = gen.scope.len();
-            let current_len = gen.current.len();
-            let early = early_return(
-                inout builder,
-                inout types,
-                in ctx,
-                inout gen,
-                func,
-                ctx.ast.x(guard, 1),
-            );
-            gen.scope.truncate(scope_len);
-            gen.current.truncate(current_len);
-            let mut rest_out = empty();
-            let rest = guarded_body(
-                inout builder,
-                inout types,
-                in ctx,
-                inout gen,
-                func,
-                inc(i),
-                inout rest_out,
-            );
-            gen.scope.truncate(scope_len);
-            gen.current.truncate(current_len);
-            let branches = ite(inout builder, cond, early, rest);
-            return sequence(inout builder, in r#out, branches);
+    let mut value_ty = NONE32;
+    if expr_id != NONE {
+        value_ty = type_of(in ctx, expr_id);
+        if contains(in ctx, expr_id, X_RETURN) {
+            let kind = ctx.ast.kind(expr_id);
+            if kind == X_RETURN {
+                let returned_id = ctx.ast.x(expr_id, 0);
+                let result = if returned_id == NONE {
+                    unit(inout builder)
+                } else {
+                    expr(inout builder, inout types, in ctx, inout gen, returned_id, inout r#out)
+                };
+                return returned(
+                    inout builder,
+                    in types,
+                    in ctx,
+                    inout gen,
+                    func,
+                    result,
+                    inout r#out,
+                );
+            }
+            if kind == X_BLOCK {
+                return flow_block(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    func,
+                    expr_id,
+                    0,
+                    frame,
+                    inout frames,
+                    inout r#out,
+                );
+            }
+            if kind == X_IF {
+                let cond = expr(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    ctx.ast.x(expr_id, 0),
+                    inout r#out,
+                );
+                let scope_len = gen.scope.len();
+                let current_len = gen.current.len();
+                let mut then_out = empty();
+                let then_term = flow_expr(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    func,
+                    ctx.ast.x(expr_id, 1),
+                    frame,
+                    inout frames,
+                    inout then_out,
+                );
+                gen.scope.truncate(scope_len);
+                gen.current.truncate(current_len);
+                let mut else_out = empty();
+                let else_term = flow_expr(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    func,
+                    ctx.ast.x(expr_id, 2),
+                    frame,
+                    inout frames,
+                    inout else_out,
+                );
+                gen.scope.truncate(scope_len);
+                gen.current.truncate(current_len);
+                let branches = ite(inout builder, cond, then_term, else_term);
+                return sequence(inout builder, in r#out, branches);
+            }
+            if kind == X_MATCH {
+                return flow_match(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    func,
+                    expr_id,
+                    frame,
+                    inout frames,
+                    inout r#out,
+                );
+            }
         }
-        statement(
+    }
+    let value = if expr_id == NONE {
+        unit(inout builder)
+    } else {
+        expr(inout builder, inout types, in ctx, inout gen, expr_id, inout r#out)
+    };
+    // A value of type `Never` reaches no frame.
+    let next = if expr_id != NONE && never(in builder, in types, value_ty) {
+        Option::None
+    } else {
+        frames.try_get(frame)
+    };
+    let step = match next {
+        Option::Some(step) => step,
+        Option::None => {
+            return returned(inout builder, in types, in ctx, inout gen, func, value, inout r#out);
+        },
+    };
+    let at = statement_at(in ctx, step.block, step.stmt -% 1);
+    gen.scope.truncate(step.scope);
+    if ctx.ast.x(step.block, at) != 0 {
+        let init_id = ctx.ast.x(step.block, add(at, LET_INITIALIZER));
+        let inferred = let_type(in ctx, in gen, step.block, at, init_id);
+        bind_pattern(
             inout builder,
             inout types,
             in ctx,
             inout gen,
-            func.body,
-            inout at,
-            inout diverged,
-            inout result,
+            ctx.ast.x(step.block, inc(at)),
+            inferred,
+            value,
             inout r#out,
         );
-        if diverged {
-            break;
-        }
     }
-    if !diverged {
-        let tail = ctx.ast.x(func.body, at);
-        if tail != NONE {
-            result = expr(inout builder, inout types, in ctx, inout gen, tail, inout r#out);
-        } else {
-            result = unit(inout builder);
-        }
-    }
-    returned(inout builder, in types, in ctx, inout gen, func, result, inout r#out)
+    flow_block(
+        inout builder,
+        inout types,
+        in ctx,
+        inout gen,
+        func,
+        step.block,
+        step.stmt,
+        step.parent,
+        inout frames,
+        inout r#out,
+    )
 }
 
-// The branch a guard takes: the statements of block `block_id`, then the
-// function returns.
-fn early_return(
+// `flow_expr` of block `block_id` from statement `first`.
+fn flow_block(
     inout builder: B,
     inout types: Types,
     in ctx: Y,
     inout gen: G,
     func: SrcFn,
     block_id: u64,
+    first: u64,
+    frame: u64,
+    inout frames: ChunkSeq[Frame],
+    inout r#out: ChunkSeq[T],
 ) -> T {
-    let mut r#out = empty();
     let count = ctx.ast.x(block_id, 0);
-    let exit = final_return(in ctx, block_id);
-    let mut before = count;
-    if ctx.ast.x(block_id, statement_at(in ctx, block_id, count)) == NONE {
-        before = count -% 1;
-    }
-    let mut at: u64 = 1;
+    let mut at = statement_at(in ctx, block_id, first);
     let mut diverged = false;
     let mut result = T { a: 0, n: 0 };
-    for i in 0..before {
+    for i in first..count {
+        let value_at = if ctx.ast.x(block_id, at) == 0 {
+            inc(at)
+        } else {
+            add(at, LET_INITIALIZER)
+        };
+        let value_id = ctx.ast.x(block_id, value_at);
+        if contains(in ctx, value_id, X_RETURN) {
+            let next = frames.len();
+            frames.push(Frame {
+                block: block_id,
+                stmt: inc(i),
+                scope: gen.scope.len(),
+                parent: frame,
+            });
+            return flow_expr(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                func,
+                value_id,
+                next,
+                inout frames,
+                inout r#out,
+            );
+        }
         statement(
             inout builder,
             inout types,
@@ -3226,18 +3385,78 @@ fn early_return(
             inout r#out,
         );
         if diverged {
-            break;
+            return returned(inout builder, in types, in ctx, inout gen, func, result, inout r#out);
         }
     }
-    if !diverged {
-        let value = ctx.ast.x(exit, 0);
-        if value != NONE {
-            result = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
-        } else {
-            result = unit(inout builder);
-        }
+    flow_expr(
+        inout builder,
+        inout types,
+        in ctx,
+        inout gen,
+        func,
+        ctx.ast.x(block_id, at),
+        frame,
+        inout frames,
+        inout r#out,
+    )
+}
+
+// `flow_expr` of a `match`: each arm goes on to the frame.
+fn flow_match(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    func: SrcFn,
+    expr_id: u64,
+    frame: u64,
+    inout frames: ChunkSeq[Frame],
+    inout r#out: ChunkSeq[T],
+) -> T {
+    let value = ctx.ast.x(expr_id, 0);
+    let mut scrutinee_ty = type_of(in ctx, value);
+    if scrutinee_ty == NONE32 {
+        scrutinee_ty = ctx.infer;
     }
-    returned(inout builder, in types, in ctx, inout gen, func, result, inout r#out)
+    let scrutinee = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
+    let n = ctx.ast.x(expr_id, 1);
+    let mut arms = empty();
+    for i in 0..n {
+        let pat_id = ctx.ast.x(expr_id, add(2, i *% 2));
+        let body = ctx.ast.x(expr_id, add(3, i *% 2));
+        let scope_len = gen.scope.len();
+        let current_len = gen.current.len();
+        let mut renames: ChunkSeq[Rename] = ChunkSeq::new[Rename]();
+        let pattern = pat(inout builder, in types, in ctx, inout gen, pat_id, inout renames);
+        let mut stmts = empty();
+        declare_renamed(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            pat_id,
+            scrutinee_ty,
+            in renames,
+            inout stmts,
+        );
+        let arm_body = flow_expr(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            func,
+            body,
+            frame,
+            inout frames,
+            inout stmts,
+        );
+        let match_arm = arm(inout builder, pattern, arm_body);
+        arms.push(match_arm);
+        gen.scope.truncate(scope_len);
+        gen.current.truncate(current_len);
+    }
+    let match_value = match_term(inout builder, scrutinee, in arms);
+    sequence(inout builder, in r#out, match_value)
 }
 
 fn match_expr(
@@ -8154,8 +8373,19 @@ pub fn function(
         builder.fail(in "missing function body");
     }
     // A pure function that returns early is taken as a control-flow graph.
-    let body0 = if fn_effectful(in types, in ctx, func_index) && has_guard(in ctx, func.body) {
-        guarded_body(inout builder, inout types, in ctx, inout gen, func, 0, inout r#out)
+    let body0 = if fn_effectful(in types, in ctx, func_index) && returns_early(in ctx, func) {
+        let mut frames = ChunkSeq::new[Frame]();
+        flow_expr(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            func,
+            func.body,
+            NONE64,
+            inout frames,
+            inout r#out,
+        )
     } else {
         let term = expr(inout builder, inout types, in ctx, inout gen, func.body, inout r#out);
         returned(inout builder, in types, in ctx, inout gen, func, term, inout r#out)

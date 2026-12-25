@@ -4,7 +4,7 @@
 use self::{HandshakeError, MAX_FLIGHT, Phase, QuicTls};
 use @vesper/crypto::{CryptoError, Ecdh, EcdhSlot, ecdh_put, ecdh_take, hash};
 use @vesper/warp-crypto::cipher_secret_len;
-use self::exchange::{ClientKey, client_key, client_secret, release};
+use self::exchange::{ClientKey, client_key, client_secret, offered_secret, release};
 use self::resumption::erase;
 use self::schedule::{binder, digest_algorithm, handshake_shared};
 use self::wire::{
@@ -12,6 +12,7 @@ use self::wire::{
     RetryRequest,
     WireError,
     message_hash,
+    parse_hybrid_selection,
     parse_retry,
     parse_selection_for,
     second_offer,
@@ -130,15 +131,22 @@ fn try_build(
     }
 }
 
+// `selected` starts as the retried group. After a cookie-only retry the
+// first offer's two shares still stand, so the server may name either.
 fn selection(
     in tls: QuicTls,
-    group: u64,
+    hybrid: bool,
     in message: Slice[u8],
+    inout selected: u64,
     inout resumed: bool,
     inout point: ChunkSeq[u8],
 ) -> WireError {
     handle Fail[WireError] in {
-        point = parse_selection_for(tls.cipher, group, in message, inout resumed);
+        point = if hybrid {
+            parse_hybrid_selection(tls.cipher, in message, inout selected, inout resumed)
+        } else {
+            parse_selection_for(tls.cipher, selected, in message, inout resumed)
+        };
         // An empty key share cannot be a successful selection.
         WireError::IllegalParameter
     } with {
@@ -163,10 +171,14 @@ pub fn begin(
     tls.phase = Phase::TlsClosed;
     let request = parse_retry(in message, in tls.transcript.as_slice());
     let mut point = ChunkSeq::new[u8]();
-    let key = client_key(request.group, inout tls.scalar.as_slice_mut(), inout point);
+    let key = client_key(request.group, in tls.scalar.as_slice(), inout point);
     if !try_build(inout tls, in request, in message, in point, elapsed_ms, inout initial) {
         release(sink key);
         Fail::raise(RetryError::RetryBuildFailed);
+    }
+    if request.group != self::wire::X25519 {
+        // The second offer carries only the requested group.
+        erase(inout tls.kem);
     }
     tls.phase = Phase::AwaitServerHello;
     RetryKey { group: request.group, key }
@@ -191,13 +203,21 @@ pub fn finish(inout tls: QuicTls, sink pending: RetryKey, in message: Slice[u8])
     let RetryKey { group, key } = pending;
     let mut resumed = false;
     let mut peer = ChunkSeq::new[u8]();
-    let problem = selection(in tls, group, in message, inout resumed, inout peer);
+    let hybrid = tls.kem.try_get(0) != Option::None;
+    let mut selected = group;
+    let problem = selection(in tls, hybrid, in message, inout selected, inout resumed, inout peer);
     if peer.try_get(0) == Option::None {
         release(sink key);
         reject(problem);
     } else {
-        let mut secret = client_secret(sink key, in tls.scalar.as_slice(), in peer.as_slice());
+        let mut secret = if selected == group {
+            client_secret(sink key, in tls.scalar.as_slice(), in peer.as_slice())
+        } else {
+            release(sink key);
+            offered_secret(selected, inout tls.kem, in tls.scalar.as_slice(), in peer.as_slice())
+        };
         erase(inout tls.scalar);
+        erase(inout tls.kem);
         if resumed && tls.session.psk.len() != cipher_secret_len(tls.cipher) {
             erase(inout secret);
             Fail::raise(HandshakeError::UnexpectedPsk);

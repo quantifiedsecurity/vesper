@@ -18,6 +18,15 @@ has none, and otherwise the rendered diagnostics
 document, `publish_unanalyzed` builds one `VESPER_ANALYSIS_UNAVAILABLE`
 warning, so the document never reads as clean.
 
+A document past the editor's budgets still publishes `checked` when the checker
+finds nothing in it and checking it cannot grow a type exponentially
+(`cannot_double` of `@vesper/editor-guard`). Such a document is bounded by the
+lexer's and parser's limits. The checker reads one file alone, so it publishes
+no diagnostics for such a document: they could name what its package supplies.
+
+For any other document, `publish_unanalyzed` builds one
+`VESPER_ANALYSIS_UNAVAILABLE` warning, so the document never reads as clean.
+
 - `lsp_diagnostics_budget` (`budget.ves`): the count, byte, related-label and
   span budgets of a diagnostic list, with the resource reason. It declines on
   `E0143` and `E0144`, which need the sugar expansion's origins.

@@ -84,6 +84,7 @@ use @vesper/library-ir::{
     library_walk_segment,
     library_walk_selected,
     library_walk_selected_observed,
+    message_of_words,
 };
 use @vesper/native-clif-opt::{
     STEP_MERGE_TAILS,
@@ -2165,7 +2166,8 @@ pub fn executable_inline_apply(in walk: Slice[u8], in words: Slice[u8]) -> Chunk
     let to = walk.len();
     let (status, r#out) = library_inline_apply(in walk[from..to], optimize, in words);
     if status != IrStatus::Ok {
-        return walk_failure(status);
+        let message = walk_refusal(status, in r#out.as_slice());
+        return failed(in message.as_slice());
     }
     walk_answer(rest, optimize, in r#out.as_slice())
 }
@@ -2193,7 +2195,8 @@ pub fn executable_inline_checkpoint(
         in words,
     );
     if status != IrStatus::Ok {
-        return (false, walk_error(status), ChunkSeq::new[u64]());
+        let detail = message_of_words(in payload);
+        return (false, walk_refusal(status, in detail.as_slice()), ChunkSeq::new[u64]());
     }
     put_walk_header(inout header, rest, optimize);
     (true, header, payload)
@@ -2213,7 +2216,7 @@ pub fn executable_walk_hoist(in walk: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSe
     let to = walk.len();
     let (status, r#out, _rest) = library_walk_segment(in walk[from..to], optimize, Walk::Hoist);
     if status != IrStatus::Ok {
-        return (false, ChunkSeq::new[u8](), walk_error(status));
+        return (false, ChunkSeq::new[u8](), walk_refusal(status, in r#out.as_slice()));
     }
     let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_walk_header(inout header, rest, optimize);
@@ -2234,7 +2237,7 @@ pub fn library_walk_hoist(in walk: Slice[u8], floor: u64) -> (bool, ChunkSeq[u8]
     let to = walk.len();
     let (status, r#out, _rest) = library_hoist_released(in walk[from..to], optimize, floor);
     if status != IrStatus::Ok {
-        return (false, ChunkSeq::new[u8](), walk_error(status));
+        return (false, ChunkSeq::new[u8](), walk_refusal(status, in r#out.as_slice()));
     }
     let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_walk_header(inout header, rest, optimize);
@@ -2459,10 +2462,15 @@ fn put_walk_header(inout r#out: ChunkSeq[u8], rest: u64, optimize: bool) {
     push64(inout r#out, if optimize { 1 } else { 0 });
 }
 
-// The library IR pipeline's refusal.
-fn walk_failure(status: u64) -> ChunkSeq[u8] {
-    let message = walk_error(status);
-    failed(in message.as_slice())
+// Why a walk that answered `status` stopped: an `E0414` carries its own
+// message in the walk's bytes.
+fn walk_refusal(status: u64, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    if status != IrStatus::Unbalanced {
+        return walk_error(status);
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](detail.len());
+    message.extend(in detail);
+    message
 }
 
 pub fn walk_error(status: u64) -> ChunkSeq[u8] {
@@ -2927,7 +2935,7 @@ fn object_of_measured(
             in d.walk_graphs.as_slice(),
         );
         if status != IrStatus::Ok {
-            return failure(walk_error(status));
+            return failure(walk_refusal(status, in walk.as_slice()));
         }
         let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_walk_header(inout header, rest, d.optimize);
@@ -2942,7 +2950,7 @@ fn object_of_measured(
             in d.walk_graphs.as_slice(),
         );
         if status != IrStatus::Ok {
-            return failure(walk_error(status));
+            return failure(walk_refusal(status, in walk.as_slice()));
         }
         return (true, walk_answer(rest, d.optimize, in walk.as_slice()), ChunkSeq::new[u8]());
     }
@@ -2957,7 +2965,7 @@ fn object_of_measured(
     );
     if status != IrStatus::Ok {
         module_free(sink m);
-        return failure(walk_error(status));
+        return failure(walk_refusal(status, in walk.as_slice()));
     }
     if phase == PHASE_REFUSALS {
         let text = if d.is_session {

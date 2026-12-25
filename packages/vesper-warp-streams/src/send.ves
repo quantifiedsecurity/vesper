@@ -7,7 +7,6 @@ use self::{
     MAX_CID_LEN,
     MAX_FRAMES_PER_PACKET,
     MIN_STREAM_FRAME_ROOM,
-    NONE,
     PacketFrames,
     REFUSED_BITS,
     RESET_TOKEN_LEN,
@@ -58,8 +57,8 @@ fn detect_blocked(inout set: StreamSet) {
         let mut s = stream_at(in set, i);
         if s.has_send && !s.has_reset && s.st.end > s.st.next {
             if s_credit(s) == 0 {
-                if s.blocked_at != s.s_max {
-                    s.blocked_at = s.s_max;
+                if s.blocked_at != Option::Some(s.s_max) {
+                    s.blocked_at = Option::Some(s.s_max);
                     s.blocked_pending = true;
                     stream_put(inout set, i, s);
                 }
@@ -69,8 +68,8 @@ fn detect_blocked(inout set: StreamSet) {
         }
         i = i +% 1;
     }
-    if conn_blocked && set.data_blocked_at != set.tx_max_data {
-        set.data_blocked_at = set.tx_max_data;
+    if conn_blocked && set.data_blocked_at != Option::Some(set.tx_max_data) {
+        set.data_blocked_at = Option::Some(set.tx_max_data);
         set.data_blocked_pending = true;
     }
 }
@@ -114,7 +113,7 @@ pub fn set_has_pending(inout set: StreamSet) -> bool {
     false
 }
 
-// One frame at `at` of `out`: the position after it, or NONE when it does not fit or the packet holds its
+// One frame at `at` of `out`: the position after it, or none when it does not fit or the packet holds its
 // most frames (the packet is done then).
 fn control(
     inout stats: StreamStats,
@@ -125,23 +124,23 @@ fn control(
     in a: Slice[u8],
     in b: Slice[u8],
     sent: SentFrame,
-) -> u64 {
+) -> Option[u64] {
     if rec.len == MAX_FRAMES_PER_PACKET {
-        return NONE;
+        return Option::None;
     }
     let ranges = ChunkSeq::new[AckRange]();
-    let n = handle Fail[FrameErr] in {
+    let encoded = handle Fail[FrameErr] in {
         frame_encode(inout r#out[at..r#out.len()], f, in a, in b, in ranges.as_slice())
     } with {
-        return n => n,
-        raise(e, k) => NONE,
+        return n => Option::Some(n),
+        raise(e, k) => Option::None,
     };
-    if n == NONE {
-        return NONE;
-    }
+    let Option::Some(n) = encoded else {
+        return Option::None;
+    };
     stats.control_frames_sent = stats.control_frames_sent +% 1;
     frames_push(inout rec, sent);
-    at +% n
+    Option::Some(at +% n)
 }
 
 fn bytes_of(in set: StreamSet, slot: u64, width: u64, len: u64, from_cid: bool) -> ChunkSeq[u8] {
@@ -167,7 +166,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
     let mut at: u64 = 0;
     let empty = ChunkSeq::new[u8]();
     if set.handshake_done_pending {
-        let n = control(
+        let Option::Some(n) = control(
             inout set.stats,
             inout r#out,
             at,
@@ -176,15 +175,14 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
             in empty.as_slice(),
             in empty.as_slice(),
             SentFrame::SfHandshakeDone,
-        );
-        if n == NONE {
+        ) else {
             return at;
-        }
+        };
         at = n;
         set.handshake_done_pending = false;
     }
     if set.max_data_pending {
-        let n = control(
+        let Option::Some(n) = control(
             inout set.stats,
             inout r#out,
             at,
@@ -193,10 +191,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
             in empty.as_slice(),
             in empty.as_slice(),
             SentFrame::SfMaxData,
-        );
-        if n == NONE {
+        ) else {
             return at;
-        }
+        };
         at = n;
         set.max_data_pending = false;
     }
@@ -205,7 +202,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         if nc.used && nc.pending {
             let cid = bytes_of(in set, i, MAX_CID_LEN, nc.len, true);
             let token = bytes_of(in set, i, RESET_TOKEN_LEN, RESET_TOKEN_LEN, false);
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -219,10 +216,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in cid.as_slice(),
                 in token.as_slice(),
                 SentFrame::SfNewConnectionId { seq: nc.seq },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             let mut done = nc;
             done.pending = false;
@@ -230,7 +226,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         }
         let rc = set.retire_cids.try_get(i).unwrap_or(blank_retire_cid());
         if rc.used && rc.pending {
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -239,10 +235,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfRetireConnectionId { seq: rc.seq },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             let mut done = rc;
             done.pending = false;
@@ -254,7 +249,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         for j in 0..set.token_len {
             token.push(set.token_bytes.try_get(j).unwrap_or(0));
         }
-        let n = control(
+        let Option::Some(n) = control(
             inout set.stats,
             inout r#out,
             at,
@@ -263,17 +258,16 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
             in token.as_slice(),
             in empty.as_slice(),
             SentFrame::SfNewToken,
-        );
-        if n == NONE {
+        ) else {
             return at;
-        }
+        };
         at = n;
         set.token_pending = false;
     }
     for k in 0..KINDS {
         let uni = k == UNI;
         if flag(in set.max_streams_pending, k) {
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -282,16 +276,15 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfMaxStreams { uni },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             set.max_streams_pending.try_set(k, false);
         }
         if flag(in set.streams_blocked_pending, k) {
             let limit = num(in set.peer_max_streams, k);
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -300,10 +293,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfStreamsBlocked { uni, limit },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             set.streams_blocked_pending.try_set(k, false);
             set.stats.blocked_frames_sent = set.stats.blocked_frames_sent +% 1;
@@ -311,7 +303,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
     }
     if set.data_blocked_pending {
         let limit = set.tx_max_data;
-        let n = control(
+        let Option::Some(n) = control(
             inout set.stats,
             inout r#out,
             at,
@@ -320,10 +312,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
             in empty.as_slice(),
             in empty.as_slice(),
             SentFrame::SfDataBlocked { limit },
-        );
-        if n == NONE {
+        ) else {
             return at;
-        }
+        };
         at = n;
         set.data_blocked_pending = false;
         set.stats.blocked_frames_sent = set.stats.blocked_frames_sent +% 1;
@@ -333,7 +324,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         let s0 = stream_at(in set, i);
         let id = s0.id;
         if s0.has_send && s0.reset_pending && s0.has_reset {
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -346,10 +337,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfResetStream { stream_id: id },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             let mut s = stream_at(in set, i);
             s.reset_pending = false;
@@ -358,7 +348,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         let s1 = stream_at(in set, i);
         if s1.has_send && s1.blocked_pending {
             let limit = s1.s_max;
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -367,10 +357,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfStreamDataBlocked { stream_id: id, limit },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             let mut s = stream_at(in set, i);
             s.blocked_pending = false;
@@ -379,7 +368,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         }
         let s2 = stream_at(in set, i);
         if s2.has_recv && s2.stop_pending && s2.has_stop {
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -388,10 +377,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfStopSending { stream_id: id },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             let mut s = stream_at(in set, i);
             s.stop_pending = false;
@@ -399,7 +387,7 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
         }
         let s3 = stream_at(in set, i);
         if s3.has_recv && s3.r_max_pending {
-            let n = control(
+            let Option::Some(n) = control(
                 inout set.stats,
                 inout r#out,
                 at,
@@ -408,10 +396,9 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
                 in empty.as_slice(),
                 in empty.as_slice(),
                 SentFrame::SfMaxStreamData { stream_id: id },
-            );
-            if n == NONE {
+            ) else {
                 return at;
-            }
+            };
             at = n;
             let mut s = stream_at(in set, i);
             s.r_max_pending = false;
@@ -441,12 +428,11 @@ pub fn set_fill(inout set: StreamSet, inout r#out: Slice[u8], inout rec: PacketF
     // tracked; beyond that the loop stops at the first refusal).
     let mut refused: u64 = 0;
     while rec.len < MAX_FRAMES_PER_PACKET && (r#out.len() -% at) >= MIN_STREAM_FRAME_ROOM {
-        let i = next_stream(in set, refused);
-        if i == NONE {
+        let Option::Some(i) = next_stream(in set, refused) else {
             break;
-        }
-        let n = stream_chunk(inout set, i, inout r#out[at..r#out.len()], inout rec);
-        if n != NONE {
+        };
+        let sent = stream_chunk(inout set, i, inout r#out[at..r#out.len()], inout rec);
+        if let Option::Some(n) = sent {
             at = at +% n;
             if stream_at(in set, i).incremental {
                 // The next incremental frame goes to the next stream.
@@ -477,11 +463,11 @@ fn sorts_before(u1: u64, inc1: bool, id1: u64, u2: u64, inc2: bool, id2: u64) ->
 }
 
 // The stream to send from next: the lowest urgency with data; within it, the non-incremental stream with the
-// lowest ID, else the next incremental one after the round-robin cursor. NONE when nothing is ready.
-fn next_stream(in set: StreamSet, refused: u64) -> u64 {
+// lowest ID, else the next incremental one after the round-robin cursor. None when nothing is ready.
+fn next_stream(in set: StreamSet, refused: u64) -> Option[u64] {
     let conn_credit = sat_sub(set.tx_max_data, set.tx_sent);
     let count = set.streams.len();
-    let mut best = NONE;
+    let mut best: Option[u64] = Option::None;
     let mut best_u: u64 = 0;
     let mut best_inc = false;
     let mut best_id: u64 = 0;
@@ -496,10 +482,10 @@ fn next_stream(in set: StreamSet, refused: u64) -> u64 {
             continue;
         }
         let key_id = if s.incremental { 0 } else { s.id };
-        if best == NONE
+        if best == Option::None
             || sorts_before(s.urgency, s.incremental, key_id, best_u, best_inc, best_id)
         {
-            best = i;
+            best = Option::Some(i);
             best_u = s.urgency;
             best_inc = s.incremental;
             best_id = key_id;
@@ -508,13 +494,13 @@ fn next_stream(in set: StreamSet, refused: u64) -> u64 {
     best
 }
 
-// One STREAM frame from stream `i` into `out`: its length, or NONE.
+// One STREAM frame from stream `i` into `out`: its length, if one was written.
 fn stream_chunk(
     inout set: StreamSet,
     i: u64,
     inout r#out: Slice[u8],
-    inout rec: PacketFrames
-) -> u64 {
+    inout rec: PacketFrames,
+) -> Option[u64] {
     let mut s = stream_at(in set, i);
     let n = chunk_of(inout set, inout s, inout r#out, inout rec);
     stream_put(inout set, i, s);
@@ -525,12 +511,12 @@ fn chunk_of(
     inout set: StreamSet,
     inout s: Stream,
     inout r#out: Slice[u8],
-    inout rec: PacketFrames
-) -> u64 {
+    inout rec: PacketFrames,
+) -> Option[u64] {
     let conn_credit = sat_sub(set.tx_max_data, set.tx_sent);
     let id = s.id;
     if !s.has_send || !s_has_data(s, conn_credit) {
-        return NONE;
+        return Option::None;
     }
     // Room for data after a header sized for the worst case.
     let worst = frame_stream_header_len(id, max_one(s.st.end), r#out.len());
@@ -545,27 +531,27 @@ fn chunk_of(
         off = r.off;
         len = r.len;
         if len == 0 && !s_fin_due(s) {
-            return NONE;
+            return Option::None;
         }
     }
     if len == 0 && room == 0 && worst > r#out.len() {
-        return NONE;
+        return Option::None;
     }
     let end = off +% len;
     let fin = s.has_fin && s.fin == end && !s.has_reset;
-    let h = handle Fail[FrameErr] in {
+    let encoded = handle Fail[FrameErr] in {
         frame_encode_stream_header(inout r#out, id, off, len, fin)
     } with {
-        return n => n,
-        raise(e, k) => NONE,
+        return n => Option::Some(n),
+        raise(e, k) => Option::None,
     };
-    if h == NONE {
+    let Option::Some(h) = encoded else {
         // Cannot happen with the worst-case header; put it back.
         if retransmit {
             s_on_lost(inout set, inout s, off, len);
         }
-        return NONE;
-    }
+        return Option::None;
+    };
     s_copy_out(in set, in s, off, inout r#out[h..(h +% len)]);
     if fin {
         s.fin_sent = true;
@@ -578,7 +564,7 @@ fn chunk_of(
         set.stats.stream_bytes_sent = set.stats.stream_bytes_sent +% len;
     }
     frames_push(inout rec, SentFrame::SfStream { stream_id: id, offset: off, len, fin });
-    h +% len
+    Option::Some(h +% len)
 }
 
 fn max_one(a: u64) -> u64 {

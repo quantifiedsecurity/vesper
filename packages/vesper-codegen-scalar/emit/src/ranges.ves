@@ -70,11 +70,14 @@ use @vesper/cranelift-native::api::{
 // module where the walk defines it (`ffi_lowering::native::Codegen::
 // foreign_range_helpers`): a lock, the head of a linked list of
 // `(start, end, next)` nodes, and the two functions that keep the list,
-// `__vesper_foreign_register(addr, bytes, align)` and
-// `__vesper_foreign_unregister(addr, bytes)`. A `Pinned[T]` registers its
-// buffer's range when it is built and unregisters it when it is taken
-// apart (`data_into`, `bind_ir`), so a range that overlaps a live one
-// traps.
+// `__vesper_foreign_register(addr, bytes, align, kind)` and
+// `__vesper_foreign_unregister(addr, bytes)`. A `PinnedBuf[T]` of
+// `@vesper/ffi`, a `Pinned[T]` and a mapping view register their range when
+// they are built and unregister it when they are taken apart (`data_into`,
+// `bind_ir`), so a range that overlaps a live one traps. Two live pinned
+// buffers never share bytes, so a pinned range that a new pinned buffer
+// overlaps belongs to a buffer that was freed without being taken apart,
+// and is dropped.
 
 const LOCK_SYMBOL: Str = "__vesper_foreign_lock";
 const HEAD_SYMBOL: Str = "__vesper_foreign_head";
@@ -85,17 +88,22 @@ const FREE_SYMBOL: Str = "free";
 // `ffi::MAPPING_ALLOC_TRAP`: the user trap an overlap, an allocation
 // failure or a misaligned or wrapping range takes.
 const RANGE_TRAP: u32 = 8;
-// A node: its start, its end and the next node's address.
+// A node: its start, its end, the next node's address and its kind.
 const RANGE_START: i32 = 0;
 const RANGE_END: i32 = 8;
 const RANGE_NEXT: i32 = 16;
-const RANGE_NODE_BYTES: i64 = 24;
+const RANGE_KIND: i32 = 24;
+const RANGE_NODE_BYTES: i64 = 32;
+// A node's kind: a mapping view's range or a pinned buffer's.
+const KIND_VIEWED: i64 = 0;
+const KIND_PINNED: i64 = 1;
 // `RANGE_NEXT` as the immediate of `iadd_imm`.
 const RANGE_NEXT_OFFSET: i64 = 16;
 // The lock and the head are one word each, word aligned.
 const WORD_BYTES: u64 = 8;
-// `register`'s parameters (address, bytes, alignment) and `unregister`'s.
-const REGISTER_PARAMS: u32 = 3;
+// `register`'s parameters (address, bytes, alignment, kind) and
+// `unregister`'s.
+const REGISTER_PARAMS: u32 = 4;
 const UNREGISTER_PARAMS: u32 = 2;
 // The lock word: free, then held.
 const LOCK_FREE: i64 = 0;
@@ -249,7 +257,16 @@ pub fn foreign_range_helpers(inout m: Module) -> RangeAnswer {
         linkage,
         unregister_sig,
     );
-    if !define_register(inout m, register_sig, register_id, malloc_id, lock_id, head_id, jit)
+    if !define_register(
+        inout m,
+        register_sig,
+        register_id,
+        malloc_id,
+        free_id,
+        lock_id,
+        head_id,
+        jit,
+    )
         || !define_unregister(
             inout m,
             unregister_sig,
@@ -268,12 +285,13 @@ pub fn foreign_range_helpers(inout m: Module) -> RangeAnswer {
     }
 }
 
-// `__vesper_foreign_register(addr, bytes, align)`.
+// `__vesper_foreign_register(addr, bytes, align, kind)`.
 fn define_register(
     inout m: Module,
     sig: SigId,
     id: FuncId,
     malloc_id: FuncId,
+    free_id: FuncId,
     lock_id: DataId,
     head_id: DataId,
     jit: bool,
@@ -289,6 +307,7 @@ fn define_register(
     let addr = block_param(inout b, entry, 0);
     let bytes = block_param(inout b, entry, 1);
     let align = block_param(inout b, entry, 2);
+    let kind = block_param(inout b, entry, 3);
     let done_empty = create_block(inout b);
     let check_bounds = create_block(inout b);
     let is_zero = ins_icmp_imm(inout b, cc_eq(), bytes, 0);
@@ -309,30 +328,49 @@ fn define_register(
     range_lock(inout b, lock);
     let first = ins_load(inout b, ty_i64(), mem_trusted(), head, 0);
     let walk = create_block(inout b);
+    // The word that holds the node's address, and the node.
+    append_block_param(inout b, walk, ty_i64());
     append_block_param(inout b, walk, ty_i64());
     let check_node = create_block(inout b);
+    let overlapped = create_block(inout b);
+    let drop_stale = create_block(inout b);
     let overlap_fail = create_block(inout b);
     let next_node = create_block(inout b);
     let insert = create_block(inout b);
-    let first_args = vals1(first);
+    let first_args = vals2(head, first);
     ins_jump(inout b, walk, in first_args.as_slice());
     switch_to_block(inout b, walk);
-    let cur = block_param(inout b, walk, 0);
+    let prev = block_param(inout b, walk, 0);
+    let cur = block_param(inout b, walk, 1);
     ins_brif0(inout b, cur, check_node, insert);
     switch_to_block(inout b, check_node);
     let node_start = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_START);
     let node_end = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_END);
+    let next = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_NEXT);
     let c1 = ins_icmp(inout b, cc_ult(), addr, node_end);
     let c2 = ins_icmp(inout b, cc_ult(), node_start, end);
     let hit = ins_band(inout b, c1, c2);
-    ins_brif0(inout b, hit, overlap_fail, next_node);
+    ins_brif0(inout b, hit, overlapped, next_node);
+    switch_to_block(inout b, overlapped);
+    let node_kind = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_KIND);
+    let new_pinned = ins_icmp_imm(inout b, cc_eq(), kind, KIND_PINNED);
+    let old_pinned = ins_icmp_imm(inout b, cc_eq(), node_kind, KIND_PINNED);
+    let stale = ins_band(inout b, new_pinned, old_pinned);
+    ins_brif0(inout b, stale, drop_stale, overlap_fail);
+    switch_to_block(inout b, drop_stale);
+    ins_store(inout b, mem_trusted(), next, prev, 0);
+    let free_fn = range_import(inout b, in m, free_id, jit);
+    let free_args = vals1(cur);
+    ins_call(inout b, free_fn, in free_args.as_slice());
+    let kept_args = vals2(prev, next);
+    ins_jump(inout b, walk, in kept_args.as_slice());
     switch_to_block(inout b, overlap_fail);
     range_unlock(inout b, lock);
     ins_trap(inout b, trap);
     switch_to_block(inout b, next_node);
-    let next = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_NEXT);
-    let next_args = vals1(next);
-    ins_jump(inout b, walk, in next_args.as_slice());
+    let prev_next = ins_iadd_imm(inout b, cur, RANGE_NEXT_OFFSET);
+    let walk_args = vals2(prev_next, next);
+    ins_jump(inout b, walk, in walk_args.as_slice());
     switch_to_block(inout b, insert);
     let malloc_fn = range_import(inout b, in m, malloc_id, jit);
     let size = ins_iconst(inout b, ty_i64(), RANGE_NODE_BYTES);
@@ -351,6 +389,7 @@ fn define_register(
     ins_store(inout b, mem_trusted(), addr, node, RANGE_START);
     ins_store(inout b, mem_trusted(), end, node, RANGE_END);
     ins_store(inout b, mem_trusted(), current_head, node, RANGE_NEXT);
+    ins_store(inout b, mem_trusted(), kind, node, RANGE_KIND);
     ins_store(inout b, mem_trusted(), node, head, 0);
     range_unlock(inout b, lock);
     ins_return(inout b, in nothing.as_slice());
@@ -430,8 +469,9 @@ fn define_unregister(
 }
 
 // `foreign_range_register`: `bytes` is `len * stride` (trapping when the
-// product wraps), then `__vesper_foreign_register(addr, bytes, align)` of
-// the buffer's range. False when the helpers cannot be defined.
+// product wraps), then `__vesper_foreign_register(addr, bytes, align, kind)`
+// of the range of a pinned buffer or, when `pinned` is false, of a mapping
+// view. False when the helpers cannot be defined.
 pub fn range_register(
     inout b.{raw}: Builder,
     inout m: Module,
@@ -439,6 +479,7 @@ pub fn range_register(
     addr: Value,
     len: Value,
     stride: u64,
+    pinned: bool,
 ) -> bool {
     let bytes = if stride > 1 {
         let factor = ins_iconst(inout b, ty_i64(), wrapping_i64(stride));
@@ -454,10 +495,13 @@ pub fn range_register(
     }
     let register = m.import_function(inout b, FuncId { id: helpers.helpers.register });
     let align = ins_iconst(inout b, ty_i64(), wrapping_i64(range_align(stride)));
+    let kind = if pinned { KIND_PINNED } else { KIND_VIEWED };
+    let kind_value = ins_iconst(inout b, ty_i64(), kind);
     args.clear();
     args.push(addr.id);
     args.push(bytes.id);
     args.push(align.id);
+    args.push(kind_value.id);
     ins_call(inout b, register, in args.as_slice());
     true
 }

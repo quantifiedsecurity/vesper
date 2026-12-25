@@ -762,6 +762,8 @@ struct Guard {
     closures: ChunkSeq[u64],
     count: u64,
     growth: bool,
+    // Count only what can double an inferred type (`cannot_double`).
+    doubling_only: bool,
     scratch: String,
 }
 
@@ -837,16 +839,19 @@ fn type_head(in ast: Ast, type_id: u32) -> u32 {
 
 // The generic function, method and constructor names of the items
 // (`ast_items_guard`'s first loop); the code of a generic conformance.
-fn inventory(inout g.{ctors, values}: Guard, inout ast: Ast) -> u64 {
+fn inventory(inout g.{ctors, values, doubling_only}: Guard, inout ast: Ast) -> u64 {
     let mut buf = String::new();
-    mark_text(inout g.ctors, inout ast, in "Some");
-    mark_text(inout g.ctors, inout ast, in "None");
-    mark_text(inout g.ctors, inout ast, in "Ok");
-    mark_text(inout g.ctors, inout ast, in "Err");
-    mark_text(inout g.ctors, inout ast, in "Option::Some");
-    mark_text(inout g.ctors, inout ast, in "Option::None");
-    mark_text(inout g.ctors, inout ast, in "Result::Ok");
-    mark_text(inout g.ctors, inout ast, in "Result::Err");
+    // The prelude's constructors take one value, so they cannot double a type.
+    if !g.doubling_only {
+        mark_text(inout g.ctors, inout ast, in "Some");
+        mark_text(inout g.ctors, inout ast, in "None");
+        mark_text(inout g.ctors, inout ast, in "Ok");
+        mark_text(inout g.ctors, inout ast, in "Err");
+        mark_text(inout g.ctors, inout ast, in "Option::Some");
+        mark_text(inout g.ctors, inout ast, in "Option::None");
+        mark_text(inout g.ctors, inout ast, in "Result::Ok");
+        mark_text(inout g.ctors, inout ast, in "Result::Err");
+    }
     let items = ast.m_items.len();
     for i in 0..items {
         let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
@@ -1149,7 +1154,7 @@ fn visit_expr(in ast: Ast, inout g: Guard, id: u32, next: u64) -> u64 {
         }
     } else if kind == EXPR_TUPLE {
         let n = list_len(in ast, e.a);
-        if n != 0 {
+        if n > 1 || (n == 1 && !g.doubling_only) {
             g.growth = true;
         }
         for i in 0..n {
@@ -1296,7 +1301,7 @@ fn gate(in ast: Ast, inout g: Guard, limits: GuardLimits) -> u64 {
             return R_NODES;
         }
         let next = depth +% 1;
-        if tag == TAG_TYPE {
+        if tag == TAG_TYPE && !g.doubling_only {
             let printed = print_len(in ast, node, limits.printed_type_bytes, inout g.scratch);
             if printed == PRINT_UNKNOWN {
                 return GUARD_UNKNOWN;
@@ -1556,6 +1561,7 @@ pub fn ast_trip_of(inout a: Ast, in limits: GuardLimits) -> u64 {
         closures: ChunkSeq::new[u64](),
         count: 0,
         growth: false,
+        doubling_only: false,
         scratch: String::new(),
     };
     // `editor_ast_guard` counts the items before anything else.
@@ -1576,4 +1582,37 @@ pub fn ast_trip_of(inout a: Ast, in limits: GuardLimits) -> u64 {
         return gated;
     }
     surface_expansion(in a, limits.type_nodes, a.names.len())
+}
+
+const UNBOUNDED: u64 = 18446744073709551615;
+
+// Whether checking `text` cannot grow a type exponentially, whatever its size:
+// it builds no tuple of two or more values and no value of its own generic
+// types, uses no generic function or method and no closure the guards refuse,
+// and its declared types expand within the hard maximum.
+pub fn cannot_double(in text: Str) -> bool {
+    let mut lowered = lower_source(in text);
+    let mut g = Guard {
+        todo: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        ctors: ChunkSeq::new[u8](),
+        closures: ChunkSeq::new[u64](),
+        count: 0,
+        growth: false,
+        doubling_only: true,
+        scratch: String::new(),
+    };
+    if inventory(inout g, inout lowered.ast) != 0 {
+        return false;
+    }
+    let unbounded = GuardLimits {
+        ast_nodes: UNBOUNDED,
+        type_nodes: UNBOUNDED,
+        depth: UNBOUNDED,
+        identifier_bytes: UNBOUNDED,
+        printed_type_bytes: UNBOUNDED,
+        metadata_bytes: UNBOUNDED,
+    };
+    gate(in lowered.ast, inout g, unbounded) == 0
+        && surface_expansion(in lowered.ast, hard_limits().type_nodes, lowered.ast.names.len()) == 0
 }

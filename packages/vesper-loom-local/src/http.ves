@@ -1,0 +1,287 @@
+// The little of HTTP/1.1 the local registry and its client speak: one request
+// per connection, a body of the declared length, on the loopback address.
+use @vesper-std/fs::sys::os_close;
+use @vesper/loom-fetch::{dial, recv_some, send_all};
+use @vesper/tool-kit::push_decimal;
+
+pub const LOOPBACK: Str = "127.0.0.1";
+const BUFFER_BYTES: u64 = 4096;
+// The most of a head that is read before it is refused.
+const MAX_HEAD: u64 = 16384;
+const CONNECT_MS: u64 = 5000;
+const HEAD_END: Str = "\r\n\r\n";
+const VERSION: Str = "HTTP/1.1";
+const CONTENT_LENGTH: Str = "content-length:";
+const AUTHORIZATION: Str = "authorization:";
+const PROOF: Str = "dpop:";
+const CARRIAGE_RETURN: u8 = 13;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DECIMAL: u64 = 10;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+const STATUS_DIGITS: u64 = 3;
+
+pub const STATUS_OK: u64 = 200;
+pub const STATUS_CREATED: u64 = 201;
+pub const STATUS_BAD_REQUEST: u64 = 400;
+pub const STATUS_UNAUTHORIZED: u64 = 401;
+pub const STATUS_FORBIDDEN: u64 = 403;
+pub const STATUS_NOT_FOUND: u64 = 404;
+pub const STATUS_CONFLICT: u64 = 409;
+pub const STATUS_TOO_LARGE: u64 = 413;
+pub const STATUS_UNPROCESSABLE: u64 = 422;
+pub const STATUS_FAILED: u64 = 500;
+pub const STATUS_UNAVAILABLE: u64 = 503;
+
+pub struct HttpRequest {
+    pub method: ChunkSeq[u8],
+    pub path: ChunkSeq[u8],
+    // The value of the `Authorization` header.
+    pub authorization: ChunkSeq[u8],
+    // The value of the `DPoP` header.
+    pub proof: ChunkSeq[u8],
+    pub body: ChunkSeq[u8],
+}
+
+pub struct Reply {
+    pub status: u64,
+    pub body: ChunkSeq[u8],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// Where the body starts in `data`, or 0 when the head has not ended.
+pub fn body_start(in data: Slice[u8]) -> u64 {
+    let end = HEAD_END.as_bytes();
+    if data.len() < end.len() {
+        return 0;
+    }
+    for i in 0..data.len() -% end.len() +% 1 {
+        if data[i..i +% end.len()].eq(in end) {
+            return i +% end.len();
+        }
+    }
+    0
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= UPPER_A && c <= UPPER_Z {
+        c +% CASE_OFFSET
+    } else {
+        c
+    }
+}
+
+// Whether the line at `at` in `head` starts with `name`, in either case.
+fn names(in head: Slice[u8], at: u64, in name: Str) -> bool {
+    let wanted = name.as_bytes();
+    for i in 0..wanted.len() {
+        let held = head.try_get(at +% i).unwrap_or(0);
+        if lower(held) != wanted.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The value of the header `name`, which is written in lower case with its
+// colon; empty when there is none.
+fn header(in head: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    for i in 0..head.len() {
+        if head.try_get(i) != Option::Some(LINE_FEED) {
+            continue;
+        }
+        start = i +% 1;
+        if names(in head, start, in name) {
+            let mut from = start +% name.as_bytes().len();
+            while head.try_get(from) == Option::Some(SPACE) {
+                from = from +% 1;
+            }
+            let mut to = from;
+            while to < head.len() && head.try_get(to) != Option::Some(CARRIAGE_RETURN) {
+                to = to +% 1;
+            }
+            return copy_of(in head[from..to]);
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The decimal number `text` starts with, 0 when it starts with none, and no
+// more than `limit` plus one.
+fn number_of(in text: Slice[u8], limit: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b < DIGIT_0 || b > DIGIT_9 {
+            break;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% DIGIT_0);
+        if value > limit {
+            return limit +% 1;
+        }
+    }
+    value
+}
+
+// Reads more of `fd` into `data`; false at the end of the stream.
+fn read_more(fd: i32, inout data: ChunkSeq[u8], io_ms: u64) -> bool
+    eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(BUFFER_BYTES, 0);
+    let got = match recv_some(fd, inout buf, io_ms, in LOOPBACK.as_bytes()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    };
+    if got == 0 {
+        return false;
+    }
+    data.extend(in buf[0..got]);
+    true
+}
+
+// The word of `line` that starts at `from`.
+fn word(in line: Slice[u8], from: u64) -> ChunkSeq[u8] {
+    let mut to = from;
+    while to < line.len()
+        && line.try_get(to) != Option::Some(SPACE)
+        && line.try_get(to) != Option::Some(CARRIAGE_RETURN)
+    {
+        to = to +% 1;
+    }
+    copy_of(in line[from..to])
+}
+
+// Reads the request on `fd`, with a body of at most `max_body` bytes, into
+// `request`. The answer is 0, or the status that refuses it.
+pub fn read_request(fd: i32, max_body: u64, io_ms: u64, inout request: HttpRequest) -> u64
+    eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    while start == 0 {
+        if data.len() > MAX_HEAD || !read_more(fd, inout data, io_ms) {
+            return STATUS_BAD_REQUEST;
+        }
+        start = body_start(in data.as_slice());
+    }
+    let head = copy_of(in data[0..start]);
+    request.method = word(in head.as_slice(), 0);
+    request.path = word(in head.as_slice(), request.method.len() +% 1);
+    request.authorization = header(in head.as_slice(), in AUTHORIZATION);
+    request.proof = header(in head.as_slice(), in PROOF);
+    let declared = header(in head.as_slice(), in CONTENT_LENGTH);
+    let length = number_of(in declared.as_slice(), max_body);
+    if length > max_body {
+        return STATUS_TOO_LARGE;
+    }
+    let end = start +% length;
+    while data.len() < end {
+        if !read_more(fd, inout data, io_ms) {
+            return STATUS_BAD_REQUEST;
+        }
+    }
+    request.body.clear();
+    request.body.extend(in data[start..end]);
+    0
+}
+
+fn reason(status: u64) -> Str {
+    if status == STATUS_OK {
+        "OK"
+    } else if status == STATUS_CREATED {
+        "Created"
+    } else if status == STATUS_BAD_REQUEST {
+        "Bad Request"
+    } else if status == STATUS_UNAUTHORIZED {
+        "Unauthorized"
+    } else if status == STATUS_FORBIDDEN {
+        "Forbidden"
+    } else if status == STATUS_NOT_FOUND {
+        "Not Found"
+    } else if status == STATUS_CONFLICT {
+        "Conflict"
+    } else if status == STATUS_TOO_LARGE {
+        "Content Too Large"
+    } else if status == STATUS_UNPROCESSABLE {
+        "Unprocessable Content"
+    } else if status == STATUS_UNAVAILABLE {
+        "Service Unavailable"
+    } else {
+        "Internal Server Error"
+    }
+}
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// The bytes of the response `reply`.
+pub fn response(in reply: Reply) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, in VERSION);
+    put(inout r#out, " ");
+    push_decimal(inout r#out, reply.status);
+    put(inout r#out, " ");
+    put(inout r#out, in reason(reply.status));
+    put(inout r#out, "\r\nContent-Length: ");
+    push_decimal(inout r#out, reply.body.len());
+    put(inout r#out, "\r\nConnection: close\r\n\r\n");
+    r#out.extend(in reply.body.as_slice());
+    r#out
+}
+
+// Sends `request` to the server on port `port` of this machine and reads its
+// answer into `reply`, waiting at most `io_ms` for each part of it.
+pub fn call(port: u64, in request: HttpRequest, io_ms: u64, inout reply: Reply) -> bool
+    eff [Ffi[StdFs], Ffi[FetchSys]] {
+    let fd = match dial(in LOOPBACK.as_bytes(), port, CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return false,
+    };
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in request.method.as_slice());
+    put(inout text, " ");
+    text.extend(in request.path.as_slice());
+    put(inout text, " ");
+    put(inout text, in VERSION);
+    put(inout text, "\r\nHost: ");
+    put(inout text, in LOOPBACK);
+    put(inout text, "\r\nConnection: close");
+    if !request.authorization.is_empty() {
+        put(inout text, "\r\nAuthorization: ");
+        text.extend(in request.authorization.as_slice());
+    }
+    if !request.proof.is_empty() {
+        put(inout text, "\r\nDPoP: ");
+        text.extend(in request.proof.as_slice());
+    }
+    put(inout text, "\r\nContent-Length: ");
+    push_decimal(inout text, request.body.len());
+    put(inout text, in HEAD_END);
+    text.extend(in request.body.as_slice());
+    let sent = match send_all(fd, in text.as_slice(), io_ms, in LOOPBACK.as_bytes()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let mut data = ChunkSeq::new[u8]();
+    while sent && read_more(fd, inout data, io_ms) {}
+    os_close(fd);
+    let start = body_start(in data.as_slice());
+    let from = VERSION.as_bytes().len() +% 1;
+    if start == 0 || data.len() < from +% STATUS_DIGITS {
+        return false;
+    }
+    reply.status = number_of(in data[from..from +% STATUS_DIGITS], STATUS_FAILED);
+    reply.body.clear();
+    reply.body.extend(in data[start..data.len()]);
+    true
+}

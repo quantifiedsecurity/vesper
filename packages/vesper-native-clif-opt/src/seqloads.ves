@@ -73,7 +73,10 @@ const K_STACK_SLOT: u64 = 2;
 const K_UNKNOWN: u64 = 3;
 
 fn g8(in s: Slice[u8], i: u64) -> u8 {
-    s.try_get(i).unwrap_or(0)
+    match s.try_get(i) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
 }
 
 fn signed_lt(a: u64, b: u64) -> bool {
@@ -153,23 +156,23 @@ fn is_entry_param(in f: Func, v: u32) -> bool {
     entry != NONE && f.val(w(r)).kind == V_PARAM && f.def_block(r) == entry
 }
 
-// The handle whose data word `val` (plus `extra`) addresses, or NONE.
-fn seq_data_handle(in f: Func, val0: u32, extra: u64, depth: u64) -> u32 {
+// The handle whose data word `val` (plus `extra`) addresses.
+fn seq_data_handle(in f: Func, val0: u32, extra: u64, depth: u64) -> Option[u32] {
     if depth == 0 {
-        return NONE;
+        return Option::None;
     }
     let val = f.resolve(val0);
     let d = def_any(in f, val);
     if d == NONE {
-        return NONE;
+        return Option::None;
     }
     let op = f.op(d);
     if op == OP_LOAD && f.value_type(val) == TY_I64 {
         let r = resolve_base_offset(in f, f.arg(d, ARG_A), f.inst(w(d)).off);
         return if r.off == SEQ_DATA_OFFSET && (extra & SIGN_BIT) == 0 {
-            r.base
+            Option::Some(r.base)
         } else {
-            NONE
+            Option::None
         };
     }
     if op == OP_IADD_IMM {
@@ -177,21 +180,29 @@ fn seq_data_handle(in f: Func, val0: u32, extra: u64, depth: u64) -> u32 {
     }
     if op == OP_IADD {
         let h = seq_data_handle(in f, f.arg(d, ARG_A), 0, depth -% 1);
-        if h != NONE {
+        if h.is_some() {
             return h;
         }
         return seq_data_handle(in f, f.arg(d, ARG_B), 0, depth -% 1);
     }
-    NONE
+    Option::None
 }
 
-// The `load` defining `v` (any result), or NONE.
-fn plain_load_def(in f: Func, v: u32) -> u32 {
+// Whether `handle` is one of the verified handles.
+fn is_handle(in handles: ChunkSeq[u32], handle: Option[u32]) -> bool {
+    let Option::Some(h) = handle else {
+        return false;
+    };
+    has(in handles, h)
+}
+
+// The `load` defining `v` (any result).
+fn plain_load_def(in f: Func, v: u32) -> Option[u32] {
     let d = def_any(in f, f.resolve(v));
     if d == NONE || f.op(d) != OP_LOAD {
-        return NONE;
+        return Option::None;
     }
-    d
+    Option::Some(d)
 }
 
 // `collect_verified_seq_handles`.
@@ -216,10 +227,9 @@ fn verified_handles(in f: Func) -> ChunkSeq[u32] {
                 if cc != CC_ULT && cc != CC_UGE {
                     continue;
                 }
-                let li = plain_load_def(in f, f.arg(ci, ARG_B));
-                if li == NONE {
+                guard let Option::Some(li) = plain_load_def(in f, f.arg(ci, ARG_B)) else {
                     continue;
-                }
+                };
                 let r = resolve_base_offset(in f, f.arg(li, ARG_A), f.inst(w(li)).off);
                 if r.off != SEQ_LEN_OFFSET {
                     continue;
@@ -240,7 +250,7 @@ fn verified_handles(in f: Func) -> ChunkSeq[u32] {
                     }
                     if ptr != NONE
                         && seq_data_handle(in f, ptr, f.inst(w(a)).off, MAX_SEQ_ADDR_DEPTH)
-                            == r.base
+                            == Option::Some(r.base)
                     {
                         if !has(in handles, r.base) {
                             handles.push(r.base);
@@ -272,17 +282,16 @@ fn verified_handles(in f: Func) -> ChunkSeq[u32] {
             if ci == NONE || f.op(ci) != OP_ICMP || f.inst(w(ci)).cond != CC_ULT {
                 continue;
             }
-            let li = plain_load_def(in f, f.arg(ci, ARG_B));
-            if li == NONE {
+            guard let Option::Some(li) = plain_load_def(in f, f.arg(ci, ARG_B)) else {
                 continue;
-            }
+            };
             let r = resolve_base_offset(in f, f.arg(li, ARG_A), f.inst(w(li)).off);
             if r.off != SEQ_LEN_OFFSET {
                 continue;
             }
             let h = seq_data_handle(in f, elem_arm, 0, MAX_SEQ_ADDR_DEPTH);
-            if h != NONE && h == r.base && !has(in handles, h) {
-                handles.push(h);
+            if h == Option::Some(r.base) && !has(in handles, r.base) {
+                handles.push(r.base);
             }
         }
     }
@@ -309,15 +318,15 @@ fn classify_store(in f: Func, in handles: ChunkSeq[u32], i: u32) -> StoreKind {
             let t_arm = f.arg(si, SELECT_THEN);
             let f_arm = f.arg(si, SELECT_ELSE);
             if (is_stack(in f, f_arm)
-                && has(in handles, seq_data_handle(in f, t_arm, 0, MAX_SEQ_ADDR_DEPTH)))
+                && is_handle(in handles, seq_data_handle(in f, t_arm, 0, MAX_SEQ_ADDR_DEPTH)))
                 || (is_stack(in f, t_arm)
-                    && has(in handles, seq_data_handle(in f, f_arm, 0, MAX_SEQ_ADDR_DEPTH)))
+                    && is_handle(in handles, seq_data_handle(in f, f_arm, 0, MAX_SEQ_ADDR_DEPTH)))
             {
                 return StoreKind { kind: K_SEQ_ELEM, p: NONE, off: 0 };
             }
         }
     }
-    if has(in handles, seq_data_handle(in f, ptr, off, MAX_SEQ_ADDR_DEPTH)) {
+    if is_handle(in handles, seq_data_handle(in f, ptr, off, MAX_SEQ_ADDR_DEPTH)) {
         return StoreKind { kind: K_SEQ_ELEM, p: NONE, off: 0 };
     }
     let r = resolve_base_offset(in f, ptr, off);
@@ -330,13 +339,13 @@ fn classify_store(in f: Func, in handles: ChunkSeq[u32], i: u32) -> StoreKind {
     unknown
 }
 
-// The stack slot whose address `v` is, or NONE64.
-fn stack_slot_of(in f: Func, v: u32) -> u64 {
+// The stack slot whose address `v` is.
+fn stack_slot_of(in f: Func, v: u32) -> Option[u64] {
     let d = def_any(in f, v);
     if d == NONE || f.op(d) != OP_STACK_ADDR {
-        return NONE64;
+        return Option::None;
     }
-    f.inst(w(d)).imm
+    Option::Some(f.inst(w(d)).imm)
 }
 
 // Whether the stack slot at `address` holds the header of a verified handle,
@@ -367,16 +376,16 @@ fn outside_loop(in f: Func, in l: Loops, in rank: ChunkSeq[u64], v: u32, lp: u32
     !in_loop_reachable(in l, in rank, b, lp)
 }
 
-// A load's first result when it is an `i64` `load`, or NONE.
-fn i64_load_result(in f: Func, i: u32) -> u32 {
+// A load's first result when it is an `i64` `load`.
+fn i64_load_result(in f: Func, i: u32) -> Option[u32] {
     if f.op(i) != OP_LOAD || f.nresults(i) == 0 {
-        return NONE;
+        return Option::None;
     }
     let res = f.result(i, 0);
     if f.value_type(res) != TY_I64 {
-        return NONE;
+        return Option::None;
     }
-    res
+    Option::Some(res)
 }
 
 fn fits_i32(x: u64) -> bool {
@@ -521,8 +530,7 @@ fn hoist_out_of_loops(
                     if i == NONE {
                         break;
                     }
-                    let res = i64_load_result(in f, i);
-                    if res != NONE {
+                    if let Option::Some(res) = i64_load_result(in f, i) {
                         let row = f.inst(w(i));
                         let r = resolve_base_offset(in f, f.arg(i, ARG_A), row.off);
                         let ok = ((row.mem & M_NOTRAP) != 0 || has(in scratch.safe, r.base))
@@ -618,22 +626,22 @@ fn clear_avail(inout a: Avail) {
     a.lmem.clear();
 }
 
-fn find_avail(in a: Avail, b: u32, o: u64) -> u64 {
+fn find_avail(in a: Avail, b: u32, o: u64) -> Option[u64] {
     for k in 0..a.base.len() {
         if u32_at(in a.base, k) == b && u64_at(in a.off, k) == o {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE64
+    Option::None
 }
 
-fn find_len(in a: Avail, b: u32) -> u64 {
+fn find_len(in a: Avail, b: u32) -> Option[u64] {
     for k in 0..a.lbase.len() {
         if u32_at(in a.lbase, k) == b {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn remove_avail(inout a.{base, off, val}: Avail, k: u64) {
@@ -692,7 +700,7 @@ fn push_frame(
     s.pool.lmem.extend(in a.lmem.as_slice());
 }
 
-// Pops the newest frame into `a`: its block, or NONE when none is left.
+// Pops the newest frame into `a`: its block, if one is left.
 fn pop_frame(
     inout s.{
         at,
@@ -706,9 +714,9 @@ fn pop_frame(
         pool.val
     }: Frames,
     inout a: Avail,
-) -> u32 {
+) -> Option[u32] {
     guard let Option::Some(b) = s.block.pop() else {
-        return NONE;
+        return Option::None;
     };
     let at = s.at.pop().unwrap_or(0);
     let lat = s.lat.pop().unwrap_or(0);
@@ -729,7 +737,7 @@ fn pop_frame(
     s.pool.lbase.truncate(lat);
     s.pool.linst.truncate(lat);
     s.pool.lmem.truncate(lat);
-    b
+    Option::Some(b)
 }
 
 // Per block: whether it clobbers everything, and the parameter fields it
@@ -815,13 +823,13 @@ struct Groups {
     res: ChunkSeq[u32],
 }
 
-fn find_group(in g: Groups, len_inst: u32) -> u64 {
+fn find_group(in g: Groups, len_inst: u32) -> Option[u64] {
     for k in 0..g.len_inst.len() {
         if u32_at(in g.len_inst, k) == len_inst {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE64
+    Option::None
 }
 
 // One round of the dominator-tree walk: whether it changed the function.
@@ -853,10 +861,9 @@ fn reuse_round(
     let mut a = no_avail();
     push_frame(inout stack, entry, in a);
     loop {
-        let block = pop_frame(inout stack, inout a);
-        if block == NONE {
+        guard let Option::Some(block) = pop_frame(inout stack, inout a) else {
             break;
-        }
+        };
         let npred = pred_hi(in cfg, block) -% pred_lo(in cfg, block);
         if (!a.base.is_empty() || !a.lbase.is_empty()) && npred > 1 {
             let idom = u32_at(in dom.idom, w(block));
@@ -940,33 +947,31 @@ fn reuse_round(
                     if op == OP_STORE {
                         let val = f.resolve(f.arg(inst, STORE_VALUE_ARG));
                         if f.value_type(val) == TY_I64 && has(in handles, val) {
-                            let at = find_avail(in a, k.p, k.off);
-                            if at == NONE64 {
+                            if let Option::Some(at) = find_avail(in a, k.p, k.off) {
+                                let ok = a.val.try_set(at, val);
+                            } else {
                                 a.base.push(k.p);
                                 a.off.push(k.off);
                                 a.val.push(val);
-                            } else {
-                                let ok = a.val.try_set(at, val);
                             }
                         }
                     }
                 }
                 continue;
             }
-            let res = i64_load_result(in f, inst);
-            if res == NONE {
+            guard let Option::Some(res) = i64_load_result(in f, inst) else {
                 continue;
-            }
+            };
             let row = f.inst(w(inst));
             let r = resolve_base_offset(in f, f.arg(inst, ARG_A), row.off);
             let hdr = has(in handles, r.base)
                 && (r.off == SEQ_LEN_OFFSET || r.off == SEQ_DATA_OFFSET);
             let prev_at = find_avail(in a, r.base, r.off);
-            let field = is_entry_param(in f, r.base) && (has(in handles, res) || prev_at != NONE64);
+            let field = is_entry_param(in f, r.base) && (has(in handles, res) || prev_at.is_some());
             if !hdr && !field {
                 continue;
             }
-            if prev_at != NONE64 {
+            if let Option::Some(prev_at) = prev_at {
                 let prev = u32_at(in a.val, prev_at);
                 f.detach_results(inst);
                 f.remove_inst(inst);
@@ -978,29 +983,29 @@ fn reuse_round(
             a.off.push(r.off);
             a.val.push(res);
             if hdr && r.off == SEQ_LEN_OFFSET {
-                let at = find_len(in a, r.base);
-                if at == NONE64 {
+                if let Option::Some(at) = find_len(in a, r.base) {
+                    let ok1 = a.linst.try_set(at, inst);
+                    let ok2 = a.lmem.try_set(at, row.mem);
+                } else {
                     a.lbase.push(r.base);
                     a.linst.push(inst);
                     a.lmem.push(row.mem);
-                } else {
-                    let ok1 = a.linst.try_set(at, inst);
-                    let ok2 = a.lmem.try_set(at, row.mem);
                 }
             } else if hdr && r.off == SEQ_DATA_OFFSET {
-                let at = find_len(in a, r.base);
-                if at != NONE64 {
+                if let Option::Some(at) = find_len(in a, r.base) {
                     let len_inst = u32_at(in a.linst, at);
                     if f.inst(w(len_inst)).block == block {
                         remove_len(inout a, at);
                     } else {
-                        let mut gk = find_group(in g, len_inst);
-                        if gk == NONE64 {
-                            gk = g.len_inst.len();
+                        let gk = if let Option::Some(found) = find_group(in g, len_inst) {
+                            found
+                        } else {
+                            let made = g.len_inst.len();
                             g.len_inst.push(len_inst);
                             g.base.push(r.base);
                             g.mem.push(u64_at(in a.lmem, at));
-                        }
+                            made
+                        };
                         g.gid.push(gk);
                         g.load.push(inst);
                         g.res.push(res);

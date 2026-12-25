@@ -102,6 +102,53 @@ fn exchange_generated(
 }
 
 #[test]
+fn rustls_server_of_either_hybrid_preference_needs_no_retry() {
+    use rustls::crypto::aws_lc_rs::{
+        default_provider,
+        kx_group::{X25519, X25519MLKEM768},
+    };
+    use vesper_warp_tls::{QuicTls, ServerCids, ServerSetup, rustls};
+    // A server with one group can only answer with that group, and rustls
+    // answers a ClientHello without a share for it with HelloRetryRequest,
+    // which `server_hello` rejects.
+    for group in [X25519MLKEM768, X25519] {
+        let mut provider = default_provider();
+        provider.kx_groups = vec![group];
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(SERVER_CERT)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(SERVER_KEY),
+                ),
+            )
+            .unwrap();
+        let setup = ServerSetup::from_config(config, vec![ALPN.to_vec()]).unwrap();
+        for cipher in [
+            Cipher::Aes128Gcm,
+            Cipher::Aes256Gcm,
+            Cipher::ChaCha20Poly1305,
+        ] {
+            let ids = ServerCids {
+                original_dcid: ODCID,
+                client_scid: CLIENT_SCID,
+                retry_scid: None,
+            };
+            let endpoint = QuicTls::server(&setup, &server_params(), ids).unwrap();
+            let (mut client, mut server, flight) = exchange_server(SERVER_NAME, cipher, endpoint);
+            let reply = client
+                .verified_server_flight(&flight, TEST_CA, NOW_SECS, SERVER_SCID, ODCID, false, &[])
+                .unwrap();
+            server.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+            assert!(server.tls.is_handshake_confirmed());
+            client.close();
+        }
+    }
+}
+
+#[test]
 fn rustls_server_selects_from_multiple_protocols_and_ciphers() {
     let mut prefs = port::Preferences::new();
     assert!(prefs.protocol(b"other").unwrap());

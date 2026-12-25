@@ -2443,15 +2443,11 @@ impl Gen {
         let inner = default_type(inout self.ctx.types, self.ctx.types.arg(ty, 0));
         let vty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         // A value coerced to `dyn T` is stored as its own type, whose vtable
-        // the block names. A type that needs a drop gets the vtable's drop
-        // helper (`dyn_drop_helper`), which frees what `body_fields_tree`
-        // names; any other is left to the walk.
+        // the block names. A type that needs a drop or holds a box gets the
+        // vtable's drop helper (`dyn_drop_helper`), which frees what
+        // `body_fields_tree` names; any other is refused.
         let dynamic = inner != vty;
-        if dynamic
-            && (!self.body_is_object(inner)
-                || self.body_is_object(vty)
-                || contains_box(inout self.ctx, vty))
-        {
+        if dynamic && (!self.body_is_object(inner) || self.body_is_object(vty)) {
             return false;
         }
         let stored = if dynamic { vty } else { inner };
@@ -2482,9 +2478,14 @@ impl Gen {
             extra.push(self.body_debug_hash(vty));
             let length_at = extra.len();
             extra.push(0);
-            if type_needs_drop(inout self.ctx, vty) {
+            if type_needs_drop(inout self.ctx, vty) || contains_box(inout self.ctx, vty) {
+                // The helper owns the whole value, boxes included.
+                let owned = self.owned_boxes;
+                self.owned_boxes = true;
                 let mut tree_size: u64 = 0;
-                if !self.body_fields_tree(vty, inout extra, inout tree_size) {
+                let built = self.body_fields_tree(vty, inout extra, inout tree_size);
+                self.owned_boxes = owned;
+                if !built {
                     return false;
                 }
                 let length = extra.len() -% inc(length_at);
@@ -5978,8 +5979,8 @@ impl Gen {
             // name owns it.
             let freed = discards
                 && bind
-                && type_needs_drop(inout self.ctx, t)
-                && self.body_discard(t, inout o);
+                && self.body_owns_memory(t)
+                && self.body_discard_owned(t, inout o);
             if !freed {
                 if owning_tuple && bind && type_needs_drop(inout self.ctx, t) {
                     return NONE64;
@@ -6152,16 +6153,19 @@ impl Gen {
                 self.layouts.reset(mark);
                 return NONE64;
             }
-            if !tuple && self.body_is_pinned(t) {
-                // `bind_ir` of the generated `Pinned[T]` unregisters the
-                // buffer's range first; a condition never destructures one.
+            if !tuple && (self.body_is_pinned(t) || self.body_is_pinned_buf(t)) {
+                // `bind_ir` of a pinned buffer unregisters its range first;
+                // a condition never destructures one. A `PinnedBuf` of a
+                // non-integer element has no range.
                 let stride = self.body_pinned_stride(t);
-                if !bind || stride == 0 {
+                if !bind || (stride == 0 && self.body_is_pinned(t)) {
                     self.layouts.reset(mark);
                     return NONE64;
                 }
-                o.push(PNODE_PINNED);
-                o.push(stride);
+                if stride != 0 {
+                    o.push(PNODE_PINNED);
+                    o.push(stride);
+                }
             }
             o.push(PNODE_FIELDS);
         }
@@ -6740,8 +6744,9 @@ impl Gen {
         n.kind == TyKind::Named && n.n == 1 && n.name == self.ops.pinned_buf
     }
 
-    // The element bytes of a `Pinned[T]` (`seq::elem_bytes`): a one-word
-    // or narrower integer's, 0 for any other element.
+    // The element bytes of a `Pinned[T]` or `PinnedBuf[T]`
+    // (`seq::elem_bytes`): a one-word or narrower integer's, 0 for any
+    // other element.
     fn body_pinned_stride(inout self, t: u32) -> u64 {
         let d = default_type(inout self.ctx.types, t);
         let (stride, lane) = self.body_elem(d);
@@ -8071,9 +8076,8 @@ impl Gen {
                 let f = self.program.function(self.fi);
                 let matched = self.program.op(i.a);
                 if self.body_scrutinee(f, matched)
-                    && ((self.body_consumes(f, matched, vt)
-                        && self.body_discard(vt, inout released))
-                        || self.body_wild_box(in h, f, matched, vt, inout released))
+                    && self.body_takes(in h, f, matched, vt)
+                    && self.body_discard_owned(vt, inout released)
                 {
                     kind = INST_BIND_FIELDS;
                     extra.push(0);
@@ -8136,7 +8140,7 @@ impl Gen {
                 }
                 let binding = self.program.op(i.a);
                 let discards = self.body_has_wild(inc(i.a), 0)
-                    && self.body_consumes(self.program.function(self.fi), binding, vt);
+                    && self.body_takes(in h, self.program.function(self.fi), binding, vt);
                 let owning_tuple = pat == Pat::Tuple
                     && self.body_owns_tuple(self.program.function(self.fi), binding, vt);
                 if self.body_pattern(
@@ -8170,15 +8174,18 @@ impl Gen {
             if !self.body_data(in h, i, inout ops, inout extra) {
                 return false;
             }
-            if self.body_is_pinned(i.ty) {
+            if self.body_is_pinned(i.ty) || self.body_is_pinned_buf(i.ty) {
                 // The buffer is registered with the foreign range registry
-                // once built (`data_into`).
+                // once built (`data_into`), so a mapping viewed over it
+                // traps. A `PinnedBuf` of a non-integer element is not.
                 let stride = self.body_pinned_stride(i.ty);
-                if stride == 0 {
+                if stride == 0 && self.body_is_pinned(i.ty) {
                     return false;
                 }
-                kind = INST_PINNED_DATA;
-                extra.push(stride);
+                if stride != 0 {
+                    kind = INST_PINNED_DATA;
+                    extra.push(stride);
+                }
             }
         } else if i.op == Op::Fip {
             kind = INST_BOX_NEW;
@@ -10953,13 +10960,8 @@ impl Gen {
             }
             if wild_arm && nested_arm {
                 let matched = self.program.op(ta);
-                if self.body_borrowed_scrutinee(in h, f, matched).unwrap_or(false) {
-                    return true;
-                }
-                let mut released = self.take_words();
-                let freed = self.body_wild_box(in h, f, matched, vty, inout released);
-                self.recycle_words(sink released);
-                return freed;
+                return self.body_borrowed_scrutinee(in h, f, matched).unwrap_or(false)
+                    || self.body_takes(in h, f, matched, vty);
             }
             return true;
         }
@@ -10986,7 +10988,7 @@ impl Gen {
                 if !self.body_seq_type(t)
                     && !self.body_string_type(t)
                     && type_needs_drop(inout self.ctx, t)
-                    && (!self.body_adt_type(t) || self.body_register(t))
+                    && (!self.body_aggregate_type(t) || self.body_register(t))
                 {
                     return self.drop_refused(DROP_SINK_PARAM);
                 }
@@ -11000,17 +11002,18 @@ impl Gen {
             }
             if self.body_string_type(t)
                 && !self.body_borrowed_param(in h, name)
-                && !self.body_moved_out(f, name)
+                && !(self.body_moved_out(f, name) && self.body_taken_by_closure(f, name))
                 && !self.body_static_string_local(f, name)
                 && !self.body_handler_aliased(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
-                // storage, freed as a one-string struct slot is. One moved
-                // out (returned, passed by value) is no slot: the plan
-                // refuses a string read by `sink`. A `sink` parameter is a
-                // slot too, with no header storage of its own: the
-                // parameter's pointer is its header (`OWNED_SLOT_SIZE`).
+                // storage, freed as a one-string struct slot is. A move
+                // out leaves it empty, so the paths that keep it free it.
+                // One a closure takes and `f` also moves is no slot. A
+                // `sink` parameter is a slot too, with no header storage of
+                // its own: the parameter's pointer is its header
+                // (`OWNED_SLOT_SIZE`).
                 slots.push(name);
                 continue;
             }
@@ -11021,11 +11024,11 @@ impl Gen {
                 }
             }
             if !self.body_seq_type(t) {
-                // A struct or enum in memory taken by value that owns
+                // A struct, enum or tuple in memory taken by value that owns
                 // memory (`SeqDrop::Owned`): the walk frees what it owns at
                 // each exit, which this plan does not carry yet.
                 if param
-                    && self.body_adt_type(t)
+                    && self.body_aggregate_type(t)
                     && !self.body_register(t)
                     && !self.body_borrowed_param(in h, name)
                     && type_needs_drop(inout self.ctx, t)
@@ -11041,12 +11044,13 @@ impl Gen {
                     slots.push(name);
                     continue;
                 }
-                // A struct local that owns a sequence or string, such as
-                // one bound to a call's result (#2909), is `seq_drop_plan`'s
+                // A struct or tuple local that owns a sequence or string,
+                // such as one bound to a call's result (#2909), is `seq_drop_plan`'s
                 // `SeqDrop::Fields` slot when `seq_drop_slots` keeps it
                 // (`body_fields_kept`): one whose tree the plan encodes
                 // (`body_fields_tree`) is the plan's, any other stays with
-                // the walk. The walk frees no other struct or enum local.
+                // the walk. The walk frees no other struct, enum or tuple
+                // local.
                 if !param && !self.body_string_type(t) && self.body_fields_kept(t) {
                     tree.clear();
                     let mut size: u64 = 0;
@@ -11111,70 +11115,16 @@ impl Gen {
                 // small enum's words (`INST_EXIT_WORDS`, `INST_EXIT_MEMORY`)
                 // and one leaving from a handler's graph (`seq_drop_exit(0)`).
                 if i.op == Op::Closure {
-                    let x = add(row.i0, ii);
-                    let cfi = closure_graph_of(in self.program, in self.ctx.names, x);
-                    if cfi == NONE64 || cfi >= self.program.fn_count() {
+                    let mut taken = self.take_words();
+                    if !self.body_closure_owned(f, add(row.i0, ii), inout taken) {
                         return self.drop_refused(DROP_INST);
                     }
-                    let cf = self.program.function(cfi);
-                    let ch = self.body_header(cf);
-                    let cty = default_type(inout self.ctx.types, i.ty);
-                    let cnode = self.ctx.types.node(cty);
-                    if cnode.kind != TyKind::Fn || widen_u64(cnode.n) > ch.params.len() {
-                        return self.drop_refused(DROP_INST);
-                    }
-                    let captured = ch.params.len() -% widen_u64(cnode.n);
-                    let aliases = inc(i.a);
-                    let n_aliases = self.program.op(aliases);
-                    // The slots this closure borrows, which its moves list
-                    // names when it is not lent where it is written.
-                    let mut held = self.take_words();
-                    for ck in 0..captured {
-                        // A borrowed capture leaves its slot to this frame,
-                        // which frees it at each exit; a move of it is
-                        // refused below.
-                        let cname = u64_at(in ch.params, ck);
-                        let mut outer = cname;
-                        for j in 0..n_aliases {
-                            let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
-                            if self.program.op(at) == cname {
-                                outer = self.program.op(inc(at));
-                            }
-                        }
-                        if self.body_borrowed_capture(
-                            cf,
-                            cname,
-                            n32(u64_at(in ch.pty, ck)),
-                            u64_at(in ch.ppass, ck),
-                        )
-                            && self.body_closure_holds(f, x, outer)
-                        {
-                            held.push(outer);
-                            continue;
-                        }
-                        if word_in(in slots, cname) {
+                    for k in 0..taken.len() {
+                        if word_in(in slots, u64_at(in taken, k)) {
                             return self.drop_refused(DROP_INST);
                         }
-                        for j in 0..n_aliases {
-                            let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
-                            if self.program.op(at) == cname
-                                && word_in(in slots, self.program.op(inc(at)))
-                            {
-                                return self.drop_refused(DROP_INST);
-                            }
-                        }
                     }
-                    let moves_at = add(inc(aliases), n_aliases *% ALIAS_PAIR_WORDS);
-                    if add(CLOSURE_HEADER_WORDS, n_aliases *% ALIAS_PAIR_WORDS) < widen_u64(i.n) {
-                        let n_moves = self.program.op(moves_at);
-                        for k in 0..n_moves {
-                            let mroot = self.program.op(add(inc(moves_at), k *% ALIAS_PAIR_WORDS));
-                            if word_in(in slots, mroot) && !word_in(in held, mroot) {
-                                return self.drop_refused(DROP_INST);
-                            }
-                        }
-                    }
-                    self.recycle_words(sink held);
+                    self.recycle_words(sink taken);
                 }
                 if i.op == Op::Handle {
                     self.handler_moved_names(i, inout refused);
@@ -12038,39 +11988,53 @@ impl Gen {
         true
     }
 
-    // Whether value `v` is one read that moves a local: not a borrow, a
-    // write-through or a closure's capture.
-    fn body_local_move(in self, in h: Header, f: FnRow, v: u64) -> bool {
+    // Whether value `v` is one read that moves a local which nothing frees
+    // afterwards: not a borrow, a write-through or a closure's capture, and
+    // no drop slot keeps what was read.
+    fn body_local_move(inout self, in h: Header, f: FnRow, v: u64) -> bool {
         let mut moved = false;
         let mut definitions: u64 = 0;
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for j in 0..row.ic {
-                let i = self.program.inst(add(row.i0, j));
-                if widen_u64(i.dest) == v {
-                    definitions = inc(definitions);
-                    moved = i.op == Op::Read
-                        && self.program.op(add(i.a, READ_PASS)) == PASS_SINK
-                        && !self.body_is_capture(in h, self.program.op(i.a));
+                let x = add(row.i0, j);
+                let i = self.program.inst(x);
+                if widen_u64(i.dest) != v {
+                    continue;
                 }
+                definitions = inc(definitions);
+                if i.op != Op::Read
+                    || self.program.op(add(i.a, READ_PASS)) != PASS_SINK
+                    || self.program.op(add(i.a, READ_PROJECTIONS)) != 0
+                {
+                    continue;
+                }
+                let root = self.program.op(i.a);
+                moved = !self.body_is_capture(in h, root)
+                    && !self.body_borrowed_param(in h, root)
+                    && (self.body_drop_bit(root) == 0 || self.body_moved_read(in h, f, x));
             }
         }
         moved && definitions == 1
     }
 
-    // Appends the release of the whole box a `_` arm takes from the match
-    // over `value`, of type `t`. False, appending nothing, unless the match
-    // moves an owned `Box` that only it and its arms' binds use.
-    fn body_wild_box(
-        inout self,
-        in h: Header,
-        f: FnRow,
-        value: u64,
-        t: u32,
-        inout o: ChunkSeq[u64],
-    ) -> bool {
-        let d = default_type(inout self.ctx.types, t);
-        if !self.is_box(d) || self.is_shared(d) || self.is_atomic_box(d) {
+    // Whether the match or destructuring `let` over `value`, of type `t`,
+    // takes it for good, so that what its patterns discard has no other
+    // owner: a temporary or a moved local, matched once, that only the arms'
+    // binds use.
+    fn body_takes(inout self, in h: Header, f: FnRow, value: u64, t: u32) -> bool {
+        if !self.body_owns_memory(t) {
+            return false;
+        }
+        if !self.body_owned_temporary(f, value, 0) && !self.body_local_move(in h, f, value) {
+            return false;
+        }
+        if !self.body_scrutinee(f, value) {
+            return self.body_operand_uses(f, value) == 1;
+        }
+        // An arm may take the whole value, so the drop tree must release it
+        // all. A `let` needs that only of the parts it discards.
+        if !self.body_value_drop_supported(t) {
             return false;
         }
         match self.body_borrowed_scrutinee(in h, f, value) {
@@ -12079,13 +12043,10 @@ impl Gen {
             },
             Option::None => return false,
         }
-        if !self.body_owned_temporary(f, value, 0) && !self.body_local_move(in h, f, value) {
-            return false;
-        }
         let mut targets = self.take_words();
         let only = self.body_match_only(f, value, true, inout targets);
         self.recycle_words(sink targets);
-        only && self.body_discard_owned(t, inout o)
+        only
     }
 
     // Whether `value` is a temporary that one destructuring bind, and
@@ -12192,14 +12153,9 @@ impl Gen {
         supported
     }
 
-    // Plans the release of a discarded value of type `t`; false, planning
-    // nothing, when the drop tree cannot release it.
-    fn body_discard(inout self, t: u32, inout o: ChunkSeq[u64]) -> bool {
-        !contains_box(inout self.ctx, t) && self.body_discard_owned(t, inout o)
-    }
-
-    // `body_discard` of a value whose boxes nothing else releases either: a
-    // part of a consumed box, or a box a `_` arm takes.
+    // Plans the release of a discarded value of type `t`, the boxes it holds
+    // included; false, planning nothing, when the drop tree cannot release
+    // it.
     fn body_discard_owned(inout self, t: u32, inout o: ChunkSeq[u64]) -> bool {
         if !self.body_value_drop_supported(t) {
             return false;
@@ -12641,6 +12597,90 @@ impl Gen {
         false
     }
 
+    // The names the closure of instruction `x` takes from `f`: captures it
+    // does not borrow, and moves of names it holds no borrow of. False for a
+    // closure whose graph cannot be read.
+    fn body_closure_owned(inout self, f: FnRow, x: u64, inout taken: ChunkSeq[u64]) -> bool {
+        let i = self.program.inst(x);
+        let cfi = closure_graph_of(in self.program, in self.ctx.names, x);
+        if cfi == NONE64 || cfi >= self.program.fn_count() {
+            return false;
+        }
+        let cf = self.program.function(cfi);
+        let ch = self.body_header(cf);
+        let cty = default_type(inout self.ctx.types, i.ty);
+        let cnode = self.ctx.types.node(cty);
+        if cnode.kind != TyKind::Fn || widen_u64(cnode.n) > ch.params.len() {
+            return false;
+        }
+        let captured = ch.params.len() -% widen_u64(cnode.n);
+        let aliases = inc(i.a);
+        let n_aliases = self.program.op(aliases);
+        // The names this closure borrows, which its moves list names when
+        // it is not lent where it is written.
+        let mut held = self.take_words();
+        for ck in 0..captured {
+            // A borrowed capture leaves its slot to this frame, which frees
+            // it at each exit.
+            let cname = u64_at(in ch.params, ck);
+            let mut outer = cname;
+            for j in 0..n_aliases {
+                let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                if self.program.op(at) == cname {
+                    outer = self.program.op(inc(at));
+                }
+            }
+            if self.body_borrowed_capture(
+                cf,
+                cname,
+                n32(u64_at(in ch.pty, ck)),
+                u64_at(in ch.ppass, ck),
+            )
+                && self.body_closure_holds(f, x, outer)
+            {
+                held.push(outer);
+                continue;
+            }
+            taken.push(cname);
+            for j in 0..n_aliases {
+                let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                if self.program.op(at) == cname {
+                    taken.push(self.program.op(inc(at)));
+                }
+            }
+        }
+        let moves_at = add(inc(aliases), n_aliases *% ALIAS_PAIR_WORDS);
+        if add(CLOSURE_HEADER_WORDS, n_aliases *% ALIAS_PAIR_WORDS) < widen_u64(i.n) {
+            for k in 0..self.program.op(moves_at) {
+                let mroot = self.program.op(add(inc(moves_at), k *% ALIAS_PAIR_WORDS));
+                if !word_in(in held, mroot) {
+                    taken.push(mroot);
+                }
+            }
+        }
+        self.recycle_words(sink held);
+        true
+    }
+
+    // Whether a closure of `f` takes local `name`, or may.
+    fn body_taken_by_closure(inout self, f: FnRow, name: u64) -> bool {
+        let mut taken = self.take_words();
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                if self.program.inst(x).op == Op::Closure
+                    && !self.body_closure_owned(f, x, inout taken)
+                {
+                    return true;
+                }
+            }
+        }
+        let found = word_in(in taken, name);
+        self.recycle_words(sink taken);
+        found
+    }
+
     // Whether local `name` is a parameter the body borrows (not `sink`).
     fn body_borrowed_param(in self, in h: Header, name: u64) -> bool {
         for j in 0..h.params.len() {
@@ -13080,6 +13120,13 @@ impl Gen {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
         n.kind == TyKind::Named && self.ctx.world.lookup(n.name) != NONE32
+    }
+
+    // Whether `t` is a struct, enum or tuple: a value whose drop slot
+    // frees what its fields own.
+    fn body_aggregate_type(inout self.{ctx.types, ctx.world}, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        self.ctx.types.kind(d) == TyKind::Tuple || self.body_adt_type(d)
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).

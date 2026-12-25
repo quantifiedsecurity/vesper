@@ -1,0 +1,347 @@
+// @vesper/loom-auth: the tokens of a publication (manuscript section 11.5). A
+// publisher shows an identity token that a provider signed, proves it holds a
+// key of its own (RFC 9449, DPoP), and gets a capability token bound to that
+// key for one action on one package. Every later request carries the
+// capability token and a fresh proof. No input or output, and no clock: the
+// caller passes the time, in seconds since 1970, and the seeds.
+use self::jws::{
+    Token,
+    base64url,
+    copy_of,
+    has_type,
+    member,
+    member_text,
+    number_claim,
+    public_key,
+    put,
+    quoted,
+    read_token,
+    sign_token,
+    signed_by,
+    text_claim,
+    unbase64url,
+};
+use @vesper-std/sugar::ensure;
+use @vesper/crypto::{CryptoError, HashAlg, hash};
+use @vesper/loom-calculus::manifest_toml::put_dec;
+use @vesper/loom-calculus::seed_json::SEED_NONE;
+
+pub use self::jws::{base64url, member_text, number_claim, parsed_object, public_key, text_claim};
+
+// How long an identity token lasts.
+pub const IDENTITY_SECONDS: u64 = 600;
+// How long a capability token lasts.
+pub const CAPABILITY_SECONDS: u64 = 900;
+// How far a proof's time may be from the verifier's.
+pub const PROOF_SECONDS: u64 = 300;
+
+const IDENTITY_TYPE: Str = "JWT";
+const PROOF_TYPE: Str = "dpop+jwt";
+const CAPABILITY_TYPE: Str = "at+jwt";
+const STATEMENT_TYPE: Str = "vesper-yank+jwt";
+
+pub copy enum AuthError {
+    // Not a token of the expected shape and type.
+    TokenMalformed,
+    // Not signed by the key it has to be.
+    TokenSignature,
+    TokenExpired,
+    TokenIssuer,
+    TokenAudience,
+    // The proof is for another request or another capability token.
+    ProofRequest,
+    // The proof's time is too far from now.
+    ProofStale,
+    // The proof's key is not the one the capability token is bound to.
+    ProofKey,
+}
+
+pub struct Proof {
+    // The public key the proof is signed with.
+    pub key: ChunkSeq[u8],
+    // The key's RFC 7638 thumbprint.
+    pub thumbprint: ChunkSeq[u8],
+    // The proof's own identifier, which a server takes once.
+    pub id: ChunkSeq[u8],
+}
+
+pub struct Capability {
+    pub subject: ChunkSeq[u8],
+    // `publish:@scope/name` or `yank:@scope/name`.
+    pub scope: ChunkSeq[u8],
+    // The thumbprint of the key the token is bound to.
+    pub thumbprint: ChunkSeq[u8],
+}
+
+// What a proof is for: the request's method and URL, and the capability token
+// it goes with, empty when there is none.
+pub struct Request {
+    pub method: ChunkSeq[u8],
+    pub url: ChunkSeq[u8],
+    pub token: ChunkSeq[u8],
+}
+
+fn number_member(inout r#out: ChunkSeq[u8], in name: Str, value: u64) {
+    quoted(inout r#out, in name.as_bytes());
+    put(inout r#out, ":");
+    put_dec(inout r#out, value);
+}
+
+fn header_of(in kind: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"alg\":\"EdDSA\",");
+    member_text(inout r#out, in "typ", in kind.as_bytes());
+    put(inout r#out, "}");
+    r#out
+}
+
+// The unpadded base64url SHA-256 of `data`.
+fn digest(in data: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let held = handle Fail[CryptoError] in {
+        hash(HashAlg::Sha256, in data)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    base64url(in held.as_slice())
+}
+
+// The members of an Ed25519 public key as a JSON Web Key, in the order its
+// thumbprint takes them.
+fn key_members(in key: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",");
+    let spelled = base64url(in key);
+    member_text(inout r#out, in "x", in spelled.as_slice());
+    put(inout r#out, "}");
+    r#out
+}
+
+pub fn thumbprint(in key: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let members = key_members(in key);
+    digest(in members.as_slice())
+}
+
+// The identity token a provider with `seed` issues for `subject`.
+pub fn mint_identity(
+    in issuer: Slice[u8],
+    in subject: Slice[u8],
+    in audience: Slice[u8],
+    now: u64,
+    in seed: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut claims = ChunkSeq::new[u8]();
+    put(inout claims, "{");
+    member_text(inout claims, in "iss", in issuer);
+    put(inout claims, ",");
+    member_text(inout claims, in "sub", in subject);
+    put(inout claims, ",");
+    member_text(inout claims, in "aud", in audience);
+    put(inout claims, ",");
+    number_member(inout claims, in "iat", now);
+    put(inout claims, ",");
+    number_member(inout claims, in "exp", now +% IDENTITY_SECONDS);
+    put(inout claims, "}");
+    let header = header_of(in IDENTITY_TYPE);
+    sign_token(in header.as_slice(), in claims.as_slice(), in seed)
+}
+
+fn opened(in text: Slice[u8], in kind: Str) -> Token eff [Fail[AuthError]] {
+    match read_token(in text) {
+        Option::Some(token) => {
+            let typed = has_type(in token, in kind);
+            ensure typed else AuthError::TokenMalformed;
+            token
+        },
+        Option::None => Fail::raise(AuthError::TokenMalformed),
+    }
+}
+
+fn matches(in token: Token, in name: Str, in wanted: Slice[u8]) -> bool {
+    let held = text_claim(in token.claims, 0, in name);
+    held.as_slice().eq(in wanted)
+}
+
+// The subject of the identity token `text`, which the provider with the key
+// `provider` issued as `issuer` for `audience`.
+pub fn verify_identity(
+    in text: Slice[u8],
+    in provider: Slice[u8],
+    in issuer: Slice[u8],
+    in audience: Slice[u8],
+    now: u64,
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[AuthError]] {
+    let token = opened(in text, in IDENTITY_TYPE);
+    let signed = signed_by(in token, in provider);
+    ensure signed else AuthError::TokenSignature;
+    let issued = matches(in token, in "iss", in issuer);
+    ensure issued else AuthError::TokenIssuer;
+    let meant = matches(in token, in "aud", in audience);
+    ensure meant else AuthError::TokenAudience;
+    let live = number_claim(in token.claims, in "exp") > now;
+    ensure live else AuthError::TokenExpired;
+    let subject = text_claim(in token.claims, 0, in "sub");
+    let named = !subject.is_empty();
+    ensure named else AuthError::TokenMalformed;
+    subject
+}
+
+// A proof that the holder of `seed` sends `request` at `now`; `id` tells it
+// from every other. Empty when the seed cannot be used.
+pub fn mint_proof(
+    in request: Request,
+    in id: Slice[u8],
+    now: u64,
+    in seed: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let key = public_key(in seed);
+    let members = key_members(in key.as_slice());
+    let mut header = ChunkSeq::new[u8]();
+    put(inout header, "{\"alg\":\"EdDSA\",");
+    member_text(inout header, in "typ", in PROOF_TYPE.as_bytes());
+    put(inout header, ",\"jwk\":");
+    header.extend(in members.as_slice());
+    put(inout header, "}");
+    let mut claims = ChunkSeq::new[u8]();
+    put(inout claims, "{");
+    member_text(inout claims, in "htm", in request.method.as_slice());
+    put(inout claims, ",");
+    member_text(inout claims, in "htu", in request.url.as_slice());
+    put(inout claims, ",");
+    member_text(inout claims, in "jti", in id);
+    put(inout claims, ",");
+    number_member(inout claims, in "iat", now);
+    if !request.token.is_empty() {
+        put(inout claims, ",");
+        let bound = digest(in request.token.as_slice());
+        member_text(inout claims, in "ath", in bound.as_slice());
+    }
+    put(inout claims, "}");
+    sign_token(in header.as_slice(), in claims.as_slice(), in seed)
+}
+
+// The proof `text` for `request` at `now`. The caller refuses an identifier it
+// has taken before.
+pub fn verify_proof(in text: Slice[u8], in request: Request, now: u64) -> Proof
+    eff [Ffi[Crypto], Fail[AuthError]] {
+    let token = opened(in text, in PROOF_TYPE);
+    let jwk = member(in token.header, 0, in "jwk");
+    let keyed = jwk != SEED_NONE;
+    ensure keyed else AuthError::TokenMalformed;
+    let spelled = text_claim(in token.header, jwk, in "x");
+    let mut key = ChunkSeq::new[u8]();
+    let decoded = unbase64url(in spelled.as_slice(), inout key);
+    ensure decoded else AuthError::TokenMalformed;
+    let signed = signed_by(in token, in key.as_slice());
+    ensure signed else AuthError::TokenSignature;
+    let aimed = matches(in token, in "htm", in request.method.as_slice())
+        && matches(in token, in "htu", in request.url.as_slice());
+    ensure aimed else AuthError::ProofRequest;
+    if !request.token.is_empty() {
+        let bound = digest(in request.token.as_slice());
+        let carried = matches(in token, in "ath", in bound.as_slice());
+        ensure carried else AuthError::ProofRequest;
+    }
+    let at = number_claim(in token.claims, in "iat");
+    let fresh = at +% PROOF_SECONDS >= now && at <= now +% PROOF_SECONDS;
+    ensure fresh else AuthError::ProofStale;
+    let id = text_claim(in token.claims, 0, in "jti");
+    let numbered = !id.is_empty();
+    ensure numbered else AuthError::TokenMalformed;
+    let bound = thumbprint(in key.as_slice());
+    Proof { key, thumbprint: bound, id }
+}
+
+// The capability token a registry that signs with `seed` as `issuer` gives.
+pub fn mint_capability(
+    in issuer: Slice[u8],
+    in capability: Capability,
+    now: u64,
+    in seed: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut claims = ChunkSeq::new[u8]();
+    put(inout claims, "{");
+    member_text(inout claims, in "iss", in issuer);
+    put(inout claims, ",");
+    member_text(inout claims, in "sub", in capability.subject.as_slice());
+    put(inout claims, ",");
+    member_text(inout claims, in "scope", in capability.scope.as_slice());
+    put(inout claims, ",");
+    number_member(inout claims, in "iat", now);
+    put(inout claims, ",");
+    number_member(inout claims, in "exp", now +% CAPABILITY_SECONDS);
+    put(inout claims, ",\"cnf\":{");
+    member_text(inout claims, in "jkt", in capability.thumbprint.as_slice());
+    put(inout claims, "}}");
+    let header = header_of(in CAPABILITY_TYPE);
+    sign_token(in header.as_slice(), in claims.as_slice(), in seed)
+}
+
+// What the capability token `text` allows, checked against the registry's own
+// key and `proof`, which must be signed with the key the token is bound to.
+pub fn verify_capability(
+    in text: Slice[u8],
+    in registry: Slice[u8],
+    in issuer: Slice[u8],
+    in proof: Proof,
+    now: u64,
+) -> Capability eff [Ffi[Crypto], Fail[AuthError]] {
+    let token = opened(in text, in CAPABILITY_TYPE);
+    let signed = signed_by(in token, in registry);
+    ensure signed else AuthError::TokenSignature;
+    let issued = matches(in token, in "iss", in issuer);
+    ensure issued else AuthError::TokenIssuer;
+    let live = number_claim(in token.claims, in "exp") > now;
+    ensure live else AuthError::TokenExpired;
+    let confirmation = member(in token.claims, 0, in "cnf");
+    let confirmed = confirmation != SEED_NONE;
+    ensure confirmed else AuthError::TokenMalformed;
+    let bound = text_claim(in token.claims, confirmation, in "jkt");
+    let held = bound.as_slice().eq(in proof.thumbprint.as_slice());
+    ensure held else AuthError::ProofKey;
+    Capability {
+        subject: text_claim(in token.claims, 0, in "sub"),
+        scope: text_claim(in token.claims, 0, in "scope"),
+        thumbprint: bound,
+    }
+}
+
+// Why the release `name` at `version` is withdrawn, signed with the key of the
+// request that yanks it.
+pub struct Withdrawal {
+    pub name: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub reason: ChunkSeq[u8],
+}
+
+pub fn mint_withdrawal(in withdrawal: Withdrawal, now: u64, in seed: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto]] {
+    let mut claims = ChunkSeq::new[u8]();
+    put(inout claims, "{");
+    member_text(inout claims, in "name", in withdrawal.name.as_slice());
+    put(inout claims, ",");
+    member_text(inout claims, in "vers", in withdrawal.version.as_slice());
+    put(inout claims, ",");
+    member_text(inout claims, in "reason", in withdrawal.reason.as_slice());
+    put(inout claims, ",");
+    number_member(inout claims, in "iat", now);
+    put(inout claims, "}");
+    let header = header_of(in STATEMENT_TYPE);
+    sign_token(in header.as_slice(), in claims.as_slice(), in seed)
+}
+
+// The signed withdrawal `text`, which the key of `proof` signed.
+pub fn verify_withdrawal(in text: Slice[u8], in proof: Proof) -> Withdrawal
+    eff [Ffi[Crypto], Fail[AuthError]] {
+    let token = opened(in text, in STATEMENT_TYPE);
+    let signed = signed_by(in token, in proof.key.as_slice());
+    ensure signed else AuthError::TokenSignature;
+    let reason = text_claim(in token.claims, 0, in "reason");
+    let reasoned = !reason.is_empty();
+    ensure reasoned else AuthError::TokenMalformed;
+    Withdrawal {
+        name: text_claim(in token.claims, 0, in "name"),
+        version: text_claim(in token.claims, 0, in "vers"),
+        reason,
+    }
+}

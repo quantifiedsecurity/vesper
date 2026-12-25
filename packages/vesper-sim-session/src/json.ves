@@ -9,9 +9,6 @@
 // whitespace between tokens is skipped. Text that is not JSON, or an object
 // with a repeated key, is refused (serde_json never writes either).
 
-// Returned in place of a position when the text is not canonical-able JSON.
-const NOT_JSON: u64 = 18446744073709551615;
-
 const QUOTE: u8 = 0x22;
 const BACKSLASH: u8 = 0x5c;
 const SLASH: u8 = 0x2f;
@@ -139,22 +136,21 @@ fn hex4(in t: Slice[u8], i: u64) -> Option[u32] {
     Option::Some(v)
 }
 
-// The position after the string whose opening quote is at `i`, or
-// NOT_JSON when it is unterminated or holds a raw control character or a
-// bad escape.
-fn string_end(in t: Slice[u8], i: u64) -> u64 {
+// The position after the string whose opening quote is at `i`; `None` when
+// it is unterminated or holds a raw control character or a bad escape.
+fn string_end(in t: Slice[u8], i: u64) -> Option[u64] {
     let n = t.len();
     let mut j = i +% 1;
     loop {
         if j >= n {
-            return NOT_JSON;
+            return Option::None;
         }
         let b = byte(in t, j);
         if b == QUOTE {
-            return j +% 1;
+            return Option::Some(j +% 1);
         }
         if b < CONTROL_LIMIT {
-            return NOT_JSON;
+            return Option::None;
         }
         if b != BACKSLASH {
             j = j +% 1;
@@ -163,7 +159,7 @@ fn string_end(in t: Slice[u8], i: u64) -> u64 {
         let e = byte(in t, j +% 1);
         if e == LOWER_U {
             if hex4(in t, j +% UNICODE_DIGITS_AT).is_none() {
-                return NOT_JSON;
+                return Option::None;
             }
             j = j +% UNICODE_ESCAPE_BYTES;
         } else if e == QUOTE
@@ -177,26 +173,25 @@ fn string_end(in t: Slice[u8], i: u64) -> u64 {
         {
             j = j +% SHORT_ESCAPE_BYTES;
         } else {
-            return NOT_JSON;
+            return Option::None;
         }
     }
 }
 
-// The position after `word` at `i`, or NOT_JSON.
-fn literal_end(in t: Slice[u8], i: u64, in word: Str) -> u64 {
+// The position after `word` at `i`, if it is there.
+fn literal_end(in t: Slice[u8], i: u64, in word: Str) -> Option[u64] {
     let w = word.as_bytes();
     let end = i +% w.len();
     if end > t.len() || !t[i..end].eq(in w) {
-        NOT_JSON
+        Option::None
     } else {
-        end
+        Option::Some(end)
     }
 }
 
-// The position after the number, `true`, `false` or `null` at `i`, or
-// NOT_JSON. A number is kept as written, so only its characters are
-// checked.
-fn scalar_end(in t: Slice[u8], i: u64) -> u64 {
+// The position after the number, `true`, `false` or `null` at `i`, if one is
+// there. A number is kept as written, so only its characters are checked.
+fn scalar_end(in t: Slice[u8], i: u64) -> Option[u64] {
     let b = byte(in t, i);
     if b == LOWER_T {
         return literal_end(in t, i, in "true");
@@ -208,16 +203,16 @@ fn scalar_end(in t: Slice[u8], i: u64) -> u64 {
         return literal_end(in t, i, in "null");
     }
     if b != MINUS && !is_digit(b) {
-        return NOT_JSON;
+        return Option::None;
     }
     let mut j = i +% 1;
     loop {
         if j >= t.len() {
-            return j;
+            return Option::Some(j);
         }
         let c = byte(in t, j);
         if !is_digit(c) && c != DOT && c != LOWER_E && c != UPPER_E && c != PLUS && c != MINUS {
-            return j;
+            return Option::Some(j);
         }
         j = j +% 1;
     }
@@ -322,11 +317,12 @@ fn compare_keys(in t: Slice[u8], in members: ChunkSeq[u64], a: u64, b: u64) -> u
 }
 
 // Append the canonical form of the value at `i` (after any whitespace) to
-// `out`; the position after the value, or NOT_JSON.
-fn canon_value(in t: Slice[u8], i: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+// `out`; the position after the value, or `None` when the text is not
+// canonical-able JSON.
+fn canon_value(in t: Slice[u8], i: u64, inout r#out: ChunkSeq[u8]) -> Option[u64] {
     let start = skip_whitespace(in t, i);
     if start >= t.len() {
-        return NOT_JSON;
+        return Option::None;
     }
     let b = byte(in t, start);
     if b == OPEN_BRACE {
@@ -340,32 +336,29 @@ fn canon_value(in t: Slice[u8], i: u64, inout r#out: ChunkSeq[u8]) -> u64 {
     } else {
         scalar_end(in t, start)
     };
-    if end != NOT_JSON {
-        r#out.extend(in t[start..end]);
+    if let Option::Some(stop) = end {
+        r#out.extend(in t[start..stop]);
     }
     end
 }
 
-fn canon_array(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+fn canon_array(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> Option[u64] {
     r#out.push(OPEN_BRACKET);
     let mut i = skip_whitespace(in t, open +% 1);
     if byte(in t, i) == CLOSE_BRACKET {
         r#out.push(CLOSE_BRACKET);
-        return i +% 1;
+        return Option::Some(i +% 1);
     }
     loop {
-        i = canon_value(in t, i, inout r#out);
-        if i == NOT_JSON {
-            return NOT_JSON;
-        }
-        i = skip_whitespace(in t, i);
+        let after = canon_value(in t, i, inout r#out)?;
+        i = skip_whitespace(in t, after);
         let b = byte(in t, i);
         if b == CLOSE_BRACKET {
             r#out.push(CLOSE_BRACKET);
-            return i +% 1;
+            return Option::Some(i +% 1);
         }
         if b != COMMA {
-            return NOT_JSON;
+            return Option::None;
         }
         r#out.push(COMMA);
         i = i +% 1;
@@ -405,33 +398,27 @@ struct ObjectMembers {
     values: ChunkSeq[u8],
 }
 
-fn canon_object(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+fn canon_object(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> Option[u64] {
     let mut i = skip_whitespace(in t, open +% 1);
     if byte(in t, i) == CLOSE_BRACE {
         r#out.push(OPEN_BRACE);
         r#out.push(CLOSE_BRACE);
-        return i +% 1;
+        return Option::Some(i +% 1);
     }
     // Each member's canonical value goes to `values` first, so that the
     // members can be written in key order.
     let mut object = ObjectMembers { members: ChunkSeq::new[u64](), values: ChunkSeq::new[u8]() };
     loop {
         if byte(in t, i) != QUOTE {
-            return NOT_JSON;
+            return Option::None;
         }
-        let key_end = string_end(in t, i);
-        if key_end == NOT_JSON {
-            return NOT_JSON;
-        }
+        let key_end = string_end(in t, i)?;
         let colon = skip_whitespace(in t, key_end);
         if byte(in t, colon) != COLON {
-            return NOT_JSON;
+            return Option::None;
         }
         let value_start = object.values.len();
-        let after = canon_value(in t, colon +% 1, inout object.values);
-        if after == NOT_JSON {
-            return NOT_JSON;
-        }
+        let after = canon_value(in t, colon +% 1, inout object.values)?;
         object.members.push(i);
         object.members.push(key_end);
         object.members.push(value_start);
@@ -442,7 +429,7 @@ fn canon_object(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
             break;
         }
         if b != COMMA {
-            return NOT_JSON;
+            return Option::None;
         }
         i = skip_whitespace(in t, i +% 1);
     }
@@ -451,7 +438,7 @@ fn canon_object(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
     order.resize(count, 0);
     for m in 0..count {
         if !insert_member(in t, in object.members, inout order, m) {
-            return NOT_JSON;
+            return Option::None;
         }
     }
     r#out.push(OPEN_BRACE);
@@ -469,15 +456,15 @@ fn canon_object(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
         r#out.extend(in object.values[value_start..value_end]);
     }
     r#out.push(CLOSE_BRACE);
-    (i +% 1)
+    Option::Some(i +% 1)
 }
 
 // The canonical form of the JSON `text`, or None when `text` is not one
 // JSON value (with optional surrounding whitespace) or repeats a key.
 pub fn canonical_json(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](text.len());
-    let end = canon_value(in text, 0, inout r#out);
-    if end == NOT_JSON || skip_whitespace(in text, end) != text.len() {
+    let end = canon_value(in text, 0, inout r#out)?;
+    if skip_whitespace(in text, end) != text.len() {
         Option::None
     } else {
         Option::Some(r#out)

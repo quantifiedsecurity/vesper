@@ -56,6 +56,60 @@ fn agreement(group: u64, sink key: Ecdh, in peer: Slice[u8]) -> ChunkSeq[u8]
     secret
 }
 
+fn kem_keygen(inout point: ChunkSeq[u8], inout decapsulation: ChunkSeq[u8])
+    eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut seed = zeros(KEM_SEED);
+    let status = handle Fail[CryptoError] in {
+        random(inout seed.as_slice_mut());
+        point.resize(Size::MlKem768Ek, 0);
+        decapsulation.resize(Size::MlKem768Dk, 0);
+        mlkem768_keygen(
+            mlkem768_isa_detect(),
+            in seed.as_slice(),
+            inout point.as_slice_mut(),
+            inout decapsulation.as_slice_mut(),
+        );
+        Status::Ok
+    } with {
+        return value => value,
+        raise(error, _) => error.status,
+    };
+    erase(inout seed);
+    if status != Status::Ok {
+        erase(inout decapsulation);
+        Fail::raise(CryptoError { status });
+    }
+}
+
+// The share of a first QUIC offer: an ML-KEM-768 encapsulation key followed
+// by the public key of `scalar`, which the offer also carries on its own.
+pub fn hybrid_offer(in scalar: Slice[u8], inout decapsulation: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut point = ChunkSeq::new[u8]();
+    kem_keygen(inout point, inout decapsulation);
+    let public = public_share(in scalar);
+    point.extend(in public.as_slice());
+    point
+}
+
+// The shared secret for the group a server chose from that offer. The
+// decapsulation key is consumed either way.
+pub fn offered_secret(
+    group: u64,
+    inout decapsulation: ChunkSeq[u8],
+    in scalar: Slice[u8],
+    in peer: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut dk = ChunkSeq::new[u8]();
+    if group == X25519_MLKEM768 {
+        swap(inout dk, inout decapsulation);
+    } else {
+        erase(inout decapsulation);
+    }
+    let exchange = ClientKey { group, private: Option::None, decapsulation: dk };
+    client_secret(sink exchange, in scalar, in peer)
+}
+
 fn append_x25519(inout secret: ChunkSeq[u8], in scalar: Slice[u8], in peer: Slice[u8])
     eff [Ffi[Crypto], Fail[CryptoError]] {
     let at = secret.len();
@@ -128,9 +182,9 @@ pub fn server_secret(
     shared
 }
 
-pub fn client_key(group: u64, inout scalar: Slice[u8], inout point: ChunkSeq[u8]) -> ClientKey
+pub fn client_key(group: u64, in scalar: Slice[u8], inout point: ChunkSeq[u8]) -> ClientKey
     eff [Ffi[Crypto], Fail[CryptoError]] {
-    let mut decapsulation = ChunkSeq::new[u8]();
+    let decapsulation = ChunkSeq::new[u8]();
     if group == SECP256R1 || group == SECP384R1 {
         point.resize(share_size(group, false), 0);
         return match nist(group, inout point.as_slice_mut()) {
@@ -138,31 +192,8 @@ pub fn client_key(group: u64, inout scalar: Slice[u8], inout point: ChunkSeq[u8]
             Option::None => Fail::raise(CryptoError { status: Status::Failed }),
         };
     }
-    if group == X25519_MLKEM768 {
-        // Fresh classical key for the new group, alongside the KEM key.
-        random(inout scalar);
-        let mut seed = zeros(KEM_SEED);
-        let status = handle Fail[CryptoError] in {
-            random(inout seed.as_slice_mut());
-            point.resize(Size::MlKem768Ek, 0);
-            decapsulation.resize(Size::MlKem768Dk, 0);
-            mlkem768_keygen(
-                mlkem768_isa_detect(),
-                in seed.as_slice(),
-                inout point.as_slice_mut(),
-                inout decapsulation.as_slice_mut(),
-            );
-            Status::Ok
-        } with {
-            return value => value,
-            raise(error, _) => error.status,
-        };
-        erase(inout seed);
-        if status != Status::Ok {
-            erase(inout decapsulation);
-            Fail::raise(CryptoError { status });
-        }
-    } else if group != X25519 {
+    // A retry never asks for X25519MLKEM768: the first offer carries it.
+    if group != X25519 {
         Fail::raise(CryptoError { status: Status::Unsupported });
     }
     let public = public_share(in scalar);

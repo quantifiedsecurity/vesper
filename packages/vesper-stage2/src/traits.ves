@@ -708,6 +708,33 @@ pub fn mark_stub(inout tr.{is_stub}: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.is_stub, sym, 1);
 }
 
+// Whether function `name` is a boxed trait method's vtable stub.
+pub fn is_vtable_stub(in names: Names, name: u32) -> bool {
+    names.has_prefix(name, in VTABLE_STUB.as_bytes())
+}
+
+// Appends to `pairs` the type parameters of `application`'s trait with its
+// arguments, as a boxed object `dyn Trait[args]` fixes them, and returns how
+// many.
+pub fn application_pairs(
+    in tr: TraitInfo,
+    in types: Types,
+    application: u32,
+    inout pairs: ChunkSeq[Pair],
+) -> u64 {
+    let row = trait_at(in tr, trait_index(in tr, types.name(application)));
+    let mut count: u64 = 0;
+    for gi in 0..w(row.gn) {
+        if gi < types.arity(application) {
+            if let Option::Some(param) = tr.trait_generics.try_get(w(row.g0) +% gi) {
+                pairs.push(Pair { name: param.name, ty: types.arg(application, gi) });
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
 fn trait_at(in tr: TraitInfo, i: u64) -> TraitRow {
     match tr.traits.try_get(i) {
         Option::Some(t) => t,
@@ -1731,6 +1758,31 @@ pub fn boxed_trait(inout names: Names, in types: Types, ty: u32) -> u32 {
     types.name(inner)
 }
 
+// Whether `ty` is a boxed object `Box[dyn T]` of trait `trait_name`, with the
+// trait application `application` when that is not NONE32. A bound on it is
+// met by the object's vtable.
+fn boxed_receiver(
+    in names: Names,
+    in types: Types,
+    ty: u32,
+    trait_name: u32,
+    application: u32,
+) -> bool {
+    if ty == NONE32 || types.kind(ty) != TyKind::Named || types.arity(ty) != 1 {
+        return false;
+    }
+    let object = types.arg(ty, 0);
+    if types.name(ty) != names.lookup(in BOX_OBJECT_TYPE.as_bytes())
+        || types.kind(object) != TyKind::Named
+        || types.arity(object) != 1
+        || types.name(object) != names.lookup(in OBJECT_TYPE.as_bytes())
+    {
+        return false;
+    }
+    let inner = types.arg(object, 0);
+    types.name(inner) == trait_name && (application == NONE32 || inner == application)
+}
+
 // The object type `dyn T[args]` of a boxed object type, or NONE32.
 pub fn boxed_object(inout names: Names, in types: Types, ty: u32) -> u32 {
     if types.kind(ty) != TyKind::Named || types.arity(ty) != 1 {
@@ -2503,6 +2555,7 @@ pub copy struct MissingEvidence {
 fn callee_evidence(
     in p: Planner,
     in tr: TraitInfo,
+    in names: Names,
     inout types: Types,
     ctx: u32,
     callee: u32,
@@ -2520,10 +2573,19 @@ fn callee_evidence(
             continue;
         }
         let receiver = cvars.get(b.param);
+        let application = if b.trait_type == NONE32 {
+            NONE32
+        } else {
+            substitute(inout types, b.trait_type, in cvars)
+        };
+        if boxed_receiver(in names, in types, receiver, b.trait_name, application) {
+            // No conformance to select: keep the list aligned with the bounds.
+            r#out.push(Evidence { conf: NONE64, poll: NONE32, scope: 0 });
+            continue;
+        }
         let ev = if b.trait_type == NONE32 {
             evidence(in p, in tr, inout types, ctx, b.trait_name, receiver, span)
         } else {
-            let application = substitute(inout types, b.trait_type, in cvars);
             let stored = instance_evidence(
                 in p,
                 in tr,
@@ -2726,7 +2788,16 @@ fn stream_callee_evidence(
     span: u64,
     inout search: StreamSearch,
 ) -> Option[ChunkSeq[Evidence]] {
-    let evidence = match callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span) {
+    let evidence = match callee_evidence(
+        in p,
+        in tr,
+        in names,
+        inout types,
+        ctx,
+        callee,
+        in vars,
+        span,
+    ) {
         Result::Ok(evs) => evs,
         Result::Err(_) => return Option::None,
     };
@@ -3042,6 +3113,23 @@ fn visit(
             if mentions_generic(in a, in types, in f, recv) {
                 continue;
             }
+            if boxed_receiver(in names, in types, recv, c.trait_name, NONE32) {
+                // A bounded method on a boxed object goes through its
+                // vtable, as a method call on the box does.
+                let stub = vtable_stub_name(inout names, c.trait_name, c.method);
+                mark_boxed(inout p.plan, c.trait_name);
+                push_rename(
+                    inout p,
+                    ctx,
+                    c.s0,
+                    c.s1,
+                    c.site,
+                    stub,
+                    first_pass(in a, c.target),
+                    false,
+                );
+                continue;
+            }
             if names.spells(c.method, in STREAM_NEXT.as_bytes()) {
                 let carried = carried_stream_evidence(
                     in p,
@@ -3088,6 +3176,7 @@ fn visit(
                 let evs = match callee_evidence(
                     in p,
                     in tr,
+                    in names,
                     inout types,
                     ctx,
                     target,
@@ -3174,7 +3263,16 @@ fn visit(
         if !closed {
             continue;
         }
-        let evs = match callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0) {
+        let evs = match callee_evidence(
+            in p,
+            in tr,
+            in names,
+            inout types,
+            ctx,
+            g.callee,
+            in args,
+            g.s0,
+        ) {
             Result::Ok(evs) => evs,
             Result::Err(missing) => return Result::Err(missing),
         };
@@ -3271,7 +3369,16 @@ fn dyn_vtable(
                 w(cr.gn),
                 inout hv,
             );
-            let evs = match callee_evidence(in p, in tr, inout types, 0, generated, in hv, 0) {
+            let evs = match callee_evidence(
+                in p,
+                in tr,
+                in names,
+                inout types,
+                0,
+                generated,
+                in hv,
+                0,
+            ) {
                 Result::Ok(evs) => evs,
                 Result::Err(missing) => return Result::Err(missing),
             };

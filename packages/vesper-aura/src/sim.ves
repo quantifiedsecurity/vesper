@@ -1,5 +1,5 @@
 // sim_aura.rs: focus order, dispatch, audits and the topology encoding.
-use self::codes::{Budget, Event, Prop, ValueTag, WidgetKind, NONE_ID};
+use self::codes::{Budget, Event, Prop, ValueTag, WidgetKind};
 use self::{Query, RState, Recorder, TNode, Tree, ViewFault};
 use self::recording::{
     child_count,
@@ -22,6 +22,7 @@ use self::util::{
     limits_from,
     position,
     seq_bool,
+    seq_opt,
     seq_u64,
     tnode,
     tprop,
@@ -60,23 +61,19 @@ pub fn query_with(sink tree: Tree) -> Query {
 
 // Whether a mounted widget's bool property (`Prop::Enabled`, `Prop::Visible`) is false.
 pub fn flag_off(in s: RState, widget: u64, property: u64) -> bool {
-    let k = widget_slot(in s, widget, property);
-    if k == NONE_ID {
-        false
-    } else {
-        let v = rslot(in s.slots, k);
-        v.tag == ValueTag::Bool && v.payload == 0
-    }
+    let Option::Some(k) = widget_slot(in s, widget, property) else {
+        return false;
+    };
+    let v = rslot(in s.slots, k);
+    v.tag == ValueTag::Bool && v.payload == 0
 }
 
 pub fn mounted_label(in s: RState, widget: u64) -> bool {
-    let k = widget_slot(in s, widget, Prop::Text);
-    if k == NONE_ID {
-        false
-    } else {
-        let v = rslot(in s.slots, k);
-        v.tag == ValueTag::Text && !blank_seq(in s.text, v.tstart, v.tlen)
-    }
+    let Option::Some(k) = widget_slot(in s, widget, Prop::Text) else {
+        return false;
+    };
+    let v = rslot(in s.slots, k);
+    v.tag == ValueTag::Text && !blank_seq(in s.text, v.tstart, v.tlen)
 }
 
 // SimAura::focusable_order into `q.items`: depth-first pre-order of the
@@ -101,23 +98,28 @@ pub fn focus_order(in rec: Recorder, inout q.{items}: Query) {
         }
         top = dec(top);
         let id = seq_u64(in stack, top);
-        let i = widget_index(in rec.st, id);
-        if i != NONE_ID && !seq_bool(in seen, i) {
-            seen.try_set(i, true);
-            if !flag_off(in rec.st, id, Prop::Visible) && !flag_off(in rec.st, id, Prop::Enabled) {
-                let kind = rwidget(in rec.st.widgets, i).kind;
-                if kind == WidgetKind::Button || kind == WidgetKind::Input {
-                    q.items.push(id);
-                }
-                let n = child_count(in rec.st, id);
-                let mut j = n;
-                loop {
-                    if j == 0 {
-                        break;
+        if let Option::Some(i) = widget_index(in rec.st, id) {
+            if !seq_bool(in seen, i) {
+                seen.try_set(i, true);
+                if !flag_off(in rec.st, id, Prop::Visible)
+                    && !flag_off(in rec.st, id, Prop::Enabled)
+                {
+                    let kind = rwidget(in rec.st.widgets, i).kind;
+                    if kind == WidgetKind::Button || kind == WidgetKind::Input {
+                        q.items.push(id);
                     }
-                    j = dec(j);
-                    stack.try_set(top, redge(in rec.st.edges, child_edge(in rec.st, id, j)).child);
-                    top = inc(top);
+                    let n = child_count(in rec.st, id);
+                    let mut j = n;
+                    loop {
+                        if j == 0 {
+                            break;
+                        }
+                        j = dec(j);
+                        if let Option::Some(edge) = child_edge(in rec.st, id, j) {
+                            stack.try_set(top, redge(in rec.st.edges, edge).child);
+                            top = inc(top);
+                        }
+                    }
                 }
             }
         }
@@ -138,13 +140,12 @@ pub fn dispatch_if_subscribed(
     widget: u64,
     event: u64,
 ) {
-    let k = widget_sub(in rec.st, widget, event);
-    if k == NONE_ID {
-        q.has_handler = false;
-    } else {
+    if let Option::Some(k) = widget_sub(in rec.st, widget, event) {
         q.has_handler = true;
         q.sub = rsub(in rec.st.subs, k).serial;
         q.handler = rsub(in rec.st.subs, k).handler;
+    } else {
+        q.has_handler = false;
     }
 }
 
@@ -160,21 +161,21 @@ pub fn do_sim_focus(in rec: Recorder, has_focus: bool, focused: u64, forward: bo
         return q;
     }
     q.found = true;
-    let at = if has_focus {
+    let at: Option[u64] = if has_focus {
         position(in q.items, focused)
     } else {
-        NONE_ID
+        Option::None
     };
-    let next = if at == NONE_ID {
-        if forward {
-            seq_u64(in q.items, 0)
-        } else {
-            seq_u64(in q.items, dec(n))
-        }
-    } else if forward {
-        seq_u64(in q.items, inc(at) % n)
-    } else {
-        seq_u64(in q.items, dec(add(at, n)) % n)
+    let next = match at {
+        Option::Some(at) => seq_u64(
+            in q.items,
+            if forward {
+                inc(at) % n
+            } else {
+                dec(add(at, n)) % n
+            },
+        ),
+        Option::None => seq_u64(in q.items, if forward { 0 } else { dec(n) }),
     };
     q.target = next;
     dispatch_if_subscribed(in rec, inout q, next, Event::Focused);
@@ -187,7 +188,7 @@ pub fn do_sim_focus(in rec: Recorder, has_focus: bool, focused: u64, forward: bo
 pub fn do_sim_trigger(in rec: Recorder, same_session: bool, widget: u64, event: u64) -> Query {
     let mut q = query_new();
     focus_order(in rec, inout q);
-    if !same_session || !rec.st.has_session || position(in q.items, widget) == NONE_ID {
+    if !same_session || !rec.st.has_session || position(in q.items, widget) == Option::None {
         q.code = 1;
         return q;
     }
@@ -201,7 +202,7 @@ pub fn do_sim_trigger(in rec: Recorder, same_session: bool, widget: u64, event: 
 pub fn do_sim_still_focusable(in rec: Recorder, widget: u64) -> Query {
     let mut q = query_new();
     focus_order(in rec, inout q);
-    q.found = position(in q.items, widget) != NONE_ID;
+    q.found = position(in q.items, widget) != Option::None;
     q
 }
 
@@ -250,29 +251,32 @@ pub fn do_sim_audit(in rec: Recorder) -> Query {
             top = dec(top);
             let id = seq_u64(in stack, top);
             let parent_visible = seq_bool(in flags, top);
-            let i = widget_index(in rec.st, id);
-            if i != NONE_ID && !seq_bool(in seen, i) {
-                seen.try_set(i, true);
-                let visible = parent_visible && !flag_off(in rec.st, id, Prop::Visible);
-                let w = rwidget(in rec.st.widgets, i);
-                audit_one(
-                    inout q,
-                    w.kind,
-                    visible,
-                    mounted_label(in rec.st, id),
-                    widget_sub_count(in rec.st, id) != 0,
-                    id,
-                );
-                let n = child_count(in rec.st, id);
-                let mut j = n;
-                loop {
-                    if j == 0 {
-                        break;
+            if let Option::Some(i) = widget_index(in rec.st, id) {
+                if !seq_bool(in seen, i) {
+                    seen.try_set(i, true);
+                    let visible = parent_visible && !flag_off(in rec.st, id, Prop::Visible);
+                    let w = rwidget(in rec.st.widgets, i);
+                    audit_one(
+                        inout q,
+                        w.kind,
+                        visible,
+                        mounted_label(in rec.st, id),
+                        widget_sub_count(in rec.st, id) != 0,
+                        id,
+                    );
+                    let n = child_count(in rec.st, id);
+                    let mut j = n;
+                    loop {
+                        if j == 0 {
+                            break;
+                        }
+                        j = dec(j);
+                        if let Option::Some(edge) = child_edge(in rec.st, id, j) {
+                            stack.try_set(top, redge(in rec.st.edges, edge).child);
+                            flags.try_set(top, visible);
+                            top = inc(top);
+                        }
                     }
-                    j = dec(j);
-                    stack.try_set(top, redge(in rec.st.edges, child_edge(in rec.st, id, j)).child);
-                    flags.try_set(top, visible);
-                    top = inc(top);
                 }
             }
         }
@@ -296,33 +300,29 @@ pub fn do_sim_audit(in rec: Recorder) -> Query {
 }
 
 // The index of tree node `n`'s property, or none.
-pub fn tree_prop(in t: Tree, n: TNode, property: u64) -> u64 {
+pub fn tree_prop(in t: Tree, n: TNode, property: u64) -> Option[u64] {
     for j in 0..n.pcount {
         if tprop(in t.props, add(n.pstart, j)).property == property {
-            return add(n.pstart, j);
+            return Option::Some(add(n.pstart, j));
         }
     }
-    NONE_ID
+    Option::None
 }
 
 pub fn tree_flag_off(in t: Tree, n: TNode, property: u64) -> bool {
-    let k = tree_prop(in t, n, property);
-    if k == NONE_ID {
-        false
-    } else {
-        let p = tprop(in t.props, k);
-        p.tag == ValueTag::Bool && p.payload == 0
-    }
+    let Option::Some(k) = tree_prop(in t, n, property) else {
+        return false;
+    };
+    let p = tprop(in t.props, k);
+    p.tag == ValueTag::Bool && p.payload == 0
 }
 
 pub fn tree_label(in t: Tree, n: TNode, in text: Slice[u8]) -> bool {
-    let k = tree_prop(in t, n, Prop::Text);
-    if k == NONE_ID {
-        false
-    } else {
-        let p = tprop(in t.props, k);
-        p.tag == ValueTag::Text && !blank_slice(in text, p.tstart, p.tlen)
-    }
+    let Option::Some(k) = tree_prop(in t, n, Prop::Text) else {
+        return false;
+    };
+    let p = tprop(in t.props, k);
+    p.tag == ValueTag::Text && !blank_slice(in text, p.tstart, p.tlen)
 }
 
 // audit_view_tree: validate, then audit in pre-order with the visibility a
@@ -344,11 +344,9 @@ pub fn do_audit_tree(in words: Slice[u64], in text: Slice[u8], in limits: Slice[
     for oi in 0..q.tree.order.len() {
         let ti = seq_u64(in q.tree.order, oi);
         let node = tnode(in q.tree.nodes, ti);
-        let parent = seq_u64(in q.tree.parent, ti);
-        let parent_visible = if parent == NONE_ID {
-            true
-        } else {
-            seq_bool(in flags, parent)
+        let parent_visible = match seq_opt(in q.tree.parent, ti) {
+            Option::Some(parent) => seq_bool(in flags, parent),
+            Option::None => true,
         };
         let visible = parent_visible && !tree_flag_off(in q.tree, node, Prop::Visible);
         flags.try_set(ti, visible);
@@ -409,7 +407,7 @@ pub fn do_encode_tree(in words: Slice[u64], in text: Slice[u8], in limits: Slice
             q.values.push(property);
             q.values.push(ti);
             q.values.push(
-                if tree_prop(in q.tree, node, property) == NONE_ID {
+                if tree_prop(in q.tree, node, property) == Option::None {
                     0
                 } else {
                     1

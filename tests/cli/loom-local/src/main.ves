@@ -1,7 +1,8 @@
 // The folder registry's command line: built with the compiler under test
 // (`VESPER`), then run over sample packages. Each publication reads the
-// journal the ones before it wrote. On Linux the compiler runs under
-// `vesper-confine`, built here too and tried on what it must refuse.
+// journal the ones before it wrote. It then serves the registry and publishes
+// and yanks through it. On Linux the compiler runs under `vesper-confine`,
+// built here too and tried on what it must refuse.
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
@@ -18,8 +19,16 @@ use @vesper-std/process::{
     arg_bytes,
     command_path,
     env_bytes,
+    null,
     output,
+    process_group,
+    release,
+    spawn,
+    stderr_stream,
+    stdio,
+    stdout_stream,
     success,
+    unix_seconds,
 };
 
 const COMPILER: Str = "VESPER";
@@ -65,6 +74,28 @@ const PACKAGE_NAME: Str = "@acme/str";
 const YANKED_VERSION: Str = "1.0.0";
 const YANKED: Str = "\"yanked\":true";
 const ALREADY_YANKED: Str = "already yanked";
+// The server's commands and what they say.
+const GRANT: Str = "grant";
+const LOGIN: Str = "login";
+const UPLOAD: Str = "upload";
+const PORT_FLAG: Str = "--port";
+const ID_TOKEN: Str = "VESPER_ID_TOKEN";
+const PUBLISHER: Str = "alice";
+const STRANGER: Str = "mallory";
+const THIRD_VERSION: Str = "1.2.0";
+const SERVED_VERSION: Str = "1.1.0";
+const REASON: Str = "a bad build";
+const FORBIDDEN: Str = "403";
+const PUBLISHED: Str = "published @acme/str 1.2.0";
+const NOT_ANSWERED: Str = "did not answer";
+const ELSEWHERE: Str = "http://example.com";
+const LOCAL_ONLY: Str = "must be at http://127.0.0.1";
+const URL_PREFIX: Str = "http://127.0.0.1:";
+// The server's port: one of these, chosen by the clock.
+const FIRST_PORT: u64 = 20000;
+const PORTS: u64 = 20000;
+// How many times to ask a server that has not started listening.
+const START_ATTEMPTS: u64 = 200;
 const DUPLICATE: Str = "already published";
 const INDEX: Str = "/registry/public/index/@acme/str/records.ndjson";
 const FIRST_VERSION: Str = "\"vers\":\"1.0.0\"";
@@ -390,6 +421,205 @@ fn withdraws(in tool: Slice[u8], in registry: Slice[u8], inout said: ChunkSeq[u8
     success(finished.status)
 }
 
+fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut digits = text(in "");
+    let mut rest = value;
+    loop {
+        digits.push(wrapping_u8(wrapping_u64(DIGIT_ZERO) +% rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..digits.len() {
+        r#out.push(digits.try_get(digits.len() -% 1 -% i).unwrap_or(DIGIT_ZERO));
+    }
+    r#out
+}
+
+// `tool`, with `token` as the identity token it signs in with.
+fn client(
+    in tool: Slice[u8],
+    in token: Slice[u8],
+    in command: Str,
+    in target: Slice[u8],
+) -> ProcCommand {
+    let mut c = command_path(in tool);
+    env_bytes(inout c, in ID_TOKEN, in token);
+    arg_bytes(inout c, in command.as_bytes());
+    arg_bytes(inout c, in target);
+    c
+}
+
+// An identity token for `account`, without its line feed.
+fn signs_in(in tool: Slice[u8], in account: Str, inout token: ChunkSeq[u8])
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in LOGIN.as_bytes());
+    arg_bytes(inout c, in account.as_bytes());
+    let finished = output(sink c);
+    token.clear();
+    token.extend(in finished.stdout.as_slice());
+    let _ = token.pop();
+}
+
+// Publishes and yanks through the server at `url`, which is running.
+fn served_cases(
+    in tool: Slice[u8],
+    in registry: Slice[u8],
+    in url: Slice[u8],
+    in package: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+    let mut stranger = ChunkSeq::new[u8]();
+    signs_in(in tool, in STRANGER, inout stranger);
+
+    // The first request waits for the server to listen.
+    for _attempt in 0..START_ATTEMPTS {
+        let mut c = client(in tool, in stranger.as_slice(), in UPLOAD, in url);
+        arg_bytes(inout c, in package);
+        let _ = finish(sink c, inout said);
+        if !holds(in said.as_slice(), in NOT_ANSWERED) {
+            break;
+        }
+    }
+    expect(
+        holds(in said.as_slice(), in FORBIDDEN),
+        in "served: an account without the package",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in PUBLISHED),
+        in "served: an upload",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in DUPLICATE),
+        in "served: the same version twice",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in stranger.as_slice(), in YANK, in url);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in SERVED_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in FORBIDDEN),
+        in "served: a stranger's yank",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in publisher.as_slice(), in YANK, in url);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in SERVED_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "served: a yank", in said.as_slice(), inout all);
+
+    let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in ELSEWHERE.as_bytes());
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in LOCAL_ONLY),
+        in "served: only this machine",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // A reload of the journal holds the yank the server made.
+    let mut c = client(in tool, in publisher.as_slice(), in YANK, in registry);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in SERVED_VERSION.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in ALREADY_YANKED),
+        in "served: the yank is journalled",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Grants the publisher the package, serves the registry and runs the cases
+// against it.
+fn serving(
+    in tool: Slice[u8],
+    in compiler: Slice[u8],
+    in confine: Slice[u8],
+    in registry: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in GRANT.as_bytes());
+    arg_bytes(inout c, in registry);
+    arg_bytes(inout c, in PUBLISHER.as_bytes());
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "a grant", in said.as_slice(), inout all);
+
+    let package = under(in work, in "/third");
+    write_package(in package.as_slice(), in THIRD_VERSION, in SECOND_SOURCE);
+    let time = unix_seconds().unwrap_or(0);
+    let port = decimal(FIRST_PORT +% time % PORTS);
+    let mut server = command_path(in tool);
+    env_bytes(inout server, in TOOL_COMPILER, in compiler);
+    env_bytes(inout server, in TOOL_CONFINE, in confine);
+    arg_bytes(inout server, in SERVE.as_bytes());
+    arg_bytes(inout server, in registry);
+    arg_bytes(inout server, in PORT_FLAG.as_bytes());
+    arg_bytes(inout server, in port.as_slice());
+    if confine.is_empty() {
+        arg_bytes(inout server, in UNCONFINED_FLAG.as_bytes());
+    }
+    stdio(inout server, stdout_stream(), null());
+    stdio(inout server, stderr_stream(), null());
+    process_group(inout server);
+    let mut url = text(in URL_PREFIX);
+    url.extend(in port.as_slice());
+    match spawn(sink server) {
+        Result::Ok(started) => {
+            let mut child = started;
+            // A failure must not leave the server running.
+            let ran = handle Fail[IoError] in {
+                served_cases(
+                    in tool,
+                    in registry,
+                    in url.as_slice(),
+                    in package.as_slice(),
+                    inout all,
+                );
+                true
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            release(sink child);
+            expect(ran, in "the server cases run", in said.as_slice(), inout all);
+        },
+        Result::Err(_) => {
+            expect(false, in "the server starts", in said.as_slice(), inout all);
+        },
+    }
+}
+
 fn cases(
     in compiler: Slice[u8],
     in repository: Slice[u8],
@@ -516,6 +746,14 @@ fn cases(
         lines == 3 && holds(in records.as_slice(), in YANKED),
         in "the index logs the yank as a new record",
         in records.as_slice(),
+        inout all,
+    );
+    serving(
+        in tool.as_slice(),
+        in compiler,
+        in confine.as_slice(),
+        in registry.as_slice(),
+        in work,
         inout all,
     );
     if !confine.is_empty() {

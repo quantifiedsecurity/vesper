@@ -63,6 +63,7 @@ use @vesper/front::kinds::{
     k_match,
     k_minus,
     k_r_paren,
+    k_semi,
     k_suffixed_int,
     k_whitespace,
 };
@@ -133,6 +134,9 @@ const VARIANT_COLLAPSIBLE_IF: u8 = 1;
 const VARIANT_REDUNDANT_ELSE: u8 = 2;
 const VARIANT_SINGLE_MATCH: u8 = 3;
 const VARIANT_COPY_TAIL: u8 = 4;
+const VARIANT_BOOLEAN_RETURN_IF: u8 = 5;
+const VARIANT_BOOLEAN_MATCH: u8 = 6;
+const PAT_LITERAL: u8 = 3;
 const MAX_EQUALITY_DEPTH: u64 = 32;
 const SHARED_CONSTRUCTOR: Str = "Shared";
 
@@ -200,6 +204,10 @@ pub fn idiom_message(finding: IdiomFinding) -> Str {
             "this single-arm match can use a destructuring let"
         } else if finding.variant == VARIANT_COPY_TAIL {
             "all fields are copied from the same value; use the base directly"
+        } else if finding.variant == VARIANT_BOOLEAN_RETURN_IF {
+            "this if/else only returns boolean literals; return its condition or its negation"
+        } else if finding.variant == VARIANT_BOOLEAN_MATCH {
+            "this boolean match is redundant; use its scrutinee or its negation"
         } else {
             "this conditional can be written as its condition or its negation"
         }
@@ -819,6 +827,71 @@ fn bool_tail(in ast: Ast, child: u32) -> Option[bool] {
     }
 }
 
+fn bool_return_tail(in ast: Ast, child: u32) -> Option[bool] {
+    let inner = only_expression(in ast, child);
+    if inner == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, inner);
+    if e.kind != EX_RETURN || e.a == none() {
+        return Option::None;
+    }
+    let val = expr_at(in ast, e.a);
+    if val.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, val.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
+fn bool_pat_value(in ast: Ast, pat_id: u32) -> Option[bool] {
+    let pat = @vesper/ast::pat_at(in ast, pat_id);
+    if pat.kind != PAT_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, pat.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
+fn bool_expr_value(in ast: Ast, id: u32) -> Option[bool] {
+    let inner = unwrap_trivial_block(in ast, id);
+    if inner == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, inner);
+    if e.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, e.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
+fn bool_match_polarity(in ast: Ast, arm_list: u32) -> Option[bool] {
+    if list_len(in ast, arm_list) != PAIR_WORDS *% 2 {
+        return Option::None;
+    }
+    let p0 = bool_pat_value(in ast, list_at(in ast, arm_list, 0))?;
+    let v0 = bool_expr_value(in ast, list_at(in ast, arm_list, PAIR_VALUE))?;
+    let p1 = bool_pat_value(in ast, list_at(in ast, arm_list, PAIR_WORDS))?;
+    let v1 = bool_expr_value(in ast, list_at(in ast, arm_list, PAIR_WORDS +% PAIR_VALUE))?;
+    if p0 == p1 || v0 == v1 {
+        return Option::None;
+    }
+    Option::Some(p0 == v0)
+}
+
 fn is_zero_literal(in ast: Ast, id: u32) -> bool {
     let e = expr_at(in ast, id);
     if e.kind != EX_LITERAL {
@@ -1065,6 +1138,23 @@ fn scan_surface(
                 }
             },
             _ => {
+                let boolean_return = match (
+                    bool_return_tail(in ast, e.b),
+                    bool_return_tail(in ast, e.c),
+                ) {
+                    (Option::Some(left), Option::Some(right)) => left != right,
+                    _ => false,
+                };
+                if boolean_return {
+                    add_finding(
+                        inout r#out,
+                        BOOLEAN_IF,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        VARIANT_BOOLEAN_RETURN_IF,
+                    );
+                }
                 if e.c == none() {
                     let then_block = expr_at(in ast, e.b);
                     if then_block.kind == EX_BLOCK {
@@ -1088,7 +1178,10 @@ fn scan_surface(
                     }
                 } else {
                     let t1 = unwrap_trivial_block(in ast, e.b);
-                    if diverges(in ast, e.b, 0) && expr_at(in ast, e.c).kind == EX_BLOCK {
+                    if !boolean_return
+                        && diverges(in ast, e.b, 0)
+                        && expr_at(in ast, e.c).kind == EX_BLOCK
+                    {
                         add_finding(
                             inout r#out,
                             BOOLEAN_IF,
@@ -1124,6 +1217,18 @@ fn scan_surface(
                 widen_u64(e.start),
                 widen_u64(e.end),
                 VARIANT_SINGLE_MATCH,
+            );
+        }
+        if bool_match_polarity(in ast, e.b) != Option::None
+            && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
+        {
+            add_finding(
+                inout r#out,
+                BOOLEAN_IF,
+                fi,
+                widen_u64(e.start),
+                widen_u64(e.end),
+                VARIANT_BOOLEAN_MATCH,
             );
         }
         if same_scalar_place || has_duplicate_literal_arms(in ast, e.b) {
@@ -1916,6 +2021,57 @@ pub fn idiom_boolean_replacement(
                 return Option::None;
             }
             result.extend(in " }".as_bytes());
+        } else if finding.variant == VARIANT_BOOLEAN_MATCH && e.kind == EX_MATCH {
+            let identity = bool_match_polarity(in ast, e.b)?;
+            let mut search = expression_walk(in ast, false);
+            if has_isa_supported(in ast, e.a, inout search) {
+                return Option::None;
+            }
+            let scrutinee = expr_at(in ast, e.a);
+            let group = scrutinee.kind != EX_NAME && scrutinee.kind != EX_LITERAL;
+            result.extend(in "(".as_bytes());
+            if !identity {
+                result.extend(in "!".as_bytes());
+            }
+            if !identity && group {
+                result.extend(in "(".as_bytes());
+            }
+            if !append_part(inout result, in bytes, finding, scrutinee) {
+                return Option::None;
+            }
+            if !identity && group {
+                result.extend(in ")".as_bytes());
+            }
+            result.extend(in ")".as_bytes());
+        } else if finding.variant == VARIANT_BOOLEAN_RETURN_IF && e.kind == EX_IF {
+            let yes = bool_return_tail(in ast, e.b)?;
+            let no = bool_return_tail(in ast, e.c)?;
+            let mut search = expression_walk(in ast, false);
+            if yes == no || has_isa_supported(in ast, e.a, inout search) {
+                return Option::None;
+            }
+            let condition = expr_at(in ast, e.a);
+            let group = condition.kind != EX_NAME && condition.kind != EX_LITERAL;
+            result.extend(in "return ".as_bytes());
+            if !yes {
+                result.extend(in "!".as_bytes());
+            }
+            if !yes && group {
+                result.extend(in "(".as_bytes());
+            }
+            if !append_part(inout result, in bytes, finding, condition) {
+                return Option::None;
+            }
+            if !yes && group {
+                result.extend(in ")".as_bytes());
+            }
+            let mut next = token_at(in tokens, finding.end);
+            while next < tokens.kind.len() && trivia(token_kind(in tokens, next)) {
+                next = next +% 1;
+            }
+            if token_kind(in tokens, next) != k_semi() {
+                result.extend(in ";".as_bytes());
+            }
         } else if e.kind != EX_IF {
             continue;
         } else if finding.variant == VARIANT_COLLAPSIBLE_IF {
@@ -3557,6 +3713,29 @@ test {
                 in "if (a) && (b) { return 1; }",
             )
             && count_code(in non_bool, BOOLEAN_IF) == 0
+    }
+
+    fn test_l0621_boolean_match_and_return() -> bool {
+        let both = run_idioms(
+            in "fn f(c: bool) -> bool { if c { return true; } else { return false; } }"
+        );
+        count_code(in both, BOOLEAN_IF) == 1
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { if c { return true; } else { return false; } }",
+                in "return c;",
+            )
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { if c { return false; } else { return true; }; }",
+                in "return !c",
+            )
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { match c { true => true, false => false } }",
+                in "(c)",
+            )
+            && boolean_fix_matches(
+                in "fn f(a: u64) -> bool { match a == 1 { true => false, false => true } }",
+                in "(!(a == 1))",
+            )
     }
 
     fn test_l0621_single_arm_and_guard() -> bool {

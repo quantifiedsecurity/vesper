@@ -1,5 +1,5 @@
 // recording.rs: applying a transaction and the final checks.
-use self::codes::{Budget, Invalid, OpTag, ValueTag, MAX_U64, NONE_ID};
+use self::codes::{Budget, Invalid, OpTag, ValueTag, MAX_U64};
 use self::{BackendFault, Lim, Op, RSlot, RState, Recorder};
 use self::recording::{copy_state, redge, rslot, rwidget, session_ok, widget_index};
 use self::slots::{
@@ -10,7 +10,7 @@ use self::slots::{
     patch_subscribe,
     patch_unbind_slot,
 };
-use self::util::{add, bytes_eq, dec, fits, get_u64, inc, lim_ok, seq_bool, seq_u64};
+use self::util::{add, bytes_eq, dec, fits, get_u64, inc, lim_ok, seq_bool, seq_opt, seq_u64};
 use self::widgets::{patch_create, patch_destroy, patch_set_root};
 
 // The words of one encoded patch: the tag, then every identity as a
@@ -158,12 +158,12 @@ pub fn validate_final(in rec: Recorder) -> Option[BackendFault] {
     let nw = rec.stage.widgets.len();
     let mut first: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(nw));
     first.resize(inc(nw), 0);
-    let mut owner = ChunkSeq::with_capacity[u64](inc(ne));
-    owner.resize(ne, NONE_ID);
+    let mut owner = ChunkSeq::with_capacity[Option[u64]](inc(ne));
+    owner.resize(ne, Option::None);
     for e in 0..ne {
         let p = widget_index(in rec.stage, redge(in rec.stage.edges, e).parent);
         owner.try_set(e, p);
-        if p != NONE_ID {
+        if let Option::Some(p) = p {
             let count = seq_u64(in first, inc(p));
             first.try_set(inc(p), inc(count));
         }
@@ -177,11 +177,10 @@ pub fn validate_final(in rec: Recorder) -> Option[BackendFault] {
     for i in 0..nw {
         next_at.try_set(i, seq_u64(in first, i));
     }
-    let mut kids: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ne);
-    kids.resize(ne, NONE_ID);
+    let mut kids: ChunkSeq[Option[u64]] = ChunkSeq::with_capacity[Option[u64]](ne);
+    kids.resize(ne, Option::None);
     for e in 0..ne {
-        let p = seq_u64(in owner, e);
-        if p != NONE_ID {
+        if let Option::Some(p) = seq_opt(in owner, e) {
             let at = seq_u64(in next_at, p);
             kids.try_set(at, widget_index(in rec.stage, redge(in rec.stage.edges, e).child));
             next_at.try_set(p, inc(at));
@@ -194,7 +193,7 @@ pub fn validate_final(in rec: Recorder) -> Option[BackendFault] {
     // pending visits are bounded by the root plus one per edge.
     let mut stack = owner;
     let mut depths = next_at;
-    stack.resize(inc(ne), 0);
+    stack.resize(inc(ne), Option::None);
     depths.resize(inc(ne), 0);
     stack.try_set(0, widget_index(in rec.stage, rec.stage.root));
     depths.try_set(0, 1);
@@ -205,30 +204,29 @@ pub fn validate_final(in rec: Recorder) -> Option[BackendFault] {
             break;
         }
         top = dec(top);
-        let i = seq_u64(in stack, top);
+        let entry = seq_opt(in stack, top);
         let depth = seq_u64(in depths, top);
         if depth > lim.depth {
             return budget(Budget::Depth);
         }
-        if i != NONE_ID && seq_bool(in seen_at, i) {
-            return invalid(Invalid::Cycle);
-        }
-        if i == NONE_ID {
+        let Option::Some(i) = entry else {
             return stale_widget();
+        };
+        if seq_bool(in seen_at, i) {
+            return invalid(Invalid::Cycle);
         }
         seen_at.try_set(i, true);
         seen = inc(seen);
         let widget = rwidget(in rec.stage.widgets, i).serial;
         for k in seq_u64(in first, i)..seq_u64(in first, inc(i)) {
-            let c = seq_u64(in kids, k);
-            if c == NONE_ID {
+            let Option::Some(c) = seq_opt(in kids, k) else {
                 return stale_widget();
-            }
+            };
             let cw = rwidget(in rec.stage.widgets, c);
             if !cw.has_parent || cw.parent != widget {
                 return invalid(Invalid::BrokenParent);
             }
-            stack.try_set(top, c);
+            stack.try_set(top, Option::Some(c));
             depths.try_set(top, inc(depth));
             top = inc(top);
         }

@@ -7456,6 +7456,7 @@ pub fn compile_x86_64_elf(inout low: L, entry: u32, in name: Slice[u8]) -> Chunk
 }
 
 pub fn compile_elf(inout low: L, entry: u32, in name: Slice[u8], aarch64: bool) -> ChunkSeq[u8] {
+    let mut shared_refused = false;
     compile_object(
         inout low,
         entry,
@@ -7465,6 +7466,7 @@ pub fn compile_elf(inout low: L, entry: u32, in name: Slice[u8], aarch64: bool) 
         } else {
             NativeTarget::X86Elf
         },
+        inout shared_refused,
     )
 }
 
@@ -7476,11 +7478,14 @@ pub enum NativeTarget: _ {
     WinCoff = 4,
 }
 
+// The object of `entry`, empty when the program is refused. `shared_refused`
+// tells that the refusal is a `Shared` operation, which another backend has.
 pub fn compile_object(
     inout low: L,
     entry: u32,
     in name: Slice[u8],
     target_format: u8,
+    inout shared_refused: bool,
 ) -> ChunkSeq[u8] {
     let mut calls = take_vector[u64](inout low.ctx.types.work.words);
     let mut unwind = take_vector[u8](inout low.ctx.types.work.bytes);
@@ -7493,6 +7498,7 @@ pub fn compile_object(
         inout calls,
         inout unwind,
         inout spelling,
+        inout shared_refused,
     );
     return_vector(inout low.ctx.types.work.bytes, sink spelling);
     return_vector(inout low.ctx.types.work.bytes, sink unwind);
@@ -7508,6 +7514,7 @@ fn compile_symbols(
     inout calls: ChunkSeq[u64],
     inout unwind: ChunkSeq[u8],
     inout spelling: ChunkSeq[u8],
+    inout shared_refused: bool,
 ) -> ChunkSeq[u8] {
     let arm_darwin = target_format == NativeTarget::ArmMachO;
     let aarch64 = arm_darwin || target_format == NativeTarget::ArmElf;
@@ -7662,6 +7669,10 @@ fn compile_symbols(
             return ChunkSeq::new[u8]();
         }
         let row = low.program.function(w(row_number) -% 1);
+        if shared_placeholder(in low, f, row) {
+            shared_refused = true;
+            return ChunkSeq::new[u8]();
+        }
         let code = lower_function(
             in low,
             f,
@@ -7715,6 +7726,27 @@ fn compile_symbols(
         }
         symbol = inc(symbol);
     }
+}
+
+const SHARED_METHOD_PREFIX: Str = "Shared::";
+
+// The `Shared` prelude gives each operation a body that calls itself, for a
+// backend to replace. This one does not, so compiling such a body as it stands
+// would recurse until the stack runs out.
+fn shared_placeholder(in low: L, f: FnR, row: FnRow) -> bool {
+    if !low.ctx.names.has_prefix(f.name, in SHARED_METHOD_PREFIX.as_bytes()) {
+        return false;
+    }
+    for i in 0..row.bc {
+        let block = low.program.block(add(row.b0, i));
+        for j in 0..block.ic {
+            let inst = low.program.inst(add(block.i0, j));
+            if inst.op == Op::Call && low.program.op(inst.a) == w(f.name) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn wide_definition(in low: L, inst: InstRow) -> bool {

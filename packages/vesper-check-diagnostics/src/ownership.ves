@@ -95,6 +95,7 @@ use self::linear::{
     FINDING_GUARD,
     FINDING_LENT_MOVE,
     FINDING_LENT_USE,
+    FINDING_OWNED_WRITE,
     op_index,
     FINDING_LENT_WRITE,
     FINDING_LOAN,
@@ -1236,6 +1237,82 @@ fn lent_write(
     NONE32
 }
 
+// Whether `value` is bound by a `let` whose binding, or a plain `let` alias
+// of it, is passed `inout`. The callee expects a write made by a closure held
+// this way to reach the caller, and a closure that owns its captures writes
+// its own copies (`[T-Abs]`).
+fn lent_through_let(inout ck: Ck, value: u32) -> bool {
+    for i in 0..ck.stmts.len() {
+        let stmt = match ck.stmts.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if !stmt.is_let || stmt.value != value || ck.pats.pat(stmt.pat).kind != PAT_BIND {
+            continue;
+        }
+        let binder = match ck.pat_extras.try_get(widen_u64(stmt.pat)) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let mut next = id_at(in ck.name_heads, widen_u64(binder.name));
+        while let Option::Some(use_id) = next {
+            next = id_at(in ck.name_previous, widen_u64(use_id));
+            if ex_site(in ck, use_id) != binder.start {
+                continue;
+            }
+            if access_pass(inout ck, use_id) == P_INOUT || lent_through_let(inout ck, use_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+// The first write (`FINDING_OWNED_WRITE`) the closure literal `literal`,
+// which is lent `inout` through a `let`, makes of the captured name `name`.
+// The write would change the closure's copy alone, and only until the call
+// returns.
+fn owned_write(inout ck: Ck, literal: u32, name: u32, inout found: ChunkSeq[FailUnwind]) {
+    let closure = ck.ex(literal);
+    let mut inside = ck.inside(closure.start, closure.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
+        let id = wrapping_u32(i);
+        let e = ck.ex(id);
+        if !within(e, closure) {
+            continue;
+        }
+        let mut site = NONE64;
+        if (e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE) && place_root(in ck, e.x) == name {
+            site = root_site(in ck, e.x);
+        } else if (e.kind == E_NAME || e.kind == E_FIELD)
+            && place_root(in ck, id) == name
+            && access_pass(inout ck, id) == P_INOUT
+        {
+            site = root_site(in ck, id);
+        }
+        if !captured_site(closure, site) || !writes_caller(in ck, literal, e) {
+            continue;
+        }
+        let (binding_start, binding_end) = binder_span(in ck, name, site);
+        if binding_start == NONE64 {
+            continue;
+        }
+        found.push(FailUnwind {
+            kind: FINDING_OWNED_WRITE,
+            effect: NONE32,
+            start: e.start,
+            end: e.end,
+            name,
+            binding_start,
+            binding_end,
+            use_start: e.start,
+            use_end: e.end,
+        });
+        return;
+    }
+}
+
 // Whether `name` names a callback the function at `at` takes `inout`.
 fn names_inout_callback(
     in ck: Ck,
@@ -1517,6 +1594,26 @@ fn field_written(inout ck: Ck, e: u32) -> bool {
     false
 }
 
+// Whether the call `call` is a `match` scrutinee that lends an element
+// (`match xs.try_get(i)`): the arms borrow it, so `xs` is only read.
+fn matched_element(in ck: Ck, call: u32) -> bool {
+    let read = ck.ex(call);
+    let callee = ck.ex(read.x);
+    if !is_method(in ck, callee.y, "try_get") && !is_method(in ck, callee.y, CHECKED_INDEX) {
+        return false;
+    }
+    if !element_view_call(in ck, read) {
+        return false;
+    }
+    for k in widen_u64(call) +% 1..ck.holders_end(call) {
+        let holder = ck.ex(wrapping_u32(k));
+        if holder.kind == E_MATCH && holder.x == call {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the expression `e` (a lent element view or a field path of one)
 // is used where it is only borrowed: the receiver of an `in` method, an
 // argument of an `in` parameter, or a copy field read.
@@ -1542,6 +1639,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                     }
                     let ty = ex_type(in ck, at);
                     return reads_copy_callee(in ck, parent)
+                        || matched_element(in ck, c)
                         || shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
                         || method_pass_on(inout ck, p.y, 0, ty) == P_IN;
                 }
@@ -7613,6 +7711,11 @@ pub fn maybe_ownership_error(
                         // Reported here; the move checks do not answer it again.
                         mark(inout borrowed, at);
                     }
+                }
+            } else if lent_through_let(inout ck, wrapping_u32(i)) {
+                for k in 0..widen_u64(ex.n) {
+                    let name = u32_at(in ck.closure_free, widen_u64(ex.b) +% k);
+                    owned_write(inout ck, wrapping_u32(i), name, inout found);
                 }
             }
             // E0310: a captured borrowed parameter.

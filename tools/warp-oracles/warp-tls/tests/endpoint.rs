@@ -105,7 +105,9 @@ fn malformed_rustls_parameters_close_the_scheduled_channel() {
             port::channel_send(&mut path, &client, 0, &mut packet).unwrap(),
             MIN_INITIAL as u64
         );
-        server.read_hs(&hello).unwrap();
+        server
+            .read_hs_in_space(&hello, vesper_warp_tls::rustls::quic::Space::Initial)
+            .unwrap();
         for space in [Space::Initial, Space::Handshake] {
             let mut bytes = vec![];
             assert!(server.write_hs(&mut bytes).is_some());

@@ -4,7 +4,15 @@
 // capabilities each selection holds when it holds any, and `--locked` refuses a catalog that
 // states something else (manuscript section 11.3).
 use self::{put_string};
-use self::json_text::{NONE, decode_string, elements, member_start, string_end, value_end};
+use self::json_text::{
+    decode_string,
+    decoded_at,
+    elements,
+    member_start,
+    nested_member,
+    string_end,
+    value_end,
+};
 
 const COMMA: u8 = 44;
 const ARRAY_START: u8 = 91;
@@ -61,11 +69,10 @@ fn same_span(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // The elements of the array member `name` of the object at `obj`, as
 // `[a, b)` pairs; none when the member is absent.
 fn list(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u64] {
-    let at = member_start(in t, obj, in name);
-    if at == NONE {
-        return ChunkSeq::new[u64]();
+    match member_start(in t, obj, in name) {
+        Option::Some(at) => elements(in t, at),
+        Option::None => ChunkSeq::new[u64](),
     }
-    elements(in t, at)
 }
 
 fn count(in spans: Slice[u64]) -> u64 {
@@ -75,8 +82,7 @@ fn count(in spans: Slice[u64]) -> u64 {
 // The text of the member `name`, as written; empty when absent.
 fn written(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let at = member_start(in t, obj, in name);
-    if at != NONE {
+    if let Option::Some(at) = member_start(in t, obj, in name) {
         r#out.extend(in t[at..value_end(in t, at)]);
     }
     r#out
@@ -87,24 +93,25 @@ fn text_at(in t: Slice[u8], at: u64) -> ChunkSeq[u8] {
 }
 
 fn text(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
-    let at = member_start(in t, obj, in name);
-    if at == NONE {
-        return ChunkSeq::new[u8]();
-    }
-    text_at(in t, at)
+    decoded_at(in t, member_start(in t, obj, in name))
 }
 
-// Where the catalog's row for `name` at `version` starts, or `NONE`.
-fn row_of(in t: Slice[u8], in rows: Slice[u64], in name: Slice[u8], in version: Slice[u8]) -> u64 {
+// Where the catalog's row for `name` at `version` starts.
+fn row_of(
+    in t: Slice[u8],
+    in rows: Slice[u64],
+    in name: Slice[u8],
+    in version: Slice[u8],
+) -> Option[u64] {
     for i in 0..count(in rows) {
         let at = word(in rows, i *% SPAN_WIDTH);
         if same_span(in text(in t, at, in "name").as_slice(), in name)
             && same_span(in text(in t, at, in "version").as_slice(), in version)
         {
-            return at;
+            return Option::Some(at);
         }
     }
-    NONE
+    Option::None
 }
 
 fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -120,13 +127,12 @@ fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // Appends the strings of the array at `arr` to `names`.
-fn add_strings(inout names: ChunkSeq[ChunkSeq[u8]], in t: Slice[u8], arr: u64) {
-    if arr == NONE {
-        return;
-    }
-    let spans = elements(in t, arr);
-    for i in 0..count(in spans.as_slice()) {
-        names.push(text_at(in t, word(in spans.as_slice(), i *% SPAN_WIDTH)));
+fn add_strings(inout names: ChunkSeq[ChunkSeq[u8]], in t: Slice[u8], arr: Option[u64]) {
+    if let Option::Some(at) = arr {
+        let spans = elements(in t, at);
+        for i in 0..count(in spans.as_slice()) {
+            names.push(text_at(in t, word(in spans.as_slice(), i *% SPAN_WIDTH)));
+        }
     }
 }
 
@@ -137,19 +143,22 @@ fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // The first name in byte order that comes after `floor`, or after nothing.
-fn next_name(in names: Slice[ChunkSeq[u8]], in floor: Slice[u8], started: bool) -> u64 {
-    let mut best = names.len();
+fn next_name(in names: Slice[ChunkSeq[u8]], in floor: Slice[u8], started: bool) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
     for i in 0..names.len() {
         if let Option::Some(name) = names.try_get(i) {
             if started && !bytes_less(in floor, in name.as_slice()) {
                 continue;
             }
-            let lower = match names.try_get(best) {
-                Option::Some(held) => bytes_less(in name.as_slice(), in held.as_slice()),
+            let lower = match best {
+                Option::Some(at) => match names.try_get(at) {
+                    Option::Some(held) => bytes_less(in name.as_slice(), in held.as_slice()),
+                    Option::None => true,
+                },
                 Option::None => true,
             };
             if lower {
-                best = i;
+                best = Option::Some(i);
             }
         }
     }
@@ -163,10 +172,9 @@ fn set_json(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u8] {
     let mut floor: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut started = false;
     loop {
-        let at = next_name(in names, in floor.as_slice(), started);
-        if at >= names.len() {
+        let Option::Some(at) = next_name(in names, in floor.as_slice(), started) else {
             break;
-        }
+        };
         if let Option::Some(name) = names.try_get(at) {
             if started {
                 r#out.push(COMMA);
@@ -184,20 +192,16 @@ fn set_json(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u8] {
 // feature enables, as a JSON array.
 fn capabilities(in t: Slice[u8], selection: u64) -> ChunkSeq[u8] {
     let manifest = member_start(in t, selection, in "manifest");
-    let package = member_start(in t, manifest, in "package");
+    let package = nested_member(in t, manifest, in "package");
     let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-    add_strings(inout names, in t, member_start(in t, package, in "capability_ceiling"));
-    let table = member_start(in t, manifest, in "features");
+    add_strings(inout names, in t, nested_member(in t, package, in "capability_ceiling"));
+    let table = nested_member(in t, manifest, in "features");
     let enabled = list(in t, selection, in "features");
     for i in 0..count(in enabled.as_slice()) {
         let feature = text_at(in t, word(in enabled.as_slice(), i *% SPAN_WIDTH));
         if let Option::Some(key) = String::from_utf8(in feature.as_slice()) {
-            if table != NONE {
-                let entry = member_start(in t, table, in key.as_str());
-                if entry != NONE {
-                    add_strings(inout names, in t, member_start(in t, entry, in "enables_effects"));
-                }
-            }
+            let entry = nested_member(in t, table, in key.as_str());
+            add_strings(inout names, in t, nested_member(in t, entry, in "enables_effects"));
         }
     }
     set_json(in names.as_slice())
@@ -218,16 +222,20 @@ fn selected_rows(in catalog: Slice[u8], in solution: Slice[u8]) -> ChunkSeq[u8] 
     for i in 0..count(in selections.as_slice()) {
         let selection = word(in selections.as_slice(), i *% SPAN_WIDTH);
         let manifest = member_start(in solution, selection, in "manifest");
-        let package = member_start(in solution, manifest, in "package");
-        let name = text(in solution, package, in "name");
+        let package = nested_member(in solution, manifest, in "package");
+        let name = decoded_at(in solution, nested_member(in solution, package, in "name"));
         if same_span(in name.as_slice(), in root.as_slice()) {
             continue;
         }
-        let version = text(in solution, package, in "version");
-        let at = row_of(in catalog, in rows.as_slice(), in name.as_slice(), in version.as_slice());
-        if at == NONE {
+        let version = decoded_at(in solution, nested_member(in solution, package, in "version"));
+        let Option::Some(at) = row_of(
+            in catalog,
+            in rows.as_slice(),
+            in name.as_slice(),
+            in version.as_slice(),
+        ) else {
             continue;
-        }
+        };
         if r#out.is_empty() {
             r#out.push(ARRAY_START);
         } else {
@@ -264,15 +272,16 @@ pub fn add_releases(in catalog: Slice[u8], inout solution: ChunkSeq[u8]) {
     solution.push(OBJECT_END);
 }
 
-fn differs(in want: Slice[u8], want_at: u64, in have: Slice[u8], have_at: u64) -> u64 {
+// The first pinned field that the two rows state differently.
+fn differs(in want: Slice[u8], want_at: u64, in have: Slice[u8], have_at: u64) -> Option[u64] {
     for i in 0..PINNED_FIELDS {
         let expected = written(in want, want_at, in pinned_field(i));
         let found = written(in have, have_at, in pinned_field(i));
         if !same_span(in expected.as_slice(), in found.as_slice()) {
-            return i;
+            return Option::Some(i);
         }
     }
-    PINNED_FIELDS
+    Option::None
 }
 
 // Whether the lockfile states what the catalog states about the registry
@@ -299,26 +308,27 @@ pub fn locked_releases(
             in name.as_slice(),
             in version.as_slice(),
         );
-        let field = if held == NONE {
-            NONE
-        } else {
-            differs(in want.as_slice(), at, in lock, held)
+        let field = match held {
+            Option::Some(row) => match differs(in want.as_slice(), at, in lock, row) {
+                Option::Some(found) => Option::Some(found),
+                Option::None => continue,
+            },
+            Option::None => Option::None,
         };
-        if field != PINNED_FIELDS {
-            message.clear();
-            put(inout message, "lock validation failed: ");
-            message.extend(in name.as_slice());
-            put(inout message, " ");
-            message.extend(in version.as_slice());
-            if field == NONE {
-                put(inout message, " has no release row in the lockfile");
-            } else {
+        message.clear();
+        put(inout message, "lock validation failed: ");
+        message.extend(in name.as_slice());
+        put(inout message, " ");
+        message.extend(in version.as_slice());
+        match field {
+            Option::Some(differing) => {
                 put(inout message, ": the lockfile's ");
-                put(inout message, in pinned_field(field));
+                put(inout message, in pinned_field(differing));
                 put(inout message, " is not the catalog's");
-            }
-            return false;
+            },
+            Option::None => put(inout message, " has no release row in the lockfile"),
         }
+        return false;
     }
     if count(in have_rows.as_slice()) != count(in want_rows.as_slice()) {
         message.clear();

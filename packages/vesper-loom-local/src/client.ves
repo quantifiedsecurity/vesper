@@ -1,0 +1,348 @@
+// The publisher's side of the registry's write endpoints. It speaks to this
+// machine only: the registry it is for is a test one.
+use self::api::{PUBLISH_ACTION, YANK_ACTION, after, object_of, url_of};
+use @vesper-std/env::var_bytes;
+use @vesper/crypto::{CryptoError, random};
+use @vesper/loom-auth::{
+    Request,
+    Withdrawal,
+    base64url,
+    member_text,
+    mint_identity,
+    mint_proof,
+    mint_withdrawal,
+    number_claim,
+    parsed_object,
+    text_claim,
+};
+use @vesper/loom-fetch::{UrlFault, parse_url};
+use @vesper/loom-publish::{PublishError, Upload, read_upload};
+use @vesper/loom-vpkg::{VpkgError, pack_dir};
+use @vesper/tool-kit::{print, push_decimal, same};
+use self::http::{HttpRequest, LOOPBACK, Reply, STATUS_CREATED, STATUS_OK, call};
+use self::keys::{AUDIENCE, IDENTITY_ISSUER, identity_seed};
+use self::release::{now, say};
+
+// The variable a publisher's identity token is read from, as a CI job's is.
+const TOKEN_VARIABLE: Str = "VESPER_ID_TOKEN";
+const SEED_BYTES: u64 = 32;
+const ID_BYTES: u64 = 16;
+// The longest wait for an answer: a commit compiles the upload first.
+const ANSWER_MS: u64 = 1800000;
+const EXCHANGE_PATH: Str = "/v1/auth/oidc/exchange";
+const BEGIN_PATH: Str = "/v1/publish/begin";
+const UPLOAD_PATH: Str = "/v1/publish/upload/";
+const COMMIT_PATH: Str = "/v1/publish/commit";
+const PACKAGES_PATH: Str = "/v1/packages/";
+const YANK_PATH_END: Str = "/yank";
+const POST: Str = "POST";
+const PUT: Str = "PUT";
+const SCHEME: Str = "DPoP ";
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// An identity token for `account` from the test identity provider.
+pub fn identity(in account: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto]] {
+    let time = now(inout message);
+    if time == 0 {
+        return false;
+    }
+    let mut token = mint_identity(
+        in IDENTITY_ISSUER.as_bytes(),
+        in account,
+        in AUDIENCE.as_bytes(),
+        time,
+        in identity_seed().as_slice(),
+    );
+    token.extend(in "\n".as_bytes());
+    print(in token.as_slice())
+}
+
+fn fill_random(inout r#out: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        random(inout r#out.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// One publisher's exchange with a registry: the key it made for it, and the
+// capability token once there is one.
+struct Session {
+    port: u64,
+    seed: ChunkSeq[u8],
+    token: ChunkSeq[u8],
+}
+
+// Sends one request with a fresh proof. An answer with another status than
+// `wanted` is a failure, said in `message`.
+fn sends(
+    in session: Session,
+    in method: Str,
+    in path: Slice[u8],
+    sink body: ChunkSeq[u8],
+    wanted: u64,
+    inout reply: Reply,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let time = now(inout message);
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(ID_BYTES, 0);
+    if time == 0 || !fill_random(inout nonce) {
+        say(inout message, in "cannot make a proof");
+        return false;
+    }
+    let id = base64url(in nonce.as_slice());
+    let proven = Request {
+        method: copy_of(in method.as_bytes()),
+        url: url_of(session.port, in path),
+        token: copy_of(in session.token.as_slice()),
+    };
+    let proof = mint_proof(in proven, in id.as_slice(), time, in session.seed.as_slice());
+    let mut authorization = ChunkSeq::new[u8]();
+    if !session.token.is_empty() {
+        authorization.extend(in SCHEME.as_bytes());
+        authorization.extend(in session.token.as_slice());
+    }
+    let request = HttpRequest {
+        method: copy_of(in method.as_bytes()),
+        path: copy_of(in path),
+        authorization,
+        proof,
+        body,
+    };
+    if !call(session.port, in request, ANSWER_MS, inout reply) {
+        say(inout message, in "the registry did not answer");
+        return false;
+    }
+    if reply.status == wanted {
+        return true;
+    }
+    say(inout message, in "the registry answers ");
+    push_decimal(inout message, reply.status);
+    message.extend(in ": ".as_bytes());
+    let mut detail = ChunkSeq::new[u8]();
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        detail = text_claim(in doc, 0, in "detail");
+    }
+    if detail.is_empty() {
+        message.extend(in reply.body.as_slice());
+    } else {
+        message.extend(in detail.as_slice());
+    }
+    false
+}
+
+// The port of the registry at `url`, which must be on this machine; 0
+// otherwise.
+fn local_port(in url: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
+    let parsed: Result[u64, UrlFault] = match parse_url(in url) {
+        Result::Ok(found) => {
+            if !found.secure && same(in found.host.as_slice(), in LOOPBACK.as_bytes()) {
+                Result::Ok(found.port)
+            } else {
+                Result::Ok(0)
+            }
+        },
+        Result::Err(fault) => Result::Err(fault),
+    };
+    let port = match parsed {
+        Result::Ok(port) => port,
+        Result::Err(_) => 0,
+    };
+    if port == 0 {
+        say(inout message, in "the registry must be at http://127.0.0.1:PORT");
+    }
+    port
+}
+
+// Trades the identity token for a capability token for `action` on `name`.
+fn signs_in(
+    inout session: Session,
+    in action: Str,
+    in name: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let identity = match var_bytes(TOKEN_VARIABLE) {
+        Option::Some(token) => token,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    if identity.is_empty() {
+        say(inout message, in "set VESPER_ID_TOKEN to an identity token; see `login`");
+        return false;
+    }
+    session.seed.resize(SEED_BYTES, 0);
+    if !fill_random(inout session.seed) {
+        say(inout message, in "cannot make a key");
+        return false;
+    }
+    let mut scope = copy_of(in action.as_bytes());
+    scope.extend(in name);
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in "{".as_bytes());
+    member_text(inout body, in "id_token", in identity.as_slice());
+    body.extend(in ",".as_bytes());
+    member_text(inout body, in "scope", in scope.as_slice());
+    body.extend(in "}".as_bytes());
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    if !sends(
+        in session,
+        in POST,
+        in EXCHANGE_PATH.as_bytes(),
+        sink body,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        session.token = text_claim(in doc, 0, in "access_token");
+    }
+    if session.token.is_empty() {
+        say(inout message, in "the registry gave no token");
+        return false;
+    }
+    true
+}
+
+// The name and version the archive's manifest gives.
+fn manifest_of(in archive: Slice[u8], inout found: ChunkSeq[Upload]) {
+    handle Fail[PublishError] in {
+        found.push(read_upload(in archive));
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Publishes the package in `package` to the registry at `url`.
+pub fn uploads(in url: Slice[u8], in package: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let port = local_port(in url, inout message);
+    if port == 0 {
+        return false;
+    }
+    let mut archive = ChunkSeq::new[u8]();
+    handle Fail[VpkgError] in {
+        archive = pack_dir(in package);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    let mut found = ChunkSeq::new[Upload]();
+    manifest_of(in archive.as_slice(), inout found);
+    let Option::Some(upload) = found.pop() else {
+        say(inout message, in "cannot pack the package directory");
+        return false;
+    };
+    let mut session = Session { port, seed: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
+    if !signs_in(inout session, in PUBLISH_ACTION, in upload.name.as_slice(), inout message) {
+        return false;
+    }
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    let empty = ChunkSeq::new[u8]();
+    if !sends(
+        in session,
+        in POST,
+        in BEGIN_PATH.as_bytes(),
+        sink empty,
+        STATUS_CREATED,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    let mut id: u64 = 0;
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        id = number_claim(in doc, in "id");
+    }
+    let mut path = copy_of(in UPLOAD_PATH.as_bytes());
+    push_decimal(inout path, id);
+    if !sends(
+        in session,
+        in PUT,
+        in path.as_slice(),
+        sink archive,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    let mut body = copy_of(in "{\"id\":".as_bytes());
+    push_decimal(inout body, id);
+    body.extend(in "}".as_bytes());
+    if !sends(
+        in session,
+        in POST,
+        in COMMIT_PATH.as_bytes(),
+        sink body,
+        STATUS_CREATED,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    let mut said = copy_of(in "published ".as_bytes());
+    said.extend(in upload.name.as_slice());
+    said.extend(in " ".as_bytes());
+    said.extend(in upload.version.as_slice());
+    said.extend(in "\n".as_bytes());
+    print(in said.as_slice())
+}
+
+// Yanks the release `name` at `version` at the registry at `url`, for
+// `reason`.
+pub fn yanks_at(
+    in url: Slice[u8],
+    in name: Slice[u8],
+    in version: Slice[u8],
+    in reason: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let port = local_port(in url, inout message);
+    if port == 0 {
+        return false;
+    }
+    let mut session = Session { port, seed: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
+    if !signs_in(inout session, in YANK_ACTION, in name, inout message) {
+        return false;
+    }
+    let time = now(inout message);
+    if time == 0 {
+        return false;
+    }
+    let withdrawal = Withdrawal {
+        name: copy_of(in name),
+        version: copy_of(in version),
+        reason: copy_of(in reason),
+    };
+    let statement = mint_withdrawal(in withdrawal, time, in session.seed.as_slice());
+    let mut path = copy_of(in PACKAGES_PATH.as_bytes());
+    path.extend(in name);
+    path.extend(in "/".as_bytes());
+    path.extend(in version);
+    path.extend(in YANK_PATH_END.as_bytes());
+    let body = object_of(in "statement", in statement.as_slice());
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    if !sends(
+        in session,
+        in POST,
+        in path.as_slice(),
+        sink body,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    print(in "yanked\n".as_bytes())
+}

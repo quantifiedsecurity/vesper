@@ -22,7 +22,6 @@ const MAX_POLICY_KEYS: u64 = 64;
 const MAX_ATTESTATIONS: u64 = 128;
 const MAX_LABEL: u64 = 256;
 const MAX_PACKAGE_NAME_LEN: u64 = 256;
-const NONE: u64 = 18446744073709551615;
 
 // ---------------------------------------------------------------------------
 // Attestation trees (the crate's serde types).
@@ -319,13 +318,12 @@ fn label(in t: Slice[u8]) -> bool {
     true
 }
 
+// The value of a lowercase hex digit.
 fn nibble(x: u8) -> u64 {
     if is_digit(x) {
         widen_u64(x) -% 48
-    } else if x >= 97 && x <= 102 {
-        widen_u64(x) -% 87
     } else {
-        NONE
+        widen_u64(x) -% 87
     }
 }
 
@@ -415,8 +413,8 @@ fn cmp_text(in a: Str, in b: Str) -> i64 {
 // Build identities.
 
 // The end of the SemVer numeric identifier at `at` (no leading zero, at
-// most u64::MAX), or NONE.
-fn semver_number(in t: Slice[u8], at: u64) -> u64 {
+// most u64::MAX).
+fn semver_number(in t: Slice[u8], at: u64) -> Option[u64] {
     let mut len: u64 = 0;
     let mut value: u64 = 0;
     loop {
@@ -429,22 +427,26 @@ fn semver_number(in t: Slice[u8], at: u64) -> u64 {
             break;
         }
         if value == 0 && len > 0 {
-            return NONE;
+            return Option::None;
         }
         let d = widen_u64(x) -% 48;
         if value > 1844674407370955161 || (value == 1844674407370955161 && d > 5) {
-            return NONE;
+            return Option::None;
         }
         value = (value *% 10) +% d;
         len = len +% 1;
     }
-    if len == 0 { NONE } else { at +% len }
+    if len == 0 {
+        Option::None
+    } else {
+        Option::Some(at +% len)
+    }
 }
 
 // The end of the dot-separated pre-release (`pre`) or build identifiers at
-// `start` (`start` itself when there are none), or NONE: the semver
-// crate's `identifier`.
-fn semver_identifiers(in t: Slice[u8], start: u64, pre: bool) -> u64 {
+// `start` (`start` itself when there are none): the semver crate's
+// `identifier`.
+fn semver_identifiers(in t: Slice[u8], start: u64, pre: bool) -> Option[u64] {
     let mut acc = start;
     let mut seg: u64 = 0;
     let mut nondigit = false;
@@ -461,12 +463,12 @@ fn semver_identifiers(in t: Slice[u8], start: u64, pre: bool) -> u64 {
             let dot = has && x == 46;
             if seg == 0 {
                 if acc == start && !dot {
-                    return start;
+                    return Option::Some(start);
                 }
-                return NONE;
+                return Option::None;
             }
             if pre && seg > 1 && !nondigit && byte(in t, acc) == 48 {
-                return NONE;
+                return Option::None;
             }
             acc = acc +% seg;
             if dot {
@@ -474,7 +476,7 @@ fn semver_identifiers(in t: Slice[u8], start: u64, pre: bool) -> u64 {
                 seg = 0;
                 nondigit = false;
             } else {
-                return acc;
+                return Option::Some(acc);
             }
         }
     }
@@ -487,36 +489,38 @@ fn semver_exact(in t: Slice[u8]) -> bool {
     if n == 0 {
         return false;
     }
-    let mut at = semver_number(in t, 0);
-    let mut part: u64 = 0;
-    loop {
-        if at == NONE {
-            return false;
-        }
-        if part == 2 {
-            break;
-        }
+    let Option::Some(major) = semver_number(in t, 0) else {
+        return false;
+    };
+    let mut at = major;
+    for _part in 0..2 {
         if byte(in t, at) != 46 || at >= n {
             return false;
         }
-        at = semver_number(in t, at +% 1);
-        part = part +% 1;
+        let Option::Some(next) = semver_number(in t, at +% 1) else {
+            return false;
+        };
+        at = next;
     }
     if at == n {
         return true;
     }
     if byte(in t, at) == 45 {
         let s = at +% 1;
-        let e = semver_identifiers(in t, s, true);
-        if e == NONE || e == s {
+        let Option::Some(e) = semver_identifiers(in t, s, true) else {
+            return false;
+        };
+        if e == s {
             return false;
         }
         at = e;
     }
     if at < n && byte(in t, at) == 43 {
         let s = at +% 1;
-        let e = semver_identifiers(in t, s, false);
-        if e == NONE || e == s {
+        let Option::Some(e) = semver_identifiers(in t, s, false) else {
+            return false;
+        };
+        if e == s {
             return false;
         }
         at = e;
@@ -525,12 +529,12 @@ fn semver_exact(in t: Slice[u8]) -> bool {
 }
 
 // A CAS object identity `b3v1:<domain>:<kind>:<64 hex>`: `domain * 4 +
-// kind` (source 1, interface 2, artifact 3; blob 1, tree 2), or NONE.
-fn object_id(in t: Slice[u8]) -> u64 {
+// kind` (source 1, interface 2, artifact 3; blob 1, tree 2).
+fn object_id(in t: Slice[u8]) -> Option[u64] {
     // `b3v1:`, a domain and `:`, a kind and `:`, then 64 hex digits: the
     // four `:`-separated parts (a `:` in the digits is not hex).
     if !starts_at(in t, 0, in "b3v1:".as_bytes()) {
-        return NONE;
+        return Option::None;
     }
     let (domain, k) = if starts_at(in t, 5, in "source:".as_bytes()) {
         (1, 12)
@@ -542,7 +546,7 @@ fn object_id(in t: Slice[u8]) -> u64 {
         (0, 0)
     };
     if domain == 0 {
-        return NONE;
+        return Option::None;
     }
     let kind = if starts_at(in t, k, in "blob:".as_bytes()) {
         1
@@ -553,55 +557,53 @@ fn object_id(in t: Slice[u8]) -> u64 {
     };
     let h = k +% 5;
     if kind == 0 || t.len() != (h +% 64) || !is_hex(in t, h, 32) {
-        return NONE;
+        return Option::None;
     }
-    ((domain *% 4) +% kind)
+    Option::Some((domain *% 4) +% kind)
 }
 
-// The first error of a build identity (a `Msg`), or NONE.
-fn identity_error(in id: Identity) -> u64 {
+// The first error of a build identity (a `Msg`).
+fn identity_error(in id: Identity) -> Option[u64] {
     if id.package.len() > 256 {
-        return Msg::PackageTooLong;
+        return Option::Some(Msg::PackageTooLong);
     }
     if id.version.len() > 256
         || id.source_tree.len() > 128
         || id.derivation.len() > 128
         || id.output.len() > 128
     {
-        return Msg::FieldTooLong;
+        return Option::Some(Msg::FieldTooLong);
     }
     if !semver_exact(in id.version.as_bytes()) {
-        return Msg::InvalidSemver;
+        return Option::Some(Msg::InvalidSemver);
     }
-    let source = object_id(in id.source_tree.as_bytes());
-    if source == NONE {
-        return Msg::InvalidSource;
-    }
+    let Option::Some(source) = object_id(in id.source_tree.as_bytes()) else {
+        return Option::Some(Msg::InvalidSource);
+    };
     if source != 6 {
-        return Msg::SourceNotTree;
+        return Option::Some(Msg::SourceNotTree);
     }
     let drv = id.derivation.as_bytes();
     if !starts_at(in drv, 0, in "drv:b3v1:".as_bytes())
         || drv.len() != 73
         || !is_hex(in drv, 9, 32)
     {
-        return Msg::InvalidDerivation;
+        return Option::Some(Msg::InvalidDerivation);
     }
-    let output = object_id(in id.output.as_bytes());
-    if output == NONE {
-        return Msg::InvalidOutput;
-    }
+    let Option::Some(output) = object_id(in id.output.as_bytes()) else {
+        return Option::Some(Msg::InvalidOutput);
+    };
     if output / 4 != 3 {
-        return Msg::OutputNotArtifact;
+        return Option::Some(Msg::OutputNotArtifact);
     }
     let b3 = id.builder_blake3.as_bytes();
     if b3.len() != 64 || !is_hex(in b3, 0, 32) {
-        return Msg::InvalidBuilderDigest;
+        return Option::Some(Msg::InvalidBuilderDigest);
     }
     if !label(in id.target.as_bytes()) || !label(in id.sandbox_contract.as_bytes()) {
-        return Msg::InvalidTarget;
+        return Option::Some(Msg::InvalidTarget);
     }
-    NONE
+    Option::None
 }
 
 fn identity_eq(in a: Identity, in b: Identity) -> bool {
@@ -677,22 +679,21 @@ fn put_plain_field(inout r#out: ChunkSeq[u8], in name: Str, in value: Str) {
     r#out.push(34);
 }
 
-// The first error of a statement's signing message (a `Msg`), or NONE.
-fn statement_error(in s: Statement) -> u64 {
+// The first error of a statement's signing message (a `Msg`).
+fn statement_error(in s: Statement) -> Option[u64] {
     if s.schema_version != SCHEMA_VERSION {
-        return Msg::UnsupportedStatementSchema;
+        return Option::Some(Msg::UnsupportedStatementSchema);
     }
     if !label(in s.key_id.as_bytes()) {
-        return Msg::InvalidStatementKeyId;
+        return Option::Some(Msg::InvalidStatementKeyId);
     }
-    let e = identity_error(in s.identity);
-    if e != NONE {
-        return e;
+    if let Option::Some(e) = identity_error(in s.identity) {
+        return Option::Some(e);
     }
     if s.expires_at <= s.issued_at {
-        return Msg::ExpiryBeforeIssuance;
+        return Option::Some(Msg::ExpiryBeforeIssuance);
     }
-    NONE
+    Option::None
 }
 
 // The signing message of a valid statement: the domain, the payload length
@@ -742,33 +743,33 @@ fn signing_message(in s: Statement) -> ChunkSeq[u8] {
 
 // The crate's `canonical_signing_bytes`.
 pub fn signing_bytes(in s: Statement) -> Signing {
-    let e = statement_error(in s);
-    if e != NONE {
-        Signing { error: copy_text(in message_text(e)), bytes: ChunkSeq::new[u8]() }
-    } else {
-        Signing { error: String::new(), bytes: signing_message(in s) }
+    match statement_error(in s) {
+        Option::Some(e) =>
+            Signing { error: copy_text(in message_text(e)), bytes: ChunkSeq::new[u8]() },
+        Option::None => Signing { error: String::new(), bytes: signing_message(in s) },
     }
 }
 
 // ---------------------------------------------------------------------------
 // Verification.
 
-// A diagnostic before its text is made: `key` is NONE, a builder index
-// (`from_statement` false) or an attestation index.
+// A diagnostic before its text is made: `key` is a builder index
+// (`from_statement` false) or an attestation index, when the diagnostic
+// names a key.
 copy struct Diag {
     code: u64,
-    key: u64,
+    key: Option[u64],
     from_statement: bool,
     field: u64,
     message: u64,
 }
 
 fn diag(code: u64, field: u64, message: u64) -> Diag {
-    Diag { code, key: NONE, from_statement: false, field, message }
+    Diag { code, key: Option::None, from_statement: false, field, message }
 }
 
 fn keyed(code: u64, key: u64, from_statement: bool, field: u64, message: u64) -> Diag {
-    Diag { code, key, from_statement, field, message }
+    Diag { code, key: Option::Some(key), from_statement, field, message }
 }
 
 fn diag_cmp(in x: Diagnostic, in y: Diagnostic) -> i64 {
@@ -807,10 +808,7 @@ fn diag_at_cmp(in ds: Slice[Diagnostic], i: u64, j: u64) -> i64 {
 }
 
 fn at(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => NONE,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn copy_diagnostic(in d: Diagnostic) -> Diagnostic {
@@ -829,18 +827,19 @@ fn copy_diagnostic(in d: Diagnostic) -> Diagnostic {
 fn diagnostics(in policy: Policy, in bundle: Bundle, in ds: Slice[Diag]) -> ChunkSeq[Diagnostic] {
     let mut made: ChunkSeq[Diagnostic] = ChunkSeq::new[Diagnostic]();
     for d in ds {
-        let key: Option[String] = if d.key == NONE {
-            Option::None
-        } else if d.from_statement {
-            match bundle.attestations.try_get(d.key) {
-                Option::Some(e) => Option::Some(copy_text(in e.statement.key_id)),
-                Option::None => Option::None,
-            }
-        } else {
-            match policy.builders.try_get(d.key) {
-                Option::Some(b) => Option::Some(copy_text(in b.key_id)),
-                Option::None => Option::None,
-            }
+        let key: Option[String] = match d.key {
+            Option::None => Option::None,
+            Option::Some(index) => if d.from_statement {
+                match bundle.attestations.try_get(index) {
+                    Option::Some(e) => Option::Some(copy_text(in e.statement.key_id)),
+                    Option::None => Option::None,
+                }
+            } else {
+                match policy.builders.try_get(index) {
+                    Option::Some(b) => Option::Some(copy_text(in b.key_id)),
+                    Option::None => Option::None,
+                }
+            },
         };
         made.push(Diagnostic {
             code: copy_text(in code_text(d.code)),
@@ -870,13 +869,15 @@ fn diagnostics(in policy: Policy, in bundle: Bundle, in ds: Slice[Diag]) -> Chun
         }
     }
     let mut r#out: ChunkSeq[Diagnostic] = ChunkSeq::new[Diagnostic]();
-    let mut last = NONE;
+    let mut last: Option[u64] = Option::None;
     for i in 0..order.len() {
         let p = at(in order.as_slice(), i);
-        if last != NONE && diag_at_cmp(in made.as_slice(), last, p) == 0 {
-            continue;
+        if let Option::Some(previous) = last {
+            if diag_at_cmp(in made.as_slice(), previous, p) == 0 {
+                continue;
+            }
         }
-        last = p;
+        last = Option::Some(p);
         match made.try_get(p) {
             Option::Some(d) => r#out.push(copy_diagnostic(in d)),
             Option::None => {},
@@ -917,13 +918,15 @@ fn name_set(in ns: ChunkSeq[Name]) -> ChunkSeq[Name] {
         }
     }
     let mut r#out: ChunkSeq[Name] = ChunkSeq::new[Name]();
-    let mut last = NONE;
+    let mut last: Option[u64] = Option::None;
     for i in 0..order.len() {
         let p = at(in order.as_slice(), i);
-        if last != NONE && name_cmp(in ns.as_slice(), last, p) == 0 {
-            continue;
+        if let Option::Some(previous) = last {
+            if name_cmp(in ns.as_slice(), previous, p) == 0 {
+                continue;
+            }
         }
-        last = p;
+        last = Option::Some(p);
         match ns.try_get(p) {
             Option::Some(n) => r#out.push(Name { text: copy_text(in n.text) }),
             Option::None => {},
@@ -964,16 +967,16 @@ fn same_key(in pks: Slice[u8], a: u64, b: u64) -> bool {
     )
 }
 
-// The index of the builder whose key ID is `id`, or NONE.
-fn builder_index(in policy: Policy, in id: Str) -> u64 {
+// The index of the builder whose key ID is `id`.
+fn builder_index(in policy: Policy, in id: Str) -> Option[u64] {
     let mut i: u64 = 0;
     for b in policy.builders {
         if b.key_id == id {
-            return i;
+            return Option::Some(i);
         }
         i = i +% 1;
     }
-    NONE
+    Option::None
 }
 
 struct VerifiedIndices {
@@ -989,8 +992,7 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
     eff [Ffi[Crypto]] {
     let mut ds: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
     let no_names: ChunkSeq[Name] = ChunkSeq::new[Name]();
-    let e = identity_error(in expected);
-    if e != NONE {
+    if let Option::Some(e) = identity_error(in expected) {
         ds.push(diag(Code::InvalidExpected, Field::Expected, e));
     }
     if policy.schema_version != SCHEMA_VERSION || bundle.schema_version != SCHEMA_VERSION {
@@ -1110,13 +1112,11 @@ pub fn verify(in expected: Identity, in bundle: Bundle, in policy: Policy, now: 
             continue;
         }
         indices.seen.push(si);
-        let bi = builder_index(in policy, in env.statement.key_id);
-        if bi == NONE {
+        let Option::Some(bi) = builder_index(in policy, in env.statement.key_id) else {
             ds.push(keyed(Code::UnknownKey, si, true, Field::KeyId, Msg::UnknownKey));
             continue;
-        }
-        let se = statement_error(in env.statement);
-        if se != NONE {
+        };
+        if let Option::Some(se) = statement_error(in env.statement) {
             ds.push(keyed(Code::InvalidStatement, si, true, Field::Statement, se));
             continue;
         }
@@ -1230,11 +1230,11 @@ pub enum Decision: _ {
 }
 
 // A finding: `similar_to` is a catalog index and `edit_distance` a
-// distance, each NONE when absent.
+// distance.
 pub struct Finding {
     reason: u64,
-    similar_to: u64,
-    edit_distance: u64,
+    similar_to: Option[u64],
+    edit_distance: Option[u64],
     message: String,
 }
 
@@ -1252,22 +1252,25 @@ fn split(in t: Slice[u8], inout r#out: Slice[u64]) {
     } else {
         0
     };
-    let mut slash = NONE;
+    let mut slash: Option[u64] = Option::None;
     for i in s..t.len() {
         if byte(in t, i) == 47 {
-            slash = i;
+            slash = Option::Some(i);
             break;
         }
     }
     let _a = r#out.try_set(0, s);
-    if slash == NONE {
-        let _b = r#out.try_set(1, t.len());
-        let _c = r#out.try_set(2, t.len());
-        let _d = r#out.try_set(3, t.len());
-    } else {
-        let _b = r#out.try_set(1, slash);
-        let _c = r#out.try_set(2, slash +% 1);
-        let _d = r#out.try_set(3, t.len());
+    match slash {
+        Option::None => {
+            let _b = r#out.try_set(1, t.len());
+            let _c = r#out.try_set(2, t.len());
+            let _d = r#out.try_set(3, t.len());
+        },
+        Option::Some(found) => {
+            let _b = r#out.try_set(1, found);
+            let _c = r#out.try_set(2, found +% 1);
+            let _d = r#out.try_set(3, t.len());
+        },
     }
 }
 
@@ -1359,20 +1362,30 @@ fn min(a: u64, b: u64) -> u64 {
 }
 
 // Optimal string alignment distance of `a` (the longer) and `b`, over
-// three rows of `w`; NONE once it exceeds `limit` (NONE: no limit). With
-// a limit only the band of cells within `limit` of the diagonal is
-// computed, its neighbours outside held at `limit + 1`: a cell outside the
-// band is further than `limit`, so the result is exact whenever it is at
-// most `limit`.
-fn osa(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> u64 {
+// three rows of `w`; none once it exceeds `limit`. With a limit only the
+// band of cells within `limit` of the diagonal is computed, its neighbours
+// outside held at `limit + 1`: a cell outside the band is further than
+// `limit`, so the result is exact whenever it is at most `limit`.
+fn osa(
+    in a: Slice[u8],
+    in b: Slice[u8],
+    limit: Option[u64],
+    inout w: ChunkSeq[u64],
+) -> Option[u64] {
     let n = a.len();
     let m = b.len();
+    // No distance exceeds `n + m`, so that bound limits nothing.
+    let bound = limit.unwrap_or(n +% m);
     if m == 0 {
-        return if limit == NONE || n <= limit { n } else { NONE };
+        return if n <= bound {
+            Option::Some(n)
+        } else {
+            Option::None
+        };
     }
     let width = m +% 1;
-    let banded = limit != NONE && limit < (n +% m);
-    let far = limit +% 1;
+    let banded = bound < (n +% m);
+    let far = bound +% 1;
     if w.len() < (width *% 3) {
         w.resize(width *% 3, 0);
     }
@@ -1384,13 +1397,13 @@ fn osa(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> 
     }
     let mut prev_row_min: u64 = 0;
     for i in 1..(n +% 1) {
-        let lo = if banded && i > (limit +% 1) {
-            i -% limit
+        let lo = if banded && i > (bound +% 1) {
+            i -% bound
         } else {
             1
         };
-        let hi = if banded && (i +% limit) < m {
-            i +% limit
+        let hi = if banded && (i +% bound) < m {
+            i +% bound
         } else {
             m
         };
@@ -1421,8 +1434,8 @@ fn osa(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> 
         if hi < m {
             let _r = w.try_set(c +% (hi +% 1), far);
         }
-        if limit != NONE && row_min > limit && prev_row_min > limit {
-            return NONE;
+        if row_min > bound && prev_row_min > bound {
+            return Option::None;
         }
         prev_row_min = row_min;
         let t = p2;
@@ -1431,14 +1444,19 @@ fn osa(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> 
         c = t;
     }
     let dist = cell(in w.as_slice(), p1 +% m);
-    if limit == NONE || dist <= limit {
-        dist
+    if dist <= bound {
+        Option::Some(dist)
     } else {
-        NONE
+        Option::None
     }
 }
 
-fn distance(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> u64 {
+fn distance(
+    in a: Slice[u8],
+    in b: Slice[u8],
+    limit: Option[u64],
+    inout w: ChunkSeq[u64],
+) -> Option[u64] {
     if a.len() < b.len() {
         osa(in b, in a, limit, inout w)
     } else {
@@ -1446,24 +1464,35 @@ fn distance(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]
     }
 }
 
-// The bounded distance (NONE past `limit`, or when the lengths alone
-// differ by more).
-fn bounded(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> u64 {
+// The bounded distance: none past `limit`, or when the lengths alone
+// differ by more.
+fn bounded(in a: Slice[u8], in b: Slice[u8], limit: u64, inout w: ChunkSeq[u64]) -> Option[u64] {
     let d = if a.len() > b.len() {
         a.len() -% b.len()
     } else {
         b.len() -% a.len()
     };
     if d > limit {
-        return NONE;
+        return Option::None;
     }
-    distance(in a, in b, limit, inout w)
+    distance(in a, in b, Option::Some(limit), inout w)
 }
 
 // The crate's `damerau_levenshtein`.
 pub fn damerau_levenshtein(in a: Str, in b: Str) -> u64 {
     let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    distance(in a.as_bytes(), in b.as_bytes(), NONE, inout w)
+    // Without a limit there is always a distance.
+    distance(in a.as_bytes(), in b.as_bytes(), Option::None, inout w).unwrap_or(0)
+}
+
+// `distance` when it is that of two different names.
+fn apart(distance: Option[u64]) -> Option[u64] {
+    if let Option::Some(d) = distance {
+        if d > 0 {
+            return distance;
+        }
+    }
+    Option::None
 }
 
 fn std_impersonation(in candidate: Slice[u8], in org: Slice[u8]) -> bool {
@@ -1492,7 +1521,12 @@ fn sp(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn finding(reason: u64, similar_to: u64, edit_distance: u64, sink message: String) -> Finding {
+fn finding(
+    reason: u64,
+    similar_to: Option[u64],
+    edit_distance: Option[u64],
+    sink message: String,
+) -> Finding {
     Finding { reason, similar_to, edit_distance, message }
 }
 
@@ -1525,23 +1559,23 @@ pub fn screen(
         m.push_str("' (");
         push_decimal(inout m, c.len());
         m.push_str(" bytes) exceeds maximum supported length 256");
-        findings.push(finding(Reason::OversizedPackageName, NONE, NONE, sink m));
+        findings.push(finding(Reason::OversizedPackageName, Option::None, Option::None, sink m));
     }
     let count = ends.len();
-    let mut exact = NONE;
+    let mut exact: Option[u64] = Option::None;
     let mut start: u64 = 0;
     for i in 0..count {
         let end = sp(in ends, i);
-        if exact == NONE && range_eq(in nb, start, end, in c, 0, c.len()) {
-            exact = i;
+        if exact == Option::None && range_eq(in nb, start, end, in c, 0, c.len()) {
+            exact = Option::Some(i);
         }
         start = end;
     }
-    if exact == NONE {
+    if exact == Option::None {
         let mut m = copy_text(in "package '");
         m.push_str(candidate);
         m.push_str("' is absent from the verified catalog");
-        findings.push(finding(Reason::MissingFromCatalog, NONE, NONE, sink m));
+        findings.push(finding(Reason::MissingFromCatalog, Option::None, Option::None, sink m));
     }
     let c0 = sp(in cp.as_slice(), 0);
     let c1 = sp(in cp.as_slice(), 1);
@@ -1551,7 +1585,12 @@ pub fn screen(
         let mut m = copy_text(in "namespace '@");
         m.push_str(candidate[c0..c1]);
         m.push_str("' resembles the reserved 'std/' platform namespace");
-        findings.push(finding(Reason::StdNamespaceImpersonation, NONE, NONE, sink m));
+        findings.push(finding(
+            Reason::StdNamespaceImpersonation,
+            Option::None,
+            Option::None,
+            sink m,
+        ));
     }
     if !oversized {
         // `org/name`, and the keys of the namespace and the name (the key
@@ -1597,7 +1636,7 @@ pub fn screen(
                 let d = distance(
                     in comparison.cand_full.as_slice(),
                     in comparison.other_full.as_slice(),
-                    NONE,
+                    Option::None,
                     inout w,
                 );
                 let mut m = copy_text(in "candidate '");
@@ -1605,19 +1644,19 @@ pub fn screen(
                 m.push_str("' conflates delimiter or lookalike characters with '");
                 m.push_str(other);
                 m.push_str("'");
-                findings.push(finding(Reason::IdentifierConflation, i, d, sink m));
+                findings.push(finding(Reason::IdentifierConflation, Option::Some(i), d, sink m));
                 continue;
             }
             let limit = policy.max_edit_distance;
             let pkg_dist = if same_org {
                 bounded(in c[c2..c3], in ob[o2..o3], limit, inout w)
             } else {
-                NONE
+                Option::None
             };
             let org_dist = if same_pkg {
                 bounded(in c[c0..c1], in ob[o0..o1], limit, inout w)
             } else {
-                NONE
+                Option::None
             };
             let full_dist = bounded(
                 in comparison.cand_full.as_slice(),
@@ -1625,24 +1664,14 @@ pub fn screen(
                 limit,
                 inout w,
             );
-            let near = (pkg_dist != NONE && pkg_dist > 0)
-                || (org_dist != NONE && org_dist > 0)
-                || (full_dist != NONE && full_dist > 0);
-            if near {
+            let pkg_near = apart(pkg_dist);
+            let org_near = apart(org_dist);
+            let full_near = apart(full_dist);
+            if pkg_near != Option::None || org_near != Option::None || full_near != Option::None {
                 let reported = if same_org {
-                    if pkg_dist != NONE && pkg_dist > 0 {
-                        pkg_dist
-                    } else if full_dist != NONE {
-                        full_dist
-                    } else {
-                        0
-                    }
-                } else if full_dist != NONE && full_dist > 0 {
-                    full_dist
-                } else if org_dist != NONE {
-                    org_dist
+                    pkg_near.unwrap_or(full_dist.unwrap_or(0))
                 } else {
-                    0
+                    full_near.unwrap_or(org_dist.unwrap_or(0))
                 };
                 let mut m = copy_text(in "candidate '");
                 m.push_str(candidate);
@@ -1651,12 +1680,17 @@ pub fn screen(
                 m.push_str(" of existing package '");
                 m.push_str(other);
                 m.push_str("'");
-                findings.push(finding(Reason::EditDistanceTyposquat, i, reported, sink m));
+                findings.push(finding(
+                    Reason::EditDistanceTyposquat,
+                    Option::Some(i),
+                    Option::Some(reported),
+                    sink m,
+                ));
             }
         }
     }
-    if exact != NONE {
-        let base = exact *% 3;
+    if let Option::Some(found) = exact {
+        let base = found *% 3;
         let created = sp(in meta, base);
         let cost = sp(in meta, base +% 1);
         let attested = sp(in meta, base +% 2) != 0;
@@ -1666,20 +1700,25 @@ pub fn screen(
             m.push_str("' has not reached minimum age ");
             push_decimal(inout m, policy.min_namespace_age_secs);
             m.push_str("s");
-            findings.push(finding(Reason::ImmatureNamespace, NONE, NONE, sink m));
+            findings.push(finding(Reason::ImmatureNamespace, Option::None, Option::None, sink m));
         }
         if cost > widen_u64(policy.max_trust_cost) {
             let mut m = copy_text(in "maintainer trust cost ");
             push_decimal(inout m, cost);
             m.push_str(" exceeds policy maximum ");
             push_decimal(inout m, widen_u64(policy.max_trust_cost));
-            findings.push(finding(Reason::ExcessiveTrustCost, NONE, NONE, sink m));
+            findings.push(finding(Reason::ExcessiveTrustCost, Option::None, Option::None, sink m));
         }
         if policy.require_oidc_provenance && !attested {
             let mut m = copy_text(in "package '");
             m.push_str(candidate);
             m.push_str("' lacks verified keyless OIDC provenance");
-            findings.push(finding(Reason::MissingOidcProvenance, NONE, NONE, sink m));
+            findings.push(finding(
+                Reason::MissingOidcProvenance,
+                Option::None,
+                Option::None,
+                sink m,
+            ));
         }
     }
     let mut hard = false;

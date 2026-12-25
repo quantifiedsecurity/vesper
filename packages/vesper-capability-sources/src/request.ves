@@ -4,10 +4,10 @@
 // (`packages`) or an upgrade pair (`baseline`, `candidate`).
 use @vesper/loom-audit::capabilities::{CapabilityRow, DependencyPath, PackageAuthority};
 use @vesper/manifest-core::json_text::{
-    NONE,
-    decode_string,
+    decoded_at,
     elements,
     member_start,
+    nested_member,
     string_end,
     value_end,
 };
@@ -59,16 +59,27 @@ fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // The string that starts at `at`, empty when no string does.
 fn string_at(in t: Slice[u8], at: u64) -> ChunkSeq[u8] {
-    if at == NONE || byte_of(in t, at) != QUOTE {
+    if byte_of(in t, at) != QUOTE {
         return ChunkSeq::new[u8]();
     }
-    decode_string(in t, at, string_end(in t, at))
+    decoded_at(in t, Option::Some(at))
+}
+
+// The string value of member `name` of the object at `obj`, empty without one.
+fn string_member(in t: Slice[u8], obj: Option[u64], in name: Str) -> ChunkSeq[u8] {
+    match nested_member(in t, obj, in name) {
+        Option::Some(at) => string_at(in t, at),
+        Option::None => ChunkSeq::new[u8](),
+    }
 }
 
 // The starts of the key and the value of each member of the object at `obj`.
-fn members(in t: Slice[u8], obj: u64) -> ChunkSeq[u64] {
+fn members(in t: Slice[u8], found: Option[u64]) -> ChunkSeq[u64] {
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if obj == NONE || byte_of(in t, obj) != OBJECT_START {
+    let Option::Some(obj) = found else {
+        return starts;
+    };
+    if byte_of(in t, obj) != OBJECT_START {
         return starts;
     }
     let mut j = obj +% 1;
@@ -87,27 +98,17 @@ fn members(in t: Slice[u8], obj: u64) -> ChunkSeq[u64] {
 
 // Appends the start of the member `name` of each element of `side`'s
 // `packages`, or of the element itself when `name` is empty.
-fn add_listed(in t: Slice[u8], side: u64, in name: Str, inout starts: ChunkSeq[u64]) {
-    if side == NONE {
+fn add_listed(in t: Slice[u8], side: Option[u64], in name: Str, inout starts: ChunkSeq[u64]) {
+    let Option::Some(list) = nested_member(in t, side, in MEMBER_PACKAGES) else {
         return;
-    }
-    let list = member_start(in t, side, in MEMBER_PACKAGES);
-    if list == NONE {
-        return;
-    }
+    };
     let spans = elements(in t, list);
     for i in 0..spans.len() / 2 {
-        let element = spans.try_get(i *% 2).unwrap_or(NONE);
-        if element == NONE {
-            continue;
-        }
+        let element = spans.try_get(i *% 2).unwrap_or(0);
         if name.as_bytes().is_empty() {
             starts.push(element);
-        } else {
-            let manifest = member_start(in t, element, in name);
-            if manifest != NONE {
-                starts.push(manifest);
-            }
+        } else if let Option::Some(manifest) = member_start(in t, element, in name) {
+            starts.push(manifest);
         }
     }
 }
@@ -115,11 +116,10 @@ fn add_listed(in t: Slice[u8], side: u64, in name: Str, inout starts: ChunkSeq[u
 // Where each manifest of the text starts, in document order.
 fn manifests(in t: Slice[u8]) -> ChunkSeq[u64] {
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let root = member_start(in t, 0, in MEMBER_ROOT);
-    if root != NONE {
+    if let Option::Some(root) = member_start(in t, 0, in MEMBER_ROOT) {
         starts.push(root);
     }
-    add_listed(in t, 0, in MEMBER_MANIFEST, inout starts);
+    add_listed(in t, Option::Some(0), in MEMBER_MANIFEST, inout starts);
     add_listed(in t, member_start(in t, 0, in MEMBER_CATALOG), in "", inout starts);
     add_listed(in t, member_start(in t, 0, in MEMBER_LOCKED), in MEMBER_MANIFEST, inout starts);
     add_listed(in t, member_start(in t, 0, in MEMBER_BASELINE), in MEMBER_MANIFEST, inout starts);
@@ -127,22 +127,19 @@ fn manifests(in t: Slice[u8]) -> ChunkSeq[u64] {
     starts
 }
 
-fn name_of(in t: Slice[u8], manifest: u64) -> ChunkSeq[u8] {
-    let package = member_start(in t, manifest, in MEMBER_PACKAGE);
-    if package == NONE {
-        return ChunkSeq::new[u8]();
-    }
-    string_at(in t, member_start(in t, package, in MEMBER_NAME))
+fn name_of(in t: Slice[u8], manifest: Option[u64]) -> ChunkSeq[u8] {
+    let package = nested_member(in t, manifest, in MEMBER_PACKAGE);
+    string_member(in t, package, in MEMBER_NAME)
 }
 
 // Appends the strings of the array that starts at `arr`.
-fn add_strings(in t: Slice[u8], arr: u64, inout r#out: ChunkSeq[ChunkSeq[u8]]) {
-    if arr == NONE {
+fn add_strings(in t: Slice[u8], found: Option[u64], inout r#out: ChunkSeq[ChunkSeq[u8]]) {
+    let Option::Some(arr) = found else {
         return;
-    }
+    };
     let spans = elements(in t, arr);
     for i in 0..spans.len() / 2 {
-        r#out.push(string_at(in t, spans.try_get(i *% 2).unwrap_or(NONE)));
+        r#out.push(string_at(in t, spans.try_get(i *% 2).unwrap_or(0)));
     }
 }
 
@@ -157,11 +154,11 @@ fn add_dependencies(
     let table = member_start(in t, manifest, in MEMBER_DEPENDENCIES);
     let starts = members(in t, table);
     for i in 0..starts.len() / 2 {
-        let key = starts.try_get(i *% 2).unwrap_or(NONE);
-        let value = starts.try_get((i *% 2) +% 1).unwrap_or(NONE);
+        let key = starts.try_get(i *% 2).unwrap_or(0);
+        let value = starts.try_get((i *% 2) +% 1).unwrap_or(0);
         deps.push(string_at(in t, key));
         add_strings(in t, member_start(in t, value, in MEMBER_EFFECTS), inout declared);
-        let path = string_at(in t, member_start(in t, value, in MEMBER_PATH));
+        let path = string_member(in t, Option::Some(value), in MEMBER_PATH);
         if !path.is_empty() {
             let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
             package.extend(in name);
@@ -176,17 +173,15 @@ fn add_manifest(
     inout packages: ChunkSeq[PackageAuthority],
     inout paths: ChunkSeq[DependencyPath],
 ) {
-    let name = name_of(in t, manifest);
+    let name = name_of(in t, Option::Some(manifest));
     let mut deps: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut declared: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let package = member_start(in t, manifest, in MEMBER_PACKAGE);
-    if package != NONE {
-        add_strings(in t, member_start(in t, package, in MEMBER_CEILING), inout declared);
-    }
+    add_strings(in t, nested_member(in t, package, in MEMBER_CEILING), inout declared);
     add_dependencies(in t, manifest, in name.as_slice(), inout deps, inout declared, inout paths);
     let features = members(in t, member_start(in t, manifest, in MEMBER_FEATURES));
     for i in 0..features.len() / 2 {
-        let value = features.try_get((i *% 2) +% 1).unwrap_or(NONE);
+        let value = features.try_get((i *% 2) +% 1).unwrap_or(0);
         add_strings(in t, member_start(in t, value, in MEMBER_ENABLES), inout declared);
     }
     packages.push(PackageAuthority { name, deps, declared });
@@ -201,7 +196,7 @@ pub fn request_authorities(
 ) {
     let starts = manifests(in t);
     for i in 0..starts.len() {
-        add_manifest(in t, starts.try_get(i).unwrap_or(NONE), inout packages, inout paths);
+        add_manifest(in t, starts.try_get(i).unwrap_or(0), inout packages, inout paths);
     }
 }
 
@@ -331,7 +326,7 @@ fn add_expanded(
     to: u64,
     in rows: Slice[CapabilityRow],
 ) {
-    let package = name_of(in t, from);
+    let package = name_of(in t, Option::Some(from));
     let mut at = from;
     while at < to {
         let key = array_key(in t, at);

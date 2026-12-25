@@ -545,6 +545,8 @@ mod interop {
     const RESPONSE_BYTES: usize = 50_000;
     const HOST: &str = "warp.test";
     const PATH: &str = "/quinn";
+    /// The Initials a ClientHello with both key shares spans.
+    const CLIENT_HELLO_DATAGRAMS: usize = 2;
 
     struct Link {
         wire: Wire,
@@ -765,7 +767,8 @@ mod interop {
                 tls::channel_bbr(&mut path, wire::MAX_PACING_LEAD_NS, self.now).unwrap();
             }
             if self.server && expect_retry {
-                tls::channel_group(&mut path, tls::KeyGroup::Secp384r1).unwrap();
+                // The default rustls client offers no share for secp256r1.
+                tls::channel_group(&mut path, tls::KeyGroup::Secp256r1).unwrap();
             }
             let mut early = data.map(|bytes| {
                 let mut early =
@@ -1404,7 +1407,9 @@ mod interop {
         let mut link = Link::new(false, Some(config.clone()));
         link.validate = true;
         let mut client = link.confirmed();
-        assert_eq!(link.retries, 1);
+        // Quinn answers each unvalidated Initial of the first flight with a
+        // Retry. The client takes the first and ignores the rest.
+        assert_eq!(link.retries, CLIENT_HELLO_DATAGRAMS);
         let token = client.take_token();
         assert!(!token.is_empty());
         assert!(client.take_token().is_empty());
@@ -1560,7 +1565,8 @@ mod interop {
         );
     }
 
-    fn start_client(protocol: &[u8]) -> (tls::QuicTls, tls::Channel, [u8; MTU]) {
+    // The client, with the two Initials its ClientHello spans.
+    fn start_client(protocol: &[u8]) -> (tls::QuicTls, tls::Channel, [u8; MTU], [u8; MTU]) {
         let client = tls::quic_tls_client_with_cipher(
             Cipher::Aes128Gcm,
             NAME,
@@ -1571,12 +1577,15 @@ mod interop {
         .unwrap();
         let mut left =
             tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
-        let mut initial = [0; MTU];
-        assert_eq!(
-            tls::channel_send(&mut left, &client, MS, &mut initial).unwrap(),
-            MTU as u64
-        );
-        (client, left, initial)
+        let mut datagrams = [[0; MTU]; CLIENT_HELLO_DATAGRAMS];
+        for datagram in &mut datagrams {
+            assert_eq!(
+                tls::channel_send(&mut left, &client, MS, datagram).unwrap(),
+                MTU as u64
+            );
+        }
+        let [initial, rest] = datagrams;
+        (client, left, initial, rest)
     }
 
     const UNKNOWN_VERSION: u32 = 0x0a0a_0a0a;
@@ -1603,7 +1612,7 @@ mod interop {
         const VERSION_FIELD: std::ops::Range<usize> = 1..5;
         const WIDE_CID_LEN: u8 = 32;
         let wire = Wire::new();
-        let (mut keys, mut path, mut initial) = start_client(ALPN);
+        let (mut keys, mut path, mut initial, _) = start_client(ALPN);
         let mut buf = [0; MTU];
         assert_eq!(tls::admit_version(&initial, &mut buf).unwrap(), 0);
         initial[VERSION_FIELD].copy_from_slice(&UNKNOWN_VERSION.to_be_bytes());
@@ -1671,12 +1680,14 @@ mod interop {
         use vesper_warp::header::{HeaderParser, ParsedPacket};
         const MAX_DEFERRED: usize = 8;
         let wire = Wire::new();
-        let (mut client, mut left, mut initial) = start_client(ALPN);
+        let (mut client, mut left, mut initial, mut rest) = start_client(ALPN);
         let mut server = tls::channel_listen(Cipher::Aes128Gcm);
         let mut right =
             tls::channel_new(&server, ORIGINAL, wire::SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
-        wire.transfer(&mut initial, true);
-        tls::channel_receive(&mut right, &mut server, &mut initial, MS).unwrap();
+        for datagram in [&mut initial, &mut rest] {
+            wire.transfer(datagram, true);
+            tls::channel_receive(&mut right, &mut server, datagram, MS).unwrap();
+        }
         let mut chain = tls::server_chain_new();
         assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
         tls::channel_accept(
@@ -1758,14 +1769,16 @@ mod interop {
         const QUIET_PERIODS: u64 = 3;
         let wire = Wire::new();
         let cipher = Cipher::Aes128Gcm;
-        let (mut client, mut left, mut initial) = start_client(b"other");
+        let (mut client, mut left, mut initial, mut rest) = start_client(b"other");
         let mut server = tls::channel_listen(cipher);
         let mut right =
             tls::channel_new(&server, ORIGINAL, wire::SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
         let now = MS;
         let mut packet = [0; MTU];
-        wire.transfer(&mut initial, true);
-        tls::channel_receive(&mut right, &mut server, &mut initial.clone(), now).unwrap();
+        for datagram in [&mut initial, &mut rest] {
+            wire.transfer(datagram, true);
+            tls::channel_receive(&mut right, &mut server, &mut datagram.clone(), now).unwrap();
+        }
         let mut chain = tls::server_chain_new();
         assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
         let mut prefs = tls::preferences_new();
@@ -1959,8 +1972,8 @@ mod interop {
 
     #[test]
     fn tls_retry_with_quinn_full_and_resumed() {
-        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519MLKEM768};
-        for group in [SECP256R1, SECP384R1, X25519MLKEM768] {
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1};
+        for group in [SECP256R1, SECP384R1] {
             let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
             crypto.kx_groups = vec![group];
             let config = server_config_with(Arc::new(crypto), SERVER_CERT, SERVER_KEY, true);
@@ -1976,6 +1989,26 @@ mod interop {
             assert!(retried.resumed());
             assert!(!retried.early_accepted());
         }
+    }
+
+    // The first ClientHello carries an X25519MLKEM768 share, so a server that
+    // accepts only that group answers without HelloRetryRequest and takes the
+    // early data of a resumption.
+    #[test]
+    fn tls_hybrid_with_quinn_full_and_resumed_without_retry() {
+        use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+        let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
+        crypto.kx_groups = vec![X25519MLKEM768];
+        let config = server_config_with(Arc::new(crypto), SERVER_CERT, SERVER_KEY, true);
+        let mut first = exchange(false, Some(config.clone()), None, false);
+        assert!(first.ticket_ready());
+        let mut ticket = first.take_ticket(ISSUED_MS).unwrap();
+        let mut link = Link::new(false, Some(config));
+        let resumed = link
+            .establish(Some(&mut ticket), false, None, Some(b"early"))
+            .unwrap();
+        assert!(resumed.resumed());
+        assert!(resumed.early_accepted());
     }
 
     #[test]

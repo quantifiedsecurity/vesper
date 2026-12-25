@@ -257,8 +257,7 @@ and emitted machine code remains open.
 `ArenaCorrespondence` compares extracted and modeled monads; relating general
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
-for fuelled stream loops—to accepted source programs is open. Semantic
-`Linear PlaceIR` edge tokens (`E0414`),
+for fuelled stream loops—to accepted source programs is open.
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
 unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
 open between the specification and the shipped self-hosted toolchain.
@@ -299,12 +298,17 @@ captures a handler capability. `vesper build` holds in a plain
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
-them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
+them. `@vesper/lean-extract` and `@vesper/sugar`
 (`E0412`) hold functions for these rules that no compiler stage calls. A
 `sugar` expansion is checked as source written in place, so the handler and
 borrow rules apply to it under their own codes. `@vesper/ir-check` validates
-ownership in the program as lowered (`E0410`), and no stage re-validates it
-after the optimizer's rewrites.
+ownership in the program as lowered (`E0410`). A native build re-checks linear
+balance after the optimizer's rewrites (`E0414`, `@vesper/place-ir::balance`):
+it refuses a program in which more functions fail to balance after the
+rewrites than before. The re-check follows only values a function owns, so it
+does not follow `in` and `inout` parameters, or the parameters of closure and
+handler bodies. `vesper run`, `jit` and `emit` only forward scalar reads and
+are not re-checked.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
 (`RewriteCheckerNotWired`). The sequential extractor model is not
@@ -390,19 +394,29 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   kernel, can read the system's directories and has no memory limit. A release
   whose interface the compiler cannot export is refused. It yanks a release
   by logging a new revision of its record, which carries no withdrawal reason and
-  needs no maintainer's token. Nothing tombstones a release.
+  asks for no token; the library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one publisher at a time and authenticates nobody. It
-  confines the compiler on Linux; elsewhere it publishes only `--unconfined`.
+  Linux and macOS, takes one request at a time and confines the compiler on
+  Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
+  and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
+  the client's key, and a proof of that key on every request. The identity
+  provider is a test one whose seed is public, so the server authenticates
+  nobody. It does not read a real provider's OIDC token or JWKS and does not do
+  WebAuthn, its accounts and grants are lines in a file, and it remembers the
+  proofs it has taken only while it runs. A yank's reason is kept beside the
+  journal and is not in the log or the index. The directory commands `publish`
+  and `yank` ask for no token.
 
-No tool uploads a package. For a package directory `vesper publish` runs the
+Only `loom-local` uploads a package, and only to itself. For a package directory
+`vesper publish` runs the
 check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
 over the archive's source tree. A signature that holds a constant expression is not written,
-so a package that exports one cannot pass the gate after its first release. There is no OIDC or WebAuthn exchange, no
-`vesper login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+so a package that exports one cannot pass the gate after its first release. There is
+no exchange with a real OIDC or WebAuthn provider, no `vesper login`, `yank`, `owner`
+or `add` command, no hosted registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 

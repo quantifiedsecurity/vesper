@@ -6,6 +6,10 @@
 // running or the system refuses one; the caller then runs the arm itself.
 // `vesper_scope_join(handle)` waits for that thread. Each arm that waits for
 // the other has a thread of its own, so this is not a fixed pool.
+//
+// A POSIX thread is asked for `SCOPE_THREAD_STACK_BYTES` of stack: a system's
+// default for a new thread can be far smaller than its main thread's (512 KiB
+// on macOS), and the compiler recurses on these threads.
 
 use @vesper/cranelift-native::api::{
     Builder,
@@ -77,6 +81,13 @@ const WAIT_TIME_AT: u64 = 1;
 const JOIN_PARAMS: u64 = 2;
 const CLOSE_PARAMS: u64 = 1;
 const NO_NARROW: u64 = 64;
+// 8 MiB, the main thread's default stack on Linux and macOS.
+const SCOPE_THREAD_STACK_BYTES: i64 = 8388608;
+// Room for a `pthread_attr_t`: 56 bytes on x86-64 Linux, 64 on macOS and on
+// AArch64 Linux.
+const ATTRIBUTE_BYTES: u64 = 64;
+const ATTRIBUTE_PARAMS: u64 = 1;
+const STACK_SIZE_PARAMS: u64 = 2;
 
 // An imported C function, reusing a declaration the program made.
 fn import_c(inout m: Module, name: Str, params: u64, narrow_at: u64, wide: bool) -> FuncId {
@@ -106,6 +117,51 @@ fn call(inout b.{raw}: Builder, in m: Module, func: FuncId, in args: Slice[u32])
     ins_call(inout b, target, in args)
 }
 
+// The thread attribute functions a POSIX spawn calls.
+struct Attributes {
+    init: FuncId,
+    set_stack_size: FuncId,
+    destroy: FuncId,
+}
+
+fn import_attributes(inout m: Module) -> Attributes {
+    let init = import_c(inout m, "pthread_attr_init", ATTRIBUTE_PARAMS, NO_NARROW, false);
+    let set_stack_size = import_c(
+        inout m,
+        "pthread_attr_setstacksize",
+        STACK_SIZE_PARAMS,
+        NO_NARROW,
+        false,
+    );
+    let destroy = import_c(inout m, "pthread_attr_destroy", ATTRIBUTE_PARAMS, NO_NARROW, false);
+    Attributes { init, set_stack_size, destroy }
+}
+
+// Starts `entry(ctx)` on a thread of `SCOPE_THREAD_STACK_BYTES`, writing its
+// handle at `handle`, and answers `pthread_create`'s status.
+fn spawn_posix(
+    inout b.{raw}: Builder,
+    in m: Module,
+    start: FuncId,
+    in attributes: Attributes,
+    handle: Value,
+    entry: Value,
+    ctx: Value,
+) -> Value {
+    let slot = create_stack_slot(inout b, wrapping_u32(ATTRIBUTE_BYTES), WORD_ALIGN_SHIFT);
+    let attr = ins_stack_addr(inout b, ty_i64(), slot, 0);
+    let only = vals1(attr);
+    let _ = call(inout b, in m, attributes.init, in only.as_slice());
+    let size = ins_iconst(inout b, ty_i64(), SCOPE_THREAD_STACK_BYTES);
+    let sized = vals2(attr, size);
+    let _ = call(inout b, in m, attributes.set_stack_size, in sized.as_slice());
+    let args = posix_args(handle, attr, entry, ctx);
+    let _ = call(inout b, in m, start, in args.as_slice());
+    let status = inst_result(inout b, 0);
+    let _ = call(inout b, in m, attributes.destroy, in only.as_slice());
+    status
+}
+
 // `CreateThread`'s arguments: no security attributes, the default stack,
 // the entry, its argument, the flags and no thread id.
 fn thread_args(zero: Value, entry: Value, ctx: Value, flags: Value) -> ChunkSeq[u32] {
@@ -116,10 +172,10 @@ fn thread_args(zero: Value, entry: Value, ctx: Value, flags: Value) -> ChunkSeq[
     args
 }
 
-// `pthread_create`'s arguments: the handle's address, no attributes, the
+// `pthread_create`'s arguments: the handle's address, the attributes, the
 // entry and its argument.
-fn posix_args(handle: Value, zero: Value, entry: Value, ctx: Value) -> ChunkSeq[u32] {
-    let mut args = vals3(handle, zero, entry);
+fn posix_args(handle: Value, attributes: Value, entry: Value, ctx: Value) -> ChunkSeq[u32] {
+    let mut args = vals3(handle, attributes, entry);
     args.push(ctx.id);
     args
 }
@@ -138,6 +194,11 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
         import_c(inout m, "CreateThread", CREATE_THREAD_PARAMS, CREATE_THREAD_FLAGS_AT, true)
     } else {
         import_c(inout m, "pthread_create", PTHREAD_CREATE_PARAMS, NO_NARROW, false)
+    };
+    let attributes = if windows {
+        Option::None
+    } else {
+        Option::Some(import_attributes(inout m))
     };
     let mut b = match builder_new(in m, sig) {
         Option::Some(b) => b,
@@ -169,10 +230,13 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
     } else {
         let slot = create_stack_slot(inout b, wrapping_u32(WORD_BYTES), WORD_ALIGN_SHIFT);
         let address = ins_stack_addr(inout b, ty_i64(), slot, 0);
-        let args = posix_args(address, zero, body, ctx);
-        let _ = call(inout b, in m, start, in args.as_slice());
-        let status = inst_result(inout b, 0);
-        ins_brif0(inout b, status, failed, started);
+        match attributes {
+            Option::Some(attributes) => {
+                let status = spawn_posix(inout b, in m, start, in attributes, address, body, ctx);
+                ins_brif0(inout b, status, failed, started);
+            },
+            Option::None => return false,
+        }
         switch_to_block(inout b, started);
         let handle = ins_stack_load(inout b, ty_i64(), slot, 0);
         ins_return1(inout b, handle);

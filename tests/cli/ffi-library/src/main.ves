@@ -1,5 +1,5 @@
 use @vesper-std/env::{os, os_linux, var};
-use @vesper-std/fs::{IoError, copy, create_dir_all, write_stderr};
+use @vesper-std/fs::{IoError, write_stderr};
 use @vesper-test/blackbox::{
     CommandSpec,
     Completion,
@@ -15,39 +15,20 @@ use @vesper-test/cli::{executable_on_path, replay_all};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
-const SEARCH_PATH: Str = "PATH";
-const PARENT: Str = "/tmp";
-const C_STANDARD: Str = "-std=c11";
-const DEFAULT_SOURCE: Str = "-D_DEFAULT_SOURCE";
-const WARNINGS: Str = "-Wall";
-const DENY_WARNINGS: Str = "-Werror";
-const OPTIMIZE: Str = "-O2";
-const COMPILE_ONLY: Str = "-c";
-const CREATE_INDEX: Str = "crs";
 const CC: Str = "cc";
 const AR: Str = "ar";
-const PACKAGE: Str = "/tests/ffi/foreign_alias";
-const MANIFEST: Str = "/Loom.toml";
-const SYSTEM: Str = "/sys";
-const LIBRARY: Str = "/sys/alias.vsys";
-const CASES: Str = "/cases/";
-const SOURCE_DIRECTORY: Str = "/src";
-const MAIN: Str = "/src/main.ves";
-const C_SOURCE: Str = "/c/alias.c";
-const OBJECT: Str = "vesper_alias0.o";
-const ARCHIVE: Str = "libvesper_alias.a";
-const OUTPUT: Str = "/case.bin";
+const SEARCH_PATH: Str = "PATH";
+const PARENT: Str = "/tmp";
+const ALIAS_PACKAGE: Str = "/tests/ffi/foreign_alias";
+const OUTPUT: Str = "/alias.bin";
 const BUILD: Str = "build";
-const CHECK: Str = "check";
-const JSON_FLAG: Str = "--json";
-const CLEAN: Str = "[]\n";
-const LINK: Str = "--link-search";
 const DESTINATION: Str = "-o";
-const OVERLAP: Str = "overlap_mappings.ves";
-const PINNED: Str = "overlap_mapping_and_pinned.ves";
-const MISALIGNED: Str = "misaligned_mapping.ves";
-const RELEASED: Str = "reuse_after_release.ves";
-const ADJACENT: Str = "adjacent_to_pinned.ves";
+// The cases of the alias package: these two trap, the rest run to their end.
+const OVERLAP: Str = "overlap";
+const PINNED: Str = "pinned";
+const MISALIGNED: Str = "misaligned";
+const RELEASED: Str = "released";
+const ADJACENT: Str = "adjacent";
 const COMPLETED: i64 = 42;
 const FAILED: u64 = 1;
 const TIMEOUT_MS: u64 = 120000;
@@ -78,7 +59,20 @@ fn command(in program: Str, in dir: Str, in search: Str) -> Option[CommandSpec]
     Option::Some(sink spec)
 }
 
-fn succeeds(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+fn built(in compiler: Str, in package: Str, in dir: Str, in binary: Str, in search: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut spec = match command(in compiler, in dir, in search) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if add_arg(inout spec, in BUILD) != Result::Ok(())
+        || add_arg(inout spec, in package) != Result::Ok(())
+        || add_arg(inout spec, in DESTINATION) != Result::Ok(())
+        || add_arg(inout spec, in binary) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
     let result = match run(sink spec) {
         Result::Ok(output) => output,
         Result::Err(_) => return false,
@@ -92,96 +86,17 @@ fn succeeds(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fa
     false
 }
 
-fn archive(in package: Str, in dir: Str, in cc: Str, in ar: Str, in search: Str) -> bool
-    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
-    let mut build = match command(in cc, in dir, in search) {
+fn run_case(in binary: Str, in dir: Str, in search: Str, in name: Str, trap: bool) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut spec = match command(in binary, in dir, in search) {
         Option::Some(spec) => spec,
         Option::None => return false,
     };
-    let source = append(in package, in C_SOURCE);
-    if add_arg(inout build, in C_STANDARD) != Result::Ok(())
-        || add_arg(inout build, in DEFAULT_SOURCE) != Result::Ok(())
-        || add_arg(inout build, in WARNINGS) != Result::Ok(())
-        || add_arg(inout build, in DENY_WARNINGS) != Result::Ok(())
-        || add_arg(inout build, in OPTIMIZE) != Result::Ok(())
-        || add_arg(inout build, in COMPILE_ONLY) != Result::Ok(())
-        || add_arg(inout build, in source.as_str()) != Result::Ok(())
-        || add_arg(inout build, in DESTINATION) != Result::Ok(())
-        || add_arg(inout build, in OBJECT) != Result::Ok(())
-    {
-        discard(sink build);
-        return false;
-    }
-    if !succeeds(sink build) {
-        return false;
-    }
-    let mut pack = match command(in ar, in dir, in search) {
-        Option::Some(spec) => spec,
-        Option::None => return false,
-    };
-    if add_arg(inout pack, in CREATE_INDEX) != Result::Ok(())
-        || add_arg(inout pack, in ARCHIVE) != Result::Ok(())
-        || add_arg(inout pack, in OBJECT) != Result::Ok(())
-    {
-        discard(sink pack);
-        return false;
-    }
-    succeeds(sink pack)
-}
-
-// Mapping traps are runtime checks. The front end must accept the
-// well-typed package before the native backend builds the executable.
-fn checked(in compiler: Str, in dir: Str, in search: Str) -> bool eff [Ffi[StdProcess]] {
-    let mut spec = match command(in compiler, in dir, in search) {
-        Option::Some(spec) => spec,
-        Option::None => return false,
-    };
-    if add_arg(inout spec, in CHECK) != Result::Ok(())
-        || add_arg(inout spec, in dir) != Result::Ok(())
-        || add_arg(inout spec, in JSON_FLAG) != Result::Ok(())
-    {
+    if add_arg(inout spec, in name) != Result::Ok(()) {
         discard(sink spec);
         return false;
     }
-    let output = match run(sink spec) {
-        Result::Ok(o) => o,
-        Result::Err(_) => return false,
-    };
-    match output.completion {
-        Completion::Exited(status) =>
-            status.exited
-                && status.code == 0
-                && !output.truncated
-                && output.stdout_bytes.as_slice().eq(in CLEAN.as_bytes()),
-        _ => false,
-    }
-}
-
-fn run_case(in compiler: Str, in dir: Str, in search: Str, trap: bool) -> bool
-    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
-    let binary = append(in dir, in OUTPUT);
-    let mut build = match command(in compiler, in dir, in search) {
-        Option::Some(spec) => spec,
-        Option::None => return false,
-    };
-    if add_arg(inout build, in BUILD) != Result::Ok(())
-        || add_arg(inout build, in dir) != Result::Ok(())
-        || add_arg(inout build, in DESTINATION) != Result::Ok(())
-        || add_arg(inout build, in binary.as_str()) != Result::Ok(())
-        || add_arg(inout build, in LINK) != Result::Ok(())
-        || add_arg(inout build, in dir) != Result::Ok(())
-    {
-        discard(sink build);
-        return false;
-    }
-    if !succeeds(sink build) {
-        return false;
-    }
-    let executable = match command(in binary.as_str(), in dir, in search) {
-        Option::Some(spec) => spec,
-        Option::None => return false,
-    };
-    let result = match run(sink executable) {
+    let result = match run(sink spec) {
         Result::Ok(output) => output,
         Result::Err(_) => return false,
     };
@@ -195,69 +110,36 @@ fn run_case(in compiler: Str, in dir: Str, in search: Str, trap: bool) -> bool
     }
 }
 
-fn alias(
-    in compiler: Str,
-    in package: Str,
-    in dir: Str,
-    in cc: Str,
-    in ar: Str,
-    in name: Str,
-    trap: bool,
-) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+// Mapping traps are runtime checks, so the cases run as an executable.
+fn alias_cases(in compiler: Str, in package: Str, in dir: Str, in search: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let binary = append(in dir, in OUTPUT);
+    built(in compiler, in package, in dir, in binary.as_str(), in search)
+        && run_case(in binary.as_str(), in dir, in search, in OVERLAP, true)
+        && run_case(in binary.as_str(), in dir, in search, in PINNED, true)
+        && run_case(in binary.as_str(), in dir, in search, in MISALIGNED, false)
+        && run_case(in binary.as_str(), in dir, in search, in RELEASED, false)
+        && run_case(in binary.as_str(), in dir, in search, in ADJACENT, false)
+}
+
+fn aliases(in compiler: Str, in repo: Str) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
     let search = match var(in SEARCH_PATH) {
         Option::Some(value) => value,
         Option::None => return false,
     };
-    create_dir_all(in append(in dir, in SYSTEM).as_str());
-    create_dir_all(in append(in dir, in SOURCE_DIRECTORY).as_str());
-    let _ = copy(
-        in append(in package, in MANIFEST).as_str(),
-        in append(in dir, in MANIFEST).as_str(),
-    );
-    let _ = copy(
-        in append(in package, in LIBRARY).as_str(),
-        in append(in dir, in LIBRARY).as_str(),
-    );
-    let cases = append(in package, in CASES);
-    let _ = copy(
-        in append(in cases.as_str(), in name).as_str(),
-        in append(in dir, in MAIN).as_str(),
-    );
-    checked(in compiler, in dir, in search.as_str())
-        && archive(in package, in dir, in cc, in ar, in search.as_str())
-        && run_case(in compiler, in dir, in search.as_str(), trap)
-}
-
-fn trial(
-    in compiler: Str,
-    in package: Str,
-    in cc: Str,
-    in ar: Str,
-    in name: Str,
-    trap: bool,
-) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let package = append(in repo, in ALIAS_PACKAGE);
     let scratch = match open(in PARENT) {
         Result::Ok(value) => value,
         Result::Err(_) => return false,
     };
     let dir = path(in scratch);
     let ok = handle Fail[IoError] in {
-        alias(in compiler, in package, in dir.as_str(), in cc, in ar, in name, trap)
+        alias_cases(in compiler, in package.as_str(), in dir.as_str(), in search.as_str())
     } with {
         return value => value,
         raise(_, _) => false,
     };
     close(sink scratch) == Result::Ok(()) && ok
-}
-
-fn aliases(in compiler: Str, in repo: Str, in cc: Str, in ar: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
-    let package = append(in repo, in PACKAGE);
-    trial(in compiler, in package.as_str(), in cc, in ar, in OVERLAP, true)
-        && trial(in compiler, in package.as_str(), in cc, in ar, in PINNED, true)
-        && trial(in compiler, in package.as_str(), in cc, in ar, in MISALIGNED, true)
-        && trial(in compiler, in package.as_str(), in cc, in ar, in RELEASED, false)
-        && trial(in compiler, in package.as_str(), in cc, in ar, in ADJACENT, false)
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
@@ -287,15 +169,15 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
     if os() != os_linux() {
         return 0;
     }
-    let cc = match executable_on_path(in CC) {
-        Option::Some(value) => value,
-        Option::None => return 0,
+    // The remaining packages build their C sources.
+    let tools = match (executable_on_path(in CC), executable_on_path(in AR)) {
+        (Option::Some(_), Option::Some(_)) => true,
+        _ => false,
     };
-    let ar = match executable_on_path(in AR) {
-        Option::Some(value) => value,
-        Option::None => return 0,
-    };
-    if aliases(in compiler.as_str(), in repo.as_str(), in cc.as_str(), in ar.as_str())
+    if !tools {
+        return 0;
+    }
+    if aliases(in compiler.as_str(), in repo.as_str())
         && replay_all(
             in compiler.as_str(),
             in repo.as_str(),

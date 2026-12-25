@@ -1,0 +1,269 @@
+// What changes a registry in a directory, for the command line and the server
+// alike: a release published from its archive, and one yanked.
+use self::disk::{joined, load, record, record_yank, withdraw, write_public};
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::is_file_path;
+use @vesper-std/process::unix_seconds;
+use @vesper/loom-publish::{PublishError, TestRegistry, publish};
+use @vesper/loom-replay::{ReplayError, export_interface};
+use @vesper/tool-compiler::locate;
+
+const CONFINE_VARIABLE: Str = "VESPER_CONFINE";
+const CONFINE_PROGRAM: Str = "vesper-confine";
+const PATH_SEPARATOR: u8 = 47;
+// Where the replay unpacks an upload, under the registry's directory.
+const REPLAY: Str = "/replay";
+
+// How a change ended.
+pub copy enum Outcome {
+    ChangeDone,
+    // The version is published, or yanked, already.
+    ChangeConflict,
+    // There is no such release.
+    ChangeMissing,
+    // The registry does not take the upload.
+    ChangeRefused,
+    // The registry cannot do its own part.
+    ChangeBroken,
+}
+
+pub fn say(inout message: ChunkSeq[u8], in text: Str) {
+    message.clear();
+    message.extend(in text.as_bytes());
+}
+
+pub fn now(inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdProcess]] {
+    match unix_seconds() {
+        Option::Some(time) => time,
+        Option::None => {
+            say(inout message, in "cannot read the clock");
+            0
+        },
+    }
+}
+
+fn why_refused(e: PublishError) -> Str {
+    match e {
+        PublishError::UploadNotArchive => "the upload is not a .vpkg archive",
+        PublishError::UploadNotPackage => "the upload has no valid Loom.toml",
+        PublishError::UnversionedDependency => "a dependency names no version",
+        PublishError::NameRefused => "the registry does not take this package name",
+        PublishError::VersionRefused => "the registry does not take this version",
+        PublishError::AlreadyPublished => "this version is already published",
+        PublishError::InterfaceUnreadable => "the interface cannot be read",
+        PublishError::VersionTooLow => "the interface changed more than the version number allows",
+        PublishError::RecordRefused => "the release does not make a valid index record",
+        PublishError::SigningKeyUnusable => "a signing key cannot be used",
+        PublishError::LogAppendRefused => "the transparency log refuses the record",
+        PublishError::NotPublished => "there is no such release",
+        PublishError::AlreadyYanked => "this version is already yanked",
+    }
+}
+
+fn refusal(e: PublishError) -> Outcome {
+    match e {
+        PublishError::AlreadyPublished => Outcome::ChangeConflict,
+        PublishError::AlreadyYanked => Outcome::ChangeConflict,
+        PublishError::NotPublished => Outcome::ChangeMissing,
+        PublishError::SigningKeyUnusable => Outcome::ChangeBroken,
+        PublishError::LogAppendRefused => Outcome::ChangeBroken,
+        PublishError::UploadNotArchive => Outcome::ChangeRefused,
+        PublishError::UploadNotPackage => Outcome::ChangeRefused,
+        PublishError::UnversionedDependency => Outcome::ChangeRefused,
+        PublishError::NameRefused => Outcome::ChangeRefused,
+        PublishError::VersionRefused => Outcome::ChangeRefused,
+        PublishError::InterfaceUnreadable => Outcome::ChangeRefused,
+        PublishError::VersionTooLow => Outcome::ChangeRefused,
+        PublishError::RecordRefused => Outcome::ChangeRefused,
+    }
+}
+
+fn why_replay(e: ReplayError) -> Str {
+    match e {
+        ReplayError::UploadRefused(refused) => why_refused(refused),
+        ReplayError::ScratchUnwritable => "cannot unpack the upload; is DIR/replay left over?",
+        ReplayError::ReservedEntry => "the upload holds files under .vesper/",
+        ReplayError::DependencyUnresolved => "no published release meets a dependency",
+        ReplayError::CompilerNotRun => "the compiler did not run",
+        ReplayError::NotConfined => "vesper-confine could not confine the compiler",
+        ReplayError::BuildRefused => "the compiler does not accept the package",
+    }
+}
+
+fn replay_refusal(e: ReplayError) -> Outcome {
+    match e {
+        ReplayError::UploadRefused(refused) => refusal(refused),
+        ReplayError::ScratchUnwritable => Outcome::ChangeBroken,
+        ReplayError::CompilerNotRun => Outcome::ChangeBroken,
+        ReplayError::NotConfined => Outcome::ChangeBroken,
+        ReplayError::ReservedEntry => Outcome::ChangeRefused,
+        ReplayError::DependencyUnresolved => Outcome::ChangeRefused,
+        ReplayError::BuildRefused => Outcome::ChangeRefused,
+    }
+}
+
+// The program that confines the compiler: `VESPER_CONFINE`, or
+// `vesper-confine` beside the compiler. Empty when there is neither.
+fn confinement(in compiler: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if let Option::Some(path) = var_bytes(CONFINE_VARIABLE) {
+        if !path.is_empty() {
+            return path;
+        }
+    }
+    let mut end = compiler.len();
+    while end != 0 && compiler.try_get(end -% 1) != Option::Some(PATH_SEPARATOR) {
+        end = end -% 1;
+    }
+    let mut beside = ChunkSeq::new[u8]();
+    beside.extend(in compiler[0..end]);
+    beside.extend(in CONFINE_PROGRAM.as_bytes());
+    if !is_file_path(in beside.as_slice()) {
+        beside.clear();
+    }
+    beside
+}
+
+// The compiler a publication runs, and the program that confines it, empty
+// when `confined` is false.
+pub struct Tools {
+    pub compiler: ChunkSeq[u8],
+    pub confine: ChunkSeq[u8],
+}
+
+// Finds them; `message` says which is missing.
+pub fn find_tools(confined: bool, inout tools: Tools, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut compiler = ChunkSeq::new[u8]();
+    if !locate(inout compiler) {
+        say(inout message, in "cannot find the compiler; set VESPER_COMPILER");
+        return false;
+    }
+    let mut confine = ChunkSeq::new[u8]();
+    if confined {
+        confine = confinement(in compiler.as_slice());
+        if confine.is_empty() {
+            say(
+                inout message,
+                in "cannot find vesper-confine; set VESPER_CONFINE, or --unconfined",
+            );
+            return false;
+        }
+    }
+    tools.compiler = compiler;
+    tools.confine = confine;
+    true
+}
+
+// Publishes the release in `archive` into the registry in `directory`, its
+// interface exported by the compiler; `report` takes what the compiler says.
+pub fn release(
+    in directory: Slice[u8],
+    in archive: Slice[u8],
+    in tools: Tools,
+    inout message: ChunkSeq[u8],
+    inout report: ChunkSeq[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let mut held = ChunkSeq::new[TestRegistry]();
+    let mut count: u64 = 0;
+    if !load(in directory, inout held, inout count, inout message) {
+        return Outcome::ChangeBroken;
+    }
+    let mut registry = match held.pop() {
+        Option::Some(registry) => registry,
+        Option::None => return Outcome::ChangeBroken,
+    };
+    let scratch = joined(in directory, in REPLAY);
+    let mut interface = ChunkSeq::new[u8]();
+    let stopped: Option[ReplayError] = handle Fail[ReplayError] in {
+        interface = export_interface(
+            in registry,
+            in archive,
+            in tools.compiler.as_slice(),
+            in tools.confine.as_slice(),
+            in scratch.as_slice(),
+            inout report,
+        );
+        let none: Option[ReplayError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = stopped {
+        say(inout message, in why_replay(e));
+        return replay_refusal(e);
+    }
+    let time = now(inout message);
+    if time == 0 {
+        return Outcome::ChangeBroken;
+    }
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        publish(inout registry, in archive, in interface.as_slice(), time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        say(inout message, in why_refused(e));
+        return refusal(e);
+    }
+    let kept = record(
+        in directory,
+        count,
+        in archive,
+        in interface.as_slice(),
+        time,
+        inout message,
+    )
+        && write_public(in directory, in registry, inout message);
+    if kept {
+        Outcome::ChangeDone
+    } else {
+        Outcome::ChangeBroken
+    }
+}
+
+// Yanks the release `name` at `version` from the registry in `directory`.
+// `statement` is the publisher's signed reason, empty when there is none.
+pub fn retract(
+    in directory: Slice[u8],
+    in name: Slice[u8],
+    in version: Slice[u8],
+    in statement: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let mut held = ChunkSeq::new[TestRegistry]();
+    let mut count: u64 = 0;
+    if !load(in directory, inout held, inout count, inout message) {
+        return Outcome::ChangeBroken;
+    }
+    let mut registry = match held.pop() {
+        Option::Some(registry) => registry,
+        Option::None => return Outcome::ChangeBroken,
+    };
+    let time = now(inout message);
+    if time == 0 {
+        return Outcome::ChangeBroken;
+    }
+    if let Option::Some(e) = withdraw(inout registry, in name, in version, time) {
+        say(inout message, in why_refused(e));
+        return refusal(e);
+    }
+    let kept = record_yank(
+        in directory,
+        count,
+        in name,
+        in version,
+        in statement,
+        time,
+        inout message,
+    )
+        && write_public(in directory, in registry, inout message);
+    if kept {
+        Outcome::ChangeDone
+    } else {
+        Outcome::ChangeBroken
+    }
+}

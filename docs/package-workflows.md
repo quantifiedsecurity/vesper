@@ -66,7 +66,7 @@ Packing fails on a symbolic link or special file that is not left out, on a path
 
 ## A test registry in a directory
 
-`@vesper/loom-local` keeps a registry in a directory and serves it to the same machine, so that `vesper fetch` can be tried against published releases. Its signing seeds are fixed and public: anyone can sign what it signs, so it is for testing only.
+`@vesper/loom-local` keeps a registry in a directory and serves it to the same machine, so that `vesper fetch`, publishing and yanking can be tried against it. Its signing seeds are fixed and public, the seed of its test identity provider among them: anyone can sign what it signs and sign in as anyone, so it is for testing only.
 
 ```sh
 vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --link-search <warp-keys>
@@ -84,7 +84,36 @@ The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fe
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
-The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export.
+The commands above change the directory itself and ask for no token. The tool runs on Linux and macOS and takes one request or command at a time. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export.
+
+### Publishing through the server
+
+A served registry also takes uploads and yanks from accounts that hold a package:
+
+```sh
+loom-local grant /tmp/registry alice @scope/name
+loom-local serve /tmp/registry &
+export VESPER_ID_TOKEN="$(loom-local login alice)"
+loom-local upload http://127.0.0.1:8787 path/to/package
+loom-local yank http://127.0.0.1:8787 @scope/name 1.0.0 "a bad build"
+```
+
+- `grant` lets an account publish and yank one package. It writes a line to the `accounts` file in the directory.
+- `login` prints an identity token for an account, good for 10 minutes, signed by the test identity provider. It asks for no password.
+- `upload` packs a package directory and publishes it through the server, which holds it to the same checks as `publish`.
+- `yank` with a URL withdraws a release and keeps the reason beside the journal entry.
+
+Both `upload` and `yank` make a key for the one run. They exchange the identity token for a capability token that allows one action on one package for 15 minutes and is bound to the key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) DPoP), and prove possession of the key on every request. A yank also carries its reason as a statement signed with the key. The clients speak only to `http://127.0.0.1`.
+
+| Endpoint | Does |
+| --- | --- |
+| `POST /v1/auth/oidc/exchange` | Gives a capability token for an identity token |
+| `POST /v1/publish/begin` | Opens an upload |
+| `PUT /v1/publish/upload/:id` | Takes the archive |
+| `POST /v1/publish/commit` | Publishes it: 201, 409 for a taken version, 422 for a refused release |
+| `POST /v1/packages/@scope/name/version/yank` | Yanks a release |
+
+The server remembers the proofs it has taken until it stops.
 
 ## Running a program confined
 

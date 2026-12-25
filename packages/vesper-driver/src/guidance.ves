@@ -1,0 +1,1391 @@
+// Pure Vesper language-feature, compiler-diagnostic, and lint-rule guidance
+// catalog shared by `vesper lint`, `vesper check`, and the frontend diagnostic
+// enricher. Contains no I/O and no ambient state.
+
+const CONTEXT_BEFORE: u64 = 48;
+const CONTEXT_AFTER: u64 = 48;
+const MAX_IDENT_BYTES: u64 = 64;
+const LABEL_FEATURE: Str = "Feature: ";
+const LABEL_CODES: Str = "Codes: ";
+const BYTE_DOUBLE_QUOTE: u8 = 34;
+const BYTE_BACKSLASH: u8 = 92;
+const BYTE_BACKSPACE: u8 = 8;
+const BYTE_FORM_FEED: u8 = 12;
+const BYTE_LF: u8 = 10;
+const BYTE_CR: u8 = 13;
+const BYTE_TAB: u8 = 9;
+const BYTE_SPACE: u8 = 32;
+const BYTE_AMP: u8 = 38;
+const BYTE_SLASH: u8 = 47;
+const BYTE_LPAREN: u8 = 40;
+const BYTE_COMMA: u8 = 44;
+const BYTE_COLON: u8 = 58;
+const BYTE_LT: u8 = 60;
+const BYTE_UNDERSCORE: u8 = 95;
+const BYTE_DIGIT_ZERO: u8 = 48;
+const BYTE_DIGIT_NINE: u8 = 57;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_Z: u8 = 122;
+const HEX_NIBBLE_SHIFT: u8 = 4;
+const HEX_NIBBLE_MASK: u8 = 15;
+const DECIMAL_BASE: u8 = 10;
+
+pub const HELP_ANGLE_GENERICS: Str = "Vesper uses square brackets [T] for generic parameters (e.g., fn id[T](sink x: T) -> T, struct Box[T]), reserving < and > for comparisons.";
+pub const HELP_ANGLE_TURBOFISH: Str = "Vesper uses square brackets path[T](...) or Type::method[T](...) instead of ::<T> turbofish syntax.";
+pub const HELP_AMP_MUT: Str = "Vesper uses explicit inout pass modes (fn update(inout x: T) and update(inout val), or disjoint inout x.{a, b}) instead of &mut T references.";
+pub const HELP_AMP_REF: Str = "Vesper uses explicit in pass modes (fn read(in x: T), in Slice[T], in Str) instead of &T shared borrow references.";
+pub const HELP_AS_CAST: Str = "Vesper forbids ambiguous `as` casts: use :> for lossless widening (x :> u64), as? for checked narrowing (raises Fail[ArithOverflow]), as% for modular truncation, or as| for saturating casts.";
+pub const HELP_FN_MUT_PARAM: Str = "Vesper separates pass modes from local rebinding: use inout x: T to mutate a caller's place, or x: T with `let mut x = x;` inside the body.";
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn is_space(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z)
+        || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z)
+        || b == BYTE_UNDERSCORE
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= BYTE_DIGIT_ZERO && b <= BYTE_DIGIT_NINE)
+}
+
+fn ascii_eq(in a: Slice[u8], in b: Str) -> bool {
+    let target = b.as_bytes();
+    if a.len() != target.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in target, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ascii_eq_ci(in a: Slice[u8], in b: Str) -> bool {
+    let target = b.as_bytes();
+    if a.len() != target.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let mut x = byte_at(in a, i);
+        let mut y = byte_at(in target, i);
+        if x >= BYTE_UPPER_A && x <= BYTE_UPPER_Z {
+            x = x +% (BYTE_LOWER_A -% BYTE_UPPER_A);
+        }
+        if y >= BYTE_UPPER_A && y <= BYTE_UPPER_Z {
+            y = y +% (BYTE_LOWER_A -% BYTE_UPPER_A);
+        }
+        if x != y {
+            return false;
+        }
+    }
+    true
+}
+
+fn skip_spaces(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
+    let mut i = from;
+    while i < limit && is_space(byte_at(in bytes, i)) {
+        i = i +% 1;
+    }
+    i
+}
+
+fn read_ident_end(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
+    if from >= limit || !is_ident_start(byte_at(in bytes, from)) {
+        return from;
+    }
+    let mut i = from +% 1;
+    let bound = if from +% MAX_IDENT_BYTES < limit {
+        from +% MAX_IDENT_BYTES
+    } else {
+        limit
+    };
+    while i < bound && is_ident_char(byte_at(in bytes, i)) {
+        i = i +% 1;
+    }
+    i
+}
+
+fn is_generic_decl_kw(in word: Slice[u8]) -> bool {
+    ascii_eq(in word, in "fn")
+        || ascii_eq(in word, in "struct")
+        || ascii_eq(in word, in "enum")
+        || ascii_eq(in word, in "trait")
+        || ascii_eq(in word, in "type")
+}
+
+fn is_scalar_type_name(in word: Slice[u8]) -> bool {
+    ascii_eq(in word, in "u8")
+        || ascii_eq(in word, in "u16")
+        || ascii_eq(in word, in "u32")
+        || ascii_eq(in word, in "u64")
+        || ascii_eq(in word, in "usize")
+        || ascii_eq(in word, in "i8")
+        || ascii_eq(in word, in "i16")
+        || ascii_eq(in word, in "i32")
+        || ascii_eq(in word, in "i64")
+        || ascii_eq(in word, in "isize")
+        || ascii_eq(in word, in "f32")
+        || ascii_eq(in word, in "f64")
+        || ascii_eq(in word, in "bool")
+}
+
+// The end of the line comment or string literal at `from`, or `from` when
+// neither starts there.
+fn skip_comment_or_string(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
+    let first = byte_at(in bytes, from);
+    if first == BYTE_SLASH && byte_at(in bytes, from +% 1) == BYTE_SLASH {
+        let mut i = from;
+        while i < limit && byte_at(in bytes, i) != BYTE_LF {
+            i = i +% 1;
+        }
+        return i;
+    }
+    if first != BYTE_DOUBLE_QUOTE {
+        return from;
+    }
+    let mut i = from +% 1;
+    while i < limit {
+        let b = byte_at(in bytes, i);
+        if b == BYTE_DOUBLE_QUOTE || b == BYTE_LF {
+            return i +% 1;
+        }
+        i = i +% if b == BYTE_BACKSLASH { 2 } else { 1 };
+    }
+    limit
+}
+
+// Inspects a small window around a syntax diagnostic span for high-confidence
+// foreign-language syntax patterns that have zero collisions with valid Vesper
+// syntax or existing tests. Returns "" when no pattern matches.
+pub fn foreign_syntax_help(in source: Slice[u8], start: u64, end: u64) -> Str {
+    if source.is_empty() {
+        return "";
+    }
+    let clamped_start = if start > source.len() {
+        source.len()
+    } else {
+        start
+    };
+    let clamped_end = if end > source.len() {
+        source.len()
+    } else if end < clamped_start {
+        clamped_start
+    } else {
+        end
+    };
+    let win_start = if clamped_start > CONTEXT_BEFORE {
+        clamped_start -% CONTEXT_BEFORE
+    } else {
+        0
+    };
+    let win_end = if clamped_end +% CONTEXT_AFTER < source.len() {
+        clamped_end +% CONTEXT_AFTER
+    } else {
+        source.len()
+    };
+    // Scan from the start of the line, so that a comment or a string that
+    // begins before the window is still recognized.
+    let mut i = win_start;
+    while i > 0 && byte_at(in source, i -% 1) != BYTE_LF {
+        i = i -% 1;
+    }
+    while i < win_end {
+        let b = byte_at(in source, i);
+        let past = skip_comment_or_string(in source, i, win_end);
+        if past != i {
+            i = past;
+            continue;
+        }
+        // Pattern 1: `::<` turbofish
+        if b == BYTE_COLON
+            && (i +% 2) < win_end
+            && byte_at(in source, i +% 1) == BYTE_COLON
+            && byte_at(in source, skip_spaces(in source, i +% 2, win_end)) == BYTE_LT
+        {
+            return HELP_ANGLE_TURBOFISH;
+        }
+        // Pattern 2: `&mut` mutable reference
+        if b == BYTE_AMP {
+            let after_amp = skip_spaces(in source, i +% 1, win_end);
+            let kw_end = read_ident_end(in source, after_amp, win_end);
+            if kw_end > after_amp
+                && ascii_eq(in source[after_amp..kw_end], in "mut")
+                && (kw_end >= win_end || !is_ident_char(byte_at(in source, kw_end)))
+            {
+                return HELP_AMP_MUT;
+            }
+        }
+        // Pattern 3: `: &Type` shared reference parameter/field annotation
+        if b == BYTE_COLON && (i == 0 || byte_at(in source, i -% 1) != BYTE_COLON) {
+            let after_colon = skip_spaces(in source, i +% 1, win_end);
+            if after_colon < win_end
+                && byte_at(in source, after_colon) == BYTE_AMP
+                && (after_colon +% 1) < win_end
+            {
+                let after_amp = skip_spaces(in source, after_colon +% 1, win_end);
+                let kw_end = read_ident_end(in source, after_amp, win_end);
+                if kw_end > after_amp {
+                    return if ascii_eq(in source[after_amp..kw_end], in "mut") {
+                        HELP_AMP_MUT
+                    } else {
+                        HELP_AMP_REF
+                    };
+                }
+            }
+        }
+        // Pattern 4: `(mut x:` or `, mut x:` parameter mutability
+        if b == BYTE_LPAREN || b == BYTE_COMMA {
+            let p1 = skip_spaces(in source, i +% 1, win_end);
+            let p1_end = read_ident_end(in source, p1, win_end);
+            if p1_end > p1 && ascii_eq(in source[p1..p1_end], in "mut") {
+                let p2 = skip_spaces(in source, p1_end, win_end);
+                let p2_end = read_ident_end(in source, p2, win_end);
+                if p2_end > p2 {
+                    let p3 = skip_spaces(in source, p2_end, win_end);
+                    if p3 < win_end && byte_at(in source, p3) == BYTE_COLON {
+                        return HELP_FN_MUT_PARAM;
+                    }
+                }
+            }
+        }
+        // Identifier-led patterns
+        if is_ident_start(b) && (i == 0 || !is_ident_char(byte_at(in source, i -% 1))) {
+            let word_end = read_ident_end(in source, i, win_end);
+            let word = source[i..word_end];
+            // Pattern 5: `(fn|struct|enum|trait|type) Name<`
+            if is_generic_decl_kw(in word) {
+                let name_start = skip_spaces(in source, word_end, win_end);
+                let name_end = read_ident_end(in source, name_start, win_end);
+                if name_end > name_start {
+                    let after_name = skip_spaces(in source, name_end, win_end);
+                    if after_name < win_end && byte_at(in source, after_name) == BYTE_LT {
+                        return HELP_ANGLE_GENERICS;
+                    }
+                }
+            }
+            // Pattern 6: `as <scalar>` cast syntax
+            if ascii_eq(in word, in "as") {
+                let ty_start = skip_spaces(in source, word_end, win_end);
+                let ty_end = read_ident_end(in source, ty_start, win_end);
+                if ty_end > ty_start && is_scalar_type_name(in source[ty_start..ty_end]) {
+                    return HELP_AS_CAST;
+                }
+            }
+            i = word_end;
+            continue;
+        }
+        i = i +% 1;
+    }
+    ""
+}
+
+struct FeatureDoc {
+    slug: String,
+    title: String,
+    codes: String,
+    summary: String,
+    before: String,
+    after: String,
+    agent_hint: String,
+}
+
+struct RuleDoc {
+    code: String,
+    name: String,
+    feature: String,
+    fixable: bool,
+    summary: String,
+    before: String,
+    after: String,
+    agent_hint: String,
+}
+
+struct DiagDoc {
+    code: String,
+    feature: String,
+    summary: String,
+    before: String,
+    after: String,
+    agent_hint: String,
+}
+
+fn feature_entry(index: u64) -> Option[FeatureDoc] {
+    match index {
+        0 => Option::Some(FeatureDoc {
+            slug: "pass-modes",
+            title: "Explicit Pass Modes (in, inout, out, sink)",
+            codes: "L0103, L0613, L0614, E0301",
+            summary: "Vesper replaces &T and &mut T reference types with explicit calling-convention pass modes at both declaration and call sites.",
+            before: "fn read(x: &Buf) -> u64 { x.len }",
+            after: "fn read(in x: Buf) -> u64 { x.len }",
+            agent_hint: "Use `in` for shared borrows, `inout` for exclusive mutation, `out` for uninitialized output slots, and `sink` for ownership transfer. Mirror `inout`/`sink`/`out` at call sites.",
+        }),
+        1 => Option::Some(FeatureDoc {
+            slug: "field-projections",
+            title: "Disjoint FieldTree Projections",
+            codes: "L0101, E0301",
+            summary: "Lock only the specific struct fields a function reads or mutates so callers can borrow sibling fields simultaneously without conflict.",
+            before: "fn bump_x(inout p: Point) { p.x = p.x +% 1; }",
+            after: "fn bump_x(inout p.{x}: Point) { p.x = p.x +% 1; }",
+            agent_hint: "When E0301 or L0101 fires on a struct parameter, project only accessed fields with `inout x.{a, b}` (or nested paths `inout x.{a.b}`).",
+        }),
+        2 => Option::Some(FeatureDoc {
+            slug: "effects-and-handlers",
+            title: "Algebraic Effects & Handlers",
+            codes: "L0102, L0401, L0606, E0401, E0402, E0410",
+            summary: "Capabilities and failures are explicit in `eff [...]` rows and handled locally with `handle E in { ... } with { ... }`.",
+            before: "fn pure_add(a: u64, b: u64) -> u64 eff [Alloc] { a +% b }",
+            after: "fn pure_add(a: u64, b: u64) -> u64 { a +% b }",
+            agent_hint: "Remove unused capabilities from `eff [...]` (L0102), preserve open row tails, and catch a failure locally with `handle Fail[E] in { ... } with { return v => v, raise(e, _) => ... }`.",
+        }),
+        3 => Option::Some(FeatureDoc {
+            slug: "total-arithmetic",
+            title: "Total & Explicit Wrapping Arithmetic",
+            codes: "L0301, L0302, L0623, L0633, E0401",
+            summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations.",
+            before: "let h = wrapping_add(a <<% 5, b);",
+            after: "let h = (a <<% 5) +% b;",
+            agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over `wrapping_add`/`sub`/`mul` and `bit_*` calls, or handle overflow with `Fail` / `saturating_*`.",
+        }),
+        4 => Option::Some(FeatureDoc {
+            slug: "explicit-casts",
+            title: "Explicit Numeric Casts (:>, as?, as%, as|)",
+            codes: "E0002, E0200",
+            summary: "Vesper replaces ambiguous `as` casts with four distinct operators encoding exact widening/narrowing semantics.",
+            before: "let y = x as u64; let b = n as u8;",
+            after: "let y = x :> u64; let b = n as? u8;",
+            agent_hint: "Use `:>` for lossless widening, `as?` for checked narrowing that raises `Fail[ArithOverflow]`, `as%` for modular truncation, and `as|` for saturating narrowing.",
+        }),
+        5 => Option::Some(FeatureDoc {
+            slug: "checked-indexing",
+            title: "Checked Indexing & Bounds Discipline",
+            codes: "L0603, L0615, E0401",
+            summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges.",
+            before: "if s.len() == 0 { return 0; } let v = s[0];",
+            after: "if s.is_empty() { return 0; } let v = s[?0] ?? 0;",
+            agent_hint: "Eliminate panic/Fail bounds checks in indexing with `s[?i] ?? default` or loop directly over `for x in s`.",
+        }),
+        6 => Option::Some(FeatureDoc {
+            slug: "coalesce-and-try",
+            title: "Option/Result Ergonomics (??, !?, ?)",
+            codes: "L0622",
+            summary: "Replace boilerplate `match opt { Some(v) => v, None => ... }` with `??` (fallback), `!?` (map to Fail), or `?` (propagate).",
+            before: "match opt { Option::Some(v) => v, Option::None => 0 }",
+            after: "opt ?? 0",
+            agent_hint: "Use `opt ?? fallback` for defaults, `opt !? err` to raise a typed error, and `expr?` to propagate Option/Result.",
+        }),
+        7 => Option::Some(FeatureDoc {
+            slug: "structured-control",
+            title: "Concise Structured Control Flow",
+            codes: "L0621, L0601, L0605",
+            summary: "Prefer guard clauses, direct boolean expressions, destructuring `let`, and explicit precedence grouping over redundant nested branches.",
+            before: "if ok { true } else { false }",
+            after: "ok",
+            agent_hint: "Collapse `if a { if b { ... } }` to `if a && b { ... }`, replace single-arm `match` with `let`, and simplify boolean `if`/`match` returns directly.",
+        }),
+        8 => Option::Some(FeatureDoc {
+            slug: "modal-ownership",
+            title: "Modal Types (copy, affine, linear)",
+            codes: "L0103, L0205, E0301, E0303",
+            summary: "Types carry explicit usage modalities: `copy` (freely duplicable), `affine` (used at most once), and `linear` (must be consumed exactly once).",
+            before: "fn consume(sink t: Token) -> u64 { t.id }",
+            after: "fn consume(sink t: Token) -> u64 { let Token { id } = t; id }",
+            agent_hint: "Keep resource handles `linear` or `affine`, pass them with `sink` when transferring ownership, and avoid widening a parameter's mode beyond what its body needs.",
+        }),
+        9 => Option::Some(FeatureDoc {
+            slug: "regions-and-fip",
+            title: "Lexical Regions & FIP Reuse",
+            codes: "L0204, L0205, L0611, L0612",
+            summary: "Scoped arenas (`region r { ... }`) demote heap `Alloc` effects into bounded lexical memory, and FIP reuses matched constructor cells in place.",
+            before: "let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); }",
+            after: "let mut xs = ChunkSeq::with_capacity[u64](n); for i in 0..n { xs.push(i); }",
+            agent_hint: "Reserve capacity before bounded loops (L0611), fuse single-use temporary sequences (L0612), and scope scratch allocations inside `region` (L0204).",
+        }),
+        10 => Option::Some(FeatureDoc {
+            slug: "generics-syntax",
+            title: "Square-Bracket Generics [T]",
+            codes: "E0002",
+            summary: "Vesper uses `[T]` everywhere for generic declarations and instantiations, eliminating `<`/`>` parser ambiguity with comparisons.",
+            before: "fn id<T>(x: T) -> T { x } let y = id::<u64>(1);",
+            after: "fn id[T](sink x: T) -> T { x } let y = id[u64](1);",
+            agent_hint: "Never emit `<T>` or `::<T>` in Vesper code; always use `[T]` for generic parameters, type arguments, and turbofish.",
+        }),
+        11 => Option::Some(FeatureDoc {
+            slug: "wire-and-bits",
+            title: "Wire Layouts & Endian Safety",
+            codes: "L0632",
+            summary: "Declarative `wire struct` layouts generate verified, alignment-safe encoders/decoders without manual byte-shifting bugs.",
+            before: "(b0 <<% 8) | b1",
+            after: "wire struct Header { tag: u16be }",
+            agent_hint: "Replace repeated manual shift-and-or byte assembly with `wire struct` fields of endian-typed integers such as `u16be` and `u32le`.",
+        }),
+        12 => Option::Some(FeatureDoc {
+            slug: "comprehensions-and-tags",
+            title: "Sugar, Comprehensions & Tag Literals",
+            codes: "L0501, L0502, L0503",
+            summary: "Library-defined call sugar (`@vesper-std/sugar`), comprehensions, and checked tag literals replace verbose builder boilerplate.",
+            before: "let mut ys = ChunkSeq::new[u64](); for x in xs { ys.push(x *% 2); }",
+            after: "let ys = collect{ { x *% 2 }: u64 | x in xs };",
+            agent_hint: "`collect` comes from `@vesper-std/core::iter`. Use L0501/L0502/L0503 `--fix` suggestions where a visible sugar rule matches.",
+        }),
+        13 => Option::Some(FeatureDoc {
+            slug: "ghost-contracts",
+            title: "Ghost Contracts & Formal Proofs",
+            codes: "L0631",
+            summary: "Zero-runtime-cost `requires`/`ensures`/`invariant` clauses and `ghost` bindings integrate directly with `vesper verify` and Lean extraction.",
+            before: "fn inc(x: u64) -> u64 ensures true { x +% 1 }",
+            after: "fn inc(x: u64) -> u64 requires x < 100 ensures result == x +% 1 { x +% 1 }",
+            agent_hint: "Avoid vacuous `ensures true` clauses (L0631); state meaningful mathematical postconditions checked by `vesper verify`.",
+        }),
+        _ => Option::None,
+    }
+}
+
+fn rule_entry(index: u64) -> Option[RuleDoc] {
+    match index {
+        0 => Option::Some(RuleDoc {
+            code: "L0101",
+            name: "overbroad_inout_projection",
+            feature: "field-projections",
+            fixable: true,
+            summary: "inout parameter locks the whole struct even though only a subset of fields is accessed.",
+            before: "fn f(inout s: State) { s.count = s.count +% 1; }",
+            after: "fn f(inout s.{count}: State) { s.count = s.count +% 1; }",
+            agent_hint: "Narrow the signature and callers to the exact accessed FieldTree paths.",
+        }),
+        1 => Option::Some(RuleDoc {
+            code: "L0102",
+            name: "unused_effect_capability",
+            feature: "effects-and-handlers",
+            fixable: true,
+            summary: "Function declares an effect capability in `eff [...]` that its body and callees never perform.",
+            before: "fn f(x: u64) -> u64 eff [Fail] { x +% 1 }",
+            after: "fn f(x: u64) -> u64 { x +% 1 }",
+            agent_hint: "Remove the dead capability from `eff [...]` while preserving any open row tail.",
+        }),
+        2 => Option::Some(RuleDoc {
+            code: "L0103",
+            name: "overly_restrictive_mode",
+            feature: "pass-modes",
+            fixable: true,
+            summary: "Parameter demands a stronger pass mode than the function body requires.",
+            before: "fn get(inout p: Point) -> u64 { p.x }",
+            after: "fn get(in p: Point) -> u64 { p.x }",
+            agent_hint: "Weaken an `inout` parameter that is never written, or a `copy` `sink` parameter that is never consumed, to `in`, and update its callers.",
+        }),
+        3 => Option::Some(RuleDoc {
+            code: "L0104",
+            name: "field_shorthand",
+            feature: "structured-control",
+            fixable: true,
+            summary: "Struct literal or pattern writes `field: field` instead of shorthand `field`.",
+            before: "Point { x: x, y: y }",
+            after: "Point { x, y }",
+            agent_hint: "Use field shorthand to reduce visual noise in struct literals and patterns.",
+        }),
+        4 => Option::Some(RuleDoc {
+            code: "L0105",
+            name: "redundant_view_copy",
+            feature: "pass-modes",
+            fixable: true,
+            summary: "A buffer is copied only to be read.",
+            before: "let mut copy = ChunkSeq::new[u64](); copy.extend(in s.as_slice());",
+            after: "let view = s.as_slice();",
+            agent_hint: "Bind a shared `as_slice()` view of the source and read through it.",
+        }),
+        5 => Option::Some(RuleDoc {
+            code: "L0204",
+            name: "demote_alloc_to_region",
+            feature: "regions-and-fip",
+            fixable: true,
+            summary: "Heap allocations stay local to the function and can be scoped in a lexical `region`.",
+            before: "fn one(n: u64) -> u64 eff [Alloc] { let mut xs = ChunkSeq::new[u64](); xs.push(n); xs.len() }",
+            after: "fn one(n: u64) -> u64 { region r { let mut xs = ChunkSeq::new[u64](); xs.push(n); xs.len() } }",
+            agent_hint: "Move non-escaping allocations into a lexical `region` block to eliminate `Alloc`.",
+        }),
+        6 => Option::Some(RuleDoc {
+            code: "L0205",
+            name: "missed_fip_opportunity",
+            feature: "regions-and-fip",
+            fixable: false,
+            summary: "A reconstruction moves retained fields to other slots of a size-compatible variant, which costs writes under reuse.",
+            before: "match p { P::Pair(a, b) => P::Pair(b, a +% 1) }",
+            after: "match p { P::Pair(a, b) => P::Pair(a +% 1, b) }",
+            agent_hint: "Where the data layout allows it, keep retained fields in their original positions.",
+        }),
+        7 => Option::Some(RuleDoc {
+            code: "L0301",
+            name: "checked_arith_in_loan_hazard",
+            feature: "total-arithmetic",
+            fixable: false,
+            summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration.",
+            before: "s.n = s.n + 1;",
+            after: "s.n = s.n +% 1;",
+            agent_hint: "Use wrapping/saturating arithmetic or move checked ops outside the critical loan.",
+        }),
+        8 => Option::Some(RuleDoc {
+            code: "L0302",
+            name: "algebraic_canonicalization",
+            feature: "total-arithmetic",
+            fixable: true,
+            summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics.",
+            before: "x +% 0",
+            after: "x",
+            agent_hint: "Simplify algebraic identities (`x + 0`, `x & 0`, nested identical masks).",
+        }),
+        9 => Option::Some(RuleDoc {
+            code: "L0401",
+            name: "unused_package_capability",
+            feature: "effects-and-handlers",
+            fixable: false,
+            summary: "Package manifest declares a capability in `capability_ceiling` that no module uses.",
+            before: "capability_ceiling = [\"Fail\", \"Alloc\", \"Ffi\"]",
+            after: "capability_ceiling = [\"Fail\", \"Alloc\"]",
+            agent_hint: "Tighten `capability_ceiling` in `Loom.toml` to least-privilege capabilities.",
+        }),
+        10 => Option::Some(RuleDoc {
+            code: "L0501",
+            name: "use_std_sugar",
+            feature: "comprehensions-and-tags",
+            fixable: true,
+            summary: "Expression matches a visible standard-library sugar rule.",
+            before: "let v = match opt { Option::Some(v) => v, Option::None => return 0 };",
+            after: "guard let Option::Some(v) = opt else { return 0; };",
+            agent_hint: "Run `vesper lint --fix` to apply checked std sugar rewrites.",
+        }),
+        11 => Option::Some(RuleDoc {
+            code: "L0502",
+            name: "use_compile_graph_sugar",
+            feature: "comprehensions-and-tags",
+            fixable: true,
+            summary: "Expression matches a package/dependency-graph call sugar rule.",
+            before: "// the statements a `pub sugar` of a dependency expands to, written out",
+            after: "// the sugar phrase, with its `use`",
+            agent_hint: "Run `vesper lint --fix` within the package graph to apply verified sugar.",
+        }),
+        12 => Option::Some(RuleDoc {
+            code: "L0503",
+            name: "use_comprehension_or_tag",
+            feature: "comprehensions-and-tags",
+            fixable: true,
+            summary: "Verbose collection loop or constructor matches a comprehension or checked tag literal.",
+            before: "let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); }",
+            after: "let xs = collect{ { i }: u64 | i in 0..n };",
+            agent_hint: "Use comprehensions or checked tag literals for concise data construction.",
+        }),
+        13 => Option::Some(RuleDoc {
+            code: "L0601",
+            name: "tautological_or_identical_op",
+            feature: "structured-control",
+            fixable: false,
+            summary: "Both sides of a comparison, branch, or subtraction are identical.",
+            before: "if flag { x } else { x }",
+            after: "x",
+            agent_hint: "Verify whether a variable typo caused both operands or branches to match.",
+        }),
+        14 => Option::Some(RuleDoc {
+            code: "L0602",
+            name: "imprecise_float_equality",
+            feature: "total-arithmetic",
+            fixable: false,
+            summary: "Direct equality comparison on floating-point values or constant NaN.",
+            before: "a == b",
+            after: "let d = a - b; d <= eps && d >= -eps",
+            agent_hint: "Compare floating-point values with a tolerance instead of `==` or `!=`.",
+        }),
+        15 => Option::Some(RuleDoc {
+            code: "L0603",
+            name: "inverted_or_empty_bounds",
+            feature: "checked-indexing",
+            fixable: false,
+            summary: "Range is always empty, clamp bounds are inverted, or `0..=s.len()` is off by one.",
+            before: "for i in 0..=s.len() { s[i]; }",
+            after: "for i in 0..s.len() { s[i]; }",
+            agent_hint: "Fix inverted bounds or change inclusive `..=` to half-open `..`.",
+        }),
+        16 => Option::Some(RuleDoc {
+            code: "L0604",
+            name: "loop_progress_defect",
+            feature: "structured-control",
+            fixable: false,
+            summary: "Loop condition does not appear to change within the loop body.",
+            before: "while i < n { sum = sum +% i; }",
+            after: "while i < n { sum = sum +% i; i = i +% 1; }",
+            agent_hint: "Update the loop variant or use a `for i in 0..n` range loop.",
+        }),
+        17 => Option::Some(RuleDoc {
+            code: "L0605",
+            name: "suspicious_operator_precedence",
+            feature: "structured-control",
+            fixable: false,
+            summary: "Unparenthesized mixed shift/addition or bitwise/comparison, or `=-`/`=!` typo.",
+            before: "a & mask == 0",
+            after: "(a & mask) == 0",
+            agent_hint: "Parenthesize mixed bitwise/shift expressions and check spaces around `=`.",
+        }),
+        18 => Option::Some(RuleDoc {
+            code: "L0606",
+            name: "dead_handler_or_ignored_value",
+            feature: "effects-and-handlers",
+            fixable: false,
+            summary: "A handler intercepts an effect its body cannot raise, or an expression statement discards a pure or `@must_inspect` value.",
+            before: "x +% 1; x",
+            after: "x",
+            agent_hint: "Remove the dead statement or handler, or use the value.",
+        }),
+        19 => Option::Some(RuleDoc {
+            code: "L0611",
+            name: "unreserved_loop_push",
+            feature: "regions-and-fip",
+            fixable: true,
+            summary: "Sequence grows inside a bounded loop without initial `with_capacity`.",
+            before: "let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); }",
+            after: "let mut xs = ChunkSeq::with_capacity[u64](n); for i in 0..n { xs.push(i); }",
+            agent_hint: "Pre-allocate capacity before bounded push loops to avoid repeated reallocs.",
+        }),
+        20 => Option::Some(RuleDoc {
+            code: "L0612",
+            name: "needless_intermediate_collect",
+            feature: "regions-and-fip",
+            fixable: true,
+            summary: "Temporary sequence is only iterated once, summed, or measured for length.",
+            before: "let mut tmp = ChunkSeq::new[u64](); for i in 0..n { tmp.push(i); } tmp.len()",
+            after: "n",
+            agent_hint: "Consume, sum, or count elements directly in the producer loop.",
+        }),
+        21 => Option::Some(RuleDoc {
+            code: "L0613",
+            name: "overowned_view_parameter",
+            feature: "pass-modes",
+            fixable: true,
+            summary: "Parameter accepts `ChunkSeq` or `String` but only performs shared `Slice` or `Str` reads.",
+            before: "fn sum(in xs: ChunkSeq[u64]) -> u64",
+            after: "fn sum(in xs: Slice[u64]) -> u64",
+            agent_hint: "Accept `Slice[T]` or `Str` so callers can pass borrowed views without owning.",
+        }),
+        22 => Option::Some(RuleDoc {
+            code: "L0614",
+            name: "large_copy_passed_by_value",
+            feature: "pass-modes",
+            fixable: false,
+            summary: "Large `copy` aggregate (>2 words) passed by value to `sink`, or stack array exceeds budget.",
+            before: "fn hash(sink hdr: BigHeader) -> u64",
+            after: "fn hash(in hdr: BigHeader) -> u64",
+            agent_hint: "Lend large aggregates with `in` instead of copying by value.",
+        }),
+        23 => Option::Some(RuleDoc {
+            code: "L0615",
+            name: "suboptimal_container_or_math",
+            feature: "checked-indexing",
+            fixable: true,
+            summary: "Length compared against zero instead of `is_empty()`, or verbose vector/math idiom.",
+            before: "xs.len() == 0",
+            after: "xs.is_empty()",
+            agent_hint: "Use `is_empty()`, vector reductions, or hoist invariant linear scans.",
+        }),
+        24 => Option::Some(RuleDoc {
+            code: "L0621",
+            name: "collapsible_and_redundant_flow",
+            feature: "structured-control",
+            fixable: true,
+            summary: "Nested `if`, redundant `else` after return, single-arm `match`, or boolean `if`/`match`.",
+            before: "if cond { return true; } else { return false; }",
+            after: "return cond;",
+            agent_hint: "Flatten control flow with `&&`, guard clauses, `let`, or direct boolean expressions.",
+        }),
+        25 => Option::Some(RuleDoc {
+            code: "L0622",
+            name: "manual_option_result_combinator",
+            feature: "coalesce-and-try",
+            fixable: true,
+            summary: "Verbose `match` on `Option`/`Result` duplicates `??`, `!?`, `unwrap_or`, or `?`.",
+            before: "match opt { Option::Some(v) => v, Option::None => 0 }",
+            after: "opt ?? 0",
+            agent_hint: "Replace boilerplate Option/Result matches with `??`, `!?`, or `?` combinators.",
+        }),
+        26 => Option::Some(RuleDoc {
+            code: "L0623",
+            name: "prefer_arithmetic_operators",
+            feature: "total-arithmetic",
+            fixable: true,
+            summary: "Calls `wrapping_add`/`sub`/`mul` or `bit_and`/`or`/`xor` instead of the infix operators.",
+            before: "wrapping_add(bit_and(a, 7), b)",
+            after: "(a & 7) +% b",
+            agent_hint: "Use infix `+%`, `-%`, `*%`, `&`, `|`, `^` directly.",
+        }),
+        27 => Option::Some(RuleDoc {
+            code: "L0631",
+            name: "vacuous_ghost_or_test_contract",
+            feature: "ghost-contracts",
+            fixable: false,
+            summary: "Contract `ensures true` or test assertion is trivially satisfied.",
+            before: "ensures true",
+            after: "ensures result >= a",
+            agent_hint: "Write a falsifiable postcondition or assertion matching the real invariant.",
+        }),
+        28 => Option::Some(RuleDoc {
+            code: "L0632",
+            name: "manual_wire_endian_shift",
+            feature: "wire-and-bits",
+            fixable: false,
+            summary: "Repeated manual shift/mask byte decoding can use a `wire struct`.",
+            before: "((b0 :> u16) <<% 8) | (b1 :> u16)",
+            after: "wire struct Packet { field: u16be }",
+            agent_hint: "Model fixed binary frames with `wire struct` endian-annotated fields.",
+        }),
+        29 => Option::Some(RuleDoc {
+            code: "L0633",
+            name: "restricted_arithmetic_or_alloc",
+            feature: "total-arithmetic",
+            fixable: false,
+            summary: "Explicit wrapping arithmetic, IEEE-754 float, or `Alloc` violates a strict policy.",
+            before: "fn f() -> u64 eff [Alloc] { ... }",
+            after: "fn f() -> u64 { ... }",
+            agent_hint: "Satisfy the package's strict numeric or allocation-free profile.",
+        }),
+        30 => Option::Some(RuleDoc {
+            code: "-",
+            name: "early_cancel_checkpoint",
+            feature: "effects-and-handlers",
+            fixable: false,
+            summary: "Reserved rule name. `vesper lint` does not evaluate it.",
+            before: "",
+            after: "",
+            agent_hint: "No finding is reported for this rule, so there is nothing to rewrite.",
+        }),
+        31 => Option::Some(RuleDoc {
+            code: "-",
+            name: "unredacted_pii_boundary",
+            feature: "effects-and-handlers",
+            fixable: false,
+            summary: "Reserved rule name. `vesper lint` does not evaluate it.",
+            before: "",
+            after: "",
+            agent_hint: "No finding is reported for this rule, so there is nothing to rewrite.",
+        }),
+        _ => Option::None,
+    }
+}
+
+fn diag_entry(index: u64) -> Option[DiagDoc] {
+    match index {
+        0 => Option::Some(DiagDoc {
+            code: "E0002",
+            feature: "generics-syntax",
+            summary: "Syntax error.",
+            before: "fn f<T>(x: &T) -> T { x as T }",
+            after: "fn f[T](sink x: T) -> T { x }",
+            agent_hint: "Check for foreign syntax: `[T]` generics (not `<T>` or `::<T>`), `in`/`inout`/`sink` (not `&`, `&mut` or `mut x`), `:>`/`as?`/`as%`/`as|` (not `as`).",
+        }),
+        1 => Option::Some(DiagDoc {
+            code: "E0200",
+            feature: "explicit-casts",
+            summary: "Type mismatch between the expected and the actual value.",
+            before: "let y: u64 = x_u32;",
+            after: "let y: u64 = x_u32 :> u64;",
+            agent_hint: "Use explicit widening (`:>`), checked narrowing (`as?`), modular (`as%`), or saturating (`as|`) casts.",
+        }),
+        2 => Option::Some(DiagDoc {
+            code: "E0301",
+            feature: "field-projections",
+            summary: "Overlapping argument or borrow projections.",
+            before: "fn step(inout s: S, inout c: u64)\n  step(inout s, inout s.counter);",
+            after: "fn step(inout s.{state}: S, inout c: u64)\n  step(inout s, inout s.counter);",
+            agent_hint: "Project each `inout` parameter down to the fields it uses, so that the arguments are disjoint.",
+        }),
+        3 => Option::Some(DiagDoc {
+            code: "E0303",
+            feature: "modal-ownership",
+            summary: "Use of a moved value.",
+            before: "send(sink msg); log(in msg);",
+            after: "log(in msg); send(sink msg);",
+            agent_hint: "Borrow with `in` before transferring ownership with `sink`, or declare small plain data `copy`.",
+        }),
+        4 => Option::Some(DiagDoc {
+            code: "E0401",
+            feature: "effects-and-handlers",
+            summary: "Unhandled effect, commonly `Fail` from checked arithmetic or indexing.",
+            before: "fn add(a: u64, b: u64) -> u64 { a + b }",
+            after: "fn add(a: u64, b: u64) -> u64 { a +% b }",
+            agent_hint: "Declare the effect (for checked arithmetic, `eff [Fail[ArithOverflow]]`), handle it with `handle`, or use total `+%` / `s[?i]`.",
+        }),
+        5 => Option::Some(DiagDoc {
+            code: "E0402",
+            feature: "effects-and-handlers",
+            summary: "A live linear value, or a non-stationary `inout`, crosses an operation that can abort.",
+            before: "let t = T { id: x }; let n = x + 1; close(sink t);",
+            after: "let n = x + 1; let t = T { id: x }; close(sink t);",
+            agent_hint: "Do the fallible work before creating the linear value, or handle the failure and consume the value on both paths.",
+        }),
+        6 => Option::Some(DiagDoc {
+            code: "E0410",
+            feature: "effects-and-handlers",
+            summary: "Place IR check: a linear temporary or an overlapping loan crosses an abort or call.",
+            before: "w(inout o, w(inout o, 0))",
+            after: "let n = w(inout o, 0); w(inout o, n)",
+            agent_hint: "Bind the inner result to a local so that the earlier call finishes before the next loan starts.",
+        }),
+        _ => Option::None,
+    }
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < DECIMAL_BASE {
+        BYTE_DIGIT_ZERO +% nibble
+    } else {
+        BYTE_LOWER_A +% (nibble -% DECIMAL_BASE)
+    }
+}
+
+fn put_str(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn put_json_str(inout o: ChunkSeq[u8], in text: Str) {
+    let bytes = text.as_bytes();
+    o.push(BYTE_DOUBLE_QUOTE);
+    for i in 0..bytes.len() {
+        let b = byte_at(in bytes, i);
+        if b == BYTE_DOUBLE_QUOTE {
+            put_str(inout o, in "\\\"");
+        } else if b == BYTE_BACKSLASH {
+            put_str(inout o, in "\\\\");
+        } else if b == BYTE_BACKSPACE {
+            put_str(inout o, in "\\b");
+        } else if b == BYTE_FORM_FEED {
+            put_str(inout o, in "\\f");
+        } else if b == BYTE_LF {
+            put_str(inout o, in "\\n");
+        } else if b == BYTE_CR {
+            put_str(inout o, in "\\r");
+        } else if b == BYTE_TAB {
+            put_str(inout o, in "\\t");
+        } else if b < BYTE_SPACE {
+            put_str(inout o, in "\\u00");
+            o.push(hex_digit(b >> HEX_NIBBLE_SHIFT));
+            o.push(hex_digit(b & HEX_NIBBLE_MASK));
+        } else {
+            o.push(b);
+        }
+    }
+    o.push(BYTE_DOUBLE_QUOTE);
+}
+
+fn format_explain_json(
+    in kind: Str,
+    in topic: Str,
+    in feature: Str,
+    in summary: Str,
+    in before: Str,
+    in after: Str,
+    in agent_hint: Str,
+    fixable: bool,
+    has_fixable: bool,
+) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put_str(inout o, in "{\n  \"schema_version\": 1,\n  \"kind\": ");
+    put_json_str(inout o, in kind);
+    put_str(inout o, in ",\n  \"topic\": ");
+    put_json_str(inout o, in topic);
+    put_str(inout o, in ",\n  \"feature\": ");
+    put_json_str(inout o, in feature);
+    if has_fixable {
+        put_str(
+            inout o,
+            in if fixable {
+                ",\n  \"fixable\": true"
+            } else {
+                ",\n  \"fixable\": false"
+            },
+        );
+    }
+    put_str(inout o, in ",\n  \"summary\": ");
+    put_json_str(inout o, in summary);
+    put_str(inout o, in ",\n  \"before\": ");
+    put_json_str(inout o, in before);
+    put_str(inout o, in ",\n  \"after\": ");
+    put_json_str(inout o, in after);
+    put_str(inout o, in ",\n  \"agent_hint\": ");
+    put_json_str(inout o, in agent_hint);
+    put_str(inout o, in "\n}\n");
+    o
+}
+
+fn format_explain_text(
+    in heading: Str,
+    in label: Str,
+    in feature: Str,
+    in summary: Str,
+    in before: Str,
+    in after: Str,
+    in agent_hint: Str,
+    fixable: bool,
+    has_fixable: bool,
+) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put_str(inout o, in heading);
+    put_str(inout o, in "\n");
+    put_str(inout o, in label);
+    put_str(inout o, in feature);
+    if has_fixable {
+        put_str(
+            inout o,
+            in if fixable {
+                " (autofix: yes)"
+            } else {
+                " (autofix: no)"
+            },
+        );
+    }
+    put_str(inout o, in "\n\n");
+    put_str(inout o, in summary);
+    if !before.as_bytes().is_empty() {
+        put_str(inout o, in "\n\nBefore:\n  ");
+        put_str(inout o, in before);
+        put_str(inout o, in "\n\nAfter (idiomatic Vesper):\n  ");
+        put_str(inout o, in after);
+    }
+    put_str(inout o, in "\n\nGuidance:\n  ");
+    put_str(inout o, in agent_hint);
+    put_str(inout o, in "\n");
+    o
+}
+
+pub fn explain_topic(in topic: Slice[u8], json: bool) -> Option[ChunkSeq[u8]] {
+    let mut i: u64 = 0;
+    loop {
+        match rule_entry(i) {
+            Option::Some(doc) => {
+                if ascii_eq_ci(in topic, in doc.code.as_str())
+                    || ascii_eq_ci(in topic, in doc.name.as_str())
+                {
+                    if json {
+                        return Option::Some(format_explain_json(
+                            in "lint_rule",
+                            in doc.code.as_str(),
+                            in doc.feature.as_str(),
+                            in doc.summary.as_str(),
+                            in doc.before.as_str(),
+                            in doc.after.as_str(),
+                            in doc.agent_hint.as_str(),
+                            doc.fixable,
+                            true,
+                        ));
+                    }
+                    let mut heading = ChunkSeq::new[u8]();
+                    put_str(inout heading, in doc.code.as_str());
+                    put_str(inout heading, in " (");
+                    put_str(inout heading, in doc.name.as_str());
+                    put_str(inout heading, in ")");
+                    let heading_str = String::from_utf8(in heading.as_slice())?;
+                    return Option::Some(format_explain_text(
+                        in heading_str.as_str(),
+                        in LABEL_FEATURE,
+                        in doc.feature.as_str(),
+                        in doc.summary.as_str(),
+                        in doc.before.as_str(),
+                        in doc.after.as_str(),
+                        in doc.agent_hint.as_str(),
+                        doc.fixable,
+                        true,
+                    ));
+                }
+                i = i +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    i = 0;
+    loop {
+        match diag_entry(i) {
+            Option::Some(doc) => {
+                if ascii_eq_ci(in topic, in doc.code.as_str()) {
+                    if json {
+                        return Option::Some(format_explain_json(
+                            in "compiler_diagnostic",
+                            in doc.code.as_str(),
+                            in doc.feature.as_str(),
+                            in doc.summary.as_str(),
+                            in doc.before.as_str(),
+                            in doc.after.as_str(),
+                            in doc.agent_hint.as_str(),
+                            false,
+                            false,
+                        ));
+                    }
+                    return Option::Some(format_explain_text(
+                        in doc.code.as_str(),
+                        in LABEL_FEATURE,
+                        in doc.feature.as_str(),
+                        in doc.summary.as_str(),
+                        in doc.before.as_str(),
+                        in doc.after.as_str(),
+                        in doc.agent_hint.as_str(),
+                        false,
+                        false,
+                    ));
+                }
+                i = i +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    i = 0;
+    loop {
+        match feature_entry(i) {
+            Option::Some(doc) => {
+                if ascii_eq_ci(in topic, in doc.slug.as_str()) {
+                    if json {
+                        return Option::Some(format_explain_json(
+                            in "language_feature",
+                            in doc.slug.as_str(),
+                            in doc.slug.as_str(),
+                            in doc.summary.as_str(),
+                            in doc.before.as_str(),
+                            in doc.after.as_str(),
+                            in doc.agent_hint.as_str(),
+                            false,
+                            false,
+                        ));
+                    }
+                    return Option::Some(format_explain_text(
+                        in doc.title.as_str(),
+                        in LABEL_CODES,
+                        in doc.codes.as_str(),
+                        in doc.summary.as_str(),
+                        in doc.before.as_str(),
+                        in doc.after.as_str(),
+                        in doc.agent_hint.as_str(),
+                        false,
+                        false,
+                    ));
+                }
+                i = i +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    Option::None
+}
+
+pub fn render_features(json: bool) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    if json {
+        put_str(inout o, in "{\n  \"schema_version\": 1,\n  \"features\": [\n");
+    }
+    let mut i: u64 = 0;
+    loop {
+        match feature_entry(i) {
+            Option::Some(doc) => {
+                if json {
+                    if i != 0 {
+                        put_str(inout o, in ",\n");
+                    }
+                    put_str(inout o, in "    {\"slug\": ");
+                    put_json_str(inout o, in doc.slug.as_str());
+                    put_str(inout o, in ", \"title\": ");
+                    put_json_str(inout o, in doc.title.as_str());
+                    put_str(inout o, in ", \"codes\": ");
+                    put_json_str(inout o, in doc.codes.as_str());
+                    put_str(inout o, in ", \"summary\": ");
+                    put_json_str(inout o, in doc.summary.as_str());
+                    put_str(inout o, in "}");
+                } else {
+                    put_str(inout o, in doc.slug.as_str());
+                    put_str(inout o, in "  [");
+                    put_str(inout o, in doc.codes.as_str());
+                    put_str(inout o, in "]\n  ");
+                    put_str(inout o, in doc.title.as_str());
+                    put_str(inout o, in "\n  ");
+                    put_str(inout o, in doc.summary.as_str());
+                    put_str(inout o, in "\n");
+                }
+                i = i +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    if json {
+        put_str(inout o, in "\n  ]\n}\n");
+    }
+    o
+}
+
+pub fn render_lint_rules(json: bool) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    if json {
+        put_str(inout o, in "{\n  \"schema_version\": 1,\n  \"rules\": [\n");
+    }
+    let mut i: u64 = 0;
+    loop {
+        match rule_entry(i) {
+            Option::Some(doc) => {
+                if json {
+                    if i != 0 {
+                        put_str(inout o, in ",\n");
+                    }
+                    put_str(inout o, in "    {\"code\": ");
+                    put_json_str(inout o, in doc.code.as_str());
+                    put_str(inout o, in ", \"name\": ");
+                    put_json_str(inout o, in doc.name.as_str());
+                    put_str(inout o, in ", \"feature\": ");
+                    put_json_str(inout o, in doc.feature.as_str());
+                    put_str(
+                        inout o,
+                        in if doc.fixable {
+                            ", \"fixable\": true"
+                        } else {
+                            ", \"fixable\": false"
+                        },
+                    );
+                    put_str(inout o, in ", \"summary\": ");
+                    put_json_str(inout o, in doc.summary.as_str());
+                    put_str(inout o, in "}");
+                } else {
+                    put_str(inout o, in doc.code.as_str());
+                    put_str(inout o, in " ");
+                    put_str(inout o, in doc.name.as_str());
+                    put_str(inout o, in if doc.fixable { " [fix] " } else { "       " });
+                    put_str(inout o, in "(");
+                    put_str(inout o, in doc.feature.as_str());
+                    put_str(inout o, in "): ");
+                    put_str(inout o, in doc.summary.as_str());
+                    put_str(inout o, in "\n");
+                }
+                i = i +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    if json {
+        put_str(inout o, in "\n  ]\n}\n");
+    }
+    o
+}
+
+pub struct CheckGuidance {
+    pub ok: bool,
+    pub output: ChunkSeq[u8],
+}
+
+const MIN_CHECK_GUIDANCE_ARGS: u64 = 2;
+
+fn bytes_seq(in text: Str) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put_str(inout o, in text);
+    o
+}
+
+fn unknown_explain_message(in topic: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put_str(inout o, in "unknown explain topic '");
+    o.extend(in topic);
+    put_str(inout o, in "'; try --features");
+    o
+}
+
+// Intercepts `vesper check` guidance flags (`--features`, `--explain <TOPIC>`,
+// optional `--json`) without altering `vesper --help`, `record_format()`, or
+// `slot_count()`. Returns `Option::None` for normal `vesper check` runs and
+// when `--help` or `-h` is present.
+pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
+    let n = super::args_count(in args);
+    if n < MIN_CHECK_GUIDANCE_ARGS {
+        return Option::None;
+    }
+    let cmd_end = super::arg_end(in args, 0);
+    if super::command_code(in args.bytes[0..cmd_end]) != super::cmd_check() {
+        return Option::None;
+    }
+    let mut json = false;
+    let mut want_features = false;
+    let mut want_explain = false;
+    let mut has_topic = false;
+    let mut topic_start: u64 = 0;
+    let mut topic_end: u64 = 0;
+    let mut i: u64 = 1;
+    while i < n {
+        let s = super::arg_start(in args, i);
+        let e = super::arg_end(in args, i);
+        let a = args.bytes[s..e];
+        if super::eq(in a, in "--help") || super::eq(in a, in "-h") {
+            return Option::None;
+        } else if super::eq(in a, in "--json") {
+            json = true;
+        } else if super::eq(in a, in "--features") {
+            want_features = true;
+        } else if super::eq(in a, in "--explain") {
+            want_explain = true;
+            // `--json` may stand between the flag and its topic.
+            while i +% 1 < n {
+                let next = i +% 1;
+                let next_start = super::arg_start(in args, next);
+                let next_end = super::arg_end(in args, next);
+                if !super::eq(in args.bytes[next_start..next_end], in "--json") {
+                    break;
+                }
+                json = true;
+                i = next;
+            }
+            if i +% 1 < n {
+                let next = i +% 1;
+                topic_start = super::arg_start(in args, next);
+                topic_end = super::arg_end(in args, next);
+                has_topic = true;
+                i = next;
+            }
+        }
+        i = i +% 1;
+    }
+    if !want_features && !want_explain {
+        return Option::None;
+    }
+    if want_features {
+        return Option::Some(CheckGuidance { ok: true, output: render_features(json) });
+    }
+    if !has_topic {
+        return Option::Some(CheckGuidance {
+            ok: false,
+            output: bytes_seq(
+                in "--explain requires a diagnostic code, lint rule, or feature slug"
+            ),
+        });
+    }
+    let topic = args.bytes[topic_start..topic_end];
+    match explain_topic(in topic, json) {
+        Option::Some(text) => Option::Some(CheckGuidance { ok: true, output: text }),
+        Option::None =>
+            Option::Some(CheckGuidance { ok: false, output: unknown_explain_message(in topic) }),
+    }
+}
+
+test {
+    fn test_foreign_syntax_detectors() -> bool {
+        let g = "fn id<T>(x: T) -> T { x }";
+        let t = "let x = parse::<u64>(s);";
+        let m = "fn upd(x: &mut State) {}";
+        let r = "fn rd(x: &Buf) -> u64 { 0 }";
+        let c = "let y = x as u64;";
+        let p = "fn inc(mut x: u64) {}";
+        let ok = "fn cmp(a: u64, b: u64) -> bool { a < b && b > 0 }";
+        let note = "// the same as bool\nfn f() -> u64 { let s = \"&mut x\"; ) }";
+        foreign_syntax_help(in note.as_bytes(), 0, note.len()) == ""
+            && foreign_syntax_help(in g.as_bytes(), 0, g.len()) == HELP_ANGLE_GENERICS
+            && foreign_syntax_help(in t.as_bytes(), 0, t.len()) == HELP_ANGLE_TURBOFISH
+            && foreign_syntax_help(in m.as_bytes(), 0, m.len()) == HELP_AMP_MUT
+            && foreign_syntax_help(in r.as_bytes(), 0, r.len()) == HELP_AMP_REF
+            && foreign_syntax_help(in c.as_bytes(), 0, c.len()) == HELP_AS_CAST
+            && foreign_syntax_help(in p.as_bytes(), 0, p.len()) == HELP_FN_MUT_PARAM
+            && foreign_syntax_help(in ok.as_bytes(), 0, ok.len()) == ""
+    }
+
+    fn test_explain_and_catalog() -> bool {
+        let has_l0623 = match explain_topic(in "L0623".as_bytes(), true) {
+            Option::Some(b) => !b.is_empty(),
+            Option::None => false,
+        };
+        let has_e0301 = match explain_topic(in "E0301".as_bytes(), false) {
+            Option::Some(b) => !b.is_empty(),
+            Option::None => false,
+        };
+        let has_feat = match explain_topic(in "pass-modes".as_bytes(), false) {
+            Option::Some(b) => !b.is_empty(),
+            Option::None => false,
+        };
+        let missing = match explain_topic(in "NO_SUCH_TOPIC".as_bytes(), false) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        has_l0623
+            && has_e0301
+            && has_feat
+            && missing
+            && !render_features(false).is_empty()
+            && !render_lint_rules(true).is_empty()
+    }
+
+    fn test_every_feature_code_is_explained() -> bool {
+        let mut explained = true;
+        let mut i: u64 = 0;
+        loop {
+            match feature_entry(i) {
+                Option::Some(doc) => {
+                    let codes = doc.codes.as_bytes();
+                    let mut start: u64 = 0;
+                    for at in 0..=codes.len() {
+                        if at == codes.len() || byte_at(in codes, at) == BYTE_COMMA {
+                            let from = skip_spaces(in codes, start, at);
+                            match explain_topic(in codes[from..at], false) {
+                                Option::Some(_) => (),
+                                Option::None => {
+                                    explained = false;
+                                },
+                            }
+                            start = at +% 1;
+                        }
+                    }
+                    i = i +% 1;
+                },
+                Option::None => break,
+            }
+        }
+        explained && i != 0
+    }
+
+    fn test_check_guidance_response() -> bool {
+        let mut feat_args = super::args_new();
+        super::args_push(inout feat_args, in "check".as_bytes());
+        super::args_push(inout feat_args, in "--features".as_bytes());
+        super::args_push(inout feat_args, in "--json".as_bytes());
+        let feat_ok = match check_guidance_response(in feat_args) {
+            Option::Some(r) => r.ok && !r.output.is_empty(),
+            Option::None => false,
+        };
+
+        let mut explain_args = super::args_new();
+        super::args_push(inout explain_args, in "check".as_bytes());
+        super::args_push(inout explain_args, in "--explain".as_bytes());
+        super::args_push(inout explain_args, in "E0301".as_bytes());
+        let explain_ok = match check_guidance_response(in explain_args) {
+            Option::Some(r) => r.ok && !r.output.is_empty(),
+            Option::None => false,
+        };
+
+        let mut missing_args = super::args_new();
+        super::args_push(inout missing_args, in "check".as_bytes());
+        super::args_push(inout missing_args, in "--explain".as_bytes());
+        let missing_err = match check_guidance_response(in missing_args) {
+            Option::Some(r) => !r.ok && !r.output.is_empty(),
+            Option::None => false,
+        };
+
+        let mut help_args = super::args_new();
+        super::args_push(inout help_args, in "check".as_bytes());
+        super::args_push(inout help_args, in "--features".as_bytes());
+        super::args_push(inout help_args, in "--help".as_bytes());
+        let help_pass = match check_guidance_response(in help_args) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+
+        let mut normal_args = super::args_new();
+        super::args_push(inout normal_args, in "check".as_bytes());
+        super::args_push(inout normal_args, in "main.ves".as_bytes());
+        let normal_pass = match check_guidance_response(in normal_args) {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+
+        feat_ok && explain_ok && missing_err && help_pass && normal_pass
+    }
+}

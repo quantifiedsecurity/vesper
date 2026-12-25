@@ -26,6 +26,7 @@ use @vesper/loom-solver::{resolve, validate_locked};
 use @vesper/manifest-core::{
     Cursor,
     MANIFEST_SYNTAX,
+    NULL_ID,
     after_table,
     code_name,
     diagnostics_json,
@@ -38,14 +39,7 @@ use @vesper/manifest-core::{
     put_string,
     word_at,
 };
-use @vesper/manifest-core::json_text::{
-    NONE,
-    decode_string,
-    elements,
-    member_start,
-    render,
-    string_end,
-};
+use @vesper/manifest-core::json_text::{decoded_at, elements, member_start, nested_member, render};
 use @vesper/manifest-core::registry_releases::{add_releases, locked_releases};
 use @vesper/manifest-core::vsys_artifacts::{VsysArtifact, vsys_artifacts};
 use @vesper/tool-kit::{
@@ -552,21 +546,20 @@ fn write_file(in path: Slice[u8], in data: Slice[u8], inout message: ChunkSeq[u8
 }
 
 // The members of the JSON array at `start` as a `[a, b)` table.
-fn spans_of(in t: Slice[u8], start: u64) -> ChunkSeq[u64] {
-    elements(in t, start)
+fn spans_of(in t: Slice[u8], start: Option[u64]) -> ChunkSeq[u64] {
+    match start {
+        Option::Some(at) => elements(in t, at),
+        Option::None => ChunkSeq::new[u64](),
+    }
 }
 
 // A text member's decoded bytes of the object at `obj`.
-fn text_member(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
-    let at = member_start(in t, obj, in name);
-    if at == NONE {
-        return ChunkSeq::new[u8]();
-    }
-    decode_string(in t, at, string_end(in t, at))
+fn text_member(in t: Slice[u8], obj: Option[u64], in name: Str) -> ChunkSeq[u8] {
+    decoded_at(in t, nested_member(in t, obj, in name))
 }
 
 // The `package` object of the manifest at `manifest`.
-fn package_of(in t: Slice[u8], manifest: u64) -> u64 {
+fn package_of(in t: Slice[u8], manifest: u64) -> Option[u64] {
     member_start(in t, manifest, in "package")
 }
 
@@ -684,7 +677,7 @@ fn solution_json(
         }
         let which = next_word(in words, inout c);
         put(inout r#out, "{\"manifest\":");
-        if which == NONE {
+        if which == NULL_ID {
             r#out.extend(in root_json);
         } else {
             let a = word_at(in catalog_packages, which *% 2);
@@ -699,19 +692,17 @@ fn solution_json(
             let _ = ids.try_set(_f, next_word(in words, inout c));
         }
         sort_ids(inout ids);
-        let mut last = NONE;
-        let mut written = false;
+        let mut last: Option[u64] = Option::None;
         for f in 0..ids.len() {
             let id = word_at(in ids, f);
-            if id == last {
-                continue;
-            }
-            if written {
+            if let Option::Some(previous) = last {
+                if id == previous {
+                    continue;
+                }
                 r#out.push(COMMA);
             }
             put_id(inout r#out, in enc, in words, id);
-            last = id;
-            written = true;
+            last = Option::Some(id);
         }
         put(inout r#out, "]}");
     }
@@ -840,10 +831,10 @@ fn compare_entries(in table: ChunkSeq[u64], in dp: Slice[u8], x: u64, y: u64) ->
     let px = entry_word(in table, x, ENTRY_PACKAGE);
     let py = entry_word(in table, y, ENTRY_PACKAGE);
     if px != py {
-        if px == NONE {
+        if px == NULL_ID {
             return -1;
         }
-        if py == NONE {
+        if py == NULL_ID {
             return 1;
         }
         return if px < py { -1 } else { 1 };
@@ -905,18 +896,16 @@ fn error_value(in enc: Encoded, in s_out: ChunkSeq[u64], in dp: ChunkSeq[u8]) ->
     put(inout r#out, "{\"decisions\":");
     push_decimal(inout r#out, decisions);
     put(inout r#out, ",\"diagnostics\":[");
-    let mut previous = NONE;
-    let mut written = false;
+    let mut previous: Option[u64] = Option::None;
     for k in 0..n {
         let entry = word_at(in order, k);
-        if written && compare_entries(in table, in dp.as_slice(), previous, entry) == 0 {
-            continue;
-        }
-        if written {
+        if let Option::Some(written) = previous {
+            if compare_entries(in table, in dp.as_slice(), written, entry) == 0 {
+                continue;
+            }
             r#out.push(COMMA);
         }
-        previous = entry;
-        written = true;
+        previous = Option::Some(entry);
         let code_text = list_entry(SOLVER_CODES, entry_word(in table, entry, ENTRY_CODE));
         let subject_at = entry_word(in table, entry, ENTRY_SUBJECT_AT);
         let message_at = entry_word(in table, entry, ENTRY_MESSAGE_AT);
@@ -1007,8 +996,10 @@ fn print_solution(in solution: Slice[u8], json: bool, in status: Str) -> u64 eff
     put(inout text, " native package(s)\n");
     for k in 0..wrapping_shr_u64(packages.len(), 1) {
         let selection = word_at(in packages, k *% 2);
-        let manifest = member_start(in solution, selection, in "manifest");
-        let package = package_of(in solution, manifest);
+        let package = match member_start(in solution, selection, in "manifest") {
+            Option::Some(manifest) => package_of(in solution, manifest),
+            Option::None => Option::None,
+        };
         let name = text_member(in solution, package, in "name");
         let version = text_member(in solution, package, in "version");
         text.extend(in name.as_slice());
@@ -1131,7 +1122,7 @@ fn upgrade_of(in enc: Encoded, in words: ChunkSeq[u64], in pool: Slice[u8]) -> U
         let text = pool[message_at..(message_at +% message_len)];
         put_string(inout report, in text);
         report.push(OBJECT_END);
-        if package == NONE {
+        if package == NULL_ID {
             put(inout messages, NO_PACKAGE);
         } else {
             let name = id_text(in enc, in words, package);

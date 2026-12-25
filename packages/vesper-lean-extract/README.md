@@ -28,12 +28,12 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    the comparisons in its `invariant`.
 
    A function with effects takes this path when it has a loop, or a `return`
-   the source form cannot write such as one inside a `match`, and names every
-   effect in a closed row. Its block definitions are polymorphic in the monad
+   the source form does not write (see below), and names every effect in a
+   closed row. Its block definitions are polymorphic in the monad
    `m`, with one capability per effect, and `decreases` means what it does
    without effects. Where the row can abort, the definitions report the
    `inout` parameters to the caller's `$sync` before each statement that may,
-   so a handler sees the writes made so far. A `handle`, a closure, a call
+   so a handler sees the writes made so far. A `handle`, a closure or a call
    through a function value is refused in such a function. A call that lends an
    `inout` parameter on to a function with effects passes a `$sync` that stores
    the callee's report and reports the caller's parameters in turn. A
@@ -60,6 +60,12 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    polymorphic in their monad `m`, with effect operations, handlers
    (`HandlerCPS` layers, lifts, evidence, resumptions), effectful closures
    and calls.
+   A function with effects that returns early writes the rest of the function
+   in each branch that goes on. The source form does this for a function that
+   has a guard (`if c { return v; }` among its body's statements), and for one
+   that returns from inside an `if` or a `match` and has a `handle` or an
+   `inout` parameter. A `return` anywhere else, such as in an argument, goes
+   to the CFG path.
 4. **Module.** Definitions are ordered by their strongly connected
    components. Recursive functions get `$fuel` companions, structural folds
    or checked `termination_by` definitions, and a totality report.
