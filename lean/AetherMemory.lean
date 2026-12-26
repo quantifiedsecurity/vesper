@@ -1,4 +1,3 @@
-import Std
 
 /-!
 Host numeric model for the Aether packages. This is not an extractor equivalence

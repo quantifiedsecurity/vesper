@@ -414,9 +414,20 @@ noncomputable def run : List M → Mach → Res Mach
 slot leaves the machine in the state reached by the store alone. -/
 theorem adjacent_slot_reload (m : Mach) (r : Reg) (s : Nat) :
     run [.st (.slot s) r, .ld r (.slot s)] m = run [.st (.slot s) r] m := by
-  simp [run, Mach.step, Res.bind, setReg, upd]
-  funext q
-  split <;> simp_all
+  change Res.ok (setReg { m with mem := upd m.mem (.slot s) (m.reg r) } r
+      (upd m.mem (.slot s) (m.reg r) (.slot s))) =
+    Res.ok { m with mem := upd m.mem (.slot s) (m.reg r) }
+  congr 1
+  have hmem : upd m.mem (.slot s) (m.reg r) (.slot s) = m.reg r := by
+    simp only [upd, ite_true]
+  rw [hmem]
+  cases m with
+  | mk mem reg =>
+    simp only [setReg, Mach.mk.injEq, true_and]
+    funext q
+    by_cases hq : q = r
+    · subst hq; simp only [ite_true]
+    · simp only [hq, ite_false]
 
 /-- The reload eliminated by both native emitters. Only a preceding
 committed frame-slot store to the same slot from the same register qualifies. -/
@@ -558,7 +569,7 @@ def Kind.mask : Kind → Option Int
   | _ => none
 
 def binary (a b : Nat) (body : List M) (d : Nat) : List M :=
-  [.ld .r0 (.slot a), .ld .r1 (.slot b)] ++ body ++ [.st (.slot d) .r0]
+  ([.ld .r0 (.slot a), .ld .r1 (.slot b)] : List M) ++ body ++ [.st (.slot d) .r0]
 
 def rangeCheck (k : Kind) (i : M) : List M :=
   match k.mask with
@@ -846,129 +857,501 @@ theorem sim_storePtr (p off src : Nat) :
   rw [hR (.slot p)]
   exact rel_st s m hR _ _ _ _ (hR (.slot src))
 
-set_option backward.isDefEq.respectTransparency false in
-set_option maxHeartbeats 4000000 in
+omit hR in
+private theorem fits_true {k : Kind} {v : Int} (h : k.lo ≤ v ∧ v ≤ k.hi) : fits k v = true :=
+  decide_eq_true h
+
+omit hR in
+private theorem fits_false {k : Kind} {v : Int} (h : ¬(k.lo ≤ v ∧ v ≤ k.hi)) : fits k v = false :=
+  decide_eq_false h
+
+omit hR in
+private theorem reg_ne_01 : (Reg.r0 = Reg.r1) = False := by decide
+omit hR in
+private theorem reg_ne_02 : (Reg.r0 = Reg.r2) = False := by decide
+omit hR in
+private theorem reg_ne_10 : (Reg.r1 = Reg.r0) = False := by decide
+omit hR in
+private theorem reg_ne_12 : (Reg.r1 = Reg.r2) = False := by decide
+omit hR in
+private theorem reg_ne_20 : (Reg.r2 = Reg.r0) = False := by decide
+
+private theorem sim_maskTail_u (k : Kind) (d : Nat) (v : Int) (r : Reg → Int)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (hnn : 0 ≤ v) (hW : v < 18446744073709551616)
+    (hr0 : r .r0 = v) :
+    Sim ((if fits k v = true then Res.ok v else Res.abort .overflow).bind fun w => Res.ok (upd s (.slot d) w))
+      (run ((match k.mask with | some mask => [.imm .r2 mask, .trapgtu] | none => []) ++ [.st (.slot d) .r0])
+        { mem := m.mem, reg := r }) := by
+  rcases hm with rfl | rfl | rfl
+  · simp only [Kind.mask, run, List.cons_append, List.nil_append, Mach.step, setReg,
+      Res.bind_ok, hr0, reg_ne_02, ite_false, ite_true]
+    by_cases hv : v ≤ 255
+    · have hf : fits .u8 v = true := fits_true (by simp only [Kind.lo, Kind.hi]; omega)
+      have hng : ¬(v > 255) := by omega
+      simp only [hf, hng, ite_true, ite_false, Res.bind_ok, reg_ne_02, hr0, Sim]
+      exact rel_st s m hR (.slot d) v v _ (by simp only [enc, W]; omega)
+    · have hf : fits .u8 v = false := fits_false (by simp only [Kind.lo, Kind.hi]; omega)
+      have hgt : v > 255 := by omega
+      simp only [hf, hgt, ite_true, ite_false, Bool.false_eq_true, Res.bind_abort, Sim]
+  · simp only [Kind.mask, run, List.cons_append, List.nil_append, Mach.step, setReg,
+      Res.bind_ok, hr0, reg_ne_02, ite_false, ite_true]
+    by_cases hv : v ≤ 4294967295
+    · have hf : fits .u32 v = true := fits_true (by simp only [Kind.lo, Kind.hi]; omega)
+      have hng : ¬(v > 4294967295) := by omega
+      simp only [hf, hng, ite_true, ite_false, Res.bind_ok, reg_ne_02, hr0, Sim]
+      exact rel_st s m hR (.slot d) v v _ (by simp only [enc, W]; omega)
+    · have hf : fits .u32 v = false := fits_false (by simp only [Kind.lo, Kind.hi]; omega)
+      have hgt : v > 4294967295 := by omega
+      simp only [hf, hgt, ite_true, ite_false, Bool.false_eq_true, Res.bind_abort, Sim]
+  · simp only [Kind.mask, List.nil_append, run, Mach.step, Res.bind_ok, hr0, Sim]
+    have hf : fits .u64 v = true := fits_true (by simp only [Kind.lo, Kind.hi]; omega)
+    simp only [hf, ite_true]
+    exact rel_st s m hR (.slot d) v v _ (by simp only [enc, W]; omega)
+
+private theorem sim_add_u (k : Kind) (d a b : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (ha : InRange k (s (.slot a))) (hb : InRange k (s (.slot b))) :
+    Sim (lirStep (.arith .add k d a b) s) (run (select (.arith .add k d a b)) m) := by
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  have ⟨hx0, hxW, hy0, hyW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 ∧
+      0 ≤ s (.slot b) ∧ s (.slot b) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb; omega)
+  have hks : k.sign = .u := by rcases hm with rfl | rfl | rfl <;> rfl
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  have hy_mod : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+  have hrc : rangeCheck k (.addchk .u) = .addchk .u :: (match k.mask with | some mask => [.imm .r2 mask, .trapgtu] | none => []) := by
+    cases k <;> rfl
+  simp only [lirStep, checkedArith, select, binary, hks, hrc, run, List.cons_append, List.nil_append,
+    Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, hx_mod, hy_mod, reduceCtorEq, ite_false, ite_true]
+  by_cases hovf : s (.slot a) + s (.slot b) ≥ 18446744073709551616
+  · have hf : fits k (s (.slot a) + s (.slot b)) = false :=
+      fits_false (by rcases hm with rfl | rfl | rfl <;> (simp only [Kind.lo, Kind.hi]; omega))
+    simp only [hovf, hf, ite_true, ite_false, Bool.false_eq_true, Res.bind_abort, Sim]
+  · simp only [hovf, ite_false, Res.bind_ok]
+    have hsm : (s (.slot a) + s (.slot b)) % 18446744073709551616 = s (.slot a) + s (.slot b) := by omega
+    rw [hsm]
+    exact sim_maskTail_u s m hR k d (s (.slot a) + s (.slot b)) _ hm (by omega) (by omega) rfl
+
+private theorem sim_arith_add (k : Kind) (d a b : Nat) (ht : Typed (.arith .add k d a b) s) :
+    Sim (lirStep (.arith .add k d a b) s) (run (select (.arith .add k d a b)) m) := by
+  obtain ⟨hk, ha, hb⟩ := ht
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_add_u s m hR .u8 d a b (.inl rfl) ha hb
+  | u32 => exact sim_add_u s m hR .u32 d a b (.inr (.inl rfl)) ha hb
+  | u64 => exact sim_add_u s m hR .u64 d a b (.inr (.inr rfl)) ha hb
+  | i64 =>
+    have hma := hR (.slot a); have hmb := hR (.slot b)
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
+    simp only [lirStep, checkedArith, select, binary, rangeCheck, Kind.mask, Kind.sign, run,
+      List.cons_append, List.nil_append, Mach.step, setReg, Res.bind_ok,
+      hma, hmb, neg?, enc, W, H, reduceCtorEq, ite_false, ite_true]
+    generalize s (.slot a) = x at *
+    generalize s (.slot b) = y at *
+    have hsum : (x % 18446744073709551616 + y % 18446744073709551616) % 18446744073709551616 =
+        (x + y) % 18446744073709551616 := by omega
+    rw [hsum]
+    by_cases hfit : -9223372036854775808 ≤ x + y ∧ x + y ≤ 9223372036854775807
+    · have hf : fits .i64 (x + y) = true := fits_true (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+      have hno : ¬((decide (9223372036854775808 ≤ x % 18446744073709551616) =
+            decide (9223372036854775808 ≤ y % 18446744073709551616)) ∧
+          decide (9223372036854775808 ≤ (x + y) % 18446744073709551616) ≠
+            decide (9223372036854775808 ≤ x % 18446744073709551616)) := by
+        intro ⟨h1, h2⟩
+        simp only [ne_eq, decide_eq_decide] at h1 h2
+        omega
+      simp only [hf, ite_true, Res.bind_ok]
+      rw [ite_eq_right hno]
+      simp only [Res.bind_ok, ite_true, Sim]
+      exact rel_st s m hR (.slot d) (x + y) _ _ (by simp only [enc, W])
+    · have hf : fits .i64 (x + y) = false := fits_false (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+      have hyes : (decide (9223372036854775808 ≤ x % 18446744073709551616) =
+            decide (9223372036854775808 ≤ y % 18446744073709551616)) ∧
+          decide (9223372036854775808 ≤ (x + y) % 18446744073709551616) ≠
+            decide (9223372036854775808 ≤ x % 18446744073709551616) := by
+        constructor <;> (simp only [ne_eq, decide_eq_decide]; omega)
+      simp only [hf, Bool.false_eq_true, ite_false, Res.bind_abort]
+      rw [ite_eq_left hyes]
+      simp only [Res.bind_abort, Sim]
+
+private theorem sim_sub_u (k : Kind) (d a b : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (ha : InRange k (s (.slot a))) (hb : InRange k (s (.slot b))) :
+    Sim (lirStep (.arith .sub k d a b) s) (run (select (.arith .sub k d a b)) m) := by
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  have ⟨hx0, hxW, hy0, hyW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 ∧
+      0 ≤ s (.slot b) ∧ s (.slot b) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb; omega)
+  have hks : k.sign = .u := by rcases hm with rfl | rfl | rfl <;> rfl
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  have hy_mod : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+  simp only [lirStep, checkedArith, select, binary, hks, run, List.cons_append, List.nil_append,
+    Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, hx_mod, hy_mod, reduceCtorEq, ite_false, ite_true]
+  by_cases hlt : s (.slot a) < s (.slot b)
+  · have hf : fits k (s (.slot a) - s (.slot b)) = false :=
+      fits_false (by rcases hm with rfl | rfl | rfl <;> (simp only [Kind.lo, Kind.hi]; omega))
+    simp only [hlt, hf, ite_true, ite_false, Bool.false_eq_true, Res.bind_abort, Sim]
+  · have hf : fits k (s (.slot a) - s (.slot b)) = true :=
+      fits_true (by rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb ⊢; omega))
+    simp only [hlt, hf, ite_false, ite_true, Res.bind_ok, Sim]
+    exact rel_st s m hR (.slot d) (s (.slot a) - s (.slot b)) _ _ (by simp only [enc, W])
+
+private theorem sim_arith_sub (k : Kind) (d a b : Nat) (ht : Typed (.arith .sub k d a b) s) :
+    Sim (lirStep (.arith .sub k d a b) s) (run (select (.arith .sub k d a b)) m) := by
+  obtain ⟨hk, ha, hb⟩ := ht
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_sub_u s m hR .u8 d a b (.inl rfl) ha hb
+  | u32 => exact sim_sub_u s m hR .u32 d a b (.inr (.inl rfl)) ha hb
+  | u64 => exact sim_sub_u s m hR .u64 d a b (.inr (.inr rfl)) ha hb
+  | i64 =>
+    have hma := hR (.slot a); have hmb := hR (.slot b)
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
+    simp only [lirStep, checkedArith, select, binary, Kind.sign, run,
+      List.cons_append, List.nil_append, Mach.step, setReg, Res.bind_ok,
+      hma, hmb, neg?, enc, W, H, reduceCtorEq, ite_false, ite_true]
+    generalize s (.slot a) = x at *
+    generalize s (.slot b) = y at *
+    have hdiff : (x % 18446744073709551616 - y % 18446744073709551616) % 18446744073709551616 =
+        (x - y) % 18446744073709551616 := by omega
+    rw [hdiff]
+    by_cases hfit : -9223372036854775808 ≤ x - y ∧ x - y ≤ 9223372036854775807
+    · have hf : fits .i64 (x - y) = true := fits_true (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+      have hno : ¬((decide (9223372036854775808 ≤ x % 18446744073709551616) ≠
+            decide (9223372036854775808 ≤ y % 18446744073709551616)) ∧
+          decide (9223372036854775808 ≤ (x - y) % 18446744073709551616) ≠
+            decide (9223372036854775808 ≤ x % 18446744073709551616)) := by
+        intro ⟨h1, h2⟩
+        simp only [ne_eq, decide_eq_decide] at h1 h2
+        omega
+      simp only [hf, ite_true, Res.bind_ok]
+      rw [ite_eq_right hno]
+      simp only [Res.bind_ok, ite_true, Sim]
+      exact rel_st s m hR (.slot d) (x - y) _ _ (by simp only [enc, W])
+    · have hf : fits .i64 (x - y) = false := fits_false (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+      have hyes : (decide (9223372036854775808 ≤ x % 18446744073709551616) ≠
+            decide (9223372036854775808 ≤ y % 18446744073709551616)) ∧
+          decide (9223372036854775808 ≤ (x - y) % 18446744073709551616) ≠
+            decide (9223372036854775808 ≤ x % 18446744073709551616) := by
+        constructor <;> (simp only [ne_eq, decide_eq_decide]; omega)
+      simp only [hf, Bool.false_eq_true, ite_false, Res.bind_abort]
+      rw [ite_eq_left hyes]
+      simp only [Res.bind_abort, Sim]
+
+private theorem sim_mul_u (k : Kind) (d a b : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (ha : InRange k (s (.slot a))) (hb : InRange k (s (.slot b))) :
+    Sim (lirStep (.arith .mul k d a b) s) (run (select (.arith .mul k d a b)) m) := by
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  have ⟨hx0, hxW, hy0, hyW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 ∧
+      0 ≤ s (.slot b) ∧ s (.slot b) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb; omega)
+  have hks : k.sign = .u := by rcases hm with rfl | rfl | rfl <;> rfl
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  have hy_mod : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+  have hrc : rangeCheck k (.mulchk .u) = .mulchk .u :: (match k.mask with | some mask => [.imm .r2 mask, .trapgtu] | none => []) := by
+    cases k <;> rfl
+  simp only [lirStep, checkedArith, select, binary, hks, hrc, run, List.cons_append, List.nil_append,
+    Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, hx_mod, hy_mod, reduceCtorEq, ite_false, ite_true]
+  have hp0 : 0 ≤ s (.slot a) * s (.slot b) := Int.mul_nonneg hx0 hy0
+  generalize s (.slot a) * s (.slot b) = p at hp0 ⊢
+  by_cases hovf : p / 18446744073709551616 ≠ 0
+  · have hf : fits k p = false :=
+      fits_false (by rcases hm with rfl | rfl | rfl <;> (simp only [Kind.lo, Kind.hi]; omega))
+    rw [ite_eq_left hovf, show (if fits k p = true then Res.ok p else Res.abort .overflow) = Res.abort .overflow by simp [hf]]
+    simp only [Res.bind_abort, Sim]
+  · rw [ite_eq_right hovf]
+    simp only [Res.bind_ok]
+    have hpm : p % 18446744073709551616 = p := by omega
+    rw [hpm]
+    exact sim_maskTail_u s m hR k d p _ hm hp0 (by omega) rfl
+
+private theorem sim_arith_mul (k : Kind) (d a b : Nat) (ht : Typed (.arith .mul k d a b) s) :
+    Sim (lirStep (.arith .mul k d a b) s) (run (select (.arith .mul k d a b)) m) := by
+  obtain ⟨hk, ha, hb⟩ := ht
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_mul_u s m hR .u8 d a b (.inl rfl) ha hb
+  | u32 => exact sim_mul_u s m hR .u32 d a b (.inr (.inl rfl)) ha hb
+  | u64 => exact sim_mul_u s m hR .u64 d a b (.inr (.inr rfl)) ha hb
+  | i64 =>
+    have hma := hR (.slot a); have hmb := hR (.slot b)
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
+    simp only [lirStep, checkedArith, select, binary, rangeCheck, Kind.mask, Kind.sign, run,
+      List.cons_append, List.nil_append, Mach.step, setReg, Res.bind_ok,
+      hma, hmb, enc, W, reduceCtorEq, ite_false, ite_true]
+    generalize s (.slot a) = x at *
+    generalize s (.slot b) = y at *
+    rw [toS_mod_i64 x ha, toS_mod_i64 y hb]
+    generalize x * y = p at *
+    by_cases hfit : -9223372036854775808 ≤ p ∧ p ≤ 9223372036854775807
+    · have hf : fits .i64 p = true := fits_true (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+      have hts : ¬(toS (p % 18446744073709551616) ≠ p) := by
+        intro hne; exact hne ((toS_mod_eq p).2 (by simp only [InRange, Kind.lo, Kind.hi, H]; exact hfit))
+      simp only [hf, ite_true, Res.bind_ok]
+      rw [ite_eq_right hts]
+      simp only [Res.bind_ok, reg_ne_02, ite_false, ite_true, Sim]
+      exact rel_st s m hR (.slot d) p _ _ (by simp only [enc, W])
+    · have hf : fits .i64 p = false := fits_false (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+      have hts : toS (p % 18446744073709551616) ≠ p := by
+        intro heq; exact hfit (by simpa only [InRange, Kind.lo, Kind.hi, H] using (toS_mod_eq p).1 heq)
+      simp only [hf, Bool.false_eq_true, ite_false, Res.bind_abort]
+      rw [ite_eq_left hts]
+      simp only [Res.bind_abort, Sim]
+
+private theorem sim_div_u (k : Kind) (d a b : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (ha : InRange k (s (.slot a))) (hb : InRange k (s (.slot b))) :
+    Sim (lirStep (.arith .div k d a b) s) (run (select (.arith .div k d a b)) m) := by
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  have hks : k.sign = .u := by rcases hm with rfl | rfl | rfl <;> rfl
+  have hkb : k ≠ .bool := by rcases hm with rfl | rfl | rfl <;> decide
+  have hki : k ≠ .i64 := by rcases hm with rfl | rfl | rfl <;> decide
+  have hdu := tdiv_fits_u k (s (.slot a)) (s (.slot b)) hks hkb ha hb
+  have ⟨hx0, hxW, hy0, hyW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 ∧
+      0 ≤ s (.slot b) ∧ s (.slot b) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb; omega)
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  have hy_mod : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+  simp only [lirStep, checkedArith, select, binary, hks, hki, run, List.cons_append, List.nil_append,
+    Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, hx_mod, hy_mod, reduceCtorEq, ite_false]
+  by_cases hbz : s (.slot b) = 0
+  · simp only [hbz, ite_true, Res.bind_abort, Sim]
+  · simp only [Res.bind_ite, hbz, ite_false, Res.bind_ok, reg_ne_01, reg_ne_10, reg_ne_02,
+      ite_true, tdiv_nonneg_eq _ hx0]
+    rw [tdiv_nonneg_eq _ hx0] at hdu
+    have hf : fits k (s (.slot a) / s (.slot b)) = true := fits_true hdu
+    simp only [hf, ite_true, Sim]
+    have hq_mod : (s (.slot a) / s (.slot b)) % 18446744073709551616 = s (.slot a) / s (.slot b) := by
+      rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at hdu; omega)
+    exact rel_st s m hR (.slot d) (s (.slot a) / s (.slot b)) _ _ (by simp only [enc, W, hq_mod])
+
+private theorem sim_arith_div (k : Kind) (d a b : Nat) (ht : Typed (.arith .div k d a b) s) :
+    Sim (lirStep (.arith .div k d a b) s) (run (select (.arith .div k d a b)) m) := by
+  obtain ⟨hk, ha, hb⟩ := ht
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_div_u s m hR .u8 d a b (.inl rfl) ha hb
+  | u32 => exact sim_div_u s m hR .u32 d a b (.inr (.inl rfl)) ha hb
+  | u64 => exact sim_div_u s m hR .u64 d a b (.inr (.inr rfl)) ha hb
+  | i64 =>
+    have hma := hR (.slot a); have hmb := hR (.slot b)
+    have hdiv := tdiv_fits_i64 (s (.slot a)) (s (.slot b)) ha
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha hb hdiv
+    simp only [lirStep, checkedArith, select, binary, Kind.sign, run, List.cons_append,
+      List.nil_append, Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, H,
+      Int.reduceSub, ite_true]
+    generalize s (.slot a) = x at *
+    generalize s (.slot b) = y at *
+    by_cases hy0 : y = 0
+    · simp only [hy0, Int.zero_emod, ite_true, Res.bind_abort, Sim]
+    · have hyWn0 : y % 18446744073709551616 ≠ 0 := by omega
+      simp only [Res.bind_ite, hy0, hyWn0, ite_false, Res.bind_ok,
+        reg_ne_01, reg_ne_10, reg_ne_12, reg_ne_02, ite_true]
+      by_cases hovf : x = -9223372036854775808 ∧ y = -1
+      · obtain ⟨rfl, rfl⟩ := hovf
+        simp only [show (-9223372036854775808 : Int).tdiv (-1) = 9223372036854775808 by decide,
+          show fits .i64 9223372036854775808 = false by decide,
+          show (-9223372036854775808 : Int) % 18446744073709551616 = 9223372036854775808 by decide,
+          show (-1 : Int) % 18446744073709551616 = 18446744073709551615 by decide,
+          and_self, ite_true, ite_false, Bool.false_eq_true, Res.bind_abort, Sim]
+      · have hfit := (hdiv hy0).2 hovf
+        have hf : fits .i64 (x.tdiv y) = true := fits_true (by simp only [Kind.lo, Kind.hi, H]; exact hfit)
+        have hnot : ¬(x % 18446744073709551616 = 9223372036854775808 ∧
+            y % 18446744073709551616 = 18446744073709551615) := by omega
+        simp only [hf, hnot, ite_true, ite_false, false_or,
+          toS_mod_i64 x ha, toS_mod_i64 y hb, Sim]
+        exact rel_st s m hR (.slot d) (x.tdiv y) _ _ rfl
+
+private theorem sim_rem_u (k : Kind) (d a b : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (ha : InRange k (s (.slot a))) (hb : InRange k (s (.slot b))) :
+    Sim (lirStep (.arith .rem k d a b) s) (run (select (.arith .rem k d a b)) m) := by
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  have hks : k.sign = .u := by rcases hm with rfl | rfl | rfl <;> rfl
+  have ⟨hx0, hxW, hy0, hyW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 ∧
+      0 ≤ s (.slot b) ∧ s (.slot b) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb; omega)
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  have hy_mod : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+  simp only [lirStep, checkedArith, select, binary, hks, run, List.cons_append, List.nil_append,
+    Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, hx_mod, hy_mod, reduceCtorEq, ite_false]
+  by_cases hbz : s (.slot b) = 0
+  · simp only [hbz, ite_true, Res.bind_abort, Sim]
+  · simp only [Res.bind_ite, hbz, ite_false, Res.bind_ok, reg_ne_01, reg_ne_10, reg_ne_02,
+      ite_true, tmod_nonneg_eq _ hx0, Sim]
+    have hrm : s (.slot a) % s (.slot b) % 18446744073709551616 = s (.slot a) % s (.slot b) := by
+      have h1 : 0 ≤ s (.slot a) % s (.slot b) := Int.emod_nonneg (s (.slot a)) hbz
+      have h2 : s (.slot a) % s (.slot b) < s (.slot b) := Int.emod_lt_of_pos (s (.slot a)) (by omega)
+      omega
+    exact rel_st s m hR (.slot d) (s (.slot a) % s (.slot b)) _ _ (by simp only [enc, W, hrm])
+
+private theorem sim_arith_rem (k : Kind) (d a b : Nat) (ht : Typed (.arith .rem k d a b) s) :
+    Sim (lirStep (.arith .rem k d a b) s) (run (select (.arith .rem k d a b)) m) := by
+  obtain ⟨hk, ha, hb⟩ := ht
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_rem_u s m hR .u8 d a b (.inl rfl) ha hb
+  | u32 => exact sim_rem_u s m hR .u32 d a b (.inr (.inl rfl)) ha hb
+  | u64 => exact sim_rem_u s m hR .u64 d a b (.inr (.inr rfl)) ha hb
+  | i64 =>
+    have hma := hR (.slot a); have hmb := hR (.slot b)
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
+    simp only [lirStep, checkedArith, select, binary, Kind.sign, run, List.cons_append,
+      List.nil_append, Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, reduceCtorEq, ite_false]
+    generalize s (.slot a) = x at *
+    generalize s (.slot b) = y at *
+    by_cases hy0 : y = 0
+    · simp only [hy0, Int.zero_emod, ite_true, Res.bind_abort, Sim]
+    · have hyWn0 : y % 18446744073709551616 ≠ 0 := by omega
+      simp only [Res.bind_ite, hy0, hyWn0, ite_false, Res.bind_ok,
+        reg_ne_01, reg_ne_10, reg_ne_02, ite_true, toS_mod_i64 x ha, toS_mod_i64 y hb, Sim]
+      by_cases hym : y = -1
+      · subst hym
+        simp only [ite_true, tmod_neg_one x]
+        exact rel_st s m hR (.slot d) 0 _ _ (by simp only [enc, W]; rfl)
+      · simp only [hym, ite_false]
+        exact rel_st s m hR (.slot d) (x.tmod y) _ _ rfl
+
 theorem sim_arith (op : ArithOp) (k : Kind) (d a b : Nat) (ht : Typed (.arith op k d a b) s) :
     Sim (lirStep (.arith op k d a b) s) (run (select (.arith op k d a b)) m) := by
-  obtain ⟨hk, ha, hb⟩ := ht
-  have hma := hR (.slot a)
-  have hmb := hR (.slot b)
-  simp only [lirStep, checkedArith, select, binary, rangeCheck, Kind.mask, Kind.sign, run,
-    List.cons_append, List.nil_append]
-  generalize s (.slot a) = x at *
-  generalize s (.slot b) = y at *
-  have hrem : y ≠ -1 ∨ x.tmod y = 0 := by
-    by_cases h : y = -1
-    · exact .inr (h ▸ tmod_neg_one x)
-    · exact .inl h
-  cases op <;> cases k
-  all_goals try contradiction
-  all_goals try have hdiv := tdiv_fits_i64 x y ha
-  all_goals try have hdu := tdiv_fits_u _ x y rfl (by decide) ha hb
-  all_goals simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
-  all_goals try simp only [InRange, Kind.lo, Kind.hi, H] at hdiv
-  all_goals simp [Mach.step, run, setReg, hma, hmb, fits, neg?, enc, W, H, Kind.lo, Kind.hi]
-  all_goals try simp only [toS_mod_i64 x ha, toS_mod_i64 y hb]
-  all_goals try (
-    have hx0 : 0 ≤ x := by omega
-    have hxW : x % 18446744073709551616 = x := by omega
-    have hyW : y % 18446744073709551616 = y := by omega
-    have hr : y = 0 ∨ (0 ≤ x % y ∧ x % y < y) := by
-      by_cases h : y = 0
-      · exact .inl h
-      · exact .inr ⟨Int.emod_nonneg _ h, Int.emod_lt_of_pos _ (by omega)⟩
-    simp (config := { failIfUnchanged := false }) only
-      [hxW, hyW, tdiv_nonneg_eq _ hx0, tmod_nonneg_eq _ hx0, InRange, Kind.lo, Kind.hi] at hdu ⊢)
-  all_goals try generalize x * y = p at *
-  all_goals try simp only [toS, H, W]
-  all_goals repeat' split
-  all_goals first
-    | (exfalso; omega)
-    | (simp only [Sim]; exact rel_st s m hR _ _ _ _ (by simp only [enc, W] <;> omega))
-    | (simp only [Sim]; done)
+  cases op with
+  | add => exact sim_arith_add s m hR k d a b ht
+  | sub => exact sim_arith_sub s m hR k d a b ht
+  | mul => exact sim_arith_mul s m hR k d a b ht
+  | div => exact sim_arith_div s m hR k d a b ht
+  | rem => exact sim_arith_rem s m hR k d a b ht
+
+private theorem sim_wrapping_u (op : WrapOp) (k : Kind) (d a b : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64)
+    (ha : InRange k (s (.slot a))) (hb : InRange k (s (.slot b))) :
+    Sim (lirStep (.wrapping op k d a b) s) (run (select (.wrapping op k d a b)) m) := by
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  have ⟨hx0, hxW, hy0, hyW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 ∧
+      0 ≤ s (.slot b) ∧ s (.slot b) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha hb; omega)
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  have hy_mod : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+  rcases hm with rfl | rfl | rfl <;> cases op <;>
+  · simp only [lirStep, select, binary, Kind.mask, run, List.cons_append, List.nil_append,
+      Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, wrapInto, wrapOp, andMask, Kind.modulus,
+      hx_mod, hy_mod, reduceCtorEq, ite_false, ite_true, Sim]
+    exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; omega)
 
 theorem sim_wrapping (op : WrapOp) (k : Kind) (d a b : Nat)
     (ht : Typed (.wrapping op k d a b) s) :
     Sim (lirStep (.wrapping op k d a b) s) (run (select (.wrapping op k d a b)) m) := by
   obtain ⟨hk, ha, hb⟩ := ht
-  have hma := hR (.slot a)
-  have hmb := hR (.slot b)
-  simp only [lirStep, select, binary, Kind.mask, run, List.cons_append, List.nil_append]
-  generalize s (.slot a) = x at *
-  generalize s (.slot b) = y at *
-  have hm : (x % 18446744073709551616) * (y % 18446744073709551616) % 18446744073709551616
-      = (x * y) % 18446744073709551616 := (Int.mul_emod x y _).symm
-  cases op <;> cases k
-  all_goals try contradiction
-  all_goals simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
-  all_goals simp [Mach.step, run, setReg, hma, hmb, enc, W, wrapInto, wrapOp, andMask,
-    Kind.modulus]
-  all_goals try (
-    have hxW : x % 18446744073709551616 = x := by omega
-    have hyW : y % 18446744073709551616 = y := by omega
-    simp (config := { failIfUnchanged := false }) only [hxW, hyW] at hm ⊢)
-  all_goals try generalize x % 18446744073709551616 * (y % 18446744073709551616) = q at *
-  all_goals try generalize x * y = p at *
-  all_goals try simp only [toS, H, W]
-  all_goals repeat' split
-  all_goals first
-    | (exfalso; omega)
-    | (simp only [Sim]; exact rel_st s m hR _ _ _ _ (by simp only [enc, W] <;> omega))
-    | (simp only [Sim]; done)
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_wrapping_u s m hR op .u8 d a b (.inl rfl) ha hb
+  | u32 => exact sim_wrapping_u s m hR op .u32 d a b (.inr (.inl rfl)) ha hb
+  | u64 => exact sim_wrapping_u s m hR op .u64 d a b (.inr (.inr rfl)) ha hb
+  | i64 =>
+    have hma := hR (.slot a); have hmb := hR (.slot b)
+    cases op with
+    | add =>
+      simp only [lirStep, select, binary, Kind.mask, run, List.cons_append, List.nil_append,
+        Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, H, wrapInto, wrapOp, toS,
+        reduceCtorEq, ite_false, ite_true, Sim]
+      generalize s (.slot a) = x
+      generalize s (.slot b) = y
+      exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; split <;> omega)
+    | sub =>
+      simp only [lirStep, select, binary, Kind.mask, run, List.cons_append, List.nil_append,
+        Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, H, wrapInto, wrapOp, toS,
+        reduceCtorEq, ite_false, ite_true, Sim]
+      generalize s (.slot a) = x
+      generalize s (.slot b) = y
+      exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; split <;> omega)
+    | mul =>
+      simp only [lirStep, select, binary, Kind.mask, run, List.cons_append, List.nil_append,
+        Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, H, wrapInto, wrapOp, toS,
+        reduceCtorEq, ite_false, ite_true, Sim]
+      generalize s (.slot a) = x
+      generalize s (.slot b) = y
+      exact rel_st s m hR _ _ _ _ (by
+        have hmul : (x % 18446744073709551616) * (y % 18446744073709551616) % 18446744073709551616 =
+            (x * y) % 18446744073709551616 := (Int.mul_emod x y _).symm
+        rw [hmul]; simp only [enc, W]; split <;> omega)
 
 theorem sim_bitwise (op : BitOp) (k : Kind) (d a b : Nat) :
     Sim (lirStep (.bitwise op k d a b) s) (run (select (.bitwise op k d a b)) m) := by
-  simp only [lirStep, select, binary, run, List.cons_append, List.nil_append]
-  simp [Mach.step, setReg, hR (.slot a), hR (.slot b), Sim]
+  simp only [lirStep, select, binary, run, List.cons_append, List.nil_append,
+    Mach.step, Res.bind, setReg, hR (.slot a), hR (.slot b), Sim]
   have hn := bitOp_lt 64 op _ _ (enc_toNat_lt (s (.slot a))) (enc_toNat_lt (s (.slot b)))
   exact rel_st s m hR _ _ _ _ (enc_bitwise k _ hn).symm
+
+private theorem sim_neg_u (k : Kind) (d a : Nat)
+    (hm : k = .u8 ∨ k = .u32 ∨ k = .u64) (ha : InRange k (s (.slot a))) :
+    Sim (lirStep (.neg k d a) s) (run (select (.neg k d a)) m) := by
+  have hma := hR (.slot a)
+  have hks : k.sign = .u := by rcases hm with rfl | rfl | rfl <;> rfl
+  have ⟨hx0, hxW⟩ : 0 ≤ s (.slot a) ∧ s (.slot a) < 18446744073709551616 := by
+    rcases hm with rfl | rfl | rfl <;> (simp only [InRange, Kind.lo, Kind.hi] at ha; omega)
+  have hx_mod : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+  simp only [lirStep, select, run, Res.bind_ok, Mach.step, setReg, hma, enc, W,
+    hks, hx_mod, ite_true]
+  by_cases hx0_eq : s (.slot a) = 0
+  · have hf : fits k (-s (.slot a)) = true :=
+      fits_true (by rcases hm with rfl | rfl | rfl <;> (simp only [Kind.lo, Kind.hi]; omega))
+    simp only [hx0_eq, Int.neg_zero] at hf ⊢
+    simp only [hf, ite_true, ne_eq, not_true_eq_false, ite_false, Res.bind_ok, Sim]
+    exact rel_st s m hR (.slot d) 0 0 _ (by simp only [enc, W]; rfl)
+  · have hf : fits k (-s (.slot a)) = false :=
+      fits_false (by rcases hm with rfl | rfl | rfl <;> (simp only [Kind.lo, Kind.hi]; omega))
+    simp only [hf, Bool.false_eq_true, ite_false]
+    rw [ite_eq_left hx0_eq]
+    simp only [Res.bind_abort, Sim]
 
 theorem sim_neg (k : Kind) (d a : Nat) (ht : Typed (.neg k d a) s) :
     Sim (lirStep (.neg k d a) s) (run (select (.neg k d a)) m) := by
   obtain ⟨hk, ha⟩ := ht
-  have hma := hR (.slot a)
-  simp only [lirStep, select, run]
-  generalize s (.slot a) = x at *
-  cases k
-  all_goals try contradiction
-  all_goals simp only [InRange, Kind.lo, Kind.hi, H] at ha
-  all_goals simp [Mach.step, setReg, hma, fits, enc, W, H, Kind.lo, Kind.hi, Kind.sign]
-  all_goals repeat' split
-  all_goals first
-    | (exfalso; omega)
-    | (simp only [Sim]; exact rel_st s m hR _ _ _ _ (by simp only [enc, W] <;> omega))
-    | (simp only [Sim]; done)
+  cases k with
+  | bool => contradiction
+  | u8 => exact sim_neg_u s m hR .u8 d a (.inl rfl) ha
+  | u32 => exact sim_neg_u s m hR .u32 d a (.inr (.inl rfl)) ha
+  | u64 => exact sim_neg_u s m hR .u64 d a (.inr (.inr rfl)) ha
+  | i64 =>
+    have hma := hR (.slot a)
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha
+    simp only [lirStep, select, run, Res.bind_ok, Mach.step, setReg, hma, enc, W, H,
+      Kind.sign, ite_true]
+    generalize s (.slot a) = x at *
+    by_cases hmin : x = -9223372036854775808
+    · subst hmin
+      simp only [show (-(-9223372036854775808 : Int)) = 9223372036854775808 by decide,
+        show fits .i64 9223372036854775808 = false by decide,
+        show (-9223372036854775808 : Int) % 18446744073709551616 = 9223372036854775808 by decide,
+        ite_true, ite_false, Bool.false_eq_true, Res.bind_abort, Sim]
+    · have hf : fits .i64 (-x) = true := fits_true (by simp only [Kind.lo, Kind.hi, H]; omega)
+      have hne : x % 18446744073709551616 ≠ 9223372036854775808 := by omega
+      simp only [hf, hne, ite_true, ite_false, Res.bind_ok, Sim]
+      exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; omega)
 
 theorem sim_not (d a : Nat) (ht : Typed (.not d a) s) :
     Sim (lirStep (.not d a) s) (run (select (.not d a)) m) := by
   have hma := hR (.slot a)
   simp only [Typed, InRange, Kind.lo, Kind.hi] at ht
-  simp only [lirStep, select, run]
+  simp only [lirStep, select, run, Res.bind_ok, Mach.step, setReg, hma, enc, W, ite_true, Sim]
   generalize s (.slot a) = x at *
-  simp [Mach.step, setReg, hma, enc, W]
-  repeat' split
-  all_goals first
-    | (exfalso; omega)
-    | (simp only [Sim]; exact rel_st s m hR _ _ _ _ (by simp only [enc, W] <;> omega))
+  split <;> exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; omega)
 
 theorem sim_compare (c : Cond) (k : Kind) (d a b : Nat) (ht : Typed (.compare c k d a b) s) :
     Sim (lirStep (.compare c k d a b) s) (run (select (.compare c k d a b)) m) := by
   obtain ⟨ha, hb⟩ := ht
-  have hma := hR (.slot a)
-  have hmb := hR (.slot b)
-  simp only [lirStep, select, binary, run, List.cons_append, List.nil_append]
-  generalize s (.slot a) = x at *
-  generalize s (.slot b) = y at *
-  cases k
-  all_goals simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
-  all_goals simp [Mach.step, setReg, hma, hmb, enc, W, Kind.sign]
-  all_goals try simp only [toS_mod_i64 x ha, toS_mod_i64 y hb]
-  all_goals try (
-    have hxW : x % 18446744073709551616 = x := by omega
-    have hyW : y % 18446744073709551616 = y := by omega
-    simp (config := { failIfUnchanged := false }) only [hxW, hyW])
-  all_goals simp only [Sim]
-  all_goals exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; split <;> omega)
+  have hma := hR (.slot a); have hmb := hR (.slot b)
+  cases k with
+  | i64 =>
+    simp only [InRange, Kind.lo, Kind.hi, H] at ha hb
+    simp only [lirStep, select, binary, run, List.cons_append, List.nil_append,
+      Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, Kind.sign,
+      reduceCtorEq, ite_false, ite_true, Sim]
+    rw [toS_mod_i64 _ ha, toS_mod_i64 _ hb]
+    exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; split <;> omega)
+  | bool | u8 | u32 | u64 =>
+    simp only [InRange, Kind.lo, Kind.hi] at ha hb
+    have hxW : s (.slot a) % 18446744073709551616 = s (.slot a) := by omega
+    have hyW : s (.slot b) % 18446744073709551616 = s (.slot b) := by omega
+    simp only [lirStep, select, binary, run, List.cons_append, List.nil_append,
+      Mach.step, setReg, Res.bind_ok, hma, hmb, enc, W, Kind.sign, hxW, hyW,
+      reduceCtorEq, ite_false, ite_true, Sim]
+    exact rel_st s m hR _ _ _ _ (by simp only [enc, W]; split <;> omega)
 
 theorem sim_farith (op : FloatOp) (d a b : Nat) :
     Sim (lirStep (.farith op d a b) s) (run (select (.farith op d a b)) m) := by
@@ -1106,32 +1489,35 @@ def integerKinds : List Kind := [.u8, .u32, .u64, .i64]
 /-- Every row kind at fixed slots (`d = 0`, `a = 1`, `b = 2`), in the order of
 `table_rows()` in `machine.rs`. -/
 def tableRows : List (String × Lir) :=
-  [("const", .const 0 7), ("move", .move 0 1)] ++
-  ([ArithOp.add, .sub, .mul, .div, .rem].flatMap fun op => integerKinds.map fun k =>
-    (s!"arith {op.render} {k.render}", .arith op k 0 1 2)) ++
-  ([WrapOp.add, .sub, .mul].flatMap fun op => integerKinds.map fun k =>
-    (s!"wrapping {op.render} {k.render}", .wrapping op k 0 1 2)) ++
-  ([BitOp.and, .or, .xor].flatMap fun op => integerKinds.map fun k =>
-    (s!"bitwise {op.render} {k.render}", .bitwise op k 0 1 2)) ++
-  (integerKinds.map fun k => (s!"neg {k.render}", .neg k 0 1)) ++
-  [("not", .not 0 1)] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c =>
-    [Kind.u8, .u32, .u64, .i64, .bool].map fun k =>
-      (s!"compare {c.render} {k.render}", .compare c k 0 1 2)) ++
-  ([FloatOp.add, .sub, .mul, .div].map fun op =>
-    (s!"farith {op.render}", .farith op 0 1 2)) ++
-  [("fneg", .fneg 0 1)] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].map fun c =>
-    (s!"fcompare {c.render}", .fcompare c 0 1 2)) ++
-  [("storeout", .storeOut 3 1), ("loadout", .loadOut 0 3), ("loadin", .loadIn 0 3),
-   ("storein", .storeIn 3 1), ("branchzero", .branchZero 1 9), ("jump", .jump 9),
-   ("label", .label 9), ("call", .call 9), ("enter", .enter 4), ("return", .ret),
-   ("trap ovf", .trap .overflow), ("trap div0", .trap .divZero),
-   ("trap unreachable", .trap .unreachable)] ++
-  -- Milestone 8 (regions).
-  [("loadptr", .loadPtr 0 1 3 .raw), ("storeptr", .storePtr 1 3 2), ("trap region", .trap .region)] ++
-  -- Milestone 7 (abort-only `Fail[E]`)
-  [("scope", .scope 9 10)]
+  List.flatten ([
+    [("const", Lir.const 0 7), ("move", Lir.move 0 1)],
+    ([ArithOp.add, .sub, .mul, .div, .rem].flatMap fun op => integerKinds.map fun k =>
+      (s!"arith {op.render} {k.render}", Lir.arith op k 0 1 2)),
+    ([WrapOp.add, .sub, .mul].flatMap fun op => integerKinds.map fun k =>
+      (s!"wrapping {op.render} {k.render}", Lir.wrapping op k 0 1 2)),
+    ([BitOp.and, .or, .xor].flatMap fun op => integerKinds.map fun k =>
+      (s!"bitwise {op.render} {k.render}", Lir.bitwise op k 0 1 2)),
+    (integerKinds.map fun k => (s!"neg {k.render}", Lir.neg k 0 1)),
+    [("not", Lir.not 0 1)],
+    ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c =>
+      [Kind.u8, .u32, .u64, .i64, .bool].map fun k =>
+        (s!"compare {c.render} {k.render}", Lir.compare c k 0 1 2)),
+    ([FloatOp.add, .sub, .mul, .div].map fun op =>
+      (s!"farith {op.render}", Lir.farith op 0 1 2)),
+    [("fneg", Lir.fneg 0 1)],
+    ([Cond.eq, .ne, .lt, .le, .gt, .ge].map fun c =>
+      (s!"fcompare {c.render}", Lir.fcompare c 0 1 2)),
+    [("storeout", Lir.storeOut 3 1), ("loadout", Lir.loadOut 0 3), ("loadin", Lir.loadIn 0 3),
+     ("storein", Lir.storeIn 3 1), ("branchzero", Lir.branchZero 1 9), ("jump", Lir.jump 9),
+     ("label", Lir.label 9), ("call", Lir.call 9), ("enter", Lir.enter 4), ("return", Lir.ret),
+     ("trap ovf", Lir.trap .overflow), ("trap div0", Lir.trap .divZero),
+     ("trap unreachable", Lir.trap .unreachable)],
+    -- Milestone 8 (regions).
+    [("loadptr", Lir.loadPtr 0 1 3 .raw), ("storeptr", Lir.storePtr 1 3 2),
+     ("trap region", Lir.trap .region)],
+    -- Milestone 7 (abort-only `Fail[E]`)
+    [("scope", Lir.scope 9 10)]
+  ] : List (List (String × Lir)))
 
 def listing : String :=
   String.join (tableRows.map fun (name, r) =>

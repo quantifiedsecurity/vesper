@@ -1,6 +1,6 @@
 """Replay fresh Lean artifacts with the repository's kernel helper."""
 
-load("./process.axl", "command")
+load("./process.axl", "command", "run_pool_spooled")
 
 STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 AUDIT_SCHEMA_VERSION = 1
@@ -17,16 +17,7 @@ def theorem_batches(names, required = {}):
     _require(len({name: True for name in names}) == len(names), "Duplicate theorem across audit requests")
     return [names[i:i + AUDIT_THEOREM_LIMIT] for i in range(0, len(names), AUDIT_THEOREM_LIMIT)]
 
-def kernel_replay(ctx, work, lean, prefix, module, names, required = {}):
-    axioms = {}
-    for index, batch in enumerate(theorem_batches(names, required)):
-        request = work + "/" + module + "-" + str(index) + ".json"
-        deps = {name: required[name] for name in batch if name in required}
-        axioms.update(_replay_batch(ctx, work, lean, prefix, module, batch, deps, request))
-    _require(sorted(axioms.keys()) == sorted(names), "Incomplete audit across requests")
-    return axioms
-
-def _replay_batch(ctx, work, lean, prefix, module, names, required, request):
+def _write_request(ctx, work, prefix, module, names, request):
     ctx.std.fs.write(request, json.encode({
         "schema_version": AUDIT_SCHEMA_VERSION,
         "root": work,
@@ -34,13 +25,39 @@ def _replay_batch(ctx, work, lean, prefix, module, names, required, request):
         "toolchain_prefix": prefix,
         "theorems": names,
     }))
-    result = command(ctx, lean, ["--run", "Audit.lean", request], work, {"LEAN_PATH": prefix + "/lib/lean"}).stdout("piped").stderr("piped").spawn().wait_with_output()
-    _require(result.status.success and "PANIC" not in result.stderr + result.stdout,
-             "Kernel replay failed for %s: %s%s" % (module, result.stderr, result.stdout))
-    _require(result.stdout.startswith(_AUDIT_TAG), "Missing proof audit response")
-    report = json.decode(result.stdout[len(_AUDIT_TAG):])
+
+def _check_replay_output(module, names, required, status, stdout, stderr):
+    _require(status.success and "PANIC" not in stderr + stdout,
+             "Kernel replay failed for %s: %s%s" % (module, stderr, stdout))
+    _require(stdout.startswith(_AUDIT_TAG), "Missing proof audit response")
+    report = json.decode(stdout[len(_AUDIT_TAG):])
     validate_report(names, report, required)
     return {item["name"]: item["axioms"] for item in report["theorems"]}
+
+def kernel_replay(ctx, work, lean, prefix, module, names, required = {}, workers = 1):
+    axioms = {}
+    batches = theorem_batches(names, required)
+    items = []
+    for index, batch in enumerate(batches):
+        request = work + "/" + module + "-" + str(index) + ".json"
+        deps = {name: required[name] for name in batch if name in required}
+        _write_request(ctx, work, prefix, module, batch, request)
+        items.append((batch, deps, request))
+    if workers > 1 and len(items) > 1:
+        jobs = run_pool_spooled(
+            ctx,
+            items,
+            workers,
+            lambda _, item: command(ctx, lean, ["--run", "Audit.lean", item[2]], work, {"LEAN_PATH": prefix + "/lib/lean"}),
+        )
+        for item, job in zip(items, jobs):
+            axioms.update(_check_replay_output(module, item[0], item[1], job.status, job.stdout, job.stderr))
+    else:
+        for batch, deps, request in items:
+            result = command(ctx, lean, ["--run", "Audit.lean", request], work, {"LEAN_PATH": prefix + "/lib/lean"}).stdout("piped").stderr("piped").spawn().wait_with_output()
+            axioms.update(_check_replay_output(module, batch, deps, result.status, result.stdout, result.stderr))
+    _require(sorted(axioms.keys()) == sorted(names), "Incomplete audit across requests")
+    return axioms
 
 def validate_report(names, report, required):
     _require(names and all([key in names for key in required]), "Missing required theorem")

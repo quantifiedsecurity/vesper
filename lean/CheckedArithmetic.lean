@@ -1,4 +1,3 @@
-import Std
 
 /-!
 # `vesper.arith.checked/1`

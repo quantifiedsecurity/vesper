@@ -1,4 +1,3 @@
-import Std
 import Lean.Elab.BuiltinTerm
 
 /- Core-only substitutes for the two Mathlib tactics the machine-model proofs use:
@@ -16,17 +15,248 @@ macro "set " x:ident " := " e:term : tactic => `(tactic| let $x := $e)
    literal inside the kernel exceeds the native auditor's memory budget. All
    tokenization, parsing and evaluation still run in the kernel. -/
 open Lean Elab in
+private def extractVesSlice (path start stop text : String) : TermElabM String := do
+  let [_, rest] := text.splitOn start
+    | throwError s!"start marker must appear once in {path}: {start}"
+  let body :: _ :: _ := rest.splitOn stop
+    | throwError s!"stop marker not found after {start}"
+  let slice := start ++ body ++ stop
+  return "\n".intercalate <| (slice.splitOn "\n").filter fun line =>
+    !line.trimAsciiStart.startsWith "//"
+
+open Lean Elab in
 elab "ves_bytes " path:str start:str stop:str : term => do
   let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
     | throwError "expected a Vesper source literal"
-  let [_, rest] := text.splitOn start.getString
-    | throwError s!"start marker must appear once in {path.getString}: {start.getString}"
-  let body :: _ :: _ := rest.splitOn stop.getString
-    | throwError s!"stop marker not found after {start.getString}"
-  let slice := start.getString ++ body ++ stop.getString
-  let code := "\n".intercalate <| (slice.splitOn "\n").filter fun line =>
-    !line.trimAsciiStart.startsWith "//"
-  Meta.mkListLit (mkConst ``UInt8) (code.toUTF8.data.toList.map toExpr)
+  let code ← extractVesSlice path.getString start.getString stop.getString text
+  Meta.mkListLit (mkConst ``UInt8) (code.toUTF8.data.toList.map fun b =>
+    mkApp (mkConst ``UInt8.ofNat) (mkNatLit b.toNat))
+
+syntax vesSlice := "(" str "," str "," str ")"
+
+open Lean Elab in
+elab "ves_bytes_cat " "[" items:vesSlice,* "]" : term => do
+  let mut parts : List String := []
+  for item in items.getElems do
+    let `(vesSlice| ($path:str, $start:str, $stop:str)) := item
+      | throwError "expected (path, start, stop)"
+    let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
+      | throwError "expected a Vesper source literal"
+    let code ← extractVesSlice path.getString start.getString stop.getString text
+    parts := parts ++ [code]
+  let joined := "\n".intercalate parts
+  Meta.mkListLit (mkConst ``UInt8) (joined.toUTF8.data.toList.map fun b =>
+    mkApp (mkConst ``UInt8.ofNat) (mkNatLit b.toNat))
+
+open Lean Elab in
+elab "byte_toks " "[" ss:str,* "]" : term => do
+  let elems ← ss.getElems.toList.mapM fun s => do
+    let bs := s.getString.toUTF8.data.toList.map fun b =>
+      mkApp (mkConst ``UInt8.ofNat) (mkNatLit b.toNat)
+    Meta.mkListLit (mkConst ``UInt8) bs
+  Meta.mkListLit (← Meta.mkAppM ``List #[mkConst ``UInt8]) elems
+
+private def isByteSpace (b : UInt8) : Bool :=
+  b.toNat.beq 32 || b.toNat.beq 10 || b.toNat.beq 9 || b.toNat.beq 13
+
+private def byteEq (a b : UInt8) : Bool := a.toNat.beq b.toNat
+
+private theorem byteEq_eq_beq (a b : UInt8) : byteEq a b = (a == b) := by
+  rw [Bool.eq_iff_iff, beq_iff_eq, byteEq, Nat.beq_eq]
+  exact ⟨UInt8.toNat_inj.mp, congrArg UInt8.toNat⟩
+
+private def wordEq : List UInt8 → List UInt8 → Bool
+  | [], [] => true
+  | a :: as, b :: bs => byteEq a b && wordEq as bs
+  | _, _ => false
+
+private theorem wordEq_eq_beq (a b : List UInt8) : wordEq a b = (a == b) := by
+  induction a generalizing b with
+  | nil => cases b <;> rfl
+  | cons x xs ih =>
+    cases b with
+    | nil => rfl
+    | cons y ys =>
+      change (byteEq x y && wordEq xs ys) = ((x == y) && (xs == ys))
+      rw [byteEq_eq_beq, ih]
+
+private def prefixBytes : List (List UInt8) → List (List UInt8) → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => wordEq x y && prefixBytes xs ys
+
+private theorem prefixBytes_list_beq (a b : List (List UInt8)) :
+    (a == b) =
+      (match a, b with
+       | [], [] => true
+       | x :: xs, y :: ys => wordEq x y && (xs == ys)
+       | _, _ => false) := by
+  cases a with
+  | nil => cases b <;> rfl
+  | cons x xs =>
+    cases b with
+    | nil => rfl
+    | cons y ys =>
+      change ((x == y) && (xs == ys)) = (wordEq x y && (xs == ys))
+      rw [wordEq_eq_beq]
+
+private def wordListEq : List (List UInt8) → List (List UInt8) → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => wordEq x y && wordListEq xs ys
+  | _, _ => false
+
+private theorem wordListEq_eq_beq (a b : List (List UInt8)) :
+    wordListEq a b = (a == b) := by
+  induction a generalizing b with
+  | nil => cases b <;> rfl
+  | cons x xs ih =>
+    cases b with
+    | nil => rfl
+    | cons y ys =>
+      change (wordEq x y && wordListEq xs ys) = ((x == y) && (xs == ys))
+      rw [wordEq_eq_beq, ih]
+
+private def splitOnWordAcc (delim : List UInt8) (cur : List (List UInt8)) :
+    List (List UInt8) → List (List (List UInt8))
+  | [] => [cur.reverse]
+  | x :: xs =>
+    if wordEq x delim then cur.reverse :: splitOnWordAcc delim [] xs
+    else splitOnWordAcc delim (x :: cur) xs
+
+private def splitOnWord (delim : List UInt8) (xs : List (List UInt8)) :
+    List (List (List UInt8)) :=
+  splitOnWordAcc delim [] xs
+
+private theorem splitOnWordAcc_eq_splitOnPPrepend (delim : List UInt8)
+    (l acc : List (List UInt8)) :
+    splitOnWordAcc delim acc l = List.splitOnPPrepend (· == delim) l acc := by
+  induction l generalizing acc with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [splitOnWordAcc, List.splitOnPPrepend, wordEq_eq_beq]
+    split
+    · rw [ih []]
+    · exact ih (x :: acc)
+
+private theorem splitOnWord_eq_splitOn (delim : List UInt8) (l : List (List UInt8)) :
+    splitOnWord delim l = l.splitOn delim := by
+  unfold splitOnWord List.splitOn List.splitOnP
+  exact splitOnWordAcc_eq_splitOnPPrepend delim l []
+
+private def replaceWord (a b : List UInt8) : List (List UInt8) → List (List UInt8)
+  | [] => []
+  | x :: xs => if wordEq a x then b :: xs else x :: replaceWord a b xs
+
+private theorem replaceWord_eq_replace (l : List (List UInt8)) (a b : List UInt8) :
+    replaceWord a b l = l.replace a b := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [replaceWord, List.replace, wordEq_eq_beq]
+    cases h : a == x
+    · simp only [Bool.false_eq_true, ↓reduceIte, ih]
+    · simp only [↓reduceIte]
+
+private def splitBytesAcc (cur : List UInt8) : List UInt8 → List (List UInt8)
+  | [] => if cur.isEmpty then [] else [cur.reverse]
+  | b :: bs =>
+    if isByteSpace b then
+      if cur.isEmpty then splitBytesAcc [] bs
+      else cur.reverse :: splitBytesAcc [] bs
+    else splitBytesAcc (b :: cur) bs
+
+private def splitBytes (src : List UInt8) : List (List UInt8) :=
+  splitBytesAcc [] src
+
+private def bytesToString (bs : List UInt8) : String :=
+  String.ofList (bs.map fun b => Char.ofNat b.toNat)
+
+private theorem charOfNat_ui8_inj {a b : UInt8} (h : Char.ofNat a.toNat = Char.ofNat b.toNat) :
+    a = b := by
+  have hto : ∀ x : UInt8, (Char.ofNat x.toNat).toNat = x.toNat := by
+    intro x
+    have hx : x.toNat < 256 := x.toNat_lt
+    have hv : x.toNat.isValidChar := by
+      simp only [Nat.isValidChar]
+      omega
+    simp only [Char.ofNat, Char.ofNatAux, hv, ↓reduceDIte, Char.toNat]
+    rfl
+  have hnat : a.toNat = b.toNat := by
+    have := congrArg Char.toNat h
+    rwa [hto a, hto b] at this
+  exact UInt8.toNat_inj.mp hnat
+
+private theorem list_map_inj {α β : Type} {f : α → β} (hf : ∀ {x y}, f x = f y → x = y) :
+    ∀ {xs ys : List α}, xs.map f = ys.map f → xs = ys
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    exact by rw [hf h.1, list_map_inj hf h.2]
+
+private theorem bytesToString_inj {a b : List UInt8} (h : bytesToString a = bytesToString b) :
+    a = b := by
+  have hlist := congrArg String.toList h
+  simp only [bytesToString, String.toList_ofList] at hlist
+  exact list_map_inj charOfNat_ui8_inj hlist
+
+private theorem bytesToString_beq (a b : List UInt8) :
+    (bytesToString a == bytesToString b) = (a == b) := by
+  rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq]
+  exact ⟨bytesToString_inj, congrArg bytesToString⟩
+
+private def isPrefixOf [BEq α] : List α → List α → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => (x == y) && isPrefixOf xs ys
+
+private theorem isPrefixOf_map_bytesToString (needle haystack : List (List UInt8)) :
+    isPrefixOf (needle.map bytesToString) (haystack.map bytesToString) =
+      isPrefixOf needle haystack := by
+  induction needle generalizing haystack with
+  | nil => rfl
+  | cons n ns ih =>
+    cases haystack with
+    | nil => rfl
+    | cons h hs =>
+      simp only [List.map_cons, isPrefixOf, bytesToString_beq, ih]
+
+private theorem splitOnPPrepend_map_bytesToString (delim : List UInt8)
+    (l acc : List (List UInt8)) :
+    List.splitOnPPrepend (· == bytesToString delim) (l.map bytesToString) (acc.map bytesToString) =
+      (List.splitOnPPrepend (· == delim) l acc).map (List.map bytesToString) := by
+  induction l generalizing acc with
+  | nil => simp [List.splitOnPPrepend, List.map_reverse]
+  | cons x xs ih =>
+    simp only [List.map_cons, List.splitOnPPrepend, bytesToString_beq]
+    split
+    · simpa [List.map_reverse] using ih []
+    · exact ih (x :: acc)
+
+private theorem splitOn_map_bytesToString (delim : List UInt8) (l : List (List UInt8)) :
+    (l.map bytesToString).splitOn (bytesToString delim) =
+      (l.splitOn delim).map (List.map bytesToString) := by
+  unfold List.splitOn List.splitOnP
+  simpa using splitOnPPrepend_map_bytesToString delim l []
+
+private theorem replace_map_bytesToString (l : List (List UInt8)) (a b : List UInt8) :
+    (l.map bytesToString).replace (bytesToString a) (bytesToString b) =
+      (l.replace a b).map bytesToString := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.map_cons, List.replace, bytesToString_beq]
+    split <;> simp [ih]
+
+private theorem mapM_comp_map {α β γ : Type} (f : α → β) (g : β → Option γ) (xs : List α) :
+    (xs.map f).mapM g = xs.mapM (g ∘ f) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [List.mapM_cons, ih]
+
+private theorem option_beq_map_bytesToString (xs ys : List (List UInt8)) :
+    ((xs.map bytesToString) == (ys.map bytesToString)) = (xs == ys) := by
+  rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq]
+  exact ⟨list_map_inj bytesToString_inj, congrArg (List.map bytesToString)⟩
 
 namespace Vesper.FiberLease
 
@@ -274,9 +504,7 @@ structure Policy where
 -- The grammar consists entirely of ASCII tokens. Scan the original bytes
 -- so kernel replay need not decode the whole file through String.toList.
 def tokens (src : List UInt8) : List String :=
-  let chars := src.map fun byte => Char.ofNat byte.toNat
-  (chars.splitOnP Char.isWhitespace).filterMap
-    fun word => if word.isEmpty then none else some (String.ofList word)
+  (splitBytes src).map bytesToString
 
 def conjunction (words : List String) : Option (List Test) :=
   (words.splitOn "&&").mapM parseTest
@@ -767,12 +995,11 @@ effects: whether a task takes a cancellation, what it hands the pool when it
 exits, and what the pool does with that. A matching state has an admitted task
 with a live escrow lease and a worker, as required by the recording branch. -/
 def taskSource : List UInt8 :=
-  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "fn takes_cancel(" "/// Whether an event may resume"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "let cancel = takes_cancel(" "owner.cancel = point;"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "if ended.bound {" "if exit_completes("
+  ves_bytes_cat [
+    ("../packages/vesper-pulse-native/src/runtime.ves", "fn takes_cancel(", "/// Whether an event may resume"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "let cancel = takes_cancel(", "owner.cancel = point;"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "if ended.bound {", "if exit_completes(")
+  ]
 
 def finishSource : List UInt8 :=
   ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
@@ -876,12 +1103,11 @@ def pointTag : String → Option CancelPoint
 -- The rules, the flag a start is queued with, and the flag a cancel sets on a
 -- queued event.
 def dispatchSource : List UInt8 :=
-  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "fn resume_point(" "/// Resume one queued task"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "rt.ready.push(Event { task, kind: EVENT_START," "len: 0 });"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "wrapped.cancelled = " ";"
+  ves_bytes_cat [
+    ("../packages/vesper-pulse-native/src/runtime.ves", "fn resume_point(", "/// Resume one queued task"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "rt.ready.push(Event { task, kind: EVENT_START,", "len: 0 });"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "wrapped.cancelled = ", ";")
+  ]
 
 noncomputable def parseDispatch (src : List UInt8) : Option Dispatch := do
   let "fn" :: "resume_point(created:" :: "bool," :: "kind:" :: "u64," :: "op:" :: "u64)" ::
@@ -1171,19 +1397,67 @@ end Vesper.FiberLease.Worker
 section M3CByteHelpers
 
 private def splitTokens (src : List UInt8) : List String :=
-  let chars := src.map fun byte => Char.ofNat byte.toNat
-  (chars.splitOnP Char.isWhitespace).filterMap
-    fun word => if word.isEmpty then none else some (String.ofList word)
+  (splitBytes src).map bytesToString
+
+private def containsSublistGo [BEq α] (needle : List α) : List α → Bool
+  | [] => false
+  | x :: xs => if isPrefixOf needle (x :: xs) then true else containsSublistGo needle xs
 
 private def containsSublist [BEq α] (haystack needle : List α) : Bool :=
   match needle with
   | [] => true
-  | _ =>
-    let rec go : List α → Bool
-      | [] => false
-      | x :: xs =>
-        if (x :: xs).take needle.length == needle then true else go xs
-    go haystack
+  | _ => containsSublistGo needle haystack
+
+private theorem prefixBytes_eq_isPrefixOf (needle haystack : List (List UInt8)) :
+    prefixBytes needle haystack = isPrefixOf needle haystack := by
+  induction needle generalizing haystack with
+  | nil => rfl
+  | cons n ns ih =>
+    cases haystack with
+    | nil => rfl
+    | cons h hs => simp only [prefixBytes, isPrefixOf, wordEq_eq_beq, ih]
+
+private def containsBytesGo (needle : List (List UInt8)) : List (List UInt8) → Bool
+  | [] => false
+  | x :: xs => if prefixBytes needle (x :: xs) then true else containsBytesGo needle xs
+
+private def containsBytes (haystack needle : List (List UInt8)) : Bool :=
+  match needle with
+  | [] => true
+  | _ => containsBytesGo needle haystack
+
+private theorem containsBytes_eq_containsSublist (haystack needle : List (List UInt8)) :
+    containsBytes haystack needle = containsSublist haystack needle := by
+  cases needle with
+  | nil => rfl
+  | cons n ns =>
+    induction haystack with
+    | nil => rfl
+    | cons x xs ih =>
+      change (if prefixBytes (n :: ns) (x :: xs) then true else containsBytesGo (n :: ns) xs) =
+        (if isPrefixOf (n :: ns) (x :: xs) then true else containsSublistGo (n :: ns) xs)
+      rw [prefixBytes_eq_isPrefixOf]
+      split
+      · rfl
+      · exact ih
+
+private theorem containsSublistGo_map_bytesToString (needle haystack : List (List UInt8)) :
+    containsSublistGo (needle.map bytesToString) (haystack.map bytesToString) =
+      containsSublistGo needle haystack := by
+  induction haystack with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.map_cons, containsSublistGo]
+    change (if isPrefixOf (needle.map bytesToString) ((x :: xs).map bytesToString) then true
+      else containsSublistGo (needle.map bytesToString) (xs.map bytesToString)) = _
+    rw [isPrefixOf_map_bytesToString, ih]
+
+private theorem containsSublist_map_bytesToString (haystack needle : List (List UInt8)) :
+    containsSublist (haystack.map bytesToString) (needle.map bytesToString) =
+      containsSublist haystack needle := by
+  cases needle with
+  | nil => rfl
+  | cons n ns => exact containsSublistGo_map_bytesToString (n :: ns) haystack
 
 namespace Vesper.FiberLease.IocpGuard
 
@@ -1225,6 +1499,41 @@ structure GuardSpec where
   bindsKernelKey : Bool
   deriving DecidableEq
 
+private noncomputable def tokKeyKernel : List (List UInt8) :=
+  byte_toks ["pub", "const", "KEY_KERNEL:", "u64", "=", "1;"]
+private noncomputable def tokShiftOne : List (List UInt8) :=
+  byte_toks ["const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"]
+private noncomputable def tokShiftZero : List (List UInt8) :=
+  byte_toks ["const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"]
+private noncomputable def tokPostedFn : List (List UInt8) :=
+  byte_toks ["fn", "iocp_posted_key(id:", "u64)", "->", "u64", "{",
+    "id", "<<", "KEY_POSTED_SHIFT", "}"]
+private noncomputable def tokKernelWaits : List (List UInt8) :=
+  byte_toks ["if", "expects_kernel", "{",
+    "key", "==", "KEY_KERNEL", "&&", "!still_pending", "}"]
+private noncomputable def tokPostedWaits : List (List UInt8) :=
+  byte_toks ["else", "{", "key", "==", "iocp_posted_key(id)"]
+private noncomputable def tokCompleteIdx : List (List UInt8) :=
+  byte_toks ["let", "i", "=", "index_of_block(in", "d,", "block);"]
+private noncomputable def tokCompleteExpects : List (List UInt8) :=
+  byte_toks ["let", "expects_kernel", "=", "r.state", "==", "STATE_KERNEL", "||",
+    "r.state", "==", "STATE_SOCKET;"]
+private noncomputable def tokCompletePending : List (List UInt8) :=
+  byte_toks ["let", "still_pending", "=", "r.state", "==", "STATE_KERNEL", "&&",
+    "read_word(r.block)", "==", "STATUS_PENDING;"]
+private noncomputable def tokCompleteMatch : List (List UInt8) :=
+  byte_toks ["if", "!iocp_packet_matches(key,", "expects_kernel,", "r.id.bits,",
+    "still_pending)", "{", "return", "0;", "}"]
+private noncomputable def tokPostKey : List (List UInt8) :=
+  byte_toks ["let", "key", "=", "iocp_posted_key(id.bits);"]
+private noncomputable def tokOffloadKey : List (List UInt8) :=
+  byte_toks ["write_word(o.job", "+%", "JOB_KEY,", "iocp_posted_key(r.id.bits));"]
+private noncomputable def tokWorkerKey : List (List UInt8) :=
+  byte_toks ["let", "key", "=", "read_word(job", "+%", "JOB_KEY);", "let", "_", "=",
+    "post_queued_completion_status(port,", "0,", "key,", "overlapped);"]
+private noncomputable def tokBindKey : List (List UInt8) :=
+  byte_toks ["size_outcome(create_io_completion_port(file,", "d.port,", "KEY_KERNEL,", "0));"]
+
 def parseGuard (packet complete post offload worker bind : List String) : Option GuardSpec := do
   let keyKernel ←
     if containsSublist packet ["pub", "const", "KEY_KERNEL:", "u64", "=", "1;"] then some 1
@@ -1256,13 +1565,78 @@ def parseGuard (packet complete post offload worker bind : List String) : Option
   return ⟨keyKernel, postedShift, kernelWaits, postedWaits, dropsUnmatched, postsIdKey,
     bindsKernelKey⟩
 
+private noncomputable def parseGuardBytes (packet complete post offload worker bind : List (List UInt8)) :
+    Option GuardSpec := do
+  let keyKernel ←
+    if containsBytes packet tokKeyKernel then some 1
+    else none
+  let postedShift ←
+    if containsBytes packet tokShiftOne then some 1
+    else if containsBytes packet tokShiftZero then some 0
+    else none
+  guard (containsBytes packet tokPostedFn)
+  let kernelWaits := containsBytes packet tokKernelWaits
+  let postedWaits := containsBytes packet tokPostedWaits
+  let dropsUnmatched :=
+    containsBytes complete tokCompleteIdx &&
+    containsBytes complete tokCompleteExpects &&
+    containsBytes complete tokCompletePending &&
+    containsBytes complete tokCompleteMatch
+  let postsIdKey :=
+    containsBytes post tokPostKey &&
+    containsBytes offload tokOffloadKey &&
+    containsBytes worker tokWorkerKey
+  let bindsKernelKey := containsBytes bind tokBindKey
+  return ⟨keyKernel, postedShift, kernelWaits, postedWaits, dropsUnmatched, postsIdKey,
+    bindsKernelKey⟩
+
+private theorem parseGuard_eq_bytes (packet complete post offload worker bind : List (List UInt8)) :
+    parseGuard (packet.map bytesToString) (complete.map bytesToString) (post.map bytesToString)
+      (offload.map bytesToString) (worker.map bytesToString) (bind.map bytesToString) =
+    parseGuardBytes packet complete post offload worker bind := by
+  have h0 : ["pub", "const", "KEY_KERNEL:", "u64", "=", "1;"] = tokKeyKernel.map bytesToString := rfl
+  have h1 : ["const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"] = tokShiftOne.map bytesToString := rfl
+  have h2 : ["const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"] = tokShiftZero.map bytesToString := rfl
+  have h3 : ["fn", "iocp_posted_key(id:", "u64)", "->", "u64", "{",
+    "id", "<<", "KEY_POSTED_SHIFT", "}"] = tokPostedFn.map bytesToString := rfl
+  have h4 : ["if", "expects_kernel", "{", "key", "==", "KEY_KERNEL", "&&", "!still_pending", "}"] =
+    tokKernelWaits.map bytesToString := rfl
+  have h5 : ["else", "{", "key", "==", "iocp_posted_key(id)"] = tokPostedWaits.map bytesToString := rfl
+  have h6 : ["let", "i", "=", "index_of_block(in", "d,", "block);"] =
+    tokCompleteIdx.map bytesToString := rfl
+  have h7 : ["let", "expects_kernel", "=", "r.state", "==", "STATE_KERNEL", "||",
+    "r.state", "==", "STATE_SOCKET;"] = tokCompleteExpects.map bytesToString := rfl
+  have h8 : ["let", "still_pending", "=", "r.state", "==", "STATE_KERNEL", "&&",
+    "read_word(r.block)", "==", "STATUS_PENDING;"] = tokCompletePending.map bytesToString := rfl
+  have h9 : ["if", "!iocp_packet_matches(key,", "expects_kernel,", "r.id.bits,",
+    "still_pending)", "{", "return", "0;", "}"] = tokCompleteMatch.map bytesToString := rfl
+  have h10 : ["let", "key", "=", "iocp_posted_key(id.bits);"] = tokPostKey.map bytesToString := rfl
+  have h11 : ["write_word(o.job", "+%", "JOB_KEY,", "iocp_posted_key(r.id.bits));"] =
+    tokOffloadKey.map bytesToString := rfl
+  have h12 : ["let", "key", "=", "read_word(job", "+%", "JOB_KEY);", "let", "_", "=",
+    "post_queued_completion_status(port,", "0,", "key,", "overlapped);"] =
+    tokWorkerKey.map bytesToString := rfl
+  have h13 : ["size_outcome(create_io_completion_port(file,", "d.port,", "KEY_KERNEL,", "0));"] =
+    tokBindKey.map bytesToString := rfl
+  simp only [parseGuard, parseGuardBytes, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12,
+    h13, containsSublist_map_bytesToString, containsBytes_eq_containsSublist]
+
 def expectedGuard : GuardSpec := ⟨1, 1, true, true, true, true, true⟩
 
 def parseDriver (packet : List String) : Option GuardSpec :=
   parseGuard packet (splitTokens completeSource) (splitTokens postSource)
     (splitTokens offloadSource) (splitTokens workerSource) (splitTokens bindSource)
 
+private noncomputable def parseDriverBytes (packet : List (List UInt8)) : Option GuardSpec :=
+  parseGuardBytes packet (splitBytes completeSource) (splitBytes postSource)
+    (splitBytes offloadSource) (splitBytes workerSource) (splitBytes bindSource)
+
+private theorem parseDriver_eq_bytes (packet : List (List UInt8)) :
+    parseDriver (packet.map bytesToString) = parseDriverBytes packet := by
+  simp only [parseDriver, parseDriverBytes, splitTokens, parseGuard_eq_bytes]
+
 theorem iocp_guard_decoded : parseDriver (splitTokens packetSource) = some expectedGuard := by
+  rw [splitTokens, parseDriver_eq_bytes]
   decide +kernel
 
 -- Mutation controls: a kernel packet accepted while its operation is pending,
@@ -1270,11 +1644,25 @@ theorem iocp_guard_decoded : parseDriver (splitTokens packetSource) = some expec
 theorem iocp_guard_mutation_rejected :
     parseDriver ((splitTokens packetSource).replace "!still_pending" "still_pending") ≠
       some expectedGuard := by
+  have h1 : "!still_pending" = bytesToString (byte_toks ["!still_pending"]).head! := rfl
+  have h2 : "still_pending" = bytesToString (byte_toks ["still_pending"]).head! := rfl
+  rw [splitTokens, h1, h2, replace_map_bytesToString, ← replaceWord_eq_replace,
+    parseDriver_eq_bytes]
   decide +kernel
 
 theorem iocp_guard_shift_rejected :
     parseDriver ((splitTokens packetSource).map fun word => if word == "1;" then "0;" else word) ≠
       some expectedGuard := by
+  have h1 : "1;" = bytesToString (byte_toks ["1;"]).head! := rfl
+  have h2 : "0;" = bytesToString (byte_toks ["0;"]).head! := rfl
+  rw [splitTokens, List.map_map]
+  have hmap :
+      ((fun word => if word == "1;" then "0;" else word) ∘ bytesToString) =
+      (bytesToString ∘ fun w => if wordEq w (byte_toks ["1;"]).head! then (byte_toks ["0;"]).head! else w) := by
+    funext w
+    simp only [Function.comp_apply, h1, h2, bytesToString_beq, wordEq_eq_beq]
+    split <;> rfl
+  rw [hmap, ← List.map_map, parseDriver_eq_bytes]
   decide +kernel
 
 def keyKernel : UInt64 := expectedGuard.keyKernel
@@ -1380,18 +1768,14 @@ namespace Vesper.FiberLease.SchedulerBridge
     the runtime's `runtime.ves`. -/
 
 def schedulerSource : List UInt8 :=
-  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "fn add_task(" "/// Schedule a created fiber with the file"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "fn exited(" "/// Act on what a start"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "fn step[" "/// Answer a read's completion."
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "fn enqueue(" "/// Run one compensation step"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "pub fn runtime_cancel[" "/// Poll the driver, resume"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
-    "pub fn runtime_tick[" "pub fn runtime_is_cancelled("
+  ves_bytes_cat [
+    ("../packages/vesper-pulse-native/src/runtime.ves", "fn add_task(", "/// Schedule a created fiber with the file"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "fn exited(", "/// Act on what a start"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "fn step[", "/// Answer a read's completion."),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "fn enqueue(", "/// Run one compensation step"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "pub fn runtime_cancel[", "/// Poll the driver, resume"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "pub fn runtime_tick[", "pub fn runtime_is_cancelled(")
+  ]
 
 structure SchedulerSpec where
   spawnCallsQueue : Bool
@@ -1403,6 +1787,40 @@ structure SchedulerSpec where
   completeRecords : Bool
   failedRecords : Bool
   deriving DecidableEq
+
+private noncomputable def tokSchedSpawn : List (List UInt8) :=
+  byte_toks ["rt.ready.push(Event", "{", "task,", "kind:", "EVENT_START,", "cancelled:", "false,",
+    "errno:", "0,", "start:", "0,", "len:", "0", "});"]
+private noncomputable def tokSchedCancelLoop : List (List UInt8) :=
+  byte_toks ["for", "i", "in", "rt.ready_head..rt.ready.len()", "{", "match", "rt.ready.try_get(i)", "{",
+    "Option::Some(queued)", "=>", "{", "let", "mut", "wrapped", "=", "queued;",
+    "wrapped.cancelled", "=", "true;", "let", "_", "=", "rt.ready.try_set(i,", "wrapped);",
+    "}"]
+private noncomputable def tokSchedCancelCall : List (List UInt8) :=
+  byte_toks ["let", "errno", "=", "driver.cancel_all();"]
+private noncomputable def tokSchedEnqueue : List (List UInt8) :=
+  byte_toks ["rt.ready.push(Event", "{", "task:", "item.task,", "kind:", "EVENT_IO,", "cancelled:",
+    "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"]
+private noncomputable def tokSchedPollA : List (List UInt8) :=
+  byte_toks ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+    "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
+    "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+    "rt,", "inout", "driver,", "event);"]
+private noncomputable def tokSchedPollB : List (List UInt8) :=
+  byte_toks ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"]
+private noncomputable def tokSchedYield : List (List UInt8) :=
+  byte_toks ["if", "op", "==", "OP_YIELD", "{", "rt.ready.push(Event", "{", "task,", "kind:",
+    "EVENT_YIELD,", "cancelled:", "false,", "errno:", "0,", "start:", "0,", "len:", "0,",
+    "});", "return;", "}"]
+private noncomputable def tokSchedSubmitErr : List (List UInt8) :=
+  byte_toks ["if", "refused", "!=", "0", "{", "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,",
+    "cancelled:", "false,", "errno:", "refused,", "start:", "0,", "len:", "0,", "});", "}"]
+private noncomputable def tokSchedComplete : List (List UInt8) :=
+  byte_toks ["if", "exit_completes(status,", "ended.typed_failures)", "{", "keep_completion(inout",
+    "rt,", "fiber,", "status,", "result);"]
+private noncomputable def tokSchedFailed : List (List UInt8) :=
+  byte_toks ["}", "else", "if", "status", "==", "EXIT_FAILED", "{", "record_failure(inout", "rt,",
+    "ended.fiber_id,", "FAILURE_EXIT,", "result,", "false);"]
 
 def parseScheduler (src : List UInt8) : Option SchedulerSpec := do
   let t := splitTokens src
@@ -1451,15 +1869,68 @@ def parseScheduler (src : List UInt8) : Option SchedulerSpec := do
           pollErrorEnqueuesCompleted, yieldReenqueues, submitErrReenqueuesIo,
           completeRecords, failedRecords⟩
 
+private noncomputable def parseSchedulerBytes (src : List UInt8) : Option SchedulerSpec := do
+  let t := splitBytes src
+  let spawnCallsQueue := containsBytes t tokSchedSpawn
+  let cancelCancelsReadyAndDriver :=
+    containsBytes t tokSchedCancelLoop &&
+    containsBytes t tokSchedCancelCall
+  let enqueuePushesIo := containsBytes t tokSchedEnqueue
+  let pollErrorEnqueuesCompleted :=
+    containsBytes t tokSchedPollA &&
+    containsBytes t tokSchedPollB
+  let yieldReenqueues := containsBytes t tokSchedYield
+  let submitErrReenqueuesIo := containsBytes t tokSchedSubmitErr
+  let completeRecords := containsBytes t tokSchedComplete
+  let failedRecords := containsBytes t tokSchedFailed
+  return ⟨spawnCallsQueue, cancelCancelsReadyAndDriver, enqueuePushesIo,
+          pollErrorEnqueuesCompleted, yieldReenqueues, submitErrReenqueuesIo,
+          completeRecords, failedRecords⟩
+
+private theorem parseScheduler_eq_bytes (src : List UInt8) :
+    parseScheduler src = parseSchedulerBytes src := by
+  have h0 : ["rt.ready.push(Event", "{", "task,", "kind:", "EVENT_START,", "cancelled:", "false,",
+    "errno:", "0,", "start:", "0,", "len:", "0", "});"] = tokSchedSpawn.map bytesToString := rfl
+  have h1 : ["for", "i", "in", "rt.ready_head..rt.ready.len()", "{", "match", "rt.ready.try_get(i)", "{",
+    "Option::Some(queued)", "=>", "{", "let", "mut", "wrapped", "=", "queued;",
+    "wrapped.cancelled", "=", "true;", "let", "_", "=", "rt.ready.try_set(i,", "wrapped);",
+    "}"] = tokSchedCancelLoop.map bytesToString := rfl
+  have h2 : ["let", "errno", "=", "driver.cancel_all();"] = tokSchedCancelCall.map bytesToString := rfl
+  have h3 : ["rt.ready.push(Event", "{", "task:", "item.task,", "kind:", "EVENT_IO,", "cancelled:",
+    "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"] =
+    tokSchedEnqueue.map bytesToString := rfl
+  have h4 : ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+    "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
+    "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+    "rt,", "inout", "driver,", "event);"] = tokSchedPollA.map bytesToString := rfl
+  have h5 : ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"] =
+    tokSchedPollB.map bytesToString := rfl
+  have h6 : ["if", "op", "==", "OP_YIELD", "{", "rt.ready.push(Event", "{", "task,", "kind:",
+    "EVENT_YIELD,", "cancelled:", "false,", "errno:", "0,", "start:", "0,", "len:", "0,",
+    "});", "return;", "}"] = tokSchedYield.map bytesToString := rfl
+  have h7 : ["if", "refused", "!=", "0", "{", "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,",
+    "cancelled:", "false,", "errno:", "refused,", "start:", "0,", "len:", "0,", "});", "}"] =
+    tokSchedSubmitErr.map bytesToString := rfl
+  have h8 : ["if", "exit_completes(status,", "ended.typed_failures)", "{", "keep_completion(inout",
+    "rt,", "fiber,", "status,", "result);"] = tokSchedComplete.map bytesToString := rfl
+  have h9 : ["}", "else", "if", "status", "==", "EXIT_FAILED", "{", "record_failure(inout", "rt,",
+    "ended.fiber_id,", "FAILURE_EXIT,", "result,", "false);"] =
+    tokSchedFailed.map bytesToString := rfl
+  simp only [parseScheduler, parseSchedulerBytes, splitTokens,
+    h0, h1, h2, h3, h4, h5, h6, h7, h8, h9,
+    containsSublist_map_bytesToString, containsBytes_eq_containsSublist]
+
 def expectedScheduler : SchedulerSpec :=
   ⟨true, true, true, true, true, true, true, true⟩
 
 theorem scheduler_decoded : parseScheduler schedulerSource = some expectedScheduler := by
+  rw [parseScheduler_eq_bytes]
   decide +kernel
 
 theorem scheduler_mutation_rejected :
     parseScheduler ("fn add_task() {}".toUTF8.data.toList) ≠
       some expectedScheduler := by
+  rw [parseScheduler_eq_bytes]
   decide +kernel
 
 structure TaskOwner where
@@ -1639,16 +2110,13 @@ namespace Vesper.FiberLease.EscrowRuntime
     drain completeness (`runtime.ves`). -/
 
 def escrowPoolSource : List UInt8 :=
-  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
-    "fn stride_of(" "/// Admit a worker's pool"
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
-    "fn payload_start(" "fn payload_write("
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
-    "pub fn escrow_claim(" "fn ring_push("
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
-    "pub fn escrow_detach(" "/// A fiber's return."
-  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
-    "pub fn escrow_reap_done(" "pub fn escrow_reap_cell("
+  ves_bytes_cat [
+    ("../packages/vesper-pulse-native/src/escrow.ves", "fn stride_of(", "/// Admit a worker's pool"),
+    ("../packages/vesper-pulse-native/src/escrow.ves", "fn payload_start(", "fn payload_write("),
+    ("../packages/vesper-pulse-native/src/escrow.ves", "pub fn escrow_claim(", "fn ring_push("),
+    ("../packages/vesper-pulse-native/src/escrow.ves", "pub fn escrow_detach(", "/// A fiber's return."),
+    ("../packages/vesper-pulse-native/src/escrow.ves", "pub fn escrow_reap_done(", "pub fn escrow_reap_cell(")
+  ]
 
 def nativeRuntimeSource : List UInt8 :=
   ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
@@ -1663,6 +2131,33 @@ structure EscrowPoolSpec where
   checksOwnerOnDetach : Bool
   rotatesPendingInFinishPoll : Bool
   deriving DecidableEq
+
+private noncomputable def tokEscrowZero : List (List UInt8) :=
+  byte_toks ["if", "bytes", "==", "0", "||", "fibers", "==", "0", "||", "max_tickets",
+    "==", "0", "{", "return", "Option::None;"]
+private noncomputable def tokEscrowOverLimit : List (List UInt8) :=
+  byte_toks ["if", "payload", ">", "limit", "{", "return", "Option::None;"]
+private noncomputable def tokEscrowStride : List (List UInt8) :=
+  byte_toks ["Option::Some((bytes", "+%", "(CACHE_LINE_BYTES", "-%", "1))", "/",
+    "CACHE_LINE_BYTES", "*%", "CACHE_LINE_BYTES)"]
+private noncomputable def tokEscrowLineCount : List (List UInt8) :=
+  byte_toks ["match", "product(stride,", "fibers)", "{", "Option::Some(total)", "=>",
+    "Option::Some((stride,", "total)),"]
+private noncomputable def tokEscrowFirstLine : List (List UInt8) :=
+  byte_toks ["->", "u64", "{", "cell", "*%", "pool.stride", "}"]
+private noncomputable def tokEscrowClaimOwner : List (List UInt8) :=
+  byte_toks ["sink", "lease:", "Lease)", "->", "Option[Lease]", "eff",
+    "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
+    "Fail::raise(RuntimeError::IndexOutOfBounds);"]
+private noncomputable def tokEscrowDetachOwner : List (List UInt8) :=
+  byte_toks ["pub", "fn", "escrow_detach(inout", "pool.{id,", "ring,",
+    "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease)", "eff",
+    "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
+    "Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "ring_push(inout", "pool,",
+    "lease.cell);", "}"]
+private noncomputable def tokEscrowRotate : List (List UInt8) :=
+  byte_toks ["if", "done", "{", "pool.free.push(reap.cell);", "}", "else", "{",
+    "ring_push(inout", "pool,", "reap.cell);", "}"]
 
 def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
   let t := splitTokens src
@@ -1695,15 +2190,57 @@ def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
           computesFirstLine, checksOwnerOnClaim, checksOwnerOnDetach,
           rotatesPendingInFinishPoll⟩
 
+private noncomputable def parseEscrowPoolBytes (src : List UInt8) : Option EscrowPoolSpec := do
+  let t := splitBytes src
+  let rejectsZeroOrOverLimit :=
+    containsBytes t tokEscrowZero &&
+    containsBytes t tokEscrowOverLimit
+  let computesCacheStride := containsBytes t tokEscrowStride
+  let computesLineCount := containsBytes t tokEscrowLineCount
+  let computesFirstLine := containsBytes t tokEscrowFirstLine
+  let checksOwnerOnClaim := containsBytes t tokEscrowClaimOwner
+  let checksOwnerOnDetach := containsBytes t tokEscrowDetachOwner
+  let rotatesPendingInFinishPoll := containsBytes t tokEscrowRotate
+  return ⟨rejectsZeroOrOverLimit, computesCacheStride, computesLineCount,
+          computesFirstLine, checksOwnerOnClaim, checksOwnerOnDetach,
+          rotatesPendingInFinishPoll⟩
+
+private theorem parseEscrowPool_eq_bytes (src : List UInt8) :
+    parseEscrowPool src = parseEscrowPoolBytes src := by
+  have h0 : ["if", "bytes", "==", "0", "||", "fibers", "==", "0", "||", "max_tickets",
+    "==", "0", "{", "return", "Option::None;"] = tokEscrowZero.map bytesToString := rfl
+  have h1 : ["if", "payload", ">", "limit", "{", "return", "Option::None;"] =
+    tokEscrowOverLimit.map bytesToString := rfl
+  have h2 : ["Option::Some((bytes", "+%", "(CACHE_LINE_BYTES", "-%", "1))", "/",
+    "CACHE_LINE_BYTES", "*%", "CACHE_LINE_BYTES)"] = tokEscrowStride.map bytesToString := rfl
+  have h3 : ["match", "product(stride,", "fibers)", "{", "Option::Some(total)", "=>",
+    "Option::Some((stride,", "total)),"] = tokEscrowLineCount.map bytesToString := rfl
+  have h4 : ["->", "u64", "{", "cell", "*%", "pool.stride", "}"] =
+    tokEscrowFirstLine.map bytesToString := rfl
+  have h5 : ["sink", "lease:", "Lease)", "->", "Option[Lease]", "eff",
+    "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
+    "Fail::raise(RuntimeError::IndexOutOfBounds);"] = tokEscrowClaimOwner.map bytesToString := rfl
+  have h6 : ["pub", "fn", "escrow_detach(inout", "pool.{id,", "ring,",
+    "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease)", "eff",
+    "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
+    "Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "ring_push(inout", "pool,",
+    "lease.cell);", "}"] = tokEscrowDetachOwner.map bytesToString := rfl
+  have h7 : ["if", "done", "{", "pool.free.push(reap.cell);", "}", "else", "{",
+    "ring_push(inout", "pool,", "reap.cell);", "}"] = tokEscrowRotate.map bytesToString := rfl
+  simp only [parseEscrowPool, parseEscrowPoolBytes, splitTokens, h0, h1, h2, h3, h4, h5, h6, h7,
+    containsSublist_map_bytesToString, containsBytes_eq_containsSublist]
+
 def expectedEscrowPool : EscrowPoolSpec :=
   ⟨true, true, true, true, true, true, true⟩
 
 theorem escrow_pool_decoded : parseEscrowPool escrowPoolSource = some expectedEscrowPool := by
+  rw [parseEscrowPool_eq_bytes]
   decide +kernel
 
 theorem escrow_pool_mutation_rejected :
     parseEscrowPool ("fn slab_shape() { let stride = bytes; }".toUTF8.data.toList) ≠
       some expectedEscrowPool := by
+  rw [parseEscrowPool_eq_bytes]
   decide +kernel
 
 structure NativeRuntimeSpec where
@@ -1715,6 +2252,30 @@ structure NativeRuntimeSpec where
   drainRejectsRetained : Bool
   drainRejectsLive : Bool
   deriving DecidableEq
+
+private noncomputable def tokRtReattach : List (List UInt8) :=
+  byte_toks ["if", "owner.leased", "{", "owner.bound", "=", "true;",
+    "set_task(inout", "rt,", "task,", "owner);", "}"]
+private noncomputable def tokRtCancelFlag : List (List UInt8) :=
+  byte_toks ["rt.cancelled", "=", "true;", "if", "rt.driver_cancelled", "{",
+    "return", "0;", "}"]
+private noncomputable def tokRtCancelOnce : List (List UInt8) :=
+  byte_toks ["let", "errno", "=", "driver.cancel_all();", "if", "errno", "==", "0",
+    "{", "rt.driver_cancelled", "=", "true;", "}"]
+private noncomputable def tokRtDrainLoop : List (List UInt8) :=
+  byte_toks ["loop", "{", "if", "ready_is_empty(in", "rt)", "&&", "driver.pending()",
+    "==", "0", "&&", "runtime_pending_reapers(in", "rt)", "==", "0", "{", "break;", "}"]
+private noncomputable def tokRtDrainDropped : List (List UInt8) :=
+  byte_toks ["if", "!rt.dropped.is_empty()", "{", "let", "mut", "lost", "=",
+    "ChunkSeq::new[u64]();", "lost.extend(in", "rt.dropped.as_slice());", "return",
+    "incomplete(INCOMPLETE_LOST,", "0,", "sink", "lost);", "}"]
+private noncomputable def tokRtDrainRetainedA : List (List UInt8) :=
+  byte_toks ["if", "!rt.retained.is_empty()", "{"]
+private noncomputable def tokRtDrainRetainedB : List (List UInt8) :=
+  byte_toks ["return", "incomplete(INCOMPLETE_RETAINED,", "0,", "sink", "held);", "}"]
+private noncomputable def tokRtDrainLive : List (List UInt8) :=
+  byte_toks ["if", "!live.is_empty()", "{", "return",
+    "incomplete(INCOMPLETE_STALLED,", "0,", "sink", "live);", "}"]
 
 def parseNativeRuntime (src : List UInt8) : Option NativeRuntimeSpec := do
   let t := splitTokens src
@@ -1744,16 +2305,58 @@ def parseNativeRuntime (src : List UInt8) : Option NativeRuntimeSpec := do
           cancelGuardsDriverCancelOnce, drainLoopsUntilIdleAndReapersZero,
           drainRejectsDropped, drainRejectsRetained, drainRejectsLive⟩
 
+private noncomputable def parseNativeRuntimeBytes (src : List UInt8) : Option NativeRuntimeSpec := do
+  let t := splitBytes src
+  let reattachesEscrowOnTakeRetained := containsBytes t tokRtReattach
+  let cancelSetsScopeCancelled := containsBytes t tokRtCancelFlag
+  let cancelGuardsDriverCancelOnce := containsBytes t tokRtCancelOnce
+  let drainLoopsUntilIdleAndReapersZero := containsBytes t tokRtDrainLoop
+  let drainRejectsDropped := containsBytes t tokRtDrainDropped
+  let drainRejectsRetained :=
+    containsBytes t tokRtDrainRetainedA &&
+    containsBytes t tokRtDrainRetainedB
+  let drainRejectsLive := containsBytes t tokRtDrainLive
+  return ⟨reattachesEscrowOnTakeRetained, cancelSetsScopeCancelled,
+          cancelGuardsDriverCancelOnce, drainLoopsUntilIdleAndReapersZero,
+          drainRejectsDropped, drainRejectsRetained, drainRejectsLive⟩
+
+private theorem parseNativeRuntime_eq_bytes (src : List UInt8) :
+    parseNativeRuntime src = parseNativeRuntimeBytes src := by
+  have h0 : ["if", "owner.leased", "{", "owner.bound", "=", "true;",
+    "set_task(inout", "rt,", "task,", "owner);", "}"] = tokRtReattach.map bytesToString := rfl
+  have h1 : ["rt.cancelled", "=", "true;", "if", "rt.driver_cancelled", "{",
+    "return", "0;", "}"] = tokRtCancelFlag.map bytesToString := rfl
+  have h2 : ["let", "errno", "=", "driver.cancel_all();", "if", "errno", "==", "0",
+    "{", "rt.driver_cancelled", "=", "true;", "}"] = tokRtCancelOnce.map bytesToString := rfl
+  have h3 : ["loop", "{", "if", "ready_is_empty(in", "rt)", "&&", "driver.pending()",
+    "==", "0", "&&", "runtime_pending_reapers(in", "rt)", "==", "0", "{", "break;", "}"] =
+    tokRtDrainLoop.map bytesToString := rfl
+  have h4 : ["if", "!rt.dropped.is_empty()", "{", "let", "mut", "lost", "=",
+    "ChunkSeq::new[u64]();", "lost.extend(in", "rt.dropped.as_slice());", "return",
+    "incomplete(INCOMPLETE_LOST,", "0,", "sink", "lost);", "}"] =
+    tokRtDrainDropped.map bytesToString := rfl
+  have h5 : ["if", "!rt.retained.is_empty()", "{"] = tokRtDrainRetainedA.map bytesToString := rfl
+  have h6 : ["return", "incomplete(INCOMPLETE_RETAINED,", "0,", "sink", "held);", "}"] =
+    tokRtDrainRetainedB.map bytesToString := rfl
+  have h7 : ["if", "!live.is_empty()", "{", "return",
+    "incomplete(INCOMPLETE_STALLED,", "0,", "sink", "live);", "}"] =
+    tokRtDrainLive.map bytesToString := rfl
+  simp only [parseNativeRuntime, parseNativeRuntimeBytes, splitTokens,
+    h0, h1, h2, h3, h4, h5, h6, h7,
+    containsSublist_map_bytesToString, containsBytes_eq_containsSublist]
+
 def expectedNativeRuntime : NativeRuntimeSpec :=
   ⟨true, true, true, true, true, true, true⟩
 
 theorem native_runtime_decoded :
     parseNativeRuntime nativeRuntimeSource = some expectedNativeRuntime := by
+  rw [parseNativeRuntime_eq_bytes]
   decide +kernel
 
 theorem native_runtime_mutation_rejected :
     parseNativeRuntime ("pub fn runtime_cancel() { driver.cancel_all(); }".toUTF8.data.toList) ≠
       some expectedNativeRuntime := by
+  rw [parseNativeRuntime_eq_bytes]
   decide +kernel
 
 def cacheLineBytes : Nat := 64

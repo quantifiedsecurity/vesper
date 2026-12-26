@@ -950,6 +950,55 @@ theorem upd_frame {fr : Frame} {l : Loc} {A : Int} (hok : fr.Ok) (hv : fr.Valid 
   · subst e; simp
   · rw [ite_eq_right (fun h => e (addr_inj hok hv hl' h)), ite_eq_right e]
 
+private theorem rx_word {s : St} (h : ∀ r, Word (s.x r)) (r : Nat) : Word (rx s r) := by
+  unfold rx; split
+  · unfold Word W; omega
+  · exact h r
+
+private theorem wx_words {s : St} {r : Nat} {v : Int} (h : ∀ r', Word (s.x r')) :
+    ∀ r', Word ((wx s r v).x r') := fun r' => by
+  simp only [wx]; split
+  · exact word_mod v
+  · exact h r'
+
+private theorem wf_words {s : St} {r : Nat} {v : Int} (h : ∀ r', Word (s.x r')) :
+    ∀ r', Word ((wf s r v).x r') := h
+
+private theorem setPc_words {s : St} {p : Int} (h : ∀ r', Word (s.x r')) :
+    ∀ r', Word ((setPc s p).x r') := h
+
+private theorem next_words {s : St} (h : ∀ r', Word (s.x r')) :
+    ∀ r', Word ((next s).x r') := h
+
+private theorem wmem_words {s : St} {a v : Int} (h : ∀ r', Word (s.x r')) :
+    ∀ r', Word ((wmem s a v).x r') := h
+
+private theorem wx_mwords {s : St} {r : Nat} {v : Int} (h : ∀ a, Word (s.mem a)) :
+    ∀ a, Word ((wx s r v).mem a) := h
+
+private theorem wf_mwords {s : St} {r : Nat} {v : Int} (h : ∀ a, Word (s.mem a)) :
+    ∀ a, Word ((wf s r v).mem a) := h
+
+private theorem setPc_mwords {s : St} {p : Int} (h : ∀ a, Word (s.mem a)) :
+    ∀ a, Word ((setPc s p).mem a) := h
+
+private theorem next_mwords {s : St} (h : ∀ a, Word (s.mem a)) :
+    ∀ a, Word ((next s).mem a) := h
+
+private theorem wmem_mwords {s : St} {a v : Int} (h : ∀ a', Word (s.mem a')) (hv : Word v) :
+    ∀ a', Word ((wmem s a v).mem a') := fun a' => by
+  simp only [wmem_mem]; split
+  · exact hv
+  · exact h a'
+
+private theorem regX_props (r : Reg) :
+    regX r ≠ 0 ∧ regX r ≠ sp ∧ regX r ≠ s0 ∧ regX r ≠ t0 ∧ regX r ≠ t1 ∧ regX r ≠ zero := by
+  cases r <;> decide
+
+private theorem regX_eq_a0 (r : Reg) : (a0 = regX r) ↔ r = .r0 := by cases r <;> decide
+private theorem regX_eq_a1 (r : Reg) : (a1 = regX r) ↔ r = .r1 := by cases r <;> decide
+private theorem regX_eq_a2 (r : Reg) : (a2 = regX r) ↔ r = .r2 := by cases r <;> decide
+
 section Instr
 set_option linter.unusedSectionVars false
 variable (fr : Frame) (base : Int) (lab : Nat → Int) (k : Bool) (m : Mach) (s : St)
@@ -982,26 +1031,49 @@ macro "rv_arith" : tactic => `(tactic| (
   all_goals rv_norm at *
   all_goals omega))
 
+/-- Fast pc-only simplifier for symbolic runs. -/
+macro "rv_pc" "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic|
+  (first
+    | (simp only [next_pc, setPc_pc, wx_pc, wf_pc, wmem_pc, $hs,*]; omega)
+    | (rv_simp [$hs,*] <;> first | omega | rv_arith)))
+
 /-- Advance over the instruction at index `k`. -/
 macro "rv" k:num "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic|
-  refine lands_step $k (by rv_simp [$hs,*] <;> first | omega | rv_arith) rfl rfl ?_)
+  refine lands_step $k (by rv_pc [$hs,*]) rfl rfl ?_)
 
 macro "rv_unfold" : tactic => `(tactic|
   simp only [emit, branchTo, code, placeL_nil, placeL_cons, atL, ovf, intMin, Rv64.lt, Rv64.addi, fopOf,
     List.cons_append, List.nil_append, a0, a1, a2, t0, t1, zero, Sign.s, reduceIte])
 
+/-- Linearly discharge `∀ r, Word (s'.x r)` without splitting `if` trees. -/
+macro "rv_words" hc:ident : tactic => `(tactic|
+  (repeat' first
+    | exact ($hc).words
+    | refine wx_words ?_
+    | refine wf_words ?_
+    | refine setPc_words ?_
+    | refine next_words ?_
+    | refine wmem_words ?_))
+
+/-- Linearly discharge `∀ a, Word (s'.mem a)` without splitting `if` trees. -/
+macro "rv_mwords" hc:ident : tactic => `(tactic|
+  (repeat' first
+    | exact ($hc).mwords
+    | refine wx_mwords ?_
+    | refine wf_mwords ?_
+    | refine setPc_mwords ?_
+    | refine next_mwords ?_
+    | refine wmem_mwords ?_ (rx_word (by rv_words $hc) _)))
 
 /-- The relation at the end of a fall-through run. -/
 macro "rv_corr" hc:ident "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic| (
-  refine ⟨fun r => ?_, fun a => ?_, ?_, ?_, fun l hl => ?_, ?_, ?_, ?_⟩
-  · simp only [wx_x, next_x, setPc_x, wf_x, wmem_x]
-    repeat' split
-    all_goals first | exact word_mod _ | exact ($hc).words r
-  · simp only [wx_mem, next_mem, setPc_mem, wf_mem, wmem_mem]
-    repeat' split
-    all_goals try simp only [rx_wx, rx_next, rx_setPc, rx_wf, rx_wmem, Nat.reduceEqDiff, reduceIte,
-      a0, a1, a2, t0, t1, regX]
-    all_goals first | exact ($hc).mwords a | exact ($hc).word _
+  refine ⟨?_, ?_, ?_, ?_, fun l hl => ?_, ?_, ?_, ?_⟩
+  · first
+      | (rv_words $hc)
+      | (intro r; simp only [wx_x, next_x, setPc_x, wf_x, wmem_x]; repeat' split; all_goals first | exact word_mod _ | exact ($hc).words r)
+  · first
+      | (rv_mwords $hc)
+      | (intro a; simp only [wx_mem, next_mem, setPc_mem, wf_mem, wmem_mem]; repeat' split; all_goals try simp only [rx_wx, rx_next, rx_setPc, rx_wf, rx_wmem, Nat.reduceEqDiff, reduceIte, a0, a1, a2, t0, t1, regX]; all_goals first | exact ($hc).mwords a | exact ($hc).word _)
   · rv_simp [($hc).sp, $hs,*]
   · rv_simp [($hc).s0, $hs,*]
   · rv_simp [($hc).frame l hl, hl, $hs,*]
@@ -1010,16 +1082,16 @@ macro "rv_corr" hc:ident "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `
   all_goals intro hk; simp [flag] at hk))
 
 macro "rv_fin" hc:ident "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic| (
-  refine lands_done ⟨by rv_simp [$hs,*] <;> first | omega | rv_arith, ?_⟩
+  refine lands_done ⟨by rv_pc [$hs,*], ?_⟩
   rv_corr $hc [$hs,*]))
 
 /-- Finish at a state whose pc is the given target. -/
 macro "rv_end" "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic|
-  exact lands_done (by rv_simp [$hs,*] <;> first | omega | rv_arith))
+  exact lands_done (by rv_pc [$hs,*]))
 
 /-- Advance over a load or store at index `k` whose address is `A`. -/
 macro "rvm" k:num ex:ident A:term:max "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic|
-  refine lands_step $k (by rv_simp [$hs,*] <;> first | omega | rv_arith) rfl
+  refine lands_step $k (by rv_pc [$hs,*]) rfl
     ($ex _ _ _ _ _ $A (by rv_simp [$hs,*] <;> rv_norm <;> omega) (by omega)) ?_)
 
 theorem sim_addchk_u :
@@ -1433,10 +1505,16 @@ theorem sim_cmp (c : Cond) (sg : Sign) :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  cases c <;> cases sg <;> rv_unfold <;>
-    first
-    | (rv 0 [hp, h0, h1]; rv 1 [hp, h0, h1]; rv_fin hc [hp, h0, h1, cond, bxor_ite])
-    | (rv 0 [hp, h0, h1]; rv_fin hc [hp, h0, h1, cond])
+  cases c with
+  | eq | ne =>
+    cases sg <;> rv_unfold <;>
+    · rv 0 [hp, h0, h1]; rv 1 [hp, h0, h1]; rv_fin hc [hp, h0, h1, cond, bxor_ite]
+  | le | ge =>
+    cases sg <;> rv_unfold <;>
+    · rv 0 [hp, h0, h1]; rv 1 [hp, h0, h1]; rv_fin hc [hp, h0, h1, cond, bxor_ite]
+  | lt | gt =>
+    cases sg <;> rv_unfold <;>
+    · rv 0 [hp, h0, h1]; rv_fin hc [hp, h0, h1, cond]
 
 theorem sim_fop (op : FloatOp) :
     RSim fr base lab (flag (.fop op) k) (code lab (emit (.fop op))) s (Mach.step (.fop op) m) := by
@@ -1479,10 +1557,21 @@ theorem sim_fcmp (c : Cond) :
   simp only [Mach.step]
   have e0 : m.reg .r0 % 18446744073709551616 = m.reg .r0 := by omega
   have e1 : m.reg .r1 % 18446744073709551616 = m.reg .r1 := by omega
-  cases c <;> rv_unfold <;>
-    first
-    | (rv 0 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv 1 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv 2 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv 3 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv_fin hc [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod, e0, e1, fcond, bxor_ite, ite_bool_not])
-    | (rv 0 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv 1 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv 2 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]; rv_fin hc [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod, e0, e1, fcond])
+  cases c with
+  | ne =>
+    rv_unfold
+    rv 0 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv 1 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv 2 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv 3 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv_fin hc [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod, e0, e1, fcond, bxor_ite, ite_bool_not]
+  | eq | lt | le | gt | ge =>
+    rv_unfold
+    rv 0 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv 1 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv 2 [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod]
+    rv_fin hc [hp, h0, h1, wf_f, next_f, wx_f, setPc_f, fbits_mod, fword_mod, e0, e1, fcond]
+
 theorem sim_imm (r : Reg) (w : Int) (hw : Word w) :
     RSim fr base lab (flag (.imm r w) k) (code lab (emit (.imm r w))) s (Mach.step (.imm r w) m) := by
   have hn : (((w % 2 ^ 64).toNat : Nat) : Int) = w := by unfold Word W at hw; omega
@@ -1505,48 +1594,161 @@ theorem sim_imm (r : Reg) (w : Int) (hw : Word w) :
   cases r <;>
   · refine lands_done ⟨by simp only [setPc_pc, code, imm, placeL_nil, placeL_cons, List.length_cons, List.length_nil, List.append_nil]; rfl, ?_⟩
     rv_corr hc [hp, hw', regX, a0, a1, a2]
+
+private theorem sim_ld_core (r : Reg) (l : Loc) (breg off : Nat) (A : Int)
+    (hframe : frame l = (breg, off)) (hbr_ne_t0 : breg ≠ t0) (hbr_ne_0 : breg ≠ 0)
+    (hA : enc (rx s breg + (off : Int)) = A) (hA8 : A % 8 = 0)
+    (hoff_fit : off < 18446744073709551616)
+    (hfr : s.mem A = m.mem l) (hmw : Word (m.mem l)) :
+    Lands base (code lab (ldst true (regX r) l)) s fun s' =>
+      s'.pc = 4 * (code lab (ldst true (regX r) l)).length ∧
+      Corr fr (flag (.ld r l) k) (setReg m r (m.mem l)) s' := by
+  have ⟨hr0, hrsp, hrs0, hrt0, _, _⟩ := regX_props r
+  unfold Word W at hmw
+  by_cases hb : 2048 ≤ off
+  · simp only [ldst, hframe, hb, reduceIte, ite_true]
+    refine imm_lands t0 off (by decide) hoff_fit hp ?_
+    refine lands_step 11 (by simp only [setPc_pc, hp]; omega) rfl rfl ?_
+    have haddr : enc (rx (next (wx (setPc (wx s t0 off) 44) t0 (rop .add (rx (setPc (wx s t0 off) 44) t0) (rx (setPc (wx s t0 off) 44) breg)))) t0 + 0) = A := by
+      have hbt : breg ≠ 5 := hbr_ne_t0
+      simp only [rx_next, rx_wx, rx_setPc, rop, t0, hbt, hbr_ne_0,
+        Nat.reduceEqDiff, reduceIte, Int.add_zero]
+      have ho : (off : Int) % W = off := by unfold W; omega
+      rw [ho, Int.add_comm]; unfold enc at hA ⊢; unfold W at hA ⊢; omega
+    refine lands_step 12 (by simp only [next_pc, wx_pc, setPc_pc, hp]; omega) rfl
+      (exec_ld _ _ _ _ _ A haddr hA8) ?_
+    refine lands_done ⟨by simp only [next_pc, wx_pc, setPc_pc, hp, code, imm, memOp, placeL_nil, placeL_cons, List.length_cons, List.length_nil, List.cons_append, List.nil_append]; rfl, ?_⟩
+    have hm_eq : s.mem A = m.mem l := hfr
+    have hmw_mod : m.mem l % W = m.mem l := by unfold W; omega
+    simp only [sp] at hrsp; simp only [s0] at hrs0
+    refine ⟨?_, ?_, ?_, ?_, fun l' hl' => ?_, ?_, ?_, ?_⟩
+    · rv_words hc
+    · rv_mwords hc
+    · simp only [rx_next, rx_wx, rx_setPc, t0, hrsp.symm, Nat.reduceEqDiff, reduceIte, hc.sp]
+    · simp only [rx_next, rx_wx, rx_setPc, t0, hrs0.symm, Nat.reduceEqDiff, reduceIte, hc.s0]
+    · simp only [next_mem, wx_mem, setPc_mem, setReg_mem, hc.frame l' hl']
+    · simp only [rx_next, rx_wx, rx_setPc, next_mem, wx_mem, setPc_mem, hm_eq, hmw_mod,
+        a0, t0, Nat.reduceEqDiff, reduceIte, setReg_reg]
+      cases r <;> simp [regX, a0, a1, a2, hc.r0]
+    · simp only [rx_next, rx_wx, rx_setPc, next_mem, wx_mem, setPc_mem, hm_eq, hmw_mod,
+        a1, t0, Nat.reduceEqDiff, reduceIte, setReg_reg]
+      cases r <;> simp [regX, a0, a1, a2, hc.r1]
+    · intro hk
+      simp only [rx_next, rx_wx, rx_setPc, next_mem, wx_mem, setPc_mem, hm_eq, hmw_mod,
+        a2, t0, Nat.reduceEqDiff, reduceIte, setReg_reg]
+      cases r with
+      | r2 => simp [regX, a2]
+      | r0 | r1 => simp only [flag] at hk; simp [regX, a0, a1, a2, hc.r2 hk]
+  · simp only [ldst, hframe, hb, reduceIte, ite_false, memOp]
+    refine lands_step 0 (by simp only [hp]; omega) rfl (exec_ld _ _ _ _ _ A hA hA8) ?_
+    refine lands_done ⟨by simp only [next_pc, wx_pc, hp, code, placeL_nil, placeL_cons, List.length_cons, List.length_nil]; rfl, ?_⟩
+    have hmw_mod : m.mem l % W = m.mem l := by unfold W; omega
+    simp only [sp] at hrsp; simp only [s0] at hrs0
+    refine ⟨?_, ?_, ?_, ?_, fun l' hl' => ?_, ?_, ?_, ?_⟩
+    · rv_words hc
+    · rv_mwords hc
+    · simp only [rx_next, rx_wx, hrsp.symm, Nat.reduceEqDiff, reduceIte, hc.sp]
+    · simp only [rx_next, rx_wx, hrs0.symm, Nat.reduceEqDiff, reduceIte, hc.s0]
+    · simp only [next_mem, wx_mem, setReg_mem, hc.frame l' hl']
+    · simp only [rx_next, rx_wx, hfr, hmw_mod, a0, Nat.reduceEqDiff, reduceIte, setReg_reg]
+      cases r <;> simp [regX, a0, a1, a2, hc.r0]
+    · simp only [rx_next, rx_wx, hfr, hmw_mod, a1, Nat.reduceEqDiff, reduceIte, setReg_reg]
+      cases r <;> simp [regX, a0, a1, a2, hc.r1]
+    · intro hk
+      simp only [rx_next, rx_wx, hfr, hmw_mod, a2, Nat.reduceEqDiff, reduceIte, setReg_reg]
+      cases r with
+      | r2 => simp [regX, a2]
+      | r0 | r1 => simp only [flag] at hk; simp [regX, a0, a1, a2, hc.r2 hk]
+
 theorem sim_ld (r : Reg) (l : Loc) (hok : fr.Ok) (hv : fr.Valid l) (hfl : FrameLoc l) :
     RSim fr base lab (flag (.ld r l) k) (code lab (emit (.ld r l))) s (Mach.step (.ld r l) m) := by
   have hfr := hc.frame l hv
   have hmw := hc.mwords (fr.addr l)
   have hsp := hc.sp; have hs0 := hc.s0
   have ⟨hn, ha8, hle, hfit, _, _⟩ := hok
-  simp only [Mach.step, RSim]
-  unfold Word W at hmw; unfold W at hfit
-  by_cases hb : 2048 ≤ (frame l).2 <;>
-    rcases l with n | n | n | n <;> simp only [FrameLoc] at hfl <;>
-    simp only [Frame.Valid, Frame.addr] at hv hfr hmw <;>
-    simp only [frame] at hb <;> simp only [emit, ldst, frame, hb, reduceIte, ite_true, ite_false]
-  · refine imm_lands t0 _ (by decide) (by omega) hp ?_
-    cases r <;>
-    · rv 11 [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      rvm 12 exec_ld (fr.sp + 8 * n) [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
-  · refine imm_lands t0 _ (by decide) (by omega) hp ?_
-    cases r <;>
-    · rv 11 [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      rvm 12 exec_ld (fr.sp + 8 * n) [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
-  · refine imm_lands t0 _ (by decide) (by omega) hp ?_
-    cases r <;>
-    · rv 11 [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      rvm 12 exec_ld (fr.sp + 8 * fr.words + 16 + 8 * n) [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
-  · cases r <;>
-    · rvm 0 exec_ld (fr.sp + 8 * n) [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
-  · cases r <;>
-    · rvm 0 exec_ld (fr.sp + 8 * n) [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
-  · cases r <;>
-    · rvm 0 exec_ld (fr.sp + 8 * fr.words + 16 + 8 * n) [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
+  unfold W at hfit
+  simp only [Mach.step, RSim, emit]
+  rw [hfr] at hmw
+  rcases l with n | n | n | n
+  · simp only [Frame.Valid, Frame.addr] at hv hfr
+    exact sim_ld_core fr base lab k m s hc hp r (.slot n) sp (n * 8) (fr.sp + 8 * n) rfl
+      (by decide) (by decide) (by simp only [sp, hsp, enc, W]; omega) (by omega)
+      (by omega) hfr hmw
+  · simp only [Frame.Valid, Frame.addr] at hv hfr
+    exact sim_ld_core fr base lab k m s hc hp r (.out n) sp (n * 8) (fr.sp + 8 * n) rfl
+      (by decide) (by decide) (by simp only [sp, hsp, enc, W]; omega) (by omega)
+      (by omega) hfr hmw
+  · simp only [Frame.Valid, Frame.addr] at hv hfr
+    exact sim_ld_core fr base lab k m s hc hp r (.inn n) s0 (16 + n * 8) (fr.sp + 8 * fr.words + 16 + 8 * n) rfl
+      (by decide) (by decide) (by simp only [s0, hs0, enc, W]; omega) (by omega)
+      (by omega) hfr hmw
+  · exact hfl.elim
+
+private theorem sim_st_keeps_header_core (l : Loc) (r : Reg) (breg off : Nat) (A : Int)
+    (hok : fr.Ok) (hv : fr.Valid l) (hframe : frame l = (breg, off))
+    (hbr_ne_t0 : breg ≠ t0) (hbr_ne_0 : breg ≠ 0)
+    (hA_eq : A = fr.addr l)
+    (hA : enc (rx s breg + (off : Int)) = A) (hA8 : A % 8 = 0)
+    (hoff_fit : off < 18446744073709551616)
+    (hrv : rx s (regX r) = m.reg r) :
+    Lands base (code lab (ldst false (regX r) l)) s fun final =>
+      final.pc = 4 * (code lab (ldst false (regX r) l)).length ∧
+      Corr fr k {m with mem := upd m.mem l (m.reg r)} final ∧
+      FramePreserved fr s final := by
+  have disjoint := fr.addr_ne_header hok hv
+  rw [← hA_eq] at disjoint
+  have ⟨_, _, _, hrt0, _, _⟩ := regX_props r
+  by_cases hb : 2048 ≤ off
+  · simp only [ldst, hframe, hb, reduceIte, ite_true]
+    refine imm_lands t0 off (by decide) hoff_fit hp ?_
+    refine lands_step 11 (by simp only [setPc_pc, hp]; omega) rfl rfl ?_
+    have haddr : enc (rx (next (wx (setPc (wx s t0 off) 44) t0 (rop .add (rx (setPc (wx s t0 off) 44) t0) (rx (setPc (wx s t0 off) 44) breg)))) t0 + 0) = A := by
+      have hbt : breg ≠ 5 := hbr_ne_t0
+      simp only [rx_next, rx_wx, rx_setPc, rop, t0, hbt, hbr_ne_0,
+        Nat.reduceEqDiff, reduceIte, Int.add_zero]
+      have ho : (off : Int) % W = off := by unfold W; omega
+      rw [ho, Int.add_comm]; unfold enc at hA ⊢; unfold W at hA ⊢; omega
+    refine lands_step 12 (by simp only [next_pc, wx_pc, setPc_pc, hp]; omega) rfl
+      (exec_sd _ _ _ _ _ A haddr hA8) ?_
+    have hval : rx (next (wx (setPc (wx s t0 off) 44) t0 (rop .add (rx (setPc (wx s t0 off) 44) t0) (rx (setPc (wx s t0 off) 44) breg)))) (regX r) = m.reg r := by
+      simp only [rx_next, rx_wx, rx_setPc, (regX_props r).1, hrt0, reduceIte, hrv]
+    refine lands_done ⟨by simp only [next_pc, wmem_pc, wx_pc, setPc_pc, hp, code, imm, memOp, placeL_nil, placeL_cons, List.length_cons, List.length_nil, List.cons_append, List.nil_append]; rfl, ?_, ?_⟩
+    · refine ⟨?_, ?_, ?_, ?_, fun l' hl' => ?_, ?_, ?_, ?_⟩
+      · rv_words hc
+      · rv_mwords hc
+      · simp only [rx_next, rx_wmem, rx_wx, rx_setPc, sp, t0, Nat.reduceEqDiff, reduceIte]; exact hc.sp
+      · simp only [rx_next, rx_wmem, rx_wx, rx_setPc, s0, t0, Nat.reduceEqDiff, reduceIte]; exact hc.s0
+      · simp only [next_mem, wmem_mem, wx_mem, setPc_mem, hval, hc.frame l' hl']
+        exact upd_frame hok hv hA_eq (m.reg r) m.mem l' hl'
+      · simp only [rx_next, rx_wmem, rx_wx, rx_setPc, a0, t0, Nat.reduceEqDiff, reduceIte]; exact hc.r0
+      · simp only [rx_next, rx_wmem, rx_wx, rx_setPc, a1, t0, Nat.reduceEqDiff, reduceIte]; exact hc.r1
+      · intro hk; simp only [rx_next, rx_wmem, rx_wx, rx_setPc, a2, t0, Nat.reduceEqDiff, reduceIte]; exact hc.r2 hk
+    · refine ⟨?_, ?_⟩
+      · simp only [SameFrameHeader, rx_next, rx_wmem, rx_wx, rx_setPc, next_mem, wmem_mem, wx_mem, setPc_mem,
+          show sp ≠ 0 by decide, show sp ≠ t0 by decide, show s0 ≠ 0 by decide, show s0 ≠ t0 by decide,
+          Ne.symm disjoint.1, Ne.symm disjoint.2, reduceIte, and_self]
+      · intro address outside
+        have different : address ≠ A := hA_eq ▸ outside l hv
+        simp only [next_mem, wmem_mem, wx_mem, setPc_mem, different, reduceIte]
+  · simp only [ldst, hframe, hb, reduceIte, ite_false, memOp]
+    refine lands_step 0 (by simp only [hp]; omega) rfl (exec_sd _ _ _ _ _ A hA hA8) ?_
+    refine lands_done ⟨by simp only [next_pc, wmem_pc, hp, code, placeL_nil, placeL_cons, List.length_cons, List.length_nil]; rfl, ?_, ?_⟩
+    · refine ⟨?_, ?_, ?_, ?_, fun l' hl' => ?_, ?_, ?_, ?_⟩
+      · rv_words hc
+      · rv_mwords hc
+      · simp only [rx_next, rx_wmem, hc.sp]
+      · simp only [rx_next, rx_wmem, hc.s0]
+      · simp only [next_mem, wmem_mem, hrv, hc.frame l' hl']
+        exact upd_frame hok hv hA_eq (m.reg r) m.mem l' hl'
+      · simp only [rx_next, rx_wmem, hc.r0]
+      · simp only [rx_next, rx_wmem, hc.r1]
+      · intro hk; simp only [rx_next, rx_wmem, hc.r2 hk]
+    · refine ⟨?_, ?_⟩
+      · simp only [SameFrameHeader, rx_next, rx_wmem, next_mem, wmem_mem,
+          Ne.symm disjoint.1, Ne.symm disjoint.2, reduceIte, and_self]
+      · intro address outside
+        have different : address ≠ A := hA_eq ▸ outside l hv
+        simp only [next_mem, wmem_mem, different, reduceIte]
 
 /-- The emitted frame store preserves the saved header for either offset encoding. -/
 theorem sim_st_keeps_header (l : Loc) (r : Reg) (hok : fr.Ok) (hv : fr.Valid l)
@@ -1555,80 +1757,24 @@ theorem sim_st_keeps_header (l : Loc) (r : Reg) (hok : fr.Ok) (hv : fr.Valid l)
       final.pc = 4 * (code lab (emit (.st l r))).length ∧
       Corr fr k {m with mem := upd m.mem l (m.reg r)} final ∧
       FramePreserved fr s final := by
-  have disjoint := fr.addr_ne_header hok hv
   have hsp := hc.sp; have hs0 := hc.s0
-  have h0 := hc.r0; have h1 := hc.r1
   have ⟨hn, ha8, hle, hfit, _, _⟩ := hok
   unfold W at hfit
-  by_cases hb : 2048 ≤ (frame l).2 <;>
-    rcases l with n | n | n | n <;> simp only [FrameLoc] at hfl <;> simp only [Frame.Valid] at hv <;>
-    simp only [Frame.addr] at disjoint <;> simp only [frame] at hb <;> simp only [emit, ldst, frame, hb, reduceIte, ite_true, ite_false]
-  · refine imm_lands t0 _ (by decide) (by omega) hp ?_
-    cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
-    · rv 11 [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      rvm 12 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
-      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .slot n) hok hv (A := fr.sp + 8 * n) rfl]
-      · refine ⟨?_, ?_⟩
-        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
-        · intro address outside
-          have different := outside (.slot n) hv
-          simp only [Frame.addr] at different
-          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
-  · refine imm_lands t0 _ (by decide) (by omega) hp ?_
-    cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
-    · rv 11 [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      rvm 12 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
-      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .out n) hok hv (A := fr.sp + 8 * n) rfl]
-      · refine ⟨?_, ?_⟩
-        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
-        · intro address outside
-          have different := outside (.out n) hv
-          simp only [Frame.addr] at different
-          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
-  · refine imm_lands t0 _ (by decide) (by omega) hp ?_
-    cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
-    · rv 11 [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      rvm 12 exec_sd (fr.sp + 8 * fr.words + 16 + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
-      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .inn n) hok hv (A := fr.sp + 8 * fr.words + 16 + 8 * n) rfl]
-      · refine ⟨?_, ?_⟩
-        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
-        · intro address outside
-          have different := outside (.inn n) hv
-          simp only [Frame.addr] at different
-          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
-  · cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
-    · rvm 0 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
-      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .slot n) hok hv (A := fr.sp + 8 * n) rfl]
-      · refine ⟨?_, ?_⟩
-        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
-        · intro address outside
-          have different := outside (.slot n) hv
-          simp only [Frame.addr] at different
-          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
-  · cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
-    · rvm 0 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
-      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .out n) hok hv (A := fr.sp + 8 * n) rfl]
-      · refine ⟨?_, ?_⟩
-        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
-        · intro address outside
-          have different := outside (.out n) hv
-          simp only [Frame.addr] at different
-          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
-  · cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
-    · rvm 0 exec_sd (fr.sp + 8 * fr.words + 16 + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
-      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .inn n) hok hv (A := fr.sp + 8 * fr.words + 16 + 8 * n) rfl]
-      · refine ⟨?_, ?_⟩
-        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
-        · intro address outside
-          have different := outside (.inn n) hv
-          simp only [Frame.addr] at different
-          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
+  simp only [emit]
+  rcases l with n | n | n | n
+  · simp only [Frame.Valid] at hv
+    exact sim_st_keeps_header_core fr base lab k m s hc hp (.slot n) r sp (n * 8) (fr.sp + 8 * n)
+      hok hv rfl (by decide) (by decide) rfl (by simp only [sp, hsp, enc, W]; omega) (by omega)
+      (by omega) hrv
+  · simp only [Frame.Valid] at hv
+    exact sim_st_keeps_header_core fr base lab k m s hc hp (.out n) r sp (n * 8) (fr.sp + 8 * n)
+      hok hv rfl (by decide) (by decide) rfl (by simp only [sp, hsp, enc, W]; omega) (by omega)
+      (by omega) hrv
+  · simp only [Frame.Valid] at hv
+    exact sim_st_keeps_header_core fr base lab k m s hc hp (.inn n) r s0 (16 + n * 8) (fr.sp + 8 * fr.words + 16 + 8 * n)
+      hok hv rfl (by decide) (by decide) rfl (by simp only [s0, hs0, enc, W]; omega) (by omega)
+      (by omega) hrv
+  · exact hfl.elim
 
 theorem sim_st (l : Loc) (r : Reg) (hok : fr.Ok) (hv : fr.Valid l) (hfl : FrameLoc l) (hrv : rx s (regX r) = m.reg r) :
     RSim fr base lab (flag (.st l r) k) (code lab (emit (.st l r))) s (Mach.step (.st l r) m) := by
@@ -1642,6 +1788,19 @@ theorem sim_scope (o d : Nat) :
       (Mach.step (.scope o d) m) := by
   simp only [Mach.step, RSim, emit, flag]
   exact lands_done ⟨by simp only [code, placeL_nil, placeL_cons, List.length_nil, hp]; rfl, hc⟩
+
+private theorem heapAt_prefix_lands {c : List Inst} {P : St → Prop}
+    (h0 : c[0]? = some (.i .addi t0 zero 1))
+    (h1 : c[1]? = some (.slli t0 t0 28))
+    (h2 : c[2]? = some (.slli t1 a1 3))
+    (h3 : c[3]? = some (.r .add t0 t0 t1))
+    (rest : let s' := next (wx (next (wx (next (wx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 (rx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 * 2 ^ 28))) t1 (rx (next (wx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 (rx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 * 2 ^ 28))) a1 * 2 ^ 3))) t0 (rop .add (rx (next (wx (next (wx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 (rx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 * 2 ^ 28))) t1 (rx (next (wx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 (rx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 * 2 ^ 28))) a1 * 2 ^ 3))) t0) (rx (next (wx (next (wx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 (rx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 * 2 ^ 28))) t1 (rx (next (wx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 (rx (next (wx s t0 (iop .addi (rx s zero) 1))) t0 * 2 ^ 28))) a1 * 2 ^ 3))) t1)))
+      Lands base c s' P) :
+    Lands base c s P := by
+  refine lands_step 0 (by simp only [hp]; omega) h0 rfl ?_
+  refine lands_step 1 (by simp only [next_pc, wx_pc, hp]; omega) h1 rfl ?_
+  refine lands_step 2 (by simp only [next_pc, wx_pc, hp]; omega) h2 rfl ?_
+  exact lands_step 3 (by simp only [next_pc, wx_pc, hp]; omega) h3 rfl rest
 
 theorem sim_ldh (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.ldh off) m) :
     RSim fr base lab (flag (.ldh off) k) (code lab (emit (.ldh off))) s
@@ -1661,24 +1820,18 @@ theorem sim_ldh (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.ldh off) m) :
   by_cases hb : 2048 ≤ off * 8
   · simp only [emit, heapAt, heapDisp, hb, reduceIte, ite_true, memOp, List.append_assoc,
       List.cons_append, List.nil_append]
-    rv 0 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 1 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 2 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 3 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
+    refine heapAt_prefix_lands fr base k m s hc hp rfl rfl rfl rfl ?_
     refine imm_lands_at 4 t1 (off * 8) (by decide) (by omega)
       (by simp only [next_pc, wx_pc, hp]; omega) (rest := [.r .add t0 t0 t1, .ld a0 t0 0]) rfl ?_
     rv 15 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
     rvm 16 exec_ld (268435456 + 8 * (m.reg .r1 + (off : Int))) [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_⟩
+    refine lands_done ⟨by simp only [next_pc, wx_pc, setPc_pc, hp, code, imm, placeL_nil, placeL_cons, List.length_cons, List.length_nil, List.cons_append, List.nil_append]; rfl, ?_⟩
     rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, hfr]
   · simp only [emit, heapAt, heapDisp, hb, reduceIte, ite_false, memOp, List.append_nil,
       List.cons_append, List.nil_append]
-    rv 0 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 1 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 2 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 3 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
+    refine heapAt_prefix_lands fr base k m s hc hp rfl rfl rfl rfl ?_
     rvm 4 exec_ld (268435456 + 8 * (m.reg .r1 + (off : Int))) [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_⟩
+    refine lands_done ⟨by simp only [next_pc, wx_pc, hp, code, placeL_nil, placeL_cons, List.length_cons, List.length_nil]; rfl, ?_⟩
     rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, hfr]
 
 /-- The emitted heap store preserves the saved header at every admitted heap index. -/
@@ -1703,15 +1856,12 @@ theorem sim_sth_keeps_header (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth of
   by_cases hb : 2048 ≤ off * 8
   · simp only [emit, heapAt, heapDisp, hb, reduceIte, ite_true, memOp, List.append_assoc,
       List.cons_append, List.nil_append]
-    rv 0 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 1 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 2 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 3 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
+    refine heapAt_prefix_lands fr base k m s hc hp rfl rfl rfl rfl ?_
     refine imm_lands_at 4 t1 (off * 8) (by decide) (by omega)
       (by simp only [next_pc, wx_pc, hp]; omega) (rest := [.r .add t0 t0 t1, .sd a0 t0 0]) rfl ?_
     rv 15 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
     rvm 16 exec_sd (268435456 + 8 * (m.reg .r1 + (off : Int))) [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_, ?_⟩
+    refine lands_done ⟨by simp only [next_pc, wmem_pc, wx_pc, setPc_pc, hp, code, imm, placeL_nil, placeL_cons, List.length_cons, List.length_nil, List.cons_append, List.nil_append]; rfl, ?_, ?_⟩
     · rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, upd_frame (l := .heap ((m.reg .r1).toNat + off)) hok hh (A := (268435456 + 8 * (m.reg .r1 + (off : Int)))) (by simp only [Frame.addr, Int.natCast_add, hbn])]
     · refine ⟨?_, ?_⟩
       · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
@@ -1721,12 +1871,9 @@ theorem sim_sth_keeps_header (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth of
         rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, different]
   · simp only [emit, heapAt, heapDisp, hb, reduceIte, ite_false, memOp, List.append_nil,
       List.cons_append, List.nil_append]
-    rv 0 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 1 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 2 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    rv 3 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
+    refine heapAt_prefix_lands fr base k m s hc hp rfl rfl rfl rfl ?_
     rvm 4 exec_sd (268435456 + 8 * (m.reg .r1 + (off : Int))) [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_, ?_⟩
+    refine lands_done ⟨by simp only [next_pc, wmem_pc, wx_pc, hp, code, placeL_nil, placeL_cons, List.length_cons, List.length_nil]; rfl, ?_, ?_⟩
     · rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, upd_frame (l := .heap ((m.reg .r1).toNat + off)) hok hh (A := (268435456 + 8 * (m.reg .r1 + (off : Int)))) (by simp only [Frame.addr, Int.natCast_add, hbn])]
     · refine ⟨?_, ?_⟩
       · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
@@ -1818,38 +1965,90 @@ private theorem placeL_frame_body {fr : Frame} {items : List Item}
     · exact checked item (by simp) lab index state
     · exact ih (fun t ht => checked t (List.mem_cons_of_mem item ht)) lab (index + 1) instruction found state
 
+private theorem imm_frame_body {fr : Frame} (rd w : Nat) (hsp : rd ≠ sp) (hs0 : rd ≠ s0) :
+    ∀ item ∈ imm rd w, ∀ lab index state, FrameBodyInstruction fr state (atL lab index item) := by
+  intro item hit lab index state
+  simp only [imm, List.mem_cons, List.not_mem_nil, or_false] at hit
+  rcases hit with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    exact ⟨hsp, hs0⟩
+
+private theorem heapAt_frame_body {fr : Frame} (off : Nat) :
+    ∀ item ∈ heapAt off, ∀ lab index state, FrameBodyInstruction fr state (atL lab index item) := by
+  intro item hit lab index state
+  simp only [heapAt, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hit
+  rcases hit with (rfl | rfl | rfl | rfl) | hit
+  · exact ⟨by decide, by decide⟩
+  · exact ⟨by decide, by decide⟩
+  · exact ⟨by decide, by decide⟩
+  · exact ⟨by decide, by decide⟩
+  · by_cases wide : 2048 ≤ off * 8
+    · simp only [wide, reduceIte, ite_true, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hit
+      rcases hit with hit | rfl
+      · exact imm_frame_body t1 (off * 8) (by decide) (by decide) item hit lab index state
+      · exact ⟨by decide, by decide⟩
+    · simp only [wide, reduceIte, ite_false, List.not_mem_nil] at hit
+
 private theorem emitted_nonstore_frame_body (operation : M) (data : DataM operation)
     (noFrameStore : ∀ l r, operation ≠ .st l r)
     (noHeapStore : ∀ off, operation ≠ .sth off) :
     ∀ item ∈ emit operation, ∀ lab index state, FrameBodyInstruction fr state (atL lab index item) := by
   have register (r : Reg) : regX r ≠ sp ∧ regX r ≠ s0 := by cases r <;> decide
+  have ha0 : a0 ≠ sp ∧ a0 ≠ s0 := by decide
+  have ht0 : t0 ≠ sp ∧ t0 ≠ s0 := by decide
+  intro item hit lab index state
   cases operation with
   | st l r => exact (noFrameStore l r rfl).elim
   | sth off => exact (noHeapStore off rfl).elim
   | label | jmp | bz | call | enter | leave => exact data.elim
   | ld r l =>
-    cases r <;> simp [emit, ldst, memOp] <;> split <;>
-      simp [imm, Rv64.addi, atL, FrameBodyInstruction, regX, a0, a1, a2, t0, sp, s0]
+    simp only [emit, ldst] at hit
+    by_cases hb : 2048 ≤ (frame l).2
+    · simp only [hb, reduceIte, ite_true, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hit
+      rcases hit with hit | rfl | rfl
+      · exact imm_frame_body t0 (frame l).2 ht0.1 ht0.2 item hit lab index state
+      · exact ht0
+      · exact register r
+    · simp only [hb, reduceIte, ite_false, List.mem_cons, List.not_mem_nil, or_false] at hit
+      subst hit; exact register r
   | imm r value =>
-    simp [emit, literal]
-    split <;> simp [imm, Rv64.addi, atL, FrameBodyInstruction, register]
+    simp only [emit, literal] at hit
+    by_cases h12 : Imm12 (signedImm (value % 2 ^ 64).toNat)
+    · simp only [h12, reduceIte, ite_true, List.mem_cons, List.not_mem_nil, or_false] at hit
+      subst hit; exact register r
+    · simp only [h12, reduceIte, ite_false] at hit
+      exact imm_frame_body (regX r) _ (register r).1 (register r).2 item hit lab index state
   | ldh off =>
-    by_cases wide : 2048 ≤ off * 8 <;>
-      simp [emit, heapAt, memOp, wide, imm, Rv64.addi, atL, FrameBodyInstruction, t0, t1, a0, sp, s0]
+    simp only [emit, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hit
+    rcases hit with hit | rfl
+    · exact heapAt_frame_body off item hit lab index state
+    · exact ha0
   | addchk sign | subchk sign | mulchk sign | div sign | rem sign | negchk sign =>
-    cases sign <;> simp [emit, branchTo, intMin, Rv64.addi, atL, FrameBodyInstruction,
-      zero, sp, s0, a0, a1, a2, t0, t1]
+    cases sign <;>
+    · simp only [emit, branchTo, intMin, Rv64.addi, List.cons_append, List.nil_append,
+        List.mem_cons, List.not_mem_nil, or_false] at hit
+      rcases hit with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        first | exact ha0 | exact ht0 | exact ⟨by decide, by decide⟩ | trivial
   | wrap op | bit op =>
-    cases op <;> simp [emit, atL, FrameBodyInstruction, a0, sp, s0]
+    cases op <;>
+    · simp only [emit, List.mem_cons, List.not_mem_nil, or_false] at hit
+      subst hit; exact ha0
   | cmp op sign =>
-    cases op <;> simp [emit, Rv64.lt, atL, FrameBodyInstruction, a0, t0, sp, s0]
+    cases op <;>
+    · simp only [emit, Rv64.lt, List.mem_cons, List.not_mem_nil, or_false] at hit
+      rcases hit with rfl | rfl <;> first | exact ha0 | exact ht0
   | fcmp op =>
-    cases op <;> simp [emit, atL, FrameBodyInstruction, a0, sp, s0]
+    cases op <;>
+    · simp only [emit, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hit
+      rcases hit with rfl | rfl | rfl | rfl <;> first | exact ha0 | trivial
   | fop op =>
-    cases op <;> simp [emit, fopOf, atL, FrameBodyInstruction, a0, sp, s0]
-  | _ =>
-    simp [emit, branchTo, intMin, Rv64.addi, atL, FrameBodyInstruction,
-      zero, sp, s0, a0, a1, a2, t0, t1]
+    cases op <;>
+    · simp only [emit, fopOf, List.mem_cons, List.not_mem_nil, or_false] at hit
+      rcases hit with rfl | rfl | rfl | rfl <;> first | exact ha0 | trivial
+  | andr2 | xorone | trapgtu | trapzero | trapdivovf | fneg | trap _ | scope _ _ =>
+    simp only [emit, branchTo, intMin, Rv64.addi, List.cons_append, List.nil_append,
+      List.mem_cons, List.not_mem_nil, or_false] at hit
+    repeat' rcases hit with rfl | hit
+    all_goals first | exact ha0 | exact ht0 | exact ⟨by decide, by decide⟩ | trivial | contradiction
 
 /-- A non-store data operation preserves both frame registers and all memory,
 even when its emitted trace takes a trap branch. -/
@@ -2014,28 +2213,103 @@ theorem run_sim_keeps_header (fr : Frame) (hok : fr.Ok) (hn : FNegFlips) :
       · exact ⟨header1.header.trans header2.header,
           fun address outside => (header2.outside address outside).trans (header1.outside address outside)⟩
 
+private theorem binary_data {a b d : Nat} {body : List M} (hb : ∀ i ∈ body, DataM i) :
+    ∀ i ∈ binary a b body d, DataM i := by
+  intro i hi
+  simp only [binary, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hi
+  rcases hi with ((rfl | rfl) | hi) | rfl
+  · trivial
+  · trivial
+  · exact hb i hi
+  · trivial
+
+private theorem rangeCheck_data (k : Kind) {i : M} (hi : DataM i) :
+    ∀ j ∈ rangeCheck k i, DataM j := by
+  intro j hj
+  unfold rangeCheck at hj
+  split at hj <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+  · rcases hj with rfl | rfl | rfl <;> first | exact hi | trivial
+  · subst hj; exact hi
+
 theorem select_data (r : Lir) (hd : DataRow r) : ∀ i ∈ select r, DataM i := by
-  cases r <;> simp only [DataRow] at hd <;>
-    simp only [select, binary, rangeCheck, List.cons_append, List.nil_append, List.mem_cons,
-      List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq, DataM, true_and, and_true,
-      imp_self, implies_true] <;>
-    first
-    | trivial
-    | (rename_i op k _ _ _; cases op <;> cases k <;>
-        simp [Kind.mask, Kind.sign, DataM, List.mem_cons, rangeCheck])
-    | (rename_i op k _ _ _; cases k <;> simp [Kind.mask, DataM])
+  cases r with
+  | arith op k d a b =>
+    refine binary_data ?_
+    cases op with
+    | add => exact rangeCheck_data k trivial
+    | sub => simp only [List.mem_singleton, forall_eq, DataM]
+    | mul => exact rangeCheck_data k trivial
+    | div =>
+      by_cases hk : k = .i64
+      · simp only [hk, ite_true]
+        intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+        rcases hj with rfl | rfl | rfl <;> trivial
+      · simp only [hk, ite_false]
+        intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+        rcases hj with rfl | rfl <;> trivial
+    | rem =>
+      intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+      rcases hj with rfl | rfl <;> trivial
+  | wrapping op k d a b =>
+    refine binary_data ?_
+    cases k.mask with
+    | none =>
+      intro j hj; simp only [List.mem_singleton] at hj; subst hj; trivial
+    | some mask =>
+      intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+      rcases hj with rfl | rfl | rfl <;> trivial
+  | bitwise op k d a b | compare c k d a b | farith op d a b | fcompare c d a b =>
+    exact binary_data (by intro j hj; simp only [List.mem_singleton] at hj; subst hj; trivial)
+  | const | move | neg | not | fneg | storeOut | loadOut | readOut | loadIn | storeIn
+  | trap | loadPtr | storePtr | scope =>
+    intro j hj; simp only [select, List.mem_cons, List.not_mem_nil, or_false] at hj
+    rcases hj with rfl | rfl | rfl <;> trivial
+  | branchZero | jump | label | call | enter | ret => exact hd.elim
+
+private theorem binary_r2 {a b d : Nat} {body : List M} (hb : R2Ok false body) :
+    R2Ok false (binary a b body d) := by
+  simp only [binary, List.cons_append, List.nil_append, R2Ok_cons, needs2, flag,
+    Bool.false_eq_true, false_implies, true_and]
+  have rapp : ∀ (xs ys : List M) (k : Bool), R2Ok k xs → (∀ k', R2Ok k' ys) → R2Ok k (xs ++ ys) := by
+    intro xs ys
+    induction xs with
+    | nil => intro k _ hy; exact hy k
+    | cons x rest ih => intro k hx hy; exact ⟨hx.1, ih _ hx.2 hy⟩
+  exact rapp body [.st (.slot d) .r0] false hb (fun _ => ⟨fun h => Bool.noConfusion h, trivial⟩)
+
+private theorem rangeCheck_r2 (k : Kind) {i : M} (hn : needs2 i = false) :
+    R2Ok false (rangeCheck k i) := by
+  unfold rangeCheck
+  cases k.mask with
+  | none =>
+    simp only [R2Ok_cons, R2Ok_nil, hn, Bool.false_eq_true, false_implies, and_self]
+  | some mask =>
+    simp only [R2Ok_cons, R2Ok_nil, hn, Bool.false_eq_true, false_implies, true_and, and_true,
+      and_self]
+    simp only [needs2, flag, Bool.false_eq_true, false_implies, imp_self, true_and, and_true,
+      and_self]
 
 theorem select_r2 (r : Lir) : R2Ok false (select r) := by
-  cases r <;>
-    simp only [select, binary, rangeCheck, List.cons_append, List.nil_append, R2Ok_nil, R2Ok_cons, needs2, flag,
-      true_and, imp_self, and_true, Bool.false_eq_true, false_implies, and_self] <;>
-    first
-    | trivial
-    | (rename_i op k _ _ _; cases op <;> cases k <;>
-        simp [Kind.mask, Kind.sign, R2Ok_nil, R2Ok_cons, needs2, flag, rangeCheck])
-    | (rename_i op k _ _ _; cases k <;> simp [Kind.mask, R2Ok_nil, R2Ok_cons, needs2, flag])
-    | (rename_i c k _ _ _; cases k <;> simp [R2Ok_nil, R2Ok_cons, needs2, flag])
-    | simp [R2Ok_nil, R2Ok_cons, needs2, flag]
+  cases r with
+  | arith op k d a b =>
+    refine binary_r2 ?_
+    cases op with
+    | add => exact rangeCheck_r2 k rfl
+    | sub => simp only [R2Ok_cons, R2Ok_nil, needs2, Bool.false_eq_true, false_implies, and_self]
+    | mul => exact rangeCheck_r2 k rfl
+    | div =>
+      by_cases hk : k = .i64 <;>
+        simp only [hk, ite_true, ite_false, R2Ok_cons, R2Ok_nil, needs2, flag,
+          Bool.false_eq_true, false_implies, imp_self, and_self]
+    | rem => simp only [R2Ok_cons, R2Ok_nil, needs2, flag, Bool.false_eq_true, false_implies, and_self]
+  | wrapping op k d a b =>
+    refine binary_r2 ?_
+    cases k.mask <;> simp only [R2Ok_cons, R2Ok_nil, needs2, flag, Bool.false_eq_true, false_implies, imp_self, and_self]
+  | bitwise op k d a b | compare c k d a b | farith op d a b | fcompare c d a b =>
+    exact binary_r2 (by simp only [R2Ok_cons, R2Ok_nil, needs2, Bool.false_eq_true, false_implies, and_self])
+  | const | move | neg | not | fneg | storeOut | loadOut | readOut | loadIn | storeIn
+  | branchZero | jump | label | call | enter | ret | trap | loadPtr | storePtr | scope =>
+    simp only [select, R2Ok_cons, R2Ok_nil, needs2, flag, Bool.false_eq_true, false_implies, and_self]
 
 /-- The heap rows' word index lies in the heap. -/
 def RowHeap (fr : Frame) : Lir → Store → Prop
@@ -2060,16 +2334,58 @@ def IsHeapRow : Lir → Prop
   | .loadPtr .. | .storePtr .. => True
   | _ => False
 
+private theorem binary_noheap {a b d : Nat} {body : List M} (hb : ∀ i ∈ body, NoHeapM i) :
+    ∀ i ∈ binary a b body d, NoHeapM i := by
+  intro i hi
+  simp only [binary, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hi
+  rcases hi with ((rfl | rfl) | hi) | rfl
+  · trivial
+  · trivial
+  · exact hb i hi
+  · trivial
+
+private theorem rangeCheck_noheap (k : Kind) {i : M} (hi : NoHeapM i) :
+    ∀ j ∈ rangeCheck k i, NoHeapM j := by
+  intro j hj
+  unfold rangeCheck at hj
+  split at hj <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+  · rcases hj with rfl | rfl | rfl <;> first | exact hi | trivial
+  · subst hj; exact hi
+
 theorem select_noheap (r : Lir) (h : ¬ IsHeapRow r) : ∀ i ∈ select r, NoHeapM i := by
-  cases r <;> simp only [IsHeapRow, not_true_eq_false] at h <;>
-    simp only [select, binary, rangeCheck, List.cons_append, List.nil_append, List.mem_cons,
-      List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq, NoHeapM, true_and, and_true,
-      imp_self, implies_true] <;>
-    first
-    | trivial
-    | (rename_i op k _ _ _; cases op <;> cases k <;>
-        simp [Kind.mask, Kind.sign, NoHeapM, List.mem_cons, rangeCheck])
-    | (rename_i op k _ _ _; cases k <;> simp [Kind.mask, NoHeapM])
+  cases r with
+  | loadPtr | storePtr => exact (h trivial).elim
+  | arith op k d a b =>
+    refine binary_noheap ?_
+    cases op with
+    | add => exact rangeCheck_noheap k trivial
+    | sub => simp only [List.mem_singleton, forall_eq, NoHeapM]
+    | mul => exact rangeCheck_noheap k trivial
+    | div =>
+      by_cases hk : k = .i64
+      · simp only [hk, ite_true]
+        intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+        rcases hj with rfl | rfl | rfl <;> trivial
+      · simp only [hk, ite_false]
+        intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+        rcases hj with rfl | rfl <;> trivial
+    | rem =>
+      intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+      rcases hj with rfl | rfl <;> trivial
+  | wrapping op k d a b =>
+    refine binary_noheap ?_
+    cases k.mask with
+    | none =>
+      intro j hj; simp only [List.mem_singleton] at hj; subst hj; trivial
+    | some mask =>
+      intro j hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+      rcases hj with rfl | rfl | rfl <;> trivial
+  | bitwise op k d a b | compare c k d a b | farith op d a b | fcompare c d a b =>
+    exact binary_noheap (by intro j hj; simp only [List.mem_singleton] at hj; subst hj; trivial)
+  | const | move | neg | not | fneg | storeOut | loadOut | readOut | loadIn | storeIn
+  | branchZero | jump | label | call | enter | ret | trap | scope =>
+    intro j hj; simp only [select, List.mem_cons, List.not_mem_nil, or_false] at hj
+    rcases hj with rfl | rfl | rfl <;> trivial
 
 theorem select_heapOk (fr : Frame) (r : Lir) (st : Store) (m : Mach) (hR : Rel st m)
     (h : RowHeap fr r st) : HeapOk fr (select r) m := by

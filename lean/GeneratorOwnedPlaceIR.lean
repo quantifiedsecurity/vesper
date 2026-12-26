@@ -1,4 +1,3 @@
-import Lean
 import GeneratorIntake
 
 /- A bounded big-step interpreter for admitted sequential PlaceIR CFGs.

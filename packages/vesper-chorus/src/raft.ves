@@ -5,7 +5,7 @@ use self::{new_c, C};
 use self::local::{choice, l_action, l_init, l_msg, lt as ltag};
 use self::session::{c_mon_action, c_mon_step};
 use self::simnet::{sm_chance, sm_range};
-use self::util::{LTag, inc, intern_str, none, sat_add, setw, sw};
+use self::util::{LTag, MAX_U64, inc, intern_str, opt, sat_add, set_opt, setw, sw};
 use self::wire::{
     CONFIG_FLAG,
     CheckerCore,
@@ -51,7 +51,6 @@ pub const APPEND_CHOREOGRAPHY: Str = "roles Leader, Follower;\nLeader -> Followe
 // command history, so the prefix is its image).
 pub const SNAPSHOT_CHOREOGRAPHY: Str = "roles Leader, Follower;\nLeader -> Follower: InstallSnapshot(SnapshotImage);\nFollower: persist;\nFollower -> Leader: Installed(AppendAck);\n";
 
-const MAX_U64: u64 = 18446744073709551615;
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
 const MIN_SEEN_HT: u64 = 1024;
@@ -166,7 +165,7 @@ pub copy struct RaftStatsOut {
 
 pub copy struct RaftPersistOut {
     pub term: u64,
-    pub voted_for: u64,
+    pub voted_for: Option[u64],
     pub snap_index: u64,
     pub snap_term: u64,
     pub log_off: u64,
@@ -234,7 +233,7 @@ pub struct RaftCluster {
     ev_kind: ChunkSeq[u64],
     ev_node: ChunkSeq[u64],
     chaos_next: u64,
-    chaos_pending_node: u64,
+    chaos_pending_node: Option[u64],
     part_start: ChunkSeq[u64],
     part_end: ChunkSeq[u64],
     part_bits: ChunkSeq[u8],
@@ -245,7 +244,7 @@ pub struct RaftCluster {
     nd_done: ChunkSeq[bool],
     nd_incarnation: ChunkSeq[u64],
     nd_term: ChunkSeq[u64],
-    nd_voted_for: ChunkSeq[u64],
+    nd_voted_for: ChunkSeq[Option[u64]],
     nd_snap_index: ChunkSeq[u64],
     nd_snap_term: ChunkSeq[u64],
     nd_initial_members: u64,
@@ -258,10 +257,10 @@ pub struct RaftCluster {
     nd_next_channel: ChunkSeq[u64],
     nd_has_contact: ChunkSeq[bool],
     nd_last_contact: ChunkSeq[u64],
-    nd_inbox_head: ChunkSeq[u64],
-    nd_inbox_tail: ChunkSeq[u64],
-    nd_out_head: ChunkSeq[u64],
-    nd_out_tail: ChunkSeq[u64],
+    nd_inbox_head: ChunkSeq[Option[u64]],
+    nd_inbox_tail: ChunkSeq[Option[u64]],
+    nd_out_head: ChunkSeq[Option[u64]],
+    nd_out_tail: ChunkSeq[Option[u64]],
     nd_log_off: ChunkSeq[u64],
     nd_log_len: ChunkSeq[u64],
     nd_log_cap: ChunkSeq[u64],
@@ -270,7 +269,7 @@ pub struct RaftCluster {
 
     // Durable last-synced shadow (populated only when cfg.durable)
     sy_term: ChunkSeq[u64],
-    sy_voted_for: ChunkSeq[u64],
+    sy_voted_for: ChunkSeq[Option[u64]],
     sy_snap_index: ChunkSeq[u64],
     sy_snap_term: ChunkSeq[u64],
     sy_log_off: ChunkSeq[u64],
@@ -284,13 +283,13 @@ pub struct RaftCluster {
 
     // Outstanding RPC pool
     out_chan: ChunkSeq[u64],
-    out_mon: ChunkSeq[u64],
+    out_mon: ChunkSeq[Option[u64]],
     out_deadline: ChunkSeq[u64],
     out_kind: ChunkSeq[u64],
     out_term: ChunkSeq[u64],
     out_peer: ChunkSeq[u64],
     out_last: ChunkSeq[u64],
-    out_next: ChunkSeq[u64],
+    out_next: ChunkSeq[Option[u64]],
     out_free: ChunkSeq[u64],
 
     // Packet pool + inbox list + outgoing staging
@@ -303,7 +302,7 @@ pub struct RaftCluster {
     pkt_request: ChunkSeq[bool],
     pkt_boff: ChunkSeq[u64],
     pkt_blen: ChunkSeq[u64],
-    pkt_next: ChunkSeq[u64],
+    pkt_next: ChunkSeq[Option[u64]],
     pkt_free: ChunkSeq[u64],
     pkt_bytes: ChunkSeq[u8],
     pkt_compact_at: u64,
@@ -692,7 +691,7 @@ fn node_become_follower(
 ) {
     if term > sw(in rc.nd_term, i) {
         setw(inout rc.nd_term, i, term);
-        setw(inout rc.nd_voted_for, i, none());
+        set_opt(inout rc.nd_voted_for, i, Option::None);
     }
     setw(inout rc.nd_role, i, RaftRole::Follower);
     setw(inout rc.nd_votes_mask, i, 0);
@@ -764,13 +763,13 @@ fn alloc_out_slot(
         Option::None => {
             let s = rc.out_chan.len();
             rc.out_chan.push(0);
-            rc.out_mon.push(0);
+            rc.out_mon.push(Option::None);
             rc.out_deadline.push(0);
             rc.out_kind.push(0);
             rc.out_term.push(0);
             rc.out_peer.push(0);
             rc.out_last.push(0);
-            rc.out_next.push(none());
+            rc.out_next.push(Option::None);
             s
         }
     }
@@ -792,7 +791,7 @@ fn push_out_slot(
     }: RaftCluster,
     i: u64,
     chan: u64,
-    mon: u64,
+    mon: Option[u64],
     deadline: u64,
     kind: u64,
     term: u64,
@@ -801,38 +800,35 @@ fn push_out_slot(
 ) {
     let s = alloc_out_slot(inout rc);
     setw(inout rc.out_chan, s, chan);
-    setw(inout rc.out_mon, s, mon);
+    set_opt(inout rc.out_mon, s, mon);
     setw(inout rc.out_deadline, s, deadline);
     setw(inout rc.out_kind, s, kind);
     setw(inout rc.out_term, s, term);
     setw(inout rc.out_peer, s, peer);
     setw(inout rc.out_last, s, last);
-    setw(inout rc.out_next, s, none());
-    let tail = sw(in rc.nd_out_tail, i);
-    if tail == none() {
-        setw(inout rc.nd_out_head, i, s);
-    } else {
-        setw(inout rc.out_next, tail, s);
+    set_opt(inout rc.out_next, s, Option::None);
+    match opt(in rc.nd_out_tail, i) {
+        Option::Some(tail) => set_opt(inout rc.out_next, tail, Option::Some(s)),
+        Option::None => set_opt(inout rc.nd_out_head, i, Option::Some(s)),
     }
-    setw(inout rc.nd_out_tail, i, s);
+    set_opt(inout rc.nd_out_tail, i, Option::Some(s));
 }
 
 fn clear_node_outstanding_fault(
     inout rc.{audit_faulted, nd_out_head, nd_out_tail, out_free, out_next}: RaftCluster,
     i: u64,
 ) {
-    let mut cur = sw(in rc.nd_out_head, i);
-    setw(inout rc.nd_out_head, i, none());
-    setw(inout rc.nd_out_tail, i, none());
+    let mut next = opt(in rc.nd_out_head, i);
+    set_opt(inout rc.nd_out_head, i, Option::None);
+    set_opt(inout rc.nd_out_tail, i, Option::None);
     loop {
-        if cur == none() {
+        let Option::Some(cur) = next else {
             break;
-        }
-        let nxt = sw(in rc.out_next, cur);
-        setw(inout rc.out_next, cur, none());
+        };
+        next = opt(in rc.out_next, cur);
+        set_opt(inout rc.out_next, cur, Option::None);
         rc.out_free.push(cur);
         rc.audit_faulted = inc(rc.audit_faulted);
-        cur = nxt;
     }
 }
 
@@ -864,14 +860,14 @@ fn alloc_pkt_slot(
             rc.pkt_request.push(false);
             rc.pkt_boff.push(0);
             rc.pkt_blen.push(0);
-            rc.pkt_next.push(none());
+            rc.pkt_next.push(Option::None);
             s
         }
     }
 }
 
 fn free_pkt_slot(inout rc.{pkt_blen, pkt_free, pkt_next}: RaftCluster, p: u64) {
-    setw(inout rc.pkt_next, p, none());
+    set_opt(inout rc.pkt_next, p, Option::None);
     setw(inout rc.pkt_blen, p, 0);
     rc.pkt_free.push(p);
 }
@@ -931,7 +927,7 @@ fn clone_pkt_slot(
     let _ = rc.pkt_request.try_set(q, req);
     setw(inout rc.pkt_boff, q, boff);
     setw(inout rc.pkt_blen, q, blen);
-    setw(inout rc.pkt_next, q, none());
+    set_opt(inout rc.pkt_next, q, Option::None);
     q
 }
 
@@ -970,7 +966,7 @@ fn push_step_packet(
     let _ = rc.pkt_request.try_set(p, request);
     setw(inout rc.pkt_boff, p, boff);
     setw(inout rc.pkt_blen, p, blen);
-    setw(inout rc.pkt_next, p, none());
+    set_opt(inout rc.pkt_next, p, Option::None);
     rc.step_out.push(p);
 }
 
@@ -978,16 +974,15 @@ fn clear_node_inbox(
     inout rc.{nd_inbox_head, nd_inbox_tail, pkt_blen, pkt_free, pkt_next}: RaftCluster,
     i: u64,
 ) {
-    let mut cur = sw(in rc.nd_inbox_head, i);
-    setw(inout rc.nd_inbox_head, i, none());
-    setw(inout rc.nd_inbox_tail, i, none());
+    let mut next = opt(in rc.nd_inbox_head, i);
+    set_opt(inout rc.nd_inbox_head, i, Option::None);
+    set_opt(inout rc.nd_inbox_tail, i, Option::None);
     loop {
-        if cur == none() {
+        let Option::Some(cur) = next else {
             break;
-        }
-        let nxt = sw(in rc.pkt_next, cur);
+        };
+        next = opt(in rc.pkt_next, cur);
         free_pkt_slot(inout rc, cur);
-        cur = nxt;
     }
 }
 
@@ -996,14 +991,12 @@ fn push_node_inbox(
     dst: u64,
     p: u64,
 ) {
-    setw(inout rc.pkt_next, p, none());
-    let tail = sw(in rc.nd_inbox_tail, dst);
-    if tail == none() {
-        setw(inout rc.nd_inbox_head, dst, p);
-    } else {
-        setw(inout rc.pkt_next, tail, p);
+    set_opt(inout rc.pkt_next, p, Option::None);
+    match opt(in rc.nd_inbox_tail, dst) {
+        Option::Some(tail) => set_opt(inout rc.pkt_next, tail, Option::Some(p)),
+        Option::None => set_opt(inout rc.nd_inbox_head, dst, Option::Some(p)),
     }
-    setw(inout rc.nd_inbox_tail, dst, p);
+    set_opt(inout rc.nd_inbox_tail, dst, Option::Some(p));
 }
 
 fn push_ev(inout rc.{step_ev_kind, step_ev_val}: RaftCluster, kind: u64, val: u64) {
@@ -1077,7 +1070,7 @@ fn node_start_election(inout rc: RaftCluster, i: u64, now: u64) {
         rc.max_term = term;
     }
     setw(inout rc.nd_role, i, RaftRole::Candidate);
-    setw(inout rc.nd_voted_for, i, i);
+    set_opt(inout rc.nd_voted_for, i, Option::Some(i));
     setw(inout rc.nd_votes_mask, i, bit_at(i));
     node_reset_election(inout rc, i, now);
     let li = node_last_index(in rc, i);
@@ -1093,7 +1086,7 @@ fn node_start_election(inout rc: RaftCluster, i: u64, now: u64) {
         let mon0 = rc.vote_cand;
         let lrv = rc.sym_req_vote;
         let pvr = rc.sym_vote_req;
-        let mon1 = c_mon_step(inout rc.c, mon0, true, PROTO_VOTER, lrv, pvr);
+        let mon1 = c_mon_step(inout rc.c, Option::Some(mon0), true, PROTO_VOTER, lrv, pvr);
         let req = WireVoteReq {
             term,
             candidate: wrapping_u32(i),
@@ -1260,7 +1253,7 @@ fn node_send_snapshot(
     let mon0 = rc.snap_ldr;
     let lsn = rc.sym_inst_snap;
     let psn = rc.sym_snap_img;
-    let mon1 = c_mon_step(inout rc.c, mon0, true, PROTO_FOLLOWER, lsn, psn);
+    let mon1 = c_mon_step(inout rc.c, Option::Some(mon0), true, PROTO_FOLLOWER, lsn, psn);
     rc.snapshots_sent = inc(rc.snapshots_sent);
     let lsn2 = rc.sym_inst_snap;
     let psn2 = rc.sym_snap_img;
@@ -1338,7 +1331,7 @@ fn node_send_appends(inout rc: RaftCluster, i: u64, now: u64) {
         let mon0 = rc.append_ldr;
         let lae = rc.sym_app_ent;
         let pab = rc.sym_app_batch;
-        let mon1 = c_mon_step(inout rc.c, mon0, true, PROTO_FOLLOWER, lae, pab);
+        let mon1 = c_mon_step(inout rc.c, Option::Some(mon0), true, PROTO_FOLLOWER, lae, pab);
         let sent_last = prev +% count;
         let lae2 = rc.sym_app_ent;
         let pab2 = rc.sym_app_batch;
@@ -1385,8 +1378,8 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     if lbl == rc.sym_req_vote {
         rc.audit_opened = inc(rc.audit_opened);
         let mon0 = rc.vote_voter;
-        let mon1 = c_mon_step(inout rc.c, mon0, false, fr, lbl, pty);
-        if mon1 == none() {
+        let mon1 = c_mon_step(inout rc.c, Option::Some(mon0), false, fr, lbl, pty);
+        if mon1 == Option::None {
             rc.rejected_frames = inc(rc.rejected_frames);
             rc.audit_faulted = inc(rc.audit_faulted);
             return;
@@ -1417,14 +1410,14 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
         let up_to_date = req.last_log_term > lt
             || (req.last_log_term == lt && req.last_log_index >= li);
         let after_term = sw(in rc.nd_term, i);
-        let vf = sw(in rc.nd_voted_for, i);
+        let vf = opt(in rc.nd_voted_for, i);
         let cand_u64 = widen_u64(req.candidate);
         let grant = !sticky
             && req.term == after_term
-            && (vf == none() || vf == cand_u64)
+            && (vf == Option::None || vf == Option::Some(cand_u64))
             && up_to_date;
         if grant {
-            setw(inout rc.nd_voted_for, i, cand_u64);
+            set_opt(inout rc.nd_voted_for, i, Option::Some(cand_u64));
             node_reset_election(inout rc, i, now);
         }
         let rlbl = if grant { rc.sym_grant } else { rc.sym_deny };
@@ -1434,7 +1427,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
         term_encode_seq(after_term, inout rc.pkt_bytes);
         let rblen = rc.pkt_bytes.len() -% rboff;
         push_step_packet(inout rc, i, src, chan, PROTO_VOTER, rlbl, rpty, rboff, rblen, false);
-        if mon2 != none() && ltag(in rc.c, mon2) == LTag::End {
+        if ended(in rc.c, mon2) {
             rc.audit_closed = inc(rc.audit_closed);
         } else {
             rc.audit_faulted = inc(rc.audit_faulted);
@@ -1444,8 +1437,8 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     if lbl == rc.sym_app_ent {
         rc.audit_opened = inc(rc.audit_opened);
         let mon0 = rc.append_flw;
-        let mon1 = c_mon_step(inout rc.c, mon0, false, fr, lbl, pty);
-        if mon1 == none() {
+        let mon1 = c_mon_step(inout rc.c, Option::Some(mon0), false, fr, lbl, pty);
+        if mon1 == Option::None {
             rc.rejected_frames = inc(rc.rejected_frames);
             rc.audit_faulted = inc(rc.audit_faulted);
             return;
@@ -1537,7 +1530,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
         ack_encode_seq(in ack, inout rc.pkt_bytes);
         let rblen = rc.pkt_bytes.len() -% rboff;
         push_step_packet(inout rc, i, src, chan, PROTO_FOLLOWER, rlbl, rpty, rboff, rblen, false);
-        if mon3 != none() && ltag(in rc.c, mon3) == LTag::End {
+        if ended(in rc.c, mon3) {
             rc.audit_closed = inc(rc.audit_closed);
         } else {
             rc.audit_faulted = inc(rc.audit_faulted);
@@ -1547,8 +1540,8 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     if lbl == rc.sym_inst_snap {
         rc.audit_opened = inc(rc.audit_opened);
         let mon0 = rc.snap_flw;
-        let mon1 = c_mon_step(inout rc.c, mon0, false, fr, lbl, pty);
-        if mon1 == none() {
+        let mon1 = c_mon_step(inout rc.c, Option::Some(mon0), false, fr, lbl, pty);
+        if mon1 == Option::None {
             rc.rejected_frames = inc(rc.rejected_frames);
             rc.audit_faulted = inc(rc.audit_faulted);
             return;
@@ -1650,7 +1643,7 @@ fn handle_request(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
         ack_encode_seq(in ack, inout rc.pkt_bytes);
         let rblen = rc.pkt_bytes.len() -% rboff;
         push_step_packet(inout rc, i, src, chan, PROTO_FOLLOWER, rlbl, rpty, rboff, rblen, false);
-        if mon3 != none() && ltag(in rc.c, mon3) == LTag::End {
+        if ended(in rc.c, mon3) {
             rc.audit_closed = inc(rc.audit_closed);
         } else {
             rc.audit_faulted = inc(rc.audit_faulted);
@@ -1664,39 +1657,44 @@ fn take_outstanding(
     inout rc.{nd_out_head, nd_out_tail, out_next, out_chan}: RaftCluster,
     i: u64,
     chan: u64,
-) -> u64 {
-    let mut prev = none();
-    let mut cur = sw(in rc.nd_out_head, i);
+) -> Option[u64] {
+    let mut prev: Option[u64] = Option::None;
+    let mut next = opt(in rc.nd_out_head, i);
     loop {
-        if cur == none() {
-            return none();
-        }
+        let Option::Some(cur) = next else {
+            return Option::None;
+        };
+        next = opt(in rc.out_next, cur);
         if sw(in rc.out_chan, cur) == chan {
-            let nxt = sw(in rc.out_next, cur);
-            if prev == none() {
-                setw(inout rc.nd_out_head, i, nxt);
-            } else {
-                setw(inout rc.out_next, prev, nxt);
+            match prev {
+                Option::Some(before) => set_opt(inout rc.out_next, before, next),
+                Option::None => set_opt(inout rc.nd_out_head, i, next),
             }
-            if nxt == none() {
-                setw(inout rc.nd_out_tail, i, prev);
+            if next == Option::None {
+                set_opt(inout rc.nd_out_tail, i, prev);
             }
-            setw(inout rc.out_next, cur, none());
-            return cur;
+            set_opt(inout rc.out_next, cur, Option::None);
+            return Option::Some(cur);
         }
-        prev = cur;
-        cur = sw(in rc.out_next, cur);
+        prev = Option::Some(cur);
+    }
+}
+
+// Whether a monitor stepped to the end of its protocol.
+fn ended(in c: C, state: Option[u64]) -> bool {
+    match state {
+        Option::Some(t) => ltag(in c, t) == LTag::End,
+        Option::None => false,
     }
 }
 
 fn handle_response(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     let chan = sw(in rc.pkt_chan, p);
-    let slot = take_outstanding(inout rc, i, chan);
-    if slot == none() {
+    let Option::Some(slot) = take_outstanding(inout rc, i, chan) else {
         rc.stale_responses = inc(rc.stale_responses);
         return;
-    }
-    let mon0 = sw(in rc.out_mon, slot);
+    };
+    let mon0 = opt(in rc.out_mon, slot);
     let kind = sw(in rc.out_kind, slot);
     let o_term = sw(in rc.out_term, slot);
     let o_peer = sw(in rc.out_peer, slot);
@@ -1711,7 +1709,7 @@ fn handle_response(inout rc: RaftCluster, i: u64, p: u64, now: u64) {
     let blen = sw(in rc.pkt_blen, p);
 
     let mon1 = c_mon_step(inout rc.c, mon0, false, fr, lbl, pty);
-    if mon1 == none() || ltag(in rc.c, mon1) != LTag::End {
+    if !ended(in rc.c, mon1) {
         rc.rejected_frames = inc(rc.rejected_frames);
         rc.audit_faulted = inc(rc.audit_faulted);
         return;
@@ -1874,30 +1872,28 @@ fn expire_outstanding(
     i: u64,
     now: u64,
 ) {
-    let mut prev = none();
-    let mut cur = sw(in rc.nd_out_head, i);
+    let mut prev: Option[u64] = Option::None;
+    let mut next = opt(in rc.nd_out_head, i);
     loop {
-        if cur == none() {
+        let Option::Some(cur) = next else {
             break;
-        }
-        let nxt = sw(in rc.out_next, cur);
+        };
+        next = opt(in rc.out_next, cur);
         if sw(in rc.out_deadline, cur) <= now {
-            if prev == none() {
-                setw(inout rc.nd_out_head, i, nxt);
-            } else {
-                setw(inout rc.out_next, prev, nxt);
+            match prev {
+                Option::Some(before) => set_opt(inout rc.out_next, before, next),
+                Option::None => set_opt(inout rc.nd_out_head, i, next),
             }
-            if nxt == none() {
-                setw(inout rc.nd_out_tail, i, prev);
+            if next == Option::None {
+                set_opt(inout rc.nd_out_tail, i, prev);
             }
-            setw(inout rc.out_next, cur, none());
+            set_opt(inout rc.out_next, cur, Option::None);
             rc.out_free.push(cur);
             rc.timeouts = inc(rc.timeouts);
             rc.audit_faulted = inc(rc.audit_faulted);
         } else {
-            prev = cur;
+            prev = Option::Some(cur);
         }
-        cur = nxt;
     }
 }
 
@@ -1906,22 +1902,21 @@ fn node_step(inout rc: RaftCluster, i: u64, now: u64) {
         clear_node_inbox(inout rc, i);
         return;
     }
-    let mut pk = sw(in rc.nd_inbox_head, i);
-    setw(inout rc.nd_inbox_head, i, none());
-    setw(inout rc.nd_inbox_tail, i, none());
+    let mut next = opt(in rc.nd_inbox_head, i);
+    set_opt(inout rc.nd_inbox_head, i, Option::None);
+    set_opt(inout rc.nd_inbox_tail, i, Option::None);
     loop {
-        if pk == none() {
+        let Option::Some(pk) = next else {
             break;
-        }
-        let nxt = sw(in rc.pkt_next, pk);
-        setw(inout rc.pkt_next, pk, none());
+        };
+        next = opt(in rc.pkt_next, pk);
+        set_opt(inout rc.pkt_next, pk, Option::None);
         if sb(in rc.pkt_request.as_slice(), pk) {
             let src = sw(in rc.pkt_src, pk);
             let chan = sw(in rc.pkt_chan, pk);
             if !seen_insert(inout rc, i, src, chan) {
                 rc.duplicate_requests = inc(rc.duplicate_requests);
                 free_pkt_slot(inout rc, pk);
-                pk = nxt;
                 continue;
             }
             handle_request(inout rc, i, pk, now);
@@ -1929,7 +1924,6 @@ fn node_step(inout rc: RaftCluster, i: u64, now: u64) {
             handle_response(inout rc, i, pk, now);
         }
         free_pkt_slot(inout rc, pk);
-        pk = nxt;
     }
     expire_outstanding(inout rc, i, now);
     if sw(in rc.nd_role, i) != RaftRole::Leader && now >= sw(in rc.nd_election_deadline, i) {
@@ -1951,23 +1945,23 @@ fn node_next_wake(in rc: RaftCluster, i: u64) -> u64 {
     } else {
         sw(in rc.nd_election_deadline, i)
     };
-    let mut cur = sw(in rc.nd_out_head, i);
+    let mut next = opt(in rc.nd_out_head, i);
     loop {
-        if cur == none() {
+        let Option::Some(cur) = next else {
             break;
-        }
+        };
         let d = sw(in rc.out_deadline, cur);
         if d < t {
             t = d;
         }
-        cur = sw(in rc.out_next, cur);
+        next = opt(in rc.out_next, cur);
     }
     t
 }
 
 fn node_persistent_differs(in rc: RaftCluster, i: u64) -> bool {
     if sw(in rc.nd_term, i) != sw(in rc.sy_term, i)
-        || sw(in rc.nd_voted_for, i) != sw(in rc.sy_voted_for, i)
+        || opt(in rc.nd_voted_for, i) != opt(in rc.sy_voted_for, i)
         || sw(in rc.nd_snap_index, i) != sw(in rc.sy_snap_index, i)
         || sw(in rc.nd_snap_term, i) != sw(in rc.sy_snap_term, i)
     {
@@ -2010,13 +2004,13 @@ fn sy_copy_from_node(
     i: u64,
 ) {
     let term = sw(in rc.nd_term, i);
-    let vf = sw(in rc.nd_voted_for, i);
+    let vf = opt(in rc.nd_voted_for, i);
     let si = sw(in rc.nd_snap_index, i);
     let st = sw(in rc.nd_snap_term, i);
     let off = sw(in rc.nd_log_off, i);
     let len = sw(in rc.nd_log_len, i);
     setw(inout rc.sy_term, i, term);
-    setw(inout rc.sy_voted_for, i, vf);
+    set_opt(inout rc.sy_voted_for, i, vf);
     setw(inout rc.sy_snap_index, i, si);
     setw(inout rc.sy_snap_term, i, st);
     sy_log_set_from_arena(inout rc, i, off, len);
@@ -2035,13 +2029,13 @@ fn sy_copy_from_recovered(
     }: RaftCluster,
     i: u64,
     term: u64,
-    voted_for: u64,
+    voted_for: Option[u64],
     snap_index: u64,
     snap_term: u64,
     in log_s: Slice[RaftEntry],
 ) {
     setw(inout rc.sy_term, i, term);
-    setw(inout rc.sy_voted_for, i, voted_for);
+    set_opt(inout rc.sy_voted_for, i, voted_for);
     setw(inout rc.sy_snap_index, i, snap_index);
     setw(inout rc.sy_snap_term, i, snap_term);
     sy_log_set_from_slice(inout rc, i, in log_s);
@@ -2061,13 +2055,13 @@ fn node_restore_from_slice(
     }: RaftCluster,
     i: u64,
     term: u64,
-    voted_for: u64,
+    voted_for: Option[u64],
     snap_index: u64,
     snap_term: u64,
     in log_s: Slice[RaftEntry],
 ) {
     setw(inout rc.nd_term, i, term);
-    setw(inout rc.nd_voted_for, i, voted_for);
+    set_opt(inout rc.nd_voted_for, i, voted_for);
     node_log_replace_from_slice(inout rc, i, in log_s);
     setw(inout rc.nd_snap_index, i, snap_index);
     setw(inout rc.nd_snap_term, i, snap_term);
@@ -2450,7 +2444,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         ev_kind: ChunkSeq::new[u64](),
         ev_node: ChunkSeq::new[u64](),
         chaos_next: 0,
-        chaos_pending_node: none(),
+        chaos_pending_node: Option::None,
         part_start: ChunkSeq::new[u64](),
         part_end: ChunkSeq::new[u64](),
         part_bits: ChunkSeq::new[u8](),
@@ -2459,7 +2453,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         nd_done: ChunkSeq::new[bool](),
         nd_incarnation: ChunkSeq::new[u64](),
         nd_term: ChunkSeq::new[u64](),
-        nd_voted_for: ChunkSeq::new[u64](),
+        nd_voted_for: ChunkSeq::new[Option[u64]](),
         nd_snap_index: ChunkSeq::new[u64](),
         nd_snap_term: ChunkSeq::new[u64](),
         nd_initial_members: initial_members,
@@ -2472,17 +2466,17 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         nd_next_channel: ChunkSeq::new[u64](),
         nd_has_contact: ChunkSeq::new[bool](),
         nd_last_contact: ChunkSeq::new[u64](),
-        nd_inbox_head: ChunkSeq::new[u64](),
-        nd_inbox_tail: ChunkSeq::new[u64](),
-        nd_out_head: ChunkSeq::new[u64](),
-        nd_out_tail: ChunkSeq::new[u64](),
+        nd_inbox_head: ChunkSeq::new[Option[u64]](),
+        nd_inbox_tail: ChunkSeq::new[Option[u64]](),
+        nd_out_head: ChunkSeq::new[Option[u64]](),
+        nd_out_tail: ChunkSeq::new[Option[u64]](),
         nd_log_off: ChunkSeq::new[u64](),
         nd_log_len: ChunkSeq::new[u64](),
         nd_log_cap: ChunkSeq::new[u64](),
         nd_next_index: ChunkSeq::new[u64](),
         nd_match_index: ChunkSeq::new[u64](),
         sy_term: ChunkSeq::new[u64](),
-        sy_voted_for: ChunkSeq::new[u64](),
+        sy_voted_for: ChunkSeq::new[Option[u64]](),
         sy_snap_index: ChunkSeq::new[u64](),
         sy_snap_term: ChunkSeq::new[u64](),
         sy_log_off: ChunkSeq::new[u64](),
@@ -2492,13 +2486,13 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         sy_pool: ChunkSeq::new[RaftEntry](),
         tmp_entries: ChunkSeq::new[RaftEntry](),
         out_chan: ChunkSeq::new[u64](),
-        out_mon: ChunkSeq::new[u64](),
+        out_mon: ChunkSeq::new[Option[u64]](),
         out_deadline: ChunkSeq::new[u64](),
         out_kind: ChunkSeq::new[u64](),
         out_term: ChunkSeq::new[u64](),
         out_peer: ChunkSeq::new[u64](),
         out_last: ChunkSeq::new[u64](),
-        out_next: ChunkSeq::new[u64](),
+        out_next: ChunkSeq::new[Option[u64]](),
         out_free: ChunkSeq::new[u64](),
         pkt_src: ChunkSeq::new[u64](),
         pkt_dst: ChunkSeq::new[u64](),
@@ -2509,7 +2503,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         pkt_request: ChunkSeq::new[bool](),
         pkt_boff: ChunkSeq::new[u64](),
         pkt_blen: ChunkSeq::new[u64](),
-        pkt_next: ChunkSeq::new[u64](),
+        pkt_next: ChunkSeq::new[Option[u64]](),
         pkt_free: ChunkSeq::new[u64](),
         pkt_bytes: ChunkSeq::new[u8](),
         pkt_compact_at: 65536,
@@ -2590,7 +2584,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         rc.nd_done.push(false);
         rc.nd_incarnation.push(0);
         rc.nd_term.push(0);
-        rc.nd_voted_for.push(none());
+        rc.nd_voted_for.push(Option::None);
         rc.nd_snap_index.push(0);
         rc.nd_snap_term.push(0);
         rc.nd_role.push(RaftRole::Follower);
@@ -2599,10 +2593,10 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         rc.nd_next_channel.push(0);
         rc.nd_has_contact.push(false);
         rc.nd_last_contact.push(0);
-        rc.nd_inbox_head.push(none());
-        rc.nd_inbox_tail.push(none());
-        rc.nd_out_head.push(none());
-        rc.nd_out_tail.push(none());
+        rc.nd_inbox_head.push(Option::None);
+        rc.nd_inbox_tail.push(Option::None);
+        rc.nd_out_head.push(Option::None);
+        rc.nd_out_tail.push(Option::None);
         rc.nd_log_off.push(i *% init_cap);
         rc.nd_log_len.push(0);
         rc.nd_log_cap.push(init_cap);
@@ -2612,7 +2606,7 @@ pub fn raft_new(seed: u64, in cfg: RaftCfg) -> RaftCluster {
         rc.nd_heartbeat_deadline.push(0);
         if cfg.durable {
             rc.sy_term.push(0);
-            rc.sy_voted_for.push(none());
+            rc.sy_voted_for.push(Option::None);
             rc.sy_snap_index.push(0);
             rc.sy_snap_term.push(0);
             rc.sy_log_off.push(i *% init_cap);
@@ -2731,7 +2725,7 @@ pub fn raft_step_chaos(inout rc: RaftCluster, now: u64) -> RaftStepOut {
             }
         } else if !sb(in rc.nd_up.as_slice(), node) {
             if rc.cfg.durable {
-                rc.chaos_pending_node = node;
+                rc.chaos_pending_node = Option::Some(node);
                 return RaftStepOut {
                     code: RaftStepCode::NeedChaosRecover,
                     arg: node,
@@ -2755,14 +2749,14 @@ pub fn raft_chaos_finish_restart(
     now: u64,
     ok: bool,
     term: u64,
-    voted_for: u64,
+    voted_for: Option[u64],
     snap_index: u64,
     snap_term: u64,
     in log_s: Slice[RaftEntry],
 ) -> RaftStepOut {
     let matches_synced = ok
         && term == sw(in rc.sy_term, node)
-        && voted_for == sw(in rc.sy_voted_for, node)
+        && voted_for == opt(in rc.sy_voted_for, node)
         && snap_index == sw(in rc.sy_snap_index, node)
         && snap_term == sw(in rc.sy_snap_term, node)
         && log_s.len() == sw(in rc.sy_log_len, node)
@@ -2791,7 +2785,7 @@ pub fn raft_chaos_finish_restart(
             }
         } else if !sb(in rc.nd_up.as_slice(), nd) {
             if rc.cfg.durable {
-                rc.chaos_pending_node = nd;
+                rc.chaos_pending_node = Option::Some(nd);
                 return RaftStepOut {
                     code: RaftStepCode::NeedChaosRecover,
                     arg: nd,
@@ -2885,7 +2879,7 @@ pub fn raft_step_node(inout rc: RaftCluster, i: u64, now: u64) -> RaftStepOut {
 pub fn raft_node_persistent(in rc: RaftCluster, i: u64) -> RaftPersistOut {
     RaftPersistOut {
         term: sw(in rc.nd_term, i),
-        voted_for: sw(in rc.nd_voted_for, i),
+        voted_for: opt(in rc.nd_voted_for, i),
         snap_index: sw(in rc.nd_snap_index, i),
         snap_term: sw(in rc.nd_snap_term, i),
         log_off: sw(in rc.nd_log_off, i),
@@ -2896,7 +2890,7 @@ pub fn raft_node_persistent(in rc: RaftCluster, i: u64) -> RaftPersistOut {
 pub fn raft_node_synced(in rc: RaftCluster, i: u64) -> RaftPersistOut {
     RaftPersistOut {
         term: sw(in rc.sy_term, i),
-        voted_for: sw(in rc.sy_voted_for, i),
+        voted_for: opt(in rc.sy_voted_for, i),
         snap_index: sw(in rc.sy_snap_index, i),
         snap_term: sw(in rc.sy_snap_term, i),
         log_off: sw(in rc.sy_log_off, i),
@@ -2911,7 +2905,7 @@ pub fn raft_finish_node_persist(
     err_kind: u64,
     torn: bool,
     rec_term: u64,
-    rec_vf: u64,
+    rec_vf: Option[u64],
     rec_si: u64,
     rec_st: u64,
     in rec_log: Slice[RaftEntry],
@@ -2981,8 +2975,8 @@ pub fn raft_shutdown_and_digest(
     let mut digest = FNV_OFFSET;
     for i in 0..rc.n {
         digest = mix_fnv(digest, sw(in rc.nd_term, i));
-        let vf = sw(in rc.nd_voted_for, i);
-        digest = mix_fnv(digest, if vf == none() { MAX_U64 } else { vf });
+        // The digest word of no vote is MAX_U64.
+        digest = mix_fnv(digest, opt(in rc.nd_voted_for, i).unwrap_or(MAX_U64));
         digest = mix_fnv(digest, sw(in rc.nd_commit, i));
         digest = mix_fnv(digest, sw(in rc.nd_snap_index, i));
         let off = sw(in rc.nd_log_off, i);

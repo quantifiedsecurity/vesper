@@ -1,5 +1,4 @@
 import MetatheoryFull
-import Std
 
 /-! Finite model syntax. No source compiler or runtime observation is asserted. -/
 namespace Vesper.ResourceModel42

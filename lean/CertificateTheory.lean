@@ -1,4 +1,3 @@
-import Std
 
 /-! Semantic replay of the theory rules used by source verification receipts.
 Indices in decoded rows, clauses, and term tables refer to the supplied query.

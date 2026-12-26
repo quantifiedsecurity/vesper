@@ -1,4 +1,3 @@
-import Std
 
 /- Independent replay of the model payload of a Boolean or word receipt.
    Variables are one-based. Each pair of adjacent offsets in the external

@@ -1,4 +1,3 @@
-import Std
 
 /-!
 Handwritten exact-integer model, checked by Lean 4.35. This is not an extractor

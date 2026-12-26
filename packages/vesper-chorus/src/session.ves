@@ -1,12 +1,11 @@
 // Module session of @vesper/chorus (see lib.ves): dynamic protocol Monitor,
 // LeakAuditor, and Endpoint sequence-dedup / reorder state machine.
 use self::{new_c, C};
-use self::local::{alpha_eq, emit_l, la, lb, lbr, lc, ld, lkn, lt, read_local, unfold};
+use self::local::{NOT_UNFOLDED, alpha_eq, emit_l, la, lb, lbr, lc, ld, lkn, lt, read_local, unfold};
 use self::project::project_role;
 use self::tree::read_chor;
-use self::util::{Br, LTag, Out, add, inc, intern_slice, iw, none, setw, sw, tb_str, tb_sym};
+use self::util::{Br, LTag, MAX_U64, Out, add, inc, intern_slice, iw, opt, setw, sw, tb_str, tb_sym};
 
-const MAX_U64: u64 = 18446744073709551615;
 const REORDER_LIMIT: u64 = 1024;
 const NODE_STRIDE: u64 = 8;
 const REORDER_STRIDE: u64 = 5;
@@ -280,7 +279,8 @@ fn m_kn(in m: Mon, id: u64) -> u64 {
     sw(in m.nodes, add(id *% NODE_STRIDE, 6))
 }
 
-fn m_unf(in m: Mon, id: u64) -> u64 {
+// The unfolding of node `id`. A node that unfolding never reached is its own.
+fn m_unfold(in m: Mon, id: u64) -> u64 {
     sw(in m.nodes, add(id *% NODE_STRIDE, 7))
 }
 
@@ -429,11 +429,6 @@ fn end_violation(inout m: Mon, send: bool, peer: u64) {
     m.err_b = eb;
 }
 
-fn m_unfold(in m: Mon, id: u64) -> u64 {
-    let u = m_unf(in m, id);
-    if u != none() { u } else { id }
-}
-
 // BFS over reachable nodes in `c` starting from `start`, ensuring `c.lu` is
 // populated for every reachable node before packing into `Mon`.
 fn pre_unfold(inout c: C, start: u64) {
@@ -513,7 +508,8 @@ fn pack_from_c(inout c: C, start: u64, role_sym: u64) -> Mon {
         let d = sw(in c.ld, i);
         let ks = sw(in c.lks, i);
         let kn = sw(in c.lkn, i);
-        let lu = sw(in c.lu, i);
+        let u = sw(in c.lu, i);
+        let lu = if u != NOT_UNFOLDED { u } else { i };
         m.nodes.push(t);
         m.nodes.push(a);
         m.nodes.push(b);
@@ -551,15 +547,15 @@ fn copy_c_errors_to_mon(in c: C, inout m.{err_words, sy_len, sy_off, sy_txt}: Mo
     }
 }
 
-fn find_role_in_c(inout c: C, in role_bytes: Slice[u8]) -> u64 {
+fn find_role_in_c(inout c: C, in role_bytes: Slice[u8]) -> Option[u64] {
     let target = intern_slice(inout c, in role_bytes, 0, role_bytes.len());
     let nr = c.ro.len();
     for i in 0..nr {
         if sw(in c.ro, i) == target {
-            return i;
+            return Option::Some(i);
         }
     }
-    none()
+    Option::None
 }
 
 pub fn mon_new(in w: Slice[u64], in t: Slice[u8], in role: Str) -> Mon {
@@ -583,20 +579,18 @@ pub fn mon_parsed(inout c: C, in role: Str) -> Mon {
 }
 
 fn monitor_for(inout c: C, in role: Str) -> Mon {
-    let r = find_role_in_c(inout c, in role.as_bytes());
-    if r == none() {
+    let Option::Some(r) = find_role_in_c(inout c, in role.as_bytes()) else {
         let mut m = empty_mon();
         m.status = MonStatus::UnknownRole;
         m.err_a.extend(in role.as_bytes());
         return m;
-    }
-    let proj = project_role(inout c, r);
-    if c.failed {
+    };
+    let Option::Some(proj) = project_role(inout c, r) else {
         let mut m = empty_mon();
         m.status = MonStatus::ProjectionError;
         copy_c_errors_to_mon(in c, inout m);
         return m;
-    }
+    };
     let role_sym = sw(in c.ro, r);
     pack_from_c(inout c, proj, role_sym)
 }
@@ -604,20 +598,18 @@ fn monitor_for(inout c: C, in role: Str) -> Mon {
 pub fn mon_bind(in w: Slice[u64], in t: Slice[u8], in role: Str) -> Mon {
     let mut c = new_c();
     let at = read_chor(inout c, in w, in t, 0);
-    let r = find_role_in_c(inout c, in role.as_bytes());
-    if r == none() {
+    let Option::Some(r) = find_role_in_c(inout c, in role.as_bytes()) else {
         let mut m = empty_mon();
         m.status = MonStatus::UnknownRole;
         m.err_a.extend(in role.as_bytes());
         return m;
-    }
-    let proj = project_role(inout c, r);
-    if c.failed {
+    };
+    let Option::Some(proj) = project_role(inout c, r) else {
         let mut m = empty_mon();
         m.status = MonStatus::ProjectionError;
         copy_c_errors_to_mon(in c, inout m);
         return m;
-    }
+    };
     let rlen = iw(in w, at);
     let rust = read_local(inout c, in w, in t, inc(at), rlen);
     if !alpha_eq(inout c, proj, rust) {
@@ -673,27 +665,27 @@ pub fn mon_status(in m: Mon) -> u64 {
     m.status
 }
 
-pub fn mon_role_id(in m: Mon, in name: Str) -> u64 {
+pub fn mon_role_id(in m: Mon, in name: Str) -> Option[u64] {
     let nr = m.ro.len();
     for i in 0..nr {
         let sym = sw(in m.ro, i);
         if m_sym_eq(in m, sym, in name.as_bytes()) {
-            return i;
+            return Option::Some(i);
         }
     }
-    none()
+    Option::None
 }
 
 pub fn mon_is_end(in m: Mon) -> bool {
     m.cur == m.l_end
 }
 
-pub fn mon_awaiting(in m: Mon) -> u64 {
+pub fn mon_awaiting(in m: Mon) -> Option[u64] {
     let tag = m_tag(in m, m.cur);
     if tag == LTag::Recv || tag == LTag::Offer {
-        m_a(in m, m.cur)
+        Option::Some(m_a(in m, m.cur))
     } else {
-        none()
+        Option::None
     }
 }
 
@@ -762,20 +754,20 @@ pub fn mon_emit_current(inout m: Mon) {
 fn step_slice(inout m: Mon, send: bool, peer: u64, in label: Slice[u8], in pty: Slice[u8]) -> u64 {
     let cur = m.cur;
     let tag = m_tag(in m, cur);
-    let mut found_next = none();
+    let mut found_next: Option[u64] = Option::None;
     if send && tag == LTag::Send {
         if m_a(in m, cur) == peer
             && m_sym_eq(in m, m_b(in m, cur), in label)
             && m_sym_eq(in m, m_c(in m, cur), in pty)
         {
-            found_next = m_d(in m, cur);
+            found_next = Option::Some(m_d(in m, cur));
         }
     } else if !send && tag == LTag::Recv {
         if m_a(in m, cur) == peer
             && m_sym_eq(in m, m_b(in m, cur), in label)
             && m_sym_eq(in m, m_c(in m, cur), in pty)
         {
-            found_next = m_d(in m, cur);
+            found_next = Option::Some(m_d(in m, cur));
         }
     } else if ((send && tag == LTag::Select) || (!send && tag == LTag::Offer))
         && m_a(in m, cur) == peer
@@ -785,13 +777,13 @@ fn step_slice(inout m: Mon, send: bool, peer: u64, in label: Slice[u8], in pty: 
             let ls = m_br(in m, cur, i, Br::Label);
             let ps = m_br(in m, cur, i, Br::Payload);
             if m_sym_eq(in m, ls, in label) && m_sym_eq(in m, ps, in pty) {
-                found_next = m_br(in m, cur, i, Br::Next);
+                found_next = Option::Some(m_br(in m, cur, i, Br::Next));
                 break;
             }
         }
     }
-    if found_next != none() {
-        m.cur = m_unfold(in m, found_next);
+    if let Option::Some(next) = found_next {
+        m.cur = m_unfold(in m, next);
         return StepErr::Ok;
     }
     write_violation(inout m, send, peer, in label, in pty);
@@ -801,14 +793,14 @@ fn step_slice(inout m: Mon, send: bool, peer: u64, in label: Slice[u8], in pty: 
 fn step_syms(inout m: Mon, send: bool, peer: u64, lsym: u64, psym: u64) -> u64 {
     let cur = m.cur;
     let tag = m_tag(in m, cur);
-    let mut found_next = none();
+    let mut found_next: Option[u64] = Option::None;
     if send && tag == LTag::Send {
         if m_a(in m, cur) == peer && m_b(in m, cur) == lsym && m_c(in m, cur) == psym {
-            found_next = m_d(in m, cur);
+            found_next = Option::Some(m_d(in m, cur));
         }
     } else if !send && tag == LTag::Recv {
         if m_a(in m, cur) == peer && m_b(in m, cur) == lsym && m_c(in m, cur) == psym {
-            found_next = m_d(in m, cur);
+            found_next = Option::Some(m_d(in m, cur));
         }
     } else if ((send && tag == LTag::Select) || (!send && tag == LTag::Offer))
         && m_a(in m, cur) == peer
@@ -816,13 +808,13 @@ fn step_syms(inout m: Mon, send: bool, peer: u64, lsym: u64, psym: u64) -> u64 {
         let n = m_kn(in m, cur);
         for i in 0..n {
             if m_br(in m, cur, i, Br::Label) == lsym && m_br(in m, cur, i, Br::Payload) == psym {
-                found_next = m_br(in m, cur, i, Br::Next);
+                found_next = Option::Some(m_br(in m, cur, i, Br::Next));
                 break;
             }
         }
     }
-    if found_next != none() {
-        m.cur = m_unfold(in m, found_next);
+    if let Option::Some(next) = found_next {
+        m.cur = m_unfold(in m, next);
         return StepErr::Ok;
     }
     begin_violation(inout m, send);
@@ -863,12 +855,15 @@ pub fn mon_on_action(inout m: Mon, in name: Str) -> u64 {
 // Endpoint sequence-dedup and reorder operations on Mon
 
 pub fn mon_ep_send(inout m: Mon, in to_name: Str, in label: Str, in payload: Str) -> EpSendOut {
-    let peer = mon_role_id(in m, in to_name);
-    if peer == none() {
+    let Option::Some(peer) = mon_role_id(in m, in to_name) else {
         m.err_a.clear();
         m.err_a.extend(in to_name.as_bytes());
-        return EpSendOut { status: EpSendStatus::UnknownRole, peer: 0, seq: 0 };
-    }
+        return EpSendOut {
+            status: EpSendStatus::UnknownRole,
+            peer: 0,
+            seq: 0
+        };
+    };
     mon_ep_send_at(inout m, peer, in label, in payload)
 }
 
@@ -885,15 +880,15 @@ pub fn mon_ep_send_at(inout m: Mon, peer: u64, in label: Str, in payload: Str) -
     EpSendOut { status: EpSendStatus::Ok, peer, seq }
 }
 
-fn reorder_find(in m: Mon, peer: u64, seq: u64) -> u64 {
+fn reorder_find(in m: Mon, peer: u64, seq: u64) -> Option[u64] {
     let n = m.reorder.len() / REORDER_STRIDE;
     for i in 0..n {
         let base = i *% REORDER_STRIDE;
         if sw(in m.reorder, base) == peer && sw(in m.reorder, inc(base)) == seq {
-            return i;
+            return Option::Some(i);
         }
     }
-    none()
+    Option::None
 }
 
 fn reorder_remove(inout m.{reorder}: Mon, idx: u64) {
@@ -911,22 +906,28 @@ fn reorder_remove(inout m.{reorder}: Mon, idx: u64) {
 }
 
 pub fn mon_ep_pre_recv(inout m: Mon, in from_name: Str) -> EpPreRecvOut {
-    let peer = mon_role_id(in m, in from_name);
-    if peer == none() {
+    let Option::Some(peer) = mon_role_id(in m, in from_name) else {
         m.err_a.clear();
         m.err_a.extend(in from_name.as_bytes());
-        return EpPreRecvOut { status: EpPreRecvStatus::UnknownRole, peer: 0, slot: 0 };
-    }
+        return EpPreRecvOut {
+            status: EpPreRecvStatus::UnknownRole,
+            peer: 0,
+            slot: 0
+        };
+    };
     mon_ep_pre_recv_at(inout m, peer)
 }
 
 // `mon_ep_pre_recv` from the role with index `peer`.
 pub fn mon_ep_pre_recv_at(inout m: Mon, peer: u64) -> EpPreRecvOut {
     let want = sw(in m.recv_seq, peer);
-    let idx = reorder_find(in m, peer, want);
-    if idx == none() {
-        return EpPreRecvOut { status: EpPreRecvStatus::NeedTransport, peer, slot: 0 };
-    }
+    let Option::Some(idx) = reorder_find(in m, peer, want) else {
+        return EpPreRecvOut {
+            status: EpPreRecvStatus::NeedTransport,
+            peer,
+            slot: 0
+        };
+    };
     let base = idx *% REORDER_STRIDE;
     let slot = sw(in m.reorder, add(base, 2));
     let lsym = sw(in m.reorder, add(base, 3));
@@ -985,7 +986,7 @@ pub fn mon_ep_on_frame_bytes(
         return EpFrameStatus::Misrouted;
     }
     let want = sw(in m.recv_seq, exp_from);
-    if f_seq < want || reorder_find(in m, exp_from, f_seq) != none() {
+    if f_seq < want || reorder_find(in m, exp_from, f_seq) != Option::None {
         return EpFrameStatus::Duplicate;
     }
     if f_seq -% want > REORDER_LIMIT {
@@ -1019,16 +1020,28 @@ pub fn mon_ep_on_frame_bytes(
 // ---------------------------------------------------------------------------
 // Shared monitor step helper on `C` for Raft's RawSession monitors
 
-pub fn c_mon_step(inout c: C, cur: u64, send: bool, peer: u64, lsym: u64, psym: u64) -> u64 {
+// The unfolded state after one step, or None when the monitor refuses it or
+// had already refused an earlier one.
+pub fn c_mon_step(
+    inout c: C,
+    state: Option[u64],
+    send: bool,
+    peer: u64,
+    lsym: u64,
+    psym: u64,
+) -> Option[u64] {
+    let Option::Some(cur) = state else {
+        return Option::None;
+    };
     let tag = lt(in c, cur);
-    let mut found_next = none();
+    let mut found_next: Option[u64] = Option::None;
     if send && tag == LTag::Send {
         if la(in c, cur) == peer && lb(in c, cur) == lsym && lc(in c, cur) == psym {
-            found_next = ld(in c, cur);
+            found_next = Option::Some(ld(in c, cur));
         }
     } else if !send && tag == LTag::Recv {
         if la(in c, cur) == peer && lb(in c, cur) == lsym && lc(in c, cur) == psym {
-            found_next = ld(in c, cur);
+            found_next = Option::Some(ld(in c, cur));
         }
     } else if ((send && tag == LTag::Select) || (!send && tag == LTag::Offer))
         && la(in c, cur) == peer
@@ -1036,24 +1049,26 @@ pub fn c_mon_step(inout c: C, cur: u64, send: bool, peer: u64, lsym: u64, psym: 
         let n = lkn(in c, cur);
         for i in 0..n {
             if lbr(in c, cur, i, Br::Label) == lsym && lbr(in c, cur, i, Br::Payload) == psym {
-                found_next = lbr(in c, cur, i, Br::Next);
+                found_next = Option::Some(lbr(in c, cur, i, Br::Next));
                 break;
             }
         }
     }
-    if found_next != none() {
-        unfold(inout c, found_next)
-    } else {
-        none()
-    }
+    let Option::Some(next) = found_next else {
+        return Option::None;
+    };
+    Option::Some(unfold(inout c, next))
 }
 
-pub fn c_mon_action(inout c: C, cur: u64, asym: u64) -> u64 {
+pub fn c_mon_action(inout c: C, state: Option[u64], asym: u64) -> Option[u64] {
+    let Option::Some(cur) = state else {
+        return Option::None;
+    };
     if lt(in c, cur) == LTag::Action && la(in c, cur) == asym {
         let nx = lb(in c, cur);
-        unfold(inout c, nx)
+        Option::Some(unfold(inout c, nx))
     } else {
-        none()
+        Option::None
     }
 }
 
@@ -1062,16 +1077,22 @@ test {
 
     fn test_parse_projects_source_body() -> bool {
         let mut c = parse(in "roles A, B; A -> B: Request(u64); B -> A: Reply();");
-        let start = project_role(inout c, 0);
-        !c.failed && lt(in c, start) == LTag::Send
+        match project_role(inout c, 0) {
+            Option::Some(start) => !c.failed && lt(in c, start) == LTag::Send,
+            Option::None => false,
+        }
     }
 
     fn test_monitor_roles_share_one_parse() -> bool {
         let mut c = parse(in "roles A, B; A -> B: Request(u64); B -> A: Reply();");
         let mut a = mon_parsed(inout c, in "A");
         let mut b = mon_parsed(inout c, in "B");
-        let src = mon_role_id(in b, in "A");
-        let dst = mon_role_id(in a, in "B");
+        let Option::Some(src) = mon_role_id(in b, in "A") else {
+            return false;
+        };
+        let Option::Some(dst) = mon_role_id(in a, in "B") else {
+            return false;
+        };
         a.status == MonStatus::Ok
             && b.status == MonStatus::Ok
             && mon_on_send(inout a, dst, in "Request", in "u64") == StepErr::Ok
@@ -1087,7 +1108,9 @@ test {
             in "roles A, B; rec L { A -> B { More(u64) { continue L; } Stop() { } } }"
         );
         let mut a = mon_parsed(inout c, in "A");
-        let dst = mon_role_id(in a, in "B");
+        let Option::Some(dst) = mon_role_id(in a, in "B") else {
+            return false;
+        };
         a.status == MonStatus::Ok
             && mon_on_send(inout a, dst, in "More", in "u64") == StepErr::Ok
             && !mon_is_end(in a)

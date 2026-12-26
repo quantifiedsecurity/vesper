@@ -2,7 +2,6 @@
    Entries may include both keys and value-slot identifiers. This model starts
    from the contents of the occupied rows. Showing that the flat arena reads
    and writes implement these list operations is a separate obligation. -/
-import Std
 
 noncomputable section
 

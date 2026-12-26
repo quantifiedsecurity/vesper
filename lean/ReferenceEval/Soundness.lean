@@ -179,6 +179,19 @@ theorem pres_setMoved (x : String) : Pres (setMoved x) := by
 
 /-- Discharge `Pres` for straight-line checker code without recursive calls. -/
 macro "pres_tac" : tactic => `(tactic| (try dsimp only; repeat (first
+  | with_reducible exact pres_pure _
+  | with_reducible exact pres_err _ _
+  | with_reducible exact pres_getEnv
+  | with_reducible exact pres_getObs
+  | with_reducible exact pres_setObs _
+  | with_reducible exact pres_expectTy _ _
+  | with_reducible exact pres_setMoved _
+  | with_reducible exact pres_requireEff _ _
+  | with_reducible exact pres_binTail _ _ _ _ _ _ _ _ _
+  | with_reducible refine pres_bind ?_ (fun _ => ?_)
+  | with_reducible refine pres_ite ?_ ?_
+  | with_reducible refine pres_forIn _ _ _ (fun _ _ => ?_)
+  | split
   | exact pres_pure _
   | exact pres_err _ _
   | exact pres_getEnv
@@ -190,8 +203,7 @@ macro "pres_tac" : tactic => `(tactic| (try dsimp only; repeat (first
   | exact pres_binTail _ _ _ _ _ _ _ _ _
   | refine pres_bind ?_ (fun _ => ?_)
   | refine pres_ite ?_ ?_
-  | refine pres_forIn _ _ _ (fun _ _ => ?_)
-  | split)))
+  | refine pres_forIn _ _ _ (fun _ _ => ?_))))
 
 theorem pres_requireEff (cx : Cx) (e : Eff) : Pres (requireEff cx e) := by
   unfold requireEff; pres_tac
@@ -199,7 +211,6 @@ theorem pres_requireEff (cx : Cx) (e : Eff) : Pres (requireEff cx e) := by
 theorem pres_apply {α : Type} {m : CM α} {s : St} {r : α × St} (hm : Pres m)
     (h : m s = Except.ok r) : names r.2.env = names s.env := hm s r h
 
-set_option maxRecDepth 8000 in
 theorem pres_binTail (cx : Cx) (op : BinOp) (r l' r' : Expr) (a b : Ty) (lf rf : Option Int) :
     Pres (binTail cx op r l' r' a b lf rf) := by
   unfold binTail; pres_tac

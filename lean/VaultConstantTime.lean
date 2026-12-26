@@ -24,7 +24,6 @@
   `tagKernel` is the tag comparison written for the machine; `tagKernel_ct`
   instantiates the theorem for it.
 -/
-import Std
 
 namespace VaultSpec
 

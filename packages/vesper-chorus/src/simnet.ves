@@ -2,8 +2,8 @@
 // SimNet packet delivery / min-heap scheduling queue state machine.
 
 use self::session::{sb, sib};
+use self::util::{MAX_U64, opt, set_opt};
 
-const MAX_U64: u64 = 18446744073709551615;
 const SM_GAMMA: u64 = 11400714819323198485;
 const SM_MUL1: u64 = 13787848793156543929;
 const SM_MUL2: u64 = 10723151780598845931;
@@ -93,7 +93,7 @@ pub struct SimNetCore {
     f_bytes: ChunkSeq[u8],
     // Mailbox queue nodes (distinct from frame slots so duplicate deliveries stay disjoint)
     q_fid: ChunkSeq[u64],
-    q_next: ChunkSeq[u64],
+    q_next: ChunkSeq[Option[u64]],
     q_free: ChunkSeq[u64],
     // Min-heap keyed by (at, id)
     h_at: ChunkSeq[u64],
@@ -103,8 +103,8 @@ pub struct SimNetCore {
     mb_chan: ChunkSeq[u64],
     mb_from: ChunkSeq[u64],
     mb_to: ChunkSeq[u64],
-    mb_head: ChunkSeq[u64],
-    mb_tail: ChunkSeq[u64],
+    mb_head: ChunkSeq[Option[u64]],
+    mb_tail: ChunkSeq[Option[u64]],
     mb_ht: ChunkSeq[u64],
     mb_mask: u64,
     mb_total: u64,
@@ -309,22 +309,22 @@ fn mb_grow(inout net.{mb_ht, mb_mask, mb_chan, mb_from, mb_to}: SimNetCore) {
     }
 }
 
-fn mb_find(in net: SimNetCore, chan: u64, from_r: u64, to_r: u64) -> u64 {
+fn mb_find(in net: SimNetCore, chan: u64, from_r: u64, to_r: u64) -> Option[u64] {
     if net.mb_mask == 0 {
-        return MAX_U64;
+        return Option::None;
     }
     let mut at = mb_hash(chan, from_r, to_r) & net.mb_mask;
     loop {
         let e = sw(in net.mb_ht, at);
         if e == 0 {
-            return MAX_U64;
+            return Option::None;
         }
         let j = e -% 1;
         if sw(in net.mb_chan, j) == chan
             && sw(in net.mb_from, j) == from_r
             && sw(in net.mb_to, j) == to_r
         {
-            return j;
+            return Option::Some(j);
         }
         at = (at +% 1) & net.mb_mask;
     }
@@ -358,8 +358,8 @@ fn mb_get_or_insert(
     net.mb_chan.push(chan);
     net.mb_from.push(from_r);
     net.mb_to.push(to_r);
-    net.mb_head.push(MAX_U64);
-    net.mb_tail.push(MAX_U64);
+    net.mb_head.push(Option::None);
+    net.mb_tail.push(Option::None);
     setw(inout net.mb_ht, at, j +% 1);
     j
 }
@@ -544,13 +544,13 @@ fn alloc_qnode(inout net.{q_fid, q_free, q_next}: SimNetCore, fid: u64) -> u64 {
     match net.q_free.pop() {
         Option::Some(qn) => {
             setw(inout net.q_fid, qn, fid);
-            setw(inout net.q_next, qn, MAX_U64);
+            set_opt(inout net.q_next, qn, Option::None);
             qn
         },
         Option::None => {
             let qn = net.q_fid.len();
             net.q_fid.push(fid);
-            net.q_next.push(MAX_U64);
+            net.q_next.push(Option::None);
             qn
         },
     }
@@ -580,14 +580,11 @@ fn push_mailbox(
     let to_r = sw(in net.f_to, fid);
     let mb = mb_get_or_insert(inout net, chan, from_r, to_r);
     let qn = alloc_qnode(inout net, fid);
-    let tail = sw(in net.mb_tail, mb);
-    if tail == MAX_U64 {
-        setw(inout net.mb_head, mb, qn);
-        setw(inout net.mb_tail, mb, qn);
-    } else {
-        setw(inout net.q_next, tail, qn);
-        setw(inout net.mb_tail, mb, qn);
+    match opt(in net.mb_tail, mb) {
+        Option::Some(tail) => set_opt(inout net.q_next, tail, Option::Some(qn)),
+        Option::None => set_opt(inout net.mb_head, mb, Option::Some(qn)),
     }
+    set_opt(inout net.mb_tail, mb, Option::Some(qn));
     net.mb_total = net.mb_total +% 1;
 }
 
@@ -640,7 +637,7 @@ pub fn simnet_core_new(seed: u64, min_lat: u64, max_lat: u64, dup_pm: u64) -> Si
         f_free: ChunkSeq::new[u64](),
         f_bytes: ChunkSeq::new[u8](),
         q_fid: ChunkSeq::new[u64](),
-        q_next: ChunkSeq::new[u64](),
+        q_next: ChunkSeq::new[Option[u64]](),
         q_free: ChunkSeq::new[u64](),
         h_at: ChunkSeq::new[u64](),
         h_id: ChunkSeq::new[u64](),
@@ -648,8 +645,8 @@ pub fn simnet_core_new(seed: u64, min_lat: u64, max_lat: u64, dup_pm: u64) -> Si
         mb_chan: ChunkSeq::new[u64](),
         mb_from: ChunkSeq::new[u64](),
         mb_to: ChunkSeq::new[u64](),
-        mb_head: ChunkSeq::new[u64](),
-        mb_tail: ChunkSeq::new[u64](),
+        mb_head: ChunkSeq::new[Option[u64]](),
+        mb_tail: ChunkSeq::new[Option[u64]](),
         mb_ht: ChunkSeq::new[u64](),
         mb_mask: 0,
         mb_total: 0,
@@ -741,13 +738,12 @@ pub enum SimRecv: _ {
 // Answers a `SimRecv`.
 pub fn simnet_core_try_recv(inout net: SimNetCore, chan: u64, from_r: u64, to_r: u64) -> u64 {
     let mb = mb_find(in net, chan, from_r, to_r);
-    if mb != MAX_U64 {
-        let qn = sw(in net.mb_head, mb);
-        if qn != MAX_U64 {
-            let next_qn = sw(in net.q_next, qn);
-            setw(inout net.mb_head, mb, next_qn);
-            if next_qn == MAX_U64 {
-                setw(inout net.mb_tail, mb, MAX_U64);
+    if let Option::Some(mb) = mb {
+        if let Option::Some(qn) = opt(in net.mb_head, mb) {
+            let next_qn = opt(in net.q_next, qn);
+            set_opt(inout net.mb_head, mb, next_qn);
+            if next_qn == Option::None {
+                set_opt(inout net.mb_tail, mb, Option::None);
             }
             let fid = sw(in net.q_fid, qn);
             net.q_free.push(qn);

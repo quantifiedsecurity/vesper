@@ -17,7 +17,7 @@
 //   Send/Recv `next.. 1|2 peer label payload`;
 //   Select/Offer `next_1.. next_n 3|4 peer n (label payload)*n`.
 // Output words use the same forms with one word, a symbol id, per string.
-use self::util::{inc, none, iw, Out};
+use self::util::{inc, iw, Out};
 use self::explore::{XErr, explore_run};
 use self::local::{are_dual, emit_l, l_init, read_local};
 use self::parse::parse_src;
@@ -354,23 +354,20 @@ pub fn check_chor(in w: Slice[u64], in t: Slice[u8]) -> C {
     c
 }
 
-// `project_role` for role `role`, or `project_all` when `role` is
-// `none()`: `out` is `0 n (len local..)*n` or `1` and the error words
+// `project_role` for role `role`, or `project_all` when `role` is None: `out` is `0 n (len local..)*n` or `1` and the error words
 // (project.ves).
-pub fn project(in w: Slice[u64], in t: Slice[u8], role: u64) -> C {
+pub fn project(in w: Slice[u64], in t: Slice[u8], role: Option[u64]) -> C {
     let mut c = new_c();
     let _ = read_chor(inout c, in w, in t, 0);
     let n = c.ro.len();
-    let (lo, hi) = if role == none() {
-        (0, n)
-    } else {
-        (role, inc(role))
+    let (lo, hi) = match role {
+        Option::Some(r) => (r, inc(r)),
+        Option::None => (0, n),
     };
     c.r#out.push(Out::Ok);
     c.r#out.push(if hi > lo { hi -% lo } else { 0 });
     for r in lo..hi {
-        let l = project_role(inout c, r);
-        if c.failed {
+        let Option::Some(l) = project_role(inout c, r) else {
             c.r#out.clear();
             c.r#out.push(Out::Failed);
             for i in 0..c.ew.len() {
@@ -378,7 +375,7 @@ pub fn project(in w: Slice[u64], in t: Slice[u8], role: u64) -> C {
                 c.r#out.push(x);
             }
             return c;
-        }
+        };
         let at = c.r#out.len();
         c.r#out.push(0);
         emit_l_into_out(inout c, l, at);
@@ -392,23 +389,30 @@ fn emit_l_into_out(inout c: C, l: u64, at: u64) {
     let _ = c.r#out.try_set(at, len);
 }
 
-// The exploration of the projected locals when `nlocals` is `none()`,
+// The exploration of the projected locals when `nlocals` is None,
 // else the exploration of the `nlocals` local types that follow
 // the role list. `out` is `0 states completed cut` or `1` and the error
 // words (explore.ves).
 pub fn explore(
     in w: Slice[u64],
     in t: Slice[u8],
-    nlocals: u64,
+    nlocals: Option[u64],
     max_states: u64,
     max_queue: u64,
 ) -> C {
     let mut c = new_c();
-    if nlocals == none() {
+    if let Option::Some(nlocals) = nlocals {
+        let mut at = read_roles(inout c, in w, in t, 0);
+        for _ in 0..nlocals {
+            let len = iw(in w, at);
+            let l = read_local(inout c, in w, in t, inc(at), len);
+            c.work.push(l);
+            at = at +% inc(len);
+        }
+    } else {
         let _ = read_chor(inout c, in w, in t, 0);
         for r in 0..c.ro.len() {
-            let l = project_role(inout c, r);
-            if c.failed {
+            let Option::Some(l) = project_role(inout c, r) else {
                 c.r#out.push(Out::Failed);
                 c.r#out.push(XErr::Projection);
                 for i in 0..c.ew.len() {
@@ -416,16 +420,8 @@ pub fn explore(
                     c.r#out.push(x);
                 }
                 return c;
-            }
+            };
             c.work.push(l);
-        }
-    } else {
-        let mut at = read_roles(inout c, in w, in t, 0);
-        for _ in 0..nlocals {
-            let len = iw(in w, at);
-            let l = read_local(inout c, in w, in t, inc(at), len);
-            c.work.push(l);
-            at = at +% inc(len);
         }
     }
     explore_run(inout c, max_states, max_queue);
@@ -566,7 +562,7 @@ pub fn p2_mon_status(in m: Mon) -> u64 {
     mon_status(in m)
 }
 
-pub fn p2_mon_role_id(in m: Mon, in name: Str) -> u64 {
+pub fn p2_mon_role_id(in m: Mon, in name: Str) -> Option[u64] {
     mon_role_id(in m, in name)
 }
 
@@ -574,7 +570,7 @@ pub fn p2_mon_is_end(in m: Mon) -> bool {
     mon_is_end(in m)
 }
 
-pub fn p2_mon_awaiting(in m: Mon) -> u64 {
+pub fn p2_mon_awaiting(in m: Mon) -> Option[u64] {
     mon_awaiting(in m)
 }
 
@@ -687,7 +683,7 @@ pub fn p2_config_index(in log: Slice[RaftEntry]) -> u64 {
     config_index_slice(in log)
 }
 
-pub fn p2_log_matching(in x: Slice[RaftEntry], in y: Slice[RaftEntry]) -> u64 {
+pub fn p2_log_matching(in x: Slice[RaftEntry], in y: Slice[RaftEntry]) -> Option[u64] {
     log_matching_slice(in x, in y)
 }
 
@@ -768,7 +764,7 @@ pub fn p2_raft_chaos_finish_restart(
     now: u64,
     ok: bool,
     term: u64,
-    voted_for: u64,
+    voted_for: Option[u64],
     snap_index: u64,
     snap_term: u64,
     in log_s: Slice[RaftEntry],
@@ -805,7 +801,7 @@ pub fn p2_raft_finish_node_persist(
     err_kind: u64,
     torn: bool,
     rec_term: u64,
-    rec_vf: u64,
+    rec_vf: Option[u64],
     rec_si: u64,
     rec_st: u64,
     in rec_log: Slice[RaftEntry],
@@ -1044,7 +1040,7 @@ pub fn p2_replica_recover(
     nodes: u64,
     node: u64,
     term: u64,
-    vote: u64,
+    vote: Option[u64],
     applied: u64,
     in log: Slice[RaftEntry],
 ) -> ReplogCore {

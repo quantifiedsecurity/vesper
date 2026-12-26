@@ -233,31 +233,105 @@ theorem fields_R {f7 rs2 rs1 f3 rd opc : Nat} (h7 : f7 < 128) (h2 : rs2 < 32)
       funct7 (encR f7 rs2 rs1 f3 rd opc) = f7 := by
   simp only [encR, opcode, rdF, funct3, rs1F, rs2F, funct7]; omega
 
-/-- The B and J immediates' bit groups, read through the R-type fields. -/
-theorem immB_fields (w : Nat) :
-    immB w = sext 12 (funct7 w / 64 * 4096 + rdF w % 2 * 2048 + funct7 w % 64 * 32 +
-      rdF w / 2 * 2) := by
-  unfold immB; exact congrArg (sext 12) (by simp only [funct7, rdF, Nat.reducePow]; omega)
-
-theorem immJ_fields (w : Nat) :
-    immJ w = sext 20 (funct7 w / 64 * 2 ^ 20 + (rs1F w * 8 + funct3 w) * 2 ^ 12 +
-      rs2F w % 2 * 2048 + (funct7 w % 64 * 16 + rs2F w / 2) * 2) := by
-  unfold immJ
-  exact congrArg (sext 20) (by simp only [funct7, rs1F, funct3, rs2F, Nat.reducePow]; omega)
-
-theorem shift_fields (w : Nat) :
-    funct6 w = funct7 w / 2 ∧ shamt w = funct7 w % 2 * 32 + rs2F w := by
-  simp only [funct6, shamt, funct7, rs2F, Nat.reducePow]; omega
-
-theorem immI_fields (w : Nat) : immI w = sext 11 (funct7 w * 32 + rs2F w) := by
-  unfold immI; exact congrArg (sext 11) (by simp only [funct7, rs2F, Nat.reducePow]; omega)
-
 /-- A value packed from a high and a low part unpacks to them. -/
 theorem pack (p q n : Nat) (hn : 0 < n) (hq : q < n) :
     (p * n + q) / n = p ∧ (p * n + q) % n = q := by
   constructor
   · rw [Nat.add_comm, Nat.add_mul_div_right _ _ hn, Nat.div_eq_of_lt hq, Nat.zero_add]
   · rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hq]
+
+private theorem mod_mul_split (q m n : Nat) (hm : 0 < m) (hn : 0 < n) :
+    q % (m * n) = q / m % n * m + q % m := by
+  have h1 : q = q / m / n * (m * n) + (q / m % n * m + q % m) := by
+    have ha := Nat.div_add_mod q m
+    have hb := Nat.div_add_mod (q / m) n
+    rw [← hb] at ha
+    have hre : m * (n * (q / m / n) + q / m % n) + q % m =
+        q / m / n * (m * n) + (q / m % n * m + q % m) := by
+      rw [Nat.mul_add, ← Nat.mul_assoc, Nat.mul_comm (m * n), Nat.mul_comm m (q / m % n),
+        Nat.add_assoc]
+    omega
+  have hlt : q / m % n * m + q % m < m * n := by
+    have hlo : q % m < m := Nat.mod_lt q hm
+    have hhi : q / m % n + 1 ≤ n := Nat.mod_lt (q / m) hn
+    have hmul : (q / m % n + 1) * m ≤ n * m := Nat.mul_le_mul_right m hhi
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm n m] at hmul
+    omega
+  calc
+    q % (m * n) = (q / m / n * (m * n) + (q / m % n * m + q % m)) % (m * n) := by rw [← h1]
+    _ = ((q / m % n * m + q % m) + q / m / n * (m * n)) % (m * n) := by rw [Nat.add_comm]
+    _ = (q / m % n * m + q % m) % (m * n) := Nat.add_mul_mod_self_right _ _ _
+    _ = q / m % n * m + q % m := Nat.mod_eq_of_lt hlt
+
+private theorem div_mod_hi (w a m n : Nat) (hm : 0 < m) (hn : 0 < n) :
+    w / a % (m * n) / m = w / (a * m) % n := by
+  rw [mod_mul_split (w / a) m n hm hn, (pack _ _ m hm (Nat.mod_lt _ hm)).1,
+    Nat.div_div_eq_div_mul]
+
+private theorem div_mod_lo (w a m n : Nat) (hm : 0 < m) (hn : 0 < n) :
+    w / a % (m * n) % m = w / a % m := by
+  rw [mod_mul_split (w / a) m n hm hn, (pack _ _ m hm (Nat.mod_lt _ hm)).2]
+
+private theorem div_mod_combine (w a m n : Nat) (hm : 0 < m) (hn : 0 < n) :
+    w / (a * m) % n * m + w / a % m = w / a % (m * n) := by
+  rw [← Nat.div_div_eq_div_mul, ← mod_mul_split (w / a) m n hm hn]
+
+/-- The B and J immediates' bit groups, read through the R-type fields. -/
+theorem immB_fields (w : Nat) :
+    immB w = sext 12 (funct7 w / 64 * 4096 + rdF w % 2 * 2048 + funct7 w % 64 * 32 +
+      rdF w / 2 * 2) := by
+  unfold immB funct7 rdF
+  refine congrArg (sext 12) ?_
+  have h1 : w / 2 ^ 25 % (64 * 2) / 64 = w / (2 ^ 25 * 64) % 2 :=
+    div_mod_hi w (2 ^ 25) 64 2 (by decide) (by decide)
+  have h2 : w / 2 ^ 7 % (2 * 16) % 2 = w / 2 ^ 7 % 2 :=
+    div_mod_lo w (2 ^ 7) 2 16 (by decide) (by decide)
+  have h3 : w / 2 ^ 25 % (64 * 2) % 64 = w / 2 ^ 25 % 64 :=
+    div_mod_lo w (2 ^ 25) 64 2 (by decide) (by decide)
+  have h4 : w / 2 ^ 7 % (2 * 16) / 2 = w / (2 ^ 7 * 2) % 16 :=
+    div_mod_hi w (2 ^ 7) 2 16 (by decide) (by decide)
+  rw [show (128 : Nat) = 64 * 2 by decide, show (32 : Nat) = 2 * 16 by decide, h1, h2, h3, h4]
+
+theorem immJ_fields (w : Nat) :
+    immJ w = sext 20 (funct7 w / 64 * 2 ^ 20 + (rs1F w * 8 + funct3 w) * 2 ^ 12 +
+      rs2F w % 2 * 2048 + (funct7 w % 64 * 16 + rs2F w / 2) * 2) := by
+  unfold immJ funct7 rs1F funct3 rs2F
+  refine congrArg (sext 20) ?_
+  have h1 : w / 2 ^ 25 % (64 * 2) / 64 = w / (2 ^ 25 * 64) % 2 :=
+    div_mod_hi w (2 ^ 25) 64 2 (by decide) (by decide)
+  have h2 : w / 2 ^ 25 % (64 * 2) % 64 = w / 2 ^ 25 % 64 :=
+    div_mod_lo w (2 ^ 25) 64 2 (by decide) (by decide)
+  have h3 : w / 2 ^ 20 % (2 * 16) % 2 = w / 2 ^ 20 % 2 :=
+    div_mod_lo w (2 ^ 20) 2 16 (by decide) (by decide)
+  have h4 : w / 2 ^ 20 % (2 * 16) / 2 = w / (2 ^ 20 * 2) % 16 :=
+    div_mod_hi w (2 ^ 20) 2 16 (by decide) (by decide)
+  have h5 : w / (2 ^ 12 * 8) % 32 * 8 + w / 2 ^ 12 % 8 = w / 2 ^ 12 % (8 * 32) :=
+    div_mod_combine w (2 ^ 12) 8 32 (by decide) (by decide)
+  have h6 : w / (2 ^ 21 * 16) % 64 * 16 + w / 2 ^ 21 % 16 = w / 2 ^ 21 % (16 * 64) :=
+    div_mod_combine w (2 ^ 21) 16 64 (by decide) (by decide)
+  rw [show (128 : Nat) = 64 * 2 by decide, show (32 : Nat) = 2 * 16 by decide, h1, h2, h3, h4]
+  change w / 2 ^ 31 % 2 * 2 ^ 20 + (w / 2 ^ 12 % 256) * 2 ^ 12 +
+      w / 2 ^ 20 % 2 * 2048 + w / 2 ^ 21 % 1024 * 2 =
+    w / 2 ^ 31 % 2 * 2 ^ 20 + (w / (2 ^ 12 * 8) % 32 * 8 + w / 2 ^ 12 % 8) * 2 ^ 12 +
+      w / 2 ^ 20 % 2 * 2048 + (w / (2 ^ 21 * 16) % 64 * 16 + w / 2 ^ 21 % 16) * 2
+  rw [h5, h6]
+
+theorem shift_fields (w : Nat) :
+    funct6 w = funct7 w / 2 ∧ shamt w = funct7 w % 2 * 32 + rs2F w := by
+  simp only [funct6, shamt, funct7, rs2F]
+  constructor
+  · have h := div_mod_hi w (2 ^ 25) 2 64 (by decide) (by decide)
+    rw [show (128 : Nat) = 2 * 64 by decide, h]
+  · have h1 := div_mod_lo w (2 ^ 25) 2 64 (by decide) (by decide)
+    have h2 := div_mod_combine w (2 ^ 20) 32 2 (by decide) (by decide)
+    rw [show (128 : Nat) = 2 * 64 by decide, h1]
+    exact h2.symm
+
+theorem immI_fields (w : Nat) : immI w = sext 11 (funct7 w * 32 + rs2F w) := by
+  unfold immI funct7 rs2F
+  refine congrArg (sext 11) ?_
+  have h := div_mod_combine w (2 ^ 20) 32 128 (by decide) (by decide)
+  exact h.symm
 
 theorem sext_bits13 (v : Int) (h : -4096 ≤ v ∧ v < 4096 ∧ v % 2 = 0) :
     sext 12 ((bits 13 v / 4096 % 2 * 64 + bits 13 v / 32 % 64) / 64 * 4096 +
@@ -267,12 +341,23 @@ theorem sext_bits13 (v : Int) (h : -4096 ≤ v ∧ v < 4096 ∧ v % 2 = 0) :
   have hb := bits13_lt v
   have hv : ((bits 13 v : Nat) : Int) = v % 8192 := by unfold bits; omega
   generalize bits 13 v = b at *
-  rw [(pack (b / 4096 % 2) (b / 32 % 64) 64 (by omega) (by omega)).1,
-    (pack (b / 4096 % 2) (b / 32 % 64) 64 (by omega) (by omega)).2,
-    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by omega) (by omega)).1,
-    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by omega) (by omega)).2,
-    show b / 4096 % 2 * 4096 + b / 2048 % 2 * 2048 + b / 32 % 64 * 32 + b / 2 % 16 * 2 = b by
-      omega]; unfold sext; simp only [Nat.reducePow] at *; split <;> omega
+  have heven : b % 2 = 0 := by omega
+  rw [(pack (b / 4096 % 2) (b / 32 % 64) 64 (by decide) (by omega)).1,
+    (pack (b / 4096 % 2) (b / 32 % 64) 64 (by decide) (by omega)).2,
+    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by decide) (by omega)).1,
+    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by decide) (by omega)).2]
+  have hsum : b / 4096 % 2 * 4096 + b / 2048 % 2 * 2048 + b / 32 % 64 * 32 + b / 2 % 16 * 2 = b := by
+    have hlo : b / 2 % 16 = b % 32 / 2 := by
+      have := div_mod_hi b 1 2 16 (by decide) (by decide)
+      simpa using this.symm
+    have hda := Nat.div_add_mod b 32
+    have hdb := Nat.div_add_mod (b / 32) 64
+    have hdc := Nat.div_add_mod (b / 2048) 2
+    have hq1 : b / 32 / 64 = b / 2048 := Nat.div_div_eq_div_mul b 32 64
+    have hq2 : b / 2048 / 2 = b / 4096 := Nat.div_div_eq_div_mul b 2048 2
+    have h4096 : b / 4096 % 2 = b / 4096 := Nat.mod_eq_of_lt (by omega)
+    rw [hq1] at hdb; rw [hq2] at hdc; rw [hlo]; omega
+  rw [hsum]; unfold sext; simp only [Nat.reducePow] at *; split <;> omega
 
 theorem sext_bits21 (v : Int) (h : -2 ^ 20 ≤ v ∧ v < 2 ^ 20 ∧ v % 2 = 0) :
     sext 20 ((bits 21 v / 2 ^ 20 % 2 * 64 + bits 21 v / 32 % 64) / 64 * 2 ^ 20 +
@@ -283,13 +368,29 @@ theorem sext_bits21 (v : Int) (h : -2 ^ 20 ≤ v ∧ v < 2 ^ 20 ∧ v % 2 = 0) :
   have hb := bits21_lt v
   have hv : ((bits 21 v : Nat) : Int) = v % 2097152 := by unfold bits; omega
   generalize bits 21 v = b at *
-  rw [(pack (b / 2 ^ 20 % 2) (b / 32 % 64) 64 (by omega) (by omega)).1,
-    (pack (b / 2 ^ 20 % 2) (b / 32 % 64) 64 (by omega) (by omega)).2,
-    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by omega) (by omega)).1,
-    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by omega) (by omega)).2,
-    show b / 2 ^ 20 % 2 * 2 ^ 20 + (b / 2 ^ 15 % 32 * 8 + b / 4096 % 8) * 2 ^ 12 +
-      b / 2048 % 2 * 2048 + (b / 32 % 64 * 16 + b / 2 % 16) * 2 = b by omega]
-  unfold sext; simp only [Nat.reducePow] at *; split <;> omega
+  have heven : b % 2 = 0 := by omega
+  rw [(pack (b / 2 ^ 20 % 2) (b / 32 % 64) 64 (by decide) (by omega)).1,
+    (pack (b / 2 ^ 20 % 2) (b / 32 % 64) 64 (by decide) (by omega)).2,
+    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by decide) (by omega)).1,
+    (pack (b / 2 % 16) (b / 2048 % 2) 2 (by decide) (by omega)).2]
+  have hsum : b / 2 ^ 20 % 2 * 2 ^ 20 + (b / 2 ^ 15 % 32 * 8 + b / 4096 % 8) * 2 ^ 12 +
+      b / 2048 % 2 * 2048 + (b / 32 % 64 * 16 + b / 2 % 16) * 2 = b := by
+    have hlow : b / 32 % 64 * 16 + b / 2 % 16 = b / 2 % 1024 :=
+      div_mod_combine b 2 16 64 (by decide) (by decide)
+    have hmid : b / 2 ^ 15 % 32 * 8 + b / 4096 % 8 = b / 4096 % 256 :=
+      div_mod_combine b 4096 8 32 (by decide) (by decide)
+    have h1 := Nat.div_add_mod b 2
+    have h2 := Nat.div_add_mod (b / 2) 1024
+    have h3 := Nat.div_add_mod (b / 2048) 2
+    have h4 := Nat.div_add_mod (b / 4096) 256
+    have hq2 : b / 2 / 1024 = b / 2048 := Nat.div_div_eq_div_mul b 2 1024
+    have hq3 : b / 2048 / 2 = b / 4096 := Nat.div_div_eq_div_mul b 2048 2
+    have hq4 : b / 4096 / 256 = b / 2 ^ 20 := Nat.div_div_eq_div_mul b 4096 256
+    have htop : b / 2 ^ 20 % 2 = b / 2 ^ 20 := Nat.mod_eq_of_lt (by omega)
+    rw [hlow, hmid, htop]
+    rw [hq2] at h2; rw [hq3] at h3; rw [hq4] at h4
+    omega
+  rw [hsum]; unfold sext; simp only [Nat.reducePow] at *; split <;> omega
 
 /-! ## The encoder meets the specification -/
 
@@ -938,19 +1039,21 @@ def hex8 (w : Nat) : String :=
   String.ofList (List.replicate (8 - d.length) '0' ++ d)
 
 def samples : List M :=
-  [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
-   .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615] ++
-  ([Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg]) ++
-  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
-   .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u]) ++
-  [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp) ++
-  [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave, .trap .overflow, .trap .divZero,
-   .trap .unreachable, .trap .region] ++
-  -- Milestone 8: heap words.
-  [.ldh 3, .sth 3, .ldh 300, .sth 300,
-   .imm .r0 0xfffffffffffff800, .imm .r1 2047, .imm .r2 2048, .imm .r0 0xfffffffffffff7ff]
+  List.flatten ([
+    [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
+     .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615],
+    [Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg],
+    [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
+     .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone],
+    [Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u],
+    [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg],
+    [Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp,
+    [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave, .trap .overflow, .trap .divZero,
+     .trap .unreachable, .trap .region],
+    -- Milestone 8: heap words.
+    [.ldh 3, .sth 3, .ldh 300, .sth 300,
+     .imm .r0 0xfffffffffffff800, .imm .r1 2047, .imm .r2 2048, .imm .r0 0xfffffffffffff7ff]
+  ] : List (List M))
 
 def listing : String :=
   String.join (samples.map fun m =>

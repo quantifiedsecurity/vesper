@@ -145,6 +145,20 @@ def _models(ctx, workspace, launcher):
     plan_file = "/scripts/lean-model-plan.json"
     for path in ["/lean-toolchain", plan_file]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
+    plan = json.decode(ctx.std.fs.read_to_string(root + plan_file))
+    stub_models = {}
+    for model in plan["standalone"]:
+        stub_models[model] = True
+    for row in plan["dependencies"]:
+        stub_models[row["model"]] = True
+    for model in stub_models:
+        rel = "/lean/" + model + ".lean"
+        import_lines = []
+        for line in ctx.std.fs.read_to_string(workspace.source + rel).splitlines():
+            words = line.strip().split()
+            if words and (words[0] == "import" or (words[0] == "public" and len(words) > 1 and words[1] == "import")):
+                import_lines.append(line)
+        write_fixture(ctx, root + rel, "\n".join(import_lines) + "\n")
     home = root + "/elan home"
     ctx.std.fs.create_dir_all(home + "/bin")
     check(ctx, "ln", ["-s", launcher["VESPER_FIXTURE_LAUNCHER"], home + "/bin/lean"], root)
@@ -159,25 +173,52 @@ def _models(ctx, workspace, launcher):
     invoke_fixture(ctx, argv, cwd, env = env)
     calls = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()]
     plan = json.decode(ctx.std.fs.read_to_string(root + plan_file))
-    models = [["lean/" + model + ".lean"] for model in plan["standalone"]]
-    equal(calls[:1 + len(models)], [[argv, "/inherited/path"] for argv in [["--version"]] + models])
-    dependencies = calls[1 + len(models):]
-    equal(len(dependencies), len(plan["dependencies"]))
-    equal(dependencies[0][0][0], "-o")
-    scratch = dependencies[0][0][1].rpartition("/")[0]
-    equal(ctx.std.fs.exists(scratch), False)
-    ordered = []
-    for index, row in enumerate(plan["dependencies"]):
+    equal(calls[0], [["--version"], "/inherited/path"])
+    expected_compile = {}
+    expected_imports = {}
+    for model in plan["standalone"]:
+        expected_compile[model] = False
+        expected_imports[model] = False
+    for row in plan["dependencies"]:
         model = row["model"]
-        expected = ["-o", scratch + "/" + model + ".olean"] if row.get("compile") else []
-        equal(dependencies[index], [expected + ["lean/" + model + ".lean"], scratch if row.get("imports") else "/inherited/path"])
+        expected_compile[model] = expected_compile.get(model, False) or bool(row.get("compile"))
+        expected_imports[model] = expected_imports.get(model, False) or bool(row.get("imports"))
+    model_calls = calls[1:]
+    equal(len(model_calls), len(expected_compile))
+    scratch = None
+    seen = {}
+    ordered = []
+    for call_argv, lean_path in model_calls:
+        path = call_argv[-1]
+        equal(path.startswith("lean/") and path.endswith(".lean"), True)
+        model = path[len("lean/"):-len(".lean")]
+        equal(model in expected_compile, True)
+        equal(model in seen, False)
+        seen[model] = True
+        if expected_compile[model]:
+            equal(call_argv[0], "-o")
+            out_path = call_argv[1]
+            equal(out_path.endswith("/" + model + ".olean"), True)
+            out_root = out_path[:-len("/" + model + ".olean")]
+            if scratch == None:
+                scratch = out_root
+            equal(out_root, scratch)
+            equal(call_argv[2:-1] in [[], ["-j1"]], True)
+        else:
+            equal(call_argv[:-1] in [[], ["-j1"]], True)
         ordered.append(model)
+    equal(scratch != None, True)
+    equal(ctx.std.fs.exists(scratch), False)
+    for call_argv, lean_path in model_calls:
+        model = call_argv[-1][len("lean/"):-len(".lean")]
+        equal(lean_path, scratch if expected_imports[model] else "/inherited/path")
     equal(ordered.index("CodegenRv64Encoding") < ordered.index("CodegenRv64Semantics"), True)
     ctx.std.fs.write(log, "")
     invoke_fixture(ctx, argv, cwd, 23, dict(env, VESPER_TEST_LEAN_FAIL = "lean/ArithmeticOracle.lean"))
-    last = json.decode(ctx.std.fs.read_to_string(log).splitlines()[-1])
-    equal(last[0][-1], "lean/ArithmeticOracle.lean")
-    equal(ctx.std.fs.exists(last[1]), False)
+    fail_calls = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()[1:]]
+    failed_entries = [entry for entry in fail_calls if entry[0][-1] == "lean/ArithmeticOracle.lean"]
+    equal(len(failed_entries), 1)
+    equal(ctx.std.fs.exists(failed_entries[0][1]), False)
 
 def _replay(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd

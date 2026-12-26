@@ -1,4 +1,3 @@
-import Std
 
 /-!
 # Mathematical replay of bounded integer rewrite witnesses

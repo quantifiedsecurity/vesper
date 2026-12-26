@@ -218,6 +218,28 @@ def _exclusions(ctx: TaskContext, root: str) -> dict:
     lines = ctx.std.fs.read_to_string(root + "/scripts/fmt-exclude.txt").splitlines()
     return {line.strip(): True for line in lines if line.strip() and not line.strip().startswith("#")}
 
+_VES_SUFFIX = ".ves"
+_VSYS_SUFFIX = ".vsys"
+# The first two words of a `sys library` file's header line.
+_SYS_LIBRARY_HEADER = ["sys", "library"]
+
+def _is_sys_library(source: str) -> bool:
+    for line in source.splitlines():
+        if line.startswith("sys "):
+            return line.split()[:2] == _SYS_LIBRARY_HEADER
+    return False
+
+# The tracked sources `vesper fmt` formats: every `.ves` file, and every `.vsys`
+# file but the `sys library` ones, which it refuses.
+def _formatted_sources(ctx: TaskContext, root: str) -> list[str]:
+    patterns = ["*" + _VES_SUFFIX, "*" + _VSYS_SUFFIX]
+    tracked = capture(ctx, "git", ["ls-files", "-z", "--"] + patterns, root).split("\x00")
+    return sorted([
+        path
+        for path in tracked
+        if path and not (path.endswith(_VSYS_SUFFIX) and _is_sys_library(ctx.std.fs.read_to_string(root + "/" + path)))
+    ])
+
 def _chunk_files(files: list[str], chunks: int) -> list[list[str]]:
     count = chunks if chunks > 0 else 1
     if count > len(files):
@@ -234,15 +256,15 @@ def _chunk_files(files: list[str], chunks: int) -> list[list[str]]:
     return groups
 
 def _fmt_check(ctx: TaskContext, root: str, binary: str) -> int:
-    tracked = sorted([path for path in capture(ctx, "git", ["ls-files", "-z", "--", "*.ves"], root).split("\x00") if path])
-    known = {path: True for path in tracked}
+    sources = _formatted_sources(ctx, root)
+    known = {path: True for path in sources}
     skip = _exclusions(ctx, root)
     stale = sorted([path for path in skip if path not in known])
     if stale:
-        ctx.std.process.exit(1, "fmt-exclude.txt lists paths that are not tracked .ves files: " + ", ".join(stale))
-    files = [path for path in tracked if path not in skip]
+        ctx.std.process.exit(1, "fmt-exclude.txt lists paths that are not tracked .ves or .vsys module files: " + ", ".join(stale))
+    files = [path for path in sources if path not in skip]
     if not files:
-        ctx.std.process.exit(1, "no .ves files to check")
+        ctx.std.process.exit(1, "no Vesper sources to check")
     workers = cpu_count(ctx, root)
     groups = _chunk_files(files, workers)
     spool = scratch_dir(ctx, "vesper-fmt-")
@@ -271,7 +293,7 @@ def _fmt_check(ctx: TaskContext, root: str, binary: str) -> int:
         ctx.std.io.stdout.write("%s: %s\n" % (entry["path"], entry.get("error", entry["status"])))
     if bad or failed:
         ctx.std.io.stderr.write(
-            "%d of %d .ves files are not canonically formatted. Run `vesper fmt <file>` on them, or add a reviewed entry to scripts/fmt-exclude.txt.\n" %
+            "%d of %d Vesper sources are not canonically formatted. Run `vesper fmt <file>` on them, or add a reviewed entry to scripts/fmt-exclude.txt.\n" %
             (len(bad), len(files)),
         )
         return 1

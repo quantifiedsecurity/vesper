@@ -1,4 +1,3 @@
-import Std
 
 /-!
 # Frames and borrowed operation arguments in the Lean extraction

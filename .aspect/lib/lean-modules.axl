@@ -1,11 +1,37 @@
 """Locate repository Lean modules and order them after their imports."""
 
-load("./process.axl", "capture")
+load("./process.axl", "capture", "command")
+
+MIB_PER_LEAN_JOB = 2048
+LEAN_JOB_RESERVE_MIB = 1024
+LEAN_SINGLE_THREAD_FLAG = "-j1"
+
+_DAG_POLL_MS = 25
+# Bounds the polling loop without using while (Starlark has no while loops).
+# At 25 ms per idle poll round, 1,000,000 rounds covers ~7 hours of execution.
+_DAG_MAX_POLL_ROUNDS = 1000000
+_DAG_SPOOL_PREFIX = "vesper-lean-dag-"
+_STDOUT_LOG_SUFFIX = ".out"
+_STDERR_LOG_SUFFIX = ".err"
+_MIN_MODULE_WEIGHT = 1
 
 def lean_source_args(source):
     # include_str resolves the parent of the file passed to Lean. Preserve
     # the module name while supplying a path with a parent for root modules.
     return ["-R", source.tree, source.tree + "/" + source.relative]
+
+def _parse_imports(text):
+    imports = []
+    for line in text.splitlines():
+        words = line.strip().split()
+        if words and words[0] == "public":
+            words = words[1:]
+        if words and words[0] == "import":
+            imports.extend(words[1:])
+    return imports
+
+def lean_file_imports(ctx, path):
+    return _parse_imports(ctx.std.fs.read_to_string(path))
 
 def lean_modules(ctx, root):
     paths = capture(ctx, "find", [root, "-type", "f", "-name", "*.lean", "-print0"], root).split("\x00")[:-1]
@@ -13,13 +39,7 @@ def lean_modules(ctx, root):
     for path in sorted(paths):
         relative = path[len(root.rstrip("/")) + 1:]
         name = relative[:-5].replace("/", ".")
-        imports = []
-        for line in ctx.std.fs.read_to_string(path).splitlines():
-            words = line.strip().split()
-            if words and words[0] == "public":
-                words = words[1:]
-            if words and words[0] == "import":
-                imports.extend(words[1:])
+        imports = _parse_imports(ctx.std.fs.read_to_string(path))
         modules[name] = struct(tree = root, relative = relative, imports = imports)
     return modules
 
@@ -48,3 +68,143 @@ def lean_order(modules, roots = None):
     if pending:
         fail("Incomplete Lean import traversal")
     return order
+
+def _remove_dir_if_exists(ctx, path):
+    if ctx.std.fs.exists(path):
+        ctx.std.fs.remove_dir_all(path)
+
+def _read_and_remove(ctx, path):
+    text = ctx.std.fs.try_read_to_string(path)
+    if ctx.std.fs.exists(path):
+        ctx.std.fs.remove_file(path)
+    return text or ""
+
+def run_lean_dag(ctx, modules, order, workers, build_job, keep_going = False, blocked = None, weights = None):
+    """Run Lean module commands respecting dependency order up to `workers` slots.
+
+    `build_job(name, single_thread)` must return an unspawned command. Output
+    streams are spooled to files inside a temporary directory that is cleaned up
+    before returning (and on task exit via defer).
+    """
+    unique_order = []
+    seen = {}
+    for name in order:
+        if name not in seen:
+            seen[name] = True
+            unique_order.append(name)
+    rank = {name: idx for idx, name in enumerate(unique_order)}
+    deps = {}
+    dependents = {name: [] for name in unique_order}
+    for name in unique_order:
+        dep_list = []
+        dep_seen = {}
+        for dep in modules[name].imports:
+            if dep in seen and dep != name and dep not in dep_seen:
+                dep_seen[dep] = True
+                dep_list.append(dep)
+                dependents[dep].append(name)
+        deps[name] = dep_list
+
+    priority = {}
+    for name in reversed(unique_order):
+        w = weights.get(name, _MIN_MODULE_WEIGHT) if weights != None else _MIN_MODULE_WEIGHT
+        if w < _MIN_MODULE_WEIGHT:
+            w = _MIN_MODULE_WEIGHT
+        best_child = 0
+        for child in dependents[name]:
+            if priority[child] > best_child:
+                best_child = priority[child]
+        priority[name] = w + best_child
+
+    blocked_map = dict(blocked or {})
+    skipped_map = {}
+    for name in unique_order:
+        if name not in blocked_map and any([dep in blocked_map for dep in deps[name]]):
+            blocked_map[name] = True
+            skipped_map[name] = True
+
+    remaining = {name: len(deps[name]) for name in unique_order}
+    ready = [name for name in unique_order if name not in blocked_map and remaining[name] == 0]
+    total = len([name for name in unique_order if name not in blocked_map])
+    results = {}
+    failed = []
+    if total == 0:
+        return struct(results = results, skipped = [n for n in unique_order if n in skipped_map], failed = failed)
+
+    limit = workers if workers > 0 else 1
+    if limit > total:
+        limit = total
+    single_thread = limit > 1
+    spool = ctx.std.fs.mkdtemp(prefix = _DAG_SPOOL_PREFIX)
+    ctx.defer(lambda: _remove_dir_if_exists(ctx, spool))
+    active = []
+    next_id = 0
+    finished = 0
+    aborted = False
+
+    for _ in range(_DAG_MAX_POLL_ROUNDS):
+        if aborted or finished >= total:
+            break
+        for _ in range(limit - len(active)):
+            if not ready:
+                break
+            best_pos = 0
+            for pos in range(1, len(ready)):
+                cand = ready[pos]
+                curr = ready[best_pos]
+                if priority[cand] > priority[curr] or (priority[cand] == priority[curr] and rank[cand] < rank[curr]):
+                    best_pos = pos
+            name = ready.pop(best_pos)
+            log_path = spool + "/" + str(next_id) + _STDOUT_LOG_SUFFIX
+            next_id += 1
+            child = build_job(name, single_thread)
+            child.stdout(ctx.std.fs.create(log_path))
+            child.stderr(ctx.std.fs.create(log_path + _STDERR_LOG_SUFFIX))
+            active.append((name, child.spawn(), log_path))
+        if not active:
+            break
+        done_pos = -1
+        for pos, (_, proc, _) in enumerate(active):
+            if proc.try_wait(timeout_ms = _DAG_POLL_MS if pos == 0 else 0) != None:
+                done_pos = pos
+                break
+        if done_pos < 0:
+            continue
+        name, proc, log_path = active.pop(done_pos)
+        output = proc.wait_with_output()
+        stdout = _read_and_remove(ctx, log_path)
+        stderr = _read_and_remove(ctx, log_path + _STDERR_LOG_SUFFIX)
+        results[name] = struct(status = output.status, stdout = stdout, stderr = stderr)
+        finished += 1
+        if not output.status.success:
+            failed.append(name)
+            if not keep_going:
+                aborted = True
+                for _, other_proc, other_log in active:
+                    other_proc.kill()
+                    other_proc.wait_with_output()
+                    _read_and_remove(ctx, other_log)
+                    _read_and_remove(ctx, other_log + _STDERR_LOG_SUFFIX)
+                active = []
+                break
+            blocked_map[name] = True
+            stack = list(dependents[name])
+            for _ in range(len(unique_order) * 2 + len(stack)):
+                if not stack:
+                    break
+                dep_name = stack.pop()
+                if dep_name not in blocked_map:
+                    blocked_map[dep_name] = True
+                    skipped_map[dep_name] = True
+                    finished += 1
+                    stack.extend(dependents[dep_name])
+        else:
+            for child_name in dependents[name]:
+                remaining[child_name] -= 1
+                if remaining[child_name] == 0 and child_name not in blocked_map:
+                    ready.append(child_name)
+
+    _remove_dir_if_exists(ctx, spool)
+    if not aborted and finished < total:
+        fail("run_lean_dag exceeded poll bound or stalled with %d of %d jobs remaining" % (total - finished, total))
+    return struct(results = results, skipped = [n for n in unique_order if n in skipped_map], failed = failed)

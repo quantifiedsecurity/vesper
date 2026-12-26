@@ -1,4 +1,3 @@
-import Std
 
 /-!
 # Modal Coverage: Graph Propagation and Crossing Containment

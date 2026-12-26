@@ -1,4 +1,3 @@
-import Std
 
 /- The overflow tests in vesper-sundance/src/terms.ves after interpreting
    each circuit word as a BitVec. Each successful test gives the exact

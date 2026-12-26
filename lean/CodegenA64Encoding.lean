@@ -265,37 +265,48 @@ def decode (w : Nat) : Option Inst :=
 /-- The low `n` bits of an integer's two's-complement form. -/
 def bits (n : Nat) (v : Int) : Nat := (v % (2 ^ n : Int)).toNat
 
+private abbrev s26 : Nat := 67108864
+private abbrev s24 : Nat := 16777216
+private abbrev s23 : Nat := 8388608
+private abbrev s22 : Nat := 4194304
+private abbrev s21 : Nat := 2097152
+private abbrev s16 : Nat := 65536
+private abbrev s15 : Nat := 32768
+private abbrev s12 : Nat := 4096
+private abbrev s10 : Nat := 1024
+private abbrev s5 : Nat := 32
+
 def encode : Inst → Nat
-  | .ldr rt rn imm => 0x3e5 * 2 ^ 22 + imm * 2 ^ 10 + rn * 2 ^ 5 + rt
-  | .str rt rn imm => 0x3e4 * 2 ^ 22 + imm * 2 ^ 10 + rn * 2 ^ 5 + rt
-  | .movz rd hw imm => 0x1a5 * 2 ^ 23 + hw * 2 ^ 21 + imm * 2 ^ 5 + rd
-  | .movk rd hw imm => 0x1e5 * 2 ^ 23 + hw * 2 ^ 21 + imm * 2 ^ 5 + rd
-  | .bcond cond off => 0x54 * 2 ^ 24 + bits 19 off * 2 ^ 5 + cond
-  | .b off => 0x05 * 2 ^ 26 + bits 26 off
-  | .bl off => 0x25 * 2 ^ 26 + bits 26 off
-  | .cbz rt off => 0xb4 * 2 ^ 24 + bits 19 off * 2 ^ 5 + rt
-  | .cbnz rt off => 0xb5 * 2 ^ 24 + bits 19 off * 2 ^ 5 + rt
+  | .ldr rt rn imm => (0x3e5 * s22 + imm * s10 + rn * s5 + rt : Nat)
+  | .str rt rn imm => (0x3e4 * s22 + imm * s10 + rn * s5 + rt : Nat)
+  | .movz rd hw imm => (0x1a5 * s23 + hw * s21 + imm * s5 + rd : Nat)
+  | .movk rd hw imm => (0x1e5 * s23 + hw * s21 + imm * s5 + rd : Nat)
+  | .bcond cond off => (0x54 * s24 + bits 19 off * s5 + cond : Nat)
+  | .b off => (0x05 * s26 + bits 26 off : Nat)
+  | .bl off => (0x25 * s26 + bits 26 off : Nat)
+  | .cbz rt off => (0xb4 * s24 + bits 19 off * s5 + rt : Nat)
+  | .cbnz rt off => (0xb5 * s24 + bits 19 off * s5 + rt : Nat)
   | .sreg op sh rd rn rm amt =>
-    op.code * 2 ^ 24 + sh.code * 2 ^ 22 + rm * 2 ^ 16 + amt * 2 ^ 10 + rn * 2 ^ 5 + rd
+    (op.code * s24 + sh.code * s22 + rm * s16 + amt * s10 + rn * s5 + rd : Nat)
   | .dp3 op rd rn rm ra =>
-    0x9b * 2 ^ 24 + op.code.1 * 2 ^ 21 + rm * 2 ^ 16 + op.code.2 * 2 ^ 15 + ra * 2 ^ 10 +
-      rn * 2 ^ 5 + rd
-  | .dp2 op rd rn rm => 0x4d6 * 2 ^ 21 + rm * 2 ^ 16 + op.code * 2 ^ 10 + rn * 2 ^ 5 + rd
-  | .aimm op rd rn imm sh => op.code * 2 ^ 23 + sh * 2 ^ 22 + imm * 2 ^ 10 + rn * 2 ^ 5 + rd
+    (0x9b * s24 + op.code.1 * s21 + rm * s16 + op.code.2 * s15 + ra * s10 +
+      rn * s5 + rd : Nat)
+  | .dp2 op rd rn rm => (0x4d6 * s21 + rm * s16 + op.code * s10 + rn * s5 + rd : Nat)
+  | .aimm op rd rn imm sh => (op.code * s23 + sh * s22 + imm * s10 + rn * s5 + rd : Nat)
   | .eori rd rn n immr imms =>
-    0x1a4 * 2 ^ 23 + n * 2 ^ 22 + immr * 2 ^ 16 + imms * 2 ^ 10 + rn * 2 ^ 5 + rd
+    (0x1a4 * s23 + n * s22 + immr * s16 + imms * s10 + rn * s5 + rd : Nat)
   | .csinc rd rn rm cond =>
-    0x4d4 * 2 ^ 21 + rm * 2 ^ 16 + cond * 2 ^ 12 + 1 * 2 ^ 10 + rn * 2 ^ 5 + rd
-  | .fmovDX rd rn => 0x9e67 * 2 ^ 16 + rn * 2 ^ 5 + rd
-  | .fmovXD rd rn => 0x9e66 * 2 ^ 16 + rn * 2 ^ 5 + rd
-  | .fp op rd rn rm => 0x0f3 * 2 ^ 21 + rm * 2 ^ 16 + op.code * 2 ^ 12 + 2 * 2 ^ 10 +
-      rn * 2 ^ 5 + rd
-  | .fneg rd rn => 0x0f3 * 2 ^ 21 + 0x50 * 2 ^ 10 + rn * 2 ^ 5 + rd
-  | .fcmp rn rm => 0x0f3 * 2 ^ 21 + rm * 2 ^ 16 + 8 * 2 ^ 10 + rn * 2 ^ 5
-  | .stpPre rt rt2 rn imm => 0x2a6 * 2 ^ 22 + bits 7 imm * 2 ^ 15 + rt2 * 2 ^ 10 + rn * 2 ^ 5 + rt
+    (0x4d4 * s21 + rm * s16 + cond * s12 + 1 * s10 + rn * s5 + rd : Nat)
+  | .fmovDX rd rn => (0x9e67 * s16 + rn * s5 + rd : Nat)
+  | .fmovXD rd rn => (0x9e66 * s16 + rn * s5 + rd : Nat)
+  | .fp op rd rn rm => (0x0f3 * s21 + rm * s16 + op.code * s12 + 2 * s10 +
+      rn * s5 + rd : Nat)
+  | .fneg rd rn => (0x0f3 * s21 + 0x50 * s10 + rn * s5 + rd : Nat)
+  | .fcmp rn rm => (0x0f3 * s21 + rm * s16 + 8 * s10 + rn * s5 : Nat)
+  | .stpPre rt rt2 rn imm => (0x2a6 * s22 + bits 7 imm * s15 + rt2 * s10 + rn * s5 + rt : Nat)
   | .ldpPost rt rt2 rn imm =>
-    0x2a3 * 2 ^ 22 + bits 7 imm * 2 ^ 15 + rt2 * 2 ^ 10 + rn * 2 ^ 5 + rt
-  | .ret rn => 0x3597c0 * 2 ^ 10 + rn * 2 ^ 5
+    (0x2a3 * s22 + bits 7 imm * s15 + rt2 * s10 + rn * s5 + rt : Nat)
+  | .ret rn => (0x3597c0 * s10 + rn * s5 : Nat)
 
 /-- Little-endian bytes of a 32-bit word. -/
 def bytes (w : Nat) : List Nat := [w % 256, w / 2 ^ 8 % 256, w / 2 ^ 16 % 256, w / 2 ^ 24]
@@ -348,396 +359,211 @@ theorem sext6 {e : Nat} {v : Int} (he : e < 2 ^ 7) (hv : (e : Int) = v % 2 ^ 7)
   unfold sext Fits at *; simp only [Nat.reducePow, Int.reducePow, Nat.reduceAdd] at *
   split <;> omega
 
+private theorem SOp.code_lt (op : SOp) : op.code < 256 := by cases op <;> decide
+private theorem Shift.code_lt (sh : Shift) : sh.code < 4 := by cases sh <;> decide
+private theorem D3.code_lt (op : D3) : op.code.1 < 8 ∧ op.code.2 < 2 := by cases op <;> decide
+private theorem D2.code_lt (op : D2) : op.code < 64 := by cases op <;> decide
+private theorem IOp.code_lt (op : IOp) : op.code < 512 := by cases op <;> decide
+private theorem FOp.code_lt (op : FOp) : op.code < 16 := by cases op <;> decide
+
+private theorem fields_ldst {opc imm n t : Nat} (ho : opc < 1024) (hi : imm < 4096) (hn : n < 32) (ht : t < 32) :
+    let w := opc * s22 + imm * s10 + n * s5 + t
+    w < 2 ^ 32 ∧ fld w 26 6 = opc / 16 ∧ fld w 22 4 = opc % 16 ∧
+      rd w = t ∧ rn w = n ∧ fld w 10 12 = imm := by
+  simp only [fld, rd, rn, s22, s10, s5, Nat.reducePow]; omega
+
+private theorem fields_mov {opc hw imm d : Nat} (ho : opc < 512) (hh : hw < 4) (hi : imm < 65536) (hd : d < 32) :
+    let w := opc * s23 + hw * s21 + imm * s5 + d
+    w < 2 ^ 32 ∧ fld w 26 6 = opc / 8 ∧ fld w 23 3 = opc % 8 ∧
+      rd w = d ∧ fld w 21 2 = hw ∧ fld w 5 16 = imm := by
+  simp only [fld, rd, s23, s21, s5, Nat.reducePow]; omega
+
+private theorem fields_b26 {opc b : Nat} (ho : opc < 64) (hb : b < 67108864) :
+    let w := opc * s26 + b
+    w < 2 ^ 32 ∧ fld w 26 6 = opc ∧ fld w 0 26 = b := by
+  simp only [fld, s26, Nat.reducePow]; omega
+
+private theorem fields_cb {opc b t : Nat} (ho : opc < 256) (hb : b < 524288) (ht : t < 32) :
+    let w := opc * s24 + b * s5 + t
+    w < 2 ^ 32 ∧ fld w 26 6 = opc / 4 ∧ fld w 24 2 = opc % 4 ∧
+      rd w = t ∧ fld w 5 19 = b := by
+  simp only [fld, rd, s24, s5, Nat.reducePow]; omega
+
+private theorem fields_sreg {opc shc d n m amt : Nat}
+    (ho : opc < 256) (hs : shc < 4) (hd : d < 32) (hn : n < 32) (hm : m < 32) (ha : amt < 64) :
+    let w := opc * s24 + shc * s22 + m * s16 + amt * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ fld w 26 6 = opc / 4 ∧ fld w 22 4 = opc % 4 * 4 + shc ∧ fld w 21 1 = 0 ∧
+      rd w = d ∧ rn w = n ∧ rm w = m ∧ fld w 10 6 = amt := by
+  simp only [fld, rd, rn, rm, s24, s22, s16, s10, s5, Nat.reducePow]; omega
+
+private theorem fields_dp3 {op31 o0 d n m a : Nat}
+    (h31 : op31 < 8) (h0 : o0 < 2) (hd : d < 32) (hn : n < 32) (hm : m < 32) (ha : a < 32) :
+    let w := 0x9b * s24 + op31 * s21 + m * s16 + o0 * s15 + a * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ fld w 26 6 = 0x26 ∧ fld w 21 5 = 24 + op31 ∧ fld w 15 1 = o0 ∧
+      rd w = d ∧ rn w = n ∧ rm w = m ∧ fld w 10 5 = a := by
+  simp only [fld, rd, rn, rm, s24, s21, s16, s15, s10, s5, Nat.reducePow]; omega
+
+private theorem fields_dp2 {opc d n m : Nat}
+    (ho : opc < 64) (hd : d < 32) (hn : n < 32) (hm : m < 32) :
+    let w := 0x4d6 * s21 + m * s16 + opc * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ fld w 26 6 = 0x26 ∧ fld w 21 5 = 22 ∧ fld w 10 6 = opc ∧
+      rd w = d ∧ rn w = n ∧ rm w = m := by
+  simp only [fld, rd, rn, rm, s21, s16, s10, s5, Nat.reducePow]; omega
+
+private theorem fields_aimm {opc d n imm sh : Nat}
+    (ho : opc < 512) (hd : d < 32) (hn : n < 32) (hi : imm < 4096) (hs : sh < 2) :
+    let w := opc * s23 + sh * s22 + imm * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ fld w 26 6 = opc / 8 ∧ fld w 23 3 = opc % 8 ∧
+      rd w = d ∧ rn w = n ∧ fld w 10 12 = imm ∧ fld w 22 1 = sh := by
+  simp only [fld, rd, rn, s23, s22, s10, s5, Nat.reducePow]; omega
+
+private theorem fields_fp {opc d n m : Nat}
+    (ho : opc < 16) (hd : d < 32) (hn : n < 32) (hm : m < 32) :
+    let w := 0x0f3 * s21 + m * s16 + opc * s12 + 2 * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ fld w 26 6 = 0x07 ∧ fld w 21 5 = 19 ∧ fld w 10 2 = 2 ∧
+      fld w 12 4 = opc ∧ rd w = d ∧ rn w = n ∧ rm w = m := by
+  simp only [fld, rd, rn, rm, s21, s16, s12, s10, s5, Nat.reducePow]; omega
+
+private theorem fields_pair {opc b t t2 n : Nat}
+    (ho : opc < 1024) (hb : b < 128) (ht : t < 32) (ht2 : t2 < 32) (hn : n < 32) :
+    let w := opc * s22 + b * s15 + t2 * s10 + n * s5 + t
+    w < 2 ^ 32 ∧ fld w 26 6 = opc / 16 ∧ fld w 22 4 = opc % 16 ∧
+      rd w = t ∧ fld w 10 5 = t2 ∧ rn w = n ∧ fld w 15 7 = b := by
+  simp only [fld, rd, rn, s22, s15, s10, s5, Nat.reducePow]; omega
+
 /-- Unfold an encoding's fields to arithmetic for `omega`. -/
 macro "fields" : tactic => `(tactic| (
   simp only [encode, fld, rd, rn, rm, SOp.code, Shift.code, D3.code, D2.code, IOp.code,
-    FOp.code, Nat.reducePow]
+    FOp.code, s26, s24, s23, s22, s21, s16, s15, s12, s10, s5, Nat.reducePow]
   omega))
 
 private theorem decode_encode_ldr (h : (Inst.ldr t n imm).Wf) :
     encode (Inst.ldr t n imm) < 2 ^ 32 ∧ decode (encode (Inst.ldr t n imm)) = some (Inst.ldr t n imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.ldr t n imm)) 26 6 = 0x3e := by fields
-  have e1 : fld (encode (.ldr t n imm)) 22 4 = 5 := by fields
-  have e2 : rd (encode (.ldr t n imm)) = t := by fields
-  have e3 : rn (encode (.ldr t n imm)) = n := by fields
-  have e4 : fld (encode (.ldr t n imm)) 10 12 = imm := by fields
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_ldst (by decide : 0x3e5 < 1024) h3 h2 h1
+  refine ⟨lt, ?_⟩
+  change decode (0x3e5 * s22 + imm * s10 + n * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 private theorem decode_encode_str (h : (Inst.str t n imm).Wf) :
     encode (Inst.str t n imm) < 2 ^ 32 ∧ decode (encode (Inst.str t n imm)) = some (Inst.str t n imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.str t n imm)) 26 6 = 0x3e := by fields
-  have e1 : fld (encode (.str t n imm)) 22 4 = 4 := by fields
-  have e2 : rd (encode (.str t n imm)) = t := by fields
-  have e3 : rn (encode (.str t n imm)) = n := by fields
-  have e4 : fld (encode (.str t n imm)) 10 12 = imm := by fields
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_ldst (by decide : 0x3e4 < 1024) h3 h2 h1
+  refine ⟨lt, ?_⟩
+  change decode (0x3e4 * s22 + imm * s10 + n * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
-
-private theorem decode_movz_fields (w d hw imm : Nat)
-    (opcode : fld w 26 6 = 0x34) (format : fld w 23 3 = 5)
-    (destination : rd w = d) (halfword : fld w 21 2 = hw)
-    (immediate : fld w 5 16 = imm) : decode w = some (.movz d hw imm) := by
-  unfold decode
-  rw [opcode, format, destination, halfword, immediate]
-  rfl
 
 private theorem decode_encode_movz (h : (Inst.movz d hw imm).Wf) :
     encode (Inst.movz d hw imm) < 2 ^ 32 ∧ decode (encode (Inst.movz d hw imm)) = some (Inst.movz d hw imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.movz d hw imm)) 26 6 = 0x34 := by fields
-  have e1 : fld (encode (.movz d hw imm)) 23 3 = 5 := by fields
-  have e2 : rd (encode (.movz d hw imm)) = d := by fields
-  have e3 : fld (encode (.movz d hw imm)) 21 2 = hw := by fields
-  have e4 : fld (encode (.movz d hw imm)) 5 16 = imm := by fields
-  exact decode_movz_fields _ _ _ _ e0 e1 e2 e3 e4
-
-private theorem decode_movk_fields (w d hw imm : Nat)
-    (opcode : fld w 26 6 = 0x3c) (format : fld w 23 3 = 5)
-    (destination : rd w = d) (halfword : fld w 21 2 = hw)
-    (immediate : fld w 5 16 = imm) : decode w = some (.movk d hw imm) := by
-  unfold decode
-  rw [opcode, format, destination, halfword, immediate]
-  rfl
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : 0x1a5 < 512) h2 (by simpa using h3) h1
+  refine ⟨lt, ?_⟩
+  change decode (0x1a5 * s23 + hw * s21 + imm * s5 + d) = _
+  unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 private theorem decode_encode_movk (h : (Inst.movk d hw imm).Wf) :
     encode (Inst.movk d hw imm) < 2 ^ 32 ∧ decode (encode (Inst.movk d hw imm)) = some (Inst.movk d hw imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.movk d hw imm)) 26 6 = 0x3c := by fields
-  have e1 : fld (encode (.movk d hw imm)) 23 3 = 5 := by fields
-  have e2 : rd (encode (.movk d hw imm)) = d := by fields
-  have e3 : fld (encode (.movk d hw imm)) 21 2 = hw := by fields
-  have e4 : fld (encode (.movk d hw imm)) 5 16 = imm := by fields
-  exact decode_movk_fields _ _ _ _ e0 e1 e2 e3 e4
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : 0x1e5 < 512) h2 (by simpa using h3) h1
+  refine ⟨lt, ?_⟩
+  change decode (0x1e5 * s23 + hw * s21 + imm * s5 + d) = _
+  unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 private theorem decode_encode_bcond (h : (Inst.bcond c off).Wf) :
     encode (Inst.bcond c off) < 2 ^ 32 ∧ decode (encode (Inst.bcond c off)) = some (Inst.bcond c off) := by
   obtain ⟨h1, hoff⟩ := h
-  have := bits19 off
+  have hb := bits19 off
   refine ⟨by fields, ?_⟩
   have e0 : fld (encode (.bcond c off)) 26 6 = 0x15 := by fields
   have e1 : fld (encode (.bcond c off)) 24 2 = 0 := by fields
   have e2 : fld (encode (.bcond c off)) 4 1 = 0 := by fields
   have e3 : fld (encode (.bcond c off)) 0 4 = c := by fields
-  have e4 : sext 18 (fld (encode (.bcond c off)) 5 19) = off := sext18 (by fields) (by have := bits19 off; fields) hoff
+  have e4 : sext 18 (fld (encode (.bcond c off)) 5 19) = off := sext18 (by fields) (by fields) hoff
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 private theorem decode_encode_b (h : (Inst.b off).Wf) :
     encode (Inst.b off) < 2 ^ 32 ∧ decode (encode (Inst.b off)) = some (Inst.b off) := by
-  have hoff : Fits 25 off := h
-  have := bits26 off
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.b off)) 26 6 = 0x05 := by fields
-  have e1 : sext 25 (fld (encode (.b off)) 0 26) = off := sext25 (by fields) (by have := bits26 off; fields) hoff
-  unfold decode; rw [e0, e1]; rfl
+  have hb := bits26 off
+  obtain ⟨lt, e0, e1⟩ := fields_b26 (by decide : 0x05 < 64) (by simpa using hb.1)
+  refine ⟨lt, ?_⟩
+  change decode (0x05 * s26 + bits 26 off) = _
+  unfold decode; rw [e0, e1, sext25 hb.1 hb.2 h]; rfl
 
 private theorem decode_encode_bl (h : (Inst.bl off).Wf) :
     encode (Inst.bl off) < 2 ^ 32 ∧ decode (encode (Inst.bl off)) = some (Inst.bl off) := by
-  have hoff : Fits 25 off := h
-  have := bits26 off
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.bl off)) 26 6 = 0x25 := by fields
-  have e1 : sext 25 (fld (encode (.bl off)) 0 26) = off := sext25 (by fields) (by have := bits26 off; fields) hoff
-  unfold decode; rw [e0, e1]; rfl
+  have hb := bits26 off
+  obtain ⟨lt, e0, e1⟩ := fields_b26 (by decide : 0x25 < 64) (by simpa using hb.1)
+  refine ⟨lt, ?_⟩
+  change decode (0x25 * s26 + bits 26 off) = _
+  unfold decode; rw [e0, e1, sext25 hb.1 hb.2 h]; rfl
 
 private theorem decode_encode_cbz (h : (Inst.cbz t off).Wf) :
     encode (Inst.cbz t off) < 2 ^ 32 ∧ decode (encode (Inst.cbz t off)) = some (Inst.cbz t off) := by
   obtain ⟨h1, hoff⟩ := h
-  have := bits19 off
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.cbz t off)) 26 6 = 0x2d := by fields
-  have e1 : fld (encode (.cbz t off)) 24 2 = 0 := by fields
-  have e2 : rd (encode (.cbz t off)) = t := by fields
-  have e3 : sext 18 (fld (encode (.cbz t off)) 5 19) = off := sext18 (by fields) (by have := bits19 off; fields) hoff
-  unfold decode; rw [e0, e1, e2, e3]; rfl
+  have hb := bits19 off
+  obtain ⟨lt, e0, e1, e2, e3⟩ := fields_cb (by decide : 0xb4 < 256) (by simpa using hb.1) h1
+  refine ⟨lt, ?_⟩
+  change decode (0xb4 * s24 + bits 19 off * s5 + t) = _
+  unfold decode; rw [e0, e1, e2, e3, sext18 hb.1 hb.2 hoff]; rfl
 
 private theorem decode_encode_cbnz (h : (Inst.cbnz t off).Wf) :
     encode (Inst.cbnz t off) < 2 ^ 32 ∧ decode (encode (Inst.cbnz t off)) = some (Inst.cbnz t off) := by
   obtain ⟨h1, hoff⟩ := h
-  have := bits19 off
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.cbnz t off)) 26 6 = 0x2d := by fields
-  have e1 : fld (encode (.cbnz t off)) 24 2 = 1 := by fields
-  have e2 : rd (encode (.cbnz t off)) = t := by fields
-  have e3 : sext 18 (fld (encode (.cbnz t off)) 5 19) = off := sext18 (by fields) (by have := bits19 off; fields) hoff
-  unfold decode; rw [e0, e1, e2, e3]; rfl
+  have hb := bits19 off
+  obtain ⟨lt, e0, e1, e2, e3⟩ := fields_cb (by decide : 0xb5 < 256) (by simpa using hb.1) h1
+  refine ⟨lt, ?_⟩
+  change decode (0xb5 * s24 + bits 19 off * s5 + t) = _
+  unfold decode; rw [e0, e1, e2, e3, sext18 hb.1 hb.2 hoff]; rfl
 
 private theorem decode_encode_sreg (h : (Inst.sreg op sh d n m amt).Wf) :
     encode (Inst.sreg op sh d n m amt) < 2 ^ 32 ∧ decode (encode (Inst.sreg op sh d n m amt)) = some (Inst.sreg op sh d n m amt) := by
   obtain ⟨h1, h2, h3, h4⟩ := h
-  cases op <;> cases sh
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .add .lsl d n m amt)) 26 6 = 0x22 := by fields
-    have e1 : fld (encode (.sreg .add .lsl d n m amt)) 22 4 = 12 := by fields
-    have e2 : fld (encode (.sreg .add .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .add .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .add .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .add .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .add .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .add .asr d n m amt)) 26 6 = 0x22 := by fields
-    have e1 : fld (encode (.sreg .add .asr d n m amt)) 22 4 = 14 := by fields
-    have e2 : fld (encode (.sreg .add .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .add .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .add .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .add .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .add .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .adds .lsl d n m amt)) 26 6 = 0x2a := by fields
-    have e1 : fld (encode (.sreg .adds .lsl d n m amt)) 22 4 = 12 := by fields
-    have e2 : fld (encode (.sreg .adds .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .adds .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .adds .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .adds .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .adds .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .adds .asr d n m amt)) 26 6 = 0x2a := by fields
-    have e1 : fld (encode (.sreg .adds .asr d n m amt)) 22 4 = 14 := by fields
-    have e2 : fld (encode (.sreg .adds .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .adds .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .adds .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .adds .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .adds .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .sub .lsl d n m amt)) 26 6 = 0x32 := by fields
-    have e1 : fld (encode (.sreg .sub .lsl d n m amt)) 22 4 = 12 := by fields
-    have e2 : fld (encode (.sreg .sub .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .sub .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .sub .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .sub .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .sub .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .sub .asr d n m amt)) 26 6 = 0x32 := by fields
-    have e1 : fld (encode (.sreg .sub .asr d n m amt)) 22 4 = 14 := by fields
-    have e2 : fld (encode (.sreg .sub .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .sub .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .sub .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .sub .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .sub .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .subs .lsl d n m amt)) 26 6 = 0x3a := by fields
-    have e1 : fld (encode (.sreg .subs .lsl d n m amt)) 22 4 = 12 := by fields
-    have e2 : fld (encode (.sreg .subs .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .subs .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .subs .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .subs .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .subs .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .subs .asr d n m amt)) 26 6 = 0x3a := by fields
-    have e1 : fld (encode (.sreg .subs .asr d n m amt)) 22 4 = 14 := by fields
-    have e2 : fld (encode (.sreg .subs .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .subs .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .subs .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .subs .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .subs .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .and .lsl d n m amt)) 26 6 = 0x22 := by fields
-    have e1 : fld (encode (.sreg .and .lsl d n m amt)) 22 4 = 8 := by fields
-    have e2 : fld (encode (.sreg .and .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .and .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .and .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .and .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .and .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .and .asr d n m amt)) 26 6 = 0x22 := by fields
-    have e1 : fld (encode (.sreg .and .asr d n m amt)) 22 4 = 10 := by fields
-    have e2 : fld (encode (.sreg .and .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .and .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .and .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .and .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .and .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .orr .lsl d n m amt)) 26 6 = 0x2a := by fields
-    have e1 : fld (encode (.sreg .orr .lsl d n m amt)) 22 4 = 8 := by fields
-    have e2 : fld (encode (.sreg .orr .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .orr .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .orr .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .orr .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .orr .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .orr .asr d n m amt)) 26 6 = 0x2a := by fields
-    have e1 : fld (encode (.sreg .orr .asr d n m amt)) 22 4 = 10 := by fields
-    have e2 : fld (encode (.sreg .orr .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .orr .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .orr .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .orr .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .orr .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .eor .lsl d n m amt)) 26 6 = 0x32 := by fields
-    have e1 : fld (encode (.sreg .eor .lsl d n m amt)) 22 4 = 8 := by fields
-    have e2 : fld (encode (.sreg .eor .lsl d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .eor .lsl d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .eor .lsl d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .eor .lsl d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .eor .lsl d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.sreg .eor .asr d n m amt)) 26 6 = 0x32 := by fields
-    have e1 : fld (encode (.sreg .eor .asr d n m amt)) 22 4 = 10 := by fields
-    have e2 : fld (encode (.sreg .eor .asr d n m amt)) 21 1 = 0 := by fields
-    have e3 : rd (encode (.sreg .eor .asr d n m amt)) = d := by fields
-    have e4 : rn (encode (.sreg .eor .asr d n m amt)) = n := by fields
-    have e5 : rm (encode (.sreg .eor .asr d n m amt)) = m := by fields
-    have e6 : fld (encode (.sreg .eor .asr d n m amt)) 10 6 = amt := by fields
-    unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5, e6⟩ :=
+    fields_sreg op.code_lt sh.code_lt h1 h2 h3 h4
+  refine ⟨lt, ?_⟩
+  change decode (op.code * s24 + sh.code * s22 + m * s16 + amt * s10 + n * s5 + d) = _
+  unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]
+  cases op <;> cases sh <;> rfl
 
 private theorem decode_encode_dp3 (h : (Inst.dp3 op d n m a).Wf) :
     encode (Inst.dp3 op d n m a) < 2 ^ 32 ∧ decode (encode (Inst.dp3 op d n m a)) = some (Inst.dp3 op d n m a) := by
   obtain ⟨h1, h2, h3, h4, h5⟩ := h
-  cases op
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.dp3 .madd d n m a)) 26 6 = 0x26 := by fields
-    have e1 : fld (encode (.dp3 .madd d n m a)) 21 5 = 24 := by fields
-    have e2 : fld (encode (.dp3 .madd d n m a)) 15 1 = 0 := by fields
-    have e3 : rd (encode (.dp3 .madd d n m a)) = d := by fields
-    have e4 : rn (encode (.dp3 .madd d n m a)) = n := by fields
-    have e5 : rm (encode (.dp3 .madd d n m a)) = m := by fields
-    have e6 : fld (encode (.dp3 .madd d n m a)) 10 5 = a := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.dp3 .msub d n m a)) 26 6 = 0x26 := by fields
-    have e1 : fld (encode (.dp3 .msub d n m a)) 21 5 = 24 := by fields
-    have e2 : fld (encode (.dp3 .msub d n m a)) 15 1 = 1 := by fields
-    have e3 : rd (encode (.dp3 .msub d n m a)) = d := by fields
-    have e4 : rn (encode (.dp3 .msub d n m a)) = n := by fields
-    have e5 : rm (encode (.dp3 .msub d n m a)) = m := by fields
-    have e6 : fld (encode (.dp3 .msub d n m a)) 10 5 = a := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
-  · obtain rfl := h5 (Or.inl rfl)
-    refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.dp3 .smulh d n m 31)) 26 6 = 0x26 := by fields
-    have e1 : fld (encode (.dp3 .smulh d n m 31)) 21 5 = 26 := by fields
-    have e2 : fld (encode (.dp3 .smulh d n m 31)) 15 1 = 0 := by fields
-    have e3 : rd (encode (.dp3 .smulh d n m 31)) = d := by fields
-    have e4 : rn (encode (.dp3 .smulh d n m 31)) = n := by fields
-    have e5 : rm (encode (.dp3 .smulh d n m 31)) = m := by fields
-    have e6 : fld (encode (.dp3 .smulh d n m 31)) 10 5 = 31 := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
-  · obtain rfl := h5 (Or.inr rfl)
-    refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.dp3 .umulh d n m 31)) 26 6 = 0x26 := by fields
-    have e1 : fld (encode (.dp3 .umulh d n m 31)) 21 5 = 30 := by fields
-    have e2 : fld (encode (.dp3 .umulh d n m 31)) 15 1 = 0 := by fields
-    have e3 : rd (encode (.dp3 .umulh d n m 31)) = d := by fields
-    have e4 : rn (encode (.dp3 .umulh d n m 31)) = n := by fields
-    have e5 : rm (encode (.dp3 .umulh d n m 31)) = m := by fields
-    have e6 : fld (encode (.dp3 .umulh d n m 31)) 10 5 = 31 := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5, e6⟩ :=
+    fields_dp3 op.code_lt.1 op.code_lt.2 h1 h2 h3 h4
+  refine ⟨lt, ?_⟩
+  change decode (0x9b * s24 + op.code.1 * s21 + m * s16 + op.code.2 * s15 + a * s10 + n * s5 + d) = _
+  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]
+  cases op with
+  | madd | msub => rfl
+  | smulh => have ha := h5 (.inl rfl); subst ha; rfl
+  | umulh => have ha := h5 (.inr rfl); subst ha; rfl
 
 private theorem decode_encode_dp2 (h : (Inst.dp2 op d n m).Wf) :
     encode (Inst.dp2 op d n m) < 2 ^ 32 ∧ decode (encode (Inst.dp2 op d n m)) = some (Inst.dp2 op d n m) := by
   obtain ⟨h1, h2, h3⟩ := h
-  cases op
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.dp2 .udiv d n m)) 26 6 = 0x26 := by fields
-    have e1 : fld (encode (.dp2 .udiv d n m)) 21 5 = 22 := by fields
-    have e2 : fld (encode (.dp2 .udiv d n m)) 10 6 = 2 := by fields
-    have e3 : rd (encode (.dp2 .udiv d n m)) = d := by fields
-    have e4 : rn (encode (.dp2 .udiv d n m)) = n := by fields
-    have e5 : rm (encode (.dp2 .udiv d n m)) = m := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.dp2 .sdiv d n m)) 26 6 = 0x26 := by fields
-    have e1 : fld (encode (.dp2 .sdiv d n m)) 21 5 = 22 := by fields
-    have e2 : fld (encode (.dp2 .sdiv d n m)) 10 6 = 3 := by fields
-    have e3 : rd (encode (.dp2 .sdiv d n m)) = d := by fields
-    have e4 : rn (encode (.dp2 .sdiv d n m)) = n := by fields
-    have e5 : rm (encode (.dp2 .sdiv d n m)) = m := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5]; rfl
-
-private theorem decode_aimm_fields (w : Nat) (op : IOp) (d n imm sh : Nat)
-    (opcode : fld w 26 6 = op.code / 8) (format : fld w 23 3 = 2)
-    (destination : rd w = d) (source : rn w = n)
-    (immediate : fld w 10 12 = imm) (shift : fld w 22 1 = sh) :
-    decode w = some (.aimm op d n imm sh) := by
-  cases op <;> unfold decode <;>
-    rw [opcode, format, destination, source, immediate, shift] <;> rfl
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_dp2 op.code_lt h1 h2 h3
+  refine ⟨lt, ?_⟩
+  change decode (0x4d6 * s21 + m * s16 + op.code * s10 + n * s5 + d) = _
+  unfold decode; rw [e0, e1, e2, e3, e4, e5]
+  cases op <;> rfl
 
 private theorem decode_encode_aimm (h : (Inst.aimm op d n imm sh).Wf) :
     encode (Inst.aimm op d n imm sh) < 2 ^ 32 ∧ decode (encode (Inst.aimm op d n imm sh)) = some (Inst.aimm op d n imm sh) := by
   obtain ⟨h1, h2, h3, h4⟩ := h
-  cases op
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.aimm .add d n imm sh)) 26 6 = 0x24 := by fields
-    have e1 : fld (encode (.aimm .add d n imm sh)) 23 3 = 2 := by fields
-    have e2 : rd (encode (.aimm .add d n imm sh)) = d := by fields
-    have e3 : rn (encode (.aimm .add d n imm sh)) = n := by fields
-    have e4 : fld (encode (.aimm .add d n imm sh)) 10 12 = imm := by fields
-    have e5 : fld (encode (.aimm .add d n imm sh)) 22 1 = sh := by fields
-    exact decode_aimm_fields _ .add d n imm sh e0 e1 e2 e3 e4 e5
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.aimm .adds d n imm sh)) 26 6 = 0x2c := by fields
-    have e1 : fld (encode (.aimm .adds d n imm sh)) 23 3 = 2 := by fields
-    have e2 : rd (encode (.aimm .adds d n imm sh)) = d := by fields
-    have e3 : rn (encode (.aimm .adds d n imm sh)) = n := by fields
-    have e4 : fld (encode (.aimm .adds d n imm sh)) 10 12 = imm := by fields
-    have e5 : fld (encode (.aimm .adds d n imm sh)) 22 1 = sh := by fields
-    exact decode_aimm_fields _ .adds d n imm sh e0 e1 e2 e3 e4 e5
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.aimm .sub d n imm sh)) 26 6 = 0x34 := by fields
-    have e1 : fld (encode (.aimm .sub d n imm sh)) 23 3 = 2 := by fields
-    have e2 : rd (encode (.aimm .sub d n imm sh)) = d := by fields
-    have e3 : rn (encode (.aimm .sub d n imm sh)) = n := by fields
-    have e4 : fld (encode (.aimm .sub d n imm sh)) 10 12 = imm := by fields
-    have e5 : fld (encode (.aimm .sub d n imm sh)) 22 1 = sh := by fields
-    exact decode_aimm_fields _ .sub d n imm sh e0 e1 e2 e3 e4 e5
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_aimm op.code_lt h1 h2 h3 h4
+  refine ⟨lt, ?_⟩
+  change decode (op.code * s23 + sh * s22 + imm * s10 + n * s5 + d) = _
+  unfold decode; rw [e0, e1, e2, e3, e4, e5]
+  cases op <;> rfl
 
 private theorem decode_encode_fp (h : (Inst.fp op d n m).Wf) :
     encode (Inst.fp op d n m) < 2 ^ 32 ∧ decode (encode (Inst.fp op d n m)) = some (Inst.fp op d n m) := by
   obtain ⟨h1, h2, h3⟩ := h
-  cases op
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.fp .fmul d n m)) 26 6 = 0x07 := by fields
-    have e1 : fld (encode (.fp .fmul d n m)) 21 5 = 19 := by fields
-    have e2 : fld (encode (.fp .fmul d n m)) 10 2 = 2 := by fields
-    have e3 : fld (encode (.fp .fmul d n m)) 12 4 = 0 := by fields
-    have e4 : rd (encode (.fp .fmul d n m)) = d := by fields
-    have e5 : rn (encode (.fp .fmul d n m)) = n := by fields
-    have e6 : rm (encode (.fp .fmul d n m)) = m := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.fp .fdiv d n m)) 26 6 = 0x07 := by fields
-    have e1 : fld (encode (.fp .fdiv d n m)) 21 5 = 19 := by fields
-    have e2 : fld (encode (.fp .fdiv d n m)) 10 2 = 2 := by fields
-    have e3 : fld (encode (.fp .fdiv d n m)) 12 4 = 1 := by fields
-    have e4 : rd (encode (.fp .fdiv d n m)) = d := by fields
-    have e5 : rn (encode (.fp .fdiv d n m)) = n := by fields
-    have e6 : rm (encode (.fp .fdiv d n m)) = m := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.fp .fadd d n m)) 26 6 = 0x07 := by fields
-    have e1 : fld (encode (.fp .fadd d n m)) 21 5 = 19 := by fields
-    have e2 : fld (encode (.fp .fadd d n m)) 10 2 = 2 := by fields
-    have e3 : fld (encode (.fp .fadd d n m)) 12 4 = 2 := by fields
-    have e4 : rd (encode (.fp .fadd d n m)) = d := by fields
-    have e5 : rn (encode (.fp .fadd d n m)) = n := by fields
-    have e6 : rm (encode (.fp .fadd d n m)) = m := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
-  · refine ⟨by fields, ?_⟩
-    have e0 : fld (encode (.fp .fsub d n m)) 26 6 = 0x07 := by fields
-    have e1 : fld (encode (.fp .fsub d n m)) 21 5 = 19 := by fields
-    have e2 : fld (encode (.fp .fsub d n m)) 10 2 = 2 := by fields
-    have e3 : fld (encode (.fp .fsub d n m)) 12 4 = 3 := by fields
-    have e4 : rd (encode (.fp .fsub d n m)) = d := by fields
-    have e5 : rn (encode (.fp .fsub d n m)) = n := by fields
-    have e6 : rm (encode (.fp .fsub d n m)) = m := by fields
-    unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5, e6⟩ := fields_fp op.code_lt h1 h2 h3
+  refine ⟨lt, ?_⟩
+  change decode (0x0f3 * s21 + m * s16 + op.code * s12 + 2 * s10 + n * s5 + d) = _
+  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]
+  cases op <;> rfl
 
 private theorem decode_encode_eori (h : (Inst.eori d n k immr imms).Wf) :
     encode (Inst.eori d n k immr imms) < 2 ^ 32 ∧ decode (encode (Inst.eori d n k immr imms)) = some (Inst.eori d n k immr imms) := by
@@ -818,28 +644,20 @@ private theorem decode_encode_fcmp (h : (Inst.fcmp n m).Wf) :
 private theorem decode_encode_stpPre (h : (Inst.stpPre t t2 n imm).Wf) :
     encode (Inst.stpPre t t2 n imm) < 2 ^ 32 ∧ decode (encode (Inst.stpPre t t2 n imm)) = some (Inst.stpPre t t2 n imm) := by
   obtain ⟨h1, h2, h3, hoff⟩ := h
-  have := bits7 imm
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.stpPre t t2 n imm)) 26 6 = 0x2a := by fields
-  have e1 : fld (encode (.stpPre t t2 n imm)) 22 4 = 6 := by fields
-  have e2 : rd (encode (.stpPre t t2 n imm)) = t := by fields
-  have e3 : fld (encode (.stpPre t t2 n imm)) 10 5 = t2 := by fields
-  have e4 : rn (encode (.stpPre t t2 n imm)) = n := by fields
-  have e5 : sext 6 (fld (encode (.stpPre t t2 n imm)) 15 7) = imm := sext6 (by fields) (by have := bits7 imm; fields) hoff
-  unfold decode; rw [e0, e1, e2, e3, e4, e5]; rfl
+  have hb := bits7 imm
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : 0x2a6 < 1024) (by simpa using hb.1) h1 h2 h3
+  refine ⟨lt, ?_⟩
+  change decode (0x2a6 * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
+  unfold decode; rw [e0, e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]; rfl
 
 private theorem decode_encode_ldpPost (h : (Inst.ldpPost t t2 n imm).Wf) :
     encode (Inst.ldpPost t t2 n imm) < 2 ^ 32 ∧ decode (encode (Inst.ldpPost t t2 n imm)) = some (Inst.ldpPost t t2 n imm) := by
   obtain ⟨h1, h2, h3, hoff⟩ := h
-  have := bits7 imm
-  refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.ldpPost t t2 n imm)) 26 6 = 0x2a := by fields
-  have e1 : fld (encode (.ldpPost t t2 n imm)) 22 4 = 3 := by fields
-  have e2 : rd (encode (.ldpPost t t2 n imm)) = t := by fields
-  have e3 : fld (encode (.ldpPost t t2 n imm)) 10 5 = t2 := by fields
-  have e4 : rn (encode (.ldpPost t t2 n imm)) = n := by fields
-  have e5 : sext 6 (fld (encode (.ldpPost t t2 n imm)) 15 7) = imm := sext6 (by fields) (by have := bits7 imm; fields) hoff
-  unfold decode; rw [e0, e1, e2, e3, e4, e5]; rfl
+  have hb := bits7 imm
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : 0x2a3 < 1024) (by simpa using hb.1) h1 h2 h3
+  refine ⟨lt, ?_⟩
+  change decode (0x2a3 * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
+  unfold decode; rw [e0, e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]; rfl
 
 private theorem decode_encode_ret (h : (Inst.ret n).Wf) :
     encode (Inst.ret n) < 2 ^ 32 ∧ decode (encode (Inst.ret n)) = some (Inst.ret n) := by
@@ -1199,18 +1017,20 @@ def hex8 (w : Nat) : String :=
   String.ofList (List.replicate (8 - d.length) '0' ++ d)
 
 def samples : List M :=
-  [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
-   .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615] ++
-  ([Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg]) ++
-  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
-   .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u]) ++
-  [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp) ++
-  [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .enter 1000, .enter 512, .leave,
-   .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
-   .ldh 3, .sth 3, .ldh 300, .sth 300,
-   .imm .r0 0, .imm .r1 0xffff, .imm .r2 0x1234000000000001]
+  List.flatten ([
+    [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
+     .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615],
+    ([Sign.s, .u] : List Sign).flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg],
+    [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
+     .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone],
+    ([Cond.eq, .ne, .lt, .le, .gt, .ge] : List Cond).flatMap fun c => [.cmp c .s, .cmp c .u],
+    [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg],
+    ([Cond.eq, .ne, .lt, .le, .gt, .ge] : List Cond).map .fcmp,
+    [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .enter 1000, .enter 512, .leave,
+     .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
+     .ldh 3, .sth 3, .ldh 300, .sth 300,
+     .imm .r0 0, .imm .r1 0xffff, .imm .r2 0x1234000000000001]
+  ] : List (List M))
 
 def listing : String :=
   String.join (samples.map fun m =>

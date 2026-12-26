@@ -4,7 +4,7 @@ load("@std//hash.axl", "sha256")
 load("./lib/block-names.axl", "block_keys", "block_renames", "rename_blocks")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
 load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "AUDIT_THEOREM_LIMIT", "theorem_batches", "STANDARD_AXIOMS", "kernel_replay", "validate_report")
-load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
+load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_modules", "lean_order", "lean_source_args", "run_lean_dag")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir")
@@ -25,9 +25,9 @@ _EXPLANATORY_LEAN = [
 ]
 _USAGE = "aspect manuscript verify -- [--pdf PDF] [--typst TYPST] [--lean LEAN] [--vesper VESPER]"
 _CHECK_USAGE = "aspect manuscript check-proofs -- [--typst TYPST] [--lean LEAN] [--vesper VESPER]"
-# Memory that `check-proofs` keeps for each Lean job, and for everything else.
-_MIB_PER_LEAN_JOB = 2048
-_LEAN_JOB_RESERVE_MIB = 1024
+# Memory that kernel replay keeps for each audit job, and for everything else.
+_MIB_PER_AUDIT_JOB = 4096
+_AUDIT_JOB_RESERVE_MIB = 1024
 # Import prefixes that come with the Lean toolchain.
 _LEAN_PACKAGES = ["Init", "Lean", "Std"]
 _QUERY = """(
@@ -13099,23 +13099,41 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
         _require(module in modules, "Unknown cited Lean module: " + module)
     # Compile all model imports before the correspondence proofs.
     models = [module for module in audits if module not in _GENERATED]
-    for name in lean_order(modules, models + list(_GENERATED)):
+    order = lean_order(modules, models + list(_GENERATED))
+    workers = memory_capped_workers(ctx, root, MIB_PER_LEAN_JOB, LEAN_JOB_RESERVE_MIB)
+
+    def build_job(name, single_thread):
         source = modules[name]
         output = _olean_path(artifacts, source)
         ctx.std.fs.create_dir_all(output.rpartition("/")[0])
-        # Lean reports elaboration errors on stdout. Keep those diagnostics
-        # visible on failure without mixing them into the JSON receipt.
-        job = command(ctx, lean, ["-o", output] + lean_source_args(source), source.tree, {"LEAN_PATH": artifacts})
-        result = job.stdout("piped").stderr("piped").spawn().wait_with_output()
-        _require(result.status.success, "Lean failed for %s\n%s%s" % (name, result.stdout, result.stderr))
+        argv = ["-o", output]
+        if single_thread:
+            argv.append(LEAN_SINGLE_THREAD_FLAG)
+        argv.extend(lean_source_args(source))
+        return command(ctx, lean, argv, source.tree, {"LEAN_PATH": artifacts})
+
+    outcome = run_lean_dag(
+        ctx,
+        modules,
+        order,
+        workers,
+        build_job,
+        keep_going = False,
+        weights = _module_weights(ctx, modules, order),
+    )
+    if outcome.failed:
+        name = outcome.failed[0]
+        result = outcome.results[name]
+        _require(False, "Lean failed for %s\n%s%s" % (name, result.stdout, result.stderr))
     return artifacts, modules, audits
 
 def _audit_sources(ctx, root, audits, lean, vesper):
     artifact_root, modules, audits = _compile_sources(ctx, root, audits, lean, vesper)
     prefix = capture(ctx, lean, ["--print-prefix"], root).strip()
     ctx.std.fs.copy(root + "/" + _AUDIT, artifact_root + "/Audit.lean")
+    audit_workers = memory_capped_workers(ctx, root, _MIB_PER_AUDIT_JOB, _AUDIT_JOB_RESERVE_MIB)
     for module in _GENERATED | _ARENA_PROOFS:
-        _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module])
+        _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module], audit_workers)
     _native_audit(ctx, root, artifact_root, modules, audits, lean, vesper)
 
 # The native verifier bounds each snapshot, including unrelated artifacts
@@ -13203,16 +13221,27 @@ def _test_audit_roots(ctx, work):
 _NATIVE_AUDIT_TIMEOUT_SECONDS = "300"
 
 def _native_audit(ctx, root, artifact_root, modules, audits, lean, vesper):
+    audit_workers = memory_capped_workers(ctx, root, _MIB_PER_AUDIT_JOB, _AUDIT_JOB_RESERVE_MIB)
     for name, theorems in audits.items():
         isolated = _audit_root(ctx, artifact_root, modules, name)
+        batch_argvs = []
         for batch in theorem_batches(theorems):
             argv = ["proof-audit", name, "--root", isolated, "--lean", lean, "--timeout", _NATIVE_AUDIT_TIMEOUT_SECONDS]
             for theorem in batch:
                 argv.extend(["--theorem", theorem])
             for axiom in STANDARD_AXIOMS:
                 argv.extend(["--allow-axiom", axiom])
-            result = command(ctx, vesper, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
-            _require(result.status.success, "Kernel replay failed for %s\n%s%s" % (name, result.stdout, result.stderr))
+            batch_argvs.append(argv)
+        jobs = run_pool_spooled(
+            ctx,
+            batch_argvs,
+            audit_workers,
+            lambda _, argv: command(ctx, vesper, argv, root),
+        )
+        if ctx.std.fs.exists(isolated):
+            ctx.std.fs.remove_dir_all(isolated)
+        for job in jobs:
+            _require(job.status.success, "Kernel replay failed for %s\n%s%s" % (name, job.stdout, job.stderr))
 
 def _value(objects, item):
     if type(item) == "string":
@@ -13468,16 +13497,14 @@ def _tools(ctx, options):
     vesper = root_path(cwd, vesper) if "/" in vesper else vesper
     return struct(typst = typst, lean = lean, vesper = vesper)
 
-# The modules in `order` grouped so that each group imports only earlier groups.
-def _import_levels(modules, order):
-    levels, depth = [], {}
+def _module_weights(ctx, modules, order):
+    weights = {}
     for name in order:
-        level = max([depth[item] + 1 for item in modules[name].imports if item in depth] + [0])
-        depth[name] = level
-        if level == len(levels):
-            levels.append([])
-        levels[level].append(name)
-    return levels
+        source = modules[name]
+        info = ctx.std.fs.try_metadata(source.tree + "/" + source.relative)
+        if info != None:
+            weights[name] = info.size
+    return weights
 
 def _olean_path(artifacts, source):
     return artifacts + "/" + source.relative.removesuffix(".lean") + ".olean"
@@ -13507,24 +13534,32 @@ def _proof_failures(ctx, root, tools):
     if blocked:
         for name in order:
             blocked.update({item: True for item in modules[name].imports if item not in modules and item.partition(".")[0] not in _LEAN_PACKAGES})
-    skipped = []
-    workers = memory_capped_workers(ctx, root, _MIB_PER_LEAN_JOB, _LEAN_JOB_RESERVE_MIB)
-    for level in _import_levels(modules, order):
-        ready = []
-        for name in level:
-            if name in blocked or any([item in blocked for item in modules[name].imports]):
-                if name not in blocked:
-                    skipped.append(name)
-                blocked[name] = True
-            else:
-                ready.append(name)
-                ctx.std.fs.create_dir_all(_olean_path(artifacts, modules[name]).rpartition("/")[0])
-        jobs = run_pool_spooled(ctx, ready, workers, lambda _, name: command(ctx, tools.lean, ["-o", _olean_path(artifacts, modules[name])] + lean_source_args(modules[name]), modules[name].tree, {"LEAN_PATH": artifacts}))
-        for name, job in zip(ready, jobs):
-            if not job.status.success:
-                failures.append("%s: Lean failed\n%s%s" % (name, job.stdout, job.stderr))
-                blocked[name] = True
-    return failures, skipped
+    workers = memory_capped_workers(ctx, root, MIB_PER_LEAN_JOB, LEAN_JOB_RESERVE_MIB)
+
+    def build_job(name, single_thread):
+        output = _olean_path(artifacts, modules[name])
+        ctx.std.fs.create_dir_all(output.rpartition("/")[0])
+        argv = ["-o", output]
+        if single_thread:
+            argv.append(LEAN_SINGLE_THREAD_FLAG)
+        argv.extend(lean_source_args(modules[name]))
+        return command(ctx, tools.lean, argv, modules[name].tree, {"LEAN_PATH": artifacts})
+
+    outcome = run_lean_dag(
+        ctx,
+        modules,
+        order,
+        workers,
+        build_job,
+        keep_going = True,
+        blocked = blocked,
+        weights = _module_weights(ctx, modules, order),
+    )
+    for name in order:
+        if name in outcome.results and not outcome.results[name].status.success:
+            job = outcome.results[name]
+            failures.append("%s: Lean failed\n%s%s" % (name, job.stdout, job.stderr))
+    return failures, outcome.skipped
 
 def _check_proofs(ctx):
     options = _options(ctx, ["--typst", "--lean", "--vesper"], _CHECK_USAGE)
@@ -13693,8 +13728,50 @@ def _test_block_names():
     _, lost = block_renames(recorded, block_keys(_fuel_block("$block_f_0", loop % "1") + _fuel_block("$block_f_1", "c")))
     _require(lost == ["$block_f_1"], "A changed block passed for the recorded one")
 
+def _test_run_lean_dag(ctx):
+    true_bin = ctx.std.process.which("echo")
+    false_bin = ctx.std.process.which("false")
+    _require(true_bin != None and false_bin != None, "Missing echo or false for DAG test")
+    cwd = ctx.std.env.aspect_root_dir()
+    diamond = {
+        "base": struct(imports = []),
+        "left": struct(imports = ["base"]),
+        "right": struct(imports = ["base"]),
+        "top": struct(imports = ["left", "right"]),
+    }
+    order = ["base", "left", "right", "top"]
+    ok = run_lean_dag(ctx, diamond, order, 2, lambda name, _: command(ctx, true_bin, [name], cwd))
+    _require(ok.failed == [] and ok.skipped == [] and sorted(ok.results.keys()) == sorted(order),
+             "Diamond DAG did not complete all nodes")
+    for name in order:
+        _require(ok.results[name].stdout.strip() == name, "Unexpected DAG stdout for " + name)
+
+    kept = run_lean_dag(
+        ctx,
+        diamond,
+        order,
+        2,
+        lambda name, _: command(ctx, false_bin if name == "left" else true_bin, [] if name == "left" else [name], cwd),
+        keep_going = True,
+    )
+    _require(kept.failed == ["left"] and kept.skipped == ["top"], "keep_going DAG did not skip transitively")
+    _require("base" in kept.results and "right" in kept.results and kept.results["right"].status.success,
+             "keep_going DAG did not run independent branch")
+
+    stopped = run_lean_dag(
+        ctx,
+        diamond,
+        order,
+        2,
+        lambda name, _: command(ctx, false_bin if name == "left" else true_bin, [] if name == "left" else [name], cwd),
+        keep_going = False,
+    )
+    _require(stopped.failed == ["left"] and "top" not in stopped.results,
+             "fail-fast DAG must not execute dependent after failure")
+
 def _test(ctx):
     _test_block_names()
+    _test_run_lean_dag(ctx)
     resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Method binding projection does not match the resolver")
     for original, changed in [
@@ -25063,12 +25140,12 @@ def _file_hash(ctx, path):
         digest.update(chunk)
     return digest.hexdigest()
 
-def _kernel_replay(ctx, work, lean, prefix, module, names):
+def _kernel_replay(ctx, work, lean, prefix, module, names, workers = 1):
     if module in _ARENA_PROOFS:
         # _compile_sources requires the entire dependency map before partitioning.
         required = _DEPENDENCIES[_ARENA_MODULE_NAME]
-        return kernel_replay(ctx, work, lean, prefix, module, names, {n: required[n] for n in names if n in required})
-    return kernel_replay(ctx, work, lean, prefix, module, names, _DEPENDENCIES.get(module, {}))
+        return kernel_replay(ctx, work, lean, prefix, module, names, {n: required[n] for n in names if n in required}, workers)
+    return kernel_replay(ctx, work, lean, prefix, module, names, _DEPENDENCIES.get(module, {}), workers)
 
 _ARENA_USAGE = "aspect manuscript arena-evidence -- SOURCE LEAN [WASMTIME] COMPILER"
 _ARENA_ARGS = ["SOURCE", "LEAN", "COMPILER"]

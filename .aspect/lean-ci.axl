@@ -1,8 +1,13 @@
 """Install the CI toolchains and kernel-check the Lean model plan."""
 
-load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_file_imports", "lean_order", "run_lean_dag")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "memory_capped_workers", "root_path", "scratch_dir")
 
 _LOGOS_RUST = "1.99.0"
+_LEAN_DIR = "lean/"
+_LEAN_EXT = ".lean"
+_OLEAN_EXT = ".olean"
+_LEAN_MODELS_SCRATCH_PREFIX = "vesper-lean-models-"
 
 def _tool_environment(ctx: TaskContext, root: str, variable: str, default: str):
     home = ctx.std.env.var(variable) or (ctx.std.env.home_dir() + "/" + default)
@@ -98,6 +103,54 @@ install_logos_rust = task(
     implementation = _install_logos_rust,
 )
 
+def _build_model_plan(ctx: TaskContext, root: str, plan):
+    compile_map = {}
+    imports_map = {}
+    models = []
+    for model in plan["standalone"]:
+        if model not in compile_map:
+            compile_map[model] = False
+            imports_map[model] = False
+            models.append(model)
+    earlier_compiled = []
+    fallback_deps = {}
+    for entry in plan["dependencies"]:
+        model = entry["model"]
+        is_compile = bool(entry.get("compile"))
+        is_imports = bool(entry.get("imports"))
+        if model not in compile_map:
+            compile_map[model] = is_compile
+            imports_map[model] = is_imports
+            models.append(model)
+        else:
+            compile_map[model] = compile_map[model] or is_compile
+            imports_map[model] = imports_map[model] or is_imports
+        if is_imports:
+            existing = fallback_deps.get(model, [])
+            fallback_deps[model] = existing + [dep for dep in earlier_compiled if dep != model]
+        if is_compile and model not in earlier_compiled:
+            earlier_compiled.append(model)
+
+    dot_to_model = {model.replace("/", "."): model for model in models}
+    modules = {}
+    weights = {}
+    for model in models:
+        rel_path = _LEAN_DIR + model + _LEAN_EXT
+        full_path = root + "/" + rel_path
+        info = ctx.std.fs.try_metadata(full_path)
+        if info != None:
+            weights[model] = info.size
+            raw_imports = lean_file_imports(ctx, full_path)
+            deps = [dot_to_model[imp] for imp in raw_imports if imp in dot_to_model and dot_to_model[imp] != model]
+            for dep in deps:
+                compile_map[dep] = True
+            if deps:
+                imports_map[model] = True
+        else:
+            deps = fallback_deps.get(model, [])
+        modules[model] = struct(tree = root, relative = rel_path, imports = deps)
+    return modules, lean_order(modules, models), compile_map, imports_map, weights
+
 def _check_models(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     tools = _tool_environment(ctx, root, "ELAN_HOME", ".elan")
@@ -110,23 +163,40 @@ def _check_models(ctx: TaskContext) -> int:
     ctx.std.io.stdout.write(version + "\n")
 
     plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/lean-model-plan.json"))
-    for model in plan["standalone"]:
-        path = "lean/" + model + ".lean"
-        ctx.std.io.stdout.write("lean " + path + "\n")
-        check(ctx, lean, [path], root, tools.env)
+    modules, order, compile_map, imports_map, weights = _build_model_plan(ctx, root, plan)
+    artifacts = scratch_dir(ctx, _LEAN_MODELS_SCRATCH_PREFIX)
+    workers = memory_capped_workers(ctx, root, MIB_PER_LEAN_JOB, LEAN_JOB_RESERVE_MIB)
 
-    artifacts = scratch_dir(ctx, "vesper-lean-models-")
-    for entry in plan["dependencies"]:
-        model = entry["model"]
+    def build_job(model, single_thread):
         env = dict(tools.env)
-        if entry.get("imports"):
+        if imports_map[model]:
             env["LEAN_PATH"] = artifacts
         argv = []
-        if entry.get("compile"):
-            output = artifacts + "/" + model + ".olean"
+        if compile_map[model]:
+            output = artifacts + "/" + model + _OLEAN_EXT
             ctx.std.fs.create_dir_all(output.rpartition("/")[0])
             argv.extend(["-o", output])
-        check(ctx, lean, argv + ["lean/" + model + ".lean"], root, env)
+        if single_thread:
+            argv.append(LEAN_SINGLE_THREAD_FLAG)
+        argv.append(_LEAN_DIR + model + _LEAN_EXT)
+        return command(ctx, lean, argv, root, env)
+
+    outcome = run_lean_dag(ctx, modules, order, workers, build_job, keep_going = False, weights = weights)
+    if outcome.failed:
+        failed_model = outcome.failed[0]
+        entry = outcome.results[failed_model]
+        if entry.stdout:
+            ctx.std.io.stdout.write(entry.stdout)
+        if entry.stderr:
+            ctx.std.io.stderr.write(entry.stderr)
+        ctx.std.process.exit(exit_code(entry.status), "lean failed for " + failed_model)
+    for model in order:
+        if model in outcome.results:
+            entry = outcome.results[model]
+            if entry.stdout:
+                ctx.std.io.stdout.write(entry.stdout)
+            if entry.stderr:
+                ctx.std.io.stderr.write(entry.stderr)
     return 0
 
 check_lean_models = task(

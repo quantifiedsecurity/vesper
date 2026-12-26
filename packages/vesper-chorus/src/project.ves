@@ -25,7 +25,7 @@ use self::local::{
     summary,
 };
 use self::tree::{free_vars_within, ga, gb, gbr, gc, gt, involves};
-use self::util::{Br, GTag, LTag, add, intern_tb, none, role_sym, setw, sw, tb_str, tb_sym};
+use self::util::{Br, GTag, LTag, add, intern_tb, role_sym, setw, sw, tb_str, tb_sym};
 
 // The merge failures (`mf_kind`, and the error words above).
 pub enum Mf: _ {
@@ -37,9 +37,9 @@ pub enum Mf: _ {
     UnknownRole = 3,
 }
 
-// Projects the tree `root` onto role `r`; `none()` with `failed` set and
-// the error in `ew` when it cannot be projected.
-pub fn project_role(inout c: C, r: u64) -> u64 {
+// Projects the tree `root` onto role `r`; None with `failed` set and the
+// error in `ew` when it cannot be projected.
+pub fn project_role(inout c: C, r: u64) -> Option[u64] {
     c.target = r;
     c.path.clear();
     c.failed = false;
@@ -47,14 +47,14 @@ pub fn project_role(inout c: C, r: u64) -> u64 {
     go(inout c, root)
 }
 
-fn go(inout c: C, g: u64) -> u64 {
+fn go(inout c: C, g: u64) -> Option[u64] {
     let tag = gt(in c, g);
     if tag == GTag::End {
-        return c.l_end;
+        return Option::Some(c.l_end);
     }
     if tag == GTag::Var {
         let h82 = ga(in c, g);
-        return l_var(inout c, h82);
+        return Option::Some(l_var(inout c, h82));
     }
     if tag == GTag::Rec {
         let var = ga(in c, g);
@@ -65,32 +65,30 @@ fn go(inout c: C, g: u64) -> u64 {
             c.bnd.clear();
             c.bnd.push(var);
             if free_vars_within(inout c, body) {
-                return c.l_end;
+                return Option::Some(c.l_end);
             }
         }
-        let b = go(inout c, body);
-        if c.failed {
-            return none();
-        }
+        let Option::Some(b) = go(inout c, body) else {
+            return Option::None;
+        };
         if lt(in c, b) == LTag::Var && la(in c, b) == var {
-            return c.l_end;
+            return Option::Some(c.l_end);
         }
         if !mentions(in c, b, var) {
-            return b;
+            return Option::Some(b);
         }
-        return l_rec(inout c, var, b);
+        return Option::Some(l_rec(inout c, var, b));
     }
     if tag == GTag::Local {
         let h83 = gc(in c, g);
-        let n = go(inout c, h83);
-        if c.failed {
-            return none();
-        }
+        let Option::Some(n) = go(inout c, h83) else {
+            return Option::None;
+        };
         if ga(in c, g) == c.target {
             let h84 = gb(in c, g);
-            return l_action(inout c, h84, n);
+            return Option::Some(l_action(inout c, h84, n));
         }
-        return n;
+        return Option::Some(n);
     }
     let from = ga(in c, g);
     let to = gb(in c, g);
@@ -112,24 +110,24 @@ fn go(inout c: C, g: u64) -> u64 {
             c.path.push(p);
         }
         let h85 = gbr(in c, g, i, Br::Next);
-        let r = go(inout c, h85);
+        let projected = go(inout c, h85);
         if is_choice {
             let _ = c.path.pop();
         }
-        if c.failed {
+        let Option::Some(r) = projected else {
             c.tmp.truncate(f);
-            return none();
-        }
+            return Option::None;
+        };
         c.tmp.push(label);
         let h86 = gbr(in c, g, i, Br::Payload);
         c.tmp.push(h86);
         c.tmp.push(r);
     }
     if from == c.target {
-        return choice(inout c, true, to, f);
+        return Option::Some(choice(inout c, true, to, f));
     }
     if to == c.target {
-        return choice(inout c, false, from, f);
+        return Option::Some(choice(inout c, false, from, f));
     }
     let mut acc = sw(in c.tmp, add(f, Br::Next));
     let mut acc_label = sw(in c.tmp, f);
@@ -138,8 +136,7 @@ fn go(inout c: C, g: u64) -> u64 {
         let bl = sw(in c.tmp, at);
         let bn = sw(in c.tmp, add(at, Br::Next));
         c.mf_kind = Mf::None;
-        let m = merge(inout c, acc, bn);
-        if c.mf_kind != Mf::None {
+        let Option::Some(m) = merge(inout c, acc, bn) else {
             c.tmp.truncate(f);
             let r0 = c.target;
             let role = role_sym(inout c, r0);
@@ -177,22 +174,22 @@ fn go(inout c: C, g: u64) -> u64 {
                 c.ew.push(h92);
             }
             c.failed = true;
-            return none();
-        }
+            return Option::None;
+        };
         acc = m;
         acc_label = bl;
     }
     c.tmp.truncate(f);
-    acc
+    Option::Some(acc)
 }
 
-fn conflict(inout c: C, a: u64, b: u64) -> u64 {
+fn conflict(inout c: C, a: u64, b: u64) -> Option[u64] {
     let x = summary(inout c, a);
     let y = summary(inout c, b);
     c.mf_kind = Mf::Unmergeable;
     c.mf_a = x;
     c.mf_b = y;
-    none()
+    Option::None
 }
 
 // Pushes the branches of `t` viewed as an Offer (a Recv is one branch).
@@ -221,11 +218,11 @@ fn is_reception(in c: C, t: u64) -> bool {
     tag == LTag::Recv || tag == LTag::Offer
 }
 
-// `merge`: `none()` with `mf_kind` set (`Mf`)
-// when the two behaviours cannot be merged.
-fn merge(inout c: C, a: u64, b: u64) -> u64 {
+// `merge`: None with `mf_kind` set (`Mf`) when the two behaviours cannot be
+// merged.
+fn merge(inout c: C, a: u64, b: u64) -> Option[u64] {
     if a == b || alpha_eq(inout c, a, b) {
-        return a;
+        return Option::Some(a);
     }
     let ta = lt(in c, a);
     let tb = lt(in c, b);
@@ -246,18 +243,13 @@ fn merge(inout c: C, a: u64, b: u64) -> u64 {
                     lbr(in c, b, k, Br::Next),
                 )
             };
-            let mut found = none();
+            let mut found: Option[u64] = Option::None;
             for j in 0..n {
                 if sw(in c.tmp, add(f, j *% Br::Words)) == bl {
-                    found = j;
+                    found = Option::Some(j);
                 }
             }
-            if found == none() {
-                c.tmp.push(bl);
-                c.tmp.push(bp);
-                c.tmp.push(bn);
-                n = add(n, 1);
-            } else {
+            if let Option::Some(found) = found {
                 let at = add(f, found *% Br::Words);
                 let ep = sw(in c.tmp, add(at, Br::Payload));
                 if ep != bp {
@@ -267,18 +259,22 @@ fn merge(inout c: C, a: u64, b: u64) -> u64 {
                     c.mf_label = bl;
                     c.mf_a = ep;
                     c.mf_b = bp;
-                    return none();
+                    return Option::None;
                 }
                 let h99 = sw(in c.tmp, add(at, Br::Next));
-                let m = merge(inout c, h99, bn);
-                if c.mf_kind != Mf::None {
+                let Option::Some(m) = merge(inout c, h99, bn) else {
                     c.tmp.truncate(f);
-                    return none();
-                }
+                    return Option::None;
+                };
                 setw(inout c.tmp, add(at, Br::Next), m);
+            } else {
+                c.tmp.push(bl);
+                c.tmp.push(bp);
+                c.tmp.push(bn);
+                n = add(n, 1);
             }
         }
-        return choice(inout c, false, peer, f);
+        return Option::Some(choice(inout c, false, peer, f));
     }
     if ta == LTag::Send
         && tb == LTag::Send
@@ -288,15 +284,14 @@ fn merge(inout c: C, a: u64, b: u64) -> u64 {
     {
         let h100 = ld(in c, a);
         let h101 = ld(in c, b);
-        let m = merge(inout c, h100, h101);
-        if c.mf_kind != Mf::None {
-            return none();
-        }
+        let Option::Some(m) = merge(inout c, h100, h101) else {
+            return Option::None;
+        };
         let f = c.tmp.len();
         let h102 = la(in c, a);
         let h103 = lb(in c, a);
         let h104 = lc(in c, a);
-        return mkl(inout c, LTag::Send, h102, h103, h104, m, f);
+        return Option::Some(mkl(inout c, LTag::Send, h102, h103, h104, m, f));
     }
     if ta == LTag::Select
         && tb == LTag::Select
@@ -315,25 +310,23 @@ fn merge(inout c: C, a: u64, b: u64) -> u64 {
         for i in 0..n {
             let h107 = lbr(in c, a, i, Br::Next);
             let h108 = lbr(in c, b, i, Br::Next);
-            let m = merge(inout c, h107, h108);
-            if c.mf_kind != Mf::None {
+            let Option::Some(m) = merge(inout c, h107, h108) else {
                 c.tmp.truncate(f);
-                return none();
-            }
+                return Option::None;
+            };
             setw(inout c.tmp, add(add(f, i *% Br::Words), Br::Next), m);
         }
         let h109 = la(in c, a);
-        return mkl(inout c, LTag::Select, h109, 0, 0, 0, f);
+        return Option::Some(mkl(inout c, LTag::Select, h109, 0, 0, 0, f));
     }
     if ta == LTag::Action && tb == LTag::Action && la(in c, a) == la(in c, b) {
         let h110 = lb(in c, a);
         let h111 = lb(in c, b);
-        let m = merge(inout c, h110, h111);
-        if c.mf_kind != Mf::None {
-            return none();
-        }
+        let Option::Some(m) = merge(inout c, h110, h111) else {
+            return Option::None;
+        };
         let h112 = la(in c, a);
-        return l_action(inout c, h112, m);
+        return Option::Some(l_action(inout c, h112, m));
     }
     // Loops merge up to the names of their binders: rename the right
     // binder to the left one when that captures nothing.
@@ -349,11 +342,10 @@ fn merge(inout c: C, a: u64, b: u64) -> u64 {
                 subst(inout c, h113, v2, w)
             };
             let h114 = lb(in c, a);
-            let m = merge(inout c, h114, b2);
-            if c.mf_kind != Mf::None {
-                return none();
-            }
-            return l_rec(inout c, v1, m);
+            let Option::Some(m) = merge(inout c, h114, b2) else {
+                return Option::None;
+            };
+            return Option::Some(l_rec(inout c, v1, m));
         }
     }
     conflict(inout c, a, b)

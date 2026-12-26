@@ -1,7 +1,7 @@
 // Module replog of @vesper/chorus (see lib.ves): replicated-log consensus
 // state machine, partition generation, invariant checking, convergence, and
 // report digest.
-use self::util::{inc, none, setw, sw};
+use self::util::{opt, set_opt, inc, setw, sw};
 use self::raft::{ge_log, mix_fnv};
 use self::simnet::sm_chance;
 use self::wire::{
@@ -81,7 +81,7 @@ pub struct ReplogCore {
     next_cmd: u64,
 
     nd_term: ChunkSeq[u64],
-    nd_voted_for: ChunkSeq[u64],
+    nd_voted_for: ChunkSeq[Option[u64]],
     nd_commit: ChunkSeq[u64],
     nd_log_off: ChunkSeq[u64],
     nd_log_len: ChunkSeq[u64],
@@ -198,7 +198,7 @@ pub fn replog_new(
         next_channel: 0,
         next_cmd: 0,
         nd_term: ChunkSeq::new[u64](),
-        nd_voted_for: ChunkSeq::new[u64](),
+        nd_voted_for: ChunkSeq::new[Option[u64]](),
         nd_commit: ChunkSeq::new[u64](),
         nd_log_off: ChunkSeq::new[u64](),
         nd_log_len: ChunkSeq::new[u64](),
@@ -225,7 +225,7 @@ pub fn replog_new(
     rp.blocked.resize(n *% n, false);
     for i in 0..n {
         rp.nd_term.push(0);
-        rp.nd_voted_for.push(none());
+        rp.nd_voted_for.push(Option::None);
         rp.nd_commit.push(0);
         rp.nd_log_off.push(i *% INIT_LOG_CAP);
         rp.nd_log_len.push(0);
@@ -241,13 +241,13 @@ pub fn replog_recover_node(
     n: u64,
     node: u64,
     term: u64,
-    vote: u64,
+    vote: Option[u64],
     applied: u64,
     in log: Slice[RaftEntry],
 ) -> ReplogCore {
     let mut rp = replog_new(0, n, MAX_BATCH, 0, 0);
     setw(inout rp.nd_term, node, term);
-    setw(inout rp.nd_voted_for, node, vote);
+    set_opt(inout rp.nd_voted_for, node, vote);
     setw(inout rp.nd_commit, node, applied);
     for entry in log {
         node_log_push(inout rp, node, entry);
@@ -285,7 +285,7 @@ pub fn replog_start_elect(
         return false;
     }
     setw(inout rp.nd_term, c, term);
-    setw(inout rp.nd_voted_for, c, c);
+    set_opt(inout rp.nd_voted_for, c, Option::Some(c));
     true
 }
 
@@ -308,17 +308,17 @@ pub fn replog_on_vote_req(inout rp: ReplogCore, v: u64, in r: WireVoteReq) -> Re
     let cur = sw(in rp.nd_term, v);
     if r.term > cur {
         setw(inout rp.nd_term, v, r.term);
-        setw(inout rp.nd_voted_for, v, none());
+        set_opt(inout rp.nd_voted_for, v, Option::None);
     }
     let li = node_last_index(in rp, v);
     let lt = node_last_term(in rp, v);
     let up_to_date = r.last_log_term > lt || (r.last_log_term == lt && r.last_log_index >= li);
     let vterm = sw(in rp.nd_term, v);
-    let vf = sw(in rp.nd_voted_for, v);
+    let vf = opt(in rp.nd_voted_for, v);
     let cand = widen_u64(r.candidate);
-    let grant = r.term == vterm && (vf == none() || vf == cand) && up_to_date;
+    let grant = r.term == vterm && (vf == Option::None || vf == Option::Some(cand)) && up_to_date;
     if grant {
-        setw(inout rp.nd_voted_for, v, cand);
+        set_opt(inout rp.nd_voted_for, v, Option::Some(cand));
     }
     ReplogVoteDec { grant, term: vterm }
 }
@@ -342,7 +342,7 @@ pub fn replog_on_vote_resp(
     }
     if resp_term > term {
         setw(inout rp.nd_term, c, resp_term);
-        setw(inout rp.nd_voted_for, c, none());
+        set_opt(inout rp.nd_voted_for, c, Option::None);
         return true;
     }
     false
@@ -487,7 +487,7 @@ pub fn replog_on_append_req(
     if h.term >= cur {
         if h.term > cur {
             setw(inout rp.nd_term, f, h.term);
-            setw(inout rp.nd_voted_for, f, none());
+            set_opt(inout rp.nd_voted_for, f, Option::None);
         }
         let p = h.prev_log_index;
         let cur_len = node_log_len(in rp, f);
@@ -627,7 +627,7 @@ pub fn replog_on_append_resp(
 ) -> ReplogAppRespOut {
     if ack.term > term {
         setw(inout rp.nd_term, l, ack.term);
-        setw(inout rp.nd_voted_for, l, none());
+        set_opt(inout rp.nd_voted_for, l, Option::None);
         return ReplogAppRespOut { keep_leading: false, has_violation: rp.checker.has_violation };
     }
     if ok {

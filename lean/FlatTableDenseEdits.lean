@@ -1,4 +1,3 @@
-import Std
 import Init.Data.Nat.Bitwise.Lemmas
 import Init.Data.List.Perm
 import Init.Data.List.Range

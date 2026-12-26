@@ -1,4 +1,3 @@
-import Std
 
 /- The ground reduction used in source_proof.ves, interpreted under one
    valuation of the circuit wires. An argument tuple includes its sorts.

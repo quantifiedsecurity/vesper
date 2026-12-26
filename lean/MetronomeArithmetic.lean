@@ -1,4 +1,3 @@
-import Std
 
 /-! Handwritten arithmetic models for §41. These do not prove the Rust harness,
 clock, PMU access, statistics assumptions, compiler lowering or hardware behavior.

@@ -27,7 +27,6 @@ use self::rigid_diff::{
     HALF,
     MAX_CONTACTS,
     Model,
-    NO_BODY,
     PER_BODY,
     SAT_ABS_BIAS,
     SAT_MARGIN_BIAS,
@@ -659,7 +658,7 @@ copy struct VEval {
     arm_a: [f64; 3],
     arm_b: [f64; 3],
     a: u64,
-    b: u64,
+    b: Option[u64],
 }
 
 fn up3_v() -> [f64; 3] {
@@ -667,7 +666,7 @@ fn up3_v() -> [f64; 3] {
 }
 
 // `(C, n, arm_a, arm_b, a, b)` of a feature now: positive `C` is penetration,
-// `n` points from `b` to `a`, `b == NO_BODY` for the ground.
+// `n` points from `b` to `a`, `b` absent for the ground.
 fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
     if f.kind == FEAT_GROUND {
         let s = shape_of(in m, f.a);
@@ -676,7 +675,7 @@ fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
         let c = ((if m.sc.has_ground { m.sc.ground } else { 0.0 }) - (wp.w[1] - rad));
         let n = up3_v();
         let arm = vsub_v(wp.r, vscale_v(n, rad));
-        return VEval { c, n, arm_a: arm, arm_b: zero3d_v(), a: f.a, b: NO_BODY };
+        return VEval { c, n, arm_a: arm, arm_b: zero3d_v(), a: f.a, b: Option::None };
     }
     if f.kind == FEAT_FACE {
         let rf = f.a;
@@ -698,7 +697,7 @@ fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
         let surf = vsub_v(w, vscale_v(n, rad));
         let arm_inc = vsub_v(r, vscale_v(n, rad));
         let arm_ref = vsub_v(surf, br.x);
-        return VEval { c, n, arm_a: arm_inc, arm_b: arm_ref, a: inc, b: rf };
+        return VEval { c, n, arm_a: arm_inc, arm_b: arm_ref, a: inc, b: Option::Some(rf) };
     }
     if f.kind == FEAT_SEGMENTS {
         let a = f.a;
@@ -724,7 +723,7 @@ fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
         };
         let arm_a = vsub_v(vsub_v(cp.a, vscale_v(n, ra)), ba.x);
         let arm_b = vsub_v(vadd_v(cp.b, vscale_v(n, rb)), bb.x);
-        return VEval { c, n, arm_a, arm_b, a, b };
+        return VEval { c, n, arm_a, arm_b, a, b: Option::Some(b) };
     }
     if f.kind == FEAT_EDGE {
         let rd = f.a;
@@ -751,7 +750,7 @@ fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
         };
         let arm_round = vsub_v(vsub_v(cp.a, vscale_v(n, rad)), br.x);
         let arm_poly = vsub_v(cp.b, bp.x);
-        return VEval { c, n, arm_a: arm_round, arm_b: arm_poly, a: rd, b: po };
+        return VEval { c, n, arm_a: arm_round, arm_b: arm_poly, a: rd, b: Option::Some(po) };
     }
     // FEAT_EDGE_PAIR
     let a = f.a;
@@ -773,7 +772,7 @@ fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
     let n = vscale_v(axis, (f.sign / len));
     let cp = closest_segments_v(a0, a1, b0, b1);
     let c = (-vdot_v(n, vsub_v(cp.a, cp.b)));
-    VEval { c, n, arm_a: vsub_v(cp.a, ba.x), arm_b: vsub_v(cp.b, bb.x), a, b }
+    VEval { c, n, arm_a: vsub_v(cp.a, ba.x), arm_b: vsub_v(cp.b, bb.x), a, b: Option::Some(b) }
 }
 
 fn inv_inertia_world_v(in m: Model, i: u64, b: VBody, x: [f64; 3]) -> [f64; 3] {
@@ -832,16 +831,16 @@ fn point_velocity_v(in m: Model, in vel: Slice[VBody], i: u64, arm: [f64; 3]) ->
 // the velocities in `vel`.
 fn relative_velocity_v(in m: Model, in vel: Slice[VBody], e: VEval) -> [f64; 3] {
     let mut rel = point_velocity_v(in m, in vel, e.a, e.arm_a);
-    if e.b != NO_BODY {
-        rel = vsub_v(rel, point_velocity_v(in m, in vel, e.b, e.arm_b));
+    if let Option::Some(b) = e.b {
+        rel = vsub_v(rel, point_velocity_v(in m, in vel, b, e.arm_b));
     }
     rel
 }
 
 fn weight_pair_v(in m: Model, in bodies: Slice[VBody], e: VEval, dir: [f64; 3]) -> f64 {
     let mut w = weight_v(in m, e.a, bget_v(in bodies, e.a), e.arm_a, dir);
-    if e.b != NO_BODY {
-        w = (w + weight_v(in m, e.b, bget_v(in bodies, e.b), e.arm_b, dir));
+    if let Option::Some(b) = e.b {
+        w = (w + weight_v(in m, b, bget_v(in bodies, b), e.arm_b, dir));
     }
     w
 }
@@ -849,18 +848,18 @@ fn weight_pair_v(in m: Model, in bodies: Slice[VBody], e: VEval, dir: [f64; 3]) 
 fn push_pair_v(in m: Model, inout bodies: Slice[VBody], e: VEval, p: [f64; 3]) {
     let ba = push_body_v(in m, e.a, bget_v(in bodies, e.a), e.arm_a, p);
     bput_v(inout bodies, e.a, ba);
-    if e.b != NO_BODY {
-        let bb = push_body_v(in m, e.b, bget_v(in bodies, e.b), e.arm_b, vscale_v(p, -1.0));
-        bput_v(inout bodies, e.b, bb);
+    if let Option::Some(b) = e.b {
+        let bb = push_body_v(in m, b, bget_v(in bodies, b), e.arm_b, vscale_v(p, -1.0));
+        bput_v(inout bodies, b, bb);
     }
 }
 
 fn impulse_pair_v(in m: Model, inout bodies: Slice[VBody], e: VEval, p: [f64; 3]) {
     let ba = apply_impulse_v(in m, e.a, bget_v(in bodies, e.a), e.arm_a, p);
     bput_v(inout bodies, e.a, ba);
-    if e.b != NO_BODY {
-        let bb = apply_impulse_v(in m, e.b, bget_v(in bodies, e.b), e.arm_b, vscale_v(p, -1.0));
-        bput_v(inout bodies, e.b, bb);
+    if let Option::Some(b) = e.b {
+        let bb = apply_impulse_v(in m, b, bget_v(in bodies, b), e.arm_b, vscale_v(p, -1.0));
+        bput_v(inout bodies, b, bb);
     }
 }
 
@@ -892,8 +891,8 @@ fn static_friction_v(
 ) {
     let e = evaluate_v(in m, f, in bodies);
     let mut dp = moved_v(in m, in bodies, in prev, e.a, e.arm_a);
-    if e.b != NO_BODY {
-        dp = vsub_v(dp, moved_v(in m, in bodies, in prev, e.b, e.arm_b));
+    if let Option::Some(b) = e.b {
+        dp = vsub_v(dp, moved_v(in m, in bodies, in prev, b, e.arm_b));
     }
     let tan = vsub_v(dp, vscale_v(e.n, vdot_v(dp, e.n)));
     let lt = sqrt(vdot_v(tan, tan));

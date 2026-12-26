@@ -1,4 +1,3 @@
-import Std
 
 /- A counterexample to satisfying both the originally supplied, unqualified K-Adt rule (before its approved amendment)
    and its Total Linear Exhaustion theorem. This is a small closed fragment:

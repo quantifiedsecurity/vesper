@@ -1,4 +1,3 @@
-import Std
 
 /- Source environments are innermost first. The direct fiber ABI stores
    installations in the opposite order. Resolve a lexical site once,

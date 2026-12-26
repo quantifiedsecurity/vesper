@@ -276,6 +276,64 @@ private theorem complete_emitValue (dest : Nat) (value : State → Option (State
   rcases evaluated : value state with _ | ⟨updated, result⟩ <;>
     simp [complete, emitValue, evaluated, saveRegister]
 
+private theorem binary_word_pure (dest left right : Nat) (state : State)
+    (f : UInt64 → UInt64 → UInt64) :
+    Option.map (fun (updated, result) =>
+      {updated with regs := (dest, result) :: updated.regs})
+      (do
+        let .word a ← state.regs.lookup left | none
+        let .word b ← state.regs.lookup right | none
+        some (state, Value.word (f a b))) =
+    (do
+      let .word a ← state.regs.lookup left | none
+      let .word b ← state.regs.lookup right | none
+      some {state with regs := (dest, Value.word (f a b)) :: state.regs}) := by
+  cases state.regs.lookup left with
+  | none => rfl
+  | some a =>
+    cases a <;> try rfl
+    cases state.regs.lookup right with
+    | none => rfl
+    | some b => cases b <;> rfl
+
+private theorem binary_word_opt (dest left right : Nat) (state : State)
+    (f : UInt64 → UInt64 → Option UInt64) :
+    Option.map (fun (updated, result) =>
+      {updated with regs := (dest, result) :: updated.regs})
+      (do
+        let .word a ← state.regs.lookup left | none
+        let .word b ← state.regs.lookup right | none
+        let v ← f a b
+        some (state, Value.word v)) =
+    (do
+      let .word a ← state.regs.lookup left | none
+      let .word b ← state.regs.lookup right | none
+      let v ← f a b
+      some {state with regs := (dest, Value.word v) :: state.regs}) := by
+  cases state.regs.lookup left with
+  | none => rfl
+  | some a =>
+    cases a <;> try rfl
+    cases state.regs.lookup right with
+    | none => rfl
+    | some b =>
+      cases b <;> try rfl
+      rename_i a b
+      cases hf : f a b <;> simp [hf]
+
+private theorem unary_word_pure (dest operand : Nat) (state : State) (f : UInt64 → UInt64) :
+    Option.map (fun (updated, result) =>
+      {updated with regs := (dest, result) :: updated.regs})
+      (do
+        let .word a ← state.regs.lookup operand | none
+        some (state, Value.word (f a))) =
+    (do
+      let .word a ← state.regs.lookup operand | none
+      some {state with regs := (dest, Value.word (f a)) :: state.regs}) := by
+  cases state.regs.lookup operand with
+  | none => rfl
+  | some a => cases a <;> rfl
+
 theorem instruction_correspondence (fuel : Nat) (invoke : Invoke) (row : Instruction) (state : State) :
     complete (instruction fuel invoke row state) = blockStep fuel invoke state row := by
   rcases row with ⟨dest, op⟩
@@ -283,16 +341,25 @@ theorem instruction_correspondence (fuel : Nat) (invoke : Invoke) (row : Instruc
   | unit => rfl
   | word _ => rfl
   | read access place => exact emit_read_agrees fuel invoke state dest access place.1 place.2
-  | arithmetic _ _ left right | checkedArithmetic _ _ _ left right | wordEqual left right _
-  | wordLess _ _ left right | logicalShiftRight left right =>
-    rcases first : state.regs.lookup left with _ | a <;>
-      rcases second : state.regs.lookup right with _ | b <;>
-      (try cases a) <;> (try cases b) <;>
-      simp [instruction, complete_emitValue, blockStep, first, second, Function.comp_def,
-        Scalar.arithmetic_agrees, Scalar.checked_agrees]
-  | signedCast _ _ operand =>
-    rcases found : state.regs.lookup operand with _ | value <;> (try cases value) <;>
-      simp [instruction, complete_emitValue, blockStep, found]
+  | arithmetic width arithOp left right =>
+    simp only [instruction, complete_emitValue, blockStep, Scalar.arithmetic_agrees]
+    exact binary_word_pure dest left right state (width.apply arithOp)
+  | checkedArithmetic width signed arithOp left right =>
+    simp only [instruction, complete_emitValue, blockStep, Scalar.checked_agrees]
+    exact binary_word_opt dest left right state (width.checked signed arithOp)
+  | wordEqual left right negate =>
+    simp only [instruction, complete_emitValue, blockStep]
+    exact binary_word_pure dest left right state (fun a b => if (a == b) != negate then 1 else 0)
+  | wordLess width signed left right =>
+    simp only [instruction, complete_emitValue, blockStep]
+    exact binary_word_pure dest left right state (fun a b => if width.less signed a b then 1 else 0)
+  | logicalShiftRight left right =>
+    simp only [instruction, complete_emitValue, blockStep]
+    exact binary_word_pure dest left right state
+      (fun a b => a >>> (b % UInt64.ofNat (WordWidth.bits .bits64)))
+  | signedCast source target operand =>
+    simp only [instruction, complete_emitValue, blockStep]
+    exact unary_word_pure dest operand state (source.signedCast target)
   | pair | data | bind | replace | write | call =>
     simp [instruction, complete_emitValue, blockStep, Option.map_bind, Function.comp_def]
 

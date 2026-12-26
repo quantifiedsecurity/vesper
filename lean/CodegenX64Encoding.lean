@@ -914,7 +914,6 @@ theorem prologue_ok (win : Bool) (bytes : Nat) (hb : bytes < 2 ^ 32) :
       omega
   · simp only [Item.Ok, Inst.Wf, rsp]; omega
 
-set_option linter.unusedSimpArgs false in
 /-- Every item `emit` produces is well formed. -/
 theorem emit_ok (win : Bool) (frame : Nat) (m : M) (hm : mBounded frame m) :
     ∀ it ∈ emit win frame m, it.Ok := by
@@ -941,18 +940,37 @@ theorem emit_ok (win : Bool) (frame : Nat) (m : M) (hm : mBounded frame m) :
       intro it hit <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hit <;>
       rcases hit with rfl | rfl | rfl <;> simp only [Item.Ok, Inst.Wf, rsp, rbp] <;> omega
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
-    cases sg <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
-  | bit op => cases op <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
-  | wrap op | fop op => cases op <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
-  | cmp c sg => cases c <;> cases sg <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
-  | fcmp c => cases c <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
-  | trap f => cases f <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
+    cases sg <;> simp only [emit, List.mem_cons, List.not_mem_nil, or_false] <;>
+      (rintro _ (rfl | rfl | rfl | rfl | rfl | rfl | rfl) <;> decide)
+  | bit op =>
+    cases op <;> simp only [emit, List.mem_cons, List.not_mem_nil, or_false] <;> (rintro _ rfl; decide)
+  | wrap op | fop op =>
+    cases op <;> simp only [emit, toXmm, List.cons_append, List.nil_append, List.mem_cons,
+      List.not_mem_nil, or_false] <;> (rintro _ (rfl | rfl | rfl | rfl | rfl) <;> decide)
+  | cmp c sg =>
+    cases c <;> cases sg <;> simp only [emit, List.mem_cons, List.not_mem_nil, or_false] <;>
+      (rintro _ (rfl | rfl | rfl) <;> decide)
+  | fcmp c =>
+    cases c <;> simp only [emit, toXmm, List.cons_append, List.nil_append, List.mem_cons,
+      List.not_mem_nil, or_false] <;> (rintro _ (rfl | rfl | rfl | rfl | rfl | rfl) <;> decide)
+  | trap f =>
+    cases f <;> simp only [emit, List.mem_cons, List.not_mem_nil, or_false] <;> (rintro _ rfl; decide)
   | ldh off | sth off =>
     simp only [mBounded] at hm
     simp only [emit, List.mem_cons, List.not_mem_nil, or_false]
     intro it hit
     rcases hit with rfl | rfl <;> simp only [Item.Ok, Inst.Wf] <;> omega
-  | _ => simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
+  | label _ | scope _ _ => simp [emit]
+  | jmp _ | call _ =>
+    simp only [emit, List.mem_cons, List.not_mem_nil, or_false]
+    rintro _ rfl
+    simp [Item.Ok, Br.Ok]
+  | bz _ =>
+    simp only [emit, List.mem_cons, List.not_mem_nil, or_false]
+    rintro _ (rfl | rfl) <;> first | decide | simp [Item.Ok, Br.Ok, JE]
+  | _ =>
+    simp only [emit, List.mem_cons, List.not_mem_nil, or_false]
+    rintro _ (rfl | rfl | rfl | rfl | rfl) <;> decide
 
 /-- The theorem the listing relies on: the laid-out bytes of `emit m` are
 bytes, and the specification decodes them back to exactly the laid-out
@@ -985,20 +1003,22 @@ def hex2 (b : Nat) : String :=
   String.ofList (List.replicate (2 - d.length) '0' ++ d)
 
 def samples : List M :=
-  [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
-   .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615] ++
-  ([Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg]) ++
-  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
-   .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u]) ++
-  [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg] ++
-  ([Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp) ++
-  [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave,
-   .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
-   .ldh 3, .sth 3, .ldh 300, .sth 300,
-   .ld .r0 (.slot 0), .st (.out 15) .r1, .ld .r2 (.slot 16), .ld .r2 (.inn 13),
-   .st (.inn 14) .r0, .imm .r0 0, .imm .r1 0xffffffff, .imm .r2 0x100000000,
-   .imm .r0 0xffffffff7fffffff, .imm .r1 0xffffffff80000000]
+  List.flatten ([
+    [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
+     .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615],
+    [Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg],
+    [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
+     .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone],
+    [Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u],
+    [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg],
+    [Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp,
+    [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave,
+     .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
+     .ldh 3, .sth 3, .ldh 300, .sth 300,
+     .ld .r0 (.slot 0), .st (.out 15) .r1, .ld .r2 (.slot 16), .ld .r2 (.inn 13),
+     .st (.inn 14) .r0, .imm .r0 0, .imm .r1 0xffffffff, .imm .r2 0x100000000,
+     .imm .r0 0xffffffff7fffffff, .imm .r1 0xffffffff80000000]
+  ] : List (List M))
 
 /-- Windows samples: `(instruction, frame bytes, suffix)`. -/
 def windowsSamples : List (M × Nat) :=
